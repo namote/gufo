@@ -184,6 +184,10 @@ struct RewindPoint {
   // and release maintenance. Even a failed/untracked/evicted publication
   // consumes it; another turn enables another attempt.
   std::optional<Clock::time_point> idle_attempt;
+  // An idle write the queue refused (full, or over its pinned-byte budget)
+  // is not retried before this time: maintenance runs every few seconds and
+  // a busy writer may stay full for minutes.
+  std::optional<Clock::time_point> idle_retry_at;
 };
 // One piece a capture writes from a slot (inherited chunks excepted).
 struct SlotPiece {
@@ -437,6 +441,8 @@ struct ComponentTextCache::Impl {
   // A live frontier this many tokens or more past every checkpoint of its
   // prompt is captured before its slot is reset for another request.
   static constexpr std::size_t kUncoveredCaptureTokens = 64;
+  // Back-off after the persistence queue refuses an idle rewind write.
+  static constexpr std::chrono::seconds kIdleRetryDelay{30};
   static bool Prefixes(std::span<const cache::Token> prefix,
                        std::span<const cache::Token> tokens) {
     return prefix.size() <= tokens.size() &&
@@ -1081,7 +1087,9 @@ struct ComponentTextCache::Impl {
                     : (n > kUncoveredCaptureTokens ? n - kUncoveredCaptureTokens
                                                    : 0)))
           return 0;
-        if (reason == "idle" && point->idle_attempt == entry.idle_since)
+        if (reason == "idle" &&
+            (point->idle_attempt == entry.idle_since ||
+             (point->idle_retry_at && Clock::now() < *point->idle_retry_at)))
           return 0;
         ancestor = entry.durable;
         branch = entry.branch;
@@ -1188,27 +1196,44 @@ struct ComponentTextCache::Impl {
       }
       if (piece != point->pieces.end())
         throw std::logic_error("rewind point pieces out of component order");
-      if (!CanQueue(*durable))
+      // A refusal is logged as deferred and, when idle, not retried before
+      // kIdleRetryDelay; only a submitted write is logged as persisted.
+      const auto defer = [&] {
+        if (reason == "idle") {
+          const std::lock_guard lock(mutex);
+          point->idle_retry_at = Clock::now() + kIdleRetryDelay;
+        }
+        Logger::Info("cache",
+                     "schema=component-cache-v1 event=rewind_persist_deferred "
+                     "reason=" +
+                         std::string(reason) + " tokens=" + std::to_string(n));
+      };
+      if (!CanQueue(*durable)) {
+        defer();
         return 0;
+      }
       const auto checkpoint = manifest.checkpoint.value;
       const auto queued = Persist(durable);
-      // A job that already completed is no longer pending: the next attempt
-      // rechecks the index instead.
-      if (queued) {
+      if (!queued) {
+        defer();
+        return 0;
+      }
+      {
+        // A job that already completed is no longer pending: the next
+        // attempt rechecks the index instead. A completed (even failed) job
+        // still consumes the idle allowance.
         const std::lock_guard lock(mutex);
         point->pending_checkpoint = checkpoint;
-        // Refusal before submission leaves the idle allowance available.
-        // A job that already completed (even failed) still consumes it.
         if (reason == "idle")
           point->idle_attempt = entry.idle_since;
+        point->idle_retry_at.reset();
       }
-      Logger::Info(
-          "cache",
-          "schema=component-cache-v1 event=rewind_persisted "
-          "reason=" +
-              std::string(reason) + " tokens=" + std::to_string(n) +
-              " checkpoint_id=" + std::to_string(manifest.checkpoint.value) +
-              " queued_bytes=" + std::to_string(queued));
+      Logger::Info("cache",
+                   "schema=component-cache-v1 event=rewind_persisted "
+                   "reason=" +
+                       std::string(reason) + " tokens=" + std::to_string(n) +
+                       " checkpoint_id=" + std::to_string(checkpoint) +
+                       " queued_bytes=" + std::to_string(queued));
       return queued;
     } catch (const std::exception& error) {
       try {
@@ -2823,6 +2848,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
   std::optional<Impl::Uncovered> evicted;
   std::vector<std::size_t> reply_starts, reply_ends;
   std::size_t common = 0;
+  // How far the prompt agrees with the closest live frontier (any slot), so
+  // a shorter reuse tells where the client's history changed.
+  std::size_t live_agreed = 0;
   // The slot's rewind point this request is served from, and whether the
   // request keeps one of its own.
   std::shared_ptr<RewindPoint> rewind;
@@ -2838,6 +2866,19 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     if (impl_->catalog)
       impl_->catalog->Reconcile();
     found = impl_->Lookup({impl_->identity, prompt, input, stable, reuse});
+    for (const auto& e : impl_->entries)
+      if (e->live && live_agreed < prompt.size()) {
+        const auto& frontier = e->live_tokens;
+        const auto limit = std::min(frontier.size(), prompt.size());
+        if (limit <= live_agreed)
+          continue;
+        const auto agreed = static_cast<std::size_t>(
+            std::mismatch(prompt.begin(), prompt.begin() + limit,
+                          frontier.begin())
+                .first -
+            prompt.begin());
+        live_agreed = std::max(live_agreed, agreed);
+      }
     // A miss reports how far a stored prompt agreed, so an empty cache can
     // be told apart from one holding only incompatible boundaries.
     if (reuse && !found.selected) {
@@ -3158,7 +3199,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                  "schema=component-cache-v1 event=acquire reuse=" +
                      request.metrics.reuse +
                      " selected_tokens=" + std::to_string(request.cached) +
-                     " restored_bytes=" + std::to_string(request.restored));
+                     " restored_bytes=" + std::to_string(request.restored) +
+                     " prompt_tokens=" + std::to_string(prompt.size()) +
+                     " live_agreed=" + std::to_string(live_agreed));
     return lease;
   } catch (...) {
     if (lease)

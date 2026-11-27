@@ -141,6 +141,16 @@ struct Fixture {
     }
     return result;
   }
+  // Host bytes the owner keeps (a snapshot arena): no ledger pin, as in the
+  // component cache, whose queue is bounded to one pinned byte.
+  std::vector<PersistenceSource> HostSources() {
+    std::vector<PersistenceSource> result;
+    for (const auto& buffer : buffers)
+      result.emplace_back(buffer.private_file, buffer.file,
+                          buffer.owner->size(), buffer.alignment, buffer.owner,
+                          std::span<const std::byte>(*buffer.owner));
+    return result;
+  }
 };
 void PrefetchDoesNotValidateOrAdmitPayload() {
   Directory dir;
@@ -1252,6 +1262,34 @@ void SlotHoldingJobsRunFirst() {
   queue.Drain();
   assert((order == std::vector<std::uint64_t>{1, 3, 2, 4}));
 }
+void FullQueueReplacesUnpinnedJobs() {
+  // Jobs that pin nothing still supersede the oldest replaceable pending job
+  // of a full queue: refusing them left a busy writer's backlog of stale
+  // boundaries in place of the newest one.
+  Directory dir;
+  ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
+  DiskStore disk(ledger, dir.path, 1 << 20);
+  StreamedStore streams(ledger, disk, 16, Allocate, Lease);
+  Fixture first(ledger), second(ledger, 2, 30, 50), third(ledger, 3, 60, 60);
+  std::atomic<bool> idle{};
+  PersistenceQueue queue(
+      ledger, streams, 2, 1, [&] { return idle.load(); }, {}, {},
+      std::chrono::hours(1));
+  assert(queue.TrySubmit(
+      PersistenceJob(ledger, Id(100), first.manifest, first.HostSources())));
+  assert(queue.TrySubmit(
+      PersistenceJob(ledger, Id(101), second.manifest, second.HostSources())));
+  assert(queue.CanAccept(third.manifest));
+  assert(queue.TrySubmit(
+      PersistenceJob(ledger, Id(102), third.manifest, third.HostSources())));
+  auto stats = queue.Stats();
+  assert(stats.pending == 2 && stats.superseded == 1 && !stats.skipped &&
+         stats.pinned_bytes == 0);
+  idle = true;
+  queue.Drain();
+  assert(disk.Open({3}));
+  queue.Stop();
+}
 void KeptJobsSpareTheCheckpointsOfAResetSlot() {
   // Under queue pressure a kept job (a reassigned frontier) replaces an
   // ordinary pending job, but neither one of its prefixes nor one still
@@ -1732,6 +1770,7 @@ int main() {
   HostSourcesWriteInPlaceAndFreeAsRead();
   DroppedHostJobFreesItsMemory();
   SlotHoldingJobsRunFirst();
+  FullQueueReplacesUnpinnedJobs();
   KeptJobsSpareTheCheckpointsOfAResetSlot();
   NewestPendingFrontierSurvives();
   FirstPendingAnchorSurvivesCoalescing();

@@ -3694,6 +3694,72 @@ void ReleasedRewindDoesNotWriteDeadFrontier(bool cold_turn) {
   assert(log.find("event=live_frontier_") == std::string::npos);
 }
 
+void RefusedIdleRewindWriteBacksOff() {
+  // A full persistence queue refuses an idle rewind write. Maintenance runs
+  // every few seconds, so the refusal is not retried before the back-off
+  // (it was, every pass, for an hour in production); shutdown ignores it.
+  const TemporaryDirectory temp("gufo-component-rewind-backoff");
+  auto runner = std::make_shared<Runner>();
+  runner->retain_rows = true;
+  runner->rows_per_chunk = 64;
+  TextRunnerPool pool(
+      runner, 1,
+      TextRunnerDiskCacheOptions{.directory = temp.path().string(),
+                                 .capacity_bytes = 1 << 26,
+                                 .min_checkpoint_step_tokens = 4096});
+  DroppingChat chat;
+  const auto turn = [&](std::size_t user_tokens) {
+    chat.Turn(user_tokens);
+    auto request = ChatTurn(pool, chat);
+    Prefill(request);
+    for (int i = 0; i < 5; ++i)
+      (void)Generate(request);
+    (void)request.Commit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  };
+  turn(300);
+  assert(WaitWritten(pool));
+  turn(100);
+  assert(WaitWritten(pool));
+  // Eight kept rewind jobs fill the queue behind the gated writer. The gate
+  // holds the first background transfer: the first idle write's.
+  WriterGate gate;
+  runner->background_stream = gate.Hook();
+  assert(pool.WriteBackIdle(std::chrono::milliseconds(1)) == 1);
+  gate.entered.acquire();
+  for (int i = 0; i < 7; ++i) {
+    turn(100);
+    assert(pool.WriteBackIdle(std::chrono::milliseconds(1)) == 1);
+  }
+  turn(100);
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  std::ostringstream output;
+  auto* previous_sink = std::clog.rdbuf(output.rdbuf());
+  assert(pool.WriteBackIdle(std::chrono::milliseconds(1)) == 0);
+  gate.release.release();
+  assert(WaitWritten(pool));
+  runner->background_stream = {};
+  // The queue is empty now, but the refused point waits out its back-off.
+  assert(pool.WriteBackIdle(std::chrono::milliseconds(1)) == 0);
+  assert(pool.ReleaseIdleRewinds(std::chrono::milliseconds(0)) == 0);
+  assert(!pool.HostWritesPending());
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  const auto log = output.str();
+  assert(log.find("event=rewind_persist_deferred reason=idle") !=
+         std::string::npos);
+  assert(log.find("event=rewind_persisted") == std::string::npos);
+  // Shutdown bypasses the back-off, and the refusal left the idle allowance.
+  assert(pool.WriteBackIdle(std::chrono::milliseconds(0)) == 1);
+  assert(WaitWritten(pool));
+  auto next = chat;
+  next.Turn(10);
+  auto request = ChatTurn(pool, next);
+  assert(request.cached_prompt_tokens() == chat.stable);
+  request.Invalidate();
+}
+
 void SchedulerReleasesIdleRewind(bool queued) {
   const TemporaryDirectory temp("gufo-component-scheduler-rewind");
   auto runner = std::make_shared<Runner>();
@@ -4074,6 +4140,7 @@ int main(int argc, char** argv) {
       CASE(ShutdownRetriesFailedIdleRewind()),
       CASE(ReleasedRewindDoesNotWriteDeadFrontier(false)),
       CASE(ReleasedRewindDoesNotWriteDeadFrontier(true)),
+      CASE(RefusedIdleRewindWriteBacksOff()),
       CASE(SchedulerReleasesIdleRewind(false)),
       CASE(SchedulerReleasesIdleRewind(true)),
       CASE(FailedRewindFallsBackAndStaysExact()),

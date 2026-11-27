@@ -1214,7 +1214,10 @@ bool PersistenceQueue::TrySubmit(PersistenceJob job) {
   }
   const auto released =
       replacement == impl_->pending.end() ? 0 : (*replacement)->pinned_bytes_;
-  if ((impl_->stats.pending == impl_->pending.size() && !released) ||
+  // A full queue admits only by replacement. Sources pinning no ledger bytes
+  // (host arenas, device rows) release nothing, so test the replacement.
+  if ((impl_->stats.pending == impl_->pending.size() &&
+       replacement == impl_->pending.end()) ||
       job.pinned_bytes_ >
           impl_->max_bytes - (impl_->stats.pinned_bytes - released)) {
     ++impl_->stats.skipped;

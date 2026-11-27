@@ -662,8 +662,19 @@ or restore from disk; committing a new turn clears the dead-frontier mark. Logs:
 `event=rewind_refused` (`reason=host_cap`, `arena_budget` or a snapshot-arena
 refusal),
 `event=rewind_restored`, `event=restore_failed source=rewind`,
-`event=rewind_persisted`, `event=rewind_persist_failed`, and
-`event=acquire reuse=rewind`.
+`event=rewind_persisted`, `event=rewind_persist_deferred` (the persistence
+queue refused the write; an idle write is not retried for 30 seconds),
+`event=rewind_persist_failed`, and `event=acquire reuse=rewind`.
+`event=acquire` also reports `prompt_tokens` and `live_agreed`, the longest
+agreement of the prompt with any slot's live frontier. It measures only that
+agreement: a reuse below it can come from a changed client history, a missing
+checkpoint, a different input identity or an unavailable slot.
+
+A full persistence queue admits a new checkpoint by superseding the oldest
+replaceable pending one (never a kept or active job). Component-cache sources
+pin no ledger bytes, so this is decided by whether a replaceable job exists,
+not by the bytes it would free; before 2026-11-27 a full queue refused every
+new checkpoint and stale boundaries published minutes late.
 
 Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
