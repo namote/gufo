@@ -15,7 +15,7 @@
 | I6b 공유 캐시 최적화(#1271 #1275 #1291 #1448 #1471 등) | 완료, 검토·재검토 통과. #1291은 I8 뒤 별도 항목 | [I6B-BRIEF.md](I6B-BRIEF.md) | Flash-Next에도 적용, 회귀 확인 필요 |
 | I7a 공식 정밀도 DSpark·BF16 빠른 경로(D3, D4) | 완료, 검토 통과 | [I7A-BRIEF.md](I7A-BRIEF.md) | 검증은 정확 유지 |
 | I7b 우리 최적화(typical acceptance, n-gram, pins) | 완료, 검토 2회 통과 | [I7B-BRIEF.md](I7B-BRIEF.md) | typical 기본 꺼짐(I8에서 결정), prompt lookup 이미 있음, 읽기 버퍼 고정 메모리, 장치 점검 추가 |
-| I8 통합 검사 | 준비됨 | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
+| I8 통합 검사 | 진행 중 (2026-11-29 06:30 시작) | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
 
 작업 방식(2026-11-29): 구현 작업자 → 별도 Claude 검토 작업자 → 수정 → 재검토.
 Codex 검토는 쓰지 않는다. 어려운 문제만 Fable에게 의견을 묻는다.
