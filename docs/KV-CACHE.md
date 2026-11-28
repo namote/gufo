@@ -27,7 +27,8 @@ that is correct for every model, including hybrid-recurrent ones. It costs the
 ability to trim a checkpoint: a saved snapshot can only be reused **whole**,
 and only when its tokens are an exact prefix of the new prompt.
 
-Qwen3.8-27B (AR and DFlash2) and Qwen3.8-Flash-Next serve through the
+Qwen3.8-27B (AR and DFlash2), Qwen3.8-Flash-Next and Inkling 2 Mini (see
+[Inkling 2 Mini](#inkling-2-mini)) serve through the
 component cache of the [cache redesign](cache-redesign/RFC.md), which keeps
 **no RAM checkpoints**: a request continues its session's live frontier, or
 restores a disk checkpoint, or prefills cold. Without `--cache-disk` only live
@@ -403,10 +404,10 @@ progress share the RAM budget. Qwen27B and Flash-Next keep no RAM checkpoints
 | --- | --- | --- |
 | Retained snapshot bytes, RAM (legacy runners only) | smaller of 32 GiB and half the available host RAM | automatic, no option |
 | RAM checkpoint records (legacy runners only) | 128, independent of `--sessions` | internal safety limit |
-| Capture host arenas (Qwen27B, Flash-Next) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
-| Cache metadata (Qwen27B, Flash-Next) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
+| Capture host arenas (Qwen27B, Flash-Next, Inkling 2 Mini) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
+| Cache metadata (Qwen27B, Flash-Next, Inkling 2 Mini) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
-| Disk staging bytes (DeepSeek; Qwen27B and Flash-Next reject the option) | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
+| Disk staging bytes (DeepSeek; Qwen27B, Flash-Next and Inkling 2 Mini reject the option) | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
 | Paged KV pool bytes, device (Qwen27B, FP16 attention KV) | every session's full context | `--kv-pool-bytes` |
 
 Qwen27B sessions with FP16 attention KV share one device pool of 256-token
@@ -679,6 +680,69 @@ new checkpoint and stale boundaries published minutes late.
 Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
 **(measured)**. See #275.
+
+## Inkling 2 Mini
+
+Inkling 2 Mini serves through the same component cache, with the same
+behaviours and log lines except where Flash-Next or Qwen27B rely on rows
+kept in device storage (retained rows, a paged KV pool), which Inkling does
+not have. That covers live frontiers, prompt and in-pass
+checkpoints, learned branch and system-prompt boundaries, rewind points,
+idle write-back and rewind release, disk publication, restore and eviction,
+and the persistence queue and its full-queue rule. The
+CPU test `inkling2_cache_tree_test` runs the real Inkling adapter on this
+cache over a host-memory engine. The audit is
+[plan/inkling2/I4-AUDIT.md](../plan/inkling2/I4-AUDIT.md).
+
+**State.** A token runs 48 layer visits: 8 full-attention (global) visits and
+40 sliding-window visits (1,024 rows). Each visit has a K and a V stream of
+2 KiB rows (8 heads x 128, f16) and a short-convolution history
+(6656 x 3 F32). Global streams hold the whole context. Window streams are
+rings of 1,024 + ubatch rows. A DSpark drafter adds two window layers, one
+global layer and a Markov vector.
+
+**A checkpoint holds**
+
+- the 16 global streams as append rows (32 KiB per token, 32 MiB per 1,024
+  tokens). Captures borrow them from the session, and chunks are shared
+  along a lineage, as on Flash-Next;
+- the 80 window streams, each as a private state of the last 1,024 rows at
+  the boundary (2 MiB, zero-padded before row 1,024): 160 MiB;
+- the convolution histories (3.8 MB), the last token's logits (0.8 MB) and
+  64 bytes of metadata (position, block framing, drafter bounds).
+
+The private part is 172.4 MB per checkpoint, whatever its depth (180.8 MB
+with DSpark, which adds 36 KiB per token). For example, 2,000 tokens are
+237.9 MB and 100k tokens are 3.45 GB.
+
+**Window rings as private state (decision D2).** Upstream Gufo has a
+window-row component kind that stores rings as 256-row chunks. This cache
+does not, so each ring is a whole private state. Checkpoints the disk step
+separates (at least 2,048 tokens apart) would share no window chunks
+anyway. The cost is that each checkpoint writes the 160 MiB again, also when
+it lies close to another: a learned boundary next to a prompt checkpoint, or
+an idle frontier next to its prompt end.
+
+**Costs against the defaults.** A disk capture copies the 172.4 MB private
+part into the snapshot arenas and lends the rows. The 8-job persistence
+queue therefore holds at most 1.4 GB of the 4 GiB arenas. At the 2,048-token
+disk step the private part is 72% of a checkpoint's new bytes, and the
+default 8 GiB disk keeps about 73k tokens of one growing conversation.
+Inkling's adapter retains no rows in device storage, so a rewind point
+copies its rows too (172.4 MB + 32 KiB per token). Points are refused at
+most about 27,500 tokens deep: above that the payload exceeds the rewind
+share of the arenas (1 GiB, `event=rewind_refused reason=host_cap`). From
+about 26,500 tokens, packing into whole 64 MiB arenas already exceeds that
+share (`reason=arena_budget`), and other held points lower the cap further.
+That boundary then takes the
+ordinary disk capture, as on Flash-Next without a KV pool.
+
+**Defaults.** The disk step is the shared 2,048 tokens. 4,096 is recommended
+for Inkling (the private part falls to 56% of each checkpoint, and about
+115k tokens fit in 8 GiB), pending a measurement of re-prefill against write
+cost on the GPU. Sessions allocate their whole context (`--context` defaults
+to 262,144), and `--kv-pool-bytes` and `--cache-disk-staging-bytes` are
+refused.
 
 ## What invalidates reuse
 

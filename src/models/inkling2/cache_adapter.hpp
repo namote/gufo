@@ -31,6 +31,10 @@ public:
   [[nodiscard]] Session& session() { return *session_; }
   [[nodiscard]] const Session& session() const { return *session_; }
   void BeforeWrite(std::size_t first, std::size_t end) override;
+  /// Host bytes an in-progress restore holds (staged window states, logits,
+  /// coverage): zero outside a restore and once a load failed or Validate
+  /// refused, so a refused restore keeps no staged state until Invalidate.
+  [[nodiscard]] std::size_t staged_bytes() const;
 
   /// Where the generated text stands inside the model's block structure
   /// (runner.cpp Piece()). Part of the checkpoint metadata.
@@ -44,6 +48,8 @@ private:
   };
   void GuardAll();  // BeforeOverwrite for every row component, whole context
   void ReleaseAll() noexcept;  // BeforeRelease likewise
+  /// Drops everything a restore staged (under restore_mutex).
+  void ClearStaging() noexcept;
 
   Inkling2CacheAdapter& adapter_;
   cache::MutationGuard& guard_;
@@ -51,7 +57,7 @@ private:
   const BoundaryView* boundary = nullptr;
   bool restoring = false;
   std::atomic<bool> failed{false};
-  std::mutex restore_mutex;
+  mutable std::mutex restore_mutex;
   std::vector<cache::ComponentPosition> expected;
   std::vector<std::vector<std::pair<std::size_t, std::size_t>>> coverage;
   StateMeta meta{};

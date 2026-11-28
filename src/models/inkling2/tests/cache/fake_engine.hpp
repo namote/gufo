@@ -1,0 +1,46 @@
+// A host-memory Inkling 2 Mini engine for the CPU cache tests.
+//
+// fake_engine.cpp defines the Engine and Session members the cache adapter
+// uses (engine.hpp) and the HIP copies of SessionStateAccess
+// (state_access.cpp) on host buffers, so a test links the real
+// Inkling2CacheAdapter (cache_adapter.cpp) and the real component layout
+// (state_layout.cpp) without a GPU. Session buffers have the real shapes:
+// 8 global visits of max_context rows and 40 window rings of 1024 + ubatch
+// rows (2 KiB rows), and 48 convolution histories of 6656 x 3 F32.
+//
+// Forward is a deterministic hash: each token reads, per visit, one
+// pseudo-random word of the convolution history, one row of the global
+// stream (any earlier row) or of the window ring (one of the last 1,024),
+// and writes its own K/V rows and convolution words from the result. A wrong
+// restored row, window row or convolution word therefore changes every later
+// row and the logits, so "restore + tail" equals "one call over the whole
+// prompt" only when the restore is exact.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+
+#include "src/models/inkling2/engine.hpp"
+
+namespace gufo::models::inkling2::testing {
+
+struct FakeEngineOptions {
+  std::uint32_t max_context = 4096;
+  /// Engine::ubatch(): the rings hold 1024 + ubatch rows.
+  std::uint32_t ubatch = 512;
+  /// Inkling2Config::n_vocab_text (logits floats).
+  std::uint32_t vocab = 512;
+};
+
+[[nodiscard]] std::shared_ptr<Engine> CreateFakeEngine(
+    const FakeEngineOptions& options = {});
+
+/// Digest of everything a continuation of `s` reads: position, logits, every
+/// convolution word, global rows [0, position) and window rows
+/// [WindowFirstRow(position), position).
+[[nodiscard]] std::uint64_t ContinuationDigest(const Session& s);
+
+/// The next RowsIn or ConvVisitIn throws, as a failed device load.
+void FailNextLoad();
+
+}  // namespace gufo::models::inkling2::testing

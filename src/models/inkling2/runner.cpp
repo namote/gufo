@@ -391,14 +391,46 @@ public:
       return tok_->TokenBytes(id);
     });
   }
+  /// Header text held back at the end of generation (upstream #1451): a
+  /// header the model wrote last, or a selected token that continued it and
+  /// was not advanced, is the block's text after all.
+  [[nodiscard]] std::string HeldText(
+      const g::TextRunnerState& state,
+      std::optional<g::TextRunnerToken> unadvanced) const override {
+    return inkling2::HeldText(
+        ft_, Require(state),
+        unadvanced ? std::optional<std::uint32_t>(*unadvanced) : std::nullopt,
+        [this](std::uint32_t id) { return tok_->TokenBytes(id); });
+  }
   // ---- text front-end (src/text) ----
-  /// Null: our grammars (JsonConstraint's built-in tool formats) describe
-  /// text this model never writes, so requests that need one are refused
-  /// ("model does not support structured output") until the native dialect
-  /// lands (D1 in plan/inkling2/I2-DESIGN.md).
+  /// Grammars see each token's own bytes (control tokens spelled out), as
+  /// upstream's runner.
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override {
-    return nullptr;
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        static_cast<std::uint32_t>(tok_->VocabSize()),
+        [this](std::uint32_t id) {
+          return sampling::ConstraintVocabulary::Piece{
+              std::string(tok_->TokenBytes(id)), tok_->IsStop(id)};
+        });
+  }
+  /// The streamed call spelling (stream_dialect.hpp): tools, tool_choice and
+  /// response formats are constrained and parsed in Inkling's own dialect.
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
+      const override {
+    return sampling::JsonConstraint::ToolFormat::kInkling2;
+  }
+  /// Grammars see the tokens' own bytes. The prompt already wrote the
+  /// thought's header, so the model opens it with <|content_thinking|> alone
+  /// (the streamed opener would make it write a second header, or skip the
+  /// thought), and closes it with the answer block's framing, which the
+  /// streamed text drops. A call written after the thought ends the phase at
+  /// its header.
+  [[nodiscard]] std::optional<ReasoningGrammarMarkup> ReasoningGrammarMarkers(
+      const g::ChatRequest&) const override {
+    return ReasoningGrammarMarkup{
+        std::string(::inkling2::text::dialect::kThinking),
+        std::string(::inkling2::text::dialect::kReasoningClose)};
   }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return ga::BudgetTags();

@@ -7,8 +7,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/core/json.hpp"
@@ -22,7 +24,45 @@ namespace gufo::sampling {
 // verification.
 class JsonConstraint {
 public:
-  enum class ToolFormat { kJson, kQwen, kDeepSeek };
+  // kInkling2 is Inkling 2 Mini's JSON-shaped call (upstream's provider
+  // dialect, src/models/inkling2/stream_dialect.hpp): the only format with a
+  // ToolSyntax. The other three keep their own hard-coded grammars.
+  enum class ToolFormat { kJson, kQwen, kDeepSeek, kInkling2 };
+  // How JSON-shaped native arguments spell JSON values (upstream #1013,
+  // reduced to what Inkling 2 uses). The defaults are JSON; schema semantics
+  // (types, bounds, finite values, required and closed properties) are the
+  // same in every spelling.
+  struct ValueSyntax {
+    // JSON's insignificant whitespace between tokens. Without it, values are
+    // compact.
+    bool whitespace{true};
+    // Object members in sorted key order instead of schema order.
+    bool sorted_keys{false};
+    auto operator<=>(const ValueSyntax&) const = default;
+  };
+  // A native call written as
+  //   open name_prefix NAME name_suffix ARGUMENTS close
+  // ARGUMENTS is the tool's parameter object spelled by `values`. Each
+  // parallel call repeats `open`, ordinary text may precede a call and,
+  // without a response format, follow it, and a required call may only be
+  // preceded by llama.cpp's bounded SPACE_RULE (upstream #1302).
+  struct ToolSyntax {
+    std::string open;
+    std::string name_prefix;
+    std::string name_suffix;
+    std::string close;
+    // Bytes that end a function name for the parser; a tool whose name holds
+    // one cannot be constrained (std::invalid_argument).
+    std::string name_delimiters;
+    ValueSyntax values;
+    // A complete call header (`open` + `name_prefix`) written inside the
+    // reasoning phase ends it, as for the Qwen and DeepSeek grammars.
+    bool reasoning_header{false};
+    auto operator<=>(const ToolSyntax&) const = default;
+  };
+  // The descriptor of a format that has one (kInkling2); the others are
+  // std::invalid_argument.
+  static const ToolSyntax& Syntax(ToolFormat format);
   struct Stack {
     std::vector<std::uint32_t> symbols;
     std::string lexeme;
@@ -56,8 +96,16 @@ public:
   // types. It preserves the model's native string/DSML typed-value semantics.
   static std::shared_ptr<const JsonConstraint> OpenToolParameters(
       ToolFormat format);
+  // Prefixes `answer` with a reasoning phase that ends at `close` (or, for a
+  // grammar with native calls, at a complete call header). With an empty
+  // `open` the phase is already open, as when the prompt opened it. A
+  // non-empty `open` is the model's complete opener (it may span tokens): the
+  // output either starts with it and reasons, or starts with the answer. An
+  // empty `close` is std::invalid_argument. The defaults are this server's
+  // <think> spelling (upstream #1013 ReasoningGrammarMarkers).
   static std::shared_ptr<const JsonConstraint> WithReasoning(
-      std::shared_ptr<const JsonConstraint> answer);
+      std::shared_ptr<const JsonConstraint> answer,
+      std::string_view close = "</think>", std::string_view open = {});
   using Tool = std::pair<std::string, std::shared_ptr<const JsonConstraint>>;
   static std::shared_ptr<const JsonConstraint> WithTools(
       std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,

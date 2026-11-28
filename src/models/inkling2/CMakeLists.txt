@@ -2,31 +2,41 @@
 # (src/models/inkling2/extension.cmake); this fork builds it in tree and the
 # server selects it by GGUF architecture. See plan/inkling2/I2-DESIGN.md.
 
-# Host-only: configuration, probe, weight table and the text front-end
-# (tokenizer, chat template, tool dialect). No HIP, so probes and the text
-# tests run on machines without a GPU.
+# The call dialect alone (tool_dialect and its JSON reader), host-only, for
+# the server's HTTP layer (openai_chat.cpp, via stream_dialect.hpp). The
+# extension include shims stay private to it.
+add_library(gufo_inkling2_dialect STATIC
+  text/json.cpp
+  text/tool_dialect.cpp)
+target_include_directories(gufo_inkling2_dialect PUBLIC ${PROJECT_SOURCE_DIR})
+target_include_directories(gufo_inkling2_dialect PRIVATE
+  ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(gufo_inkling2_dialect PUBLIC gufo_core)
+
+# Host-only: configuration, probe, weight table, the cache component layout
+# and the text front-end (tokenizer, chat template, tool dialect). No HIP, so
+# probes, the text tests and the cache tests run on machines without a GPU.
 add_library(gufo_inkling2 STATIC
   config.cpp
+  state_layout.cpp
   weights.cpp
   probe.cpp
   text/chat_template.cpp
   text/gguf_meta.cpp
-  text/json.cpp
   text/pretokenizer.cpp
   text/tokenizer.cpp
-  text/tool_dialect.cpp
   text/unicode.cpp
   text/unicode_tables.cpp)
 target_include_directories(gufo_inkling2 PUBLIC
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(gufo_inkling2 PUBLIC gufo_core)
+target_link_libraries(gufo_inkling2 PUBLIC gufo_core gufo_inkling2_dialect)
 
 if (ENGINE_ENABLE_HIP)
   # Engine, cache adapter, DSpark drafter and vision encoder, with the
   # extension session-state allocator (src/ext).
   add_library(gufo_inkling2_hip STATIC
     engine.cpp
-    state_layout.cpp
+    state_access.cpp
     cache_adapter.cpp
     dspark.cpp
     vision/vision_image.cpp
@@ -86,6 +96,24 @@ if (BUILD_TESTING)
   target_include_directories(inkling2_descriptor_test PRIVATE
     ${PROJECT_SOURCE_DIR})
 
+  # The real cache adapter and component layout over a host-memory engine
+  # (tests/cache/fake_engine.cpp, linked instead of engine.cpp and
+  # state_access.cpp) on the serving cache: checkpoints, branch points,
+  # rewind points, idle release and disk (plan/inkling2/I4-AUDIT.md).
+  add_executable(inkling2_cache_tree_test
+    tests/cache/cache_tree_test.cpp
+    tests/cache/fake_engine.cpp
+    cache_adapter.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
+  target_link_libraries(inkling2_cache_tree_test PRIVATE gufo_inkling2
+    gufo_cache_fake gufo_core gufo_logging)
+  target_include_directories(inkling2_cache_tree_test PRIVATE
+    ${PROJECT_SOURCE_DIR})
+
+  add_test(NAME inkling2.cache_tree COMMAND inkling2_cache_tree_test)
   add_test(NAME inkling2.framing COMMAND inkling2_framing_test)
   add_test(NAME inkling2.descriptor COMMAND inkling2_descriptor_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
@@ -93,7 +121,8 @@ if (BUILD_TESTING)
   add_test(NAME inkling2.text COMMAND inkling2_text_test)
   add_test(NAME inkling2.weights COMMAND inkling2_weights_test)
   set_tests_properties(inkling2.probe inkling2.policy inkling2.text
-    inkling2.weights inkling2.framing inkling2.descriptor PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
+    inkling2.weights inkling2.framing inkling2.descriptor inkling2.cache_tree
+    PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
 
   if (ENGINE_ENABLE_HIP)
     # GPU tools: they need the model files and a device, so they are built

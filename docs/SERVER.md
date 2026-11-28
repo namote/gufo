@@ -351,13 +351,13 @@ The first start on a directory written by an earlier release removes its old
 checkpoint files (`*.kvc`), and the cache refills as conversations run. Do not
 share a directory with another model server; the component cache removes
 their checkpoint and temporary files too, including writes in progress.
-Qwen27B and Flash-Next reject `--cache-disk-staging-bytes`, with or without
+Qwen27B, Flash-Next and Inkling 2 Mini reject `--cache-disk-staging-bytes`, with or without
 `--cache-disk`: startup fails with an error naming the option, before any
 weights load. Writes and restores
 stream each checkpoint through an internal 1 MiB pinned buffer, piece by piece;
 a larger buffer did not change restore or write speed and took pinned RAM and
-device heap from the sessions. Remove the option from Qwen27B and
-Flash-Next command lines.
+device heap from the sessions. Remove the option from Qwen27B,
+Flash-Next and Inkling 2 Mini command lines.
 
 For DeepSeek, `--cache-disk-staging-bytes 0` (the default) selects the
 smaller of one eighth of available host RAM after model/session loading
@@ -1799,7 +1799,7 @@ requirements. Union and untyped arguments keep the native syntax, as in
 llama.cpp: when the union admits strings the value is raw text, and its typed
 alternatives (such as `null` or an object) are tried before the string, so Qwen
 cannot return the literal string `"null"` for a string/null union.
-A model with a native call syntax (Qwen, DeepSeek) never switches to a JSON
+A model with a native call syntax (Qwen, DeepSeek, Inkling 2) never switches to a JSON
 envelope, whatever the schema, strict flag or tool choice: as in llama.cpp
 `common/parsers/qwen3-coder.cpp` and `deepseek.cpp`, every call uses the chat
 template's syntax and no instruction is added to the prompt. Native tags enforce
@@ -1813,8 +1813,23 @@ Historical calls render typed argument values with the chat template's
 `tojson` spelling (`", "` and `": "` separators, raw UTF-8), as llama.cpp's
 Jinja runtime does. Cache reuse requires identical tokens; normalizing an
 assistant's formatting can require replaying that suffix.
+Inkling 2 Mini (`inkling2_loop`) has its own native syntax, as upstream Gufo's
+Inkling dialect: the model writes a call as
+`<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`,
+and the server streams it without the block header and first name, as
+`<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`.
+The grammar covers that spelling from the invoke token: compact JSON arguments
+with keys in sorted order (the template re-renders history that way), and,
+where llama.cpp's order differs, required members first. A required call may be
+preceded only by llama.cpp's bounded `SPACE_RULE` whitespace. Under a grammar
+the thought is the model's own framing: `<|content_thinking|>` opens it and
+`<|end_message|><|message_model|><|content_text|>` (or a complete call header)
+closes it; the prompt ends at the assistant header, so the model may also
+answer or call directly. Responses still report reasoning separately; a
+response format applies to the answer after the thought.
 Constrained JSON keys follow schema order, with additional
-keys last. Impossible strict schemas are rejected before generation.
+keys last (Inkling 2's tool arguments: sorted order). Impossible strict schemas
+are rejected before generation.
 `tool_choice: "required"` and named choices constrain decoding to a declared
 call, with the same argument syntax as `auto`. Where
 the backend cannot constrain sampling, an unmet `required` choice still returns

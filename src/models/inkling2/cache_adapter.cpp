@@ -1,7 +1,5 @@
 #include "src/models/inkling2/cache_adapter.hpp"
 
-#include <hip/hip_runtime.h>
-
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -70,6 +68,27 @@ void Inkling2Slot::BeforeWrite(std::size_t first, std::size_t end) {
     if (HasRows(c.descriptor.kind))
       guard_.BeforeOverwrite(c.descriptor.id, first, end);
   }
+}
+
+std::size_t Inkling2Slot::staged_bytes() const {
+  const std::lock_guard lock(restore_mutex);
+  std::size_t bytes = logits.capacity() * sizeof(float) +
+                      expected.capacity() * sizeof(cache::ComponentPosition);
+  for (const auto& w : windows)
+    bytes += w.capacity();
+  for (const auto& c : coverage)
+    bytes += c.capacity() * sizeof(c.front());
+  return bytes;
+}
+
+void Inkling2Slot::ClearStaging() noexcept {
+  const std::lock_guard lock(restore_mutex);
+  // Assigning new vectors returns their memory (clear() would keep it).
+  expected = decltype(expected)();
+  coverage = decltype(coverage)();
+  windows = decltype(windows)();
+  logits = decltype(logits)();
+  meta = StateMeta{};
 }
 
 void Inkling2Slot::GuardAll() {
@@ -426,7 +445,14 @@ cache::Completion Inkling2CacheAdapter::CopyRowsIn(
     const auto& c = layout_.Component(id);
     if (!HasRows(c.descriptor.kind))
       throw std::invalid_argument("component has no rows");
-    const auto valid = s.expected[id.value - 1].valid_rows;
+    Rows valid = 0;
+    {
+      // A concurrent failed load clears the staging (ClearStaging).
+      const std::lock_guard lock(s.restore_mutex);
+      if (s.failed)
+        throw std::logic_error("Inkling 2 restore failed");
+      valid = s.expected.at(id.value - 1).valid_rows;
+    }
     const auto [lo, hi] = StateLayout::RestoreRange(c.descriptor, valid);
     if (first > end || end > hi || (first < end && first < lo) ||
         bytes.size() != (end - first) * kKvRowBytes)
@@ -435,11 +461,14 @@ cache::Completion Inkling2CacheAdapter::CopyRowsIn(
       SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,
                                  first, end, bytes.data());
       const std::lock_guard lock(s.restore_mutex);
-      s.coverage[id.value - 1].emplace_back(first, end);
+      if (!s.failed)
+        s.coverage[id.value - 1].emplace_back(first, end);
     }
     return Done();
   } catch (...) {
+    // A failed load latches failure; nothing staged is needed any more.
     s.failed = true;
+    s.ClearStaging();
     throw;
   }
 }
@@ -452,6 +481,7 @@ cache::Completion Inkling2CacheAdapter::LoadPrivate(
     throw std::logic_error("Inkling 2 load requires an unfailed restore");
   if (bytes.size() != layout_.Component(id).descriptor.state_bytes) {
     s.failed = true;
+    s.ClearStaging();
     throw std::invalid_argument("incorrect Inkling 2 private buffer size");
   }
   return LoadPrivatePiece(slot, id, 0, bytes, stream);
@@ -470,14 +500,22 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
         offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("invalid Inkling 2 private piece");
     switch (c.part) {
-      case Part::kMeta:
+      case Part::kMeta: {
+        const std::lock_guard lock(s.restore_mutex);
+        if (s.failed)
+          throw std::logic_error("Inkling 2 restore failed");
         std::memcpy(reinterpret_cast<std::byte*>(&s.meta) + offset,
                     bytes.data(), bytes.size());
         break;
-      case Part::kLogits:
+      }
+      case Part::kLogits: {
+        const std::lock_guard lock(s.restore_mutex);
+        if (s.failed || s.logits.size() * sizeof(float) != total)
+          throw std::logic_error("Inkling 2 restore failed");
         std::memcpy(reinterpret_cast<std::byte*>(s.logits.data()) + offset,
                     bytes.data(), bytes.size());
         break;
+      }
       case Part::kConv: {
         std::size_t done = 0;
         while (done < bytes.size()) {
@@ -502,6 +540,8 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
           throw std::invalid_argument("component is not private state");
         // Staged whole: pieces may split rows; Validate writes the rows.
         const std::lock_guard lock(s.restore_mutex);
+        if (s.failed)
+          throw std::logic_error("Inkling 2 restore failed");
         auto& w = s.windows[id.value - 1];
         if (w.empty())
           w.assign(kWindowStateBytes, std::byte{0});
@@ -513,11 +553,14 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
     }
     if (!bytes.empty()) {
       const std::lock_guard lock(s.restore_mutex);
-      s.coverage[id.value - 1].emplace_back(offset, offset + bytes.size());
+      if (!s.failed)
+        s.coverage[id.value - 1].emplace_back(offset, offset + bytes.size());
     }
     return Done();
   } catch (...) {
+    // A failed load latches failure; nothing staged is needed any more.
     s.failed = true;
+    s.ClearStaging();
     throw;
   }
 }
@@ -529,8 +572,8 @@ bool Inkling2CacheAdapter::Validate(
     throw std::logic_error("Inkling 2 validation requires an active restore");
   const auto refuse = [&] {
     s.failed = true;
-    // The staged window states are not needed after a refusal.
-    s.windows.clear();
+    // Nothing staged (window states, logits) is needed after a refusal.
+    s.ClearStaging();
     return false;
   };
   if (s.failed || positions.size() != s.expected.size())
@@ -565,7 +608,6 @@ bool Inkling2CacheAdapter::Validate(
   } catch (...) {
     return refuse();
   }
-  s.windows.clear();
   SessionStateAccess::SetFrontier(
       s.session(), target, s.meta.logits_valid ? s.logits.data() : nullptr,
       s.logits.size());
@@ -573,10 +615,7 @@ bool Inkling2CacheAdapter::Validate(
     SessionStateAccess::DraftIn(s.session(), s.meta);
   s.block = static_cast<Block>(s.meta.block);
   s.restoring = false;
-  s.coverage.clear();
-  s.expected.clear();
-  s.logits.clear();
-  s.logits.shrink_to_fit();
+  s.ClearStaging();
   return true;
 }
 
@@ -588,9 +627,7 @@ bool Inkling2CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
     s.block = Block::kIdle;
     s.failed = false;
     s.restoring = false;
-    s.expected.clear();
-    s.coverage.clear();
-    s.windows.clear();
+    s.ClearStaging();
     s.guard_.AfterReset();
     return true;
   } catch (...) {

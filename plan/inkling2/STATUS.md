@@ -4,11 +4,12 @@
 
 | 단계 | 상태 | 지시서 | 메모 |
 | --- | --- | --- | --- |
-| I0 계산식·정답 도구 | 진행 중 (2026-11-29 시작) | [I0-I1-BRIEF.md](I0-I1-BRIEF.md) | I1과 한 작업자 |
-| I1 변환기 | 진행 중 | 위와 같음 | |
-| I2 확장 연결층 | 구현 끝, 검토 지적 수정 중 | [I2-I3-BRIEF.md](I2-I3-BRIEF.md) | [I2-DESIGN.md](I2-DESIGN.md). 검토: P1 snapshot/fork 미선언, P2 기본 문맥 1M→32 GiB/세션, P2 기본 샘플링 탐욕 |
-| I3 엔진 이식 | 구현 끝, 검토 지적 수정 중 | 위와 같음 | BF16은 일반 커널(정확, 속도 미측정). DSpark는 우리 GGUF에서 아직 거부(D4). 도구 형식 kInkling2 추가 지시(D1) |
-| I4 KV 캐시 트리 | 대기 | | |
+| I0 계산식·정답 도구 | 검토 통과, 긴 정답(1.5k/9k) 추가 중 | [I0-I1-BRIEF.md](I0-I1-BRIEF.md) | I1과 한 작업자 |
+| I1 변환기 | 검토 통과 (공식 값과 전부 일치, unsloth Q8_K_XL과 텐서 744개 동일) | 위와 같음 | |
+| I2 확장 연결층 | 완료 (629594df), 검토 2회 통과 | [I2-I3-BRIEF.md](I2-I3-BRIEF.md) | [I2-DESIGN.md](I2-DESIGN.md). 검토: P1 snapshot/fork 미선언, P2 기본 문맥 1M→32 GiB/세션, P2 기본 샘플링 탐욕 |
+| I3 엔진 이식 | 완료 (629594df) | 위와 같음 | BF16은 일반 커널(정확, 속도 미측정). DSpark는 우리 GGUF에서 아직 거부(D4). 도구 형식 kInkling2 추가 지시(D1) |
+| I3b 도구 호출 형식(D1) | 완료, 검토 2회 통과 | [I3B-BRIEF.md](I3B-BRIEF.md) | Qwen·DeepSeek 문법 불변 확인 포함 |
+| I4 KV 캐시 트리 | 완료, 검토 통과 | [I4-BRIEF.md](I4-BRIEF.md) | [I4-AUDIT.md](I4-AUDIT.md). 저장 지점 고정 164 MiB, 되감기 ~27.5k 토큰 한도(I6에서 해결) |
 | I5 KVarN | 대기 | | |
 | I6 본류 core 최적화 | 대기 | | |
 | I7 우리 최적화 | 대기 | | |
@@ -16,3 +17,5 @@
 
 작업 방식(2026-11-29): 구현 작업자 → 별도 Claude 검토 작업자 → 수정 → 재검토.
 Codex 검토는 쓰지 않는다. 어려운 문제만 Fable에게 의견을 묻는다.
+
+알려진 한계: Inkling response_format 문법에 교차 수 제한(kMaxConjunctions) 없음(다른 모델과 같음, 공유 요청 코드 변경 필요해 보류).

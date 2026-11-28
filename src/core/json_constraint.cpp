@@ -11,9 +11,13 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
+#include <vector>
 
+#include "src/core/json_constraint_describe.hpp"
 #include "src/core/json_number_limits.hpp"
 
 namespace gufo::sampling {
@@ -28,6 +32,12 @@ constexpr std::size_t kMaxDepth = 16;
 constexpr std::size_t kMaxStates = 8192;
 constexpr std::size_t kMaxStack = 16384;
 constexpr std::size_t kMaxWork = 2000000;
+// Schema intersections one compiler may form (upstream #1388). Each
+// distributes sibling constraints into a copy of its operands, so a chain of
+// definitions that reference one another several times expands exponentially
+// before the rule limit can see it. Only the Inkling 2 tool route applies it,
+// so the grammars and errors of the other formats stay as they were.
+constexpr std::size_t kMaxConjunctions = 8 * kMaxRules;
 
 [[noreturn]] void Invalid(std::string_view message) {
   throw std::invalid_argument("JSON Schema: " + std::string(message));
@@ -135,15 +145,23 @@ const json::Value* JsonConstraint::ResolveReference(
 
 class JsonConstraintCompiler {
 public:
+  // DescribeJsonConstraint's text; the compiler may read the grammar.
+  static std::string Describe(const JsonConstraint& grammar);
   using Sequence = JsonConstraint::Sequence;
   using Rule = JsonConstraint::Rule;
+  // `values` spells the compiled values; the default is JSON.
+  // `bound_conjunctions` applies kMaxConjunctions.
   explicit JsonConstraintCompiler(const json::Value& schema, bool strict,
                                   bool tool = false,
-                                  bool open_response_objects = false)
+                                  bool open_response_objects = false,
+                                  JsonConstraint::ValueSyntax values = {},
+                                  bool bound_conjunctions = false)
       : schema_(schema),
         strict_(strict),
         open_objects_(tool && !strict),
-        open_response_objects_(open_response_objects) {
+        open_response_objects_(open_response_objects),
+        values_(values),
+        bound_conjunctions_(bound_conjunctions) {
     // Literal bytes occupy the first 256 terminal classes.
     for (unsigned i = 0; i < 256; ++i) {
       std::bitset<256> bits;
@@ -187,6 +205,8 @@ public:
     number_ = Seq({integer_, Optional(fraction), Optional(exponent)});
     bool_ = Alt({Literal("true"), Literal("false")});
     null_ = Literal("null");
+    if (!values_.whitespace)
+      ws_ = Seq({});
   }
 
   std::shared_ptr<const JsonConstraint> Compile(
@@ -940,6 +960,8 @@ private:
                       unsigned depth = 0) {
     if (depth > 64)
       Invalid("schema intersection exceeds its reference budget");
+    if (bound_conjunctions_ && ++conjunctions_ > kMaxConjunctions)
+      Invalid("schema intersection exceeds its resource budget");
     Keys(left);
     Keys(right);
     if (const auto* ref = left.find("$ref"))
@@ -1209,10 +1231,10 @@ private:
       comma = true;
     };
     if (value.is_object()) {
-      for (const auto& [name, item] : value.members()) {
+      for (const auto& [name, item] : Members(value)) {
         separator();
         parts.insert(parts.end(), {Literal(json::Value(name).dump()), ws_,
-                                   Byte(':'), ws_, ValueLiteral(item)});
+                                   Byte(':'), ws_, ValueLiteral(*item)});
       }
     } else {
       for (const auto& item : value.items()) {
@@ -1240,6 +1262,16 @@ private:
     const auto symbol = kLexeme | grammar_->lexemes_.size();
     grammar_->lexemes_.push_back(std::move(lexeme));
     return static_cast<std::uint32_t>(symbol);
+  }
+  // An object's members in the order the value syntax writes them.
+  std::vector<std::pair<std::string, const json::Value*>> Members(
+      const json::Value& object) const {
+    std::vector<std::pair<std::string, const json::Value*>> members;
+    for (const auto& [name, value] : object.members())
+      members.emplace_back(name, &value);
+    if (values_.sorted_keys)
+      std::ranges::sort(members, {}, &decltype(members)::value_type::first);
+    return members;
   }
   // Compile an unsigned interval using shared digit prefixes. Work grows with
   // the number of digits, not the number of integers between the bounds.
@@ -1687,12 +1719,12 @@ private:
     }
     std::vector<std::uint32_t> members;
     std::vector<std::size_t> required_at;
-    for (const auto& [key, value] : properties->members()) {
+    for (const auto& [key, value] : Members(*properties)) {
       CountStrings(key);
       if (required.contains(key))
         required_at.push_back(members.size());
       members.push_back(Seq({Literal(json::Value(key).dump()), ws_, Byte(':'),
-                             ws_, Visit(value, depth + 1)}));
+                             ws_, Visit(*value, depth + 1)}));
     }
     // Index 0 starts the object; index 1 follows a member and needs a comma.
     using Next = std::array<std::uint32_t, 2>;
@@ -1816,6 +1848,9 @@ private:
   // errors.
   bool open_response_objects_;
   bool ignore_unknown_keys_{false};
+  JsonConstraint::ValueSyntax values_;
+  bool bound_conjunctions_{false};
+  std::size_t conjunctions_{0};
   std::shared_ptr<JsonConstraint> grammar_{new JsonConstraint};
   std::uint32_t ws_, string_, integer_, number_, bool_, null_;
   std::map<std::size_t, std::uint32_t> generic_values_;
@@ -1857,8 +1892,170 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::Object() {
   return grammar;
 }
 
+namespace {
+
+// Any argument object in a JSON-shaped native syntax.
+std::shared_ptr<const JsonConstraint> OpenSyntaxToolParameters(
+    const JsonConstraint::ToolSyntax& syntax) {
+  static std::mutex mutex;
+  static std::map<JsonConstraint::ValueSyntax,
+                  std::shared_ptr<const JsonConstraint>>
+      cache;
+  {
+    const std::lock_guard lock(mutex);
+    if (const auto found = cache.find(syntax.values); found != cache.end())
+      return found->second;
+  }
+  const auto schema = json::Value::object();
+  auto grammar =
+      JsonConstraintCompiler(schema, false, true, false, syntax.values, true)
+          .Compile(true);
+  const std::lock_guard lock(mutex);
+  if (const auto found = cache.find(syntax.values); found != cache.end())
+    return found->second;
+  return cache.emplace(syntax.values, std::move(grammar)).first->second;
+}
+
+// The JSON argument grammar every tool route validates a schema with first
+// (upstream #1013 ValidateToolSchema).
+struct ToolSchemaValidation {
+  json::Value normalized;
+  std::shared_ptr<const JsonConstraint> grammar;
+  bool best_effort{false};
+  // An untyped, open schema: any argument object, before route exceptions.
+  bool open_untyped{false};
+};
+
+ToolSchemaValidation ValidateToolSchema(const json::Value& schema, bool strict,
+                                        bool bound_conjunctions) {
+  ToolSchemaValidation result;
+  const auto* properties = schema.find("properties");
+  const auto* additional = schema.find("additionalProperties");
+  const bool untyped = !strict && (!properties || properties->empty()) &&
+                       (!additional || additional->is_bool());
+  auto& normalized = result.normalized;
+  normalized = schema;
+  // A root reference already supplies the object schema. Injecting an empty,
+  // closed sibling object would intersect away its declared arguments.
+  if (!strict && !normalized.contains("$ref")) {
+    if (!normalized.contains("type"))
+      normalized["type"] = "object";
+    // Finite object values also supply their own fields.
+    if (!normalized.contains("const") && !normalized.contains("enum")) {
+      if (!normalized.contains("properties"))
+        normalized["properties"] = json::Value::object();
+      if (!normalized.contains("additionalProperties"))
+        normalized["additionalProperties"] = false;
+    }
+  }
+  auto& grammar = result.grammar;
+  auto& best_effort = result.best_effort;
+  const auto compiler = [&] {
+    return JsonConstraintCompiler(normalized, strict, true, false, {},
+                                  bound_conjunctions);
+  };
+  // As in llama.cpp, a required call uses the same argument grammar as an
+  // optional one; tool_choice only decides whether a call must happen.
+  try {
+    // Validation-only on native models; generic JSON models keep this grammar.
+    grammar = compiler().Compile(false);
+  } catch (const std::invalid_argument&) {
+    if (strict)
+      throw;
+    best_effort = true;
+    // Unsupported non-strict keywords are guidance, but must not discard
+    // supported nested requirements, bounds or finite values.
+    try {
+      grammar = compiler().Compile(false, true);
+    } catch (const std::invalid_argument&) {
+      grammar.reset();
+    }
+  }
+  const bool preserve_root =
+      grammar && (schema.contains("const") || schema.contains("enum") ||
+                  schema.contains("anyOf") || schema.contains("$ref"));
+  const bool open =
+      additional && additional->is_bool() && additional->as_bool();
+  // Use the same untyped decision on both routes: a JSON-only neighbor must
+  // not turn a best-effort tool into an empty-arguments grammar (#324).
+  result.open_untyped = grammar && untyped && !preserve_root &&
+                        !ClosedProperties(schema, best_effort) &&
+                        (best_effort || open);
+  return result;
+}
+
+// A JSON-shaped native syntax (upstream #1013's untagged ToolParameters
+// route): the JSON grammar validates the schema, then the same contract is
+// spelled in `syntax.values`.
+std::shared_ptr<const JsonConstraint> SyntaxToolParameters(
+    const json::Value& schema, bool strict,
+    const JsonConstraint::ToolSyntax& syntax) {
+  using Key = std::tuple<std::string, bool, JsonConstraint::ValueSyntax>;
+  static std::mutex mutex;
+  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  const Key key{schema.dump(), strict, syntax.values};
+  if (std::get<0>(key).size() > kMaxSchemaBytes)
+    Invalid("maximum schema size is 2 MiB");
+  {
+    const std::lock_guard lock(mutex);
+    if (const auto found = cache.find(key); found != cache.end())
+      return found->second;
+  }
+  auto validation = ValidateToolSchema(schema, strict, true);
+  auto& grammar = validation.grammar;
+  if (validation.open_untyped) {
+    grammar = OpenSyntaxToolParameters(syntax);
+  } else if (grammar) {
+    try {
+      grammar = JsonConstraintCompiler(validation.normalized, strict, true,
+                                       false, syntax.values, true)
+                    .Compile(false, validation.best_effort);
+    } catch (const std::invalid_argument&) {
+      if (strict)
+        throw;
+      grammar.reset();
+    }
+  }
+  // A native syntax has no second call form to fall back to: a best-effort
+  // tool keeps its envelope with any argument object.
+  if (!grammar && !strict)
+    grammar = OpenSyntaxToolParameters(syntax);
+  const std::lock_guard lock(mutex);
+  if (cache.size() >= 16)
+    cache.erase(cache.begin());
+  return cache.emplace(key, std::move(grammar)).first->second;
+}
+
+}  // namespace
+
+const JsonConstraint::ToolSyntax& JsonConstraint::Syntax(ToolFormat format) {
+  // Inkling 2 Mini as upstream's runner streams it (src/models/inkling2/
+  // stream_dialect.hpp MakeStreamToolDialect): the model writes
+  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":
+  // {...}}<|end_message|>; the grammar covers the call from the invoke token,
+  // whose JSON names the call once.
+  static const ToolSyntax inkling2{
+      .open = "<|content_invoke_tool_json|>",
+      .name_prefix = "{\"name\":\"",
+      .name_suffix = "\",\"args\":",
+      .close = "}<|end_message|>",
+      .name_delimiters = "<\"\\",
+      // The template and the model write compact JSON. The template declares
+      // tools and re-renders call arguments with sorted keys, and the model
+      // writes them so: in schema order it could not go back to a property
+      // declared before one it already wrote.
+      .values = {.whitespace = false, .sorted_keys = true},
+      .reasoning_header = true,
+  };
+  if (format == ToolFormat::kInkling2)
+    return inkling2;
+  throw std::invalid_argument("this tool format has no provider syntax");
+}
+
 std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
     const json::Value& schema, bool strict, ToolFormat format) {
+  if (format == ToolFormat::kInkling2)
+    return SyntaxToolParameters(schema, strict, Syntax(format));
   // Ordinary agent tools may explicitly allow extra nested properties. Keep
   // their requirements/types and native framing without relaxing strict output
   // schemas or injecting a second protocol into the model's chat template.
@@ -1873,54 +2070,12 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
     if (const auto found = cache.find(key); found != cache.end())
       return found->second;
   }
-  const auto* properties = schema.find("properties");
-  const auto* additional = schema.find("additionalProperties");
-  const bool untyped = !strict && (!properties || properties->empty()) &&
-                       (!additional || additional->is_bool());
-  auto normalized = schema;
-  // A root reference already supplies the object schema. Injecting an empty,
-  // closed sibling object would intersect away its declared arguments.
-  if (!strict && !normalized.contains("$ref")) {
-    if (!normalized.contains("type"))
-      normalized["type"] = "object";
-    // Finite object values also supply their own fields.
-    if (!normalized.contains("const") && !normalized.contains("enum")) {
-      if (!normalized.contains("properties"))
-        normalized["properties"] = json::Value::object();
-      if (!normalized.contains("additionalProperties"))
-        normalized["additionalProperties"] = false;
-    }
-  }
-  std::shared_ptr<const JsonConstraint> grammar;
-  bool best_effort = false;
-  // As in llama.cpp, a required call uses the same argument grammar as an
-  // optional one; tool_choice only decides whether a call must happen.
-  try {
-    // Validation-only on native models; generic JSON models keep this grammar.
-    grammar = JsonConstraintCompiler(normalized, strict, true).Compile(false);
-  } catch (const std::invalid_argument&) {
-    if (strict)
-      throw;
-    best_effort = true;
-    // Unsupported non-strict keywords are guidance, but must not discard
-    // supported nested requirements, bounds or finite values.
-    try {
-      grammar =
-          JsonConstraintCompiler(normalized, strict, true).Compile(false, true);
-    } catch (const std::invalid_argument&) {
-      grammar.reset();
-    }
-  }
-  const bool preserve_root =
-      grammar && (schema.contains("const") || schema.contains("enum") ||
-                  schema.contains("anyOf") || schema.contains("$ref"));
-  const bool open =
-      additional && additional->is_bool() && additional->as_bool();
-  // Use the same untyped decision on both routes: a JSON-only neighbor must
-  // not turn a best-effort tool into an empty-arguments grammar (#324).
+  auto validation = ValidateToolSchema(schema, strict, false);
+  const auto& normalized = validation.normalized;
+  auto& grammar = validation.grammar;
+  auto& best_effort = validation.best_effort;
   const bool open_untyped =
-      grammar && untyped && !preserve_root &&
-      !ClosedProperties(schema, best_effort) && (best_effort || open) &&
+      validation.open_untyped &&
       !(format == ToolFormat::kQwen && HasPropertySchemas(schema));
   if (open_untyped) {
     grammar = OpenToolParameters(format);
@@ -1960,6 +2115,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     ToolFormat format) {
   if (format == ToolFormat::kJson)
     return Object();
+  if (format == ToolFormat::kInkling2)
+    return OpenSyntaxToolParameters(Syntax(format));
   static const auto qwen = [] {
     const auto schema = json::Value::object();
     return JsonConstraintCompiler(schema, false)
@@ -1974,17 +2131,21 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
-    std::shared_ptr<const JsonConstraint> answer) {
+    std::shared_ptr<const JsonConstraint> answer, std::string_view close,
+    std::string_view open) {
+  if (close.empty())
+    throw std::invalid_argument("reasoning close delimiter must not be empty");
   // Cache separately from schema compilation. No mutable phase belongs to the
   // model or cache: the normal grammar stack carries it through sampler copies,
   // draft rejection and request restart.
+  using Key = std::tuple<std::shared_ptr<const JsonConstraint>, std::string,
+                         std::string>;
   static std::mutex mutex;
-  static std::map<std::shared_ptr<const JsonConstraint>,
-                  std::shared_ptr<const JsonConstraint>>
-      cache;
+  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  Key key{answer, std::string(close), std::string(open)};
   {
     const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(answer); found != cache.end())
+    if (const auto found = cache.find(key); found != cache.end())
       return found->second;
   }
   auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
@@ -1996,8 +2157,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     const auto lexeme = [&](End end) {
       const auto id =
           static_cast<std::uint32_t>(kLexeme | grammar->lexemes_.size());
-      grammar->lexemes_.push_back(
-          JsonSchemaLexeme::Reasoning(answer->reasoning_tool_prefix_, end));
+      grammar->lexemes_.push_back(JsonSchemaLexeme::Reasoning(
+          answer->reasoning_tool_prefix_, end, std::string(close)));
       return id;
     };
     Rule roots{{lexeme(End::kExplicit), answer->root_},
@@ -2008,46 +2169,53 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     }
     grammar->root_ = grammar->rules_.size();
     grammar->rules_.push_back(std::move(roots));
-    const std::lock_guard lock(mutex);
-    if (cache.size() >= 16)
-      cache.erase(cache.begin());
-    return cache.emplace(std::move(answer), std::move(grammar)).first->second;
-  }
-  constexpr std::string_view end = "</think>";
-  const auto base = static_cast<std::uint32_t>(grammar->rules_.size());
-  grammar->rules_.resize(base + end.size());
-  for (std::size_t prefix = 0; prefix < end.size(); ++prefix) {
-    // Automatic calls must not turn a natural reasoning-only stop into a
-    // mandatory call. The request's output cap also remains independent.
-    if (grammar->automatic_tools_)
-      grammar->rules_[base + prefix].push_back({});
-    std::array<std::bitset<256>, end.size() + 1> transitions;
-    for (unsigned byte = 0; byte < 256; ++byte) {
-      std::string candidate(end.substr(0, prefix));
-      candidate += static_cast<char>(byte);
-      std::size_t matched = std::min(candidate.size(), end.size());
-      while (matched && !candidate.ends_with(end.substr(0, matched)))
-        --matched;
-      transitions[matched].set(byte);
+  } else {
+    const auto base = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.resize(base + close.size());
+    for (std::size_t prefix = 0; prefix < close.size(); ++prefix) {
+      // Automatic calls must not turn a natural reasoning-only stop into a
+      // mandatory call. The request's output cap also remains independent.
+      if (grammar->automatic_tools_)
+        grammar->rules_[base + prefix].push_back({});
+      std::vector<std::bitset<256>> transitions(close.size() + 1);
+      for (unsigned byte = 0; byte < 256; ++byte) {
+        std::string candidate(close.substr(0, prefix));
+        candidate += static_cast<char>(byte);
+        std::size_t matched = std::min(candidate.size(), close.size());
+        while (matched && !candidate.ends_with(close.substr(0, matched)))
+          --matched;
+        transitions[matched].set(byte);
+      }
+      for (std::size_t matched = 0; matched <= close.size(); ++matched) {
+        if (transitions[matched].none())
+          continue;
+        const auto terminal = kTerminal | grammar->classes_.size();
+        grammar->classes_.push_back(transitions[matched]);
+        grammar->rules_[base + prefix].push_back(
+            {static_cast<std::uint32_t>(terminal),
+             matched == close.size()
+                 ? answer->root_
+                 : base + static_cast<std::uint32_t>(matched)});
+      }
     }
-    for (std::size_t matched = 0; matched <= end.size(); ++matched) {
-      if (transitions[matched].none())
-        continue;
-      const auto terminal = kTerminal | grammar->classes_.size();
-      grammar->classes_.push_back(transitions[matched]);
-      grammar->rules_[base + prefix].push_back(
-          {static_cast<std::uint32_t>(terminal),
-           matched == end.size() ? answer->root_
-                                 : base + static_cast<std::uint32_t>(matched)});
-    }
+    grammar->root_ = base;
   }
-  grammar->root_ = base;
+  if (!open.empty()) {
+    // Reasoning is not open yet: the output either starts with the model's
+    // opener, then reasons, or answers directly.
+    Sequence opened;
+    for (const unsigned char byte : open)
+      opened.push_back(kTerminal | byte);
+    opened.push_back(grammar->root_);
+    grammar->rules_.push_back({{answer->root_}, std::move(opened)});
+    grammar->root_ = grammar->rules_.size() - 1;
+  }
   const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(answer); found != cache.end())
+  if (const auto found = cache.find(key); found != cache.end())
     return found->second;
   if (cache.size() >= 16)
     cache.erase(cache.begin());
-  return cache.emplace(std::move(answer), std::move(grammar)).first->second;
+  return cache.emplace(std::move(key), std::move(grammar)).first->second;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
@@ -2095,11 +2263,43 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     return id;
   };
   const bool deepseek = format == ToolFormat::kDeepSeek;
-  const std::string_view marker =
-      deepseek ? "<｜DSML｜tool_calls>" : "<tool_call>";
-  const auto end = literal(format == ToolFormat::kJson ? "}</tool_call>"
-                           : deepseek                  ? "</｜DSML｜invoke>"
+  // A JSON-shaped provider syntax (upstream #1013 BuildTools without tagged
+  // arguments); null for the three formats built in here.
+  const ToolSyntax* syntax =
+      format == ToolFormat::kInkling2 ? &Syntax(format) : nullptr;
+  const std::string_view marker = syntax     ? std::string_view(syntax->open)
+                                  : deepseek ? "<｜DSML｜tool_calls>"
+                                             : "<tool_call>";
+  const auto end = literal(syntax ? std::string_view(syntax->close)
+                           : format == ToolFormat::kJson ? "}</tool_call>"
+                           : deepseek                    ? "</｜DSML｜invoke>"
                                       : "</function>\n</tool_call>");
+  // llama.cpp SPACE_RULE: empty, one space, or 1–2 newlines followed by up to
+  // 20 spaces/tabs (common/json-schema-to-grammar.cpp).
+  auto space_rule = [&] {
+    const auto space = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({{}});
+    const auto single_space = literal(" ");
+    const auto newline = literal("\n");
+    const auto double_newline = literal("\n\n");
+    std::bitset<256> indentation;
+    indentation.set(' ');
+    indentation.set('\t');
+    const auto indent =
+        static_cast<std::uint32_t>(kTerminal | grammar->classes_.size());
+    grammar->classes_.push_back(indentation);
+    auto padding = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({{}});
+    for (unsigned count = 0; count < 20; ++count) {
+      const auto next = static_cast<std::uint32_t>(grammar->rules_.size());
+      grammar->rules_.push_back({{}, {indent, padding}});
+      padding = next;
+    }
+    grammar->rules_[space].push_back({single_space});
+    grammar->rules_[space].push_back({newline, padding});
+    grammar->rules_[space].push_back({double_newline, padding});
+    return space;
+  };
   const auto calls = static_cast<std::uint32_t>(grammar->rules_.size());
   grammar->rules_.push_back({});
   // In tool-only mode ordinary text remains unconstrained until a canonical
@@ -2148,29 +2348,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   if (ends_output) {
     grammar->rules_.push_back({{}});
     if (qwen) {
-      // llama.cpp SPACE_RULE: empty, one space, or 1–2 newlines followed
-      // by up to 20 spaces/tabs (common/json-schema-to-grammar.cpp).
-      const auto space = static_cast<std::uint32_t>(grammar->rules_.size());
-      grammar->rules_.push_back({{}});
-      const auto single_space = literal(" ");
-      const auto newline = literal("\n");
-      const auto double_newline = literal("\n\n");
-      std::bitset<256> indentation;
-      indentation.set(' ');
-      indentation.set('\t');
-      const auto indent =
-          static_cast<std::uint32_t>(kTerminal | grammar->classes_.size());
-      grammar->classes_.push_back(indentation);
-      auto padding = static_cast<std::uint32_t>(grammar->rules_.size());
-      grammar->rules_.push_back({{}});
-      for (unsigned count = 0; count < 20; ++count) {
-        const auto next = static_cast<std::uint32_t>(grammar->rules_.size());
-        grammar->rules_.push_back({{}, {indent, padding}});
-        padding = next;
-      }
-      grammar->rules_[space].push_back({single_space});
-      grammar->rules_[space].push_back({newline, padding});
-      grammar->rules_[space].push_back({double_newline, padding});
+      const auto space = space_rule();
       grammar->rules_[after] = {{space}};
       if (parallel)
         grammar->rules_[after].push_back({space, literal(marker), calls});
@@ -2192,22 +2370,31 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     imported.emplace(answer.get(), answer->root_);
   if (format != ToolFormat::kJson) {
     grammar->reasoning_tool_prefix_ =
-        deepseek ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
-                 : "<tool_call>\n<function=";
+        syntax     ? syntax->open + syntax->name_prefix
+        : deepseek ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
+                   : "<tool_call>\n<function=";
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
   for (const auto& [name, arguments] : tools) {
+    if (syntax &&
+        name.find_first_of(syntax->name_delimiters) != std::string::npos)
+      Invalid("function name cannot be written in this tool syntax: " + name);
     const auto begin = literal(
-        format == ToolFormat::kJson
+        syntax ? syntax->name_prefix + name + syntax->name_suffix
+        : format == ToolFormat::kJson
             ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
         : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
                    : "\n<function=" + name + ">\n");
+    // The header text after the reasoning phase's tool prefix.
+    const auto header_tail = syntax     ? name + syntax->name_suffix
+                             : deepseek ? name + "\">\n"
+                                        : name + ">\n";
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
       grammar->rules_[calls].push_back({begin, found->second, end, after});
       if (format != ToolFormat::kJson) {
-        const auto named = literal(name + (deepseek ? "\">\n" : ">\n"));
+        const auto named = literal(header_tail);
         grammar->rules_[grammar->reasoning_tool_root_].push_back(
             {named, found->second, end, after});
       }
@@ -2247,7 +2434,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     imported.emplace(arguments.get(), root);
     grammar->rules_[calls].push_back({begin, root, end, after});
     if (format != ToolFormat::kJson) {
-      const auto named = literal(name + (deepseek ? "\">\n" : ">\n"));
+      const auto named = literal(header_tail);
       grammar->rules_[grammar->reasoning_tool_root_].push_back(
           {named, root, end, after});
     }
@@ -2256,6 +2443,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     alternatives.push_back({prose});
   else if (format == ToolFormat::kJson)
     alternatives.push_back({literal(marker), calls});
+  else if (syntax)
+    // A provider call starts at its marker. Unbounded whitespace would let a
+    // model refuse a required call with newlines until its token limit.
+    alternatives.push_back({space_rule(), literal(marker), calls});
   else {
     std::bitset<256> whitespace;
     for (const unsigned char byte : std::string_view(" \t\r\n"))
@@ -2627,5 +2818,83 @@ std::shared_ptr<const std::vector<std::uint8_t>> TokenConstraint::Allowed(
     masks_.erase(victim);
   }
   return masks_.emplace(std::move(canonical), std::move(mask)).first->second;
+}
+
+std::string JsonConstraintCompiler::Describe(const JsonConstraint& grammar) {
+  std::string out;
+  const auto number = [&](std::uint64_t value) {
+    out += std::to_string(value);
+    out += ' ';
+  };
+  const auto bytes = [&](const std::bitset<256>& set) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (std::size_t i = 0; i < 256; i += 4)
+      out += kHex[(set[i] ? 1 : 0) | (set[i + 1] ? 2 : 0) |
+                  (set[i + 2] ? 4 : 0) | (set[i + 3] ? 8 : 0)];
+    out += '\n';
+  };
+  out += "root ";
+  number(grammar.root_);
+  out += "\nprompt " + json::Value(grammar.prompt_).dump() + "\nflags ";
+  number(grammar.stop_only_when_complete_);
+  number(grammar.automatic_tools_);
+  number(grammar.reasoning_tool_root_);
+  number(grammar.reasoning_rules_);
+  number(grammar.reasoning_lexemes_);
+  out += json::Value(grammar.reasoning_tool_prefix_).dump() + '\n';
+  for (std::size_t i = 0; i < grammar.rules_.size(); ++i) {
+    out += "rule ";
+    number(i);
+    for (const auto& sequence : grammar.rules_[i]) {
+      out += "| ";
+      for (const auto symbol : sequence)
+        number(symbol);
+    }
+    out += '\n';
+  }
+  for (std::size_t i = 0; i < grammar.classes_.size(); ++i) {
+    out += "class ";
+    number(i);
+    bytes(grammar.classes_[i]);
+  }
+  // Lexemes are opaque; their alphabet and verdicts on probes that
+  // cover strings, numbers, raw text and reasoning stand in for them.
+  static const std::array<std::string_view, 24> kProbes{
+      "",         "\"",   "\"a\"",         "\"\\u00e9\"", "\"abcdefgh\"",
+      "a",        "abc",  "x</parameter>", "0",           "-0",
+      "1",        "-1",   "1.5",           "1e3",         "12345678901",
+      "-0.25",    "true", "null",          " ",           "\n\t ",
+      "</think>", "plan", "<tool_call>",   "\"x\" "};
+  for (std::size_t i = 0; i < grammar.lexemes_.size(); ++i) {
+    const auto& lexeme = *grammar.lexemes_[i];
+    out += "lexeme ";
+    number(i);
+    number(lexeme.CacheTransitions());
+    for (const auto probe : kProbes) {
+      const auto match = lexeme.Check(probe);
+      out += match.prefix ? 'p' : '-';
+      out += match.complete ? 'c' : '-';
+    }
+    out += ' ';
+    std::bitset<256> alphabet;
+    for (std::size_t byte = 0; byte < 256; ++byte)
+      alphabet[byte] = lexeme.AllowsByte(static_cast<unsigned char>(byte));
+    bytes(alphabet);
+  }
+  for (std::size_t i = 0; i < grammar.argument_sets_.size(); ++i) {
+    out += "arguments ";
+    number(i);
+    for (const auto member : grammar.argument_sets_[i].members)
+      number(member);
+    out += "| ";
+    for (const auto required : grammar.argument_sets_[i].required)
+      number(required);
+    out += '\n';
+  }
+  return out;
+}
+
+std::string DescribeJsonConstraint(const JsonConstraint& grammar) {
+  return JsonConstraintCompiler::Describe(grammar);
 }
 }  // namespace gufo::sampling

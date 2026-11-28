@@ -2,6 +2,7 @@
 #include "src/models/inkling2/framing.hpp"
 
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,52 @@ void CallHeaderHeldAndDropped() {
   CHECK_EQ(Stream(text, {20, 31, 4}), std::string("w20 w31 "));
 }
 
+void CallInsideAThought() {
+  // A call header straight inside a thought ends it (the grammar allows it):
+  // the thought closes and the call streams whole, with its closer.
+  i2::FramingState st{.block = i2::Block::kAfterHeader};
+  st.call_names = {{20}};
+  CHECK_EQ(Stream(st, {3, 10, 5, 30, 4}),
+           std::string("<think>w10 </think><|content_invoke_tool_json|>w30 "
+                       "<|end_message|>"));
+  // Inside a hidden later thought the call still streams.
+  i2::FramingState later{.block = i2::Block::kAfterHeader};
+  later.call_names = {{20}};
+  CHECK_EQ(Stream(later, {3, 10, 4, 1, 2, 11, 4, 1, 3, 12, 5, 30, 4}),
+           std::string("<think>w10 </think>w11 "
+                       "<|content_invoke_tool_json|>w30 <|end_message|>"));
+  // Without declared tools the invoke token is thought text.
+  i2::FramingState plain{.block = i2::Block::kAfterHeader};
+  CHECK_EQ(Stream(plain, {3, 10, 5, 4}),
+           std::string("<think>w10 <|content_invoke_tool_json|></think>"));
+}
+
+void HeldHeaderEndsTheReply() {
+  // Generation stops while a declared name's tokens are held: they are text.
+  i2::FramingState st{.block = i2::Block::kAfterHeader};
+  st.call_names = {{20, 21}};
+  CHECK_EQ(Stream(st, {20}), std::string());
+  i2::FramingState held = st;
+  for (const auto id : {20U})
+    i2::CommitFraming(kT, held, id);
+  CHECK_EQ(i2::HeldText(kT, held, std::nullopt, Bytes), std::string("w20 "));
+  // A selected token not committed yet that continues the name counts too.
+  CHECK_EQ(i2::HeldText(kT, held, std::optional<std::uint32_t>(21), Bytes),
+           std::string("w20 w21 "));
+  // One that settled the header (here: not a name, streamed as text) adds
+  // nothing more.
+  CHECK_EQ(i2::HeldText(kT, held, std::optional<std::uint32_t>(31), Bytes),
+           std::string());
+  CHECK_EQ(i2::HeldText(kT, held, std::optional<std::uint32_t>(5), Bytes),
+           std::string());
+  // Nothing is held outside a header, or after one with no name yet.
+  i2::FramingState after{.block = i2::Block::kAfterHeader};
+  CHECK_EQ(i2::HeldText(kT, after, std::nullopt, Bytes), std::string());
+  i2::FramingState text{.block = i2::Block::kText};
+  CHECK_EQ(i2::HeldText(kT, text, std::optional<std::uint32_t>(10), Bytes),
+           std::string());
+}
+
 }  // namespace
 
 int main() {
@@ -102,6 +149,8 @@ int main() {
   ThoughtAfterAnswerStaysOutOfContent();
   AnswerWithoutThought();
   CallHeaderHeldAndDropped();
+  HeldHeaderEndsTheReply();
+  CallInsideAThought();
   std::puts(g_failed == 0 ? "inkling2 framing test: OK"
                           : "inkling2 framing test: FAILED");
   return g_failed == 0 ? 0 : 1;

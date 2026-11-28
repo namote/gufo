@@ -424,6 +424,23 @@ public:
   [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const {
     return {"<think>", "</think>", {"</think>"}};
   }
+  /// The reasoning phase as a constraint grammar sees it (the tokens' own
+  /// bytes), when that differs from this server's <think> spelling.
+  struct ReasoningGrammarMarkup {
+    /// The model's complete opener; empty when the prompt already opened the
+    /// phase.
+    std::string open;
+    std::string close;
+  };
+  /// Null (the default) keeps <think>/</think>: ConstrainChatRequest wraps
+  /// the grammar in a reasoning phase only for a kReasoning prompt, closed by
+  /// </think>. A runner that returns markers (Inkling 2: its control tokens,
+  /// upstream's ReasoningGrammarMarkers) gets that phase for kReasoning, and
+  /// for kAuto too when `open` is set: the model may open a thought itself.
+  [[nodiscard]] virtual std::optional<ReasoningGrammarMarkup>
+  ReasoningGrammarMarkers(const ChatRequest&) const {
+    return std::nullopt;
+  }
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
   /// A budget for a prompt that opens reasoning, or null when the tags are not
@@ -586,6 +603,17 @@ public:
   /// Speculative verification writes draft rows past the last kept token,
   /// and a write into a block a checkpoint still holds copies it first.
   static constexpr std::size_t kRowBlockMargin = 2;
+
+  /// Text the selections' pieces have held back so far (a runner that lets
+  /// later tokens decide what earlier ones mean, such as Inkling's block
+  /// headers), as of the advanced tokens plus `unadvanced`, a selected token
+  /// not advanced yet. Generation that ends on a stop token or the token
+  /// limit publishes it as the reply's last text (upstream #1451).
+  [[nodiscard]] virtual std::string HeldText(
+      const TextRunnerState&, std::optional<TextRunnerToken> unadvanced) const {
+    (void)unadvanced;
+    return {};
+  }
 
   /// Optional first-token preview without advancing model state. The caller
   /// supplies a copy of the sampler; normal decoding must reproduce the token.
@@ -858,6 +886,9 @@ public:
     [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens);
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
+    /// The text the runner's pieces hold back (TextModelRunner::HeldText),
+    /// counting a selected token not advanced yet.
+    [[nodiscard]] std::string HeldText() const;
     /// `resident_requests` counts what the scheduler holds, this request
     /// included (TextRunnerState::SetResidentRequests).
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens,

@@ -84,9 +84,21 @@ std::optional<ChatRequest> ConstrainChatRequest(
     constrained.messages.insert(constrained.messages.begin(),
                                 std::move(message));
   }
-  if (runner.InitialOutputState(request) ==
-      TextGenerationBackend::InitialOutputState::kReasoning)
+  const auto initial = runner.InitialOutputState(request);
+  if (const auto markers = runner.ReasoningGrammarMarkers(request)) {
+    // The runner's own markers (upstream ConstrainChatRequest): reasoning the
+    // prompt opened may still repeat the opener; otherwise the model may open
+    // it itself.
+    if (initial == TextGenerationBackend::InitialOutputState::kReasoning)
+      grammar =
+          sampling::JsonConstraint::WithReasoning(grammar, markers->close);
+    else if (initial == TextGenerationBackend::InitialOutputState::kAuto &&
+             !markers->open.empty())
+      grammar = sampling::JsonConstraint::WithReasoning(grammar, markers->close,
+                                                        markers->open);
+  } else if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
     grammar = sampling::JsonConstraint::WithReasoning(grammar);
+  }
   if (request.continue_final_message) {
     const auto& last = request.messages.back();
     const auto& prefix =
@@ -1518,6 +1530,15 @@ std::size_t TextRunnerPool::Request::cache_restore_bytes() const noexcept {
 
 double TextRunnerPool::Request::cache_restore_ms() const noexcept {
   return impl_ != nullptr ? impl_->lease.restore_ms() : 0.0;
+}
+
+std::string TextRunnerPool::Request::HeldText() const {
+  if (impl_ == nullptr)
+    return {};
+  return impl_->runner->HeldText(
+      dynamic_cast<const TextRunnerState&>(impl_->lease.state()),
+      impl_->pending_selection ? std::optional(impl_->pending_selection->token)
+                               : std::nullopt);
 }
 
 TextRunnerNgramRows TextRunnerPool::Request::ngram_rows() const {

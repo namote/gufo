@@ -1042,8 +1042,49 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  /// Generation ended before a token showed what the runner's held-back text
+  /// is (TextModelRunner::HeldText): it is the reply's last text, after the
+  /// last token's piece (upstream #1451). False once the request failed.
+  [[nodiscard]] bool PublishHeldText(
+      const std::shared_ptr<ScheduledRequest>& request,
+      TextGenerationBackend::FinishReason& finish_reason) {
+    auto held = request->runner_request.HeldText();
+    if (held.empty())
+      return true;
+    if (held.size() >
+        request->max_output_bytes - request->generated_output_bytes) {
+      CompleteFailure(request,
+                      std::make_exception_ptr(TextGenerationError(
+                          TextGenerationErrorCode::kOutputLimit,
+                          "text generation output byte limit exceeded")));
+      return false;
+    }
+    request->generated_output_bytes += held.size();
+    auto piece = request->stop_filter.enabled()
+                     ? request->stop_filter.Push(held)
+                     : std::move(held);
+    if (incremental_text_is_exact)
+      request->result.text += piece;
+    if (!piece.empty() && !PublishPiece(request, std::move(piece))) {
+      CompleteFailure(request,
+                      std::make_exception_ptr(TextGenerationError(
+                          TextGenerationErrorCode::kOutputBackpressure,
+                          "text generation buffered output limit exceeded")));
+      return false;
+    }
+    if (request->stop_filter.stopped()) {
+      request->result.stop_sequence = request->stop_filter.matched_sequence();
+      finish_reason = TextGenerationBackend::FinishReason::kStopSequence;
+    }
+    return true;
+  }
+
   void CompleteSuccess(const std::shared_ptr<ScheduledRequest>& request,
                        TextGenerationBackend::FinishReason finish_reason) {
+    if ((finish_reason == TextGenerationBackend::FinishReason::kStop ||
+         finish_reason == TextGenerationBackend::FinishReason::kLength) &&
+        !PublishHeldText(request, finish_reason))
+      return;
     if (request->stop_filter.enabled()) {
       auto tail = request->stop_filter.Finish();
       request->result.text += tail;

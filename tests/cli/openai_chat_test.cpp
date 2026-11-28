@@ -6515,6 +6515,16 @@ struct ToolBoundaryOutput {
   bool failed{false};
 };
 
+// A request's tools and tool choice, for a dialect test (upstream's
+// DialectRequest without a registry identity: the format selects the
+// dialect here).
+struct DialectRequest {
+  std::string tool_choice{"auto"};
+  std::string tools;
+  // Responses and Messages only: parse without the tool grammar's framing.
+  bool unconstrained{false};
+};
+
 // Exercise public serializers with independent fixtures. Validate event
 // ownership too: a delta cannot precede its header or follow its block's close.
 ToolBoundaryOutput ToolBoundaryRequest(
@@ -6522,7 +6532,8 @@ ToolBoundaryOutput ToolBoundaryRequest(
     gufo::sampling::JsonConstraint::ToolFormat format, int api, bool stream,
     FakeBackend::InitialOutputState initial =
         FakeBackend::InitialOutputState::kContent,
-    FakeBackend::FinishReason finish = FakeBackend::FinishReason::kStop) {
+    FakeBackend::FinishReason finish = FakeBackend::FinishReason::kStop,
+    const DialectRequest* dialect = nullptr) {
   using gufo::json::Value;
   FakeBackend backend;
   backend.pieces = pieces;
@@ -6542,6 +6553,11 @@ ToolBoundaryOutput ToolBoundaryRequest(
   body["stream"] = stream;
   body["reasoning_effort"] =
       initial == FakeBackend::InitialOutputState::kContent ? "none" : "low";
+  if (dialect) {
+    body["tool_choice"] = dialect->tool_choice;
+    if (!dialect->tools.empty())
+      body["tools"] = gufo::json::parse(dialect->tools);
+  }
   gufo::server::HttpResponse response;
   if (api == 0)
     response = gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
@@ -6549,6 +6565,8 @@ ToolBoundaryOutput ToolBoundaryRequest(
     gufo::server::ChatRequest chat;
     Expect(!gufo::server::ParseOpenAiResponseControls(body, &chat),
            "tag boundary controls parse");
+    if (dialect && dialect->unconstrained)
+      chat.constrained_tools = false;
     response = api == 1 ? gufo::server::CreateOpenAiResponse(
                               Request("{}"), backend, chat, 4096, {}, stream)
                         : gufo::server::CreateAnthropicMessage(
@@ -8349,7 +8367,255 @@ void TestMessagesPrefill() {
          "Messages prefill rejects unsupported model families");
 }
 
+// Inkling 2 Mini's calls as its runner streams them (framing.hpp):
+// <|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>,
+// the block headers dropped and reasoning re-spelled <think>...</think>.
+// Ported from upstream's TestProviderToolDialect (the ledger dialect), with
+// Inkling's syntax and kInkling2 in place of a registered identity.
+void TestInkling2ToolDialect() {
+  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Initial = FakeBackend::InitialOutputState;
+  using Finish = FakeBackend::FinishReason;
+  const std::string tools = R"([
+    {"type":"function","function":{"name":"weather","parameters":{
+      "type":"object","properties":{"city":{"type":"string"},
+        "days":{"type":"integer"},"options":{"type":"object","properties":{
+          "metric":{"type":"boolean"}},"additionalProperties":false}},
+      "required":["city"],"additionalProperties":false}}},
+    {"type":"function","function":{"name":"clock","parameters":{
+      "type":"object","properties":{},"additionalProperties":false}}}])";
+  const std::string open = "<|content_invoke_tool_json|>";
+  const std::string close = "<|end_message|>";
+  const std::string weather =
+      open +
+      R"({"name":"weather","args":{"city":"Paris, \"FR\"","days":3,)"
+      R"("options":{"metric":true}}})" +
+      close;
+  const std::string weather_arguments =
+      R"({"city":"Paris, \"FR\"","days":3,"options":{"metric":true}})";
+  const std::string clock = open + R"({"name":"clock","args":{}})" + close;
+  // Other dialects' markup, which this dialect treats as ordinary text.
+  const std::string foreign =
+      "Compare <tool_call>\n<function=weather>\n</function>\n</tool_call>, "
+      "<｜DSML｜tool_calls>, <<invoke:clock>>{}<</invoke>> and </invoke>.";
+  // The dialect's own marker, quoted as an example.
+  const std::string quoted = "Write `" + open + "{}` to call it.";
+  struct Case {
+    std::string name;
+    std::string raw;
+    std::string choice;
+    std::vector<std::string> names;
+    std::vector<std::string> arguments;
+    std::string content;
+    std::string reasoning{};
+    Initial initial{Initial::kContent};
+    Finish finish{Finish::kStop};
+  };
+  const std::vector<Case> cases{
+      {"auto call after text",
+       "Checking. " + weather,
+       "auto",
+       {"weather"},
+       {weather_arguments},
+       "Checking."},
+      {"required call",
+       weather,
+       "required",
+       {"weather"},
+       {weather_arguments},
+       ""},
+      {"multiple calls",
+       weather + clock,
+       "auto",
+       {"weather", "clock"},
+       {weather_arguments, "{}"},
+       ""},
+      {"echoed closer", clock + close, "auto", {"clock"}, {"{}"}, ""},
+      {"foreign markers are prose", foreign, "auto", {}, {}, foreign},
+      {"foreign markers before a call",
+       foreign + "\n" + clock,
+       "auto",
+       {"clock"},
+       {"{}"},
+       foreign},
+      {"quoted marker", quoted, "auto", {}, {}, quoted},
+      {"quoted marker before a call",
+       quoted + "\n" + clock,
+       "auto",
+       {"clock"},
+       {"{}"},
+       quoted},
+      {"tool choice none", weather, "none", {}, {}, weather},
+      {"malformed arguments",
+       open + R"({"name":"weather","args":{"city":"Paris","days":}})" + close,
+       "auto",
+       {},
+       {},
+       open + R"({"name":"weather","args":{"city":"Paris","days":}})" + close},
+      {"undeclared tool",
+       open + R"({"name":"other","args":{}})" + close,
+       "auto",
+       {},
+       {},
+       open + R"({"name":"other","args":{}})" + close},
+      {"reasoning ends at a call",
+       "Need data, not <tool_call>." + clock,
+       "auto",
+       {"clock"},
+       {"{}"},
+       "",
+       "Need data, not <tool_call>.",
+       Initial::kReasoning},
+      {"reasoning then call",
+       "Plan.</think>Calling. " + clock,
+       "auto",
+       {"clock"},
+       {"{}"},
+       "Calling.",
+       "Plan.",
+       Initial::kReasoning},
+      // A call header straight inside a thought: framing.hpp streams the
+      // thought's close before the call.
+      {"reasoning opened by the model, call inside it",
+       "<think>Plan.</think>" + clock,
+       "required",
+       {"clock"},
+       {"{}"},
+       "",
+       "Plan.",
+       Initial::kAuto},
+      {"reasoning opened by the model",
+       "<think>Plan.</think>" + weather,
+       "auto",
+       {"weather"},
+       {weather_arguments},
+       "",
+       "Plan.",
+       Initial::kAuto},
+  };
+  for (const auto& item : cases)
+    for (const bool unconstrained : {false, true})
+      for (int api = 0; api < 3; ++api) {
+        // Unconstrained streaming stops at a marker whose quotation is still
+        // open; only constrained output is covered here.
+        if (unconstrained &&
+            (api == 0 || item.name == "quoted marker before a call"))
+          continue;
+        for (const bool stream : {false, true})
+          for (const bool bytewise : {false, true}) {
+            if (bytewise && !stream)
+              continue;
+            std::vector<std::string> pieces;
+            if (bytewise)
+              for (const char byte : item.raw)
+                pieces.emplace_back(1, byte);
+            else
+              pieces.push_back(item.raw);
+            const DialectRequest dialect{
+                .tool_choice = item.choice,
+                .tools = tools,
+                .unconstrained = unconstrained,
+            };
+            const auto out =
+                ToolBoundaryRequest(pieces, Format::kInkling2, api, stream,
+                                    item.initial, item.finish, &dialect);
+            if (bytewise && item.name == "malformed arguments") {
+              // The call was streamed while it could still complete; its
+              // rejection then ends the stream with an error, never a call.
+              Expect(out.failed, "a streamed call that fails is an error");
+              continue;
+            }
+            if (out.failed || out.names != item.names ||
+                out.arguments != item.arguments ||
+                Trimmed(out.content) != item.content ||
+                Trimmed(out.reasoning) != item.reasoning)
+              std::cerr << "Inkling 2 case: " << item.name << " api=" << api
+                        << " stream=" << stream << " bytewise=" << bytewise
+                        << " unconstrained=" << unconstrained
+                        << "\ncontent: " << out.content
+                        << "\nreasoning: " << out.reasoning
+                        << "\ncalls: " << out.names.size() << '\n';
+            Expect(!out.failed && out.names == item.names &&
+                       out.arguments == item.arguments,
+                   "the Inkling 2 dialect parses exactly its own calls");
+            Expect(Trimmed(out.content) == item.content &&
+                       Trimmed(out.reasoning) == item.reasoning,
+                   "content and reasoning exclude only Inkling 2 markup");
+          }
+      }
+
+  // A truncated call streams the arguments it has closed, and its open string,
+  // but never becomes a final call.
+  const std::string truncated =
+      open + R"({"name":"weather","args":{"days":3,"city":"Par)";
+  std::vector<std::string> bytes;
+  for (const char byte : truncated)
+    bytes.emplace_back(1, byte);
+  const DialectRequest dialect{.tools = tools};
+  const auto streamed =
+      ToolBoundaryRequest(bytes, Format::kInkling2, 0, true, Initial::kContent,
+                          Finish::kLength, &dialect);
+  Expect(!streamed.failed &&
+             streamed.names == std::vector<std::string>{"weather"} &&
+             streamed.arguments ==
+                 std::vector<std::string>{R"({"days":3,"city":"Par)"},
+         "partial Inkling 2 calls stream closed members and open strings");
+  Expect(Trimmed(streamed.content).empty(),
+         "partial Inkling 2 markup is not content");
+  for (int api = 0; api < 3; ++api) {
+    const auto buffered =
+        ToolBoundaryRequest({truncated}, Format::kInkling2, api, false,
+                            Initial::kContent, Finish::kLength, &dialect);
+    Expect(!buffered.failed && buffered.names.empty() &&
+               Trimmed(buffered.content).empty(),
+           "a truncated Inkling 2 call is neither a call nor content");
+  }
+
+  // A required call that the model did not make is an error.
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.tool_format = Format::kInkling2;
+    backend.pieces = {"No call."};
+    auto body = gufo::json::parse(R"({"model":"test-model",
+      "messages":[{"role":"user","content":"go"}],"tool_choice":"required"})");
+    body["tools"] = gufo::json::parse(tools);
+    body["stream"] = stream;
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    std::string events;
+    if (stream)
+      response.streaming_body([&](std::string_view part) {
+        events += part;
+        return true;
+      });
+    Expect(stream ? events.find("\"error\"") != std::string::npos
+                  : response.status != 200,
+           "an unsatisfied required Inkling 2 call is an error");
+  }
+
+  // Under any other format the same text is no call.
+  for (const std::optional<Format>& format :
+       {std::optional<Format>{}, std::optional<Format>{Format::kJson},
+        std::optional<Format>{Format::kQwen},
+        std::optional<Format>{Format::kDeepSeek}}) {
+    FakeBackend backend;
+    backend.tool_format = format;
+    backend.pieces = {clock};
+    auto body = gufo::json::parse(R"({"model":"test-model",
+      "messages":[{"role":"user","content":"go"}],"tool_choice":"auto"})");
+    body["tools"] = gufo::json::parse(tools);
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    const auto output = gufo::json::parse(response.body);
+    const auto* message = output.find("choices")->items()[0].find("message");
+    Expect(response.status == 200 && !message->contains("tool_calls") &&
+               message->member_str("content") == clock,
+           "only the Inkling 2 format's marker starts its calls");
+  }
+}
+
 int main() {
+  TestInkling2ToolDialect();
   TestChatFinalReasoningPhase();
   TestMessagesPrefill();
   TestContinueFinalMessage();

@@ -15,10 +15,12 @@
 // proposals.
 //
 // Host-side arithmetic only (no HIP): the engine access lives in
-// SessionStateAccess (state_layout.cpp), the single place that knows how a
-// Session lays its buffers out.
+// SessionStateAccess (host part in state_layout.cpp, HIP copies in
+// state_access.cpp), the single place that knows how a Session lays its
+// buffers out.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -47,6 +49,22 @@ inline constexpr std::size_t kWindowStateBytes = kWindowRows * kKvRowBytes;
 /// The first row a window state at `position` holds.
 [[nodiscard]] constexpr cache::Rows WindowFirstRow(cache::Rows position) {
   return position > kWindowRows ? position - kWindowRows : 0;
+}
+/// Splits rows [first, end) of one K or V stream of `rows` rows into the
+/// contiguous pieces that hold them: a window ring keeps row r at r % rows
+/// (wrapping), a global stream at r. Calls `piece(stream_row, count)` in
+/// order while it returns true.
+template<typename Piece>
+void ForEachRowPiece(cache::Rows first, cache::Rows end, std::size_t rows,
+                     bool ring, Piece&& piece) {
+  while (first < end) {
+    const std::size_t at = ring ? first % rows : first;
+    const std::size_t n =
+        ring ? std::min<std::size_t>(end - first, rows - at) : end - first;
+    if (!piece(at, n))
+      return;
+    first += n;
+  }
 }
 /// Whether a component holds rows (the global visits' K/V append rows).
 [[nodiscard]] constexpr bool HasRows(cache::ComponentKind kind) {

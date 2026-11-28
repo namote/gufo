@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -132,6 +133,12 @@ template<class State, class Bytes>
         return {};
       break;
     case Block::kThinking:
+      // A call header written straight inside a thought (the grammar's
+      // reasoning phase ends at it, as upstream's reasoning_header): the
+      // thought ends there and the call streams, even from a hidden thought.
+      if (token == t.invoke && !st.call_names.empty())
+        return (ThoughtHidden(st) ? std::string{} : std::string(kThinkClose)) +
+               std::string(bytes(token));
       // A later thought streams nothing (see the file comment).
       if (ThoughtHidden(st))
         return {};
@@ -163,8 +170,9 @@ template<class State>
         return Block::kIdle;
       return ContinuesName(t, st, token) ? Block::kTool : Block::kText;
     case Block::kText:
-      // The invoke token ends the block's words as a call's header
-      // (streamed as content), and the call itself follows.
+    case Block::kThinking:
+      // The invoke token ends the block's words (or thought) as a call's
+      // header, and the call itself follows.
       if (token == t.invoke && !st.call_names.empty())
         return Block::kToolBody;
       return token == t.end_message ? Block::kIdle : st.block;
@@ -173,10 +181,28 @@ template<class State>
   }
 }
 
+/// Header text still held back when generation ends (upstream #1451,
+/// TextModelRunner::HeldText): name tokens after a header that no later token
+/// settled are the block's text. `unadvanced` is a selected token whose piece
+/// was published but which was never committed.
+template<class State, class Bytes>
+[[nodiscard]] std::string HeldText(const FramingTokens& t, const State& st,
+                                   std::optional<std::uint32_t> unadvanced,
+                                   const Bytes& bytes) {
+  if (!unadvanced)
+    return st.block == Block::kTool ? HeldName(st, bytes) : std::string{};
+  // Otherwise the token's own piece settled the header.
+  if ((st.block != Block::kAfterHeader && st.block != Block::kTool) ||
+      *unadvanced == t.header || NextBlock(t, st, *unadvanced) != Block::kTool)
+    return {};
+  return HeldName(st, bytes) + std::string(bytes(*unadvanced));
+}
+
 /// Commits `token` to the framing state (after Piece() read it).
 template<class State>
 void CommitFraming(const FramingTokens& t, State& st, std::uint32_t token) {
-  if (st.block == Block::kThinking && token == t.end_message)
+  if (st.block == Block::kThinking &&
+      (token == t.end_message || (token == t.invoke && !st.call_names.empty())))
     st.thought_closed = true;
   // NextBlock() reads `call_prefix` as Piece() did: the name tokens before
   // `token`.

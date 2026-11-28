@@ -5,15 +5,19 @@
 #include <barrier>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
+#include "src/core/json_constraint_describe.hpp"
 #include "src/core/sampling.hpp"
 
 using gufo::json::parse;
@@ -2638,6 +2642,369 @@ void TestObjectMemberOrders() {
   }
 }
 
+// Inkling 2 Mini's call syntax (kInkling2, upstream's provider dialect):
+// <|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>,
+// compact JSON with sorted keys, and reasoning between <|content_thinking|>
+// and <|end_message|><|message_model|><|content_text|>. Ported from upstream's
+// TestProviderToolSyntax (#1013, #1302) with Inkling's syntax instead of the
+// invented ledger one.
+void TestInklingToolSyntax() {
+  using Format = JsonConstraint::ToolFormat;
+  constexpr auto kInkling = Format::kInkling2;
+  const auto& syntax = JsonConstraint::Syntax(kInkling);
+  assert(syntax.open == "<|content_invoke_tool_json|>");
+  assert(syntax.name_prefix == "{\"name\":\"" &&
+         syntax.name_suffix == "\",\"args\":");
+  assert(syntax.close == "}<|end_message|>");
+  assert(!syntax.values.whitespace && syntax.values.sorted_keys);
+  assert(syntax.reasoning_header);
+  for (const auto other : {Format::kJson, Format::kQwen, Format::kDeepSeek}) {
+    bool rejected = false;
+    try {
+      (void)JsonConstraint::Syntax(other);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+  const auto schema = parse(R"({"type":"object","properties":{
+    "units":{"type":"string","enum":["metric","imperial"]},
+    "city":{"type":"string","minLength":1},
+    "days":{"type":"integer","minimum":1,"maximum":7},
+    "a:b":{"type":"boolean"},
+    "options":{"type":"object","properties":{"zone":{"type":"string"},
+      "alerts":{"type":"array","items":{"type":"integer"}}},
+      "required":["zone"],"additionalProperties":false}},
+    "required":["city","days"],"additionalProperties":false})");
+  const auto parameters =
+      JsonConstraint::ToolParameters(schema, false, kInkling);
+  assert(parameters == JsonConstraint::ToolParameters(schema, false, kInkling));
+  assert(parameters !=
+         JsonConstraint::ToolParameters(schema, false, Format::kJson));
+  // Sorted members and compact JSON.
+  assert(Accepts(*parameters, R"({"city":"Paris","days":3})"));
+  assert(
+      Accepts(*parameters,
+              R"({"a:b":true,"city":"Paris","days":3,)"
+              R"("options":{"alerts":[1,2],"zone":"CET"},"units":"metric"})"));
+  // JSON strings keep their escapes, and other dialects' markers are text.
+  assert(Accepts(*parameters, R"({"city":"\"<tool_call>\" é\n","days":7})"));
+  assert(!Accepts(*parameters, R"({"city":"","days":3})"));
+  assert(!Accepts(*parameters, R"({"city":"Paris","days":8})"));
+  assert(!Accepts(*parameters, R"({"city":"Paris","days":"3"})"));
+  assert(
+      !Accepts(*parameters, R"({"city":"Paris","days":3,"units":"kelvin"})"));
+  assert(!Accepts(*parameters, R"({"days":3})"));
+  assert(!Accepts(*parameters, R"({"city":"Paris","days":})"));
+  // Schema order (units before city) is not the template's order.
+  assert(
+      !Accepts(*parameters, R"({"units":"metric","city":"Paris","days":3})"));
+  assert(!Accepts(*parameters, R"({"days":3,"city":"Paris"})"));
+  assert(!Accepts(*parameters, R"({"city":"Paris","days":3,"extra":1})"));
+  assert(!Accepts(*parameters, R"({"city": "Paris","days":3})"));
+  assert(!Accepts(*parameters, R"({ "city":"Paris","days":3})"));
+  assert(!Accepts(*parameters, R"({"city":"Paris","days":3,"options":{}})"));
+  // As for JSON (llama.cpp's order), required members may also come first,
+  // then the optional ones in sorted order; nested objects alike.
+  assert(Accepts(*parameters, R"({"city":"Paris","days":3,"a:b":true})"));
+  assert(Accepts(*parameters,
+                 R"({"city":"Paris","days":3,"options":{"zone":"CET",)"
+                 R"("alerts":[1]}})"));
+  assert(!Accepts(*parameters,
+                  R"({"city":"Paris","days":3,"units":"metric","a:b":true})"));
+
+  // Strict schemas keep their contract; unsupported ones are errors.
+  const auto strict = parse(R"({"type":"object","properties":{
+    "path":{"type":"string"},"lines":{"type":["integer","null"]}},
+    "required":["path","lines"],"additionalProperties":false})");
+  const auto exact = JsonConstraint::ToolParameters(strict, true, kInkling);
+  assert(Accepts(*exact, R"({"lines":null,"path":"/tmp/a"})"));
+  assert(Accepts(*exact, R"({"lines":4,"path":"/tmp/a"})"));
+  assert(!Accepts(*exact, R"({"path":"/tmp/a"})"));
+  // Every member is required: the sorted order is the only one.
+  assert(!Accepts(*exact, R"({"path":"/tmp/a","lines":4})"));
+  bool rejected = false;
+  try {
+    (void)JsonConstraint::ToolParameters(
+        parse(R"({"type":"object","properties":{"x":{"not":{}}},
+          "required":["x"],"additionalProperties":false})"),
+        true, kInkling);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+
+  // An open schema keeps the envelope with any compact object.
+  const auto open = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","additionalProperties":true})"), false,
+      kInkling);
+  assert(open == JsonConstraint::OpenToolParameters(kInkling));
+  assert(Accepts(*open, "{}"));
+  assert(Accepts(*open, R"({"x":1,"y":"s","z":[true,null,{"w":"v"}]})"));
+  assert(!Accepts(*open, R"({"x":1 })"));
+  assert(!Accepts(*open, R"({x:1})"));
+  // An empty schema declares no arguments, as on the built-in routes.
+  const auto none =
+      JsonConstraint::ToolParameters(parse("{}"), false, kInkling);
+  assert(Accepts(*none, "{}"));
+  assert(!Accepts(*none, R"({"x":1})"));
+  // Where the JSON route falls back to any object, so does the native one.
+  const auto guided = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","properties":{"x":{"not":{}}}})"), false,
+      kInkling);
+  assert(guided == open);
+
+  const std::string invoke = "<|content_invoke_tool_json|>";
+  const std::string end = "<|end_message|>";
+  const std::string call =
+      invoke + R"({"name":"weather","args":{"city":"Paris","days":3}})" + end;
+  const std::string other = invoke + R"({"name":"clock","args":{}})" + end;
+  const auto empty =
+      JsonConstraint::ToolParameters(parse(R"({"type":"object","properties":{},
+        "additionalProperties":false})"),
+                                     false, kInkling);
+  const std::vector<JsonConstraint::Tool> tools{{"weather", parameters},
+                                                {"clock", empty}};
+  // tool_choice=required: only llama.cpp's bounded whitespace may precede the
+  // marker.
+  const auto required =
+      JsonConstraint::WithTools(nullptr, tools, true, false, kInkling);
+  assert(required ==
+         JsonConstraint::WithTools(nullptr, tools, true, false, kInkling));
+  assert(Accepts(*required, call));
+  assert(Accepts(*required, "\n" + other));
+  assert(!Accepts(*required, "\n\n\n" + other));
+  assert(!Accepts(*required, "I will call it. " + call));
+  assert(!Accepts(*required, "weather" + call));
+  assert(!Accepts(*required, "plain answer"));
+  assert(!Accepts(*required, call + other));
+  assert(!Accepts(*required, invoke + R"({"name":"unknown","args":{}})" + end));
+  assert(
+      !Accepts(*required,
+               invoke + R"({"name":"weather","args":{"city":"Paris"}})" + end));
+  assert(!Accepts(*required, invoke +
+                                 R"({"name": "weather","args":{"city":"Paris",)"
+                                 R"("days":3}})" +
+                                 end));
+  assert(
+      !Accepts(*required,
+               R"(<tool_call>{"name":"weather","arguments":{}}</tool_call>)"));
+  const auto parallel =
+      JsonConstraint::WithTools(nullptr, tools, true, true, kInkling);
+  assert(Accepts(*parallel, call + other));
+  // The model writes a block header between calls; under the grammar it is
+  // text between them.
+  assert(Accepts(*parallel, call + "<|message_model|>clock" + other));
+  // tool_choice=auto: prose, including another dialect's markers, is text.
+  const auto automatic =
+      JsonConstraint::WithTools(nullptr, tools, false, false, kInkling);
+  assert(Accepts(*automatic, "plain <tool_call> answer"));
+  assert(Accepts(*automatic, "<|message_model|>weather" + call));
+  assert(Accepts(*automatic, call + "<|message_model|>done"));
+  assert(!Accepts(*automatic, call + other));
+  assert(
+      !Accepts(*automatic,
+               invoke + R"({"name":"weather","args":{"city":"Paris"}})" + end));
+  // With a response format the call ends the output.
+  const auto answer = JsonConstraint::Compile(
+      parse(R"({"type":"object","properties":{"ok":{"type":"boolean"}},
+        "required":["ok"],"additionalProperties":false})"),
+      true);
+  const auto formatted =
+      JsonConstraint::WithTools(answer, tools, false, false, kInkling);
+  assert(Accepts(*formatted, R"({"ok":true})"));
+  assert(Accepts(*formatted, call));
+  assert(!Accepts(*formatted, call + "done"));
+  // A name the call syntax cannot carry cannot be constrained.
+  rejected = false;
+  try {
+    (void)JsonConstraint::WithTools(nullptr, {{"a\"b", empty}}, false, false,
+                                    kInkling);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+
+  // Reasoning with Inkling's grammar markers: the prompt ends at the
+  // assistant header, so the model may open a thought or answer directly.
+  const std::string think = "<|content_thinking|>";
+  const std::string close = "<|end_message|><|message_model|><|content_text|>";
+  const auto reasoning = JsonConstraint::WithReasoning(automatic, close, think);
+  assert(reasoning == JsonConstraint::WithReasoning(automatic, close, think));
+  assert(reasoning != JsonConstraint::WithReasoning(automatic, close));
+  assert(Accepts(*reasoning, think + "plan" + close + "The answer."));
+  assert(Accepts(*reasoning, "The answer."));
+  assert(Accepts(*reasoning, call));
+  // A call header written in the thought ends it.
+  assert(Accepts(*reasoning,
+                 think + "plan<|end_message|><|message_model|>weather" + call));
+  // A quoted header does not.
+  assert(Accepts(*reasoning, think + "write `" + invoke + "{\"name\":\"` here" +
+                                 close + "ok"));
+  const auto forced = JsonConstraint::WithReasoning(required, close, think);
+  assert(Accepts(*forced, think + "plan<|end_message|><|message_model|>" +
+                              "weather" + call));
+  assert(Accepts(*forced, think + "plan" + close + call));
+  assert(Accepts(*forced, call));
+  assert(!Accepts(*forced, think + "plan" + close + "no call"));
+  assert(!Accepts(*forced, "no call"));
+  // A response format after a thought.
+  const auto structured = JsonConstraint::WithReasoning(answer, close, think);
+  assert(Accepts(*structured, think + "plan" + close + R"({"ok":false})"));
+  assert(Accepts(*structured, R"({"ok":false})"));
+  assert(!Accepts(*structured, think + "plan" + close + "not JSON"));
+  assert(!Accepts(*structured, think + "plan</think>{\"ok\":false}"));
+  // The defaults are this server's <think> spelling.
+  assert(JsonConstraint::WithReasoning(answer) ==
+         JsonConstraint::WithReasoning(answer, "</think>"));
+  rejected = false;
+  try {
+    (void)JsonConstraint::WithReasoning(answer, "");
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+
+  // Token masks: control tokens are single vocabulary entries.
+  const std::vector<std::string> pieces{think,
+                                        "<|end_message|>",
+                                        "<|message_model|>",
+                                        "<|content_text|>",
+                                        invoke,
+                                        "{\"name\":\"",
+                                        "clock",
+                                        "\",\"args\":",
+                                        "{}",
+                                        "}",
+                                        "plan",
+                                        ""};
+  auto binding = std::make_shared<TokenConstraint>();
+  binding->grammar = forced;
+  binding->vocabulary = std::make_shared<ConstraintVocabulary>(
+      pieces.size(), [&](std::uint32_t i) {
+        return ConstraintVocabulary::Piece{pieces[i], i + 1 == pieces.size()};
+      });
+  SamplerState sampler({.constraint = binding});
+  const auto first = binding->Allowed(forced->Start());
+  assert((*first)[0] && (*first)[4] && !(*first)[10] && !(*first)[11]);
+  for (const std::uint32_t token :
+       {0U, 10U, 1U, 2U, 6U, 4U, 5U, 6U, 7U, 8U, 9U})
+    sampler.Accept(token);
+  std::vector<float> logits(pieces.size(), -INFINITY);
+  logits[1] = 0;
+  logits[11] = -1;
+  assert(sampler.Sample(logits) == 1);
+}
+
+// Every way a schema becomes a grammar with the formats this fork had before
+// Inkling 2: response formats (strict or not, closed or open objects), tool
+// parameters in each format, their call envelopes (auto, required and
+// parallel, with and without a response format) and the reasoning phase
+// around them.
+std::vector<std::string> GrammarDigests(const gufo::json::Value& schema) {
+  using Format = JsonConstraint::ToolFormat;
+  const auto digest = [](const std::string& text) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char byte : text)
+      hash = (hash ^ byte) * 1099511628211ull;
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i, hash >>= 4)
+      out[static_cast<std::size_t>(i)] = kHex[hash & 15];
+    return out;
+  };
+  const auto describe = [&](const auto& build) {
+    try {
+      return digest(DescribeJsonConstraint(*build()));
+    } catch (const std::exception& error) {
+      return digest(std::string("error ") + error.what());
+    }
+  };
+  std::vector<std::string> digests;
+  for (const bool strict : {false, true})
+    for (const bool open : {false, true})
+      digests.push_back(describe(
+          [&] { return JsonConstraint::Compile(schema, strict, open); }));
+  for (const bool strict : {false, true})
+    for (const auto format : {Format::kJson, Format::kQwen, Format::kDeepSeek})
+      digests.push_back(describe([&] {
+        return JsonConstraint::ToolParameters(schema, strict, format);
+      }));
+  for (const auto format : {Format::kJson, Format::kQwen, Format::kDeepSeek}) {
+    const auto tools = [&] {
+      return std::vector<JsonConstraint::Tool>{
+          {"record", JsonConstraint::ToolParameters(schema, false, format)}};
+    };
+    const auto automatic = [&] {
+      return JsonConstraint::WithTools(nullptr, tools(), false, false, format);
+    };
+    const auto required = [&] {
+      return JsonConstraint::WithTools(nullptr, tools(), true, true, format);
+    };
+    digests.push_back(describe(automatic));
+    digests.push_back(describe(required));
+    digests.push_back(describe([&] {
+      return JsonConstraint::WithTools(JsonConstraint::Object(), tools(), false,
+                                       false, format);
+    }));
+    digests.push_back(
+        describe([&] { return JsonConstraint::WithReasoning(automatic()); }));
+    digests.push_back(
+        describe([&] { return JsonConstraint::WithReasoning(required()); }));
+  }
+  digests.push_back(describe([&] {
+    return JsonConstraint::WithReasoning(
+        JsonConstraint::Compile(schema, false, true));
+  }));
+  return digests;
+}
+
+// Grammars of the formats that predate kInkling2 stay byte-identical: the
+// fixture holds upstream's schema set (its tests, openai_chat_test, the
+// llama.cpp goldens and seeded generated unions, intersections and
+// references) with the digest of every grammar this fork built from each
+// before Inkling 2 was added. --write-grammar-digests records them again
+// after an intended grammar change.
+void TestGrammarDigests(bool write) {
+  std::ifstream in(GUFO_JSON_CONSTRAINT_GRAMMARS);
+  assert(in && "grammar digests are present");
+  const auto fixture =
+      parse(std::string(std::istreambuf_iterator<char>(in), {}));
+  in.close();
+  std::size_t index = 0, grammars = 0, differences = 0;
+  std::vector<gufo::json::Value> rows;
+  for (const auto& row : fixture.find("schemas")->items()) {
+    const auto digests = GrammarDigests(*row.find("schema"));
+    if (write) {
+      auto list = gufo::json::Value::array();
+      for (const auto& digest : digests)
+        list.push_back(digest);
+      rows.push_back(row);
+      rows.back()["digests"] = std::move(list);
+    } else {
+      const auto& expected = row.find("digests")->items();
+      assert(expected.size() == digests.size());
+      for (std::size_t mode = 0; mode < digests.size(); ++mode, ++grammars)
+        if (expected[mode].str() != digests[mode]) {
+          std::cerr << "grammar digest mismatch: schema " << index << " mode "
+                    << mode << " " << row.find("schema")->dump() << "\n";
+          ++differences;
+        }
+    }
+    ++index;
+  }
+  if (write) {
+    std::ofstream out(GUFO_JSON_CONSTRAINT_GRAMMARS);
+    out << "{\"note\":" << fixture.find("note")->dump() << ",\"schemas\":[\n";
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      out << (i ? ",\n" : "") << rows[i].dump();
+    out << "\n]}\n";
+    return;
+  }
+  assert(differences == 0);
+  assert(grammars >= 750 * 26);
+}
+
 int main(int argc, char** argv) {
   // Batch probes for the independent Python JSON Schema validator. This
   // exercises the production byte matcher without requiring model weights.
@@ -2671,6 +3038,12 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (argc == 2 && std::string_view(argv[1]) == "--write-grammar-digests") {
+    TestGrammarDigests(true);
+    return 0;
+  }
+  TestGrammarDigests(false);
+  TestInklingToolSyntax();
   TestNestedToolObjectDefaults();
   TestObjectMemberOrders();
   TestNumberDigitLimits();

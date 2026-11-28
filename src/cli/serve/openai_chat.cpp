@@ -36,6 +36,7 @@
 #include "src/core/utf8.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
+#include "src/models/inkling2/stream_dialect.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
 namespace gufo::server {
@@ -204,15 +205,26 @@ ToolMarkerSet ToolMarkers(
   static constexpr std::array<std::string_view, 2> deepseek{
       models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpenWithSeparator,
       models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen};
+  // Inkling 2's streamed call opener (upstream's registered dialect markers).
+  static constexpr std::array<std::string_view, 1> inkling2{
+      models::inkling2::stream_dialect::kCallOpen};
   // The JSON fallback has no native counterpart in llama.cpp. Its grammar
   // leaves text before <tool_call> unconstrained, where models still write
   // their native call syntax; keep recognizing every opener there.
   if (!format || *format == Format::kJson)
     return kToolMarkers;
+  if (*format == Format::kInkling2)
+    return inkling2;
   // Match the canonical opener selected by JsonConstraint::WithTools. Other
   // dialects are ordinary prose under that grammar, not additional calls.
   return *format == Format::kDeepSeek ? ToolMarkerSet(deepseek)
                                       : ToolMarkerSet(qwen);
+}
+
+// The markers ToolMarkers selects for Inkling 2.
+bool IsInkling2Markers(ToolMarkerSet markers) {
+  return markers.size() == 1 &&
+         markers.front() == models::inkling2::stream_dialect::kCallOpen;
 }
 
 // A native function header, rather than a bare marker mentioned in prose,
@@ -224,9 +236,13 @@ ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
       models::deepseek_v4_flash::DeepSeekToolSyntax::
           kNativeCallOpenWithSeparator,
       models::deepseek_v4_flash::DeepSeekToolSyntax::kNativeCallOpen};
+  static constexpr std::array<std::string_view, 1> inkling2{
+      models::inkling2::stream_dialect::kReasoningHeader};
   if (markers.size() == 1 &&
       markers.front() == tokenization::QwenToolSyntax::kCallOpen)
     return qwen;
+  if (IsInkling2Markers(markers))
+    return inkling2;
   if (markers.size() == 2 &&
       markers.back() ==
           models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen)
@@ -270,6 +286,12 @@ ToolCloserSet ToolClosers(
   // envelope syntax the model writes stays visible text.
   if (*format == Format::kDeepSeek)
     return {};
+  // Inkling 2's block closer, as upstream's registered dialect declares it:
+  // an echo directly after an accepted call is framing.
+  static constexpr std::array<std::string_view, 1> inkling2{
+      models::inkling2::stream_dialect::kCallClose};
+  if (*format == Format::kInkling2)
+    return inkling2;
   // Mirror ToolMarkers: stripping follows the dialect the request admitted,
   // and another dialect's closing tags are ordinary prose like its openers —
   // the client's envelope excepted, which no dialect admits and every one of
@@ -1900,10 +1922,12 @@ void ParseQwenCalls(
 // `string="false"` value that fails its declared type rejects the call, as for
 // Qwen. Streaming keeps only the arguments before that rejection; strings and
 // unknown parameters stay as the dialect wrote them.
+// The same check serves every scanned dialect (upstream ParseScannedCalls):
+// DeepSeek's and Inkling 2's argument records.
+template<class Argument>
 std::size_t DeepSeekAcceptedArgumentCount(
     std::span<const tokenization::ChatTool> tools, std::string_view name,
-    std::span<const models::deepseek_v4_flash::ChatMessage::ToolArgument>
-        arguments) {
+    std::span<const Argument> arguments) {
   const auto tool =
       std::ranges::find(tools, name, &tokenization::ChatTool::name);
   if (tool == tools.end())
@@ -1929,10 +1953,11 @@ std::size_t DeepSeekAcceptedArgumentCount(
   return arguments.size();
 }
 
-// Converts a scanned DeepSeek argument list to the shared API form.
+// Converts a scanned DeepSeek (or Inkling 2) argument list to the shared API
+// form.
+template<class Argument>
 std::vector<tokenization::ChatMessage::ToolArgument> DeepSeekArguments(
-    std::span<const models::deepseek_v4_flash::ChatMessage::ToolArgument>
-        arguments) {
+    std::span<const Argument> arguments) {
   std::vector<tokenization::ChatMessage::ToolArgument> converted;
   converted.reserve(arguments.size());
   for (const auto& argument : arguments)
@@ -1942,27 +1967,20 @@ std::vector<tokenization::ChatMessage::ToolArgument> DeepSeekArguments(
   return converted;
 }
 
-void ParseDsmlCalls(
-    std::string_view text, ToolMarkerSet markers,
-    std::span<const tokenization::ChatTool> tools,
-    std::vector<ParsedToolCall>* calls,
-    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
-    bool partial = false) {
-  // The Qwen opener is not an envelope for this dialect even when the JSON
-  // fallback grammar admits both.
-  std::vector<std::string_view> dialect_markers;
-  dialect_markers.reserve(markers.size());
-  for (const auto marker : markers) {
-    if (marker != tokenization::QwenToolSyntax::kCallOpen)
-      dialect_markers.push_back(marker);
-  }
-  std::vector<models::deepseek_v4_flash::ScannedToolCall> scanned;
-  models::deepseek_v4_flash::ScanDeepSeekToolCalls(text, dialect_markers,
-                                                   &scanned, spans, partial);
+// Scanned calls (DeepSeek's or Inkling 2's), checked against the declared
+// schemas: a complete valid call is a call; with `partial`, the first
+// unfinished one streams what it has.
+template<class Scanned>
+void AcceptScannedCalls(std::vector<Scanned>& scanned,
+                        std::span<const tokenization::ChatTool> tools,
+                        std::vector<ParsedToolCall>* calls, bool partial) {
+  using Argument = typename decltype(Scanned::arguments)::value_type;
   for (auto& invocation : scanned) {
-    const auto accepted = DeepSeekAcceptedArgumentCount(tools, invocation.name,
-                                                        invocation.arguments);
-    const auto arguments = std::span(invocation.arguments).first(accepted);
+    const auto accepted = DeepSeekAcceptedArgumentCount(
+        tools, invocation.name,
+        std::span<const Argument>(invocation.arguments));
+    const auto arguments =
+        std::span<const Argument>(invocation.arguments).first(accepted);
     const bool schema_valid = accepted == invocation.arguments.size();
     const bool valid = invocation.valid && schema_valid;
     if (valid && invocation.complete) {
@@ -1988,6 +2006,39 @@ void ParseDsmlCalls(
     break;
   }
 }
+
+void ParseDsmlCalls(
+    std::string_view text, ToolMarkerSet markers,
+    std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
+    bool partial = false) {
+  // The Qwen opener is not an envelope for this dialect even when the JSON
+  // fallback grammar admits both.
+  std::vector<std::string_view> dialect_markers;
+  dialect_markers.reserve(markers.size());
+  for (const auto marker : markers) {
+    if (marker != tokenization::QwenToolSyntax::kCallOpen)
+      dialect_markers.push_back(marker);
+  }
+  std::vector<models::deepseek_v4_flash::ScannedToolCall> scanned;
+  models::deepseek_v4_flash::ScanDeepSeekToolCalls(text, dialect_markers,
+                                                   &scanned, spans, partial);
+  AcceptScannedCalls(scanned, tools, calls, partial);
+}
+
+// Inkling 2's calls, read by its stream scanner and checked against the
+// declared schemas as DeepSeek's are.
+void ParseInkling2Calls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
+    bool partial = false) {
+  std::vector<::inkling2::text::dialect::Call> scanned;
+  models::inkling2::stream_dialect::Scan(text, &scanned, spans, partial);
+  AcceptScannedCalls(scanned, tools, calls, partial);
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2111,6 +2162,10 @@ ParsedGeneration ParseGeneration(
     if (text_from_tools.starts_with(tokenization::QwenToolSyntax::kCallOpen))
       ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, nullptr,
                      unfinished_reasoning_quote, partial);
+    else if (IsInkling2Markers(markers))
+      ParseInkling2Calls(
+          text_from_tools, tools, &parsed.tool_calls, &spans,
+          partial && !unfinished_reasoning_quote && !quotes.UnclosedAt(marker));
     else
       ParseDsmlCalls(
           text_from_tools, markers, tools, &parsed.tool_calls, &spans,
@@ -2273,7 +2328,10 @@ ParsedGeneration ParseStructuredGeneration(
   }
   if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       !content.empty() && marker != std::string_view::npos &&
-      (tool_only || content.starts_with(tool_start) ||
+      (tool_only ||
+       // Inkling 2's text is no Qwen call (upstream: only dialects whose
+       // markup parses Qwen calls take this route).
+       (!IsInkling2Markers(markers) && content.starts_with(tool_start)) ||
        ToolMarkerPrefix(content, markers))) {
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
