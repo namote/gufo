@@ -95,6 +95,47 @@ void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
   Settle(copied, "rows in");
 }
 
+void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
+                                       std::size_t offset, std::size_t n,
+                                       std::byte* dst) {
+  const auto& sl = s.slots_.at(visit);
+  if (!IsKvarn(s.kv_) || !sl.global || offset > kKvarnPlaneStateBytes ||
+      n > kKvarnPlaneStateBytes - offset)
+    throw std::invalid_argument("inkling2: invalid KVarN plane capture");
+  hipError_t copied = hipSuccess;
+  {
+    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+    std::size_t done = 0;
+    while (done < n && copied == hipSuccess) {
+      const std::size_t at = offset + done;
+      const bool value = at >= kKvarnPlaneBytes;
+      const std::size_t inner = at - (value ? kKvarnPlaneBytes : 0);
+      const std::size_t piece = std::min(n - done, kKvarnPlaneBytes - inner);
+      copied = hip::CopySnapshotToHost(
+          dst + done,
+          static_cast<const std::byte*>(value ? sl.v : sl.k) + inner, piece,
+          nullptr);
+      done += piece;
+    }
+    Settle(copied, "plane out");
+  }
+  MaskKvarnPlane(s.pos_, offset, {dst, n});
+}
+
+void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,
+                                      const std::byte* src) {
+  const auto& sl = s.slots_.at(visit);
+  if (!IsKvarn(s.kv_) || !sl.global)
+    throw std::invalid_argument("inkling2: invalid KVarN plane restore");
+  const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+  hipError_t copied =
+      hip::CopySnapshotToDevice(sl.k, src, kKvarnPlaneBytes, nullptr);
+  if (copied == hipSuccess)
+    copied = hip::CopySnapshotToDevice(sl.v, src + kKvarnPlaneBytes,
+                                       kKvarnPlaneBytes, nullptr);
+  Settle(copied, "plane in");
+}
+
 void SessionStateAccess::PrepareRestore(Session& s, std::size_t rows) {
   s.PrepareRestore(rows);
 }

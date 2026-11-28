@@ -1,6 +1,7 @@
 #include "src/models/inkling2/state_layout.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 #include "src/models/inkling2/engine.hpp"
@@ -8,23 +9,27 @@
 namespace gufo::models::inkling2 {
 
 StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
-                         bool drafter)
+                         bool drafter, KvType kv)
     : ring_rows_(ring_rows),
       logits_bytes_(std::size_t{c.n_vocab_text} * 4),
       vocab_(c.n_vocab_text),
-      drafter_(drafter) {
+      drafter_(drafter),
+      kv_(kv),
+      kvarn_(KvarnFormatOf(kv)) {
   if (ring_rows < kWindowRows + kRowsPerChunk - 1)
     throw std::invalid_argument(
         "inkling2: sliding-window ring smaller than a checkpoint keeps");
   const auto add = [&](Part part, cache::ComponentKind kind, std::size_t row,
-                       std::size_t state, std::uint32_t visit, bool global) {
+                       std::size_t state, std::uint32_t visit, bool global,
+                       cache::Rows chunk = kRowsPerChunk,
+                       std::uint32_t version = 1) {
     const auto id = static_cast<std::uint32_t>(components_.size() + 1);
     cache::ComponentDescriptor d;
     d.id = {id};
-    d.layout_version = 1;
+    d.layout_version = version;
     d.kind = kind;
     d.row_bytes = row;
-    d.rows_per_chunk = row ? kRowsPerChunk : 0;
+    d.rows_per_chunk = row ? chunk : 0;
     d.state_bytes = state;
     components_.push_back({d, part, visit, global});
   };
@@ -42,8 +47,18 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
       add(part, cache::ComponentKind::kPrivateState, 0, kWindowStateBytes,
           visit, false);
   };
+  // KVarN: one group per record row and chunk (a group never crosses a
+  // page, so every chunk can be retained); the version names the type.
+  const auto kvarn_version = static_cast<std::uint32_t>(kv) + 1;
   for (std::uint32_t v = 0; v < kVisits; ++v) {
     const bool global = c.global_layer[c.PhysOfVisit(v)];
+    if (global && IsKvarn(kv)) {
+      add(Part::kKvarnRecords, cache::ComponentKind::kAppendRows,
+          kvarn_.group_bytes, 0, v, true, 1, kvarn_version);
+      add(Part::kKvarnPlane, cache::ComponentKind::kPrivateState, 0,
+          kKvarnPlaneStateBytes, v, true, kRowsPerChunk, kvarn_version);
+      continue;
+    }
     stream(Part::kKey, v, global);
     stream(Part::kValue, v, global);
   }
@@ -69,7 +84,8 @@ std::vector<cache::ComponentPosition> StateLayout::Positions(
   std::vector<cache::ComponentPosition> p;
   p.reserve(components_.size());
   for (const auto& c : components_)
-    p.push_back({c.descriptor.id, position});
+    p.push_back({c.descriptor.id,
+                 IsKvarnRecords(c) ? KvarnRecordRows(position) : position});
   return p;
 }
 
@@ -89,10 +105,41 @@ std::size_t StateLayout::PrivateBytes() const {
 
 std::size_t StateLayout::SessionBytes(std::uint32_t context) const {
   std::size_t b = kConvBytes + (drafter_ ? kDraftFBytes : 0);
-  for (const auto& c : components_)
+  for (const auto& c : components_) {
     if (c.part == Part::kKey || c.part == Part::kValue)
       b += kKvRowBytes * (c.global ? context : ring_rows_);
+    else if (c.part == Part::kKvarnRecords)
+      b += KvarnRecordPages(kvarn_, KvarnRecordRows(context)) * kKvarnPageBytes;
+    else if (c.part == Part::kKvarnPlane)
+      b += kKvarnPlaneStateBytes;
+  }
   return b;
+}
+
+std::size_t StateLayout::GrowingBytesPerToken() const {
+  std::size_t b = 0;
+  for (const auto& c : components_) {
+    if ((c.part == Part::kKey || c.part == Part::kValue) && c.global)
+      b += kKvRowBytes;
+    else if (c.part == Part::kKvarnRecords)
+      b += KvarnBytesPerToken(kvarn_, 1);
+  }
+  return b;
+}
+
+void MaskKvarnPlane(std::uint64_t position, std::size_t offset,
+                    std::span<std::byte> bytes) {
+  std::size_t at = 0;
+  while (at < bytes.size()) {
+    const std::size_t byte = offset + at;
+    const std::size_t row = (byte % kKvarnPlaneBytes) / kKvarnPlaneRowBytes;
+    const std::size_t row_end =
+        (byte / kKvarnPlaneRowBytes + 1) * kKvarnPlaneRowBytes;
+    const std::size_t n = std::min(bytes.size() - at, row_end - byte);
+    if (!KvarnPlaneRowValid(position, row))
+      std::memset(bytes.data() + at, 0, n);
+    at += n;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

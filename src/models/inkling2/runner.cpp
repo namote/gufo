@@ -308,7 +308,7 @@ public:
                  std::string vision_identity = {}, int max_draft = 0)
       : make_resources_(std::move(make_resources)),
         engine_(std::move(engine)),
-        ppb_(engine_->context_regions()),
+        ppb_(engine_->pages_per_block()),
         tok_(std::move(tok)),
         max_context_(max_context),
         identity_(std::move(identity)),
@@ -339,9 +339,9 @@ public:
   [[nodiscard]] g::TextRunnerDescriptor Descriptor() const override {
     // Sampling defaults (the official generation config) are the server's
     // kInkling2 preset (text_sampling_defaults.hpp); passes are unsplit.
-    return Inkling2Descriptor(max_context_, engine_->batch_capable(),
-                              Engine::kMaxDecodeBatch,
-                              durable_ ? identity_ : cache::Identity{});
+    return Inkling2Descriptor(
+        max_context_, engine_->batch_capable(), Engine::kMaxDecodeBatch,
+        durable_ ? identity_ : cache::Identity{}, engine_->kv_type());
   }
   [[nodiscard]] g::TextRunnerResourceClaim ResourceClaim() const override {
     g::TextRunnerResourceClaim c;
@@ -357,7 +357,7 @@ public:
     c.per_request_state_bytes =
         engine_->demand_mapped()
             ? engine_->session_bytes() - engine_->demand_mapped_bytes() +
-                  kRowBlockMargin * engine_->context_regions() * mem::kPageBytes
+                  kRowBlockMargin * ppb_ * mem::kPageBytes
             : engine_->session_bytes();
     // Activations and MoE staging are shared by all sessions and already
     // allocated by the engine.
@@ -392,7 +392,7 @@ public:
         RowBlocksOf(counts.capacity_pages, pages.AvailablePages(), ppb);
     return {.total_blocks = blocks.total_blocks,
             .free_blocks = blocks.free_blocks,
-            .block_rows = kBlockRows,
+            .block_rows = engine_->block_rows(),
             .row_guard_rows = Session::kKvMarginRows,
             .checkpoint_blocks_retained = true,
             .progressive_row_admission = true};
@@ -406,9 +406,9 @@ public:
     if (memory == nullptr)
       return;
     const auto ppb = ppb_;
-    const auto want =
-        PagesToReserve(rows, max_context_, Session::kKvMarginRows,
-                       session.mapped_pages(), ppb, kRowBlockMargin);
+    const auto want = PagesToReserve(rows, max_context_, Session::kKvMarginRows,
+                                     session.mapped_pages(), ppb,
+                                     kRowBlockMargin, engine_->block_rows());
     if (!memory->ReserveTo(want))
       throw std::length_error(
           "inkling2: state memory: " + std::to_string(want) + " pages for " +
@@ -2191,9 +2191,10 @@ cache::Identity BuildIdentity(const Inkling2RunnerOptions& options,
        << static_cast<const void*>(&engine) << '\n';
   id << "tokenizer_template_sha256=" << hasher.FinishHex() << '\n'
      << "template_impl=inkling2-cpp-renderer-v1\n"
-     << "state_abi=" << kStateAbi << '\n'
-     << "kv_dtype=f16\nconv_dtype=f32\nlogits_dtype=f32\nlogits_vocab="
-     << c.n_vocab_text << '\n'
+     << "state_abi=" << Inkling2StateAbi(engine.kv_type()) << '\n'
+     << Inkling2KvIdentity(engine.kv_type())
+     << "\nconv_dtype=f32\nlogits_dtype=f32\nlogits_vocab=" << c.n_vocab_text
+     << '\n'
      << "loop=phys:" << c.n_phys << " visits:" << c.n_visits
      << " core:" << c.core_start << '-' << c.core_end
      << " passes:" << c.n_passes << " swa_window:" << c.n_swa
@@ -2225,7 +2226,8 @@ std::uint32_t NativeContext(const core::GgufReader& reader) {
 }  // namespace
 
 DefaultContext PlanDefaultContext(const core::GgufReader& reader,
-                                  std::size_t sessions, bool dspark) {
+                                  std::size_t sessions, bool dspark,
+                                  KvType kv) {
   DefaultContextInputs in;
   in.native_context = NativeContext(reader);
   int device = 0;
@@ -2242,14 +2244,16 @@ DefaultContext PlanDefaultContext(const core::GgufReader& reader,
   in.sessions = std::max<std::size_t>(1, sessions);
   Inkling2Config config;
   if (ParseConfig(reader, &config, &why)) {
-    const StateLayout layout(config, 1024 + Engine::kUbatch, dspark);
+    const StateLayout layout(config, 1024 + Engine::kUbatch, dspark, kv);
     in.fixed_session_bytes = layout.SessionBytes(0) + layout.logits_bytes();
-    for (const auto& c : layout.components())
-      if (c.global && HasRows(c.descriptor.kind))
-        in.bytes_per_token += kKvRowBytes;
+    in.bytes_per_token = layout.GrowingBytesPerToken();
   } else {
     in.bytes_per_token = (dspark ? 18 : 16) * kKvRowBytes;
   }
+  // KVarN: a prompt chunk unpacks its prefix into the engine's workspace
+  // (FP16 K and V of one visit, I5-DESIGN.md D-I5-4).
+  if (IsKvarn(kv))
+    in.bytes_per_token += 2 * kKvRowBytes;
   return ChooseDefaultContext(in);
 }
 
@@ -2280,7 +2284,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
         *error = "inkling2: tokenizer: " + why;
       return nullptr;
     }
-    auto engine = Engine::Create(reader, max_context, &why);
+    auto engine =
+        Engine::Create(reader, max_context, &why, options.kv_cache_type);
     if (!engine) {
       if (error)
         *error = why;
@@ -2296,8 +2301,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     if (engine->demand_mapped()) {
       const std::size_t sessions = std::max<std::size_t>(1, options.sessions);
       engine->state_pages()->SetCapacityPages(
-          CapacityPages(sessions, engine->context_regions(), max_context,
-                        Session::kKvMarginRows));
+          CapacityPages(sessions, engine->pages_per_block(), max_context,
+                        Session::kKvMarginRows, engine->block_rows()));
       const auto c = engine->state_pages()->counts();
       g::Logger::Info(
           "loader",
@@ -2305,7 +2310,9 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
               std::to_string(sessions) +
               " context=" + std::to_string(max_context) +
               " capacity_pages=" + std::to_string(c.capacity_pages) +
-              " pages_per_block=" + std::to_string(engine->context_regions()) +
+              " kv_cache_type=" + std::string(KvTypeName(engine->kv_type())) +
+              " pages_per_block=" + std::to_string(engine->pages_per_block()) +
+              " block_rows=" + std::to_string(engine->block_rows()) +
               " fixed_session_bytes=" +
               std::to_string(engine->session_bytes() -
                              engine->demand_mapped_bytes()));

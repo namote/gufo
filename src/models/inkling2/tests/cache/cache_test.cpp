@@ -1,6 +1,12 @@
 // GPU test of the cache layer, without a server.
 //
 //   inkling2_cache_test --model GGUF --ids ids.bin [--n N] [--tail 48]
+//                       [--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
+//
+// With KVarN (plan/inkling2/I5-DESIGN.md §9), a prefill depends on its
+// split (a later chunk reads an earlier chunk's groups quantized), so step 0
+// compares each restore with an uninterrupted run split at the same
+// boundary; every other step is unchanged (the same chunks on both sides).
 //
 // 1. Capture/restore: prefill N tokens in slot A, capture a checkpoint through
 // the adapter (rows,
@@ -92,7 +98,8 @@ struct CountingGuard final : gc::MutationGuard {
       const auto have = pos[id.value - 1].valid_rows;
       if (first < have && id.value > 3) {
         const auto stop = std::min<gc::Rows>(end, have);
-        std::vector<std::byte> buf((stop - first) * i2::kKvRowBytes);
+        std::vector<std::byte> buf(
+            (stop - first) * adapter->Components()[id.value - 1].row_bytes);
         NullStream st;
         auto done = adapter->CopyRowsOut(*slot, id, first, stop, buf, st);
         if (done.Wait() == gc::TransferResult::kSucceeded)
@@ -240,6 +247,7 @@ int main(int argc, char** argv) {
   std::size_t chunk_prompt = 1853;  // over 1K keys, under one ubatch
   bool chunks_only = false;
   std::string dspark;  // drafter GGUF: its context is checkpointed too
+  i2::KvType kv = i2::KvType::kFp16;
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
     auto next = [&] {
@@ -259,12 +267,20 @@ int main(int argc, char** argv) {
       chunks_only = true;
     else if (k == "--dspark")
       dspark = next();
+    else if (k == "--kv-cache-type") {
+      const auto parsed = i2::ParseKvType(next());
+      if (!parsed) {
+        std::fprintf(stderr, "unknown --kv-cache-type\n");
+        return 2;
+      }
+      kv = *parsed;
+    }
   }
   if (model.empty() || idsf.empty()) {
     std::fprintf(stderr,
                  "usage: inkling2_cache_test --model GGUF --ids ids.bin [--n "
                  "N] [--tail T] [--chunk-prompt P] [--chunks-only] [--dspark "
-                 "DRAFT]\n");
+                 "DRAFT] [--kv-cache-type TYPE]\n");
     return 2;
   }
   std::ifstream f(idsf, std::ios::binary);
@@ -288,7 +304,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto engine = i2::Engine::Create(
-      reader, static_cast<std::uint32_t>(n + tail + 512), &err);
+      reader, static_cast<std::uint32_t>(n + tail + 512), &err, kv);
   if (!engine) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;
@@ -316,7 +332,48 @@ int main(int argc, char** argv) {
   // per-token arithmetic. Splits cover 1-token tails, the decode and
   // verification widths (up to 64 rows), the GEMM tile edges and many short
   // chunks.
-  {
+  std::fprintf(stderr, "kv cache type %s\n",
+               std::string(i2::KvTypeName(kv)).c_str());
+  if (i2::IsKvarn(kv)) {
+    // KVarN: restore + tail against one session split at the same boundary;
+    // boundaries inside a group, at a group end, past the first group and
+    // past a record page.
+    const std::size_t P = std::min<std::size_t>(chunk_prompt, n);
+    const std::span<const std::int32_t> cp_prompt(ids.data(), P);
+    const std::span<const std::int32_t> cont(ids.data() + P, 4);
+    auto finish = [&](i2::Session& s) {
+      std::vector<float> all = s.logits();
+      for (const auto t : cont) {
+        eng.Step(s, t, nullptr);
+        const auto& l = s.logits();
+        all.insert(all.end(), l.begin(), l.end());
+      }
+      return all;
+    };
+    int bad = 0;
+    for (const std::size_t at : {100, 128, 255, 256, 300, 1024, 1300}) {
+      if (at >= P)
+        continue;
+      auto slot_r = adapter.CreateSlot(guard);
+      auto& sr = adapter.GetSession(*slot_r);
+      eng.Forward(sr, cp_prompt.subspan(0, at));
+      const auto pre = Capture(adapter, *slot_r);
+      eng.Forward(sr, cp_prompt.subspan(at));
+      const auto want = finish(sr);
+      auto slot_q = adapter.CreateSlot(guard);
+      Restore(adapter, *slot_q, pre);
+      auto& sq = adapter.GetSession(*slot_q);
+      eng.Forward(sq, cp_prompt.subspan(at));
+      const double d = MaxDiff(finish(sq), want);
+      std::fprintf(stderr, "%s restore %zu + %zu: max |dlogit| %.3e\n",
+                   d == 0 ? "same" : "DIFF", at, P - at, d);
+      bad += d != 0;
+    }
+    REQUIRE(bad == 0, "%d KVarN restores differ from the same split", bad);
+    std::fprintf(stderr, "PASS KVarN restores equal the same split\n");
+    if (chunks_only)
+      return 0;
+  } else {
     const std::size_t P = std::min<std::size_t>(chunk_prompt, n);
     const std::span<const std::int32_t> cp_prompt(ids.data(), P);
     const std::span<const std::int32_t> cont(ids.data() + P, 4);
@@ -507,15 +564,19 @@ int main(int argc, char** argv) {
     std::vector<Kept> kept;
     const auto positions = adapter.Positions(*slot_e);
     const auto comps = adapter.Components();
-    for (const auto& d : comps) {
+    for (std::size_t i = 0; i < comps.size(); ++i) {
+      const auto& d = comps[i];
       if (!adapter.RetainsRows(d.id))
         continue;
-      for (gc::Rows r = 0; r + 256 <= n; r += 256) {
-        auto ret = adapter.RetainRows(*slot_e, d.id, r, r + 256);
+      // Whole chunks (256 rows; KVarN records one group each).
+      const gc::Rows chunk = d.rows_per_chunk, rows = positions[i].valid_rows;
+      for (gc::Rows r = 0; r + chunk <= rows; r += chunk) {
+        auto ret = adapter.RetainRows(*slot_e, d.id, r, r + chunk);
         REQUIRE(ret.owner != nullptr, "no retained rows at %zu", r);
-        Kept k{d.id, r, r + 256, std::move(ret.owner),
-               std::vector<std::byte>(256 * d.row_bytes)};
-        (void)adapter.CopyRowsOut(*slot_e, d.id, r, r + 256, k.host, st).Wait();
+        Kept k{d.id, r, r + chunk, std::move(ret.owner),
+               std::vector<std::byte>(chunk * d.row_bytes)};
+        (void)adapter.CopyRowsOut(*slot_e, d.id, r, r + chunk, k.host, st)
+            .Wait();
         kept.push_back(std::move(k));
       }
     }
@@ -701,11 +762,20 @@ int main(int argc, char** argv) {
   } else {
     const std::span<const std::int32_t> ip_prompt(ids.data(), kInPassLen);
     const std::size_t ip_len = ip_prompt.size();
-    const std::vector<std::size_t> bounds = {700,     1500,  U,
-                                             U + 552, 2 * U, 2 * U + 104};
-    const std::vector<i2::Block> blocks = {
-        i2::Block::kIdle, i2::Block::kAfterHeader, i2::Block::kText,
-        i2::Block::kIdle, i2::Block::kText,        i2::Block::kIdle};
+    // KVarN captures in-pass only at ubatch ends (I5-DESIGN.md D-I5-3).
+    const std::vector<std::size_t> bounds =
+        i2::IsKvarn(kv) ? std::vector<std::size_t>{U, 2 * U}
+                        : std::vector<std::size_t>{700,     1500,  U,
+                                                   U + 552, 2 * U, 2 * U + 104};
+    const std::vector<i2::Block> blocks =
+        i2::IsKvarn(kv)
+            ? std::vector<i2::Block>{i2::Block::kText, i2::Block::kText}
+            : std::vector<i2::Block>{i2::Block::kIdle, i2::Block::kAfterHeader,
+                                     i2::Block::kText, i2::Block::kIdle,
+                                     i2::Block::kText, i2::Block::kIdle};
+    if (i2::IsKvarn(kv))
+      REQUIRE(!eng.CanCaptureInPass(0, ip_len, 700),
+              "KVarN accepted an interior in-pass boundary");
     REQUIRE(ip_len > eng.ring_rows() && bounds.back() > eng.ring_rows(),
             "in-pass test no longer wraps the %u-row ring", eng.ring_rows());
     for (const std::size_t b : bounds)

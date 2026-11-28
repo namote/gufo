@@ -30,9 +30,10 @@ constexpr TextModelKv kTextModels[] = {
     {"deepseek4", "DeepSeek V4 Flash", "FP8", false, false, false, false,
      false},
     {"gemma4", "Gemma 4", "", false, false, false, false, false},
-    // Inkling 2 Mini: f16 K/V (src/models/inkling2/state_layout.hpp).
-    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, false, false, false,
-     false},
+    // Inkling 2 Mini: f16 K/V by default; KVarN k4v2, k4v4 and k6v6 for the
+    // global visits on request (src/models/inkling2/kvarn_layout.hpp,
+    // plan/inkling2/I5-DESIGN.md).
+    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true, false},
 };
 
 TextModelKv FindTextModel(std::string_view architecture) {
@@ -74,7 +75,8 @@ void RegisterKvCacheTypeOption(ArgParser& parser,
       "Attention KV storage: fp16, kvarn-k4v2, kvarn-k4v4 or kvarn-k6v6, where "
       "the model "
       "stores it (default: per model; kvarn-k4v2 on Qwen3.8-27B, fp16 on "
-      "Flash-Next, which also takes kvarn-k4v4 and kvarn-k6v6)",
+      "Flash-Next, which also takes kvarn-k4v4 and kvarn-k6v6, and on "
+      "Inkling 2 Mini, which takes all three)",
       group,
       [target](std::string_view, std::string_view value, std::string* error) {
         const auto type = ParseKvCacheType(value);

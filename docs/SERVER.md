@@ -75,7 +75,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session |
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
-| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next, FP8 (not selectable) on DeepSeek |
+| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next and Inkling 2 Mini, FP8 (not selectable) on DeepSeek |
 | `--recurrent-state` | `fp32`; Qwen3.8-27B takes `fp16` and `bf16`, Flash-Next `fp16` |
 | `--hc-mode` | `fp16`; Flash-Next only |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
@@ -89,6 +89,10 @@ quantized group records and only the valid FP16 sink and tail rows (layout
 versions 5 and 6; checkpoints of the earlier 3 and 4 are refused), and `--kv-pool-bytes` holds about 4.9 (k4v2) or
 3.7 (k4v4) times the FP16 tokens. Flash-Next defaults to FP16 KV and also accepts
 `kvarn-k4v4` and `kvarn-k6v6`; with `--kv-pool-bytes 0` each session allocates its own full-context KV.
+Inkling 2 Mini defaults to FP16 and takes all three KVarN types for its 8
+global visits (window rings and the DSpark layer stay FP16; see
+[KV-CACHE.md](KV-CACHE.md#inkling-2-mini)); the default stays FP16 until its
+quality is measured.
 DeepSeek V4 Flash keeps FP8 KV and refuses any value: `DeepSeek V4 Flash does
 not take --kv-cache-type (its KV cache is FP8)`. The type is part of the Qwen
 continuation identity (`kv_storage=` and the state ABI), so checkpoints made

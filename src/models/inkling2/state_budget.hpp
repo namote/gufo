@@ -10,7 +10,9 @@
 
 namespace gufo::models::inkling2 {
 
-/// Rows of one stream in a 2 MiB page (2 KiB rows): one row block.
+/// Rows of one stream in a 2 MiB page (2 KiB rows): one row block. KVarN
+/// sessions use the positions one record page holds instead
+/// (Engine::block_rows()).
 inline constexpr std::size_t kBlockRows = 1024;
 
 struct RowBlockCounts {
@@ -25,13 +27,14 @@ struct RowBlockCounts {
                                          std::size_t pages_per_block);
 
 /// Pages a session that maps `mapped_pages` must still reserve to write rows
-/// [0, rows) plus `margin_blocks` blocks, never past the context (with its
-/// `guard_rows` key-tile margin).
+/// [0, rows) plus `margin_blocks` blocks of `block_rows` rows, never past the
+/// context (with its `guard_rows` key-tile margin).
 [[nodiscard]] std::size_t PagesToReserve(std::size_t rows, std::size_t context,
                                          std::size_t guard_rows,
                                          std::size_t mapped_pages,
                                          std::size_t pages_per_block,
-                                         std::size_t margin_blocks);
+                                         std::size_t margin_blocks,
+                                         std::size_t block_rows = kBlockRows);
 
 /// Ledger capacity for `sessions` sessions at `context` tokens: the server
 /// admits a full-context request as MappedBlocks(context) blocks, which
@@ -39,7 +42,8 @@ struct RowBlockCounts {
 [[nodiscard]] std::size_t CapacityPages(std::size_t sessions,
                                         std::size_t pages_per_block,
                                         std::size_t context,
-                                        std::size_t guard_rows);
+                                        std::size_t guard_rows,
+                                        std::size_t block_rows = kBlockRows);
 
 struct DefaultContextInputs {
   std::uint32_t native_context{1048576};
@@ -53,7 +57,8 @@ struct DefaultContextInputs {
   std::uint64_t weight_bytes{0};
   std::size_t sessions{1};
   std::uint64_t fixed_session_bytes{0};
-  /// Growing state per token (32 KiB; 36 KiB with DSpark).
+  /// Growing state per token (32 KiB; 36 KiB with DSpark; KVarN: its record
+  /// pages plus the prefill workspace).
   std::uint64_t bytes_per_token{0};
   /// Zero: mem::HostFloorBytes of host_total.
   std::uint64_t floor_bytes{0};

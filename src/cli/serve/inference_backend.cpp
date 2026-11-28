@@ -3966,7 +3966,8 @@ bool InferenceBackend::load(
     return LoadInkling2(
         reader, model_path, error, requested_context, session_count,
         prefill_policy, scheduler_policy, speculative_config,
-        std::move(resolved_disk_cache_config), vision_model_path, cache_config);
+        std::move(resolved_disk_cache_config), vision_model_path, cache_config,
+        resolved_kv_cache_type);
   if (reader->GetMetadataString("general.architecture") == "deepseek4") {
     if (!vision_model_path.empty()) {
       SetError(error, "DeepSeek does not support --mmproj");
@@ -4575,7 +4576,16 @@ bool InferenceBackend::LoadInkling2(
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
     const TextSpeculativeConfig& speculative_config,
     TextDiskCacheConfig disk_cache_config, const std::string& vision_model_path,
-    TextRunnerCacheOptions cache_config) {
+    TextRunnerCacheOptions cache_config,
+    std::optional<cli::KvCacheType> kv_cache_type) {
+  // --kv-cache-type was resolved for inkling2_loop (fp16 by default; KVarN
+  // compresses the global visits, plan/inkling2/I5-DESIGN.md).
+  const auto kv = models::inkling2::ParseKvType(
+      cli::KvCacheTypeName(kv_cache_type.value_or(cli::KvCacheType::kFp16)));
+  if (!kv) {
+    SetError(error, "Inkling 2 Mini does not store this --kv-cache-type");
+    return false;
+  }
   // Options Inkling 2 Mini does not take are refused before its weights load.
   if (cache_config.kv_pool_bytes != 0) {
     SetError(error,
@@ -4629,7 +4639,7 @@ bool InferenceBackend::LoadInkling2(
   }
   if (max_context == 0) {
     const auto chosen = models::inkling2::PlanDefaultContext(
-        *reader, session_count, use_dspark);
+        *reader, session_count, use_dspark, *kv);
     max_context = std::min(chosen.context, native_context);
     Logger::Info("loader",
                  "event=inkling2_default_context context=" +
@@ -4678,6 +4688,7 @@ bool InferenceBackend::LoadInkling2(
             .reader = reader,
             .max_context = max_context,
             .sessions = session_count,
+            .kv_cache_type = *kv,
             .dspark_model_path = use_dspark
                                      ? speculative_config.draft_model_path
                                      : std::string{},

@@ -3,6 +3,12 @@
 //   inkling2_oracle --model GGUF --text FILE --n N --out dump.bin [--ids-out
 //   ids.bin]
 //                   [--ids ids.bin] [--ref refdump.bin] [--tap hidden.bin]
+//                   [--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
+//
+// With KVarN (plan/inkling2/I5-DESIGN.md §9) a prompt chunk reads the
+// earlier chunks' groups quantized and its own rows in FP16 (4,096-token
+// ubatches); --single feeds every token through the decode path, which reads
+// every complete group quantized, as generation does.
 //
 // Tokenizes the first N tokens of FILE (plain text, no special-token parsing)
 // or reads the ids from --ids, evaluates them through the engine and writes,
@@ -38,6 +44,7 @@ struct Args {
   std::string model, text, out, ids_out, ids_in, ref, tap;
   bool tokenize_only = false;
   bool single = false;  // feed one token per Forward call (the decode path)
+  gufo::models::inkling2::KvType kv = gufo::models::inkling2::KvType::kFp16;
   std::size_t n = 1024;
   std::uint32_t ctx = 0;
 };
@@ -81,7 +88,14 @@ int main(int argc, char** argv) {
     else if (k == "--ctx")
       a.ctx =
           static_cast<std::uint32_t>(std::strtoul(next().c_str(), nullptr, 10));
-    else {
+    else if (k == "--kv-cache-type") {
+      const auto kv = gufo::models::inkling2::ParseKvType(next());
+      if (!kv) {
+        std::fprintf(stderr, "unknown --kv-cache-type\n");
+        return 2;
+      }
+      a.kv = *kv;
+    } else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
     }
@@ -170,7 +184,7 @@ int main(int argc, char** argv) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::uint32_t ctx =
       a.ctx ? a.ctx : static_cast<std::uint32_t>(ids.size() + 16);
-  auto engine = gufo::models::inkling2::Engine::Create(reader, ctx, &err);
+  auto engine = gufo::models::inkling2::Engine::Create(reader, ctx, &err, a.kv);
   if (!engine) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;

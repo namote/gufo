@@ -44,6 +44,13 @@ struct FakeEngineOptions {
   /// The ledger and host sampler (a test host with plenty of memory when
   /// empty).
   mem::StatePagesOptions state{};
+  /// Storage of the global visits. KVarN: each global visit keeps a plane of
+  /// kKvarnPlaneRows rows (sink and tail ring, KvarnFp16Row) and records on a
+  /// demand-mapped region; a token reads an earlier position from the plane
+  /// or, once its group ended at or before the token (KvarnReadGroups), from
+  /// the group's record, and a group's record (a hash of its 128 plane rows)
+  /// is written when its last row is.
+  KvType kv = KvType::kFp16;
 };
 
 /// The page backend of a fake engine.
@@ -53,7 +60,8 @@ struct FakeEngineOptions {
     const FakeEngineOptions& options = {});
 
 /// Digest of everything a continuation of `s` reads: position, logits, every
-/// convolution word, global rows [0, position) and window rows
+/// convolution word, global rows [0, position) (KVarN: the records of every
+/// complete group and the plane rows valid at the position) and window rows
 /// [WindowFirstRow(position), position).
 [[nodiscard]] std::uint64_t ContinuationDigest(const Session& s);
 

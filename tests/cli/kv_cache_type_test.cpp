@@ -195,6 +195,27 @@ void TestPolicy() {
          "each KV type has its own fingerprint");
 }
 
+// Inkling 2 Mini: fp16 by default, KVarN k4v2, k4v4 and k6v6 for its global
+// visits on request (plan/inkling2/I5-DESIGN.md).
+void TestInkling2() {
+  Expect(gufo::cli::DefaultKvCacheType("inkling2_loop") == KvCacheType::kFp16,
+         "Inkling 2 Mini defaults to fp16");
+  bool accepted = false;
+  std::string error;
+  Expect(Resolve("inkling2_loop", std::nullopt, &accepted, &error) ==
+                 KvCacheType::kFp16 &&
+             accepted && error.empty(),
+         "Inkling 2 Mini resolves fp16 without the option");
+  for (const auto type : {KvCacheType::kFp16, KvCacheType::kKvarnK4V2,
+                          KvCacheType::kKvarnK4V4, KvCacheType::kKvarnK6V6}) {
+    accepted = false;
+    error.clear();
+    Expect(Resolve("inkling2_loop", type, &accepted, &error) == type &&
+               accepted && error.empty(),
+           "Inkling 2 Mini accepts fp16 and the three KVarN types");
+  }
+}
+
 }  // namespace
 
 // `--recurrent-state`: one spelling per storage, fp32 when absent, and only
@@ -269,6 +290,7 @@ int main() {
   TestDefaults();
   TestRefusals();
   TestPolicy();
+  TestInkling2();
   TestRecurrentState();
   std::cout << "KV cache type checks passed.\n";
 }

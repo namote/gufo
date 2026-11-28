@@ -253,7 +253,8 @@ private:
                     const TextSpeculativeConfig& speculative_config,
                     TextDiskCacheConfig disk_cache_config,
                     const std::string& vision_model_path,
-                    TextRunnerCacheOptions cache_config);
+                    TextRunnerCacheOptions cache_config,
+                    std::optional<cli::KvCacheType> kv_cache_type);
   /// Publishes `profiles` on the Flash-Next model between scheduler steps,
   /// then the /props summaries. Throws ProfileUpdateError.
   void ApplyAbliterationProfiles(

@@ -69,10 +69,21 @@ void Inkling2Slot::BeforeWrite(std::size_t first, std::size_t end) {
   while (synced > first && !synced_rows.compare_exchange_weak(synced, first))
     ;
   // Only the global visits' append rows can be borrowed; window rings are
-  // private state, copied whole at capture.
+  // private state, copied whole at capture. A KVarN pass writes the record
+  // rows of the groups it quantizes (kvarn_layout.hpp).
+  const auto records = KvarnWrittenRecords(
+      SessionStateAccess::KvarnTailOf(*session_),
+      static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(end));
   for (const auto& c : adapter_.layout_.components()) {
-    if (HasRows(c.descriptor.kind))
+    if (!HasRows(c.descriptor.kind))
+      continue;
+    if (IsKvarnRecords(c)) {
+      if (records.end_record > records.first_record)
+        guard_.BeforeOverwrite(c.descriptor.id, records.first_record,
+                               records.end_record);
+    } else {
       guard_.BeforeOverwrite(c.descriptor.id, first, end);
+    }
   }
 }
 
@@ -80,7 +91,7 @@ std::size_t Inkling2Slot::staged_bytes() const {
   const std::lock_guard lock(restore_mutex);
   std::size_t bytes = logits.capacity() * sizeof(float) +
                       expected.capacity() * sizeof(cache::ComponentPosition);
-  for (const auto& w : windows)
+  for (const auto& w : windows)  // window states and KVarN planes
     bytes += w.capacity();
   for (const auto& c : coverage)
     bytes += c.capacity() * sizeof(c.front());
@@ -118,7 +129,8 @@ Inkling2CacheAdapter::Inkling2CacheAdapter(std::shared_ptr<Engine> engine,
                                            cache::Identity identity,
                                            bool durable, std::size_t plan_step)
     : engine_(std::move(engine)),
-      layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter()),
+      layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter(),
+              engine_->kv_type()),
       identity_(std::move(identity)),
       durable_(durable),
       plan_step_(plan_step) {
@@ -231,6 +243,7 @@ void Inkling2CacheAdapter::CapturePrivateInto(const Inkling2Slot& slot,
         m.block = static_cast<std::uint32_t>(bv->block);
         m.logits_valid = 1U;
         m.ring_rows = layout_.ring_rows();
+        m.kv_type = static_cast<std::uint8_t>(layout_.kv_type());
         if (layout_.drafter()) {
           m.draft_first = bv->cp->draft_first;
           m.draft_valid = bv->cp->draft_valid;
@@ -241,6 +254,7 @@ void Inkling2CacheAdapter::CapturePrivateInto(const Inkling2Slot& slot,
         m.block = static_cast<std::uint32_t>(slot.block);
         m.logits_valid = SessionStateAccess::HasLogits(session) ? 1U : 0U;
         m.ring_rows = layout_.ring_rows();
+        m.kv_type = static_cast<std::uint8_t>(layout_.kv_type());
         if (layout_.drafter())
           SessionStateAccess::DraftOut(session, m);
       }
@@ -298,6 +312,17 @@ void Inkling2CacheAdapter::CapturePrivateInto(const Inkling2Slot& slot,
       if (c.global)
         throw std::invalid_argument("component is not private state");
       CaptureWindowInto(slot, c, offset, out);
+      break;
+    case Part::kKvarnPlane:
+      // KVarN sessions capture in-pass only at the end of a ubatch
+      // (Engine::CanCaptureInPass), where the session stands at the
+      // boundary.
+      if (bv != nullptr &&
+          bv->cp->position != SessionStateAccess::Position(session))
+        throw std::logic_error(
+            "inkling2: KVarN plane of an interior in-pass boundary");
+      SessionStateAccess::KvarnPlaneOut(session, c.visit, offset, out.size(),
+                                        out.data());
       break;
     default:
       throw std::invalid_argument("component is not private state");
@@ -374,13 +399,19 @@ cache::Completion Inkling2CacheAdapter::CopyRowsOut(const cache::Slot& slot,
   const Rows pos = s.boundary != nullptr
                        ? s.boundary->cp->position
                        : SessionStateAccess::Position(s.session());
-  if (first > end || end > pos || bytes.size() != (end - first) * kKvRowBytes)
+  const Rows rows = IsKvarnRecords(c) ? KvarnRecordRows(pos) : pos;
+  if (first > end || end > rows ||
+      bytes.size() != (end - first) * c.descriptor.row_bytes)
     throw std::invalid_argument("invalid Inkling 2 row capture");
   if (first == end)
     return Done();
   engine_->Synchronize();
-  SessionStateAccess::RowsOut(s.session(), c.visit, c.part == Part::kValue,
-                              first, end, bytes.data());
+  if (IsKvarnRecords(c))
+    SessionStateAccess::KvarnRecordsOut(s.session(), c.visit, first, end,
+                                        bytes.data());
+  else
+    SessionStateAccess::RowsOut(s.session(), c.visit, c.part == Part::kValue,
+                                first, end, bytes.data());
   return Done();
 }
 
@@ -393,7 +424,9 @@ std::span<const std::byte> Inkling2CacheAdapter::BorrowRowsView(
   if (!s.IsValid())
     throw std::logic_error("cannot borrow rows of an invalid Inkling 2 slot");
   const auto& c = layout_.Component(id);
-  if (!c.global || !HasRows(c.descriptor.kind))
+  // KVarN records are requantized in place after a rewind: always copied or
+  // retained.
+  if (!c.global || !HasRows(c.descriptor.kind) || IsKvarnRecords(c))
     return {};
   const Rows pos = s.boundary != nullptr
                        ? s.boundary->cp->position
@@ -419,14 +452,21 @@ cache::Adapter::RetainedRows Inkling2CacheAdapter::RetainRows(
   const Rows pos = s.boundary != nullptr
                        ? s.boundary->cp->position
                        : SessionStateAccess::Position(s.session());
-  if (end > pos)
+  const bool records = IsKvarnRecords(c);
+  if (end > (records ? KvarnRecordRows(pos) : pos))
     throw std::invalid_argument("retained Inkling 2 rows exceed the frontier");
   // Other streams read the page from now on: the rows must be written. One
-  // synchronization per capture, not per chunk.
-  if (end > s.synced_rows) {
+  // synchronization per capture, not per chunk. Record row r is complete
+  // once position 128 (r + 2) is.
+  const Rows written =
+      records ? (end + 1) * hip::kKvarnGroupTokens : static_cast<Rows>(end);
+  if (written > s.synced_rows) {
     engine_->Synchronize();
     s.synced_rows = pos;
   }
+  if (records)
+    return SessionStateAccess::KvarnRetainRecords(s.session(), c.visit, first,
+                                                  end);
   return SessionStateAccess::RetainRows(s.session(), c.visit,
                                         c.part == Part::kValue, first, end);
 }
@@ -497,11 +537,15 @@ cache::Completion Inkling2CacheAdapter::CopyRowsIn(
     }
     const auto [lo, hi] = StateLayout::RestoreRange(c.descriptor, valid);
     if (first > end || end > hi || (first < end && first < lo) ||
-        bytes.size() != (end - first) * kKvRowBytes)
+        bytes.size() != (end - first) * c.descriptor.row_bytes)
       throw std::invalid_argument("invalid Inkling 2 row restore");
     if (first < end) {
-      SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,
-                                 first, end, bytes.data());
+      if (IsKvarnRecords(c))
+        SessionStateAccess::KvarnRecordsIn(s.session(), c.visit, first, end,
+                                           bytes.data());
+      else
+        SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,
+                                   first, end, bytes.data());
       const std::lock_guard lock(s.restore_mutex);
       if (!s.failed)
         s.coverage[id.value - 1].emplace_back(first, end);
@@ -590,6 +634,17 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
         std::memcpy(w.data() + offset, bytes.data(), bytes.size());
         break;
       }
+      case Part::kKvarnPlane: {
+        // Staged whole as the window states; Validate writes the planes.
+        const std::lock_guard lock(s.restore_mutex);
+        if (s.failed)
+          throw std::logic_error("Inkling 2 restore failed");
+        auto& w = s.windows[id.value - 1];
+        if (w.empty())
+          w.assign(kKvarnPlaneStateBytes, std::byte{0});
+        std::memcpy(w.data() + offset, bytes.data(), bytes.size());
+        break;
+      }
       default:
         throw std::invalid_argument("component is not private state");
     }
@@ -633,6 +688,7 @@ bool Inkling2CacheAdapter::Validate(
   const std::size_t target = s.expected.front().valid_rows;
   if (s.meta.version != StateMeta::kVersion || s.meta.position != target ||
       s.meta.ring_rows != layout_.ring_rows() ||
+      s.meta.kv_type != static_cast<std::uint8_t>(layout_.kv_type()) ||
       s.meta.block > static_cast<std::uint32_t>(Block::kToolBody) ||
       s.meta.logits_valid > 1 || (s.meta.logits_valid == 0 && target != 0))
     return refuse();
@@ -652,6 +708,13 @@ bool Inkling2CacheAdapter::Validate(
   try {
     const Rows first = WindowFirstRow(target);
     for (const auto& c : layout_.components()) {
+      if (c.part == Part::kKvarnPlane) {
+        const auto& w = s.windows[c.descriptor.id.value - 1];
+        if (w.size() != kKvarnPlaneStateBytes)
+          return refuse();
+        SessionStateAccess::KvarnPlaneIn(s.session(), c.visit, w.data());
+        continue;
+      }
       if ((c.part != Part::kKey && c.part != Part::kValue) || c.global)
         continue;
       const auto& w = s.windows[c.descriptor.id.value - 1];
@@ -664,6 +727,11 @@ bool Inkling2CacheAdapter::Validate(
   } catch (...) {
     return refuse();
   }
+  // Records of every complete group, the sink and the tail since the last
+  // group end (KvarnRowsAt of a checkpoint without a lagging group).
+  SessionStateAccess::SetKvarnTail(
+      s.session(), IsKvarn(layout_.kv_type()) ? KvarnRestoredTailAt(target)
+                                              : KvarnResetTail());
   SessionStateAccess::SetFrontier(
       s.session(), target, s.meta.logits_valid ? s.logits.data() : nullptr,
       s.logits.size());

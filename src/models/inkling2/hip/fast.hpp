@@ -22,7 +22,11 @@ struct SlotEntry {
   void* v;
   float* conv;
   int cap;  // KV rows (position p lives in row p % cap)
-  int pad;
+  /// 1: a KVarN global visit. k and v are its FP16 planes, position p lives
+  /// in row KvarnFp16Row(p) (src/core/hip/kvarn_layout.hpp), and `rec` holds
+  /// its records (src/models/inkling2/kvarn_layout.hpp).
+  int plane;
+  void* rec;
 };
 
 enum Fmt : int { kFmtQ8 = 0, kFmtNvfp4 = 1 };
@@ -293,6 +297,9 @@ struct AttnArgs {
   int nrows = 0;   // attn_decode_rows: rows of the step (groups of NB per z)
 };
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb = 1);
+/// The split reduction of AttnDecode alone (the sink, the gate, the output):
+/// for partials another kernel wrote in its layout (hip/kvarn.hip).
+void AttnReduce(hipStream_t s, const AttnArgs& a, int nb = 1);
 /// KvPrep and the attention in one launch, then the split reduction, for rows
 /// of distinct sessions (no verification capture): the same arithmetic.
 void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,

@@ -10,6 +10,7 @@
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/models/inkling2/kvarn_layout.hpp"
 #include "src/models/inkling2/state_budget.hpp"
 
 namespace gufo::models::inkling2 {
@@ -25,6 +26,8 @@ struct Inkling2RunnerOptions {
   std::uint32_t max_context{0};
   /// --sessions: the state page ledger holds this many full contexts.
   std::size_t sessions{1};
+  /// --kv-cache-type: the storage of the global visits' K/V.
+  KvType kv_cache_type{KvType::kFp16};
   /// A DSpark drafter GGUF; empty without speculative decoding.
   std::string dspark_model_path;
   /// Proposals per DSpark cycle (--draft-tokens).
@@ -45,10 +48,12 @@ struct Inkling2RunnerOptions {
 
 /// The context to serve without --context (state_budget.hpp
 /// ChooseDefaultContext) for `sessions` sessions of `reader`'s model, with or
-/// without a DSpark drafter, on the current device and host.
+/// without a DSpark drafter, storing the global K/V as `kv`, on the current
+/// device and host.
 [[nodiscard]] DefaultContext PlanDefaultContext(const core::GgufReader& reader,
                                                 std::size_t sessions,
-                                                bool dspark);
+                                                bool dspark,
+                                                KvType kv = KvType::kFp16);
 
 /// Runner factory: loads the engine, the tokenizer and (optionally) the
 /// DSpark drafter and the vision encoder. Returns nullptr with `*error` set

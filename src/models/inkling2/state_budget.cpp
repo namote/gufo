@@ -19,18 +19,23 @@ RowBlockCounts RowBlocksOf(std::size_t capacity_pages,
 std::size_t PagesToReserve(std::size_t rows, std::size_t context,
                            std::size_t guard_rows, std::size_t mapped_pages,
                            std::size_t pages_per_block,
-                           std::size_t margin_blocks) {
-  const std::size_t most = (context + guard_rows + kBlockRows - 1) / kBlockRows;
+                           std::size_t margin_blocks, std::size_t block_rows) {
+  if (block_rows == 0)
+    return 0;
+  const std::size_t most = (context + guard_rows + block_rows - 1) / block_rows;
   const std::size_t blocks =
-      std::min((rows + kBlockRows - 1) / kBlockRows + margin_blocks, most);
+      std::min((rows + block_rows - 1) / block_rows + margin_blocks, most);
   const std::size_t pages = blocks * pages_per_block;
   return pages > mapped_pages ? pages - mapped_pages : 0;
 }
 
 std::size_t CapacityPages(std::size_t sessions, std::size_t pages_per_block,
-                          std::size_t context, std::size_t guard_rows) {
+                          std::size_t context, std::size_t guard_rows,
+                          std::size_t block_rows) {
+  if (block_rows == 0)
+    return 0;
   return sessions * pages_per_block *
-         ((context + guard_rows + kBlockRows - 1) / kBlockRows);
+         ((context + guard_rows + block_rows - 1) / block_rows);
 }
 
 DefaultContext ChooseDefaultContext(const DefaultContextInputs& in) {

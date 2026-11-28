@@ -31,6 +31,7 @@ class StatePages;
 
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dspark.hpp"
+#include "src/models/inkling2/kvarn_layout.hpp"
 #include "src/models/inkling2/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -119,8 +120,11 @@ public:
   /// Before the model writes rows [first, end): backs rows [0, end) (plus a key
   /// tile) of every growing K/V region and makes the pages of the written rows
   /// private where a checkpoint shares them. Throws when that fails.
+  /// KVarN sessions: also checks the pass against the tail (PlanKvarnWrites;
+  /// `prefill` for a prompt chunk, else decode or verification rows), backs
+  /// and makes private the record rows it quantizes, and moves the tail.
   /// (session_rows.cpp, as the rest of the row state below.)
-  void BackRows(std::size_t first, std::size_t end);
+  void BackRows(std::size_t first, std::size_t end, bool prefill);
   /// Backs rows [0, end) without touching shared pages.
   void EnsureRows(std::size_t end);
   /// Before a restore of rows [0, rows): stages every growing region's page
@@ -136,6 +140,11 @@ public:
   [[nodiscard]] std::size_t mapped_pages() const;
   /// The declared state, allocated by the core (null before NewSession).
   [[nodiscard]] mem::SessionState* state() const { return state_.get(); }
+  /// Storage of the global visits' K/V (the engine's).
+  [[nodiscard]] KvType kv_type() const { return kv_; }
+  /// The KVarN tail of the global visits (every visit writes the same
+  /// positions); the reset tail for fp16.
+  [[nodiscard]] const hip::KvarnTail& kvarn_tail() const { return kvarn_tail_; }
   /// Rows backed past a frontier: one prefill key tile.
   static constexpr std::size_t kKvMarginRows = 64;
 
@@ -163,6 +172,9 @@ private:
     float* conv = nullptr;  // [6656][3]
     bool global = false;
     std::size_t rows = 0;  // global: max_context; SWA: ring size
+    /// KVarN global visit: k and v are the FP16 planes (kKvarnPlaneRows
+    /// rows, KvarnFp16Row), `rec` the record region (kvarn_layout.hpp).
+    void* rec = nullptr;
   };
   std::array<Slot, 48> slots_{};
   void* tbl_ = nullptr;  // device table of the 48 slots (fast::SlotEntry[48])
@@ -171,17 +183,24 @@ private:
   /// Regions of the global-attention K and V rows, backed as rows are written.
   std::vector<std::shared_ptr<mem::Region>> regions_;
   /// The same regions by stream: [visit * 2 + value], visits 48..50 the
-  /// drafter's layers; null for a window ring.
+  /// drafter's layers; null for a window ring. A KVarN visit's record region
+  /// is at [visit * 2] ([visit * 2 + 1] null).
   std::array<std::shared_ptr<mem::Region>, 2 * (48 + 3)> stream_regions_{};
+  KvType kv_ = KvType::kFp16;
+  KvarnFormat kvarn_{};
+  hip::KvarnTail kvarn_tail_ = KvarnResetTail();
+  /// The record regions (also in regions_), backed in sub-rows.
+  std::vector<std::shared_ptr<mem::Region>> kvarn_regions_;
 };
 
 class Engine {
 public:
   /// Binds and uploads the weights of `reader` (must stay alive as long as the
   /// Engine).
+  /// `kv`: the storage of the global visits' K/V (--kv-cache-type).
   [[nodiscard]] static std::unique_ptr<Engine> Create(
       std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
-      std::string* error);
+      std::string* error, KvType kv = KvType::kFp16);
   ~Engine();
 
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
@@ -196,11 +215,17 @@ public:
     return pages_;
   }
   [[nodiscard]] bool demand_mapped() const;
-  /// Growing (kContext) regions of one session, which is also the pages one
-  /// 1,024-row block of every stream takes, and the pages of one session at
-  /// its full context.
+  /// Growing (kContext) regions of one session, and the pages of one session
+  /// at its full context.
   [[nodiscard]] std::size_t context_regions() const;
   [[nodiscard]] std::size_t context_pages() const;
+  /// One row block of admission: block_rows() positions of every growing
+  /// stream take at most pages_per_block() pages (1,024 rows and one page
+  /// per region for fp16; KVarN: the positions one record page holds).
+  [[nodiscard]] std::size_t block_rows() const;
+  [[nodiscard]] std::size_t pages_per_block() const;
+  [[nodiscard]] KvType kv_type() const { return kv_; }
+  [[nodiscard]] const KvarnFormat& kvarn_format() const { return kvarn_; }
   /// Tokens of one prefill pass. A pass costs about 115 ms however few tokens
   /// it carries (every routed expert is dequantised once per visit), so wider
   /// passes are faster per token; the activations and every session's window
@@ -397,6 +422,8 @@ private:
     mem::StateDeclaration state{Session::kKvMarginRows};
     std::array<mem::StateBufferId, 48> k{}, v{}, conv{};
     mem::StateBufferId table{};
+    /// KVarN global visits: k and v are the planes, rec the records.
+    std::array<mem::StateBufferId, 48> rec{};
     std::array<mem::StateBufferId, 3> dk{}, dv{};  // with a drafter
     mem::StateBufferId df{};
     mem::StateBufferId logits{};
@@ -412,6 +439,8 @@ private:
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
+  KvType kv_ = KvType::kFp16;
+  KvarnFormat kvarn_{};
   std::shared_ptr<mem::StatePages> pages_;
   Tap tap_;
   std::mutex mutex_;

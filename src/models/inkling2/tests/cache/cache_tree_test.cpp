@@ -20,6 +20,10 @@
 //       the old 27.5k-token cap keeps its pages, a restore into another slot
 //       maps them, writes after it stay apart, and whole allocation still
 //       works;
+//   (i) KVarN global visits (plan/inkling2/I5-DESIGN.md): the cases above
+//       that do not count FP16 pages run again with kvarn-k4v2 records on
+//       demand-mapped pages and FP16 planes, and an fp16 and a KVarN server
+//       on one disk directory never reuse each other's checkpoints;
 // and prints the checkpoint sizes of the real model (I4-AUDIT.md).
 #include <algorithm>
 #include <chrono>
@@ -59,11 +63,20 @@ int g_failed = 0;
     }                                                                      \
   } while (0)
 
-const cache::Identity kInklingIdentity = [] {
+/// The KV storage of the engines MakeEngine creates (main runs the suite for
+/// fp16 and kvarn-k4v2).
+ink::KvType g_kv = ink::KvType::kFp16;
+
+/// The identity lines runner.cpp's BuildIdentity writes for the KV storage.
+cache::Identity InklingIdentity(ink::KvType kv) {
   const std::string text = "schema=inkling2-component-cache-v1\nstate_abi=" +
-                           std::string(ink::kStateAbi) + "\nartifact_id=test\n";
+                           ink::Inkling2StateAbi(kv) + "\nartifact_id=test\n" +
+                           ink::Inkling2KvIdentity(kv) + "\n";
   return cache::Identity(text.begin(), text.end());
-}();
+}
+cache::Identity InklingIdentity() {
+  return InklingIdentity(g_kv);
+}
 // Another model's checkpoints in the same directory (Flash-Next's schema).
 const cache::Identity kFlashNextIdentity = [] {
   const std::string text =
@@ -97,8 +110,8 @@ public:
   mutable std::size_t through_calls{};
 
   TextRunnerDescriptor Descriptor() const override {
-    auto d =
-        ink::Inkling2Descriptor(engine_->max_context(), false, 8, identity_);
+    auto d = ink::Inkling2Descriptor(engine_->max_context(), false, 8,
+                                     identity_, engine_->kv_type());
     d.capabilities.in_pass_checkpoint = in_pass_;
     return d;
   }
@@ -252,11 +265,22 @@ struct NoGuard final : cache::MutationGuard {
 };
 
 std::shared_ptr<ink::Engine> MakeEngine(bool demand = true,
-                                        std::uint32_t max_context = 4096) {
+                                        std::uint32_t max_context = 4096,
+                                        ink::KvType kv = g_kv) {
   return ink::testing::CreateFakeEngine({.max_context = max_context,
                                          .ubatch = 512,
                                          .vocab = 512,
-                                         .demand = demand});
+                                         .demand = demand,
+                                         .kv = kv});
+}
+
+/// The frontier of component `id` in `positions`.
+cache::Rows RowsOf(std::span<const cache::ComponentPosition> positions,
+                   cache::ComponentId id) {
+  for (const auto& p : positions)
+    if (p.id == id)
+      return p.valid_rows;
+  throw std::logic_error("no position for the component");
 }
 
 /// No write or read reached a remapped address before its barrier, and the
@@ -324,7 +348,7 @@ struct Cold {
 };
 Cold RunCold(const std::shared_ptr<ink::Engine>& engine,
              const std::vector<TextRunnerToken>& prompt, std::size_t n = 6) {
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity, false);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity(), false);
   TextRunnerPool pool(runner, 1);
   auto request =
       pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, false);
@@ -362,7 +386,7 @@ void CheckpointRestoresRingsAndRows(bool in_pass) {
       Join({prompt.begin(), prompt.begin() + kStable}, Tokens(300, 50000));
   const auto cold = RunCold(engine, branch);
   {
-    auto runner = std::make_shared<Runner>(engine, kInklingIdentity, in_pass);
+    auto runner = std::make_shared<Runner>(engine, InklingIdentity(), in_pass);
     TextRunnerPool pool(runner, 1, Disk(temp));
     auto request =
         pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, kStable);
@@ -377,7 +401,7 @@ void CheckpointRestoresRingsAndRows(bool in_pass) {
     CHECK(WaitWritten(pool));
   }
   // After a restart the boundary restores from disk; the tail differs.
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity, in_pass);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity(), in_pass);
   TextRunnerPool pool(runner, 1, Disk(temp));
   auto request =
       pool.Acquire(branch, sampling::SamplingConfig{}, {}, {}, true, kStable);
@@ -416,9 +440,9 @@ bool RestoreInPieces(ink::Inkling2CacheAdapter& adapter, cache::Slot& from,
                      cache::Slot& to, FakeStream& stream) {
   const auto positions = adapter.Positions(from);
   adapter.BeginRestore(to, positions);
-  const auto pos = positions.front().valid_rows;
   for (const auto& c : adapter.layout().components()) {
     const auto& d = c.descriptor;
+    const auto pos = RowsOf(positions, d.id);
     if (d.kind == cache::ComponentKind::kPrivateState) {
       std::vector<std::byte> bytes(d.state_bytes);
       (void)adapter.CapturePrivate(from, d.id, bytes, stream).Wait();
@@ -456,7 +480,7 @@ bool RestoreInPieces(ink::Inkling2CacheAdapter& adapter, cache::Slot& from,
 
 void WindowStatesPadAndAlign() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, kInklingIdentity, false,
+  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
                                     engine->ubatch());
   NoGuard guard;
   FakeStream stream(false);
@@ -532,7 +556,7 @@ void WindowStatesPadAndAlign() {
 void LiveFrontierContinuesInPlace() {
   auto engine = MakeEngine();
   const auto prompt = Tokens(1300, 200);
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 2);
   std::vector<TextRunnerToken> frontier;
   {
@@ -567,7 +591,7 @@ void FullPersistenceQueueSupersedes() {
   std::optional<cache::PersistenceQueueStats> stats;
   std::vector<std::vector<TextRunnerToken>> prompts;
   {
-    auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+    auto runner = std::make_shared<Runner>(engine, InklingIdentity());
     TextRunnerPool pool(runner, 2, Disk(temp));
     {
       auto held =
@@ -587,7 +611,7 @@ void FullPersistenceQueueSupersedes() {
     CHECK(WaitWritten(pool));
   }
   // After a restart, the newest boundary is on disk.
-  auto restarted = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto restarted = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool reopened(restarted, 1, Disk(temp));
   CHECK(reopened.CachedPrefixTokens(prompts.back(), nullptr) ==
         prompts.back().size());
@@ -607,7 +631,7 @@ void BranchPointIsLearnedAndShared() {
   const auto b = Join(shared, Tokens(800, 70000));
   const auto c = Join(shared, Tokens(600, 80000));
   const auto cold = RunCold(engine, c);
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 2, Disk(temp));
   {
     auto request = pool.Acquire(a, sampling::SamplingConfig{}, {}, {}, true);
@@ -668,7 +692,7 @@ struct DroppingChat {
 void EditedReplyRewindsToItsBoundary() {
   auto engine = MakeEngine();
   const TemporaryDirectory temp("gufo-inkling2-cache-d");
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 2, Disk(temp, 4096));
   DroppingChat chat;
   chat.Turn(1300);  // past the first 1,024 rows: full windows
@@ -714,7 +738,7 @@ void EditedReplyRewindsToItsBoundary() {
 void DeepRewindKeepsPages() {
   auto engine = MakeEngine(true, 32768);
   const TemporaryDirectory temp("gufo-inkling2-cache-h1");
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 1, Disk(temp, 4096));
   DroppingChat chat;
   chat.Turn(30000);
@@ -744,9 +768,15 @@ void DeepRewindKeepsPages() {
     CHECK(metrics && metrics->reuse == (turn == 1 ? "disk" : "rewind"));
     if (turn == 2) {
       // Every complete page stays in place; only the page each of the 16
-      // streams' boundary lies in is copied.
-      CHECK(after.kept - before.kept >= 16 * (previous / 1024));
-      CHECK(after.swaps - before.swaps <= 16);
+      // streams' boundary lies in is copied (KVarN: each record region's
+      // page of the last complete group, when it is not full).
+      const std::size_t regions = engine->context_regions();
+      const std::size_t complete =
+          ink::IsKvarn(g_kv) ? ink::KvarnRecordRows(previous) /
+                                   engine->kvarn_format().groups_per_page
+                             : previous / 1024;
+      CHECK(after.kept - before.kept >= regions * complete);
+      CHECK(after.swaps - before.swaps <= regions);
       std::printf(
           "(h) rewind point at %zu tokens: %llu pages kept in place, "
           "%llu copied\n",
@@ -764,7 +794,7 @@ void DeepRewindKeepsPages() {
 /// writes of both sessions afterwards leave each other's rows alone.
 void RewindPointOfAnotherSlot() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, kInklingIdentity, false,
+  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
                                     engine->ubatch());
   NoGuard guard;
   auto a = adapter.CreateSlot(guard);
@@ -792,14 +822,20 @@ void RewindPointOfAnotherSlot() {
       continue;
     }
     CHECK(adapter.RetainsRows(d.id));
-    for (cache::Rows f = 0; f + 256 <= 2600; f += 256) {
-      auto r = adapter.RetainRows(*a, d.id, f, f + 256);
-      CHECK(r.owner != nullptr && r.bytes == 256 * d.row_bytes);
-      pieces.push_back({d.id, f, f + 256, std::move(r.owner), {}});
+    const cache::Rows rows = RowsOf(positions, d.id);
+    const cache::Rows chunk = d.rows_per_chunk;
+    cache::Rows f = 0;
+    for (; f + chunk <= rows; f += chunk) {
+      auto r = adapter.RetainRows(*a, d.id, f, f + chunk);
+      CHECK(r.owner != nullptr && r.bytes == chunk * d.row_bytes);
+      pieces.push_back({d.id, f, f + chunk, std::move(r.owner), {}});
     }
-    Piece tail{d.id, 2560, 2600, {}, std::vector<std::byte>(40 * d.row_bytes)};
-    (void)adapter.CopyRowsOut(*a, d.id, 2560, 2600, tail.host, stream).Wait();
-    pieces.push_back(std::move(tail));
+    if (f < rows) {
+      Piece tail{
+          d.id, f, rows, {}, std::vector<std::byte>((rows - f) * d.row_bytes)};
+      (void)adapter.CopyRowsOut(*a, d.id, f, rows, tail.host, stream).Wait();
+      pieces.push_back(std::move(tail));
+    }
   }
   const auto digest_a = ink::testing::ContinuationDigest(sa);
   const auto before = engine->state_pages()->counts();
@@ -822,9 +858,16 @@ void RewindPointOfAnotherSlot() {
   auto& sb = adapter.GetSession(*b);
   CHECK(ink::testing::ContinuationDigest(sb) == digest_a);
   const auto after = engine->state_pages()->counts();
-  // Pages 0 and 1 of each stream are a's, mapped; page 2 is a private copy.
-  CHECK(after.swaps - before.swaps == 16 * 3);
-  CHECK(after.live_pages - before.live_pages == 16);
+  if (ink::IsKvarn(g_kv)) {
+    // 2,600 tokens: 19 records, one full page per region, mapped.
+    CHECK(ink::KvarnRecordRows(2600) == 19);
+    CHECK(after.swaps - before.swaps == engine->context_regions());
+    CHECK(after.live_pages == before.live_pages);
+  } else {
+    // Pages 0 and 1 of each stream are a's, mapped; page 2 is a private copy.
+    CHECK(after.swaps - before.swaps == 16 * 3);
+    CHECK(after.live_pages - before.live_pages == 16);
+  }
   // Both continue differently; each keeps its own continuation.
   const std::vector<std::int32_t> ta(600, 11), tb(600, 12);
   engine->Forward(sa, ta);
@@ -854,7 +897,7 @@ void WholeStateRewinds() {
   auto engine = MakeEngine(false);
   CHECK(!engine->demand_mapped());
   const TemporaryDirectory temp("gufo-inkling2-cache-h");
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 1, Disk(temp, 4096));
   DroppingChat chat;
   chat.Turn(1300);
@@ -889,7 +932,7 @@ void IdleWriteBackResumesAfterRestart() {
   const auto prompt = Tokens(1500, 300);
   std::vector<TextRunnerToken> frontier;
   {
-    auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+    auto runner = std::make_shared<Runner>(engine, InklingIdentity());
     TextRunnerPool pool(runner, 2, Disk(temp));
     auto request =
         pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true);
@@ -906,7 +949,7 @@ void IdleWriteBackResumesAfterRestart() {
   // The frontier the model generated (decode rows past the prompt) restores.
   const auto next = Join(frontier, Tokens(50, 90000));
   const auto cold = RunCold(engine, next);
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 2, Disk(temp));
   auto request = pool.Acquire(next, sampling::SamplingConfig{}, {}, {}, true);
   CHECK(request.cache_disk_hit());
@@ -920,7 +963,7 @@ void IdleWriteBackResumesAfterRestart() {
 void IdleRewindIsReleased() {
   auto engine = MakeEngine();
   const TemporaryDirectory temp("gufo-inkling2-cache-e2");
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   // A small disk step: every stable boundary is published (covered).
   TextRunnerPool pool(runner, 2, Disk(temp, 64));
   DroppingChat chat;
@@ -966,7 +1009,7 @@ void DiskRoundTripAndIdentity() {
   const auto next = Join(prompt, Tokens(100, 40000));
   const auto cold = RunCold(engine, next);
   {
-    auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+    auto runner = std::make_shared<Runner>(engine, InklingIdentity());
     TextRunnerPool pool(runner, 1, Disk(temp));
     auto request =
         pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true);
@@ -986,18 +1029,20 @@ void DiskRoundTripAndIdentity() {
     CHECK(request.cached_prompt_tokens() == 0 && !request.cache_hit());
     request.Invalidate();
   }
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 1, Disk(temp));
   auto request = pool.Acquire(next, sampling::SamplingConfig{}, {}, {}, true);
   CHECK(request.cache_disk_hit());
   CHECK(request.cached_prompt_tokens() == kBoundary);
   // The payload is every private state (80 window states included) plus the
-  // 16 global streams' rows.
+  // 16 global streams' rows (KVarN: the 8 visits' records).
   const auto& layout = runner->adapter->layout();
+  const auto boundary_positions = layout.Positions(kBoundary);
   std::size_t rows = 0;
   for (const auto& c : layout.components())
     if (c.descriptor.kind == cache::ComponentKind::kAppendRows)
-      rows += kBoundary * c.descriptor.row_bytes;
+      rows +=
+          RowsOf(boundary_positions, c.descriptor.id) * c.descriptor.row_bytes;
   const auto expected = layout.PrivateBytes() + rows;
   std::printf(
       "(f) disk restore of %zu tokens: %zu bytes (private %zu + rows "
@@ -1013,7 +1058,7 @@ void DiskRoundTripAndIdentity() {
 
 void RefusedRestoresKeepNoStagedState() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, kInklingIdentity, false,
+  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
                                     engine->ubatch());
   NoGuard guard;
   FakeStream stream(false);
@@ -1100,7 +1145,7 @@ void RefusedRestoresKeepNoStagedState() {
       }
       (void)adapter.LoadPrivate(*target, c.descriptor.id, bytes, stream).Wait();
     } else {
-      const auto pos = positions.front().valid_rows;
+      const auto pos = RowsOf(positions, c.descriptor.id);
       std::vector<std::byte> bytes(pos * c.descriptor.row_bytes);
       (void)adapter.CopyRowsOut(*source, c.descriptor.id, 0, pos, bytes, stream)
           .Wait();
@@ -1126,7 +1171,7 @@ void CorruptCheckpointFallsBackToColdPrefill() {
   const auto next = Join(prompt, Tokens(40, 30000));
   const auto cold = RunCold(engine, next);
   {
-    auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+    auto runner = std::make_shared<Runner>(engine, InklingIdentity());
     TextRunnerPool pool(runner, 1, Disk(temp));
     auto request =
         pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true);
@@ -1151,7 +1196,7 @@ void CorruptCheckpointFallsBackToColdPrefill() {
     ++corrupted;
   }
   CHECK(corrupted > 0);
-  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  auto runner = std::make_shared<Runner>(engine, InklingIdentity());
   TextRunnerPool pool(runner, 1, Disk(temp));
   auto request = pool.Acquire(next, sampling::SamplingConfig{}, {}, {}, true);
   CHECK(!request.cache_hit());
@@ -1195,15 +1240,131 @@ void PrintCheckpointSizes() {
       CHECK(row_bytes == 32768);
     }
   }
+  // KVarN: 8 record streams of one group per row and 8 planes of 1.5 MiB.
+  for (const auto kv : {ink::KvType::kKvarnK4V2, ink::KvType::kKvarnK4V4,
+                        ink::KvType::kKvarnK6V6}) {
+    const ink::StateLayout layout(config, 1024 + 4096, false, kv);
+    std::size_t records = 0, planes = 0, group_bytes = 0;
+    for (const auto& c : layout.components()) {
+      if (c.part == ink::Part::kKvarnRecords) {
+        ++records;
+        group_bytes += c.descriptor.row_bytes;
+        CHECK(c.descriptor.rows_per_chunk == 1);
+      } else if (c.part == ink::Part::kKvarnPlane) {
+        ++planes;
+        CHECK(c.descriptor.state_bytes == ink::kKvarnPlaneStateBytes);
+      }
+    }
+    CHECK(records == 8 && planes == 8);
+    CHECK(group_bytes == 8 * ink::KvarnFormatOf(kv).group_bytes);
+    CHECK(layout.PrivateBytes() == 172406312 + 8 * ink::kKvarnPlaneStateBytes);
+    std::printf(
+        "sizes %s: private = %zu bytes, %zu record streams = %zu bytes per "
+        "128 tokens (%zu per 1,024 tokens)\n",
+        std::string(ink::KvTypeName(kv)).c_str(), layout.PrivateBytes(),
+        records, group_bytes, group_bytes * 8);
+  }
+}
+
+// ---- (i) KVarN -------------------------------------------------------------
+
+/// An fp16 server and a KVarN server on the same directory: neither restores
+/// the other's checkpoints (identity and component layout carry the type).
+void KvTypesNeverMix() {
+  const auto prompt = Tokens(1500, 300);
+  const auto next = Join(prompt, Tokens(100, 30000));
+  for (const auto writer : {ink::KvType::kFp16, ink::KvType::kKvarnK4V2}) {
+    const auto reader = writer == ink::KvType::kFp16 ? ink::KvType::kKvarnK4V2
+                                                     : ink::KvType::kFp16;
+    const TemporaryDirectory temp("gufo-inkling2-cache-i");
+    {
+      auto engine = MakeEngine(true, 4096, writer);
+      auto runner =
+          std::make_shared<Runner>(engine, InklingIdentity(writer), false);
+      TextRunnerPool pool(runner, 1, Disk(temp));
+      auto request =
+          pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true);
+      Prefill(request);
+      (void)request.Commit();
+      CHECK(WaitWritten(pool));
+      CHECK(pool.CachedPrefixTokens(next, nullptr) == prompt.size());
+    }
+    auto engine = MakeEngine(true, 4096, reader);
+    auto runner =
+        std::make_shared<Runner>(engine, InklingIdentity(reader), false);
+    TextRunnerPool pool(runner, 1, Disk(temp));
+    CHECK(pool.CachedPrefixTokens(next, nullptr) == 0);
+    auto request = pool.Acquire(next, sampling::SamplingConfig{}, {}, {}, true);
+    CHECK(request.cached_prompt_tokens() == 0 && !request.cache_hit());
+    request.Invalidate();
+  }
+  // Identical identity bytes with another layout still refuse: the
+  // component layout version and the checkpoint metadata name the type.
+  auto fp16 = MakeEngine(true, 4096, ink::KvType::kFp16);
+  auto kvarn = MakeEngine(true, 4096, ink::KvType::kKvarnK4V2);
+  ink::Inkling2CacheAdapter a(fp16, InklingIdentity(ink::KvType::kFp16), false,
+                              fp16->ubatch());
+  ink::Inkling2CacheAdapter b(kvarn, InklingIdentity(ink::KvType::kFp16), false,
+                              kvarn->ubatch());
+  CHECK(a.Components().size() == b.Components().size());
+  bool versions_differ = false, rows_differ = false;
+  for (std::size_t i = 0; i < b.Components().size(); ++i) {
+    versions_differ |= b.Components()[i].layout_version != 1;
+    rows_differ |= b.Components()[i].row_bytes != a.Components()[i].row_bytes;
+  }
+  CHECK(versions_differ && rows_differ);
+  std::puts("(i) fp16 and KVarN checkpoints never mix");
+}
+
+/// KVarN tails across a rewind into a reopened group, group ends exactly at a
+/// pass end, and restores at a group end: restore + tail equals one pass.
+void KvarnTailsAtGroupEnds() {
+  auto engine = MakeEngine();
+  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
+                                    engine->ubatch());
+  NoGuard guard;
+  FakeStream stream(false);
+  // Past one record page of every type (1,280 to 2,432 positions).
+  for (const std::size_t pos : {127U, 128U, 255U, 256U, 640U, 1000U, 1280U,
+                                1792U, 2048U, 2432U, 2433U, 2600U, 3500U}) {
+    auto slot = adapter.CreateSlot(guard);
+    auto copy = adapter.CreateSlot(guard);
+    auto& session = adapter.GetSession(*slot);
+    std::vector<std::int32_t> ids(pos);
+    std::iota(ids.begin(), ids.end(), 17);
+    // Prompt chunks that end on group ends, then single decode steps.
+    const std::size_t split = pos > 300 ? 256 : pos / 2;
+    engine->Forward(session, std::span(ids).first(split));
+    for (std::size_t i = split; i < pos; ++i)
+      engine->Decode(session, ids[i]);
+    const auto tail = ink::SessionStateAccess::KvarnTailOf(session);
+    CHECK(tail.flushed_end == std::max<std::size_t>(128, pos / 128 * 128));
+    CHECK(tail.written_end == pos);
+    CHECK(RestoreInPieces(adapter, *slot, *copy, stream));
+    auto& restored = adapter.GetSession(*copy);
+    CHECK(ink::testing::ContinuationDigest(restored) ==
+          ink::testing::ContinuationDigest(session));
+    const auto restored_tail = ink::SessionStateAccess::KvarnTailOf(restored);
+    CHECK(restored_tail.flushed_end == tail.flushed_end);
+    const std::vector<std::int32_t> more(300, 77);
+    engine->Forward(restored, more);
+    engine->Forward(session, more);
+    CHECK(ink::testing::ContinuationDigest(restored) ==
+          ink::testing::ContinuationDigest(session));
+  }
+  ExpectCleanPages(*engine);
+  std::puts("(i) KVarN tails at group ends restore exactly");
 }
 
 }  // namespace
 
-int main() {
-  PrintCheckpointSizes();
+/// The cases that hold for any KV storage.
+void CommonCases(bool fp16) {
   WindowStatesPadAndAlign();
   RefusedRestoresKeepNoStagedState();
-  CheckpointRestoresRingsAndRows(true);
+  // KVarN captures in-pass only at ubatch ends (D-I5-3).
+  if (fp16)
+    CheckpointRestoresRingsAndRows(true);
   CheckpointRestoresRingsAndRows(false);
   LiveFrontierContinuesInPlace();
   FullPersistenceQueueSupersedes();
@@ -1216,6 +1377,27 @@ int main() {
   RewindPointOfAnotherSlot();
   WholeStateRewinds();
   DeepRewindKeepsPages();
+}
+
+int main() {
+  PrintCheckpointSizes();
+  CommonCases(true);
+  g_kv = ink::KvType::kKvarnK4V2;
+  std::puts("-- kvarn-k4v2 --");
+  CommonCases(false);
+  KvarnTailsAtGroupEnds();
+  // k4v4 and k6v6 hold fewer groups per page: restores across pages.
+  for (const auto kv : {ink::KvType::kKvarnK4V4, ink::KvType::kKvarnK6V6}) {
+    g_kv = kv;
+    std::printf("-- %s --\n", std::string(ink::KvTypeName(kv)).c_str());
+    KvarnTailsAtGroupEnds();
+    CheckpointRestoresRingsAndRows(false);
+    DiskRoundTripAndIdentity();
+    EditedReplyRewindsToItsBoundary();
+    DeepRewindKeepsPages();
+  }
+  g_kv = ink::KvType::kFp16;
+  KvTypesNeverMix();
   std::puts(g_failed == 0 ? "inkling2 cache tree test: OK"
                           : "inkling2 cache tree test: FAILED");
   return g_failed == 0 ? 0 : 1;

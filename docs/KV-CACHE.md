@@ -770,6 +770,31 @@ after such a remap the next model launch waits for the device and flushes its
 address translations first (`state_settles`). A page a checkpoint alone keeps
 is freed on the model thread once its last checkpoint drops.
 
+**KVarN (`--kv-cache-type kvarn-k4v2|kvarn-k4v4|kvarn-k6v6`).** The 8
+global visits can store their K/V as KVarN records
+([plan/inkling2/I5-DESIGN.md](../plan/inkling2/I5-DESIGN.md)); the default is
+fp16. The format and quantizer are the shared ones: a record holds one
+128-position group of a KV-head pair (256 channels, rotated by the
+normalised Hadamard), group 0 (the sink) and the tail since the last group
+end stay FP16 in a per-visit plane of 384 rows (sink and a 256-position
+ring), and a query reads every group that ended at or before it. A group is
+quantized as soon as its last row is written, so a checkpoint never has a
+lagging group. Records are demand-mapped like the FP16 rows: each 2 MiB page
+holds whole groups (19, 14 or 10 for k4v2, k4v4, k6v6, i.e. 2,432, 1,792 or
+1,280 positions), so the global K/V take 6,899, 9,363 or 13,108 bytes per token
+instead of 32,768, plus 12 MiB of planes per session. A row block for
+admission is one page of every record region. A checkpoint holds each
+visit's records (one group per row and chunk, retained in place) and its
+plane's valid rows (1.5 MiB private state per visit, 12 MiB in all), so the
+private part is 185.0 MB and the rows 6,720 to 12,864 bytes per token; the
+KV type is in the identity (`kv_dtype=kvarn-...`), the state ABI and the
+component layout version, so fp16 and KVarN checkpoints never mix. A prompt
+chunk reads the earlier chunks' groups dequantized from a transient FP16
+workspace of 4 KiB per position of its prefix, one per engine (D-I5-4);
+in-pass checkpoints inside a pass are not taken with KVarN (the pass ends at
+the boundary instead, D-I5-3). The CPU tests `inkling2_kvarn_test` and the
+KVarN half of `inkling2_cache_tree_test` cover the layout and the cache.
+
 **Window rings as private state (decision D2).** Upstream Gufo has a
 window-row component kind that stores rings as 256-row chunks. This cache
 does not, so each ring is a whole private state. Checkpoints the disk step

@@ -52,6 +52,7 @@ if (ENGINE_ENABLE_HIP)
     hip/fast.hip
     hip/fast_bf16.hip
     hip/dspark.hip
+    hip/kvarn.hip
     vision/vision_encoder.hip
     ${PROJECT_SOURCE_DIR}/src/ext/session_state_hip.cpp)
   target_compile_options(gufo_inkling2_hip PRIVATE
@@ -91,6 +92,13 @@ if (BUILD_TESTING)
   # Decode-path plan, BF16 tile plan and DSpark layout checks (host-only).
   add_executable(inkling2_plan_test tests/plan_test.cpp)
   target_link_libraries(inkling2_plan_test PRIVATE gufo_inkling2)
+
+  # KVarN geometry, passes, plane rows, layout, option names and encode /
+  # decode against the CPU oracle (plan/inkling2/I5-DESIGN.md §7).
+  add_executable(inkling2_kvarn_test tests/kvarn_test.cpp)
+  target_link_libraries(inkling2_kvarn_test PRIVATE gufo_inkling2
+    gufo_kv_cache_type)
+  target_include_directories(inkling2_kvarn_test PRIVATE ${PROJECT_SOURCE_DIR})
 
   add_executable(inkling2_framing_test tests/framing_test.cpp)
   target_link_libraries(inkling2_framing_test PRIVATE gufo_inkling2)
@@ -135,6 +143,7 @@ if (BUILD_TESTING)
   add_test(NAME inkling2.cache_tree COMMAND inkling2_cache_tree_test)
   add_test(NAME inkling2.state_memory COMMAND inkling2_state_memory_test)
   add_test(NAME inkling2.framing COMMAND inkling2_framing_test)
+  add_test(NAME inkling2.kvarn COMMAND inkling2_kvarn_test)
   add_test(NAME inkling2.descriptor COMMAND inkling2_descriptor_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
   add_test(NAME inkling2.plan COMMAND inkling2_plan_test)
@@ -143,7 +152,7 @@ if (BUILD_TESTING)
   add_test(NAME inkling2.weights COMMAND inkling2_weights_test)
   set_tests_properties(inkling2.probe inkling2.plan inkling2.policy inkling2.text
     inkling2.weights inkling2.framing inkling2.descriptor inkling2.cache_tree
-    inkling2.state_memory PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
+    inkling2.state_memory inkling2.kvarn PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
 
   if (ENGINE_ENABLE_HIP)
     # GPU tools: they need the model files and a device, so they are built
@@ -162,5 +171,11 @@ if (BUILD_TESTING)
     # no model file).
     add_executable(inkling2_bf16_test tests/bf16/bf16_test.cpp)
     target_link_libraries(inkling2_bf16_test PRIVATE gufo_inkling2_hip)
+    # The KVarN kernels against the host encoder and a double-precision
+    # attention reference (random data, no model file; I5-DESIGN.md §9).
+    add_executable(inkling2_kvarn_ops_test tests/kvarn/kvarn_ops_test.cpp)
+    target_link_libraries(inkling2_kvarn_ops_test PRIVATE gufo_inkling2_hip)
+    target_include_directories(inkling2_kvarn_ops_test PRIVATE
+      ${PROJECT_SOURCE_DIR})
   endif()
 endif()

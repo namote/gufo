@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 
+#include "src/core/hip/kvarn_layout.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 
 namespace gufo::models::inkling2::fast {
@@ -1995,7 +1996,10 @@ __device__ __forceinline__ void kvprep_block(const KvPrepArgs& a, int kvh,
   const float vss = block_sum(vc * vc, red);
   const float kf = fminf(1.0f, a.qk_thr / (sqrtf(kss) + 1e-6f));
   const float vf = rsqrtf(vss * (1.0f / 128.0f) + a.eps);
-  const int cell = pos % slot->cap;
+  // A KVarN global visit keeps its FP16 rows in the plane (sink, tail ring).
+  const int cell =
+      slot->plane ? static_cast<int>(::gufo::hip::KvarnFp16Row(pos))
+                  : pos % slot->cap;
   ((__half*)slot->k)[(size_t)cell * 1024 + c] = __float2half(kc * kf);
   ((__half*)slot->v)[(size_t)cell * 1024 + c] = __float2half(vc * vf);
 }
@@ -4979,6 +4983,10 @@ void AttnDecode(hipStream_t s, const AttnArgs& a, int nb) {
   ia::attn_decode<4><<<dim3(8, a.nsplit, nb), 128, 0, s>>>(a);
   ia::decode_reduce<<<dim3(24, 1, nb), 128, 0, s>>>(a);
   Chk("attn_decode");
+}
+void AttnReduce(hipStream_t s, const AttnArgs& a, int nb) {
+  ia::decode_reduce<<<dim3(24, 1, nb), 128, 0, s>>>(a);
+  Chk("attn_reduce");
 }
 void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,
                   int nb) {

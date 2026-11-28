@@ -26,6 +26,7 @@
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
+#include "src/models/inkling2/hip/kvarn.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -228,6 +229,35 @@ struct Engine::Impl {
   float* cp_conv = nullptr;
   float* cp_draft_f = nullptr;
   bool cp_busy = false;
+
+  // ---- KVarN global visits (plan/inkling2/I5-DESIGN.md §3) ----
+  // Rotated rows of the groups a launch quantizes (decode rows or a prompt
+  // chunk's groups; the prefill stream and the decode stream never run at
+  // once: each step synchronizes the other first).
+  __half* kvarn_staging = nullptr;
+  // The FP16 K and V of one visit's prefix while a prompt chunk attends to
+  // it: [rows][1024] each, grown on demand.
+  void* kvarn_ws = nullptr;
+  std::size_t kvarn_ws_rows = 0;
+  __half* KvarnWsK() const { return static_cast<__half*>(kvarn_ws); }
+  __half* KvarnWsV() const {
+    return static_cast<__half*>(kvarn_ws) + kvarn_ws_rows * kKV;
+  }
+  void EnsureKvarnWorkspace(std::size_t rows) {
+    if (rows <= kvarn_ws_rows)
+      return;
+    // Whole ubatches, so a growing prompt reallocates once per ubatch.
+    const std::size_t grown = (rows + static_cast<std::size_t>(U) - 1) / U * U;
+    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+    if (kvarn_ws != nullptr) {
+      Check(hipStreamSynchronize(s), "kvarn workspace sync");
+      Check(hipFree(kvarn_ws), "kvarn workspace free");
+      kvarn_ws = nullptr;
+      kvarn_ws_rows = 0;
+    }
+    kvarn_ws = AllocDevice(grown * kKV * 2 * sizeof(__half), "KVarN workspace");
+    kvarn_ws_rows = grown;
+  }
 
   void CaptureFeature(hipStream_t st, const float* src, int rows, int f,
                       float* dst) {
@@ -619,6 +649,8 @@ struct Engine::Impl {
         (void)hipEventDestroy(e);
     for (void* p : scratch_allocs)
       (void)hipFree(p);
+    if (kvarn_ws != nullptr)
+      (void)hipFree(kvarn_ws);
   }
 
   void Init(Engine* e) {
@@ -672,6 +704,9 @@ struct Engine::Impl {
     // message queries of the core layers, [4][2304] each, one core layer after
     // the other (a decode pass mixes all of them in one launch)
     msgq_all = NewBuf(static_cast<std::size_t>(cfg->CoreLen()) * 4 * kEmbd);
+    if (IsKvarn(e->kv_))
+      kvarn_staging = static_cast<__half*>(
+          NewRaw(fs::kKvarnStagingHalves * sizeof(__half)));
     for (std::uint32_t il = cfg->core_start; il < cfg->core_end; ++il) {
       float* q =
           msgq_all + static_cast<std::size_t>(il - cfg->core_start) * 4 * kEmbd;
@@ -1219,7 +1254,32 @@ struct Engine::Impl {
       pa.eps = cfg->rms_eps;
       pa.tau_floor = static_cast<float>(cfg->log_scale_floor);
       pa.tau_alpha = cfg->log_scale_alpha;
+      // KVarN (I5-DESIGN.md §3): the chunk attends to its prefix as stored,
+      // unpacked to FP16 in the workspace, and to its own rows in FP16; then
+      // the groups that end inside it are quantized and the rows the plane
+      // keeps stored.
+      const bool kvarn_visit = !is_swa && IsKvarn(eng->kv_);
+      const auto end = static_cast<unsigned>(pos0 + T);
+      if (kvarn_visit) {
+        EnsureKvarnWorkspace(end);
+        fs::KvarnPack(s, slot.k, slot.v, slot.rec, KvarnWsK(), KvarnWsV(),
+                      static_cast<unsigned>(pos0), eng->kvarn_);
+        pa.kc = KvarnWsK();
+        pa.vc = KvarnWsV();
+        pa.cap = static_cast<int>(kvarn_ws_rows);
+      }
       fs::AttnPrefill(s, pa);
+      if (kvarn_visit) {
+        const unsigned first_group =
+            std::max(1U, static_cast<unsigned>(pos0) / 128U);
+        const unsigned end_group = end / 128U;
+        for (unsigned g = first_group; g < end_group; g += fs::kKvarnMaxJobs)
+          fs::KvarnQuantizeGroups(s, KvarnWsK(), KvarnWsV(), slot.rec, g,
+                                  std::min(fs::kKvarnMaxJobs, end_group - g),
+                                  eng->kvarn_, kvarn_staging);
+        fs::KvarnStoreChunk(s, KvarnWsK(), KvarnWsV(), slot.k, slot.v,
+                            static_cast<unsigned>(pos0), end);
+      }
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
           if (cp.conv == nullptr)
@@ -1778,7 +1838,26 @@ struct Engine::Impl {
       aa.tau_alpha = cfg->log_scale_alpha;
       aa.ldp = kSProj;
       aa.ws_tok = static_cast<int>(kMaxSplit * 8 * 12);
-      if (!verify_mode) {
+      if (!swa && IsKvarn(eng->kv_)) {
+        // KVarN (I5-DESIGN.md §3): the rows go to the plane, a row ending a
+        // group quantizes it, then the attention over plane and records.
+        if (!verify_mode)
+          fs::KvPrep(ds, ka, nb);
+        fs::KvarnFlushRows(ds, slot, pos, nb, eng->kvarn_, kvarn_staging);
+        for (int c0 = 0; c0 < nb; c0 += kChunk) {
+          const int cn = std::min(kChunk, nb - c0);
+          const std::size_t o = static_cast<std::size_t>(c0);
+          fs::AttnArgs ac = aa;
+          ac.slot = aa.slot + o * 48;
+          ac.pos = aa.pos + o;
+          ac.q = aa.q + o * kSProj;
+          ac.r = aa.r + o * kSProj;
+          ac.gate = aa.gate + o * kSProj;
+          ac.sink = aa.sink + o * 24;
+          ac.out = aa.out + o * kQ;
+          fs::KvarnAttnDecode(ds, ac, eng->kvarn_, cn);
+        }
+      } else if (!verify_mode) {
         fs::KvAttnDecode(ds, ka, aa, nb);
       } else {
         for (int c0 = 0; c0 < nb; c0 += kChunk) {
@@ -2633,9 +2712,11 @@ Engine::~Engine() = default;
 
 std::unique_ptr<Engine> Engine::Create(
     std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
-    std::string* error) {
+    std::string* error, KvType kv) {
   try {
     auto e = std::unique_ptr<Engine>(new Engine());
+    e->kv_ = kv;
+    e->kvarn_ = KvarnFormatOf(kv);
     std::string why;
     auto bound = Inkling2Weights::Bind(*reader, &why);
     if (!bound) {
@@ -2725,7 +2806,15 @@ Engine::StateLayout Engine::DeclareState() const {
   const std::size_t ring = 1024 + ubatch_;
   for (int i = 0; i < 48; ++i) {
     const int phys = i < 24 ? i : 6 + (i - 24) % 12;
-    if (weights_.config.global_layer[phys]) {
+    if (weights_.config.global_layer[phys] && IsKvarn(kv_)) {
+      // KVarN: the FP16 planes (sink and tail ring) and the records, backed
+      // in 1 KiB sub-rows as groups end (kvarn_layout.hpp).
+      layout.k[i] = state.Fixed(kKvarnPlaneBytes);
+      layout.v[i] = state.Fixed(kKvarnPlaneBytes);
+      layout.rec[i] =
+          state.Context({.row_bytes = kKvarnSubRowBytes,
+                         .rows = KvarnRegionSubRows(kvarn_, max_context_)});
+    } else if (weights_.config.global_layer[phys]) {
       // Global visits keep every position: rows backed as they are written.
       layout.k[i] = state.Context({.row_bytes = kv_row, .rows = max_context_});
       layout.v[i] = state.Context({.row_bytes = kv_row, .rows = max_context_});
@@ -2783,6 +2872,24 @@ std::size_t Engine::context_pages() const {
          mem::kPageBytes;
 }
 
+std::size_t Engine::block_rows() const {
+  return IsKvarn(kv_) ? kvarn_.tokens_per_page : std::size_t{1024};
+}
+
+std::size_t Engine::pages_per_block() const {
+  if (!IsKvarn(kv_))
+    return context_regions();
+  // One page of each record region; the FP16 regions (the drafter's global
+  // layer) take a page per 1,024 rows of the block.
+  std::size_t records = 0, rows = 0;
+  for (int i = 0; i < 48; ++i) {
+    const int phys = i < 24 ? i : 6 + (i - 24) % 12;
+    records += weights_.config.global_layer[phys] ? 1 : 0;
+  }
+  rows = context_regions() - records;
+  return records + rows * ((kvarn_.tokens_per_page + 1023) / 1024);
+}
+
 std::unique_ptr<Session> Engine::NewSession() {
   std::unique_ptr<Session> s(new Session());
   const StateLayout layout = DeclareState();
@@ -2795,6 +2902,8 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->bytes_ = state.allocated_bytes();
   const std::size_t ring = 1024 + ubatch_;
   fs::SlotEntry host[48];
+  s->kv_ = kv_;
+  s->kvarn_ = kvarn_;
   for (int i = 0; i < 48; ++i) {
     const int phys = i < 24 ? i : 6 + (i - 24) % 12;
     auto& sl = s->slots_[i];
@@ -2803,13 +2912,22 @@ std::unique_ptr<Session> Engine::NewSession() {
     sl.k = state.data(layout.k[i]);
     sl.v = state.data(layout.v[i]);
     sl.conv = state.data<float>(layout.conv[i]);
+    if (sl.global && IsKvarn(kv_)) {
+      sl.rows = kKvarnPlaneRows;
+      sl.rec = state.data(layout.rec[i]);
+      s->regions_.push_back(state.region(layout.rec[i]));
+      s->kvarn_regions_.push_back(state.region(layout.rec[i]));
+      s->stream_regions_[2 * i] = state.region(layout.rec[i]);
+      host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 1, sl.rec};
+      continue;
+    }
     if (sl.global) {
       s->regions_.push_back(state.region(layout.k[i]));
       s->regions_.push_back(state.region(layout.v[i]));
       s->stream_regions_[2 * i] = state.region(layout.k[i]);
       s->stream_regions_[2 * i + 1] = state.region(layout.v[i]);
     }
-    host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 0};
+    host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 0, nullptr};
   }
   s->tbl_ = state.data(layout.table);
   s->dlogits_ = state.data<float>(layout.logits);
@@ -2846,6 +2964,7 @@ void Engine::Reset(Session& s) {
   s.pos_ = 0;
   s.logits_.clear();
   s.logits_stale_ = false;
+  s.kvarn_tail_ = KvarnResetTail();
   s.draft_.valid = 0;
   s.draft_.first = 0;
   s.draft_.f_pos = static_cast<std::size_t>(-1);
@@ -2875,7 +2994,7 @@ void Engine::DecodeBatch(std::span<Session* const> sessions,
     Session& s = *sessions[i];
     if (s.hooks_ != nullptr)
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-    s.BackRows(s.pos_, s.pos_ + 1);
+    s.BackRows(s.pos_, s.pos_ + 1, false);
   }
   if (sessions.size() >= 2 && batch_capable()) {
     std::vector<float>* outs[Impl::kMaxB];
@@ -2916,7 +3035,7 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
     Session& s = *sessions[i];
     if (s.hooks_ != nullptr)
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-    s.BackRows(s.pos_, s.pos_ + 1);
+    s.BackRows(s.pos_, s.pos_ + 1, false);
   }
   std::vector<float>* outs[Impl::kMaxB] = {};
   bool pinned[Impl::kMaxB] = {};
@@ -2988,7 +3107,7 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
     Session& s = *sessions[g];
     if (s.hooks_ != nullptr)
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + counts[g]);
-    s.BackRows(s.pos_, s.pos_ + counts[g]);
+    s.BackRows(s.pos_, s.pos_ + counts[g], false);
     cnt[g] = static_cast<int>(counts[g]);
     s.verify_rows_ = counts[g];
     s.verify_row0_ = row0;
@@ -3171,7 +3290,7 @@ void Engine::Step(Session& s, std::int32_t token, std::int32_t* argmax) {
     throw std::runtime_error("inkling2: token id out of range");
   if (s.hooks_ != nullptr)
     s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-  s.BackRows(s.pos_, s.pos_ + 1);
+  s.BackRows(s.pos_, s.pos_ + 1, false);
   Session* sp = &s;
   std::vector<float>* none = nullptr;
   impl_->DecodeN(&sp, &token, &none, 1, argmax);
@@ -3186,7 +3305,7 @@ void Engine::Decode(Session& s, std::int32_t token) {
     throw std::runtime_error("inkling2: token id out of range");
   if (s.hooks_ != nullptr)
     s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-  s.BackRows(s.pos_, s.pos_ + 1);
+  s.BackRows(s.pos_, s.pos_ + 1, false);
   impl_->Decode(s, token, &s.logits_);
 }
 
@@ -3209,6 +3328,9 @@ bool Engine::CanCaptureInPass(std::size_t offset, std::size_t consumed,
   const std::size_t u_end = std::min(offset + consumed, u_start + ubatch_);
   if (boundary == u_end)
     return true;
+  // KVarN keeps no plane of an interior boundary (I5-DESIGN.md D-I5-3).
+  if (IsKvarn(kv_))
+    return false;
   // Every sliding-window ring holds `ring_rows()` rows; rows needed at
   // `boundary` start at `FirstChunkRow` (256-row chunks covering 1024 window
   // rows). They stay intact at `u_end` iff `u_end - first_chunk <= ring_rows`.
@@ -3335,7 +3457,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     }
     if (s.hooks_ != nullptr)
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + n);
-    s.BackRows(s.pos_, s.pos_ + n);
+    s.BackRows(s.pos_, s.pos_ + n, true);
     // Record drafter first position after gap-restart check for this ubatch.
     const std::size_t draft_first =
         impl_->dsp ? ((u_start > s.draft_.valid || u_start < s.draft_.first)
