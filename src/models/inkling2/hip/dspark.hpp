@@ -42,11 +42,11 @@ struct KvStoreArgs {
 };
 void KvStore(hipStream_t s, const KvStoreArgs& a);
 
-/// x[0] = rms_norm(token_embd[anchor]) * tok_norm (Q8_0 rows), x[1..7] =
-/// mask; h = rms_norm(x) * w (F32 and F16).
-void Embed(hipStream_t s, const void* token_embd, const float* tok_norm,
-           const int* anchor, const float* mask, const float* w, float* x,
-           float* h, _Float16* h16, float eps);
+/// x[0] = rms_norm(token_embd[anchor]) * tok_norm (rows of ggml type
+/// `type`: Q8_0 or BF16), x[1..7] = mask; h = rms_norm(x) * w (F32 and F16).
+void Embed(hipStream_t s, const void* token_embd, int type,
+           const float* tok_norm, const int* anchor, const float* mask,
+           const float* w, float* x, float* h, _Float16* h16, float eps);
 
 /// Per-head RMS norm (weights [128]) and NeoX RoPE of the 8 block rows of Q
 /// [8][3072] and K [8][1024] at positions pos[0] + r, in place.
@@ -63,12 +63,13 @@ struct AttnArgs {
   const _Float16* kc;
   const _Float16* vc;
   int cap;
-  const int* pos;  // device: anchor position
-  int window;      // 0: global
-  int first;       // first injected context position
-  float* ws;       // split workspace
-  _Float16* out16;
+  const int* pos;   // device: anchor position
+  int window;       // 0: global
+  int first;        // first injected context position
+  float* ws;        // split workspace
+  _Float16* out16;  // may be null
   int nsplits = 32;
+  float* out = nullptr;  // F32 [8][3072] (the BF16 o projection's input)
 };
 inline constexpr int kAttnSplits = 32;
 void Attn(hipStream_t s, const AttnArgs& a);
@@ -79,7 +80,7 @@ void AddNorm(hipStream_t s, float* x, const float* y, const float* w, float* h,
 /// out16 = silu(g) * u, [n][9216] from gu [n][2][9216]? (gate rows, then up
 /// rows, each [n][9216]).
 void Swiglu(hipStream_t s, const float* g, const float* u, _Float16* out16,
-            int n);
+            int n, float* out32 = nullptr);
 
 /// One Markov RNN step of the chain (row `i` of the block):
 /// joint = W_j [state, w1[prev], h_i, f] + b; state = cand + sig(gate) (state -
@@ -115,6 +116,10 @@ struct LrBatch {
 };
 void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
                     const float* cb, const LrBatch& batch, int n);
+/// LrLogits8Batch from the exact BF16 table pt = (W_U W_o)^T [256][n]
+/// (n % 4 == 0): out = base + pt^T lat + cb.
+void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
+                       const LrBatch& batch, int n);
 void QuantPt(hipStream_t s, const float* src, int n, int8_t* q, float* scale);
 /// Row-wise squared L2 norms of BF16 [rows][256] into `out` [rows].
 void RowNormSqBf16(hipStream_t s, const uint16_t* src, int rows, float* out);

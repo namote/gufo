@@ -4612,11 +4612,12 @@ bool InferenceBackend::LoadInkling2(
     SetError(error, "Unsupported Inkling 2 Mini GGUF: " + why);
     return false;
   }
-  // Sessions allocate their whole context (no demand-mapped state before
-  // I6: 32 KiB per token per session), so without --context the default is
-  // kInkling2DefaultContext, not the native 1,048,576 tokens. An explicit
-  // --context is honoured up to the native context.
-  constexpr std::uint32_t kInkling2DefaultContext = 262144;
+  // Session K/V rows are demand-mapped (plan/inkling2/I6A-DESIGN.md §5):
+  // without --context the default is the native context when the host holds
+  // one session's full context above its floor after the weights and every
+  // session's fixed state, else a smaller one (262,144 when state is
+  // allocated whole). An explicit --context is honoured up to the native
+  // context.
   const std::uint32_t native_context =
       reader->GetMetadataUint32("inkling2_loop.context_length")
           .value_or(1048576);
@@ -4627,12 +4628,14 @@ bool InferenceBackend::LoadInkling2(
     return false;
   }
   if (max_context == 0) {
-    max_context = std::min(kInkling2DefaultContext, native_context);
+    const auto chosen = models::inkling2::PlanDefaultContext(
+        *reader, session_count, use_dspark);
+    max_context = std::min(chosen.context, native_context);
     Logger::Info("loader",
                  "event=inkling2_default_context context=" +
                      std::to_string(max_context) +
                      " native_context=" + std::to_string(native_context) +
-                     " reason=sessions_allocate_whole_context");
+                     " reason=" + chosen.reason);
   }
   if (DiskCacheEnabled(disk_cache_config) &&
       disk_cache_config.model_artifact_fingerprint.empty() &&
@@ -4674,6 +4677,7 @@ bool InferenceBackend::LoadInkling2(
             .model_path = model_path,
             .reader = reader,
             .max_context = max_context,
+            .sessions = session_count,
             .dspark_model_path = use_dspark
                                      ? speculative_config.draft_model_path
                                      : std::string{},

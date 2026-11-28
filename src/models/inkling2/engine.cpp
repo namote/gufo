@@ -20,7 +20,11 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/ext/session_state_hip.hpp"
+#include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
+#include "src/models/inkling2/hip/fast_bf16.hpp"
+#include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2 {
@@ -260,12 +264,19 @@ struct Engine::Impl {
 
   // ---- decode (T = 1) state: separate small buffers, a device slot table and
   // HIP graphs ----
+  // The decode kernels of a layer (fs::PlanDecode). The Q8_0/NVFP4 flags
+  // are taken first; the BF16 ones (exact BF16 tier, fast_bf16.hpp) only for
+  // layers without them.
   struct LayerFast {
     bool proj = false;   // q, gate, rel, k, v are Q8_0 with K = 2304
     bool oproj = false;  // attn_output Q8_0, K = 3072
     bool tiny = false;   // sink / conv projections are F32 / F16 / BF16
     int moe =
         -1;  // fast MoE format (fs::kFmtQ8 / kFmtNvfp4) or -1 (generic kernels)
+    bool bproj = false;     // q, gate, rel, k, v BF16 (GemvBf16)
+    bool btiny = false;     // with bproj: sink / conv taps BF16, same launch
+    bool boproj = false;    // attn_output BF16
+    bool bmoe = false;      // experts BF16 (MoeGemvBf16)
     void* bt = nullptr;     // f16 [1024][16] relative bias table
     bool tiny_pad = false;  // F32 copies (padded to 64 rows) of sink / conv
                             // projections exist
@@ -273,6 +284,8 @@ struct Engine::Impl {
   };
   std::array<LayerFast, 24> lf{};
   bool head_fast = false;
+  bool head_bf16 = false;  // BF16 LM head (GemvBf16 with the softcap)
+  bool batch_ok = false;   // fs::DecodePlan::batch_capable
   hipStream_t ds = nullptr;
   // prefill scratch (f16 activations, expert grouping, dense work items)
   void *p_iq16, *p_ik16, *p_iv16, *p_ob16, *p_h16, *p_act16, *p_qn16;
@@ -678,6 +691,35 @@ struct Engine::Impl {
     const int ty = static_cast<int>(t.type);
     return ty == kk::kTF32 || ty == kk::kTF16 || ty == kk::kTBF16;
   }
+  static_assert(fs::kPlanMoeQ8 == fs::kFmtQ8 &&
+                fs::kPlanMoeNvfp4 == fs::kFmtNvfp4 &&
+                fs::kPlanQ8_0 == kk::kTQ8_0 && fs::kPlanBF16 == kk::kTBF16 &&
+                fs::kPlanNvfp4 == kk::kTNVFP4 && fs::kPlanF32 == kk::kTF32 &&
+                fs::kPlanF16 == kk::kTF16);
+  /// The decode kernels of every layer, from the bound tensor types.
+  static fs::DecodePlan PlanOf(const Inkling2Weights& wt) {
+    std::array<fs::LayerTypes, 24> t{};
+    const auto ty = [](const TensorRef& r) {
+      return r ? static_cast<int>(r.type) : fs::kPlanNone;
+    };
+    for (std::size_t il = 0; il < t.size(); ++il) {
+      const LayerWeights& L = wt.layers[il];
+      t[il] = {.global = L.is_global,
+               .q = ty(L.attn_q),
+               .k = ty(L.attn_k),
+               .v = ty(L.attn_v),
+               .gate = ty(L.attn_gate),
+               .rel = ty(L.attn_rel),
+               .out = ty(L.attn_output),
+               .sink = ty(L.attn_sink_proj),
+               .kconv = ty(L.attn_k_conv_proj),
+               .vconv = ty(L.attn_v_conv_proj),
+               .gate_up = ty(L.ffn_gate_up_exps),
+               .down = ty(L.ffn_down_exps)};
+    }
+    return fs::PlanDecode(t, ty(wt.output), static_cast<int>(wt.config.n_embd),
+                          static_cast<int>(wt.config.n_ff_expert));
+  }
 
   void InitDecode() {
     {
@@ -842,25 +884,19 @@ struct Engine::Impl {
         AllocDevice(B * 48 * sizeof(fs::SlotEntry), "slot table"));
     scratch_allocs.push_back(d_tbl);
     const int ff = static_cast<int>(cfg->n_ff_expert);
+    const fs::DecodePlan plan = PlanOf(*w);
     for (std::uint32_t il = 0; il < 24; ++il) {
       const LayerWeights& L = w->layers[il];
       LayerFast& f = lf[il];
-      f.proj = IsType(L.attn_q, kk::kTQ8_0) && IsType(L.attn_k, kk::kTQ8_0) &&
-               IsType(L.attn_v, kk::kTQ8_0) &&
-               IsType(L.attn_gate, kk::kTQ8_0) &&
-               IsType(L.attn_rel, kk::kTQ8_0);
-      f.oproj = IsType(L.attn_output, kk::kTQ8_0);
-      f.tiny = SmallType(L.attn_sink_proj) &&
-               (!L.is_global || (SmallType(L.attn_k_conv_proj) &&
-                                 SmallType(L.attn_v_conv_proj)));
-      const int tg = static_cast<int>(L.ffn_gate_up_exps.type),
-                td = static_cast<int>(L.ffn_down_exps.type);
-      if (tg == td && kEmbd == 2304 && ff == 1152) {
-        if (tg == kk::kTQ8_0)
-          f.moe = fs::kFmtQ8;
-        if (tg == kk::kTNVFP4)
-          f.moe = fs::kFmtNvfp4;
-      }
+      const fs::LayerPlan& lp = plan.layer[il];
+      f.proj = lp.proj;
+      f.oproj = lp.oproj;
+      f.tiny = lp.tiny;
+      f.moe = lp.moe;
+      f.bproj = lp.bproj;
+      f.btiny = lp.btiny;
+      f.boproj = lp.boproj;
+      f.bmoe = lp.bmoe;
       // relative bias table: F32 [1024][16] -> f16 on device
       f.bt = AllocDevice(1024 * 16 * 2, "bias table");
       scratch_allocs.push_back(f.bt);
@@ -886,7 +922,9 @@ struct Engine::Impl {
       f.tiny_pad = true;
     }
     Check(hipStreamSynchronize(s), "init decode weights");
-    head_fast = IsType(w->output, kk::kTQ8_0);
+    head_fast = plan.head_fast;
+    head_bf16 = plan.head_bf16;
+    batch_ok = plan.batch_capable;
     // The generic expert kernels stage F32 gate/up and activation rows: a whole
     // ubatch of pairs when a layer's prefill takes them, else only a decode
     // step's eight.
@@ -904,11 +942,29 @@ struct Engine::Impl {
     return static_cast<const float*>(dw.Ptr(t));
   }
 
+  /// kk::Gemm, or for a BF16 matrix the exact BF16 kernel (the same bits,
+  /// its weights read once per 256 tokens instead of once per 8).
+  void Gemm(hipStream_t st, const TensorRef& wt, const float* x, int ldx,
+            float* out, int ldo, int n_tokens, int rows) {
+    const int k = static_cast<int>(wt.ne[0]);
+    if (IsType(wt, kk::kTBF16) && fs::Bf16SupportedK(k) && ldx % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
+      fs::Bf16Gemv g{};
+      g.k = k;
+      g.x = x;
+      g.ldx = ldx;
+      g.nb = n_tokens;
+      g.m[g.n++] = {.w = D(wt), .rows = rows, .in = 0, .y = out, .ys = ldo};
+      fs::GemvBf16(st, g);
+      return;
+    }
+    kk::Gemm(st, static_cast<int>(wt.type), D(wt), rows, k, x, ldx, out, ldo,
+             n_tokens);
+  }
   void G(const TensorRef& wt, const float* x, int ldx, float* out, int ldo,
          int n_tokens, int rows = 0) {
-    kk::Gemm(s, static_cast<int>(wt.type), D(wt),
-             rows ? rows : static_cast<int>(wt.ne[1]),
-             static_cast<int>(wt.ne[0]), x, ldx, out, ldo, n_tokens);
+    Gemm(s, wt, x, ldx, out, ldo, n_tokens,
+         rows ? rows : static_cast<int>(wt.ne[1]));
   }
 
   /// Attention-residual mix of the ubatch's states with `nq` queries into out
@@ -1385,10 +1441,8 @@ struct Engine::Impl {
   }
 
   void GenericG(const TensorRef& wt, const float* x, float* out, int rows = 0) {
-    kk::Gemm(ds, static_cast<int>(wt.type), D(wt),
-             rows ? rows : static_cast<int>(wt.ne[1]),
-             static_cast<int>(wt.ne[0]), x, static_cast<int>(wt.ne[0]), out,
-             rows ? rows : static_cast<int>(wt.ne[1]), 1);
+    const int n = rows ? rows : static_cast<int>(wt.ne[1]);
+    Gemm(ds, wt, x, static_cast<int>(wt.ne[0]), out, n, 1, n);
   }
 
   // the post-conv + residual of the last op is deferred so that the next mix
@@ -1447,7 +1501,7 @@ struct Engine::Impl {
     // The visit before this one read q (and the controllers) beside its
     // expert input; the first one reads q now.
     const int vi = d_visit++;
-    if (F.proj) {
+    if (F.proj || F.bproj) {
       fs::TouchList tl;
       tl.Add(vi == 0 ? D(L.attn_q) : D(L.attn_gate),
              vi == 0 ? L.attn_q.size_bytes : L.attn_gate.size_bytes);
@@ -1531,8 +1585,8 @@ struct Engine::Impl {
     float* Kb = d_proj + 6528;
     float* Vb = d_proj + 7552;
     const bool fuse_tiny =
-        F.tiny &&
-        F.proj;  // sink / dynamic-tap rows ride in the projection launch
+        F.tiny && (F.proj || F.btiny);  // sink / dynamic-tap rows ride in the
+                                        // projection launch
     if (F.proj) {
       fs::ProjSpec ps{};
       const TensorRef* ws[5] = {&L.attn_q, &L.attn_gate, &L.attn_rel, &L.attn_k,
@@ -1577,6 +1631,45 @@ struct Engine::Impl {
                         d_proj + static_cast<std::size_t>(c0) * kSProj,
                         std::min(kChunk, nb - c0), kSIn, kSProj);
         }
+    } else if (F.bproj) {
+      // One exact BF16 launch over the five matrices (and the sink and
+      // conv-tap rows), every row of the step; d_proj, d_sink and d_dyn as
+      // the Q8_0 launches lay them out.
+      fs::Bf16Gemv g{};
+      g.k = kEmbd;
+      g.x = d_in;
+      g.ldx = kSIn;
+      g.nb = nb;
+      const TensorRef* ws[5] = {&L.attn_q, &L.attn_gate, &L.attn_rel, &L.attn_k,
+                                &L.attn_v};
+      float* ys[5] = {Qb, Gb, Rb, Kb, Vb};
+      const int in_idx[5] = {0, 0, 0, three ? 1 : 0, three ? 2 : 0};
+      for (int i = 0; i < 5; ++i)
+        g.m[g.n++] = {.w = D(*ws[i]),
+                      .rows = static_cast<int>(ws[i]->ne[1]),
+                      .in = in_idx[i],
+                      .y = ys[i],
+                      .ys = kSProj};
+      if (fuse_tiny) {
+        g.m[g.n++] = {.w = D(L.attn_sink_proj),
+                      .rows = 24,
+                      .in = 0,
+                      .y = d_sink,
+                      .ys = 24};
+        if (!swa) {
+          g.m[g.n++] = {.w = D(L.attn_k_conv_proj),
+                        .rows = 32,
+                        .in = three ? 1 : 0,
+                        .y = d_dyn,
+                        .ys = 64};
+          g.m[g.n++] = {.w = D(L.attn_v_conv_proj),
+                        .rows = 32,
+                        .in = three ? 2 : 0,
+                        .y = d_dyn + 32,
+                        .ys = 64};
+        }
+      }
+      fs::GemvBf16(ds, g);
     } else {
       GenericG(L.attn_q, iq, Qb);
       GenericG(L.attn_gate, iq, Gb);
@@ -1615,12 +1708,13 @@ struct Engine::Impl {
       }
     }
 
-    if (F.oproj && (swa || bucket_ctx < 8192)) {  // the output projection and
-                                                  // the router, read during the
-                                                  // attention (skip on deep
-                                                  // global visits where KV
-                                                  // traffic saturates DRAM and
-                                                  // evicts MALL)
+    if ((F.oproj || F.boproj) &&
+        (swa || bucket_ctx < 8192)) {  // the output projection and
+                                       // the router, read during the
+                                       // attention (skip on deep
+                                       // global visits where KV
+                                       // traffic saturates DRAM and
+                                       // evicts MALL)
       fs::TouchList tl;
       tl.Add(D(L.attn_output), L.attn_output.size_bytes);
       if (ctl_half)
@@ -1715,7 +1809,19 @@ struct Engine::Impl {
                      d_ob + static_cast<std::size_t>(c0) * kQ,
                      d_ao + static_cast<std::size_t>(c0) * kEmbd, kEmbd, 0.f,
                      std::min(kChunk, nb - c0));
-    else
+    else if (F.boproj) {
+      fs::Bf16Gemv g{};
+      g.k = kQ;
+      g.x = d_ob;
+      g.ldx = kQ;
+      g.nb = nb;
+      g.m[g.n++] = {.w = D(L.attn_output),
+                    .rows = kEmbd,
+                    .in = 0,
+                    .y = d_ao,
+                    .ys = kEmbd};
+      fs::GemvBf16(ds, g);
+    } else
       GenericG(L.attn_output, d_ob, d_ao);
     {
       fs::ConvResidArgs ca{};
@@ -1739,7 +1845,7 @@ struct Engine::Impl {
     // The next visit's q projection and attention-input controllers, read
     // while this visit's expert input and router run.
     if (vi + 1 < static_cast<int>(d_visits.size()) &&
-        lf[d_visits[vi + 1].ip].proj) {
+        (lf[d_visits[vi + 1].ip].proj || lf[d_visits[vi + 1].ip].bproj)) {
       const LayerWeights& N = w->layers[d_visits[vi + 1].ip];
       fs::TouchList tl;
       tl.Add(D(N.attn_q), N.attn_q.size_bytes);
@@ -1826,6 +1932,23 @@ struct Engine::Impl {
       fs::MoeDownE(ds, F.moe, D(L.ffn_down_exps),
                    L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_act8,
                    d_ids8, d_wts8, d_moe_part, kEmbd, nb);
+    } else if (F.bmoe) {
+      // The generic expert sequence (MoeGemm, Situ, MoeGemm, MoeCombine) for
+      // the 8 nb pairs of the step, its GEMMs grouped by expert: the same bits
+      // as the generic kernels, each used expert's rows read once.
+      const int P = 8 * nb;
+      fs::MoeRouteGroup(ds, d_ids8, P, d_groups);
+      const fs::Bf16MoeGroups bg{d_groups.sorted, d_groups.ue, d_groups.ub,
+                                 d_groups.un, d_groups.nd};
+      const int slots = std::min(E, P);
+      fs::MoeGemvBf16(ds, D(L.ffn_gate_up_exps), 2 * nff, kEmbd,
+                      L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                      d_h, kEmbd, 8, bg, slots, gu, 2 * nff);
+      kk::Situ(ds, gu, act, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
+      fs::MoeGemvBf16(ds, D(L.ffn_down_exps), kEmbd, nff,
+                      L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act,
+                      nff, 0, bg, slots, ye, kEmbd);
+      kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, nb, 8);
     } else {
       fs::RouteBuild(ds, d_ids8, 8, E, off_d, sorted_d);
       kk::MoeGemm(ds, static_cast<int>(L.ffn_gate_up_exps.type),
@@ -1952,6 +2075,17 @@ struct Engine::Impl {
                      d_hn + static_cast<std::size_t>(c0) * kEmbd,
                      logits_d + static_cast<std::size_t>(c0) * V, V,
                      cfg->logit_softcap, std::min(kChunk, nb - c0));
+    } else if (head_bf16) {
+      // kk::Gemm + kk::Softcap of every row in one launch (the same bits)
+      fs::Bf16Gemv g{};
+      g.k = kEmbd;
+      g.x = d_hn;
+      g.ldx = kEmbd;
+      g.nb = nb;
+      g.softcap = cfg->logit_softcap;
+      g.m[g.n++] = {
+          .w = D(w->output), .rows = V, .in = 0, .y = logits_d, .ys = V};
+      fs::GemvBf16(ds, g);
     } else {
       kk::Gemm(ds, static_cast<int>(w->output.type), D(w->output), V, kEmbd,
                d_hn, kEmbd, logits_d, V, 1);
@@ -2015,14 +2149,7 @@ struct Engine::Impl {
 
   /// All 48 visits can run through the batched fast kernels (needed for nb >
   /// 1).
-  [[nodiscard]] bool BatchCapable() const {
-    if (!head_fast)
-      return false;
-    for (const auto& f : lf)
-      if (!f.proj || !f.oproj || !f.tiny || f.moe < 0)
-        return false;
-    return true;
-  }
+  [[nodiscard]] bool BatchCapable() const { return batch_ok; }
 
   void Decode(Session& ss, std::int32_t token, std::vector<float>* out) {
     Session* sp = &ss;
@@ -2499,40 +2626,8 @@ const std::vector<float>& Session::logits() const {
   return logits_;
 }
 
-std::shared_ptr<mem::StateAccount> Session::account() const {
-  return state_ ? state_->account() : nullptr;
-}
-
-void Session::EnsureRows(std::size_t end) {
-  std::string error;
-  for (const auto& region : regions_) {
-    if (!region->Ensure(end + kKvMarginRows, &error))
-      throw std::runtime_error("inkling2: cannot back K/V rows: " + error);
-  }
-}
-
-void Session::BackRows(std::size_t first, std::size_t end) {
-  EnsureRows(end);
-  if (regions_.empty())
-    return;
-  // Appends keep the rows before `first`; pages a checkpoint shares are copied
-  // only where the write lands in them. One barrier for every region.
-  std::string error;
-  for (const auto& region : regions_)
-    if (!region->PrepareWrite(first, end, first, &error))
-      throw std::runtime_error("inkling2: cannot prepare K/V rows: " + error);
-  if (!regions_.front()->SettleRemaps(&error))
-    throw std::runtime_error("inkling2: cannot settle K/V pages: " + error);
-}
-
-void Session::PrepareRestore(std::size_t rows) {
-  std::string error;
-  for (const auto& region : regions_)
-    (void)region->Restore({}, rows);
-  if (!regions_.empty() && !regions_.front()->SettleRemaps(&error))
-    throw std::runtime_error("inkling2: cannot settle K/V pages: " + error);
-  EnsureRows(rows);
-}
+// Session's row state (EnsureRows, BackRows, PrepareRestore, ...) is in
+// session_rows.cpp: host code the CPU cache tests share.
 
 Engine::~Engine() = default;
 
@@ -2557,6 +2652,16 @@ std::unique_ptr<Engine> Engine::Create(
     Check(hipGetDeviceProperties(&prop, dev), "device properties");
     if (prop.warpSize != 32)
       throw std::runtime_error("inkling2: wave32 device required");
+    {
+      // Session state: demand-mapped pages where the device has virtual
+      // memory management (plan/inkling2/I6A-DESIGN.md), whole otherwise.
+      std::string reason;
+      e->pages_ = mem::StatePages::Create(
+          mem::CreateHipPageBackend(dev, true, &CaptureGate(), &reason));
+      std::fprintf(stderr, "inkling2: session state %s%s%s\n",
+                   e->pages_->demand() ? "demand-mapped" : "allocated whole",
+                   reason.empty() ? "" : ": ", reason.c_str());
+    }
     e->impl_ = std::make_unique<Impl>();
     e->impl_->s = nullptr;
     e->impl_->dw.Upload(*e->reader_, e->weights_, &e->weight_bytes_);
@@ -2657,19 +2762,33 @@ std::size_t Engine::session_bytes() const {
 }
 
 std::size_t Engine::demand_mapped_bytes() const {
-  if (!mem::DemandMapped())
+  if (!demand_mapped())
     return 0;
   return DeclareState().state.ContextBytes(mem::StateBytes::kSize);
+}
+
+bool Engine::demand_mapped() const {
+  return pages_ != nullptr && pages_->demand();
+}
+
+std::size_t Engine::context_regions() const {
+  std::size_t n = 0;
+  for (const auto& b : DeclareState().state.buffers())
+    n += b.kind == mem::StateKind::kContext ? 1 : 0;
+  return n;
+}
+
+std::size_t Engine::context_pages() const {
+  return DeclareState().state.ContextBytes(mem::StateBytes::kPages) /
+         mem::kPageBytes;
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
   std::unique_ptr<Session> s(new Session());
   const StateLayout layout = DeclareState();
   std::string error;
-  {
-    std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    s->state_ = mem::SessionState::Create(layout.state, &error);
-  }
+  // The backend takes the capture gate around its HIP calls.
+  s->state_ = mem::SessionState::Create(layout.state, pages_, &error);
   if (!s->state_)
     throw std::runtime_error("inkling2: session state: " + error);
   const auto& state = *s->state_;
@@ -2687,6 +2806,8 @@ std::unique_ptr<Session> Engine::NewSession() {
     if (sl.global) {
       s->regions_.push_back(state.region(layout.k[i]));
       s->regions_.push_back(state.region(layout.v[i]));
+      s->stream_regions_[2 * i] = state.region(layout.k[i]);
+      s->stream_regions_[2 * i + 1] = state.region(layout.v[i]);
     }
     host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 0};
   }
@@ -2701,6 +2822,8 @@ std::unique_ptr<Session> Engine::NewSession() {
       if (!Drafter::WindowLayer(l)) {
         s->regions_.push_back(state.region(layout.dk[l]));
         s->regions_.push_back(state.region(layout.dv[l]));
+        s->stream_regions_[2 * (48 + l)] = state.region(layout.dk[l]);
+        s->stream_regions_[2 * (48 + l) + 1] = state.region(layout.dv[l]);
       }
     }
     s->draft_.f = state.data<float>(layout.df);
@@ -2947,15 +3070,24 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
   const auto& w = weights_;
-  if (static_cast<int>(w.token_embd.type) != kk::kTQ8_0 || !I.head_fast) {
+  // The drafter reads the anchor's embedding row and its proposal head from
+  // the target (Q8_0 or BF16 each); its proposals are verified by batched
+  // verification steps, which need batch_capable().
+  if (!DraftTargetSupported(w.token_embd.type, w.output.type, error))
+    return false;
+  if (!I.BatchCapable()) {
     if (error)
-      *error = "DSpark needs the Q8_0 token embedding and LM head";
+      *error =
+          "DSpark needs batched verification: every layer and the LM head "
+          "need Q8_0/NVFP4 or BF16 kernels";
     return false;
   }
   Drafter::Target t{};
   t.token_embd = I.D(w.token_embd);
+  t.token_embd_type = static_cast<int>(w.token_embd.type);
   t.token_embd_norm = I.DF(w.token_embd_norm);
   t.output = I.D(w.output);
+  t.output_type = static_cast<int>(w.output.type);
   t.vocab = static_cast<int>(w.config.n_vocab_text);
   t.eps = w.config.rms_eps;
   t.softcap = w.config.logit_softcap;

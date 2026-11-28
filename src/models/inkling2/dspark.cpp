@@ -10,8 +10,10 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
+#include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2 {
@@ -48,6 +50,14 @@ struct Drafter::Impl {
               *bj = nullptr;
   const uint16_t *w1 = nullptr, *wj = nullptr;
   float alpha[4][4]{};
+  // Layer matrices BF16 (exact BF16 kernels on F32 activations, BF16 Markov
+  // table) rather than Q8_0; the target's head BF16 (read through head_ids)
+  // rather than Q8_0 (gathered into `head`).
+  bool bf16 = false;
+  bool head_bf16 = false;
+  std::uint16_t* ptb = nullptr;  // BF16 (W_U W_o)^T [256][kHeadRows]
+  float* o32 = nullptr;          // BF16 layers: attention output [rows][3072]
+  float* a32 = nullptr;          // BF16 layers: SwiGLU output [rows][9216]
 
   // scratch
   float *x, *h, *q, *k, *v, *y, *g, *u, *logits, *state, *joint, *ws, *wsa,
@@ -125,6 +135,23 @@ struct Drafter::Impl {
   const void* Q8(std::string_view n, std::uint64_t e, std::size_t* tot) {
     return Upload(Need(n, GgmlType::kQ8_0, e), tot);
   }
+  /// A layer matrix in the drafter's matrix type.
+  const void* Mat(std::string_view n, std::uint64_t e, std::size_t* tot) {
+    return Upload(Need(n, bf16 ? GgmlType::kBF16 : GgmlType::kQ8_0, e), tot);
+  }
+  /// y_i = W_i x for the BF16 layer matrices (rows of k values), `rows`
+  /// tokens of x (token stride ldx); y_i token stride = its row count.
+  void Bf16(hipStream_t s, int n, const void* const* w, const int* m,
+            float* const* y, int k, const float* x, int ldx, int rows) {
+    fs::Bf16Gemv g{};
+    g.k = k;
+    g.x = x;
+    g.ldx = ldx;
+    g.nb = rows;
+    for (int i = 0; i < n; ++i)
+      g.m[g.n++] = {.w = w[i], .rows = m[i], .in = 0, .y = y[i], .ys = m[i]};
+    fs::GemvBf16(s, g);
+  }
   const uint16_t* BF16(std::string_view n, std::uint64_t e, std::size_t* tot) {
     return static_cast<const uint16_t*>(
         Upload(Need(n, GgmlType::kBF16, e), tot));
@@ -193,6 +220,19 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     impl->target = target;
     std::size_t tot = 0;
     Impl& I = *impl;
+    {
+      std::string why;
+      if (!DraftTargetSupported(static_cast<GgmlType>(target.token_embd_type),
+                                static_cast<GgmlType>(target.output_type),
+                                &why))
+        throw std::runtime_error(why);
+      const auto type = ClassifyDraftMatrices(r, &why);
+      if (!type)
+        throw std::runtime_error(why);
+      I.bf16 = *type == DraftMatrixType::kBF16;
+      I.head_bf16 =
+          static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
+    }
     for (int l = 0; l < 3; ++l) {
       const std::string b = "blk." + std::to_string(l) + ".";
       auto& L = I.layer[l];
@@ -202,15 +242,15 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
       L.k_norm = I.F32(b + "attn_k_norm.weight", 128, &tot);
       L.k_ctx_norm = I.F32(b + "attn_k_ctx_norm.weight", 128, &tot);
       L.ctx_norm = I.F32(b + "ctx_norm.weight", kE, &tot);
-      L.wq = I.Q8(b + "attn_q.weight", 2304ull * 3072, &tot);
-      L.wk = I.Q8(b + "attn_k.weight", 2304ull * 1024, &tot);
-      L.wv = I.Q8(b + "attn_v.weight", 2304ull * 1024, &tot);
-      L.wo = I.Q8(b + "attn_output.weight", 3072ull * 2304, &tot);
-      L.wg = I.Q8(b + "ffn_gate.weight", 2304ull * 9216, &tot);
-      L.wu = I.Q8(b + "ffn_up.weight", 2304ull * 9216, &tot);
-      L.wd = I.Q8(b + "ffn_down.weight", 9216ull * 2304, &tot);
-      L.wk_ctx = I.Q8(b + "attn_k_ctx.weight", 2304ull * 1024, &tot);
-      L.wv_ctx = I.Q8(b + "attn_v_ctx.weight", 2304ull * 1024, &tot);
+      L.wq = I.Mat(b + "attn_q.weight", 2304ull * 3072, &tot);
+      L.wk = I.Mat(b + "attn_k.weight", 2304ull * 1024, &tot);
+      L.wv = I.Mat(b + "attn_v.weight", 2304ull * 1024, &tot);
+      L.wo = I.Mat(b + "attn_output.weight", 3072ull * 2304, &tot);
+      L.wg = I.Mat(b + "ffn_gate.weight", 2304ull * 9216, &tot);
+      L.wu = I.Mat(b + "ffn_up.weight", 2304ull * 9216, &tot);
+      L.wd = I.Mat(b + "ffn_down.weight", 9216ull * 2304, &tot);
+      L.wk_ctx = I.Mat(b + "attn_k_ctx.weight", 2304ull * 1024, &tot);
+      L.wv_ctx = I.Mat(b + "attn_v_ctx.weight", 2304ull * 1024, &tot);
     }
     {
       // one mask row per draft slot, all copies of the checkpoint's one row
@@ -273,6 +313,10 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.joint = I.Alloc<float>(S * 1024);
     I.ws = I.Alloc<float>(S * (3 * 128 + 1));
     I.d_conf = I.Alloc<float>(S * 8);
+    if (I.bf16) {
+      I.o32 = I.Alloc<float>(S * B * 3072);
+      I.a32 = I.Alloc<float>(S * B * 9216);
+    }
     {
       // the kHeadRows text tokens with the largest markov_w1 rows (computed on
       // the device from the already-uploaded I.w1 so the host mapping is not
@@ -308,10 +352,13 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
       Check(hipMemcpy(I.head_ids, ids.data(), ids.size() * 4,
                       hipMemcpyHostToDevice),
             "head ids");
-      I.head = I.Alloc<char>(ids.size() * (2304 / 32) * 34);
-      dsp::GatherQ8Rows(nullptr, target.output, I.head_ids,
-                        static_cast<int>(ids.size()), I.head);
-      tot += ids.size() * (2304 / 32) * 34;
+      if (!I.head_bf16) {
+        I.head = I.Alloc<char>(ids.size() * (2304 / 32) * 34);
+        dsp::GatherQ8Rows(nullptr, target.output, I.head_ids,
+                          static_cast<int>(ids.size()), I.head);
+        tot += ids.size() * (2304 / 32) * 34;
+      }
+      // A BF16 head is read in place: its rows head_ids[r] (GemvBf16 row map).
 
       // (W_U W_o)^T and W_U b_o as [256][R] int8 + [R] bias: gather the
       // selected BF16 rows in row-major order and transpose+quantize on device.
@@ -331,27 +378,45 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
                     256 * sizeof(std::uint16_t));
         cb_sel[static_cast<std::size_t>(i)] = b2h[t];
       }
-      std::uint16_t* dw2 = nullptr;
-      Check(hipMalloc(reinterpret_cast<void**>(&dw2),
-                      w2_sel.size() * sizeof(std::uint16_t)),
-            "lr out");
-      Check(hipMemcpy(dw2, w2_sel.data(), w2_sel.size() * sizeof(std::uint16_t),
-                      hipMemcpyHostToDevice),
-            "lr tables");
-      I.pt = I.Alloc<std::int8_t>(static_cast<std::size_t>(256) * R);
-      I.ps = I.Alloc<float>(static_cast<std::size_t>(R));
       I.cb = I.Alloc<float>(static_cast<std::size_t>(R));
       I.base = I.Alloc<float>(static_cast<std::size_t>(kMaxSessions) *
                               dsp::kBlock * R);
-      dsp::QuantPtBf16(nullptr, dw2, R, I.pt, I.ps);
+      if (I.bf16) {
+        // the BF16 rows as they are, transposed to [256][R] (the logits
+        // kernel reads four consecutive rows per thread and rank)
+        std::vector<std::uint16_t> t(static_cast<std::size_t>(R) * 256);
+        for (int i = 0; i < R; ++i)
+          for (int j = 0; j < 256; ++j)
+            t[static_cast<std::size_t>(j) * R + i] =
+                w2_sel[static_cast<std::size_t>(i) * 256 + j];
+        I.ptb = I.Alloc<std::uint16_t>(t.size());
+        Check(hipMemcpy(I.ptb, t.data(), t.size() * sizeof(std::uint16_t),
+                        hipMemcpyHostToDevice),
+              "lr tables");
+        tot += t.size() * sizeof(std::uint16_t);
+      } else {
+        std::uint16_t* dw2 = nullptr;
+        Check(hipMalloc(reinterpret_cast<void**>(&dw2),
+                        w2_sel.size() * sizeof(std::uint16_t)),
+              "lr out");
+        Check(
+            hipMemcpy(dw2, w2_sel.data(), w2_sel.size() * sizeof(std::uint16_t),
+                      hipMemcpyHostToDevice),
+            "lr tables");
+        I.pt = I.Alloc<std::int8_t>(static_cast<std::size_t>(256) * R);
+        I.ps = I.Alloc<float>(static_cast<std::size_t>(R));
+        dsp::QuantPtBf16(nullptr, dw2, R, I.pt, I.ps);
+        Check(hipDeviceSynchronize(), "lr tables");
+        (void)hipFree(dw2);
+        tot +=
+            static_cast<std::size_t>(256) * R + static_cast<std::size_t>(R) * 4;
+      }
       Check(hipMemcpy(I.cb, cb_sel.data(),
                       static_cast<std::size_t>(R) * sizeof(float),
                       hipMemcpyHostToDevice),
             "lr bias");
       Check(hipDeviceSynchronize(), "lr tables");
-      (void)hipFree(dw2);
-      tot += static_cast<std::size_t>(256) * R +
-             static_cast<std::size_t>(R) * 4 + static_cast<std::size_t>(R) * 4;
+      tot += static_cast<std::size_t>(R) * 4;
     }
     I.wsa = I.Alloc<float>(static_cast<std::size_t>(dsp::kHeads) *
                            dsp::kAttnSplits * B * (128 + 2));
@@ -409,6 +474,10 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
 }
 
 Drafter::~Drafter() = default;
+
+bool Drafter::bf16() const {
+  return impl_->bf16;
+}
 
 void Drafter::Inject(hipStream_t s, State& st, const float* feats,
                      std::size_t pos0, int n,
@@ -472,8 +541,17 @@ void Drafter::Inject(hipStream_t s, State& st, const float* feats,
       const _Float16* a = I.mix16 + static_cast<std::size_t>(l) * m * kE;
       float* kraw = I.ikv;
       float* vraw = I.ikv + static_cast<std::size_t>(m) * 1024;
-      I.Gemm(s, I.layer[l].wk_ctx, 1024, kE, a, kraw, it);
-      I.Gemm(s, I.layer[l].wv_ctx, 1024, kE, a, vraw, it);
+      if (I.bf16) {
+        // the F32 mixes: layer l's row n at mix + (n * 4 + l) * 2304
+        const void* w[2] = {I.layer[l].wk_ctx, I.layer[l].wv_ctx};
+        const int mm[2] = {1024, 1024};
+        float* y[2] = {kraw, vraw};
+        I.Bf16(s, 2, w, mm, y, kE, I.mix + static_cast<std::size_t>(l) * kE,
+               4 * kE, m);
+      } else {
+        I.Gemm(s, I.layer[l].wk_ctx, 1024, kE, a, kraw, it);
+        I.Gemm(s, I.layer[l].wv_ctx, 1024, kE, a, vraw, it);
+      }
       dsp::KvStoreArgs ka{};
       ka.k = kraw;
       ka.v = vraw;
@@ -538,7 +616,11 @@ void Drafter::InjectRows(hipStream_t s, std::span<const Rows> rows) {
       const void* w[2] = {I.layer[l].wk_ctx, I.layer[l].wv_ctx};
       const int mm[2] = {1024, 1024};
       float* y[2] = {kraw, vraw};
-      dsp::Gemv8N(s, 2, w, mm, kE, a, y, m, I.qa, I.qs);
+      if (I.bf16)
+        I.Bf16(s, 2, w, mm, y, kE, I.mix + static_cast<std::size_t>(l) * kE,
+               4 * kE, m);
+      else
+        dsp::Gemv8N(s, 2, w, mm, kE, a, y, m, I.qa, I.qs);
     }
     off = 0;
     for (const auto& r : rows) {
@@ -624,9 +706,9 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   // weight GEMVs read each weight row once for all sessions (their blocks run
   // next to each other), everything else runs per session.
   for (int g = 0; g < S; ++g)
-    dsp::Embed(s, I.target.token_embd, I.target.token_embd_norm, I.d_anchor + g,
-               I.mask, I.layer[0].attn_norm,
-               I.x + static_cast<std::size_t>(g) * B * kE,
+    dsp::Embed(s, I.target.token_embd, I.target.token_embd_type,
+               I.target.token_embd_norm, I.d_anchor + g, I.mask,
+               I.layer[0].attn_norm, I.x + static_cast<std::size_t>(g) * B * kE,
                I.h + static_cast<std::size_t>(g) * B * kE,
                I.h16 + static_cast<std::size_t>(g) * B * kE, I.eps);
   const int nrows = B * S;
@@ -636,7 +718,10 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
       const void* w[3] = {L.wq, L.wk, L.wv};
       const int m[3] = {3072, 1024, 1024};
       float* y[3] = {I.q, I.k, I.v};
-      dsp::Gemv8N(s, 3, w, m, kE, I.h16, y, nrows, I.qa, I.qs);
+      if (I.bf16)
+        I.Bf16(s, 3, w, m, y, kE, I.h, kE, nrows);
+      else
+        dsp::Gemv8N(s, 3, w, m, kE, I.h16, y, nrows, I.qa, I.qs);
     }
     for (int g = 0; g < S; ++g) {
       State& st = *req[g].st;
@@ -655,7 +740,10 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
       aa.window = WindowLayer(l) ? static_cast<int>(kWindow) : 0;
       aa.first = static_cast<int>(st.first);
       aa.ws = I.wsa;
-      aa.out16 = I.o16 + static_cast<std::size_t>(g) * B * 3072;
+      aa.out16 =
+          I.bf16 ? nullptr : I.o16 + static_cast<std::size_t>(g) * B * 3072;
+      aa.out =
+          I.bf16 ? I.o32 + static_cast<std::size_t>(g) * B * 3072 : nullptr;
       const int pos_i = static_cast<int>(req[g].pos);
       const int lo =
           std::max(aa.first, aa.window ? std::max(0, pos_i - aa.window) : 0);
@@ -663,22 +751,51 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
       aa.nsplits = std::clamp((nkeys + 127) / 128, 2, dsp::kAttnSplits);
       dsp::Attn(s, aa);
     }
-    dsp::Gemv8(s, L.wo, kE, 3072, I.o16, I.y, nrows, I.qa, I.qs);
+    if (I.bf16) {
+      const int mo = kE;
+      I.Bf16(s, 1, &L.wo, &mo, &I.y, 3072, I.o32, 3072, nrows);
+    } else {
+      dsp::Gemv8(s, L.wo, kE, 3072, I.o16, I.y, nrows, I.qa, I.qs);
+    }
     dsp::AddNorm(s, I.x, I.y, L.ffn_norm, I.h, I.h16, nrows, I.eps);
     {
       const void* w[2] = {L.wg, L.wu};
       const int m[2] = {9216, 9216};
       float* y[2] = {I.g, I.u};
-      dsp::Gemv8N(s, 2, w, m, kE, I.h16, y, nrows, I.qa, I.qs);
+      if (I.bf16)
+        I.Bf16(s, 2, w, m, y, kE, I.h, kE, nrows);
+      else
+        dsp::Gemv8N(s, 2, w, m, kE, I.h16, y, nrows, I.qa, I.qs);
     }
-    dsp::Swiglu(s, I.g, I.u, I.a16, nrows * 9216);
-    dsp::Gemv8(s, L.wd, kE, 9216, I.a16, I.y, nrows, I.qa, I.qs);
+    if (I.bf16) {
+      dsp::Swiglu(s, I.g, I.u, nullptr, nrows * 9216, I.a32);
+      const int md = kE;
+      I.Bf16(s, 1, &L.wd, &md, &I.y, 9216, I.a32, 9216, nrows);
+    } else {
+      dsp::Swiglu(s, I.g, I.u, I.a16, nrows * 9216);
+      dsp::Gemv8(s, L.wd, kE, 9216, I.a16, I.y, nrows, I.qa, I.qs);
+    }
     dsp::AddNorm(s, I.x, I.y, l < 2 ? I.layer[l + 1].attn_norm : I.out_norm,
                  I.h, I.h16, nrows, I.eps);
   }
   // W_U h_i of every block row, one pass over the proposal head
-  dsp::Gemv8(s, I.head, static_cast<int>(R), kE, I.h16, I.base, nrows, I.qa,
-             I.qs);
+  if (I.head_bf16) {
+    fs::Bf16Gemv hg{};
+    hg.k = kE;
+    hg.x = I.h;
+    hg.ldx = kE;
+    hg.nb = nrows;
+    hg.m[hg.n++] = {.w = I.target.output,
+                    .rows = static_cast<int>(R),
+                    .in = 0,
+                    .y = I.base,
+                    .ys = static_cast<int>(R),
+                    .rowmap = I.head_ids};
+    fs::GemvBf16(s, hg);
+  } else {
+    dsp::Gemv8(s, I.head, static_cast<int>(R), kE, I.h16, I.base, nrows, I.qa,
+               I.qs);
+  }
   Check(hipMemsetAsync(I.state, 0, static_cast<std::size_t>(S) * 256 * 4, s),
         "rnn state");
   std::array<bool, kMaxSessions> live{};
@@ -708,7 +825,9 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
       lrb.out[lrb.count] = I.logits + static_cast<std::size_t>(g) * R;
       ++lrb.count;
     }
-    if (lrb.count > 0)
+    if (lrb.count > 0 && I.bf16)
+      dsp::LrLogitsBf16Batch(s, I.ptb, I.cb, lrb, static_cast<int>(R));
+    else if (lrb.count > 0)
       dsp::LrLogits8Batch(s, I.pt, I.ps, I.cb, lrb, static_cast<int>(R));
     for (int g = 0; g < S; ++g) {
       if (!live[g])

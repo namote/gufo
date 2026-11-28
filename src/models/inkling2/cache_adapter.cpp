@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+
+#include "src/ext/session_state.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -62,6 +65,9 @@ void Inkling2Slot::BeforeWrite(std::size_t first, std::size_t end) {
   // in the middle of a restore must not execute; a failed one neither.
   if (restoring || failed)
     throw std::logic_error("inkling2 slot is not ready for execution");
+  cache::Rows synced = synced_rows.load();
+  while (synced > first && !synced_rows.compare_exchange_weak(synced, first))
+    ;
   // Only the global visits' append rows can be borrowed; window rings are
   // private state, copied whole at capture.
   for (const auto& c : adapter_.layout_.components()) {
@@ -398,6 +404,41 @@ std::span<const std::byte> Inkling2CacheAdapter::BorrowRowsView(
                                       c.part == Part::kValue, first, end);
 }
 
+bool Inkling2CacheAdapter::RetainsRows(cache::ComponentId id) const {
+  const auto& c = layout_.Component(id);
+  return engine_->demand_mapped() && c.global && HasRows(c.descriptor.kind);
+}
+
+cache::Adapter::RetainedRows Inkling2CacheAdapter::RetainRows(
+    const cache::Slot& slot, cache::ComponentId id, Rows first,
+    Rows end) const {
+  auto& s = AsSlot(const_cast<cache::Slot&>(slot));
+  if (!s.IsValid() || !RetainsRows(id) || first >= end)
+    return {};
+  const auto& c = layout_.Component(id);
+  const Rows pos = s.boundary != nullptr
+                       ? s.boundary->cp->position
+                       : SessionStateAccess::Position(s.session());
+  if (end > pos)
+    throw std::invalid_argument("retained Inkling 2 rows exceed the frontier");
+  // Other streams read the page from now on: the rows must be written. One
+  // synchronization per capture, not per chunk.
+  if (end > s.synced_rows) {
+    engine_->Synchronize();
+    s.synced_rows = pos;
+  }
+  return SessionStateAccess::RetainRows(s.session(), c.visit,
+                                        c.part == Part::kValue, first, end);
+}
+
+bool Inkling2CacheAdapter::OnlyRetained(const void* rows) const {
+  const auto& pages = engine_->state_pages();
+  if (!pages)
+    return false;
+  const auto found = pages->FindPark(rows);
+  return found.page && found.page->maps() == 0;
+}
+
 // ---- restore
 // ---------------------------------------------------------------------------------
 
@@ -432,6 +473,7 @@ void Inkling2CacheAdapter::BeginRestore(
   s.meta.version = 0;  // unset until the metadata component is loaded
   s.logits.assign(layout_.vocab(), 0.0F);
   s.windows.assign(descriptors_.size(), {});
+  s.synced_rows = 0;
   s.restoring = true;
 }
 
@@ -572,8 +614,10 @@ bool Inkling2CacheAdapter::Validate(
     throw std::logic_error("Inkling 2 validation requires an active restore");
   const auto refuse = [&] {
     s.failed = true;
-    // Nothing staged (window states, logits) is needed after a refusal.
+    // Nothing staged (window states, logits, pages) is needed after a
+    // refusal.
     s.ClearStaging();
+    SessionStateAccess::AbortRestore(s.session());
     return false;
   };
   if (s.failed || positions.size() != s.expected.size())
@@ -593,6 +637,18 @@ bool Inkling2CacheAdapter::Validate(
       s.meta.logits_valid > 1 || (s.meta.logits_valid == 0 && target != 0))
     return refuse();
   engine_->Synchronize();
+  // The staged pages of the global rows take the session addresses: kept,
+  // mapped from a checkpoint, or copied (I6A-DESIGN.md §3.4).
+  {
+    std::string error;
+    bool placed = false;
+    try {
+      placed = SessionStateAccess::FinishRestore(s.session(), &error);
+    } catch (...) {
+    }
+    if (!placed)
+      return refuse();
+  }
   try {
     const Rows first = WindowFirstRow(target);
     for (const auto& c : layout_.components()) {
@@ -623,6 +679,10 @@ bool Inkling2CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
   try {
     auto& s = AsSlot(slot);
     s.ReleaseAll();
+    // The rows go with the reset: row admission (RowBlocks) counts on it.
+    SessionStateAccess::AbortRestore(s.session());
+    SessionStateAccess::ReleaseRows(s.session());
+    s.synced_rows = 0;
     engine_->Reset(s.session());
     s.block = Block::kIdle;
     s.failed = false;

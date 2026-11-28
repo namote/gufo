@@ -52,10 +52,12 @@ void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
                                  bool value, cache::Rows first, cache::Rows end,
                                  std::byte* dst) {
   const auto sl = RowStream(s, visit, value);
+  if (sl.global) {  // through the region's park addresses (session_rows.cpp)
+    GlobalRowsOut(s, visit, value, first, end, dst);
+    return;
+  }
   const auto* base = static_cast<const std::byte*>(sl.base);
-  const bool ring = !sl.global;
-  if (!ring && end > sl.rows)
-    throw std::invalid_argument("inkling2: row range beyond capacity");
+  const bool ring = true;
   hipError_t copied = hipSuccess;
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   ForEachRowPiece(
@@ -75,13 +77,12 @@ void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
   s.draft_.valid = 0;
   s.draft_.first = 0;
   const auto sl = RowStream(s, visit, value);
-  auto* base = static_cast<std::byte*>(sl.base);
-  const bool ring = !sl.global;
-  if (!ring) {
-    if (end > sl.rows)
-      throw std::invalid_argument("inkling2: row range beyond capacity");
-    s.EnsureRows(end);  // BeginRestore made the pages private
+  if (sl.global) {  // into the restore's staged pages (session_rows.cpp)
+    GlobalRowsIn(s, visit, value, first, end, src);
+    return;
   }
+  auto* base = static_cast<std::byte*>(sl.base);
+  const bool ring = true;
   hipError_t copied = hipSuccess;
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   ForEachRowPiece(

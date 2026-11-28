@@ -111,6 +111,7 @@ __global__ void __launch_bounds__(64) k_kv_store(KvStoreArgs a) {
 }
 
 // ---- block embedding + first norm: block per row ---------------------------
+template<bool BF16>
 __global__ void __launch_bounds__(256)
     k_embed(const uint8_t* __restrict__ emb, const float* __restrict__ tnorm,
             const int* __restrict__ anchor, const float* __restrict__ mask,
@@ -120,14 +121,24 @@ __global__ void __launch_bounds__(256)
   const int r = blockIdx.x;
   float v[9], ss = 0.f;
   if (r == 0) {
-    const uint8_t* row = emb + (size_t)(*anchor) * (kEmbd / 32) * 34;
+    if constexpr (BF16) {
+      const uint16_t* row =
+          reinterpret_cast<const uint16_t*>(emb) + (size_t)(*anchor) * kEmbd;
 #pragma unroll
-    for (int t = 0; t < 9; ++t) {
-      const int c = threadIdx.x + 256 * t, b = c / 32, i = c % 32;
-      const uint8_t* blk = row + (size_t)b * 34;
-      const float d = __half2float(*(const __half*)blk);
-      v[t] = d * (float)(int8_t)blk[2 + i];
-      ss += v[t] * v[t];
+      for (int t = 0; t < 9; ++t) {
+        v[t] = bf16f(row[threadIdx.x + 256 * t]);
+        ss += v[t] * v[t];
+      }
+    } else {
+      const uint8_t* row = emb + (size_t)(*anchor) * (kEmbd / 32) * 34;
+#pragma unroll
+      for (int t = 0; t < 9; ++t) {
+        const int c = threadIdx.x + 256 * t, b = c / 32, i = c % 32;
+        const uint8_t* blk = row + (size_t)b * 34;
+        const float d = __half2float(*(const __half*)blk);
+        v[t] = d * (float)(int8_t)blk[2 + i];
+        ss += v[t] * v[t];
+      }
     }
     const float inv = rsqrtf(bsum256(ss, red) / kEmbd + eps);
     ss = 0.f;
@@ -297,7 +308,11 @@ __global__ void __launch_bounds__(128) k_attn_combine(AttnArgs a) {
     ss += e[1] * f;
     oo += e[2 + d] * f;
   }
-  a.out16[(size_t)r * kQ + h * kHead + d] = (_Float16)(oo / ss);
+  const float o = oo / ss;
+  if (a.out16)
+    a.out16[(size_t)r * kQ + h * kHead + d] = (_Float16)o;
+  if (a.out)
+    a.out[(size_t)r * kQ + h * kHead + d] = o;
 }
 
 // ---- residual + norm
@@ -328,12 +343,16 @@ __global__ void __launch_bounds__(256)
 }
 
 __global__ void __launch_bounds__(256)
-    k_swiglu(const float* g, const float* u, _Float16* o, int n) {
+    k_swiglu(const float* g, const float* u, _Float16* o, int n, float* o32) {
   const int i = blockIdx.x * 256 + threadIdx.x;
   if (i >= n)
     return;
   const float gv = g[i];
-  o[i] = (_Float16)(gv * sigm(gv) * u[i]);
+  const float y = gv * sigm(gv) * u[i];
+  if (o)
+    o[i] = (_Float16)y;
+  if (o32)
+    o32[i] = y;
 }
 
 // ---- Markov RNN
@@ -504,6 +523,56 @@ __global__ void __launch_bounds__(256)
       o[1] = b[1] + psv.y * a[s][1] + cbv.y;
       o[2] = b[2] + psv.z * a[s][2] + cbv.z;
       o[3] = b[3] + psv.w * a[s][3] + cbv.w;
+    }
+}
+// k_lr_logits8_batch from the BF16 table (no row scale): four rows per
+// thread, 8 bytes of each rank's row.
+template<int NS>
+__global__ void __launch_bounds__(256)
+    k_lr_logits_bf16_batch(const uint16_t* __restrict__ pt,
+                           const float* __restrict__ cb, LrBatch batch, int n) {
+  __shared__ float sl[NS][kRank];
+#pragma unroll
+  for (int s = 0; s < NS; ++s)
+    if (s < batch.count)
+      sl[s][threadIdx.x] = batch.lat[s][threadIdx.x];
+  __syncthreads();
+  const int r = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (r >= n)
+    return;
+  float a[NS][4];
+#pragma unroll
+  for (int s = 0; s < NS; ++s)
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      a[s][i] = 0.f;
+#pragma unroll 8
+  for (int j = 0; j < kRank; ++j) {
+    const uint2 p = *(const uint2*)(pt + (size_t)j * n + r);
+    const float p0 = __uint_as_float(p.x << 16),
+                p1 = __uint_as_float(p.x & 0xFFFF0000u),
+                p2 = __uint_as_float(p.y << 16),
+                p3 = __uint_as_float(p.y & 0xFFFF0000u);
+#pragma unroll
+    for (int s = 0; s < NS; ++s)
+      if (s < batch.count) {
+        const float l = sl[s][j];
+        a[s][0] += p0 * l;
+        a[s][1] += p1 * l;
+        a[s][2] += p2 * l;
+        a[s][3] += p3 * l;
+      }
+  }
+  const float4 cbv = *(const float4*)(cb + r);
+#pragma unroll
+  for (int s = 0; s < NS; ++s)
+    if (s < batch.count) {
+      const float* b = batch.base[s] + r;
+      float* o = batch.out[s] + r;
+      o[0] = b[0] + a[s][0] + cbv.x;
+      o[1] = b[1] + a[s][1] + cbv.y;
+      o[2] = b[2] + a[s][2] + cbv.z;
+      o[3] = b[3] + a[s][3] + cbv.w;
     }
 }
 typedef int v4i __attribute__((ext_vector_type(4)));
@@ -864,11 +933,19 @@ void KvStore(hipStream_t s, const KvStoreArgs& a) {
   k_kv_store<<<dim3(a.n, kKvHeads), 64, 0, s>>>(a);
   Chk("kv_store");
 }
-void Embed(hipStream_t s, const void* token_embd, const float* tok_norm,
-           const int* anchor, const float* mask, const float* w, float* x,
-           float* h, _Float16* h16, float eps) {
-  k_embed<<<kBlock, 256, 0, s>>>(static_cast<const uint8_t*>(token_embd),
-                                 tok_norm, anchor, mask, w, x, h, h16, eps);
+void Embed(hipStream_t s, const void* token_embd, int type,
+           const float* tok_norm, const int* anchor, const float* mask,
+           const float* w, float* x, float* h, _Float16* h16, float eps) {
+  constexpr int kQ8_0 = 8, kBF16 = 30;
+  if (type != kQ8_0 && type != kBF16)
+    throw std::runtime_error("inkling2 dspark: embedding type");
+  const auto* e = static_cast<const uint8_t*>(token_embd);
+  if (type == kBF16)
+    k_embed<true>
+        <<<kBlock, 256, 0, s>>>(e, tok_norm, anchor, mask, w, x, h, h16, eps);
+  else
+    k_embed<false>
+        <<<kBlock, 256, 0, s>>>(e, tok_norm, anchor, mask, w, x, h, h16, eps);
   Chk("embed");
 }
 void QkNormRope(hipStream_t s, float* q, float* k, const float* qnorm,
@@ -888,8 +965,8 @@ void AddNorm(hipStream_t s, float* x, const float* y, const float* w, float* h,
   Chk("add_norm");
 }
 void Swiglu(hipStream_t s, const float* g, const float* u, _Float16* out16,
-            int n) {
-  k_swiglu<<<(n + 255) / 256, 256, 0, s>>>(g, u, out16, n);
+            int n, float* out32) {
+  k_swiglu<<<(n + 255) / 256, 256, 0, s>>>(g, u, out16, n, out32);
   Chk("swiglu");
 }
 void MarkovStep(hipStream_t s, const MarkovArgs& a) {
@@ -924,6 +1001,21 @@ void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
   else
     k_lr_logits8_batch<8><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
   Chk("lr logits");
+}
+void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
+                       const LrBatch& batch, int n) {
+  if (n % 4 != 0)
+    throw std::runtime_error("inkling2 dspark: lr logits shape");
+  const int grid = (n / 4 + 255) / 256;
+  if (batch.count <= 1)
+    k_lr_logits_bf16_batch<1><<<grid, 256, 0, s>>>(pt, cb, batch, n);
+  else if (batch.count <= 2)
+    k_lr_logits_bf16_batch<2><<<grid, 256, 0, s>>>(pt, cb, batch, n);
+  else if (batch.count <= 4)
+    k_lr_logits_bf16_batch<4><<<grid, 256, 0, s>>>(pt, cb, batch, n);
+  else
+    k_lr_logits_bf16_batch<8><<<grid, 256, 0, s>>>(pt, cb, batch, n);
+  Chk("lr logits bf16");
 }
 void LrLogits8(hipStream_t s, const int8_t* pt, const float* ps,
                const float* cb, const float* base, const float* lat,

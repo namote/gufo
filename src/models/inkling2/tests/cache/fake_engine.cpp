@@ -4,18 +4,17 @@
 #include "src/models/inkling2/tests/cache/fake_engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "src/ext/session_state.hpp"
 #include "src/models/inkling2/state_layout.hpp"
-
-namespace gufo::mem {
-SessionState::~SessionState() = default;
-}  // namespace gufo::mem
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -31,10 +30,16 @@ std::uint64_t Mix(std::uint64_t a, std::uint64_t b) {
   return x;
 }
 
-/// What a fake Session owns (kept behind Session::tbl_).
+/// What a fake Session owns beside its regions (kept behind Session::tbl_):
+/// the window rings and convolution histories.
 struct Buffers {
   std::vector<std::vector<std::uint64_t>> k, v, conv;  // per visit
 };
+
+/// The rows of stream `base` (a global region or a ring) at `row`.
+std::uint64_t* Row(void* base, std::size_t row) {
+  return static_cast<std::uint64_t*>(base) + row * kRowWords;
+}
 
 thread_local const testing::FakeEngineOptions* g_create = nullptr;
 std::atomic<bool> g_fail_load{false};
@@ -70,6 +75,15 @@ std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader>,
   e->impl_ = std::make_unique<Impl>();
   e->max_context_ = max_context;
   e->ubatch_ = g_create->ubatch;
+  auto state = g_create->state;
+  if (!state.host)  // a host with room to spare: only the ledger binds
+    state.host = [] {
+      return std::optional<mem::HostMemory>(
+          mem::HostMemory{.available = std::uint64_t{1} << 40,
+                          .total = std::uint64_t{1} << 40});
+    };
+  e->pages_ = mem::StatePages::Create(
+      std::make_unique<testing::MemfdPages>(g_create->demand), state);
   auto& c = e->weights_.config;
   c.n_vocab_text = g_create->vocab;
   for (const std::uint32_t il : {5U, 11U, 17U, 23U})
@@ -80,6 +94,28 @@ std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader>,
 std::size_t Engine::session_bytes() const {
   return inkling2::StateLayout(config(), ring_rows(), false)
       .SessionBytes(max_context_);
+}
+
+std::size_t Engine::demand_mapped_bytes() const {
+  if (!demand_mapped())
+    return 0;
+  return context_regions() * std::size_t{max_context_} * kKvRowBytes;
+}
+
+bool Engine::demand_mapped() const {
+  return pages_ != nullptr && pages_->demand();
+}
+
+std::size_t Engine::context_regions() const {
+  std::size_t n = 0;
+  for (std::uint32_t v = 0; v < kVisits; ++v)
+    n += config().global_layer[config().PhysOfVisit(v)] ? 2 : 0;
+  return n;
+}
+
+std::size_t Engine::context_pages() const {
+  const std::size_t rows = mem::kPageBytes / kKvRowBytes;
+  return context_regions() * ((max_context_ + rows - 1) / rows);
 }
 
 bool Engine::has_drafter() const {
@@ -93,19 +129,43 @@ std::unique_ptr<Session> Engine::NewSession() {
   b->k.resize(kVisits);
   b->v.resize(kVisits);
   b->conv.resize(kVisits);
-  for (std::uint32_t v = 0; v < kVisits; ++v) {
-    const bool global = config().global_layer[config().PhysOfVisit(v)];
+  // The global streams as the engine declares them (Engine::DeclareState).
+  mem::StateDeclaration declaration(Session::kKvMarginRows);
+  std::array<mem::StateBufferId, kVisits> k{}, v{};
+  for (std::uint32_t i = 0; i < kVisits; ++i)
+    if (config().global_layer[config().PhysOfVisit(i)]) {
+      k[i] =
+          declaration.Context({.row_bytes = kKvRowBytes, .rows = max_context_});
+      v[i] =
+          declaration.Context({.row_bytes = kKvRowBytes, .rows = max_context_});
+    }
+  std::string error;
+  s->state_ = mem::SessionState::Create(declaration, pages_, &error);
+  if (!s->state_)
+    throw std::runtime_error("inkling2 fake: session state: " + error);
+  for (std::uint32_t i = 0; i < kVisits; ++i) {
+    const bool global = config().global_layer[config().PhysOfVisit(i)];
     const std::size_t rows = global ? max_context_ : ring_rows();
-    b->k[v].assign(rows * kRowWords, 0);
-    b->v[v].assign(rows * kRowWords, 0);
-    b->conv[v].assign(kConvWords, 0);
-    auto& sl = s->slots_[v];
-    sl.k = b->k[v].data();
-    sl.v = b->v[v].data();
-    sl.conv = reinterpret_cast<float*>(b->conv[v].data());
+    auto& sl = s->slots_[i];
+    if (global) {
+      sl.k = s->state_->data(k[i]);
+      sl.v = s->state_->data(v[i]);
+      s->regions_.push_back(s->state_->region(k[i]));
+      s->regions_.push_back(s->state_->region(v[i]));
+      s->stream_regions_[2 * i] = s->state_->region(k[i]);
+      s->stream_regions_[2 * i + 1] = s->state_->region(v[i]);
+    } else {
+      b->k[i].assign(rows * kRowWords, 0);
+      b->v[i].assign(rows * kRowWords, 0);
+      sl.k = b->k[i].data();
+      sl.v = b->v[i].data();
+    }
+    b->conv[i].assign(kConvWords, 0);
+    sl.conv = reinterpret_cast<float*>(b->conv[i].data());
     sl.global = global;
     sl.rows = rows;
   }
+  s->bytes_ = s->state_->allocated_bytes();
   s->vocab_ = config().n_vocab_text;
   return s;
 }
@@ -159,6 +219,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
         throw std::invalid_argument("inkling2 fake: unsupported boundary");
   }
   auto& b = *static_cast<Buffers*>(s.tbl_);
+  auto& pages = dynamic_cast<testing::MemfdPages&>(pages_->backend());
   const auto vocab = config().n_vocab_text;
   const auto logits_of = [&](std::uint64_t h) {
     std::vector<float> l(vocab);
@@ -178,14 +239,21 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
             sl.global ? h % p : p - 1 - h % std::min<std::size_t>(p, 1024);
         const std::size_t at = sl.global ? q : q % sl.rows;
         const std::size_t w = (h >> 20) % kRowWords;
-        h = Mix(h,
-                b.k[v][at * kRowWords + w] ^ (b.v[v][at * kRowWords + w] << 1));
+        if (sl.global) {  // a kernel read through the session address
+          pages.CheckAccess(Row(sl.k, at), kKvRowBytes);
+          pages.CheckAccess(Row(sl.v, at), kKvRowBytes);
+        }
+        h = Mix(h, Row(sl.k, at)[w] ^ (Row(sl.v, at)[w] << 1));
       }
       conv[(h >> 7) % kConvWords] = Mix(h, 1);
       conv[0] = h;
       const std::size_t at = sl.global ? p : p % sl.rows;
-      auto* kr = b.k[v].data() + at * kRowWords;
-      auto* vr = b.v[v].data() + at * kRowWords;
+      auto* kr = Row(sl.k, at);
+      auto* vr = Row(sl.v, at);
+      if (sl.global) {
+        pages.CheckAccess(kr, kKvRowBytes);
+        pages.CheckAccess(vr, kKvRowBytes);
+      }
       for (std::size_t i = 0; i < kRowWords; ++i) {
         kr[i] = Mix(h, 2 * i);
         vr[i] = Mix(h, 2 * i + 1);
@@ -209,6 +277,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     std::vector<Cp> cps;
     if (s.hooks_ != nullptr)
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + n);
+    s.BackRows(s.pos_, s.pos_ + n);  // as the engine: session_rows.cpp
     for (std::size_t i = 0; i < n; ++i) {
       h = step(tokens[done + i]);
       while (next_cp < checkpoints.size() && checkpoints[next_cp] == s.pos_) {
@@ -260,12 +329,13 @@ void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
                                  bool value, cache::Rows first, cache::Rows end,
                                  std::byte* dst) {
   const auto sl = RowStream(s, visit, value);
+  if (sl.global) {
+    GlobalRowsOut(s, visit, value, first, end, dst);
+    return;
+  }
   const auto* base = static_cast<const std::byte*>(sl.base);
-  const bool ring = !sl.global;
-  if (!ring && end > sl.rows)
-    throw std::invalid_argument("inkling2: row range beyond capacity");
   ForEachRowPiece(
-      first, end, sl.rows, ring, [&](std::size_t slot_row, std::size_t n) {
+      first, end, sl.rows, true, [&](std::size_t slot_row, std::size_t n) {
         std::memcpy(dst, base + slot_row * kKvRowBytes, n * kKvRowBytes);
         dst += n * kKvRowBytes;
         return true;
@@ -280,19 +350,22 @@ void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
   if (g_fail_load.exchange(false))
     throw std::runtime_error("inkling2 fake: injected load failure");
   const auto sl = RowStream(s, visit, value);
+  if (sl.global) {
+    GlobalRowsIn(s, visit, value, first, end, src);
+    return;
+  }
   auto* base = static_cast<std::byte*>(sl.base);
-  const bool ring = !sl.global;
-  if (!ring && end > sl.rows)
-    throw std::invalid_argument("inkling2: row range beyond capacity");
   ForEachRowPiece(
-      first, end, sl.rows, ring, [&](std::size_t slot_row, std::size_t n) {
+      first, end, sl.rows, true, [&](std::size_t slot_row, std::size_t n) {
         std::memcpy(base + slot_row * kKvRowBytes, src, n * kKvRowBytes);
         src += n * kKvRowBytes;
         return true;
       });
 }
 
-void SessionStateAccess::PrepareRestore(Session&, std::size_t) {}
+void SessionStateAccess::PrepareRestore(Session& s, std::size_t rows) {
+  s.PrepareRestore(rows);
+}
 
 void SessionStateAccess::DeviceBytesOut(const void* src, std::size_t n,
                                         std::byte* dst) {
@@ -368,6 +441,10 @@ std::uint64_t ContinuationDigest(const Session& s) {
 
 void FailNextLoad() {
   g_fail_load = true;
+}
+
+MemfdPages& PagesOf(const Engine& engine) {
+  return dynamic_cast<MemfdPages&>(engine.state_pages()->backend());
 }
 
 }  // namespace testing

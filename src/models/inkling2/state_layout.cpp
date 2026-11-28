@@ -131,7 +131,9 @@ std::span<const std::byte> SessionStateAccess::RowsView(const Session& s,
                                                         cache::Rows first,
                                                         cache::Rows end) {
   const auto sl = RowStream(s, visit, value);
-  if (!sl.global || first > end || end > sl.rows)
+  // A demand-mapped session address can take another page under
+  // copy-on-write: the cache retains pages instead (RetainRows).
+  if (!sl.global || first > end || end > sl.rows || DemandMapped(s))
     return {};
   const auto* base = static_cast<const std::byte*>(sl.base);
   return {base + first * kKvRowBytes, (end - first) * kKvRowBytes};

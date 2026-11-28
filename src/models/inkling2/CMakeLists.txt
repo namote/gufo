@@ -18,6 +18,9 @@ target_link_libraries(gufo_inkling2_dialect PUBLIC gufo_core)
 # probes, the text tests and the cache tests run on machines without a GPU.
 add_library(gufo_inkling2 STATIC
   config.cpp
+  dspark_layout.cpp
+  session_rows.cpp
+  state_budget.cpp
   state_layout.cpp
   weights.cpp
   probe.cpp
@@ -26,7 +29,11 @@ add_library(gufo_inkling2 STATIC
   text/pretokenizer.cpp
   text/tokenizer.cpp
   text/unicode.cpp
-  text/unicode_tables.cpp)
+  text/unicode_tables.cpp
+  # The host logic of the extension session-state memory (demand-mapped
+  # pages, ledger, park); its HIP backend is in gufo_inkling2_hip.
+  ${PROJECT_SOURCE_DIR}/src/ext/state_declaration.cpp
+  ${PROJECT_SOURCE_DIR}/src/ext/session_state.cpp)
 target_include_directories(gufo_inkling2 PUBLIC
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(gufo_inkling2 PUBLIC gufo_core gufo_inkling2_dialect)
@@ -43,10 +50,10 @@ if (ENGINE_ENABLE_HIP)
     vision/mmproj_gguf.cpp
     hip/kernels.hip
     hip/fast.hip
+    hip/fast_bf16.hip
     hip/dspark.hip
     vision/vision_encoder.hip
-    ${PROJECT_SOURCE_DIR}/src/ext/state_declaration.cpp
-    ${PROJECT_SOURCE_DIR}/src/ext/session_state.cpp)
+    ${PROJECT_SOURCE_DIR}/src/ext/session_state_hip.cpp)
   target_compile_options(gufo_inkling2_hip PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_inkling2_hip PUBLIC
@@ -81,6 +88,10 @@ if (BUILD_TESTING)
   add_executable(inkling2_weights_test tests/weights_test.cpp)
   target_link_libraries(inkling2_weights_test PRIVATE gufo_inkling2)
 
+  # Decode-path plan, BF16 tile plan and DSpark layout checks (host-only).
+  add_executable(inkling2_plan_test tests/plan_test.cpp)
+  target_link_libraries(inkling2_plan_test PRIVATE gufo_inkling2)
+
   add_executable(inkling2_framing_test tests/framing_test.cpp)
   target_link_libraries(inkling2_framing_test PRIVATE gufo_inkling2)
   # The runner descriptor against the server's pool validation and a
@@ -103,6 +114,7 @@ if (BUILD_TESTING)
   add_executable(inkling2_cache_tree_test
     tests/cache/cache_tree_test.cpp
     tests/cache/fake_engine.cpp
+    tests/cache/memfd_pages.cpp
     cache_adapter.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
@@ -113,16 +125,25 @@ if (BUILD_TESTING)
   target_include_directories(inkling2_cache_tree_test PRIVATE
     ${PROJECT_SOURCE_DIR})
 
+  # Demand-mapped session state on a memfd page backend (real second
+  # mappings): ledger, floor, retention, copy-on-write, restore staging.
+  add_executable(inkling2_state_memory_test
+    tests/cache/state_memory_test.cpp
+    tests/cache/memfd_pages.cpp)
+  target_link_libraries(inkling2_state_memory_test PRIVATE gufo_inkling2)
+
   add_test(NAME inkling2.cache_tree COMMAND inkling2_cache_tree_test)
+  add_test(NAME inkling2.state_memory COMMAND inkling2_state_memory_test)
   add_test(NAME inkling2.framing COMMAND inkling2_framing_test)
   add_test(NAME inkling2.descriptor COMMAND inkling2_descriptor_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
+  add_test(NAME inkling2.plan COMMAND inkling2_plan_test)
   add_test(NAME inkling2.policy COMMAND inkling2_policy_test)
   add_test(NAME inkling2.text COMMAND inkling2_text_test)
   add_test(NAME inkling2.weights COMMAND inkling2_weights_test)
-  set_tests_properties(inkling2.probe inkling2.policy inkling2.text
+  set_tests_properties(inkling2.probe inkling2.plan inkling2.policy inkling2.text
     inkling2.weights inkling2.framing inkling2.descriptor inkling2.cache_tree
-    PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
+    inkling2.state_memory PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
 
   if (ENGINE_ENABLE_HIP)
     # GPU tools: they need the model files and a device, so they are built
@@ -137,5 +158,9 @@ if (BUILD_TESTING)
     target_link_libraries(inkling2_spec_test PRIVATE gufo_inkling2_hip)
     add_executable(inkling2_cache_test tests/cache/cache_test.cpp)
     target_link_libraries(inkling2_cache_test PRIVATE gufo_inkling2_hip)
+    # The BF16 kernels against the generic ones, byte for byte (random data,
+    # no model file).
+    add_executable(inkling2_bf16_test tests/bf16/bf16_test.cpp)
+    target_link_libraries(inkling2_bf16_test PRIVATE gufo_inkling2_hip)
   endif()
 endif()

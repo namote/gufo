@@ -12,9 +12,13 @@
 // groups), a yield
 //    callback that decodes on a second session D; C's logits equal A's and D's
 //    logits equal an uninterrupted run of D (bit-identical).
+// 1b. Demand-mapped pages: retained rows restored in place and by mapping,
+//    unchanged by the writes after them (copy-on-write).
 // 3. The mutation guard is called before rows are overwritten, and captures
 // work inside the
 //    guard callback (as the cache does).
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -28,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/ext/session_state.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/engine.hpp"
 
@@ -480,6 +485,115 @@ int main(int argc, char** argv) {
     REQUIRE(adapter.Invalidate(*slot_x), "Invalidate");
     REQUIRE(sx.position() == 0 && sx.logits().empty(),
             "slot not empty after Invalidate");
+  }
+
+  // ---- 1b. demand-mapped pages (plan/inkling2/I6A-DESIGN.md §8) ----
+  // Rows retained as the session's pages (RetainRows), as a rewind point
+  // keeps them: a restore into another slot maps them, a restore into the
+  // same slot keeps them, and neither the restores nor the writes after
+  // them change the retained bytes (copy-on-write).
+  if (eng.demand_mapped()) {
+    NullStream st;
+    auto slot_e = adapter.CreateSlot(guard);
+    auto& se = adapter.GetSession(*slot_e);
+    for (std::size_t at = 0; at < n; at += U)
+      eng.Forward(se, prompt.subspan(at, std::min<std::size_t>(U, n - at)));
+    struct Kept {
+      gc::ComponentId id;
+      gc::Rows first, end;
+      std::shared_ptr<const void> owner;
+      std::vector<std::byte> host;  // the rows as they were
+    };
+    std::vector<Kept> kept;
+    const auto positions = adapter.Positions(*slot_e);
+    const auto comps = adapter.Components();
+    for (const auto& d : comps) {
+      if (!adapter.RetainsRows(d.id))
+        continue;
+      for (gc::Rows r = 0; r + 256 <= n; r += 256) {
+        auto ret = adapter.RetainRows(*slot_e, d.id, r, r + 256);
+        REQUIRE(ret.owner != nullptr, "no retained rows at %zu", r);
+        Kept k{d.id, r, r + 256, std::move(ret.owner),
+               std::vector<std::byte>(256 * d.row_bytes)};
+        (void)adapter.CopyRowsOut(*slot_e, d.id, r, r + 256, k.host, st).Wait();
+        kept.push_back(std::move(k));
+      }
+    }
+    // The rest of the checkpoint (private state, the partial chunk) from E.
+    const auto cpe = Capture(adapter, *slot_e);
+    const auto unchanged = [&] {
+      std::vector<std::byte> now;
+      for (const auto& k : kept) {
+        now.resize(k.host.size());
+        if (hipMemcpy(now.data(), k.owner.get(), now.size(),
+                      hipMemcpyDeviceToHost) != hipSuccess ||
+            now != k.host)
+          return false;
+      }
+      return true;
+    };
+    // The checkpoint with the retained chunks in place of their host copy.
+    const auto restore = [&](gc::Slot& slot) {
+      adapter.BeginRestore(slot, positions);
+      for (std::size_t i = 0; i < comps.size(); ++i) {
+        const auto& d = comps[i];
+        const auto [lo, hi] =
+            i2::StateLayout::RestoreRange(d, cpe.positions[i].valid_rows);
+        if (d.kind == gc::ComponentKind::kPrivateState) {
+          (void)adapter.LoadPrivate(slot, d.id, cpe.data[i], st).Wait();
+          continue;
+        }
+        gc::Rows r = lo;
+        for (const auto& k : kept)
+          if (k.id == d.id) {
+            (void)adapter
+                .CopyRowsIn(slot, d.id, k.first, k.end,
+                            {static_cast<const std::byte*>(k.owner.get()),
+                             k.host.size()},
+                            st)
+                .Wait();
+            r = k.end;
+          }
+        if (r < hi)
+          (void)adapter
+              .CopyRowsIn(slot, d.id, r, hi,
+                          std::span<const std::byte>(cpe.data[i])
+                              .subspan((r - lo) * d.row_bytes),
+                          st)
+              .Wait();
+      }
+      REQUIRE(adapter.Validate(slot, positions), "Validate refused");
+    };
+    const auto c0 = eng.state_pages()->counts();
+    // E moves on, then rewinds to the checkpoint in place.
+    const auto ref_e = Run(eng, se, more);
+    REQUIRE(Same(ref_e, ref), "E's continuation differs from A's");
+    REQUIRE(unchanged(), "retained rows changed after appends");
+    restore(*slot_e);
+    const auto c1 = eng.state_pages()->counts();
+    REQUIRE(Same(Run(eng, se, more), ref_e),
+            "a rewind on retained pages differs from the uninterrupted run");
+    REQUIRE(unchanged(), "retained rows changed after a rewind and writes");
+    // Another slot restores the same pages by mapping.
+    auto slot_f = adapter.CreateSlot(guard);
+    restore(*slot_f);
+    const auto c2 = eng.state_pages()->counts();
+    auto& sf = adapter.GetSession(*slot_f);
+    REQUIRE(Same(Run(eng, sf, more), ref_e),
+            "a restore by mapping differs from the uninterrupted run");
+    REQUIRE(unchanged(), "retained rows changed after a mapped restore");
+    std::fprintf(stderr,
+                 "PASS pages: rewind kept %llu pages and copied %llu, mapped "
+                 "restore placed %llu; copy-on-write %llu; barriers %llu "
+                 "(%.2f ms); live pages %zu\n",
+                 static_cast<unsigned long long>(c1.kept - c0.kept),
+                 static_cast<unsigned long long>(c1.swaps - c0.swaps),
+                 static_cast<unsigned long long>(c2.swaps - c1.swaps),
+                 static_cast<unsigned long long>(c2.cows),
+                 static_cast<unsigned long long>(c2.settles), c2.settle_ms,
+                 c2.live_pages);
+  } else {
+    std::fprintf(stderr, "SKIP pages: session state is allocated whole\n");
   }
 
   // ---- 2. layered prefill ----

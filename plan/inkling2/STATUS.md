@@ -11,9 +11,9 @@
 | I3b 도구 호출 형식(D1) | 완료, 검토 2회 통과 | [I3B-BRIEF.md](I3B-BRIEF.md) | Qwen·DeepSeek 문법 불변 확인 포함 |
 | I4 KV 캐시 트리 | 완료, 검토 통과 | [I4-BRIEF.md](I4-BRIEF.md) | [I4-AUDIT.md](I4-AUDIT.md). 저장 지점 고정 164 MiB, 되감기 ~27.5k 토큰 한도(I6에서 해결) |
 | I5 KVarN | 대기 | | |
-| I6a Inkling 메모리 필요 시 매핑·페이지 빌림 | 진행 중 | [I6A-BRIEF.md](I6A-BRIEF.md) | 32 GiB/세션·되감기 한도 해결 |
+| I6a Inkling 메모리 필요 시 매핑·페이지 빌림 | 완료, 검토·재검토 통과 | [I6A-BRIEF.md](I6A-BRIEF.md) | 32 GiB/세션·되감기 한도 해결 |
 | I6b 공유 캐시 최적화(#1271 #1275 #1291 #1448 #1471 등) | 대기 (I6a 다음) | | Flash-Next에도 적용, 회귀 확인 필요 |
-| I7a 공식 정밀도 DSpark·BF16 빠른 경로(D3, D4) | 완료, 검토 통과 (I6a와 같이 커밋 예정, engine.cpp 공유) | [I7A-BRIEF.md](I7A-BRIEF.md) | 검증은 정확 유지 |
+| I7a 공식 정밀도 DSpark·BF16 빠른 경로(D3, D4) | 완료, 검토 통과 | [I7A-BRIEF.md](I7A-BRIEF.md) | 검증은 정확 유지 |
 | I7b 우리 최적화(typical acceptance, n-gram, pins) | 대기 | | |
 | I8 통합 검사 | 대기 | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
 
@@ -21,3 +21,5 @@
 Codex 검토는 쓰지 않는다. 어려운 문제만 Fable에게 의견을 묻는다.
 
 알려진 한계: Inkling response_format 문법에 교차 수 제한(kMaxConjunctions) 없음(다른 모델과 같음, 공유 요청 코드 변경 필요해 보류).
+
+I6b로 넘길 것: Flash-Next `ScratchArena::MapTransient`가 같은 주소에 다시 매핑하면서 장벽(translation flush)을 쓰지 않음. 본류 측정상 해제된 페이지에 닿을 수 있음(D-I6a-3).

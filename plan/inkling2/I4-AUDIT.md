@@ -17,7 +17,7 @@ conforms through the ordinary `cache::Adapter` calls.
 | In-pass capture | `in_pass_checkpoint`. `PrefillCheckpointBytes`, then `PrefillThrough` calling the capture while the boundary is readable. `PrefillCheckpointPositions`. Window rows at the boundary still in the ring | `Engine::CanCaptureInPass` (conservative: upstream's 256-row chunks). `Inkling2CacheAdapter::PrefillThrough` exposes `PrefillCheckpoint` (conv scratch, logits). Ring = 1024 + ubatch rows, so the window state of a boundary is intact at the end of its ubatch | works | (a) in-pass (`through_calls == 1`), (d) (rewind points are captured in-pass) |
 | Learned branch points | Generic: the runner stops the pass at the boundary and captures it. `prefill_alignment` 1 | Ordinary prefill steps | works | (c) |
 | System-prompt boundary | Generic: same path as learned points | — | works (same path as (c)) | — |
-| Rewind points | Snapshot arenas (`snapshot_pool`). `RewindArenas`/`ArenaCharge` charge whole arenas against ¼ of the arenas (1 GiB). Optional `RetainsRows`/`RetainRows` keep completed chunks in device storage. Rewind restore = `BeginRestore` + loads + `Validate` | No `RetainRows`: every piece of a point is a host copy (private 172.4 MB + 32 KiB per token). This is the same as Flash-Next without `--kv-pool-bytes` | works up to the cap (§3) | (d) (reuse=`rewind`, digest = cold) |
+| Rewind points | Snapshot arenas (`snapshot_pool`). `RewindArenas`/`ArenaCharge` charge whole arenas against ¼ of the arenas (1 GiB). Optional `RetainsRows`/`RetainRows` keep completed chunks in device storage. Rewind restore = `BeginRestore` + loads + `Validate` | I6a: `RetainRows` on demand-mapped pages; only the private part and partial chunk are host copies. (I4: no `RetainRows`, every piece a host copy, capped near 27.5k tokens) | works, no depth cap | (d), (h) `DeepRewindKeepsPages` |
 | Idle write-back | Generic `WriteBackIdle`: borrowed rows plus host-copied private state. The held-slot path when the arenas are full: the writer reads the slot (`CapturePrivatePiece`/`CopyRowsOut` on its own thread) | The adapter's copies are synchronous and safe from other threads. Each one calls `engine_->Synchronize()` first (cost: §4) | works | (e) `IdleWriteBackResumesAfterRestart` |
 | Idle rewind release | Generic `ReleaseIdleRewinds` after exact disk publication | — | works | (e) `IdleRewindIsReleased` |
 | Disk checkpoints | `descriptor.persistence` (identity, payload version). `Capabilities.persistent_encoding`. Every private component restorable in pieces (`LoadPrivatePiece`, any order). `Validate` checks coverage | Identity from `BuildIdentity` (artifact sha256, tokenizer/template hash, `kStateAbi`, ring rows, ubatch). Window states are staged whole and written into the rings at `Validate` | works | (a), (f) |
@@ -111,8 +111,13 @@ How it fits the defaults:
 - **Capture arenas (4 GiB pinned, 64 MiB arenas).** A disk capture copies only
   the 172.4 MB private part plus a partial-chunk tail of up to 8 MB. Global
   rows are lent. 8 queued captures take 1.38 GB.
-- **Rewind points (¼ of the arenas = 1 GiB).** A point copies everything
-  (no `RetainRows`): 172.4 MB + 32 KiB/token. The cap is **at most about
+- **Rewind points (¼ of the arenas = 1 GiB).** *Updated by I6a
+  ([I6A-DESIGN.md](I6A-DESIGN.md)): the global streams are demand-mapped and
+  retained (`RetainRows`), so a point copies only the 172.4 MB private part
+  and the partial chunk (at most 8 MB), whatever its depth; the cap below is
+  gone (CPU test: a point at 30,106 tokens restored with 464 pages kept in
+  place). Before I6a:* a point copied everything
+  (no `RetainRows`): 172.4 MB + 32 KiB/token. The cap was **at most about
   27,500 tokens**: above it the payload alone exceeds the share
   (`event=rewind_refused reason=host_cap`). From about 26,500 tokens,
   admission already refuses with `reason=arena_budget`, because pieces pack
@@ -154,7 +159,8 @@ more than the saved write.
 
 ## 4. Open issues
 
-1. **Rewind cap.** A rewind point is refused at most about 27.5k tokens
+1. **Rewind cap (resolved by I6a: retained pages, see
+   [I6A-DESIGN.md](I6A-DESIGN.md) §3.4).** A rewind point was refused at most about 27.5k tokens
    deep (`host_cap`; from about 26.5k, `arena_budget` because of 64 MiB arena
    packing; lower while other points are held), because every global row is
    a host copy. The fix is
@@ -192,8 +198,9 @@ more than the saved write.
    tok/s, to settle the 2,048 vs 4,096 spacing.
 4. Idle write-back while another session prefills: write duration and the
    peer's prefill slowdown (open issue 2).
-5. A rewind point at 30k tokens: `rewind_refused reason=host_cap` and the
-   disk fallback (open issue 1).
+5. A rewind point at 30k tokens: after I6a, `rewind_captured` with
+   `device_bytes` ≈ 0.98 GB and `host_bytes` ≤ 181 MB, and `rewind_restored`
+   (I6A-DESIGN.md §8 check 6).
 6. Memory: pinned arena use with `--sessions 2`, 262k context, a deep
    conversation and queued captures. `snapshot_room` must refuse rather than
    starve the device heap.

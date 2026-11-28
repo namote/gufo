@@ -26,6 +26,7 @@ namespace gufo::mem {
 class Region;
 class SessionState;
 class StateAccount;
+class StatePages;
 }  // namespace gufo::mem
 
 #include "src/models/inkling2/config.hpp"
@@ -118,12 +119,23 @@ public:
   /// Before the model writes rows [first, end): backs rows [0, end) (plus a key
   /// tile) of every growing K/V region and makes the pages of the written rows
   /// private where a checkpoint shares them. Throws when that fails.
+  /// (session_rows.cpp, as the rest of the row state below.)
   void BackRows(std::size_t first, std::size_t end);
-  /// Backs rows [0, end) without touching shared pages (restore loads).
+  /// Backs rows [0, end) without touching shared pages.
   void EnsureRows(std::size_t end);
-  /// Before a restore of rows [0, rows): releases the pages checkpoints share,
-  /// so the loads write the session's own pages.
+  /// Before a restore of rows [0, rows): stages every growing region's page
+  /// table (mem::Region::BeginLoad); the loads fill it.
   void PrepareRestore(std::size_t rows);
+  /// After the loads: puts the staged pages in place and settles the
+  /// remapped addresses. False, with `error`, when that fails.
+  [[nodiscard]] bool FinishRestore(std::string* error);
+  void AbortRestore() noexcept;
+  /// Unmaps every K/V page (a reset): pages a checkpoint keeps stay with it.
+  void ReleaseRows() noexcept;
+  /// Pages of the growing regions mapped now.
+  [[nodiscard]] std::size_t mapped_pages() const;
+  /// The declared state, allocated by the core (null before NewSession).
+  [[nodiscard]] mem::SessionState* state() const { return state_.get(); }
   /// Rows backed past a frontier: one prefill key tile.
   static constexpr std::size_t kKvMarginRows = 64;
 
@@ -158,6 +170,9 @@ private:
   std::unique_ptr<mem::SessionState> state_;
   /// Regions of the global-attention K and V rows, backed as rows are written.
   std::vector<std::shared_ptr<mem::Region>> regions_;
+  /// The same regions by stream: [visit * 2 + value], visits 48..50 the
+  /// drafter's layers; null for a window ring.
+  std::array<std::shared_ptr<mem::Region>, 2 * (48 + 3)> stream_regions_{};
 };
 
 class Engine {
@@ -174,6 +189,18 @@ public:
   [[nodiscard]] std::size_t session_bytes() const;
   /// The part of session_bytes() in demand-mapped regions (0 without them).
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
+  /// Session state pages (src/ext/session_state.hpp), shared by every
+  /// session: demand-mapped where the device has virtual memory management,
+  /// whole allocations otherwise.
+  [[nodiscard]] const std::shared_ptr<mem::StatePages>& state_pages() const {
+    return pages_;
+  }
+  [[nodiscard]] bool demand_mapped() const;
+  /// Growing (kContext) regions of one session, which is also the pages one
+  /// 1,024-row block of every stream takes, and the pages of one session at
+  /// its full context.
+  [[nodiscard]] std::size_t context_regions() const;
+  [[nodiscard]] std::size_t context_pages() const;
   /// Tokens of one prefill pass. A pass costs about 115 ms however few tokens
   /// it carries (every routed expert is dequantised once per visit), so wider
   /// passes are faster per token; the activations and every session's window
@@ -385,6 +412,7 @@ private:
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
+  std::shared_ptr<mem::StatePages> pages_;
   Tap tap_;
   std::mutex mutex_;
 };

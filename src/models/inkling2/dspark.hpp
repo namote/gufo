@@ -10,6 +10,12 @@
 // head applied to h_i + W_o(latent_i) + b_o, latent_i depending on the previous
 // proposal. The drafter only proposes: Engine::Verify checks every proposal
 // exactly, so its arithmetic is not part of the model's numerical contract.
+//
+// Precision follows the files (dspark_layout.hpp): Q8_0 layer matrices run
+// the int8 WMMA kernels on F16 activations (Unsloth's drafter); BF16 ones
+// (the official drafter) run the exact BF16 kernels of fast_bf16.hpp on F32
+// activations, with the BF16 Markov table. The target's embedding row and
+// LM head are read in their own type (Q8_0 or BF16).
 #pragma once
 
 #include <cstddef>
@@ -30,9 +36,11 @@ class Drafter {
 public:
   /// Target tensors the drafter borrows (device pointers).
   struct Target {
-    const void* token_embd;        // Q8_0 [201024][2304]
+    const void* token_embd;        // [201024][2304], Q8_0 or BF16
+    int token_embd_type;           // ggml type id
     const float* token_embd_norm;  // [2304]
-    const void* output;            // Q8_0 LM head
+    const void* output;            // LM head, Q8_0 or BF16
+    int output_type;               // ggml type id
     int vocab;                     // text rows of the head
     float eps;
     float softcap;  // of the target's logits
@@ -62,6 +70,8 @@ public:
   Drafter& operator=(const Drafter&) = delete;
 
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
+  /// Whether the layer matrices are BF16 (the exact BF16 kernels).
+  [[nodiscard]] bool bf16() const;
   /// Whether layer l keeps only a window (a ring of `ring` rows).
   [[nodiscard]] static bool WindowLayer(int l) { return l != 1; }
 

@@ -409,6 +409,7 @@ progress share the RAM budget. Qwen27B and Flash-Next keep no RAM checkpoints
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
 | Disk staging bytes (DeepSeek; Qwen27B, Flash-Next and Inkling 2 Mini reject the option) | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
 | Paged KV pool bytes, device (Qwen27B, FP16 attention KV) | every session's full context | `--kv-pool-bytes` |
+| Inkling 2 Mini state pages, device | every session's full context, and never within the host floor (MemTotal / 16, 4–8 GiB) | `--sessions`, `--context` |
 
 Qwen27B sessions with FP16 attention KV share one device pool of 256-token
 KV blocks instead of a full-context KV allocation each; this is always on
@@ -684,15 +685,16 @@ checkpoints are all recent will displace every other conversation in age order
 ## Inkling 2 Mini
 
 Inkling 2 Mini serves through the same component cache, with the same
-behaviours and log lines except where Flash-Next or Qwen27B rely on rows
-kept in device storage (retained rows, a paged KV pool), which Inkling does
-not have. That covers live frontiers, prompt and in-pass
-checkpoints, learned branch and system-prompt boundaries, rewind points,
-idle write-back and rewind release, disk publication, restore and eviction,
-and the persistence queue and its full-queue rule. The
-CPU test `inkling2_cache_tree_test` runs the real Inkling adapter on this
-cache over a host-memory engine. The audit is
-[plan/inkling2/I4-AUDIT.md](../plan/inkling2/I4-AUDIT.md).
+behaviours and log lines as Qwen27B and Flash-Next. That covers live
+frontiers, prompt and in-pass checkpoints, learned branch and system-prompt
+boundaries, rewind points, idle write-back and rewind release, disk
+publication, restore and eviction, and the persistence queue and its
+full-queue rule. The CPU tests `inkling2_cache_tree_test` (the real Inkling
+adapter on this cache over a host-memory engine whose global rows live on
+real demand-mapped regions) and `inkling2_state_memory_test` cover it. The
+audit is [plan/inkling2/I4-AUDIT.md](../plan/inkling2/I4-AUDIT.md); the state
+memory design is
+[plan/inkling2/I6A-DESIGN.md](../plan/inkling2/I6A-DESIGN.md).
 
 **State.** A token runs 48 layer visits: 8 full-attention (global) visits and
 40 sliding-window visits (1,024 rows). Each visit has a K and a V stream of
@@ -701,11 +703,36 @@ cache over a host-memory engine. The audit is
 rings of 1,024 + ubatch rows. A DSpark drafter adds two window layers, one
 global layer and a Markov vector.
 
+**Session memory.** The 16 global streams (18 with DSpark) are demand-mapped
+where the device has virtual memory management (gfx1151): each reserves
+address space for the whole context and takes 2 MiB pages (1,024 rows of one
+stream) as rows are written, 32 MiB per 1,024 tokens. The rest of a session
+(window rings, convolution history, logits) is allocated whole: 0.79 GiB
+(0.83 GiB with DSpark). A session at 32k, 262k and 1M tokens therefore holds
+1.79, 8.79 and 32.79 GiB when full, and only what it wrote otherwise. Without
+virtual memory management every buffer is allocated whole, as before
+(`event=inkling2_state_memory mode=whole`).
+
+Every page is charged once to an Inkling page ledger that holds at most
+`--sessions` full contexts and never takes a page while the host's available
+memory (`MemAvailable` less `CmaFree`) is within the floor (MemTotal / 16,
+4–8 GiB). Admission uses the row-block hooks of the paged KV pools: a block
+is 1,024 rows of every global stream, a request is admitted once the ledger
+and the host hold its prompt and a decode window (one guarantor request its
+whole context), decoders grow in 4,096-token windows and wait
+(`event=kv_wait`) when short, and idle slots give their pages back through
+`ReclaimRows` (uncovered frontiers written to disk first). A reset slot
+releases its pages. The load log reports `event=inkling2_state_memory
+mode=demand capacity_pages=... pages_per_block=...`; `event=usage` lines carry
+`state_live_pages`, `state_reserved_pages`, `state_cows`, `state_kept`,
+`state_swaps`, `state_settles` and the refusals.
+
 **A checkpoint holds**
 
 - the 16 global streams as append rows (32 KiB per token, 32 MiB per 1,024
-  tokens). Captures borrow them from the session, and chunks are shared
-  along a lineage, as on Flash-Next;
+  tokens). Complete 256-row chunks are retained as the session's own pages:
+  no copy, no host memory. Disk captures write from them and rewind points
+  keep them; chunks are shared along a lineage, as on Flash-Next;
 - the 80 window streams, each as a private state of the last 1,024 rows at
   the boundary (2 MiB, zero-padded before row 1,024): 160 MiB;
 - the convolution histories (3.8 MB), the last token's logits (0.8 MB) and
@@ -713,7 +740,21 @@ global layer and a Markov vector.
 
 The private part is 172.4 MB per checkpoint, whatever its depth (180.8 MB
 with DSpark, which adds 36 KiB per token). For example, 2,000 tokens are
-237.9 MB and 100k tokens are 3.45 GB.
+237.9 MB and 100k tokens are 3.45 GB, of which only the private part and the
+partial chunk (at most 8 MB) are copied to host memory.
+
+**Pages a checkpoint keeps.** A session writes only at its frontier, so
+retained rows stay valid without a copy. When a session would write rows a
+checkpoint keeps (after a rewind into them) or a page another session maps,
+it first copies that page (`state_cows`). A restore keeps the session's
+pages that already hold the rows (`state_kept`), maps the pages of a
+checkpoint from another conversation, and copies only the page its boundary
+lies in (`state_swaps`); pages past the boundary are released. Every page
+also stays mapped at a second, fixed address, which all cache copies use, so
+a page that changes its session address is never read through a stale one;
+after such a remap the next model launch waits for the device and flushes its
+address translations first (`state_settles`). A page a checkpoint alone keeps
+is freed on the model thread once its last checkpoint drops.
 
 **Window rings as private state (decision D2).** Upstream Gufo has a
 window-row component kind that stores rings as 256-row chunks. This cache
@@ -724,25 +765,25 @@ it lies close to another: a learned boundary next to a prompt checkpoint, or
 an idle frontier next to its prompt end.
 
 **Costs against the defaults.** A disk capture copies the 172.4 MB private
-part into the snapshot arenas and lends the rows. The 8-job persistence
+part into the snapshot arenas and retains the rows. The 8-job persistence
 queue therefore holds at most 1.4 GB of the 4 GiB arenas. At the 2,048-token
 disk step the private part is 72% of a checkpoint's new bytes, and the
-default 8 GiB disk keeps about 73k tokens of one growing conversation.
-Inkling's adapter retains no rows in device storage, so a rewind point
-copies its rows too (172.4 MB + 32 KiB per token). Points are refused at
-most about 27,500 tokens deep: above that the payload exceeds the rewind
-share of the arenas (1 GiB, `event=rewind_refused reason=host_cap`). From
-about 26,500 tokens, packing into whole 64 MiB arenas already exceeds that
-share (`reason=arena_budget`), and other held points lower the cap further.
-That boundary then takes the
-ordinary disk capture, as on Flash-Next without a KV pool.
+default 8 GiB disk keeps about 73k tokens of one growing conversation. A
+rewind point copies only its private part and partial chunk (at most 181 MB)
+into the rewind share of the arenas (1 GiB), whatever its depth: the old
+27,500-token limit (`event=rewind_refused reason=host_cap`) no longer
+applies. Retained pages count against the page ledger once the session no
+longer maps them; dropping idle rewind points returns them.
 
-**Defaults.** The disk step is the shared 2,048 tokens. 4,096 is recommended
-for Inkling (the private part falls to 56% of each checkpoint, and about
-115k tokens fit in 8 GiB), pending a measurement of re-prefill against write
-cost on the GPU. Sessions allocate their whole context (`--context` defaults
-to 262,144), and `--kv-pool-bytes` and `--cache-disk-staging-bytes` are
-refused.
+**Defaults.** Without `--context`, the context is the native 1,048,576 tokens
+when the host, after the weights and every session's fixed part, holds one
+session's full context above the floor; otherwise the largest of 524,288,
+262,144, 131,072, 65,536 and 32,768 that it holds (262,144 when state is
+allocated whole), logged as `event=inkling2_default_context ... reason=`.
+The disk step is the shared 2,048 tokens. 4,096 is recommended for Inkling
+(the private part falls to 56% of each checkpoint, and about 115k tokens fit
+in 8 GiB), pending a measurement of re-prefill against write cost on the GPU.
+`--kv-pool-bytes` and `--cache-disk-staging-bytes` are refused.
 
 ## What invalidates reuse
 

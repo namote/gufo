@@ -42,6 +42,9 @@
 #include <thread>
 #include <vector>
 
+#include "src/cli/serve/logging.hpp"
+#include "src/ext/session_state.hpp"
+#include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/descriptor.hpp"
 #include "src/models/inkling2/dspark_policy.hpp"
@@ -305,6 +308,7 @@ public:
                  std::string vision_identity = {}, int max_draft = 0)
       : make_resources_(std::move(make_resources)),
         engine_(std::move(engine)),
+        ppb_(engine_->context_regions()),
         tok_(std::move(tok)),
         max_context_(max_context),
         identity_(std::move(identity)),
@@ -347,7 +351,14 @@ public:
     // product against state_capacity_bytes, so a
     // --sessions/--context pair that cannot fit is refused at load with a
     // message that names both.
-    c.per_request_state_bytes = engine_->session_bytes();
+    // Demand-mapped (I6A-DESIGN.md §3.3): the growing K/V rows are admitted
+    // per request through RowBlocks(); the claim keeps the fixed part and
+    // the pages of the admission margin.
+    c.per_request_state_bytes =
+        engine_->demand_mapped()
+            ? engine_->session_bytes() - engine_->demand_mapped_bytes() +
+                  kRowBlockMargin * engine_->context_regions() * mem::kPageBytes
+            : engine_->session_bytes();
     // Activations and MoE staging are shared by all sessions and already
     // allocated by the engine.
     c.temporary_scratch_bytes = 0;
@@ -366,6 +377,80 @@ public:
     c.requires_device_runtime_lock = true;
     return c;
   }
+  // ---- demand-mapped state: row admission (I6A-DESIGN.md §3.3) ----
+  // One block is 1,024 rows of every global K/V stream (one page each).
+  // Called on the scheduler thread, which also runs the model: pages whose
+  // last checkpoint dropped are unmapped here first.
+  [[nodiscard]] RowBlockPool RowBlocks() const override {
+    if (!engine_->demand_mapped())
+      return {};
+    auto& pages = *engine_->state_pages();
+    pages.Reap();
+    const auto ppb = ppb_;
+    const auto counts = pages.counts();
+    const auto blocks =
+        RowBlocksOf(counts.capacity_pages, pages.AvailablePages(), ppb);
+    return {.total_blocks = blocks.total_blocks,
+            .free_blocks = blocks.free_blocks,
+            .block_rows = kBlockRows,
+            .row_guard_rows = Session::kKvMarginRows,
+            .checkpoint_blocks_retained = true,
+            .progressive_row_admission = true};
+  }
+  void ReserveRowBlocks(g::TextRunnerState& state,
+                        std::size_t rows) const override {
+    if (!engine_->demand_mapped())
+      return;
+    auto& session = Require(state).session();
+    auto* memory = session.state();
+    if (memory == nullptr)
+      return;
+    const auto ppb = ppb_;
+    const auto want =
+        PagesToReserve(rows, max_context_, Session::kKvMarginRows,
+                       session.mapped_pages(), ppb, kRowBlockMargin);
+    if (!memory->ReserveTo(want))
+      throw std::length_error(
+          "inkling2: state memory: " + std::to_string(want) + " pages for " +
+          std::to_string(rows) +
+          " rows are not available (host memory or the state ledger)");
+    const auto counts = engine_->state_pages()->counts();
+    g::Logger::Info("cache",
+                    "event=kv_rows_reserved rows=" + std::to_string(rows) +
+                        " pages=" + std::to_string(want) +
+                        " mapped=" + std::to_string(session.mapped_pages()) +
+                        " live=" + std::to_string(counts.live_pages) +
+                        " reserved=" + std::to_string(counts.reserved_pages) +
+                        " capacity=" + std::to_string(counts.capacity_pages));
+  }
+  void ReleaseRowBlocks(g::TextRunnerState& state) const noexcept override {
+    if (!engine_->demand_mapped())
+      return;
+    if (auto* memory = Require(state).session().state())
+      memory->ReleaseReservation();
+  }
+  [[nodiscard]] std::string MemoryReport(
+      const g::TextRunnerState& state) const override {
+    const auto& session = Require(state).session();
+    std::ostringstream out;
+    out << "session_fixed_bytes=" << session.allocated_bytes()
+        << " session_state_pages=" << session.mapped_pages();
+    if (engine_->demand_mapped()) {
+      const auto c = engine_->state_pages()->counts();
+      out << " state_live_pages=" << c.live_pages
+          << " state_reserved_pages=" << c.reserved_pages
+          << " state_capacity_pages=" << c.capacity_pages
+          << " state_graveyard_pages=" << c.graveyard_pages
+          << " state_floor_bytes=" << c.floor_bytes << " state_cows=" << c.cows
+          << " state_kept=" << c.kept << " state_swaps=" << c.swaps
+          << " state_settles=" << c.settles
+          << " state_settle_ms=" << c.settle_ms
+          << " state_refused_floor=" << c.refused_floor
+          << " state_refused_capacity=" << c.refused_capacity;
+    }
+    return out.str();
+  }
+
   [[nodiscard]] std::vector<g::TextExecutionPlan> SupportedPlans()
       const override {
     // Batched decode: one weight pass for up to Engine kMaxDecodeBatch
@@ -2024,6 +2109,8 @@ private:
 
   MakeResources make_resources_;
   std::shared_ptr<Engine> engine_;
+  // Growing regions per session (pages per row block), fixed after load.
+  std::size_t ppb_;
   std::unique_ptr<::inkling2::text::Tokenizer> tok_;
   std::uint32_t max_context_;
   cache::Identity identity_;
@@ -2137,6 +2224,35 @@ std::uint32_t NativeContext(const core::GgufReader& reader) {
 
 }  // namespace
 
+DefaultContext PlanDefaultContext(const core::GgufReader& reader,
+                                  std::size_t sessions, bool dspark) {
+  DefaultContextInputs in;
+  in.native_context = NativeContext(reader);
+  int device = 0;
+  std::string why;
+  in.demand = hipGetDevice(&device) == hipSuccess &&
+              mem::DemandMappingSupported(device, &why);
+  (void)hipGetLastError();
+  if (const auto host = mem::SampleHostMemory()) {
+    in.host_available = host->available;
+    in.host_total = host->total;
+  }
+  for (const auto& region : reader.GetMappedRegions())
+    in.weight_bytes += region.size;
+  in.sessions = std::max<std::size_t>(1, sessions);
+  Inkling2Config config;
+  if (ParseConfig(reader, &config, &why)) {
+    const StateLayout layout(config, 1024 + Engine::kUbatch, dspark);
+    in.fixed_session_bytes = layout.SessionBytes(0) + layout.logits_bytes();
+    for (const auto& c : layout.components())
+      if (c.global && HasRows(c.descriptor.kind))
+        in.bytes_per_token += kKvRowBytes;
+  } else {
+    in.bytes_per_token = (dspark ? 18 : 16) * kKvRowBytes;
+  }
+  return ChooseDefaultContext(in);
+}
+
 std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     const Inkling2RunnerOptions& options, std::string* error) {
   try {
@@ -2174,6 +2290,29 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
       if (error)
         *error = "inkling2: " + why;
       return nullptr;
+    }
+    // The state page ledger holds every session at its full context: demand
+    // mapping never takes more than whole allocation did (I6A-DESIGN.md).
+    if (engine->demand_mapped()) {
+      const std::size_t sessions = std::max<std::size_t>(1, options.sessions);
+      engine->state_pages()->SetCapacityPages(
+          CapacityPages(sessions, engine->context_regions(), max_context,
+                        Session::kKvMarginRows));
+      const auto c = engine->state_pages()->counts();
+      g::Logger::Info(
+          "loader",
+          "event=inkling2_state_memory mode=demand sessions=" +
+              std::to_string(sessions) +
+              " context=" + std::to_string(max_context) +
+              " capacity_pages=" + std::to_string(c.capacity_pages) +
+              " pages_per_block=" + std::to_string(engine->context_regions()) +
+              " fixed_session_bytes=" +
+              std::to_string(engine->session_bytes() -
+                             engine->demand_mapped_bytes()));
+    } else {
+      g::Logger::Info("loader",
+                      "event=inkling2_state_memory mode=whole session_bytes=" +
+                          std::to_string(engine->session_bytes()));
     }
     if (max_context > engine->config().n_ctx_train)
       std::fprintf(stderr,

@@ -26,9 +26,14 @@
 #include <cstdint>
 #include <gufo/ext/adapter.hpp>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "src/models/inkling2/config.hpp"
+
+namespace gufo::mem {
+class Region;
+}  // namespace gufo::mem
 
 namespace gufo::models::inkling2 {
 
@@ -189,11 +194,34 @@ public:
                                                            cache::Rows first,
                                                            cache::Rows end);
   static void PrepareRestore(Session&, std::size_t rows);
+  /// After every load of a restore: the staged pages take the session
+  /// addresses (session_rows.cpp). False, with `error`, on failure.
+  [[nodiscard]] static bool FinishRestore(Session&, std::string* error);
+  static void AbortRestore(Session&) noexcept;
+  /// A reset: the session's K/V pages go (those a checkpoint keeps stay).
+  static void ReleaseRows(Session&) noexcept;
+  /// Whether the global streams are demand-mapped (pages can be retained).
+  [[nodiscard]] static bool DemandMapped(const Session&);
+  /// The global rows of a visit, through their region (park addresses).
+  static void GlobalRowsOut(const Session&, std::uint32_t visit, bool value,
+                            cache::Rows first, cache::Rows end, std::byte* dst);
+  static void GlobalRowsIn(Session&, std::uint32_t visit, bool value,
+                           cache::Rows first, cache::Rows end,
+                           const std::byte* src);
+  /// The page holding rows [first, end) of a global stream, kept for a
+  /// checkpoint; empty when it cannot be (rows past the position, across a
+  /// page, or whole allocation).
+  [[nodiscard]] static cache::Adapter::RetainedRows RetainRows(
+      Session&, std::uint32_t visit, bool value, cache::Rows first,
+      cache::Rows end);
   /// Copies `n` bytes from an arbitrary device pointer (e.g. an in-pass
   /// checkpoint buffer) to a cache host buffer via the snapshot copy path.
   static void DeviceBytesOut(const void* src, std::size_t n, std::byte* dst);
 
 private:
+  [[nodiscard]] static mem::Region* GlobalRegion(const Session&,
+                                                 std::uint32_t visit,
+                                                 bool value);
   /// One K or V row stream: a target visit's slot, or (visit >= kVisits) a
   /// drafter layer.
   struct Stream {

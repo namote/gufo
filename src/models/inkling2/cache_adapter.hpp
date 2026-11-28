@@ -55,6 +55,9 @@ private:
   cache::MutationGuard& guard_;
   std::unique_ptr<Session> session_;
   const BoundaryView* boundary = nullptr;
+  /// Rows the engine has finished writing as of the last synchronization
+  /// (RetainRows exposes pages to other streams only after their writes).
+  std::atomic<cache::Rows> synced_rows{0};
   bool restoring = false;
   std::atomic<bool> failed{false};
   mutable std::mutex restore_mutex;
@@ -127,6 +130,14 @@ public:
   [[nodiscard]] std::span<const std::byte> BorrowRowsView(
       const cache::Slot&, cache::ComponentId, cache::Rows,
       cache::Rows) const override;
+  /// Demand-mapped global streams: a checkpoint keeps the session's page
+  /// (its park address) instead of a copy; the session copies the page
+  /// first when it would write rows a checkpoint keeps.
+  [[nodiscard]] bool RetainsRows(cache::ComponentId) const override;
+  [[nodiscard]] RetainedRows RetainRows(const cache::Slot&, cache::ComponentId,
+                                        cache::Rows,
+                                        cache::Rows) const override;
+  [[nodiscard]] bool OnlyRetained(const void*) const override;
   [[nodiscard]] cache::Completion CopyRowsIn(cache::Slot&, cache::ComponentId,
                                              cache::Rows, cache::Rows,
                                              std::span<const std::byte>,

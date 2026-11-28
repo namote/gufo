@@ -16,6 +16,10 @@
 //   (f) a disk round trip of private states and append rows, and identity
 //       separation from another model's (Flash-Next's) entries;
 //   (g) refused and failed restores keep no staged state (P3b);
+//   (h) the global streams on demand-mapped pages (I6a): a rewind point past
+//       the old 27.5k-token cap keeps its pages, a restore into another slot
+//       maps them, writes after it stay apart, and whole allocation still
+//       works;
 // and prints the checkpoint sizes of the real model (I4-AUDIT.md).
 #include <algorithm>
 #include <chrono>
@@ -247,9 +251,20 @@ struct NoGuard final : cache::MutationGuard {
                      cache::Rows) noexcept override {}
 };
 
-std::shared_ptr<ink::Engine> MakeEngine() {
-  return ink::testing::CreateFakeEngine(
-      {.max_context = 4096, .ubatch = 512, .vocab = 512});
+std::shared_ptr<ink::Engine> MakeEngine(bool demand = true,
+                                        std::uint32_t max_context = 4096) {
+  return ink::testing::CreateFakeEngine({.max_context = max_context,
+                                         .ubatch = 512,
+                                         .vocab = 512,
+                                         .demand = demand});
+}
+
+/// No write or read reached a remapped address before its barrier, and the
+/// state code made no invalid map, unmap or reservation.
+void ExpectCleanPages(const ink::Engine& engine) {
+  const auto& pages = ink::testing::PagesOf(engine);
+  CHECK(pages.violations == 0);
+  CHECK(pages.errors == 0);
 }
 
 TextRunnerDiskCacheOptions Disk(const TemporaryDirectory& temp,
@@ -692,6 +707,182 @@ void EditedReplyRewindsToItsBoundary() {
   std::puts("(d) rewind points keep each edited turn's boundary");
 }
 
+// ---- (h) demand-mapped pages (plan/inkling2/I6A-DESIGN.md) ---------------
+
+/// A rewind point deeper than the 27.5k tokens that host copies of every row
+/// allowed (I4-AUDIT.md §3): its rows are the session's retained pages.
+void DeepRewindKeepsPages() {
+  auto engine = MakeEngine(true, 32768);
+  const TemporaryDirectory temp("gufo-inkling2-cache-h1");
+  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  TextRunnerPool pool(runner, 1, Disk(temp, 4096));
+  DroppingChat chat;
+  chat.Turn(30000);
+  {
+    auto first = pool.Acquire(chat.prompt, sampling::SamplingConfig{}, {}, {},
+                              true, chat.stable);
+    Prefill(first);
+    (void)Generate(first, 5);
+    (void)first.Commit();
+  }
+  CHECK(
+      WaitCached(pool, std::span(chat.prompt).first(chat.stable), chat.stable));
+  const auto& pages = *engine->state_pages();
+  // The first rewritten turn restores from disk and keeps its boundary as a
+  // rewind point (past 30,000 tokens); the second restores that point.
+  for (int turn = 1; turn < 3; ++turn) {
+    const auto previous = chat.stable;
+    chat.Turn(100);
+    const auto cold = RunCold(engine, chat.prompt);
+    runner->digests.clear();
+    const auto before = pages.counts();
+    auto request = pool.Acquire(chat.prompt, sampling::SamplingConfig{}, {}, {},
+                                true, chat.stable);
+    const auto after = pages.counts();
+    const auto metrics = request.component_cache_metrics();
+    CHECK(request.cached_prompt_tokens() == previous);
+    CHECK(metrics && metrics->reuse == (turn == 1 ? "disk" : "rewind"));
+    if (turn == 2) {
+      // Every complete page stays in place; only the page each of the 16
+      // streams' boundary lies in is copied.
+      CHECK(after.kept - before.kept >= 16 * (previous / 1024));
+      CHECK(after.swaps - before.swaps <= 16);
+      std::printf(
+          "(h) rewind point at %zu tokens: %llu pages kept in place, "
+          "%llu copied\n",
+          previous, static_cast<unsigned long long>(after.kept - before.kept),
+          static_cast<unsigned long long>(after.swaps - before.swaps));
+    }
+    Prefill(request);
+    ExpectCold(*runner, 0, Generate(request, 5), cold);
+    (void)request.Commit();
+  }
+  ExpectCleanPages(*engine);
+}
+
+/// A rewind point of one slot restored into another maps its pages; the
+/// writes of both sessions afterwards leave each other's rows alone.
+void RewindPointOfAnotherSlot() {
+  auto engine = MakeEngine();
+  ink::Inkling2CacheAdapter adapter(engine, kInklingIdentity, false,
+                                    engine->ubatch());
+  NoGuard guard;
+  auto a = adapter.CreateSlot(guard);
+  auto b = adapter.CreateSlot(guard);
+  auto& sa = adapter.GetSession(*a);
+  const auto prompt = Tokens(2600, 700);
+  engine->Forward(sa, std::vector<std::int32_t>(prompt.begin(), prompt.end()));
+  // What the cache does for a rewind point: retain the complete chunks,
+  // copy the rest.
+  const auto positions = adapter.Positions(*a);
+  FakeStream stream(true);
+  struct Piece {
+    cache::ComponentId id;
+    cache::Rows first, end;
+    std::shared_ptr<const void> owner;
+    std::vector<std::byte> host;
+  };
+  std::vector<Piece> pieces;
+  for (const auto& c : adapter.layout().components()) {
+    const auto& d = c.descriptor;
+    if (d.kind == cache::ComponentKind::kPrivateState) {
+      Piece p{d.id, 0, 0, {}, std::vector<std::byte>(d.state_bytes)};
+      (void)adapter.CapturePrivate(*a, d.id, p.host, stream).Wait();
+      pieces.push_back(std::move(p));
+      continue;
+    }
+    CHECK(adapter.RetainsRows(d.id));
+    for (cache::Rows f = 0; f + 256 <= 2600; f += 256) {
+      auto r = adapter.RetainRows(*a, d.id, f, f + 256);
+      CHECK(r.owner != nullptr && r.bytes == 256 * d.row_bytes);
+      pieces.push_back({d.id, f, f + 256, std::move(r.owner), {}});
+    }
+    Piece tail{d.id, 2560, 2600, {}, std::vector<std::byte>(40 * d.row_bytes)};
+    (void)adapter.CopyRowsOut(*a, d.id, 2560, 2600, tail.host, stream).Wait();
+    pieces.push_back(std::move(tail));
+  }
+  const auto digest_a = ink::testing::ContinuationDigest(sa);
+  const auto before = engine->state_pages()->counts();
+  adapter.BeginRestore(*b, positions);
+  for (const auto& p : pieces) {
+    const auto& d = adapter.layout().Component(p.id).descriptor;
+    if (d.kind == cache::ComponentKind::kPrivateState)
+      (void)adapter.LoadPrivate(*b, p.id, p.host, stream).Wait();
+    else if (p.owner)
+      (void)adapter
+          .CopyRowsIn(*b, p.id, p.first, p.end,
+                      {static_cast<const std::byte*>(p.owner.get()),
+                       (p.end - p.first) * d.row_bytes},
+                      stream)
+          .Wait();
+    else
+      (void)adapter.CopyRowsIn(*b, p.id, p.first, p.end, p.host, stream).Wait();
+  }
+  CHECK(adapter.Validate(*b, positions));
+  auto& sb = adapter.GetSession(*b);
+  CHECK(ink::testing::ContinuationDigest(sb) == digest_a);
+  const auto after = engine->state_pages()->counts();
+  // Pages 0 and 1 of each stream are a's, mapped; page 2 is a private copy.
+  CHECK(after.swaps - before.swaps == 16 * 3);
+  CHECK(after.live_pages - before.live_pages == 16);
+  // Both continue differently; each keeps its own continuation.
+  const std::vector<std::int32_t> ta(600, 11), tb(600, 12);
+  engine->Forward(sa, ta);
+  engine->Forward(sb, tb);
+  const auto da = ink::testing::ContinuationDigest(sa);
+  const auto db = ink::testing::ContinuationDigest(sb);
+  CHECK(da != db);
+  auto c = adapter.CreateSlot(guard);
+  auto& sc = adapter.GetSession(*c);
+  engine->Forward(sc, std::vector<std::int32_t>(prompt.begin(), prompt.end()));
+  engine->Forward(sc, tb);
+  CHECK(ink::testing::ContinuationDigest(sc) == db);
+  // Resets return every page; the retained ones go with the pieces.
+  for (auto* slot : {a.get(), b.get(), c.get()})
+    CHECK(adapter.Invalidate(*slot));
+  CHECK(engine->state_pages()->counts().live_pages > 0);
+  pieces.clear();
+  engine->state_pages()->Reap();
+  CHECK(engine->state_pages()->counts().live_pages == 0);
+  ExpectCleanPages(*engine);
+  std::puts("(h) another slot's rewind point: pages mapped, writes separate");
+}
+
+/// Whole allocation (no virtual memory): the same cache behaviour, rows
+/// copied as before.
+void WholeStateRewinds() {
+  auto engine = MakeEngine(false);
+  CHECK(!engine->demand_mapped());
+  const TemporaryDirectory temp("gufo-inkling2-cache-h");
+  auto runner = std::make_shared<Runner>(engine, kInklingIdentity);
+  TextRunnerPool pool(runner, 1, Disk(temp, 4096));
+  DroppingChat chat;
+  chat.Turn(1300);
+  {
+    auto first = pool.Acquire(chat.prompt, sampling::SamplingConfig{}, {}, {},
+                              true, chat.stable);
+    Prefill(first);
+    (void)Generate(first, 5);
+    (void)first.Commit();
+  }
+  CHECK(
+      WaitCached(pool, std::span(chat.prompt).first(chat.stable), chat.stable));
+  for (int turn = 1; turn < 3; ++turn) {
+    chat.Turn(100);
+    const auto cold = RunCold(engine, chat.prompt);
+    runner->digests.clear();
+    auto request = pool.Acquire(chat.prompt, sampling::SamplingConfig{}, {}, {},
+                                true, chat.stable);
+    const auto metrics = request.component_cache_metrics();
+    CHECK(metrics && metrics->reuse == (turn == 1 ? "disk" : "rewind"));
+    Prefill(request);
+    ExpectCold(*runner, 0, Generate(request, 5), cold);
+    (void)request.Commit();
+  }
+  CHECK(engine->state_pages()->counts().created == 0);
+  std::puts("(h) whole allocation: rewind points copy rows as before");
+}
+
 void IdleWriteBackResumesAfterRestart() {
   auto engine = MakeEngine();
   const TemporaryDirectory temp("gufo-inkling2-cache-e1");
@@ -1022,6 +1213,9 @@ int main() {
   IdleRewindIsReleased();
   DiskRoundTripAndIdentity();
   CorruptCheckpointFallsBackToColdPrefill();
+  RewindPointOfAnotherSlot();
+  WholeStateRewinds();
+  DeepRewindKeepsPages();
   std::puts(g_failed == 0 ? "inkling2 cache tree test: OK"
                           : "inkling2 cache tree test: FAILED");
   return g_failed == 0 ? 0 : 1;

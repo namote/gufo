@@ -8,6 +8,11 @@
 // 8 global visits of max_context rows and 40 window rings of 1024 + ubatch
 // rows (2 KiB rows), and 48 convolution histories of 6656 x 3 F32.
 //
+// The global streams live on real demand-mapped regions (src/ext), so the
+// cache tests exercise page retention, copy-on-write and restore staging;
+// every write goes through Session::BackRows first, as in the engine, and
+// MemfdPages counts any write to a remapped address before its barrier.
+//
 // Forward is a deterministic hash: each token reads, per visit, one
 // pseudo-random word of the convolution history, one row of the global
 // stream (any earlier row) or of the window ring (one of the last 1,024),
@@ -20,7 +25,9 @@
 #include <cstdint>
 #include <memory>
 
+#include "src/ext/session_state.hpp"
 #include "src/models/inkling2/engine.hpp"
+#include "src/models/inkling2/tests/cache/memfd_pages.hpp"
 
 namespace gufo::models::inkling2::testing {
 
@@ -30,7 +37,17 @@ struct FakeEngineOptions {
   std::uint32_t ubatch = 512;
   /// Inkling2Config::n_vocab_text (logits floats).
   std::uint32_t vocab = 512;
+  /// The 16 global K/V streams are mem::Regions on a MemfdPages backend
+  /// (the real session_state.cpp and session_rows.cpp): demand-mapped pages
+  /// that checkpoints retain, or (false) whole host allocations.
+  bool demand = true;
+  /// The ledger and host sampler (a test host with plenty of memory when
+  /// empty).
+  mem::StatePagesOptions state{};
 };
+
+/// The page backend of a fake engine.
+[[nodiscard]] MemfdPages& PagesOf(const Engine& engine);
 
 [[nodiscard]] std::shared_ptr<Engine> CreateFakeEngine(
     const FakeEngineOptions& options = {});
