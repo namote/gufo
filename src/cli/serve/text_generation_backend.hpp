@@ -499,7 +499,8 @@ public:
   /// Flash-Next, whose runners build a Han token set).
   [[nodiscard]] virtual bool supports_han_scale() const { return false; }
   /// Whether sampled speculative verification applies
-  /// SamplingConfig::typical_acceptance (Flash-Next with MTP loaded).
+  /// SamplingConfig::typical_acceptance (Flash-Next with MTP or Inkling 2
+  /// Mini with DSpark loaded).
   [[nodiscard]] virtual bool supports_typical_acceptance() const {
     return false;
   }

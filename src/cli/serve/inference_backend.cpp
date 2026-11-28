@@ -3674,7 +3674,8 @@ struct InferenceBackend::Impl {
     SamplingDefaults sampling_defaults;
     std::uint32_t max_context{0};
     bool supports_images{false};
-    /// Flash-Next with MTP: sampled verification applies typical acceptance.
+    /// Flash-Next with MTP, Inkling 2 Mini with DSpark: sampled verification
+    /// applies typical acceptance.
     bool supports_typical_acceptance{false};
     /// The loaded abliteration profiles; empty without one.
     std::vector<AbliterationInfo> abliteration;
@@ -4718,6 +4719,11 @@ bool InferenceBackend::LoadInkling2(
     new_state->sampling_defaults.model = sampling::TextModelPreset::kInkling2;
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = !vision_model_path.empty();
+    // Sampled DSpark verification applies typical acceptance
+    // (plan/inkling2/I7B-DESIGN.md §3); without batched verification the
+    // runner decodes plainly and never relaxes.
+    new_state->supports_typical_acceptance =
+        use_dspark && runner->Descriptor().capabilities.multi_token_decode;
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = runner->Descriptor().max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;

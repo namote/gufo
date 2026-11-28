@@ -94,7 +94,8 @@ void WarnUnsupportedTypicalAcceptance(bool requested,
     Logger::Warn(
         "sampling",
         "event=typical_acceptance_unsupported model=" + backend.model_id() +
-            " detail=only Flash-Next MTP applies it; ignored, and later "
+            " detail=only Flash-Next MTP and Inkling DSpark apply it; "
+            "ignored, and later "
             "requests are not logged");
   }
 }

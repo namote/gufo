@@ -128,8 +128,9 @@ inline void RegisterHanScaleOption(ArgParser& parser,
       });
 }
 
-/// The serve-only typical acceptance of sampled Flash-Next MTP drafts
-/// (SamplingConfig::typical_acceptance). Off keeps the exact rule.
+/// The serve-only typical acceptance of sampled Flash-Next MTP and Inkling
+/// DSpark drafts (SamplingConfig::typical_acceptance). Off keeps the exact
+/// rule.
 inline void RegisterTypicalAcceptanceOption(
     ArgParser& parser, sampling::SamplingConfig* config,
     std::string_view group = "Sampling") {
@@ -138,9 +139,10 @@ inline void RegisterTypicalAcceptanceOption(
   }
   parser.AddCustomOption(
       "", "--typical-acceptance", "MODE",
-      "Sampled speculative decoding also keeps typical rejected MTP drafts "
+      "Sampled speculative decoding also keeps typical rejected drafts "
       "after the reply's thinking: faster, but outputs no longer follow the "
-      "exact sampling distribution (Flash-Next MTP): on or off (default: off)",
+      "exact sampling distribution (Flash-Next MTP, Inkling DSpark): on or "
+      "off (default: off)",
       group,
       [config](std::string_view, std::string_view value, std::string* error) {
         if (value == "on" || value == "off") {

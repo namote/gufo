@@ -89,6 +89,10 @@ if (BUILD_TESTING)
   add_executable(inkling2_weights_test tests/weights_test.cpp)
   target_link_libraries(inkling2_weights_test PRIVATE gufo_inkling2)
 
+  # Typical acceptance of DSpark proposals: rule, guards, exactness when off.
+  add_executable(inkling2_typical_test tests/typical_test.cpp)
+  target_link_libraries(inkling2_typical_test PRIVATE gufo_inkling2)
+
   # Decode-path plan, BF16 tile plan and DSpark layout checks (host-only).
   add_executable(inkling2_plan_test tests/plan_test.cpp)
   target_link_libraries(inkling2_plan_test PRIVATE gufo_inkling2)
@@ -148,11 +152,12 @@ if (BUILD_TESTING)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)
   add_test(NAME inkling2.plan COMMAND inkling2_plan_test)
   add_test(NAME inkling2.policy COMMAND inkling2_policy_test)
+  add_test(NAME inkling2.typical COMMAND inkling2_typical_test)
   add_test(NAME inkling2.text COMMAND inkling2_text_test)
   add_test(NAME inkling2.weights COMMAND inkling2_weights_test)
   set_tests_properties(inkling2.probe inkling2.plan inkling2.policy inkling2.text
     inkling2.weights inkling2.framing inkling2.descriptor inkling2.cache_tree
-    inkling2.state_memory inkling2.kvarn PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
+    inkling2.state_memory inkling2.kvarn inkling2.typical PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
 
   if (ENGINE_ENABLE_HIP)
     # GPU tools: they need the model files and a device, so they are built

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
@@ -370,6 +371,10 @@ struct Engine::Impl {
   // device argmax and GPU linear sampler workspaces
   float* d_amax_ws = nullptr;
   int* d_amax = nullptr;
+  // Pinned host buffers: long-term pinned anonymous pages registered with
+  // HIP (kept out of compaction), else hipHostMalloc (hip::HostAllocations).
+  // Read and written only through hipMemcpyAsync.
+  ::gufo::hip::HostAllocations host_pinned;
   int* h_amax = nullptr;    // pinned
   float* h_rows = nullptr;  // pinned [kMaxB][vocab]: a verification's logits
   float* d_ls_temp = nullptr;
@@ -618,6 +623,11 @@ struct Engine::Impl {
       (void)hipGraphExecDestroy(g.second);
     for (auto& g : vgraphs)
       (void)hipGraphExecDestroy(g.second);
+    // drain copies into the pinned buffers (a step that threw before its
+    // sync) before host_pinned releases them below
+    for (hipStream_t st : {ds, ps, dps})
+      if (st)
+        (void)hipStreamSynchronize(st);
     if (ds)
       (void)hipStreamDestroy(ds);
     if (ps)
@@ -627,18 +637,7 @@ struct Engine::Impl {
     for (hipEvent_t e : {ev_pf, ev_pfj})
       if (e)
         (void)hipEventDestroy(e);
-    if (h_amax)
-      (void)hipHostFree(h_amax);
-    if (h_rows)
-      (void)hipHostFree(h_rows);
-    if (h_ls_temp)
-      (void)hipHostFree(h_ls_temp);
-    if (h_ls_minp)
-      (void)hipHostFree(h_ls_minp);
-    if (h_ls_u)
-      (void)hipHostFree(h_ls_u);
-    if (h_ls_out)
-      (void)hipHostFree(h_ls_out);
+    host_pinned.Reset();  // the streams above are drained or destroyed
     if (ev_fork)
       (void)hipEventDestroy(ev_fork);
     if (ev_join)
@@ -886,10 +885,8 @@ struct Engine::Impl {
     d_feat = NewBuf(B * Drafter::kFeatureFloats);
     d_amax_ws = NewBuf(B * 64 * 2);
     d_amax = NewInts(B);
-    Check(hipHostMalloc(reinterpret_cast<void**>(&h_amax), B * sizeof(int)),
-          "pinned");
-    Check(hipHostMalloc(reinterpret_cast<void**>(&h_rows),
-                        B * cfg->n_vocab_text * sizeof(float)),
+    Check(host_pinned.Allocate(&h_amax, B * sizeof(int)), "pinned");
+    Check(host_pinned.Allocate(&h_rows, B * cfg->n_vocab_text * sizeof(float)),
           "pinned");
     d_ls_temp = NewBuf(B);
     d_ls_minp = NewBuf(B);
@@ -899,16 +896,10 @@ struct Engine::Impl {
         static_cast<double*>(AllocDevice(B * 129 * sizeof(double), "ls ws"));
     scratch_allocs.push_back(d_ls_ws);
     d_ls_out = NewInts(B);
-    Check(
-        hipHostMalloc(reinterpret_cast<void**>(&h_ls_temp), B * sizeof(float)),
-        "pinned");
-    Check(
-        hipHostMalloc(reinterpret_cast<void**>(&h_ls_minp), B * sizeof(float)),
-        "pinned");
-    Check(hipHostMalloc(reinterpret_cast<void**>(&h_ls_u), B * sizeof(double)),
-          "pinned");
-    Check(hipHostMalloc(reinterpret_cast<void**>(&h_ls_out), B * sizeof(int)),
-          "pinned");
+    Check(host_pinned.Allocate(&h_ls_temp, B * sizeof(float)), "pinned");
+    Check(host_pinned.Allocate(&h_ls_minp, B * sizeof(float)), "pinned");
+    Check(host_pinned.Allocate(&h_ls_u, B * sizeof(double)), "pinned");
+    Check(host_pinned.Allocate(&h_ls_out, B * sizeof(int)), "pinned");
     d_counter = reinterpret_cast<unsigned*>(NewInts(B));
     Check(hipMemset(d_counter, 0, B * 4), "counter");
     d_ccnt = reinterpret_cast<unsigned*>(NewInts(B * 4));

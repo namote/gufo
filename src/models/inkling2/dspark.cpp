@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "src/core/hip/host_allocations.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
@@ -78,6 +79,9 @@ struct Drafter::Impl {
   float* ikv;  // injection K | V [n][2048]
   int *d_anchor, *d_pos, *d_prev, *d_tokens;
   // pinned host staging: [anchor, pos] in, [tokens 8 | confidences 8] out
+  // (hip::HostAllocations: long-term pinned, else hipHostMalloc; used only
+  // through hipMemcpyAsync)
+  ::gufo::hip::HostAllocations host_pinned;
   int* h_in = nullptr;
   float* h_out = nullptr;
   // work items of n = 1 .. 8 rows (one item each) for injections
@@ -103,10 +107,9 @@ struct Drafter::Impl {
     }
     for (void* p : allocs)
       (void)hipFree(p);
-    if (h_in)
-      (void)hipHostFree(h_in);
-    if (h_out)
-      (void)hipHostFree(h_out);
+    // the staging copies run on the engine's streams: drain them first
+    (void)hipDeviceSynchronize();
+    host_pinned.Reset();
   }
 
   const GgufTensorInfo& Need(std::string_view name, GgmlType type,
@@ -433,11 +436,9 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.it_s = I.Alloc<int>(Impl::kMaxInject / 64);
     I.it_c = I.Alloc<int>(Impl::kMaxInject / 64);
     I.blk_items = I.Alloc<int>(4);
-    Check(hipHostMalloc(reinterpret_cast<void**>(&I.h_in),
-                        2 * kMaxSessions * sizeof(int)),
+    Check(I.host_pinned.Allocate(&I.h_in, 2 * kMaxSessions * sizeof(int)),
           "pinned");
-    Check(hipHostMalloc(reinterpret_cast<void**>(&I.h_out),
-                        16 * kMaxSessions * sizeof(float)),
+    Check(I.host_pinned.Allocate(&I.h_out, 16 * kMaxSessions * sizeof(float)),
           "pinned");
     I.small_items = I.Alloc<int>(8 * 4);
     {

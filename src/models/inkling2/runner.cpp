@@ -53,6 +53,7 @@
 #include "src/models/inkling2/image_cache.hpp"
 #include "src/models/inkling2/text/gguf_meta.hpp"
 #include "src/models/inkling2/text/gufo_adapter.hpp"
+#include "src/models/inkling2/typical.hpp"
 #include "src/models/inkling2/vision/vision_encoder.hpp"
 
 namespace gufo::models::inkling2 {
@@ -153,6 +154,78 @@ private:
   Inkling2Slot* slot_;
   Session* session_;
   cache::Adapter* adapter_;
+};
+
+/// The device-loss probe (as HipTextModelRunner's in inference_backend.cpp):
+/// a four-byte device buffer and a private stream from load, so probing a
+/// lost context needs no allocation. HIP context loss is sticky: after a GPU
+/// reset even this memset fails with a hard error. Only such an error marks
+/// the device lost; a memset still pending at the deadline may be queued
+/// behind long kernels on the shared hardware queues, so it counts as usable.
+/// Used by the scheduler thread only.
+class DeviceProbe {
+public:
+  using Status = g::TextModelRunner::DeviceProbeStatus;
+  DeviceProbe() {
+    if (const auto e = hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking);
+        e != hipSuccess)
+      throw std::runtime_error(std::string("inkling2: device probe stream: ") +
+                               hipGetErrorString(e));
+    if (const auto e = hipMalloc(&buffer_, sizeof(std::uint32_t));
+        e != hipSuccess) {
+      (void)hipStreamDestroy(stream_);
+      throw std::runtime_error(
+          std::string("inkling2: device probe allocation: ") +
+          hipGetErrorString(e));
+    }
+  }
+  ~DeviceProbe() {
+    (void)hipFree(buffer_);
+    (void)hipStreamDestroy(stream_);
+  }
+  DeviceProbe(const DeviceProbe&) = delete;
+  DeviceProbe& operator=(const DeviceProbe&) = delete;
+
+  [[nodiscard]] Status Poll() {
+    // (the memset is a device call outside the engine mutex)
+    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+    if (!pending_) {
+      // Clear the failed work unit's thread-local error before probing.
+      (void)hipGetLastError();
+      if (hipMemsetAsync(buffer_, 0, sizeof(std::uint32_t), stream_) !=
+              hipSuccess ||
+          hipGetLastError() != hipSuccess)
+        return Status::kLost;
+      pending_ = true;
+    }
+    const auto status = hipStreamQuery(stream_);
+    if (status == hipErrorNotReady)
+      return Status::kPending;
+    pending_ = false;
+    return status == hipSuccess ? Status::kUsable : Status::kLost;
+  }
+  [[nodiscard]] bool Usable() {
+    constexpr auto kTimeout = std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    for (;;) {
+      const auto status = Poll();
+      if (status == Status::kUsable)
+        return true;
+      if (status == Status::kLost)
+        return false;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        g::Logger::Warn("scheduler", "event=device_probe_timeout timeout_s=" +
+                                         std::to_string(kTimeout.count()));
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+private:
+  hipStream_t stream_ = nullptr;
+  void* buffer_ = nullptr;
+  bool pending_ = false;
 };
 
 /// Threads that stay up between decode steps for the requests' token
@@ -1134,6 +1207,17 @@ public:
     return m;
   }
 
+  /// Whether a cycle's drafter proposals are open to typical acceptance,
+  /// decided once at the cycle's start: the request asked for it and may
+  /// relax now, and the turn is in a block it relaxes (TypicalBlock). Only
+  /// such cycles relax, and their rows have their own width calibrations
+  /// (cal_typical_, cal_typical_plain_), so typical keeps never reach the
+  /// exact tables.
+  [[nodiscard]] static bool TypicalOpen(const Inkling2State& st,
+                                        const sampling::SamplerState& working) {
+    return TypicalBlock(st.block) && working.TypicalAcceptanceOpen();
+  }
+
   /// Copy drafts (prompt lookup): when the request's last tokens repeat an
   /// earlier stretch of its context (speculative::PromptLookup's rules: 12
   /// matching generated tokens, 24 for sampled requests, 5 where the last
@@ -1237,13 +1321,16 @@ public:
   /// exactly as SelectNext would select it after the tokens before it (same
   /// masks, the request's sampler on `working`), and a proposal is kept while
   /// it equals that selection; the first selection that differs, or follows
-  /// the last kept row, becomes the next anchor (`st.pending`). Returns the
-  /// rows kept (at least 1).
+  /// the last kept row, becomes the next anchor (`st.pending`). With
+  /// typical acceptance on, a rejected proposal among the first `relax` (the
+  /// drafter's; copied ones stay exact) may still be kept (KeepTypicalDraft;
+  /// a device-sampled row's logits are then read back). Returns the rows
+  /// kept (at least 1).
   std::size_t Resolve(Inkling2State& st, sampling::SamplerState& working,
                       g::TextDecodeStep& step, std::size_t& budget,
                       std::size_t pos, int width, const std::int32_t* drafts,
                       std::span<const float> out, const std::int32_t* amax,
-                      bool greedy, std::size_t row0 = 0,
+                      bool greedy, int relax, std::size_t row0 = 0,
                       const std::int32_t* gpu_sampled = nullptr,
                       const std::uint64_t* gpu_draws = nullptr) const {
     const auto& cfg = working.config();
@@ -1338,8 +1425,36 @@ public:
         step.terminal_logprobs = std::move(sel.logprobs);
         break;
       }
-      if (j < width && budget > 0 &&
-          sel.token == static_cast<g::TextRunnerToken>(drafts[j])) {
+      bool kept = false;
+      if (j < width && budget > 0) {
+        const auto draft = static_cast<g::TextRunnerToken>(drafts[j]);
+        kept = sel.token == draft;
+        std::span<const float> raw;  // the row's logits, once read
+        if (!kept && j < relax &&
+            KeepTypicalDraft(
+                working, st.block,
+                tok_->IsSpecial(draft) || tok_->IsStop(draft),
+                static_cast<sampling::TokenId>(draft),
+                [&] {
+                  if (!out.empty())
+                    raw = out.subspan(static_cast<std::size_t>(j) * V, V);
+                  else
+                    engine_->ReadVerifyRows(row0 + static_cast<std::size_t>(j),
+                                            1, &raw);
+                  std::vector<float> masked;
+                  return working.Distribution(
+                      ApplyRunnerMasks(st, raw, masked));
+                })) {
+          // the proposal replaces the row's selection; its draw is spent
+          sel = {
+              .stop = false,
+              .token = draft,
+              .piece = Piece(st, draft),
+              .logprobs = sampling::CollectLogprobs(raw, draft, cfg.logprobs)};
+          kept = true;
+        }
+      }
+      if (kept) {
         working.Accept(sel.token);
         CommitToken(st, sel.token);
         step.selections.push_back(std::move(sel));
@@ -1437,9 +1552,12 @@ public:
       }
     }
     const bool copied = copy_width > 0;
-    DsparkCalibration& cal = copy_only && sampled ? cal_copy_sampled_
-                             : mode.coupled       ? cal_coupled_
-                                                  : cal_;
+    const bool typical = TypicalOpen(st, working);
+    DsparkCalibration& cal =
+        copy_only && sampled ? cal_copy_sampled_
+        : typical      ? (mode.coupled ? cal_typical_ : cal_typical_plain_)
+        : mode.coupled ? cal_coupled_
+                       : cal_;
     if (!copied && budget > 0 && engine_->DraftReady(ss) &&
         st.backoff.Draft()) {
       n = static_cast<int>(std::min<std::size_t>(
@@ -1538,9 +1656,11 @@ public:
                       use_gpu_linear ? gpu_samp : nullptr);
     }
     const auto t2 = Clock::now();
+    // the drafter's proposals (copies, appended or alone, stay exact)
+    const int relax = copied || !typical ? 0 : width - copy_width;
     const std::size_t keep =
         Resolve(st, working, step, budget, pos, width, drafts, out, amax,
-                greedy, 0, use_gpu_linear ? gpu_samp : nullptr,
+                greedy, relax, 0, use_gpu_linear ? gpu_samp : nullptr,
                 use_gpu_linear ? gpu_draws.data() : nullptr);
     if (width > 0)
       engine_->CommitVerify(ss, keep, {});  // lazy: keep logits on device
@@ -1626,11 +1746,14 @@ public:
       std::int32_t drafts[Drafter::kMaxDraft] = {};
       float conf[Drafter::kMaxDraft] = {};
       bool copied = false, sampled = false;  // proposals copied (prompt lookup)
+      bool typical = false;                  // TypicalOpen when drafting
       std::size_t copy_start = 0;
     };
     std::vector<Lane> lanes;
     const auto cal_of = [this](const Lane& l) -> DsparkCalibration* {
-      return l.copied         ? (l.sampled ? &cal_copy_sampled_ : &cal_copy_)
+      return l.copied ? (l.sampled ? &cal_copy_sampled_ : &cal_copy_)
+             : l.typical
+                 ? (l.mode.coupled ? &cal_typical_ : &cal_typical_plain_)
              : l.mode.coupled ? &cal_coupled_
                               : &cal_;
     };
@@ -1675,6 +1798,7 @@ public:
         try {
           l.mode = ModeOf(*l.st, working[l.i]);
           l.sampled = working[l.i].config().temperature > 0;
+          l.typical = TypicalOpen(*l.st, working[l.i]);
           if (l.budget == 0)
             continue;
           const int room = static_cast<int>(Engine::kMaxBatchVerifyRows) - B;
@@ -1694,7 +1818,7 @@ public:
           if (!draft || !engine_->DraftReady(*l.ss))
             continue;
           l.n = limit;
-          const DsparkCalibration* cal = l.mode.coupled ? &cal_coupled_ : &cal_;
+          const DsparkCalibration* cal = cal_of(l);
           reqs.push_back({.session = l.ss,
                           .anchor = l.anchor,
                           .n = l.n,
@@ -1963,7 +2087,8 @@ public:
           try {
             keeps[k] = Resolve(*l.st, working[l.i], steps[l.i], l.budget, l.pos,
                                l.width, l.drafts, rows_of(k), amax + first[k],
-                               l.mode.greedy, first[k],
+                               l.mode.greedy,
+                               l.copied || !l.typical ? 0 : l.width, first[k],
                                use_gpu_lin[k] ? (gpu_samp + first[k]) : nullptr,
                                use_gpu_lin[k] ? lane_draws[k].data() : nullptr);
           } catch (...) {
@@ -2057,6 +2182,12 @@ public:
       const g::TextRunnerState& state) const override {
     return Require(state).session().position();
   }
+  /// The scheduler's device-loss checks (idle probe, and after a failed work
+  /// unit): see DeviceProbe.
+  [[nodiscard]] DeviceProbeStatus PollDevice() const override {
+    return probe_.Poll();
+  }
+  [[nodiscard]] bool DeviceUsable() const override { return probe_.Usable(); }
 
 private:
   static constexpr std::size_t kMaxStepTokens = 4096;
@@ -2123,6 +2254,7 @@ private:
       std::min(7U, std::max(1U, std::thread::hardware_concurrency()) - 1)};
   mutable std::mutex vision_mutex_;
   mutable ImageCache image_cache_;
+  mutable DeviceProbe probe_;
   mutable hipStream_t vision_stream_ = nullptr;
   g::TextRunnerToken t_header_{}, t_text_{}, t_thinking_{}, t_end_message_{},
       t_invoke_{};
@@ -2130,6 +2262,10 @@ private:
   // DSpark width policy, shared by the requests
   mutable std::mutex dsp_mutex_;
   mutable DsparkCalibration cal_, cal_coupled_;
+  // cycles open to typical acceptance (TypicalOpen): coupled proposals, and
+  // the uncoupled (argmax) proposals of top-k/top-p/constrained sampled
+  // requests
+  mutable DsparkCalibration cal_typical_, cal_typical_plain_;
   // copied proposals (prompt lookup) of greedy and of sampled requests
   mutable DsparkCalibration cal_copy_, cal_copy_sampled_;
   mutable double plain_greedy_ms_ = 20.2, plain_sampled_ms_ = 20.8;

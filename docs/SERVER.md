@@ -1596,10 +1596,12 @@ penalties `[-2, 2]`, `han_scale` `(0, 1]`. Top-p zero keeps the highest-probabil
 omitted controls keep their model/CLI defaults.
 
 Typical acceptance speeds up speculative decoding of random-sampling
-requests on Qwen3.8-Flash-Next with MTP. It is off by default: start the
-server with `--typical-acceptance on` or send `typical_acceptance: true` (a
-Gufo extension; a boolean, `null` inherits). An MTP draft the exact rejection
-test turns down is then still kept when its probability p under the
+requests on Qwen3.8-Flash-Next with MTP and on Inkling 2 Mini with DSpark. It
+is off by default: start the server with `--typical-acceptance on` or send
+`typical_acceptance: true` (a Gufo extension; a boolean, `null` inherits). A
+draft the exact test turns down (Flash-Next's rejection test; on Inkling, the
+row's own sampled token differs from it) is then still kept when its
+probability p under the
 request's sampling distribution (after its filters, penalties and
 temperature) satisfies p >= min(0.09, 0.3 * exp(-H)), H being that
 distribution's entropy (Medusa's typical acceptance). Tokens the filters
@@ -1611,7 +1613,10 @@ remove are never kept. Three guards keep the exact rule (after Kyojin
   reasoning (until Qwen's `</think>` or `<tool_call>`, as for
   `han_scale_scope: answer`), only the exact rule applies. Raw
   `/completion` and `/v1/completions` prompts never track reasoning, so
-  there the whole output is answer;
+  there the whole output is answer. Inkling instead relaxes only inside an
+  answer text block or a call's body, by its own block state (for raw
+  prompts too, once its output reaches such a block): never in a thought
+  (also a second one), after a header, or for its framing and stop tokens;
 - repetition: a draft that would complete a 12-token sequence the reply
   already generated (a continued reply's own text included) at least twice
   in its last 2048 tokens is not relaxed.
@@ -1621,9 +1626,10 @@ remove are never kept. Three guards keep the exact rule (after Kyojin
   continued text still counts toward its 12-token history).
 
 The output then no longer follows the sampling distribution exactly.
-Greedy requests never reach it; other models and Flash-Next without MTP
-ignore it, and only an explicit generating request (once per process) or the
-server option asking for it on them logs a warning. Traces record the
+Greedy requests never reach it; other models, Flash-Next without MTP and
+Inkling without DSpark ignore it, and only an explicit generating request
+(once per process) or the server option asking for it on them logs a
+warning. Traces record the
 applied value, as `/props` does: false for greedy sampling.
 
 Every text request's reply is watched for generation loops, in the shared
@@ -2393,7 +2399,7 @@ sampling fields gets, with `n_predict` and `max_tokens` -1 when no default
 limit is set.
 Its Gufo `typical_acceptance` is what such a request gets: true only when
 the default is on, samples randomly and the backend applies it (Flash-Next
-with MTP).
+with MTP, Inkling 2 Mini with DSpark).
 Its Gufo `han_scale` is the default Han scale, 1 on models that ignore it,
 and `han_scale_scope` its default scope, `all` on those models.
 Gufo's `logit_bias_profiles` lists the loaded
