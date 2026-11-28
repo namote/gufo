@@ -15,6 +15,21 @@ void Dependencies(const DiskManifest& manifest, Visit visit) {
         visit(true, payload->file);
   }
 }
+// The store's availability record is private; this bounds its charge.
+constexpr std::size_t kAvailabilityBytes = 128;
+// RAM the store holds per durable entry: the decoded manifest, its pin and
+// availability, and one description (an estimate for the allowance; the
+// ledger charges the exact bytes).
+std::size_t StoreBytes(const DiskManifest& manifest) {
+  std::size_t bytes = manifest.input.size() +
+                      manifest.tokens.size() * sizeof(Token) +
+                      manifest.components.size() * sizeof(DiskComponent) +
+                      sizeof(ResourceCharge) + kAvailabilityBytes +
+                      sizeof(DiskDescription) + 64;
+  for (const auto& component : manifest.components)
+    bytes += component.chunks.size() * sizeof(DiskPayload);
+  return bytes;
+}
 }  // namespace
 struct DiskCatalog::Impl {
   using Key = std::pair<bool, DiskFileId>;
@@ -23,6 +38,8 @@ struct DiskCatalog::Impl {
     std::shared_ptr<const DiskDescription> description;
     std::uint64_t used{};
     bool invalid{};
+    // MetadataBytes share: store terms and this record's admission.
+    std::size_t footprint{};
   };
   struct Bucket {
     ResourceCharge metadata;
@@ -36,13 +53,24 @@ struct DiskCatalog::Impl {
   std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> lru;
   std::map<Key, Bucket> reverse;
   std::uint64_t clock{};
+  // Records count their fixed terms; buckets and references are counted
+  // only where AddDependency and RemoveDependency charge and release them.
+  std::size_t metadata_bytes{}, metadata_allowance;
   bool loading{true};
+  static constexpr std::size_t kRecordBytes =
+      sizeof(decltype(records)::value_type) +
+      sizeof(decltype(lru)::value_type) + 128;
+  static constexpr std::size_t kBucketBytes =
+      sizeof(decltype(reverse)::value_type) + 64;
+  static constexpr std::size_t kReferenceBytes =
+      sizeof(decltype(Bucket::checkpoints)::value_type) + 64;
   Impl(ResourceLedger& resources, DiskStore& disk, PrefixIndex& prefixes,
-       ResourceReservation reservation)
+       ResourceReservation reservation, std::size_t allowance)
       : ledger(&resources),
         store(&disk),
         index(&prefixes),
-        metadata(reservation.Convert()) {}
+        metadata(reservation.Convert()),
+        metadata_allowance(allowance) {}
   ~Impl() {
     while (!records.empty())
       Erase(records.begin());
@@ -56,8 +84,7 @@ struct DiskCatalog::Impl {
     auto bucket = reverse.find(key);
     if (bucket == reverse.end()) {
       auto admission =
-          ledger->Reserve(ResourceCategory::kMetadata,
-                          sizeof(decltype(reverse)::value_type) + 64);
+          ledger->Reserve(ResourceCategory::kMetadata, kBucketBytes);
       bucket = reverse.emplace(key, Bucket{}).first;
       try {
         bucket->second.metadata = admission.Convert();
@@ -65,13 +92,15 @@ struct DiskCatalog::Impl {
         reverse.erase(bucket);
         throw;
       }
+      metadata_bytes += kBucketBytes;
     }
     auto& references = bucket->second.checkpoints;
     if (references.contains(id))
       return;
+    // A bucket left empty by a failure here is released by the caller's
+    // Erase, which RemoveDependency handles for a missing reference.
     auto admission =
-        ledger->Reserve(ResourceCategory::kMetadata,
-                        sizeof(decltype(Bucket::checkpoints)::value_type) + 64);
+        ledger->Reserve(ResourceCategory::kMetadata, kReferenceBytes);
     auto reference = references.emplace(id, ResourceCharge{}).first;
     try {
       reference->second = admission.Convert();
@@ -79,6 +108,7 @@ struct DiskCatalog::Impl {
       references.erase(reference);
       throw;
     }
+    metadata_bytes += kReferenceBytes;
   }
   void RemoveDependency(Key key, std::uint64_t id) {
     auto bucket = reverse.find(key);
@@ -88,10 +118,12 @@ struct DiskCatalog::Impl {
     if (auto it = references.find(id); it != references.end()) {
       auto charge = std::move(it->second);
       auto node = references.extract(it);
+      metadata_bytes -= kReferenceBytes;
     }
     if (references.empty()) {
       auto charge = std::move(bucket->second.metadata);
       auto node = reverse.extract(bucket);
+      metadata_bytes -= kBucketBytes;
     }
   }
   void Erase(decltype(records)::iterator it) {
@@ -100,15 +132,22 @@ struct DiskCatalog::Impl {
       RemoveDependency({priv, file}, id);
     });
     lru.erase({it->second.used, id});
+    metadata_bytes -= it->second.footprint;
     auto charge = std::move(it->second.metadata);
     auto node = records.extract(it);
   }
+  bool Over() const { return metadata_bytes > metadata_allowance; }
+  bool AboveTarget() const {
+    return metadata_bytes > metadata_allowance - metadata_allowance / 8;
+  }
 };
 DiskCatalog::DiskCatalog(ResourceLedger& ledger, DiskStore& store,
-                         PrefixIndex& index)
+                         PrefixIndex& index,
+                         std::size_t metadata_allowance_bytes)
     : impl_(std::make_unique<Impl>(
           ledger, store, index,
-          ledger.Reserve(ResourceCategory::kMetadata, sizeof(Impl)))) {
+          ledger.Reserve(ResourceCategory::kMetadata, sizeof(Impl)),
+          metadata_allowance_bytes)) {
   for (const auto& entry : store.Entries())
     if (entry.Durable())
       Track(entry.Manifest().checkpoint);
@@ -130,15 +169,16 @@ void DiskCatalog::Track(CheckpointId id) {
     impl_->Erase(existing);
   }
   const auto used = impl_->loading ? 0 : impl_->Tick();
-  auto admission = impl_->ledger->Reserve(
-      ResourceCategory::kMetadata,
-      sizeof(decltype(impl_->records)::value_type) +
-          sizeof(decltype(impl_->lru)::value_type) + 128);
+  auto admission =
+      impl_->ledger->Reserve(ResourceCategory::kMetadata, Impl::kRecordBytes);
   auto record =
       impl_->records
           .emplace(id.value,
                    Impl::Record{{}, std::move(description), used, false})
           .first;
+  record->second.footprint =
+      StoreBytes(record->second.description->Manifest()) + Impl::kRecordBytes;
+  impl_->metadata_bytes += record->second.footprint;
   try {
     impl_->lru.emplace(std::make_pair(used, id.value), id.value);
     Dependencies(record->second.description->Manifest(),
@@ -234,6 +274,32 @@ std::size_t DiskCatalog::ReclaimInvalid() {
     impl_->Erase(current);
   }
   return retired;
+}
+std::size_t DiskCatalog::FitMetadata(const DiskEvictionVisitor& retired) {
+  if (!impl_->Over())
+    return 0;
+  std::size_t count{};
+  while (impl_->AboveTarget()) {
+    std::shared_ptr<const DiskDescription> evicted;
+    if (!EvictOne(&evicted))
+      break;
+    ++count;
+    if (retired && evicted)
+      retired(evicted);
+  }
+  return count;
+}
+bool DiskCatalog::OverMetadataAllowance() const {
+  return impl_->Over();
+}
+bool DiskCatalog::AboveMetadataTarget() const {
+  return impl_->AboveTarget();
+}
+std::size_t DiskCatalog::MetadataBytes() const {
+  return impl_->metadata_bytes;
+}
+std::size_t DiskCatalog::MetadataAllowance() const {
+  return impl_->metadata_allowance;
 }
 std::size_t DiskCatalog::Size() const {
   return impl_->records.size();

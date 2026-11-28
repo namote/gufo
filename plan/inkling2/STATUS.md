@@ -12,7 +12,7 @@
 | I4 KV 캐시 트리 | 완료, 검토 통과 | [I4-BRIEF.md](I4-BRIEF.md) | [I4-AUDIT.md](I4-AUDIT.md). 저장 지점 고정 164 MiB, 되감기 ~27.5k 토큰 한도(I6에서 해결) |
 | I5 KVarN | 진행 중 | [I5-BRIEF.md](I5-BRIEF.md) | 기본값 fp16 유지, I8에서 품질 측정 후 결정 |
 | I6a Inkling 메모리 필요 시 매핑·페이지 빌림 | 완료, 검토·재검토 통과 | [I6A-BRIEF.md](I6A-BRIEF.md) | 32 GiB/세션·되감기 한도 해결 |
-| I6b 공유 캐시 최적화(#1271 #1275 #1291 #1448 #1471 등) | 진행 중 | [I6B-BRIEF.md](I6B-BRIEF.md) | Flash-Next에도 적용, 회귀 확인 필요 |
+| I6b 공유 캐시 최적화(#1271 #1275 #1291 #1448 #1471 등) | 완료, 검토·재검토 통과. #1291은 I8 뒤 별도 항목 | [I6B-BRIEF.md](I6B-BRIEF.md) | Flash-Next에도 적용, 회귀 확인 필요 |
 | I7a 공식 정밀도 DSpark·BF16 빠른 경로(D3, D4) | 완료, 검토 통과 | [I7A-BRIEF.md](I7A-BRIEF.md) | 검증은 정확 유지 |
 | I7b 우리 최적화(typical acceptance, n-gram, pins) | 대기 | | |
 | I8 통합 검사 | 대기 | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |

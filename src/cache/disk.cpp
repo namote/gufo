@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -569,6 +570,10 @@ std::string DiskFileName(DiskFileId id) {
   }
   return name + ".bin";
 }
+// An index slot also pays for its entry's shared manifest object: the
+// DiskManifest header and the shared_ptr control block beside it.
+constexpr std::size_t kEntrySlotBytes =
+    sizeof(DurableEntry) + sizeof(DiskManifest) + 64;
 struct DiskStore::Impl {
   ResourceLedger* ledger;
   ResourceCharge metadata, entry_capacity;
@@ -688,7 +693,7 @@ struct DiskStore::Impl {
     if (manifest_count) {
       auto entry_reservation =
           ledger->Reserve(ResourceCategory::kMetadata,
-                          Multiply(manifest_count, sizeof(DurableEntry)));
+                          Multiply(manifest_count, kEntrySlotBytes));
       std::vector<DurableEntry> allocated;
       allocated.reserve(manifest_count);
       if (allocated.capacity() != manifest_count)
@@ -702,7 +707,7 @@ struct DiskStore::Impl {
         return;
       try {
         auto entry = ReadManifest(name, st);
-        auto& m = entry.manifest_;
+        auto& m = *entry.manifest_;
         bool available = true;
         for (const auto& c : m.components) {
           for (const auto& p : c.chunks)
@@ -776,7 +781,7 @@ struct DiskStore::Impl {
   // hundreds of MB to rebuild, which a full RAM cache leaves the ledger
   // without, and every write then fails with ResourceExhausted.
   void ValidateCandidate() {
-    const auto& candidate = entries.back().manifest_;
+    const auto& candidate = *entries.back().manifest_;
     std::map<ReferenceKey, ReferenceGeometry> claims;
     ForEachReference(candidate, [&](const ReferenceKey& key,
                                     const ReferenceGeometry& geometry) {
@@ -786,7 +791,7 @@ struct DiskStore::Impl {
         Invalid();
     });
     for (std::size_t i = 0; i + 1 < entries.size(); ++i) {
-      const auto& m = entries[i].manifest_;
+      const auto& m = *entries[i].manifest_;
       if (m.checkpoint == candidate.checkpoint)
         Invalid();
       ForEachReference(
@@ -813,7 +818,7 @@ struct DiskStore::Impl {
     };
     std::size_t references{};
     for (const auto& entry : entries)
-      for (const auto& c : entry.manifest_.components)
+      for (const auto& c : entry.manifest_->components)
         references = Add(
             references, c.chunks.size() + bool(c.tail) + bool(c.private_state));
     // Cover map records, geometry arrays, vector growth and tree links before
@@ -827,7 +832,7 @@ struct DiskStore::Impl {
     std::map<std::uint64_t, std::vector<std::size_t>> checkpoints;
     std::vector<bool> rejected(entries.size());
     for (std::size_t i = 0; i < entries.size(); ++i) {
-      const auto& m = entries[i].manifest_;
+      const auto& m = *entries[i].manifest_;
       checkpoints[m.checkpoint.value].push_back(i);
       auto claim = [&](bool is_private, const DiskPayload& p,
                        const ComponentDescriptor& d, std::uint64_t first) {
@@ -921,7 +926,7 @@ struct DiskStore::Impl {
     for (const auto& entry : entries) {
       if (&directory == &manifests && entry.file_ == id)
         return true;
-      for (const auto& c : entry.manifest_.components) {
+      for (const auto& c : entry.manifest_->components) {
         if (&directory == &chunks)
           for (const auto& p : c.chunks)
             if (p.file == id)
@@ -1030,7 +1035,7 @@ struct DiskStore::Impl {
   void Quarantine(bool private_file, DiskFileId file) {
     std::lock_guard guard(index_mutex);
     for (auto& entry : entries)
-      for (const auto& component : entry.manifest_.components) {
+      for (const auto& component : entry.manifest_->components) {
         bool matches{};
         if (private_file) {
           for (const auto& payload : {component.tail, component.private_state})
@@ -1059,25 +1064,9 @@ struct DiskStore::Impl {
   void Verify(const platform::Directory& directory, const DiskPayload& payload,
               std::span<std::uint8_t> staging = {},
               const DiskStagingAccess* access = nullptr) {
-    // Reject a caller's conflicting claim without poisoning existing owners.
-    // Only a failure against the store's attested checksum/length quarantines.
-    {
-      std::lock_guard guard(index_mutex);
-      for (const auto& entry : entries)
-        for (const auto& component : entry.manifest_.components) {
-          if (&directory == &private_files) {
-            for (const auto& existing :
-                 {component.tail, component.private_state})
-              if (existing && existing->file == payload.file &&
-                  *existing != payload)
-                Invalid();
-          } else {
-            for (const auto& existing : component.chunks)
-              if (existing.file == payload.file && existing != payload)
-                Invalid();
-          }
-        }
-    }
+    // The caller (Publish) has already rejected a conflicting claim against
+    // the store's attestation without poisoning existing owners. Only a
+    // failure against that attested checksum/length quarantines.
     std::error_code ec;
     platform::PlatformFile descriptor;
     {
@@ -1173,7 +1162,7 @@ struct DiskStore::Impl {
     auto plan = PlanMetadata(bytes);
     auto retained = ledger->Reserve(ResourceCategory::kMetadata, plan.retained);
     DurableEntry candidate;
-    candidate.manifest_ = DecodeManifest(bytes);
+    candidate.manifest_ = std::make_shared<DiskManifest>(DecodeManifest(bytes));
     candidate.file_ = file;
     candidate.durable_ = false;
     candidate.availability_ = NewAvailability();
@@ -1185,39 +1174,86 @@ struct DiskStore::Impl {
     auto name = DiskFileName(file);
     if (Exists(manifests, name) || Exists(temporary, name))
       Invalid();
-    std::map<std::pair<bool, DiskFileId>, DiskPayload> dependencies;
+    // One record per distinct payload of the candidate: its buffer or
+    // source, and what the store already attests for that file (upstream
+    // #1448). Collected once, so a publication costs one pass over the
+    // stored manifests instead of one per dependency.
+    struct Dependency {
+      DiskPayload payload;
+      const DiskWriteBuffer* buffer{};
+      const DiskWriteSource* source{};
+      std::optional<DiskPayload> attested{};
+      bool conflicting{};
+      bool inherited_checksum{};
+    };
+    std::map<std::pair<bool, DiskFileId>, Dependency> dependencies;
     for (const auto& c : m.components) {
       for (const auto& p : c.chunks)
-        dependencies.emplace(std::make_pair(false, p.file), p);
+        dependencies.try_emplace({false, p.file}, Dependency{p});
       for (auto p : {c.tail, c.private_state})
         if (p)
-          dependencies.emplace(std::make_pair(true, p->file), *p);
+          dependencies.try_emplace({true, p->file}, Dependency{*p});
     }
     // Reject surplus/duplicate buffers; a reused chunk may have a supplied
     // buffer, but its existing immutable file is still independently verified.
-    for (std::size_t i = 0; i < buffers.size(); ++i) {
-      auto& b = buffers[i];
+    for (const auto& b : buffers) {
       auto it = dependencies.find({b.private_file, b.file});
-      if (it == dependencies.end() || b.bytes.size() != it->second.bytes ||
-          DiskChecksum(b.bytes) != it->second.checksum)
+      if (it == dependencies.end() || it->second.buffer ||
+          b.bytes.size() != it->second.payload.bytes ||
+          DiskChecksum(b.bytes) != it->second.payload.checksum)
         Invalid();
-      for (std::size_t j = 0; j < i; ++j)
-        if (buffers[j].file == b.file &&
-            buffers[j].private_file == b.private_file)
-          Invalid();
+      it->second.buffer = &b;
     }
-    for (std::size_t i = 0; i < sources.size(); ++i) {
-      const auto& source = sources[i];
+    for (const auto& source : sources) {
       auto it = dependencies.find({source.private_file, source.file});
-      if (it == dependencies.end() || source.bytes != it->second.bytes ||
-          !source.read || !source.alignment ||
-          staging.size() < source.alignment || source.bytes % source.alignment)
+      if (it == dependencies.end() || it->second.source ||
+          source.bytes != it->second.payload.bytes || !source.read ||
+          !source.alignment || staging.size() < source.alignment ||
+          source.bytes % source.alignment)
         Invalid();
-      for (std::size_t j = 0; j < i; ++j)
-        if (sources[j].file == source.file &&
-            sources[j].private_file == source.private_file)
-          Invalid();
+      it->second.source = &source;
     }
+    // Collect only this publication's claims in one pass over the stored
+    // manifests. The caller's I/O lock keeps ownership stable until the
+    // publication ends: only publication and retirement change entries.
+    if (!dependencies.empty()) {
+      std::lock_guard guard(index_mutex);
+      const auto attest = [&](bool is_private, const DiskPayload& payload) {
+        auto it = dependencies.find({is_private, payload.file});
+        if (it == dependencies.end())
+          return;
+        auto& dependency = it->second;
+        if (!dependency.attested)
+          dependency.attested = payload;
+        else if (*dependency.attested != payload)
+          dependency.conflicting = true;
+      };
+      for (const auto& entry : entries)
+        for (const auto& component : entry.manifest_->components) {
+          for (const auto& payload : component.chunks)
+            attest(false, payload);
+          for (const auto& payload : {component.tail, component.private_state})
+            if (payload)
+              attest(true, *payload);
+        }
+    }
+    // Writes resolved checksums into a manifest of this candidate: those
+    // inherited from the attestation only, or every one once written.
+    const auto apply_checksums = [&](DiskManifest& manifest,
+                                     bool inherited_only) {
+      const auto apply = [&](bool is_private, DiskPayload& payload) {
+        const auto& dependency = dependencies.at({is_private, payload.file});
+        if (!inherited_only || dependency.inherited_checksum)
+          payload.checksum = dependency.payload.checksum;
+      };
+      for (auto& component : manifest.components) {
+        for (auto& payload : component.chunks)
+          apply(false, payload);
+        for (auto* payload : {&component.tail, &component.private_state})
+          if (*payload)
+            apply(true, **payload);
+      }
+    };
     // Most writes fit even if every payload were new. Only inspect stored
     // ownership when that upper bound exceeds the remaining capacity.
     auto remaining = stats.managed_bytes > budget_bytes
@@ -1226,19 +1262,19 @@ struct DiskStore::Impl {
     bool check_capacity = bytes.size() > remaining;
     if (!check_capacity) {
       remaining -= bytes.size();
-      for (const auto& [key, payload] : dependencies) {
-        if (payload.bytes > remaining) {
+      for (const auto& [key, dependency] : dependencies) {
+        if (dependency.payload.bytes > remaining) {
           check_capacity = true;
           break;
         }
-        remaining -= payload.bytes;
+        remaining -= dependency.payload.bytes;
       }
     }
     if (check_capacity) {
       std::uint64_t required = bytes.size();
-      for (const auto& [key, payload] : dependencies)
-        if (!Referenced(key.first ? private_files : chunks, payload.file))
-          required = Add(required, payload.bytes);
+      for (const auto& [key, dependency] : dependencies)
+        if (!dependency.attested)
+          required = Add(required, dependency.payload.bytes);
       // Eviction can retry this publication many times. Refuse it before
       // reading and checksumming the shared prefix on every failed attempt.
       if (stats.managed_bytes > budget_bytes ||
@@ -1246,49 +1282,21 @@ struct DiskStore::Impl {
         throw DiskCapacityExhausted();
     }
     std::uint64_t additional = bytes.size();
-    for (auto& [key, p] : dependencies) {
+    for (auto& [key, dependency] : dependencies) {
+      auto& p = dependency.payload;
       const platform::Directory& dir = key.first ? private_files : chunks;
-      if (Referenced(dir, p.file)) {
+      if (dependency.attested) {
         // Streamed captures do not hash their immutable sources up front.
         // A queued continuation may reuse a chunk published by an earlier
         // job. Resolve its unspecified checksum from the store's attestation,
         // then verify the file against that attestation before reusing it.
-        if (!p.checksum &&
-            std::ranges::any_of(sources, [&](const auto& source) {
-              return source.private_file == key.first && source.file == p.file;
-            })) {
-          std::lock_guard guard(index_mutex);
-          const auto resolve = [&](const DiskPayload& existing) {
-            if (existing.file != p.file)
-              return;
-            if (existing.bytes != p.bytes)
-              Invalid();
-            p.checksum = existing.checksum;
-          };
-          for (const auto& entry : entries)
-            for (const auto& component : entry.manifest_.components) {
-              if (key.first) {
-                for (const auto& payload :
-                     {component.tail, component.private_state})
-                  if (payload)
-                    resolve(*payload);
-              } else {
-                for (const auto& payload : component.chunks)
-                  resolve(payload);
-              }
-            }
-          for (auto& component : candidate.manifest_.components) {
-            if (key.first) {
-              for (auto* payload : {&component.tail, &component.private_state})
-                if (*payload && (*payload)->file == p.file)
-                  **payload = p;
-            } else {
-              for (auto& payload : component.chunks)
-                if (payload.file == p.file)
-                  payload = p;
-            }
-          }
+        if (!p.checksum && dependency.source) {
+          p.checksum = dependency.attested->checksum;
+          dependency.inherited_checksum = true;
         }
+        // Reject conflicting claims before I/O can quarantine valid owners.
+        if (dependency.conflicting || p != *dependency.attested)
+          Invalid();
         Verify(dir, p, staging, access);
         continue;
       }
@@ -1297,14 +1305,7 @@ struct DiskStore::Impl {
         Invalid();
       if (p.file == file)
         Invalid();  // temporary namespace is shared
-      auto it =
-          std::find_if(buffers.begin(), buffers.end(), [&](const auto& b) {
-            return b.private_file == key.first && b.file == p.file;
-          });
-      if (it == buffers.end() &&
-          std::none_of(sources.begin(), sources.end(), [&](const auto& s) {
-            return s.private_file == key.first && s.file == p.file;
-          }))
+      if (!dependency.buffer && !dependency.source)
         Invalid();
       additional = Add(additional, p.bytes);
     }
@@ -1313,6 +1314,8 @@ struct DiskStore::Impl {
     if (stats.managed_bytes > budget_bytes ||
         additional > budget_bytes - stats.managed_bytes)
       throw DiskCapacityExhausted();
+    if (!sources.empty())
+      apply_checksums(*candidate.manifest_, true);
     std::unique_lock index_guard(index_mutex, std::defer_lock);
     {
       CostTimer timer(publication_stats.metadata_lock_ns);
@@ -1321,7 +1324,7 @@ struct DiskStore::Impl {
     for (const auto& entry : entries) {
       if (entry.available_)
         continue;
-      for (const auto& component : entry.manifest_.components) {
+      for (const auto& component : entry.manifest_->components) {
         for (const auto& chunk : component.chunks)
           if (dependencies.contains({false, chunk.file}))
             throw DiskDependencyError(false, chunk.file);
@@ -1333,7 +1336,7 @@ struct DiskStore::Impl {
     if (entries.size() == entries.capacity()) {
       auto reserve =
           ledger->Reserve(ResourceCategory::kMetadata,
-                          Multiply(entries.size() + 1, sizeof(DurableEntry)));
+                          Multiply(entries.size() + 1, kEntrySlotBytes));
       std::vector<DurableEntry> replacement;
       replacement.reserve(entries.size() + 1);
       auto charge = reserve.Convert();
@@ -1385,20 +1388,17 @@ struct DiskStore::Impl {
         range_write_back = false;  // Hints only: the syncs below still run.
         return false;
       };
-      for (auto& [key, p] : dependencies) {
+      for (auto& [key, dependency] : dependencies) {
+        auto& p = dependency.payload;
         const platform::Directory& dir = key.first ? private_files : chunks;
         auto payload_name = DiskFileName(p.file);
         if (Exists(dir, payload_name))
           continue;
-        auto it =
-            std::find_if(buffers.begin(), buffers.end(), [&](const auto& b) {
-              return b.private_file == key.first && b.file == p.file;
-            });
         auto fd = Create(payload_name);
         // Write-behind keeps each payload's page-cache footprint bounded.
         WriteBehind behind(fd.Get());
-        if (it != buffers.end()) {
-          for (auto rest = it->bytes; !rest.empty();) {
+        if (dependency.buffer) {
+          for (auto rest = dependency.buffer->bytes; !rest.empty();) {
             const auto piece = rest.first(static_cast<std::size_t>(
                 std::min<std::uint64_t>(rest.size(), kPageCacheWindowBytes)));
             WriteFile(fd.Get(), piece);
@@ -1407,14 +1407,11 @@ struct DiskStore::Impl {
             behind.Wrote(piece.size());
           }
         } else {
-          auto source =
-              std::find_if(sources.begin(), sources.end(), [&](const auto& s) {
-                return s.private_file == key.first && s.file == p.file;
-              });
+          const auto* source = dependency.source;
           // An inherited file the candidate supplies no bytes for has
           // vanished since it was published (removed from the directory):
           // the publication cannot be completed.
-          if (source == sources.end())
+          if (!source)
             throw std::runtime_error("cache dependency file missing");
           std::uint64_t offset{}, crc{};
           const auto piece_bytes =
@@ -1445,18 +1442,8 @@ struct DiskStore::Impl {
           }
           if (p.checksum && p.checksum != crc)
             Invalid();
+          // Written into the candidate's manifest once, after every write.
           p.checksum = crc;
-          for (auto& c : entries.back().manifest_.components) {
-            if (!key.first) {
-              for (auto& chunk : c.chunks)
-                if (chunk.file == p.file)
-                  chunk.checksum = crc;
-            } else {
-              for (auto* private_payload : {&c.tail, &c.private_state})
-                if (*private_payload && (*private_payload)->file == p.file)
-                  (*private_payload)->checksum = crc;
-            }
-          }
         }
         DISK_STEP(kPayloadWritten);
         if (const auto error = behind.WriteBackError())
@@ -1547,11 +1534,16 @@ struct DiskStore::Impl {
       index_guard.lock();
       if (!entries.back().available_)
         throw std::runtime_error("checkpoint dependency quarantined");
+      // Every computed checksum into the candidate, in one pass (upstream
+      // #1448). It is not durable yet, so no description or snapshot shares
+      // its manifest.
+      if (!sources.empty())
+        apply_checksums(*entries.back().manifest_, false);
       index_guard.unlock();
       if (!sources.empty()) {
         // Free the provisional encoding before allocating the final one.
         std::vector<std::uint8_t>().swap(bytes);
-        bytes = EncodeManifest(entries.back().manifest_);
+        bytes = EncodeManifest(*entries.back().manifest_);
       }
       auto fd = Create(name);
       WriteFile(fd.Get(), bytes);
@@ -1690,14 +1682,14 @@ struct DiskStore::Impl {
                                        sizeof(DiskFileId) + 4 * sizeof(void*)))
             : ResourceReservation{};
     DurableEntry entry;
-    entry.manifest_ = DecodeManifest(bytes);
+    entry.manifest_ = std::make_shared<DiskManifest>(DecodeManifest(bytes));
     entry.availability_ = NewAvailability();
     // Decoding explicitly reserves exact capacities with the pinned library.
     std::size_t actual =
-        entry.manifest_.input.capacity() +
-        entry.manifest_.tokens.capacity() * sizeof(Token) +
-        entry.manifest_.components.capacity() * sizeof(DiskComponent);
-    for (const auto& c : entry.manifest_.components)
+        entry.manifest_->input.capacity() +
+        entry.manifest_->tokens.capacity() * sizeof(Token) +
+        entry.manifest_->components.capacity() * sizeof(DiskComponent);
+    for (const auto& c : entry.manifest_->components)
       actual = Add(actual, c.chunks.capacity() * sizeof(DiskPayload));
     if (actual != plan.retained)
       throw std::logic_error("unexpected disk manifest capacity");
@@ -1796,13 +1788,12 @@ std::optional<DiskSnapshot> DiskStore::Open(CheckpointId id) const {
   std::lock_guard guard(impl_->index_mutex);
   for (const auto& entry : impl_->entries) {
     if (!entry.durable_ || !entry.available_ ||
-        entry.manifest_.checkpoint != id)
+        entry.manifest_->checkpoint != id)
       continue;
-    auto reservation = impl_->ledger->Reserve(ResourceCategory::kMetadata,
-                                              entry.metadata_.Info().bytes);
+    // Shares the entry's manifest and its charge: nothing is copied.
     DiskSnapshot snapshot;
     snapshot.manifest_ = entry.manifest_;
-    snapshot.metadata_ = reservation.Convert();
+    snapshot.metadata_ = entry.metadata_;
     snapshot.pin_.token_ = entry.pin_;
     snapshot.pin_.epoch_ = entry.epoch_;
     snapshot.store_ = impl_.get();
@@ -1814,7 +1805,7 @@ void DiskStore::PrefetchPayload(const DiskSnapshot& snapshot, bool private_file,
                                 const DiskPayload& payload, std::uint64_t bytes,
                                 std::span<std::uint8_t> scratch) const {
   if (snapshot.store_ != impl_.get() || !snapshot.pin_ ||
-      !Contains(snapshot.manifest_, private_file, payload))
+      !Contains(*snapshot.manifest_, private_file, payload))
     throw std::invalid_argument("invalid disk prefetch dependency");
   bytes = std::min(bytes, payload.bytes);
   if (!bytes)
@@ -1848,7 +1839,7 @@ void DiskStore::DropPayloadCache(const DiskSnapshot& snapshot,
                                  bool private_file,
                                  const DiskPayload& payload) const noexcept {
   if (snapshot.store_ != impl_.get() || !snapshot.pin_ ||
-      !Contains(snapshot.manifest_, private_file, payload))
+      !Contains(*snapshot.manifest_, private_file, payload))
     return;
   const auto& directory = private_file ? impl_->private_files : impl_->chunks;
   try {
@@ -1869,7 +1860,7 @@ DiskReadStats DiskStore::ReadPayload(
   if (snapshot.store_ != impl_.get() || !snapshot.pin_ || staging.empty() ||
       !consume)
     throw std::invalid_argument("invalid disk read lease or staging");
-  if (!Contains(snapshot.manifest_, private_file, payload))
+  if (!Contains(*snapshot.manifest_, private_file, payload))
     throw std::invalid_argument("payload outside disk snapshot");
   using Clock = std::chrono::steady_clock;
   const auto elapsed = [](auto start) {
@@ -1953,7 +1944,8 @@ DiskReadPin DiskStore::Pin(CheckpointId id, std::uint64_t epoch) const {
   DiskReadPin pin;
   for (const auto& entry : impl_->entries)
     if (entry.durable_ && entry.available_ &&
-        entry.manifest_.checkpoint == id && (!epoch || epoch == entry.epoch_)) {
+        entry.manifest_->checkpoint == id &&
+        (!epoch || epoch == entry.epoch_)) {
       pin.token_ = entry.pin_;
       pin.epoch_ = entry.epoch_;
       break;
@@ -1964,12 +1956,30 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   RequireRecovered();
   std::unique_lock index_guard(index_mutex);
   auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
-    return e.manifest_.checkpoint == id;
+    return e.manifest_->checkpoint == id;
   });
   if (it == entries.end() || (epoch && it->epoch_ != epoch))
     return DiskRetireResult::kMissing;
   if (it->pin_.use_count() > 1)
     return DiskRetireResult::kPinned;
+  // The retired files no other entry references, found in one pass over
+  // the remaining manifests (the batching of upstream #1448, applied to
+  // retirement): one Referenced() scan per file cost the retired files
+  // times every stored reference, seconds for a deep Flash-Next lineage.
+  // Entries change only under the I/O lock this holds. Collected before
+  // anything changes, so a failed allocation leaves the store as it was.
+  using Key = std::pair<bool, DiskFileId>;
+  std::vector<Key> files;
+  for (const auto& c : it->manifest_->components) {
+    for (const auto& p : c.chunks)
+      files.emplace_back(false, p.file);
+    for (auto p : {c.tail, c.private_state})
+      if (p)
+        files.emplace_back(true, p->file);
+  }
+  std::ranges::sort(files);
+  files.erase(std::ranges::unique(files).begin(), files.end());
+  std::vector<bool> shared(files.size());
   // Remove the index claim before attempting unlink: an I/O error can report
   // an uncertain outcome even when the directory entry has disappeared. Keep
   // dependencies untouched until the manifest-directory barrier succeeds.
@@ -1979,14 +1989,24 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   try {
     Remove(manifests, DiskFileName(retired.file_));
     Sync(manifests);
-    for (const auto& c : retired.manifest_.components) {
-      for (const auto& p : c.chunks)
-        if (!Referenced(chunks, p.file))
-          Remove(chunks, DiskFileName(p.file));
-      for (auto p : {c.tail, c.private_state})
-        if (p && !Referenced(private_files, p->file))
-          Remove(private_files, DiskFileName(p->file));
-    }
+    const auto mark = [&](bool is_private, DiskFileId file) {
+      const auto found = std::ranges::lower_bound(files, Key{is_private, file});
+      if (found != files.end() && *found == Key{is_private, file})
+        shared[found - files.begin()] = true;
+    };
+    if (!files.empty())
+      for (const auto& entry : entries)
+        for (const auto& c : entry.manifest_->components) {
+          for (const auto& p : c.chunks)
+            mark(false, p.file);
+          for (auto p : {c.tail, c.private_state})
+            if (p)
+              mark(true, p->file);
+        }
+    for (std::size_t i = 0; i < files.size(); ++i)
+      if (!shared[i])
+        Remove(files[i].first ? private_files : chunks,
+               DiskFileName(files[i].second));
     Sync(chunks);
     Sync(private_files);
     return DiskRetireResult::kRetired;
@@ -2011,7 +2031,7 @@ DiskRetireResult DiskStore::TryRetire(CheckpointId id, std::uint64_t epoch) {
 void DiskStore::Invalidate(CheckpointId id, std::uint64_t epoch) {
   std::lock_guard guard(impl_->index_mutex);
   for (auto& entry : impl_->entries)
-    if (entry.manifest_.checkpoint == id && entry.epoch_ == epoch) {
+    if (entry.manifest_->checkpoint == id && entry.epoch_ == epoch) {
       entry.available_ = false;
       entry.availability_->quarantined.store(true);
     }
@@ -2023,12 +2043,14 @@ std::shared_ptr<const DiskDescription> DiskStore::Describe(CheckpointId id) {
   std::lock_guard guard(impl_->index_mutex);
   for (const auto& entry : impl_->entries) {
     if (!entry.durable_ || !entry.available_ ||
-        entry.manifest_.checkpoint != id)
+        entry.manifest_->checkpoint != id)
       continue;
-    auto reservation = impl_->ledger->Reserve(
-        ResourceCategory::kMetadata,
-        Add(entry.metadata_.Info().bytes, sizeof(DiskDescription) + 64));
+    // The manifest is the entry's, shared with its charge (upstream #1327):
+    // only the description itself is charged here.
+    auto reservation = impl_->ledger->Reserve(ResourceCategory::kMetadata,
+                                              sizeof(DiskDescription) + 64);
     auto description = std::make_shared<DiskDescription>();
+    description->manifest_metadata_ = entry.metadata_;
     description->manifest_ = entry.manifest_;
     description->store_ = this;
     description->epoch_ = entry.epoch_;
@@ -2042,7 +2064,7 @@ bool DiskDescription::Quarantined() const {
   return availability_->quarantined.load();
 }
 DiskReadPin DiskDescription::Pin() const {
-  return store_->Pin(manifest_.checkpoint, epoch_);
+  return store_->Pin(manifest_->checkpoint, epoch_);
 }
 
 void DiskStore::ReclaimOrphans() {

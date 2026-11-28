@@ -1,8 +1,9 @@
 // CPU checks of ScratchArena (src/core/hip/scratch_arena.*) with a fake page
 // backend: carving stays inside the reservation and on 2 MiB boundaries,
 // MapTransient backs every carved page in bounded runs and is idempotent, a
-// failed map leaves nothing mapped, ReleaseTransient unmaps everything, and
-// the reservation is freed on destruction.
+// failed map leaves nothing mapped, ReleaseTransient unmaps everything, a map
+// after a release flushes the device's translations before it returns (and
+// the first map does not), and the reservation is freed on destruction.
 #include "src/core/hip/scratch_arena.hpp"
 
 #include <algorithm>
@@ -38,6 +39,12 @@ struct Ledger {
   /// Map call (1-based) that fails; 0 never.
   std::size_t fail_at{0};
   bool fail_reserve{false};
+  std::size_t flushes{0};
+  bool fail_flush{false};
+  /// Mapped bytes and unmaps at the last flush: a flush must follow every
+  /// map of the call that asked for it.
+  std::size_t mapped_at_flush{0};
+  std::size_t unmaps{0};
 };
 
 class FakePages final : public ScratchArena::Pages {
@@ -79,6 +86,15 @@ public:
         handle != (start ^ 0x5a5a))
       std::abort();
     ledger_->mapped.erase(it);
+    ++ledger_->unmaps;
+  }
+  bool FlushTranslations() noexcept override {
+    ++ledger_->flushes;
+    std::size_t bytes = 0;
+    for (const auto& [start, size] : ledger_->mapped)
+      bytes += size;
+    ledger_->mapped_at_flush = bytes;
+    return !ledger_->fail_flush;
   }
 
 private:
@@ -172,6 +188,72 @@ void TestFailedMapLeavesNothingMapped() {
          "a later map succeeds");
 }
 
+void TestRemapFlushesTranslations() {
+  Ledger ledger;
+  std::string error;
+  auto arena = ScratchArena::Reserve(std::make_unique<FakePages>(&ledger),
+                                     1000 * kPage, &error);
+  Expect(arena->Take(300 * kPage, &error) != nullptr, "carve");
+  Expect(arena->MapTransient(&error) && ledger.flushes == 0,
+         "the first map, at never-mapped addresses, flushes nothing");
+  Expect(arena->MapTransient(&error) && ledger.flushes == 0,
+         "mapping again while mapped flushes nothing");
+  arena->ReleaseTransient();
+  Expect(ledger.flushes == 0, "a release alone flushes nothing");
+  Expect(arena->MapTransient(&error) && ledger.flushes == 1,
+         "a map after a release flushes once");
+  Expect(ledger.mapped_at_flush == 300 * kPage,
+         "the flush follows every run of that map");
+  Expect(arena->MapTransient(&error) && ledger.flushes == 1,
+         "a mapped arena does not flush again");
+  arena->ReleaseTransient();
+  arena->ReleaseTransient();  // no-op: nothing more was unmapped
+  Expect(arena->MapTransient(&error) && ledger.flushes == 2,
+         "every remap flushes");
+
+  // A failed flush leaves nothing mapped, and the next map flushes again.
+  arena->ReleaseTransient();
+  ledger.fail_flush = true;
+  error.clear();
+  Expect(!arena->MapTransient(&error) && ledger.flushes == 3,
+         "a failed flush fails the map");
+  Expect(!error.empty(), "a failed flush reports an error");
+  Expect(ledger.mapped.empty() && !arena->transient_mapped(),
+         "a failed flush leaves nothing mapped");
+  ledger.fail_flush = false;
+  Expect(arena->MapTransient(&error) && ledger.flushes == 4,
+         "the map after a failed flush flushes again");
+
+  // A map that fails part way unmaps what it mapped: those addresses are
+  // remapped by the next map too.
+  arena->ReleaseTransient();
+  Expect(arena->MapTransient(&error) && ledger.flushes == 5, "remap");
+  arena->ReleaseTransient();
+  ledger.fail_at = ledger.maps + 2;
+  Expect(!arena->MapTransient(&error), "a failed run fails the map");
+  Expect(ledger.flushes == 5, "a failed run flushes nothing");
+  ledger.fail_at = 0;
+  Expect(arena->MapTransient(&error) && ledger.flushes == 6,
+         "the map after a failed run flushes");
+}
+
+void TestFirstMapFailureThenMap() {
+  Ledger ledger;
+  std::string error;
+  auto arena = ScratchArena::Reserve(std::make_unique<FakePages>(&ledger),
+                                     1000 * kPage, &error);
+  Expect(arena->Take(300 * kPage, &error) != nullptr, "carve");
+  // The first run fails: nothing was ever mapped, so no flush is needed.
+  ledger.fail_at = 1;
+  Expect(!arena->MapTransient(&error), "the first run fails");
+  ledger.fail_at = 0;
+  Expect(arena->MapTransient(&error) && ledger.flushes == 0,
+         "no address lost a mapping, so no flush");
+  // Its release unmaps them: the next map flushes.
+  arena->ReleaseTransient();
+  Expect(arena->MapTransient(&error) && ledger.flushes == 1, "remap");
+}
+
 void TestReservationFailures() {
   std::string error;
   Expect(ScratchArena::Reserve(nullptr, kPage, &error) == nullptr &&
@@ -195,6 +277,8 @@ void TestReservationFailures() {
 int main() {
   TestCarveMapRelease();
   TestFailedMapLeavesNothingMapped();
+  TestRemapFlushesTranslations();
+  TestFirstMapFailureThenMap();
   TestReservationFailures();
   if (failures != 0) {
     std::fprintf(stderr, "scratch_arena_test: %d failures\n", failures);

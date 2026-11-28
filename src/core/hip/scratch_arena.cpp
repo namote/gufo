@@ -78,6 +78,18 @@ bool ScratchArena::MapTransient(std::string* error) {
     }
     runs_.push_back(run);
   }
+  // Addresses that had pages until the last release still reach those
+  // (freed) pages until the device's translations are flushed: flush after
+  // every map that follows a release, before any pass or clear uses the
+  // rows. About 0.2 ms, once per map after the first.
+  if (remapped_ && !runs_.empty()) {
+    if (!pages_->FlushTranslations()) {
+      ReleaseTransient();
+      SetError(error, "scratch translation flush failed");
+      return false;
+    }
+    remapped_ = false;
+  }
   transient_mapped_ = true;
   return true;
 }
@@ -86,6 +98,10 @@ void ScratchArena::ReleaseTransient() noexcept {
   // Newest first, the reverse of mapping.
   for (auto run = runs_.rbegin(); run != runs_.rend(); ++run)
     pages_->Unmap(base_ + run->first * kPage, run->pages * kPage, run->handle);
+  // After the unmaps: the flush that clears this must follow the page-table
+  // change (upstream #1455).
+  if (!runs_.empty())
+    remapped_ = true;
   runs_.clear();
   transient_mapped_ = false;
 }

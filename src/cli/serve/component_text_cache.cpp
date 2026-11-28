@@ -44,6 +44,8 @@ std::size_t ReadAheadBytes(std::size_t ceiling) {
 // metadata only and never refuses it for cached payload.
 constexpr std::size_t kMetadataBaseBytes = std::size_t{256} << 20;
 constexpr std::size_t kMetadataDiskShare = 64;
+// The smallest disk metadata allowance, for small test disk budgets.
+constexpr std::size_t kMinDiskMetadataAllowanceBytes = std::size_t{16} << 20;
 std::size_t SaturatingAdd(std::size_t a, std::size_t b) {
   return a > std::numeric_limits<std::size_t>::max() - b
              ? std::numeric_limits<std::size_t>::max()
@@ -540,6 +542,9 @@ struct ComponentTextCache::Impl {
   std::array<std::shared_ptr<DurableCapture>, 2 * kPersistenceDepth>
       pending_durable;
   std::size_t disk_capacity{}, disk_step{};
+  // Under the mutex: a metadata fit started above the allowance and not yet
+  // an eighth below it (FitDiskMetadata).
+  bool metadata_fitting{};
   // Under the mutex: a queued or active disk job reads device rows kept for
   // it (a capture's retained rows), which return to a shared pool when it
   // ends.
@@ -650,7 +655,8 @@ struct ComponentTextCache::Impl {
       entries.push_back(std::move(entry));
     }
     if (options) {
-      catalog = std::make_unique<cache::DiskCatalog>(ledger, *disk, index);
+      catalog = std::make_unique<cache::DiskCatalog>(
+          ledger, *disk, index, DiskMetadataAllowance(*options));
       for (const auto& durable : disk->Entries()) {
         cache::ExecutionHistory::ObserveDurableId(
             durable.Manifest().checkpoint);
@@ -704,6 +710,7 @@ struct ComponentTextCache::Impl {
               "cache",
               "schema=component-cache-v1 event=disk_over_budget" + fields);
       }
+      FitRecoveredMetadata();
       queue = std::make_unique<cache::PersistenceQueue>(
           // Sources pin no ledger-charged payload: they read the slot,
           // retained device rows or host snapshot arenas. The queue needs a
@@ -734,6 +741,8 @@ struct ComponentTextCache::Impl {
             std::to_string(
                 snapshot_pool ? resources->reassignment_snapshot_bytes : 0) +
             " disk_capacity_bytes=" + std::to_string(disk_capacity) +
+            " disk_metadata_allowance_bytes=" +
+            std::to_string(catalog ? catalog->MetadataAllowance() : 0) +
             " disk_read_ahead_bytes=" +
             std::to_string(streaming ? streaming->ReadAheadBytes() : 0) +
             " slot_pinned_bytes=" + std::to_string(pinned));
@@ -745,6 +754,35 @@ struct ComponentTextCache::Impl {
         kMetadataBaseBytes,
         options ? options->capacity_bytes / kMetadataDiskShare : 0);
   }
+  // What disk checkpoints' own metadata may hold (cache::DiskCatalog's
+  // allowance, upstream #1471): the disk share of the metadata room. The
+  // base room stays for the index, histories and in-flight persistence, so
+  // a deep conversation's quadratic manifests retire old checkpoints before
+  // they fill the ledger and refuse every later publication and commit.
+  static std::size_t DiskMetadataAllowance(
+      const TextRunnerDiskCacheOptions& options) {
+    return std::max(options.capacity_bytes / kMetadataDiskShare,
+                    kMinDiskMetadataAllowanceBytes);
+  }
+  // A disk checkpoint retired for the metadata allowance (`reason`) decides
+  // which conversations survive a restart: name it.
+  void LogDiskEviction(const cache::DiskDescription& victim,
+                       const char* reason) const {
+    const auto& manifest = victim.Manifest();
+    try {
+      Logger::Info(
+          "cache",
+          std::string("schema=component-cache-v1 event=disk_evicted reason=") +
+              reason +
+              " checkpoint_id=" + std::to_string(manifest.checkpoint.value) +
+              " tokens=" + std::to_string(manifest.tokens.size()) +
+              " payload_bytes=" + std::to_string(PayloadBytes(manifest)) +
+              " metadata_bytes=" + std::to_string(catalog->MetadataBytes()) +
+              " allowance_bytes=" +
+              std::to_string(catalog->MetadataAllowance()));
+    } catch (...) {
+    }
+  }
   ~Impl() {
     // Settle immutable-source readers before slots/resources/index unwind.
     if (queue)
@@ -755,9 +793,78 @@ struct ComponentTextCache::Impl {
       entry->slot->StopIdleSpill();
     }
   }
+  // Startup, after orphan reclamation (retirement refuses to run before it
+  // when a manifest was rejected): recovered checkpoints over the disk
+  // metadata allowance retire, oldest by creation first. Advisory: a
+  // failure leaves them, and the server starts.
+  void FitRecoveredMetadata() {
+    if (!catalog->OverMetadataAllowance())
+      return;
+    try {
+      disk->WaitForReclamation();
+      if (const auto evicted = catalog->FitMetadata([&](const auto& victim) {
+            LogDiskEviction(*victim, "metadata");
+          }))
+        Logger::Info(
+            "cache",
+            "schema=component-cache-v1 event=disk_evicted reason=metadata "
+            "entries=" +
+                std::to_string(evicted) + " metadata_bytes=" +
+                std::to_string(catalog->MetadataBytes()) + " allowance_bytes=" +
+                std::to_string(catalog->MetadataAllowance()));
+    } catch (const std::exception& error) {
+      Logger::Warn("cache",
+                   std::string("schema=component-cache-v1 "
+                               "event=disk_metadata_fit_failed reason=") +
+                       error.what());
+    }
+    if (catalog->OverMetadataAllowance())
+      Logger::Warn(
+          "cache",
+          "schema=component-cache-v1 event=disk_over_metadata_allowance "
+          "metadata_bytes=" +
+              std::to_string(catalog->MetadataBytes()) + " allowance_bytes=" +
+              std::to_string(catalog->MetadataAllowance()));
+  }
+  // Queue worker, after a publication was tracked: once disk metadata is
+  // over its allowance, retires least recently used checkpoints until it is
+  // an eighth below (over later publications if needed: metadata_fitting),
+  // at most kMetadataEvictions per publication and one per
+  // hold of the mutex (as ReclaimDisk does), so admission never waits for
+  // more than one retirement's unlinks and syncs. Advisory.
+  void FitDiskMetadata() noexcept {
+    try {
+      {
+        const std::lock_guard lock(mutex);
+        if (!catalog || !(metadata_fitting || catalog->OverMetadataAllowance()))
+          return;
+        metadata_fitting = true;
+      }
+      for (std::size_t i = 0; i < cache::DiskCatalog::kMetadataEvictions; ++i) {
+        const std::lock_guard lock(mutex);
+        std::shared_ptr<const cache::DiskDescription> evicted;
+        if (!catalog->AboveMetadataTarget()) {
+          metadata_fitting = false;
+          return;
+        }
+        if (!catalog->EvictOne(&evicted))
+          return;
+        if (evicted)
+          LogDiskEviction(*evicted, "metadata");
+      }
+    } catch (...) {
+      // Retirement is advisory; a failed one leaves the checkpoints.
+    }
+  }
   // Persistence completion of checkpoint `id` (queue worker).
   void Completed(cache::CheckpointId id, bool success,
                  const cache::TransferTiming& timing) {
+    if (CompletedLocked(id, success, timing))
+      FitDiskMetadata();
+  }
+  // Under the mutex; true when the publication succeeded (tracked or not).
+  bool CompletedLocked(cache::CheckpointId id, bool success,
+                       const cache::TransferTiming& timing) {
     const std::lock_guard lock(mutex);
     std::shared_ptr<const void> branch;
     std::shared_ptr<DurableCapture> completed;
@@ -779,7 +886,7 @@ struct ComponentTextCache::Impl {
                    "checkpoint_id=" +
                        std::to_string(id.value) + " reason=\"" +
                        timing.failure + "\"");
-      return;
+      return false;
     }
     // Indexing the publication is optional: on failure (metadata room) the
     // file stays on disk, unused until a restart finds it, and requests run
@@ -793,11 +900,14 @@ struct ComponentTextCache::Impl {
                        std::to_string(id.value) + " reason=\"" + error.what() +
                        "\"");
     }
+    return true;
   }
   // Under the mutex: adopts the published checkpoint `id` in the catalog,
   // the index and the lineage of the execution it came from.
   void Track(cache::CheckpointId id, const std::shared_ptr<const void>& branch,
              const cache::TransferTiming& timing) {
+    // Retirement for the metadata allowance follows, outside the mutex
+    // (FitDiskMetadata).
     catalog->Track(id);
     if (const auto description = catalog->Find(id)) {
       // A published checkpoint is the durable ancestor of the execution it

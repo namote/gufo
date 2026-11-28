@@ -543,8 +543,8 @@ continuing in place).
 
 The startup line `schema=component-cache-v1 event=configured` reports
 `metadata_limit_bytes`, `staging_capacity_bytes`, `snapshot_capacity_bytes`
-(the arena bound), `disk_capacity_bytes`, `disk_read_ahead_bytes` and
-`slot_pinned_bytes`.
+(the arena bound), `disk_capacity_bytes`, `disk_metadata_allowance_bytes`,
+`disk_read_ahead_bytes` and `slot_pinned_bytes`.
 
 ## The disk tier
 
@@ -677,6 +677,20 @@ replaceable pending one (never a kept or active job). Component-cache sources
 pin no ledger bytes, so this is decided by whether a replaceable job exists,
 not by the bytes it would free; before 2026-11-27 a full queue refused every
 new checkpoint and stale boundaries published minutes late.
+
+**Disk metadata allowance.** Every disk checkpoint keeps its whole token list
+and chunk references in host memory, so one long conversation's checkpoints
+grow quadratically with its length. Their share of the metadata ledger is
+bounded by `max(--cache-disk-bytes / 64, 16 MiB)` (1.56 GiB for 100 GiB),
+leaving the 256 MiB base for the index, histories and queued writes. Once a
+publication takes the tracked disk metadata over that allowance, the
+persistence writer retires least recently used disk checkpoints, one per hold
+of the cache lock (never more than one retirement blocks admission) and at
+most 16 per publication, until it is an eighth below the allowance. Startup
+does the same to recovered checkpoints after orphan reclamation. Retirement
+is advisory: a failure is logged and nothing else changes. Without it a full
+ledger refused every later publication and commit (upstream #1471, adapted
+to the LRU catalog).
 
 Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
@@ -833,6 +847,9 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | `schema=component-cache-v1 event=live_frontier_unindexed` | a finished request's live frontier could not be indexed; its next turn restores from disk |
 | `schema=component-cache-v1 event=disk_evicted reason=budget` | Flash-Next: startup removed the oldest checkpoints (creation order) to fit a lowered `--cache-disk-bytes` |
 | `schema=component-cache-v1 event=disk_evicted reason=lru` | Qwen27B/Flash-Next: a publication evicted the least recently used checkpoint to stay inside `--cache-disk-bytes`: its `checkpoint_id`, `tokens`, `payload_bytes`, the store's `managed_bytes` afterwards against `capacity_bytes`, and the incoming checkpoint's `for_tokens` |
+| `schema=component-cache-v1 event=disk_evicted reason=metadata` | Qwen27B/Flash-Next/Inkling 2 Mini: a disk checkpoint was retired for the disk metadata allowance: its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
+| `schema=component-cache-v1 event=disk_metadata_fit_failed` | Retiring checkpoints for the metadata allowance failed (`reason`); they stay, and serving continues |
+| `schema=component-cache-v1 event=disk_over_metadata_allowance` | Warning at startup: recovered disk metadata still exceeds the allowance (for example, pinned or busy entries); later publications retire more |
 | `schema=component-cache-v1 event=disk_over_budget` | Flash-Next: the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |
 | `schema=component-cache-v1 event=published` | A checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, and `purpose` is `prompt`, `generated`, `grid` or `learned`. Learned shared-prefix checkpoints bypass ordinary disk spacing and do not anchor it. Older logs without `purpose` are treated as non-learned by the spacing checker. |
 | `schema=component-cache-v1 event=capture_refused reason=min_step` | A planned capture was skipped before copying because a compatible published or queued checkpoint anchors the disk spacing; `tokens` identifies the requested boundary. Learned captures are exempt. |

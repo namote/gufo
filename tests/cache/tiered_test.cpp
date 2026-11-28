@@ -533,6 +533,119 @@ void QuarantineRacingPublication() {
   }
 }
 }  // namespace
+// Upstream #1471, adapted to the LRU catalog: past its allowance the owner
+// retires least recently used checkpoints, one EvictOne at a time, until the
+// disk metadata is an eighth below it (Track itself retires nothing), and
+// startup retires the oldest recovered ones the same way.
+std::vector<std::uint64_t> RetireForMetadata(DiskCatalog& catalog) {
+  std::vector<std::uint64_t> retired;
+  if (!catalog.OverMetadataAllowance())
+    return retired;
+  for (std::size_t i = 0; i < DiskCatalog::kMetadataEvictions; ++i) {
+    std::shared_ptr<const DiskDescription> evicted;
+    if (!catalog.AboveMetadataTarget() || !catalog.EvictOne(&evicted))
+      break;
+    retired.push_back(evicted->Manifest().checkpoint.value);
+  }
+  return retired;
+}
+void MetadataAllowance() {
+  constexpr int kCheckpoints = 4;
+  // The same publications with no allowance give each step's footprint.
+  std::vector<std::size_t> bytes;
+  std::size_t without_first{};
+  {
+    TieredFixture probe;
+    // Kept alive as below: later captures share their chunks.
+    std::vector<std::shared_ptr<const Checkpoint>> kept;
+    for (int i = 0; i < kCheckpoints; ++i) {
+      probe.Append(8, 4);
+      kept.push_back(probe.Capture());
+      (void)probe.Publish(*kept.back());
+      bytes.push_back(probe.catalog.MetadataBytes());
+    }
+    assert(probe.catalog.MetadataAllowance() == SIZE_MAX);
+    assert(!probe.catalog.OverMetadataAllowance());
+    for (int i = 1; i < kCheckpoints; ++i)
+      assert(bytes[i] > bytes[i - 1]);
+    assert(probe.catalog.EvictOne());
+    without_first = probe.catalog.MetadataBytes();
+    assert(without_first < bytes.back());
+    // Retiring every record returns every counted byte.
+    while (probe.catalog.EvictOne()) {
+    }
+    assert(probe.catalog.Size() == 0 && probe.catalog.MetadataBytes() == 0);
+  }
+  TieredFixture f;
+  // Room for the last three with an eighth to spare, not for all four.
+  const auto allowance = without_first * 8 / 7 + 8;
+  assert(bytes[2] <= allowance && bytes[3] > allowance);
+  DiskCatalog limited(f.ledger, f.disk, f.index, allowance);
+  std::vector<std::shared_ptr<const Checkpoint>> checkpoints;
+  for (int i = 0; i < kCheckpoints; ++i) {
+    f.Append(8, 4);
+    checkpoints.push_back(f.Capture());
+    (void)f.Publish(*checkpoints.back(), false);
+    limited.Track(checkpoints.back()->Id());
+    assert(limited.Find(checkpoints.back()->Id()));
+    assert(limited.MetadataBytes() == bytes[i]);
+    // Under the allowance nothing retires.
+    if (i + 1 < kCheckpoints)
+      assert(RetireForMetadata(limited).empty());
+  }
+  // Tracking the fourth went over; retiring the oldest made room with an
+  // eighth to spare.
+  assert(limited.OverMetadataAllowance());
+  assert(RetireForMetadata(limited) ==
+         std::vector<std::uint64_t>{checkpoints[0]->Id().value});
+  assert(!f.disk.Open(checkpoints[0]->Id()));
+  for (int i = 1; i < kCheckpoints; ++i)
+    assert(f.disk.Open(checkpoints[i]->Id()));
+  assert(limited.Size() == kCheckpoints - 1);
+  assert(limited.MetadataBytes() == without_first);
+  assert(!limited.OverMetadataAllowance() && !limited.AboveMetadataTarget());
+  // A use protects a checkpoint, and a pin skips it: the next retirement
+  // takes the oldest unused, unpinned one.
+  limited.Touch(checkpoints[1]->Id());
+  auto pinned = limited.Find(checkpoints[2]->Id());
+  auto pin = pinned->Pin();
+  f.Append(8, 4);
+  checkpoints.push_back(f.Capture());
+  (void)f.Publish(*checkpoints.back(), false);
+  limited.Track(checkpoints.back()->Id());
+  assert(limited.OverMetadataAllowance());
+  const auto retired = RetireForMetadata(limited);
+  assert(!retired.empty() && retired.front() == checkpoints[3]->Id().value);
+  assert(f.disk.Open(checkpoints[2]->Id()));
+  assert(limited.Find(checkpoints.back()->Id()));
+  assert(!limited.AboveMetadataTarget());
+  pin = {};
+  // Startup: recovered checkpoints over the allowance retire, oldest (by
+  // creation) first, while pins hold theirs; tracking still works after.
+  {
+    DiskCatalog tiny(f.ledger, f.disk, f.index, 1);
+    assert(tiny.OverMetadataAllowance());
+    std::vector<std::uint64_t> fitted;
+    auto held = tiny.Find(checkpoints.back()->Id());
+    auto held_pin = held->Pin();
+    const auto evicted = tiny.FitMetadata([&](const auto& victim) {
+      fitted.push_back(victim->Manifest().checkpoint.value);
+    });
+    assert(evicted == fitted.size() && evicted >= 1);
+    assert(std::is_sorted(fitted.begin(), fitted.end()));
+    assert(f.disk.Open(checkpoints.back()->Id()));
+    assert(tiny.Size() == 1);
+    held_pin = {};
+    f.Append(8, 4);
+    checkpoints.push_back(f.Capture());
+    (void)f.Publish(*checkpoints.back(), false);
+    tiny.Track(checkpoints.back()->Id());
+    assert(tiny.Find(checkpoints.back()->Id()) && tiny.Size() == 2);
+  }
+  // No allowance: FitMetadata retires nothing.
+  DiskCatalog unlimited(f.ledger, f.disk, f.index);
+  assert(unlimited.FitMetadata() == 0 && unlimited.Size() == 2);
+}
 int main() {
   DeeperDiskAndRAMEviction();
   CorruptionInvalidatesAllDependents();
@@ -545,4 +658,5 @@ int main() {
   CatalogAdmissionFailures();
   EvictionDoesNotWaitForYieldingWriter();
   QuarantineRacingPublication();
+  MetadataAllowance();
 }

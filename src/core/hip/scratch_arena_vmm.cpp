@@ -3,8 +3,10 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "src/core/hip/scratch_arena.hpp"
@@ -16,6 +18,16 @@ void SetError(std::string* error, const char* what, hipError_t status) {
   if (error)
     *error = std::string(what) + ": " + hipGetErrorString(status);
 }
+
+// Large enough that the HIP runtime takes it from the driver, whose map and
+// free of it flush the process's device translations (upstream #1429:
+// 100 of 100 remapped addresses new after it, quiet or beside another busy
+// process; 0.07-0.22 ms). A 64 KiB block comes from the runtime's
+// sub-allocator and flushes nothing.
+constexpr std::size_t kFlushBlockBytes = std::size_t{4} << 20;
+std::mutex flush_mutex;
+// The block the previous flush allocated, freed by the next one.
+void* held_block = nullptr;
 
 class VmmPages final : public ScratchArena::Pages {
 public:
@@ -84,12 +96,41 @@ public:
     (void)hipGetLastError();
   }
 
+  bool FlushTranslations() noexcept override {
+    return FlushDeviceTranslations();
+  }
+
 private:
   hipMemAllocationProp prop_{};
   hipMemAccessDesc access_{};
 };
 
 }  // namespace
+
+bool FlushDeviceTranslations() noexcept {
+  // Nothing launched before the remap may still be running on the old
+  // translations once this returns.
+  (void)hipDeviceSynchronize();
+  (void)hipGetLastError();
+  const std::lock_guard lock(flush_mutex);
+  bool flushed = false;
+  if (held_block != nullptr) {
+    flushed = hipFree(held_block) == hipSuccess;
+    (void)hipGetLastError();
+    // A block that could not be freed stays held: no second one.
+    if (flushed)
+      held_block = nullptr;
+  }
+  if (held_block == nullptr) {
+    // Allocating flushes as well, and gives the next flush its block.
+    if (hipMalloc(&held_block, kFlushBlockBytes) == hipSuccess)
+      flushed = true;
+    else
+      held_block = nullptr;
+    (void)hipGetLastError();
+  }
+  return flushed;
+}
 
 std::unique_ptr<ScratchArena::Pages> VmmScratchPages(int device,
                                                      std::string* reason) {

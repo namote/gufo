@@ -36,6 +36,10 @@ public:
     /// Unmaps and frees the pages of one Map call.
     virtual void Unmap(void* at, std::size_t bytes,
                        std::uint64_t handle) noexcept = 0;
+    /// Waits for the device's work and flushes its cached address
+    /// translations, so that addresses mapped again since they were
+    /// unmapped reach their new pages. False when the flush failed.
+    [[nodiscard]] virtual bool FlushTranslations() noexcept = 0;
   };
 
   /// Reserves `capacity` bytes (rounded up to kPage) of address space. Null,
@@ -69,6 +73,13 @@ public:
   }
   /// Backs every carved page, in runs of at most kMaxRunBytes. On failure
   /// nothing stays mapped. True when already mapped.
+  ///
+  /// After a ReleaseTransient() the addresses get new pages, but the device
+  /// keeps reaching the old ones, which the driver has freed, until its
+  /// translations are flushed (upstream #1308, #1429, measured on gfx1151
+  /// with Linux before 7.4-rc3). So a map after a release flushes them
+  /// (Pages::FlushTranslations) before returning; the first map, at
+  /// addresses that never had pages, needs none.
   [[nodiscard]] bool MapTransient(std::string* error);
   /// Unmaps and frees the transient pages. The backend may wait for device
   /// work in flight: call it only where no pass uses them. No-op when
@@ -94,6 +105,9 @@ private:
   std::size_t used_pages_{0};
   std::vector<Run> runs_;
   bool transient_mapped_{false};
+  /// Set once ReleaseTransient() unmapped pages: the reserved addresses may
+  /// have stale device translations until the next map flushes them.
+  bool remapped_{false};
 };
 
 /// HIP virtual-memory pages on `device` (hipMemAddressReserve, hipMemCreate,
@@ -102,6 +116,15 @@ private:
 /// ScratchArena::kPage. Defined in scratch_arena_vmm.cpp.
 [[nodiscard]] std::unique_ptr<ScratchArena::Pages> VmmScratchPages(
     int device, std::string* reason);
+
+/// The flush VmmScratchPages() uses (upstream remap_barrier_device.cpp):
+/// hipDeviceSynchronize, then the driver frees the 4 MiB block the previous
+/// flush allocated and allocates the next, which flushes the process's
+/// device translations. False when the block could not be freed, or when
+/// none was held and none could be allocated. It acts on the current HIP
+/// device, with one held block per process: single-device only, as every
+/// caller today. Defined in scratch_arena_vmm.cpp.
+[[nodiscard]] bool FlushDeviceTranslations() noexcept;
 
 }  // namespace gufo::hip
 

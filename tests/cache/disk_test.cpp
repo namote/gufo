@@ -766,6 +766,74 @@ void PublicationWithFullLedger() {
   store.Publish(Id(fresh + 6), shared, {});
   assert(store.Entries().size() == kManifests + 2);
 }
+// Descriptions and snapshots share the entry's manifest and its charge
+// (upstream #1327): neither copies the token list again.
+void SharedManifest() {
+  Directory d;
+  {
+    DiskStore init(ledger, d.path, UINT64_MAX);
+  }
+  auto m = ChunkManifest(300, 1, 4);
+  m.tokens.assign(1 << 16, 17);  // 256 KiB of tokens
+  m.components[0].position.valid_rows = 8;
+  Payloads(d.path, m);
+  Put(d.path, m, 9);
+  DiskStore store(ledger, d.path, UINT64_MAX);
+  assert(store.Entries().size() == 1);
+  const auto* tokens = store.Entries()[0].Manifest().tokens.data();
+  const auto before = ledger.Snapshot().ram_bytes;
+  auto description = store.Describe({300});
+  auto snapshot = store.Open({300});
+  assert(description && snapshot);
+  assert(description->Manifest().tokens.data() == tokens);
+  assert(snapshot->Manifest().tokens.data() == tokens);
+  const auto charged = ledger.Snapshot().ram_bytes - before;
+  assert(charged < m.tokens.size() * sizeof(Token) / 16);
+  // The shared manifest outlives the entry for its holders.
+  snapshot.reset();
+  assert(store.Retire({300}));
+  assert(description->Manifest().tokens.size() == m.tokens.size());
+}
+// Retirement removes exactly the files no remaining checkpoint references,
+// found in one pass over the stored manifests.
+void RetireKeepsSharedFiles() {
+  Directory d;
+  DiskStore store(ledger, d.path, UINT64_MAX);
+  std::array<std::uint8_t, 8> chunk{3};
+  const auto with_checksums = [&](DiskManifest m) {
+    for (auto& payload : m.components[0].chunks)
+      payload.checksum = DiskChecksum(chunk);
+    return m;
+  };
+  const auto buffers = [&](unsigned first, unsigned last) {
+    std::vector<DiskWriteBuffer> writes;
+    for (unsigned i = first; i <= last; ++i)
+      writes.push_back({false, Id(i), chunk});
+    return writes;
+  };
+  const auto parent = with_checksums(ChunkManifest(400, 1, 3));
+  store.Publish(Id(401), parent, buffers(1, 3));
+  auto child = with_checksums(ChunkManifest(402, 1, 5));
+  child.lineage = parent.lineage;
+  store.Publish(Id(403), child, buffers(4, 5));
+  auto other = with_checksums(ChunkManifest(404, 6, 2));
+  store.Publish(Id(405), other, buffers(6, 7));
+  const auto chunk_file = [&](unsigned i) {
+    return fs::exists(d.path / "v2/chunks" / DiskFileName(Id(i)));
+  };
+  assert(store.Retire({402}));
+  // The parent still owns chunks 1-3; 4 and 5 were the child's alone.
+  for (unsigned i : {1, 2, 3, 6, 7})
+    assert(chunk_file(i));
+  assert(!chunk_file(4) && !chunk_file(5));
+  assert(store.Retire({400}));
+  for (unsigned i : {1, 2, 3})
+    assert(!chunk_file(i));
+  assert(chunk_file(6) && chunk_file(7));
+  assert(store.Retire({404}));
+  assert(!chunk_file(6) && !chunk_file(7));
+  assert(store.Entries().empty());
+}
 }  // namespace
 int main() {
   Format();
@@ -783,6 +851,8 @@ int main() {
   ParentPathResolution();
   MetadataAdmission();
   PublicationWithFullLedger();
+  SharedManifest();
+  RetireKeepsSharedFiles();
   assert(ledger.Snapshot().total_bytes == 0);
   std::cout << "disk format, ownership and metadata index passed\n";
 }
