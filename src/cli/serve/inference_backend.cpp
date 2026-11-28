@@ -54,6 +54,8 @@
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/inkling2/probe.hpp"
+#include "src/models/inkling2/runner.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -3856,6 +3858,9 @@ bool InferenceBackend::load(
     std::optional<models::qwen38_flash_next::HcMode> hc_mode,
     std::optional<hip::QwenRecurrentStateStorage> recurrent_state) {
 #if defined(ENGINE_ENABLE_HIP)
+  // --context as given (zero: the model's default), before the native
+  // context fills it in below.
+  const std::uint32_t requested_context = max_context;
   TextDiskCacheConfig resolved_disk_cache_config = disk_cache_config;
   std::string load_error;
   std::vector<std::string> profile_files;
@@ -3867,6 +3872,18 @@ bool InferenceBackend::load(
     return false;
   }
   auto reader_owner = cli::OpenModelArtifact(model_path, &load_error);
+  if (reader_owner == nullptr) {
+    // Inkling 2 Mini stores experts as NVFP4, which core cannot size: such a
+    // file opens only with unsized tensors allowed, and only for that
+    // architecture. Every other model opens as above.
+    std::string unsized_error;
+    auto unsized = core::GgufReader::OpenFile(
+        model_path, &unsized_error,
+        core::GgufOpenOptions{.allow_unsized_tensors = true});
+    if (unsized &&
+        unsized->GetMetadataString("general.architecture") == "inkling2_loop")
+      reader_owner = std::move(unsized);
+  }
   if (reader_owner == nullptr) {
     SetError(error, "Failed to open model: " + load_error);
     return false;
@@ -3945,6 +3962,11 @@ bool InferenceBackend::load(
     return false;
   }
 
+  if (architecture == "inkling2_loop")
+    return LoadInkling2(
+        reader, model_path, error, requested_context, session_count,
+        prefill_policy, scheduler_policy, speculative_config,
+        std::move(resolved_disk_cache_config), vision_model_path, cache_config);
   if (reader->GetMetadataString("general.architecture") == "deepseek4") {
     if (!vision_model_path.empty()) {
       SetError(error, "DeepSeek does not support --mmproj");
@@ -4521,6 +4543,168 @@ bool InferenceBackend::load(
         runner->VocabularySize(), std::vector<sampling::LogitBiasProfile>{});
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
+    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
+    if (DiskCacheEnabled(disk_cache_config)) {
+      runner_disk_cache = TextRunnerDiskCacheOptions{
+          .directory = std::move(disk_cache_config.directory),
+          .capacity_bytes = disk_cache_config.capacity_bytes,
+          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+      };
+    }
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::move(runner_disk_cache));
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    {
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+    }
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return false;
+  }
+}
+#endif
+
+#if defined(ENGINE_ENABLE_HIP)
+bool InferenceBackend::LoadInkling2(
+    std::shared_ptr<const core::GgufReader> reader,
+    const std::string& model_path, std::string* error,
+    std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    const TextSpeculativeConfig& speculative_config,
+    TextDiskCacheConfig disk_cache_config, const std::string& vision_model_path,
+    TextRunnerCacheOptions cache_config) {
+  // Options Inkling 2 Mini does not take are refused before its weights load.
+  if (cache_config.kv_pool_bytes != 0) {
+    SetError(error,
+             "--kv-pool-bytes needs a runner with paged KV rows; "
+             "Inkling 2 Mini keeps each session's context");
+    return false;
+  }
+  const bool use_dspark =
+      speculative_config.backend == TextSpeculativeBackend::kDSpark;
+  if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      !use_dspark) {
+    SetError(error,
+             "Inkling 2 Mini supports only DSpark speculative decoding "
+             "(--speculative dspark --dspark-model)");
+    return false;
+  }
+  if (use_dspark && speculative_config.draft_model_path.empty()) {
+    SetError(error, "Inkling 2 Mini DSpark decoding requires --dspark-model");
+    return false;
+  }
+  if (use_dspark && (speculative_config.max_draft_tokens == 0 ||
+                     speculative_config.min_draft_tokens != 1)) {
+    SetError(error,
+             "Inkling 2 Mini DSpark drafts adaptively; it needs a positive "
+             "draft limit and --min-draft-tokens 1");
+    return false;
+  }
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  std::string why;
+  if (!models::inkling2::ProbeInkling2Gguf(*reader, &why)) {
+    SetError(error, "Unsupported Inkling 2 Mini GGUF: " + why);
+    return false;
+  }
+  // Sessions allocate their whole context (no demand-mapped state before
+  // I6: 32 KiB per token per session), so without --context the default is
+  // kInkling2DefaultContext, not the native 1,048,576 tokens. An explicit
+  // --context is honoured up to the native context.
+  constexpr std::uint32_t kInkling2DefaultContext = 262144;
+  const std::uint32_t native_context =
+      reader->GetMetadataUint32("inkling2_loop.context_length")
+          .value_or(1048576);
+  if (max_context > native_context) {
+    SetError(error, "--context " + std::to_string(max_context) +
+                        " exceeds Inkling 2 Mini's native context " +
+                        std::to_string(native_context));
+    return false;
+  }
+  if (max_context == 0) {
+    max_context = std::min(kInkling2DefaultContext, native_context);
+    Logger::Info("loader",
+                 "event=inkling2_default_context context=" +
+                     std::to_string(max_context) +
+                     " native_context=" + std::to_string(native_context) +
+                     " reason=sessions_allocate_whole_context");
+  }
+  if (DiskCacheEnabled(disk_cache_config) &&
+      disk_cache_config.model_artifact_fingerprint.empty() &&
+      !FingerprintArtifact("Inkling 2 Mini", *reader,
+                           &disk_cache_config.model_artifact_fingerprint,
+                           error))
+    return false;
+  if (DiskCacheEnabled(disk_cache_config) && use_dspark &&
+      disk_cache_config.draft_model_artifact_fingerprint.empty()) {
+    // As upstream: the drafter is opened with unsized tensors allowed, for
+    // this artifact only.
+    std::string open_error;
+    const auto draft = core::GgufReader::OpenFile(
+        speculative_config.draft_model_path, &open_error,
+        core::GgufOpenOptions{.allow_unsized_tensors = true});
+    if (draft == nullptr) {
+      SetError(error,
+               "Failed to open DSpark model for fingerprinting: " + open_error);
+      return false;
+    }
+    if (!FingerprintArtifact(
+            "DSpark", *draft,
+            &disk_cache_config.draft_model_artifact_fingerprint, error))
+      return false;
+  }
+  if (DiskCacheEnabled(disk_cache_config) &&
+      (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
+       (use_dspark &&
+        !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
+       disk_cache_config.capacity_bytes == 0)) {
+    SetError(error,
+             "Inkling 2 Mini persistent disk cache configuration is "
+             "invalid");
+    return false;
+  }
+  try {
+    auto runner = models::inkling2::CreateInkling2TextRunner(
+        models::inkling2::Inkling2RunnerOptions{
+            .model_path = model_path,
+            .reader = reader,
+            .max_context = max_context,
+            .dspark_model_path = use_dspark
+                                     ? speculative_config.draft_model_path
+                                     : std::string{},
+            .max_draft_tokens = speculative_config.max_draft_tokens,
+            .vision_model_path = vision_model_path,
+            .model_artifact_fingerprint =
+                DiskCacheEnabled(disk_cache_config)
+                    ? disk_cache_config.model_artifact_fingerprint
+                    : std::string{},
+            .draft_model_artifact_fingerprint =
+                DiskCacheEnabled(disk_cache_config)
+                    ? disk_cache_config.draft_model_artifact_fingerprint
+                    : std::string{},
+            .make_cache_resources =
+                [](std::unique_ptr<cache::Adapter> adapter) {
+                  return CreateHipComponentCacheResources(std::move(adapter));
+                },
+        },
+        &why);
+    if (runner == nullptr) {
+      SetError(error, "Failed to create Inkling 2 Mini model: " + why);
+      return false;
+    }
+    auto new_state = std::make_shared<Impl::State>();
+    // The official generation config: temperature 1, no truncation; values
+    // the command line or the request supply still win.
+    new_state->sampling_defaults.model = sampling::TextModelPreset::kInkling2;
+    new_state->sampling_defaults.supplied = {};
+    new_state->supports_images = !vision_model_path.empty();
+    new_state->model_id = runner->Descriptor().model_id;
+    new_state->max_context = runner->Descriptor().max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
       runner_disk_cache = TextRunnerDiskCacheOptions{

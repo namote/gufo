@@ -30,6 +30,10 @@ namespace gufo::models::qwen38_flash_next {
 class Model;
 }
 
+namespace gufo::core {
+class GgufReader;
+}  // namespace gufo::core
+
 namespace gufo::tokenization {
 class QwenTokenizer;
 }
@@ -239,6 +243,17 @@ public:
 
 private:
 #if defined(ENGINE_ENABLE_HIP)
+  /// The inkling2_loop branch of load(): Inkling 2 Mini through its runner
+  /// (src/models/inkling2), the component cache and the scheduler.
+  bool LoadInkling2(std::shared_ptr<const core::GgufReader> reader,
+                    const std::string& model_path, std::string* error,
+                    std::uint32_t max_context, std::size_t session_count,
+                    TextPrefillPolicy prefill_policy,
+                    TextSchedulerPolicy scheduler_policy,
+                    const TextSpeculativeConfig& speculative_config,
+                    TextDiskCacheConfig disk_cache_config,
+                    const std::string& vision_model_path,
+                    TextRunnerCacheOptions cache_config);
   /// Publishes `profiles` on the Flash-Next model between scheduler steps,
   /// then the /props summaries. Throws ProfileUpdateError.
   void ApplyAbliterationProfiles(

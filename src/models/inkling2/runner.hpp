@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "src/cache/adapter.hpp"
+#include "src/cli/serve/component_text_cache.hpp"
+#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/gguf_reader.hpp"
+
+namespace gufo::models::inkling2 {
+
+/// What the server passes to the runner factory (upstream's
+/// ext::TextRunnerOptions, as this fork's server spells its options).
+struct Inkling2RunnerOptions {
+  std::string model_path;
+  /// The opened GGUF (with unsized tensors allowed); opened from
+  /// `model_path` when null.
+  std::shared_ptr<const core::GgufReader> reader;
+  /// Zero: the model's native context.
+  std::uint32_t max_context{0};
+  /// A DSpark drafter GGUF; empty without speculative decoding.
+  std::string dspark_model_path;
+  /// Proposals per DSpark cycle (--draft-tokens).
+  std::uint32_t max_draft_tokens{7};
+  /// The image encoder (--mmproj); empty for text only.
+  std::string vision_model_path;
+  /// sha256 of the model and drafter artifacts when a disk cache is
+  /// configured; empty otherwise (checkpoints then stay in this process).
+  std::string model_artifact_fingerprint;
+  std::string draft_model_artifact_fingerprint;
+  /// The server's HIP component-cache backing (snapshot arenas, staging,
+  /// transfer streams) for an adapter: inference_backend.cpp's
+  /// CreateHipComponentCacheResources.
+  std::function<std::unique_ptr<server::ComponentCacheResources>(
+      std::unique_ptr<cache::Adapter>)>
+      make_cache_resources;
+};
+
+/// Runner factory: loads the engine, the tokenizer and (optionally) the
+/// DSpark drafter and the vision encoder. Returns nullptr with `*error` set
+/// when the model cannot be served.
+[[nodiscard]] std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
+    const Inkling2RunnerOptions& options, std::string* error);
+
+}  // namespace gufo::models::inkling2

@@ -123,8 +123,9 @@ std::unique_ptr<GgufReader> GgufReader::FromMetadata(
 }
 
 std::unique_ptr<GgufReader> GgufReader::OpenFile(
-    const std::filesystem::path& path, std::string* error_msg) {
-  auto first = OpenSingleFile(path, error_msg);
+    const std::filesystem::path& path, std::string* error_msg,
+    GgufOpenOptions options) {
+  auto first = OpenSingleFile(path, error_msg, options);
   if (!first) {
     return nullptr;
   }
@@ -140,11 +141,12 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
   if (split_count <= 1) {
     return first;
   }
-  return OpenSplitFileSet(path, std::move(first), error_msg);
+  return OpenSplitFileSet(path, std::move(first), error_msg, options);
 }
 
 std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
-    const std::filesystem::path& path, std::string* error_msg) {
+    const std::filesystem::path& path, std::string* error_msg,
+    GgufOpenOptions options) {
   std::string open_error;
   auto mapping = platform::ReadOnlyMappedFile::Open(path, &open_error);
   if (!mapping.valid()) {
@@ -162,7 +164,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
   reader->mapping_ = std::move(mapping);
 
   try {
-    if (!reader->ParseHeaders(error_msg)) {
+    if (!reader->ParseHeaders(error_msg, options)) {
       if (error_msg && error_msg->empty())
         *error_msg = "Malformed or truncated GGUF";
       return nullptr;
@@ -180,7 +182,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
 
 std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
-    std::string* error_msg) {
+    std::string* error_msg, GgufOpenOptions options) {
   const auto split_count = first->GetMetadataUint32("split.count").value_or(1U);
   const auto split_no = first->GetMetadataUint32("split.no");
   const auto total_tensor_count =
@@ -224,7 +226,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
       continue;
     }
     const auto shard_path = build_path(i);
-    shards[i] = OpenSingleFile(shard_path, error_msg);
+    shards[i] = OpenSingleFile(shard_path, error_msg, options);
     if (!shards[i]) {
       if (error_msg != nullptr && error_msg->empty()) {
         *error_msg = "Failed to open split GGUF shard: " + shard_path.string();
@@ -309,7 +311,8 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
 
 std::unique_ptr<GgufReader> GgufReader::OpenMemory(const void* data,
                                                    std::size_t size,
-                                                   std::string* error_msg) {
+                                                   std::string* error_msg,
+                                                   GgufOpenOptions options) {
   if (data == nullptr || size < 24) {
     if (error_msg != nullptr) {
       *error_msg = "Invalid memory buffer for GGUF";
@@ -322,7 +325,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenMemory(const void* data,
   reader->size_ = size;
 
   try {
-    if (!reader->ParseHeaders(error_msg)) {
+    if (!reader->ParseHeaders(error_msg, options)) {
       if (error_msg && error_msg->empty())
         *error_msg = "Malformed or truncated GGUF";
       return nullptr;
@@ -340,7 +343,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenMemory(const void* data,
   return reader;
 }
 
-bool GgufReader::ParseHeaders(std::string* error_msg) {
+bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
   if (size_ < 24) {
     if (error_msg != nullptr) {
       *error_msg = "File too small for GGUF header";
@@ -714,10 +717,17 @@ bool GgufReader::ParseHeaders(std::string* error_msg) {
     const auto block = quant::QuantizedBlockElements(info.type);
     info.size_bytes = quant::EncodedSizeBytes(info.type, elements);
     if (!info.size_bytes || (block && info.dimensions.front() % block != 0)) {
-      if (error_msg)
-        *error_msg = "Invalid GGUF tensor shape or unsupported storage type: " +
-                     std::string(info.name);
-      return false;
+      if (options.allow_unsized_tensors && elements != 0) {
+        // Sized below from the bytes the file reserves for it.
+        info.sized = false;
+        info.size_bytes = 0;
+      } else {
+        if (error_msg)
+          *error_msg =
+              "Invalid GGUF tensor shape or unsupported storage type: " +
+              std::string(info.name);
+        return false;
+      }
     }
 
     if (!ReadPod(data_, size_, offset, info.offset)) {
@@ -744,6 +754,30 @@ bool GgufReader::ParseHeaders(std::string* error_msg) {
   }
   const std::size_t data_base = offset + padding;
   data_offset_ = data_base;
+  if (options.allow_unsized_tensors) {
+    // An unsized tensor spans the bytes up to the next tensor's offset, or
+    // to the end of the data.
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(tensors_.size());
+    for (const auto& tensor : tensors_)
+      offsets.push_back(tensor.offset);
+    std::sort(offsets.begin(), offsets.end());
+    const std::uint64_t data_bytes = size_ - data_base;
+    for (auto& tensor : tensors_) {
+      if (tensor.sized)
+        continue;
+      const auto next =
+          std::upper_bound(offsets.begin(), offsets.end(), tensor.offset);
+      const std::uint64_t end = next != offsets.end() ? *next : data_bytes;
+      if (tensor.offset > data_bytes || end < tensor.offset) {
+        if (error_msg)
+          *error_msg = "Tensor extent or alignment is invalid: " +
+                       std::string(tensor.name);
+        return false;
+      }
+      tensor.size_bytes = static_cast<std::size_t>(end - tensor.offset);
+    }
+  }
   for (auto& tensor : tensors_) {
     if (tensor.offset % alignment_ != 0 || tensor.offset > size_ - data_base ||
         tensor.size_bytes > size_ - data_base - tensor.offset) {

@@ -30,6 +30,9 @@ constexpr TextModelKv kTextModels[] = {
     {"deepseek4", "DeepSeek V4 Flash", "FP8", false, false, false, false,
      false},
     {"gemma4", "Gemma 4", "", false, false, false, false, false},
+    // Inkling 2 Mini: f16 K/V (src/models/inkling2/state_layout.hpp).
+    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, false, false, false,
+     false},
 };
 
 TextModelKv FindTextModel(std::string_view architecture) {

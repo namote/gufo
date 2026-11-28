@@ -124,6 +124,11 @@ struct GgufTensorInfo {
   std::uint64_t offset{0};
   const void* data{nullptr};
   std::size_t size_bytes{0};
+  /// False when core cannot size this storage type or shape (a reader opened
+  /// with `GgufOpenOptions::allow_unsized_tensors`). `size_bytes` then spans
+  /// the bytes the file reserves for the tensor: up to the next tensor's
+  /// offset, or to the end of the data.
+  bool sized{true};
 
   [[nodiscard]] std::uint64_t ElementCount() const noexcept {
     if (dimensions.empty()) {
@@ -155,6 +160,13 @@ struct GgufMappedRegion {
   std::size_t data_offset{0};
 };
 
+struct GgufOpenOptions {
+  /// Accept tensors whose storage type or shape core cannot size, such as an
+  /// extension's own quantization (Inkling 2's NVFP4), instead of rejecting
+  /// the file. Only callers that load such tensors themselves set this.
+  bool allow_unsized_tensors{false};
+};
+
 /// Zero-copy, lightweight GGUF binary reader and tensor indexer.
 class GgufReader {
 public:
@@ -167,7 +179,8 @@ public:
 
   /// Memory-maps a .gguf file from disk and parses metadata and tensor headers.
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenFile(
-      const std::filesystem::path& path, std::string* error_msg = nullptr);
+      const std::filesystem::path& path, std::string* error_msg = nullptr,
+      GgufOpenOptions options = {});
 
   /// Own typed metadata supplied by a native model adapter. No GGUF bytes,
   /// file, tensors or mapped regions are created. All string views are copied.
@@ -176,7 +189,8 @@ public:
 
   /// Parses a GGUF file from an existing in-memory buffer without file mapping.
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenMemory(
-      const void* data, std::size_t size, std::string* error_msg = nullptr);
+      const void* data, std::size_t size, std::string* error_msg = nullptr,
+      GgufOpenOptions options = {});
 
   [[nodiscard]] std::uint32_t GetVersion() const noexcept { return version_; }
   [[nodiscard]] std::uint64_t GetTensorCount() const noexcept {
@@ -220,6 +234,13 @@ public:
   [[nodiscard]] std::span<const GgufTensorInfo> GetTensors() const noexcept {
     return tensors_;
   }
+  /// The first tensor core cannot size, or null when every tensor is sized.
+  [[nodiscard]] const GgufTensorInfo* FirstUnsizedTensor() const noexcept {
+    for (const auto& tensor : tensors_)
+      if (!tensor.sized)
+        return &tensor;
+    return nullptr;
+  }
 
   /// Extracts and validates model configuration from embedded config or
   /// standard keys.
@@ -243,12 +264,13 @@ private:
   GgufReader() = default;
 
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenSingleFile(
-      const std::filesystem::path& path, std::string* error_msg);
+      const std::filesystem::path& path, std::string* error_msg,
+      GgufOpenOptions options = {});
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenSplitFileSet(
       const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
-      std::string* error_msg);
+      std::string* error_msg, GgufOpenOptions options = {});
 
-  bool ParseHeaders(std::string* error_msg);
+  bool ParseHeaders(std::string* error_msg, GgufOpenOptions options = {});
 
   const std::uint8_t* data_{nullptr};
   std::size_t size_{0};
