@@ -1,0 +1,6 @@
+[
+  {"name": "capital", "messages": [{"role": "user", "content": "What is the capital of France? Answer in one word."}]},
+  {"name": "code", "messages": [{"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number."}]},
+  {"name": "math", "messages": [{"role": "user", "content": "A train travels 120 km in 1.5 hours. What is its average speed in km/h?"}]},
+  {"name": "korean", "messages": [{"role": "user", "content": "한국의 수도는 어디인가요? 한 문장으로 답하세요."}]}
+]

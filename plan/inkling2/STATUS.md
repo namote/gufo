@@ -11,9 +11,11 @@
 | I3b 도구 호출 형식(D1) | 완료, 검토 2회 통과 | [I3B-BRIEF.md](I3B-BRIEF.md) | Qwen·DeepSeek 문법 불변 확인 포함 |
 | I4 KV 캐시 트리 | 완료, 검토 통과 | [I4-BRIEF.md](I4-BRIEF.md) | [I4-AUDIT.md](I4-AUDIT.md). 저장 지점 고정 164 MiB, 되감기 ~27.5k 토큰 한도(I6에서 해결) |
 | I5 KVarN | 대기 | | |
-| I6 본류 core 최적화 | 대기 | | |
-| I7 우리 최적화 | 대기 | | |
-| I8 통합 검사 | 대기 | | 운영 적용은 사용자 확인 후 |
+| I6a Inkling 메모리 필요 시 매핑·페이지 빌림 | 진행 중 | [I6A-BRIEF.md](I6A-BRIEF.md) | 32 GiB/세션·되감기 한도 해결 |
+| I6b 공유 캐시 최적화(#1271 #1275 #1291 #1448 #1471 등) | 대기 (I6a 다음) | | Flash-Next에도 적용, 회귀 확인 필요 |
+| I7a 공식 정밀도 DSpark·BF16 빠른 경로(D3, D4) | 완료, 검토 통과 (I6a와 같이 커밋 예정, engine.cpp 공유) | [I7A-BRIEF.md](I7A-BRIEF.md) | 검증은 정확 유지 |
+| I7b 우리 최적화(typical acceptance, n-gram, pins) | 대기 | | |
+| I8 통합 검사 | 대기 | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
 
 작업 방식(2026-11-29): 구현 작업자 → 별도 Claude 검토 작업자 → 수정 → 재검토.
 Codex 검토는 쓰지 않는다. 어려운 문제만 Fable에게 의견을 묻는다.

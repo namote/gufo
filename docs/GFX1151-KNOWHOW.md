@@ -4744,3 +4744,19 @@ All24 logits/metadata plus compact source/log/receipts remain in
 Earlier build evidence paths resolve through `evidence.tar.gz` or `baselines/`;
 large H/capture intermediates and experimental ELF/objects were removed.
 Installed model/sidecar/runtime protected and ready. See EXL3 HANDOFF mapping.
+
+## 2026-11-29 — Inkling 2 Mini official conversion and CPU reference (CPU only)
+
+- **Conversion.** `tools/inkling2/convert.py` turns the official `thinkingmachines/Inkling-2-Mini` safetensors into llama.cpp-layout GGUFs: text 22.87 GB, a BF16 DSpark drafter, and a BF16 mmproj. Nothing is lost.
+  - NVFP4 nibbles and E4M3 scales are copied bit for bit. Each expert's scale is `fl32(amax/2688)`. ggml's `e4m3/2` scale and its `2·e2m1` table cancel exactly.
+  - MXFP8 experts in layers 20–23 are expanded to BF16 exactly.
+- **Verification.** `verify.py` matches the official files on every tensor: text 897/897, DSpark 105/105, mmproj 445/445.
+  - Against unsloth `UD-Q8_K_XL` (rev `8078d149`), all 744 tensors and all metadata are identical. The mmproj matches all 422 tensors.
+  - The unsloth DSpark Q8_0 differs only in its 27 Q8_0 matrices, which are 0.35–0.40% from official.
+- **CPU reference** `tools/inkling2/reference.py` runs transformers 5.24.1's own modules with experts dequantized lazily. Peak RSS is 4.5 GB; 9k tokens take 56 min on 12 threads.
+  - R-A uses the official weights with no activation quantization. R-B adds an emulation of the NVFP4 and MXFP8 activation quantization.
+  - R-A vs R-B: mean KLD 0.033–0.067 and top-1 0.91–1.0 on 27–39-token chat prompts, with 16/16 greedy tokens the same.
+  - bf16 vs f32 activations: KLD 0.0048. R-A vs the transformers bf16 path: KLD 0.0040.
+  - Pass thresholds use R-A as the anchor. R-B is an envelope only: its amax extent, its 256 constant and its MXFP8 rule are unverified.
+  - The long R-A dumps (1,476 and 9,176 tokens) are in `~/projects/models/eval/inkling2/ref/long/`.
+  - Details: `plan/inkling2/FORMAT.md` and `I1-RESULTS.md`.
