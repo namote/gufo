@@ -28,8 +28,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,6 +55,30 @@ struct FramingTokens {
            t == end_message;
   }
 };
+
+/// Generated tokens of the turn's first thought (usage reasoning_tokens, as
+/// upstream counts the first reasoning span; the reasoning budget closes that
+/// thought, ga::BudgetTags): after the <|content_thinking|> that opens it
+/// (the first token, the prompt having written the header, or right after a
+/// header) up to what ends it, excluding both: <|end_message|>, a header, or
+/// the invoke token of a call written in the thought (NextBlock ends the
+/// thought there when tools are declared; without tools the model has no
+/// call to write, so the token is not expected). A thought still open at the
+/// end counts to the end. Answer text, calls and later thoughts are not
+/// counted.
+[[nodiscard]] inline std::size_t ThoughtTokens(
+    const FramingTokens& t, std::span<const std::uint32_t> generated) {
+  for (std::size_t i = 0; i < generated.size(); ++i) {
+    if (generated[i] != t.thinking || (i > 0 && generated[i - 1] != t.header))
+      continue;
+    std::size_t end = i + 1;
+    while (end < generated.size() && generated[end] != t.end_message &&
+           generated[end] != t.header && generated[end] != t.invoke)
+      ++end;
+    return end - i - 1;
+  }
+  return 0;
+}
 
 /// The per-request text state framing reads (the runner's request state
 /// holds these members).

@@ -3724,7 +3724,10 @@ struct InferenceBackend::Impl {
                 const ProgressCallback& on_progress,
                 const StartCallback& on_start) override {
       auto result = request_.Wait(on_token, on_progress, on_start);
-      if (!reasoning_end_.empty()) {
+      if (const auto counted =
+              state_->scheduler->runner().CountReasoningTokens(result.tokens))
+        result.reasoning_tokens = *counted;
+      else if (!reasoning_end_.empty()) {
         const auto end =
             std::search(result.tokens.begin(), result.tokens.end(),
                         reasoning_end_.begin(), reasoning_end_.end());

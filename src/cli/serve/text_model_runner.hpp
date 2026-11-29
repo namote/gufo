@@ -539,6 +539,14 @@ public:
   /// follow answer text) and its renderer writes ChatMessage::parts in order
   /// (upstream #1427). Default false: one thought before the text.
   [[nodiscard]] virtual bool ReplaysTurnBlocks() const { return false; }
+  /// The generated reasoning tokens of `generated` (usage reasoning_tokens)
+  /// for a runner whose thoughts open in its own output (Inkling 2's
+  /// thought blocks). Empty: the host counts up to the template's </think>
+  /// when the prompt opened reasoning, else reports none.
+  [[nodiscard]] virtual std::optional<std::size_t> CountReasoningTokens(
+      std::span<const TextRunnerToken>) const {
+    return std::nullopt;
+  }
   /// Called before cache restoration, prefill or selection, including
   /// a complete prefix hit. Must replace, never inherit, the previous request.
   virtual void SetPromptContext(

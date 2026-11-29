@@ -168,9 +168,27 @@ void HeldHeaderEndsTheReply() {
            std::string());
 }
 
+// usage reasoning_tokens: the first thought, without its delimiters.
+void CountsThoughtTokens() {
+  const auto n = [](std::vector<std::uint32_t> g) {
+    return std::to_string(i2::ThoughtTokens(kT, g));
+  };
+  CHECK_EQ(n({3, 10, 11, 12, 4, 1, 2, 20, 4}), "3");           // R then A
+  CHECK_EQ(n({1, 3, 10, 4, 1, 2, 20, 4}), "1");                // header first
+  CHECK_EQ(n({2, 20, 4, 1, 3, 10, 11, 4, 1, 2, 21, 4}), "2");  // after text
+  CHECK_EQ(n({3, 10, 4, 1, 2, 20, 4, 1, 3, 11, 12, 4}), "1");  // first only
+  CHECK_EQ(n({3, 10, 11}), "2");                               // cut in thought
+  CHECK_EQ(n({3, 10, 5, 30, 4}), "1");  // a call ends the thought
+  CHECK_EQ(n({1, 3, 10, 5, 30, 4}), "1");
+  CHECK_EQ(n({3, 10, 1, 2, 20, 4}), "1");  // a header ends it
+  CHECK_EQ(n({2, 20, 3, 4}), "0");         // no opener
+  CHECK_EQ(n({}), "0");
+}
+
 }  // namespace
 
 int main() {
+  CountsThoughtTokens();
   ThoughtThenAnswer();
   LiteralTagStaysInTheThought();
   LaterThoughtStreamsInPlace();

@@ -586,6 +586,12 @@ public:
   /// block, which streams as a later thought (framing.hpp) and replays from
   /// ChatMessage::parts in place (gufo_adapter.hpp OrderedParts, #1427).
   [[nodiscard]] bool ReplaysTurnBlocks() const override { return true; }
+  /// The turn's first thought (framing.hpp ThoughtTokens); the prompt never
+  /// opens one, so the host's </think> count does not apply.
+  [[nodiscard]] std::optional<std::size_t> CountReasoningTokens(
+      std::span<const g::TextRunnerToken> generated) const override {
+    return ThoughtTokens(ft_, generated);
+  }
   /// Grammars see the tokens' own bytes. The prompt already wrote the
   /// thought's header, so the model opens it with <|content_thinking|> alone
   /// (the streamed opener would make it write a second header, or skip the
