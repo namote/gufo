@@ -17,7 +17,7 @@
 | I7b 우리 최적화(typical acceptance, n-gram, pins) | 완료, 검토 2회 통과 | [I7B-BRIEF.md](I7B-BRIEF.md) | typical 기본 꺼짐(I8에서 결정), prompt lookup 이미 있음, 읽기 버퍼 고정 메모리, 장치 점검 추가 |
 | I8 통합 검사 | 완료 (06:30–12:01, 4구간, 매 구간 운영 복구) — [I8-RESULTS.md](I8-RESULTS.md) | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
 | I8 긴 문맥 어긋남 확인 | 엔진 오류 못 찾음([I8-LONGCTX-NOTES.md](I8-LONGCTX-NOTES.md)): 정답(bf16) 자체 반올림 + 민감한 사용자 글. 짧은 글은 f32 정답과 2e-6. 긴 글 f32 정답 비교 완료(12:10): 엔진이 bf16 정답보다 f32에 더 가까움, 처음 34–43행은 f32와 짧은 글 수준 일치 후 한 번 갈라짐 → 버그 아님 | [I8-LONGCTX-BRIEF.md](I8-LONGCTX-BRIEF.md) | 가중치 무관(UD-Q4도 같음). 운영은 작업 끝날 때까지 꺼 둠(사용자 허락) |
-| I9 MXFP8 직접 계산 (다음 후보, 사용자 동의) | 대기 | | 20–23층 전문가를 BF16(8.2 GB) 대신 공식 MXFP8 그대로(4.3 GB, 무손실) 저장·계산. 주의 계산 BF16(3.2 GB)·BF16 행렬 곱 속도도 함께 검토 |
+| I9 속도 개선: MXFP8 직접 계산 + WMMA 미리 읽기 + 초안 Q8_0 | 진행 중 (2026-11-29, 사용자 지시) | [I9-BRIEF.md](I9-BRIEF.md) | 20–23층 전문가를 BF16(8.2 GB) 대신 공식 MXFP8 그대로(4.3 GB, 무손실) 저장·계산. 주의 계산 BF16(3.2 GB)·BF16 행렬 곱 속도도 함께 검토 |
 
 작업 방식(2026-11-29): 구현 작업자 → 별도 Claude 검토 작업자 → 수정 → 재검토.
 Codex 검토는 쓰지 않는다. 어려운 문제만 Fable에게 의견을 묻는다.
