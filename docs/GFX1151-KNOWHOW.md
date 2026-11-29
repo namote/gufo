@@ -4801,3 +4801,12 @@ I8 of `plan/inkling2/`; build `build/b1` (RelWithDebInfo, pinned ROCm 10.1 closu
   - Sampled C1: +7–10 % on prompt 0 (37.4–38.3 → 40.5–41.2), +5–27 % on prompt 1 (47.1–48.2 → 50.6–60.5), ±3 % on prompt 2.
   - C4: 0 to +14 %. Greedy unchanged.
   - Recommended on for production, as on Flash-Next. The default stays off pending the user.
+
+- Long-context follow-up (I8, 2026-11-29 12:10): a float32 R-A on long1k5 rows 0-1023
+  gives KL(X || f32) of 0.192 for the bf16 R-A, 0.147 for engine prefill, 0.122 for engine
+  decode, 0.188 for UD-Q4 and 0.276 for k4v2. The engine matches float32 to the short-prompt
+  level up to row 34 (prefill) or 43 (decode), then flips once and stays apart, the same way
+  its prefill and decode paths split from each other at row 23. So there is no long-context
+  bug: user-turn prose is a chaotic regime with a KL floor of about 0.1 between correct
+  implementations. Measure long-range agreement on raw or model-turn text.
+  Details: `plan/inkling2/I8-LONGCTX-NOTES.md` §8.

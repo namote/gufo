@@ -122,3 +122,32 @@ token probability within +-0.01 per 1,024 rows; no step at 768/1024/4096/
 - Its caveat: the three engine runs share K/V fp16, bias, window, routing,
   so their agreement validates none of those; claim 1 is short-prompt only.
   Decisive test: float32 R-A on a long prefix.
+
+## 8. Decisive test: float32 R-A on long1k5 rows 0-1023 (coordinator, 2026-11-29 12:10)
+
+`reference.py --dtype float32 --save-logits full`, unchunked, 358 s CPU, peak RSS 8.1 GB.
+KL(X || f32) over X's own top-64 + tail, f32 full logits:
+
+| X | mean KL | p99 | top-1 vs f32 | per 256 rows |
+| --- | --- | --- | --- | --- |
+| R-A bf16 | 0.192 | 3.35 | 86.1 % | 0.069 0.221 0.227 0.248 |
+| t-pf | 0.147 | 2.45 | 90.4 % | 0.057 0.216 0.133 0.180 |
+| t-sg | 0.122 | 2.65 | 89.6 % | 0.035 0.172 0.144 0.136 |
+| q4-pf | 0.188 | 3.23 | 87.2 % | 0.048 0.283 0.263 0.157 |
+| t-sg k6v6 | 0.155 | 2.94 | 89.6 % | |
+| t-sg k4v2 | 0.276 | 4.69 | 84.7 % | |
+
+First row where KL(engine || f32) exceeds 1e-4: t-pf 34, t-sg 43. Before that, the top-8
+log-prob differences are 4e-4 to 5e-3, the short-prompt level. q4 is 1e-2 from row 0 (its
+weights differ).
+
+Conclusion: no engine long-context bug.
+- The engine tracks float32 at short-prompt precision for the first 34-43 rows. A wrong
+  window, bias, conv, sink or tau would show from the first rows.
+- Then it diverges by a discrete flip, as its own prefill and decode paths do from each
+  other at row 23 (most likely a top-8 routing flip in the 3-visit loop), and stays apart.
+- The engine is closer to float32 than the bf16 R-A is (0.12-0.15 vs 0.19).
+
+On this rounding-sensitive user-turn prose, the floor is set by the model itself: any two
+correct implementations differ by KL ~0.1. To compare implementations at long range, use
+raw text or model-turn text, as upstream's WikiText check does (KL 1.6e-3).
