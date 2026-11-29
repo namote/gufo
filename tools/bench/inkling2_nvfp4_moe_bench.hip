@@ -4,10 +4,10 @@
 // launch and whether every output byte matches.
 //
 // I14: k_gu128 runs one k loop per live 16-token tile count (a padding tile
-// costs no WMMAs, LDS fragment reads or gathers; g128_unit already did), and
-// both kernels take a token-group count TGN: 4 (8 waves, 128-pair items) or 6
-// (12 waves, k_items192's items of up to 192 pairs, one item fewer for most
-// experts). The I12 kernels (HEAD b8a0dbb9) are copied below as `*_i12`,
+// costs no WMMAs, LDS fragment reads or gathers; g128_unit already did). A
+// 12-wave variant of both kernels for items of up to 192 pairs was measured
+// here and rejected (docs/GFX1151-KNOWHOW.md, "2026-11-29 Inkling I13–I17")
+// and removed. The I12 kernels (HEAD b8a0dbb9) are copied below as `*_i12`,
 // verbatim but renamed; every case prints "vs I12 bytes IDENTICAL" when all
 // output bytes match (both buffers pre-filled with the same 0xFF pattern, so
 // the written positions match too). The I9/I10 candidates of the I10 bench are
@@ -675,21 +675,6 @@ int main(int argc, char** argv) {
     std::printf("%s: %d pairs, %d items (%d of 1-32 rows, %d of 33-64, %d of 65-127)\n",
                 name, np, items, c32, c64, c127);
     const double fgu = 4.0 * np * K * FF, fdn = 2.0 * np * K * FF;
-    // MoeRoute's 128-pair items again (k_scan_items from the same counts and
-    // offsets; the production path with kMoeTgn 6 rebuilds them for 192)
-    auto items128 = [&] {
-      k_scan_items<<<1, 128>>>(ws.cnt, TILE, ws.goff, ws.fill, ws.nitems,
-                               ws.item_e, ws.item_start, ws.item_n);
-      Ck(hipDeviceSynchronize(), "items128");
-    };
-    {
-      k_items192<<<1, 128>>>(ws.goff, ws.nitems, ws.item_e, ws.item_start,
-                             ws.item_n);
-      int i192 = 0;
-      Ck(hipMemcpy(&i192, ws.nitems, 4, hipMemcpyDeviceToHost), "items");
-      std::printf("  192-pair items: %d\n", i192);
-      items128();
-    }
     for (int fmt : {kFmtNvfp4, kFmtQ8}) {
       if (fmt == kFmtQ8 && !q8)
         continue;
@@ -725,7 +710,6 @@ int main(int argc, char** argv) {
         return nm;
       };
       // the I12 reference: gate/up into act0, down of act0 into ye0
-      items128();
       poison(act0, abytes);
       poison(ye0, ybytes);
       p.outh = act0;
@@ -742,7 +726,7 @@ int main(int argc, char** argv) {
         else
           k_g128_i12<FMT_Q8, 2, 1152><<<grid, 256>>>(d, 18);
       });
-      // production (MoeGuPrefill / MoeDownPrefill, kMoeTgn)
+      // production (MoeGuPrefill / MoeDownPrefill)
       poison(act1, abytes);
       poison(ye1, ybytes);
       timeit(name("gate/up I14 (production)"), fgu, [&] {
@@ -754,51 +738,6 @@ int main(int argc, char** argv) {
         MoeDownPrefill(nullptr, fmt, TILE, d.W, desc, act0, ye1, ws, max_items, K);
       });
       std::printf("%s down I14 vs I12 bytes %s\n", tag, same(ye0, ye1, ybytes));
-      // the other token-group count than production's: TGN 6 (12 waves,
-      // k_items192's items, rebuilt in each timed launch as production would)
-      // or TGN 4 (8 waves, 128-pair items)
-      const int alt = kMoeTgn == 4 ? 6 : 4;
-      if (alt == 4)
-        items128();
-      poison(act1, abytes);
-      poison(ye1, ybytes);
-      p.outh = act1;
-      d.out = ye1;
-      char an[48];
-      std::snprintf(an, sizeof an, "gate/up TGN %d (%d waves)", alt, 2 * alt);
-      timeit(name(an), fgu, [&] {
-        if (alt == 6) {
-          k_items192<<<1, 128>>>(ws.goff, ws.nitems, ws.item_e, ws.item_start,
-                                 ws.item_n);
-          if (nv)
-            k_gu128<FMT_NVFP4, 6><<<grid, 384>>>(p, 18);
-          else
-            k_gu128<FMT_Q8, 6><<<grid, 384>>>(p, 18);
-        } else {
-          if (nv)
-            k_gu128<FMT_NVFP4, 4><<<grid, 256>>>(p, 18);
-          else
-            k_gu128<FMT_Q8, 4><<<grid, 256>>>(p, 18);
-        }
-      });
-      std::printf("%s gate/up TGN %d vs I12 bytes %s\n", tag, alt, same(act0, act1, abytes));
-      std::snprintf(an, sizeof an, "down TGN %d (%d waves)", alt, 2 * alt);
-      timeit(name(an), fdn, [&] {
-        if (alt == 6) {
-          k_items192<<<1, 128>>>(ws.goff, ws.nitems, ws.item_e, ws.item_start,
-                                 ws.item_n);
-          if (nv)
-            k_g128<FMT_NVFP4, 2, 1152, 6><<<grid, 384>>>(d, 18);
-          else
-            k_g128<FMT_Q8, 2, 1152, 6><<<grid, 384>>>(d, 18);
-        } else {
-          if (nv)
-            k_g128<FMT_NVFP4, 2, 1152, 4><<<grid, 256>>>(d, 18);
-          else
-            k_g128<FMT_Q8, 2, 1152, 4><<<grid, 256>>>(d, 18);
-        }
-      });
-      std::printf("%s down TGN %d vs I12 bytes %s\n", tag, alt, same(ye0, ye1, ybytes));
     }
   };
   run_case("uniform", uni, true);
