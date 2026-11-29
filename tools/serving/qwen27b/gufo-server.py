@@ -26,8 +26,8 @@ IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7
 MODEL = '/home/m2on/projects/models/llm/qwen-3.8-27b-ud-q4-k-xl-gguf'
 DRAFT = '/home/m2on/projects/models/llm/qwen-3.8-27b-dflash2-gguf'
 MMPROJ = '/home/m2on/projects/models/llm/qwen-3.8-27b-mmproj-bf16-gguf'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261120a'
-GUFO_SHA256 = '8bf6c2aa3214b4a05bf64c727c3b308fd636f4616071c8cc44260d4e4d1040f8'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261127a'
+GUFO_SHA256 = '5f3306b2a5031fd0bea38239dfeb91cf3f1b112ed2cb3b97a98a7ff09dc29fe1'
 # Abliteration profiles shipped in RUNTIME/abliteration (docs/SERVER.md, Dynamic
 # abliteration). fnx: refusal, writer, layer-36 direction, attention 2, mlp 0.5;
 # requests enable it per call. pol-avg: political, layer-19 direction, residual 1,
@@ -141,7 +141,11 @@ def build_command(state):
     identifier = state['run_id']
     command = ['docker', 'run', '--rm', '--name', state['container'], '--label', 'gufo.run=' + identifier,
                '--pull', 'never', '--network', 'host', '--read-only', '--user', '1000:1000',
-               '--memory', '100g', '--memory-swap', '100g', '--device', '/dev/kfd', '--device', '/dev/dri',
+               '--memory', '100g', '--memory-swap', '100g',
+               # Long-term host pins (upstream #1249): io_uring buffer registration needs
+               # an unlimited memlock and a seccomp profile allowing io_uring.
+               '--ulimit', 'memlock=-1:-1', '--security-opt',
+               'seccomp=/home/m2on/projects/gufo/tools/serving/seccomp-io-uring.json', '--device', '/dev/kfd', '--device', '/dev/dri',
                '--ipc', 'host', '--tmpfs', '/tmp:rw,size=1g,mode=1777', '-e', 'HOME=/tmp',
                '-e', 'XDG_CACHE_HOME=/cache/identities',
                '--mount', f'type=bind,src={CACHE_ROOT},dst=/cache',
@@ -305,8 +309,9 @@ def supervisor_alive(state):
     except FileNotFoundError:
         return False
     script = Path(state.get('supervisor_script', ROOT / 'server.py'))
-    # Either sibling supervisor (Flash-Next or Qwen3.8 27B) owns the shared state.
-    return (script in (ROOT / 'server.py', ROOT / 'gufo-server.py', ROOT / 'gufo-server-27b.py')
+    # Any sibling supervisor (Flash-Next, Qwen3.8 27B or Inkling) owns the shared state.
+    return (script in (ROOT / 'server.py', ROOT / 'gufo-server.py', ROOT / 'gufo-server-27b.py',
+                       ROOT / 'gufo-server-inkling.py')
             and str(script).encode() in command and b'_supervise' in command)
 
 
