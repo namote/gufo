@@ -3521,11 +3521,12 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   }
   // A client replays the previous answer as text, and the next prompt's
   // tokenization of it need not match the sampled tokens (upstream #1154).
-  // Comparing that text needs exact per-token decoding. Scoring keeps the
-  // prompt exactly as prepared.
+  // Comparing that text needs exact per-token decoding, and a prompt context
+  // must allow the rewrite (#1427). Scoring keeps the prompt exactly as
+  // prepared.
   if (metadata.cache_prompt && metadata.align_live_frontier &&
-      metadata.prompt_context == nullptr && metadata.score_tokens.empty() &&
-      impl_->incremental_text_is_exact)
+      AllowsFrontierAlignment(metadata.prompt_context.get()) &&
+      metadata.score_tokens.empty() && impl_->incremental_text_is_exact)
     (void)impl_->runner_pool->AlignToLiveFrontier(
         prompt, metadata.cache_prefix_tokens, metadata.system_prefix_tokens,
         metadata.chat_template);

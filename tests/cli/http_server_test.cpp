@@ -1054,6 +1054,72 @@ void TestLlamaSlotsAndMetrics() {
          std::string::npos);
 }
 
+// A model that writes its turn as blocks (Inkling 2) replays a Responses turn
+// as reasoning, message, reasoning, message items: one assistant message with
+// ordered parts. Other models keep the earlier split (#1427).
+void TestResponsesTurnBlocks() {
+  RunningServer server;
+  using gufo::json::parse;
+  using gufo::tokenization::ChatMessage;
+  using gufo::tokenization::ChatRole;
+  server.backend->SetOutput("ok");
+  const auto body = parse(R"({"input":[
+    {"role":"user","content":"go"},
+    {"type":"reasoning","summary":[{"type":"summary_text","text":"R1"}]},
+    {"type":"message","role":"assistant",
+     "content":[{"type":"output_text","text":"A"}]},
+    {"type":"reasoning","summary":[{"type":"summary_text","text":"R2"}]},
+    {"type":"message","role":"assistant",
+     "content":[{"type":"output_text","text":"B"}]},
+    {"role":"user","content":"next"}]})");
+  for (const bool blocks : {false, true}) {
+    server.backend->turn_blocks = blocks;
+    ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+    const auto messages = server.backend->LastCall().chat.messages;
+    if (!blocks) {
+      assert(messages.size() == 4 && messages[1].thought == "R1" &&
+             messages[1].content == "A" && messages[2].thought == "R2" &&
+             messages[2].content == "B" &&
+             messages[2].role == ChatRole::kAssistant);
+      continue;
+    }
+    assert(messages.size() == 3);
+    const auto& turn = messages[1];
+    assert(turn.role == ChatRole::kAssistant && turn.thought == "R1R2" &&
+           turn.content == "AB" &&
+           (turn.parts ==
+            std::vector<ChatMessage::Part>{
+                {true, 2}, {false, 1}, {true, 4}, {false, 2}}) &&
+           turn.OrderedParts());
+  }
+  server.backend->turn_blocks = false;
+}
+
+// Messages thinking and text blocks of an assistant turn keep their order.
+void TestMessagesTurnBlocks() {
+  RunningServer server;
+  using gufo::json::parse;
+  using gufo::tokenization::ChatMessage;
+  server.backend->SetOutput("ok");
+  const auto body = parse(R"({"model":"test","max_tokens":16,"messages":[
+    {"role":"user","content":"go"},
+    {"role":"assistant","content":[
+      {"type":"thinking","thinking":"R1","signature":""},
+      {"type":"text","text":"A"},
+      {"type":"thinking","thinking":"R2","signature":""},
+      {"type":"text","text":"B"}]},
+    {"role":"user","content":"next"}]})");
+  ExpectStatus(server.Post("/v1/messages", body.dump()), 200);
+  const auto messages = server.backend->LastCall().chat.messages;
+  assert(messages.size() == 3);
+  const auto& turn = messages[1];
+  assert(turn.thought == "R1R2" && turn.content == "AB" &&
+         (turn.parts ==
+          std::vector<ChatMessage::Part>{
+              {true, 2}, {false, 1}, {true, 4}, {false, 2}}) &&
+         turn.OrderedParts());
+}
+
 void TestResponsesToolImages() {
   RunningServer server;
   server.backend->image_support = true;
@@ -3999,6 +4065,8 @@ int main() {
   TestCompatibilityRequests();
   TestTextOnlyBackendRefusesImagesBeforeReading();
   TestResponsesToolImages();
+  TestResponsesTurnBlocks();
+  TestMessagesTurnBlocks();
   TestModelInputModalities();
   TestServedModelNames();
   TestRawCompletionStreaming();

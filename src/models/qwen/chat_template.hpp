@@ -85,6 +85,65 @@ struct ChatMessage {
   };
 
   std::vector<ToolCall> tool_calls;
+
+  /// The text and thought parts in the order the client sent them (upstream
+  /// #1427): a text part ends at `end` bytes of `content`, a thought part at
+  /// `end` bytes of `thought`. Request parsers record one per content-array
+  /// part; `content` and `thought` still hold the parts joined, so renderers
+  /// that know one thought before the text (Qwen, DeepSeek) ignore this.
+  /// OrderedParts() says whether the order says more than that legacy shape.
+  struct Part {
+    bool thought{false};
+    std::size_t end{0};
+
+    friend bool operator==(const Part&, const Part&) = default;
+  };
+  std::vector<Part> parts;
+
+  /// Appends one text part.
+  void AppendTextPart(std::string_view text) {
+    content.append(text);
+    parts.push_back({.thought = false, .end = content.size()});
+  }
+  /// Appends one thought part.
+  void AppendThoughtPart(std::string_view text) {
+    thought.append(text);
+    parts.push_back({.thought = true, .end = thought.size()});
+  }
+  /// Gives the message the parts of its legacy shape (its thought, then its
+  /// text) unless it records them already.
+  void LegacyParts() {
+    if (!parts.empty())
+      return;
+    if (!thought.empty())
+      parts.push_back({.thought = true, .end = thought.size()});
+    if (!content.empty())
+      parts.push_back({.thought = false, .end = content.size()});
+  }
+  /// Whether `parts` say more than a thought before the text, each one part
+  /// at most (several text parts, or a thought after text), and still cover
+  /// `content` and `thought` exactly: ends grow, each kind's last end is its
+  /// string's size, and a non-empty string has parts. A message edited after
+  /// parsing so that its parts no longer cover it reads as the legacy shape.
+  [[nodiscard]] bool OrderedParts() const {
+    const bool legacy =
+        parts.size() < 2 ||
+        (parts.size() == 2 && parts[0].thought && !parts[1].thought);
+    if (legacy)
+      return false;
+    std::size_t text_end = 0, thought_end = 0;
+    bool any_text = false, any_thought = false;
+    for (const auto& part : parts) {
+      auto& at = part.thought ? thought_end : text_end;
+      const auto size = part.thought ? thought.size() : content.size();
+      if (part.end < at || part.end > size)
+        return false;
+      at = part.end;
+      (part.thought ? any_thought : any_text) = true;
+    }
+    return text_end == content.size() && thought_end == thought.size() &&
+           (any_text || content.empty()) && (any_thought || thought.empty());
+  }
 };
 
 struct ChatTool {

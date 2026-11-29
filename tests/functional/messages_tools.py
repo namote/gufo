@@ -5,6 +5,8 @@ import sys
 
 import openai
 
+from thinking import answer_room, reasons_when_off
+
 TOOLS = [{
     "name": "get_weather",
     "description": "Return the current weather for one city.",
@@ -85,7 +87,7 @@ def check_messages_tools(client, model, checks, chat_result):
 
     system = ("messages_tools\nUse get_weather for every weather question. "
               "After a tool result, answer in one short sentence.")
-    request = dict(model=model, system=system, temperature=0, seed=31, max_tokens=256,
+    request = dict(model=model, system=system, temperature=0, seed=31, max_tokens=answer_room(256),
                    thinking={"type": "disabled"}, tools=deepcopy(TOOLS),
                    tool_choice={"type": "auto"})
     user = {"role": "user", "content": "What is the weather in Lisbon right now?"}
@@ -117,11 +119,16 @@ def check_messages_tools(client, model, checks, chat_result):
     arguments = json.dumps(call["input"])
     chat = [{"role": "system", "content": system}, user,
             {"role": "assistant", "content": first["text"] or None,
+             # The Messages replay carries the thinking block of a model that
+             # thinks with thinking off (thinking.py); so does the control.
+             **({"reasoning_content": first["reasoning"]}
+                if reasons_when_off() and first["reasoning"] else {}),
              "tool_calls": [{"id": call["id"], "type": "function",
                              "function": {"name": call["name"], "arguments": arguments}}]},
             {"role": "tool", "tool_call_id": call["id"], "content": "Sunny, 22 C."}]
     cold = record("answer_cold_chat", chat_result(client, dict(
-        model=model, messages=chat, temperature=0, seed=31, max_completion_tokens=256,
+        model=model, messages=chat, temperature=0, seed=31,
+        max_completion_tokens=answer_room(256),
         reasoning_effort="none", tool_choice="auto",
         tools=[{"type": "function", "function": {
             "name": t["name"], "description": t["description"],

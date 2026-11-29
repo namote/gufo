@@ -440,6 +440,11 @@ public:
   }
   /// Whether the loaded backend accepts image inputs in chat requests.
   [[nodiscard]] virtual bool supports_images() const { return false; }
+  /// Whether the model writes a turn as blocks and renders
+  /// ChatMessage::parts in order (TextModelRunner::ReplaysTurnBlocks): request
+  /// parsing then joins a Responses reasoning item after an answer to that
+  /// turn instead of starting a new one.
+  [[nodiscard]] virtual bool replays_turn_blocks() const { return false; }
   /// The loaded abliteration profiles (`--abliteration-profiles`), in file
   /// name order; empty without one or on a backend that cannot apply them.
   [[nodiscard]] virtual std::vector<AbliterationInfo> abliteration_profiles()

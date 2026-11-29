@@ -37,6 +37,8 @@ std::string Bytes(std::uint32_t id) {
       return "<|end_message|>";
     case 5:
       return "<|content_invoke_tool_json|>";
+    case 40:  // a literal tag the model writes in a thought (ordinary tokens)
+      return "\"<think>literal</think>\" ";
     default:
       return "w" + std::to_string(id) + " ";
   }
@@ -54,25 +56,46 @@ std::string Stream(i2::FramingState st, const std::vector<std::uint32_t>& ids) {
 void ThoughtThenAnswer() {
   // The prompt ends with the assistant header.
   i2::FramingState st{.block = i2::Block::kAfterHeader};
-  CHECK_EQ(Stream(st, {3, 10, 11, 4, 1, 2, 12, 4}),
-           std::string("<think>w10 w11 </think>w12 "));
+  CHECK_EQ(
+      Stream(st, {3, 10, 11, 4, 1, 2, 12, 4}),
+      std::string(
+          "<|message_model|><|content_thinking|>w10 w11 <|end_message|>w12 "));
 }
 
-void LaterThoughtStaysOutOfContent() {
-  // text, thought, text: the later thought streams nothing.
+void LiteralTagStaysInTheThought() {
+  // The thought streams its control tokens' spelling, so a quoted </think>
+  // is thought text and only <|end_message|> closes it (I11 N2).
   i2::FramingState st{.block = i2::Block::kAfterHeader};
-  CHECK_EQ(Stream(st, {3, 10, 4, 1, 2, 11, 4, 1, 3, 12, 13, 4, 1, 2, 14, 4}),
-           std::string("<think>w10 </think>w11 w14 "));
+  CHECK_EQ(Stream(st, {3, 10, 40, 11, 4, 1, 2, 12, 4}),
+           std::string(i2::kThinkOpen) + "w10 \"<think>literal</think>\" w11 " +
+               std::string(i2::kThinkClose) + "w12 ");
+  CHECK_EQ(std::string(i2::kThinkOpen),
+           std::string("<|message_model|><|content_thinking|>"));
+  CHECK_EQ(std::string(i2::kThinkClose), std::string("<|end_message|>"));
 }
 
-void ThoughtAfterAnswerStaysOutOfContent() {
-  // answer, then a first thought: it streams nothing.
+void LaterThoughtStreamsInPlace() {
+  // thought, text, thought, text: the later thought streams its delimiters
+  // in place, and the splitter joins it to the reasoning (#1427).
+  i2::FramingState st{.block = i2::Block::kAfterHeader};
+  CHECK_EQ(
+      Stream(st, {3, 10, 4, 1, 2, 11, 4, 1, 3, 12, 13, 4, 1, 2, 14, 4}),
+      std::string("<|message_model|><|content_thinking|>w10 <|end_message|>"
+                  "w11 <|message_model|><|content_thinking|>w12 w13 "
+                  "<|end_message|>w14 "));
+}
+
+void ThoughtAfterAnswerStreamsInPlace() {
+  // answer, then a first thought: it streams after the answer text.
   i2::FramingState st{.block = i2::Block::kAfterHeader};
   CHECK_EQ(Stream(st, {2, 10, 4, 1, 3, 11, 12, 4, 1, 2, 13, 4}),
-           std::string("w10 w13 "));
+           std::string("w10 <|message_model|><|content_thinking|>w11 w12 "
+                       "<|end_message|>w13 "));
   // A bare answer (no <|content_text|>) counts as content too.
   i2::FramingState bare{.block = i2::Block::kAfterHeader};
-  CHECK_EQ(Stream(bare, {10, 4, 1, 3, 11, 4}), std::string("w10 "));
+  CHECK_EQ(Stream(bare, {10, 4, 1, 3, 11, 4}),
+           std::string("w10 <|message_model|><|content_thinking|>w11 "
+                       "<|end_message|>"));
 }
 
 void AnswerWithoutThought() {
@@ -101,18 +124,22 @@ void CallInsideAThought() {
   i2::FramingState st{.block = i2::Block::kAfterHeader};
   st.call_names = {{20}};
   CHECK_EQ(Stream(st, {3, 10, 5, 30, 4}),
-           std::string("<think>w10 </think><|content_invoke_tool_json|>w30 "
+           std::string("<|message_model|><|content_thinking|>w10 "
+                       "<|end_message|><|content_invoke_tool_json|>w30 "
                        "<|end_message|>"));
-  // Inside a hidden later thought the call still streams.
+  // Inside a later thought the call closes it the same way.
   i2::FramingState later{.block = i2::Block::kAfterHeader};
   later.call_names = {{20}};
-  CHECK_EQ(Stream(later, {3, 10, 4, 1, 2, 11, 4, 1, 3, 12, 5, 30, 4}),
-           std::string("<think>w10 </think>w11 "
-                       "<|content_invoke_tool_json|>w30 <|end_message|>"));
+  CHECK_EQ(
+      Stream(later, {3, 10, 4, 1, 2, 11, 4, 1, 3, 12, 5, 30, 4}),
+      std::string("<|message_model|><|content_thinking|>w10 <|end_message|>w11 "
+                  "<|message_model|><|content_thinking|>w12 <|end_message|>"
+                  "<|content_invoke_tool_json|>w30 <|end_message|>"));
   // Without declared tools the invoke token is thought text.
   i2::FramingState plain{.block = i2::Block::kAfterHeader};
   CHECK_EQ(Stream(plain, {3, 10, 5, 4}),
-           std::string("<think>w10 <|content_invoke_tool_json|></think>"));
+           std::string("<|message_model|><|content_thinking|>w10 "
+                       "<|content_invoke_tool_json|><|end_message|>"));
 }
 
 void HeldHeaderEndsTheReply() {
@@ -145,8 +172,9 @@ void HeldHeaderEndsTheReply() {
 
 int main() {
   ThoughtThenAnswer();
-  LaterThoughtStaysOutOfContent();
-  ThoughtAfterAnswerStaysOutOfContent();
+  LiteralTagStaysInTheThought();
+  LaterThoughtStreamsInPlace();
+  ThoughtAfterAnswerStreamsInPlace();
   AnswerWithoutThought();
   CallHeaderHeldAndDropped();
   HeldHeaderEndsTheReply();

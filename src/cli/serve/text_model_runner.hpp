@@ -42,7 +42,24 @@ struct TextPromptContext {
       std::size_t token_count) const {
     return PrefixInputIdentity(cache_identity, cache_prefixes, token_count);
   }
+  /// True when the context stays correct for any tokenization of the same
+  /// prompt text: no token positions, input rows or prepared handles. The
+  /// host may then rewrite a replayed answer to the tokens a live frontier
+  /// sampled for that text (upstream #1154, #1427), as for a request without
+  /// a context. A context with cache inputs is never rewritten. The default
+  /// keeps the rendered tokens.
+  [[nodiscard]] virtual bool TokenizationIndependent() const { return false; }
 };
+
+/// Whether a prompt with `context` may be aligned to a live frontier's
+/// sampled tokens (TextGenerationScheduler::Submit): no context, or one that
+/// is independent of the tokenization and carries no cache inputs.
+[[nodiscard]] inline bool AllowsFrontierAlignment(
+    const TextPromptContext* context) {
+  return context == nullptr ||
+         (context->TokenizationIndependent() &&
+          context->cache_identity.empty() && context->cache_prefixes.empty());
+}
 
 struct TextPreparedPrompt {
   std::vector<TextRunnerToken> tokens;
@@ -518,6 +535,10 @@ public:
       const ChatRequest&) const {
     return std::nullopt;
   }
+  /// Whether the model writes a turn as a list of blocks (a thought may
+  /// follow answer text) and its renderer writes ChatMessage::parts in order
+  /// (upstream #1427). Default false: one thought before the text.
+  [[nodiscard]] virtual bool ReplaysTurnBlocks() const { return false; }
   /// Called before cache restoration, prefill or selection, including
   /// a complete prefix hit. Must replace, never inherit, the previous request.
   virtual void SetPromptContext(

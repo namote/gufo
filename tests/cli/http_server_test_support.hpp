@@ -92,6 +92,8 @@ public:
   bool device_lost() const override { return lost.load(); }
   bool supports_images() const override { return image_support.load(); }
   std::atomic<bool> image_support{false};
+  bool replays_turn_blocks() const override { return turn_blocks.load(); }
+  std::atomic<bool> turn_blocks{false};
   bool supports_typical_acceptance() const override {
     return typical_support.load();
   }

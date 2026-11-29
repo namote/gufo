@@ -29,6 +29,14 @@ namespace gufo::models::inkling2::stream_dialect {
 
 namespace d = ::inkling2::text::dialect;
 
+/// The streamed reasoning delimiters (upstream's ReasoningDelimiters()): a
+/// thought streams as its own control tokens' spelling, the header and
+/// <|content_thinking|>, then the <|end_message|> that closes the block (the
+/// text block's own header is dropped, so nothing follows the close). The
+/// HTTP splitter ends reasoning only there: a literal "</think>" the model
+/// writes inside a thought stays reasoning.
+inline constexpr std::string_view kThoughtOpen = d::kReasoningOpen;
+inline constexpr std::string_view kThoughtClose = d::kEndMessage;
 /// The streamed call opener (the syntax's open).
 inline constexpr std::string_view kCallOpen = d::kInvokeJson;
 /// What closes a call block (the syntax's close ends with it).

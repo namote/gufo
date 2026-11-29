@@ -456,12 +456,14 @@ tokenization::ChatRole RoleFrom(const std::string& r) {
 }
 
 // Messages replays assistant reasoning as thinking blocks. Restore it as the
-// turn's thought so the prompt reproduces the generated tokens.
-bool ReadTextContent(const json::Value* content, std::string* out,
-                     std::string* thought = nullptr,
-                     tokenization::ChatMessage* image_message = nullptr,
-                     core::ImageReadBudget* image_budget = nullptr,
-                     std::string* error = nullptr) {
+// turn's thought so the prompt reproduces the generated tokens. With `parts`,
+// each text and thinking block is recorded in its place (ChatMessage::parts).
+bool ReadTextContent(
+    const json::Value* content, std::string* out,
+    std::string* thought = nullptr,
+    tokenization::ChatMessage* image_message = nullptr,
+    core::ImageReadBudget* image_budget = nullptr, std::string* error = nullptr,
+    std::vector<tokenization::ChatMessage::Part>* parts = nullptr) {
   if (content == nullptr)
     return false;
   if (content->is_string()) {
@@ -474,6 +476,8 @@ bool ReadTextContent(const json::Value* content, std::string* out,
         if (thinking == nullptr || !thinking->is_string())
           return false;
         *thought += thinking->str();
+        if (parts != nullptr)
+          parts->push_back({.thought = true, .end = thought->size()});
         continue;
       }
       // Messages images ride along with the text of a user turn; `out` is
@@ -493,6 +497,8 @@ bool ReadTextContent(const json::Value* content, std::string* out,
         return false;
       }
       *out += text->str();
+      if (parts != nullptr)
+        parts->push_back({.thought = false, .end = out->size()});
     }
   } else {
     return false;
@@ -503,7 +509,8 @@ bool ReadTextContent(const json::Value* content, std::string* out,
 bool ReadTextMessages(const json::Value* input,
                       std::vector<tokenization::ChatMessage>* messages,
                       bool images_supported, bool responses = false,
-                      std::string* parse_error = nullptr) {
+                      std::string* parse_error = nullptr,
+                      bool turn_blocks = false) {
   core::ImageReadBudget image_budget;
   image_budget.accepts_images = images_supported;
   if (input == nullptr || !input->is_array() || input->empty())
@@ -576,7 +583,18 @@ bool ReadTextMessages(const json::Value* input,
           return false;
         reasoning.thought += text->str();
       }
-      push(std::move(reasoning));
+      // A thought after the answer of the same turn, as a model that writes
+      // its turn as blocks returns it: one item each (upstream #1427).
+      if (turn_blocks && deferred.empty() && !messages->empty() &&
+          messages->back().role == tokenization::ChatRole::kAssistant &&
+          !messages->back().content.empty() &&
+          messages->back().tool_calls.empty()) {
+        auto& last = messages->back();
+        last.LegacyParts();
+        last.AppendThoughtPart(reasoning.thought);
+      } else {
+        push(std::move(reasoning));
+      }
       continue;
     }
     const auto role = item.member_str("role");
@@ -605,7 +623,7 @@ bool ReadTextMessages(const json::Value* input,
                            message.role == tokenization::ChatRole::kUser
                                ? &message
                                : nullptr,
-                           &image_budget, &error)) {
+                           &image_budget, &error, &message.parts)) {
         if (parse_error && !error.empty())
           *parse_error = std::move(error);
         return false;
@@ -623,7 +641,39 @@ bool ReadTextMessages(const json::Value* input,
         !messages->empty() &&
         messages->back().role == tokenization::ChatRole::kAssistant &&
         messages->back().content.empty() && !messages->back().thought.empty()) {
-      messages->back().content = std::move(message.content);
+      auto& last = messages->back();
+      // The item's own thought is not kept here, so neither are its thought
+      // parts.
+      if (!message.parts.empty()) {
+        last.LegacyParts();
+        for (const auto& part : message.parts)
+          if (!part.thought)
+            last.parts.push_back(part);
+      }
+      last.content = std::move(message.content);
+    } else if (responses && turn_blocks &&
+               message.role == tokenization::ChatRole::kAssistant &&
+               message.thought.empty() && !messages->empty() &&
+               messages->back().role == tokenization::ChatRole::kAssistant &&
+               !messages->back().parts.empty() &&
+               messages->back().parts.back().thought &&
+               !messages->back().content.empty() &&
+               messages->back().tool_calls.empty()) {
+      // The answer after a later thought of the same turn. An item that
+      // brings its own thought starts a turn instead.
+      auto& last = messages->back();
+      if (message.parts.empty()) {
+        last.AppendTextPart(message.content);
+      } else {
+        std::size_t begin = 0;
+        for (const auto& part : message.parts) {
+          if (part.thought)
+            continue;
+          last.AppendTextPart(std::string_view(message.content)
+                                  .substr(begin, part.end - begin));
+          begin = part.end;
+        }
+      }
     } else {
       push(std::move(message));
     }
@@ -1153,7 +1203,7 @@ std::optional<HttpResponse> ReadOpenAiResponseChat(
   if (input != nullptr && input->is_string() && !input->str().empty()) {
     messages.push_back({tokenization::ChatRole::kUser, input->str(), "", ""});
   } else if (!ReadTextMessages(input, &messages, b.supports_images(), true,
-                               &input_error)) {
+                               &input_error, b.replays_turn_blocks())) {
     return InvalidCompatibilityRequest(input_error);
   }
 

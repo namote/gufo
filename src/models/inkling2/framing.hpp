@@ -7,14 +7,15 @@
 // <|message_model|><|content_text|>A<|end_message|> or a tool block
 // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>.
 // Gufo's response parsers know one reasoning span and "content", so the
-// framing the host does not need is not streamed. This fork's HTTP layer
-// splits reasoning by <think> and </think>, so the text reads
-// "<think>R</think>" for the first thought (if no answer text came first), then
-// A for a text block, or
+// framing the host does not need is not streamed. The text reads
+// "<|message_model|><|content_thinking|>R<|end_message|>" for the first
+// thought (if no answer text came first; the HTTP layer splits reasoning by
+// these control tokens' spelling, stream_dialect.hpp kThoughtOpen/Close, so a
+// literal "</think>" in R stays reasoning), then A for a text block, or
 // "<|content_invoke_tool_json|>{...}<|end_message|>" for a call (upstream's
-// spelling). Our splitter knows one reasoning span: a later thought (the
-// model may think again after an answer) streams nothing, where upstream
-// joins it to the reasoning; it never reaches the content. The decision uses
+// spelling). A later thought (the model may think again after an answer)
+// streams the same opener and close: the splitter joins it to the reasoning
+// in order (ReasoningSpelling::repeats, upstream #1427). The decision uses
 // only committed state, so previewing a token twice is harmless.
 //
 // An ordinary token after a header is a function name only when it continues
@@ -34,12 +35,13 @@
 #include <vector>
 
 #include "src/models/inkling2/state_layout.hpp"
+#include "src/models/inkling2/stream_dialect.hpp"
 
 namespace gufo::models::inkling2 {
 
 /// The streamed reasoning delimiters our HTTP layer splits by.
-inline constexpr std::string_view kThinkOpen = "<think>";
-inline constexpr std::string_view kThinkClose = "</think>";
+inline constexpr std::string_view kThinkOpen = stream_dialect::kThoughtOpen;
+inline constexpr std::string_view kThinkClose = stream_dialect::kThoughtClose;
 
 /// The framing control tokens of the vocabulary.
 struct FramingTokens {
@@ -67,13 +69,6 @@ struct FramingState {
   /// The name tokens written since the last header.
   std::vector<std::uint32_t> call_prefix;
 };
-
-/// Whether a thought opening now streams nothing: one already closed, or
-/// answer text already streamed (our splitter would put it in the content).
-template<class State>
-[[nodiscard]] bool ThoughtHidden(const State& st) {
-  return st.thought_closed || st.content_streamed;
-}
 
 /// Whether `token`, after the tokens written since the header
 /// (`call_prefix`), still belongs to the header: it continues a declared
@@ -113,7 +108,7 @@ template<class State, class Bytes>
       if (token == t.text)
         return {};
       if (token == t.thinking)
-        return ThoughtHidden(st) ? std::string{} : std::string(kThinkOpen);
+        return std::string(kThinkOpen);
       // The invoke token after a header, with or without a function name
       // before it: the call starts here, and the JSON names it.
       if (token == t.invoke)
@@ -135,13 +130,9 @@ template<class State, class Bytes>
     case Block::kThinking:
       // A call header written straight inside a thought (the grammar's
       // reasoning phase ends at it, as upstream's reasoning_header): the
-      // thought ends there and the call streams, even from a hidden thought.
+      // thought ends there and the call streams.
       if (token == t.invoke && !st.call_names.empty())
-        return (ThoughtHidden(st) ? std::string{} : std::string(kThinkClose)) +
-               std::string(bytes(token));
-      // A later thought streams nothing (see the file comment).
-      if (ThoughtHidden(st))
-        return {};
+        return std::string(kThinkClose) + std::string(bytes(token));
       if (token == t.end_message)
         return std::string(kThinkClose);
       break;

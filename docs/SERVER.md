@@ -502,6 +502,15 @@ Generated reasoning is returned as `reasoning_content` in ordinary and
 streaming Chat Completions responses. Per-model effort mappings and history
 policies are documented in the model cards under `docs/models/`.
 
+A model that writes its turn as blocks (Inkling 2 Mini) can think again after
+part of its answer. Chat Completions joins the turn's thoughts in
+`reasoning_content` and its answer text in `content`. Responses returns one
+`reasoning` or `message` item per block, and Messages one `thinking` or `text`
+block, in order. Send them back in that order to keep the conversation cached.
+In Chat Completions, an assistant message can carry the order as
+`{"type": "thinking", "thinking": "..."}` content parts between its text
+parts; models without blocks read the thoughts joined.
+
 The server uses compiled model-specific formatters and validates recognized
 artifact template hashes during model loading. It does not accept custom Jinja
 or claim to enforce a reasoning-token budget.

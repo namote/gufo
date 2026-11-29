@@ -4,8 +4,8 @@
 //
 // This fork: ported from upstream's ext::TextModelRunner to the server's
 // TextModelRunner (plan/inkling2/I2-DESIGN.md §3.4 and §4). Reasoning streams
-// as <think>...</think>; requests that need a grammar (tools, response
-// formats) are refused until the native tool dialect lands (D1).
+// in its control tokens' spelling, which the HTTP splitter ends at
+// (framing.hpp); tools and response formats use the native dialect (D1).
 // Speculative decoding: DSpark (--dspark-model), verified exactly (see
 // DecodeStep).
 //
@@ -65,10 +65,6 @@ namespace ga = ::inkling2::text::gufo_adapter;
 /// Layer groups one pass may be split into (48 visits; the host caps it by pass
 /// length).
 constexpr std::size_t kMaxLayerGroups = 16;
-/// Prompt tokens of a pass while another request could join or decodes: an
-/// arrival waits for at most one such pass (about 0.9 s). A prompt nobody can
-/// join takes the engine's wider passes (Engine::kUbatch).
-constexpr std::size_t kSharedPassTokens = 2048;
 
 struct Inkling2PromptContext;
 
@@ -97,8 +93,8 @@ public:
   /// limit. With tools it may call, a second thought often plans the call, so
   /// it stays. Per request.
   bool thought_closed{false};
-  /// A text block of this turn opened (framing.hpp ThoughtHidden). Per
-  /// request.
+  /// A text block of this turn opened (framing state; no longer read since
+  /// every thought streams, #1427). Per request.
   bool content_streamed{false};
   /// A call is required: after a header the model writes a thought (unless
   /// a budget closed it) or one declared function name
@@ -364,6 +360,14 @@ struct Inkling2PromptContext final : g::TextPromptContext {
   /// The prompt's tokens, for copy drafts (a request whose whole prompt is
   /// restored from the cache never prefills).
   std::vector<std::int32_t> tokens;
+  /// Tool names and the call requirement come from the request, not its
+  /// tokens. Image rows sit at token positions. Copy drafts only propose, so
+  /// another tokenization of the same text costs drafts, never output (and
+  /// prefill replaces the copy history with the tokens it ran). Upstream
+  /// #1427.
+  [[nodiscard]] bool TokenizationIndependent() const override {
+    return images.empty();
+  }
 };
 
 std::vector<std::int32_t> ToIds(std::span<const g::TextRunnerToken> t) {
@@ -578,6 +582,10 @@ public:
       const override {
     return sampling::JsonConstraint::ToolFormat::kInkling2;
   }
+  /// A turn is a list of blocks: the model can think again after an answer
+  /// block, which streams as a later thought (framing.hpp) and replays from
+  /// ChatMessage::parts in place (gufo_adapter.hpp OrderedParts, #1427).
+  [[nodiscard]] bool ReplaysTurnBlocks() const override { return true; }
   /// Grammars see the tokens' own bytes. The prompt already wrote the
   /// thought's header, so the model opens it with <|content_thinking|> alone
   /// (the streamed opener would make it write a second header, or skip the
@@ -740,7 +748,8 @@ public:
       context->images = std::move(images);
     }
     // A text-only request without drafts or tools needs no context: the
-    // cache then treats it as plain tokens (live-frontier alignment).
+    // cache then treats it as plain tokens. An image-free context still
+    // allows live-frontier alignment (TokenizationIndependent()).
     const bool plain = context->images.empty() && context->tokens.empty() &&
                        !context->call_required && context->call_names.empty();
     return g::TextPreparedPrompt{

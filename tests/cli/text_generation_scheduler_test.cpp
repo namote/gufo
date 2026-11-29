@@ -4232,6 +4232,37 @@ void TestPromptProgressCancellation() {
   }
 }
 
+// A runner may attach a prompt context to every request (Inkling 2 passes its
+// tool names). A context that declares itself independent of the
+// tokenization, and carries no cache inputs, keeps the replayed answer
+// aligned to its frontier (upstream #1154, #1427); any other context keeps
+// the rendered tokens. Submit gates AlignToLiveFrontier on this predicate.
+void TestPromptContextAllowsFrontierAlignment() {
+  struct Context final : gufo::server::TextPromptContext {
+    bool independent{false};
+    [[nodiscard]] bool TokenizationIndependent() const override {
+      return independent;
+    }
+  };
+  using gufo::server::AllowsFrontierAlignment;
+  Expect(AllowsFrontierAlignment(nullptr), "no context aligns");
+  const gufo::server::TextPromptContext plain;
+  Expect(!plain.TokenizationIndependent() && !AllowsFrontierAlignment(&plain),
+         "a default context keeps the rendered tokens");
+  Context independent;
+  independent.independent = true;
+  Expect(AllowsFrontierAlignment(&independent),
+         "an independent context without inputs aligns");
+  Context with_identity = independent;
+  with_identity.cache_identity = {1};
+  Expect(!AllowsFrontierAlignment(&with_identity),
+         "a context with cache inputs keeps the rendered tokens");
+  Context with_prefix = independent;
+  with_prefix.cache_prefixes.emplace_back();
+  Expect(!AllowsFrontierAlignment(&with_prefix),
+         "a context with prefix inputs keeps the rendered tokens");
+}
+
 void TestIgnoreEosIsRequestScoped() {
   auto control = std::make_shared<FakeControl>();
   control->eos_after = 0;
@@ -4651,6 +4682,7 @@ int main() {
   TestPromptProgressPrecedesStreamedTokens();
   TestStreamStartPrecedesPrefill();
   TestPromptProgressCancellation();
+  TestPromptContextAllowsFrontierAlignment();
   TestIgnoreEosIsRequestScoped();
   TestEmptyTokenIsPublished();
   TestStopSequenceChunkBoundaries();

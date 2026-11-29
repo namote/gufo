@@ -1,7 +1,7 @@
 // Glue between the Gufo extension API (gufo/ext/text.hpp) and the text
 // front-end, which uses only Gufo's core (GGUF reader, JSON parser).
-// This fork: the request types are the server's (src/ext/text.hpp), whose
-// ChatMessage has no ordered parts.
+// This fork: the request types are the server's (src/ext/text.hpp); their
+// ChatMessage records ordered parts (ChatMessage::OrderedParts()).
 // Header-only: the runner includes it. Compile-checked by
 // tests/text/gufo_adapter_check.cpp.
 #pragma once
@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include "gufo/ext/text.hpp"
+#include "src/ext/text.hpp"  // gufo/ext/text.hpp forwards here
 #include "src/models/inkling2/text/chat_template.hpp"
 #include "src/models/inkling2/text/json.hpp"
 #include "src/models/inkling2/text/tokenizer.hpp"
@@ -52,6 +52,37 @@ inline std::string ArgumentsJson(const g::ChatMessage::ToolCall& call) {
   return json::Dump(obj);
 }
 
+/// A message whose parts keep their order: thoughts and text in place, and
+/// images at their content offsets (upstream #1427). Requires
+/// m.OrderedParts().
+inline void OrderedParts(const g::ChatMessage& m, Message* r) {
+  r->content_kind = Message::Content::kParts;
+  std::size_t text = 0, thought = 0, image = 0;
+  const auto images_to = [&](std::size_t offset) {
+    for (; image < m.images.size() && m.images[image].offset <= offset; ++image)
+      r->parts.push_back({ContentPart::Kind::kImage, {}});
+  };
+  for (const auto& part : m.parts) {
+    if (part.thought) {
+      r->parts.push_back({ContentPart::Kind::kThinking,
+                          m.thought.substr(thought, part.end - thought)});
+      thought = part.end;
+      continue;
+    }
+    images_to(text);
+    r->parts.push_back(
+        {ContentPart::Kind::kText, m.content.substr(text, part.end - text)});
+    text = part.end;
+  }
+  images_to(m.content.size());
+  if (!m.framing_suffix.empty()) {
+    if (!r->parts.empty() && r->parts.back().kind == ContentPart::Kind::kText)
+      r->parts.back().text += m.framing_suffix;
+    else
+      r->parts.push_back({ContentPart::Kind::kText, m.framing_suffix});
+  }
+}
+
 inline std::vector<Message> ToMessages(const g::ChatRequest& request) {
   std::vector<Message> out;
   out.reserve(request.messages.size());
@@ -59,9 +90,12 @@ inline std::vector<Message> ToMessages(const g::ChatRequest& request) {
     Message r;
     r.role = RoleName(m.role);
     const std::string text = m.content + m.framing_suffix;
-    // This fork's ChatMessage keeps the thought before the content (no
-    // ordered parts): the template's legacy order.
-    if (m.images.empty()) {
+    // Ordered parts when they say more than a thought before the text;
+    // otherwise the template's legacy order.
+    const bool ordered = m.OrderedParts();
+    if (ordered) {
+      OrderedParts(m, &r);
+    } else if (m.images.empty()) {
       r.content_kind = Message::Content::kString;
       r.content = text;
     } else {
@@ -81,7 +115,9 @@ inline std::vector<Message> ToMessages(const g::ChatRequest& request) {
         r.parts.push_back({ContentPart::Kind::kText, text.substr(cursor)});
     }
     r.name = m.name;
-    r.reasoning_content = m.thought;
+    // Ordered parts carry the thoughts in their place.
+    if (!ordered)
+      r.reasoning_content = m.thought;
     r.tool_call_id = m.tool_call_id;
     for (const auto& c : m.tool_calls)
       r.tool_calls.push_back({c.id, c.name, ArgumentsJson(c)});
