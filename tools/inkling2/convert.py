@@ -11,14 +11,18 @@ read (tensor names, shapes and metadata keys as in unsloth's
               0-19) keep their E2M1 nibbles and E4M3 block scales bit for
               bit, repacked into ggml ``block_nvfp4``, plus the per-expert
               F32 ``ffn_*_exps.scale`` = fl32(amax / denominator). MXFP8
-              experts (layers 20-23) are expanded to BF16, which is exact.
+              experts (layers 20-23) keep their E4M3 values and UE8M0
+              exponents as stored (``--mxfp8 native``, the default: types
+              MXFP8_E4M3 and UE8M0 in ``ffn_*_exps.weight`` / ``.mx_scale``,
+              Gufo-only) or are expanded to BF16, which is exact
+              (``--mxfp8 bf16``, readable by llama.cpp).
 * ``dspark``: ``mtp.safetensors`` as arch ``dflash`` (llama.cpp layout),
               every matrix in the official BF16 (no Q8_0).
 * ``mmproj``: the vision tower as a ``clip`` mmproj, BF16 matrices.
 
 Usage::
 
-    python convert.py text   [--out .../inkling-2-mini-official.gguf]
+    python convert.py text   [--mxfp8 native|bf16] [--out .../inkling-2-mini-official-mx8.gguf]
     python convert.py dspark [--out .../dspark-inkling-2-mini-official.gguf]
     python convert.py mmproj [--out .../mmproj-inkling-2-mini-official.gguf]
 
@@ -154,6 +158,36 @@ def mxfp8_expert_bf16(st, prefix: str, w13: bool, n_exp: int) -> Callable[[], It
     return produce
 
 
+# UE8M0 exponents the engine decodes exactly (every E4M3 code times 2^(s-127)
+# a normal BF16, src/models/inkling2/mxfp8.hpp). The official ones lie inside.
+MX_SCALE_MIN, MX_SCALE_MAX = 10, 246
+MXFP8_E4M3, UE8M0 = TYPE_ID["MXFP8_E4M3"], TYPE_ID["UE8M0"]
+
+
+def mxfp8_expert_native(st, prefix: str, w13: bool, n_exp: int, scales: bool) -> Callable[[], Iterator[np.ndarray]]:
+    """Official MXFP8 expert bytes as stored: the E4M3 values (``scales`` False,
+    one byte per value) or the UE8M0 exponents (one byte per 32 values), rows
+    de-interleaved to [gate; up] for w13, like the BF16 expansion."""
+    def produce():
+        for e in range(n_exp):
+            q = st.raw_rows(prefix, e)
+            s = st.raw_rows(prefix + "_scale", e)
+            if q.dtype != np.uint8 or s.dtype != np.uint8 or q.shape[1] != 32 * s.shape[1]:
+                raise ValueError(f"{prefix}: unexpected MXFP8 layout {q.dtype}{q.shape} / {s.dtype}{s.shape}")
+            if int(s.min()) < MX_SCALE_MIN or int(s.max()) > MX_SCALE_MAX:
+                raise ValueError(f"{prefix} expert {e}: UE8M0 {int(s.min())}..{int(s.max())} outside "
+                                 f"{MX_SCALE_MIN}..{MX_SCALE_MAX}")
+            if np.any((q & 0x7F) == 0x7F):
+                raise ValueError(f"{prefix} expert {e}: E4M3 NaN")
+            a = s if scales else q
+            if w13:  # rows interleaved (even = gate, odd = up) -> [gate; up]
+                yield np.ascontiguousarray(a[0::2])
+                yield np.ascontiguousarray(a[1::2])
+            else:
+                yield np.ascontiguousarray(a)
+    return produce
+
+
 # ---------------------------------------------------------------------------
 # tokenizer metadata (same procedure as llama.cpp TextModel.get_vocab_base / SpecialVocab)
 
@@ -218,7 +252,7 @@ def add_tokenizer(w: GGUFWriter, official: OfficialModel, mask_token: bool = Fal
 # text model
 
 
-def convert_text(official: OfficialModel, out: Path):
+def convert_text(official: OfficialModel, out: Path, mxfp8: str = "native"):
     st = official.main
     c = official.config["text_config"]
     gen = json.loads((official.dir / "generation_config.json").read_text())
@@ -341,6 +375,15 @@ def convert_text(official: OfficialModel, out: Path):
                     raise ValueError(f"{src}: bad per-expert factor")
                 b.add(o + gname + ".scale", F32, (n_exp,), lambda f=factor: [f],
                       [src + "_amax", src + "_outer_scale_denominator"])
+            elif mxfp8 == "native":
+                if cols % 32:
+                    raise ValueError(f"{src}: {cols} columns are not a multiple of 32")
+                b.w.add_tensor(o + gname + ".weight", (cols, rows, n_exp), MXFP8_E4M3,
+                               mxfp8_expert_native(st, src, wname == "w13", n_exp, scales=False))
+                b.sources[o + gname + ".weight"] = [src, src + "_scale"]
+                b.w.add_tensor(o + gname + ".mx_scale", (cols // 32, rows, n_exp), UE8M0,
+                               mxfp8_expert_native(st, src, wname == "w13", n_exp, scales=True))
+                b.sources[o + gname + ".mx_scale"] = [src + "_scale"]
             else:
                 b.w.add_tensor(o + gname + ".weight", (cols, rows, n_exp), BF16,
                                mxfp8_expert_bf16(st, src, wname == "w13", n_exp))
@@ -539,14 +582,22 @@ def main():
     ap.add_argument("what", choices=["text", "dspark", "mmproj"])
     ap.add_argument("--official", type=Path, default=OFFICIAL_DIR)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--mxfp8", choices=["native", "bf16"], default="native",
+                    help="text: store the layer 20-23 MXFP8 experts as they are (E4M3 values + UE8M0 "
+                         "exponents, Gufo-only types) or expanded to BF16 (llama.cpp-readable)")
     args = ap.parse_args()
-    default = {"text": "inkling-2-mini-official.gguf", "dspark": "dspark-inkling-2-mini-official.gguf",
+    default = {"text": "inkling-2-mini-official-mx8.gguf" if args.mxfp8 == "native"
+               else "inkling-2-mini-official.gguf",
+               "dspark": "dspark-inkling-2-mini-official.gguf",
                "mmproj": "mmproj-inkling-2-mini-official.gguf"}[args.what]
     out = args.out or OUT_DIR / default
     out.parent.mkdir(parents=True, exist_ok=True)
     official = OfficialModel(args.official)
     t0 = time.time()
-    sources = {"text": convert_text, "dspark": convert_dspark, "mmproj": convert_mmproj}[args.what](official, out)
+    if args.what == "text":
+        sources = convert_text(official, out, args.mxfp8)
+    else:
+        sources = {"dspark": convert_dspark, "mmproj": convert_mmproj}[args.what](official, out)
     (out.with_suffix(".sources.json")).write_text(json.dumps(sources, indent=0))
     log(f"wrote {out} ({out.stat().st_size} bytes) in {time.time() - t0:.0f}s")
 

@@ -43,6 +43,7 @@
 #include "src/models/inkling2/text/tokenizer.hpp"
 
 int main(int argc, char** argv) {
+  bool dspark_stored = false;
   std::string model, text, ids_in, ctxs = "64,4096", batches, specs, dspark,
                                    tails;
   int depth = 3;
@@ -72,6 +73,8 @@ int main(int argc, char** argv) {
       specs = next();
     else if (k == "--dspark")
       dspark = next();
+    else if (k == "--dspark-as-stored")  // a BF16 drafter's BF16 kernels
+      dspark_stored = true;
     else if (k == "--depth")
       depth = std::atoi(next().c_str());
     else if (k == "--same")
@@ -140,7 +143,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;
   }
-  if (!dspark.empty() && !engine->AttachDrafter(dspark, &err)) {
+  if (!dspark.empty() &&
+      !engine->AttachDrafter(
+          dspark, &err,
+          dspark_stored ? gufo::models::inkling2::DraftPrecision::kAsStored
+                        : gufo::models::inkling2::DraftPrecision::kQ8_0)) {
     std::fprintf(stderr, "dspark: %s\n", err.c_str());
     return 1;
   }

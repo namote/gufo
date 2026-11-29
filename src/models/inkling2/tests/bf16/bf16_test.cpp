@@ -16,6 +16,16 @@
 //    1 to 64 tokens.
 // 5. The drafter's BF16 Markov logits (dsp::LrLogitsBf16Batch) against a host
 //    FP64 reference (relative 1e-5: the drafter's arithmetic is free).
+// 6. MoeGemvBf16 on MXFP8 experts = the same kernel on their BF16 expansion
+//    (mxfp8.hpp), byte for byte, codes with subnormals, zeros and -0.
+// 7. The BF16 WMMA prefill (hip/prefill_bf16.hpp), for 1, 2 and 3 terms:
+//    the dense GEMM against an FP64 reference (bound 2^(-8 terms) of the
+//    absolute product sum, plus F32 accumulation), and width independence:
+//    every token of a sub-range launch equals the full launch bit for bit.
+// 8. The WMMA experts (MoeRoute + gate/up + down): MXFP8 = BF16 expansion
+//    bit for bit, 32- and 128-pair tiles bit for bit, a sub-range of the
+//    tokens as its own ubatch bit for bit, and the pair rows
+//    against an FP64 reference of SITU and both projections.
 // The inputs are full F32 values (not BF16-exact), so any rounding of the
 // activations shows. Exit 0 on success, 1 on a mismatch, 77 without a GPU.
 #include <hip/hip_runtime.h>
@@ -28,12 +38,16 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "src/models/inkling2/hip/dspark.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
+#include "src/models/inkling2/hip/prefill_bf16.hpp"
+#include "src/models/inkling2/mxfp8.hpp"
 
 namespace {
 
@@ -379,6 +393,401 @@ void TestLrLogits() {
   (void)hipFree(const_cast<float*>(dcb));
 }
 
+// Random MXFP8 experts: codes (no NaN; some zeros, -0 and subnormals) and
+// exponents, and their BF16 expansion.
+struct Mx {
+  std::vector<std::uint8_t> q, e;
+  std::vector<std::uint16_t> bf;
+};
+Mx RandomMx(std::size_t rows, int k) {
+  Mx m;
+  m.q.resize(rows * k);
+  m.e.resize(rows * (k / 32));
+  m.bf.resize(rows * k);
+  std::uniform_int_distribution<int> code(0, 255), ex(110, 120), pick(0, 63);
+  for (auto& e : m.e)
+    e = static_cast<std::uint8_t>(ex(g_rng));
+  for (std::size_t i = 0; i < m.q.size(); ++i) {
+    int c = code(g_rng);
+    const int r = pick(g_rng);
+    if (r == 0)
+      c = 0;
+    else if (r == 1)
+      c = 0x80;
+    else if (r == 2)
+      c = (c & 0x87);  // subnormal (or zero)
+    if ((c & 0x7F) == 0x7F)
+      c ^= 1;
+    m.q[i] = static_cast<std::uint8_t>(c);
+    m.bf[i] = static_cast<std::uint16_t>(gufo::models::inkling2::Mx8Bf16(
+        m.q[i], m.e[(i / k) * (k / 32) + (i % k) / 32]));
+  }
+  return m;
+}
+
+void TestMoeMx() {
+  constexpr int E = 128;
+  for (const auto [rows, k, gdiv] :
+       {std::tuple{264, 2304, 8}, std::tuple{264, 1152, 0}}) {
+    const Mx mx = RandomMx(static_cast<std::size_t>(E) * rows, k);
+    const std::uint16_t* dbf = Up(mx.bf);
+    const std::uint8_t* dq = Up(mx.q);
+    const std::uint8_t* de = Up(mx.e);
+    for (const int nb : {1, 8, 64}) {
+      const int P = 8 * nb;
+      std::vector<int> ids(P);
+      std::uniform_int_distribution<int> pe(0, E - 1);
+      for (auto& id : ids)
+        id = pe(g_rng);
+      const int* dids = Up(ids);
+      const float* dx =
+          Up(RandomF32(static_cast<std::size_t>(gdiv ? nb : P) * k, 1.f));
+      fs::MoeGroups mg{};
+      mg.sorted = Up(std::vector<int>(P, 0));
+      mg.ue = Up(std::vector<int>(E, 0));
+      mg.ub = Up(std::vector<int>(E, 0));
+      mg.un = Up(std::vector<int>(E, 0));
+      mg.nd = Up(std::vector<int>(1, 0));
+      fs::MoeRouteGroup(nullptr, dids, P, mg);
+      const fs::Bf16MoeGroups bg{mg.sorted, mg.ue, mg.ub, mg.un, mg.nd};
+      float* ref = Zeros(static_cast<std::size_t>(P) * rows);
+      float* got = Zeros(static_cast<std::size_t>(P) * rows);
+      fs::MoeGemvBf16(nullptr, dbf, rows, k, nullptr, dx, k, gdiv, bg,
+                      std::min(E, P), ref, rows);
+      fs::MoeGemvBf16(nullptr, dq, rows, k, nullptr, dx, k, gdiv, bg,
+                      std::min(E, P), got, rows, de);
+      const std::string what =
+          "moe mxfp8 k" + std::to_string(k) + " nb" + std::to_string(nb);
+      Same(what.c_str(), Down(ref, static_cast<std::size_t>(P) * rows),
+           Down(got, static_cast<std::size_t>(P) * rows), P, rows, rows);
+      (void)hipFree(ref);
+      (void)hipFree(got);
+      (void)hipFree(const_cast<float*>(dx));
+      for (const int* p :
+           {dids, static_cast<const int*>(mg.sorted),
+            static_cast<const int*>(mg.ue), static_cast<const int*>(mg.ub),
+            static_cast<const int*>(mg.un), static_cast<const int*>(mg.nd)})
+        (void)hipFree(const_cast<int*>(p));
+    }
+    (void)hipFree(const_cast<std::uint16_t*>(dbf));
+    (void)hipFree(const_cast<std::uint8_t*>(dq));
+    (void)hipFree(const_cast<std::uint8_t*>(de));
+  }
+}
+
+void* Raw(std::size_t bytes) {
+  void* p = nullptr;
+  Check(hipMalloc(&p, std::max<std::size_t>(bytes, 16)), "malloc");
+  return p;
+}
+
+// Error bound of an nt-term product sum: the split's relative error (2^-8
+// per dropped term) plus F32 accumulation over k products.
+double Bound(int nt, int k, double abs_sum) {
+  return (std::ldexp(1.0, -8 * nt) + 4.0 * k * std::ldexp(1.0, -24)) * abs_sum +
+         1e-30;
+}
+
+void TestWmmaDense(bool quick) {
+  struct Case {
+    int k, m;
+  };
+  for (const Case c : {Case{2304, 384}, Case{3072, 2304}}) {
+    const auto w = RandomBf16(static_cast<std::size_t>(c.m) * c.k, 0.05f);
+    const std::uint16_t* dw = Up(w);
+    const int n = quick ? 150 : 333;
+    const int ldx = c.k + 8, ldo = c.m + 5;
+    const auto x = RandomF32(static_cast<std::size_t>(n) * ldx, 1.f);
+    const float* dx = Up(x);
+    void* planes = Raw(3ull * n * c.k * 2);
+    for (int nt = 1; nt <= 3; ++nt) {
+      float* full = Zeros(static_cast<std::size_t>(n) * ldo);
+      fs::SplitBf16(nullptr, dx, ldx, n, c.k, nt, planes);
+      fs::GemmBf16Wmma(nullptr, dw, c.m, c.k, planes, nt, n, full, ldo);
+      const auto got = Down(full, static_cast<std::size_t>(n) * ldo);
+      const std::string tag = "wmma dense k" + std::to_string(c.k) + " m" +
+                              std::to_string(c.m) + " nt" + std::to_string(nt);
+      // FP64 reference on a sample of tokens and rows
+      int bad = 0;
+      // shrink toward zero: the error along the result's sign, over the
+      // absolute product sum (its mean and spread)
+      double bias = 0, bias2 = 0;
+      int samples = 0;
+      for (int t = 0; t < n; t += 7)
+        for (int r = 0; r < c.m; r += 13) {
+          double a = 0, s = 0;
+          for (int i = 0; i < c.k; ++i) {
+            const double p = static_cast<double>(Bf16Value(
+                                 w[static_cast<std::size_t>(r) * c.k + i])) *
+                             x[static_cast<std::size_t>(t) * ldx + i];
+            a += p;
+            s += std::fabs(p);
+          }
+          const float g = got[static_cast<std::size_t>(t) * ldo + r];
+          const double bi = (g - a) * (a < 0 ? -1.0 : 1.0) / s;
+          bias += bi;
+          bias2 += bi * bi;
+          ++samples;
+          if (!(std::fabs(g - a) <= Bound(nt, c.k, s)) && bad++ < 3)
+            std::fprintf(stderr, "%s: token %d row %d: %.9g vs %.9g\n",
+                         tag.c_str(), t, r, g, a);
+        }
+      bias /= samples;
+      const double sd = std::sqrt(std::max(0.0, bias2 / samples - bias * bias));
+      const double limit =
+          std::max(6.0 * sd / std::sqrt(samples), 4.0 * std::ldexp(1.0, -24));
+      std::printf(
+          "%s: shrink toward zero / abs sum %.3g (sd %.3g, limit %.3g) over "
+          "%d samples\n",
+          tag.c_str(), bias, sd, limit, samples);
+      // an exact split with round-to-nearest sums has no measurable shrink
+      if (nt == 3 && std::fabs(bias) > limit) {
+        std::fprintf(stderr, "%s: biased sums (%.3g)\n", tag.c_str(), bias);
+        ++bad;
+      }
+      if (bad)
+        ++g_failures;
+      // width independence: sub-ranges (1 token, a ragged tile, a long one)
+      // give the full launch's bits
+      for (const auto [a, b] : {std::pair{0, 1}, std::pair{5, 22},
+                                std::pair{100, 101}, std::pair{17, n}}) {
+        const int m = b - a;
+        float* part = Zeros(static_cast<std::size_t>(m) * ldo);
+        fs::SplitBf16(nullptr, dx + static_cast<std::size_t>(a) * ldx, ldx, m,
+                      c.k, nt, planes);
+        fs::GemmBf16Wmma(nullptr, dw, c.m, c.k, planes, nt, m, part, ldo);
+        const std::vector<float> want(
+            got.begin() + static_cast<std::ptrdiff_t>(a) * ldo,
+            got.begin() + static_cast<std::ptrdiff_t>(b) * ldo);
+        Same((tag + " tokens " + std::to_string(a) + "-" + std::to_string(b))
+                 .c_str(),
+             want, Down(part, static_cast<std::size_t>(m) * ldo), m, ldo, c.m);
+        (void)hipFree(part);
+      }
+      (void)hipFree(full);
+    }
+    (void)hipFree(planes);
+    (void)hipFree(const_cast<float*>(dx));
+    (void)hipFree(const_cast<std::uint16_t*>(dw));
+  }
+}
+
+// The fused launch (GemmBf16WmmaMulti) = one launch per matrix, bit for bit:
+// the engine's five matrices (q, gate, rel, k, v) on three inputs, padded
+// output strides, a ragged token count, every term count.
+void TestWmmaMulti() {
+  constexpr int K = 2304, n = 211;
+  const int rows[5] = {3072, 3072, 384, 1024, 1024};
+  const int input[5] = {0, 0, 0, 1, 2};
+  std::vector<const std::uint16_t*> w;
+  for (const int r : rows)
+    w.push_back(Up(RandomBf16(static_cast<std::size_t>(r) * K, 0.05f)));
+  std::vector<const float*> x;
+  for (int i = 0; i < 3; ++i)
+    x.push_back(Up(RandomF32(static_cast<std::size_t>(n) * K, 1.f)));
+  void* pl[3];
+  for (auto& p : pl)
+    p = Raw(3ull * n * K * 2);
+  for (int nt = 1; nt <= 3; ++nt) {
+    for (int i = 0; i < 3; ++i)
+      fs::SplitBf16(nullptr, x[i], K, n, K, nt, pl[i]);
+    std::vector<float*> one, fused;
+    fs::Bf16WmmaMat m[5];
+    for (int i = 0; i < 5; ++i) {
+      const int ldo = rows[i] + 3;
+      one.push_back(Zeros(static_cast<std::size_t>(n) * ldo));
+      fused.push_back(Zeros(static_cast<std::size_t>(n) * ldo));
+      fs::GemmBf16Wmma(nullptr, w[i], rows[i], K, pl[input[i]], nt, n, one[i],
+                       ldo);
+      m[i] = {w[i], rows[i], pl[input[i]], fused[i], ldo};
+    }
+    fs::GemmBf16WmmaMulti(nullptr, m, 5, K, nt, n);
+    for (int i = 0; i < 5; ++i) {
+      const int ldo = rows[i] + 3;
+      const std::size_t c = static_cast<std::size_t>(n) * ldo;
+      Same(("wmma multi nt" + std::to_string(nt) + " matrix " +
+            std::to_string(i))
+               .c_str(),
+           Down(one[i], c), Down(fused[i], c), n, ldo, rows[i]);
+      (void)hipFree(one[i]);
+      (void)hipFree(fused[i]);
+    }
+  }
+  for (auto* p : w)
+    (void)hipFree(const_cast<std::uint16_t*>(p));
+  for (auto* p : x)
+    (void)hipFree(const_cast<float*>(p));
+  for (void* p : pl)
+    (void)hipFree(p);
+}
+
+double SituHost(double g, double u) {
+  return 4.0 * std::tanh(g / 4.0) * (1.0 / (1.0 + std::exp(-g))) *
+         (25.0 * std::tanh(u / 25.0));
+}
+
+void TestWmmaMoe(bool quick) {
+  constexpr int kE = 8, K = 2304, FF = 1152;  // experts 0-7 of the 128 slots
+  const Mx gu = RandomMx(static_cast<std::size_t>(kE) * 2 * FF, K);
+  const Mx dn = RandomMx(static_cast<std::size_t>(kE) * K, FF);
+  const void* gq = Up(gu.q);
+  const void* ge = Up(gu.e);
+  const void* gb = Up(gu.bf);
+  const void* dq = Up(dn.q);
+  const void* de = Up(dn.e);
+  const void* db = Up(dn.bf);
+  for (const int n : {5, quick ? 40 : 70}) {
+    const int P = 8 * n;
+    std::vector<int> ids(P);
+    std::vector<float> wt(P);
+    std::uniform_real_distribution<float> uw(0.1f, 1.f);
+    for (int t = 0; t < n; ++t) {
+      std::vector<int> e(kE);
+      std::iota(e.begin(), e.end(), 0);
+      std::shuffle(e.begin(), e.end(), g_rng);
+      for (int j = 0; j < 8; ++j) {
+        ids[t * 8 + j] = e[j];
+        wt[t * 8 + j] = uw(g_rng);
+      }
+    }
+    const auto x = RandomF32(static_cast<std::size_t>(n) * K, 1.f);
+    const float* dx = Up(x);
+    const int* dids = Up(ids);
+    const float* dwt = Up(wt);
+    fs::MoeWs ws{};
+    const int max_items = P / 32 + 128 + 8;
+    auto ints = [](std::size_t c) { return static_cast<int*>(Raw(c * 4)); };
+    ws.cnt = ints(128);
+    ws.goff = ints(129);
+    ws.fill = ints(128);
+    ws.nitems = ints(1);
+    ws.item_e = ints(max_items);
+    ws.item_start = ints(max_items);
+    ws.item_n = ints(max_items);
+    ws.postok = ints(P);
+    ws.pair = ints(P);
+    ws.posw = static_cast<float*>(Raw(P * 4));
+    void* hpl = Raw(3ull * n * K * 2);
+    void* apl = Raw(3ull * P * FF * 2);
+    for (int nt = 1; nt <= 3; ++nt) {
+      std::vector<std::vector<float>> outs;
+      for (const auto [tile, mx] :
+           {std::pair{32, false}, std::pair{128, false}, std::pair{32, true},
+            std::pair{128, true}}) {
+        float* ye = Zeros(static_cast<std::size_t>(P) * K);
+        fs::MoeRoute(nullptr, dids, dwt, P, tile, ws);
+        fs::SplitBf16(nullptr, dx, K, n, K, nt, hpl);
+        const int items = (P + tile - 1) / tile + 128;
+        fs::MoeGuBf16Wmma(nullptr, mx ? gq : gb, mx ? ge : nullptr, nullptr,
+                          hpl, n, nt, ws, items, tile, apl, P, 4.f, 25.f);
+        fs::MoeDownBf16Wmma(nullptr, mx ? dq : db, mx ? de : nullptr, nullptr,
+                            apl, P, nt, ws, items, tile, ye);
+        outs.push_back(Down(ye, static_cast<std::size_t>(P) * K));
+        (void)hipFree(ye);
+      }
+      const std::string tag =
+          "wmma moe n" + std::to_string(n) + " nt" + std::to_string(nt);
+      Same((tag + " tile 128 = 32").c_str(), outs[0], outs[1], P, K, K);
+      Same((tag + " mxfp8 = bf16").c_str(), outs[0], outs[2], P, K, K);
+      Same((tag + " mxfp8 tile 128").c_str(), outs[0], outs[3], P, K, K);
+      {
+        // the per-expert scale path: a scale of 1 gives the same bits
+        const float* ones = Up(std::vector<float>(kE, 1.f));
+        float* ye = Zeros(static_cast<std::size_t>(P) * K);
+        fs::MoeRoute(nullptr, dids, dwt, P, 32, ws);
+        fs::SplitBf16(nullptr, dx, K, n, K, nt, hpl);
+        const int items = (P + 31) / 32 + 128;
+        fs::MoeGuBf16Wmma(nullptr, gb, nullptr, ones, hpl, n, nt, ws, items, 32,
+                          apl, P, 4.f, 25.f);
+        fs::MoeDownBf16Wmma(nullptr, db, nullptr, ones, apl, P, nt, ws, items,
+                            32, ye);
+        Same((tag + " unit scale").c_str(), outs[0],
+             Down(ye, static_cast<std::size_t>(P) * K), P, K, K);
+        (void)hipFree(ye);
+        (void)hipFree(const_cast<float*>(ones));
+      }
+      {
+        // tokens [2, n - 1) as their own ubatch (fresh routing, other sorted
+        // positions): each pair row equals the full ubatch's
+        const int a = 2, m = n - 3, Pm = 8 * m;
+        float* ye = Zeros(static_cast<std::size_t>(Pm) * K);
+        fs::MoeRoute(nullptr, dids + 8 * a, dwt + 8 * a, Pm, 32, ws);
+        fs::SplitBf16(nullptr, dx + static_cast<std::size_t>(a) * K, K, m, K,
+                      nt, hpl);
+        const int items = (Pm + 31) / 32 + 128;
+        fs::MoeGuBf16Wmma(nullptr, gb, nullptr, nullptr, hpl, m, nt, ws, items,
+                          32, apl, Pm, 4.f, 25.f);
+        fs::MoeDownBf16Wmma(nullptr, db, nullptr, nullptr, apl, Pm, nt, ws,
+                            items, 32, ye);
+        const std::vector<float> want(
+            outs[0].begin() + static_cast<std::ptrdiff_t>(8 * a) * K,
+            outs[0].begin() + static_cast<std::ptrdiff_t>(8 * (a + m)) * K);
+        Same((tag + " sub-ubatch").c_str(), want,
+             Down(ye, static_cast<std::size_t>(Pm) * K), Pm, K, K);
+        (void)hipFree(ye);
+      }
+      // FP64 reference of a few pairs: w * down(situ(gate, up))
+      int bad = 0;
+      for (int pr = 0; pr < P; pr += P / 6 + 1) {
+        const int t = pr / 8, e = ids[pr];
+        std::vector<double> act(FF);
+        double act_abs = 0;
+        for (int j = 0; j < FF; ++j) {
+          double g = 0, u = 0;
+          for (int i = 0; i < K; ++i) {
+            const double xi = x[static_cast<std::size_t>(t) * K + i];
+            g +=
+                Bf16Value(
+                    gu.bf[(static_cast<std::size_t>(e) * 2 * FF + j) * K + i]) *
+                xi;
+            u += Bf16Value(
+                     gu.bf[(static_cast<std::size_t>(e) * 2 * FF + FF + j) * K +
+                           i]) *
+                 xi;
+          }
+          act[j] = SituHost(g, u);
+          act_abs += std::fabs(act[j]);
+        }
+        for (int r = 0; r < K; r += 97) {
+          double a = 0, s = 0;
+          for (int j = 0; j < FF; ++j) {
+            const double p =
+                Bf16Value(
+                    dn.bf[(static_cast<std::size_t>(e) * K + r) * FF + j]) *
+                act[j];
+            a += p;
+            s += std::fabs(p);
+          }
+          a *= wt[pr];
+          s *= wt[pr];
+          const float g = outs[0][static_cast<std::size_t>(pr) * K + r];
+          // the gate/up inputs and the activations each carry the split's
+          // error (and SITU's slope is below 6): a loose, term-scaled bound
+          const double tol =
+              (std::ldexp(1.0, -8 * nt) * 16 + 1e-5) * (s + 1e-3 * act_abs);
+          if (!(std::fabs(g - a) <= tol) && bad++ < 3)
+            std::fprintf(stderr, "%s: pair %d row %d: %.9g vs %.9g\n",
+                         tag.c_str(), pr, r, g, a);
+        }
+      }
+      if (bad)
+        ++g_failures;
+    }
+    for (void* p :
+         {static_cast<void*>(ws.cnt), static_cast<void*>(ws.goff),
+          static_cast<void*>(ws.fill), static_cast<void*>(ws.nitems),
+          static_cast<void*>(ws.item_e), static_cast<void*>(ws.item_start),
+          static_cast<void*>(ws.item_n), static_cast<void*>(ws.postok),
+          static_cast<void*>(ws.pair), static_cast<void*>(ws.posw), hpl, apl,
+          static_cast<void*>(const_cast<float*>(dx)),
+          static_cast<void*>(const_cast<int*>(dids)),
+          static_cast<void*>(const_cast<float*>(dwt))})
+      (void)hipFree(p);
+  }
+  for (const void* p : {gq, ge, gb, dq, de, db})
+    (void)hipFree(const_cast<void*>(p));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -393,6 +802,10 @@ int main(int argc, char** argv) {
   TestSoftcapAndRowmap();
   TestMoe();
   TestLrLogits();
+  TestMoeMx();
+  TestWmmaDense(quick);
+  TestWmmaMulti();
+  TestWmmaMoe(quick);
   if (g_failures == 0)
     std::puts("inkling2 bf16 test: OK");
   return g_failures == 0 ? 0 : 1;

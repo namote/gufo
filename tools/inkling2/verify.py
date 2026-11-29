@@ -12,7 +12,12 @@
         ``ggml_decode * ffn_*_exps.scale`` with the official formula is checked
         exhaustively over every (nibble, scale byte, expert) combination that
         occurs, and directly on sampled experts;
-      * MXFP8 experts: GGUF BF16 widened to F32 equals the official
+      * MXFP8 experts, native (``MXFP8_E4M3`` values + ``UE8M0`` ``.mx_scale``):
+        value and exponent bytes equal the official ones bit for bit (rows
+        de-interleaved), and the engine's integer E4M3 x 2^(s-127) -> BF16 rule
+        (re-implemented here) equals the official ``e4m3 * 2**(ue8m0-127)`` for
+        every element;
+      * MXFP8 experts, expanded: GGUF BF16 widened to F32 equals the official
         ``e4m3 * 2**(ue8m0-127)`` for every element;
       * every official tensor is used by some GGUF tensor.
 (b) ``unsloth``: compare with unsloth's GGUF tensor by tensor (type, shape,
@@ -55,6 +60,20 @@ KVALUES_FP4 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
 
 def rss() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 / 1024
+
+
+def mx8_to_bf16_bits(q: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """The engine's integer rule (src/models/inkling2/mxfp8.hpp), written again
+    here: E4M3 code q (uint8) times 2^(s - 127) (s uint8, broadcast) as BF16
+    bits, valid for 10 <= s <= 246 and q not NaN."""
+    q = q.astype(np.int64)
+    s = np.broadcast_to(s, q.shape).astype(np.int64)
+    em, sign = q & 0x7F, (q & 0x80) << 8
+    normal = (em << 4) + ((s - 7) << 7)
+    p = (em >= 4).astype(np.int64) + (em >= 2)
+    sub = ((s - 10 + p) << 7) + (em << (7 - p))
+    bits = np.where(em >= 8, normal, np.where(em == 0, 0, sub))
+    return (sign | bits).astype(np.uint16)
 
 
 def ggml_ue4m3_to_fp32(x: np.ndarray) -> np.ndarray:
@@ -120,7 +139,7 @@ class Report:
 # expectation tables: GGUF name -> (official tensor(s), transform)
 
 
-def text_expectations(official: OfficialModel):
+def text_expectations(official: OfficialModel, mx_native: bool = False):
     c = official.config["text_config"]
     P = "model.llm."
     local = set(c["local_layer_ids"])
@@ -168,6 +187,8 @@ def text_expectations(official: OfficialModel):
             exp[o + g + ".weight"] = (src, ("experts", i, w))
             if official.expert_scheme(i) == "nvfp4":
                 exp[o + g + ".scale"] = ((src + "_amax", src + "_outer_scale_denominator"), "factor")
+            elif mx_native:
+                exp[o + g + ".mx_scale"] = (src + "_scale", ("mxscale", i, w))
     return exp
 
 
@@ -309,7 +330,8 @@ def compare_plain(rep, g, gname, official, src, how):
 
 def verify_official_text(rep, g, official, sample_experts: int):
     st = official.main
-    exp = text_expectations(official)
+    mx_native = any(n.endswith(".mx_scale") for n in g.tensors)
+    exp = text_expectations(official, mx_native)
     c = official.config["text_config"]
     H, inter, n_exp = c["hidden_size"], c["intermediate_size"], c["n_routed_experts"]
     names = set(g.tensors)
@@ -333,6 +355,8 @@ def verify_official_text(rep, g, official, sample_experts: int):
             rep.check(np.array_equal(got.view(np.uint32), want.view(np.uint32)),
                       f"{gname}: F32 bits == fl32(amax / {den[0]}) (min {got.min():.6g} max {got.max():.6g})")
             continue
+        if isinstance(how, tuple) and how[0] == "mxscale":
+            continue  # checked with its value tensor below
         if isinstance(how, tuple) and how[0] == "msgq":
             j = how[1]
             q, kv = st.float32(src[0]), st.float32(src[1])
@@ -399,6 +423,51 @@ def verify_official_text(rep, g, official, sample_experts: int):
                 rep.check(same and np.array_equal(gfac.view(np.uint32), factor.view(np.uint32)),
                           f"{gname}: (kvalues_fp4[n] * ue4m3(s)) * scale[e] == (e2m1[n] * e4m3(s)) * fl32(amax[e]/den) "
                           f"for all {gg.size} occurring (n, s, e) combinations")
+            elif mx_native:
+                sname = gname.replace(".weight", ".mx_scale")
+                ts = g.tensors.get(sname)
+                if t.type_name != "MXFP8_E4M3" or t.ne != (cols, rows, n_exp) or ts is None \
+                        or ts.type_name != "UE8M0" or ts.ne != (cols // 32, rows, n_exp):
+                    rep.bad(f"{gname}: expected MXFP8_E4M3 {(cols, rows, n_exp)} + UE8M0 {sname} "
+                            f"{(cols // 32, rows, n_exp)}, got {t.type_name} {t.ne} / "
+                            f"{ts.type_name if ts else None} {ts.ne if ts else None}")
+                    continue
+                ok = True
+                smin, smax, nsub = 255, 0, 0
+                for e in range(n_exp):
+                    q = st.raw_rows(src, e)
+                    sc = st.raw_rows(src + "_scale", e)
+                    if w == "w13":
+                        q = np.concatenate([q[0::2], q[1::2]])
+                        sc = np.concatenate([sc[0::2], sc[1::2]])
+                    mq = g.slab(gname, e).reshape(rows, cols)
+                    ms = g.slab(sname, e).reshape(rows, cols // 32)
+                    if not (np.array_equal(mq, q.view(np.uint8)) and np.array_equal(ms, sc.view(np.uint8))):
+                        ok = False
+                        rep.bad(f"{gname}: expert {e}: E4M3 / UE8M0 bytes differ from official")
+                        break
+                    smin, smax = min(smin, int(ms.min())), max(smax, int(ms.max()))
+                    if smin < 10 or smax > 246 or np.any((mq & 0x7F) == 0x7F):
+                        ok = False
+                        rep.bad(f"{gname}: expert {e}: exponent {smin}..{smax} outside 10..246 or an E4M3 NaN")
+                        break
+                    nsub += int((((mq & 0x78) == 0) & ((mq & 7) != 0)).sum())
+                    offi = official.dequant_expert(layer, w, e)
+                    if w == "w13":
+                        offi = np.concatenate([offi[0::2], offi[1::2]])
+                    mine = bf16_bits_to_f32(mx8_to_bf16_bits(mq.reshape(rows, cols // 32, 32),
+                                                             ms[..., None]).reshape(rows, cols))
+                    if not np.array_equal(mine.view(np.uint32), offi.view(np.uint32)):
+                        ok = False
+                        rep.bad(f"{gname}: expert {e}: engine MXFP8 rule != official dequant "
+                                f"({int((mine != offi).sum())} elements)")
+                        break
+                rep.info(f"{gname}: UE8M0 {smin}..{smax}; E4M3 subnormal values {nsub}")
+                if ok:
+                    used.update([src + "_scale"])
+                    rep.ok(f"{gname} + {sname}: E4M3 values and UE8M0 exponents bit-identical to official "
+                           f"{src} (all {n_exp} experts); the engine's BF16 rule == official "
+                           f"e4m3 * 2^(ue8m0-127) for every element")
             else:
                 if t.type_name != "BF16" or t.ne != (cols, rows, n_exp):
                     rep.bad(f"{gname}: expected BF16 {(cols, rows, n_exp)}, got {t.type_name} {t.ne}")
@@ -568,8 +637,9 @@ def verify_unsloth(rep, ours, uns, official, what):
                 note(f"KV {k} differs {desc}: ours {repr(va)[:80]} unsloth {repr(vb)[:80]}"
                      + (" (allowed)" if k in allowed else ""))
     on, un = set(ours.tensors), set(uns.tensors)
-    rep.check(on == un, f"same tensor names ({len(on)} ours, {len(un)} unsloth; only ours {sorted(on - un)[:5]}, "
-                        f"only unsloth {sorted(un - on)[:5]})")
+    mx_only = {n for n in on - un if n.endswith(".mx_scale")}  # native MXFP8 exponents
+    rep.check(on - mx_only == un, f"same tensor names ({len(on)} ours, {len(un)} unsloth; only ours "
+                                  f"{sorted(on - un)[:5]}, only unsloth {sorted(un - on)[:5]})")
     groups: dict[str, list[str]] = {}
     for name in ours.order:
         if name not in uns.tensors:
@@ -595,6 +665,19 @@ def verify_unsloth(rep, ours, uns, official, what):
                     detail = f"max|diff| {d.max():.4g} at {int(d.argmax())}, {int((x != y).sum())} elements"
                 rep.info(f"DIFF {name} ({a.type_name}): {detail}")
                 groups.setdefault(f"differs {a.type_name}", []).append(name)
+        elif a.type_name == "MXFP8_E4M3" and b.type_name == "BF16":
+            # native MXFP8 vs unsloth's exact BF16 expansion: decode and compare
+            sname = name.replace(".weight", ".mx_scale")
+            n_exp = a.ne[2]
+            same = True
+            for e in range(n_exp):
+                q = ours.slab(name, e).reshape(a.ne[1], a.ne[0] // 32, 32)
+                sc = ours.slab(sname, e).reshape(a.ne[1], a.ne[0] // 32, 1)
+                if not np.array_equal(mx8_to_bf16_bits(q, sc).reshape(-1), uns.slab(name, e).view(np.uint16)):
+                    same = False
+                    break
+            groups.setdefault("MXFP8_E4M3 decodes to unsloth's BF16" if same else "MXFP8_E4M3 differs", []).append(name)
+            rep.check(same, f"{name}: MXFP8 E4M3 x 2^(mx_scale-127) == unsloth BF16 bit for bit, all {n_exp} experts")
         else:
             groups.setdefault(f"type ours {a.type_name} vs unsloth {b.type_name}", []).append(name)
             if not (what == "dspark" and b.type_name == "Q8_0" and a.type_name == "BF16"):

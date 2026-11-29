@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
   std::size_t chunk_prompt = 1853;  // over 1K keys, under one ubatch
   bool chunks_only = false;
   std::string dspark;  // drafter GGUF: its context is checkpointed too
+  bool dspark_stored = false;
   i2::KvType kv = i2::KvType::kFp16;
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
@@ -272,6 +273,8 @@ int main(int argc, char** argv) {
       chunks_only = true;
     else if (k == "--dspark")
       dspark = next();
+    else if (k == "--dspark-as-stored")  // a BF16 drafter's BF16 kernels
+      dspark_stored = true;
     else if (k == "--kv-cache-type") {
       const auto parsed = i2::ParseKvType(next());
       if (!parsed) {
@@ -315,7 +318,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto V = engine->config().n_vocab_text;
-  if (!dspark.empty() && !engine->AttachDrafter(dspark, &err)) {
+  if (!dspark.empty() &&
+      !engine->AttachDrafter(
+          dspark, &err,
+          dspark_stored ? gufo::models::inkling2::DraftPrecision::kAsStored
+                        : gufo::models::inkling2::DraftPrecision::kQ8_0)) {
     std::fprintf(stderr, "drafter: %s\n", err.c_str());
     return 1;
   }

@@ -78,6 +78,10 @@ struct LayerWeights {
   /// the NVFP4 tensors of the Unsloth files, absent otherwise.
   TensorRef ffn_gate_up_scale;
   TensorRef ffn_down_scale;
+  /// UE8M0 exponents of MXFP8 experts (`kMxfp8E4m3` values), one byte per 32
+  /// values of a row: ne (cols / 32, rows, 128). Present only beside them.
+  TensorRef ffn_gate_up_mx;
+  TensorRef ffn_down_mx;
 
   // Loop (core layers 6..17).
   std::array<LoopController, kStreams> loop;

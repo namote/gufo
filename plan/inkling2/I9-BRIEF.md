@@ -51,6 +51,42 @@ Q4 stores the same parts as Q8_0 (4.33 and 1.67 GB). The layer 0–19 NVFP4 expe
 - Quantize our BF16 drafter to Q8_0 at load, with upstream's rule if upstream has one. This changes only proposals: verification stays exact.
 - Make it the default only if the GPU pass confirms it.
 
+### D. Batched decode and verify at C4/C8 (added 2026-11-29 on the user's request)
+
+I8: server C1 is 38–50 tok/s per request, C4 19–29 per request. One verify step of 8 rows costs 67.4 ms against 30.3 ms for one decode row (2.2×), so multiple rows are far from the "weights read once" ideal. At C4/C8 the kernels matter, not only the bandwidth.
+
+- **Profile first, in the GPU window.** Use `tools/prof/prof.py`, or per-kernel timings of `DecodeBatch`/`VerifyBatch` at 1, 2, 4 and 8 rows, 4k context. Split the time between:
+  - dense/attention GEMV;
+  - expert GEMV (the union of routed experts grows with rows);
+  - attention over K/V;
+  - head;
+  - launch gaps.
+- Then optimize the largest parts. Candidates:
+  - group rows by expert so each routed expert's weights are read once for all rows that use it;
+  - reuse one weight load for all rows in the dense/head GEMVs (check the current kernels already do it);
+  - overlap and fuse to cut launch gaps;
+  - size-specialized kernels for 2/4/8 rows.
+- Keep the exact contracts (a batched row equals the lone decode bit for bit; verify equals decode). The F32 FMA order per row can stay the same while weights are shared across rows.
+- If a big gain needs breaking bit-exactness across batch widths, do not do it. Write it under "Decision needed" with the measured gain.
+- Report C1/C4/C8 per-request decode tok/s and the verify step cost at R = 2/4/8, before and after.
+
+This item comes after A–C, or in parallel with B if the files do not collide. A first GPU profile may run in a short early window: profiling only, no timing claims, production restored on exit.
+
+### Goal raised: optimize to the limit (user, 2026-11-29: "한계까지 해줘 최적화")
+
+Do not stop after one pass. Work in rounds:
+1. Profile.
+2. Optimize the largest remaining part.
+3. Have it reviewed.
+4. Run a GPU window (correctness, then speed).
+
+Repeat until every phase is within about 10 % of its measured hardware ceiling, or no idea is left. The phases are prefill, C1 decode, C4/C8 decode and verify, and DSpark propose.
+- Measure the ceilings with `tools/bench/gfx1151_peak.hip` (bandwidth, WMMA and VALU). Write a roofline per phase in `I9-DESIGN.md`: bytes and FLOPs per token, the ceiling, the achieved number and the gap.
+- Record every round's numbers in KNOWHOW.
+- Bit-exact contracts and the official numerics stay the default. Any option that needs to break them, or to change weights, goes under "Decision needed" with its measured gain and quality. Do not adopt it yourself.
+- Each window must still auto-restore production on exit. Production may stay stopped between rounds only inside one script run, never left down when you finish.
+- Report after each round's window with a short before/after table, then continue. Stop only when the limit is reached or a decision blocks all remaining work.
+
 ## Workflow
 
 - Per item:

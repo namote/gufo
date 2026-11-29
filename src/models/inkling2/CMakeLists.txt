@@ -51,6 +51,7 @@ if (ENGINE_ENABLE_HIP)
     hip/kernels.hip
     hip/fast.hip
     hip/fast_bf16.hip
+    hip/prefill_bf16.hip
     hip/dspark.hip
     hip/kvarn.hip
     vision/vision_encoder.hip

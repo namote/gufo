@@ -27,7 +27,21 @@ static_assert(kNvfp4BlockBytes == 36);
              : 0;
 }
 
+/// Gufo-only types of the native MXFP8 experts (layers 20-23 of the official
+/// checkpoint, tools/inkling2/convert.py --mxfp8 native): `kMxfp8E4m3` holds
+/// one E4M3 code per value (`ffn_*_exps.weight`), `kUe8m0` one exponent byte
+/// per 32 values of a row (`ffn_*_exps.mx_scale`); a value is e4m3 x
+/// 2^(exponent - 127) (mxfp8.hpp). Both are 1 byte per element and unsized
+/// for core, like NVFP4.
+inline constexpr GgmlType kMxfp8E4m3 = static_cast<GgmlType>(1000);
+inline constexpr GgmlType kUe8m0 = static_cast<GgmlType>(1001);
+inline constexpr std::uint64_t kMxfp8Block = 32;
+
 [[nodiscard]] constexpr std::string_view TypeName(GgmlType type) {
+  if (type == kMxfp8E4m3)
+    return "MXFP8_E4M3";
+  if (type == kUe8m0)
+    return "UE8M0";
   return type == kNvfp4 ? "NVFP4" : core::ToString(type);
 }
 
@@ -46,7 +60,7 @@ static_assert(kNvfp4BlockBytes == 36);
     case GgmlType::kIQ4_XS:
       return true;
     default:
-      return type == kNvfp4;
+      return type == kNvfp4 || type == kMxfp8E4m3;
   }
 }
 

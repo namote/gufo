@@ -16,9 +16,10 @@ using Dims = std::vector<std::uint64_t>;
 
 /// What a tensor may be stored as.
 enum class Kind {
-  kF32,     // small tensors: always F32 in every artifact
-  kMatrix,  // any supported type except NVFP4
-  kExpert,  // any supported type, NVFP4 included
+  kF32,      // small tensors: always F32 in every artifact
+  kMatrix,   // any supported type except NVFP4
+  kExpert,   // any supported type, NVFP4 and MXFP8 included
+  kMxScale,  // UE8M0 exponents of an MXFP8 expert tensor
 };
 
 /// Which physical layers carry a tensor.
@@ -103,6 +104,11 @@ const Field kScaleFields[] = {
      Where::kAll, SHAPE(c.n_expert)},
     {"ffn_down_exps.scale", &LayerWeights::ffn_down_scale, Kind::kF32,
      Where::kAll, SHAPE(c.n_expert)},
+    // One UE8M0 exponent per 32 values of a row, beside MXFP8 experts.
+    {"ffn_gate_up_exps.mx_scale", &LayerWeights::ffn_gate_up_mx, Kind::kMxScale,
+     Where::kAll, SHAPE(c.n_embd / kMxfp8Block, 2 * c.n_ff_expert, c.n_expert)},
+    {"ffn_down_exps.mx_scale", &LayerWeights::ffn_down_mx, Kind::kMxScale,
+     Where::kAll, SHAPE(c.n_ff_expert / kMxfp8Block, c.n_embd, c.n_expert)},
 };
 #undef SHAPE
 
@@ -145,13 +151,18 @@ public:
       return optional || Fail("missing tensor " + name);
     }
     const auto type = info->type;
-    if (kind == Kind::kF32 ? (type != GgmlType::kF32 && type != GgmlType::kBF16)
-                           : !IsSupportedType(type) ||
-                                 (kind == Kind::kMatrix && type == kNvfp4)) {
+    const bool allowed =
+        kind == Kind::kF32 ? type == GgmlType::kF32 || type == GgmlType::kBF16
+        : kind == Kind::kMxScale ? type == kUe8m0
+        : kind == Kind::kMatrix
+            ? IsSupportedType(type) && type != kNvfp4 && type != kMxfp8E4m3
+            : IsSupportedType(type);
+    if (!allowed) {
       return Fail(
           name + " is " + TypeLabel(type) + ", " +
-          (kind == Kind::kF32
-               ? std::string("expected F32")
+          (kind == Kind::kF32 ? std::string("expected F32")
+           : kind == Kind::kMxScale
+               ? std::string("expected UE8M0")
                : "not an allowed " +
                      std::string(kind == Kind::kExpert ? "expert" : "weight") +
                      " type"));
@@ -166,9 +177,13 @@ public:
     out.n_dims = static_cast<std::uint32_t>(ne.size());
     std::ranges::copy(ne, out.ne.begin());
     if (!info->sized) {
-      // Core could not size it; the extension sizes NVFP4 and nothing else.
-      const auto bytes = Nvfp4Bytes(info->ElementCount());
-      if (type != kNvfp4 || bytes == 0 || bytes > info->size_bytes) {
+      // Core could not size it; the extension sizes NVFP4 and the MXFP8
+      // value / exponent bytes (one per element) and nothing else.
+      const auto bytes = type == kNvfp4 ? Nvfp4Bytes(info->ElementCount())
+                         : type == kMxfp8E4m3 || type == kUe8m0
+                             ? info->ElementCount()
+                             : 0;
+      if (bytes == 0 || bytes > info->size_bytes) {
         return Fail(name + " (" + TypeLabel(type) + ") cannot be sized");
       }
       out.size_bytes = static_cast<std::size_t>(bytes);
@@ -264,10 +279,26 @@ bool BindLayer(Binder& b, const Inkling2Config& c, std::uint32_t il,
   }
   const TensorRef* experts[] = {&layer.ffn_gate_up_exps, &layer.ffn_down_exps};
   for (std::size_t i = 0; i < 2; ++i) {
+    // NVFP4 needs its per-expert F32 scale (optional for other types), MXFP8
+    // its exponents (a stray exponent tensor stays unclaimed and fails).
+    const bool nvfp4 = experts[i]->type == kNvfp4;
+    const bool mxfp8 = experts[i]->type == kMxfp8E4m3;
+    // Only the BF16-tier kernels (widths 2304 / 1152) read MXFP8.
+    if (mxfp8 && (c.n_embd != 2304 || c.n_ff_expert != 1152))
+      return b.Fail(Blk(il, "ffn experts") +
+                    ": MXFP8 experts need widths 2304 / 1152");
+    // The MXFP8 kernels take gate/up and down together.
+    if ((experts[0]->type == kMxfp8E4m3) != (experts[1]->type == kMxfp8E4m3))
+      return b.Fail(Blk(il, "ffn experts") +
+                    ": MXFP8 gate/up and down must both be MXFP8");
     const auto& f = kScaleFields[i];
-    const bool needed = experts[i]->type == kNvfp4;
     if (!b.Take(layer.*f.member, Blk(il, f.suffix), f.kind, f.shape(c, false),
-                !needed)) {
+                !nvfp4)) {
+      return false;
+    }
+    const auto& m = kScaleFields[2 + i];
+    if (mxfp8 && !b.Take(layer.*m.member, Blk(il, m.suffix), m.kind,
+                         m.shape(c, false))) {
       return false;
     }
   }

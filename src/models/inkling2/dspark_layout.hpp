@@ -55,6 +55,17 @@ using DraftTensorLookup =
 [[nodiscard]] std::optional<DraftMatrixType> ClassifyDraftMatrices(
     const core::GgufReader& reader, std::string* why);
 
+/// Bytes of `n` values (n % 32 == 0) as Q8_0 blocks (2-byte scale + 32 int8).
+[[nodiscard]] constexpr std::uint64_t Q8_0Bytes(std::uint64_t n) {
+  return n / 32 * 34;
+}
+/// `n` BF16 values (n % 32 == 0) to ggml Q8_0 blocks, by llama.cpp's
+/// reference rule (quantize_row_q8_0_ref, which llama-quantize applies): per
+/// block d = amax / 127, id = d ? 1 / d : 0, q = roundf(x * id) (half away
+/// from zero), and d stored as FP16 rounded to nearest even.
+void QuantizeBf16ToQ8_0(const std::uint16_t* src, std::uint64_t n,
+                        std::uint8_t* dst);
+
 /// Whether the drafter can borrow a target token embedding and LM head of
 /// these types (each Q8_0 or BF16).
 [[nodiscard]] bool DraftTargetSupported(core::GgmlType token_embd,

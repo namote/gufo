@@ -26,6 +26,10 @@ GGML_TYPES = {
     8: ("Q8_0", 32, 34),
     30: ("BF16", 1, 2),
     40: ("NVFP4", 64, 36),
+    # Gufo-only (fork) types for native MXFP8 experts: one E4M3 byte per value,
+    # and one UE8M0 exponent byte per 32 values in a separate tensor.
+    1000: ("MXFP8_E4M3", 1, 1),
+    1001: ("UE8M0", 1, 1),
 }
 TYPE_ID = {v[0]: k for k, v in GGML_TYPES.items()}
 

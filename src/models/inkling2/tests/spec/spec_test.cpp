@@ -51,6 +51,7 @@ std::int32_t Argmax(std::span<const float> l) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  bool dspark_stored = false;
   std::string model, dspark, ids_in;
   int prompt = 600, tokens = 48;
   double min_acceptance = 0.2;  // 26% on the built-in prompt (UD-Q4_K_XL)
@@ -61,6 +62,8 @@ int main(int argc, char** argv) {
       model = next();
     else if (k == "--dspark")
       dspark = next();
+    else if (k == "--dspark-as-stored")  // a BF16 drafter's BF16 kernels
+      dspark_stored = true;
     else if (k == "--ids")
       ids_in = next();
     else if (k == "--prompt")
@@ -104,7 +107,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;
   }
-  if (!dspark.empty() && !engine->AttachDrafter(dspark, &err)) {
+  if (!dspark.empty() &&
+      !engine->AttachDrafter(
+          dspark, &err,
+          dspark_stored ? gufo::models::inkling2::DraftPrecision::kAsStored
+                        : gufo::models::inkling2::DraftPrecision::kQ8_0)) {
     std::fprintf(stderr, "dspark: %s\n", err.c_str());
     return 1;
   }

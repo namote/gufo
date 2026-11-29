@@ -26,6 +26,8 @@
 #include <string>
 #include <vector>
 
+#include "src/models/inkling2/draft_precision.hpp"
+
 // The HIP stream type, declared as hip_runtime.h does (this header is also
 // read by host-only code).
 typedef struct ihipStream_t* hipStream_t;
@@ -62,9 +64,11 @@ public:
   /// Feature row of one token: [4][2304] floats.
   static constexpr std::size_t kFeatureFloats = 4 * 2304;
 
-  [[nodiscard]] static std::unique_ptr<Drafter> Open(const std::string& path,
-                                                     const Target& target,
-                                                     std::string* error);
+  /// `precision`: a BF16 drafter's layer matrices as stored or quantized to
+  /// Q8_0 at load (draft_precision.hpp).
+  [[nodiscard]] static std::unique_ptr<Drafter> Open(
+      const std::string& path, const Target& target, std::string* error,
+      DraftPrecision precision = DraftPrecision::kQ8_0);
   ~Drafter();
   Drafter(const Drafter&) = delete;
   Drafter& operator=(const Drafter&) = delete;

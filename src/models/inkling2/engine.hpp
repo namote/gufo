@@ -382,7 +382,9 @@ public:
   /// Propose can run at the session position; Propose writes up to `n`
   /// greedy proposals that follow `anchor` (the token at the session
   /// position).
-  [[nodiscard]] bool AttachDrafter(const std::string& path, std::string* error);
+  [[nodiscard]] bool AttachDrafter(
+      const std::string& path, std::string* error,
+      DraftPrecision precision = DraftPrecision::kQ8_0);
   [[nodiscard]] bool has_drafter() const;
   [[nodiscard]] bool DraftReady(const Session& s) const;
   int Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,

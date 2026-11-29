@@ -9,6 +9,9 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 #include "src/core/hip/host_allocations.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
@@ -138,9 +141,49 @@ struct Drafter::Impl {
   const void* Q8(std::string_view n, std::uint64_t e, std::size_t* tot) {
     return Upload(Need(n, GgmlType::kQ8_0, e), tot);
   }
+  /// A BF16 drafter quantized to Q8_0 at load (DraftPrecision::kQ8_0).
+  bool q8_at_load = false;
   /// A layer matrix in the drafter's matrix type.
   const void* Mat(std::string_view n, std::uint64_t e, std::size_t* tot) {
-    return Upload(Need(n, bf16 ? GgmlType::kBF16 : GgmlType::kQ8_0, e), tot);
+    if (!q8_at_load)
+      return Upload(Need(n, bf16 ? GgmlType::kBF16 : GgmlType::kQ8_0, e), tot);
+    // llama.cpp's Q8_0 rule on the BF16 values (QuantizeBf16ToQ8_0; the
+    // same bytes as Unsloth's Q8_0 drafter), in parallel slices of blocks.
+    // (This reads the BF16 matrices through the mapping, about 0.5 GB of
+    // page cache that the streamed upload of the other tensors avoids.)
+    const auto& t = Need(n, GgmlType::kBF16, e);
+    if (e % 32)
+      throw std::runtime_error("drafter matrix not whole Q8_0 blocks");
+    const auto* src = static_cast<const std::uint16_t*>(t.data);
+    std::vector<std::uint8_t> q(Q8_0Bytes(e));
+    const std::uint64_t blocks = e / 32;
+    const unsigned nt =
+        std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    std::vector<std::thread> pool;
+    pool.reserve(nt);
+    unsigned started = 0;
+    try {
+      for (; started < nt; ++started) {
+        const std::uint64_t b0 = blocks * started / nt,
+                            b1 = blocks * (started + 1) / nt;
+        pool.emplace_back([=, &q] {
+          QuantizeBf16ToQ8_0(src + b0 * 32, (b1 - b0) * 32, q.data() + b0 * 34);
+        });
+      }
+    } catch (const std::system_error&) {
+      // no more threads: this one quantizes the slices not started
+    }
+    for (unsigned i = started; i < nt; ++i) {
+      const std::uint64_t b0 = blocks * i / nt, b1 = blocks * (i + 1) / nt;
+      QuantizeBf16ToQ8_0(src + b0 * 32, (b1 - b0) * 32, q.data() + b0 * 34);
+    }
+    for (auto& th : pool)
+      th.join();
+    void* p = Alloc<char>(q.size());
+    Check(hipMemcpy(p, q.data(), q.size(), hipMemcpyHostToDevice),
+          "weight upload");
+    *tot += q.size();
+    return p;
   }
   /// y_i = W_i x for the BF16 layer matrices (rows of k values), `rows`
   /// tokens of x (token stride ldx); y_i token stride = its row count.
@@ -178,8 +221,8 @@ struct Drafter::Impl {
 };
 
 std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
-                                       const Target& target,
-                                       std::string* error) {
+                                       const Target& target, std::string* error,
+                                       DraftPrecision precision) {
   std::unique_ptr<Drafter> d(new Drafter());
   try {
     auto impl = std::make_unique<Impl>();
@@ -232,7 +275,9 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
       const auto type = ClassifyDraftMatrices(r, &why);
       if (!type)
         throw std::runtime_error(why);
-      I.bf16 = *type == DraftMatrixType::kBF16;
+      I.q8_at_load =
+          *type == DraftMatrixType::kBF16 && precision == DraftPrecision::kQ8_0;
+      I.bf16 = *type == DraftMatrixType::kBF16 && !I.q8_at_load;
       I.head_bf16 =
           static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
     }

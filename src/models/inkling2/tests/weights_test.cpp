@@ -3,11 +3,16 @@
 // With --equal all files must hold byte-identical tensors under the
 // layout-independent names (the two Unsloth layouts of one quant do). With no
 // file the test skips, so it passes where no model is installed.
+//   inkling2_weights_test --draft-q8 BF16_DRAFTER.gguf Q8_0_DRAFTER.gguf
+// quantizes the BF16 drafter's 27 layer matrices by the load-time rule
+// (QuantizeBf16ToQ8_0) and compares them with the Q8_0 drafter's bytes.
 
 #include "src/models/inkling2/weights.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/gguf_reader.hpp>
 #include <map>
@@ -16,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/tensor_ref.hpp"
 
 namespace {
@@ -92,6 +98,8 @@ void CheckSizing(const Loaded& f) {
       ++nvfp4_tensors;
       CHECK(t.size_bytes == Nvfp4Bytes(t.Elements()), "%s", name.c_str());
     }
+    if (t.type == kMxfp8E4m3 || t.type == kUe8m0)
+      CHECK(t.size_bytes == t.Elements(), "%s", name.c_str());
     if (const auto* info = f.reader->FindTensor(name)) {
       CHECK(info->size_bytes >= t.size_bytes &&
                 info->size_bytes - t.size_bytes < 32,
@@ -136,9 +144,69 @@ void CheckEqual(const Loaded& a, const Loaded& b) {
               a.path.c_str(), b.path.c_str());
 }
 
+/// The load-time Q8_0 rule on a BF16 drafter against a Q8_0 drafter.
+int DraftQ8(const char* bf16_path, const char* q8_path) {
+  std::string error;
+  const auto a = gufo::core::GgufReader::OpenFile(bf16_path, &error);
+  const auto b =
+      a ? gufo::core::GgufReader::OpenFile(q8_path, &error) : nullptr;
+  if (!a || !b) {
+    std::fprintf(stderr, "cannot open: %s\n", error.c_str());
+    return 1;
+  }
+  std::uint64_t blocks = 0, diff_blocks = 0, diff_scales = 0, max_q = 0;
+  for (int l = 0; l < kDraftLayers; ++l) {
+    for (const auto& m : kDraftMatrices) {
+      const std::string name =
+          "blk." + std::to_string(l) + "." + std::string(m.suffix);
+      const auto* ta = a->FindTensor(name);
+      const auto* tb = b->FindTensor(name);
+      CHECK(ta && tb && ta->type == GgmlType::kBF16 &&
+                tb->type == GgmlType::kQ8_0 &&
+                ta->ElementCount() == m.elements &&
+                tb->size_bytes >= Q8_0Bytes(m.elements),
+            "%s", name.c_str());
+      if (!ta || !tb || tb->type != GgmlType::kQ8_0)
+        continue;
+      std::vector<std::uint8_t> q(Q8_0Bytes(m.elements));
+      QuantizeBf16ToQ8_0(static_cast<const std::uint16_t*>(ta->data),
+                         m.elements, q.data());
+      const auto* ref = static_cast<const std::uint8_t*>(tb->data);
+      std::uint64_t nd = 0;
+      for (std::uint64_t k = 0; k < m.elements / 32; ++k) {
+        const std::uint8_t* x = q.data() + k * 34;
+        const std::uint8_t* y = ref + k * 34;
+        if (std::memcmp(x, y, 34) != 0) {
+          ++nd;
+          diff_scales += std::memcmp(x, y, 2) != 0;
+          for (int j = 2; j < 34; ++j)
+            max_q = std::max<std::uint64_t>(
+                max_q, static_cast<std::uint64_t>(std::abs(
+                           static_cast<int>(static_cast<std::int8_t>(x[j])) -
+                           static_cast<std::int8_t>(y[j]))));
+        }
+      }
+      blocks += m.elements / 32;
+      diff_blocks += nd;
+    }
+  }
+  std::printf(
+      "draft q8: %llu blocks, %llu differ (%llu scales), max code diff %llu\n",
+      static_cast<unsigned long long>(blocks),
+      static_cast<unsigned long long>(diff_blocks),
+      static_cast<unsigned long long>(diff_scales),
+      static_cast<unsigned long long>(max_q));
+  CHECK(diff_blocks == 0, "the load-time Q8_0 differs from %s", q8_path);
+  std::puts(g_failures == 0 ? "inkling2 weights test: OK"
+                            : "inkling2 weights test: FAILED");
+  return g_failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 4 && std::string(argv[1]) == "--draft-q8")
+    return DraftQ8(argv[2], argv[3]);
   bool equal = false;
   std::vector<Loaded> files;
   for (int i = 1; i < argc; ++i) {

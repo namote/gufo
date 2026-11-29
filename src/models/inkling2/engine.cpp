@@ -28,6 +28,7 @@
 #include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 #include "src/models/inkling2/hip/kvarn.hpp"
+#include "src/models/inkling2/hip/prefill_bf16.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -307,7 +308,8 @@ struct Engine::Impl {
     bool bproj = false;     // q, gate, rel, k, v BF16 (GemvBf16)
     bool btiny = false;     // with bproj: sink / conv taps BF16, same launch
     bool boproj = false;    // attn_output BF16
-    bool bmoe = false;      // experts BF16 (MoeGemvBf16)
+    bool bmoe = false;      // experts BF16 or MXFP8 (MoeGemvBf16)
+    bool bmx = false;       // with bmoe: MXFP8 (E4M3 + UE8M0 exponents)
     void* bt = nullptr;     // f16 [1024][16] relative bias table
     bool tiny_pad = false;  // F32 copies (padded to 64 rows) of sink / conv
                             // projections exist
@@ -325,6 +327,14 @@ struct Engine::Impl {
   int *dn_nitems, *dn_ie, *dn_is, *dn_in;
   std::vector<int> dn_host;  // kept alive for the async copy
   int moe_max_items = 0;
+  // BF16 WMMA prefill (prefill_bf16.hpp): terms of the activation split, the
+  // split planes of the running GEMM input ([terms][U][<= 3072] BF16) and the
+  // expert activations ([terms][U * 8][1152]); null without BF16 layers.
+  static constexpr int pf_terms = 2;  // user decision 2026-11-29 (I9-DESIGN.md)
+  void* p_bpl = nullptr;
+  void* p_bpl_k = nullptr;  // the k and v inputs' planes (global visits)
+  void* p_bpl_v = nullptr;
+  void* p_apl = nullptr;
   // F16 copies of the F32 loop-controller and router weights for the decode
   // GEMVs (half the bytes; INKLING2_CTL_F32=1 keeps F32). Prefill keeps using
   // the F32 originals.
@@ -725,7 +735,8 @@ struct Engine::Impl {
     const int ty = static_cast<int>(t.type);
     return ty == kk::kTF32 || ty == kk::kTF16 || ty == kk::kTBF16;
   }
-  static_assert(fs::kPlanMoeQ8 == fs::kFmtQ8 &&
+  static_assert(fs::kPlanMxfp8 == static_cast<int>(kMxfp8E4m3) &&
+                fs::kPlanMoeQ8 == fs::kFmtQ8 &&
                 fs::kPlanMoeNvfp4 == fs::kFmtNvfp4 &&
                 fs::kPlanQ8_0 == kk::kTQ8_0 && fs::kPlanBF16 == kk::kTBF16 &&
                 fs::kPlanNvfp4 == kk::kTNVFP4 && fs::kPlanF32 == kk::kTF32 &&
@@ -923,10 +934,37 @@ struct Engine::Impl {
       f.btiny = lp.btiny;
       f.boproj = lp.boproj;
       f.bmoe = lp.bmoe;
+      f.bmx = lp.bmx;
       // relative bias table: F32 [1024][16] -> f16 on device
       f.bt = AllocDevice(1024 * 16 * 2, "bias table");
       scratch_allocs.push_back(f.bt);
       fs::CvtF16(s, DF(L.attn_rel_bias), f.bt, 1024 * 16);
+    }
+    {
+      // The MXFP8 kernels are exact only for non-NaN codes and exponents in
+      // mxfp8.hpp's range (the converter guarantees both; another writer
+      // might not).
+      unsigned* d_bad = reinterpret_cast<unsigned*>(NewInts(1));
+      Check(hipMemsetAsync(d_bad, 0, 4, s), "mxfp8 check");
+      for (std::uint32_t il = 0; il < 24; ++il) {
+        if (!lf[il].bmx)
+          continue;
+        const LayerWeights& L = w->layers[il];
+        fs::CheckMx8(s, D(L.ffn_gate_up_exps), L.ffn_gate_up_exps.size_bytes,
+                     D(L.ffn_gate_up_mx), L.ffn_gate_up_mx.size_bytes, d_bad);
+        fs::CheckMx8(s, D(L.ffn_down_exps), L.ffn_down_exps.size_bytes,
+                     D(L.ffn_down_mx), L.ffn_down_mx.size_bytes, d_bad);
+      }
+      unsigned bad = 0;
+      Check(hipMemcpyAsync(&bad, d_bad, 4, hipMemcpyDeviceToHost, s),
+            "mxfp8 check");
+      Check(hipStreamSynchronize(s), "mxfp8 check");
+      if (bad)
+        throw std::runtime_error(
+            std::string("inkling2: MXFP8 experts with ") +
+            ((bad & 1u) ? "NaN codes" : "") +
+            ((bad & 3u) == 3u ? " and " : "") +
+            ((bad & 2u) ? "exponents outside 10..246" : ""));
     }
     for (std::uint32_t il = 0; il < 24; ++il) {
       const LayerWeights& L = w->layers[il];
@@ -950,13 +988,31 @@ struct Engine::Impl {
     Check(hipStreamSynchronize(s), "init decode weights");
     head_fast = plan.head_fast;
     head_bf16 = plan.head_bf16;
+    if (std::ranges::any_of(lf, [](const LayerFast& f) {
+          return f.bproj || f.boproj || f.bmoe;
+        })) {
+      const auto nt = static_cast<std::size_t>(pf_terms);
+      const auto u = static_cast<std::size_t>(U);
+      p_bpl = NewRaw(nt * u * kQ * 2);
+      if (std::ranges::any_of(lf, [](const LayerFast& f) { return f.bproj; })) {
+        p_bpl_k = NewRaw(nt * u * kEmbd * 2);
+        p_bpl_v = NewRaw(nt * u * kEmbd * 2);
+      }
+      if (std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; }))
+        p_apl = NewRaw(nt * u * 8 * 1152 * 2);
+    }
     batch_ok = plan.batch_capable;
     // The generic expert kernels stage F32 gate/up and activation rows: a whole
     // ubatch of pairs when a layer's prefill takes them, else only a decode
-    // step's eight.
-    const bool generic_moe =
-        std::ranges::any_of(lf, [](const LayerFast& f) { return f.moe < 0; });
-    const std::size_t pairs = generic_moe ? static_cast<std::size_t>(U) * 8 : 8;
+    // step's (8 per row; the BF16 / MXFP8 decode experts take up to kMaxB
+    // rows, their prefill runs through the WMMA planes).
+    const bool generic_moe = std::ranges::any_of(
+        lf, [](const LayerFast& f) { return f.moe < 0 && !f.bmoe; });
+    const bool bf16_moe =
+        std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; });
+    const std::size_t pairs = generic_moe ? static_cast<std::size_t>(U) * 8
+                              : bf16_moe  ? static_cast<std::size_t>(kMaxB) * 8
+                                          : 8;
     gu = NewBuf(pairs * 2 * static_cast<std::size_t>(ff));
     act = NewBuf(pairs * static_cast<std::size_t>(ff));
     moe = NewBuf((generic_moe ? static_cast<std::size_t>(U) : 1) * kEmbd);
@@ -1184,6 +1240,26 @@ struct Engine::Impl {
       mm(s, L.attn_q, a_q, Qb);
       mm(s, L.attn_gate, a_q, Gb);
       Check(hipStreamWaitEvent(s, ev_join, 0), "join");
+    } else if (F.bproj) {
+      // BF16 WMMA on the split inputs, the five matrices in one launch
+      // (each reads its input's planes).
+      fs::SplitBf16(s, iq, kEmbd, T, kEmbd, pf_terms, p_bpl);
+      const void* pk = p_bpl;
+      if (ik != iq) {
+        fs::SplitBf16(s, ik, kEmbd, T, kEmbd, pf_terms, p_bpl_k);
+        pk = p_bpl_k;
+      }
+      const void* pv = iv == iq ? p_bpl : pk;
+      if (iv != iq && iv != ik) {
+        fs::SplitBf16(s, iv, kEmbd, T, kEmbd, pf_terms, p_bpl_v);
+        pv = p_bpl_v;
+      }
+      const fs::Bf16WmmaMat mats[] = {{D(L.attn_q), kQ, p_bpl, Qb, kQ},
+                                      {D(L.attn_gate), kQ, p_bpl, Gb, kQ},
+                                      {D(L.attn_rel), kRel, p_bpl, Rb, kRel},
+                                      {D(L.attn_k), kKV, pk, Kb, kKV},
+                                      {D(L.attn_v), kKV, pv, Vb, kKV}};
+      fs::GemmBf16WmmaMulti(s, mats, 5, kEmbd, pf_terms, T);
     } else {
       G(L.attn_q, iq, kEmbd, Qb, kQ, T);
       G(L.attn_k, ik, kEmbd, Kb, kKV, T);
@@ -1288,6 +1364,10 @@ struct Engine::Impl {
     }
     if (F.oproj) {
       fs::GemmDense(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, DenseItems());
+    } else if (F.boproj) {
+      fs::SplitBf16(s, Ob, kQ, T, kQ, pf_terms, p_bpl);
+      fs::GemmBf16Wmma(s, D(L.attn_output), kEmbd, kQ, p_bpl, pf_terms, T, AOp,
+                       kEmbd);
     } else {
       G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
     }
@@ -1466,6 +1546,28 @@ struct Engine::Impl {
       fs::MoeDownPrefill(s, F.moe, tile, D(L.ffn_down_exps),
                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr,
                          p_act16, ye, mws, max_items, kEmbd);
+      return true;
+    }
+    if (F.bmoe) {
+      if (K != 8 || E > 128)  // the act planes and MoeRoute's 128 experts
+        throw std::runtime_error("inkling2: WMMA experts need 8 of <= 128");
+      // BF16 / MXFP8 experts through BF16 WMMA on the split inputs (the
+      // dense planes are free again), per-pair rows into `ye` as above.
+      const int tile = T >= 512 ? 128 : 32;
+      const int max_items = (P + tile - 1) / tile + E;
+      fs::MoeRoute(s, ids_d, wts, P, tile, mws);
+      fs::SplitBf16(s, h, kEmbd, T, kEmbd, pf_terms, p_bpl);
+      if (side)
+        side();
+      fs::MoeGuBf16Wmma(s, D(L.ffn_gate_up_exps),
+                        F.bmx ? D(L.ffn_gate_up_mx) : nullptr,
+                        L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr,
+                        p_bpl, T, pf_terms, mws, max_items, tile, p_apl, U * K,
+                        cfg->situ_beta, cfg->situ_linear_beta);
+      fs::MoeDownBf16Wmma(s, D(L.ffn_down_exps),
+                          F.bmx ? D(L.ffn_down_mx) : nullptr,
+                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr,
+                          p_apl, U * K, pf_terms, mws, max_items, tile, ye);
       return true;
     }
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
@@ -2013,11 +2115,13 @@ struct Engine::Impl {
       const int slots = std::min(E, P);
       fs::MoeGemvBf16(ds, D(L.ffn_gate_up_exps), 2 * nff, kEmbd,
                       L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                      d_h, kEmbd, 8, bg, slots, gu, 2 * nff);
+                      d_h, kEmbd, 8, bg, slots, gu, 2 * nff,
+                      F.bmx ? D(L.ffn_gate_up_mx) : nullptr);
       kk::Situ(ds, gu, act, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
       fs::MoeGemvBf16(ds, D(L.ffn_down_exps), kEmbd, nff,
                       L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act,
-                      nff, 0, bg, slots, ye, kEmbd);
+                      nff, 0, bg, slots, ye, kEmbd,
+                      F.bmx ? D(L.ffn_down_mx) : nullptr);
       kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, nb, 8);
     } else {
       fs::RouteBuild(ds, d_ids8, 8, E, off_d, sorted_d);
@@ -3176,7 +3280,8 @@ void Engine::CommitVerifyBatch(std::span<Session* const> sessions,
   }
 }
 
-bool Engine::AttachDrafter(const std::string& path, std::string* error) {
+bool Engine::AttachDrafter(const std::string& path, std::string* error,
+                           DraftPrecision precision) {
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
   const auto& w = weights_;
@@ -3201,7 +3306,7 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error) {
   t.vocab = static_cast<int>(w.config.n_vocab_text);
   t.eps = w.config.rms_eps;
   t.softcap = w.config.logit_softcap;
-  auto d = Drafter::Open(path, t, error);
+  auto d = Drafter::Open(path, t, error, precision);
   if (!d)
     return false;
   {

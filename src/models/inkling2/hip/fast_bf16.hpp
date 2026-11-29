@@ -49,13 +49,18 @@ inline constexpr int kBf16TokenGroup = 256;
 [[nodiscard]] constexpr bool Bf16SupportedK(int k) {
   return k == 1152 || k == 2304 || k == 3072 || k == 9216;
 }
-[[nodiscard]] constexpr int Bf16RowsPerWave(int k) {
-  return k > 2304 ? 1 : 2;  // the register budget of the widened weights
+/// Rows a wave takes: 2 for K <= 2304 (the register budget of the widened
+/// weights), 1 for wider rows and for launches of several tokens (twice the
+/// waves, whose token loops then overlap other waves' weight loads; the same
+/// per-row arithmetic).
+[[nodiscard]] constexpr int Bf16RowsPerWave(int k, int nb = 1) {
+  return k > 2304 || nb > 1 ? 1 : 2;
 }
 
 /// The launch geometry of a GemvBf16: matrix i owns tiles [tile[i], tile[i +
-/// 1]) (a tile is Bf16RowsPerWave rows of one matrix, so no wave straddles two
-/// matrices), blocks of kBf16Waves tiles, token groups of kBf16TokenGroup.
+/// 1]) (a tile is Bf16RowsPerWave(k, nb) rows of one matrix, so no wave
+/// straddles two matrices), blocks of kBf16Waves tiles, token groups of
+/// kBf16TokenGroup.
 struct Bf16Plan {
   bool ok = false;
   int tile[Bf16Gemv::kMaxMats + 1] = {};
@@ -68,7 +73,7 @@ struct Bf16Plan {
   if (!Bf16SupportedK(g.k) || g.n < 1 || g.n > Bf16Gemv::kMaxMats || g.nb < 1 ||
       g.ldx % 4 != 0 || (g.nb > 1 && g.ldx <= 0))
     return p;
-  const int r = Bf16RowsPerWave(g.k);
+  const int r = Bf16RowsPerWave(g.k, g.nb);
   for (int i = 0; i < g.n; ++i) {
     if (g.m[i].rows < 1 || g.m[i].in < 0 || (g.nb > 1 && g.m[i].ys <= 0))
       return p;
@@ -107,9 +112,18 @@ struct Bf16MoeGroups {
 /// out[p * ldo + r] = (scale ? scale[e] : 1) * W_e[r] . x[(gdiv ? p / gdiv
 /// : p) * ldx] for every pair p, e its expert (`w`: experts of `rows` x k BF16
 /// rows, back to back), r < rows; `slots` >= the used experts. The
-/// arithmetic of kernels.hpp MoeGemm.
+/// arithmetic of kernels.hpp MoeGemm. With `mx_exp`, `w` holds MXFP8 experts
+/// instead (rows of k E4M3 codes; `mx_exp` rows of k / 32 UE8M0 exponents,
+/// mxfp8.hpp): the same outputs as their BF16 expansion, bit for bit.
 void MoeGemvBf16(hipStream_t s, const void* w, int rows, int k,
                  const float* scale, const float* x, int ldx, int gdiv,
-                 const Bf16MoeGroups& g, int slots, float* out, int ldo);
+                 const Bf16MoeGroups& g, int slots, float* out, int ldo,
+                 const void* mx_exp = nullptr);
+
+/// ORs into `*bad` (device): 1 when one of the `n` E4M3 codes is NaN, 2 when
+/// one of the `ne` UE8M0 exponents is outside the exact range of mxfp8.hpp.
+/// The engine refuses such MXFP8 experts at load.
+void CheckMx8(hipStream_t s, const void* codes, std::size_t n, const void* exps,
+              std::size_t ne, unsigned* bad);
 
 }  // namespace gufo::models::inkling2::fast

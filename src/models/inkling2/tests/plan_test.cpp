@@ -2,8 +2,11 @@
 // and DSpark layout checks (dspark_layout.hpp). Host only: no GPU, no model
 // files (I7A-DESIGN.md section 6).
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <gufo/ext/gguf_reader.hpp>
 #include <map>
 #include <optional>
@@ -13,6 +16,7 @@
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/fast_plan.hpp"
+#include "src/models/inkling2/mxfp8.hpp"
 #include "src/models/inkling2/tests/gguf_builder.hpp"
 
 namespace {
@@ -74,6 +78,116 @@ void TestOfficialLayout() {
       CHECK(f.moe == fs::kPlanMoeNone && f.bmoe);
     }
   }
+}
+
+// The native MXFP8 conversion: as the official layout, with MXFP8 experts
+// 20-23 in the BF16 tier (bmx).
+void TestMxfp8Layout() {
+  const auto p =
+      Plan(Layout(fs::kPlanBF16, fs::kPlanBF16, fs::kPlanNvfp4, fs::kPlanMxfp8),
+           fs::kPlanBF16);
+  CHECK(p.batch_capable);
+  for (int il = 0; il < 24; ++il) {
+    const auto& f = p.layer[il];
+    CHECK(f.bproj && f.boproj && f.btiny);
+    if (il < 20)
+      CHECK(f.moe == fs::kPlanMoeNvfp4 && !f.bmoe && !f.bmx);
+    else
+      CHECK(f.moe == fs::kPlanMoeNone && f.bmoe && f.bmx);
+  }
+  // BF16 experts are not MXFP8; mixed gate/up and down are neither.
+  const auto b =
+      Plan(Layout(fs::kPlanBF16, fs::kPlanBF16, fs::kPlanNvfp4, fs::kPlanBF16),
+           fs::kPlanBF16);
+  CHECK(b.layer[20].bmoe && !b.layer[20].bmx);
+  auto t = Layout(fs::kPlanBF16, fs::kPlanBF16, fs::kPlanNvfp4, fs::kPlanMxfp8);
+  t[22].down = fs::kPlanBF16;
+  const auto m = Plan(t, fs::kPlanBF16);
+  CHECK(!m.batch_capable && !m.layer[22].bmoe && !m.layer[22].bmx);
+}
+
+// mxfp8.hpp against an independent decode (E4M3 by its definition, times
+// 2^(e - 127) in double, then the BF16 bits of the exactly representable
+// float) for every non-NaN code and every exponent of the valid range.
+void TestMxfp8Decode() {
+  int bad = 0;
+  for (std::uint32_t e = kMx8MinExponent; e <= kMx8MaxExponent; ++e) {
+    for (std::uint32_t q = 0; q < 256; ++q) {
+      if ((q & 0x7Fu) == 0x7Fu)
+        continue;  // NaN
+      const std::uint32_t x = (q >> 3) & 15u, m = q & 7u;
+      const double mag = x == 0 ? m * std::ldexp(1.0, -9)
+                                : (1.0 + m / 8.0) * std::ldexp(1.0, int(x) - 7);
+      const double v =
+          ((q & 0x80u) ? -mag : mag) * std::ldexp(1.0, int(e) - 127);
+      const float f = static_cast<float>(v);
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &f, 4);
+      const bool exact = static_cast<double>(f) == v && (bits & 0xFFFFu) == 0;
+      // every value of the range is a normal BF16 or zero
+      const bool normal = mag == 0 || ((bits >> 23) & 0xFFu) != 0;
+      if (!exact || !normal || Mx8Bf16(q, e) != bits >> 16) {
+        if (bad++ < 5)
+          std::fprintf(stderr,
+                       "Mx8Bf16(0x%02x, %u) = 0x%04x, expected 0x%04x\n", q, e,
+                       Mx8Bf16(q, e), bits >> 16);
+      }
+    }
+  }
+  CHECK(bad == 0);
+  // the packed pairs keep the element order of a BF16 row
+  const std::uint32_t w = 0x38B04000u;  // codes 0x00, 0x40, 0xB0, 0x38
+  CHECK(Mx8Bf16Pair(w, 0, 120) ==
+        (Mx8Bf16(0x00, 120) | Mx8Bf16(0x40, 120) << 16));
+  CHECK(Mx8Bf16Pair(w, 1, 120) ==
+        (Mx8Bf16(0xB0, 120) | Mx8Bf16(0x38, 120) << 16));
+  // -0 keeps its sign
+  CHECK(Mx8Bf16(0x80, 115) == 0x8000u && Mx8Bf16(0x00, 115) == 0u);
+}
+
+// QuantizeBf16ToQ8_0 against llama.cpp's reference rule written with the
+// compiler's own FP16 conversion (round to nearest even) and roundf, on
+// blocks of every magnitude (FP16 subnormal scales included), zeros and ties.
+void TestDraftQ8() {
+  std::vector<std::uint16_t> src;
+  std::uint32_t state = 12345;
+  for (int b = 0; b < 4000; ++b) {
+    const int ex = 90 + b % 60;  // amax from 2^-37 to 2^22
+    for (int j = 0; j < 32; ++j) {
+      state = state * 1664525u + 1013904223u;
+      std::uint32_t bits = (state >> 9 & 0x7Fu) |
+                           (static_cast<std::uint32_t>(ex - (j % 5)) << 7);
+      if (state & 0x80000000u)
+        bits |= 0x8000u;
+      if (b % 97 == 0)
+        bits = 0;  // an all-zero block
+      src.push_back(static_cast<std::uint16_t>(bits));
+    }
+  }
+  const std::uint64_t n = src.size();
+  std::vector<std::uint8_t> got(Q8_0Bytes(n));
+  QuantizeBf16ToQ8_0(src.data(), n, got.data());
+  int bad = 0;
+  for (std::uint64_t b = 0; b < n / 32; ++b) {
+    float x[32], amax = 0;
+    for (int j = 0; j < 32; ++j) {
+      const std::uint32_t u = static_cast<std::uint32_t>(src[b * 32 + j]) << 16;
+      std::memcpy(&x[j], &u, 4);
+      amax = std::max(amax, std::fabs(x[j]));
+    }
+    const float d = amax / 127;
+    const float id = d ? 1.0f / d : 0.0f;
+    const _Float16 h = static_cast<_Float16>(d);
+    std::uint8_t want[34];
+    std::memcpy(want, &h, 2);
+    for (int j = 0; j < 32; ++j)
+      want[2 + j] = static_cast<std::uint8_t>(
+          static_cast<std::int8_t>(std::roundf(x[j] * id)));
+    if (std::memcmp(want, got.data() + b * 34, 34) != 0 && bad++ < 3)
+      std::fprintf(stderr, "q8 block %llu (amax %g) differs\n",
+                   static_cast<unsigned long long>(b), amax);
+  }
+  CHECK(bad == 0);
 }
 
 // Upstream's UD-Q4_K_XL: Q8_0 dense and head, NVFP4 experts 0-19, Q8_0
@@ -148,7 +262,7 @@ void TestNotBatchCapable() {
 /// Every row of every matrix is in exactly one tile, a tile never spans two
 /// matrices, and the kernel's lookup finds the owner.
 void CheckCoverage(const fs::Bf16Gemv& g, const fs::Bf16Plan& p) {
-  const int r = fs::Bf16RowsPerWave(g.k);
+  const int r = fs::Bf16RowsPerWave(g.k, g.nb);
   std::vector<std::vector<int>> seen(g.n);
   for (int i = 0; i < g.n; ++i)
     seen[i].assign(g.m[i].rows, 0);
@@ -172,7 +286,7 @@ void TestBf16Plan() {
   fs::Bf16Gemv g{};
   g.k = 2304;
   g.ldx = 3 * 2304;
-  g.nb = 8;
+  g.nb = 1;  // one decode step: two rows per wave
   for (const int rows : {3072, 3072, 384, 1024, 1024, 24, 32, 32})
     g.m[g.n++] = {.w = y, .rows = rows, .in = 0, .y = y, .ys = 8576};
   auto p = fs::PlanBf16(g);
@@ -181,6 +295,14 @@ void TestBf16Plan() {
   CHECK(p.tile[1] == 1536 && p.tile[5] == 4288 && p.tile[8] == p.tiles);
   CHECK(p.groups == 1);
   CheckCoverage(g, p);
+  // several tokens: one row per wave
+  {
+    fs::Bf16Gemv g8 = g;
+    g8.nb = 8;
+    const auto p8 = fs::PlanBf16(g8);
+    CHECK(p8.ok && p8.tiles == 3072 + 3072 + 384 + 1024 + 1024 + 24 + 32 + 32);
+    CheckCoverage(g8, p8);
+  }
   // odd row counts: the last tile of a matrix is half used
   fs::Bf16Gemv o = g;
   o.n = 3;
@@ -190,11 +312,11 @@ void TestBf16Plan() {
   p = fs::PlanBf16(o);
   CHECK(p.ok && p.tiles == 2 + 1 + 3);
   CheckCoverage(o, p);
-  // the LM head: 200,058 rows, verification width 64, one token group
+  // the LM head: 200,058 rows, one decode step, one token group
   fs::Bf16Gemv h{};
   h.k = 2304;
   h.ldx = 2304;
-  h.nb = 64;
+  h.nb = 1;
   h.softcap = 30.f;
   h.m[h.n++] = {.w = y, .rows = 200058, .in = 0, .y = y, .ys = 200058};
   p = fs::PlanBf16(h);
@@ -215,7 +337,8 @@ void TestBf16Plan() {
   d.m[d.n++] = {.w = y, .rows = 2304, .in = 0, .y = y, .ys = 2304};
   p = fs::PlanBf16(d);
   CHECK(fs::Bf16RowsPerWave(9216) == 1 && fs::Bf16RowsPerWave(3072) == 1 &&
-        fs::Bf16RowsPerWave(2304) == 2 && fs::Bf16RowsPerWave(1152) == 2);
+        fs::Bf16RowsPerWave(2304) == 2 && fs::Bf16RowsPerWave(1152) == 2 &&
+        fs::Bf16RowsPerWave(2304, 8) == 1 && fs::Bf16RowsPerWave(1152, 2) == 1);
   CHECK(p.ok && p.tiles == 2304 && p.blocks == 288);
   CheckCoverage(d, p);
   // refused shapes
@@ -349,6 +472,9 @@ void TestDraftLayout() {
 
 int main() {
   TestOfficialLayout();
+  TestMxfp8Layout();
+  TestMxfp8Decode();
+  TestDraftQ8();
   TestQ4Layout();
   TestBf16WithF32Small();
   TestNotBatchCapable();

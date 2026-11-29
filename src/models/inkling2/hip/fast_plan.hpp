@@ -3,7 +3,8 @@
 // Engine::Impl::InitDecode applies it; fast.hpp and fast_bf16.hpp hold the
 // kernels. A layer is fast when its five attention projections, output
 // projection and experts each have a fast kernel: Q8_0 (and NVFP4 experts) in
-// the integer tier, BF16 in the exact BF16 tier (see I7A-DESIGN.md); anything
+// the integer tier, BF16 (and MXFP8 experts) in the exact BF16 tier (see
+// I7A-DESIGN.md, I9-DESIGN.md); anything
 // else runs the generic kernels of kernels.hpp, one session at a time.
 #pragma once
 
@@ -16,6 +17,9 @@ namespace gufo::models::inkling2::fast {
 /// ggml type ids the plan distinguishes (the values stored in a GGUF).
 inline constexpr int kPlanF32 = 0, kPlanF16 = 1, kPlanQ8_0 = 8, kPlanBF16 = 30,
                      kPlanNvfp4 = 40;
+/// Native MXFP8 experts (tensor_ref.hpp kMxfp8E4m3): the BF16 tier's
+/// arithmetic on their exact BF16 values (mxfp8.hpp).
+inline constexpr int kPlanMxfp8 = 1000;
 /// Absent tensor (the conv-tap projections of sliding-window layers).
 inline constexpr int kPlanNone = -1;
 
@@ -41,7 +45,8 @@ struct LayerPlan {
   bool oproj = false;      // attn_output Q8_0
   bool boproj = false;     // attn_output BF16
   int moe = kPlanMoeNone;  // integer-tier experts
-  bool bmoe = false;       // BF16 experts (MoeGemvBf16)
+  bool bmoe = false;       // BF16 or MXFP8 experts (MoeGemvBf16)
+  bool bmx = false;        // with bmoe: the experts are MXFP8
 };
 
 struct DecodePlan {
@@ -83,7 +88,8 @@ struct DecodePlan {
         f.moe = kPlanMoeQ8;
       if (t.gate_up == kPlanNvfp4)
         f.moe = kPlanMoeNvfp4;
-      f.bmoe = t.gate_up == kPlanBF16;
+      f.bmoe = t.gate_up == kPlanBF16 || t.gate_up == kPlanMxfp8;
+      f.bmx = t.gate_up == kPlanMxfp8;
     }
     all = all && (f.proj || f.bproj) && (f.oproj || f.boproj) && f.tiny &&
           (f.moe != kPlanMoeNone || f.bmoe);
