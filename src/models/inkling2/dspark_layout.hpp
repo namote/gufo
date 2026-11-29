@@ -65,6 +65,11 @@ using DraftTensorLookup =
 /// from zero), and d stored as FP16 rounded to nearest even.
 void QuantizeBf16ToQ8_0(const std::uint16_t* src, std::uint64_t n,
                         std::uint8_t* dst);
+/// QuantizeBf16ToQ8_0 in slices of blocks on up to 16 threads (the same
+/// bytes); the calling thread takes the slices no thread could start for.
+/// Like QuantizeBf16ToQ8_0, `n` must be whole blocks (n % 32 == 0).
+void QuantizeBf16ToQ8_0Parallel(const std::uint16_t* src, std::uint64_t n,
+                                std::uint8_t* dst);
 
 /// Whether the drafter can borrow a target token embedding and LM head of
 /// these types (each Q8_0 or BF16).

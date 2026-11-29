@@ -9,8 +9,6 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <stdexcept>
 #include <string_view>
-#include <system_error>
-#include <thread>
 #include <vector>
 
 #include "src/core/hip/host_allocations.hpp"
@@ -156,29 +154,7 @@ struct Drafter::Impl {
       throw std::runtime_error("drafter matrix not whole Q8_0 blocks");
     const auto* src = static_cast<const std::uint16_t*>(t.data);
     std::vector<std::uint8_t> q(Q8_0Bytes(e));
-    const std::uint64_t blocks = e / 32;
-    const unsigned nt =
-        std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
-    std::vector<std::thread> pool;
-    pool.reserve(nt);
-    unsigned started = 0;
-    try {
-      for (; started < nt; ++started) {
-        const std::uint64_t b0 = blocks * started / nt,
-                            b1 = blocks * (started + 1) / nt;
-        pool.emplace_back([=, &q] {
-          QuantizeBf16ToQ8_0(src + b0 * 32, (b1 - b0) * 32, q.data() + b0 * 34);
-        });
-      }
-    } catch (const std::system_error&) {
-      // no more threads: this one quantizes the slices not started
-    }
-    for (unsigned i = started; i < nt; ++i) {
-      const std::uint64_t b0 = blocks * i / nt, b1 = blocks * (i + 1) / nt;
-      QuantizeBf16ToQ8_0(src + b0 * 32, (b1 - b0) * 32, q.data() + b0 * 34);
-    }
-    for (auto& th : pool)
-      th.join();
+    QuantizeBf16ToQ8_0Parallel(src, e, q.data());
     void* p = Alloc<char>(q.size());
     Check(hipMemcpy(p, q.data(), q.size(), hipMemcpyHostToDevice),
           "weight upload");

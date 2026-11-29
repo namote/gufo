@@ -4,6 +4,7 @@
 //   ids.bin]
 //                   [--ids ids.bin] [--ref refdump.bin] [--tap hidden.bin]
 //                   [--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
+//                   [--inkling-dense-precision stored|q8_0]
 //
 // With KVarN (plan/inkling2/I5-DESIGN.md §9) a prompt chunk reads the
 // earlier chunks' groups quantized and its own rows in FP16 (4,096-token
@@ -45,6 +46,8 @@ struct Args {
   bool tokenize_only = false;
   bool single = false;  // feed one token per Forward call (the decode path)
   gufo::models::inkling2::KvType kv = gufo::models::inkling2::KvType::kFp16;
+  gufo::models::inkling2::DensePrecision dense =
+      gufo::models::inkling2::DensePrecision::kAsStored;
   std::size_t n = 1024;
   std::uint32_t ctx = 0;
 };
@@ -95,6 +98,13 @@ int main(int argc, char** argv) {
         return 2;
       }
       a.kv = *kv;
+    } else if (k == "--inkling-dense-precision") {
+      const auto dense = gufo::models::inkling2::ParseDensePrecision(next());
+      if (!dense) {
+        std::fprintf(stderr, "--inkling-dense-precision: stored or q8_0\n");
+        return 2;
+      }
+      a.dense = *dense;
     } else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
@@ -184,7 +194,8 @@ int main(int argc, char** argv) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::uint32_t ctx =
       a.ctx ? a.ctx : static_cast<std::uint32_t>(ids.size() + 16);
-  auto engine = gufo::models::inkling2::Engine::Create(reader, ctx, &err, a.kv);
+  auto engine =
+      gufo::models::inkling2::Engine::Create(reader, ctx, &err, a.kv, a.dense);
   if (!engine) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;

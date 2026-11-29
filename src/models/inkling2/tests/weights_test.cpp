@@ -6,6 +6,11 @@
 //   inkling2_weights_test --draft-q8 BF16_DRAFTER.gguf Q8_0_DRAFTER.gguf
 // quantizes the BF16 drafter's 27 layer matrices by the load-time rule
 // (QuantizeBf16ToQ8_0) and compares them with the Q8_0 drafter's bytes.
+//   inkling2_weights_test --dense-q8 BF16_TARGET.gguf Q8_0_TARGET.gguf
+// does the same for --inkling-dense-precision q8_0: the BF16 dense matrices
+// and head that RetypeDenseToQ8_0 selects, quantized by the engine's threaded
+// rule (QuantizeBf16ToQ8_0Parallel, whole tensors, timed), against the Q8_0
+// file's tensors of the same names (Unsloth's UD-Q4_K_XL).
 
 #include "src/models/inkling2/weights.hpp"
 
@@ -202,11 +207,95 @@ int DraftQ8(const char* bf16_path, const char* q8_path) {
   return g_failures == 0 ? 0 : 1;
 }
 
+/// --inkling-dense-precision q8_0 on a BF16 target against a Q8_0 target.
+int DenseQ8(const char* bf16_path, const char* q8_path) {
+  Loaded f[2];
+  const char* paths[2] = {bf16_path, q8_path};
+  for (int i = 0; i < 2; ++i) {
+    std::string error;
+    f[i].path = paths[i];
+    f[i].reader = gufo::core::GgufReader::OpenFile(
+        paths[i], &error, {.allow_unsized_tensors = true});
+    if (f[i].reader)
+      f[i].weights = Inkling2Weights::Bind(*f[i].reader, &error);
+    if (!f[i].weights) {
+      std::fprintf(stderr, "%s: %s\n", paths[i], error.c_str());
+      return 1;
+    }
+  }
+  const std::size_t retyped = RetypeDenseToQ8_0(*f[0].weights);
+  CHECK(retyped == 24 * 6 + 1, "%zu matrices retyped", retyped);
+  std::map<std::string, TensorRef> ref;
+  ForEachDenseMatrix(*f[1].weights,
+                     [&](const std::string& n, TensorRef& t) { ref[n] = t; });
+  std::uint64_t blocks = 0, diff_blocks = 0, diff_scales = 0, max_q = 0,
+                bf16_bytes = 0, q8_bytes = 0;
+  double quant_s = 0;
+  std::size_t compared = 0;
+  std::vector<std::uint8_t> q;
+  ForEachDenseMatrix(*f[0].weights, [&](const std::string& n, TensorRef& t) {
+    if (!t.q8_from_bf16)
+      return;
+    const auto it = ref.find(n);
+    CHECK(it != ref.end() && it->second.type == GgmlType::kQ8_0 &&
+              it->second.ne == t.ne && it->second.size_bytes == t.size_bytes,
+          "%s", n.c_str());
+    if (it == ref.end() || it->second.type != GgmlType::kQ8_0 ||
+        it->second.size_bytes != t.size_bytes)
+      return;
+    const std::uint64_t nb = t.Elements() / 32;
+    q.resize(t.size_bytes);
+    const auto start = std::chrono::steady_clock::now();
+    QuantizeBf16ToQ8_0Parallel(static_cast<const std::uint16_t*>(t.data),
+                               t.Elements(), q.data());
+    quant_s +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    const auto* y0 = static_cast<const std::uint8_t*>(it->second.data);
+    for (std::uint64_t k = 0; k < nb; ++k) {
+      const std::uint8_t* x = q.data() + k * 34;
+      const std::uint8_t* y = y0 + k * 34;
+      if (std::memcmp(x, y, 34) == 0)
+        continue;
+      ++diff_blocks;
+      diff_scales += std::memcmp(x, y, 2) != 0;
+      for (int j = 2; j < 34; ++j)
+        max_q = std::max<std::uint64_t>(
+            max_q, static_cast<std::uint64_t>(std::abs(
+                       static_cast<int>(static_cast<std::int8_t>(x[j])) -
+                       static_cast<std::int8_t>(y[j]))));
+    }
+    blocks += nb;
+    bf16_bytes += t.Elements() * 2;
+    q8_bytes += t.size_bytes;
+    ++compared;
+  });
+  std::printf(
+      "dense q8: %zu matrices, %llu blocks, %llu differ (%llu scales), max "
+      "code diff %llu\n"
+      "  BF16 %.3f GiB -> Q8_0 %.3f GiB, quantized in %.2f s (%.1f GB/s of "
+      "BF16, page faults included)\n",
+      compared, static_cast<unsigned long long>(blocks),
+      static_cast<unsigned long long>(diff_blocks),
+      static_cast<unsigned long long>(diff_scales),
+      static_cast<unsigned long long>(max_q),
+      static_cast<double>(bf16_bytes) / (1ull << 30),
+      static_cast<double>(q8_bytes) / (1ull << 30), quant_s,
+      quant_s > 0 ? static_cast<double>(bf16_bytes) / quant_s / 1e9 : 0.0);
+  CHECK(compared == retyped, "%zu of %zu compared", compared, retyped);
+  CHECK(diff_blocks == 0, "the load-time Q8_0 differs from %s", q8_path);
+  std::puts(g_failures == 0 ? "inkling2 weights test: OK"
+                            : "inkling2 weights test: FAILED");
+  return g_failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[1]) == "--draft-q8")
     return DraftQ8(argv[2], argv[3]);
+  if (argc == 4 && std::string(argv[1]) == "--dense-q8")
+    return DenseQ8(argv[2], argv[3]);
   bool equal = false;
   std::vector<Loaded> files;
   for (int i = 1; i < argc; ++i) {

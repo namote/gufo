@@ -10,6 +10,7 @@
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 #include "src/models/inkling2/state_budget.hpp"
 
@@ -28,6 +29,9 @@ struct Inkling2RunnerOptions {
   std::size_t sessions{1};
   /// --kv-cache-type: the storage of the global visits' K/V.
   KvType kv_cache_type{KvType::kFp16};
+  /// --inkling-dense-precision: the BF16 dense matrices and LM head as
+  /// stored, or quantized to Q8_0 at load.
+  DensePrecision dense_precision{DensePrecision::kAsStored};
   /// A DSpark drafter GGUF; empty without speculative decoding.
   std::string dspark_model_path;
   /// Proposals per DSpark cycle (--draft-tokens).

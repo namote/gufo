@@ -3,6 +3,7 @@
 //   inkling2_bench --model GGUF --text FILE --ctxs 64,4096,16384,32000
 //   [--decode 64] [--ctx 32768] [--tails 64,64,256]
 //                  [--batch 2,3,4] [--verify] [--spec 2,3,4]
+//                  [--inkling-dense-precision stored|q8_0]
 //
 // --batch B...: after the single-session lines, for each B: B sessions
 // (different text slices), each prefilled with C tokens, then --decode steps of
@@ -44,6 +45,7 @@
 
 int main(int argc, char** argv) {
   bool dspark_stored = false;
+  auto dense = gufo::models::inkling2::DensePrecision::kAsStored;
   std::string model, text, ids_in, ctxs = "64,4096", batches, specs, dspark,
                                    tails;
   int depth = 3;
@@ -81,7 +83,14 @@ int main(int argc, char** argv) {
       same = true;  // identical prompts in all sessions (debug)
     else if (k == "--ctx")
       ctx = static_cast<unsigned>(std::strtoul(next().c_str(), nullptr, 10));
-    else {
+    else if (k == "--inkling-dense-precision") {
+      const auto parsed = gufo::models::inkling2::ParseDensePrecision(next());
+      if (!parsed) {
+        std::fprintf(stderr, "--inkling-dense-precision: stored or q8_0\n");
+        return 2;
+      }
+      dense = *parsed;
+    } else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
     }
@@ -138,7 +147,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "open: %s\n", err.c_str());
     return 1;
   }
-  auto engine = gufo::models::inkling2::Engine::Create(reader, ctx, &err);
+  auto engine = gufo::models::inkling2::Engine::Create(
+      reader, ctx, &err, gufo::models::inkling2::KvType::kFp16, dense);
   if (!engine) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;

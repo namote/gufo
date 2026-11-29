@@ -14,6 +14,7 @@
 #include "src/cli/kv_cache_type.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen38_flash_next/abliteration.hpp"
 #include "src/models/qwen38_flash_next/hc_mode.hpp"
@@ -89,6 +90,8 @@ public:
   /// `kv_cache_type` selects the model's default KV storage. `hc_mode` is
   /// Flash-Next's `--hc-mode` (empty: fp16); other models reject it.
   /// `recurrent_state` is `--recurrent-state` (empty: fp32).
+  /// `inkling_dense_precision` is Inkling 2 Mini's
+  /// `--inkling-dense-precision` (empty: stored); other models reject it.
   bool load(
       const std::string& model_path, std::string* error,
       std::uint32_t max_context = 0, std::size_t session_count = 1,
@@ -102,6 +105,8 @@ public:
       const std::string& abliteration_profiles = {},
       std::optional<models::qwen38_flash_next::HcMode> hc_mode = std::nullopt,
       std::optional<hip::QwenRecurrentStateStorage> recurrent_state =
+          std::nullopt,
+      std::optional<models::inkling2::DensePrecision> inkling_dense_precision =
           std::nullopt);
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -255,7 +260,8 @@ private:
                     TextDiskCacheConfig disk_cache_config,
                     const std::string& vision_model_path,
                     TextRunnerCacheOptions cache_config,
-                    std::optional<cli::KvCacheType> kv_cache_type);
+                    std::optional<cli::KvCacheType> kv_cache_type,
+                    models::inkling2::DensePrecision dense_precision);
   /// Publishes `profiles` on the Flash-Next model between scheduler steps,
   /// then the /props summaries. Throws ProfileUpdateError.
   void ApplyAbliterationProfiles(

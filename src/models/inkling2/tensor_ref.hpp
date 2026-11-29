@@ -72,6 +72,12 @@ struct TensorRef {
   GgmlType type = GgmlType::kF32;
   std::array<std::uint64_t, 3> ne{1, 1, 1};
   std::uint32_t n_dims = 0;
+  /// Set by RetypeDenseToQ8_0 (weights.hpp): the file holds this matrix as
+  /// BF16 at `data`, while `type` (Q8_0) and `size_bytes` describe the copy
+  /// the engine quantizes at load and uploads in its place. `data` then
+  /// stays only the key of that device copy: host code must not read it as
+  /// `type`.
+  bool q8_from_bf16 = false;
 
   explicit operator bool() const { return data != nullptr; }
   [[nodiscard]] std::uint64_t Elements() const { return ne[0] * ne[1] * ne[2]; }

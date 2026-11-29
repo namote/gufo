@@ -2,6 +2,7 @@
 //
 //   inkling2_cache_test --model GGUF --ids ids.bin [--n N] [--tail 48]
 //                       [--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
+//                       [--inkling-dense-precision stored|q8_0]
 //
 // With KVarN (plan/inkling2/I5-DESIGN.md §9), a prefill depends on its
 // split (a later chunk reads an earlier chunk's groups quantized), so step 0
@@ -254,6 +255,7 @@ int main(int argc, char** argv) {
   std::string dspark;  // drafter GGUF: its context is checkpointed too
   bool dspark_stored = false;
   i2::KvType kv = i2::KvType::kFp16;
+  auto dense = i2::DensePrecision::kAsStored;
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
     auto next = [&] {
@@ -282,13 +284,21 @@ int main(int argc, char** argv) {
         return 2;
       }
       kv = *parsed;
+    } else if (k == "--inkling-dense-precision") {
+      const auto parsed = i2::ParseDensePrecision(next());
+      if (!parsed) {
+        std::fprintf(stderr, "--inkling-dense-precision: stored or q8_0\n");
+        return 2;
+      }
+      dense = *parsed;
     }
   }
   if (model.empty() || idsf.empty()) {
     std::fprintf(stderr,
                  "usage: inkling2_cache_test --model GGUF --ids ids.bin [--n "
                  "N] [--tail T] [--chunk-prompt P] [--chunks-only] [--dspark "
-                 "DRAFT] [--kv-cache-type TYPE]\n");
+                 "DRAFT] [--kv-cache-type TYPE] [--inkling-dense-precision "
+                 "stored|q8_0]\n");
     return 2;
   }
   std::ifstream f(idsf, std::ios::binary);
@@ -312,7 +322,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto engine = i2::Engine::Create(
-      reader, static_cast<std::uint32_t>(n + tail + 512), &err, kv);
+      reader, static_cast<std::uint32_t>(n + tail + 512), &err, kv, dense);
   if (!engine) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;

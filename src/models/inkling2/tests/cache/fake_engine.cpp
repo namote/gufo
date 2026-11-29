@@ -68,7 +68,7 @@ Engine::~Engine() = default;
 
 std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader>,
                                        std::uint32_t max_context, std::string*,
-                                       KvType kv) {
+                                       KvType kv, DensePrecision) {
   if (g_create == nullptr)
     throw std::logic_error("fake inkling2 engine: use CreateFakeEngine");
   auto e = std::unique_ptr<Engine>(new Engine());

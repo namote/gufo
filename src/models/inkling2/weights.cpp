@@ -413,6 +413,40 @@ void ForEachTensor(
   }
 }
 
+void ForEachDenseMatrix(
+    Inkling2Weights& w,
+    const std::function<void(const std::string&, TensorRef&)>& fn) {
+  constexpr std::pair<std::string_view, TensorRef LayerWeights::*> kDense[] = {
+      {"attn_q.weight", &LayerWeights::attn_q},
+      {"attn_k.weight", &LayerWeights::attn_k},
+      {"attn_v.weight", &LayerWeights::attn_v},
+      {"attn_gate.weight", &LayerWeights::attn_gate},
+      {"attn_rel.weight", &LayerWeights::attn_rel},
+      {"attn_output.weight", &LayerWeights::attn_output},
+  };
+  for (std::uint32_t il = 0; il < w.layers.size(); ++il) {
+    for (const auto& [suffix, member] : kDense) {
+      fn(Blk(il, suffix), w.layers[il].*member);
+    }
+  }
+  fn("output.weight", w.output);
+}
+
+std::size_t RetypeDenseToQ8_0(Inkling2Weights& w) {
+  std::size_t retyped = 0;
+  ForEachDenseMatrix(w, [&](const std::string&, TensorRef& t) {
+    // Q8_0 blocks run along ne[0] (2304 or 3072, whole blocks).
+    if (!t || t.type != GgmlType::kBF16 || t.ne[0] % 32 != 0) {
+      return;
+    }
+    t.type = GgmlType::kQ8_0;
+    t.size_bytes = static_cast<std::size_t>(t.Elements() / 32 * 34);
+    t.q8_from_bf16 = true;
+    ++retyped;
+  });
+  return retyped;
+}
+
 std::string Summarize(const Inkling2Weights& w) {
   struct Total {
     std::size_t count = 0;

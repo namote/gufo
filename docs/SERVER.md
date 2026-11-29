@@ -78,6 +78,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next, `kvarn-k6v6` on Inkling 2 Mini, FP8 (not selectable) on DeepSeek |
 | `--recurrent-state` | `fp32`; Qwen3.8-27B takes `fp16` and `bf16`, Flash-Next `fp16` |
 | `--hc-mode` | `fp16`; Flash-Next only |
+| `--inkling-dense-precision` | `stored`; Inkling 2 Mini only |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
 | Thinking / reasoning effort | Enabled; Qwen `xhigh`, DeepSeek `high` |
@@ -98,6 +99,17 @@ DeepSeek V4 Flash keeps FP8 KV and refuses any value: `DeepSeek V4 Flash does
 not take --kv-cache-type (its KV cache is FP8)`. The type is part of the Qwen
 continuation identity (`kv_storage=` and the state ABI), so checkpoints made
 with one KV type are never restored into another.
+
+`--inkling-dense-precision stored|q8_0` (Inkling 2 Mini only) selects how the
+BF16 attention projections (q, k, v, gate, rel and output of every layer) and
+the LM head are served. `stored` keeps the file's types (the exact BF16
+kernels on the official conversion). `q8_0` quantizes them at load by
+llama.cpp's Q8_0 rule (byte for byte UD-Q4_K_XL's tensors) and runs the
+integer kernels UD-Q4_K_XL uses; the BF16 copies are not uploaded (2.21 GB
+of BF16 become 1.18 GB). The sink and conv-tap projections, the token
+embedding, the controllers and the experts stay as stored, and a file that is
+already Q8_0 is unchanged. The cache identity names the quantized matrices,
+so checkpoints of one precision are never restored into the other.
 
 `--recurrent-state fp32|fp16|bf16` selects how the GDN/DeltaNet recurrent
 state is stored; the arithmetic stays FP32. `fp16` widens the state on load

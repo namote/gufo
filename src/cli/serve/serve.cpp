@@ -26,6 +26,7 @@
 
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/hc_mode_option.hpp"
+#include "src/cli/inkling_dense_precision_option.hpp"
 #include "src/cli/kv_cache_type.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/cli/serve/asr_service.hpp"
@@ -629,6 +630,7 @@ void PrintServeHelp(std::string_view program_name,
     std::optional<KvCacheType> kv_cache_type;
     std::optional<hip::QwenRecurrentStateStorage> recurrent_state;
     std::optional<models::qwen38_flash_next::HcMode> hc_mode;
+    std::optional<models::inkling2::DensePrecision> inkling_dense_precision;
     std::string trace_path;
 
     gufo::cli::ArgParser parser(
@@ -661,6 +663,8 @@ void PrintServeHelp(std::string_view program_name,
     RegisterKvCacheTypeOption(parser, &kv_cache_type, "Model");
     RegisterRecurrentStateOption(parser, &recurrent_state, "Model");
     RegisterHcModeOption(parser, &hc_mode, "Model");
+    RegisterInklingDensePrecisionOption(parser, &inkling_dense_precision,
+                                        "Model");
 
     // Sampling Defaults
     parser.AddOption(
@@ -1287,6 +1291,7 @@ int RunServe(std::span<const char* const> args) {
     std::optional<KvCacheType> kv_cache_type;
     std::optional<hip::QwenRecurrentStateStorage> recurrent_state;
     std::optional<models::qwen38_flash_next::HcMode> hc_mode;
+    std::optional<models::inkling2::DensePrecision> inkling_dense_precision;
     std::string trace_path;
 
     gufo::cli::ArgParser llm_parser(
@@ -1331,6 +1336,8 @@ int RunServe(std::span<const char* const> args) {
     RegisterKvCacheTypeOption(llm_parser, &kv_cache_type, "Model");
     RegisterRecurrentStateOption(llm_parser, &recurrent_state, "Model");
     RegisterHcModeOption(llm_parser, &hc_mode, "Model");
+    RegisterInklingDensePrecisionOption(llm_parser, &inkling_dense_precision,
+                                        "Model");
     llm_parser.AddOption(
         "-n", "--max-tokens", "N",
         "Default new-token limit (default: -1 = until EOS or context full)",
@@ -1626,7 +1633,7 @@ int RunServe(std::span<const char* const> args) {
         vision_model_path,
         server::TextRunnerCacheOptions{.kv_pool_bytes = kv_pool_bytes},
         enable_yarn, kv_cache_type, abliteration_profiles, hc_mode,
-        recurrent_state);
+        recurrent_state, inkling_dense_precision);
     loading.stop();
     if (!load_ok) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";

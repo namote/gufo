@@ -120,6 +120,21 @@ void ForEachTensor(
     const Inkling2Weights& weights,
     const std::function<void(const std::string&, const TensorRef&)>& fn);
 
+/// Calls `fn(name, tensor)` for the dense matrices DensePrecision::kQ8_0
+/// quantizes (dense_precision.hpp), under their GGUF names: attn_q, attn_k,
+/// attn_v, attn_gate, attn_rel and attn_output of every layer, then
+/// output.weight. The set Unsloth's UD-Q4_K_XL stores as Q8_0 (it keeps the
+/// sink and conv-tap projections BF16).
+void ForEachDenseMatrix(
+    Inkling2Weights& weights,
+    const std::function<void(const std::string&, TensorRef&)>& fn);
+
+/// DensePrecision::kQ8_0 at bind time: every BF16 matrix of
+/// ForEachDenseMatrix becomes Q8_0 (type, size_bytes, q8_from_bf16), its
+/// `data` still the file's BF16 values, which the engine quantizes at upload.
+/// Matrices of other types are left alone. Returns how many were retyped.
+std::size_t RetypeDenseToQ8_0(Inkling2Weights& weights);
+
 /// Multi-line human summary: layout, tensors and bytes per type, expert types.
 [[nodiscard]] std::string Summarize(const Inkling2Weights& weights);
 

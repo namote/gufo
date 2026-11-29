@@ -101,6 +101,38 @@ public:
             "weight upload");
       sum += bytes;
     }
+    // BF16 matrices retyped to Q8_0 (DensePrecision::kQ8_0): quantized here
+    // from the mapping in slices (no whole host copy) and never uploaded as
+    // BF16; the streamed upload below skips their file bytes. The mapping
+    // pages this reads stay faulted in until Engine::Create releases them.
+    std::set<std::uintptr_t> quantized;
+    {
+      std::vector<const TensorRef*> retyped;
+      ForEachTensor(weights, [&](const std::string&, const TensorRef& t) {
+        if (t.q8_from_bf16)
+          retyped.push_back(&t);
+      });
+      constexpr std::uint64_t kSliceBlocks = 1u << 20;  // 34 MiB of Q8_0
+      std::vector<std::uint8_t> stage;
+      for (const TensorRef* t : retyped) {
+        const auto a = reinterpret_cast<std::uintptr_t>(t->data);
+        const std::uint64_t blocks = t->Elements() / 32;
+        if (t->size_bytes != blocks * 34 || !quantized.insert(a).second)
+          throw std::runtime_error("inkling2: bad Q8_0 dense retyping");
+        void* dev = AllocDevice(t->size_bytes, "Q8_0 dense weights");
+        regions_.push_back({a, t->size_bytes, dev});
+        stage.resize(std::min(blocks, kSliceBlocks) * 34);
+        const auto* src = static_cast<const std::uint16_t*>(t->data);
+        for (std::uint64_t b0 = 0; b0 < blocks; b0 += kSliceBlocks) {
+          const std::uint64_t nb = std::min(kSliceBlocks, blocks - b0);
+          QuantizeBf16ToQ8_0Parallel(src + b0 * 32, nb * 32, stage.data());
+          Check(hipMemcpy(static_cast<char*>(dev) + b0 * 34, stage.data(),
+                          nb * 34, hipMemcpyHostToDevice),
+                "weight upload");
+        }
+        sum += t->size_bytes;
+      }
+    }
     std::string error;
     auto upload =
         ::gufo::hip::WeightUpload::Create(reader.GetMappedRegions(), &error);
@@ -108,7 +140,8 @@ public:
       throw std::runtime_error("inkling2: weight upload: " + error);
     bool ok = true;
     for (const auto& t : reader.GetTensors()) {
-      if (t.size_bytes == 0)
+      if (t.size_bytes == 0 ||
+          quantized.contains(reinterpret_cast<std::uintptr_t>(t.data)))
         continue;
       void* dev = nullptr;
       try {
@@ -2807,7 +2840,7 @@ Engine::~Engine() = default;
 
 std::unique_ptr<Engine> Engine::Create(
     std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
-    std::string* error, KvType kv) {
+    std::string* error, KvType kv, DensePrecision dense) {
   try {
     auto e = std::unique_ptr<Engine>(new Engine());
     e->kv_ = kv;
@@ -2820,6 +2853,8 @@ std::unique_ptr<Engine> Engine::Create(
       return nullptr;
     }
     e->weights_ = std::move(*bound);
+    if (dense == DensePrecision::kQ8_0)
+      e->dense_q8_tensors_ = RetypeDenseToQ8_0(e->weights_);
     e->reader_ = std::move(reader);
     e->max_context_ = max_context;
     int dev = 0;
@@ -2840,7 +2875,20 @@ std::unique_ptr<Engine> Engine::Create(
     }
     e->impl_ = std::make_unique<Impl>();
     e->impl_->s = nullptr;
-    e->impl_->dw.Upload(*e->reader_, e->weights_, &e->weight_bytes_);
+    {
+      const auto start = std::chrono::steady_clock::now();
+      e->impl_->dw.Upload(*e->reader_, e->weights_, &e->weight_bytes_);
+      if (e->dense_q8_tensors_ != 0) {
+        const std::chrono::duration<double> took =
+            std::chrono::steady_clock::now() - start;
+        std::fprintf(stderr,
+                     "inkling2: %zu dense matrices quantized from BF16 to "
+                     "Q8_0 at load; weights %.2f GiB, upload %.1f s\n",
+                     e->dense_q8_tensors_,
+                     static_cast<double>(e->weight_bytes_) / (1ull << 30),
+                     took.count());
+      }
+    }
     e->impl_->Init(e.get());
     // Init read the small tensors it converts (router, loop controllers, bias
     // tables) through the mapping; nothing reads it again. Drop those pages

@@ -18,6 +18,7 @@
 #include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/mxfp8.hpp"
 #include "src/models/inkling2/tests/gguf_builder.hpp"
+#include "src/models/inkling2/weights.hpp"
 
 namespace {
 
@@ -188,6 +189,132 @@ void TestDraftQ8() {
                    static_cast<unsigned long long>(b), amax);
   }
   CHECK(bad == 0);
+}
+
+// The threaded quantizer gives the serial one's bytes for any length
+// (fewer blocks than threads included).
+void TestQ8Parallel() {
+  std::vector<std::uint16_t> src(32 * 5000);
+  std::uint32_t state = 777;
+  for (auto& v : src) {
+    state = state * 1664525u + 1013904223u;
+    v = static_cast<std::uint16_t>((state >> 16 & 0x80FFu) | 0x3C00u);
+  }
+  for (const std::uint64_t blocks : {0, 1, 3, 15, 16, 17, 4999, 5000}) {
+    const std::uint64_t n = blocks * 32;
+    std::vector<std::uint8_t> a(Q8_0Bytes(n) + 1, 0xAB), b = a;
+    QuantizeBf16ToQ8_0(src.data(), n, a.data());
+    QuantizeBf16ToQ8_0Parallel(src.data(), n, b.data());
+    CHECK(a == b);
+  }
+}
+
+/// The plan types of bound weights, as Engine::Impl::PlanOf reads them (a
+/// copy: PlanOf is private to engine.cpp).
+std::array<fs::LayerTypes, 24> TypesOf(const Inkling2Weights& w) {
+  const auto ty = [](const TensorRef& r) {
+    return r ? static_cast<int>(r.type) : fs::kPlanNone;
+  };
+  std::array<fs::LayerTypes, 24> t{};
+  for (std::size_t il = 0; il < t.size(); ++il) {
+    const LayerWeights& L = w.layers[il];
+    t[il] = {.global = L.is_global,
+             .q = ty(L.attn_q),
+             .k = ty(L.attn_k),
+             .v = ty(L.attn_v),
+             .gate = ty(L.attn_gate),
+             .rel = ty(L.attn_rel),
+             .out = ty(L.attn_output),
+             .sink = ty(L.attn_sink_proj),
+             .kconv = ty(L.attn_k_conv_proj),
+             .vconv = ty(L.attn_v_conv_proj),
+             .gate_up = ty(L.ffn_gate_up_exps),
+             .down = ty(L.ffn_down_exps)};
+  }
+  return t;
+}
+
+// --inkling-dense-precision q8_0 on our official MXFP8 conversion (BF16
+// dense, sink and conv taps, NVFP4 experts 0-19, MXFP8 20-23, BF16 head and
+// embedding): the six projections of every layer and the head become Q8_0
+// (UD-Q4_K_XL's set), nothing else changes, and the plan takes the integer
+// tier for them beside the experts' own kernels, batch capable. A file
+// already Q8_0 is left alone.
+void TestDenseQ8Retype() {
+  static const char kFake[512] = {};  // distinct keys, never read
+  const auto ref = [&](GgmlType type, std::uint64_t n0, std::uint64_t n1,
+                       std::size_t offset) {
+    TensorRef t;
+    t.data = kFake + offset;
+    t.type = type;
+    t.ne = {n0, n1, 1};
+    t.n_dims = 2;
+    t.size_bytes = static_cast<std::size_t>(n0 * n1 * 2);
+    return t;
+  };
+  const auto build = [&](GgmlType dense) {
+    Inkling2Weights w;
+    std::size_t off = 0;
+    for (int il = 0; il < 24; ++il) {
+      auto& L = w.layers[il];
+      L.is_global = IsGlobal(il);
+      L.attn_q = ref(dense, 2304, 3072, off++);
+      L.attn_k = ref(dense, 2304, 1024, off++);
+      L.attn_v = ref(dense, 2304, 1024, off++);
+      L.attn_gate = ref(dense, 2304, 3072, off++);
+      L.attn_rel = ref(dense, 2304, 384, off++);
+      L.attn_output = ref(dense, 3072, 2304, off++);
+      L.attn_sink_proj = ref(GgmlType::kBF16, 2304, 24, off++);
+      if (L.is_global) {
+        L.attn_k_conv_proj = ref(GgmlType::kBF16, 2304, 32, off++);
+        L.attn_v_conv_proj = ref(GgmlType::kBF16, 2304, 32, off++);
+      }
+      const GgmlType ex = il < 20 ? kNvfp4 : kMxfp8E4m3;
+      L.ffn_gate_up_exps = ref(ex, 2304, 2304, off++);
+      L.ffn_down_exps = ref(ex, 1152, 2304, off++);
+    }
+    w.output = ref(dense, 2304, 200058, off++);
+    w.token_embd = ref(GgmlType::kBF16, 2304, 200058, off++);
+    return w;
+  };
+  {
+    auto w = build(GgmlType::kBF16);
+    CHECK(RetypeDenseToQ8_0(w) == 24 * 6 + 1);
+    std::size_t names = 0;
+    ForEachDenseMatrix(w, [&](const std::string& name, TensorRef& t) {
+      ++names;
+      CHECK(t.type == GgmlType::kQ8_0 && t.q8_from_bf16);
+      CHECK(t.size_bytes == Q8_0Bytes(t.Elements()));
+      CHECK(name == "output.weight" || name.rfind("blk.", 0) == 0);
+    });
+    CHECK(names == 24 * 6 + 1);
+    CHECK(w.token_embd.type == GgmlType::kBF16 && !w.token_embd.q8_from_bf16);
+    for (int il = 0; il < 24; ++il) {
+      const auto& L = w.layers[il];
+      CHECK(L.attn_sink_proj.type == GgmlType::kBF16);
+      CHECK(!L.is_global || L.attn_k_conv_proj.type == GgmlType::kBF16);
+      CHECK(!L.ffn_gate_up_exps.q8_from_bf16);
+    }
+    const auto p = Plan(TypesOf(w), static_cast<int>(w.output.type));
+    CHECK(p.batch_capable);
+    CHECK(p.head_fast && !p.head_bf16);
+    for (int il = 0; il < 24; ++il) {
+      const auto& f = p.layer[il];
+      CHECK(f.proj && f.oproj && f.tiny);
+      CHECK(!f.bproj && !f.btiny && !f.boproj);
+      if (il < 20) {
+        CHECK(f.moe == fs::kPlanMoeNvfp4 && !f.bmoe);
+      } else {
+        CHECK(f.moe == fs::kPlanMoeNone && f.bmoe && f.bmx);
+      }
+    }
+    CHECK(RetypeDenseToQ8_0(w) == 0);  // already Q8_0
+  }
+  {
+    auto w = build(GgmlType::kQ8_0);
+    CHECK(RetypeDenseToQ8_0(w) == 0);
+    CHECK(!w.output.q8_from_bf16 && !w.layers[3].attn_q.q8_from_bf16);
+  }
 }
 
 // Upstream's UD-Q4_K_XL: Q8_0 dense and head, NVFP4 experts 0-19, Q8_0
@@ -475,6 +602,8 @@ int main() {
   TestMxfp8Layout();
   TestMxfp8Decode();
   TestDraftQ8();
+  TestQ8Parallel();
+  TestDenseQ8Retype();
   TestQ4Layout();
   TestBf16WithF32Small();
   TestNotBatchCapable();

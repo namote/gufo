@@ -3860,7 +3860,8 @@ bool InferenceBackend::load(
     bool enable_yarn, std::optional<cli::KvCacheType> kv_cache_type,
     const std::string& abliteration_profiles,
     std::optional<models::qwen38_flash_next::HcMode> hc_mode,
-    std::optional<hip::QwenRecurrentStateStorage> recurrent_state) {
+    std::optional<hip::QwenRecurrentStateStorage> recurrent_state,
+    std::optional<models::inkling2::DensePrecision> inkling_dense_precision) {
 #if defined(ENGINE_ENABLE_HIP)
   // --context as given (zero: the model's default), before the native
   // context fills it in below.
@@ -3911,6 +3912,10 @@ bool InferenceBackend::load(
   }
   if (hc_mode && architecture != "qwen4exp") {
     SetError(error, "--hc-mode applies only to Qwen3.8-Flash-Next");
+    return false;
+  }
+  if (inkling_dense_precision && architecture != "inkling2_loop") {
+    SetError(error, "--inkling-dense-precision applies only to Inkling 2 Mini");
     return false;
   }
   if (enable_yarn && architecture != "qwen4exp") {
@@ -3967,11 +3972,13 @@ bool InferenceBackend::load(
   }
 
   if (architecture == "inkling2_loop")
-    return LoadInkling2(
-        reader, model_path, error, requested_context, session_count,
-        prefill_policy, scheduler_policy, speculative_config,
-        std::move(resolved_disk_cache_config), vision_model_path, cache_config,
-        resolved_kv_cache_type);
+    return LoadInkling2(reader, model_path, error, requested_context,
+                        session_count, prefill_policy, scheduler_policy,
+                        speculative_config,
+                        std::move(resolved_disk_cache_config),
+                        vision_model_path, cache_config, resolved_kv_cache_type,
+                        inkling_dense_precision.value_or(
+                            models::inkling2::DensePrecision::kAsStored));
   if (reader->GetMetadataString("general.architecture") == "deepseek4") {
     if (!vision_model_path.empty()) {
       SetError(error, "DeepSeek does not support --mmproj");
@@ -4220,6 +4227,7 @@ bool InferenceBackend::load(
   (void)kv_cache_type;
   (void)hc_mode;
   (void)recurrent_state;
+  (void)inkling_dense_precision;
   SetError(error, "HTTP inference requires the HIP backend");
   return false;
 #endif
@@ -4581,7 +4589,8 @@ bool InferenceBackend::LoadInkling2(
     const TextSpeculativeConfig& speculative_config,
     TextDiskCacheConfig disk_cache_config, const std::string& vision_model_path,
     TextRunnerCacheOptions cache_config,
-    std::optional<cli::KvCacheType> kv_cache_type) {
+    std::optional<cli::KvCacheType> kv_cache_type,
+    models::inkling2::DensePrecision dense_precision) {
   // --kv-cache-type was resolved for inkling2_loop (kvarn-k6v6 by default;
   // KVarN compresses the global visits, plan/inkling2/I5-DESIGN.md).
   const auto kv = models::inkling2::ParseKvType(cli::KvCacheTypeName(
@@ -4693,6 +4702,7 @@ bool InferenceBackend::LoadInkling2(
             .max_context = max_context,
             .sessions = session_count,
             .kv_cache_type = *kv,
+            .dense_precision = dense_precision,
             .dspark_model_path = use_dspark
                                      ? speculative_config.draft_model_path
                                      : std::string{},

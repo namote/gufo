@@ -30,6 +30,7 @@ class StatePages;
 }  // namespace gufo::mem
 
 #include "src/models/inkling2/config.hpp"
+#include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/dspark.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 #include "src/models/inkling2/weights.hpp"
@@ -198,13 +199,22 @@ public:
   /// Binds and uploads the weights of `reader` (must stay alive as long as the
   /// Engine).
   /// `kv`: the storage of the global visits' K/V (--kv-cache-type).
+  /// `dense`: --inkling-dense-precision (dense_precision.hpp); kQ8_0
+  /// quantizes the file's BF16 dense matrices and the LM head at load.
   [[nodiscard]] static std::unique_ptr<Engine> Create(
       std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
-      std::string* error, KvType kv = KvType::kFp16);
+      std::string* error, KvType kv = KvType::kFp16,
+      DensePrecision dense = DensePrecision::kAsStored);
   ~Engine();
 
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
+  /// Dense matrices quantized from BF16 to Q8_0 at load (0 unless
+  /// DensePrecision::kQ8_0 found BF16 ones). They change the model's
+  /// numerics, so the cache identity names them.
+  [[nodiscard]] std::size_t dense_q8_tensors() const {
+    return dense_q8_tensors_;
+  }
   [[nodiscard]] std::size_t session_bytes() const;
   /// The part of session_bytes() in demand-mapped regions (0 without them).
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
@@ -439,6 +449,7 @@ private:
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
   std::size_t weight_bytes_ = 0;
+  std::size_t dense_q8_tensors_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
   KvType kv_ = KvType::kFp16;

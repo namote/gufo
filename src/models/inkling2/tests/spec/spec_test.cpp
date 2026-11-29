@@ -2,6 +2,7 @@
 //
 //   inkling2_spec_test --model GGUF [--dspark DRAFT.gguf] [--ids IDS]
 //                      [--prompt 600] [--tokens 48]
+//                      [--inkling-dense-precision stored|q8_0]
 //
 // 1. A reference session decodes --tokens greedy tokens one at a time. Another
 //    replays them through Engine::Verify in steps of 2 to 64 rows whose
@@ -52,6 +53,7 @@ std::int32_t Argmax(std::span<const float> l) {
 
 int main(int argc, char** argv) {
   bool dspark_stored = false;
+  auto dense = gufo::models::inkling2::DensePrecision::kAsStored;
   std::string model, dspark, ids_in;
   int prompt = 600, tokens = 48;
   double min_acceptance = 0.2;  // 26% on the built-in prompt (UD-Q4_K_XL)
@@ -72,7 +74,14 @@ int main(int argc, char** argv) {
       tokens = std::atoi(next().c_str());
     else if (k == "--min-acceptance")
       min_acceptance = std::atof(next().c_str());
-    else {
+    else if (k == "--inkling-dense-precision") {
+      const auto parsed = gufo::models::inkling2::ParseDensePrecision(next());
+      if (!parsed) {
+        std::fprintf(stderr, "--inkling-dense-precision: stored or q8_0\n");
+        return 2;
+      }
+      dense = *parsed;
+    } else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
     }
@@ -102,7 +111,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "open: %s\n", err.c_str());
     return 1;
   }
-  auto engine = Engine::Create(reader, 8192, &err);
+  auto engine = Engine::Create(reader, 8192, &err,
+                               gufo::models::inkling2::KvType::kFp16, dense);
   if (!engine) {
     std::fprintf(stderr, "engine: %s\n", err.c_str());
     return 1;

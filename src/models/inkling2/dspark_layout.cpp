@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -116,6 +119,31 @@ void QuantizeBf16ToQ8_0(const std::uint16_t* src, std::uint64_t n,
           static_cast<std::uint8_t>(static_cast<std::int8_t>(std::roundf(x0)));
     }
   }
+}
+
+void QuantizeBf16ToQ8_0Parallel(const std::uint16_t* src, std::uint64_t n,
+                                std::uint8_t* dst) {
+  const std::uint64_t blocks = n / 32;
+  const unsigned nt = static_cast<unsigned>(std::clamp<std::uint64_t>(
+      std::min<std::uint64_t>(std::thread::hardware_concurrency(), blocks), 1,
+      16));
+  const auto slice = [&](unsigned i) {
+    const std::uint64_t b0 = blocks * i / nt, b1 = blocks * (i + 1) / nt;
+    QuantizeBf16ToQ8_0(src + b0 * 32, (b1 - b0) * 32, dst + b0 * 34);
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(nt);
+  unsigned started = 0;
+  try {
+    for (; started + 1 < nt; ++started)
+      pool.emplace_back(slice, started);
+  } catch (const std::system_error&) {
+    // no more threads: this one quantizes the slices not started
+  }
+  for (unsigned i = started; i < nt; ++i)
+    slice(i);
+  for (auto& th : pool)
+    th.join();
 }
 
 bool DraftTargetSupported(core::GgmlType token_embd, core::GgmlType output,

@@ -2355,6 +2355,10 @@ cache::Identity BuildIdentity(const Inkling2RunnerOptions& options,
      << " log_scale:" << c.log_scale_floor << '/' << c.log_scale_alpha
      << " rms_eps:" << c.rms_eps << '\n'
      << "adapters=none\n";
+  // Q8_0 at load computes other states from the same file. (Only then, so
+  // the identity of the stored precision, and its disk checkpoints, stay.)
+  if (engine.dense_q8_tensors() != 0)
+    id << "dense_weights=q8_0-at-load:" << engine.dense_q8_tensors() << '\n';
   // A drafter's context rows are part of the checkpoints.
   if (engine.has_drafter())
     id << "speculative=dspark:"
@@ -2436,7 +2440,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
       return nullptr;
     }
     auto engine =
-        Engine::Create(reader, max_context, &why, options.kv_cache_type);
+        Engine::Create(reader, max_context, &why, options.kv_cache_type,
+                       options.dense_precision);
     if (!engine) {
       if (error)
         *error = why;
