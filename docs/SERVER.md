@@ -286,6 +286,9 @@ Qwen27B sessions (FP16 rows or KVarN group records) map 256-token blocks from on
 pool as they write; there is no switch to turn this off. The pool holds every
 session's full context unless `--kv-pool-bytes N` sizes it (0, the default,
 keeps that size); admission waits while it cannot hold a request.
+On Inkling 2 Mini `--kv-pool-bytes N` caps the demand-mapped state pages every
+session's growing K/V takes (0 keeps every session's full context); it must
+hold one full-context session.
 DeepSeek and other legacy runners keep an automatic RAM snapshot budget, capped
 at 32 GiB and half the available host RAM after model/state allocation,
 respecting container limits; it has no option. Available RAM is `MemAvailable`

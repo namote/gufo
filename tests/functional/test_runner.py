@@ -549,6 +549,48 @@ class FunctionalRunnerTest(unittest.TestCase):
                 log.write_text("schema=component-cache-v1 " + event + "\n")
                 with self.subTest(event=event), self.assertRaises(AssertionError):
                     check_unchanged_retry("uri", retry, 8, log, 0, log.stat().st_size)
+            # A prompt-end copy queued by the first request publishes only
+            # after the retry's acquire: accepted. Published before it, absent,
+            # or another length: not.
+            first = ("schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 "
+                     "prompt_tokens=300 live_agreed=0\n")
+            again = ("schema=component-cache-v1 event=acquire reuse=disk selected_tokens=292 "
+                     "prompt_tokens=300 live_agreed=300\n"
+                     "schema=component-cache-v1 event=capture_refused reason=covered tokens=300\n")
+            own = again.split("\n")[0] + "\n"  # the retry wrote the copy itself
+            done = ("schema=component-cache-v1 event=published tokens=300 checkpoint_id=7 "
+                    "payload_bytes=1 purpose=prompt_end yield_ms=1\n")
+            for later, ok in ((done, True), ("", False), (done.replace("=300 ", "=292 "), False),
+                              (done.replace("prompt_end", "prompt"), False)):
+                log.write_text(first)
+                end = log.stat().st_size
+                log.write_text(first + again + later)
+                with self.subTest(later=later):
+                    if ok:
+                        check_unchanged_retry("uri", retry, 8, log, 0, end)
+                    else:
+                        with patch("cache_growth.time.sleep"), \
+                                patch("cache_growth.time.monotonic", side_effect=[0.0, 99.0]), \
+                                self.assertRaises(AssertionError):
+                            check_unchanged_retry("uri", retry, 8, log, 0, end)
+            log.write_text(first + own + done)
+            with self.assertRaises(AssertionError):
+                check_unchanged_retry("uri", retry, 8, log, 0, end)
+            log.write_text(first + again.replace("covered", "min_step") + done)
+            check_unchanged_retry("uri", retry, 8, log, 0, end)
+            # The earlier copy may land between the retry's acquire and its refusal.
+            log.write_text(first + own + done + again.split("\n")[1] + "\n")
+            check_unchanged_retry("uri", retry, 8, log, 0, end)
+            log.write_text(first)
+            end = log.stat().st_size
+            log.write_text(first + done + again + done)
+            with patch("cache_growth.time.sleep"), \
+                    patch("cache_growth.time.monotonic", side_effect=[0.0, 99.0]), \
+                    self.assertRaises(AssertionError):
+                check_unchanged_retry("uri", retry, 8, log, 0, end)
+            log.write_text(first + again + done)
+            with self.assertRaises(AssertionError):
+                check_unchanged_retry("uri", retry, 17, log, 0, end)
             log.write_text("schema=component-cache-v1 event=capture_refused "
                            "reason=min_step tokens=300\n")
             end = log.stat().st_size

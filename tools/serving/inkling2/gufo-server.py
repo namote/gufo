@@ -36,8 +36,8 @@ MODEL = '/home/m2on/projects/models/llm/inkling-2-mini-gufo'
 TARGET = '/models/ink/inkling-2-mini-official-mx8.gguf'
 DSPARK = '/models/ink/dspark-inkling-2-mini-official.gguf'
 VISION = '/models/ink/mmproj-inkling-2-mini-official.gguf'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261129a'
-GUFO_SHA256 = 'f1b4a28f00d8e3de3dd1148ea98111a4f5981a58158dcc22201a7f166e5f7587'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261130a'
+GUFO_SHA256 = 'd9ed631e23abff609d075756a9dff0487a15f3b0839bf8ca1299706d1ba0b7b6'
 # No sampling flags: the server applies Inkling's official generation config
 # (temperature 1, top_p 1, top_k 0, min_p 0; src/core/text_sampling_defaults.hpp),
 # and requests may override it. Recorded in the state for status only.
@@ -45,13 +45,15 @@ TEMPERATURE = 1.0
 SAMPLING_PRESET = 'inkling2 official (temperature 1, top_p 1, top_k 0, min_p 0)'
 URL = 'http://127.0.0.1:18740'
 BIND_HOST = '0.0.0.0'
-# Native context 1,048,576. Session K/V rows are demand-mapped, so the context only
-# bounds what a session may grow to. kvarn-k6v6 records (13,108 B/token over the 8
+# Native context 1,048,576 per session (no YaRN; user decision 2026-11-29,
+# plan/inkling2/I15-CONTEXT-1M.md). Session K/V rows are demand-mapped, so the context
+# only bounds what a session may grow to. kvarn-k6v6 records (13,108 B/token over the 8
 # global visits) plus the DSpark drafter's global K/V (4,096 B/token) are 17.2 KB per
-# token: four full 524,288-token sessions grow by ~36 GB, on top of what the server
-# holds at ready (17.7 GiB weights, fixed per-session state, workspaces; I8 measured
-# 29-32 GB of host memory at ready). See plan/inkling2/I12-NOTES.md.
-CONTEXT = 524288
+# token, ~18 GB for a full 1M session: four full sessions (~72 GB at 17.2 KB/token) would not fit beside
+# what the server holds at ready (17.7 GiB weights, fixed per-session state,
+# workspaces; MemAvailable ~92 GB at ready, plan/inkling2/I12-NOTES.md). KV_POOL_BYTES
+# below bounds all sessions' growing state together.
+CONTEXT = 1048576
 MAX_REQUEST_BYTES = 64 * 2**20
 DISK_EMPTY_CACHE_RESERVE_BYTES = 200 * 2**30
 DISK_MIN_FREE_BYTES = 100 * 2**30
@@ -59,8 +61,14 @@ RAM_CACHE_BYTES = 0  # no RAM checkpoint tier; kept for the state record
 SESSIONS = 4
 # Inkling's default KV type (I8 D-I5-1: +0.000 KL on decode); passed explicitly.
 KV_CACHE_TYPE = 'kvarn-k6v6'
-# Inkling has no shared KV pool (the server refuses --kv-pool-bytes); recorded as 0.
-KV_POOL_BYTES = 0
+# --kv-pool-bytes caps Inkling's demand-mapped state page ledger (2 MiB pages of every
+# session's growing K/V together; user decision 2026-11-29: 50 GB). With k6v6 + DSpark a
+# row block is 1,280 positions in 12 pages (8 record pages, the drafter's 2 FP16 regions
+# at 2 pages), so one full 1M session reserves 9,840 pages (20.6 GB; the loader logs
+# full_context_pages=). 50e9 bytes are 23,841 pages: one guaranteed full-context request
+# plus ~29 GB for the others (four full sessions would need ~82.5 GB). Admission waits
+# (event=kv_wait) while the ledger is short; the host floor (8 GiB) still applies beneath it.
+KV_POOL_BYTES = 50 * 10**9
 DISK_CACHE_BYTES = 100 * 2**30
 CACHE_ROOT = ROOT / 'cache-inkling'
 
@@ -167,7 +175,7 @@ def build_command(state):
                 # Sampled DSpark verification with typical acceptance (I8 D7b-1, user decision).
                 '--typical-acceptance', 'on', '--think', 'on',
                 '--context', str(CONTEXT), '--sessions', str(SESSIONS),
-                '--kv-cache-type', KV_CACHE_TYPE,
+                '--kv-cache-type', KV_CACHE_TYPE, '--kv-pool-bytes', str(KV_POOL_BYTES),
                 '--cache-disk', '/cache/continuations', '--cache-disk-bytes', str(DISK_CACHE_BYTES),
                 '--max-tokens', '-1',
                 '--request-timeout-ms', '0', '--stall-timeout-ms', '0',

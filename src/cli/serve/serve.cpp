@@ -773,12 +773,12 @@ void PrintServeHelp(std::string_view program_name,
         "Scheduling", &max_buffered_output_bytes_total);
     parser.AddOption(
         "", "--kv-pool-bytes", "N",
-        "Paged attention KV (Qwen 27B / Flash-Next): bytes of the device pool "
-        "every "
-        "session shares, taking 256-token blocks as it writes; admission "
-        "waits while the pool is short (default: 0 = every session at the "
-        "full context). Must hold one full-context session; other models "
-        "refuse it",
+        "Paged attention KV (Qwen 27B / Flash-Next: the device pool every "
+        "session shares, taking 256-token blocks as it writes; Inkling 2 "
+        "Mini: the demand-mapped state pages of every session's growing "
+        "K/V): bytes of the pool; admission waits while the pool is short "
+        "(default: 0 = every session at the full context). Must hold one "
+        "full-context session; other models refuse it",
         "Cache", &kv_pool_bytes);
     parser.AddOption("", "--cache-disk", "DIR",
                      "Opt-in restart-safe continuation cache directory "
@@ -1441,12 +1441,12 @@ int RunServe(std::span<const char* const> args) {
         "Scheduling", &max_buffered_output_bytes_total);
     llm_parser.AddOption(
         "", "--kv-pool-bytes", "N",
-        "Paged attention KV (Qwen 27B / Flash-Next): bytes of the device pool "
-        "every "
-        "session shares, taking 256-token blocks as it writes; admission "
-        "waits while the pool is short (default: 0 = every session at the "
-        "full context). Must hold one full-context session; other models "
-        "refuse it",
+        "Paged attention KV (Qwen 27B / Flash-Next: the device pool every "
+        "session shares, taking 256-token blocks as it writes; Inkling 2 "
+        "Mini: the demand-mapped state pages of every session's growing "
+        "K/V): bytes of the pool; admission waits while the pool is short "
+        "(default: 0 = every session at the full context). Must hold one "
+        "full-context session; other models refuse it",
         "Cache", &kv_pool_bytes);
     llm_parser.AddOption("", "--cache-disk", "DIR",
                          "Opt-in restart-safe continuation cache directory "

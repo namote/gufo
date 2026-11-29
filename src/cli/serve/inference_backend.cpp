@@ -4599,13 +4599,9 @@ bool InferenceBackend::LoadInkling2(
     SetError(error, "Inkling 2 Mini does not store this --kv-cache-type");
     return false;
   }
-  // Options Inkling 2 Mini does not take are refused before its weights load.
-  if (cache_config.kv_pool_bytes != 0) {
-    SetError(error,
-             "--kv-pool-bytes needs a runner with paged KV rows; "
-             "Inkling 2 Mini keeps each session's context");
-    return false;
-  }
+  // --kv-pool-bytes caps the demand-mapped state page ledger every session
+  // shares (CreateInkling2TextRunner refuses one that cannot hold a
+  // full-context session).
   const bool use_dspark =
       speculative_config.backend == TextSpeculativeBackend::kDSpark;
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -4701,6 +4697,7 @@ bool InferenceBackend::LoadInkling2(
             .reader = reader,
             .max_context = max_context,
             .sessions = session_count,
+            .kv_pool_bytes = cache_config.kv_pool_bytes,
             .kv_cache_type = *kv,
             .dense_precision = dense_precision,
             .dspark_model_path = use_dspark

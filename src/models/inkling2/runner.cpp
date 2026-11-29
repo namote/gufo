@@ -2454,24 +2454,45 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     }
     // The state page ledger holds every session at its full context: demand
     // mapping never takes more than whole allocation did (I6A-DESIGN.md).
+    // --kv-pool-bytes caps it below that; row admission then waits while the
+    // ledger is short (one request at a time is guaranteed its full context).
     if (engine->demand_mapped()) {
       const std::size_t sessions = std::max<std::size_t>(1, options.sessions);
-      engine->state_pages()->SetCapacityPages(
-          CapacityPages(sessions, engine->pages_per_block(), max_context,
-                        Session::kKvMarginRows, engine->block_rows()));
+      const auto session_pages =
+          CapacityPages(1, engine->pages_per_block(), max_context,
+                        Session::kKvMarginRows, engine->block_rows());
+      const auto capacity = PoolCapacityPages(
+          sessions * session_pages, session_pages, options.kv_pool_bytes, &why);
+      if (capacity == 0) {
+        if (error)
+          *error = "inkling2: " + why;
+        return nullptr;
+      }
+      engine->state_pages()->SetCapacityPages(capacity);
       const auto c = engine->state_pages()->counts();
       g::Logger::Info(
           "loader",
           "event=inkling2_state_memory mode=demand sessions=" +
               std::to_string(sessions) +
-              " context=" + std::to_string(max_context) +
-              " capacity_pages=" + std::to_string(c.capacity_pages) +
+              " context=" + std::to_string(max_context) + " capacity_pages=" +
+              std::to_string(c.capacity_pages) + " capacity_bytes=" +
+              std::to_string(std::uint64_t{c.capacity_pages} *
+                             mem::kPageBytes) +
+              " full_context_pages=" +
+              std::to_string(sessions * session_pages) +
+              " kv_pool_bytes=" + std::to_string(options.kv_pool_bytes) +
               " kv_cache_type=" + std::string(KvTypeName(engine->kv_type())) +
               " pages_per_block=" + std::to_string(engine->pages_per_block()) +
               " block_rows=" + std::to_string(engine->block_rows()) +
               " fixed_session_bytes=" +
               std::to_string(engine->session_bytes() -
                              engine->demand_mapped_bytes()));
+    } else if (options.kv_pool_bytes != 0) {
+      if (error)
+        *error =
+            "inkling2: --kv-pool-bytes needs demand-mapped session state, "
+            "which this device does not provide";
+      return nullptr;
     } else {
       g::Logger::Info("loader",
                       "event=inkling2_state_memory mode=whole session_bytes=" +

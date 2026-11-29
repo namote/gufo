@@ -413,6 +413,32 @@ void Arithmetic() {
   CHECK(ink::CapacityPages(1, 16, 4096, 64) == 80);
   CHECK(ink::RowBlocksOf(ink::CapacityPages(2, 16, 1048576, 64), 0, 16)
             .total_blocks == 2 * 1025);
+  // --kv-pool-bytes caps the ledger at its whole pages, never above every
+  // session's full context, and must hold one full-context session.
+  {
+    const std::size_t session = ink::CapacityPages(1, 16, 1048576, 64);
+    const std::size_t full = 4 * session;
+    std::string why;
+    CHECK(ink::PoolCapacityPages(full, session, 0, &why) == full);
+    const std::uint64_t page = mem::kPageBytes;
+    CHECK(ink::PoolCapacityPages(full, session, 50'000'000'000ULL, &why) ==
+          50'000'000'000ULL / page);
+    CHECK(ink::PoolCapacityPages(full, session, session * page + page - 1,
+                                 &why) == session);
+    CHECK(ink::PoolCapacityPages(full, session, 1000 * full * page, &why) ==
+          full);
+    CHECK(why.empty());
+    CHECK(ink::PoolCapacityPages(full, session, session * page - 1, &why) == 0);
+    CHECK(why.rfind("--kv-pool-bytes ", 0) == 0);
+    CHECK(why.find("one full-context session needs " +
+                   std::to_string(session)) != std::string::npos);
+    // Not a whole number of blocks: the ledger keeps the odd pages (row
+    // blocks round them down).
+    CHECK(ink::PoolCapacityPages(full, session, (session + 21) * page, &why) ==
+          session + 21);
+    CHECK(ink::RowBlocksOf(session + 21, 0, 16).total_blocks ==
+          (session + 21) / 16);
+  }
 
   ink::DefaultContextInputs in;
   in.native_context = 1048576;

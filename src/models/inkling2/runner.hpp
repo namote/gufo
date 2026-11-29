@@ -27,6 +27,10 @@ struct Inkling2RunnerOptions {
   std::uint32_t max_context{0};
   /// --sessions: the state page ledger holds this many full contexts.
   std::size_t sessions{1};
+  /// --kv-pool-bytes: caps the state page ledger (every session's growing
+  /// K/V together); zero keeps every session at its full context. It must
+  /// hold one full-context session.
+  std::uint64_t kv_pool_bytes{0};
   /// --kv-cache-type: the storage of the global visits' K/V.
   KvType kv_cache_type{KvType::kFp16};
   /// --inkling-dense-precision: the BF16 dense matrices and LM head as

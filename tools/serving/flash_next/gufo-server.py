@@ -23,8 +23,8 @@ STATE = ROOT / 'server-state.json'
 IMAGE = 'ai-tools/gufo-eval:native-exl3-vision-rocm101'
 IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468'
 MODEL = '/home/m2on/projects/models/llm/flash-next-exl3-gufo-c03'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261127a'
-GUFO_SHA256 = '5f3306b2a5031fd0bea38239dfeb91cf3f1b112ed2cb3b97a98a7ff09dc29fe1'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261130a'
+GUFO_SHA256 = 'd9ed631e23abff609d075756a9dff0487a15f3b0839bf8ca1299706d1ba0b7b6'
 # Abliteration profiles shipped in RUNTIME/abliteration (docs/SERVER.md, Dynamic
 # abliteration). fnx: refusal, writer, layer-36 direction, attention 2, mlp 0.5;
 # requests enable it per call. pol-avg: political, layer-19 direction, residual 1,

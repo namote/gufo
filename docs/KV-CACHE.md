@@ -409,7 +409,7 @@ progress share the RAM budget. Qwen27B and Flash-Next keep no RAM checkpoints
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
 | Disk staging bytes (DeepSeek; Qwen27B, Flash-Next and Inkling 2 Mini reject the option) | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
 | Paged KV pool bytes, device (Qwen27B, FP16 attention KV) | every session's full context | `--kv-pool-bytes` |
-| Inkling 2 Mini state pages, device | every session's full context, and never within the host floor (MemTotal / 16, 4–8 GiB) | `--sessions`, `--context` |
+| Inkling 2 Mini state pages, device | every session's full context, and never within the host floor (MemTotal / 16, 4–8 GiB) | `--sessions`, `--context`, `--kv-pool-bytes` |
 
 Qwen27B sessions with FP16 attention KV share one device pool of 256-token
 KV blocks instead of a full-context KV allocation each; this is always on
@@ -835,7 +835,14 @@ allocated whole), logged as `event=inkling2_default_context ... reason=`.
 The disk step is the shared 2,048 tokens. 4,096 is recommended for Inkling
 (the private part falls to 56% of each checkpoint, and about 115k tokens fit
 in 8 GiB), pending a measurement of re-prefill against write cost on the GPU.
-`--kv-pool-bytes` and `--cache-disk-staging-bytes` are refused.
+`--kv-pool-bytes N` caps the state page ledger (the growing K/V of every
+session together, 2 MiB pages, logged as `event=inkling2_state_memory
+capacity_pages=... kv_pool_bytes=...`) at N bytes, at most every session's
+full context (a larger N is clamped); it must hold one full-context session,
+else the load fails (checked after the weights load). Row admission
+then waits while the ledger cannot hold a request (one request at a time is
+guaranteed its full context, `event=kv_guarantor`; a decoder that cannot grow
+parks, `event=kv_wait`/`kv_resume`). `--cache-disk-staging-bytes` is refused.
 
 ## What invalidates reuse
 

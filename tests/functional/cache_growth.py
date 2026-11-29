@@ -3,6 +3,7 @@
 from copy import deepcopy
 import re
 import sys
+import time
 
 # The assistant opening after a stable boundary, such as Qwen's
 # `<|im_start|>assistant\n<think>\n`, is a few tokens long.
@@ -14,8 +15,9 @@ def log_offset(server_log):
 
 
 def retry_copy_refused(server_log, start, end, prompt_tokens):
-    """Whether pressure or component disk spacing refused a complete-prompt copy.
-    Failed captures and unrelated token counts do not count."""
+    """Whether pressure or component disk spacing refused a complete-prompt copy,
+    or the copy was a prompt-end checkpoint still pending when the retry was
+    admitted. Failed captures and unrelated token counts do not count."""
     if server_log is None:
         return False
     with server_log.open("rb") as log:
@@ -25,7 +27,41 @@ def retry_copy_refused(server_log, start, end, prompt_tokens):
                        rf"bytes=\d+ tokens={prompt_tokens} ", window)
     component = re.search(r"schema=component-cache-v1 event=capture_refused "
                           rf"reason=(?:(?:byte|entry)_capacity|min_step) tokens={prompt_tokens}(?:\s|$)", window)
-    return legacy is not None or component is not None
+    return legacy is not None or component is not None or \
+        prompt_end_pending(server_log, start, end, prompt_tokens)
+
+
+def prompt_end_pending(server_log, start, end, prompt_tokens, wait_s=15.0):
+    """Whether the earlier request queued a prompt-end checkpoint of exactly
+    `prompt_tokens` (purpose=prompt_end, docs/KV-CACHE.md) that published only
+    after the retry was admitted: the retry's first acquire of that prompt
+    length at or after `end` precedes the checkpoint's publication, no such
+    publication precedes it, and the retry refused its own copy after its
+    acquire (`covered`, or `min_step` beside a rewind point), so the copy is
+    not the retry's.
+    Matched by token count: functional requests run one at a time. Waits up
+    to `wait_s` for the publication."""
+    published = re.compile(rf"schema=component-cache-v1 event=published tokens={prompt_tokens} "
+                           r"(?:\S+ )*purpose=prompt_end(?:\s|$)")
+    acquire = re.compile(rf"schema=component-cache-v1 event=acquire .*prompt_tokens={prompt_tokens}(?:\s|$)")
+    refused = re.compile(r"schema=component-cache-v1 event=capture_refused "
+                         rf"reason=(?:covered|min_step) tokens={prompt_tokens}(?:\s|$)")
+    deadline = time.monotonic() + wait_s
+    while True:
+        with server_log.open("rb") as log:
+            log.seek(start)
+            text = log.read().decode(errors="replace")
+        # The retry has completed, so its acquire is already logged.
+        retry = next((m for m in acquire.finditer(text) if m.start() >= end - start), None)
+        if retry is None or published.search(text, 0, retry.start()):
+            return False
+        # The retry refuses its own copy before or after that publication
+        # (its capture may run after the earlier copy lands).
+        if published.search(text, retry.end()):
+            return refused.search(text, retry.end()) is not None
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 def check_unchanged_retry(label, retry, prefilled, server_log, start, end, *,
@@ -43,7 +79,7 @@ def check_unchanged_retry(label, retry, prefilled, server_log, start, end, *,
     assert type(mutable_suffix_tokens) is int and mutable_suffix_tokens > 0
     assert prefilled <= mutable_suffix_tokens and \
         retry_copy_refused(server_log, start, end, total), retry
-    print(f"NOTE {label}: retry copy refused by pressure or disk spacing; "
+    print(f"NOTE {label}: retry copy refused by pressure or disk spacing, or still pending; "
           f"prefilled {prefilled} of {total} tokens", file=sys.stderr, flush=True)
 
 

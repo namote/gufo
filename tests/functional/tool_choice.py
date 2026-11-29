@@ -87,7 +87,8 @@ def check_tool_choice_cache(client, model, checks, chat_result, server_log=None)
 
         # An identical prompt under another tool choice must have identical
         # token counts and reuse its completed prompt without any prefill. If
-        # the server logged that memory pressure refused the prompt copy, the
+        # the server logged that memory pressure refused the prompt copy, or
+        # the prompt-end copy published only after the retry was admitted, the
         # retry may prefill the final user turn and its assistant opening.
         retry = record(label + "_retry", {**continued, "tool_choice": "auto"})
         assert retry["usage"]["prompt_tokens"] == done["usage"]["prompt_tokens"], retry

@@ -38,6 +38,25 @@ std::size_t CapacityPages(std::size_t sessions, std::size_t pages_per_block,
          ((context + guard_rows + block_rows - 1) / block_rows);
 }
 
+std::size_t PoolCapacityPages(std::size_t full_pages, std::size_t session_pages,
+                              std::uint64_t pool_bytes, std::string* error) {
+  if (pool_bytes == 0)
+    return full_pages;
+  const std::uint64_t pool_pages = pool_bytes / mem::kPageBytes;
+  if (pool_pages < session_pages) {
+    if (error)
+      *error = "--kv-pool-bytes " + std::to_string(pool_bytes) + " holds " +
+               std::to_string(pool_pages) + " state pages of " +
+               std::to_string(mem::kPageBytes) + " bytes; one full-context " +
+               "session needs " + std::to_string(session_pages) + " (" +
+               std::to_string(std::uint64_t{session_pages} * mem::kPageBytes) +
+               " bytes)";
+    return 0;
+  }
+  return static_cast<std::size_t>(
+      std::min<std::uint64_t>(full_pages, pool_pages));
+}
+
 DefaultContext ChooseDefaultContext(const DefaultContextInputs& in) {
   constexpr std::uint32_t kWholeDefault = 262144;
   if (!in.demand)

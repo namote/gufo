@@ -45,6 +45,15 @@ struct RowBlockCounts {
                                         std::size_t guard_rows,
                                         std::size_t block_rows = kBlockRows);
 
+/// The ledger capacity under --kv-pool-bytes: `full_pages` (CapacityPages
+/// of every session) capped at the whole pages of `pool_bytes` (zero: no
+/// cap). The pool must hold `session_pages`, one full-context session (the
+/// row-admission guarantor's reservation); else zero, with `error`.
+[[nodiscard]] std::size_t PoolCapacityPages(std::size_t full_pages,
+                                            std::size_t session_pages,
+                                            std::uint64_t pool_bytes,
+                                            std::string* error = nullptr);
+
 struct DefaultContextInputs {
   std::uint32_t native_context{1048576};
   /// Whether session state is demand-mapped on this device.
