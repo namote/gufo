@@ -509,11 +509,23 @@ at most 4 GiB in all, returned when written and freed after 60 s unused. A
 capture that finds no arena room is held on its session until the writer reads
 it (idle write-back, reassignment) or is skipped (`event=capture_staging_refused`).
 A boundary within the disk step of an earlier checkpoint is not copied at all
-(`event=capture_refused reason=min_step tokens=...`). This includes a complete
-prompt just beyond its stable boundary: an unchanged retry restores that boundary
-and prefills its mutable suffix, rather than requiring a second disk publication.
-The functional checker requires that exact prompt-length refusal and keeps the
-assistant-opening or independently counted user-suffix bound.
+(`event=capture_refused reason=min_step tokens=...`), except the complete
+prompt (I13): it is written as an off-step **prompt end**
+(`purpose=prompt_end`), so an unchanged retry, a discarded or cancelled answer,
+or a follow-up whose client drops the generated thought (Inkling diverges
+exactly at the previous prompt end) reuses the whole prompt. A prompt end
+anchors no spacing (the ordinary checkpoints keep their 2,048-token grid), is
+skipped when a checkpoint already holds exactly that prompt
+(`capture_refused reason=covered`) or when the request keeps a rewind point
+within 64 tokens before it (`reason=min_step`), and is retired once the
+conversation's next prompt end, which it prefixes, publishes
+(`disk_evicted reason=superseded`), unless a slot in use still inherits chunks
+from it. At most two per session are kept (least recently used first,
+`reason=prompt_end_cap`). It costs one private part plus the partial chunk
+per short turn (Inkling about 190 MB, Flash-Next about 132 MB); its completed
+chunks are shared with the next checkpoint. An older binary rejects these
+manifests at startup and its orphan recovery removes them. The functional
+checkers exempt prompt ends from the spacing gaps, as learned boundaries.
 
 Cancellation after interrupted execution preserves queued captures before the
 component lease resets the slot. Their observed prefix rows are read through
@@ -873,12 +885,14 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | `schema=component-cache-v1 event=live_frontier_unindexed` | a finished request's live frontier could not be indexed; its next turn restores from disk |
 | `schema=component-cache-v1 event=disk_evicted reason=budget` | Flash-Next: startup removed the oldest checkpoints (creation order) to fit a lowered `--cache-disk-bytes` |
 | `schema=component-cache-v1 event=disk_evicted reason=lru` | Qwen27B/Flash-Next: a publication evicted the least recently used checkpoint to stay inside `--cache-disk-bytes`: its `checkpoint_id`, `tokens`, `payload_bytes`, the store's `managed_bytes` afterwards against `capacity_bytes`, and the incoming checkpoint's `for_tokens` |
+| `schema=component-cache-v1 event=disk_evicted reason=superseded` | An off-step prompt end was retired because the conversation's next prompt end, which it prefixes (`for_tokens`), published; `checkpoint_id`, `tokens`, `payload_bytes`. `reason=prompt_end_cap`: the least recently used prompt end beyond two per session |
+| `schema=component-cache-v1 event=persistence_skipped` | A capture was not queued for disk: `reason` `disk_step` (another checkpoint landed within its step first), `pending_full` (every pending-write slot taken) or `queue_refused` (the persistence queue declined it); with `tokens` and `purpose` |
 | `schema=component-cache-v1 event=disk_evicted reason=metadata` | Qwen27B/Flash-Next/Inkling 2 Mini: a disk checkpoint was retired for the disk metadata allowance: its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
 | `schema=component-cache-v1 event=disk_metadata_fit_failed` | Retiring checkpoints for the metadata allowance failed (`reason`); they stay, and serving continues |
 | `schema=component-cache-v1 event=disk_over_metadata_allowance` | Warning at startup: recovered disk metadata still exceeds the allowance (for example, pinned or busy entries); later publications retire more |
 | `schema=component-cache-v1 event=disk_over_budget` | Flash-Next: the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |
-| `schema=component-cache-v1 event=published` | A checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, and `purpose` is `prompt`, `generated`, `grid` or `learned`. Learned shared-prefix checkpoints bypass ordinary disk spacing and do not anchor it. Older logs without `purpose` are treated as non-learned by the spacing checker. |
-| `schema=component-cache-v1 event=capture_refused reason=min_step` | A planned capture was skipped before copying because a compatible published or queued checkpoint anchors the disk spacing; `tokens` identifies the requested boundary. Learned captures are exempt. |
+| `schema=component-cache-v1 event=published` | A checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, and `purpose` is `prompt`, `generated`, `grid`, `learned` or `prompt_end`. Learned shared-prefix checkpoints and off-step prompt ends bypass ordinary disk spacing and do not anchor it. Older logs without `purpose` are treated as non-learned by the spacing checker. |
+| `schema=component-cache-v1 event=capture_refused reason=min_step` | A planned capture was skipped before copying because a compatible published or queued checkpoint anchors the disk spacing; `tokens` identifies the requested boundary. Learned captures and the complete prompt (written as a prompt end) are exempt. `reason=covered`: the complete prompt was not captured because a published or queued checkpoint holds exactly it |
 | `schema=component-cache-v1 event=rewind_captured` / `rewind_restored` / `rewind_persisted` | Qwen27B/Flash-Next: a request kept its stable boundary on its slot (`host_bytes`, `device_bytes`, `shared_pieces` reused from the slot's previous point), a rewritten reply's next turn restored it in place, or it was queued for disk before a reset (`reason`) |
 | `schema=component-cache-v1 event=rewind_released reason=idle` | an idle point has exact published disk coverage and no writer holding its arenas; `host_bytes` is its released host payload and `idle_s` the conversation's idle age. The arenas become eligible for the existing idle trim. |
 | `schema=component-cache-v1 event=rewind_refused` | the rewind point did not fit the rewind share of the snapshot arenas (`reason=host_cap` for its payload, `arena_budget` for the arenas all points and their queued writes occupy) or the arenas refused it; the boundary takes the ordinary disk capture |

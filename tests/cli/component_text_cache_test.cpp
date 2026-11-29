@@ -1217,44 +1217,119 @@ void DiskDirectoryHasOneOwner() {
   std::filesystem::remove_all(directory);
 }
 void PublishedCheckpointKeepsDiskStep() {
-  // A capture within the disk step of a published checkpoint it continues is
-  // refused.
+  // A boundary within the disk step of a published checkpoint it continues
+  // is refused, except the complete prompt: that one is written as an
+  // off-step prompt end, once, anchors no spacing, and the next prompt end
+  // of the conversation supersedes it, also after a restart. Siblings are
+  // kept up to two per session.
   const TemporaryDirectory temp("gufo-component-step-test");
   const std::filesystem::path directory = temp.path();
   const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
                                         .capacity_bytes = 1 << 20,
                                         .min_checkpoint_step_tokens = 16};
-  std::vector<TextRunnerToken> prompt(48);
-  std::iota(prompt.begin(), prompt.end(), 10);
-  const std::vector<TextRunnerToken> first(prompt.begin(), prompt.begin() + 40);
-  auto runner = std::make_shared<Runner>();
-  ComponentTextCache cache(runner, 1, disk);
-  {
-    auto lease = cache.Acquire(first, {}, {}, true, 0, true);
-    auto& state = dynamic_cast<State&>(lease->state());
-    runner->adapter->Append(state.slot, first, first);
-    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), first.size(), false,
-                                     SnapshotPurpose::kContinuation, {}));
-    (void)lease->PublishSnapshot(first, lease->Capture(), false);
-    assert(lease->Metrics().disk_queued_bytes > 0);
-    lease->Invalidate();
-    // Invalidation releases the execution slot so the idle queue can publish.
-    // Wait for completion rather than guessing when a created file is attached.
-    for (int i = 0; i < 500 && lease->Metrics().persistence->completed == 0;
-         ++i)
+  std::vector<TextRunnerToken> tokens(80);
+  std::iota(tokens.begin(), tokens.end(), 10);
+  const auto prefix = [&](std::size_t n) {
+    return std::vector<TextRunnerToken>(tokens.begin(), tokens.begin() + n);
+  };
+  const auto manifests = [&] {
+    std::size_t count = 0;
+    for (const auto& file :
+         std::filesystem::directory_iterator(directory / "v2" / "manifests"))
+      count += file.is_regular_file();
+    return count;
+  };
+  // Waits until each prompt reuses exactly its expected tokens from disk
+  // (publication and retirement both finished), then checks the files.
+  using Reuse = std::pair<std::vector<TextRunnerToken>, std::size_t>;
+  const auto settle = [&](const ComponentTextCache& cache,
+                          std::vector<Reuse> reuses, std::size_t expected) {
+    const auto ready = [&] {
+      return std::ranges::all_of(reuses, [&](const Reuse& reuse) {
+        return cache.CachedPrefixTokens(reuse.first, nullptr) == reuse.second;
+      });
+    };
+    for (int i = 0; i < 1000 && !ready(); ++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    assert(lease->Metrics().persistence->completed == 1);
+    assert(ready());
+    assert(manifests() == expected);
+  };
+  auto runner = std::make_shared<Runner>();
+  // Runs `prompt`, capturing at each of `boundaries` in turn; returns the
+  // reused tokens and the bytes each capture queued.
+  const auto turn = [&](ComponentTextCache& cache,
+                        const std::vector<TextRunnerToken>& prompt,
+                        std::vector<std::size_t> boundaries) {
+    auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+    const auto cached = lease->cached_tokens();
+    auto& state = dynamic_cast<State&>(lease->state());
+    std::size_t at = cached;
+    std::vector<std::size_t> queued;
+    for (const auto boundary : boundaries) {
+      const auto piece = std::span(prompt).subspan(at, boundary - at);
+      runner->adapter->Append(state.slot, piece, piece);
+      at = boundary;
+      const auto before = lease->Metrics().disk_queued_bytes;
+      const auto refused = lease->CaptureRefused(boundary);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), boundary, false,
+                                       SnapshotPurpose::kContinuation,
+                                       std::span(prompt).first(boundary)));
+      (void)lease->PublishSnapshot(prefix(boundary), lease->Capture(), false);
+      queued.push_back(lease->Metrics().disk_queued_bytes - before);
+      assert(refused == (queued.back() == 0));
+    }
+    lease->Invalidate();
+    return std::pair{cached, queued};
+  };
+  {
+    ComponentTextCache cache(runner, 1, disk);
+    // An ordinary first checkpoint: the spacing anchor.
+    auto [cached, queued] = turn(cache, prefix(40), {40});
+    assert(cached == 0 && queued[0] > 0);
+    settle(cache, {{prefix(40), 40}}, 1);
+    // Within the step: the boundary before the prompt end is refused, the
+    // complete prompt is written.
+    std::tie(cached, queued) = turn(cache, prefix(48), {44, 48});
+    assert(cached == 40 && queued[0] == 0 && queued[1] > 0);
+    settle(cache, {{prefix(48), 48}}, 2);
+    // An unchanged retry restores it and does not write it again.
+    std::tie(cached, queued) = turn(cache, prefix(48), {48});
+    assert(cached == 48 && queued[0] == 0);
+    // The next prompt end of the conversation continues it and retires it.
+    std::tie(cached, queued) = turn(cache, prefix(52), {52});
+    assert(cached == 48 && queued[0] > 0);
+    settle(cache, {{prefix(52), 52}, {prefix(48), 40}}, 2);
+    std::tie(cached, queued) = turn(cache, prefix(48), {});
+    assert(cached == 40);
+    // The prompt end anchors no spacing: 58 is a step past 40 (not 52).
+    std::tie(cached, queued) = turn(cache, prefix(60), {58});
+    assert(cached == 52 && queued[0] > 0);
+    settle(cache, {{prefix(58), 58}}, 3);
   }
-  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
-  assert(lease->cached_tokens() == first.size() && lease->restored_from_disk());
-  auto& state = dynamic_cast<State&>(lease->state());
-  const auto tail = std::span(prompt).subspan(first.size());
-  runner->adapter->Append(state.slot, tail, tail);
-  assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(), false,
-                                   SnapshotPurpose::kContinuation, {}));
-  (void)lease->PublishSnapshot(prompt, lease->Capture(), false);
-  assert(lease->Metrics().disk_queued_bytes == 0);
-  lease->Invalidate();
+  {
+    // After a restart the recovered prompt end keeps its purpose: a later
+    // one supersedes it.
+    ComponentTextCache cache(runner, 1, disk);
+    auto [cached, queued] = turn(cache, prefix(70), {70});
+    assert(cached == 58 && queued[0] > 0);
+    settle(cache, {{prefix(70), 70}, {prefix(52), 40}}, 3);
+    std::tie(cached, queued) = turn(cache, prefix(52), {});
+    assert(cached == 40);
+    // Siblings (an edited last token) are kept, at most two per session:
+    // the third retires the oldest prompt end (70).
+    for (const TextRunnerToken edit : {900, 901}) {
+      auto sibling = prefix(66);
+      sibling.back() = edit;
+      std::tie(cached, queued) = turn(cache, sibling, {66});
+      assert(cached == 58 && queued[0] > 0);
+      if (edit == 900)
+        settle(cache, {{sibling, 66}}, 4);
+      else
+        settle(cache, {{sibling, 66}, {prefix(70), 58}}, 4);
+    }
+    std::tie(cached, queued) = turn(cache, prefix(70), {});
+    assert(cached == 58);
+  }
   std::filesystem::remove_all(directory);
 }
 void LearnedBoundaryLeavesTheNextStep() {
@@ -1414,9 +1489,11 @@ void ShortReplayWaitsForPublication() {
               if (!gate->entered.exchange(true)) {
                 gate->reading.release();
                 gate->release.acquire();
-                if (gate->fail)
-                  throw std::runtime_error("injected publication failure");
               }
+              // Every write fails: the stable boundary and the off-step
+              // prompt end queued behind it.
+              if (gate->fail)
+                throw std::runtime_error("injected publication failure");
               return copy(source, destination, stream);
             };
         return resources;
@@ -1459,9 +1536,12 @@ void ShortReplayWaitsForPublication() {
       prompt.resize(186);
       prompt[185] = 900000;
     }
+    // The unchanged prompt waits for its off-step prompt end (queued behind
+    // the stable boundary); a rewritten opening for the stable boundary.
+    const std::size_t expected = prompt.size() == 192 ? 192 : 184;
     const auto pending = pool->PendingPublication(prompt, nullptr);
     assert(pending && pending->short_replay && pending->WorthWaiting() &&
-           pending->pending_tokens == 184);
+           pending->pending_tokens == expected);
     if (mode == kRetry) {
       // Once parked, another continuation of the producer's live branch
       // must not turn this tracked wait back into a cold admission.
@@ -1536,7 +1616,13 @@ void ShortReplayWaitsForPublication() {
         assert(done.wait_for(std::chrono::seconds(10)) ==
                std::future_status::ready);
         const auto result = done.get();
-        assert(result.cached_prompt_tokens == (mode == kFailedWrite ? 0 : 184));
+        // Once the stable boundary publishes, the few tokens the queued
+        // prompt end adds are not worth waiting for; that write may still
+        // publish first.
+        assert(mode == kFailedWrite
+                   ? result.cached_prompt_tokens == 0
+                   : result.cached_prompt_tokens == 184 ||
+                         result.cached_prompt_tokens == expected);
         assert(result.prefill_tokens ==
                prompt.size() - result.cached_prompt_tokens);
         assert(result.cache_disk_hit == (mode != kFailedWrite));
@@ -3479,9 +3565,12 @@ void DroppedReplyRewindsToTheStableBoundary() {
       (void)Generate(first);
     (void)first.Commit();
   }
-  // The first stable boundary reaches the disk (nothing precedes it).
+  // The first stable boundary reaches the disk (nothing precedes it), and
+  // its prompt end as an off-step checkpoint (later prompt ends lie within
+  // 64 tokens of their rewind points and are not written).
   assert(
       WaitCached(pool, std::span(chat.prompt).first(chat.stable), chat.stable));
+  assert(WaitCached(pool, chat.prompt, chat.prompt.size()));
   for (int turn = 1; turn < 5; ++turn) {
     const auto previous_stable = chat.stable;
     chat.Turn(100);

@@ -107,8 +107,12 @@ struct DurableCapture {
   // release would let a reset retire.
   bool jump{true};
   // A rewind point written to disk (PersistRewind): idle, reassignment and
-  // reset writes of it are not limited by the disk step.
+  // reset writes of it are not limited by the disk step. Also an off-step
+  // prompt end (CheckpointPurpose::kPromptEnd).
   bool step_exempt{};
+  // A prompt end's input identity with its image boundaries, to tell which
+  // earlier prompt ends it continues (SupersedePromptEnds).
+  cache::InputIdentity prompt_inputs;
   // Its sources are a rewind point's own pieces, which the point drops on a
   // reset of its slot: like a host snapshot, the job may be that boundary's
   // only copy, so it is kept under queue pressure.
@@ -234,11 +238,17 @@ std::string_view PurposeName(cache::CheckpointPurpose purpose) {
       return "grid";
     case cache::CheckpointPurpose::kLearned:
       return "learned";
+    case cache::CheckpointPurpose::kPromptEnd:
+      return "prompt_end";
   }
   return "unknown";
 }
+// An off-step prompt end anchors no spacing either: otherwise each later
+// boundary would sit within the step of the latest prompt end, and the
+// conversation would keep only the one checkpoint that supersedes the last.
 bool SpacingAnchor(cache::CheckpointPurpose purpose) {
-  return purpose != cache::CheckpointPurpose::kLearned;
+  return purpose != cache::CheckpointPurpose::kLearned &&
+         purpose != cache::CheckpointPurpose::kPromptEnd;
 }
 bool SpacingAnchor(const cache::PrefixCandidate& candidate) {
   return candidate.durable &&
@@ -411,8 +421,19 @@ struct ComponentTextCache::Impl {
         if (!entries.at(candidate.live->slot.value - 1)->busy)
           live_floor = std::max<std::size_t>(live_floor, candidate.boundary);
       } else if (candidate.boundary % alignment == 0 ||
-                 candidate.boundary >= prompt.size() || AnyPosition(candidate))
-        floor = std::max<std::size_t>(floor, candidate.boundary);
+                 candidate.boundary >= prompt.size() ||
+                 AnyPosition(candidate)) {
+        // An off-step prompt end a few tokens past a rewind point costs a
+        // disk read where the point restores in place and prefills those
+        // few tokens.
+        const bool prompt_end =
+            candidate.durable && candidate.durable->Manifest().purpose ==
+                                     cache::CheckpointPurpose::kPromptEnd;
+        floor = std::max<std::size_t>(
+            floor, prompt_end && candidate.boundary > kUncoveredCaptureTokens
+                       ? candidate.boundary - kUncoveredCaptureTokens
+                       : candidate.boundary);
+      }
     }
     return FindRewind(prompt, input, live_floor, floor);
   }
@@ -542,6 +563,13 @@ struct ComponentTextCache::Impl {
   std::array<std::shared_ptr<DurableCapture>, 2 * kPersistenceDepth>
       pending_durable;
   std::size_t disk_capacity{}, disk_step{};
+  // Under the mutex: published off-step prompt ends (kPromptEnd), oldest
+  // first. Each conversation keeps its latest one (a later prompt end it
+  // prefixes supersedes it), and at most kPromptEndsPerSession per session
+  // are kept in all (SupersedePromptEnds).
+  // Ids only: a prompt end retired another way leaves nothing charged here.
+  std::vector<cache::CheckpointId> prompt_ends;
+  static constexpr std::size_t kPromptEndsPerSession = 2;
   // Under the mutex: a metadata fit started above the allowance and not yet
   // an eighth below it (FitDiskMetadata).
   bool metadata_fitting{};
@@ -660,10 +688,15 @@ struct ComponentTextCache::Impl {
       for (const auto& durable : disk->Entries()) {
         cache::ExecutionHistory::ObserveDurableId(
             durable.Manifest().checkpoint);
-        if (durable.Manifest().compatibility == digest)
-          (void)index.Insert(identity,
-                             catalog->Find(durable.Manifest().checkpoint));
+        if (durable.Manifest().compatibility == digest) {
+          auto description = catalog->Find(durable.Manifest().checkpoint);
+          (void)index.Insert(identity, description);
+          if (description && durable.Manifest().purpose ==
+                                 cache::CheckpointPurpose::kPromptEnd)
+            prompt_ends.push_back(durable.Manifest().checkpoint);
+        }
       }
+      std::ranges::sort(prompt_ends, {}, &cache::CheckpointId::value);
     }
     // The slots allocated under the host ceiling; what they pinned stays
     // charged. Above that the ledger holds only metadata and disk staging:
@@ -711,6 +744,15 @@ struct ComponentTextCache::Impl {
               "schema=component-cache-v1 event=disk_over_budget" + fields);
       }
       FitRecoveredMetadata();
+      // A restart with fewer sessions keeps the prompt-end bound. Orphan
+      // reclamation holds the store lock meanwhile (retirement only tries it).
+      if (prompt_ends.size() > kPromptEndsPerSession * entries.size()) {
+        try {
+          disk->WaitForReclamation();
+        } catch (const std::exception&) {
+        }
+        SupersedePromptEnds(nullptr);
+      }
       queue = std::make_unique<cache::PersistenceQueue>(
           // Sources pin no ledger-charged payload: they read the slot,
           // retained device rows or host snapshot arenas. The queue needs a
@@ -859,15 +901,117 @@ struct ComponentTextCache::Impl {
   // Persistence completion of checkpoint `id` (queue worker).
   void Completed(cache::CheckpointId id, bool success,
                  const cache::TransferTiming& timing) {
-    if (CompletedLocked(id, success, timing))
-      FitDiskMetadata();
+    std::shared_ptr<DurableCapture> completed;
+    if (!CompletedLocked(id, success, timing, completed))
+      return;
+    if (completed &&
+        completed->manifest.purpose == cache::CheckpointPurpose::kPromptEnd)
+      SupersedePromptEnds(completed.get());
+    FitDiskMetadata();
+  }
+  // Queue worker, after off-step prompt end `capture` published: retires
+  // the tracked prompt ends it continues (a strict prefix of it with the
+  // same inputs), so a growing conversation keeps only its latest; then,
+  // also without a capture (startup), the least recently used beyond
+  // kPromptEndsPerSession per session. A prompt end that is a slot's
+  // durable ancestor stays (that slot's next capture shares its chunk
+  // files), as does a pinned or busy one; each is retried at the next
+  // publication. One retirement per hold of the mutex, as FitDiskMetadata.
+  // Advisory.
+  void SupersedePromptEnds(const DurableCapture* capture) noexcept {
+    try {
+      std::vector<std::pair<cache::CheckpointId, const char*>> victims;
+      {
+        const std::lock_guard lock(mutex);
+        if (!catalog)
+          return;
+        // Prompt ends retired another way (LRU, metadata, invalidation)
+        // leave the list; the others resolve for this pass only.
+        std::vector<std::shared_ptr<const cache::DiskDescription>> listed;
+        std::erase_if(prompt_ends, [&](const cache::CheckpointId id) {
+          auto description = catalog->Find(id);
+          if (!description)
+            return true;
+          listed.push_back(std::move(description));
+          return false;
+        });
+        const auto published = [&](const cache::CheckpointId id) {
+          return capture && id == capture->manifest.checkpoint;
+        };
+        if (capture && std::ranges::none_of(prompt_ends, published))
+          return;  // Untracked: it supersedes nothing.
+        const auto kept_by_slot = [&](const cache::CheckpointId id) {
+          // Only a slot that continues: an idle slot without a live
+          // frontier starts cold (and drops its ancestor) when leased.
+          return std::ranges::any_of(entries, [&](const auto& e) {
+            return (e->busy || e->live) && e->durable &&
+                   e->durable->Manifest().checkpoint == id;
+          });
+        };
+        std::vector<std::pair<std::uint64_t, cache::CheckpointId>> others;
+        for (const auto& description : listed) {
+          const auto& m = description->Manifest();
+          if (published(m.checkpoint))
+            continue;
+          if (capture && m.compatibility == digest &&
+              m.tokens.size() < capture->manifest.tokens.size() &&
+              Prefixes(m.tokens, capture->manifest.tokens) &&
+              m.input == At(capture->prompt_inputs, m.tokens.size())) {
+            if (!kept_by_slot(m.checkpoint))
+              victims.emplace_back(m.checkpoint, "superseded");
+            continue;
+          }
+          others.emplace_back(catalog->LastUsed(m.checkpoint), m.checkpoint);
+        }
+        const auto cap = kPromptEndsPerSession * entries.size();
+        auto kept = prompt_ends.size() - victims.size();
+        // Least recently used first; ties (unused since startup) oldest.
+        std::ranges::sort(others, {}, [](const auto& other) {
+          return std::pair{other.first, other.second.value};
+        });
+        for (const auto& [used, id] : others) {
+          if (kept <= cap)
+            break;
+          (void)used;
+          if (kept_by_slot(id))
+            continue;
+          victims.emplace_back(id, "prompt_end_cap");
+          --kept;
+        }
+      }
+      for (const auto& [id, reason] : victims) {
+        const std::lock_guard lock(mutex);
+        std::shared_ptr<const cache::DiskDescription> retired;
+        const auto result = catalog->Retire(id, &retired);
+        if (result == cache::DiskRetireResult::kBusy ||
+            result == cache::DiskRetireResult::kPinned)
+          continue;
+        std::erase(prompt_ends, id);
+        if (retired)
+          Logger::Info(
+              "cache",
+              std::string("schema=component-cache-v1 event=disk_evicted "
+                          "reason=") +
+                  reason + " checkpoint_id=" + std::to_string(id.value) +
+                  " tokens=" +
+                  std::to_string(retired->Manifest().tokens.size()) +
+                  " payload_bytes=" +
+                  std::to_string(PayloadBytes(retired->Manifest())) +
+                  (capture ? " for_tokens=" +
+                                 std::to_string(capture->manifest.tokens.size())
+                           : std::string()));
+      }
+    } catch (...) {
+      // Retirement is advisory; a failed one leaves the checkpoint.
+    }
   }
   // Under the mutex; true when the publication succeeded (tracked or not).
+  // `completed` receives the finished capture, when it was pending.
   bool CompletedLocked(cache::CheckpointId id, bool success,
-                       const cache::TransferTiming& timing) {
+                       const cache::TransferTiming& timing,
+                       std::shared_ptr<DurableCapture>& completed) {
     const std::lock_guard lock(mutex);
     std::shared_ptr<const void> branch;
-    std::shared_ptr<DurableCapture> completed;
     for (auto& capture : pending_durable)
       if (capture && capture->manifest.checkpoint == id) {
         completed = capture;
@@ -888,6 +1032,11 @@ struct ComponentTextCache::Impl {
                        timing.failure + "\"");
       return false;
     }
+    // The published manifest references the inherited chunks itself: the
+    // ancestor need not stay pinned (a superseded prompt end it continues
+    // could not retire otherwise).
+    if (completed)
+      completed->ancestor_pin = {};
     // Indexing the publication is optional: on failure (metadata room) the
     // file stays on disk, unused until a restart finds it, and requests run
     // as without it.
@@ -925,6 +1074,10 @@ struct ComponentTextCache::Impl {
              entry->durable->Manifest().tokens.size() < tokens.size()))
           entry->durable = description;
       (void)index.Insert(identity, description);
+      if (description->Manifest().purpose ==
+              cache::CheckpointPurpose::kPromptEnd &&
+          std::ranges::find(prompt_ends, id) == prompt_ends.end())
+        prompt_ends.push_back(id);
       Logger::Info(
           "cache",
           "schema=component-cache-v1 event=published tokens=" +
@@ -1120,13 +1273,42 @@ struct ComponentTextCache::Impl {
         prior = std::max(prior, capture->manifest.tokens.size());
     return prior && tokens.size() - prior < disk_step;
   }
+  // Whether a published or queued checkpoint holds exactly `tokens` with
+  // `inputs` (whose token count is tokens.size()): an off-step prompt end
+  // is not written twice (an unchanged retry, a regenerate).
+  bool HoldsExactly(std::span<const cache::Token> tokens,
+                    const cache::InputIdentity& inputs) {
+    const auto input = At(inputs, tokens.size());
+    const std::lock_guard lock(mutex);
+    if (index.HasCheckpoint({identity, tokens, inputs}, tokens.size()))
+      return true;
+    return std::ranges::any_of(pending_durable, [&](const auto& capture) {
+      return capture && capture->manifest.input == input &&
+             std::ranges::equal(capture->manifest.tokens, tokens);
+    });
+  }
   std::size_t Persist(std::shared_ptr<DurableCapture> capture) {
     if (capture->sources.empty())
       return 0;
+    // A capture that is not queued says why (upstream #1478): an off-step
+    // prompt end missing from disk is otherwise silent.
+    const auto skipped = [&](const char* reason) {
+      try {
+        Logger::Info(
+            "cache",
+            std::string("schema=component-cache-v1 event=persistence_skipped "
+                        "reason=") +
+                reason + " tokens=" +
+                std::to_string(capture->manifest.tokens.size()) + " purpose=" +
+                std::string(PurposeName(capture->manifest.purpose)));
+      } catch (...) {
+      }
+      return std::size_t{0};
+    };
     if (!capture->write_back && !capture->step_exempt &&
         WithinDiskStep(capture->manifest.tokens, capture->manifest.input) &&
         capture->manifest.purpose != cache::CheckpointPurpose::kLearned)
-      return 0;
+      return skipped("disk_step");
     auto job = cache::PersistenceJob(
         ledger, File(1, capture->manifest.checkpoint.value), capture->manifest,
         std::move(capture->sources));
@@ -1141,11 +1323,10 @@ struct ComponentTextCache::Impl {
       const std::lock_guard lock(mutex);
       const auto position =
           std::find(pending_durable.begin(), pending_durable.end(), nullptr);
-      if (position == pending_durable.end())
-        return 0;
       pending_slot = position - pending_durable.begin();
-      *position = capture;
-      if (capture->write_back)
+      if (position != pending_durable.end())
+        *position = capture;
+      if (position != pending_durable.end() && capture->write_back)
         for (auto& entry : entries)
           if (capture->branch && entry->branch == capture->branch) {
             covered = entry.get();
@@ -1153,14 +1334,19 @@ struct ComponentTextCache::Impl {
                                       capture->manifest.tokens.size());
           }
     }
+    // Logged outside the cache mutex.
+    if (pending_slot == pending_durable.size())
+      return skipped("pending_full");
     if (!queue->TrySubmit(std::move(job))) {
-      const std::lock_guard lock(mutex);
-      if (pending_durable[pending_slot] == capture)
-        pending_durable[pending_slot].reset();
-      if (covered && covered->branch == capture->branch &&
-          covered->written_back == capture->manifest.tokens.size())
-        covered->written_back = uncovered;
-      return 0;
+      {
+        const std::lock_guard lock(mutex);
+        if (pending_durable[pending_slot] == capture)
+          pending_durable[pending_slot].reset();
+        if (covered && covered->branch == capture->branch &&
+            covered->written_back == capture->manifest.tokens.size())
+          covered->written_back = uncovered;
+      }
+      return skipped("queue_refused");
     }
     return PayloadBytes(capture->manifest);
   }
@@ -1434,6 +1620,24 @@ struct ComponentTextCache::Lease::Impl {
            !live_frontier && !before_reset && boundary > cached &&
            boundary < prompt.size();
   }
+  // Whether capture_tokens is this request's whole prompt, captured for the
+  // request itself (not a live frontier, write-back or learned boundary):
+  // within the disk step it is written as an off-step prompt end.
+  [[nodiscard]] bool CompletePrompt() const {
+    return purpose != SnapshotPurpose::kBranchPoint &&
+           purpose != SnapshotPurpose::kHistory && !write_back &&
+           !live_frontier && !before_reset &&
+           std::ranges::equal(capture_tokens, prompt);
+  }
+  // Whether this request's rewind point lies within kUncoveredCaptureTokens
+  // before `boundary`: it already serves a retry there in place, and goes to
+  // disk before its slot is reset.
+  [[nodiscard]] bool NearRewind(std::size_t boundary) const {
+    return rewind_point &&
+           rewind_point->tokens.size() +
+                   ComponentTextCache::Impl::kUncoveredCaptureTokens >=
+               boundary;
+  }
   // Keeps the slot's state at capture_tokens as this request's rewind point,
   // and queues it for the disk too when the disk step allows. Returns null
   // when refused (logged).
@@ -1486,13 +1690,29 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       purpose == SnapshotPurpose::kHistory)
     throw cache::ResourceExhausted();
   const auto capture_input = At(input, capture_tokens.size());
+  // The complete prompt within the disk step is still written, as an
+  // off-step prompt end (CheckpointPurpose::kPromptEnd): an unchanged retry,
+  // a discarded answer, or a follow-up whose client drops the generated
+  // reasoning diverges exactly there. It anchors no spacing, and the next
+  // prompt end of the conversation supersedes it (SupersedePromptEnds).
+  bool off_step = false;
   if (purpose != SnapshotPurpose::kBranchPoint && !write_back &&
       cache->WithinDiskStep(capture_tokens, capture_input)) {
-    Logger::Info("cache",
-                 "schema=component-cache-v1 event=capture_refused "
-                 "reason=min_step tokens=" +
-                     std::to_string(capture_tokens.size()));
-    return {};
+    const char* refusal = "min_step";
+    // A rewind point this request keeps just before the prompt end already
+    // serves its retry in place (and goes to disk before its slot is reset).
+    if (CompletePrompt() && !NearRewind(capture_tokens.size())) {
+      off_step = !cache->HoldsExactly(capture_tokens, input);
+      refusal = "covered";
+    }
+    if (!off_step) {
+      Logger::Info(
+          "cache",
+          std::string("schema=component-cache-v1 event=capture_refused "
+                      "reason=") +
+              refusal + " tokens=" + std::to_string(capture_tokens.size()));
+      return {};
+    }
   }
   const auto positions = cache->resources->adapter->Positions(slot.Execution());
   const auto descriptors = cache->resources->adapter->Components();
@@ -1528,6 +1748,9 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   auto durable = std::make_shared<DurableCapture>();
   durable->metadata = admission.Convert();
   durable->write_back = write_back;
+  durable->step_exempt = off_step;
+  if (off_step)
+    durable->prompt_inputs = input;
   std::shared_ptr<const cache::DiskDescription> ancestor;
   {
     const std::lock_guard lock(cache->mutex);
@@ -1557,6 +1780,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   manifest.purpose = purpose == SnapshotPurpose::kBranchPoint
                          ? cache::CheckpointPurpose::kLearned
                      : live_frontier ? cache::CheckpointPurpose::kGenerated
+                     : off_step      ? cache::CheckpointPurpose::kPromptEnd
                                      : cache::CheckpointPurpose::kPrompt;
   manifest.components.reserve(descriptors.size());
   durable->sources.reserve(pieces);
@@ -3729,9 +3953,15 @@ bool ComponentTextCache::Lease::CaptureRefused(std::size_t boundary) const {
   // the disk step of an earlier checkpoint.
   if (!impl_->persist || !cache.queue || !cache.resources->copy_observed_rows)
     return true;
-  return cache.WithinDiskStep(
-      std::span<const cache::Token>(impl_->prompt).first(boundary),
-      At(impl_->input, boundary));
+  const auto tokens =
+      std::span<const cache::Token>(impl_->prompt).first(boundary);
+  if (!cache.WithinDiskStep(tokens, At(impl_->input, boundary)))
+    return false;
+  // The complete prompt is still written within the step (CompletePrompt),
+  // unless a checkpoint already holds it or the request's rewind point lies
+  // just before it (CaptureDurable).
+  return boundary != impl_->prompt.size() || impl_->NearRewind(boundary) ||
+         cache.HoldsExactly(tokens, impl_->input);
 }
 std::size_t ComponentTextCache::Lease::CaptureBytes() const {
   return impl_->cache->CaptureCopyBytes(

@@ -199,6 +199,10 @@ std::shared_ptr<const DiskDescription> DiskCatalog::Find(
     return {};
   return it->second.description;
 }
+std::uint64_t DiskCatalog::LastUsed(CheckpointId id) const {
+  const auto it = impl_->records.find(id.value);
+  return it == impl_->records.end() ? 0 : it->second.used;
+}
 void DiskCatalog::Touch(CheckpointId id) {
   auto it = impl_->records.find(id.value);
   if (it == impl_->records.end() || it->second.invalid)
@@ -231,6 +235,23 @@ bool DiskCatalog::EvictOne(std::shared_ptr<const DiskDescription>* evicted) {
     }
   }
   return false;
+}
+DiskRetireResult DiskCatalog::Retire(
+    CheckpointId id, std::shared_ptr<const DiskDescription>* retired) {
+  auto record = impl_->records.find(id.value);
+  if (record == impl_->records.end())
+    return DiskRetireResult::kMissing;
+  const auto& description = *record->second.description;
+  const auto result = impl_->store->TryRetire(description.Manifest().checkpoint,
+                                              description.Epoch());
+  if (result == DiskRetireResult::kBusy || result == DiskRetireResult::kPinned)
+    return result;
+  impl_->index->RemoveDurable(description);
+  auto erased = record->second.description;
+  impl_->Erase(record);
+  if (result == DiskRetireResult::kRetired && retired)
+    *retired = std::move(erased);
+  return result;
 }
 void DiskCatalog::Invalidate(bool private_file, DiskFileId file) {
   impl_->store->InvalidateDependency(private_file, file);

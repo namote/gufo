@@ -615,6 +615,36 @@ class FunctionalRunnerTest(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
                 check_disk_spacing(log, restored, bad, restored_report)
 
+    def test_disk_spacing_exempts_prompt_end_publications(self):
+        totals = (2400, 2680, 2960, 3240, 3520, 5960, 6240)
+        # Each short turn publishes only its off-step prompt end (ids 102-105,
+        # 107); the first and the long turn also publish ordinary checkpoints.
+        ids = [[1, 101], [102], [103], [104], [105], [6, 106], [107]]
+        report = {"turns": [{"measured": {
+            "total": total, "cached": totals[i - 1] if i else 0,
+            "checkpoint_ids": ids[i]}} for i, total in enumerate(totals)]}
+        restored_report = {"replayed": {"checkpoint_ids": []},
+                           "branched": {"checkpoint_ids": [41]}}
+
+        def event(id_, tokens, purpose=""):
+            return (f"schema=component-cache-v1 event=published tokens={tokens} "
+                    f"checkpoint_id={id_}" + (f" purpose={purpose}" if purpose else "") + "\n")
+
+        grown = event(1, 2396, "prompt") + event(6, 5956, "prompt") + "".join(
+            event(id_[-1], total, "prompt_end") for id_, total in zip(ids, totals))
+        restored = event(41, 3012, "learned")
+        result = check_disk_spacing(grown, restored, report, restored_report)
+        self.assertEqual(result["stored_tokens"], [2396, 5956])
+        self.assertEqual(result["pre_capture_skips"], 5)
+        # An ordinary checkpoint within the step is still a spacing failure,
+        # and a prompt end does not stand in for the learned branch point.
+        with self.assertRaises(ValueError):
+            check_disk_spacing(grown.replace("tokens=2680 checkpoint_id=102 purpose=prompt_end",
+                                             "tokens=2680 checkpoint_id=102 purpose=prompt"),
+                               restored, report, restored_report)
+        with self.assertRaises(ValueError):
+            check_disk_spacing(grown, event(41, 3012, "prompt_end"), report, restored_report)
+
     def test_disk_spacing_exempts_learned_publications(self):
         totals = (2400, 2680, 2960, 3240, 3520, 5960, 6240)
         report = {"turns": [{"measured": {

@@ -40,10 +40,19 @@ public:
   void Track(CheckpointId);
   [[nodiscard]] std::shared_ptr<const DiskDescription> Find(CheckpointId) const;
   void Touch(CheckpointId);
+  // The LRU clock of checkpoint `id`'s last use (0: unused since startup or
+  // not tracked).
+  [[nodiscard]] std::uint64_t LastUsed(CheckpointId) const;
   // Evict oldest unpinned entry. Busy writers cause an immediate false result;
   // capacity is credited only after DiskStore's durable retirement succeeds.
   // `evicted`, when given, receives the retired entry's description.
   bool EvictOne(std::shared_ptr<const DiskDescription>* evicted = nullptr);
+  // Retires checkpoint `id` as EvictOne retires its victim: kRetired once
+  // the store retired it durably, kMissing when the catalog no longer holds
+  // it (it leaves lookup either way), kPinned or kBusy when it stays.
+  DiskRetireResult Retire(
+      CheckpointId id,
+      std::shared_ptr<const DiskDescription>* retired = nullptr);
   // Reverse dependency quarantine is immediate, with no I/O-lock wait. Retire
   // quarantined manifests at a later idle boundary after reader pins settle.
   void Invalidate(bool private_file, DiskFileId);

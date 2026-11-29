@@ -88,7 +88,7 @@ void Validate(const DiskManifest& m) {
       m.input.size() > kMaxInputBytes || m.components.empty() ||
       m.components.size() > kMaxComponents ||
       static_cast<unsigned>(m.purpose) >
-          static_cast<unsigned>(CheckpointPurpose::kLearned))
+          static_cast<unsigned>(CheckpointPurpose::kPromptEnd))
     Invalid();
   std::set<DiskFileId> private_files;
   std::size_t references{};

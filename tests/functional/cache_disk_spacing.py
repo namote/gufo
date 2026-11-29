@@ -128,13 +128,19 @@ def check_disk_spacing(grown_log, restored_log, report, restored_report=None):
         return result
 
     grown = events(grown_log, checkpoint_ids)
+    # An off-step prompt end (purpose=prompt_end) is the complete prompt kept
+    # within the step for a retry; like a learned boundary it anchors no
+    # spacing, and the next prompt end of the conversation supersedes it.
+    exempt = ("learned", "prompt_end")
+    prompt_ends = {checkpoint_id for action, reason, _, purpose, checkpoint_id in grown
+                   if (action, reason) == ("stored", "saved") and purpose == "prompt_end"}
     # With checkpoint IDs, ownership is stronger than the approximate token
     # window: an owned ordinary checkpoint just below it still participates
     # in spacing. Learned shared boundaries are explicitly exempt and do not
     # anchor the next ordinary checkpoint. Missing purpose means non-learned.
     spacing_stored = sorted(tokens for action, reason, tokens, purpose, _ in grown
                             if (action, reason) == ("stored", "saved") and
-                            purpose != "learned" and
+                            purpose not in exempt and
                             (checkpoint_ids is not None or tokens in owned))
     stored = [tokens for tokens in spacing_stored if tokens in owned]
     skipped = [tokens for action, reason, tokens, _, _ in grown
@@ -152,8 +158,10 @@ def check_disk_spacing(grown_log, restored_log, report, restored_report=None):
             # when its publication has a token count below this prompt's end.
             prior = [tokens for action, reason, tokens, purpose, _ in events(grown_log, earlier_ids)
                      if (action, reason) == ("stored", "saved") and
-                     purpose != "learned" and tokens <= measured["total"]]
-            if (measured["checkpoint_ids"] == [] and prior and
+                     purpose not in exempt and tokens <= measured["total"]]
+            # A turn whose only capture is its off-step prompt end skipped
+            # its spacing checkpoints too.
+            if (not set(measured["checkpoint_ids"]) - prompt_ends and prior and
                     measured["total"] - max(prior) < MIN_STEP and
                     measured.get("cached", 0) >= turns[index - 1] - 16):
                 early_skips += 1
@@ -177,8 +185,8 @@ def check_disk_spacing(grown_log, restored_log, report, restored_report=None):
             raise ValueError("missing restored checkpoint provenance")
         restored_ids = {id_ for phase in ("replayed", "branched")
                         for id_ in restored_report[phase]["checkpoint_ids"]}
-    branched = [tokens for action, reason, tokens, _, _ in events(restored_log, restored_ids)
-                if (action, reason) == ("stored", "saved")
+    branched = [tokens for action, reason, tokens, purpose, _ in events(restored_log, restored_ids)
+                if (action, reason) == ("stored", "saved") and purpose != "prompt_end"
                 and stored[0] < tokens < stored[0] + MIN_STEP]
     if not branched:
         raise ValueError(f"shared boundary near the first checkpoint was not written: {summary}")

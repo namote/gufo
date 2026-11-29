@@ -1400,15 +1400,23 @@ void KeptJobsSpareTheCheckpointsOfAResetSlot() {
   }
 }
 void NewestPendingFrontierSurvives() {
-  for (const bool learned : {false, true}) {
+  // 0: two ordinary checkpoints; 1: a learned prior; 2: an off-step prompt
+  // end behind an ordinary prior (kept as a learned prior is); 3: an
+  // ordinary checkpoint behind a prompt end (replaces it as ordinary does).
+  for (const int mode : {0, 1, 2, 3}) {
+    const bool kept = mode == 1 || mode == 2;
     for (const bool pin_failure : {false, true}) {
       Directory dir;
       ResourceLedger ledger{{1 << 22, 1 << 21, 16, pin_failure ? 780U : 8192U}};
       DiskStore disk(ledger, dir.path, 1 << 20);
       StreamedStore streams(ledger, disk, 16, Allocate, Lease);
       Fixture active(ledger), prior(ledger, 2, 30, 48), next(ledger, 3, 60, 56);
-      if (learned)
+      if (mode == 1)
         prior.manifest.purpose = CheckpointPurpose::kLearned;
+      if (mode == 2)
+        next.manifest.purpose = CheckpointPurpose::kPromptEnd;
+      if (mode == 3)
+        prior.manifest.purpose = CheckpointPurpose::kPromptEnd;
       std::atomic<bool> idle{}, started{}, discarded{};
       PersistenceQueue* query{};
       PersistenceQueue queue(
@@ -1438,9 +1446,9 @@ void NewestPendingFrontierSurvives() {
           PersistenceJob(ledger, Id(101), prior.manifest, prior.Sources())));
       assert(queue.TrySubmit(PersistenceJob(ledger, Id(102), next.manifest,
                                             next.Sources())) ==
-             (!learned && !pin_failure));
-      assert(discarded == !learned);
-      assert(queue.Stats().pinned_bytes == (learned       ? 736
+             (!kept && !pin_failure));
+      assert(discarded == !kept);
+      assert(queue.Stats().pinned_bytes == (kept          ? 736
                                             : pin_failure ? 336
                                                           : 800));
       assert(ledger.Snapshot().peak_persistence_pinned_bytes <=
@@ -1448,10 +1456,10 @@ void NewestPendingFrontierSurvives() {
       idle = true;
       queue.Drain();
       assert(disk.Open({1}));
-      assert(bool(disk.Open({2})) == learned);
-      assert(bool(disk.Open({3})) == (!learned && !pin_failure));
+      assert(bool(disk.Open({2})) == kept);
+      assert(bool(disk.Open({3})) == (!kept && !pin_failure));
       assert(ledger.Snapshot().persistence_pinned_bytes == 0);
-      if (!learned && !pin_failure) {
+      if (!kept && !pin_failure) {
         auto destination = next.adapter.CreateSlot(next.guard);
         TransferTiming timing;
         assert(streams.Restore({3}, next.manifest.compatibility, next.adapter,

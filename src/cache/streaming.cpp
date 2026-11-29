@@ -264,6 +264,19 @@ bool Extends(const DiskManifest& next, const DiskManifest& prior) {
          std::equal(prior.tokens.begin(), prior.tokens.end(),
                     next.tokens.begin());
 }
+// Which pending jobs a job may replace: none of a higher rank. A learned
+// boundary is never displaced by an ordinary checkpoint, nor an ordinary
+// (spacing) checkpoint by an off-step prompt end.
+int ReplacementRank(CheckpointPurpose purpose) {
+  switch (purpose) {
+    case CheckpointPurpose::kPromptEnd:
+      return 0;
+    case CheckpointPurpose::kLearned:
+      return 2;
+    default:
+      return 1;
+  }
+}
 }  // namespace
 
 PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
@@ -1186,6 +1199,14 @@ bool PersistenceQueue::TrySubmit(PersistenceJob job) {
       impl_->pending.begin(), impl_->pending.end(), [&](const auto& other) {
         if (job.keep_ || !other || other->keep_ ||
             other->manifest_.purpose == CheckpointPurpose::kLearned ||
+            ReplacementRank(other->manifest_.purpose) >
+                ReplacementRank(job.manifest_.purpose) ||
+            // Only a prompt checkpoint makes a pending prompt end
+            // redundant: a live frontier (a write-back) holds the generated
+            // reply, which a client that drops it never continues.
+            (other->manifest_.purpose == CheckpointPurpose::kPromptEnd &&
+             job.manifest_.purpose != CheckpointPurpose::kPrompt &&
+             job.manifest_.purpose != CheckpointPurpose::kPromptEnd) ||
             !Extends(job.manifest_, other->manifest_))
           return false;
         // Keep the first pending boundary until its write starts. A busy
@@ -1287,8 +1308,8 @@ bool PersistenceQueue::CanAccept(const DiskManifest& manifest,
 }
 bool PersistenceQueue::Replaceable(const PersistenceJob& other,
                                    const DiskManifest& manifest, bool keep) {
-  if (other.keep_ || (other.manifest_.purpose == CheckpointPurpose::kLearned &&
-                      manifest.purpose != CheckpointPurpose::kLearned))
+  if (other.keep_ || ReplacementRank(other.manifest_.purpose) >
+                         ReplacementRank(manifest.purpose))
     return false;
   // A kept job (a reassigned frontier) keeps its prefixes and the jobs still
   // reading slot rows (a reset slot's prompt-end checkpoint): fail instead.

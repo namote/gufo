@@ -197,6 +197,11 @@ enum class CheckpointPurpose : std::uint8_t {
   kGenerated,
   kGrid,
   kLearned,
+  // A complete prompt within the disk step of an earlier checkpoint
+  // (ComponentTextCache): kept so a retry or a follow-up that diverges at
+  // the prompt end reuses it, but it anchors no spacing and a later prompt
+  // end of the same conversation supersedes it.
+  kPromptEnd,
 };
 struct CheckpointRequest {
   std::span<const Token> tokens;
