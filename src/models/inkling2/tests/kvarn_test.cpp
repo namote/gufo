@@ -286,7 +286,7 @@ void Options() {
   std::string error;
   CHECK(gufo::cli::ResolveKvCacheType("inkling2_loop", std::nullopt, &resolved,
                                       &error) &&
-        resolved == KvCacheType::kFp16);
+        resolved == KvCacheType::kKvarnK6V6);  // the default since I9
   CHECK(!ParseKvType("kvarn") && !ParseKvType("f16"));
 }
 

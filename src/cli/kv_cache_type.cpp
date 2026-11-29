@@ -15,7 +15,8 @@ struct TextModelKv {
   bool k4v2;
   bool k4v4;
   bool k6v6;
-  bool kvarn_default;  // kvarn-k4v2 when --kv-cache-type is absent
+  // the type without --kv-cache-type (FP16-KV models; others keep their own)
+  KvCacheType default_type;
 };
 
 // Qwen3.8-27B: KVarN k4v2 by default (DefaultKvCacheType); fp16 stays the
@@ -25,15 +26,20 @@ struct TextModelKv {
 // plan/exl3/archive/F1-KVARN-DESIGN.md). DeepSeek V4 Flash: E4M3 FP8 KV
 // (ds4_rocm_fp8_kv.hip.hpp).
 constexpr TextModelKv kTextModels[] = {
-    {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false, true},
-    {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true, true, false},
+    {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false,
+     KvCacheType::kKvarnK4V2},
+    {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true, true,
+     KvCacheType::kFp16},
     {"deepseek4", "DeepSeek V4 Flash", "FP8", false, false, false, false,
-     false},
-    {"gemma4", "Gemma 4", "", false, false, false, false, false},
-    // Inkling 2 Mini: f16 K/V by default; KVarN k4v2, k4v4 and k6v6 for the
-    // global visits on request (src/models/inkling2/kvarn_layout.hpp,
+     KvCacheType::kFp16},
+    {"gemma4", "Gemma 4", "", false, false, false, false, KvCacheType::kFp16},
+    // Inkling 2 Mini: KVarN k6v6 for the global visits by default (I8: +0.000
+    // KL on decode, +0.004 on prefill at 9k against fp16, the same speed, 2.5x
+    // smaller checkpoints; plan/inkling2/I8-RESULTS.md D-I5-1); fp16, k4v2 and
+    // k4v4 on request (src/models/inkling2/kvarn_layout.hpp,
     // plan/inkling2/I5-DESIGN.md).
-    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true, false},
+    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true,
+     KvCacheType::kKvarnK6V6},
 };
 
 TextModelKv FindTextModel(std::string_view architecture) {
@@ -41,7 +47,7 @@ TextModelKv FindTextModel(std::string_view architecture) {
     if (model.architecture == architecture)
       return model;
   }
-  return {architecture, {}, {}, false, false, false, false, false};
+  return {architecture, {}, {}, false, false, false, false, KvCacheType::kFp16};
 }
 
 std::string TextModelName(const TextModelKv& model) {
@@ -75,8 +81,8 @@ void RegisterKvCacheTypeOption(ArgParser& parser,
       "Attention KV storage: fp16, kvarn-k4v2, kvarn-k4v4 or kvarn-k6v6, where "
       "the model "
       "stores it (default: per model; kvarn-k4v2 on Qwen3.8-27B, fp16 on "
-      "Flash-Next, which also takes kvarn-k4v4 and kvarn-k6v6, and on "
-      "Inkling 2 Mini, which takes all three)",
+      "Flash-Next, which also takes kvarn-k4v4 and kvarn-k6v6; kvarn-k6v6 "
+      "on Inkling 2 Mini, which takes all four)",
       group,
       [target](std::string_view, std::string_view value, std::string* error) {
         const auto type = ParseKvCacheType(value);
@@ -95,12 +101,10 @@ void RegisterKvCacheTypeOption(ArgParser& parser,
 std::optional<KvCacheType> DefaultKvCacheType(
     std::string_view architecture) noexcept {
   // Qwen3.8-27B stores KVarN k4v2 (its K1 quality/speed and K2 serving
-  // gates passed); the other FP16-KV models keep fp16.
+  // gates passed), Inkling 2 Mini KVarN k6v6; Flash-Next keeps fp16.
   const auto model = FindTextModel(architecture);
-  if (model.kvarn_default)
-    return KvCacheType::kKvarnK4V2;
   if (model.fp16)
-    return KvCacheType::kFp16;
+    return model.default_type;
   return std::nullopt;
 }
 

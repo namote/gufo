@@ -4579,10 +4579,10 @@ bool InferenceBackend::LoadInkling2(
     TextDiskCacheConfig disk_cache_config, const std::string& vision_model_path,
     TextRunnerCacheOptions cache_config,
     std::optional<cli::KvCacheType> kv_cache_type) {
-  // --kv-cache-type was resolved for inkling2_loop (fp16 by default; KVarN
-  // compresses the global visits, plan/inkling2/I5-DESIGN.md).
-  const auto kv = models::inkling2::ParseKvType(
-      cli::KvCacheTypeName(kv_cache_type.value_or(cli::KvCacheType::kFp16)));
+  // --kv-cache-type was resolved for inkling2_loop (kvarn-k6v6 by default;
+  // KVarN compresses the global visits, plan/inkling2/I5-DESIGN.md).
+  const auto kv = models::inkling2::ParseKvType(cli::KvCacheTypeName(
+      kv_cache_type.value_or(cli::KvCacheType::kKvarnK6V6)));
   if (!kv) {
     SetError(error, "Inkling 2 Mini does not store this --kv-cache-type");
     return false;

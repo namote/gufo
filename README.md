@@ -72,7 +72,7 @@ Runs and rejected attempts are recorded in
 - **Quantized KV cache.** `--kv-cache-type` accepts `fp16`, `kvarn-k4v2`,
   `kvarn-k4v4` and `kvarn-k6v6`, where the model stores them. Flash-Next
   takes `fp16`, `kvarn-k4v4` and `kvarn-k6v6`; Qwen3.8 27B defaults to
-  `kvarn-k4v2`; Inkling 2 Mini takes all four (fp16 by default). KVarN types
+  `kvarn-k4v2`; Inkling 2 Mini takes all four (kvarn-k6v6 by default). KVarN types
   store rotated quantized records after an FP16 sink group.
 - **Block-paged, shared KV.** Attention KV lives in 256-token blocks in one
   physical pool.

@@ -773,7 +773,8 @@ is freed on the model thread once its last checkpoint drops.
 **KVarN (`--kv-cache-type kvarn-k4v2|kvarn-k4v4|kvarn-k6v6`).** The 8
 global visits can store their K/V as KVarN records
 ([plan/inkling2/I5-DESIGN.md](../plan/inkling2/I5-DESIGN.md)); the default is
-fp16. The format and quantizer are the shared ones: a record holds one
+kvarn-k6v6 (I8: +0.000 KL on decode and +0.004 on prefill over fp16 at 9k,
+the same speed), and `--kv-cache-type fp16` keeps FP16 rows. The format and quantizer are the shared ones: a record holds one
 128-position group of a KV-head pair (256 channels, rotated by the
 normalised Hadamard), group 0 (the sink) and the tail since the last group
 end stay FP16 in a per-visit plane of 384 rows (sink and a 256-position
