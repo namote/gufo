@@ -3174,31 +3174,37 @@ struct GP3 {
   const float* posw;
 };
 
-__device__ __forceinline__ void nib4_to_half(uint32_t n, uint32_t& a,
-                                             uint32_t& b) {
-  uint32_t m = n & 0x07070707u, t = (n << 4) & 0x80808080u;
-  uint32_t sA = __builtin_amdgcn_perm(m, 0x0C0C0C0Cu, 0x05000400u),
-           sB = __builtin_amdgcn_perm(m, 0x0C0C0C0Cu, 0x07000600u);
-  a = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, sA) |
-      __builtin_amdgcn_perm(t, 0u, 0x050C040Cu);
-  b = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, sB) |
-      __builtin_amdgcn_perm(t, 0u, 0x070C060Cu);
+// Barrier for LDS traffic only: global loads in flight stay in flight
+// (__syncthreads() also waits for them, s_waitcnt vmcnt(0)).
+__device__ __forceinline__ void lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
+// NVFP4 (E2M1) nibbles to F16 times the block scale ds. One v_perm looks up
+// the four magnitudes of a dword's low (or high) nibbles in the F16 high-byte
+// table (2 * E2M1: 0, 1, 2, 3, 4, 6, 8, 12), the nibble's bit 3 becomes the
+// sign, and two more v_perms spread the four bytes into F16 halves. The same
+// halves as the I9 per-dword form (checked on all 2^32 dwords; I10-NOTES.md),
+// in the same element order: r[0..3] the low nibbles of w0, w1, r[4..7] the
+// high ones.
 __device__ __forceinline__ v16h dq_nv16(uint32_t w0, uint32_t w1, float ds) {
+  constexpr uint32_t kHi = 0x4A484644u, kLo = 0x42403C00u;
+  const uint32_t l0 = __builtin_amdgcn_perm(kHi, kLo, w0 & 0x07070707u) |
+                      ((w0 << 4) & 0x80808080u),
+                 l1 = __builtin_amdgcn_perm(kHi, kLo, w1 & 0x07070707u) |
+                      ((w1 << 4) & 0x80808080u),
+                 h0 = __builtin_amdgcn_perm(kHi, kLo, (w0 >> 4) & 0x07070707u) |
+                      (w0 & 0x80808080u),
+                 h1 = __builtin_amdgcn_perm(kHi, kLo, (w1 >> 4) & 0x07070707u) |
+                      (w1 & 0x80808080u);
   v8u r;
-  uint32_t a, b;
-  nib4_to_half(w0 & 0x0F0F0F0Fu, a, b);
-  r[0] = a;
-  r[1] = b;
-  nib4_to_half(w1 & 0x0F0F0F0Fu, a, b);
-  r[2] = a;
-  r[3] = b;
-  nib4_to_half((w0 >> 4) & 0x0F0F0F0Fu, a, b);
-  r[4] = a;
-  r[5] = b;
-  nib4_to_half((w1 >> 4) & 0x0F0F0F0Fu, a, b);
-  r[6] = a;
-  r[7] = b;
+  r[0] = __builtin_amdgcn_perm(l0, 0u, 0x050C040Cu);
+  r[1] = __builtin_amdgcn_perm(l0, 0u, 0x070C060Cu);
+  r[2] = __builtin_amdgcn_perm(l1, 0u, 0x050C040Cu);
+  r[3] = __builtin_amdgcn_perm(l1, 0u, 0x070C060Cu);
+  r[4] = __builtin_amdgcn_perm(h0, 0u, 0x050C040Cu);
+  r[5] = __builtin_amdgcn_perm(h0, 0u, 0x070C060Cu);
+  r[6] = __builtin_amdgcn_perm(h1, 0u, 0x050C040Cu);
+  r[7] = __builtin_amdgcn_perm(h1, 0u, 0x070C060Cu);
   return __builtin_bit_cast(v16h, r) * (_Float16)ds;
 }
 __device__ __forceinline__ v16h dq_q8_16(v4u w, float d) {
@@ -3421,7 +3427,9 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
   // from global memory.
   __shared__ _Float16 Ws[BM * STR];
   const int total = *p.nitems * rgn;
-  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, ln = lane & 15,
+  // wave in an SGPR: the live-tile branches are then provably wave-uniform
+  const int tid = threadIdx.x, lane = tid & 31,
+            wave = __builtin_amdgcn_readfirstlane(tid >> 5), ln = lane & 15,
             hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
   for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
     const int item = unit / rgn, rgi = unit % rgn;
@@ -3486,22 +3494,32 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
 #pragma unroll
       for (int c = 0; c < 2; c++)
         facc[t][c][0] = facc[t][c][1] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    gload(0);
-    sstore();
-    __syncthreads();
     // 16-token tiles wholly past the item's end are padding: their WMMAs are
     // skipped.
     const bool live[2] = {tg * 32 < n, tg * 32 + 16 < n};
+    // A fragments of the step being computed; each is reloaded with the next
+    // step's values right after its last WMMA, so the gathers stay in flight
+    // over the rest of the step, both barriers and the dequantisation (the
+    // barriers wait for LDS only, not for global loads).
+    // The loads are unconditional (padding tiles read the item's first row):
+    // with loads only on live tiles, the wait for the weight loads before
+    // sstore became vmcnt(0) at the branch join and drained the gathers.
+    v16h a[2][4];
+    gload(0);
+#pragma unroll
+    for (int t = 0; t < 2; t++)
+#pragma unroll
+      for (int ks = 0; ks < 4; ks++)
+        a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
+    sstore();
+    lds_barrier();
     for (int kb = 0; kb < NK; kb++) {
-      v16h a[2][4];
-#pragma unroll
-      for (int t = 0; t < 2; t++)
-        if (live[t])
-#pragma unroll
-          for (int ks = 0; ks < 4; ks++)
-            a[t][ks] = *(const v16h_a16*)(arow[t] + kb * 64 + ks * 16);
+      // The weight loads go first: sstore's wait for them then leaves the
+      // later activation loads in flight. The last step reloads its own
+      // values (unused) rather than branch.
       if (kb + 1 < NK)
         gload(kb + 1);
+      const int kn = kb + 1 < NK ? kb + 1 : kb;
 #pragma unroll
       for (int ks = 0; ks < 4; ks++) {
         v16h bf[2][2];
@@ -3513,7 +3531,7 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
                 const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g + ln) * STR +
                                     ks * 16];
 #pragma unroll
-        for (int t = 0; t < 2; t++)
+        for (int t = 0; t < 2; t++) {
           if (live[t])
 #pragma unroll
             for (int c = 0; c < 2; c++)
@@ -3521,11 +3539,13 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
               for (int g = 0; g < 2; g++)
                 facc[t][c][g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
                     a[t][ks], bf[c][g], facc[t][c][g]);
+          a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
+        }
       }
-      __syncthreads();
+      lds_barrier();
       if (kb + 1 < NK) {
         sstore();
-        __syncthreads();
+        lds_barrier();
       }
     }
     const float esc = p.escale ? p.escale[e] : 1.f;
@@ -3555,7 +3575,10 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
                                           _Float16* Ws, int* Ps, float* Pw) {
   constexpr int STR = 72, BM = 128, NK = K / 64;
   constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
-  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, ln = lane & 15,
+  // wave in an SGPR: the live-tile branches, and the k loops with their
+  // barriers inside them, are then provably wave-uniform
+  const int tid = threadIdx.x, lane = tid & 31,
+            wave = __builtin_amdgcn_readfirstlane(tid >> 5), ln = lane & 15,
             hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
   {
     const int item = unit / rgn, rgi = unit % rgn;
@@ -3624,26 +3647,32 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
       Ps[tid] = p.pair[pd];
       Pw[tid] = p.posw[pd];
     }
-    gload(0);
-    sstore();
-    __syncthreads();
     // 16-token tiles wholly past the item's end are padding: their WMMAs are
     // skipped.
     const bool live[2] = {tg * 32 < n, tg * 32 + 16 < n};
+    // A fragments of the step being computed, each reloaded with the next
+    // step's values right after its last WMMA (as in k_gu128): the gathers
+    // stay in flight over the barriers, which wait for LDS only.
+    // Unconditional loads, as in k_gu128 (a static vmcnt for sstore's wait).
+    v16h a[2][4];
+    gload(0);
+#pragma unroll
+    for (int t = 0; t < 2; t++)
+#pragma unroll
+      for (int ks = 0; ks < 4; ks++)
+        a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
+    sstore();
+    lds_barrier();
     // The live tiles are wave-uniform: one straight-line body per count, so the
     // LDS loads of the next k-step overlap the WMMAs of this one.
     // NTC 1 or 2: that many live tiles, no checks; 0: check each tile.
     auto step = [&](int kb, auto ntc, const bool* lv) {
       constexpr int NTC = decltype(ntc)::value, NTL = NTC ? NTC : 2;
-      v16h a[NTL][4];
-#pragma unroll
-      for (int t = 0; t < NTL; t++)
-        if (NTC || lv[t])
-#pragma unroll
-          for (int ks = 0; ks < 4; ks++)
-            a[t][ks] = *(const v16h_a16*)(arow[t] + kb * 64 + ks * 16);
+      // the weight loads first, so that sstore's wait leaves the activation
+      // loads in flight
       if (kb + 1 < NK)
         gload(kb + 1);
+      const int kn = kb + 1 < NK ? kb + 1 : kb;
 #pragma unroll
       for (int ks = 0; ks < 4; ks++) {
         v16h bf[4];
@@ -3652,31 +3681,46 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
           bf[r] =
               *(const v16h_a16*)&Ws[(cg * 64 + 16 * r + ln) * STR + ks * 16];
 #pragma unroll
-        for (int t = 0; t < NTL; t++)
+        for (int t = 0; t < NTL; t++) {
           if (NTC || lv[t])
 #pragma unroll
             for (int r = 0; r < 4; r++)
               facc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
                   a[t][ks], bf[r], facc[t][r]);
+          a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
+        }
+        // keep the reloads behind this sub-step's WMMAs (hoisted, they need
+        // a second set of activation registers: 247 VGPRs against 212)
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    };
+    // One k loop per live-tile count (NTC -1: none, the wave only stages
+    // weights): the activation registers then stay allocated per loop (one
+    // loop with the three bodies inside took 247 VGPRs against 186).
+    auto run = [&](auto ntc) {
+      constexpr int NTC = decltype(ntc)::value;
+      for (int kb = 0; kb < NK; kb++) {
+        if constexpr (NTC >= 0)
+          step(kb, ntc, live);
+        else if (kb + 1 < NK)
+          gload(kb + 1);
+        lds_barrier();
+        if (kb + 1 < NK) {
+          sstore();
+          lds_barrier();
+        }
       }
     };
     // K = 3072 measured faster with the per-tile checks inside one body.
     constexpr bool kSplit = K != 3072;
-    for (int kb = 0; kb < NK; kb++) {
-      if (!kSplit)
-        step(kb, std::integral_constant<int, 0>{}, live);
-      else if (live[1])
-        step(kb, std::integral_constant<int, 2>{}, live);
-      else if (live[0])
-        step(kb, std::integral_constant<int, 1>{}, live);
-      else if (kb + 1 < NK)
-        gload(kb + 1);
-      __syncthreads();
-      if (kb + 1 < NK) {
-        sstore();
-        __syncthreads();
-      }
-    }
+    if (!kSplit)
+      run(std::integral_constant<int, 0>{});
+    else if (live[1])
+      run(std::integral_constant<int, 2>{});
+    else if (live[0])
+      run(std::integral_constant<int, 1>{});
+    else
+      run(std::integral_constant<int, -1>{});
     const float esc = p.escale ? p.escale[e] : 1.f;
 #pragma unroll
     for (int t = 0; t < 2; t++)
