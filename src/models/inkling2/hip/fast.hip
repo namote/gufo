@@ -3414,12 +3414,14 @@ __global__ void __launch_bounds__(64 * RG) k_gemm4(GP3 p, int rgn) {
   }
 }
 
-// MoE gate/up + SITU for 128-token items: 8 waves, each 32 tokens x (32 gate +
-// 32 up) channels, so six LDS loads feed eight WMMAs (k_gemm4: four feed four).
-// Same dequantisation, WMMA operand order and ascending-k accumulation per
-// output as k_gemm4<FMT, 1, ...>, so the results are identical.
-template<int FMT>
-__global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
+// MoE gate/up + SITU for items of up to 32 * TGN tokens: 2 * TGN waves, each
+// 32 tokens x (32 gate + 32 up) channels, so six LDS loads feed eight WMMAs
+// (k_gemm4: four feed four). Waves 0-7 stage the 128 weight rows; with TGN 6
+// (192-token items, k_items192) waves 8-11 only compute. Same dequantisation,
+// WMMA operand order and ascending-k accumulation per output as
+// k_gemm4<FMT, 1, ...>, so the results are identical whatever TGN.
+template<int FMT, int TGN = 4>
+__global__ void __launch_bounds__(64 * TGN) k_gu128(GP3 p, int rgn) {
   constexpr int FF = 1152, STR = 72, BM = 128, K = 2304, NK = K / 64;
   constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
   // Only the dequantised weights go through LDS. A WMMA A operand is one token
@@ -3433,11 +3435,15 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
             hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
   for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
     const int item = unit / rgn, rgi = unit % rgn;
-    const int e = p.item_e[item], start = p.item_start[item],
-              n = p.item_n[item];
+    // in SGPRs: the live-tile branches around the barriers stay scalar
+    const int e = __builtin_amdgcn_readfirstlane(p.item_e[item]),
+              start = __builtin_amdgcn_readfirstlane(p.item_start[item]),
+              n = __builtin_amdgcn_readfirstlane(p.item_n[item]);
     const uint8_t* We = p.W + (size_t)e * p.wexp;
     // LDS row wr: 16-channel group h2, gate (sub 0) or up (sub 1), channel r.
-    const int wr = tid >> 1, wh = tid & 1;
+    // Waves 8-11 (TGN 6) load rows 0-63 again but do not store them: the same
+    // loads in every wave keep the load waits static.
+    const int wr = (tid >> 1) & 127, wh = tid & 1;
     const int srow =
         (((wr >> 4) & 1) ? FF : 0) + rgi * 64 + (wr >> 5) * 16 + (wr & 15);
     const uint8_t* wp = We + (size_t)srow * RB;
@@ -3494,60 +3500,80 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
 #pragma unroll
       for (int c = 0; c < 2; c++)
         facc[t][c][0] = facc[t][c][1] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    // 16-token tiles wholly past the item's end are padding: their WMMAs are
-    // skipped.
-    const bool live[2] = {tg * 32 < n, tg * 32 + 16 < n};
+    // 16-token tiles wholly past the item's end are padding. The live tiles are
+    // wave-uniform: one k loop per live-tile count (NTC 2, 1, or -1: none, the
+    // wave only stages weights), as in g128_unit, so a padding tile costs no
+    // WMMAs, no LDS fragment reads and no activation gathers.
     // A fragments of the step being computed; each is reloaded with the next
     // step's values right after its last WMMA, so the gathers stay in flight
     // over the rest of the step, both barriers and the dequantisation (the
     // barriers wait for LDS only, not for global loads).
-    // The loads are unconditional (padding tiles read the item's first row):
-    // with loads only on live tiles, the wait for the weight loads before
-    // sstore became vmcnt(0) at the branch join and drained the gathers.
+    // Within a loop the loads are unconditional (each loop has its own static
+    // load set): with loads behind per-tile branches, the wait for the weight
+    // loads before sstore became vmcnt(0) at the branch join and drained the
+    // gathers. For the same reason every wave issues the weight loads; only
+    // waves 0-7 (ST) store them. (One copy of each loop with a compile-time ST
+    // per copy took 256 VGPRs and spilled.)
+    const bool ST = TGN <= 4 || wave < 8;
     v16h a[2][4];
-    gload(0);
+    auto run = [&](auto ntc) {
+      constexpr int NTC = decltype(ntc)::value;
+      gload(0);
 #pragma unroll
-    for (int t = 0; t < 2; t++)
+      for (int t = 0; t < (NTC > 0 ? NTC : 0); t++)
 #pragma unroll
-      for (int ks = 0; ks < 4; ks++)
-        a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
-    sstore();
-    lds_barrier();
-    for (int kb = 0; kb < NK; kb++) {
-      // The weight loads go first: sstore's wait for them then leaves the
-      // later activation loads in flight. The last step reloads its own
-      // values (unused) rather than branch.
-      if (kb + 1 < NK)
-        gload(kb + 1);
-      const int kn = kb + 1 < NK ? kb + 1 : kb;
+        for (int ks = 0; ks < 4; ks++)
+          a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
+      if (ST)
+        sstore();
+      lds_barrier();
+      for (int kb = 0; kb < NK; kb++) {
+        // The weight loads go first: sstore's wait for them then leaves the
+        // later activation loads in flight. The last step reloads its own
+        // values (unused) rather than branch.
+        if (kb + 1 < NK)
+          gload(kb + 1);
+        if constexpr (NTC > 0) {
+          const int kn = kb + 1 < NK ? kb + 1 : kb;
 #pragma unroll
-      for (int ks = 0; ks < 4; ks++) {
-        v16h bf[2][2];
-#pragma unroll
-        for (int c = 0; c < 2; c++)
-#pragma unroll
-          for (int g = 0; g < 2; g++)
-            bf[c][g] = *(
-                const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g + ln) * STR +
-                                    ks * 16];
-#pragma unroll
-        for (int t = 0; t < 2; t++) {
-          if (live[t])
+          for (int ks = 0; ks < 4; ks++) {
+            v16h bf[2][2];
 #pragma unroll
             for (int c = 0; c < 2; c++)
 #pragma unroll
               for (int g = 0; g < 2; g++)
-                facc[t][c][g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                    a[t][ks], bf[c][g], facc[t][c][g]);
-          a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
+                bf[c][g] = *(const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g +
+                                                  ln) *
+                                                     STR +
+                                                 ks * 16];
+#pragma unroll
+            for (int t = 0; t < NTC; t++) {
+#pragma unroll
+              for (int c = 0; c < 2; c++)
+#pragma unroll
+                for (int g = 0; g < 2; g++)
+                  facc[t][c][g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                      a[t][ks], bf[c][g], facc[t][c][g]);
+              a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
+            }
+            // keep the reloads behind this sub-step's WMMAs (as in g128_unit)
+            __builtin_amdgcn_sched_barrier(0);
+          }
+        }
+        lds_barrier();
+        if (kb + 1 < NK) {
+          if (ST)
+            sstore();
+          lds_barrier();
         }
       }
-      lds_barrier();
-      if (kb + 1 < NK) {
-        sstore();
-        lds_barrier();
-      }
-    }
+    };
+    if (tg * 32 + 16 < n)
+      run(std::integral_constant<int, 2>{});
+    else if (tg * 32 < n)
+      run(std::integral_constant<int, 1>{});
+    else
+      run(std::integral_constant<int, -1>{});
     const float esc = p.escale ? p.escale[e] : 1.f;
 #pragma unroll
     for (int t = 0; t < 2; t++)
@@ -3565,12 +3591,14 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
   }
 }
 
-// Dense (EPI 0) and MoE down (EPI 2) products for 128-token items: 8 waves over
-// 128 tokens x 128 rows, each wave 32 tokens x 64 rows (six LDS/global loads
-// feed eight WMMAs). Weights go through LDS, activations straight from global
-// memory. Same dequantisation, WMMA operand order, ascending-k accumulation and
-// epilogue arithmetic per output as k_gemm4<FMT, EPI, ...>.
-template<int FMT, int EPI, int K>
+// Dense (EPI 0) and MoE down (EPI 2) products for items of up to 32 * TGN
+// tokens: 2 * TGN waves over 32 * TGN tokens x 128 rows, each wave 32 tokens x
+// 64 rows (six LDS/global loads feed eight WMMAs). Weights go through LDS
+// (staged by waves 0-7; with TGN 6 waves 8-11 only compute), activations
+// straight from global memory. Same dequantisation, WMMA operand order,
+// ascending-k accumulation and epilogue arithmetic per output as
+// k_gemm4<FMT, EPI, ...>, whatever TGN.
+template<int FMT, int EPI, int K, int TGN = 4>
 __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
                                           _Float16* Ws, int* Ps, float* Pw) {
   constexpr int STR = 72, BM = 128, NK = K / 64;
@@ -3582,10 +3610,14 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
             hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
   {
     const int item = unit / rgn, rgi = unit % rgn;
-    const int e = p.item_e[item], start = p.item_start[item],
-              n = p.item_n[item];
+    // in SGPRs: the live-tile branches around the barriers stay scalar
+    const int e = __builtin_amdgcn_readfirstlane(p.item_e[item]),
+              start = __builtin_amdgcn_readfirstlane(p.item_start[item]),
+              n = __builtin_amdgcn_readfirstlane(p.item_n[item]);
     const uint8_t* We = p.W + (size_t)e * p.wexp;
-    const int wr = tid >> 1, wh = tid & 1;
+    // waves 8-11 (TGN 6) load rows 0-63 again but do not store them (the
+    // same loads in every wave keep the load waits static)
+    const int wr = (tid >> 1) & 127, wh = tid & 1;
     const uint8_t* wp = We + (size_t)(rgi * BM + wr) * RB;
     const _Float16* arow[2];
 #pragma unroll
@@ -3642,7 +3674,7 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
         facc[t][r] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
     // MoE down: the item's (token, slot) rows and weights for the epilogue,
     // loaded now instead of beside the stores.
-    if (EPI == 2 && tid < 128) {
+    if (EPI == 2 && tid < 32 * TGN) {
       const int pd = start + (tid < n ? tid : 0);
       Ps[tid] = p.pair[pd];
       Pw[tid] = p.posw[pd];
@@ -3653,16 +3685,10 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
     // A fragments of the step being computed, each reloaded with the next
     // step's values right after its last WMMA (as in k_gu128): the gathers
     // stay in flight over the barriers, which wait for LDS only.
-    // Unconditional loads, as in k_gu128 (a static vmcnt for sstore's wait).
+    // Unconditional loads per loop, as in k_gu128 (a static vmcnt for sstore's
+    // wait): every wave issues the weight loads, waves 0-7 (ST) store them.
+    const bool ST = TGN <= 4 || wave < 8;
     v16h a[2][4];
-    gload(0);
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++)
-        a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
-    sstore();
-    lds_barrier();
     // The live tiles are wave-uniform: one straight-line body per count, so the
     // LDS loads of the next k-step overlap the WMMAs of this one.
     // NTC 1 or 2: that many live tiles, no checks; 0: check each tile.
@@ -3699,6 +3725,17 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
     // loop with the three bodies inside took 247 VGPRs against 186).
     auto run = [&](auto ntc) {
       constexpr int NTC = decltype(ntc)::value;
+      gload(0);
+      // the first step's fragments (NTC 0 checks the tiles in the loop body
+      // only, so it loads both)
+#pragma unroll
+      for (int t = 0; t < (NTC >= 0 ? (NTC ? NTC : 2) : 0); t++)
+#pragma unroll
+        for (int ks = 0; ks < 4; ks++)
+          a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
+      if (ST)
+        sstore();
+      lds_barrier();
       for (int kb = 0; kb < NK; kb++) {
         if constexpr (NTC >= 0)
           step(kb, ntc, live);
@@ -3706,7 +3743,8 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
           gload(kb + 1);
         lds_barrier();
         if (kb + 1 < NK) {
-          sstore();
+          if (ST)
+            sstore();
           lds_barrier();
         }
       }
@@ -3746,14 +3784,14 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
   }
 }
 
-template<int FMT, int EPI, int K>
-__global__ void __launch_bounds__(256) k_g128(GP3 p, int rgn) {
+template<int FMT, int EPI, int K, int TGN = 4>
+__global__ void __launch_bounds__(64 * TGN) k_g128(GP3 p, int rgn) {
   __shared__ _Float16 Ws[128 * 72];
-  __shared__ int Ps[EPI == 2 ? 128 : 1];
-  __shared__ float Pw[EPI == 2 ? 128 : 1];
+  __shared__ int Ps[EPI == 2 ? 32 * TGN : 1];
+  __shared__ float Pw[EPI == 2 ? 32 * TGN : 1];
   const int total = *p.nitems * rgn;
   for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
-    g128_unit<FMT, EPI, K>(p, unit, rgn, Ws, Ps, Pw);
+    g128_unit<FMT, EPI, K, TGN>(p, unit, rgn, Ws, Ps, Pw);
     __syncthreads();
   }
 }
@@ -3909,6 +3947,34 @@ __global__ void k_scan_items(const int* cnt, int tile, int* goff, int* fill,
     *nitems = st[127];
     goff[128] = sc[127];
   }
+}
+// Items of up to 192 pairs for the TGN 6 expert kernels, rebuilt from
+// MoeRoute's expert offsets (so running it again changes nothing): an expert of
+// c pairs gets items of sz = 16 * ceil(ceil(c / ceil(c / 192)) / 16) <= 192
+// pairs and the rest, so only its last item has a partial 16-token tile.
+__global__ void k_items192(const int* goff, int* nitems, int* ie, int* is,
+                           int* in) {
+  __shared__ int st[128];
+  const int e = threadIdx.x, ec = goff[e], c = goff[e + 1] - ec;
+  const int t192 = (c + 191) / 192;
+  const int sz = t192 ? ((c + t192 - 1) / t192 + 15) / 16 * 16 : 16;
+  const int tiles = (c + sz - 1) / sz;
+  st[e] = tiles;
+  __syncthreads();
+  for (int o = 1; o < 128; o <<= 1) {
+    const int b = e >= o ? st[e - o] : 0;
+    __syncthreads();
+    st[e] += b;
+    __syncthreads();
+  }
+  const int et = st[e] - tiles;
+  for (int t = 0; t < tiles; t++) {
+    ie[et + t] = e;
+    is[et + t] = ec + t * sz;
+    in[et + t] = min(sz, c - t * sz);
+  }
+  if (e == 127)
+    *nitems = st[127];
 }
 __global__ void k_scatter(const int* __restrict__ ids,
                           const float* __restrict__ w, int P, const int* goff,
@@ -5492,6 +5558,18 @@ void MoeRoute(hipStream_t s, const int* ids, const float* wts, int p, int tile,
   Chk("moe_route");
 }
 
+// Token groups of the 128-item expert kernels: 4 (8 waves, MoeRoute's
+// 128-pair items) or 6 (12 waves, k_items192's items of up to 192 pairs).
+// Chosen by the I14 measurement (plan/inkling2/I14-NOTES.md).
+constexpr int kMoeTgn = 4;
+// MoeGuPrefill and MoeDownPrefill each call it (it is idempotent), so either
+// entry point stands alone.
+static void MoeItems(hipStream_t s, const MoeWs& ws) {
+  if constexpr (kMoeTgn == 6)
+    k_items192<<<1, 128, 0, s>>>(ws.goff, ws.nitems, ws.item_e, ws.item_start,
+                                 ws.item_n);
+}
+
 template<int FMT, int BN, int RG>
 static void gu_launch(hipStream_t s, GP3& p, int max_items) {
   constexpr int rgn = 1152 / (16 * RG);
@@ -5522,18 +5600,22 @@ void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w,
   p.item_n = ws.item_n;
   p.outh = static_cast<_Float16*>(act16);
   CheckSitu(beta, lb);
+  if (tile == 128)
+    MoeItems(s, ws);
   if (fmt == kFmtNvfp4) {
     if (tile == 32)
       gu_launch<FMT_NVFP4, 32, 2>(s, p, max_items);
     else if (tile == 128)
-      k_gu128<FMT_NVFP4><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
+      k_gu128<FMT_NVFP4, kMoeTgn>
+          <<<dim3(max_items * 18), 64 * kMoeTgn, 0, s>>>(p, 18);
     else
       gu_launch<FMT_NVFP4, 64, 4>(s, p, max_items);
   } else {
     if (tile == 32)
       gu_launch<FMT_Q8, 32, 2>(s, p, max_items);
     else if (tile == 128)
-      k_gu128<FMT_Q8><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
+      k_gu128<FMT_Q8, kMoeTgn>
+          <<<dim3(max_items * 18), 64 * kMoeTgn, 0, s>>>(p, 18);
     else
       gu_launch<FMT_Q8, 64, 4>(s, p, max_items);
   }
@@ -5559,10 +5641,13 @@ void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w,
   p.pair = ws.pair;
   p.posw = ws.posw;
   if (tile == 128) {
+    MoeItems(s, ws);
     if (fmt == kFmtNvfp4)
-      k_g128<FMT_NVFP4, 2, 1152><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
+      k_g128<FMT_NVFP4, 2, 1152, kMoeTgn>
+          <<<dim3(max_items * 18), 64 * kMoeTgn, 0, s>>>(p, 18);
     else
-      k_g128<FMT_Q8, 2, 1152><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
+      k_g128<FMT_Q8, 2, 1152, kMoeTgn>
+          <<<dim3(max_items * 18), 64 * kMoeTgn, 0, s>>>(p, 18);
   } else if (fmt == kFmtNvfp4) {
     if (tile == 32)
       dn_launch<FMT_NVFP4, 32, 2>(s, p, max_items);
