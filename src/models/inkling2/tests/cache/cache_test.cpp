@@ -94,14 +94,19 @@ struct CountingGuard final : gc::MutationGuard {
     if (capture_inside && adapter && slot && first < end) {
       // The cache preserves what a checkpoint borrows from inside this
       // callback.
+      // Window rings are private state here (I2), so a plain prefill only
+      // appends row components (first == valid rows; KVarN records too:
+      // the first written record is KvarnRecordRows(first)): capture the
+      // last valid row below the write instead of overwritten ones.
       const auto pos = adapter->Positions(*slot);
       const auto have = pos[id.value - 1].valid_rows;
-      if (first < have && id.value > 3) {
-        const auto stop = std::min<gc::Rows>(end, have);
+      const gc::Rows lo = first < have ? first : (have > 0 ? have - 1 : have);
+      const gc::Rows stop = first < have ? std::min<gc::Rows>(end, have) : have;
+      if (lo < stop && id.value > 3) {
         std::vector<std::byte> buf(
-            (stop - first) * adapter->Components()[id.value - 1].row_bytes);
+            (stop - lo) * adapter->Components()[id.value - 1].row_bytes);
         NullStream st;
-        auto done = adapter->CopyRowsOut(*slot, id, first, stop, buf, st);
+        auto done = adapter->CopyRowsOut(*slot, id, lo, stop, buf, st);
         if (done.Wait() == gc::TransferResult::kSucceeded)
           ++reentrant_captures;
       }
@@ -534,7 +539,16 @@ int main(int argc, char** argv) {
     auto slot_x = adapter.CreateSlot(guard);
     auto& sx = adapter.GetSession(*slot_x);
     (void)Run(eng, sx, std::span<const std::int32_t>(ids.data() + 100, 700));
+    // BeginRestore guards every row of the used slot (GuardAll): the
+    // overwritten valid rows are captured from inside the callback.
+    const auto before = guard.reentrant_captures;
+    guard.slot = slot_x.get();
+    guard.capture_inside = true;
     Restore(adapter, *slot_x, cp);
+    guard.capture_inside = false;
+    guard.slot = slot_a.get();
+    REQUIRE(guard.reentrant_captures > before,
+            "no overwritten row was captured inside the restore's guard");
     const auto again = Run(eng, sx, more);
     REQUIRE(Same(again, ref), "restore into a used slot differs");
     std::fprintf(stderr, "PASS restore into a used slot\n");

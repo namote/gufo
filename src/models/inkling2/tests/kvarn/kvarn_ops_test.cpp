@@ -9,9 +9,10 @@
 // 1. KvarnFlushRows (decode rows ending groups 1 and 2) and
 //    KvarnQuantizeGroups (a prompt chunk's groups) write the host encoder's
 //    records byte for byte; rows that end no group write nothing.
-// 2. KvarnPack unpacks the sink, the records and the tail as the host
-//    decoder does, bit for bit; KvarnStoreChunk keeps the sink and the last
-//    256 positions.
+// 2. KvarnPack copies the sink and the tail bit for bit and unpacks the
+//    records as the host decoder does, within one FP16 step or 2^-20 (the
+//    device's FMA contraction); KvarnStoreChunk keeps the sink and the last 256
+//    positions.
 // 3. KvarnAttnDecode + AttnReduce at positions in the sink, the first group,
 //    past several groups and past a record page against a double-precision
 //    reference of Inkling's attention over the same stored rows (q/k clip,
@@ -26,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -256,7 +258,24 @@ void PackAndStore(i2::KvType type) {
     fs::KvarnPack(nullptr, pk.p, pv.p, rec.p, wk.p, wv.p,
                   static_cast<unsigned>(start), f);
     const auto gk = wk.Get(), gv = wv.Get();
-    std::size_t diff = 0;
+    // Rows the plane keeps are copies: bit for bit. Dequantized rows may sit
+    // one FP16 step from the host decoder: the device compiler contracts the
+    // readers' code * scale + zero and the column product into the first
+    // butterfly (v_fma_mix_f32), which depends on its scheduling. The record
+    // bytes are checked exactly in section 1 and attention against a double
+    // reference in section 3. Near zero the FP16 step (at least 2^-24) is
+    // below the float rounding of the order-one terms, so a result within
+    // 2^-20 of the host's also passes.
+    std::size_t copy_diff = 0, diff = 0, off_by_one = 0;
+    unsigned worst = 0;
+    double worst_abs = 0;
+    const auto steps = [](std::uint16_t a, std::uint16_t b) {
+      const auto ordered = [](std::uint16_t h) {
+        return (h & 0x8000U) != 0 ? -static_cast<int>(h & 0x7FFFU)
+                                  : static_cast<int>(h);
+      };
+      return static_cast<unsigned>(std::abs(ordered(a) - ordered(b)));
+    };
     const std::size_t qend = start >= 256 ? start / 128 * 128 : 128;
     for (std::size_t t = 0; t < start; ++t)
       for (unsigned pair = 0; pair < i2::kKvarnPairs; ++pair)
@@ -265,8 +284,8 @@ void PackAndStore(i2::KvType type) {
           if (t < 128 || t >= qend) {
             const auto& rows = key ? s.k : s.v;
             for (unsigned c = 0; c < 256; ++c)
-              diff += got[t * kRow + pair * 256 + c] !=
-                      rows[t * kRow + pair * 256 + c];
+              copy_diff += got[t * kRow + pair * 256 + c] !=
+                           rows[t * kRow + pair * 256 + c];
             continue;
           }
           const std::uint8_t* record = s.records.data() +
@@ -274,11 +293,30 @@ void PackAndStore(i2::KvType type) {
                                        pair * f.record_bytes;
           const auto want = i2::testing::DecodeToken(
               record, f, static_cast<unsigned>(t % 128), key);
-          for (unsigned c = 0; c < 256; ++c)
-            diff += got[t * kRow + pair * 256 + c] != want[c];
+          for (unsigned c = 0; c < 256; ++c) {
+            const std::uint16_t g = got[t * kRow + pair * 256 + c];
+            const unsigned d = steps(g, want[c]);
+            const double a =
+                std::fabs(static_cast<double>(i2::kvarn::Half(
+                              reinterpret_cast<const std::uint8_t*>(&g))) -
+                          i2::kvarn::Half(
+                              reinterpret_cast<const std::uint8_t*>(&want[c])));
+            worst = std::max(worst, d);
+            worst_abs = std::max(worst_abs, a);
+            off_by_one += d == 1;
+            diff += d > 1 && a > 0x1p-20;
+          }
         }
-    CHECK(diff == 0, "%s pack at %zu: %zu halves differ", Name(type).c_str(),
-          start, diff);
+    CHECK(copy_diff == 0, "%s pack at %zu: %zu copied halves differ",
+          Name(type).c_str(), start, copy_diff);
+    CHECK(diff == 0,
+          "%s pack at %zu: %zu halves differ by more than one FP16 step "
+          "and 2^-20",
+          Name(type).c_str(), start, diff);
+    std::printf(
+        "%s pack at %zu: %zu halves one FP16 step from the host "
+        "decoder (max %u steps, %.3e)\n",
+        Name(type).c_str(), start, off_by_one, worst, worst_abs);
   }
   // Store: a chunk [100, 700) keeps the sink rows 100..127 and the last 256
   // positions; others are left alone.

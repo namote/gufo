@@ -15,7 +15,9 @@
 | I6b 공유 캐시 최적화(#1271 #1275 #1291 #1448 #1471 등) | 완료, 검토·재검토 통과. #1291은 I8 뒤 별도 항목 | [I6B-BRIEF.md](I6B-BRIEF.md) | Flash-Next에도 적용, 회귀 확인 필요 |
 | I7a 공식 정밀도 DSpark·BF16 빠른 경로(D3, D4) | 완료, 검토 통과 | [I7A-BRIEF.md](I7A-BRIEF.md) | 검증은 정확 유지 |
 | I7b 우리 최적화(typical acceptance, n-gram, pins) | 완료, 검토 2회 통과 | [I7B-BRIEF.md](I7B-BRIEF.md) | typical 기본 꺼짐(I8에서 결정), prompt lookup 이미 있음, 읽기 버퍼 고정 메모리, 장치 점검 추가 |
-| I8 통합 검사 | 진행 중 (2026-11-29 06:30 시작) | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
+| I8 통합 검사 | 완료 (06:30–12:01, 4구간, 매 구간 운영 복구) — [I8-RESULTS.md](I8-RESULTS.md) | [I8-CHECKLIST.md](I8-CHECKLIST.md) | 운영 적용은 사용자 확인 후 |
+| I8 긴 문맥 어긋남 확인 | 엔진 오류 못 찾음([I8-LONGCTX-NOTES.md](I8-LONGCTX-NOTES.md)): 정답(bf16) 자체 반올림 + 민감한 사용자 글. 짧은 글은 f32 정답과 2e-6. 긴 글 f32 정답 비교 진행 중 | [I8-LONGCTX-BRIEF.md](I8-LONGCTX-BRIEF.md) | 가중치 무관(UD-Q4도 같음). 운영은 작업 끝날 때까지 꺼 둠(사용자 허락) |
+| I9 MXFP8 직접 계산 (다음 후보, 사용자 동의) | 대기 | | 20–23층 전문가를 BF16(8.2 GB) 대신 공식 MXFP8 그대로(4.3 GB, 무손실) 저장·계산. 주의 계산 BF16(3.2 GB)·BF16 행렬 곱 속도도 함께 검토 |
 
 작업 방식(2026-11-29): 구현 작업자 → 별도 Claude 검토 작업자 → 수정 → 재검토.
 Codex 검토는 쓰지 않는다. 어려운 문제만 Fable에게 의견을 묻는다.

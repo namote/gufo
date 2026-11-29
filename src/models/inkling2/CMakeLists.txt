@@ -63,7 +63,8 @@ if (ENGINE_ENABLE_HIP)
     gufo_inkling2 gufo_core gufo_cache gufo_cache_hip hip::host)
 
   # The text runner on the server's TextModelRunner contract. Its base
-  # class and pool live in the gufo executable, so only gufo links it.
+  # class and pool live in the serving sources, so only the targets that
+  # compile them (gufo and the serving tests) link it.
   add_library(gufo_inkling2_runner STATIC runner.cpp)
   target_link_libraries(gufo_inkling2_runner PUBLIC gufo_inkling2_hip)
 endif()

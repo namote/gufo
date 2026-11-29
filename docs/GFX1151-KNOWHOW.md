@@ -4760,3 +4760,44 @@ Installed model/sidecar/runtime protected and ready. See EXL3 HANDOFF mapping.
   - Pass thresholds use R-A as the anchor. R-B is an envelope only: its amax extent, its 256 constant and its MXFP8 rule are unverified.
   - The long R-A dumps (1,476 and 9,176 tokens) are in `~/projects/models/eval/inkling2/ref/long/`.
   - Details: `plan/inkling2/FORMAT.md` and `I1-RESULTS.md`.
+
+## 2026-11-29 Inkling 2 Mini combined pass
+
+I8 of `plan/inkling2/`; build `build/b1` (RelWithDebInfo, pinned ROCm 10.1 closure) at `75ebc995` plus the I8 test fixes; evidence in `build/b1/pass-20261129ink/`; results and decisions in `plan/inkling2/I8-RESULTS.md`. Host preflight OK before every window (compaction 20, disk ≥ 674 GiB free). "Ours" = `inkling-2-mini-official.gguf` (BF16 layers 20–23 and BF16 head), Q4 = unsloth `UD-Q4_K_XL`.
+
+- **Kernels.** `inkling2_bf16_test` OK (BF16 tier = generic tier byte for byte). `scratch_arena_gpu_test` remap stress 0/300 stale. `cache_backing_test`, Flash-Next `gdn_ops_test` and `session_test` (replay exact, 25 strategies with and without MTP) pass.
+  - `inkling2_kvarn_ops_test`: record bytes, attention (max error ≤ 6.4e-6 vs a double reference) and verify = decode rows pass. The pack check failed bit for bit: the device contracts `code·scale+zero` and the column product into the first butterfly (`v_fma_mix_f32`). 3–1,294 halves per start differ by one FP16 step (k6v6 the most); a few near-zero ones by 2–4 subnormal steps (≤ 2^-20). The test now allows one step or 2^-20; the copied rows stay exact. Making the host fuse the same way (std::fma) does not work: the second contraction depends on scheduling.
+- **Numerics vs R-A, short chat prompts (27–39 prompt + 16 generated).** Ours: mean KL 0.0028–0.0047, top-1 95.5–98.2 %, all 17 generated rows' top-1 equal. Prefill and `--single` decode give the same KL to 4 digits. Q4: 0.0026–0.0048, the same top-1. Ours vs R-B: KL 0.029–0.052, the R-A–R-B envelope itself is 0.033–0.067. Our engine sits at the bf16/f32 precision floor (0.0048).
+- **Numerics, long dumps (teacher-forced document prose).** 1,476 tokens: ours prefill KL 0.137 / top-1 87.9 %, decode 0.146 / 88.1 %, Q4 0.16 / 88.4 %. 9,176 tokens: ours 0.109 / 87.8 % (prefill), 0.110 / 87.5 % (decode), Q4 0.113 / 87.8 %. No growth past the 1,536 window, 4,096 or 8,192 (per range 0.05–0.22, highest in [768, 1536)). Prose is sensitive: our own prefill vs decode paths differ by KL 0.04–0.09 and ours vs Q4 by 0.06–0.20 on the same text. There is no long R-B or f32 dump to bound the envelope.
+- **KVarN on the 9,176-token dump (Δ over fp16).** Decode path: k4v2 +0.076 KL / −4.5 pt top-1, k4v4 +0.022 / −1.3 pt, k6v6 +0.000 / −0.0 pt. Prefill path: +0.042, +0.007, +0.004. Speed is the same (oracle decode 32.7 tok/s at 9k for all four types; server prefill within 1 %).
+- **Speculative tool.** `inkling2_spec_test` passes on ours (no drafter, our BF16 drafter, unsloth Q8_0 drafter) and on Q4 with Q8_0: kept rows = lone decodes byte for byte, DSpark output = plain greedy, 34/98 proposals kept on its prompt.
+- **Engine bench (ours / Q4).** Prefill 649 / — tok/s at 4k, 610 / 2007 at 32k, 564 / 1615 at 100k. Decode 34.4 / 43.1 at 64, 29.0 / 39.0 at 32k, 22.4 / 28.0 at 100k. The BF16 matrices cost ours 3.3× in prefill. Batched decode (2, 4, 8) and verification (R 2/4/8, 0 mismatched) are exact on both. DSpark greedy on ours: 39.2 / 48.5 / 50.1 / 56.5 tok/s at 64 / 4k / 16k / 32k (AR 34.1 / 32.8 / 31.0 / 28.9); acceptance 37–85 %. The Q8_0 drafter on ours: 40.9 / 50.6 at 64 / 4k, same acceptance, propose 4.5 vs 6.7 ms. Q4 + Q8_0: 54.6 → 72.4 tok/s. Vision encoder: 21.2 ms (640×480, 192 tokens), 93.0 ms (1280×960, 768 tokens).
+- **Server (ours, DSpark, mmproj, 4 sessions, 131,072, fp16, disk cache).** Load 19.2 s; MemAvailable −32.4 GB at ready. `host_pin_totals` 639.6 MB pinned, `fallback_bytes=0`; the 27577a63 build pins 588.4 MB (+51.2 MB, as designed). `structured_output_prepared` 24.1 ms. No `device_probe_timeout` while idle (120 s) or after a client disconnect and a refused request.
+  - Cold prefill TTFT: 1.66 s (986 tokens, 617 tok/s), 13.0 s (8,188, 631), 54.7 s (33,317, 609), 178.6 s (101,108, 566). The next turn restores from disk: 84 / 165 / 484 / 1,434 ms, TTFT 0.20 / 0.35 / 0.63 / 1.65 s.
+  - Checkpoint = 182 MB fixed + 37.7 KB/token (fp16): 217 MB at 985 tokens, 483 MB at 8k, 1.41 GB at 33k, 3.91 GB at 101k; filesystem 92 / 137 / 330 / 796 ms.
+  - With KVarN k4v4: restore 268 / 264 / 600 ms at 8k / 33k / 101k; cold prefill within 1 % of fp16.
+  - A 64,505-token conversation with an edited answer restores 64,504 tokens from disk in 685 ms (past the old 27.5k rewind cap).
+  - Write-back overlapping a 33k cold prefill: prefill 603 vs 607 tok/s alone; its capture waits 2.2 s on the shared stream (`stream_wait_ms`), harmless.
+  - Decode C1 (512 tokens, per request): greedy 38–50 tok/s, sampled 37–56; C4: 19–29 tok/s per request. DSpark acceptance 40–75 %.
+  - Typical acceptance A/B on one server (off, on, off, on): no consistent gain. C1 sampled per request 41.7/40.0/39.2/42.3, 53.1/47.2/46.0/56.5, 37.5/37.6/39.1/37.6; C4 within ±2 tok/s; greedy unchanged by construction (39.2–39.5, 49.3–49.6, 44.2–44.3). Most of these outputs are thought, where Inkling never relaxes. Inconclusive; kept off.
+  - Pinned readback (HEAD) vs hipHostMalloc (27577a63), alternated twice: greedy C1 identical (38.1, 49.0, 44.4–44.8); C4 greedy +0–4 %; sampled within noise.
+  - Memory: 1 session × 32k is −29.0 GB at ready, and a 31k-token request adds 1.4 GB (558 pages). 2 × 262k or 2 × 1M is −29.8 GB at ready: demand-mapped, not 32 GiB per session. A 42k-token request adds 1.8 GB fp16 (756 pages) or 0.9 GB k4v4 (276 pages). Production Flash-Next leaves 18.5–18.8 GB MemAvailable, so Inkling cannot run beside it.
+- **Functional suites (`tests/functional/run.py`, generic, written for Qwen).** Most fail on Inkling because it always thinks: it has no thinking-off switch, and effort 0 still reasons. Those suites set `enable_thinking: false` and tight `max_tokens` (16–128) and expect an answer, or no reasoning. Upstream ran a curated Inkling suite list with a `thinking_off_reasons` harness flag that this fork lacks.
+  - What passed: the thinking cancel cases, `pi_agent.py` 8/8 including literal-protocol, and our own tool, structured-output and image checks.
+  - Real bug found: a literal `</think>` inside a thought (for example in a tool schema the model quotes) ends reasoning in the HTTP splitter, and the rest of the thought leaks into `content`. The cause is the I2 re-spelling of Inkling's thought as `<think>`; the splitter does not quote-track the end tag. See I8-RESULTS "Decision needed".
+- **Cache tool (after the guard-test fix).** `inkling2_cache_test` passes on ours fp16, fp16 + DSpark, KVarN k4v2/k4v4/k6v6 + DSpark, Q4 fp16 and Q4 k4v4. Capture/restore, restore into a used slot, layered prefill, 22 chunkings and in-pass checkpoints (6 boundaries for fp16, 2 for KVarN) are all bit for bit.
+  - Pages, fp16: a rewind keeps 128 pages and copies 16, a mapped restore places 144, 44 barriers take 12.2 ms. k6v6: 72/2/74, 21 barriers in 6.0 ms.
+  - Copy-on-write was 0 in every configuration, so the tool does not exercise it.
+  - The old expectation, a capture inside the guard during plain prefill, comes from upstream's ring-row windows. Our windows are private state, so it can never hold.
+- **Flash-Next and 27B regression (candidate b1 vs `runtime-20261127a`, same image, production config).**
+  - Flash-Next functional (`cache`, `long-context`, `batch`, `cache-growth`, `tools`, `structured`) passes on the candidate.
+  - 27B passes everything except `cache-growth`: a messages retry's reasoning text differs, and the production binary fails identically.
+  - Flash-Next speed, per request over 4 runs per binary:
+    - C1 greedy identical (39.4 / 62.0–62.5 / 35.9–36.0 tok/s).
+    - 100k prefill 1,128–1,130 tok/s on both binaries.
+    - C4 greedy: −5 % on the candidate in w3, not reproduced in w4 (base / HEAD / 27577a63 alternated, all equal); recorded as noise.
+  - 27B decode identical (12.0–12.1 C1, 10.9–11.0 C4).
+- **Typical acceptance, answer-heavy** (`reasoning_effort: none`, 3 off/on alternations on one server):
+  - Sampled C1: +7–10 % on prompt 0 (37.4–38.3 → 40.5–41.2), +5–27 % on prompt 1 (47.1–48.2 → 50.6–60.5), ±3 % on prompt 2.
+  - C4: 0 to +14 %. Greedy unchanged.
+  - Recommended on for production, as on Flash-Next. The default stays off pending the user.
