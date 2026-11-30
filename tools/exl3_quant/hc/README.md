@@ -13,7 +13,7 @@ stops the owned server, captures inputs on the GPU, and restores its settings.
 | `quant.py` | Full-H GPTQ-style sequential error feedback with fixed stored F16 group scales |
 | `refine.py` | Reuses the saved GPTQ/control files and H; compares code-only and code-plus-scale coordinate refinement |
 | `test_cpu.py`, `test_refine.py`, `check.py` | Optional NumPy/safetensors CPU checks, independent brute-force numerical oracles |
-| `prepare_capture.py`, `build_capture.py`, `capture_hook.hpp` | Separate B10-layout frozen collector build; first attention HC only |
+| `prepare_capture.py`, `build_capture.py`, `capture_hook.hpp` | Separate frozen collector build (4105c4b1 layout; B10 before 2026-11-30); first attention HC only |
 | `prepare_inputs.py` | Bounded pilot from existing c03 and separate holdout token files; hash-checked, no retokenization |
 | `capture_window.py` | Serialized GPU window, prefill/decode full-logit control, resource bounds and owned-server restoration |
 | `prepare_stats.py`, `test_stats.py` | Validated saved captures to phase-specific H; excludes decode's prefill prefix |
@@ -131,12 +131,24 @@ stream and an explicit completion before writing. Graphs are disabled during
 capture so replay cannot skip the host export. Unsupported deferred/F16 norm
 paths fail; this first-site pilot does not cover other sites or MTP.
 
+The patch points follow the executor of 4105c4b1 (retargeted from the B10
+revision 9eb3cbdb on 2026-11-30; ORIGIN.json `retarget`). The captured sites,
+row layout and F32 dtype are unchanged, and the probe loads the mixers with
+`HcMode::kQ8` (load-time Q8_0, as B10 always did; the fp16 default since
+c16123f9 would change the decode up inputs and lacks the Q8_0 copies the
+all-site registry needs; do not pass `--hc-mode` to the collector). Values are
+not bit-identical to B10 captures: later kernels changed rounding upstream. `build/b1/obj` is the 4105c4b1 build, and its `gufo`
+equals the installed `runtime-20261130a` (FN-MATCHED-BENCH notes): that
+reference alone proves the object cache (`proof: reference-only`, weaker than
+a B10 receipt). `prepare_all_capture` takes its revision and proof from the
+`SOURCE.json` beside `--objects`, so it follows a 4105c4b1 `prepare_capture`.
+
 ```sh
-python3 -m tools.exl3_quant.hc.prepare_capture --revision 9eb3cbdb \
-  --output build/exl3-hc/capture-b10-002 --objects build/b1/obj \
-  --cache-reference build/b1/b10/b10-gdnfix-gufo --cache-receipt build/b1/b10/RESULT.json
-python3 tools/docker/pinned_rocm101.py run --build-dir build/exl3-hc/capture-b10-002 \
-  --source build/exl3-hc/capture-b10-002/source --source-readonly \
+python3 -m tools.exl3_quant.hc.prepare_capture --revision 4105c4b1 \
+  --output build/exl3-hc/capture-4105-001 --objects build/b1/obj \
+  --cache-reference ~/.local/share/gufo/runtime-20261130a/gufo
+python3 tools/docker/pinned_rocm101.py run --build-dir build/exl3-hc/capture-4105-001 \
+  --source build/exl3-hc/capture-4105-001/source --source-readonly \
   --mount "$PWD/tools/exl3_quant/hc:/hc-tools:ro" --raw /usr/bin/env -- \
   PYTHONPATH=/build/source PYTHONDONTWRITEBYTECODE=1 /opt/venv/bin/python3 /hc-tools/build_capture.py
 python3 -m tools.exl3_quant.hc.prepare_inputs \
@@ -145,8 +157,10 @@ python3 -m tools.exl3_quant.hc.prepare_inputs \
   --output /home/m2on/projects/models/eval/flash-next/hc-pilot-002
 ```
 
-These commands are CPU-only. Existing `capture-b10-001` and `hc-pilot-001`
-already exist and should be reused, not regenerated. A later GPU runner must
+These commands are CPU-only. The B10 `capture-b10-001` and `hc-pilot-001`
+remain the recorded evidence of the earlier calibration; a capture on the
+4105c4b1 collector is a new input set, and B10 controls compare against it
+only as a cross-revision reference. A later GPU runner must
 take the shared owner lock, preserve/restore the current owned service, check
 source/ELF/input identities, validate exact coverage and finite exported rows,
 and prove the small capture-on/off control before using the inputs. No full

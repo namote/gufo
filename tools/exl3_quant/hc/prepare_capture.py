@@ -1,4 +1,8 @@
-"""Freeze an explicit B10-layout revision with first-attention HC export.
+"""Freeze an explicit revision with first-attention HC export.
+
+The patch points are those of the 4105c4b1 executor (retargeted from the B10
+revision 9eb3cbdb on 2026-11-30, ORIGIN.json): the same sites, row layout and
+F32 dtype as before.
 
 Only the new build/source snapshot is patched; no production checkout edits,
 model access, GPU use, automatic rebuild or service operations.
@@ -27,18 +31,48 @@ def replace_once(text, old, new):
     return text.replace(old, new, 1)
 
 
+# Patch points of the 4105c4b1 executor, shared with prepare_all_capture.
+# Graph capture is off while exporting, so a replay cannot skip the host copy.
+FORWARD_GRAPH = 'graph = graph && !diagnostics_active_ && !session.activation_observer_;'
+# HcMix: s_.xn holds the F32 grouped norm of the mixer input here.
+HC_EXTRAS = '''  const bool extras =
+      n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();'''
+# The Q8_1 branch: s_.lo holds the scaled SiLU of the down output here.
+HC_UP_Q8 = '      const Q8Input lo{s_.lo, s_.lo_q8_1, n_tokens, c.hc_low_rank};'
+# The other branch: s_.lo holds it after this statement, before any up
+# projection (the B10 anchor `if (half_gate) {` followed it directly).
+HC_UP_SILU = '''      if (!fused_down)
+        SiluScale(s_.lo, scale,
+                  static_cast<std::size_t>(n_tokens) * c.hc_low_rank, stream_);
+'''
+
+# The B10 collector's mixers had load-time Q8_0 rounding (down_q8, Q8_0 up);
+# kDefaultHcMode is fp16 since c16123f9, so pin the probe to kQ8 for the same
+# captured activations. 4105c4b1 passes the default directly; a later probe
+# takes --hc-mode into a variable that defaults to it.
+HC_MODE_LOADS = ('q::LoadExl3Model(model_path, *reader, q::kDefaultHcMode, &error)',
+                 'q::HcMode hc_mode = q::kDefaultHcMode;')
+
+
+def pin_q8_mixers(text):
+    found = [a for a in HC_MODE_LOADS if a in text]
+    if len(found) != 1 or text.count(found[0]) != 1:
+        raise ValueError('capture patch anchor count: HC mode load ' + str(len(found)))
+    return text.replace(found[0], found[0].replace('q::kDefaultHcMode', 'q::HcMode::kQ8'), 1)
+
+
 def instrument(source):
     """Fail on unsupported layout; never modify a different matching site."""
     source = Path(source)
     patches = {}
     p = source / 'src/models/qwen38_flash_next/runtime/executor_forward.cpp'
     s = '#include "hc_capture_experiment.hpp"\n' + p.read_text()
-    s = replace_once(s, 'graph = graph && !diagnostics_active_;',
-                     'graph = graph && !diagnostics_active_ && !gufo_hc_capture::Enabled();')
+    s = replace_once(s, FORWARD_GRAPH,
+                     FORWARD_GRAPH[:-1] + ' && !gufo_hc_capture::Enabled();')
     patches[p] = s
     p = source / 'src/models/qwen38_flash_next/runtime/executor_hc.cpp'
     s = '#include "hc_capture_experiment.hpp"\n' + p.read_text()
-    anchor = '  const bool extras = n_tokens <= options_.max_batch &&'
+    anchor = HC_EXTRAS
     s = replace_once(s, anchor, '''  const bool hc_capture = gufo_hc_capture::Enabled() &&
       m.down.data == model_->layers()[0].hc_attn.down.data;
   if (hc_capture) {
@@ -47,18 +81,16 @@ def instrument(source):
     gufo_hc_capture::Save("down", s_.xn, n_tokens, c.HcDim(), stream_);
   }
 ''' + anchor)
-    anchor = '      const Q8Input lo{s_.lo, s_.lo_q8_1, n_tokens, c.hc_low_rank};'
+    anchor = HC_UP_Q8
     s = replace_once(s, anchor, '''      if (hc_capture)
         gufo_hc_capture::Save("up", s_.lo, n_tokens, c.hc_low_rank, stream_);
 ''' + anchor)
-    anchor = '''      if (half_gate) {
-        if (diagnostics_active_)'''
-    s = replace_once(s, anchor, '''      if (hc_capture)
+    s = replace_once(s, HC_UP_SILU, HC_UP_SILU + '''      if (hc_capture)
         gufo_hc_capture::Save("up", s_.lo, n_tokens, c.hc_low_rank, stream_);
-''' + anchor)
+''')
     patches[p] = s
     p = source / 'tests/models/qwen38_flash_next/rq_logits_probe.cpp'
-    s = '#include "hc_capture_experiment.hpp"\n' + p.read_text()
+    s = pin_q8_mixers('#include "hc_capture_experiment.hpp"\n' + p.read_text())
     anchor = '''        Require(
             executor->Forward(*session, std::span(tokens).subspan(p, n), rows,'''
     s = replace_once(s, anchor, '''        gufo_hc_capture::Context(w, p, decode);
@@ -82,10 +114,21 @@ def instrument(source):
 
 
 def cache_provenance(objects, reference, receipt, revision):
-    objects, reference, receipt = map(Path, (objects, reference, receipt))
+    """The retained objects' gufo must equal the qualified reference binary.
+
+    A B10 build also names its receipt; a later base (no receipt) is proven by
+    the reference alone, such as the installed runtime built from it.
+    """
+    objects, reference = Path(objects), Path(reference)
     binary_sha = digest(objects / 'gufo')
     if digest(reference) != binary_sha:
         raise ValueError('object cache binary differs from qualified reference')
+    if receipt is None:
+        # Weaker than a receipt: nothing ties the binary to `revision` but
+        # the reference's own record (an installed runtime's notes).
+        return {'cache_binary_sha256': binary_sha, 'reference': str(reference.resolve()),
+                'receipt': None, 'proof': 'reference-only', 'revision': revision}
+    receipt = Path(receipt)
     record = json.loads(receipt.read_text())
     declaration = record.get('trees', {}).get('C', '')
     if binary_sha not in declaration or revision[:8] not in declaration:
@@ -148,7 +191,8 @@ def main():
     parser.add_argument('--output', required=True)
     parser.add_argument('--objects', required=True)
     parser.add_argument('--cache-reference', required=True)
-    parser.add_argument('--cache-receipt', required=True)
+    parser.add_argument('--cache-receipt', default=None,
+                        help='B10 RESULT.json; omitted when --cache-reference alone proves the binary')
     print(json.dumps(prepare(**vars(parser.parse_args()))))
 
 

@@ -1,4 +1,8 @@
-"""Freeze B10 with all100 HC sites and scalar teacher-forced MTP collection."""
+"""Freeze a revision with all100 HC sites and scalar teacher-forced MTP collection.
+
+Patch points of the 4105c4b1 executor (retargeted from B10 9eb3cbdb on
+2026-11-30, ORIGIN.json); the sites, layout and dtype are unchanged.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -7,7 +11,9 @@ import subprocess
 import tarfile
 import tempfile
 
-from .prepare_capture import REPO, TASK, cache_provenance, digest, replace_once
+from .prepare_capture import (FORWARD_GRAPH, HC_EXTRAS, HC_UP_Q8, HC_UP_SILU, REPO,
+                              TASK, cache_provenance, digest, pin_q8_mixers,
+                              replace_once)
 
 
 def instrument(source):
@@ -15,12 +21,12 @@ def instrument(source):
     changed = {}
     forward = source/'src/models/qwen38_flash_next/runtime/executor_forward.cpp'
     s = '#include "hc_all_experiment.hpp"\n'+forward.read_text()
-    s = replace_once(s, 'graph = graph && !diagnostics_active_;',
-                     'graph = graph && !diagnostics_active_ && !gufo_hc_all::Enabled();')
+    s = replace_once(s, FORWARD_GRAPH,
+                     FORWARD_GRAPH[:-1] + ' && !gufo_hc_all::Enabled();')
     changed[forward] = s
     hc = source/'src/models/qwen38_flash_next/runtime/executor_hc.cpp'
     s = '#include "hc_all_experiment.hpp"\n'+hc.read_text()
-    anchor = '  const bool extras = n_tokens <= options_.max_batch &&'
+    anchor = HC_EXTRAS
     s = replace_once(s, anchor, '''  if (gufo_hc_all::active) {
     gufo_hc_all::Require(n_tokens == 1 && !prefill_phase && !xn_half_ &&
                          !norm_from_res && exl3_res_pending_.res == nullptr,
@@ -28,12 +34,11 @@ def instrument(source):
     gufo_hc_all::Save(m.down.data, false, s_.xn, n_tokens, c.HcDim(), stream_);
   }
 '''+anchor)
-    anchor = '      const Q8Input lo{s_.lo, s_.lo_q8_1, n_tokens, c.hc_low_rank};'
+    anchor = HC_UP_Q8
     s = replace_once(s, anchor, '''      gufo_hc_all::Save(m.down.data, true, s_.lo, n_tokens, c.hc_low_rank, stream_);
 '''+anchor)
-    anchor = '      if (half_gate) {\n        if (diagnostics_active_)'
-    s = replace_once(s, anchor, '''      gufo_hc_all::Save(m.down.data, true, s_.lo, n_tokens, c.hc_low_rank, stream_);
-'''+anchor)
+    s = replace_once(s, HC_UP_SILU, HC_UP_SILU+'''      gufo_hc_all::Save(m.down.data, true, s_.lo, n_tokens, c.hc_low_rank, stream_);
+''')
     changed[hc] = s
     batch = source/'src/models/qwen38_flash_next/runtime/executor_batch.cpp'
     s = '#include "hc_all_experiment.hpp"\n'+batch.read_text()
@@ -45,7 +50,7 @@ def instrument(source):
 '''+anchor)
     changed[batch] = s
     probe = source/'tests/models/qwen38_flash_next/rq_logits_probe.cpp'
-    s = '#include "hc_all_experiment.hpp"\n'+probe.read_text()
+    s = pin_q8_mixers('#include "hc_all_experiment.hpp"\n'+probe.read_text())
     old = '''    auto device = q::rocm::DeviceModel::Upload(*weights, *reader, nullptr,
                                                nullptr, &error);'''
     s = replace_once(s, old, '''    auto mtp = q::LoadExl3Mtp(model_path, *reader, *weights, &error);

@@ -9,5 +9,14 @@
     "test_refine.py": "111466a8fe58e1a9ee309b437f02e7b4a101dafd15c65400888ea6be7bc1c059"
   },
   "backup_manifest": "/home/m2on/projects/_backup/gufo-hc-q8-20261108/MANIFEST.json",
-  "holdout": "/home/m2on/projects/models/eval/flash-next/hc-holdout"
+  "holdout": "/home/m2on/projects/models/eval/flash-next/hc-holdout",
+  "retarget": {
+    "date": "2026-11-30",
+    "decision": "user (FN-D): the HC capture tools follow the current executor instead of the frozen B10 revision",
+    "previous_base": "9eb3cbdb (B10); its capture-b10-001 inputs and hc-pilot-001 remain the recorded evidence",
+    "new_base": "4105c4b1",
+    "changed": "prepare_capture.py and prepare_all_capture.py anchors (FORWARD_GRAPH, HC_EXTRAS, HC_UP_Q8, HC_UP_SILU); cache_provenance accepts a reference binary without a B10 receipt; the probe load is pinned to HcMode::kQ8; a receipt-less proof is recorded as proof=reference-only",
+    "unchanged": "capture sites (first-attention / all100 HC down input = F32 grouped norm [rows,10240], up input = scaled SiLU [rows,320]), layout and dtype; capture_hook.hpp and all_capture_hook.hpp",
+    "hc_mode": "q8 (the probe is pinned to HcMode::kQ8: load-time Q8_0 mixers, as B10 used; the fp16 default came later in c16123f9)"
+  }
 }

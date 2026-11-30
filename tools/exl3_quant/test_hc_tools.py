@@ -25,28 +25,60 @@ class HcTools(unittest.TestCase):
             digest = hashlib.sha256(payload).hexdigest()
             receipt.write_text(json.dumps({'trees': {'C': '12345678 source sha256 ' + digest}}))
             self.assertEqual(cache_provenance(objects, reference, receipt, '12345678abcd')['cache_binary_sha256'], digest)
+            # A later base is proven by its reference binary alone.
+            self.assertIsNone(cache_provenance(objects, reference, None, '12345678abcd')['receipt'])
             reference.write_bytes(b'different')
             with self.assertRaises(ValueError):
                 cache_provenance(objects, reference, receipt, '12345678abcd')
+            with self.assertRaises(ValueError):
+                cache_provenance(objects, reference, None, '12345678abcd')
 
-    def test_capture_patch_supported_layout_and_fail_before_writing(self):
+    def check_instrument(self, module, files, hook, marker, saves):
+        # The current tree's anchors: each patch point matches exactly once,
+        # and a second run fails before writing anything.
         with patch.object(sys, 'path', [str(REPO), *sys.path]):
-            from tools.exl3_quant.hc.prepare_capture import instrument
-        files = ['src/models/qwen38_flash_next/runtime/executor_hc.cpp',
-                 'src/models/qwen38_flash_next/runtime/executor_forward.cpp',
-                 'tests/models/qwen38_flash_next/rq_logits_probe.cpp']
+            instrument = __import__('tools.exl3_quant.hc.' + module,
+                                    fromlist=['instrument']).instrument
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel in files:
                 target = root / rel; target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO / rel, target)
             changed = instrument(root)
-            self.assertEqual(set(changed), set(files) | {'hc_capture_experiment.hpp'})
-            self.assertIn('pilot expected first attention', (root / files[0]).read_text())
+            self.assertEqual(set(changed), set(files) | {hook})
+            hc = (root / files[0]).read_text()
+            self.assertIn(marker, hc)
+            # The down input and both up branches.
+            self.assertEqual(hc.count(saves), 3)
+            self.assertIn('!session.activation_observer_ && !gufo_hc_',
+                          (root / files[1]).read_text())
+            # The B10 mixer weights: load-time Q8_0, not the fp16 default.
+            probe = (root / files[-1]).read_text()
+            self.assertIn('q::HcMode::kQ8', probe)
+            self.assertNotIn('q::kDefaultHcMode', probe)
             before = {rel: (root / rel).read_bytes() for rel in files}
             with self.assertRaises(ValueError):
                 instrument(root)
             self.assertEqual(before, {rel: (root / rel).read_bytes() for rel in files})
+
+    def test_capture_patch_supported_layout_and_fail_before_writing(self):
+        self.check_instrument(
+            'prepare_capture',
+            ['src/models/qwen38_flash_next/runtime/executor_hc.cpp',
+             'src/models/qwen38_flash_next/runtime/executor_forward.cpp',
+             'tests/models/qwen38_flash_next/rq_logits_probe.cpp'],
+            'hc_capture_experiment.hpp', 'pilot expected first attention',
+            'gufo_hc_capture::Save(')
+
+    def test_all_capture_patch_supported_layout_and_fail_before_writing(self):
+        self.check_instrument(
+            'prepare_all_capture',
+            ['src/models/qwen38_flash_next/runtime/executor_hc.cpp',
+             'src/models/qwen38_flash_next/runtime/executor_forward.cpp',
+             'src/models/qwen38_flash_next/runtime/executor_batch.cpp',
+             'tests/models/qwen38_flash_next/rq_logits_probe.cpp'],
+            'hc_all_experiment.hpp', 'unsupported active HC capture route',
+            'gufo_hc_all::Save(')
 
     def test_namespace_help_without_optional_dependencies(self):
         result = subprocess.run([sys.executable, '-B', '-S', '-m', 'tools.exl3_quant.hc', '--help'],
