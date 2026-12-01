@@ -52,7 +52,7 @@ KV_CACHE_TYPE = 'kvarn-k4v4'
 # 0: no shared pool on Flash-Next; each session allocates its full-context KV.
 # K4V4 is about 2,420,736 B per 256-token block (records + FP16 MTP KV + pooled
 # keys): 4,097 blocks ~ 9.24 GiB per 1M session, ~18.5 GiB for two.
-KV_POOL_BYTES = 35000000000
+KV_POOL_BYTES = 30000000000
 # Checkpoints keep K4V4 records (about 3.7x FP16 tokens per byte), so for the
 # 4x context (256K -> 1M) RAM 2 -> 4 GiB and disk 50 -> 100 GiB cover about
 # 1.85x the old FP16 token share.
