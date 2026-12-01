@@ -258,15 +258,14 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
                                   (Type == gufo::core::GgmlType::kQ4_K &&
                                    UpType == gufo::core::GgmlType::kQ5_K));
   // These IQ4_XS projections benefit from keeping packed weights until
-  // LDS commit and reusing the block header. Q3/IQ4_NL mixed pairs retain
-  // immediate decoding.
+  // LDS commit and reusing the block header. Q3/IQ4_NL mixed pairs, and the
+  // Q4_K gate with an IQ4_XS up (1.7-2.8 % faster, 2 fewer spills; FN-F),
+  // retain immediate decoding.
   constexpr bool CacheIqHeader =
       BM == 256 && BN == 256 &&
-      ((Type == gufo::core::GgmlType::kIQ4_XS &&
-        (!Mixed || UpType == gufo::core::GgmlType::kQ4_K ||
-         UpType == gufo::core::GgmlType::kQ5_K)) ||
-       (Type == gufo::core::GgmlType::kQ4_K &&
-        UpType == gufo::core::GgmlType::kIQ4_XS));
+      (Type == gufo::core::GgmlType::kIQ4_XS &&
+       (!Mixed || UpType == gufo::core::GgmlType::kQ4_K ||
+        UpType == gufo::core::GgmlType::kQ5_K));
   // The mixed Q6 gate is qualified with the fetch-stage decoder; deferring
   // its decode changes dot-product rounding in this kernel specialization.
   constexpr int DecodeStage =

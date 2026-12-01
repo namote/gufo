@@ -1099,6 +1099,54 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
     CheckHip(hipFree(ptr), "decode test free");
 }
 
+// One decode row through qfn_mmq_q8_0_dense_vec_preq takes the read-ahead
+// routes (mul_mat_vec_q8_ahead<5> at K % 1280 == 0, <4> at K % 1024 == 0,
+// <20> for <= 64 rows at K % 5120 == 0): byte-equal to the plain one-row
+// kernel mul_mat_vec_q8<1, false>.
+void CheckQ8AheadRoutes() {
+  for (const int cols : {2560, 5120, 6144}) {
+    for (const int rows : {1, 63, 2560}) {
+      const auto weights = MakeWeights(rows, cols, 97 + cols + rows, false);
+      std::vector<float> input(cols);
+      std::uint32_t seed = 17 + cols;
+      for (auto& value : input)
+        value = Uniform(&seed, 2.0F);
+      void *dw = nullptr, *dq = nullptr;
+      float *dx = nullptr, *dy = nullptr, *dr = nullptr;
+      CheckHip(hipMalloc(&dw, weights.blocks.size()), "ahead weights");
+      CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(1, cols)), "ahead input");
+      CheckHip(hipMalloc(&dx, input.size() * 4), "ahead x");
+      CheckHip(hipMalloc(&dy, rows * 4), "ahead out");
+      CheckHip(hipMalloc(&dr, rows * 4), "ahead ref");
+      CheckHip(hipMemcpy(dw, weights.blocks.data(), weights.blocks.size(),
+                         hipMemcpyHostToDevice),
+               "weights");
+      CheckHip(
+          hipMemcpy(dx, input.data(), input.size() * 4, hipMemcpyHostToDevice),
+          "input");
+      if (qfn_mmq_quantize_q8_1(dx, dq, 1, cols, nullptr) ||
+          qfn_mmq_q8_0_dense_vec_preq(dw, nullptr, dq, dy, rows, 1, cols,
+                                      nullptr) ||
+          qfn_mmq_q8_0_vec1_plain_preq(dw, dq, dr, rows, cols, nullptr))
+        throw std::runtime_error("read-ahead Q8 launch failed");
+      CheckHip(hipDeviceSynchronize(), "read-ahead Q8");
+      std::vector<float> got(rows), ref(rows);
+      CheckHip(hipMemcpy(got.data(), dy, rows * 4, hipMemcpyDeviceToHost),
+               "ahead out");
+      CheckHip(hipMemcpy(ref.data(), dr, rows * 4, hipMemcpyDeviceToHost),
+               "ahead ref");
+      if (std::memcmp(got.data(), ref.data(), rows * 4) != 0)
+        throw std::runtime_error(
+            "read-ahead Q8 GEMV differs from the plain "
+            "kernel: K=" +
+            std::to_string(cols) + " rows=" + std::to_string(rows));
+      for (void* p : {dw, dq, static_cast<void*>(dx), static_cast<void*>(dy),
+                      static_cast<void*>(dr)})
+        CheckHip(hipFree(p), "ahead free");
+    }
+  }
+}
+
 void CheckMtpOutputHead(float input_scale) {
   constexpr int rows = 65, cols = 2560, blocks = cols / 32;
   auto weights = MakeWeights(rows, cols, 73);
@@ -1482,6 +1530,99 @@ void CheckHcUpHalfGate() {
   std::cout << "HC up F16 gate: rounded FP32 rows and epilogue bits\n";
 }
 
+// The grouped raster order (GroupedRasterTile, upstream #933) of a pass over
+// 4,096 rows changes only which block computes which tile: every row of a
+// wide W8A8 or F16 projection must equal the same row of a 1,031- or
+// 4,096-row pass (the narrow pass widths, which keep the wide pass's tile
+// plan), including rows on either side of a launch-group edge.
+void CheckRasterPassWidths(std::size_t m, std::size_t k, std::size_t wide,
+                           std::uint32_t seed) {
+  const Q8Weights w = MakeWeights(m, k, seed, false);
+  std::vector<float> x(wide * k);
+  std::uint32_t state = seed ^ 0x9A55U;
+  for (float& v : x)
+    v = Uniform(&state, 2.0F);
+  void* d_w = nullptr;
+  float* d_x = nullptr;
+  void* d_tiled = nullptr;
+  float* d_wide = nullptr;
+  float* d_short = nullptr;
+  __half* d_half = nullptr;
+  CheckHip(hipMalloc(&d_w, w.blocks.size() + 4096), "width weights");
+  CheckHip(hipMalloc(&d_x, x.size() * 4), "width input");
+  CheckHip(hipMalloc(&d_tiled, q::Q8TiledBytes(wide, k)), "width tiles");
+  CheckHip(hipMalloc(&d_wide, wide * m * 4), "width wide output");
+  CheckHip(hipMalloc(&d_short, wide * m * 4), "width short output");
+  CheckHip(hipMalloc(&d_half, wide * k * sizeof(__half)), "width F16 input");
+  CheckHip(
+      hipMemcpy(d_w, w.blocks.data(), w.blocks.size(), hipMemcpyHostToDevice),
+      "width weight upload");
+  CheckHip(hipMemcpy(d_x, x.data(), x.size() * 4, hipMemcpyHostToDevice),
+           "width input upload");
+  q::QuantizeQ8Tiled(d_x, d_tiled, wide, k, nullptr);
+  if (!q::W8A8Gemm(d_w, d_tiled, d_wide, wide, m, k, nullptr))
+    throw std::runtime_error("W8A8 wide pass rejected");
+  std::vector<float> reference(wide * m);
+  CheckHip(hipMemcpy(reference.data(), d_wide, reference.size() * 4,
+                     hipMemcpyDeviceToHost),
+           "width wide download");
+  q::NarrowActivations(d_x, d_half, false, wide * k, nullptr);
+  if (!q::DenseF16Gemm(d_w, d_half, d_wide, wide, m, k, nullptr))
+    throw std::runtime_error("F16 wide pass rejected");
+  std::vector<float> reference_f16(wide * m);
+  CheckHip(hipMemcpy(reference_f16.data(), d_wide, reference_f16.size() * 4,
+                     hipMemcpyDeviceToHost),
+           "width F16 wide download");
+  // Rows ending each 4,096-row launch group and starting the next, too.
+  const std::size_t group = 4096;
+  const std::size_t across = wide > group + 48 ? group - 48 : 0;
+  std::size_t failures = 0;
+  for (const bool f16 : {false, true}) {
+    const auto& expected = f16 ? reference_f16 : reference;
+    for (const std::size_t rows : {std::size_t{1031}, std::size_t{4096}}) {
+      if (rows > wide)
+        continue;
+      for (const std::size_t first :
+           {std::size_t{0}, (wide - rows) / 2, std::min(across, wide - rows),
+            wide - rows}) {
+        if (f16) {
+          if (!q::DenseF16Gemm(d_w, d_half + first * k, d_short, rows, m, k,
+                               nullptr))
+            throw std::runtime_error("F16 short pass rejected");
+        } else {
+          q::QuantizeQ8Tiled(d_x + first * k, d_tiled, rows, k, nullptr);
+          if (!q::W8A8Gemm(d_w, d_tiled, d_short, rows, m, k, nullptr))
+            throw std::runtime_error("W8A8 short pass rejected");
+        }
+        std::vector<float> actual(rows * m);
+        CheckHip(hipMemcpy(actual.data(), d_short, actual.size() * 4,
+                           hipMemcpyDeviceToHost),
+                 "width short download");
+        std::size_t differ = 0;
+        for (std::size_t r = 0; r < rows; ++r)
+          differ += std::memcmp(actual.data() + r * m,
+                                expected.data() + (first + r) * m, m * 4) != 0;
+        if (differ != 0) {
+          std::cout << (f16 ? "F16" : "W8A8") << " m=" << m << " k=" << k
+                    << ": " << differ << " of " << rows << " rows from "
+                    << first << " differ from the " << wide << "-row pass\n";
+        }
+        failures += differ;
+      }
+    }
+  }
+  (void)hipFree(d_w);
+  (void)hipFree(d_x);
+  (void)hipFree(d_half);
+  (void)hipFree(d_tiled);
+  (void)hipFree(d_wide);
+  (void)hipFree(d_short);
+  if (failures != 0)
+    throw std::runtime_error("projection rows depend on the pass width");
+  std::cout << "W8A8/F16 m=" << m << " k=" << k << " pass widths against "
+            << wide << " rows: exact\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1519,11 +1660,17 @@ int main(int argc, char** argv) {
     CheckDecodeGrouping(2561, 2560, 64);
     CheckDecodeGrouping(12289, 2560);
     CheckDecodeGrouping(65537, 2560);
+    CheckQ8AheadRoutes();
     CheckMtpOutputHead(1.0F);
     // Small activations must retain products below F16's normal range.
     CheckMtpOutputHead(0.0001F);
     CheckW8A8Tail(320, 10240, 0x7A1320U);
     CheckW8A8Tail(640, 2560, 0x7A1640U);
+    // Wide lone-prompt passes span several 4,096-row launch groups.
+    CheckRasterPassWidths(320, 10240, 9001, 0x5C0320U);
+    CheckRasterPassWidths(640, 2560, 9001, 0x5C0640U);
+    CheckRasterPassWidths(2560, 6144, 9001, 0x5C6144U);
+    CheckRasterPassWidths(16384, 2560, 9001, 0x5C4000U);
     bool ok = true;
     // Ragged batch and rows against the 128-wide macro tiles, the 64-token
     // tile below 96, and the model's ssm_out / shexp_down widths.
@@ -1547,6 +1694,11 @@ int main(int argc, char** argv) {
     // HC down fusion: its first supported batch and a partial final tile.
     ok = Run(96, 320, 10240, 0x320A96U, 2) < 1e-2 && ok;
     ok = Run(2049, 320, 10240, 0x320A2049U, 2) < 1e-2 && ok;
+    // The fused projections over three launch groups and a partial tile.
+    ok = Run(9001, 16384, 2560, 0x16389001U, 2) < 1e-2 && ok;
+    ok = Run(9001, 13312, 2560, 0x13319001U, 2) < 1e-2 && ok;
+    ok = Run(9001, 10240, 320, 0x8A89001U, 2) < 1e-2 && ok;
+    ok = Run(9001, 320, 10240, 0x3209001U, 2) < 1e-2 && ok;
     return ok ? 0 : 1;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

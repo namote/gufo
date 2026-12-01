@@ -51,7 +51,14 @@ class Executor;
 class Session;
 class SnapshotState;
 struct PrefillCheckpoint;
+struct ExecutorTestAccess;  // GPU tests (session_test)
 }  // namespace rocm
+
+/// Wide pass widths (ModelOptions::wide_pass_rows), tail rows included.
+/// Less the 128 tail rows, both are multiples of the KVarN group (128) and
+/// of the selection block.
+inline constexpr std::uint32_t kWidePassRows = 14336;
+inline constexpr std::uint32_t kLoneWidePassRows = 6144;
 
 struct ModelOptions {
   std::uint32_t max_context = 4096;
@@ -92,6 +99,16 @@ struct ModelOptions {
   /// `--hc-mode`: the hyper-connection mixers' weights. q8-calibrated needs a
   /// native EXL3 pack with a valid sidecar; loading fails otherwise.
   HcMode hc_mode = kDefaultHcMode;
+  /// Rows of a wide lone-prompt pass, tail included (Model::StepCapacity):
+  /// kWidePassRows for a session alone on the server, kLoneWidePassRows on
+  /// a server of several sessions, where a new request waits for one such
+  /// pass. Zero (or at most the narrow width) leaves the executor exactly as
+  /// before: no scratch reservation, narrow indexer rings.
+  std::uint32_t wide_pass_rows = kWidePassRows;
+  /// The cache plans prompt captures around wide passes (a server of one
+  /// session, every long prompt step wide) or around narrow ones (several
+  /// sessions: a step goes wide only when the scheduler finds it lone).
+  bool plan_wide_passes = true;
 };
 
 class Session;
@@ -124,8 +141,69 @@ public:
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept;
   [[nodiscard]] std::uint32_t PrefillThroughCapacity() const noexcept;
+  /// Wide lone-prompt passes (upstream #1265): a prompt pass with no session
+  /// decoding beside it may take up to ModelOptions::wide_pass_rows rows
+  /// (tail included) on a second scratch set that is mapped only while such
+  /// passes run and given back to the host before the next decode step or
+  /// when the server goes idle. The scheduler's budget decides: it exceeds a
+  /// narrow pass only for a lone prompt. Rows depend on the pass width only
+  /// where any pass split changes them (sparse selection groups, KVarN).
+  ///
+  /// Rows the next prompt step over `remaining` tokens may take under a
+  /// scheduler budget of `budget`: a wide pass when the budget allows more
+  /// than a narrow one and the wide scratch can be mapped now; otherwise the
+  /// narrow capacities above.
+  [[nodiscard]] std::size_t StepCapacity(std::size_t remaining,
+                                         std::size_t budget) const;
+  /// The through capacity of that step: the widest single pass it may take.
+  [[nodiscard]] std::size_t StepThrough(std::size_t remaining,
+                                        std::size_t budget) const;
+  /// The pass widths the cache plans prompt captures around: the widest
+  /// passes, which a prompt alone takes when the host has the memory.
+  [[nodiscard]] std::size_t PlannedThrough() const noexcept;
+  [[nodiscard]] std::size_t PlannedChunk() const noexcept;
+  /// The chunk a pass that does not finish its prompt takes at the current
+  /// pass width, and the widest single pass at that width.
+  [[nodiscard]] std::size_t PassChunk() const noexcept;
+  [[nodiscard]] std::size_t PassThrough() const noexcept;
+  /// Maps the wide pass scratch when the device and the host can spare it
+  /// (Executor::AcquireWidePasses with the host sampler below). True when
+  /// wide passes may run. Records the decision for WideStatus().
+  bool AcquireWidePasses() const;
+  /// Frees the wide pass scratch; decode steps and the idle server call it.
+  /// Returns the bytes unmapped (zero when nothing was mapped).
+  std::size_t ReleaseWidePasses() const;
+  struct WideStatus {
+    /// Rows of a wide pass; zero when wide passes are unavailable.
+    std::uint32_t rows{0};
+    /// Bytes the wide scratch maps.
+    std::size_t bytes{0};
+    /// Why the last acquisition refused or why wide passes are unavailable;
+    /// empty after a successful one.
+    std::string refused;
+    /// The last acquisition mapped the scratch (it was not mapped before).
+    bool mapped_now{false};
+    double map_ms{0};
+    std::size_t device_free{0};
+    std::uint64_t host_available{0};
+    /// Acquisitions that mapped the scratch, and refusals, since load.
+    std::uint64_t maps{0};
+    std::uint64_t refusals{0};
+    /// Releases that unmapped the scratch, and the last one's time (it
+    /// drains the streams first).
+    std::uint64_t releases{0};
+    double unmap_ms{0};
+  };
+  [[nodiscard]] WideStatus WidePassStatus() const;
+  /// The host's available memory as wide pass mapping counts it (serve
+  /// passes its pinnable-bytes reading). Default: /proc/meminfo
+  /// MemAvailable less CmaFree.
+  void SetHostAvailableSampler(std::function<std::uint64_t()> sampler);
   /// Rows a prefill pass may run past an in-pass checkpoint's boundary.
   [[nodiscard]] std::uint32_t PrefillCheckpointTail() const noexcept;
+  /// The load-time decode overlap choice and its measured times, as
+  /// `key=value` fields for the load log.
+  [[nodiscard]] std::string DecodeOverlapSummary() const;
   [[nodiscard]] std::uint32_t MaxContext() const noexcept {
     return options_.max_context;
   }
@@ -206,6 +284,18 @@ public:
   /// (Executor::ReserveDecodeScratch); call after LimitCopyRows and before
   /// any session decodes.
   [[nodiscard]] bool ReserveDecodeScratch(std::string* error_msg);
+  /// Runs a short prompt and one sampled decode step (MTP drafts and
+  /// verification when the predictor is loaded) on a temporary session, then
+  /// frees it. This moves one-time first-use work out of the
+  /// first request: lazy code-object loading of each kernel translation unit
+  /// (HIP loads a fat binary on its first launch), the quantized GEMM tier's
+  /// arena growth and first-shape library plans. No other session is touched
+  /// and no executor setting is changed, so later outputs are unchanged.
+  /// Call after ReserveDecodeScratch and before the serving sessions exist,
+  /// on the loading thread with no concurrent CreateSession: the temporary
+  /// session does not count as one for ReleaseDraftHeadCopy (WarmUp restores
+  /// the created-sessions flag it found once that session is destroyed).
+  [[nodiscard]] bool WarmUp(std::string* error_msg = nullptr);
   [[nodiscard]] const std::shared_ptr<qwen::vision::Encoder>& VisionEncoder()
       const noexcept {
     return vision_;
@@ -232,11 +322,16 @@ private:
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
+  /// Wide pass host sampler and last decision (AcquireWidePasses). The
+  /// executor runs on one thread at a time; so do these.
+  std::function<std::uint64_t()> host_available_;
+  mutable WideStatus wide_status_;
   /// Prefix and special tokens: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
 
   friend class Session;
   friend class ContinuationAdapter;
+  friend struct rocm::ExecutorTestAccess;
 };
 
 /// One conversation's context. Sync feeds a prompt (reusing whatever prefix
@@ -458,11 +553,11 @@ public:
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
 
   /// Compatibility version; bump on payload or inference arithmetic changes.
-  static constexpr std::uint32_t kSnapshotPayloadVersion = 19;
+  static constexpr std::uint32_t kSnapshotPayloadVersion = 23;
   /// FP16 recurrent state payloads (rocm::GdnStateFormat::kFp16): half the
   /// recurrent bytes and their own executor header magic. FP32 payloads keep
   /// kSnapshotPayloadVersion, so existing FP32 checkpoints stay valid.
-  static constexpr std::uint32_t kFp16StateSnapshotPayloadVersion = 20;
+  static constexpr std::uint32_t kFp16StateSnapshotPayloadVersion = 24;
   [[nodiscard]] static constexpr std::uint32_t SnapshotPayloadVersion(
       rocm::GdnStateFormat format) noexcept {
     return format == rocm::GdnStateFormat::kFp16
@@ -494,6 +589,7 @@ public:
 private:
   friend class Model;
   friend class ContinuationAdapter;
+  friend struct rocm::ExecutorTestAccess;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
   void ResetImpl(bool reuse_mtp);
   /// Whether a reset for slot reuse may keep this session's scratch.
@@ -547,7 +643,7 @@ private:
                     std::string* error_msg,
                     MtpCandidateLogits* candidates = nullptr,
                     bool draft_subset = false,
-                    bool token_with_candidates = false);
+                    bool token_with_candidates = false, bool sketch = false);
   bool DraftReplay(std::int32_t next_token, std::vector<std::int32_t>* replay,
                    std::int32_t* hidden_row, std::string* error_msg) const;
   static bool DraftCatchUpBatch(std::span<const AdvanceRequest> requests,

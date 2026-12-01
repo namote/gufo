@@ -735,12 +735,14 @@ void PrintServeHelp(std::string_view program_name,
                      "Speculative", &mtp_model_path);
     parser.AddOption(
         "-d", "--draft-tokens", "N",
-        "Maximum speculative draft tokens evaluated per step (default: 7)",
+        "Maximum model draft tokens per speculative step; prompt-lookup "
+        "copies may verify more (default: 7)",
         "Speculative", &draft_tokens);
 
-    parser.AddOption("", "--min-draft-tokens", "N",
-                     "Adaptive draft floor (default: 1)", "Speculative",
-                     &min_draft_tokens);
+    parser.AddOption(
+        "", "--min-draft-tokens", "N",
+        "Adaptive draft floor; HTTP backends require 1 (default: 1)",
+        "Speculative", &min_draft_tokens);
     parser.AddOption(
         "", "--prefill-chunk", "N",
         "Maximum prompt tokens between active decode rounds (default: 512)",
@@ -1401,12 +1403,14 @@ int RunServe(std::span<const char* const> args) {
         "Speculative", &mtp_model_path);
     llm_parser.AddOption(
         "-d", "--draft-tokens", "N",
-        "Maximum speculative draft tokens evaluated per step (default: 7)",
+        "Maximum model draft tokens per speculative step; prompt-lookup "
+        "copies may verify more (default: 7)",
         "Speculative", &draft_tokens);
 
-    llm_parser.AddOption("", "--min-draft-tokens", "N",
-                         "Adaptive draft floor (default: 1)", "Speculative",
-                         &min_draft_tokens);
+    llm_parser.AddOption(
+        "", "--min-draft-tokens", "N",
+        "Adaptive draft floor; HTTP backends require 1 (default: 1)",
+        "Speculative", &min_draft_tokens);
     llm_parser.AddOption(
         "", "--prefill-chunk", "N",
         "Maximum prompt tokens between active decode rounds (default: 512)",

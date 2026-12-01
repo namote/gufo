@@ -39,6 +39,16 @@ int qfn_mmq_moe_vec(int weight_type, const void* W, const float* X_f32,
                     int n_experts, int n_expert_used, hipStream_t stream,
                     const void* W_b = nullptr, float* out_b = nullptr);
 
+// One row of the Q4_K draft head through its two-bit sketch (SketchQ4K):
+// rows whose sketch logit lies within `margin` of the largest get the
+// qfn_mmq_moe_vec logit (W as one expert of M rows, X_f32 quantized the
+// same way); the others become -infinity. counters: two device words, zero
+// before and after. K % 256 == 0 and K <= 3072.
+int qfn_mmq_q4_K_sketch_vec(const void* codes, const void* scales,
+                            const float* row_scales, const void* W,
+                            const float* X_f32, float* out, uint32_t* counters,
+                            int M, int K, float margin, hipStream_t stream);
+
 // Q4_K/Q5_K/Q8_0 gate/up for 1–8 tokens, with the SwiGLU result in out.
 // Q4_K also accepts up to 64 independent rows, grouped by expert.
 int qfn_mmq_moe_gated_vec(int weight_type, const void* gate, const void* up,
@@ -62,6 +72,12 @@ int qfn_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
 // Wide projections (M >= 8192, K = 2560) accept up to 48 ungated rows.
 // The 320×10240 HC projection also accepts larger multiples of eight.
 // Only N output rows are written.
+// One caller-quantized row through the plain one-row Q8_0 kernel
+// (mul_mat_vec_q8<1, false>), bypassing the read-ahead routes: a test
+// reference for qfn_mmq_q8_0_dense_vec_preq's N = 1 dispatch.
+int qfn_mmq_q8_0_vec1_plain_preq(const void* W_q8_0, const void* X_q8,
+                                 float* out_f32, int M, int K,
+                                 hipStream_t stream);
 int qfn_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
                                 int K, hipStream_t stream);

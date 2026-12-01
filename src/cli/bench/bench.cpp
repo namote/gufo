@@ -1078,7 +1078,10 @@ int RunQwen38FlashNextBenchmark(
       std::vector<double> runs;
       // A full aligned prefix already warms the same chunk shapes and GEMM
       // plans. Other shapes still need an untimed pass before measurement.
-      const auto chunk = model->PrefillCapacity();
+      // The pass width these Syncs take: wide when the scratch maps now.
+      const auto chunk = model->AcquireWidePasses()
+                             ? model->PassChunk()
+                             : std::size_t{model->PrefillCapacity()};
       const bool warm_prefix = chunk > 0 && depth >= chunk &&
                                depth % chunk == 0 && prompt_length > 0 &&
                                prompt_length % chunk == 0;

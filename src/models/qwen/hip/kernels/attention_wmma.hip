@@ -255,7 +255,6 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
   constexpr std::size_t kv_stride = kHeadMajor ? kHeadDim : kKvWidth;
   const std::size_t head_offset = static_cast<std::size_t>(kv_head) * kHeadDim *
                                   (kHeadMajor ? context_end : 1);
-  const auto* v_base = v_cache_f16 + head_offset + v_slice;
   const auto* k_base = k_cache_f16 + head_offset;
   // Canonical rows sit where kv_table places them; the packed head-major copy
   // is contiguous.
@@ -286,8 +285,15 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     } else {
       const std::uint32_t key_position = key_start + v_key;
       const bool live = key_position < context_end;
-      // Rows past context_end are never looked up.
-      const auto* src = v_base + (live ? row_of(key_position) * kv_stride : 0);
+      // Rows past context_end are never looked up. The lane's slice offset is
+      // rebuilt from an opaque tid here: a per-lane 64-bit V base held across
+      // the key loop spilled at 256 VGPRs; the rebuild is 13-18 % faster at
+      // depth (FN-F).
+      std::uint32_t opaque_tid = tid;
+      asm volatile("" : "+v"(opaque_tid));
+      const auto* src = v_cache_f16 + head_offset +
+                        (opaque_tid / kKeys) * (kVRegs * 8) +
+                        (live ? row_of(key_position) * kv_stride : 0);
 #pragma unroll
       for (std::uint32_t j = 0; j < kVRegs; ++j) {
         dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))

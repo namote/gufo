@@ -22,8 +22,10 @@
 //     requantizes a group, the end-of-group flush), and every attention
 //     launch reading a hip::KvarnReadView matches the same kernel reading a
 //     contiguous FP16 cache of the rows the view rule names: the sink,
-//     dequantized records below its quant_end (or the query's
-//     hip::KvarnReadGroups), rotated FP16 rows above.
+//     dequantized records of the groups that ended at or before a decode or
+//     verification row (hip::KvarnReadGroups) or before a prompt row's
+//     2048-token cell (KvarnCellStart; a chunk quantizes the groups it
+//     completes before attention), rotated FP16 rows above.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -52,7 +54,7 @@ namespace {
 constexpr std::uint32_t kKvHeads = 2, kDim = hip::kKvarnHeadDim;
 constexpr std::uint32_t kRow = kKvHeads * kDim, kGroup = hip::kKvarnGroupTokens;
 constexpr std::uint32_t kLayers = 2;
-constexpr std::size_t kFp16Rows = hip::kKvarnFp16Tokens;
+constexpr std::size_t kFp16Rows = q::kKvarnPlaneTokens;
 constexpr std::size_t kLayerElements = kFp16Rows * kRow;
 constexpr auto kOrder = hip::KvarnValueOrder::kTokenMajor;
 int bits = 4;
@@ -378,7 +380,7 @@ void CheckWriterRows() {
       const auto a = c->Download(), b = r->Download();
       for (std::uint32_t p = start; p < start + n; ++p)
         differ += std::memcmp(a.data() + std::size_t{p} * kRow,
-                              b.data() + hip::KvarnFp16Row(p) * kRow,
+                              b.data() + q::KvarnPlaneRow(p) * kRow,
                               kRow * sizeof(__half)) != 0;
     }
     Check(differ == 0, "writer ring rows start=" + std::to_string(start) +
@@ -453,7 +455,7 @@ void CheckRotateAndQuantize(Data data) {
             const auto& got = key ? got_k : got_v;
             const bool same =
                 std::memcmp(got.data() + l * kLayerElements +
-                                (hip::KvarnFp16Row(p) * kKvHeads + h) * kDim,
+                                (q::KvarnPlaneRow(p) * kKvHeads + h) * kDim,
                             want, sizeof(want)) == 0;
             (p < hip::kKvarnSinkTokens ? sink_differ : ring_differ) += !same;
           }
@@ -595,9 +597,9 @@ void CheckRotateHeadRows() {
 class ReadPathCheck {
 public:
   static constexpr std::uint32_t kHeads = 24, kRatio = 4;
-  static constexpr std::uint32_t kPositions = 1152;
+  static constexpr std::uint32_t kPositions = 2560;
   static constexpr std::uint32_t kTableBlocks = (kPositions + 255) / 256;
-  static constexpr std::uint32_t kPool = 7;
+  static constexpr std::uint32_t kPool = 11;
   static constexpr std::uint32_t kMaxChunk = 400;
   static constexpr std::uint32_t kMaskWords = 2048 / kRatio / 32;
   static constexpr std::size_t kQRow = std::size_t{kHeads} * kDim;
@@ -605,14 +607,14 @@ public:
   ReadPathCheck()
       : k_(kLayerElements),
         v_(kLayerElements),
-        staging_k_(hip::KvarnStagingRows(kMaxChunk) * kRow),
-        staging_v_(hip::KvarnStagingRows(kMaxChunk) * kRow),
+        staging_k_((kMaxChunk + q::kKvarnCellTokens) * kRow),
+        staging_v_((kMaxChunk + q::kKvarnCellTokens) * kRow),
         records_(std::size_t{kPool} * hip::kKvarnGroupsPerBlock * kKvHeads *
                  kRecord.bytes),
         table_(kTableBlocks),
         pos_(1) {
     for (std::uint32_t b = 0; b < kTableBlocks; ++b)
-      table_host_.push_back(b * 3 % kPool);  // 0, 3, 6, 2, 5
+      table_host_.push_back(b * 3 % kPool);  // 0, 3, 6, 9, 1, ...
     table_.Upload(table_host_);
     GaussianRows(kPositions, 900, &k_src_, &v_src_);
     for (const auto* src : {&k_src_, &v_src_}) {
@@ -631,7 +633,7 @@ public:
 
   /// A pass of 1..128 rows (decode, verification, a short prompt).
   void Pass(std::uint32_t start, std::uint32_t n) {
-    const auto plan = hip::PlanKvarnPass(tail_, start, n);
+    const auto plan = hip::PlanKvarnPass(tail_, start, n, q::kKvarnRingTokens);
     if (!plan.error.empty())
       throw std::runtime_error(std::string(plan.error));
     Flush(plan.first_group, plan.groups);
@@ -640,7 +642,7 @@ public:
     q::KvarnQuantizePassBoundary(k_.get(), v_.get(), records_.get(),
                                  table_.get(), kKvHeads, pos_.get(), n, nullptr,
                                  bits);
-    Attend(start, n, false, 0, 0);
+    Attend(start, n, false);
     const std::uint32_t end = start + n;
     tail_.flushed_end = plan.flushed_end;
     tail_.written_end = std::max(tail_.written_end, end);
@@ -651,36 +653,46 @@ public:
     }
   }
 
-  /// A prompt chunk of more than 128 rows through the staging rows.
+  /// A prompt chunk through the staging rows, which start at its cell.
   void Chunk(std::uint32_t start, std::uint32_t n) {
-    const auto plan = hip::PlanKvarnPrefill(tail_, start, n);
+    const auto plan =
+        hip::PlanKvarnPrefill(tail_, start, n, q::kKvarnRingTokens);
     if (!plan.error.empty())
       throw std::runtime_error(std::string(plan.error));
     Flush(plan.first_group, plan.groups);
-    const std::uint32_t first = start < hip::kKvarnSinkTokens ? 0 : plan.target;
+    const std::uint32_t first = q::KvarnCellStart(start);
     const std::size_t row_bytes = std::size_t{kRow} * sizeof(__half);
-    const std::size_t from = first == 0 ? 0 : hip::KvarnFp16Row(first);
-    if (start > first) {
-      CheckHip(hipMemcpy(staging_k_.get(), k_.get() + from * kRow,
-                         (start - first) * row_bytes, hipMemcpyDeviceToDevice),
+    // The executor's lead: the cell's rows before the chunk, from the sink
+    // and the ring, in group pieces.
+    for (std::uint32_t p = first; p < start;) {
+      const std::uint32_t piece =
+          p < hip::kKvarnSinkTokens
+              ? std::min(start, hip::kKvarnSinkTokens)
+              : std::min(start, (p / kGroup + 1) * kGroup);
+      const std::size_t from = q::KvarnPlaneRow(p), to = p - first;
+      CheckHip(hipMemcpy(staging_k_.get() + to * kRow, k_.get() + from * kRow,
+                         (piece - p) * row_bytes, hipMemcpyDeviceToDevice),
                "staging lead");
-      CheckHip(hipMemcpy(staging_v_.get(), v_.get() + from * kRow,
-                         (start - first) * row_bytes, hipMemcpyDeviceToDevice),
+      CheckHip(hipMemcpy(staging_v_.get() + to * kRow, v_.get() + from * kRow,
+                         (piece - p) * row_bytes, hipMemcpyDeviceToDevice),
                "staging lead");
+      p = piece;
     }
     Write(start, n, staging_k_.get() - std::size_t{first} * kRow,
           staging_v_.get() - std::size_t{first} * kRow, nullptr);
     q::RotateKvRows(staging_k_.get(), staging_v_.get(), n, kKvHeads, pos_.get(),
                     nullptr, first);
-    Attend(start, n, true, first, plan.target);
+    // The executor's order: the groups the chunk completes are quantized
+    // before attention.
     const std::uint32_t end = start + n;
-    const std::uint32_t first_group = first == 0 ? 1 : first / kGroup;
+    const std::uint32_t first_group = std::max(1U, plan.target / kGroup);
     const std::uint32_t complete = end / kGroup;
     if (complete > first_group)
       q::KvarnQuantizeGroups(staging_k_.get(), staging_v_.get(), 0,
                              records_.get(), 0, table_.get(), kKvHeads, 1,
                              first_group, complete - first_group, nullptr,
                              first, bits);
+    Attend(start, n, true, first);
     const auto copy = [&](std::size_t to, std::uint32_t position,
                           std::uint32_t rows) {
       const std::size_t at = std::size_t{position - first} * kRow;
@@ -691,16 +703,17 @@ public:
                          rows * row_bytes, hipMemcpyDeviceToDevice),
                "chunk rows");
     };
-    if (first == 0)
+    if (first == 0 && start < hip::kKvarnSinkTokens)
       copy(0, 0, std::min(end, hip::kKvarnSinkTokens));
     const std::uint32_t reach =
-        end > hip::kKvarnTailRingTokens
-            ? (end - hip::kKvarnTailRingTokens + kGroup - 1) / kGroup * kGroup
+        end > q::kKvarnRingTokens
+            ? (end - q::kKvarnRingTokens + kGroup - 1) / kGroup * kGroup
             : 0;
-    for (std::uint32_t p = std::max({hip::kKvarnSinkTokens, first, reach});
+    for (std::uint32_t p =
+             std::max({hip::kKvarnSinkTokens, start / kGroup * kGroup, reach});
          p < end;) {
       const std::uint32_t piece = std::min(end, (p / kGroup + 1) * kGroup);
-      copy(hip::KvarnFp16Row(p), p, piece - p);
+      copy(q::KvarnPlaneRow(p), p, piece - p);
       p = piece;
     }
     tail_.flushed_end = plan.flushed_end;
@@ -767,7 +780,7 @@ private:
   }
 
   void Attend(std::uint32_t start, std::uint32_t n, bool prefill,
-              std::uint32_t staging_first, std::uint32_t quant_end) {
+              std::uint32_t staging_first = 0) {
     CheckHip(hipDeviceSynchronize(), "KVarN writes");
     std::mt19937 rng(start * 131 + n);
     std::normal_distribution<float> normal;
@@ -785,9 +798,10 @@ private:
         .staging_first = staging_first,
         .records = records_.get(),
         .blocks = table_.get(),
-        .quant_end = prefill ? quant_end : 0,
+        .quant_end = 0,
         .kv_heads = kKvHeads,
-        .bits = bits};
+        .bits = bits,
+        .cells = prefill};
     const bool split = n == 1;
     const auto attend = [&](float* o, const __half* k, const __half* v,
                             std::uint32_t first, std::uint32_t rows,
@@ -809,12 +823,25 @@ private:
       }
       CheckHip(hipDeviceSynchronize(), "attention");
     };
-    attend(out.get(), nullptr, nullptr, 0, n, table_.get(), &view);
-    // The reference: per run of queries reading the same records.
+    // A prompt chunk launches per cell run, as KvarnAttention: the queries
+    // of a fused tile then share their record range.
+    for (std::uint32_t first = 0; first < n;) {
+      const std::uint32_t last =
+          prefill ? std::min(n, first + q::kKvarnCellTokens -
+                                    (start + first) % q::kKvarnCellTokens)
+                  : n;
+      attend(out.get(), nullptr, nullptr, first, last - first, table_.get(),
+             &view);
+      first = last;
+    }
+    // The reference: per run of queries reading the same records, the
+    // groups that ended before a prompt row's cell, or at or before a decode
+    // or verification row.
     const auto records = records_.Download();
     for (std::uint32_t first = 0; first < n;) {
       const auto records_end = [&](std::uint32_t p) {
-        return prefill ? quant_end : kGroup * (1 + hip::KvarnReadGroups(p));
+        return prefill ? std::max(hip::kKvarnSinkTokens, q::KvarnCellStart(p))
+                       : kGroup * (1 + hip::KvarnReadGroups(p));
       };
       std::uint32_t last = first + 1;
       while (last < n &&
@@ -878,6 +905,13 @@ void CheckReadPath() {
   check.Pass(1022, 1);    // rewinds into group 7, requantized at 1024
   check.Pass(1023, 1);    // ends at 1024: end-of-group flush
   check.Pass(1024, 8);
+  check.Chunk(1032, 8);    // a short prompt chunk (a cache boundary's tail)
+  check.Chunk(1040, 220);  // ends at 1260, in the first cell
+  check.Chunk(1260, 400);  // up to 1660
+  check.Chunk(1660, 400);  // crosses 2048: later rows read records to 2048
+  check.Chunk(2060, 8);    // the second cell's FP16 rows lead from the ring
+  check.Pass(2068, 8);     // decode in the second cell
+  check.Chunk(2076, 400);  // a chunk inside the second cell
   check.Report();
 }
 

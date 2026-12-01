@@ -1,4 +1,4 @@
-// Token embedding lookup and RMSNorm rows.
+// Token embedding lookup, RMSNorm rows and the decode weight prefetch.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
@@ -109,6 +109,35 @@ void RmsNormRows(const float* x, const float* gamma, float* out,
   }
   hipLaunchKernelGGL(RmsNormKernel, dim3(n_rows * groups), dim3(kThreads), 0,
                      stream, x, gamma, out, group_dim, groups, eps);
+}
+
+namespace {
+
+__global__ __launch_bounds__(256) void PrefetchRangesKernel(
+    PrefetchRanges ranges, unsigned* sink) {
+  unsigned acc = 0;
+  for (int r = 0; r < ranges.count; ++r) {
+    const auto* p = static_cast<const uint4*>(ranges.data[r]);
+    const std::size_t n = ranges.bytes[r] / sizeof(uint4);
+    for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+         i < n; i += std::size_t{gridDim.x} * blockDim.x) {
+      const uint4 v = p[i];
+      acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+  }
+  // Keeps the loads; never true in practice, and sink is null.
+  if (acc == 0x9e3779b9U && sink != nullptr)
+    *sink = acc;
+}
+
+}  // namespace
+
+void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
+                                std::uint32_t blocks, hipStream_t stream) {
+  if (ranges.count == 0 || blocks == 0)
+    return;
+  hipLaunchKernelGGL(PrefetchRangesKernel, dim3(blocks), dim3(256), 0, stream,
+                     ranges, nullptr);
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

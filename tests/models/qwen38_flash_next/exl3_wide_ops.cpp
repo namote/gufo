@@ -144,6 +144,197 @@ void WideVerification() {
   Require(equal, "wide copy verification differs from eight-row passes");
 }
 
+/// A wide verification cancelled (or failed) part way undoes itself: the
+/// session reports WidePassUndone(), keeps its position, recurrent state and
+/// histories as before the pass, has no pending batch, and decodes on
+/// exactly as a session that never ran the pass. The cancellation lands
+/// after k checks: before the batch, between layers and (for a large k)
+/// not at all. With KVarN the rewound start (a verification kept to one row
+/// after its boundary flush) makes the cancelled pass requantize a flushed
+/// group (UndoWidePass reopens it).
+void WideVerificationCancel(bool kvarn) {
+  BeginCase(std::string("executor EXL3 wide verification undone on "
+                        "cancellation") +
+            (kvarn ? " (KVarN k4v4)" : ""));
+  MtpExecutorFixture f(64, 128, 6, true, 0, 512, 8, 7, kvarn);
+  auto& exec = *f.exec;
+  const auto& c = f.config;
+  using Access = gpu::ExecutorTestAccess;
+  Require(exec.max_copy_rows() == 64, "fixture must allow 64-row copies");
+  const auto vocab = c.vocab_size;
+  std::string error;
+  const auto prefill = [&](std::uint32_t length) {
+    auto session =
+        exec.CreateSession(gufo::core::SessionMode::kSpeculative, 512, &error);
+    Require(session != nullptr, error);
+    std::vector<std::int32_t> prompt(length);
+    for (std::uint32_t t = 0; t < length; ++t)
+      prompt[t] =
+          static_cast<std::int32_t>(1 + (t * 2246822519U + 29U) % (vocab - 2));
+    std::vector<float> logits(vocab);
+    for (std::uint32_t first = 0; first < length; first += 64) {
+      const auto count = std::min(64U, length - first);
+      Require(exec.Forward(*session, std::span(prompt).subspan(first, count),
+                           first + count == length ? 1 : 0,
+                           first + count == length ? logits.data() : nullptr,
+                           gpu::Executor::ForwardMode::kPrefill, &error),
+              error);
+      if (first + count < length) {
+        const auto next = prompt[first + count];
+        Require(
+            exec.MtpForward(
+                *session, std::span(&next, 1),
+                static_cast<std::int32_t>(
+                    std::min<std::size_t>(count, exec.max_speculative()) - 1),
+                {}, &error),
+            error);
+      }
+    }
+    return session;
+  };
+  // A rewound start: an eight-row verification kept to one row, so the
+  // pass starts inside the rows that verification wrote (with KVarN, from
+  // 250 inside a group its boundary flush quantized).
+  const auto prepare = [&](std::uint32_t length, bool rewound) {
+    auto session = prefill(length);
+    if (rewound) {
+      std::vector<std::int32_t> rows(8);
+      for (std::uint32_t t = 0; t < rows.size(); ++t)
+        rows[t] =
+            static_cast<std::int32_t>(1 + (t * 104729U + 11U) % (vocab - 2));
+      std::vector<float> logits(rows.size() * vocab);
+      Require(exec.Forward(*session, rows, 8, logits.data(),
+                           gpu::Executor::ForwardMode::kVerify, &error) &&
+                  exec.Rollback(*session, 1, &error),
+              error);
+    }
+    return session;
+  };
+  const auto argmax = [&](std::span<const float> row) {
+    return static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) -
+                                     row.begin());
+  };
+  // Three greedy decode steps, then a full verification of eight rows.
+  const auto continue_from = [&](gpu::Session& session, std::int32_t token) {
+    std::vector<float> out, logits(vocab);
+    for (int step = 0; step < 3; ++step) {
+      Require(exec.Forward(session, std::span<const std::int32_t>(&token, 1), 1,
+                           logits.data(), gpu::Executor::ForwardMode::kDecode,
+                           &error),
+              error);
+      out.insert(out.end(), logits.begin(), logits.end());
+      token = argmax(logits);
+    }
+    std::vector<std::int32_t> verify(8);
+    for (std::uint32_t t = 0; t < verify.size(); ++t)
+      verify[t] = static_cast<std::int32_t>(1 + (t * 7919U + 3U) % (vocab - 2));
+    std::vector<float> rows(verify.size() * vocab);
+    Require(exec.Forward(session, verify, 8, rows.data(),
+                         gpu::Executor::ForwardMode::kVerify, &error) &&
+                exec.Rollback(session, 8, &error),
+            error);
+    out.insert(out.end(), rows.begin(), rows.end());
+    return out;
+  };
+  bool equal = true;
+  for (const auto [prompt, rewound] :
+       {std::pair{40U, false}, std::pair{200U, false}, std::pair{250U, true}}) {
+    for (const std::uint32_t n : {20U, 9U, 64U}) {
+      std::vector<std::int32_t> chain(n);
+      for (std::uint32_t t = 0; t < n; ++t)
+        chain[t] =
+            static_cast<std::int32_t>(1 + (t * 40503U + prompt) % (vocab - 2));
+      bool completed = false;
+      for (std::uint32_t k = 0; !completed && k < 64; ++k) {
+        const auto name = "prompt=" + std::to_string(prompt) +
+                          (rewound ? " rewound" : "") +
+                          " rows=" + std::to_string(n) + " cancel after " +
+                          std::to_string(k) + " checks";
+        auto wide = prepare(prompt, rewound);
+        const auto position = wide->position();
+        // The state every reader sees: a rewound start's kept row may still
+        // be in the decode chain (the pass applies it before its batch).
+        const auto before = Access::GdnState(*wide, c);
+        const auto draft_before = Access::ReadState(*wide, c);
+        std::uint32_t checks = 0;
+        wide->SetCancellationCheck([&checks, k] { return ++checks > k; });
+        std::string pass_error;
+        const bool ok = exec.ForwardWide(*wide, chain, &pass_error);
+        wide->SetCancellationCheck({});
+        if (ok) {
+          // Every check passed: the pass completed; larger k do too.
+          completed = true;
+          Require(exec.Rollback(*wide, n, &error), error);
+          continue;
+        }
+        Require(wide->WidePassUndone(),
+                name + ": the pass was not undone: " + pass_error);
+        const auto after = Access::RawGdnState(*wide, c);
+        equal =
+            CompareBits(before.first, after.first,
+                        name + " convolution history", c.SsmConvChannels()) &&
+            equal;
+        equal = CompareBits(before.second, after.second,
+                            name + " recurrent state", c.ssm_head_dim) &&
+                equal;
+        const bool same_position = wide->position() == position;
+        std::cout << (same_position ? "PASS " : "FAIL ") << name
+                  << " position\n";
+        equal = same_position && equal;
+        // The draft block is untouched (its frontier, rows and residual).
+        const auto draft_after = Access::ReadState(*wide, c);
+        const bool same_draft =
+            draft_after.k == draft_before.k &&
+            draft_after.v == draft_before.v &&
+            draft_after.pooled == draft_before.pooled &&
+            draft_after.raw == draft_before.raw &&
+            draft_after.position == draft_before.position &&
+            draft_after.blocks == draft_before.blocks &&
+            draft_after.residual_valid == draft_before.residual_valid;
+        std::cout << (same_draft ? "PASS " : "FAIL ") << name
+                  << " draft block state\n";
+        equal = same_draft && equal;
+        // No batch is pending: a rollback has nothing to cut back.
+        const bool none_pending = !exec.Rollback(*wide, 1, &error);
+        std::cout << (none_pending ? "PASS " : "FAIL ") << name
+                  << " nothing pending\n";
+        equal = none_pending && equal;
+        auto reference = prepare(prompt, rewound);
+        if (!rewound) {
+          // The next draft, as the engine's catch-up proposes it from the
+          // prompt's last trunk row and the next token.
+          const auto last = prompt - (prompt - 1) / 64 * 64;
+          const auto row = static_cast<std::int32_t>(
+              std::min<std::size_t>(last, exec.max_speculative()) - 1);
+          std::int32_t drafts[2] = {-1, -1};
+          gpu::Session* sessions[2] = {reference.get(), wide.get()};
+          for (int i = 0; i < 2; ++i)
+            Require(exec.MtpForward(*sessions[i], std::span(&chain[0], 1), row,
+                                    {.token = &drafts[i]}, &error),
+                    error);
+          const bool same_token = drafts[0] == drafts[1];
+          std::cout << (same_token ? "PASS " : "FAIL ") << name
+                    << " next draft token\n";
+          equal = same_token && equal;
+          const auto a = Access::ReadState(*reference, c);
+          const auto b = Access::ReadState(*wide, c);
+          const bool same_rows =
+              a.k == b.k && a.v == b.v && a.position == b.position;
+          std::cout << (same_rows ? "PASS " : "FAIL ") << name
+                    << " draft block rows after the draft\n";
+          equal = same_rows && equal;
+        }
+        equal = CompareBits(continue_from(*reference, chain[0]),
+                            continue_from(*wide, chain[0]),
+                            name + " continuation", vocab) &&
+                equal;
+      }
+      Require(completed, "no cancellation point left the pass complete");
+    }
+  }
+  Require(equal, "a cancelled wide verification was not undone exactly");
+}
+
 /// ReserveDecodeScratch moves the decode batch and wide verification storage
 /// for max_copy_rows() out of DeferredScratchBytes, and later wide passes of
 /// every segment count (9..64 rows) allocate none of it. The session's own

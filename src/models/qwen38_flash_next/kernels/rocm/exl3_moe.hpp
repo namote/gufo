@@ -66,6 +66,15 @@ void Exl3Projection(const DeviceTensor& weight, const float* x, float* out,
                     std::uint32_t rows, const Exl3Scratch& scratch,
                     hipStream_t stream, bool fast = true,
                     const std::uint16_t* rotated = nullptr);
+/// Two output views (row slices) of one compressed projection, e.g. the
+/// indexer's shared index_qk_proj: the complete projection runs once into
+/// scratch.slice, then each view's columns are copied out. Bit-identical to
+/// Exl3Projection(a, ...) followed by Exl3Projection(b, ...), which run the
+/// same projection launches twice (a view never takes the rotated hand-off).
+void Exl3ProjectionSlices(const DeviceTensor& a, float* out_a,
+                          const DeviceTensor& b, float* out_b, const float* x,
+                          std::uint32_t rows, const Exl3Scratch& scratch,
+                          hipStream_t stream, bool fast = true);
 void Exl3Gather(const float* x, const std::int32_t* rows, float* out,
                 std::uint32_t count, std::uint32_t width, hipStream_t stream);
 void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,
@@ -136,13 +145,21 @@ using Exl3ExpertBucket = gufo::hip::Exl3PrefillBucket;
 /// remain in assignment order within each expert. No host count download.
 /// With tile_rows 64, an expert with more than 64 rows gets an even split
 /// into buckets of at most 128 rows (the X3 128-token tile).
+/// A `temp` scratch of at least Exl3BucketChunkBytes(assignments, experts)
+/// bytes (free until the call's work completes, in stream order) takes a
+/// counting sort over 256-slot chunks instead of one scan of every ID per
+/// expert; the offsets, buckets, slots and inverse are the same.
 void Exl3BuildExpertBuckets(const std::int32_t* ids, std::uint32_t assignments,
                             std::uint32_t experts, std::uint32_t tile_rows,
                             std::uint32_t* offsets, std::int32_t* slots,
                             Exl3ExpertBucket* buckets,
                             std::uint32_t* bucket_count,
                             std::uint32_t max_buckets, hipStream_t stream,
-                            std::int32_t* inverse = nullptr);
+                            std::int32_t* inverse = nullptr,
+                            void* temp = nullptr, std::size_t temp_bytes = 0);
+/// Scratch bytes of Exl3BuildExpertBuckets' chunked route.
+std::size_t Exl3BucketChunkBytes(std::uint32_t assignments,
+                                 std::uint32_t experts);
 /// Gather + FP32 rotation + FP16 RNE for bucketed gate/up or down. For
 /// gate/up, input_row = slot / used; for down it is slot. Offsets and slots
 /// are produced by Exl3BuildExpertBuckets. Packed output is [assignments][k].

@@ -104,7 +104,14 @@ batches; drafts ignore both, and verification applies them over the full
 vocabulary. Greedy requests in unplanned multi-request batches retain the full
 head.
 
-The existing length controller and AR backoff apply to every request. The
+The existing length controller and AR backoff apply to every request. A greedy
+request decoding serially (on any `--sessions` count) drafts its first cycle at the
+controller's width and then ends each chain by draft confidence: the product of
+the drafts' head probabilities must be at least 0.6 to draft a second or third
+token and at least 0.9 to draft a fourth or later one; a draft is dropped when
+the product falls below 0.3 (0.4 from the fourth draft on), and the first draft
+is always kept. `--draft-tokens` caps these model drafts (1–7); copies from
+the context (below) may verify more rows. The
 target always verifies with its full vocabulary, including
 exact sampled acceptance and residual correction (opt-in typical acceptance
 also keeps typical rejected MTP drafts; see [server](../../SERVER.md)). Sampled text can differ

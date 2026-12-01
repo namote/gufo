@@ -228,7 +228,10 @@ nix develop -c python3 tests/functional/cache_startup.py \
 ```
 
 Run again with `--speculative off` for AR. `--case disk` (the default) is the
-only lifecycle: without RAM checkpoints an identical retry needs the disk tier. For Qwen 27B, add `--model-kind qwen27b` before `--`,
+only lifecycle: after the prompt's checkpoint publishes, the identical retry and
+the request after a restart must both restore it from the disk tier
+(`cache_disk_hit`). The live frontier also holds the reply, so it does not serve
+the retry, and a held prompt end lasts only while its disk write is queued. For Qwen 27B, add `--model-kind qwen27b` before `--`,
 use its target weights, and select `--speculative off` or
 `--speculative dflash2 --dflash-model /path/to/draft.gguf` in the server command.
 Commands, startup times, request timings, responses and logs

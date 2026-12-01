@@ -91,11 +91,21 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   FinishPrefetch();
   // Per-session preparation, as Forward does for one session. Scoring
   // sessions skip the draft block: the caller invalidates them afterwards.
+  // A chain stored below (MaterializeGdn on the stream) must be complete
+  // before anything returns: a later reader of an emptied chain copies the
+  // states on other streams.
+  struct ChainDrain {
+    hipStream_t stream;
+    ~ChainDrain() { (void)hipStreamSynchronize(stream); }
+  } chain_drain{stream_};
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto& session = *items[i].session;
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
     const auto end = session.position_ + n;
-    if (!CommitPendingSpeculation(session, error_msg))
+    // A scoring pass reads the recurrent states as they are: store a chain
+    // first (GdnChainWords; ordered on the stream before the pass).
+    if (!CommitPendingSpeculation(session, error_msg) ||
+        !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
       return false;
     session.EnsureKvRows(end);
     if (session.continuation_hooks_)
@@ -106,8 +116,9 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     ++session.mutation_epoch_;
     session.spec_base_ = session.position_;
     session.spec_tokens_ = 0;
-    score_controls_[i] = {session.position_, session.blocks_,
-                          session.mtp_.position, -1, session.mtp_.blocks};
+    score_controls_[i] = {session.position_,     session.blocks_,
+                          session.mtp_.position, -1,
+                          session.mtp_.blocks,   {}};
     std::copy(items[i].tokens.begin(), items[i].tokens.end(),
               tokens_host_ + offsets[i]);
   }
@@ -231,6 +242,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                "scoring token upload", error_msg))
       return false;
     exl3_res_pending_ = {};
+    DropPendingDispatch();
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
                 base.tokens, base.res, rows, c.hidden_size, c.hc_count,
                 stream_);

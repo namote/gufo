@@ -499,6 +499,43 @@ void PrivateOnlyCheckpoints() {
   }
   assert(ledger.Snapshot().total_bytes == 0);
 }
+void WindowedPrivateState() {
+  // Private state naming rows: state_bytes plus row_bytes per row past the
+  // last multiple of rows_per_chunk (a KVarN cell's FP16 tail).
+  ResourceLedger ledger(kLimits);
+  {
+    const std::array<ComponentDescriptor, 1> layout{
+        {{kRecurrent, 1, ComponentKind::kPrivateState, 4, 8, 32}}};
+    auto history = ExecutionHistory::Cold(ledger, layout, {1});
+    std::vector<std::size_t> requested;
+    auto save = [&](const auto& r) {
+      requested.push_back(r.bytes);
+      return AccountingPayload(ledger, r);
+    };
+    for (const unsigned length : {3U, 8U, 13U}) {
+      const std::vector<Token> tokens(length, 7);
+      const CheckpointRequest request{tokens,
+                                      InputIdentity(length),
+                                      {{kRecurrent, length}},
+                                      CheckpointPurpose::kPrompt,
+                                      1};
+      auto checkpoint = history.Capture(request, save);
+      assert(checkpoint->Components()[0].private_state->Bytes() >=
+             32 + length % 8 * 4);
+    }
+    assert((requested == std::vector<std::size_t>{44, 32, 52}));
+  }
+  for (const auto& invalid :
+       {ComponentDescriptor{kRecurrent, 1, ComponentKind::kPrivateState, 4, 0,
+                            32},
+        ComponentDescriptor{kRecurrent, 1, ComponentKind::kPrivateState, 0, 8,
+                            32}}) {
+    const std::array<ComponentDescriptor, 1> layout{invalid};
+    Throws<std::invalid_argument>(
+        [&] { (void)ExecutionHistory::Cold(ledger, layout, {1}); });
+  }
+  assert(ledger.Snapshot().total_bytes == 0);
+}
 void GeometryLocationsAndPins() {
   ResourceLedger ledger(kLimits);
   const std::array<ComponentDescriptor, 3> layout{
@@ -777,6 +814,7 @@ int main() {
   RejectedPayloadsReleaseOwnersFirst();
   EmptyAndShortCheckpoints();
   PrivateOnlyCheckpoints();
+  WindowedPrivateState();
   SharingAndTeardown();
   CopiedOwnersOutliveCheckpointAndHistory();
   UnorderedDescriptorsShareAcrossRestoreAndPrune();

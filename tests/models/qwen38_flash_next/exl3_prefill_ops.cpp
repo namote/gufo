@@ -867,7 +867,8 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
   struct Result {
     std::vector<float> hidden, logits, conv, recurrent;
   };
-  const auto run = [&](unsigned chunk) {
+  const auto run = [&](unsigned chunk, bool producer_rotation = true) {
+    Access::SetProducerRotation(exec, producer_rotation);
     auto session = exec.CreateSession(gufo::core::SessionMode::kAutoregressive,
                                       128, &error);
     Require(session != nullptr, error);
@@ -875,7 +876,7 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
                   std::vector<float>(c.vocab_size),
                   {},
                   {}};
-    std::uint64_t dense_rows = 0, rotations = 0, gemms = 0;
+    std::uint64_t dense_rows = 0, rotations = 0, gemms = 0, prerotated = 0;
     Require(exec.BeginMtpCycleDiagnostics(&error), error);
     for (unsigned first = 0; first < rows; first += chunk) {
       const auto count = std::min(chunk, rows - first);
@@ -907,6 +908,11 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
                 d.prefill_dense_rotation_groups == rotations &&
                 d.prefill_dense_gemm_groups == gemms,
             "GDN QKV/Z grouping or output X3 dispatch was reverted");
+    // The fused GDN prefill kernels (GdnPrefillConvKernel) do not rotate:
+    // GatedDeltaNet declines the producer rotation's slab and the output
+    // projection rotates the stored rows itself, so nothing is prerotated.
+    Require(d.prefill_dense_prerotated == prerotated,
+            "the fused GDN prefill route must decline the producer rotation");
     Require(d.prefill_expert_rows == rows * (linear_only ? 1 : c.num_layers) &&
                 d.prefill_plain_rows != 0 && d.scaled_down_rows == 0,
             "GDN fixture must retain the prefill phase through both layers");
@@ -928,6 +934,20 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
   };
   const auto bulk = run(rows);
   bool equal = true;
+  // The epilogue's rotation against the separate grouped rotation of the
+  // stored F32 rows: the same FP16 slab, so every output is byte-equal.
+  {
+    const auto separate = run(rows, false);
+    Access::SetProducerRotation(exec, true);
+    equal = CompareBits(bulk.hidden, separate.hidden,
+                        "GDN residual rows, producer vs separate rotation",
+                        c.HcDim()) &&
+            equal;
+    equal = CompareBits(bulk.logits, separate.logits,
+                        "GDN logits, producer vs separate rotation",
+                        c.vocab_size) &&
+            equal;
+  }
   for (unsigned chunk : {1U, 64U, 65U}) {
     const auto split = run(chunk);
     const auto suffix = " chunks=" + std::to_string(chunk);

@@ -448,7 +448,7 @@ struct PrefixIndex::Impl {
                     ->position.valid_rows;
       result.transfer_bytes = Add(
           result.transfer_bytes, descriptor.kind == ComponentKind::kPrivateState
-                                     ? descriptor.state_bytes
+                                     ? PrivateStateBytes(descriptor, rows)
                                      : Bytes(rows, descriptor.row_bytes));
     }
     return result;
@@ -487,7 +487,7 @@ void PrefixIndex::Register(Identity identity,
     if ((d.kind == ComponentKind::kAppendRows &&
          (!d.row_bytes || !d.rows_per_chunk || d.state_bytes)) ||
         (d.kind == ComponentKind::kPrivateState &&
-         (!d.state_bytes || d.row_bytes || d.rows_per_chunk)) ||
+         (!d.state_bytes || !PrivateRowsValid(d))) ||
         (d.kind != ComponentKind::kAppendRows &&
          d.kind != ComponentKind::kPrivateState))
       throw std::invalid_argument("invalid prefix index component geometry");

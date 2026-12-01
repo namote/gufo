@@ -4,8 +4,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <optional>
@@ -13,6 +15,7 @@
 
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/platform/os_info.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
@@ -35,9 +38,45 @@ namespace {
 // Prefill logits do not depend on the chunk size
 // (pre-budget queries always take the dense attention tiles).
 constexpr std::uint32_t kPrefillChunkTokens = 4096;
+// A prompt pass with no session decoding beside it takes up to
+// ModelOptions::wide_pass_rows rows when the device and the host have the
+// memory (upstream #1265, #952: served prompts of 28K-85K tokens 2-7% faster
+// than in 4096-row passes, and 116,803 tokens 1742 against 1590 tok/s in
+// FN-B). Those passes run on a second set of the row buffers, mapped only
+// while they run and freed before the next decode step or when the server
+// goes idle, so loading costs no more memory than before. Passes beside
+// decoders stay narrow: a decoder would wait for the whole wider pass. With
+// the tail rows, the 14,336-row pass plus the indexer's top-k rows fills a
+// 16,384-row ring; the 6,144-row lone pass of a multi-session server keeps
+// the narrow 8,192-row ring.
 // A prompt ending this close past a chunk finishes in that chunk: a separate
 // tail pass costs about as much as this many more chunk rows.
 constexpr std::uint32_t kPrefillTailTokens = 128;
+static_assert((kWidePassRows - kPrefillTailTokens) % 128 == 0 &&
+              (kLoneWidePassRows - kPrefillTailTokens) % 128 == 0 &&
+              kPrefillChunkTokens % 128 == 0);
+
+/// MemAvailable less CmaFree from /proc/meminfo: free CMA pages hold only
+/// movable pages, never GPU memory. Without the file, the platform's
+/// available figure.
+std::uint64_t MeminfoAvailableBytes() {
+  std::ifstream meminfo("/proc/meminfo");
+  std::optional<std::uint64_t> available;
+  std::uint64_t cma_free = 0;
+  std::string key;
+  std::uint64_t kib = 0;
+  std::string unit;
+  while (meminfo >> key >> kib) {
+    std::getline(meminfo, unit);
+    if (key == "MemAvailable:")
+      available = kib * 1024;
+    else if (key == "CmaFree:")
+      cma_free = kib * 1024;
+  }
+  if (!available)
+    return platform::AvailableMemoryBytes();
+  return *available > cma_free ? *available - cma_free : 0;
+}
 
 void AssignError(std::string* error_msg, std::string_view message) {
   if (error_msg != nullptr) {
@@ -269,6 +308,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   rocm::Executor::Options exec;
   exec.max_batch = m->PrefillThroughCapacity();
+  exec.wide_batch = std::min(options.wide_pass_rows, options.max_context);
   exec.max_logit_rows =
       m->mtp_weights_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -286,9 +326,17 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   try {
     const auto& c = m->config();
-    auto profiles =
-        LoadAbliterationProfiles(options.abliteration_profiles, c.hidden_size,
-                                 c.num_layers, m->ArtifactIdentity());
+    // The full-content identity hashes every shard on a fresh digest cache
+    // (about 45 s for the 111 GB UD-Q4_K_XL from a cold disk). Only loaded
+    // profiles and runtime profile updates need it; computing it here warms
+    // the digest cache so the first update does not hash under its lock.
+    // Collection (`--collect-dir`) computes it itself.
+    const bool needs_identity =
+        !options.abliteration_profiles.empty() || options.abliteration_updates;
+    const std::string identity =
+        needs_identity ? m->ArtifactIdentity() : std::string{};
+    auto profiles = LoadAbliterationProfiles(
+        options.abliteration_profiles, c.hidden_size, c.num_layers, identity);
     if (options.abliteration_updates) {
       const std::size_t largest =
           std::size_t{2} * c.num_layers * qwen::kAbliterationMaxDirections;
@@ -385,6 +433,105 @@ std::uint32_t Model::PrefillThroughCapacity() const noexcept {
                   options_.max_context);
 }
 
+std::size_t Model::StepThrough(std::size_t remaining,
+                               std::size_t budget) const {
+  const std::size_t narrow = PrefillThroughCapacity();
+  const bool wide =
+      budget > narrow && remaining > narrow && AcquireWidePasses();
+  return wide ? std::size_t{executor_->pass_rows()} : narrow;
+}
+
+std::size_t Model::StepCapacity(std::size_t remaining,
+                                std::size_t budget) const {
+  const std::size_t through = StepThrough(remaining, budget);
+  if (remaining <= through)
+    return through;
+  return through > PrefillThroughCapacity() ? through - kPrefillTailTokens
+                                            : PrefillCapacity();
+}
+
+std::size_t Model::PlannedThrough() const noexcept {
+  return options_.plan_wide_passes
+             ? std::max(executor_->max_batch(), executor_->wide_batch())
+             : executor_->max_batch();
+}
+
+std::size_t Model::PlannedChunk() const noexcept {
+  const std::size_t through = PlannedThrough();
+  return through > PrefillThroughCapacity() ? through - kPrefillTailTokens
+                                            : PrefillCapacity();
+}
+
+std::size_t Model::PassThrough() const noexcept {
+  return executor_->pass_rows();
+}
+
+std::size_t Model::PassChunk() const noexcept {
+  const std::size_t through = PassThrough();
+  return through > PrefillThroughCapacity() ? through - kPrefillTailTokens
+                                            : PrefillCapacity();
+}
+
+bool Model::AcquireWidePasses() const {
+  auto& status = wide_status_;
+  status.rows = executor_->wide_batch();
+  if (executor_->WidePassesMapped()) {
+    status.mapped_now = false;
+    return true;
+  }
+  const auto decision = executor_->AcquireWidePasses(
+      host_available_ ? host_available_() : MeminfoAvailableBytes());
+  status.bytes = decision.bytes;
+  status.refused = decision.refused;
+  status.mapped_now = decision.mapped && !decision.was_mapped;
+  status.map_ms = decision.map_ms;
+  status.device_free = decision.device_free;
+  status.host_available = decision.host_available;
+  if (status.mapped_now)
+    ++status.maps;
+  else if (!decision.mapped)
+    ++status.refusals;
+  return decision.mapped;
+}
+
+std::size_t Model::ReleaseWidePasses() const {
+  if (!executor_->WidePassesMapped())
+    return 0;
+  const auto started = std::chrono::steady_clock::now();
+  const std::size_t bytes = executor_->ReleaseWidePasses();
+  if (bytes != 0) {
+    wide_status_.unmap_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    ++wide_status_.releases;
+  }
+  return bytes;
+}
+
+Model::WideStatus Model::WidePassStatus() const {
+  auto status = wide_status_;
+  status.rows = executor_->wide_batch();
+  status.bytes = executor_->WidePassBytes();
+  if (status.rows == 0)
+    status.refused = executor_->wide_unavailable();
+  return status;
+}
+
+void Model::SetHostAvailableSampler(std::function<std::uint64_t()> sampler) {
+  host_available_ = std::move(sampler);
+}
+
+std::string Model::DecodeOverlapSummary() const {
+  const auto d = executor_->decode_overlap_calibration();
+  if (!d.measured)
+    return "measured=0 overlap=0 prefetch=" + std::to_string(int{d.prefetch});
+  char times[96];
+  std::snprintf(times, sizeof(times), " serial_ms=%.3f overlap_ms=%.3f",
+                d.serial_ms, d.overlap_ms);
+  return "measured=1 overlap=" + std::to_string(int{d.overlap}) +
+         " prefetch=" + std::to_string(int{d.prefetch}) + times;
+}
+
 std::uint32_t Model::PrefillCheckpointTail() const noexcept {
   return executor_->PrefillCheckpointTail();
 }
@@ -459,6 +606,51 @@ void Model::LimitCopyRows(std::uint32_t rows) noexcept {
 
 bool Model::ReserveDecodeScratch(std::string* error_msg) {
   return executor_->ReserveDecodeScratch(error_msg);
+}
+
+bool Model::WarmUp(std::string* error_msg) {
+  // The kernels live in about twenty translation units, each its own fat
+  // binary that HIP loads on its first launch. Load calibration launches
+  // only the decode MoE ones, so the first request's prefill used to load
+  // the rest (first ttft 144 ms against 114 ms upstream, whose single kernel
+  // unit loads with the first launch at load; later prompts were faster).
+  // A temporary session takes that, the GEMM tier's arena growth and the
+  // first library plans here. It shares nothing with serving sessions:
+  // those start from CreateSession's zeroed state as before.
+  constexpr std::uint32_t kContext = 512;
+  if (options_.max_context < 64)
+    return true;
+  const auto prompt = Tokenize(
+      "Warm-up: the quick brown fox jumps over the lazy dog, then rests "
+      "beside the river until evening.");
+  if (prompt.size() < 2)
+    return true;
+  // The session, its graphs and rollback rows are gone when this returns, so
+  // the draft head copy may still be released before the serving sessions
+  // are created (declared first: restored after the session is destroyed).
+  struct RestoreCreated {
+    std::atomic<bool>& flag;
+    bool value;
+    ~RestoreCreated() { flag.store(value, std::memory_order_relaxed); }
+  } restore{sessions_created_,
+            sessions_created_.load(std::memory_order_relaxed)};
+  auto session =
+      CreateSession(HasMtp() ? core::SessionMode::kSpeculative
+                             : core::SessionMode::kAutoregressive,
+                    std::min(options_.max_context, kContext), error_msg);
+  if (!session || !session->Sync(prompt, error_msg))
+    return false;
+  // Serving samples by default (temperature 0.7, top-k 20, top-p 0.8): one
+  // decode step drafts, verifies and rolls back as a first request does. A
+  // fixed seed keeps the warm-up itself reproducible.
+  sampling::SamplingConfig sampling_config;
+  sampling_config.temperature = 0.7F;
+  sampling_config.top_k = 20;
+  sampling_config.top_p = 0.8F;
+  sampling_config.seed = 1;
+  sampling::SamplerState sampler(sampling_config);
+  Session::DecodeResult result;
+  return session->DecodeStep(4, sampler, &result, error_msg, false);
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
@@ -986,7 +1178,7 @@ bool Session::DraftReplay(std::int32_t next_token,
 bool Session::DraftCatchUp(std::int32_t next_token, bool propose,
                            std::string* error_msg,
                            MtpCandidateLogits* candidates, bool draft_subset,
-                           bool token_with_candidates) {
+                           bool token_with_candidates, bool sketch) {
   std::vector<std::int32_t> replay;
   std::int32_t hidden_row = 0;
   if (!DraftReplay(next_token, &replay, &hidden_row, error_msg))
@@ -1001,7 +1193,8 @@ bool Session::DraftCatchUp(std::int32_t next_token, bool propose,
                         : nullptr,
            .candidates = candidates,
            .kv_only = !propose,
-           .draft_subset = draft_subset},
+           .draft_subset = draft_subset,
+           .sketch = propose && sketch},
           error_msg)) {
     return false;
   }
@@ -1092,9 +1285,14 @@ std::size_t Session::PassTokens(std::size_t remaining, bool prefill) const {
   const rocm::Executor& exec = *model_->executor_;
   const std::size_t ratio =
       std::max<std::uint32_t>(1, model_->config().compress_ratio);
-  const auto capacity = remaining <= exec.max_batch()
-                            ? exec.max_batch()
-                            : model_->PrefillCapacity();
+  // A prompt pass is wide only while the wide scratch is mapped (Feed);
+  // other passes keep the narrow capacities.
+  const std::size_t through =
+      prefill ? std::size_t{exec.pass_rows()} : std::size_t{exec.max_batch()};
+  const auto capacity =
+      remaining <= through ? through
+                           : (prefill ? model_->PassChunk()
+                                      : std::size_t{model_->PrefillCapacity()});
   std::size_t n = std::min<std::size_t>(capacity, remaining);
   // A following pass starts on a selection block (WmmaCausalAttention).
   if (const auto end = tokens_.size() + n;
@@ -1113,6 +1311,11 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                    double* capture_ms, std::span<const std::int32_t> after,
                    const PrefillCapture& consume) {
   rocm::Executor& exec = *model_->executor_;
+  // A prompt longer than one narrow pass takes wide passes when the host can
+  // spare their scratch (the serving runner already asked when its step
+  // allows it). Decode steps and the idle server give the scratch back.
+  if (prefill && tokens.size() > exec.max_batch())
+    (void)model_->AcquireWidePasses();
   for (std::size_t off = 0; off < tokens.size();) {
     const auto remaining = tokens.size() - off;
     std::size_t n = PassTokens(remaining, prefill);
@@ -1148,8 +1351,8 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     // The chunk this loop, or the following Sync, takes next.
     const auto rest = off + n < tokens.size() ? tokens.subspan(off + n) : after;
     const auto next = rest.first(std::min<std::size_t>(
-        rest.size() <= exec.max_batch() ? exec.max_batch()
-                                        : model_->PrefillCapacity(),
+        rest.size() <= exec.pass_rows() ? std::size_t{exec.pass_rows()}
+                                        : model_->PassChunk(),
         rest.size()));
     if (!exec.Forward(*session_, chunk, 1, logits_.data(), mode, error_msg,
                       capture.get(), next)) {
@@ -1263,6 +1466,9 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
 }
 
 bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
+  // Decoding means the wide passes are over: their scratch goes back to the
+  // host before this step, as later passes run beside a decoder.
+  (void)model_->ReleaseWidePasses();
   const ExecutionScope execution(continuation_hooks_);
   if (!valid_) {
     AssignError(error_msg,
@@ -1738,16 +1944,18 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       batch_drafts.has_value(), occupancy);
   pending->planned_greedy =
       batch_drafts.has_value() && !sampler.config().uses_random_sampling();
-  // A lone greedy request on a single-session model stops its chain by draft
-  // confidence (MtpConfidenceRule) once the request has observed acceptance.
+  // A serial greedy cycle, on any session count, stops its chain by draft
+  // confidence (MtpConfidenceRuleApplies) once it has observed acceptance.
   // Until then the length controller's conservative first width applies, as
   // for every other request: widening a short reply's first cycle slowed it.
   // The controller observes every cycle and decides its AR backoff; after the
   // first observation its chosen width is not used.
-  const bool confidence_rule = !sampler.config().uses_random_sampling() &&
-                               !batch_drafts && !defer_head && occupancy == 1 &&
-                               model_->DecodeConcurrency() == 1 &&
-                               draft_length_.State().explored_depth != 0;
+  const bool confidence_rule = MtpConfidenceRuleApplies(
+      {.sampled = sampler.config().uses_random_sampling(),
+       .planned_batch = batch_drafts.has_value(),
+       .deferred_head = defer_head,
+       .occupancy = occupancy,
+       .explored = draft_length_.State().explored_depth != 0});
   const auto choose = [&] {
     const auto chosen =
         draft_length_.Choose(static_cast<std::uint32_t>(cap - 1),
@@ -1874,10 +2082,17 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                                  pending->policy_concurrency, true);
   }
   const bool candidates = sampled || confidence_rule || pending->scaled_greedy;
-  if (!defer_head && !DraftCatchUp(anchor, true, error_msg,
-                                   candidates ? &pending->candidates : nullptr,
-                                   pending->draft_subset,
-                                   confidence_rule || pending->scaled_greedy)) {
+  // A confidence-rule cycle reads only the argmax and the candidates near
+  // it, so its drafts may score the prefix through the head's two-bit
+  // sketch (Executor::DraftLogits). A Han or logit-bias rerank
+  // (SelectScaledDraft) can reach candidates beyond the sketch's margin, so
+  // scaled greedy keeps the full copy.
+  const bool sketch = confidence_rule && !pending->scaled_greedy;
+  if (!defer_head &&
+      !DraftCatchUp(anchor, true, error_msg,
+                    candidates ? &pending->candidates : nullptr,
+                    pending->draft_subset,
+                    confidence_rule || pending->scaled_greedy, sketch)) {
     return false;
   }
   pending->draft = draft_token_;
@@ -1915,7 +2130,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
               *session_, std::span<const std::int32_t>(&pending->draft, 1), -1,
               {.token = sampled ? nullptr : &pending->draft,
                .candidates = candidates ? &pending->candidates : nullptr,
-               .draft_subset = pending->draft_subset},
+               .draft_subset = pending->draft_subset,
+               .sketch = sketch},
               error_msg)) {
         return false;
       }
@@ -2152,6 +2368,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
                          sampling::SamplerState& sampler, DecodeResult* result,
                          std::string* error_msg, bool stop_at_eos,
                          std::uint32_t occupancy, std::uint32_t residents) {
+  (void)model_->ReleaseWidePasses();  // as in Evaluate
   const ExecutionScope execution(continuation_hooks_);
   if (!valid_) {
     AssignError(error_msg,
@@ -2160,6 +2377,16 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   ApplyDynamicAbliteration();
   valid_ = false;
+  // A wide verification that fails or is cancelled undoes itself
+  // (Executor::ForwardWide); the step's host-side draws, prompt-lookup and
+  // draft-length state then go back too, as does the draft block's catch-up
+  // (PrepareDecode consumed the anchor, which is not in tokens_), and the
+  // session stays usable.
+  const auto draws = sampler.SaveDrawState();
+  const auto lookup = lookup_.Save();
+  const auto draft_length = draft_length_;
+  const std::uint32_t mtp_position = model_->executor_->MtpPosition(*session_);
+  const std::int32_t draft_token = draft_token_;
   const DecodeRequest request{this, max_tokens, &sampler, result, stop_at_eos};
   PendingDecode pending;
   if (!PrepareDecode(request, &pending, error_msg, false, std::nullopt,
@@ -2181,8 +2408,18 @@ bool Session::DecodeStep(std::size_t max_tokens,
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
-    if (!exec.ForwardWide(*session_, pending.chain, error_msg) ||
-        !exec.SelectBatchLogits(
+    if (!exec.ForwardWide(*session_, pending.chain, error_msg)) {
+      if (session_->WidePassUndone()) {
+        sampler.RestoreDrawState(draws);
+        lookup_.Restore(lookup);
+        draft_length_ = draft_length;
+        exec.MtpRewind(*session_, mtp_position);
+        draft_token_ = draft_token;
+        valid_ = true;
+      }
+      return false;
+    }
+    if (!exec.SelectBatchLogits(
             0, static_cast<std::uint32_t>(pending.chain.size()),
             pending.gpu_verification ? nullptr : verify_logits_.data(),
             error_msg))
@@ -2335,11 +2572,15 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
 
 bool Session::DecodeBatch(std::span<const DecodeRequest> requests,
                           std::string* error_msg) {
+  if (!requests.empty())  // as in Evaluate
+    (void)requests.front().session->model_->ReleaseWidePasses();
   return RunIsolatedBatch(requests, error_msg);
 }
 
 bool Session::EvaluateBatch(std::span<const AdvanceRequest> requests,
                             std::string* error_msg) {
+  if (!requests.empty())  // as in Evaluate
+    (void)requests.front().session->model_->ReleaseWidePasses();
   return RunIsolatedBatch(requests, error_msg);
 }
 

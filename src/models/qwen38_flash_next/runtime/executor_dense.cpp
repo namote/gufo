@@ -33,6 +33,7 @@ const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
 
 void Executor::DropReadyQ8() const {
   xn_q8_ready_ = {};
+  xn_q8_combined_ = false;
   mixed_q8_ready_ = {};
   exl3_rotated_ = {};  // also producer-rotated rows
 }
@@ -138,6 +139,7 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
       q8t_src_ = out;
       q8t_rows_ = n_tokens;
       q8t_cols_ = up.rows;
+      q8t_tiled_ = true;
       return true;
     }
   }
@@ -167,11 +169,37 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
          w.cols <= model_->max_half_cols();
 }
 
+std::pair<std::uint16_t*, std::size_t> Executor::Exl3DenseRotationSlab()
+    const noexcept {
+  // Main-stream dense work reuses the larger routed/decode FP16 slab.
+  // Tiny batches still retain the decode slab (24 * widest K).
+  auto* rotated = exl3_prefill_.input;
+  std::size_t capacity = std::size_t{exl3_prefill_.max_assignments} *
+                         std::max(config().hidden_size, config().expert_ff);
+  if (exl3_.projection.fast_input_elements > capacity) {
+    rotated = exl3_.projection.fast_input;
+    capacity = exl3_.projection.fast_input_elements;
+  }
+  return {rotated, capacity};
+}
+
 bool Executor::Exl3DensePrefill(
     std::initializer_list<const DeviceTensor*> weights,
     std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
     std::string* error, const Exl3DenseWorkspace* workspace,
     hipStream_t launch_stream) const {
+  // A producer's pre-rotation applies to this call only.
+  const Exl3PrefillRotated pre = std::exchange(exl3_prefill_rotated_, {});
+  return Exl3DensePrefillFused(std::span(weights.begin(), weights.size()),
+                               std::span(outputs.begin(), outputs.size()), x,
+                               rows, error, workspace, launch_stream, pre);
+}
+
+bool Executor::Exl3DensePrefillFused(
+    std::span<const DeviceTensor* const> weights,
+    std::span<float* const> outputs, const float* x, std::uint32_t rows,
+    std::string* error, const Exl3DenseWorkspace* workspace,
+    hipStream_t launch_stream, Exl3PrefillRotated pre) const {
   const auto execution = launch_stream != nullptr ? launch_stream : stream_;
   auto* rotations = exl3_dense_rotations_;
   auto* gemms = exl3_dense_gemms_;
@@ -223,16 +251,8 @@ bool Executor::Exl3DensePrefill(
       };
       return key(*a.weight->exl3) < key(*b.weight->exl3);
     });
-    // Main-stream dense work reuses the larger routed/decode FP16 slab.
     // Concurrent shared experts supply their own operands and descriptors.
-    // Tiny batches still retain the decode slab (24 * widest K).
-    auto* rotated = exl3_prefill_.input;
-    std::size_t capacity = std::size_t{exl3_prefill_.max_assignments} *
-                           std::max(config().hidden_size, config().expert_ff);
-    if (exl3_.projection.fast_input_elements > capacity) {
-      rotated = exl3_.projection.fast_input;
-      capacity = exl3_.projection.fast_input_elements;
-    }
+    auto [rotated, capacity] = Exl3DenseRotationSlab();
     if (workspace != nullptr) {
       rotated = workspace->input;
       capacity = workspace->elements;
@@ -244,6 +264,12 @@ bool Executor::Exl3DensePrefill(
     if (rotated == nullptr || piece == 0 || rotations == nullptr ||
         gemms == nullptr)
       throw std::runtime_error("EXL3 dense prefill exceeds rotation scratch");
+    // The producer of x already rotated all of it into this slab for this
+    // one projection (the GDN output norm, LinearAttention).
+    const bool prerotated = workspace == nullptr && count == 1 && !sliced &&
+                            rows <= piece && pre.x == x && pre.rows == rows &&
+                            pre.linear == targets[0].weight->exl3 &&
+                            rotated == Exl3DenseRotationSlab().first;
     for (std::uint32_t first = 0; first < rows; first += piece) {
       const auto n = std::min(piece, rows - first);
       std::array<Exl3DensePrefillProblem, 3> problems{};
@@ -269,7 +295,9 @@ bool Executor::Exl3DensePrefill(
       }
       PrepareExl3DensePrefill(std::span(problems.data(), count), rotations,
                               gemms, execution);
-      gufo::hip::LaunchExl3RotateRowsGrouped(rotations, count, n, k, execution);
+      if (!prerotated)
+        gufo::hip::LaunchExl3RotateRowsGrouped(rotations, count, n, k,
+                                               execution);
       for (std::size_t begin = 0; begin < count;) {
         const auto& l = *targets[begin].weight->exl3;
         auto end = begin + 1;
@@ -304,6 +332,7 @@ bool Executor::Exl3DensePrefill(
       if (diagnostics_active_) {
         cycle_diagnostics_.prefill_dense_rows += std::uint64_t{n} * count;
         ++cycle_diagnostics_.prefill_dense_rotation_groups;
+        cycle_diagnostics_.prefill_dense_prerotated += prerotated ? 1 : 0;
       }
     }
     return true;
@@ -432,6 +461,25 @@ bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
   }
 }
 
+bool Executor::Exl3FastGroup(
+    std::initializer_list<const DeviceTensor*> weights) const {
+  if (prefill_phase || weights.size() > 3)
+    return false;
+  std::array<gufo::hip::Exl3FastTarget, 3> targets{};
+  std::size_t count = 0;
+  for (const auto* weight : weights) {
+    if (weight->exl3 == nullptr)
+      return false;
+    targets[count++] = {weight->exl3, nullptr, weight->rows};
+  }
+  const auto& p = exl3_.projection;
+  const gufo::hip::Exl3FastWorkspace ws{
+      p.fast_input,         p.fast_input_elements, p.fast_counters,
+      p.fast_counter_count, p.fast_down_input,     p.fast_down_input_elements};
+  return gufo::hip::Exl3FastGroupSupported(
+      std::span<const gufo::hip::Exl3FastTarget>(targets.data(), count), ws);
+}
+
 bool Executor::PlainDensePrefill(const DeviceTensor& w, const float* x,
                                  float* out, std::uint32_t rows,
                                  std::string* error) const {
@@ -523,11 +571,13 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
         }
         continue;
       }
-      if (!(q8t_src_ == src && q8t_rows_ == rows && q8t_cols_ == w.cols)) {
+      if (!(q8t_src_ == src && q8t_rows_ == rows && q8t_cols_ == w.cols &&
+            q8t_tiled_)) {
         QuantizeQ8Tiled(src, s_.x_q8t, rows, w.cols, stream_);
         q8t_src_ = src;
         q8t_rows_ = rows;
         q8t_cols_ = w.cols;
+        q8t_tiled_ = true;
       }
       if (!W8A8Gemm(w.data, s_.x_q8t,
                     out + static_cast<std::size_t>(r0) * w.rows, rows, w.rows,
@@ -571,6 +621,45 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     half_bf16_ = bf16;
   }
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
+}
+
+bool Executor::SharedSlices(const DeviceTensor& a,
+                            const DeviceTensor& b) const {
+  const auto view = [](const DeviceTensor& w) {
+    return w.output_begin != 0 || w.rows != w.exl3->n;
+  };
+  return !prefill_phase && a.exl3 != nullptr && a.exl3 == b.exl3 && view(a) &&
+         view(b);
+}
+
+bool Executor::DenseSharedSlices(const DeviceTensor& a, float* out_a,
+                                 const DeviceTensor& b, float* out_b,
+                                 const float* x, std::uint32_t n_tokens,
+                                 std::string* error_msg) const {
+  try {
+    if (!SharedSlices(a, b))
+      throw std::logic_error("shared EXL3 slices require two decode views");
+    const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
+    // Dense(a) and Dense(b) each consume a matching main-stream hand-off;
+    // a view's projection never reads it, but keep its state transitions.
+    if (n_tokens <= piece && dense_exl3_ == nullptr) {
+      const DeviceTensor* const view_a[] = {&a};
+      const DeviceTensor* const view_b[] = {&b};
+      (void)TakeExl3Rotated(x, n_tokens, view_a);
+      (void)TakeExl3Rotated(x, n_tokens, view_b);
+    }
+    for (std::uint32_t first = 0; first < n_tokens; first += piece) {
+      const auto count = std::min(piece, n_tokens - first);
+      Exl3ProjectionSlices(
+          a, out_a + std::size_t{first} * a.rows, b,
+          out_b + std::size_t{first} * b.rows, x + std::size_t{first} * a.cols,
+          count, dense_exl3_ != nullptr ? *dense_exl3_ : exl3_, stream_, true);
+    }
+    return true;
+  } catch (const std::exception& error) {
+    AssignError(error_msg, error.what());
+    return false;
+  }
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

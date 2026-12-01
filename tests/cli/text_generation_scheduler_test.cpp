@@ -137,6 +137,32 @@ void TestPublicationWaitUsesRecentSubstantialPrefill() {
          "a slow prefill estimate cannot extend the short retry cap");
   PublicationWaitEstimate other_model;
   Expect(!other_model.Limit(8192), "another model/pool starts uncalibrated");
+
+  // multi-ar C2 with a disk: an unchanged 2,040-token retry parks for its
+  // queued prompt end (the scheduler gives it the two-second short-replay
+  // cap), then its 2,032-token stable boundary publishes first. The 8-token
+  // gap then costs about 5 ms, but the retry keeps waiting for its whole
+  // prompt; any other wait shortens to its remaining cost.
+  using gufo::server::TextPendingPublication;
+  using gufo::server::detail::UpdatedWaitLimit;
+  PublicationWaitEstimate served;
+  served.ObserveColdShort(200, 120);
+  for (int i = 0; i < 8; ++i)
+    served.Observe(2048, 1300);
+  const PublicationWaitEstimate::Milliseconds cap =
+      PublicationWaitEstimate::kShortReplayMaximumWait;
+  const TextPendingPublication shorter_first{1, 2032, 2040, true, true};
+  const auto gap = served.ShortReplayLimit(shorter_first.Gain());
+  Expect(gap.count() < 10, "the remaining gap costs a few milliseconds");
+  Expect(UpdatedWaitLimit(cap, shorter_first, gap) == cap,
+         "a shorter boundary does not cut an unchanged retry's wait short");
+  const auto start = served.ShortReplayLimit(2040);
+  Expect(UpdatedWaitLimit(PublicationWaitEstimate::kMaximumWait, shorter_first,
+                          gap) == cap,
+         "a wait that becomes an unchanged retry keeps at most the cap");
+  const TextPendingPublication other{1, 2032, 2040, true, false};
+  Expect(UpdatedWaitLimit(start, other, gap) == gap,
+         "any other wait shortens with its remaining gain");
 }
 
 enum class EventKind : std::uint8_t {
@@ -152,6 +178,8 @@ struct Event {
   TextRunnerToken label;
   std::size_t index;
   std::size_t count;
+  /// Prefill: the step ran with nothing else in flight.
+  bool lone{false};
 };
 
 struct FakeControl {
@@ -237,6 +265,7 @@ struct FakeControl {
   std::atomic<bool> device_usable{true};
   std::atomic<std::size_t> device_probes{0};
   std::atomic<std::size_t> idle_probes{0};
+  std::atomic<std::size_t> idle_calls{0};
   std::atomic<TextModelRunner::DeviceProbeStatus> idle_probe_status{
       TextModelRunner::DeviceProbeStatus::kUsable};
   TextRunnerToken advance_gate_label{0};
@@ -262,6 +291,7 @@ struct FakeControl {
   std::atomic<std::int64_t> first_request_advance_ns{0};
   bool incremental_prefill{true};
   std::size_t prefill_capacity{std::numeric_limits<std::size_t>::max()};
+  std::size_t lone_prefill_tokens{0};
   bool supports_batched_advance{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
@@ -379,6 +409,7 @@ public:
                     control_->batched_multi_token_decode,
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse,
+                .lone_prefill_tokens = control_->lone_prefill_tokens,
             },
         .persistence = std::nullopt,
     };
@@ -566,6 +597,7 @@ public:
           .label = fake.label,
           .index = fake.position,
           .count = consumed,
+          .lone = state.lone_prefill(),
       });
       bool gated = false;
       if (control_->block_prefill_label == fake.label &&
@@ -874,6 +906,11 @@ public:
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireFakeState(state).position;
+  }
+
+  void Idle() const override {
+    control_->idle_calls.fetch_add(1, std::memory_order_relaxed);
+    control_->condition.notify_all();
   }
 
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
@@ -2018,6 +2055,112 @@ void TestArrivalDuringLonePrefillWaitsOneInterval() {
   Expect(EventIndex(events, EventKind::kAdvance, 2) <
              EventIndex(events, EventKind::kPrefill, 1, 1),
          "the arrival's first token precedes the rest of the long prompt");
+}
+
+/// A lone prompt on a server with free sessions takes the runner's lone
+/// step (Flash-Next's wide pass) instead of the admission interval; a
+/// request admitted during that step bounds the next one again, so the
+/// arrival waits for one lone step at most.
+void TestLonePrefillTakesLoneSteps() {
+  constexpr std::size_t interval = gufo::server::kAdmissionPrefillTokens;
+  // A prompt of `size` tokens labelled `label`, sharing nothing with others.
+  const auto labelled = [](TextRunnerToken label, std::size_t size) {
+    std::vector<TextRunnerToken> prompt{label};
+    for (std::size_t index = 1; index < size; ++index)
+      prompt.push_back(label * 100000 + static_cast<TextRunnerToken>(index));
+    return prompt;
+  };
+  {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 6 * interval;
+    control->lone_prefill_tokens = 3 * interval;
+    auto scheduler = MakeScheduler(control, 2);
+    const auto result =
+        scheduler->Submit(SharedPrompt(4 * interval + 904, 7, 0), 2, 0.0F)
+            .Wait();
+    Expect(result.tokens == ExpectedTokens(1, 2),
+           "a lone prompt keeps its trajectory in lone steps");
+    Expect(PrefillChunks(*control, 1) ==
+               std::vector<std::size_t>({3 * interval, interval + 904}),
+           "a lone prompt takes the runner's lone steps");
+  }
+  {
+    // A long arrival during the first lone step (longer than the short
+    // priority limit, so the two take round-robin turns): both then step on
+    // the admission interval.
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 8 * interval;
+    // Flash-Next's lone chunk is 6,016 rows: not on the interval.
+    control->lone_prefill_tokens = 3 * interval - 128;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 3);
+    auto first = scheduler->Submit(SharedPrompt(6 * interval, 7, 0), 2, 0.0F);
+    control->WaitForPrefill(1);
+    auto second = scheduler->Submit(labelled(8, 6 * interval + 100), 2, 0.0F);
+    control->ReleasePrefill();
+    Expect(first.Wait().tokens == ExpectedTokens(1, 2) &&
+               second.Wait().tokens == ExpectedTokens(8, 2),
+           "both requests keep their trajectories");
+    const auto chunks = PrefillChunks(*control, 1);
+    Expect(chunks.size() >= 2 && chunks[0] == 3 * interval - 128,
+           "the step running at arrival is the lone step");
+    // The next step is bounded; once the peer is done the prompt is lone
+    // again and may take lone steps.
+    Expect(chunks.size() >= 2 && chunks[1] == interval + 128,
+           "after an arrival the prompt's next step is bounded and runs to "
+           "the next interval multiple plus one interval");
+    const auto events = control->Events();
+    // Once the first prompt is done the peer may be lone in turn.
+    Expect(!events[EventIndex(events, EventKind::kPrefill, 8)].lone,
+           "a step beside another prompt is not lone");
+    Expect(events[EventIndex(events, EventKind::kPrefill, 1)].lone &&
+               !events[EventIndex(events, EventKind::kPrefill, 1, 1)].lone,
+           "the runner sees which steps are lone");
+    Expect(EventIndex(events, EventKind::kPrefill, 8) <
+               EventIndex(events, EventKind::kPrefill, 1, 1),
+           "the arrival prefills before the prompt's next step");
+    Expect(PrefillChunks(*control, 8).front() <= interval,
+           "a peer prompt beside a prefilling one takes no lone step");
+  }
+  {
+    // A decoder beside the prompt: never lone.
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 8 * interval;
+    control->lone_prefill_tokens = 3 * interval;
+    auto scheduler = MakeScheduler(control, 2);
+    auto decoder = scheduler->Submit({2}, 64, 0.0F);
+    auto prompt = scheduler->Submit(SharedPrompt(4 * interval, 7, 0), 2, 0.0F);
+    (void)decoder.Wait();
+    (void)prompt.Wait();
+    const auto chunks = PrefillChunks(*control, 1);
+    Expect(!chunks.empty() && chunks[0] <= interval,
+           "a prompt beside a decoder does not take a lone step");
+  }
+  {
+    // Three long prompts filling every session: no free session bounds
+    // them, but none is lone, so the runner keeps narrow passes.
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 8 * interval;
+    control->lone_prefill_tokens = 3 * interval;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 3);
+    auto a = scheduler->Submit(labelled(1, 4 * interval), 2, 0.0F);
+    control->WaitForPrefill(1);
+    auto b = scheduler->Submit(labelled(2, 4 * interval), 2, 0.0F);
+    auto c = scheduler->Submit(labelled(3, 4 * interval), 2, 0.0F);
+    control->ReleasePrefill();
+    (void)a.Wait();
+    (void)b.Wait();
+    (void)c.Wait();
+    const auto events = control->Events();
+    for (const TextRunnerToken label : {2, 3}) {
+      const auto first = EventIndex(events, EventKind::kPrefill, label);
+      Expect(first < events.size() && !events[first].lone,
+             "a prompt admitted beside others starts with a non-lone step");
+    }
+    Expect(!events[EventIndex(events, EventKind::kPrefill, 1, 1)].lone,
+           "the first prompt's next step beside two peers is not lone");
+  }
 }
 
 void TestArrivalDoesNotWaitForAnotherLongChunk() {
@@ -3170,6 +3313,33 @@ void TestIdleDeviceProbe() {
   scheduler.reset();
   Expect(gufo::server::detail::DeviceLostTotal() == before + 1,
          "confirmed idle loss increments the counter once");
+}
+
+/// An idle scheduler tells the runner on going idle and keeps telling it
+/// while idle, so it can return memory only running work holds (Flash-Next's
+/// wide pass scratch, upstream #1274); running work does not.
+void TestIdleNotifiesRunnerWhileIdle() {
+  auto control = std::make_shared<FakeControl>();
+  TextSchedulerPolicy policy{.device_probe_interval =
+                                 std::chrono::milliseconds(5)};
+  auto scheduler = MakeScheduler(control, 1, {}, policy);
+  const auto wait_for = [&](auto predicate, const char* message) {
+    std::unique_lock lock(control->mutex);
+    Expect(control->condition.wait_for(lock, kTestTimeout, predicate), message);
+  };
+  wait_for([&] { return control->idle_calls >= 3; },
+           "a scheduler that starts idle keeps telling the runner");
+  control->block_prefill_label = 1;
+  auto request = scheduler->Submit({1, 10, 11}, 2, 0.0F);
+  control->WaitForPrefill(1);
+  const auto during = control->idle_calls.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  Expect(control->idle_calls == during, "running work is not idle");
+  control->ReleasePrefill();
+  Expect(request.Wait().tokens == ExpectedTokens(1, 2),
+         "the request completes normally");
+  wait_for([&] { return control->idle_calls >= during + 2; },
+           "the scheduler tells the runner again once the work is done");
 }
 
 void TestStallMonitor() {
@@ -4766,6 +4936,7 @@ int main() {
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestLonePrefillStopsOnAdmissionInterval();
   TestArrivalDuringLonePrefillWaitsOneInterval();
+  TestLonePrefillTakesLoneSteps();
   TestArrivalDoesNotWaitForAnotherLongChunk();
   TestLongPrefillsKeepWideFairTurns();
   TestShortArrivalBehindWaitingPrefill();
@@ -4808,6 +4979,7 @@ int main() {
   TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement();
   TestDeviceLossIsStickyAndReported();
   TestIdleDeviceProbe();
+  TestIdleNotifiesRunnerWhileIdle();
   TestStallMonitor();
   Expect(
       gufo::server::detail::RequestsProcessing().load() == 0 &&

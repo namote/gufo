@@ -191,16 +191,21 @@ int main(int argc, char** argv) {
     // staging allocation, or one wasteful slab per small private component.
     for (const auto& component : adapter.Components()) {
       const auto component_start = Clock::now();
+      // Private state may name rows too (cache::PrivateStateBytes).
+      const std::size_t row_unit =
+          component.kind == cache::ComponentKind::kAppendRows
+              ? component.row_bytes
+              : 0;
       const auto rows = positions[component.id.value - 1].valid_rows;
-      const auto total = component.row_bytes ? rows * component.row_bytes
-                                             : component.state_bytes;
-      if (component.row_bytes)
+      const auto total = row_unit ? rows * row_unit
+                                  : cache::PrivateStateBytes(component, rows);
+      if (row_unit)
         row_bytes += total;
       else
         private_bytes += total;
       std::size_t offset = 0;
       while (offset < total) {
-        const auto unit = component.row_bytes ? component.row_bytes : 1;
+        const auto unit = row_unit ? row_unit : 1;
         if (block_bytes - cursor < unit) {
           auto block =
               backing.TryAcquire(cache::ResourceCategory::kPrivateTail);
@@ -213,20 +218,19 @@ int main(int argc, char** argv) {
         auto stream = streams.TryAcquire();
         Require(bool(stream), "stream exhausted");
         auto buffer = blocks.back().Bytes().subspan(cursor, bytes);
-        if (component.row_bytes)
+        if (row_unit)
           Wait(adapter.CopyRowsOut(*slots[0], component.id, offset / unit,
                                    (offset + bytes) / unit, buffer, *stream));
         else
           Wait(adapter.CapturePrivatePiece(*slots[0], component.id, offset,
                                            buffer, *stream));
-        pieces.push_back(
-            {component.id, bool(component.row_bytes), blocks.size() - 1, cursor,
-             bytes, component.row_bytes ? offset / unit : offset,
-             component.row_bytes ? (offset + bytes) / unit : offset + bytes});
+        pieces.push_back({component.id, bool(row_unit), blocks.size() - 1,
+                          cursor, bytes, row_unit ? offset / unit : offset,
+                          row_unit ? (offset + bytes) / unit : offset + bytes});
         cursor += bytes;
         offset += bytes;
       }
-      if (!component.row_bytes)
+      if (!row_unit)
         private_capture_ms += Ms(component_start);
     }
     const auto capture_ms = Ms(capture_start);

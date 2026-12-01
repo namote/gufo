@@ -85,8 +85,10 @@ struct TextRunnerCacheOptions {
   /// Legacy (non-component) runners only: their in-process snapshot cache
   /// takes min(model snapshot budget, kAutomaticMaxBytes) after session
   /// allocation, with at most kMaxEntries snapshots. Component-cache runners
-  /// (Qwen 27B, Flash-Next) keep no RAM checkpoints: continuations reuse the
-  /// live slot, then the disk cache.
+  /// (Qwen 27B, Flash-Next) keep no RAM checkpoint tier: continuations reuse
+  /// the live slot (or a point kept with it: a rewind point or the held
+  /// prompt end, which with a disk lasts only while its write is queued), a
+  /// capture still queued for the disk, then the disk cache.
   static constexpr std::size_t kAutomaticMaxBytes = std::size_t{32} << 30;
   static constexpr std::size_t kMaxEntries = 128;
   /// Paged attention rows: bytes of the device KV block pool every session
@@ -208,6 +210,12 @@ struct TextRunnerCapabilities {
   /// rounded down to it, except the complete prompt, which only an
   /// unchanged retry restores; one keeps every position.
   std::size_t prefill_alignment{1};
+  /// Budget of a lone prefill step (no other request prefilling, capturing,
+  /// decoding or waiting) while a session is free, instead of the admission
+  /// interval (kAdmissionPrefillTokens). Zero, or at most the interval,
+  /// keeps the interval. A request arriving during the step waits for it;
+  /// the next step is bounded again.
+  std::size_t lone_prefill_tokens{0};
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.
@@ -330,6 +338,11 @@ public:
   [[nodiscard]] std::size_t resident_requests() const noexcept {
     return resident_requests_;
   }
+  /// Whether the next Prefill step runs with nothing else in flight (no other
+  /// request prefilling, capturing, decoding or waiting). A runner may keep
+  /// a step that only pays off alone (Flash-Next's wide pass) for it.
+  void SetLonePrefill(bool lone) noexcept { lone_prefill_ = lone; }
+  [[nodiscard]] bool lone_prefill() const noexcept { return lone_prefill_; }
 
   /// Installs a request-scoped cancellation check for model calls that can
   /// yield internally. Implementations that only yield between work units may
@@ -345,6 +358,7 @@ public:
 private:
   bool stop_at_eos_{true};
   std::size_t resident_requests_{1};
+  bool lone_prefill_{true};
   std::span<const TextRunnerToken> prefill_lookahead_;
 };
 
@@ -735,6 +749,12 @@ public:
   /// Retain a safe executed frontier when cancellation interrupts publication
   /// of a completed speculative block. Called with cancellation checks cleared.
   virtual void PrepareCancellation(TextRunnerState&) const {}
+  /// Called on the scheduler thread when it goes idle (no request runs, is
+  /// queued or waits) and again at each idle timer while it stays idle
+  /// (upstream #1274). Release memory held only while work runs, such as
+  /// scratch a prefill kept for the next one. It must be cheap when nothing
+  /// is held.
+  virtual void Idle() const {}
   enum class DeviceProbeStatus { kUsable, kPending, kLost };
   /// Submit or poll one private device probe without waiting. Called only by
   /// the scheduler between work units. Pending work is reused, never queued
@@ -912,7 +932,10 @@ public:
 
     void LogMemory(std::string_view reason, bool force = false) const noexcept;
     void PrepareBatchExecution();
-    [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens);
+    /// `lone`: nothing else is in flight beside this step
+    /// (TextRunnerState::SetLonePrefill).
+    [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens,
+                                          bool lone = true);
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
     /// The text the runner's pieces hold back (TextModelRunner::HeldText),
@@ -1069,9 +1092,10 @@ public:
                            std::size_t keep_tokens, bool chat_template) const;
   /// A disk job is still writing a prefix of prompt much deeper than any
   /// restorable checkpoint; admission may wait for it instead of prefilling.
+  /// `stable` is Acquire's cache_prefix_tokens.
   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
       std::span<const TextRunnerToken> prompt, const TextPromptContext* context,
-      std::uint64_t checkpoint_id = 0) const;
+      std::uint64_t checkpoint_id = 0, std::size_t stable = 0) const;
 
 private:
   struct Impl;

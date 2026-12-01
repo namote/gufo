@@ -19,6 +19,9 @@ struct TextPendingPublication {
   // A short conversation has no usable prefix until this write publishes,
   // even while its source is still decoding or settling cancellation.
   bool short_replay{};
+  // The write is the request's own complete prompt (an unchanged retry): a
+  // shorter boundary publishing first must not cut the wait short.
+  bool exact_retry{};
 
   [[nodiscard]] bool WorthWaiting() const {
     return Gain() > kMinimumGainTokens || (short_replay && Gain() != 0);
@@ -98,6 +101,23 @@ private:
   std::array<Sample, 8> samples_{}, short_samples_{};
   std::size_t next_{}, short_next_{};
 };
+
+// A parked request's deadline after it re-polls its pending write (the
+// write's new cost bound `limit`): better usable cache or faster recent
+// prefill may shorten it, nothing extends it. An unchanged retry keeps it,
+// within the short-replay cap: a shorter boundary publishing first would
+// leave its last tokens to prefill in other passes than the request it
+// retries (other bits), while its own prompt end restores it exactly.
+[[nodiscard]] inline PublicationWaitEstimate::Milliseconds UpdatedWaitLimit(
+    PublicationWaitEstimate::Milliseconds current,
+    const TextPendingPublication& pending,
+    PublicationWaitEstimate::Milliseconds limit) {
+  return pending.exact_retry
+             ? std::min(current,
+                        PublicationWaitEstimate::Milliseconds(
+                            PublicationWaitEstimate::kShortReplayMaximumWait))
+             : std::min(current, limit);
+}
 
 }  // namespace detail
 }  // namespace gufo::server

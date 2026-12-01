@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -90,6 +91,23 @@ inline WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 constexpr std::uint32_t kVecBatch = 8;
+
+// Decode weight prefetch (Executor::PrefetchWeights), upstream #1433/#1453
+// on ROCm 10.1, Flash-Next UD-Q4: 12 MiB of each attention output
+// projection during the recurrence or attention (not sparse attention),
+// with the FFN mixer's down projection, and the next attention mixer's down
+// projection after the MoE (tg128 30.5 -> 31.2 tok/s). 12 blocks were 3.3 %
+// slower at d0; 24 or 60 blocks, the input projections, and the mixers' up
+// projections with the router measured no better.
+constexpr std::size_t kPrefetchOutputBytes = std::size_t{12} << 20;
+constexpr std::size_t kPrefetchMixerBytes = std::size_t{4} << 20;
+constexpr std::uint32_t kPrefetchBlocks = 16;
+/// Head of the next projection that a fused decode mixer's idle blocks load
+/// into the cache once its down tiles are done (HcFusedMix::next; upstream
+/// #1459: 512 KiB and 2 MiB measured the same, 3 MiB slower).
+constexpr std::size_t kMixNextBytes = std::size_t{1} << 20;
+/// Most routed slots HcMixQ8Fused sums as the MoE epilogue.
+constexpr std::uint32_t kFusedMoeEpilogueSlots = kHcMixFusedMoeSlots;
 constexpr std::uint32_t kExl3PrefillTileRows = 64;
 
 struct Exl3PrefillLayout {
@@ -185,6 +203,9 @@ constexpr std::uint32_t kAttnSplits = 8;
 /// against 2560x6144 1.8 -> 2.1+, 640x2560 0.19 -> 0.23 and 320x10240
 /// 0.40 -> 1.3, which keep the int8 route.
 constexpr std::uint32_t kDenseF16MinRows = 2048;
+/// Device memory a wide pass needs beyond its scratch set: its own K/V,
+/// indexer and checkpoint pages.
+constexpr std::size_t kWidePassSpare = std::size_t{1} << 30;
 constexpr std::uint32_t kDenseF16MaxCols = 2560;
 
 /// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
@@ -257,10 +278,14 @@ inline SessionKvLayout SessionKvPlanes(const Config& c, bool mtp, bool kvarn,
 /// attention layer.
 inline std::size_t KvarnFp16Elements(const Config& c) {
   return std::size_t{2} * (c.num_layers / c.full_attention_interval) *
-         hip::kKvarnFp16Tokens * c.AttentionKvDim();
+         kKvarnPlaneTokens * c.AttentionKvDim();
 }
 
 }  // namespace
+
+/// Bytes of a weight in its stored layout (0 for an unhandled type): an
+/// EXL3 weight's trellis, else its GGML blocks (executor.cpp).
+std::size_t WeightBytes(const DeviceTensor& w);
 
 /// Column-tile width for the routed expert GEMMs (executor_dense.cpp).
 int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,

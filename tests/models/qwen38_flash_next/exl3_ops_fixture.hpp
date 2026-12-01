@@ -114,6 +114,9 @@ struct ExecutorTestAccess {
                     hipMemcpyDeviceToHost));
     return values;
   }
+  static void SetProducerRotation(Executor& exec, bool on) {
+    exec.exl3_producer_rotation_ = on;
+  }
   static std::vector<float> PrefillResiduals(const Executor& exec,
                                              unsigned rows) {
     return Read<float>(exec.s_.res, std::size_t{rows} * exec.config().HcDim());
@@ -169,7 +172,7 @@ struct ExecutorTestAccess {
     return exec.Forward(session, tokens, 0, nullptr,
                         Executor::ForwardMode::kPrefill, error);
   }
-  static auto GdnState(const Session& session, const Config& c) {
+  static auto RawGdnState(const Session& session, const Config& c) {
     const auto& state = session.linear_[0];
     return std::pair{
         Read<float>(state.conv_state,
@@ -177,6 +180,20 @@ struct ExecutorTestAccess {
         Read<float>(
             static_cast<const float*>(state.state),
             std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim)};
+  }
+  /// The recurrent state every reader sees: a decode chain (GdnChainWords)
+  /// is stored first. RawGdnState reads the buffers as they are.
+  static auto GdnState(const Session& session, const Config& c) {
+    std::string error;
+    // A verification nobody rolled back is kept whole, as the next pass
+    // would keep it.
+    if (!session.owner_->CommitPendingSpeculation(const_cast<Session&>(session),
+                                                  &error))
+      throw std::runtime_error("pending verification: " + error);
+    if (!session.owner_->MaterializeGdn(session, &error,
+                                        Executor::MaterializeOn::kIdle))
+      throw std::runtime_error("recurrent chain: " + error);
+    return RawGdnState(session, c);
   }
   static State ReadState(const Session& session, const Config& config) {
     const auto& m = session.mtp_;
@@ -565,7 +582,8 @@ struct MtpExecutorFixture {
                               int shared_bits = 6, bool linear_prefix = false,
                               unsigned half_weight_cols = 0,
                               unsigned max_context = 128,
-                              unsigned max_logit_rows = 8) {
+                              unsigned max_logit_rows = 8, int q_bits = 7,
+                              bool kvarn = false) {
     config.num_layers = linear_prefix ? 2 : 1;
     config.num_layers_all = config.num_layers + 1;
     config.hidden_size = 128;
@@ -601,7 +619,8 @@ struct MtpExecutorFixture {
     l.nextn_hnorm = Plain(config.HcDim(), 1, true, true);
     l.nextn_fc_embedding = Compressed(config.hidden_size, config.hidden_size);
     l.nextn_fc_hidden = Compressed(config.hidden_size, config.hidden_size);
-    l.attn_q = Compressed(config.hidden_size, 2 * config.AttentionQDim());
+    l.attn_q =
+        Compressed(config.hidden_size, 2 * config.AttentionQDim(), q_bits);
     l.attn_k = Compressed(config.hidden_size, config.AttentionKvDim());
     l.attn_v = Compressed(config.hidden_size, config.AttentionKvDim());
     l.attn_out = Compressed(config.AttentionQDim(), config.hidden_size);
@@ -654,7 +673,8 @@ struct MtpExecutorFixture {
                                  {.max_batch = max_batch,
                                   .max_logit_rows = max_logit_rows,
                                   .max_speculative = 8,
-                                  .max_context = max_context},
+                                  .max_context = max_context,
+                                  .kvarn = kvarn},
                                  &error);
     Require(exec != nullptr, error);
     Require(q::MakeYarnRope(config.rope_scaling, config.rotary_dim,
@@ -715,8 +735,11 @@ inline void SameBits(const std::vector<T>& a, const std::vector<T>& b,
 
 // Cases defined in exl3_prefill_ops.cpp and exl3_mtp_ops.cpp, run from
 // exl3_ops_test.cpp main().
-void MtpExecutorCatchUp(bool batched);
+/// `q_bits` other than K/V's 7 splits the full path's Q/K/V group into
+/// separate projections, as c03 (Q 6 bits, K/V 8).
+void MtpExecutorCatchUp(bool batched, int q_bits = 7);
 void WideVerification();
+void WideVerificationCancel(bool kvarn);
 void WideDecodeAllocations();
 void NarrowIndexerPrefill();
 void DensePrefillProjection();

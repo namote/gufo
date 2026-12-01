@@ -664,7 +664,9 @@ cache::Completion ContinuationAdapter::Transfer(
 cache::Completion ContinuationAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
     cache::Stream& stream) {
-  if (bytes.size() != Component(id).descriptor.state_bytes)
+  if (bytes.size() !=
+      cache::PrivateStateBytes(Component(id).descriptor,
+                               As(const_cast<cache::Slot&>(slot)).position))
     throw std::invalid_argument("incorrect Qwen private buffer");
   return CapturePrivatePiece(slot, id, 0, bytes, stream);
 }
@@ -674,7 +676,8 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   auto& state = As(const_cast<cache::Slot&>(slot));
   state.Stable();
   const auto& component = Component(id);
-  const auto total = component.descriptor.state_bytes;
+  const auto total =
+      cache::PrivateStateBytes(component.descriptor, state.position);
   if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || bytes.size() > total - offset)
     throw std::invalid_argument("invalid Qwen private piece");
@@ -836,7 +839,9 @@ cache::Completion ContinuationAdapter::LoadPrivate(
   if (!state.restoring || state.failed)
     throw std::logic_error("Qwen load requires an unfailed restore");
   try {
-    if (bytes.size() != Component(id).descriptor.state_bytes)
+    if (bytes.size() !=
+        cache::PrivateStateBytes(Component(id).descriptor,
+                                 state.expected.at(id.value - 1).valid_rows))
       throw std::invalid_argument("incorrect Qwen private buffer");
     return LoadPrivatePiece(slot, id, 0, bytes, stream);
   } catch (...) {
@@ -852,7 +857,8 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     throw std::logic_error("Qwen load requires an unfailed restore");
   try {
     const auto& component = Component(id);
-    const auto total = component.descriptor.state_bytes;
+    const auto total = cache::PrivateStateBytes(
+        component.descriptor, state.expected.at(id.value - 1).valid_rows);
     if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
         offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("invalid Qwen private piece");
@@ -945,7 +951,8 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
     throw std::logic_error("cannot read an invalid Qwen slot");
   const auto& component = Component(id);
   const auto row = component.descriptor.row_bytes;
-  if (!row || first > end || end > state.position ||
+  if (component.descriptor.kind != cache::ComponentKind::kAppendRows || !row ||
+      first > end || end > state.position ||
       bytes.size() != (end - first) * row)
     throw std::invalid_argument("invalid Qwen row capture");
   Check(hipStreamSynchronize(state.executor->arena_.stream));
@@ -961,7 +968,8 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
   try {
     const auto& component = Component(id);
     const auto row = component.descriptor.row_bytes;
-    if (!row || first > end || end > state.expected[id.value - 1].valid_rows ||
+    if (component.descriptor.kind != cache::ComponentKind::kAppendRows ||
+        !row || first > end || end > state.expected[id.value - 1].valid_rows ||
         bytes.size() != (end - first) * row)
       throw std::invalid_argument("invalid Qwen row restore");
     {
@@ -1220,10 +1228,11 @@ bool ContinuationAdapter::Validate(
     const auto& expected = state.expected[i];
     const auto& descriptor = descriptors_[i];
     if (std::ranges::count(positions, expected) != 1 ||
-        !Covered(state.coverage[i],
-                 descriptor.row_bytes
-                     ? expected.valid_rows * descriptor.row_bytes
-                     : descriptor.state_bytes))
+        !Covered(
+            state.coverage[i],
+            descriptor.kind == cache::ComponentKind::kAppendRows
+                ? expected.valid_rows * descriptor.row_bytes
+                : cache::PrivateStateBytes(descriptor, expected.valid_rows)))
       return refuse();
   }
   Metadata metadata{};

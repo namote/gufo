@@ -94,6 +94,9 @@ struct OutputPiece {
 
 struct ScheduledRequest {
   std::uint64_t id{0};
+  /// The last prefill step was a lone step (lone_prefill_tokens), which
+  /// need not end on the admission interval.
+  bool after_lone_step{false};
   std::string client_id{"anonymous"};
   std::vector<TextRunnerToken> prompt;
   std::shared_ptr<const TextPromptContext> prompt_context;
@@ -633,6 +636,8 @@ struct TextGenerationScheduler::Impl {
     }
     incremental_prefill_supported =
         runner_pool->runner().Descriptor().capabilities.incremental_prefill;
+    lone_prefill_tokens =
+        runner_pool->runner().Descriptor().capabilities.lone_prefill_tokens;
     final_token_advance_required =
         runner_pool->runner()
             .Descriptor()
@@ -1185,9 +1190,11 @@ struct TextGenerationScheduler::Impl {
     const std::span<const TextRunnerToken> prompt(request->prompt);
     for (const auto* list : residents) {
       for (const auto& resident : *list) {
+        // A leader that reuses nothing keeps the passes of an identical cold
+        // request: a peer's shared checkpoint would split them.
         if (IsTerminal(resident) || !resident->runner_request ||
             resident->runner_request.prefill_complete() ||
-            !resident->score_tokens.empty())
+            !resident->score_tokens.empty() || !resident->cache_prompt)
           continue;
         const auto other = resident->runner_request.prompt();
         const auto shared = static_cast<std::size_t>(
@@ -1256,6 +1263,13 @@ struct TextGenerationScheduler::Impl {
 
   [[nodiscard]] std::optional<detail::PublicationWaitEstimate::Milliseconds>
   PublicationLimit(const TextPendingPublication& pending) const {
+    // An unchanged retry waits up to the short-replay cap for its own
+    // queued prompt end, which restores the request it retries exactly (a
+    // shorter boundary would prefill its last tokens in other passes); its
+    // write does not yield meanwhile (ComponentTextCache::PendingPublication).
+    if (pending.exact_retry)
+      return detail::PublicationWaitEstimate::Milliseconds(
+          detail::PublicationWaitEstimate::kShortReplayMaximumWait);
     // A short retry must not wait behind a large active disk write longer
     // than cold prefill would cost (or two seconds without a timing sample).
     if (pending.short_replay)
@@ -1290,7 +1304,7 @@ struct TextGenerationScheduler::Impl {
       if (request->publication_waiting) {
         const auto pending = runner_pool->PendingPublication(
             request->prompt, request->prompt_context.get(),
-            request->publication.checkpoint_id);
+            request->publication.checkpoint_id, request->cache_prefix_tokens);
         if (!pending) {
           // Published, failed or superseded: the matching job is no longer
           // pending. Its completion log carries this same checkpoint ID.
@@ -1300,15 +1314,14 @@ struct TextGenerationScheduler::Impl {
           if (!pending->WorthWaiting()) {
             EndPublicationWait(request, "available");
           } else if (const auto limit = PublicationLimit(*pending)) {
-            // Better usable cache or faster recent prefill may shorten the
-            // original deadline. Neither slower samples nor a new disk job
-            // may extend it or restart this request's one publication wait.
-            request->publication_wait_limit =
-                std::min(request->publication_wait_limit, *limit);
+            // Neither slower samples nor a new disk job may extend the
+            // deadline or restart this request's one publication wait.
+            request->publication_wait_limit = detail::UpdatedWaitLimit(
+                request->publication_wait_limit, *pending, *limit);
             if (Clock::now() - *request->publication_wait_start >=
                 request->publication_wait_limit) {
               const auto cap =
-                  pending->short_replay
+                  pending->short_replay || pending->exact_retry
                       ? detail::PublicationWaitEstimate::kShortReplayMaximumWait
                       : detail::PublicationWaitEstimate::kMaximumWait;
               EndPublicationWait(request, request->publication_wait_limit == cap
@@ -1390,7 +1403,8 @@ struct TextGenerationScheduler::Impl {
         }
         if (request->cache_prompt && !request->publication_wait_start) {
           if (const auto pending = runner_pool->PendingPublication(
-                  request->prompt, request->prompt_context.get())) {
+                  request->prompt, request->prompt_context.get(), 0,
+                  request->cache_prefix_tokens)) {
             request->publication = *pending;
             if (const auto limit = PublicationLimit(*pending)) {
               request->publication_wait_limit = *limit;
@@ -1630,9 +1644,12 @@ struct TextGenerationScheduler::Impl {
   // A long step starts a new bypass window, and so does any step while no
   // long prefill is queued (one that was cancelled, failed or became short).
   // A cancelled out-of-turn pick bypassed nothing.
+  // `others_resident`: a decoder or a waiting request is held beside the
+  // prefill queues, so no step is lone.
   std::shared_ptr<ScheduledRequest> StepSelectedPrefill(
       PrefillQueue& prefilling, PrefillQueue::iterator selected,
-      bool decoder_runnable, const PrefillQueue& capturing) {
+      bool decoder_runnable, const PrefillQueue& capturing,
+      bool others_resident) {
     const bool priority_pick = selected != prefilling.begin();
     const bool long_step = !ShortPrefill(*selected);
     auto request = std::move(*selected);
@@ -1651,9 +1668,14 @@ struct TextGenerationScheduler::Impl {
           });
       // Requests can arrive during the step, so an empty queue does not
       // keep the whole pass.
+      // Lone: nothing else prefills, captures, decodes or waits. Decided per
+      // step, so a request admitted meanwhile bounds the next one.
+      const bool lone =
+          !others_resident && prefilling.empty() && capturing.empty();
       StepPrefill(
           request, false, !capturing.empty() || short_peer_waiting,
-          prefilling.size() + capturing.size() + 1 < runner_pool->capacity());
+          prefilling.size() + capturing.size() + 1 < runner_pool->capacity(),
+          lone);
     }
     if (long_step ||
         std::all_of(prefilling.begin(), prefilling.end(),
@@ -1667,7 +1689,7 @@ struct TextGenerationScheduler::Impl {
 
   void StepPrefill(const std::shared_ptr<ScheduledRequest>& request,
                    bool decoder_runnable, bool peer_waiting = false,
-                   bool session_free = false) {
+                   bool session_free = false, bool lone = false) {
     try {
       if (CompleteIfStopped(request)) {
         return;
@@ -1684,10 +1706,25 @@ struct TextGenerationScheduler::Impl {
       std::size_t budget = bounded_prefill
                                ? prefill_policy.decode_active_tokens
                                : request->runner_request.prompt_tokens();
-      if (!bounded_prefill && incremental_prefill_supported && session_free)
+      // A lone prompt may take the runner's lone step instead: an arrival
+      // then waits for that one step, and the next step is bounded again.
+      // The first admission step after a lone one runs to the next interval
+      // multiple plus one interval (at most a narrow pass), rather than a
+      // sliver up to that multiple.
+      const bool lone_step =
+          !bounded_prefill && incremental_prefill_supported && session_free &&
+          lone && lone_prefill_tokens > kAdmissionPrefillTokens;
+      if (lone_step) {
+        budget = std::min(budget, lone_prefill_tokens);
+      } else if (!bounded_prefill && incremental_prefill_supported &&
+                 session_free) {
         budget = kAdmissionPrefillTokens -
                  request->runner_request.prefill_position() %
                      kAdmissionPrefillTokens;
+        if (request->after_lone_step && budget < kAdmissionPrefillTokens)
+          budget += kAdmissionPrefillTokens;
+      }
+      request->after_lone_step = lone_step;
       // A scoring prompt stops at its tail (ScoringReady).
       if (!request->score_tokens.empty())
         budget = std::min(budget,
@@ -1700,7 +1737,7 @@ struct TextGenerationScheduler::Impl {
       const bool cold_short = request->runner_request.prefill_position() == 0 &&
                               request->runner_request.prompt_tokens() < 256;
       const auto start = Clock::now();
-      const auto step = request->runner_request.Prefill(budget);
+      const auto step = request->runner_request.Prefill(budget, lone);
       const double step_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
               .count();
@@ -2903,6 +2940,20 @@ struct TextGenerationScheduler::Impl {
           auto write_back_at =
               Clock::now() + scheduler_policy.idle_write_back_delay;
           bool written_back = false;
+          // Idle: the runner returns memory only running work holds (wide
+          // prefill scratch) on going idle and at each idle timer, since
+          // another process may need it (upstream #1274).
+          const auto runner_idle = [&] {
+            lock.unlock();
+            try {
+              runner_pool->runner().Idle();
+            } catch (...) {
+              // Keeping that memory until the next request is still correct.
+            }
+            lock.lock();
+          };
+          if (!wake())
+            runner_idle();
           while (!wake()) {
             loop_working.store(false, std::memory_order_relaxed);
             auto timeout = scheduler_policy.device_probe_interval;
@@ -2952,6 +3003,8 @@ struct TextGenerationScheduler::Impl {
             lock.lock();
             if (device_lost.load(std::memory_order_acquire))
               break;
+            if (!wake())
+              runner_idle();
           }
         } else
           queue_condition.wait_for(lock, std::chrono::milliseconds(1), wake);
@@ -2999,8 +3052,8 @@ struct TextGenerationScheduler::Impl {
           ((!due_generator && prefill_turn) || assemble_initial_batch)) {
         last_turn_scoring = false;
         const auto prefill_start = Clock::now();
-        auto request =
-            StepSelectedPrefill(prefilling, next_prefill, true, capturing);
+        auto request = StepSelectedPrefill(prefilling, next_prefill, true,
+                                           capturing, true);
         // Share device time, not turns: a bounded chunk deep in a long
         // prompt can take hundreds of milliseconds while one decode round
         // takes tens, so decoders keep running until they have used as much
@@ -3132,8 +3185,9 @@ struct TextGenerationScheduler::Impl {
         continue;
       }
 
-      auto request = StepSelectedPrefill(prefilling, SelectPrefill(prefilling),
-                                         false, capturing);
+      auto request = StepSelectedPrefill(
+          prefilling, SelectPrefill(prefilling), false, capturing,
+          !decoding.empty() || !waiting.empty() || !kv_waiting.empty());
       if (!IsTerminal(request)) {
         if (!request->runner_request) {
           // Readmitted (Readmit): back to the front of admission.
@@ -3220,6 +3274,8 @@ struct TextGenerationScheduler::Impl {
   std::shared_ptr<OutputBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
   bool incremental_prefill_supported{false};
+  /// TextRunnerCapabilities::lone_prefill_tokens.
+  std::size_t lone_prefill_tokens{0};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
   /// The runner's single-token reasoning ends, resolved on first use.

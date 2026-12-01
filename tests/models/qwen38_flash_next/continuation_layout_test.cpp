@@ -145,9 +145,9 @@ void CheckKvarn(bool mtp, int bits = 4) {
   const qfn::ContinuationLayout layout(c, mtp, 262144, 8, true, bits);
   Require(layout.Components().size() == plain.Components().size() + 12,
           "KVarN must replace two KV rows with records and two private rings");
-  Require(
-      layout.PrivateBytes() == plain.PrivateBytes() + 12 * 2 * 384 * 512 * 2,
-      "KVarN sink/tail reserve differs from independent geometry");
+  Require(layout.PrivateBytes() ==
+              plain.PrivateBytes() + 12 * 2 * (128 + 2047) * 512 * 2,
+          "KVarN sink/tail reserve differs from independent geometry");
   for (const auto target : {0U, 127U, 128U, 129U, 255U, 256U, 257U, 2047U,
                             2048U, 2049U, 262143U, 262144U}) {
     const auto draft = mtp && target ? target - 1 : 0;

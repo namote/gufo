@@ -55,6 +55,11 @@ public:
   // ComponentCacheResources::reassignment_snapshot_bytes.
   std::size_t snapshot_bytes{kReassignmentSnapshotBytes};
   std::size_t snapshot_arena_bytes{64 << 10};
+  // ComponentCacheResources::warm_snapshot_arenas, off where a test counts
+  // the snapshot arenas it allocates.
+  bool warm_arenas{false};
+  // ComponentCacheResources::held_capture_bytes.
+  std::size_t held_bytes{kHeldCaptureBytes};
   std::chrono::milliseconds snapshot_idle{kReassignmentSnapshotIdle};
   std::function<bool(std::size_t)> snapshot_room;
   // FakeAdapter::SetStableAppends.
@@ -164,6 +169,8 @@ public:
       return cache::StagingAllocation{data, *data};
     };
     resources->reassignment_snapshot_bytes = snapshot_bytes;
+    resources->held_capture_bytes = held_bytes;
+    resources->warm_snapshot_arenas = warm_arenas;
     resources->reassignment_snapshot_arena_bytes = snapshot_arena_bytes;
     resources->reassignment_snapshot_idle = snapshot_idle;
     resources->snapshot_room = snapshot_room;
@@ -1412,24 +1419,25 @@ void NearTailDiskBranchSurvivesRestart() {
   }
   std::filesystem::remove_all(directory);
 }
-void ShortReplayWaitsForPublication() {
-  // Below both the 4096-token optional-wait gate and the 256-token
-  // estimator floor. Hold the writer so neither reuse nor failure depends
-  // on the filesystem winning a race with admission.
+void ShortReplayRestoresTheQueuedWrite() {
+  // A short replay whose boundary is still queued for the disk restores the
+  // write's captured bytes at once (its host copies, and the rows the source
+  // slot lent it, read through a pin as the writer reads them), whether the
+  // source committed, was cancelled, is still cancelling or its execution
+  // failed, and whether the write later fails. It never waits for the
+  // publication. The writer is held inside its first read throughout.
   enum Mode {
     kRetry,
     kCancelledSource,
     kCancellingSource,
     kInterruptedDecodeSource,
-    kTimeout,
-    kCancelWait,
     kFailedWrite,
     kBypass,
     kWarm
   };
   for (const auto mode :
        {kRetry, kCancelledSource, kCancellingSource, kInterruptedDecodeSource,
-        kTimeout, kCancelWait, kFailedWrite, kBypass, kWarm}) {
+        kFailedWrite, kBypass, kWarm}) {
     struct Gate {
       std::atomic<bool> entered{false};
       std::binary_semaphore reading{0}, release{0};
@@ -1536,21 +1544,16 @@ void ShortReplayWaitsForPublication() {
       prompt.resize(186);
       prompt[185] = 900000;
     }
-    // The unchanged prompt waits for its off-step prompt end (queued behind
-    // the stable boundary); a rewritten opening for the stable boundary.
+    // The unchanged prompt is served by its off-step prompt end (queued
+    // behind the stable boundary); a rewritten opening by the stable
+    // boundary. Neither is waited for.
     const std::size_t expected = prompt.size() == 192 ? 192 : 184;
-    const auto pending = pool->PendingPublication(prompt, nullptr);
-    assert(pending && pending->short_replay && pending->WorthWaiting() &&
-           pending->pending_tokens == expected);
+    assert(!pool->PendingPublication(prompt, nullptr));
     if (mode == kRetry) {
-      // Once parked, another continuation of the producer's live branch
-      // must not turn this tracked wait back into a cold admission.
+      // Another continuation of the producer's live branch continues it.
       live.push_back(900001);
       auto active = pool->Acquire(live, {}, {}, {}, true, 193);
       assert(active.cached_prompt_tokens() == 193);
-      const auto tracked =
-          pool->PendingPublication(prompt, nullptr, pending->checkpoint_id);
-      assert(tracked && tracked->short_replay && tracked->WorthWaiting());
       (void)active.Cancel();
     }
     if (mode == kWarm) {
@@ -1583,50 +1586,23 @@ void ShortReplayWaitsForPublication() {
       auto side = scheduler.Submit(std::vector<TextRunnerToken>(13, 5), 2, 0.0F,
                                    {}, false, side_metadata);
       (void)side.Wait();
-      if (mode == kBypass || mode == kWarm) {
-        assert(done.wait_for(std::chrono::seconds(5)) ==
-               std::future_status::ready);
-        assert(done.get().cached_prompt_tokens == (mode == kWarm ? 100 : 0));
+      // The writer is still held: the replay is served from the queued
+      // write, not from disk.
+      assert(done.wait_for(std::chrono::seconds(5)) ==
+             std::future_status::ready);
+      const auto result = done.get();
+      // A shallower idle live frontier (kWarm's 100 tokens) does not win
+      // over the deeper queued write.
+      if (mode == kBypass) {
+        assert(result.cached_prompt_tokens == 0);
       } else {
-        assert(done.wait_for(std::chrono::milliseconds(100)) ==
-               std::future_status::timeout);
-        assert(replay.phase() == TextRequestPhase::kQueued);
-        if (mode == kCancellingSource || mode == kInterruptedDecodeSource) {
-          scheduler.RunBetweenSteps([&] { (void)first.Cancel(); });
-          assert(done.wait_for(std::chrono::milliseconds(100)) ==
-                 std::future_status::timeout);
-        }
-        if (mode == kCancelWait) {
-          replay.Cancel();
-          assert(done.wait_for(std::chrono::seconds(5)) ==
-                 std::future_status::ready);
-          assert(done.get().cancelled);
-        }
+        assert(result.cached_prompt_tokens == expected);
+        assert(result.prefill_tokens == prompt.size() - expected);
+        assert(!result.cache_disk_hit);
       }
-      if (mode == kTimeout) {
-        // The writer stays blocked: expiry must admit cold instead of
-        // waiting for the old 120-second cap or publication completion.
-        assert(done.wait_for(std::chrono::seconds(5)) ==
-               std::future_status::ready);
-        assert(done.get().cached_prompt_tokens == 0);
-      }
+      if (mode == kCancellingSource || mode == kInterruptedDecodeSource)
+        scheduler.RunBetweenSteps([&] { (void)first.Cancel(); });
       runner->gate->release.release();
-      if (mode != kCancelWait && mode != kBypass && mode != kWarm &&
-          mode != kTimeout) {
-        assert(done.wait_for(std::chrono::seconds(10)) ==
-               std::future_status::ready);
-        const auto result = done.get();
-        // Once the stable boundary publishes, the few tokens the queued
-        // prompt end adds are not worth waiting for; that write may still
-        // publish first.
-        assert(mode == kFailedWrite
-                   ? result.cached_prompt_tokens == 0
-                   : result.cached_prompt_tokens == 184 ||
-                         result.cached_prompt_tokens == expected);
-        assert(result.prefill_tokens ==
-               prompt.size() - result.cached_prompt_tokens);
-        assert(result.cache_disk_hit == (mode != kFailedWrite));
-      }
     }
   }
 }
@@ -1677,10 +1653,14 @@ void UnbackedDeepRowsSurviveDiskRestart() {
     assert(lease->PublishSnapshot(prompt, std::move(snapshot), false) == 0);
     assert(lease->Metrics().disk_queued_bytes > 40000);
     assert(runner->gate->reading.try_acquire_for(std::chrono::seconds(5)));
-    const auto pending = cache.PendingPublication(prompt, {});
-    assert(pending && pending->checkpoint_id &&
-           pending->pending_tokens == prompt.size() &&
-           pending->available_tokens == 0 && pending->Gain() == prompt.size());
+    // The queued write's own captured bytes (lent rows and host copies)
+    // serve the prompt: nothing is waited for (QueuedPoint). Tracked by id,
+    // the write gains nothing.
+    assert(!cache.PendingPublication(prompt, {}));
+    const auto checkpoint = lease->Metrics().captured_checkpoint_ids.back();
+    const auto pending = cache.PendingPublication(prompt, {}, checkpoint);
+    assert(pending && pending->checkpoint_id == checkpoint &&
+           pending->pending_tokens == prompt.size() && pending->Gain() == 0);
     assert(!cache.PendingPublication(prompt, {}, pending->checkpoint_id + 1));
     assert(!cache.PendingPublication(std::span(prompt).first(4096), {}));
     auto different = prompt;
@@ -2803,16 +2783,20 @@ void IdleWriteBackResumesFromLastTurn() {
 }
 void RefusedCaptureIsKnownBeforePrefill() {
   // Every capture goes to disk: without a disk cache every boundary is
-  // refused (asked before prefill reaches it, as the runner does). With one,
-  // only a boundary within the disk step of a published or queued checkpoint
-  // is.
+  // refused (asked before prefill reaches it, as the runner does), except
+  // the complete prompt, kept as the held prompt end unless that room is
+  // zero. With one, only a boundary within the disk step of a published or
+  // queued checkpoint is.
   std::vector<TextRunnerToken> prompt(200);
   std::iota(prompt.begin(), prompt.end(), 10);
-  {
+  for (const bool hold : {true, false}) {
     auto runner = std::make_shared<Runner>();
+    if (!hold)
+      runner->held_bytes = 0;
     ComponentTextCache cache(runner, 1, {});
     auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
-    assert(lease->CaptureRefused(100) && lease->CaptureRefused(prompt.size()));
+    assert(lease->CaptureRefused(100) &&
+           lease->CaptureRefused(prompt.size()) == !hold);
     lease->Invalidate();
   }
   const TemporaryDirectory temp("gufo-component-refused-before-prefill");
@@ -2834,6 +2818,129 @@ void RefusedCaptureIsKnownBeforePrefill() {
   // Within the step of the queued checkpoint, then past it.
   assert(lease->CaptureRefused(150));
   assert(!lease->CaptureRefused(prompt.size()));
+  lease->Invalidate();
+}
+// A non-reusing (cache_prompt=false) request that persists writes its
+// system-prefix checkpoint only when its prompt ends more than
+// kSharedCheckpointSlack tokens later. Closer, a follow-up restores the
+// request's own prompt checkpoint: a system-prefix capture queued ahead of it
+// would publish first and end the follow-up's publication wait on the
+// shallower boundary (functional text-cancel, discarded assistant).
+void ColdSystemPrefixWithinSlackIsNotShared() {
+  constexpr std::size_t kSystem = 300;
+  for (const std::size_t tail : {16, 64, 65, 300}) {
+    const TemporaryDirectory temp("gufo-component-cold-system-prefix");
+    const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                          .capacity_bytes = 1 << 24};
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    std::vector<TextRunnerToken> prompt(kSystem + tail);
+    std::iota(prompt.begin(), prompt.end(), 10);
+    auto request = pool.Acquire(prompt, {}, {}, {}, /*reuse_prompt=*/false, 0,
+                                true, /*system_prefix_tokens=*/kSystem,
+                                /*persist=*/true);
+    assert(request.cached_prompt_tokens() == 0);
+    const auto step = request.Prefill(4096);
+    if (tail <= 64)
+      assert(step.consumed_tokens != kSystem &&
+             "a system prefix within the slack of the prompt end is not "
+             "shared");
+    else
+      assert(step.consumed_tokens == kSystem && !step.decode_ready &&
+             "a longer cold prompt still stops at its system prefix");
+    request.Invalidate();
+  }
+}
+
+void ColdNonReusingPassIgnoresDisk() {
+  // A request that reads nothing stored (cache_prompt=false) plans the same
+  // prefill passes whatever the disk holds: KVarN and the shared pool split
+  // the pass at every capture they plan, and a different split changes the
+  // output bits of identical cold requests. Before the checkpoint at 100 is
+  // stored and after, no boundary is refused before prefill. A reusing
+  // request still skips a capture within the disk step.
+  std::vector<TextRunnerToken> prompt(200);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  const TemporaryDirectory temp("gufo-component-cold-pass-ignores-disk");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 64};
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 1, disk);
+  for (const bool stored : {false, true}) {
+    auto lease = cache.Acquire(prompt, {}, {}, false, 0, true);
+    assert(lease->cached_tokens() == 0);
+    assert(!lease->CaptureRefused(100) && !lease->CaptureRefused(150) &&
+           !lease->CaptureRefused(prompt.size()));
+    if (!stored) {
+      auto& state = dynamic_cast<State&>(lease->state());
+      const auto head = std::span(prompt).first(100);
+      runner->adapter->Append(state.slot, head, head);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), head.size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       {}));
+      (void)lease->PublishSnapshot({head.begin(), head.end()}, lease->Capture(),
+                                   false);
+      assert(lease->Metrics().disk_queued_bytes > 0);
+    }
+    lease->Invalidate();
+    if (!stored) {
+      for (int i = 0; i < 500 && lease->Metrics().persistence->completed == 0;
+           ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      assert(lease->Metrics().persistence->completed == 1);
+    }
+  }
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(lease->cached_tokens() == 100 && lease->CaptureRefused(150));
+  lease->Invalidate();
+}
+void ExactRetryWaitsForItsPromptEnd() {
+  // An unchanged retry whose complete prompt is still queued waits for it
+  // (as a short replay) although an older boundary is published: restoring
+  // that one would re-prefill the gap.
+  std::vector<TextRunnerToken> prompt(200);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  const auto head = std::span(prompt).first(100);
+  const TemporaryDirectory temp("gufo-component-exact-retry-wait");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 1, disk);
+  {
+    auto lease = cache.Acquire(head, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, head, head);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), head.size(), false,
+                                     SnapshotPurpose::kContinuation, {}));
+    (void)lease->PublishSnapshot({head.begin(), head.end()}, lease->Capture(),
+                                 false);
+    lease->Invalidate();
+    for (int i = 0; i < 500 && lease->Metrics().persistence->completed == 0;
+         ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(lease->Metrics().persistence->completed == 1);
+  }
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(lease->cached_tokens() == head.size());
+  auto& state = dynamic_cast<State&>(lease->state());
+  const auto tail = std::span(prompt).subspan(head.size());
+  runner->adapter->Append(state.slot, tail, tail);
+  assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(), false,
+                                   SnapshotPurpose::kContinuation, prompt));
+  (void)lease->PublishSnapshot(prompt, lease->Capture(), false);
+  // The writer yields to the busy lease (up to 500 ms): the prompt end is
+  // still queued here.
+  const auto pending = cache.PendingPublication(prompt, {});
+  assert(pending && pending->short_replay &&
+         pending->available_tokens == head.size() &&
+         pending->pending_tokens == prompt.size());
+  // A longer prompt is not an unchanged retry: a 100-token gain is not
+  // worth waiting for.
+  auto longer = prompt;
+  longer.push_back(7);
+  assert(!cache.PendingPublication(longer, {}));
   lease->Invalidate();
 }
 void WriteBackReusesPersistedChunks() {
@@ -3309,28 +3416,31 @@ void FailedWriteBackKeepsTheLiveFrontier() {
   std::vector<TextRunnerToken> conversation(100);
   std::iota(conversation.begin(), conversation.end(), 10);
   auto runner = std::make_shared<Runner>();
-  ComponentTextCache cache(runner, 2, disk);
   {
-    auto lease = cache.Acquire(conversation, {}, {}, true, 0, true);
-    auto& state = dynamic_cast<State&>(lease->state());
-    runner->adapter->Append(state.slot, conversation, conversation);
-    (void)lease->Commit({}, {}, conversation);
-  }
-  const auto invalidations = runner->adapter->Invalidations();
-  runner->adapter->FailNextTransfer();
-  assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 0);
-  assert(runner->adapter->Invalidations() == invalidations);
-  std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  assert(cache.WriteBackIdle(std::chrono::milliseconds(1)) == 0);
-  // Shutdown ignores the idle backoff.
-  assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 1);
-  auto next = conversation;
-  next.push_back(7);
-  {
-    auto lease = cache.Acquire(next, {}, {}, true, 0, true);
-    assert(lease->cached_tokens() == conversation.size() &&
-           lease->Metrics().reuse == "live");
-    lease->Invalidate();
+    // The cache (and its disk writer) ends before the directory is removed.
+    ComponentTextCache cache(runner, 2, disk);
+    {
+      auto lease = cache.Acquire(conversation, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, conversation, conversation);
+      (void)lease->Commit({}, {}, conversation);
+    }
+    const auto invalidations = runner->adapter->Invalidations();
+    runner->adapter->FailNextTransfer();
+    assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 0);
+    assert(runner->adapter->Invalidations() == invalidations);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    assert(cache.WriteBackIdle(std::chrono::milliseconds(1)) == 0);
+    // Shutdown ignores the idle backoff.
+    assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 1);
+    auto next = conversation;
+    next.push_back(7);
+    {
+      auto lease = cache.Acquire(next, {}, {}, true, 0, true);
+      assert(lease->cached_tokens() == conversation.size() &&
+             lease->Metrics().reuse == "live");
+      lease->Invalidate();
+    }
   }
   std::filesystem::remove_all(directory);
 }
@@ -4162,6 +4272,935 @@ void ReassignedRewindPointReachesDisk() {
   Prefill(cold);
   assert(Generate(cold) == token);
 }
+void PendingStableBoundaryLetsARetryContinueTheLiveFrontier() {
+  // A prompt answered with one token leaves the live frontier at the prompt
+  // end, past the stable boundary. A live frontier attests no fallback, but
+  // the stable boundary's capture queued for the disk does: an immediate
+  // identical retry continues the frontier (no prefill) while that write is
+  // still held back, instead of prefilling the whole prompt again.
+  struct Gate {
+    std::atomic<bool> first{false};
+    std::binary_semaphore entered{0}, release{0};
+  };
+  // Holds the disk writer on its first row read (only the writer reads
+  // observed rows), as ShortReplayRestoresTheQueuedWrite does.
+  struct GatedRunner final : Runner {
+    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger);
+      resources->copy_observed_rows =
+          [gate = gate, copy = resources->copy_observed_rows](
+              auto source, auto destination, cache::Stream& stream) {
+            if (!gate->first.exchange(true)) {
+              gate->entered.release();
+              gate->release.acquire();
+            }
+            return copy(source, destination, stream);
+          };
+      return resources;
+    }
+  };
+  const TemporaryDirectory temp("gufo-component-pending-fallback");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<GatedRunner>();
+  auto& gate = *runner->gate;
+  TextRunnerPool pool(runner, 1, disk);
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  constexpr std::size_t kStable = 184;
+  auto first =
+      pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, kStable);
+  Prefill(first);
+  const auto token = first.SelectNext().token;
+  (void)first.Commit();
+  assert(gate.entered.try_acquire_for(std::chrono::seconds(5)));
+  assert(pool.HostWritesPending());
+  assert(pool.CachedPrefixTokens(std::span(prompt).first(kStable), nullptr) ==
+         0);
+  auto retry =
+      pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, kStable);
+  assert(retry.cached_prompt_tokens() == prompt.size());
+  assert(!retry.cache_disk_hit());
+  assert(retry.prefill_complete());
+  assert(retry.SelectNext().token == token);
+  // Resetting the slot hosts the rows the held writer reads: release it.
+  gate.release.release();
+  retry.Invalidate();
+  assert(WaitWritten(pool));
+}
+void HeldPromptEndServesAnImmediateRetry() {
+  // Without a disk cache the complete prompt is kept in host memory after
+  // its first token (the held prompt end): an unchanged retry restores it in
+  // place, both right after a one-token answer (the frontier is past the
+  // stable boundary) and after a longer answer (the recurrent frontier
+  // cannot rewind). Prefill is not split for it. Its room set to zero keeps
+  // the earlier behaviour: a cold prefill. The prompt has no earlier stable
+  // boundary (one would be its rewind point instead: StableRewind).
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  constexpr std::size_t kStable = 192;
+  for (const bool hold : {true, false}) {
+    auto runner = std::make_shared<Runner>();
+    if (!hold)
+      runner->held_bytes = 0;
+    TextRunnerPool pool(runner, 1);
+    const auto acquire = [&] {
+      return pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true,
+                          kStable);
+    };
+    auto first = acquire();
+    const auto step = first.Prefill(1024);
+    assert(step.decode_ready);
+    // One pass to the prompt end: no stop at the stable boundary.
+    assert(runner->pass_ends == std::vector<std::size_t>{prompt.size()});
+    const auto token = first.SelectNext().token;
+    (void)first.Commit();
+    // Served whole: from the held prompt end, or else from the live
+    // frontier, which a one-token answer leaves at the prompt end.
+    auto retry = acquire();
+    assert(retry.cached_prompt_tokens() == prompt.size());
+    assert(!retry.cache_disk_hit());
+    Prefill(retry);
+    assert(Generate(retry) == token);
+    for (int i = 0; i < 4; ++i)
+      (void)Generate(retry);
+    (void)retry.Commit();
+    // The frontier now holds a five-token answer; the prompt end stays.
+    auto again = acquire();
+    assert(again.cached_prompt_tokens() == (hold ? prompt.size() : 0));
+    Prefill(again);
+    assert(Generate(again) == token);
+    again.Invalidate();
+    // A reset slot keeps no held prompt end.
+    auto after_reset = acquire();
+    assert(after_reset.cached_prompt_tokens() == 0);
+    after_reset.Invalidate();
+  }
+}
+void HeldPromptEndsAreBoundedAndEvicted() {
+  // Held prompt ends share held_capture_bytes. Each here takes one 1 MiB
+  // snapshot arena and the room holds two: the third conversation's evicts
+  // the least recently used idle slot's (the first), whose retry prefills
+  // cold, while the other two still restore in place.
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  {
+    auto runner = std::make_shared<Runner>();
+    runner->snapshot_arena_bytes = 1 << 20;
+    runner->held_bytes = (5 << 20) / 2;
+    // No rewind room: the stable boundary (StableRewind) is refused, so
+    // each conversation keeps its held prompt end.
+    runner->snapshot_bytes = 1;
+    TextRunnerPool pool(runner, 3);
+    std::vector<std::vector<TextRunnerToken>> prompts(3);
+    std::vector<TextRunnerToken> tokens;
+    for (std::size_t c = 0; c < prompts.size(); ++c) {
+      prompts[c].resize(192);
+      std::iota(prompts[c].begin(), prompts[c].end(),
+                static_cast<TextRunnerToken>(10 + 10000 * c));
+      auto request = pool.Acquire(prompts[c], sampling::SamplingConfig{}, {},
+                                  {}, true, 184);
+      Prefill(request);
+      tokens.push_back(request.SelectNext().token);
+      (void)request.Commit();
+    }
+    const auto retry = [&](std::size_t c) {
+      auto request = pool.Acquire(prompts[c], sampling::SamplingConfig{}, {},
+                                  {}, true, 184);
+      const auto cached = request.cached_prompt_tokens();
+      Prefill(request);
+      assert(request.SelectNext().token == tokens[c]);
+      (void)request.Commit();
+      return cached;
+    };
+    assert(retry(2) == 192);
+    assert(retry(1) == 192);
+    assert(retry(0) == 0);
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  const auto log = output.str();
+  assert(log.find("event=held_evicted slot=1 tokens=192") != std::string::npos);
+}
+// A complete prompt captured on `cache` (no disk): its held prompt end.
+void HoldPromptEnd(ComponentTextCache& cache, Runner& runner,
+                   const std::vector<TextRunnerToken>& prompt,
+                   std::shared_ptr<const TextPromptContext> context = {}) {
+  auto lease = cache.Acquire(prompt, {}, std::move(context), true, 0, true);
+  auto& state = dynamic_cast<State&>(lease->state());
+  const auto tail = std::span(prompt).subspan(lease->cached_tokens());
+  runner.adapter->Append(state.slot, tail, tail);
+  std::unique_ptr<TextRunnerSnapshot> snapshot;
+  if (lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(), false,
+                                SnapshotPurpose::kContinuation, prompt)) {
+    try {
+      snapshot = lease->Capture();
+    } catch (const cache::ResourceExhausted&) {
+      // Refused (no room): the request goes on uncached.
+    }
+  }
+  (void)lease->Commit(prompt, std::move(snapshot), prompt);
+}
+void HeldPromptEndMemoryReturns() {
+  // The arenas and retained rows of a held prompt end return when its slot
+  // is reset (Invalidate, reassignment to another prompt); a busy slot's is
+  // never evicted, so another slot's new one is refused instead; and a
+  // prompt with other input identity (an image) is not served from it.
+  // Probes pass stable boundary 60: the live frontier (the whole prompt) is
+  // then not continued, so only a held prompt end serves them.
+  constexpr std::size_t kStable = 60;
+  std::vector<TextRunnerToken> a(64), b(64);
+  std::iota(a.begin(), a.end(), 10);
+  std::iota(b.begin(), b.end(), 50000);
+  {
+    auto runner = std::make_shared<Runner>();
+    runner->retain_rows = true;
+    ComponentTextCache cache(runner, 1, {});
+    HoldPromptEnd(cache, *runner, a);
+    assert(cache.HeldPromptEndBytes() > 0 &&
+           runner->adapter->RetainedChunks() > 0);
+    {
+      auto retry = cache.Acquire(a, {}, {}, true, kStable, true);
+      assert(retry->cached_tokens() == a.size());
+      retry->Invalidate();
+    }
+    assert(cache.HeldPromptEndBytes() == 0 &&
+           runner->adapter->RetainedChunks() == 0);
+    HoldPromptEnd(cache, *runner, a);
+    assert(cache.HeldPromptEndBytes() > 0);
+    {
+      // Another input identity: the point is not served, and the cold
+      // assignment resets the slot.
+      auto image = std::make_shared<TextPromptContext>();
+      image->cache_identity = {99};
+      auto other = cache.Acquire(a, {}, image, true, 0, true);
+      assert(other->cached_tokens() == 0);
+      assert(cache.HeldPromptEndBytes() == 0 &&
+             runner->adapter->RetainedChunks() == 0);
+      other->Invalidate();
+    }
+    HoldPromptEnd(cache, *runner, a);
+    {
+      auto reassigned = cache.Acquire(b, {}, {}, true, 0, true);
+      assert(reassigned->cached_tokens() == 0);
+      assert(cache.HeldPromptEndBytes() == 0 &&
+             runner->adapter->RetainedChunks() == 0);
+      reassigned->Invalidate();
+    }
+  }
+  {
+    // Room for one point (one 1 MiB arena). Slot 1 is busy with a's retry
+    // when b's prompt end needs room: b's is refused, a's stays.
+    auto runner = std::make_shared<Runner>();
+    runner->snapshot_arena_bytes = 1 << 20;
+    runner->held_bytes = (3 << 20) / 2;
+    ComponentTextCache cache(runner, 2, {});
+    HoldPromptEnd(cache, *runner, a);
+    const auto one = cache.HeldPromptEndBytes();
+    assert(one > 0);
+    auto busy = cache.Acquire(a, {}, {}, true, kStable, true);
+    assert(busy->cached_tokens() == a.size());
+    HoldPromptEnd(cache, *runner, b);
+    assert(cache.HeldPromptEndBytes() == one);
+    (void)busy->Commit({}, {}, a);
+    auto again = cache.Acquire(a, {}, {}, true, kStable, true);
+    assert(again->cached_tokens() == a.size());
+    again->Invalidate();
+    auto cold = cache.Acquire(b, {}, {}, true, kStable, true);
+    assert(cold->cached_tokens() == 0);
+    cold->Invalidate();
+  }
+}
+void QueuedPromptEndServesARegenerate() {
+  // With a disk cache and device-retained rows, the complete prompt's disk
+  // write reads the slot's held prompt end. While that write is queued, a
+  // regenerate (the same prompt after a longer answer, which the recurrent
+  // frontier cannot rewind to) restores it from host memory; once the write
+  // publishes the point goes, its retained rows return, and the next
+  // regenerate restores from disk.
+  struct Gate {
+    std::atomic<bool> first{false};
+    std::binary_semaphore entered{0}, release{0};
+  };
+  struct GatedRunner final : Runner {
+    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger);
+      resources->copy_observed_rows =
+          [gate = gate, copy = resources->copy_observed_rows](
+              auto source, auto destination, cache::Stream& stream) {
+            if (!gate->first.exchange(true)) {
+              gate->entered.release();
+              gate->release.acquire();
+            }
+            return copy(source, destination, stream);
+          };
+      return resources;
+    }
+  };
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  const TemporaryDirectory temp("gufo-component-queued-prompt-end");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<GatedRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  auto& gate = *runner->gate;
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  constexpr std::size_t kStable = 184;
+  {
+    TextRunnerPool pool(runner, 1, disk);
+    const auto acquire = [&] {
+      return pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true,
+                          kStable);
+    };
+    auto first = acquire();
+    Prefill(first);
+    const auto token = Generate(first);
+    for (int i = 0; i < 4; ++i)
+      (void)Generate(first);
+    (void)first.Commit();
+    assert(gate.entered.try_acquire_for(std::chrono::seconds(5)));
+    assert(pool.HostWritesPending());
+    {
+      auto regenerate = acquire();
+      assert(regenerate.cached_prompt_tokens() == prompt.size());
+      assert(!regenerate.cache_disk_hit());
+      assert(Generate(regenerate) == token);
+      gate.release.release();
+      (void)regenerate.Commit();
+    }
+    assert(WaitWritten(pool));
+    assert(WaitCached(pool, prompt, prompt.size()));
+    auto restored = acquire();
+    assert(restored.cached_prompt_tokens() == prompt.size());
+    assert(restored.cache_disk_hit());
+    assert(Generate(restored) == token);
+    restored.Invalidate();
+    assert(runner->adapter->RetainedChunks() == 0);
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  // The prompt end's job keeps the ordinary capture's queue rules (not kept
+  // under pressure, as a rewind point's job is).
+  const auto log = output.str();
+  assert(log.find("event=held_captured") != std::string::npos);
+  assert(log.find("event=rewind_persisted reason=prompt_end") !=
+             std::string::npos &&
+         log.find("reason=prompt_end tokens=192") != std::string::npos);
+  const auto at = log.find("event=rewind_persisted reason=prompt_end");
+  assert(log.find("kept=false", at) < log.find('\n', at));
+}
+void IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot() {
+  // Two identical prompts arrive together after the first preparation (the
+  // multi-ar shape): one continues the slot holding the prompt end, the
+  // other restores that held prompt end (host pieces) into the second slot
+  // at once, while its disk write is still queued, instead of waiting for
+  // the write (an exact retry would). Both then start decoding in the same
+  // step and decode the same tokens.
+  struct Gate {
+    std::atomic<bool> first{false};
+    std::binary_semaphore entered{0}, release{0};
+  };
+  struct GatedRunner final : Runner {
+    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger);
+      resources->copy_observed_rows =
+          [gate = gate, copy = resources->copy_observed_rows](
+              auto source, auto destination, cache::Stream& stream) {
+            if (!gate->first.exchange(true)) {
+              gate->entered.release();
+              gate->release.acquire();
+            }
+            return copy(source, destination, stream);
+          };
+      return resources;
+    }
+  };
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  const TemporaryDirectory temp("gufo-component-held-elsewhere");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<GatedRunner>();
+  // A retaining component (a shared KV pool, as c03's) whose rows the
+  // adapter does not keep here: the held prompt end is all host pieces.
+  // An adapter that retains nothing (UD-Q4) holds no prompt end on a disk.
+  runner->retain_rows = true;
+  runner->retained_row_first = 1 << 20;
+  auto& gate = *runner->gate;
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  constexpr std::size_t kStable = 184;
+  bool held = false;
+  {
+    TextRunnerPool pool(runner, 2, disk);
+    const auto acquire = [&] {
+      return pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true,
+                          kStable);
+    };
+    auto first = acquire();
+    Prefill(first);
+    const auto token = first.SelectNext().token;
+    (void)first.Commit();
+    // The stable boundary's write lends slot rows and blocks the single
+    // writer at the gate, so the prompt end's (host) write stays queued.
+    assert(gate.entered.try_acquire_for(std::chrono::seconds(5)));
+    {
+      auto peer = acquire();
+      assert(peer.cached_prompt_tokens() == prompt.size());
+      const auto log = output.str();
+      const auto at = log.find("event=held_captured");
+      held = at != std::string::npos &&
+             log.substr(at, log.find('\n', at) - at).find("device_bytes=0 ") !=
+                 std::string::npos;
+      if (held) {
+        // Nothing to wait for: the busy slot's held prompt end serves it.
+        const auto pending = pool.PendingPublication(prompt, nullptr);
+        assert(!pending || !pending->WorthWaiting());
+        auto second = acquire();
+        assert(second.cached_prompt_tokens() == prompt.size());
+        assert(!second.cache_disk_hit());
+        assert(Generate(second) == token);
+        assert(Generate(peer) == token);
+        (void)second.Commit();
+      }
+      gate.release.release();
+      (void)peer.Commit();
+    }
+    assert(WaitWritten(pool));
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  assert(held);
+  const auto log = output.str();
+  assert(log.find("event=rewind_restored slot=2 point=held tokens=192") !=
+         std::string::npos);
+}
+void EndedPromptEndWriteReturnsItsPoint() {
+  // A held prompt end on the disk is kept only while its write is queued:
+  // when that write fails (or is superseded), the point goes at once, while
+  // the conversation's live frontier stays, so it holds no rewind arenas or
+  // retained rows for the rest of the session.
+  struct FailingRunner final : Runner {
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger);
+      resources->copy_observed_rows = [](auto, auto,
+                                         cache::Stream&) -> cache::Completion {
+        throw std::runtime_error("injected publication failure");
+      };
+      return resources;
+    }
+  };
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  const TemporaryDirectory temp("gufo-component-ended-prompt-end");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<FailingRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  {
+    TextRunnerPool pool(runner, 1, disk);
+    auto first =
+        pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184);
+    Prefill(first);
+    for (int i = 0; i < 5; ++i)
+      (void)Generate(first);
+    (void)first.Commit();
+    assert(WaitWritten(pool));
+    assert(runner->adapter->RetainedChunks() == 0);
+    auto regenerate =
+        pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184);
+    assert(regenerate.cached_prompt_tokens() == 0);
+    regenerate.Invalidate();
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  const auto log = output.str();
+  assert(log.find("event=held_captured") != std::string::npos);
+  assert(log.find("event=persistence_incomplete") != std::string::npos);
+}
+void StableBoundaryRewindServesADivergentTail() {
+  // Without a disk, a chat turn keeps its stable boundary as its rewind
+  // point (StableRewind), in place of the held prompt end. Its next turn
+  // (an extension, served from the live frontier) keeps its own, and the
+  // superseded one stays as the slot's held point (KeepSuperseded). A
+  // later prompt that agrees with the first turn only through its stable
+  // boundary (another assistant framing) then restores it and prefills only
+  // its own tail; so does an unchanged retry of the first turn. Its rows are
+  // copied when its request commits (off the first token's path). Run with
+  // the default held room, and with one whose quarter is below a point's
+  // arenas (a kept point is not capped per point: it was admitted whole to
+  // the rewind room).
+  for (const std::size_t held : {kHeldCaptureBytes, std::size_t{1} << 20}) {
+    constexpr std::size_t kStable = 184;
+    std::vector<TextRunnerToken> first_prompt(192);
+    std::iota(first_prompt.begin(), first_prompt.end(), 10);
+    std::vector<TextRunnerToken> divergent(first_prompt.begin(),
+                                           first_prompt.begin() + kStable);
+    for (TextRunnerToken t = 0; t < 100; ++t)
+      divergent.push_back(70000 + t);
+    const auto cold_token = [&](const std::vector<TextRunnerToken>& prompt) {
+      TextRunnerPool pool(std::make_shared<Runner>(), 1);
+      auto request =
+          pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, false);
+      Prefill(request);
+      const auto token = Generate(request);
+      request.Invalidate();
+      return token;
+    };
+    std::ostringstream output;
+    auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+    const auto previous_level = Logger::Level();
+    Logger::SetLevel(LogLevel::kInfo);
+    std::size_t retry_cached = 0, divergent_cached = 0, extension_cached = 0;
+    TextRunnerToken retry_token{}, divergent_token{}, first_token{};
+    {
+      auto runner = std::make_shared<Runner>();
+      runner->held_bytes = held;
+      TextRunnerPool pool(runner, 1);
+      auto first = pool.Acquire(first_prompt, sampling::SamplingConfig{}, {},
+                                {}, true, kStable);
+      Prefill(first);
+      first_token = Generate(first);
+      (void)first.Commit();
+      // An unchanged retry rewinds to the stable boundary.
+      auto retry = pool.Acquire(first_prompt, sampling::SamplingConfig{}, {},
+                                {}, true, kStable);
+      retry_cached = retry.cached_prompt_tokens();
+      Prefill(retry);
+      retry_token = Generate(retry);
+      (void)retry.Commit();
+      // The next turn extends the first, from its live frontier, by more than
+      // kNearbyStableTokens (its own stable boundary is captured).
+      auto extension = first_prompt;
+      extension.push_back(retry_token);
+      for (TextRunnerToken t = 0; t < 100; ++t)
+        extension.push_back(60000 + t);
+      auto next = pool.Acquire(extension, sampling::SamplingConfig{}, {}, {},
+                               true, extension.size() - 8);
+      extension_cached = next.cached_prompt_tokens();
+      Prefill(next);
+      (void)Generate(next);
+      (void)next.Commit();
+      auto edit = pool.Acquire(divergent, sampling::SamplingConfig{}, {}, {},
+                               true, divergent.size() - 8);
+      divergent_cached = edit.cached_prompt_tokens();
+      Prefill(edit);
+      divergent_token = Generate(edit);
+      (void)edit.Commit();
+    }
+    std::clog.rdbuf(previous_sink);
+    Logger::SetLevel(previous_level);
+    const auto log = output.str();
+    assert(retry_cached == kStable);
+    assert(retry_token == first_token &&
+           first_token == cold_token(first_prompt));
+    assert(extension_cached == first_prompt.size() + 1);
+    assert(divergent_cached == kStable);
+    assert(divergent_token == cold_token(divergent));
+    assert(log.find("event=rewind_captured slot=1 tokens=184 ") !=
+           std::string::npos);
+    assert(log.find("event=rewind_captured slot=1 tokens=" +
+                    std::to_string(first_prompt.size() + 1 + 100 - 8) + " ") !=
+           std::string::npos);
+    assert(log.find("event=rewind_kept_held tokens=184 ") != std::string::npos);
+    // The divergent prompt restores the kept point in place.
+    assert(log.find("event=rewind_restored slot=1 point=held tokens=184 ") !=
+           std::string::npos);
+    assert(log.find("event=rewind_rows_copied tokens=184 ") !=
+           std::string::npos);
+    // One capture per turn: no held prompt end beside the rewind point.
+    assert(log.find("event=held_captured") == std::string::npos);
+  }
+}
+void StableBoundaryRewindNeedsNoDiskOnly() {
+  // With a disk the stable boundary goes to disk as before: no rewind point
+  // is kept for it (StableRewind applies only without one).
+  const TemporaryDirectory temp("gufo-component-stable-rewind-disk");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  {
+    TextRunnerPool pool(std::make_shared<Runner>(), 1, disk);
+    auto first =
+        pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184);
+    Prefill(first);
+    (void)Generate(first);
+    (void)first.Commit();
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  assert(output.str().find("event=rewind_captured") == std::string::npos);
+}
+void QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns() {
+  // A request whose prompt a busy slot's queued disk write holds restores
+  // that write's captured bytes into a cold slot, while the writer is held
+  // inside its first read and the source slot runs on past the boundary:
+  // the restored state is the captured one, never the source's newer state.
+  struct Gate {
+    std::atomic<bool> entered{false};
+    std::binary_semaphore reading{0}, release{0};
+  };
+  struct HeldRunner final : Runner {
+    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger);
+      resources->copy_observed_rows =
+          [gate = gate, copy = resources->copy_observed_rows](
+              auto source, auto destination, cache::Stream& stream) {
+            if (!gate->entered.exchange(true)) {
+              gate->reading.release();
+              gate->release.acquire();
+            }
+            return copy(source, destination, stream);
+          };
+      return resources;
+    }
+  };
+  const TemporaryDirectory temp("gufo-component-queued-restore");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 1};
+  std::vector<TextRunnerToken> prompt(150);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto runner = std::make_shared<HeldRunner>();
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  {
+    ComponentTextCache cache(runner, 2, disk);
+    auto source = cache.Acquire(prompt, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(source->state());
+    runner->adapter->Append(state.slot, prompt, prompt);
+    const auto hash = runner->adapter->RecurrentHash(state.slot);
+    assert(source->TryReserveSnapshot(source->CaptureBytes(), prompt.size(),
+                                      false, SnapshotPurpose::kContinuation,
+                                      prompt));
+    (void)source->PublishSnapshot(prompt, source->Capture(), false);
+    assert(runner->gate->reading.try_acquire_for(std::chrono::seconds(5)));
+    // The source runs on: its state is no longer the captured one.
+    const std::vector<TextRunnerToken> more{7, 8, 9};
+    runner->adapter->Append(state.slot, more, more);
+    assert(runner->adapter->RecurrentHash(state.slot) != hash);
+    auto longer = prompt;
+    longer.insert(longer.end(), {40000, 40001});
+    assert(!cache.PendingPublication(longer, {}));
+    auto peer = cache.Acquire(longer, {}, {}, true, 0, true);
+    assert(peer->cached_tokens() == prompt.size());
+    assert(!peer->restored_from_disk());
+    auto& peer_state = dynamic_cast<State&>(peer->state());
+    assert(&peer_state.slot != &state.slot);
+    assert(runner->adapter->RecurrentHash(peer_state.slot) == hash);
+    peer->Invalidate();
+    runner->gate->release.release();
+    source->Invalidate();
+    assert(WaitWritten(cache));
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  assert(output.str().find("point=queued tokens=150 ") != std::string::npos);
+}
+void FirstCaptureReusesWarmedArenas() {
+  // The cache pools a short prompt's capture arenas at startup
+  // (warm_snapshot_arenas): the first held prompt end after load allocates
+  // none. Without the warm-up it allocates them.
+  std::vector<TextRunnerToken> prompt(3);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  for (const bool warm : {true, false}) {
+    auto runner = std::make_shared<Runner>();
+    runner->warm_arenas = warm;
+    ComponentTextCache cache(runner, 1, {});
+    const auto before = runner->staging_live->load();
+    HoldPromptEnd(cache, *runner, prompt);
+    const auto after = runner->staging_live->load();
+    assert(warm ? after == before : after > before);
+    // The held prompt end serves a retry.
+    auto retry = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(retry->cached_tokens() == prompt.size());
+    retry->Invalidate();
+  }
+}
+void IdenticalPeerRestoresABusySlotsStableRewind() {
+  // Without a disk, a conversation's stable boundary is its slot's rewind
+  // point instead of a held prompt end. An identical request admitted while
+  // that slot is busy (continuing the same prompt) restores the point into
+  // another slot and prefills only the framing after it.
+  constexpr std::size_t kStable = 184;
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto runner = std::make_shared<Runner>();
+  TextRunnerPool pool(runner, 2);
+  const auto acquire = [&] {
+    return pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true,
+                        kStable);
+  };
+  auto first = acquire();
+  Prefill(first);
+  const auto token = Generate(first);
+  (void)first.Commit();
+  auto busy = acquire();
+  assert(busy.cached_prompt_tokens() == kStable);
+  auto peer = acquire();
+  assert(peer.cached_prompt_tokens() == kStable);
+  assert(!peer.cache_disk_hit());
+  Prefill(peer);
+  assert(Generate(peer) == token);
+  Prefill(busy);
+  assert(Generate(busy) == token);
+  peer.Invalidate();
+  busy.Invalidate();
+}
+void IdleStableRewindIsReleasedWithoutADisk() {
+  // Without a disk, an idle slot's stable-boundary rewind point returns its
+  // arenas after the snapshot idle period, as a held prompt end does; a
+  // conversation that rewrites its replies (drops_reply) keeps it.
+  constexpr std::size_t kStable = 184;
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  std::vector<TextRunnerToken> divergent(prompt.begin(),
+                                         prompt.begin() + kStable);
+  for (TextRunnerToken t = 0; t < 20; ++t)
+    divergent.push_back(70000 + t);
+  for (const bool rewrites : {false, true}) {
+    auto runner = std::make_shared<Runner>();
+    runner->snapshot_idle = std::chrono::milliseconds(0);
+    TextRunnerPool pool(runner, 1);
+    const auto turn = [&] {
+      auto request = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {},
+                                  true, kStable);
+      const auto cached = request.cached_prompt_tokens();
+      Prefill(request);
+      for (int i = 0; i < 5; ++i)
+        (void)Generate(request);
+      (void)request.Commit();
+      return cached;
+    };
+    assert(turn() == 0);
+    // A regenerate: served from the point, the slot is marked.
+    if (rewrites)
+      assert(turn() == kStable);
+    (void)pool.ReleaseIdleRewinds(std::chrono::milliseconds(0));
+    auto edit = pool.Acquire(divergent, sampling::SamplingConfig{}, {}, {},
+                             true, divergent.size() - 8);
+    assert(edit.cached_prompt_tokens() == (rewrites ? kStable : 0));
+    edit.Invalidate();
+  }
+}
+void RetiredLentRowsFallBackFromAQueuedRestore() {
+  // A queued write chosen for a restore whose lent rows are retired before
+  // they are read (the cold reset of their own slot, without room for their
+  // host copies) is refused: the request prefills cold, uncorrupted.
+  const TemporaryDirectory temp("gufo-component-queued-retired");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 1};
+  auto refuse = std::make_shared<std::atomic<bool>>(false);
+  auto runner = std::make_shared<Runner>();
+  // The writer never starts: its job stays queued.
+  runner->defer_idle = true;
+  runner->snapshot_room = [refuse](std::size_t) { return !refuse->load(); };
+  std::vector<TextRunnerToken> prompt(150);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  std::size_t cached = 1;
+  {
+    ComponentTextCache cache(runner, 1, disk);
+    {
+      auto source = cache.Acquire(prompt, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(source->state());
+      runner->adapter->Append(state.slot, prompt, prompt);
+      assert(source->TryReserveSnapshot(source->CaptureBytes(), prompt.size(),
+                                        false, SnapshotPurpose::kContinuation,
+                                        prompt));
+      (void)source->PublishSnapshot(prompt, source->Capture(), false);
+      auto live = prompt;
+      live.push_back(7);
+      runner->adapter->Append(state.slot, std::span(live).last(1),
+                              std::span(live).last(1));
+      (void)source->Commit(prompt, {}, live);
+    }
+    refuse->store(true);
+    auto other = prompt;
+    other.insert(other.end(), {40000, 40001});
+    auto peer = cache.Acquire(other, {}, {}, true, 0, true);
+    cached = peer->cached_tokens();
+    peer->Invalidate();
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  const auto log = output.str();
+  assert(cached == 0);
+  assert(log.find("event=queued_restore_refused") != std::string::npos);
+}
+// Runs `body` with cache logs captured; returns them.
+std::string CaptureCacheLog(const std::function<void()>& body) {
+  std::ostringstream output;
+  auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  try {
+    body();
+  } catch (...) {
+    std::clog.rdbuf(previous_sink);
+    Logger::SetLevel(previous_level);
+    throw;
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  return output.str();
+}
+void DeferredRewindRowsEdgeCases() {
+  // Without a disk, a stable-boundary rewind point copies its completed rows
+  // when its request commits (CompleteRewindRows).
+  constexpr std::size_t kStable = 184;
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  std::vector<TextRunnerToken> divergent(prompt.begin(),
+                                         prompt.begin() + kStable);
+  for (TextRunnerToken t = 0; t < 100; ++t)
+    divergent.push_back(70000 + t);
+  const auto acquire = [](TextRunnerPool& pool,
+                          const std::vector<TextRunnerToken>& tokens,
+                          std::size_t stable) {
+    return pool.Acquire(tokens, sampling::SamplingConfig{}, {}, {}, true,
+                        stable);
+  };
+  const auto edit_cached = [&](TextRunnerPool& pool) {
+    auto edit = acquire(pool, divergent, divergent.size() - 8);
+    const auto cached = edit.cached_prompt_tokens();
+    edit.Invalidate();
+    return cached;
+  };
+  {
+    // A request that ends uncommitted (Invalidate) with rows still to copy
+    // copies none and keeps no point.
+    std::size_t cached = 1;
+    const auto log = CaptureCacheLog([&] {
+      TextRunnerPool pool(std::make_shared<Runner>(), 1);
+      auto first = acquire(pool, prompt, kStable);
+      Prefill(first);
+      (void)Generate(first);
+      first.Invalidate();
+      cached = edit_cached(pool);
+    });
+    assert(log.find("event=rewind_captured slot=1 tokens=184 ") !=
+           std::string::npos);
+    assert(log.find("event=rewind_rows_copied") == std::string::npos);
+    assert(cached == 0);
+  }
+  {
+    // Rewind room for the boundary's private state and tail (one 64 KiB
+    // arena) but not for its rows: the rows are admitted at the boundary
+    // (CaptureRewind reserves them), so the point is refused there, before
+    // any copy. Its held prompt end (captured instead) then serves the
+    // unchanged second turn whole.
+    std::size_t cached = 1;
+    const auto log = CaptureCacheLog([&] {
+      auto runner = std::make_shared<Runner>();
+      runner->snapshot_bytes = std::size_t{384} << 10;
+      TextRunnerPool pool(runner, 1);
+      for (int turn = 0; turn < 2; ++turn) {
+        auto first = acquire(pool, prompt, kStable);
+        Prefill(first);
+        (void)Generate(first);
+        (void)first.Commit();
+      }
+      cached = edit_cached(pool);
+    });
+    std::size_t refused = 0, captured = 0;
+    for (auto at = log.find("event=rewind_refused reason=arena_budget "
+                            "tokens=184 ");
+         at != std::string::npos;
+         at = log.find("event=rewind_refused reason=arena_budget tokens=184 ",
+                       at + 1))
+      ++refused;
+    for (auto at = log.find("event=rewind_captured slot=1 tokens=184 ");
+         at != std::string::npos;
+         at = log.find("event=rewind_captured slot=1 tokens=184 ", at + 1))
+      ++captured;
+    assert(captured == 0 && refused == 1);
+    assert(log.find("event=held_captured slot=1 tokens=192 ") !=
+           std::string::npos);
+    assert(cached == 0);
+  }
+  {
+    // A rewind room that holds the point copied whole (six 64 KiB arenas
+    // for its 93 page-aligned pieces) but not its two copies' arenas apart
+    // (one for the boundary's private state, six for its rows): the rows'
+    // copy at commit is admitted, as the boundary's single copy was (MTP
+    // budgets sit this close).
+    std::size_t cached = 0;
+    const auto log = CaptureCacheLog([&] {
+      auto runner = std::make_shared<Runner>();
+      runner->snapshot_bytes = std::size_t{4} * 6 * (64 << 10);
+      TextRunnerPool pool(runner, 1);
+      auto first = acquire(pool, prompt, kStable);
+      Prefill(first);
+      (void)Generate(first);
+      (void)first.Commit();
+      cached = edit_cached(pool);
+    });
+    assert(log.find("event=rewind_rows_copied tokens=184 ") !=
+           std::string::npos);
+    assert(log.find("event=rewind_refused") == std::string::npos);
+    assert(cached == kStable);
+  }
+  {
+    // The next turn keeps a rewind point far enough before its prompt end to
+    // capture a held prompt end too: the first turn's kept point
+    // (Entry::previous) survives it.
+    std::size_t cached = 0;
+    const auto log = CaptureCacheLog([&] {
+      TextRunnerPool pool(std::make_shared<Runner>(), 1);
+      auto first = acquire(pool, prompt, kStable);
+      Prefill(first);
+      const auto token = Generate(first);
+      (void)first.Commit();
+      auto extension = prompt;
+      extension.push_back(token);
+      for (TextRunnerToken t = 0; t < 200; ++t)
+        extension.push_back(60000 + t);
+      auto next = acquire(pool, extension, extension.size() - 100);
+      Prefill(next);
+      (void)Generate(next);
+      (void)next.Commit();
+      cached = edit_cached(pool);
+    });
+    assert(log.find("event=rewind_kept_held tokens=184 ") != std::string::npos);
+    assert(log.find("event=held_captured") != std::string::npos);
+    assert(cached == kStable);
+  }
+}
 int main(int argc, char** argv) {
   // Optional arguments select tests by name prefix.
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
@@ -4184,6 +5223,9 @@ int main(int argc, char** argv) {
       CASE(IdleWriteBackResumesFromLastTurn()),
       CASE(UnalignedLiveFrontierCopiesRestore()),
       CASE(RefusedCaptureIsKnownBeforePrefill()),
+      CASE(ColdNonReusingPassIgnoresDisk()),
+      CASE(ColdSystemPrefixWithinSlackIsNotShared()),
+      CASE(ExactRetryWaitsForItsPromptEnd()),
       CASE(WriteBackReusesPersistedChunks()),
       CASE(PagedRowsAdmitWaitAndReclaim()),
       CASE(PublishedCheckpointKeepsDiskStep()),
@@ -4208,7 +5250,15 @@ int main(int argc, char** argv) {
       CASE(DiskDirectoryHasOneOwner()),
       CASE(NearTailDiskBranchSurvivesRestart()),
       CASE(UnbackedDeepRowsSurviveDiskRestart()),
-      CASE(ShortReplayWaitsForPublication()),
+      CASE(ShortReplayRestoresTheQueuedWrite()),
+      CASE(StableBoundaryRewindServesADivergentTail()),
+      CASE(StableBoundaryRewindNeedsNoDiskOnly()),
+      CASE(QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns()),
+      CASE(FirstCaptureReusesWarmedArenas()),
+      CASE(IdenticalPeerRestoresABusySlotsStableRewind()),
+      CASE(IdleStableRewindIsReleasedWithoutADisk()),
+      CASE(RetiredLentRowsFallBackFromAQueuedRestore()),
+      CASE(DeferredRewindRowsEdgeCases()),
       CASE(HeldReassignmentWritesOnTheWriter()),
       CASE(ReassignmentSnapshotReleasesTheSlotBeforeTheWrite()),
       CASE(SnapshotHostsRowsQueuedJobsObserve()),
@@ -4238,6 +5288,13 @@ int main(int argc, char** argv) {
       CASE(QueuedWriteKeepsTheOlderPointsArenasCharged()),
       CASE(VerbatimReplayKeepsNoRewindPoint()),
       CASE(ReassignedRewindPointReachesDisk()),
+      CASE(PendingStableBoundaryLetsARetryContinueTheLiveFrontier()),
+      CASE(HeldPromptEndServesAnImmediateRetry()),
+      CASE(HeldPromptEndsAreBoundedAndEvicted()),
+      CASE(HeldPromptEndMemoryReturns()),
+      CASE(QueuedPromptEndServesARegenerate()),
+      CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),
+      CASE(EndedPromptEndWriteReturnsItsPoint()),
   };
   for (const auto& [name, test] : tests) {
     if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](const char* arg) {

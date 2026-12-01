@@ -84,6 +84,53 @@ void Compare(std::span<const float> actual, std::span<const float> expected,
 }
 }  // namespace
 
+namespace gufo::models::qwen38_flash_next::rocm {
+// Reads the predictor K/V rows and raw indexer ring of a session, so a
+// replay mismatch names the state that differs.
+struct ExecutorTestAccess {
+  struct MtpRows {
+    std::vector<std::uint16_t> k, v;
+    std::vector<float> index;
+  };
+  static MtpRows Read(const Session& session, const Config& c) {
+    const auto& m = session.mtp_;
+    MtpRows rows;
+    const auto copy = [](auto& out, const void* device, std::size_t count) {
+      out.resize(count);
+      ::Hip(hipMemcpy(out.data(), device, count * sizeof(out[0]),
+                      hipMemcpyDeviceToHost));
+    };
+    copy(rows.k, m.k_cache, std::size_t{m.position} * c.AttentionKvDim());
+    copy(rows.v, m.v_cache, std::size_t{m.position} * c.AttentionKvDim());
+    copy(rows.index, m.index_k,
+         std::size_t{session.index_capacity_} * c.indexer_head_dim);
+    return rows;
+  }
+};
+}  // namespace gufo::models::qwen38_flash_next::rocm
+
+namespace {
+// Prints whether each predictor state equals the reference, and the first
+// differing row.
+template<typename T>
+void ReportRows(const std::vector<T>& actual, const std::vector<T>& expected,
+                std::size_t width, const char* name) {
+  if (actual.size() != expected.size()) {
+    std::printf("  replay %s size %zu != %zu\n", name, actual.size(),
+                expected.size());
+    return;
+  }
+  std::size_t differ = 0, first = actual.size();
+  for (std::size_t i = 0; i < actual.size(); ++i)
+    if (std::memcmp(&actual[i], &expected[i], sizeof(T)) != 0) {
+      ++differ;
+      first = std::min(first, i);
+    }
+  std::printf("  replay %s differing=%zu of %zu first_row=%zu\n", name, differ,
+              actual.size(), differ ? first / width : 0);
+}
+}  // namespace
+
 void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               const q::ModelWeights& weights, const q::MtpWeights& mtp,
               const gufo::tokenization::QwenTokenizer& tokenizer,
@@ -342,6 +389,8 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
   std::array<std::int32_t, replay_rows + 1> replay_tokens;
   std::iota(replay_tokens.begin(), replay_tokens.end(), 42);
   q::MtpCandidateLogits replay_reference;
+  using Access = q::rocm::ExecutorTestAccess;
+  Access::MtpRows reference_rows;
   for (const bool kv_only : {false, true}) {
     for (const auto chunk : {1U, 8U, 9U, 32U, 33U}) {
       auto replay_session =
@@ -370,6 +419,9 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
         Require(!exec.MtpForwardBatch(std::span(&body, 1), &error),
                 "batched proposal accepted an omitted predictor residual");
       }
+      const auto rows = Access::Read(*replay_session, c);
+      if (!kv_only && chunk == 1)
+        reference_rows = rows;
       q::MtpCandidateLogits actual;
       Require(exec.MtpForward(*replay_session, std::span(replay_tokens).last(1),
                               0, {.candidates = &actual}, &error,
@@ -377,7 +429,16 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               error);
       if (!kv_only && chunk == 1)
         replay_reference = actual;
-      else
+      else if (actual.ids != replay_reference.ids ||
+               actual.logits != replay_reference.logits) {
+        std::printf("MTP cache replay chunk=%u kv_only=%d differs\n", chunk,
+                    kv_only);
+        ReportRows(rows.k, reference_rows.k, c.AttentionKvDim(), "K");
+        ReportRows(rows.v, reference_rows.v, c.AttentionKvDim(), "V");
+        ReportRows(rows.index, reference_rows.index, c.indexer_head_dim,
+                   "indexer ring");
+      }
+      if (kv_only || chunk != 1)
         Require(actual.ids == replay_reference.ids &&
                     actual.logits == replay_reference.logits,
                 "prefill segmentation changed MTP candidate probabilities");

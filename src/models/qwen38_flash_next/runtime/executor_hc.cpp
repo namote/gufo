@@ -11,11 +11,59 @@ void Executor::ApplyPendingResidual() const {
                     config().hidden_size, stream_);
 }
 
+bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
+  // GGUF Q8_0 projections of the model geometry only: EXL3 mixers keep the
+  // separate kernels, whose epilogue also rotates the next projections'
+  // input slabs, and a mixer in another format keeps them too.
+  const Config& c = config();
+  // One counter block per executor, used in stream order on stream_.
+  return hc_fused_state_ != nullptr && stream_ != side_stream_ &&
+         model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
+         n_tokens >= 1 && n_tokens <= kVecBatch && c.hc_count == 4 &&
+         c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+         UnpaddedQ8(c.HcDim()) && UnpaddedQ8(c.hidden_size) &&
+         m.down.exl3 == nullptr && m.down.type == GgmlType::kQ8_0 &&
+         m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
+         m.up.exl3 == nullptr && m.up.type == GgmlType::kQ8_0 &&
+         m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
+}
+
+void Executor::PendingMoeEpilogue(std::uint32_t n_tokens) const {
+  const Config& c = config();
+  MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
+              c.num_experts + 1, s_.block_out, n_tokens, c.num_experts_used,
+              c.hidden_size, stream_);
+}
+
+void Executor::FlushPendingCombine() const {
+  const PendingCombine p = std::exchange(pending_combine_, {});
+  if (p.mixer == nullptr)
+    return;
+  const Config& c = config();
+  if (p.moe)
+    PendingMoeEpilogue(p.n);
+  HcCombineQ8_1(p.res, p.block_out, p.inject, p.inject_parts, p.gamma, p.xn,
+                p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_);
+}
+
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, bool defer_res,
-                       AbliterationSite ablation) const {
+                       AbliterationSite ablation,
+                       const DeviceMixer* next) const {
   const Config& c = config();
+  FlushPendingCombine();  // only a combine without its mixer leaves one
   inject_fused_ = nullptr;
+  // A GGUF decode combine whose next mixer runs immediately after joins that
+  // mixer's single launch, with the MoE epilogue Moe left to it (both read
+  // and write exactly what the separate kernels below would).
+  const bool moe_vec = std::exchange(moe_vec_pending_, false);
+  const bool fuse_next =
+      next != nullptr && gamma != nullptr && !ablation.on() &&
+      FusedMixer(*next, n_tokens) && exl3_moe_pending_.layer == nullptr &&
+      exl3_res_pending_.res == nullptr && !moe_pending_ && !res_deferred_ &&
+      (!moe_vec || c.num_experts_used <= kFusedMoeEpilogueSlots);
+  if (moe_vec && !fuse_next)
+    PendingMoeEpilogue(n_tokens);
   xn_deferred_ = {};  // s_.xn is rewritten (or left stale) below
   xn_q8t_norm_ = {};
   // An EXL3 prefill MoE output left to this combine: the four-lane kernel
@@ -118,6 +166,13 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
       inject_fused_ = fused_inject;
     return;
   }
+  if (fuse_next) {
+    pending_combine_ = {next,      res,           gamma, s_.block_out,
+                        s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
+                        n_tokens,  moe_vec};
+    xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
+    return;
+  }
   // A decode batch's next mixer quantizes xn for its down projection: the
   // combine writes those rows as well.
   // (Not for EXL3 prefill: every prefill chunk, tails included, must take
@@ -180,6 +235,66 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   }
 }
 
+bool Executor::FusedHcMix(const DeviceMixer& m, const PendingCombine& p,
+                          float* mixed, float* inject, std::uint32_t n_tokens,
+                          std::string* error_msg, bool* handled) const {
+  *handled = false;
+  const Config& c = config();
+  const bool fused_inject =
+      inject != nullptr && !m.inject.empty() && m.inject.type == GgmlType::kF32;
+  // The combine, both projections, SiLU and the epilogue in one launch, with
+  // the outputs and producer-written Q8_1 rows of the separate kernels.
+  HcFusedMix mix{
+      m.down.data,
+      m.up.data,
+      p.res,
+      p.block_out,
+      p.inject,
+      p.inject_parts,
+      p.gamma,
+      p.xn,
+      p.xn_q8,
+      s_.lo,
+      s_.lo_q8_1,
+      static_cast<std::uint32_t>(
+          qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 * 32),
+      fused_inject ? m.inject.f32() : nullptr,
+      mixed,
+      s_.mixed_q8_1,
+      fused_inject ? inject : nullptr,
+      c.hidden_size,
+      c.hc_count,
+      c.hc_low_rank,
+      c.rms_eps,
+      1.0F / static_cast<float>(c.hc_count)};
+  if (mix_next_ != nullptr && !mix_next_->empty() &&
+      reinterpret_cast<std::uintptr_t>(mix_next_->data) % 16 == 0) {
+    mix.next = mix_next_->data;
+    mix.next_bytes = std::min(kMixNextBytes, WeightBytes(*mix_next_)) / 16 * 16;
+  }
+  if (p.moe) {
+    mix.moe_out = s_.down_e;
+    mix.moe_weights = s_.weights;
+    mix.moe_shared = s_.shexp_out;
+    mix.moe_gate = s_.router + c.num_experts;
+    mix.moe_gate_stride = c.num_experts + 1;
+    mix.moe_k = c.num_experts_used;
+    mix.moe_block_out = p.block_out;
+  }
+  // A rejected launch ran nothing: the caller takes the separate kernels.
+  if (!HcMixQ8Fused(hc_fused_state_, mix, n_tokens, stream_))
+    return false;
+  *handled = true;
+  inject_fused_ = nullptr;
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
+  mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+  inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+  // A quantized inject projection (the draft block's) reads the F32 norm.
+  return inject == nullptr || m.inject.empty() || fused_inject ||
+         Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+}
+
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      float* mixed, float* inject, std::uint32_t n_tokens,
                      std::string* error_msg, bool half_only, bool no_f32,
@@ -187,6 +302,22 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   const Config& c = config();
   mixed_q8_ready_ = {};  // `mixed` is rewritten below
   exl3_rotated_ = {};
+  if (pending_combine_.mixer != nullptr) {
+    const PendingCombine p = pending_combine_;
+    if (normed && p.mixer == &m && p.res == res && p.n == n_tokens &&
+        !half_only && !no_f32) {
+      pending_combine_ = {};
+      bool handled = false;
+      const bool ok =
+          FusedHcMix(m, p, mixed, inject, n_tokens, error_msg, &handled);
+      if (handled)
+        return ok;
+      pending_combine_ = p;  // rejected: the separate kernels below
+    }
+    // Another mixer follows after all, or the fused launch was rejected: run
+    // the combine (and MoE epilogue) Combine left, then this mixer's kernels.
+    FlushPendingCombine();
+  }
   // Without `normed` this mixer's grouped norm of res is computed here (F32);
   // otherwise the previous combine produced it, as F16 plus tiled Q8 on the
   // wide route or as F32 in s_.xn (with its Q8_1 rows on a decode batch).
@@ -380,6 +511,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         q8t_src_ = mixed;
         q8t_rows_ = n_tokens;
         q8t_cols_ = c.hidden_size;
+        q8t_tiled_ = true;
       }
     }
   } else if (vectorized) {

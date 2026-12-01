@@ -1,5 +1,6 @@
 #include "src/models/qwen/continuation_layout.hpp"
 
+#include <cassert>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -126,6 +127,12 @@ ContinuationLayout::ContinuationLayout(const core::ModelConfig& c,
   add(ContinuationPart::kFrontier, 0,
       kContinuationFrontierMetadataBytes +
           Product({c.vocab_size, sizeof(float)}));
+  // Qwen private state never names rows (cache::PrivateStateBytes is then
+  // state_bytes; row-sized private state exists only in Flash-Next KVarN).
+  for ([[maybe_unused]] const auto& component : components_)
+    assert(component.descriptor.kind == cache::ComponentKind::kAppendRows ||
+           (!component.descriptor.row_bytes &&
+            !component.descriptor.rows_per_chunk));
   // Check the complete retained representation, not just individual tensors.
   const auto private_bytes = PrivateBytes();
   const auto row_bytes = Product({context, BytesPerToken()});
@@ -146,13 +153,15 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
 std::size_t ContinuationLayout::PrivateBytes() const noexcept {
   std::size_t bytes = 0;
   for (const auto& component : components_)
-    bytes += component.descriptor.state_bytes;
+    if (component.descriptor.kind == cache::ComponentKind::kPrivateState)
+      bytes += cache::PrivateStateMaxBytes(component.descriptor);
   return bytes;
 }
 std::size_t ContinuationLayout::BytesPerToken() const noexcept {
   std::size_t bytes = 0;
   for (const auto& component : components_)
-    bytes += component.descriptor.row_bytes;
+    if (component.descriptor.kind == cache::ComponentKind::kAppendRows)
+      bytes += component.descriptor.row_bytes;
   return bytes;
 }
 std::vector<ContinuationBackingClass> ContinuationLayout::BackingPlan(

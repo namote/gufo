@@ -1,6 +1,6 @@
 {
  "schema": "gufo.kernel-resources.v1",
- "note": "Made from the release binary of gufo-runtime:latest (b722a61, Nix, ROCm 7.2.3, AMD clang 22). The kernels in this file use scratch by design. Make the file again only after you decide that a new allowance is correct: python3 tools/ci/check-kernel-resources.py result/bin/gufo --write-baseline tools/ci/kernel-resources.json --note TEXT",
+ "note": "Made from the release binary of gufo-runtime:latest (b722a61, Nix, ROCm 7.2.3, AMD clang 22). The kernels in this file use scratch by design. Make the file again only after you decide that a new allowance is correct: python3 tools/ci/check-kernel-resources.py result/bin/gufo --write-baseline tools/ci/kernel-resources.json --note TEXT. Re-based for ROCm 10.1/clang 24 on 2026-11-30 (FN-D): added the Flash-Next Q4_K draft-head quantizer (load time), the GGUF packed-QKV attention epilogue (private array, no spills; over budget at 4105c4b1 too), the DeepSeek Q2_K MMQ, the DFlash selector argument copy, the EmbeddingGemma 2 attention and the BF16 batch-24 GEMM; removed four rocPRIM onesweep names that no longer exist. FN-F item 7 (2026-12-01): added the Flash-Next Q8_0 -> Q4_K draft-head quantizer (load time only, once per model; its 256-value superblock arrays are private, 0 spilled VGPRs). Hot-path spills stay over budget until fixed (docs/GFX1151-KNOWHOW.md, FN-D).",
  "default_max_scratch": 0,
  "allow": {
   "_ZL18quantize_mmq_nvfp4PKfPKiPvlllllll": {
@@ -64,7 +64,7 @@
    "max_scratch": 296
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi16ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 312
+   "max_scratch": 348
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi24ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 24
@@ -432,6 +432,10 @@
   "_ZL9mul_mat_qIL9ggml_type8ELi8ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 24
   },
+  "_ZN4gufo3hip12_GLOBAL__N_121HalfPrefillGemmKernelILi256ELi256ELi8ELi4ELNS_4core8GgmlTypeE12ELNS1_12HalfEpilogueE2ELb0ELS4_23ELi0ELi0ELi4EEEvPKvPKsPfiiiPKfS7_PKi": {
+   "max_scratch": 8,
+   "note": "27B Q4_K gate / IQ4_XS up prefill: 1 spill left after dropping the cached IQ4_XS header (-1.7 to -2.8 %); the no-spill rebuild variant is 5-8 % slower; FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
+  },
   "_ZN4gufo3hip18Q8KBlockGEMVKernelILj4EEEvPKvNS_4core8GgmlTypeEPKfPfmm": {
    "max_scratch": 8
   },
@@ -447,6 +451,17 @@
   "_ZN4gufo3hip30FusedSSMInputProjectionsKernelEPKvNS_4core8GgmlTypeES2_S4_S2_S4_S2_S4_PKfPfS7_S7_S7_mmmm": {
    "max_scratch": 8
   },
+  "_ZN4gufo3hip33BatchedExactBf16GEMMFp32VecKernelILj16ELm24ELm2ELb1ELj64ELm1ELb0EEEvPK12hip_bfloat16PKfPfmm": {
+   "max_scratch": 28
+  },
+  "_ZN4gufo3hip35SmallBatchKQuantExactFp32GEMMKernelILj16ELm6ELm3ELNS_4core8GgmlTypeE12ELm2ELj12ELm1ELb1ELm6ELj64ELj32ELb0ELb0ELb0EEEvPKvPKfPfmmm": {
+   "max_scratch": 16,
+   "note": "Q4_K batch 6 wave64 (27B FFN up): 3 spills outside the K loop. Every no-spill variant is slower or noise (MinWaves 10/8 +1.1/-0.8 %, token steps +16-18 %); FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
+  },
+  "_ZN4gufo3hip35SmallBatchKQuantExactFp32GEMMKernelILj16ELm7ELm3ELNS_4core8GgmlTypeE12ELm1ELj12ELm1ELb1ELm7ELj64ELj32ELb0ELb0ELb0EEEvPKvPKfPfmmm": {
+   "max_scratch": 16,
+   "note": "Q4_K batch 7 wave64 (27B 6144/10240/12288-row projections): 3 spills outside the K loop. Every no-spill variant is slower (MinWaves 10/8 +5.6-21.4 %); FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
+  },
   "_ZN4gufo3hip36Wave32FusedQKVProjectionsKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_S3_S5_PKfPfS8_S8_mmm": {
    "max_scratch": 8
   },
@@ -458,6 +473,24 @@
   },
   "_ZN4gufo3hip41Wave32FusedSSMInputProjectionsKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_S3_S5_S3_S5_PKfPfS8_S8_S8_mmmm": {
    "max_scratch": 8
+  },
+  "_ZN4gufo3hip7kernels37dflash_selector_finalize_batch_kernelEPKfPKjS3_PK12hip_bfloat16S8_PjPfS3_S9_SA_NS1_13SelectorBatchEjjj": {
+   "max_scratch": 104
+  },
+  "_ZN4gufo6models16embedding_gemma23hip12_GLOBAL__N_119WmmaAttentionKernelILi512EEEvPKtS6_S6_PtPKjS9_jjjjj": {
+   "max_scratch": 52
+  },
+  "_ZN4gufo6models17qwen38_flash_next4rocm12_GLOBAL__N_118QuantizeQ8_0KernelEPKhmPNS1_3q4k5BlockE": {
+   "max_scratch": 2320
+  },
+  "_ZN4gufo6models17qwen38_flash_next4rocm12_GLOBAL__N_121QuantizeColumnsKernelEPKfjjPNS1_3q4k5BlockE": {
+   "max_scratch": 1296
+  },
+  "_ZN4gufo6models17qwen38_flash_next4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb0ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
+   "max_scratch": 544
+  },
+  "_ZN4gufo6models17qwen38_flash_next4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb1ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
+   "max_scratch": 544
   },
   "_ZN4gufo6models8inkling23hip12_GLOBAL__N_112conv_state_kEPKfPfii": {
    "max_scratch": 16
@@ -725,18 +758,6 @@
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi8ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
    "max_scratch": 24
-  },
-  "_ZN7rocprimROCPRIM_NS6detail17trampoline_kernelINS1_34wrapped_radix_sort_onesweep_configINS0_14default_configEfjEELNS1_11target_archE4294967295EZZNS1_29radix_sort_onesweep_iterationIS4_Lb1EPKfPfPKjPjmNS0_19identity_decomposerENS1_16block_id_wrapperIjLb0EEEEE10hipError_tT1_PNSt15iterator_traitsISI_E10value_typeET2_T3_PNSJ_ISO_E10value_typeET4_T5_PST_SU_PNS1_23onesweep_lookback_stateEbbT6_jjT7_P12ihipStream_tbENKUlT_T0_SI_SN_E_clIS9_SA_SC_SD_EEDaS11_S12_SI_SN_EUlS11_E_NS1_40radix_sort_onesweep_sort_config_selectorEEEvSI_": {
-   "max_scratch": 80
-  },
-  "_ZN7rocprimROCPRIM_NS6detail17trampoline_kernelINS1_34wrapped_radix_sort_onesweep_configINS0_14default_configEfjEELNS1_11target_archE4294967295EZZNS1_29radix_sort_onesweep_iterationIS4_Lb1EPKfPfPKjPjmNS0_19identity_decomposerENS1_16block_id_wrapperIjLb0EEEEE10hipError_tT1_PNSt15iterator_traitsISI_E10value_typeET2_T3_PNSJ_ISO_E10value_typeET4_T5_PST_SU_PNS1_23onesweep_lookback_stateEbbT6_jjT7_P12ihipStream_tbENKUlT_T0_SI_SN_E_clISA_SA_SD_SD_EEDaS11_S12_SI_SN_EUlS11_E_NS1_40radix_sort_onesweep_sort_config_selectorEEEvSI_": {
-   "max_scratch": 80
-  },
-  "_ZN7rocprimROCPRIM_NS6detail17trampoline_kernelINS1_34wrapped_radix_sort_onesweep_configINS0_14default_configEfjEELNS1_11target_archE4294967295EZZNS1_29radix_sort_onesweep_iterationIS4_Lb1EPKfPfPKjPjmNS0_19identity_decomposerENS1_16block_id_wrapperIjLb1EEEEE10hipError_tT1_PNSt15iterator_traitsISI_E10value_typeET2_T3_PNSJ_ISO_E10value_typeET4_T5_PST_SU_PNS1_23onesweep_lookback_stateEbbT6_jjT7_P12ihipStream_tbENKUlT_T0_SI_SN_E_clIS9_SA_SC_SD_EEDaS11_S12_SI_SN_EUlS11_E_NS1_40radix_sort_onesweep_sort_config_selectorEEEvSI_": {
-   "max_scratch": 80
-  },
-  "_ZN7rocprimROCPRIM_NS6detail17trampoline_kernelINS1_34wrapped_radix_sort_onesweep_configINS0_14default_configEfjEELNS1_11target_archE4294967295EZZNS1_29radix_sort_onesweep_iterationIS4_Lb1EPKfPfPKjPjmNS0_19identity_decomposerENS1_16block_id_wrapperIjLb1EEEEE10hipError_tT1_PNSt15iterator_traitsISI_E10value_typeET2_T3_PNSJ_ISO_E10value_typeET4_T5_PST_SU_PNS1_23onesweep_lookback_stateEbbT6_jjT7_P12ihipStream_tbENKUlT_T0_SI_SN_E_clISA_SA_SD_SD_EEDaS11_S12_SI_SN_EUlS11_E_NS1_40radix_sort_onesweep_sort_config_selectorEEEvSI_": {
-   "max_scratch": 80
   }
  }
 }

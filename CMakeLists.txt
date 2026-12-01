@@ -566,12 +566,17 @@ if (BUILD_TESTING)
   add_library(cache_disk_faults SHARED
     tests/functional/cache_disk_faults.cpp)
   target_link_libraries(cache_disk_faults PRIVATE ${CMAKE_DL_LIBS})
+  # The process the gate is preloaded into, linked like gufo: an interpreter
+  # with another C library cannot load the gate.
+  add_executable(cache_disk_faults_writer
+    tests/functional/cache_disk_faults_writer.cpp)
   endif()
   # The fault libraries are LD_PRELOADed into uninstrumented processes (the
-  # test's Python, a release server); a sanitized library aborts there with
+  # test's writer, a release server); a sanitized library aborts there with
   # "ASan runtime does not come first".
   if (GUFO_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    foreach(preload device_loss_faults cache_disk_faults)
+    foreach(preload device_loss_faults cache_disk_faults
+            cache_disk_faults_writer)
       if (TARGET ${preload})
         target_compile_options(${preload} PRIVATE -fno-sanitize=all)
         target_link_options(${preload} PRIVATE -fno-sanitize=all)
@@ -1043,7 +1048,8 @@ if (BUILD_TESTING)
   add_test(NAME cache_disk_faults_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/functional/cache_disk_faults_test.py
-      $<TARGET_FILE:cache_disk_faults>)
+      $<TARGET_FILE:cache_disk_faults>
+      $<TARGET_FILE:cache_disk_faults_writer>)
   set_tests_properties(cache_disk_faults_test PROPERTIES LABELS "cpu;server;functional")
   endif()
 

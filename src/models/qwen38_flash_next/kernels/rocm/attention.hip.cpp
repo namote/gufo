@@ -113,6 +113,9 @@ __global__ void CompactSelectionKernel(
 /// selected blocks are read from the ready-made list instead of being
 /// compacted from the mask. The tiles are the same 64-block tiles dealt to the
 /// splits in the same order, so the output is bitwise identical.
+/// Each tile's key rows are resolved once when its keys are dealt (the block
+/// table, or KVarN's plane and record), so a row load is one LDS read and one
+/// vector load, as with contiguous storage.
 template<std::uint32_t kGroup, int kKvarn>
 __global__ void AttentionKernel(
     const float* q, const __half* k_cache, const __half* v_cache,
@@ -130,6 +133,9 @@ __global__ void AttentionKernel(
   __shared__ float p[kGroup][kTile];
   __shared__ float shared[kGroup][8];
   __shared__ std::uint32_t keys[kTile];
+  // keys[i]'s row (KvRow) or KVarN source (KvarnSource), for every lane: an
+  // empty lane resolves the last key, whose row it reads and never uses.
+  __shared__ std::uint32_t key_rows[kTile];
   // Room for one carried partial tile at the model's ratio of 4 (under a
   // tile's worth of blocks). A whole tile of keys would push the kernel past
   // 16 KiB of LDS and cost a resident block per CU on multi-row calls; below
@@ -179,12 +185,18 @@ __global__ void AttentionKernel(
   // the last key's row and are never used; a batch with no key at all is
   // skipped (returns false).
   constexpr std::uint32_t kBatch = 8;
-  // KVarN rows come from the sink, the records or the ring (KvarnLoad8),
-  // as the query at `pos` reads them.
-  const auto load_batch = [&](const __half* head, std::uint32_t base,
-                              uint4* rows) {
-    const bool key = head == k_head;
-    (void)key;
+  // Thread i deals key `key` to tile lane i (n_kv marks an empty lane).
+  const auto set_key = [&](std::uint32_t key) {
+    keys[i] = key;
+    const std::uint32_t j = min(key, n_kv - 1);
+    if constexpr (kKvarn)
+      key_rows[i] = KvarnSource(kvarn, pos, j);
+    else
+      key_rows[i] = static_cast<std::uint32_t>(KvRow(kv_blocks, j));
+  };
+  // `kKey` (std::true_type or std::false_type) picks K or V.
+  const auto load_batch = [&](auto kKey, std::uint32_t base, uint4* rows) {
+    constexpr bool key = decltype(kKey)::value;
     bool any = false;
 #pragma unroll
     for (std::uint32_t b = 0; b < kBatch; ++b) {
@@ -195,12 +207,13 @@ __global__ void AttentionKernel(
     }
 #pragma unroll
     for (std::uint32_t b = 0; b < kBatch; ++b) {
-      const std::uint32_t j = min(keys[base + b], n_kv - 1);
+      const std::uint32_t row = key_rows[base + b];
       if constexpr (kKvarn)
-        rows[b] = KvarnLoad8<kKvarn>(kvarn, key, pos, j, kvh, lane * 8);
+        rows[b] = KvarnLoad8<kKvarn, key>(kvarn, row, kvh, lane * 8);
       else
         rows[b] = *reinterpret_cast<const uint4*>(
-            head + (KvRow(kv_blocks, j) * kv_stride) + (lane * 8));
+            (key ? k_head : v_head) + (std::size_t{row} * kv_stride) +
+            (lane * 8));
     }
     return true;
   };
@@ -284,9 +297,13 @@ __global__ void AttentionKernel(
 #pragma unroll
     for (std::uint32_t g = 0; g < kGroup; ++g)
       s_mine[g] = -INFINITY;
+    // The batch loops stay rolled, as the compiler kept them before the
+    // rows were resolved per tile: five inlined tile steps, unrolled, grow
+    // the kernel past the instruction cache (KVarN most).
+#pragma unroll 1
     for (std::uint32_t k0 = 0; k0 < 32; k0 += kBatch) {
       uint4 rows[kBatch];
-      if (!load_batch(k_head, (wave * 32) + k0, rows)) {
+      if (!load_batch(std::true_type{}, (wave * 32) + k0, rows)) {
         continue;
       }
 #pragma unroll
@@ -340,9 +357,10 @@ __global__ void AttentionKernel(
       }
     }
     __syncthreads();
+#pragma unroll 1
     for (std::uint32_t k0 = 0; k0 < 32; k0 += kBatch) {
       uint4 rows[kBatch];
-      if (!load_batch(v_head, (wave * 32) + k0, rows)) {
+      if (!load_batch(std::false_type{}, (wave * 32) + k0, rows)) {
         continue;
       }
 #pragma unroll
@@ -367,7 +385,7 @@ __global__ void AttentionKernel(
   if (words == nullptr || pos < dense_prefix) {
     for (std::uint32_t tile = split * kTile; tile < n_kv;
          tile += kTile * splits) {
-      keys[i] = tile + i < n_kv ? tile + i : n_kv;
+      set_key(tile + i < n_kv ? tile + i : n_kv);
       __syncthreads();
       tile_step();
     }
@@ -398,7 +416,7 @@ __global__ void AttentionKernel(
           continue;
         }
         const std::uint32_t len = min(per_tile, n - t0);
-        keys[i] = entry < len ? (row[t0 + entry] * ratio) + offset : n_kv;
+        set_key(entry < len ? (row[t0 + entry] * ratio) + offset : n_kv);
         __syncthreads();
         tile_step();
       }
@@ -456,7 +474,7 @@ __global__ void AttentionKernel(
           continue;
         }
         const std::uint32_t entry = i / ratio;
-        keys[i] = entry < len ? (list[t0 + entry] * ratio) + (i % ratio) : n_kv;
+        set_key(entry < len ? (list[t0 + entry] * ratio) + (i % ratio) : n_kv);
         __syncthreads();
         tile_step();
       }
@@ -473,13 +491,13 @@ __global__ void AttentionKernel(
     }
     if (carry > 0 && tile_no % splits == split) {
       const std::uint32_t entry = i / ratio;
-      keys[i] = entry < carry ? (list[entry] * ratio) + (i % ratio) : n_kv;
+      set_key(entry < carry ? (list[entry] * ratio) + (i % ratio) : n_kv);
       __syncthreads();
       tile_step();
     }
     // The incomplete tail block is always visible.
     if (tail_start < n_kv && split == 0) {
-      keys[i] = tail_start + i < n_kv ? tail_start + i : n_kv;
+      set_key(tail_start + i < n_kv ? tail_start + i : n_kv);
       __syncthreads();
       tile_step();
     }
@@ -829,8 +847,41 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   };
   struct Tile {
     std::uint32_t block[kBlocksPerTile];
+    // Row (KvRow) or KVarN source (KvarnSource) of each block's first key:
+    // a block's four keys have consecutive rows and sources (a KV block is
+    // 256 keys, a record group 128, and the launcher keeps staging_first
+    // and quant_end on 16-key tiles). Every query of the block lies in one
+    // KVarN cell (the caller splits a launch at a cell start), so the
+    // first query's record range holds for all of them.
+    std::uint32_t row[kBlocksPerTile];
     std::uint32_t count;
     std::uint32_t members;  // kMaskRows bits per block, compact lists only
+  };
+  // The tile is the same for every thread: its blocks move to scalar
+  // registers and each block's row is one scalar block-table read per tile,
+  // which waits on its own counter instead of behind the K/V prefetches.
+  const auto resolve_rows = [&](Tile& tile) {
+    const auto first_row = [&](std::uint32_t blk) {
+      if constexpr (kKvarn)
+        return KvarnSource<true>(kvarn, start_pos + query_start, blk * ratio);
+      else
+        return UniformKvRow(kv_blocks, blk * ratio);
+    };
+#pragma unroll
+    for (std::uint32_t i = 0; i < kBlocksPerTile; ++i)
+      tile.block[i] = __builtin_amdgcn_readfirstlane(tile.block[i]);
+    if constexpr (!sparse) {
+      // Four consecutive blocks from a 16-aligned key: one KV block and one
+      // record group, so one read covers the tile.
+      const std::uint32_t row = tile.count != 0 ? first_row(tile.block[0]) : 0;
+#pragma unroll
+      for (std::uint32_t i = 0; i < kBlocksPerTile; ++i)
+        tile.row[i] = row + (i * ratio);
+      return;
+    }
+#pragma unroll
+    for (std::uint32_t i = 0; i < kBlocksPerTile; ++i)
+      tile.row[i] = tile.block[i] < n_blocks ? first_row(tile.block[i]) : 0;
   };
   // Gathers the next tile starting the search at block `b`; returns the
   // block to continue from.
@@ -842,6 +893,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 #pragma unroll
       for (std::uint32_t i = 0; i < kBlocksPerTile; ++i)
         tile.block[i] = b + i < n_blocks ? b + i : n_blocks;
+      resolve_rows(tile);
       return b + tile.count;
     }
     if (compact) {
@@ -854,6 +906,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             b + i < selected ? entry & ((1u << kMemberShift) - 1u) : n_blocks;
         tile.members |= (entry >> kMemberShift) << (i * kMaskRows);
       }
+      resolve_rows(tile);
       return b + tile.count;
     }
     tile.count = 0;
@@ -866,6 +919,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       tile.count += have ? 1u : 0u;
       b = have ? b + 1 : b;
     }
+    resolve_rows(tile);
     return b;
   };
   // Key position of tile row `r` (0..15), or context_end past the tile.
@@ -884,6 +938,20 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     }
     return blk < n_blocks ? (blk * ratio) + (r % ratio) : context_end;
   };
+  // Row or KVarN source of tile row `r` while its key is live.
+  const auto tile_row = [&](const Tile& tile, std::uint32_t r) {
+    if constexpr (!sparse)
+      return tile.row[0] + r;
+    const std::uint32_t i = r / ratio;
+    std::uint32_t row = 0;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kBlocksPerTile; ++j) {
+      if (i == j) {
+        row = tile.row[j];
+      }
+    }
+    return row + (r % ratio);
+  };
 
   // One key per lane for V, a 16-dim slice per thread: a strided global read
   // in exchange for conflict-free transpose writes.
@@ -899,18 +967,18 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const auto load_v = [&](const Tile& tile, uint4* dst) {
     const std::uint32_t key_position = tile_key(tile, v_key);
     const bool live = key_position < context_end;
+    const std::uint32_t row = live ? tile_row(tile, v_key) : 0;
     if constexpr (kKvarn) {
-      // A prompt chunk reads one fixed record range (quant_end), so every
-      // query of the tile reads the same rows.
+      // Every query of the tile lies in one KVarN group, so all of them
+      // read the same rows (resolve_rows).
 #pragma unroll
       for (std::uint32_t j = 0; j < kVRegs; ++j)
-        dst[j] = live ? KvarnLoad8<kKvarn>(kvarn, false, 0, key_position,
-                                           kv_head, v_slice + (j * 8))
+        dst[j] = live ? KvarnLoad8<kKvarn, false>(kvarn, row, kv_head,
+                                                  v_slice + (j * 8))
                       : make_uint4(0u, 0u, 0u, 0u);
       return;
     }
-    const auto* src =
-        v_base + (KvRow(kv_blocks, live ? key_position : 0) * kWmmaKvWidth);
+    const auto* src = v_base + (std::size_t{row} * kWmmaKvWidth);
 #pragma unroll
     for (std::uint32_t j = 0; j < kVRegs; ++j) {
       dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))
@@ -922,18 +990,20 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
-      const std::uint32_t key_position = tile_key(tile, idx / (kHeadDim / 8));
+      // The key is the same across a wave (idx / 32 = wave + 8n).
+      static_assert(kHeadDim / 8 == 32, "one key row per wave");
+      const std::uint32_t key_row = idx / (kHeadDim / 8);
+      const std::uint32_t key_position = tile_key(tile, key_row);
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
       const bool live = key_position < context_end;
+      const std::uint32_t row = tile_row(tile, key_row);
       if constexpr (kKvarn) {
-        dst[n] =
-            live ? KvarnLoad8<kKvarn>(kvarn, true, 0, key_position, kv_head, d8)
-                 : make_uint4(0u, 0u, 0u, 0u);
+        dst[n] = live ? KvarnLoad8<kKvarn, true>(kvarn, row, kv_head, d8)
+                      : make_uint4(0u, 0u, 0u, 0u);
         continue;
       }
       dst[n] = live ? *reinterpret_cast<const uint4*>(
-                          k_base +
-                          (KvRow(kv_blocks, key_position) * kWmmaKvWidth) + d8)
+                          k_base + (std::size_t{row} * kWmmaKvWidth) + d8)
                     : make_uint4(0u, 0u, 0u, 0u);
     }
   };
@@ -1390,6 +1460,12 @@ bool WmmaCausalAttention(const float* q, const float* gate,
       n_tokens == 0) {
     return false;
   }
+  // A key tile resolves its rows from its first key (Tile::row), so its 16
+  // keys must read one plane: prompt chunks stage and quantize whole groups.
+  if (kvarn != nullptr && (kvarn->staging_first % kWmmaKeys != 0 ||
+                           kvarn->quant_end % kWmmaKeys != 0))
+    throw std::invalid_argument(
+        "KVarN staging_first and quant_end must be multiples of 16");
   if (mask != nullptr) {
     // The kernel's union mask covers the LIVE visible extent; mask_words is
     // only the row stride and may be wider when the session capacity

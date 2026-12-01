@@ -1,6 +1,7 @@
 #include "src/models/inkling2/state_layout.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 #include <stdexcept>
 
@@ -24,6 +25,9 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
                        cache::Rows chunk = kRowsPerChunk,
                        std::uint32_t version = 1) {
     const auto id = static_cast<std::uint32_t>(components_.size() + 1);
+    // Inkling 2 private state never names rows (cache::PrivateStateBytes is
+    // then state_bytes).
+    assert(kind == cache::ComponentKind::kAppendRows || !row);
     cache::ComponentDescriptor d;
     d.id = {id};
     d.layout_version = version;
@@ -92,14 +96,15 @@ std::vector<cache::ComponentPosition> StateLayout::Positions(
 std::pair<cache::Rows, cache::Rows> StateLayout::RestoreRange(
     const cache::ComponentDescriptor& d, cache::Rows position) {
   if (d.kind == cache::ComponentKind::kPrivateState)
-    return {0, d.state_bytes};
+    return {0, cache::PrivateStateBytes(d, position)};
   return {0, position};
 }
 
 std::size_t StateLayout::PrivateBytes() const {
   std::size_t b = 0;
   for (const auto& c : components_)
-    b += c.descriptor.state_bytes;
+    if (c.descriptor.kind == cache::ComponentKind::kPrivateState)
+      b += cache::PrivateStateMaxBytes(c.descriptor);
   return b;
 }
 

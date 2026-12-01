@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Qwen startup identity, disk reuse and durable restart checks.
 
-Qwen27B and Flash-Next keep no RAM checkpoints: an identical retry restores the
-prompt's disk checkpoint (the live frontier also holds the reply, so it does
-not prefix the retry).
+Qwen27B and Flash-Next keep no RAM checkpoint tier: an identical retry
+restores the prompt's disk checkpoint (the live frontier also holds the reply,
+so it does not prefix the retry).
 
 Each run owns its server, disk tier and initially empty XDG cache. Select AR or
 MTP or DFlash2 in the production server command. No weights are downloaded or modified.

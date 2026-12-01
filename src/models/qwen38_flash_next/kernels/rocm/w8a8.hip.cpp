@@ -248,10 +248,14 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
   const int wave_row = wave_id / WN;
   const int wave_tok = wave_id % WN;
 
+  // kRowsFastest launches keep their (row blocks, token blocks) grid; the
+  // others take the grouped raster order (upstream #933).
+  const RasterTile tile = GroupedRasterTile<BN>();
   const std::size_t r_block =
-      static_cast<std::size_t>(kRowsFastest ? blockIdx.x : blockIdx.y) * BM;
+      static_cast<std::size_t>(kRowsFastest ? blockIdx.x : tile.row_tile) * BM;
   const std::size_t t_block =
-      static_cast<std::size_t>(kRowsFastest ? blockIdx.y : blockIdx.x) * BN;
+      static_cast<std::size_t>(kRowsFastest ? blockIdx.y : tile.token_tile) *
+      BN;
   const std::size_t tt_block = t_block / kQ8ActTileTokens;
 
   float acc[kWaveRowTiles][kWaveTokTiles][8];

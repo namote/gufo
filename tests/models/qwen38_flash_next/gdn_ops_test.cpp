@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -623,6 +624,205 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                          kConvState * sizeof(float)))) {
           throw std::runtime_error("GDN rollback prefix changed state");
         }
+        {
+          // One launch for several layers (RestoreGdnLayers) commits each
+          // exactly as RestoreGdnState commits that layer alone, and copies
+          // the kept prefix's convolution history only where a layer names
+          // its source. Every layer has its own state, records and history,
+          // so a layer read through another's inputs fails.
+          constexpr std::size_t kLayers = 5;
+          std::vector<std::unique_ptr<HipBuffer<float>>> states32, records,
+              convs, sources;
+          std::vector<std::unique_ptr<HipBuffer<__half>>> states16;
+          std::vector<std::vector<__half>> halves(kLayers);
+          std::vector<std::vector<float>> initials(kLayers);
+          q::GdnRestoreLayers batch, half_batch;
+          std::vector<q::RollbackRows> layer_rows(kLayers);
+          for (std::size_t l = 0; l < kLayers; ++l) {
+            const float scale = 1.0F + 0.03125F * static_cast<float>(l);
+            std::vector<float> initial(state);
+            for (std::size_t i = 0; i < initial.size(); ++i)
+              initial[i] = initial[i] * scale + 0.001F * static_cast<float>(l);
+            std::vector<float> layer_records(saved_states);
+            for (float& value : layer_records)
+              value *= scale;
+            std::vector<float> source(kConvState);
+            for (std::size_t i = 0; i < kConvState; ++i)
+              source[i] = static_cast<float>(l * kConvState + i);
+            states32.push_back(std::make_unique<HipBuffer<float>>(kStateCount));
+            records.push_back(
+                std::make_unique<HipBuffer<float>>(layer_records.size()));
+            convs.push_back(std::make_unique<HipBuffer<float>>(kConvState));
+            sources.push_back(std::make_unique<HipBuffer<float>>(kConvState));
+            states16.push_back(
+                std::make_unique<HipBuffer<__half>>(kStateCount));
+            Upload(states32.back().get(), initial);
+            Upload(records.back().get(), layer_records);
+            Upload(convs.back().get(),
+                   std::vector<float>(kConvState, kSentinel));
+            Upload(sources.back().get(), source);
+            for (const float value : initial)
+              halves[l].push_back(__float2half_rn(value));
+            initials[l] = initial;
+            CheckHip(hipMemcpy(states16.back()->get(), halves[l].data(),
+                               states16.back()->bytes(), hipMemcpyHostToDevice),
+                     "FP16 layer upload");
+            for (std::size_t i = 0; i < saved; ++i)
+              layer_rows[l].rows[i] = records.back()->get() + state_offsets[i];
+            const bool copy = keep < kTokens && l % 2 == 0;
+            batch.state[batch.count] = states32.back()->get();
+            batch.rows[batch.count] = layer_rows[l];
+            batch.conv[batch.count] = convs.back()->get();
+            batch.conv_src[batch.count++] =
+                copy ? sources.back()->get() : nullptr;
+            half_batch.state[half_batch.count] = states16.back()->get();
+            half_batch.rows[half_batch.count++] = layer_rows[l];
+          }
+          // The single-layer commits of the same inputs, before the batched
+          // launch rewrites the states.
+          std::vector<std::vector<float>> want32(kLayers);
+          std::vector<std::vector<__half>> want16(kLayers);
+          for (std::size_t l = 0; l < kLayers; ++l) {
+            HipBuffer<float> single(kStateCount);
+            CheckHip(hipMemcpy(single.get(), states32[l]->get(), single.bytes(),
+                               hipMemcpyDeviceToDevice),
+                     "FP32 single copy");
+            q::RestoreGdnState(single.get(), q::GdnStateFormat::kFp32,
+                               layer_rows[l], keep, kTokens, kKHeads, kVHeads,
+                               nullptr);
+            want32[l] = Download(&single, kStateCount);
+            HipBuffer<__half> single_half(kStateCount);
+            CheckHip(hipMemcpy(single_half.get(), halves[l].data(),
+                               single_half.bytes(), hipMemcpyHostToDevice),
+                     "FP16 single upload");
+            q::RestoreGdnState(single_half.get(), q::GdnStateFormat::kFp16,
+                               layer_rows[l], keep, kTokens, kKHeads, kVHeads,
+                               nullptr);
+            want16[l].resize(kStateCount);
+            CheckHip(hipMemcpy(want16[l].data(), single_half.get(),
+                               single_half.bytes(), hipMemcpyDeviceToHost),
+                     "FP16 single download");
+          }
+          if (!q::RestoreGdnLayers(
+                  batch, q::GdnStateFormat::kFp32, keep, kTokens, kKHeads,
+                  kVHeads, static_cast<std::uint32_t>(kConvState), nullptr) ||
+              !q::RestoreGdnLayers(
+                  half_batch, q::GdnStateFormat::kFp16, keep, kTokens, kKHeads,
+                  kVHeads, static_cast<std::uint32_t>(kConvState), nullptr))
+            throw std::runtime_error("GDN layer commit refused");
+          // Layer 0 has the shared fixture's state and records.
+          if (std::memcmp(want32[0].data(), expected_state.data(),
+                          kStateCount * sizeof(float)))
+            throw std::runtime_error("GDN layer fixture changed");
+          for (std::size_t l = 0; l < kLayers; ++l) {
+            const bool copy = keep < kTokens && l % 2 == 0;
+            const auto got32 = Download(states32[l].get(), kStateCount);
+            const auto conv = Download(convs[l].get(), kConvState);
+            std::vector<__half> got16(kStateCount);
+            CheckHip(hipMemcpy(got16.data(), states16[l]->get(),
+                               states16[l]->bytes(), hipMemcpyDeviceToHost),
+                     "FP16 layer download");
+            bool conv_ok = true;
+            for (std::size_t i = 0; i < kConvState; ++i)
+              conv_ok =
+                  conv_ok &&
+                  conv[i] == (copy ? static_cast<float>(l * kConvState + i)
+                                   : kSentinel);
+            if (std::memcmp(got32.data(), want32[l].data(),
+                            kStateCount * sizeof(float)) ||
+                std::memcmp(got16.data(), want16[l].data(),
+                            kStateCount * sizeof(__half)) ||
+                !conv_ok)
+              throw std::runtime_error(
+                  "GDN layer commit differs from RestoreGdnState");
+          }
+          // A separate source state (RollbackWide's commit from
+          // wide_state_): the same bits as copying it to the destination
+          // first and committing in place, the source untouched; with no
+          // rows it is a plain copy. Single and batched launches, both
+          // formats; the destinations start as sentinels.
+          std::vector<std::unique_ptr<HipBuffer<float>>> src32, dst32;
+          std::vector<std::unique_ptr<HipBuffer<__half>>> src16, dst16;
+          const std::vector<__half> half_sentinel(kStateCount,
+                                                  __float2half_rn(kSentinel));
+          const auto reset = [&](std::size_t l) {
+            Upload(src32[l].get(), initials[l]);
+            Upload(dst32[l].get(), std::vector<float>(kStateCount, kSentinel));
+            CheckHip(hipMemcpy(src16[l]->get(), halves[l].data(),
+                               src16[l]->bytes(), hipMemcpyHostToDevice),
+                     "FP16 source upload");
+            CheckHip(hipMemcpy(dst16[l]->get(), half_sentinel.data(),
+                               dst16[l]->bytes(), hipMemcpyHostToDevice),
+                     "FP16 destination upload");
+          };
+          const auto check = [&](std::size_t l, std::uint32_t rows,
+                                 const char* what) {
+            const auto got32 = Download(dst32[l].get(), kStateCount);
+            const auto kept32 = Download(src32[l].get(), kStateCount);
+            std::vector<__half> got16(kStateCount), kept16(kStateCount);
+            CheckHip(hipMemcpy(got16.data(), dst16[l]->get(), dst16[l]->bytes(),
+                               hipMemcpyDeviceToHost),
+                     "FP16 destination download");
+            CheckHip(hipMemcpy(kept16.data(), src16[l]->get(),
+                               src16[l]->bytes(), hipMemcpyDeviceToHost),
+                     "FP16 source download");
+            const float* want_f =
+                rows == 0 ? initials[l].data() : want32[l].data();
+            const __half* want_h =
+                rows == 0 ? halves[l].data() : want16[l].data();
+            if (std::memcmp(got32.data(), want_f,
+                            kStateCount * sizeof(float)) ||
+                std::memcmp(got16.data(), want_h,
+                            kStateCount * sizeof(__half)) ||
+                std::memcmp(kept32.data(), initials[l].data(),
+                            kStateCount * sizeof(float)) ||
+                std::memcmp(kept16.data(), halves[l].data(),
+                            kStateCount * sizeof(__half)))
+              throw std::runtime_error(
+                  std::string("GDN commit from a source state differs: ") +
+                  what + " keep=" + std::to_string(keep) +
+                  " rows=" + std::to_string(rows));
+          };
+          for (std::size_t l = 0; l < kLayers; ++l) {
+            src32.push_back(std::make_unique<HipBuffer<float>>(kStateCount));
+            dst32.push_back(std::make_unique<HipBuffer<float>>(kStateCount));
+            src16.push_back(std::make_unique<HipBuffer<__half>>(kStateCount));
+            dst16.push_back(std::make_unique<HipBuffer<__half>>(kStateCount));
+          }
+          for (const std::uint32_t rows : {keep, 0U}) {
+            for (std::size_t l = 0; l < kLayers; ++l) {
+              reset(l);
+              q::RestoreGdnState(dst32[l]->get(), q::GdnStateFormat::kFp32,
+                                 layer_rows[l], rows, kTokens, kKHeads, kVHeads,
+                                 nullptr, src32[l]->get());
+              q::RestoreGdnState(dst16[l]->get(), q::GdnStateFormat::kFp16,
+                                 layer_rows[l], rows, kTokens, kKHeads, kVHeads,
+                                 nullptr, src16[l]->get());
+              CheckHip(hipDeviceSynchronize(), "GDN source commit");
+              check(l, rows, "single");
+            }
+            q::GdnRestoreLayers from32, from16;
+            for (std::size_t l = 0; l < kLayers; ++l) {
+              reset(l);
+              from32.state[from32.count] = dst32[l]->get();
+              from32.src[from32.count] = src32[l]->get();
+              from32.rows[from32.count++] = layer_rows[l];
+              from16.state[from16.count] = dst16[l]->get();
+              from16.src[from16.count] = src16[l]->get();
+              from16.rows[from16.count++] = layer_rows[l];
+            }
+            if (!q::RestoreGdnLayers(
+                    from32, q::GdnStateFormat::kFp32, rows, kTokens, kKHeads,
+                    kVHeads, static_cast<std::uint32_t>(kConvState), nullptr) ||
+                !q::RestoreGdnLayers(
+                    from16, q::GdnStateFormat::kFp16, rows, kTokens, kKHeads,
+                    kVHeads, static_cast<std::uint32_t>(kConvState), nullptr))
+              throw std::runtime_error("GDN source layer commit refused");
+            CheckHip(hipDeviceSynchronize(), "GDN source layer commit");
+            for (std::size_t l = 0; l < kLayers; ++l)
+              check(l, rows, "batched");
+          }
+        }
       }
 
       // The PLE convolution has a dilated history and the same prefix contract.
@@ -673,8 +873,9 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       }
     }
     {
-      // Double-precision recurrence over the conv output: the raw rows and
-      // the final state of both routes against it.
+      // Double-precision recurrence over the conv output: the final state and
+      // the normalized, gated output rows of both routes against it, and the
+      // raw rows of the decode route (the prefill kernel keeps them on chip).
       std::vector<float> raw_ref(kRaw);
       std::vector<float> state_ref(kStateCount);
       std::vector<double> S(static_cast<std::size_t>(kDim) * kDim);
@@ -722,26 +923,45 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           state_ref[h * S.size() + i] = static_cast<float>(S[i]);
         }
       }
+      std::vector<double> out_ref(kOut);
+      for (std::uint32_t tt = 0; tt < kTokens; ++tt) {
+        for (std::uint32_t h = 0; h < kVHeads; ++h) {
+          const std::size_t row = (tt * kVHeads + h) * kDim;
+          double ss = 0.0;
+          for (std::uint32_t v = 0; v < kDim; ++v)
+            ss += static_cast<double>(raw_ref[row + v]) * raw_ref[row + v];
+          const double scale = 1.0 / std::sqrt(ss / kDim + kEps);
+          for (std::uint32_t v = 0; v < kDim; ++v) {
+            const double gate = 1.0 / (1.0 + std::exp(-static_cast<double>(
+                                                 z[tt * kZ + h * kDim + v])));
+            out_ref[row + v] = raw_ref[row + v] * scale * norm_w[v] * gate;
+          }
+        }
+      }
       // Per (token, head) row and per-head state: worst error over that
       // row's / head's own RMS (heads decay at very different rates).
-      double worst_row[2] = {0.0, 0.0};
-      double worst_head[2] = {0.0, 0.0};
-      for (int route = 0; route < 2; ++route) {
+      const auto worst_rows = [&](const auto& reference, const auto& actual) {
+        double result = 0.0;
         for (std::uint32_t tt = 0; tt < kTokens; ++tt) {
           for (std::uint32_t h = 0; h < kVHeads; ++h) {
             double ss = 0.0;
             double worst = 0.0;
             for (std::uint32_t v = 0; v < kDim; ++v) {
               const std::size_t idx = (tt * kVHeads + h) * kDim + v;
-              ss += static_cast<double>(raw_ref[idx]) * raw_ref[idx];
-              worst =
-                  std::max(worst, std::abs(static_cast<double>(raw_ref[idx]) -
-                                           raws[route][idx]));
+              const auto expected = static_cast<double>(reference[idx]);
+              ss += expected * expected;
+              worst = std::max(worst, std::abs(expected - actual[idx]));
             }
-            worst_row[route] = std::max(worst_row[route],
-                                        worst / std::sqrt(ss / kDim + 1e-30));
+            result = std::max(result, worst / std::sqrt(ss / kDim + 1e-30));
           }
         }
+        return result;
+      };
+      const double worst_raw = worst_rows(raw_ref, raws[0]);
+      double worst_row[2] = {0.0, 0.0};
+      double worst_head[2] = {0.0, 0.0};
+      for (int route = 0; route < 2; ++route) {
+        worst_row[route] = worst_rows(out_ref, outs[route]);
         for (std::uint32_t h = 0; h < kVHeads; ++h) {
           double ss = 0.0;
           double worst = 0.0;
@@ -756,12 +976,13 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               worst_head[route], worst / std::sqrt(ss / (kDim * kDim) + 1e-30));
         }
       }
-      std::cout << "  per row / head over own RMS: raw route0 " << worst_row[0]
-                << " route1 " << worst_row[1] << "; state route0 "
-                << worst_head[0] << " route1 " << worst_head[1] << '\n';
+      std::cout << "  per row / head over own RMS: raw route0 " << worst_raw
+                << "; output route0 " << worst_row[0] << " route1 "
+                << worst_row[1] << "; state route0 " << worst_head[0]
+                << " route1 " << worst_head[1] << '\n';
       // Both routes accumulate in F32: F64 agreement to accumulation order.
-      if (std::max(std::max(worst_row[0], worst_row[1]),
-                   std::max(worst_head[0], worst_head[1])) > 1e-3) {
+      if (std::max({worst_raw, worst_row[0], worst_row[1], worst_head[0],
+                    worst_head[1]}) > 1e-3) {
         return 1;
       }
     }
@@ -778,19 +999,245 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
   }
 }
 
+// Output layouts of a prefill pass: F32 rows, F16 rows with a padded stride
+// (the ssm_out F16 GEMM's input) and the W8A8 GEMM's tiled Q8 activations.
+enum class SplitOutput { kF32, kHalf, kQ8 };
+
+// The W8A8 activation tiles (kernels_internal.hpp): 16 tokens x one 32-wide
+// K block, two 256-byte halves of 16 tokens x 16 codes, then 16 F32 scales.
+constexpr std::size_t kQ8TileTokens = 16;
+constexpr std::size_t kQ8TileBytes = 576;
+constexpr std::size_t kSplitHalfStride = kZ + 32;
+
+// One token row of a pass's output, as bytes comparable across passes: the
+// row itself, or for Q8 its codes followed by its block scales.
+std::vector<std::uint8_t> OutputRow(const std::vector<std::uint8_t>& out,
+                                    SplitOutput mode, std::uint32_t row) {
+  switch (mode) {
+    case SplitOutput::kF32: {
+      const auto* first = out.data() + std::size_t{row} * kZ * sizeof(float);
+      return {first, first + kZ * sizeof(float)};
+    }
+    case SplitOutput::kHalf: {
+      const auto* first =
+          out.data() + std::size_t{row} * kSplitHalfStride * sizeof(__half);
+      return {first, first + kZ * sizeof(__half)};
+    }
+    case SplitOutput::kQ8: {
+      constexpr std::size_t blocks = kZ / 32;
+      std::vector<std::uint8_t> bytes(kZ + blocks * sizeof(float));
+      const std::size_t tt = row / kQ8TileTokens;
+      const std::size_t tl = row % kQ8TileTokens;
+      for (std::size_t kb = 0; kb < blocks; ++kb) {
+        const auto* tile = out.data() + ((tt * blocks) + kb) * kQ8TileBytes;
+        for (std::size_t lane = 0; lane < 32; ++lane)
+          bytes[kb * 32 + lane] =
+              tile[((lane >> 4U) * 256) + (tl * 16) + (lane & 15U)];
+        std::memcpy(bytes.data() + kZ + kb * sizeof(float),
+                    tile + 512 + tl * sizeof(float), sizeof(float));
+      }
+      return bytes;
+    }
+  }
+  return {};
+}
+
+// A prefill pass that finishes a prompt after a checkpoint restore covers
+// only its last rows. With FP32 state, each row's output and the final
+// recurrent and convolution state must equal the single pass's, bit for bit,
+// in every output layout and for prefixes ending anywhere in the
+// recurrence's four-token windows (upstream #895). FP16 state rounds once
+// per pass (docs/SERVER.md), so a split rounds once more at its prefix end
+// and is not bit-equal to the single pass. There the tail pass must equal
+// the FP32 pass started from the widened prefix state, with its final state
+// rounded once, and the convolution history must still match the single
+// pass. `stable` takes EXL3's convolution: in-kernel (GdnPrefillConvKernel)
+// for F32 rows, the separate stable convolution otherwise.
+void CheckSplitPasses(std::uint32_t tokens, SplitOutput mode,
+                      std::initializer_list<std::uint32_t> tails,
+                      bool stable = false,
+                      q::GdnStateFormat format = q::GdnStateFormat::kFp32) {
+  const std::size_t qkv_count = std::size_t{tokens} * kChannels;
+  const std::size_t state_count = std::size_t{kVHeads} * kDim * kDim;
+  const std::size_t conv_count = std::size_t{kKernel - 1} * kChannels;
+  const std::size_t out_count = std::size_t{tokens} * kZ;
+  const auto qkv = MakeValues(qkv_count, 0x5B117001U, 1.0F);
+  const auto z = MakeValues(out_count, 0x5B117002U, 2.0F);
+  const auto alpha_beta =
+      MakeValues(std::size_t{tokens} * 2 * kVHeads, 0x5B117003U, 2.0F);
+  const auto conv_w =
+      MakeValues(std::size_t{kChannels} * kKernel, 0x5B117004U, 0.5F);
+  const auto a = MakeValues(kVHeads, 0x5B117005U, 1.0F, -1.5F);
+  const auto dt = MakeValues(kVHeads, 0x5B117006U, 1.0F);
+  const auto norm_w = MakeValues(kDim, 0x5B117007U, 0.5F, 1.0F);
+  const auto conv_state = MakeValues(conv_count, 0x5B117008U, 1.0F);
+  auto state = MakeValues(state_count, 0x5B117009U, 0.1F);
+  const bool half_state = format == q::GdnStateFormat::kFp16;
+  // An FP16 state is uploaded and compared as its bits in a float buffer
+  // of half the length.
+  std::vector<float> initial_state = state;
+  if (half_state) {
+    std::vector<__half> half(state_count);
+    for (std::size_t i = 0; i < state_count; ++i)
+      half[i] = __float2half_rn(state[i]);
+    initial_state.assign(state_count / 2, 0.0F);
+    std::memcpy(initial_state.data(), half.data(),
+                state_count * sizeof(__half));
+  }
+  HipBuffer<float> d_qkv(qkv_count), d_z(out_count);
+  HipBuffer<float> d_alpha_beta(alpha_beta.size()), d_conv_w(conv_w.size());
+  HipBuffer<float> d_a(kVHeads), d_dt(kVHeads), d_norm_w(kDim);
+  HipBuffer<float> d_scratch(std::size_t{tokens + kKernel} * kChannels);
+  HipBuffer<float> d_qn(std::size_t{tokens} * kKHeads * kDim);
+  HipBuffer<float> d_kn(std::size_t{tokens} * kKHeads * kDim);
+  HipBuffer<float> d_raw(std::size_t{tokens} * kVHeads * kDim);
+  HipBuffer<float> d_conv_state(conv_count), d_state(initial_state.size());
+  // FP32 state for the FP16 tail reference.
+  HipBuffer<float> d_wide(state_count);
+  // Each pass writes its rows from the start of its own output buffer.
+  const std::size_t out_bytes =
+      mode == SplitOutput::kQ8
+          ? ((tokens + kQ8TileTokens - 1) / kQ8TileTokens) * (kZ / 32) *
+                kQ8TileBytes
+          : std::size_t{tokens} * kSplitHalfStride * sizeof(float);
+  HipBuffer<std::uint8_t> d_out(out_bytes);
+  Upload(&d_qkv, qkv);
+  Upload(&d_z, z);
+  Upload(&d_alpha_beta, alpha_beta);
+  Upload(&d_conv_w, conv_w);
+  Upload(&d_a, a);
+  Upload(&d_dt, dt);
+  Upload(&d_norm_w, norm_w);
+  // Rows [first, first + count) continuing from the current state (from
+  // d_wide in FP32 if `wide`); returns the pass's output.
+  const auto pass = [&](std::uint32_t first, std::uint32_t count,
+                        q::GdnCheckpoint checkpoint = {}, bool wide = false) {
+    CheckHip(hipMemset(d_out.get(), 0, out_bytes), "output reset");
+    void* out = d_out.get();
+    if (!q::GatedDeltaNet(
+            d_qkv.get() + std::size_t{first} * kChannels, kChannels,
+            d_z.get() + std::size_t{first} * kZ, kZ,
+            d_alpha_beta.get() + std::size_t{first} * 2 * kVHeads,
+            d_conv_w.get(), d_a.get(), d_dt.get(), d_norm_w.get(),
+            d_conv_state.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
+            d_raw.get(), wide ? d_wide.get() : d_state.get(),
+            mode == SplitOutput::kF32 ? static_cast<float*>(out) : nullptr,
+            mode == SplitOutput::kQ8 ? out : nullptr, {}, {}, count, kKHeads,
+            kVHeads, kDim, kKernel, true, false, kEps, nullptr,
+            mode == SplitOutput::kHalf ? static_cast<__half*>(out) : nullptr,
+            checkpoint, mode == SplitOutput::kHalf ? kSplitHalfStride : 0,
+            nullptr, nullptr, stable, nullptr,
+            wide ? q::GdnStateFormat::kFp32 : format))
+      throw std::runtime_error("GDN split pass launch failed");
+    std::vector<std::uint8_t> bytes(out_bytes);
+    CheckHip(
+        hipMemcpy(bytes.data(), d_out.get(), out_bytes, hipMemcpyDeviceToHost),
+        "pass output");
+    return bytes;
+  };
+  Upload(&d_conv_state, conv_state);
+  Upload(&d_state, initial_state);
+  const auto out = pass(0, tokens);
+  const auto final_state = Download(&d_state, initial_state.size());
+  const auto final_conv = Download(&d_conv_state, conv_count);
+  for (const std::uint32_t tail : tails) {
+    const std::uint32_t prefix = tokens - tail;
+    Upload(&d_conv_state, conv_state);
+    Upload(&d_state, initial_state);
+    pass(0, prefix);
+    const auto prefix_state = Download(&d_state, initial_state.size());
+    const auto prefix_conv = Download(&d_conv_state, conv_count);
+    const auto split_out = pass(prefix, tail);
+    const auto split_state = Download(&d_state, initial_state.size());
+    const auto split_conv = Download(&d_conv_state, conv_count);
+    const std::string split =
+        "(" + std::to_string(prefix) + " + " + std::to_string(tail) + " rows)";
+    // The single pass's rows and state, or for FP16 state the FP32 tail
+    // from the widened prefix state.
+    auto expected_out = out;
+    std::uint32_t expected_first = prefix;
+    std::vector<float> expected_state = final_state;
+    if (half_state) {
+      std::vector<__half> half(state_count);
+      std::memcpy(half.data(), prefix_state.data(),
+                  state_count * sizeof(__half));
+      std::vector<float> widened(state_count);
+      for (std::size_t i = 0; i < state_count; ++i)
+        widened[i] = __half2float(half[i]);
+      Upload(&d_wide, widened);
+      Upload(&d_conv_state, prefix_conv);
+      expected_out = pass(prefix, tail, {}, true);
+      expected_first = 0;
+      const auto wide_state = Download(&d_wide, state_count);
+      for (std::size_t i = 0; i < state_count; ++i) {
+        // The store saturates to the finite range and keeps NaN.
+        const float x = wide_state[i];
+        half[i] = __float2half_rn(
+            std::isnan(x) ? x : std::clamp(x, -65504.0F, 65504.0F));
+      }
+      std::memcpy(expected_state.data(), half.data(),
+                  state_count * sizeof(__half));
+    }
+    for (std::uint32_t r = 0; r < tail; ++r)
+      if (OutputRow(split_out, mode, r) !=
+          OutputRow(expected_out, mode, expected_first + r))
+        throw std::runtime_error("GDN rows depend on the prefill split " +
+                                 split);
+    if (std::memcmp(split_state.data(), expected_state.data(),
+                    split_state.size() * sizeof(float)) != 0 ||
+        split_conv != final_conv)
+      throw std::runtime_error("GDN state depends on the prefill split " +
+                               split);
+  }
+  // An in-pass checkpoint ending anywhere in the first windows, or at the
+  // pass end, holds the state and history a prefix-only pass leaves, and
+  // does not change the full pass.
+  HipBuffer<float> cp_state(initial_state.size()), cp_history(conv_count);
+  for (const std::uint32_t at : {1U, 2U, 3U, 4U, 5U, tokens}) {
+    if (at > tokens)
+      continue;
+    Upload(&d_conv_state, conv_state);
+    Upload(&d_state, initial_state);
+    const auto checked_out =
+        pass(0, tokens, {cp_state.get(), cp_history.get(), at});
+    const auto checked_state = Download(&d_state, initial_state.size());
+    if (checked_out != out ||
+        std::memcmp(checked_state.data(), final_state.data(),
+                    checked_state.size() * sizeof(float)) != 0)
+      throw std::runtime_error("GDN prefill checkpoint changed the pass");
+    const auto captured = Download(&cp_state, initial_state.size());
+    const auto history = Download(&cp_history, conv_count);
+    Upload(&d_conv_state, conv_state);
+    Upload(&d_state, initial_state);
+    pass(0, at);
+    const auto prefix_state = Download(&d_state, initial_state.size());
+    if (std::memcmp(captured.data(), prefix_state.data(),
+                    captured.size() * sizeof(float)) != 0 ||
+        history != Download(&d_conv_state, conv_count))
+      throw std::runtime_error("GDN prefill checkpoint at " +
+                               std::to_string(at) +
+                               " differs from the prefix pass");
+  }
+  std::cout << "GDN prefill splits of " << tokens << " rows ("
+            << (mode == SplitOutput::kF32    ? "F32"
+                : mode == SplitOutput::kHalf ? "F16"
+                                             : "Q8")
+            << (stable ? ", stable conv" : "")
+            << (half_state ? ", FP16 state" : "") << "): exact\n";
+}
+
 }  // namespace
 
-/// EXL3's stable-conv row-split route convolves inside the recurrence. A
-/// call with conv rollback rows takes the separate convolution, scale and
-/// recurrence kernels instead: both must agree bit for bit, and the fused
-/// route must not depend on how the tokens are chunked.
+/// EXL3's stable-conv prefill route convolves inside the fused prefill
+/// kernel (GdnPrefillConvKernel). A call with conv rollback rows takes the
+/// separate stable convolution and GdnPrefillKernel instead: both must agree
+/// bit for bit, and the fused route must not depend on how the tokens are
+/// chunked.
 ///
 /// `route_equality` runs only the fused-versus-separate comparison (CTest
-/// qwen38_flash_next.gdn_stable_route_equality). Until B10 the fused route
-/// let fast-math sum its per-token k.q in w, y, z, x order, so a few outputs
-/// differed in the last ulps while states matched; both routes now share
-/// GdnKqLaneSums. The default run skips this check so that the chunking,
-/// checkpoint and decode sections still run.
+/// qwen38_flash_next.gdn_stable_route_equality). Both kernels compute a
+/// token's q/k scales with GdnTokenScales. The default run skips this check
+/// so that the chunking, checkpoint and decode sections still run.
 int RunStableCase(std::uint32_t kTokens, bool route_equality = false) {
   const std::size_t kQkvCount = static_cast<std::size_t>(kTokens) * kChannels;
   const std::size_t kStateCount =
@@ -1090,6 +1537,628 @@ int RunStableDecodeCase(std::uint32_t kTokens) {
   return 0;
 }
 
+/// The one-launch decode GDN (GatedDeltaNet with a fused state) against the
+/// separate launches, byte for byte: outputs, Q8_1 rows, convolution history
+/// and rollback rows, the state (FP32 or FP16) or the deferred records, with
+/// alpha/beta given or projected by the launch (F16 weights). Three passes
+/// in a row also check the counters return to zero.
+void CheckFusedDecode(std::uint32_t n, q::GdnStateFormat format,
+                      bool speculative, bool q8_1, bool project) {
+  const bool half = format == q::GdnStateFormat::kFp16;
+  const std::size_t kStateCount =
+      static_cast<std::size_t>(kVHeads) * kDim * kDim;
+  const std::size_t state_bytes = kStateCount * (half ? 2 : 4);
+  const std::size_t kConvState =
+      static_cast<std::size_t>(kKernel - 1) * kChannels;
+  const std::size_t kOut = static_cast<std::size_t>(n) * kZ;
+  const std::size_t kAb = static_cast<std::size_t>(n) * 2 * kVHeads;
+  constexpr std::uint32_t kAbK = 2560;
+  const auto qkv =
+      MakeValues(std::size_t{n} * kChannels, 0x1234ABCDU + n, 1.0F);
+  const auto z = MakeValues(kOut, 0x0BADF00DU, 2.0F);
+  const auto alpha_beta = MakeValues(kAb, 0xBADC0FFEU, 2.0F);
+  const auto conv_w =
+      MakeValues(std::size_t{kChannels} * kKernel, 0xDEADBEEFU, 0.5F);
+  const auto a = MakeValues(kVHeads, 0xC0FFEE11U, 1.0F, -1.5F);
+  const auto dt = MakeValues(kVHeads, 0xFEEDFACEU, 1.0F);
+  const auto norm_w = MakeValues(kDim, 0x600DCAFEU, 0.5F, 1.0F);
+  const auto conv_state = MakeValues(kConvState, 0x13579BDFU, 1.0F);
+  const auto state_f32 = MakeValues(kStateCount, 0x2468ACE0U, 0.1F);
+  std::vector<std::uint8_t> state_init(state_bytes);
+  if (half) {
+    std::vector<__half> h(kStateCount);
+    for (std::size_t i = 0; i < kStateCount; ++i)
+      h[i] = __float2half_rn(state_f32[i]);
+    std::memcpy(state_init.data(), h.data(), state_bytes);
+  } else {
+    std::memcpy(state_init.data(), state_f32.data(), state_bytes);
+  }
+  const auto ab_x = MakeValues(std::size_t{n} * kAbK, 0x31415926U, 1.0F);
+  std::vector<__half> ab_w(std::size_t{2} * kVHeads * kAbK);
+  {
+    const auto values = MakeValues(ab_w.size(), 0x27182818U, 0.05F);
+    for (std::size_t i = 0; i < ab_w.size(); ++i)
+      ab_w[i] = __float2half_rn(values[i]);
+  }
+  HipBuffer<float> d_qkv(qkv.size()), d_z(kOut), d_conv_w(conv_w.size()),
+      d_a(kVHeads), d_dt(kVHeads), d_norm_w(kDim), d_ab_x(ab_x.size());
+  HipBuffer<__half> d_ab_w(ab_w.size());
+  Upload(&d_qkv, qkv);
+  Upload(&d_z, z);
+  Upload(&d_conv_w, conv_w);
+  Upload(&d_a, a);
+  Upload(&d_dt, dt);
+  Upload(&d_norm_w, norm_w);
+  Upload(&d_ab_x, ab_x);
+  CheckHip(hipMemcpy(d_ab_w.get(), ab_w.data(), d_ab_w.bytes(),
+                     hipMemcpyHostToDevice),
+           "alpha/beta weights");
+  HipBuffer<std::uint8_t> fused_state(q::GdnFusedStateBytes());
+  CheckHip(hipMemset(fused_state.get(), 0, fused_state.bytes()), "counters");
+  struct Result {
+    std::vector<std::uint8_t> bytes;
+  };
+  const auto run = [&](bool fused) {
+    HipBuffer<float> d_conv_state(kConvState), d_ab(kAb),
+        d_scratch(std::size_t{n + kKernel} * kChannels),
+        d_qn(std::size_t{n} * kKHeads * kDim),
+        d_kn(std::size_t{n} * kKHeads * kDim),
+        d_raw(std::size_t{n} * kVHeads * kDim), d_out(kOut);
+    HipBuffer<std::uint8_t> d_state(state_bytes);
+    HipBuffer<std::uint8_t> d_q8(std::size_t{n} * kZ / 32 * 36 + 64);
+    std::vector<std::unique_ptr<HipBuffer<float>>> state_rows, conv_rows;
+    q::RollbackRows records{}, history{};
+    if (speculative && n > 1) {
+      for (std::uint32_t t = 0; t + 1 < n; ++t) {
+        state_rows.push_back(std::make_unique<HipBuffer<float>>(
+            q::GdnRollbackRowFloats(t, kKHeads, kVHeads, kDim)));
+        conv_rows.push_back(std::make_unique<HipBuffer<float>>(kConvState));
+        CheckHip(hipMemset(state_rows.back()->get(), 0xA5,
+                           state_rows.back()->bytes()),
+                 "record fill");
+        CheckHip(
+            hipMemset(conv_rows.back()->get(), 0x5A, conv_rows.back()->bytes()),
+            "history fill");
+        records.rows[t] = state_rows.back()->get();
+        history.rows[t] = conv_rows.back()->get();
+      }
+    }
+    Result result;
+    bool route = false;
+    for (int pass = 0; pass < 3; ++pass) {
+      Upload(&d_conv_state, conv_state);
+      CheckHip(hipMemcpy(d_state.get(), state_init.data(), state_bytes,
+                         hipMemcpyHostToDevice),
+               "state upload");
+      CheckHip(hipMemset(d_q8.get(), 0x3C, d_q8.bytes()), "q8 fill");
+      if (project)
+        CheckHip(hipMemset(d_ab.get(), 0x7F, d_ab.bytes()), "ab fill");
+      else
+        Upload(&d_ab, alpha_beta);
+      const q::GdnAlphaBeta projection =
+          project ? q::GdnAlphaBeta{d_ab_w.get(), q::WeightType::kF16,
+                                    d_ab_x.get(), kAbK, d_ab.get()}
+                  : q::GdnAlphaBeta{};
+      if (!q::GatedDeltaNet(
+              d_qkv.get(), kChannels, d_z.get(), kZ, d_ab.get(), d_conv_w.get(),
+              d_a.get(), d_dt.get(), d_norm_w.get(), d_conv_state.get(),
+              d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
+              d_state.get(), d_out.get(), nullptr, records, history, n, kKHeads,
+              kVHeads, kDim, kKernel, false, false, kEps, nullptr, nullptr, {},
+              0, q8_1 ? d_q8.get() : nullptr, nullptr, false, nullptr, format,
+              fused ? fused_state.get() : nullptr, projection, &route))
+        throw std::runtime_error("fused decode GDN launch failed");
+      // The comparison means nothing unless the fused launch ran.
+      if (route != fused)
+        throw std::runtime_error(fused ? "fused decode GDN route not taken"
+                                       : "separate GDN route took the fused "
+                                         "launch");
+      CheckHip(hipDeviceSynchronize(), "fused decode GDN");
+    }
+    const auto append = [&](const void* device, std::size_t bytes) {
+      const auto at = result.bytes.size();
+      result.bytes.resize(at + bytes);
+      CheckHip(hipMemcpy(result.bytes.data() + at, device, bytes,
+                         hipMemcpyDeviceToHost),
+               "fused decode download");
+    };
+    append(d_out.get(), d_out.bytes());
+    append(d_q8.get(), d_q8.bytes());
+    append(d_conv_state.get(), d_conv_state.bytes());
+    append(d_state.get(), d_state.bytes());
+    append(d_ab.get(), d_ab.bytes());
+    for (auto& row : state_rows)
+      append(row->get(), row->bytes());
+    for (auto& row : conv_rows)
+      append(row->get(), row->bytes());
+    return result;
+  };
+  const Result separate = run(false);
+  const Result fused = run(true);
+  if (separate.bytes != fused.bytes)
+    throw std::runtime_error(
+        "fused decode GDN differs from the separate "
+        "launches: n=" +
+        std::to_string(n) + (half ? " fp16" : " fp32") +
+        (speculative ? " speculative" : "") + (q8_1 ? " q8_1" : "") +
+        (project ? " projected" : ""));
+  std::vector<std::uint8_t> counters(fused_state.bytes());
+  CheckHip(hipMemcpy(counters.data(), fused_state.get(), counters.size(),
+                     hipMemcpyDeviceToHost),
+           "counters");
+  for (const auto byte : counters)
+    if (byte != 0)
+      throw std::runtime_error("fused decode GDN left its counters set");
+}
+
+// Chained recurrent state (GdnChainWords, plan/serving/FN-F-NOTES.md item 6).
+
+std::size_t ChainRowFloats() {
+  return q::GdnRollbackRecordFloats(kKHeads, kVHeads, kDim);
+}
+
+std::uint32_t ChainSlotMask(std::uint32_t first, std::uint32_t count) {
+  std::uint32_t mask = 0;
+  for (std::uint32_t t = 0; t < count; ++t)
+    mask |= 1U << ((first + t) % q::kGdnChainSlots);
+  return mask;
+}
+
+std::vector<std::uint8_t> DownloadBytes(const void* device, std::size_t bytes) {
+  std::vector<std::uint8_t> host(bytes);
+  CheckHip(hipMemcpy(host.data(), device, bytes, hipMemcpyDeviceToHost),
+           "download bytes");
+  return host;
+}
+
+std::vector<std::uint8_t> InitialState(q::GdnStateFormat format,
+                                       std::uint32_t seed) {
+  const std::size_t count = static_cast<std::size_t>(kVHeads) * kDim * kDim;
+  const auto values = MakeValues(count, seed, 0.1F);
+  if (format == q::GdnStateFormat::kFp32) {
+    std::vector<std::uint8_t> bytes(count * 4);
+    std::memcpy(bytes.data(), values.data(), bytes.size());
+    return bytes;
+  }
+  std::vector<__half> half(count);
+  for (std::size_t i = 0; i < count; ++i)
+    half[i] = __float2half_rn(values[i]);
+  std::vector<std::uint8_t> bytes(count * 2);
+  std::memcpy(bytes.data(), half.data(), bytes.size());
+  return bytes;
+}
+
+/// ApplyGdnChains over five layers, chains of 0..16 rows from slots 0, 13
+/// and 20 (wrapping), FP16 roundings at random boundaries at most eight rows
+/// apart: against RestoreGdnState committing each boundary's segment (the
+/// rows copied into the record layout), which rounds once per commit.
+void CheckApplyGdnChains(q::GdnStateFormat format) {
+  constexpr int kLayers = 5;
+  const bool half = format == q::GdnStateFormat::kFp16;
+  const std::size_t count = static_cast<std::size_t>(kVHeads) * kDim * kDim;
+  const std::size_t state_bytes = count * (half ? 2 : 4);
+  const std::size_t row_floats = ChainRowFloats();
+  std::vector<std::unique_ptr<HipBuffer<std::uint8_t>>> chained, reference;
+  std::vector<std::unique_ptr<HipBuffer<float>>> rings;
+  std::vector<std::vector<std::uint8_t>> initial;
+  for (int l = 0; l < kLayers; ++l) {
+    chained.push_back(std::make_unique<HipBuffer<std::uint8_t>>(state_bytes));
+    reference.push_back(std::make_unique<HipBuffer<std::uint8_t>>(state_bytes));
+    rings.push_back(
+        std::make_unique<HipBuffer<float>>(q::kGdnChainSlots * row_floats));
+    initial.push_back(InitialState(format, 0x51A7E000U + l));
+    // Keys are normalized and decays/betas lie in (0, 1) in the model; any
+    // finite values exercise the arithmetic.
+    auto ring =
+        MakeValues(q::kGdnChainSlots * row_floats, 0x2B1D0000U + l, 0.5F);
+    for (std::uint32_t s = 0; s < q::kGdnChainSlots; ++s)
+      for (std::uint32_t h = 0; h < 2 * kVHeads; ++h) {
+        float& g = ring[s * row_floats + kKHeads * kDim + h];
+        g = 0.75F + 0.24F * g;
+      }
+    Upload(rings.back().get(), ring);
+  }
+  // Records of one committed segment: record 0 and the last in rows[0].
+  HipBuffer<float> records(8 * row_floats);
+  std::uint32_t seed = 0x0C4A1E5U;
+  for (const std::uint32_t start : {0U, 13U, 20U}) {
+    for (std::uint32_t rows = 0; rows <= q::kGdnChainRows; ++rows) {
+      std::uint32_t round = NextRandom(&seed);
+      // A boundary at least every eight rows (RollbackRows holds eight
+      // records) and always after the last row.
+      std::uint32_t since = 0;
+      for (std::uint32_t t = 0; t < rows; ++t) {
+        const std::uint32_t slot = (start + t) % q::kGdnChainSlots;
+        if (++since == 8 || t + 1 == rows)
+          round |= 1U << slot;
+        if (((round >> slot) & 1U) != 0)
+          since = 0;
+      }
+      q::GdnChainLayers layers;
+      for (int l = 0; l < kLayers; ++l) {
+        for (auto* target : {chained[l]->get(), reference[l]->get()})
+          CheckHip(hipMemcpy(target, initial[l].data(), state_bytes,
+                             hipMemcpyHostToDevice),
+                   "chain state upload");
+        layers.state[l] = chained[l]->get();
+        layers.ring[l] = rings[l]->get();
+      }
+      layers.count = kLayers;
+      if (!q::ApplyGdnChains(layers, format, start, rows, round, kKHeads,
+                             kVHeads, nullptr))
+        throw std::runtime_error("ApplyGdnChains refused five layers");
+      CheckHip(hipGetLastError(), "ApplyGdnChains");
+      for (int l = 0; l < kLayers; ++l) {
+        std::uint32_t first = 0;
+        for (std::uint32_t t = 0; t < rows; ++t) {
+          const std::uint32_t slot = (start + t) % q::kGdnChainSlots;
+          if (((round >> slot) & 1U) == 0)
+            continue;
+          const std::uint32_t n = t + 1 - first;
+          q::RollbackRows segment{};
+          for (std::uint32_t r = 0; r < n; ++r) {
+            float* destination =
+                r + 1 == n && r != 0
+                    ? records.get() + row_floats
+                    : records.get() + (r == 0 ? 0 : (r + 1) * row_floats);
+            const float* source =
+                rings[l]->get() +
+                ((start + first + r) % q::kGdnChainSlots) * row_floats;
+            CheckHip(hipMemcpy(destination, source, row_floats * 4,
+                               hipMemcpyDeviceToDevice),
+                     "segment records");
+            if (r + 1 < n || r == 0)
+              segment.rows[r] =
+                  r == 0 ? records.get() : records.get() + (r + 1) * row_floats;
+          }
+          q::RestoreGdnState(reference[l]->get(), format, segment, n, n,
+                             kKHeads, kVHeads, nullptr);
+          CheckHip(hipGetLastError(), "segment commit");
+          first = t + 1;
+        }
+        CheckHip(hipDeviceSynchronize(), "chain compare");
+        if (DownloadBytes(chained[l]->get(), state_bytes) !=
+            DownloadBytes(reference[l]->get(), state_bytes))
+          throw std::runtime_error(
+              "ApplyGdnChains differs from the segment commits: start=" +
+              std::to_string(start) + " rows=" + std::to_string(rows) +
+              " layer=" + std::to_string(l) + (half ? " fp16" : " fp32"));
+      }
+    }
+  }
+}
+
+enum class ChainRoute { kFused, kSeparate, kStable };
+
+/// A sequence of decode passes (AR rows and verifications with rejected
+/// suffixes) run once unchained (records, RestoreGdnState commit, history
+/// copy) and once chained as Executor::Forward and Rollback chain them:
+/// flushes before the chain would pass kGdnChainRows, rollbacks shortening
+/// the chain, the FP16 rounding mask, CopyGdnHistories for the kept
+/// history. Every pass's rows, Q8_1 rows and history must be equal, the
+/// chained state materialized after every pass (chains of 0..16 rows) must
+/// equal the unchained state, and a pass must write only its own ring slots.
+/// With `project`, the fused route also projects alpha/beta in the launch
+/// (F16, K 2560: the production GGUF decode instantiations).
+void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
+                        bool project = false) {
+  const bool half = format == q::GdnStateFormat::kFp16;
+  const bool stable = route == ChainRoute::kStable;
+  const bool fused = route == ChainRoute::kFused;
+  struct Pass {
+    std::uint32_t n, keep;
+  };
+  std::vector<Pass> passes(5, Pass{1, 1});
+  for (const Pass p :
+       {Pass{3, 2}, Pass{8, 8}, Pass{1, 1}, Pass{1, 1}, Pass{1, 1}, Pass{5, 1},
+        Pass{2, 2}, Pass{8, 3}, Pass{6, 6}, Pass{8, 8}, Pass{2, 1}})
+    passes.push_back(p);
+  passes.insert(passes.end(), 20, Pass{1, 1});
+  for (const Pass p : {Pass{7, 7}, Pass{4, 4}, Pass{8, 5}, Pass{8, 8}})
+    passes.push_back(p);
+  const std::size_t count = static_cast<std::size_t>(kVHeads) * kDim * kDim;
+  const std::size_t state_bytes = count * (half ? 2 : 4);
+  const std::size_t conv_floats =
+      static_cast<std::size_t>(kKernel - 1) * kChannels;
+  const std::size_t row_floats = ChainRowFloats();
+  const auto conv_w =
+      MakeValues(std::size_t{kChannels} * kKernel, 0xDEADBEEFU, 0.5F);
+  const auto a = MakeValues(kVHeads, 0xC0FFEE11U, 1.0F, -1.5F);
+  const auto dt = MakeValues(kVHeads, 0xFEEDFACEU, 1.0F);
+  const auto norm_w = MakeValues(kDim, 0x600DCAFEU, 0.5F, 1.0F);
+  const auto conv_init = MakeValues(conv_floats, 0x13579BDFU, 1.0F);
+  const auto state_init = InitialState(format, 0x2468ACE0U);
+  HipBuffer<float> d_conv_w(conv_w.size()), d_a(kVHeads), d_dt(kVHeads),
+      d_norm_w(kDim), d_qkv(8 * std::size_t{kChannels}), d_z(8 * kZ),
+      d_ab(8 * 2 * kVHeads), d_scratch((8 + kKernel) * std::size_t{kChannels}),
+      d_qn(8 * kKHeads * kDim), d_kn(8 * kKHeads * kDim),
+      d_raw(8 * kVHeads * kDim), d_out(8 * kZ);
+  HipBuffer<std::uint8_t> d_q8(8 * kZ / 32 * 36 + 64);
+  HipBuffer<std::uint8_t> fused_state(q::GdnFusedStateBytes());
+  CheckHip(hipMemset(fused_state.get(), 0, fused_state.bytes()), "counters");
+  Upload(&d_conv_w, conv_w);
+  Upload(&d_a, a);
+  Upload(&d_dt, dt);
+  Upload(&d_norm_w, norm_w);
+  constexpr std::uint32_t kAbK = 2560;
+  HipBuffer<float> d_ab_x(8 * std::size_t{kAbK});
+  HipBuffer<__half> d_ab_w(std::size_t{2} * kVHeads * kAbK);
+  {
+    const auto values = MakeValues(d_ab_w.bytes() / 2, 0x27182818U, 0.05F);
+    std::vector<__half> ab_w(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i)
+      ab_w[i] = __float2half_rn(values[i]);
+    CheckHip(hipMemcpy(d_ab_w.get(), ab_w.data(), d_ab_w.bytes(),
+                       hipMemcpyHostToDevice),
+             "alpha/beta weights");
+  }
+  const q::GdnAlphaBeta projection =
+      project ? q::GdnAlphaBeta{d_ab_w.get(), q::WeightType::kF16, d_ab_x.get(),
+                                kAbK, d_ab.get()}
+              : q::GdnAlphaBeta{};
+  struct Side {
+    explicit Side(std::size_t state_bytes, std::size_t conv_floats)
+        : state(state_bytes), conv(conv_floats) {}
+    HipBuffer<std::uint8_t> state;
+    HipBuffer<float> conv;
+    std::vector<std::unique_ptr<HipBuffer<float>>> owned;
+    q::RollbackRows records{}, history{};
+  };
+  Side plain(state_bytes, conv_floats), chained(state_bytes, conv_floats),
+      stored(state_bytes, conv_floats);
+  for (Side* side : {&plain, &chained, &stored}) {
+    CheckHip(hipMemcpy(side->state.get(), state_init.data(), state_bytes,
+                       hipMemcpyHostToDevice),
+             "state upload");
+    Upload(&side->conv, conv_init);
+    for (std::uint32_t t = 0; t < 7; ++t) {
+      side->owned.push_back(std::make_unique<HipBuffer<float>>(conv_floats));
+      side->history.rows[t] = side->owned.back()->get();
+      if (side != &chained) {
+        side->owned.push_back(std::make_unique<HipBuffer<float>>(
+            q::GdnRollbackRowFloats(t, kKHeads, kVHeads, kDim)));
+        side->records.rows[t] = side->owned.back()->get();
+      }
+    }
+  }
+  HipBuffer<float> d_ring(q::kGdnChainSlots * row_floats);
+  CheckHip(hipMemset(d_ring.get(), 0xA5, d_ring.bytes()), "ring fill");
+  HipBuffer<q::GdnChainWords> d_words(1);
+  HipBuffer<std::uint8_t> materialized(state_bytes);
+  // A wide verification's segments (GdnChain::store, store_to).
+  HipBuffer<std::uint8_t> stored_to(state_bytes), full_end(state_bytes);
+  std::uint32_t start = 0, rows = 0, round = 0, flushes = 0, verify_flushes = 0;
+  std::uint32_t longest = 0;
+  const auto label = [&](std::size_t p) {
+    return std::string(fused    ? " fused"
+                       : stable ? " stable"
+                                : " separate") +
+           (project ? " projected" : "") + (half ? " fp16" : " fp32") +
+           " pass " + std::to_string(p);
+  };
+  for (std::size_t p = 0; p < passes.size(); ++p) {
+    const std::uint32_t n = passes[p].n;
+    const std::uint32_t keep = passes[p].keep;
+    const bool speculative = n > 1;
+    Upload(&d_qkv,
+           MakeValues(8 * std::size_t{kChannels},
+                      0x1234ABCDU + static_cast<std::uint32_t>(p), 1.0F));
+    Upload(&d_z, MakeValues(8 * kZ, 0x0BADF00DU + static_cast<std::uint32_t>(p),
+                            2.0F));
+    const auto ab = MakeValues(
+        8 * 2 * kVHeads, 0xBADC0FFEU + static_cast<std::uint32_t>(p), 2.0F);
+    Upload(&d_ab_x,
+           MakeValues(8 * std::size_t{kAbK},
+                      0x31415926U + static_cast<std::uint32_t>(p), 1.0F));
+    const auto run = [&](Side& side, q::GdnChain chain) {
+      CheckHip(hipMemset(d_q8.get(), 0x3C, d_q8.bytes()), "q8 fill");
+      if (project)
+        CheckHip(hipMemset(d_ab.get(), 0x7F, d_ab.bytes()), "ab fill");
+      else
+        Upload(&d_ab, ab);
+      bool took_fused = false;
+      if (!q::GatedDeltaNet(
+              d_qkv.get(), kChannels, d_z.get(), kZ, d_ab.get(), d_conv_w.get(),
+              d_a.get(), d_dt.get(), d_norm_w.get(), side.conv.get(),
+              d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
+              side.state.get(), d_out.get(), nullptr,
+              speculative && chain.ring == nullptr ? side.records
+                                                   : q::RollbackRows{},
+              speculative ? side.history : q::RollbackRows{}, n, kKHeads,
+              kVHeads, kDim, kKernel, false, false, kEps, nullptr, nullptr, {},
+              0, d_q8.get(), nullptr, stable, nullptr, format,
+              fused ? fused_state.get() : nullptr, projection, &took_fused,
+              chain))
+        throw std::runtime_error("GDN launch failed:" + label(p));
+      if (took_fused != fused)
+        throw std::runtime_error("GDN route not as expected:" + label(p));
+      CheckHip(hipDeviceSynchronize(), "chained GDN pass");
+      auto bytes = DownloadBytes(d_out.get(), std::size_t{n} * kZ * 4);
+      const auto q8 = DownloadBytes(d_q8.get(), d_q8.bytes());
+      bytes.insert(bytes.end(), q8.begin(), q8.end());
+      if (project) {
+        const auto rows =
+            DownloadBytes(d_ab.get(), std::size_t{n} * 2 * kVHeads * 4);
+        bytes.insert(bytes.end(), rows.begin(), rows.end());
+      }
+      return bytes;
+    };
+    // Unchained: records, then the commit of the kept prefix.
+    const auto start_state = DownloadBytes(plain.state.get(), state_bytes);
+    const auto start_conv = DownloadBytes(plain.conv.get(), conv_floats * 4);
+    const auto expected = run(plain, {});
+    if (speculative) {
+      // A wide verification segment (GdnChain::store) writes the same rows
+      // and records and also stores the end state of all n rows: in place,
+      // or to store_to with its own state left at the start. That end is
+      // the commit of every record (RestoreGdnState, keep == n).
+      CheckHip(hipMemcpy(full_end.get(), start_state.data(), state_bytes,
+                         hipMemcpyHostToDevice),
+               "full end start");
+      q::RestoreGdnState(full_end.get(), format, plain.records, n, n, kKHeads,
+                         kVHeads, nullptr);
+      CheckHip(hipDeviceSynchronize(), "full end");
+      const auto want_end = DownloadBytes(full_end.get(), state_bytes);
+      for (const bool elsewhere : {false, true}) {
+        CheckHip(hipMemcpy(stored.state.get(), start_state.data(), state_bytes,
+                           hipMemcpyHostToDevice),
+                 "stored state upload");
+        CheckHip(hipMemcpy(stored.conv.get(), start_conv.data(),
+                           conv_floats * 4, hipMemcpyHostToDevice),
+                 "stored history upload");
+        CheckHip(hipMemset(stored_to.get(), 0x5A, state_bytes),
+                 "store_to fill");
+        q::GdnChain store;
+        store.store = true;
+        store.store_to = elsewhere ? stored_to.get() : nullptr;
+        const auto got = run(stored, store);
+        const std::string what =
+            std::string(elsewhere ? " store_to" : " in place") + label(p);
+        if (got != expected)
+          throw std::runtime_error("stored GDN rows differ:" + what);
+        for (std::uint32_t t = 0; t + 1 < n; ++t) {
+          const std::size_t bytes =
+              q::GdnRollbackRowFloats(t, kKHeads, kVHeads, kDim) * 4;
+          if (DownloadBytes(stored.records.rows[t], bytes) !=
+              DownloadBytes(plain.records.rows[t], bytes))
+            throw std::runtime_error("stored GDN records differ:" + what);
+        }
+        if (DownloadBytes(stored.conv.get(), conv_floats * 4) !=
+            DownloadBytes(plain.conv.get(), conv_floats * 4))
+          throw std::runtime_error("stored GDN history differs:" + what);
+        const auto own = DownloadBytes(stored.state.get(), state_bytes);
+        if (elsewhere
+                ? own != start_state ||
+                      DownloadBytes(stored_to.get(), state_bytes) != want_end
+                : own != want_end)
+          throw std::runtime_error("stored GDN end state differs:" + what);
+      }
+    }
+    if (speculative)
+      q::RestoreGdnState(plain.state.get(), format, plain.records, keep, n,
+                         kKHeads, kVHeads, nullptr);
+    if (keep < n)
+      CheckHip(hipMemcpy(plain.conv.get(), plain.history.rows[keep - 1],
+                         conv_floats * 4, hipMemcpyDeviceToDevice),
+               "history rollback");
+    // Chained, as Executor::Forward words it.
+    const bool flush = rows + n > q::kGdnChainRows;
+    longest = std::max(longest, rows);
+    const q::GdnChainWords words{start, rows, flush ? 1U : 0U, round};
+    CheckHip(
+        hipMemcpy(d_words.get(), &words, sizeof(words), hipMemcpyHostToDevice),
+        "chain words");
+    const auto ring_before = DownloadBytes(d_ring.get(), d_ring.bytes());
+    const auto actual = run(chained, {d_words.get(), d_ring.get()});
+    const auto ring_after = DownloadBytes(d_ring.get(), d_ring.bytes());
+    const std::uint32_t slot0 = (start + rows) % q::kGdnChainSlots;
+    const std::uint32_t own = ChainSlotMask(slot0, n);
+    for (std::uint32_t s = 0; s < q::kGdnChainSlots; ++s) {
+      if (((own >> s) & 1U) != 0)
+        continue;
+      const std::size_t at = s * row_floats * 4;
+      if (!std::equal(ring_before.begin() + at,
+                      ring_before.begin() + at + row_floats * 4,
+                      ring_after.begin() + at))
+        throw std::runtime_error("a chained pass wrote ring slot " +
+                                 std::to_string(s) + ":" + label(p));
+    }
+    if (flush) {
+      start = slot0;
+      rows = 0;
+      ++flushes;
+      verify_flushes += speculative;
+    }
+    rows += n;
+    round = (round & ~own) | 1U << ((slot0 + n - 1) % q::kGdnChainSlots);
+    if (keep < n) {
+      // Rollback: the chain drops the rejected rows; the kept history is
+      // copied back in one launch.
+      rows -= n - keep;
+      round |= 1U << ((slot0 + keep - 1) % q::kGdnChainSlots);
+      q::GdnRestoreLayers history;
+      history.conv[0] = chained.conv.get();
+      history.conv_src[0] = chained.history.rows[keep - 1];
+      history.count = 1;
+      if (!q::CopyGdnHistories(history, static_cast<std::uint32_t>(conv_floats),
+                               nullptr))
+        throw std::runtime_error("CopyGdnHistories refused one layer");
+    }
+    if (actual != expected)
+      throw std::runtime_error("chained GDN rows differ:" + label(p));
+    CheckHip(hipDeviceSynchronize(), "rollback");
+    if (DownloadBytes(chained.conv.get(), conv_floats * 4) !=
+        DownloadBytes(plain.conv.get(), conv_floats * 4))
+      throw std::runtime_error("chained GDN history differs:" + label(p));
+    // The state every other reader sees after ApplyGdnChains.
+    CheckHip(hipMemcpy(materialized.get(), chained.state.get(), state_bytes,
+                       hipMemcpyDeviceToDevice),
+             "materialize copy");
+    q::GdnChainLayers layers;
+    layers.state[0] = materialized.get();
+    layers.ring[0] = d_ring.get();
+    layers.count = 1;
+    if (!q::ApplyGdnChains(layers, format, start, rows, round, kKHeads, kVHeads,
+                           nullptr))
+      throw std::runtime_error("ApplyGdnChains refused one layer");
+    CheckHip(hipDeviceSynchronize(), "materialize");
+    if (DownloadBytes(materialized.get(), state_bytes) !=
+        DownloadBytes(plain.state.get(), state_bytes))
+      throw std::runtime_error("materialized chained state differs (chain " +
+                               std::to_string(rows) + " rows):" + label(p));
+  }
+  if (flushes < 2 || verify_flushes == 0 || longest != q::kGdnChainRows)
+    throw std::runtime_error("chained GDN sequence missed a flush case:" +
+                             label(passes.size()));
+  for (const auto byte : DownloadBytes(fused_state.get(), fused_state.bytes()))
+    if (byte != 0)
+      throw std::runtime_error("chained GDN left the fused counters set");
+  // A chain on a route that cannot take it is refused before any launch
+  // (the projection, history prefix and convolution included): state,
+  // history and alpha/beta rows must keep their bytes.
+  CheckHip(hipMemset(d_ab.get(), 0x7F, d_ab.bytes()), "ab fill");
+  const auto state_before = DownloadBytes(chained.state.get(), state_bytes);
+  const auto conv_before = DownloadBytes(chained.conv.get(), conv_floats * 4);
+  const auto ab_before = DownloadBytes(d_ab.get(), d_ab.bytes());
+  HipBuffer<std::uint8_t> checkpoint_state(state_bytes);
+  HipBuffer<float> checkpoint_history(conv_floats);
+  const q::GdnAlphaBeta refused_projection{d_ab_w.get(), q::WeightType::kF16,
+                                           d_ab_x.get(), kAbK, d_ab.get()};
+  struct Refused {
+    const char* what;
+    std::uint32_t n;
+    bool records, row_split, convolved, checkpoint;
+  };
+  for (const Refused r :
+       {Refused{"state records", 2, true, false, false, false},
+        Refused{"row split", 2, false, true, false, false},
+        Refused{"convolved rows", 2, false, false, true, false},
+        Refused{"checkpoint", 2, false, false, false, true}}) {
+    const q::GdnCheckpoint checkpoint =
+        r.checkpoint ? q::GdnCheckpoint{checkpoint_state.get(),
+                                        checkpoint_history.get(), 1}
+                     : q::GdnCheckpoint{};
+    if (q::GatedDeltaNet(
+            d_qkv.get(), kChannels, d_z.get(), kZ, d_ab.get(), d_conv_w.get(),
+            d_a.get(), d_dt.get(), d_norm_w.get(), chained.conv.get(),
+            d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
+            chained.state.get(), d_out.get(), nullptr,
+            r.records ? chained.history : q::RollbackRows{}, {}, r.n, kKHeads,
+            kVHeads, kDim, kKernel, r.row_split, r.convolved, kEps, nullptr,
+            nullptr, checkpoint, 0, nullptr, nullptr, stable, nullptr, format,
+            fused ? fused_state.get() : nullptr, refused_projection, nullptr,
+            {d_words.get(), d_ring.get()}))
+      throw std::runtime_error(std::string("a chain with ") + r.what +
+                               " was accepted:" + label(passes.size()));
+    CheckHip(hipDeviceSynchronize(), "refused chain");
+    if (DownloadBytes(chained.state.get(), state_bytes) != state_before ||
+        DownloadBytes(chained.conv.get(), conv_floats * 4) != conv_before ||
+        DownloadBytes(d_ab.get(), d_ab.bytes()) != ab_before)
+      throw std::runtime_error(std::string("a refused chain (") + r.what +
+                               ") launched work:" + label(passes.size()));
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc == 2 && std::string_view(argv[1]) == "--stable-route-equality") {
@@ -1114,6 +2183,18 @@ int main(int argc, char** argv) {
     }
     if (RunCase(1, true) != 0 || RunCase(8, true) != 0)
       return 1;
+    for (const auto mode :
+         {SplitOutput::kF32, SplitOutput::kHalf, SplitOutput::kQ8})
+      CheckSplitPasses(99, mode, {1U, 7U, 8U, 9U, 40U});
+    // Several hundred windows; prefixes end at every position of a window.
+    CheckSplitPasses(1031, SplitOutput::kHalf, {1U, 2U, 3U, 4U, 5U, 515U});
+    CheckSplitPasses(1031, SplitOutput::kQ8, {1U, 3U, 515U}, false,
+                     q::GdnStateFormat::kFp16);
+    // EXL3: the in-kernel convolution for F32 rows.
+    CheckSplitPasses(1031, SplitOutput::kF32, {1U, 2U, 3U, 4U, 5U, 9U, 515U},
+                     true);
+    CheckSplitPasses(99, SplitOutput::kF32, {1U, 8U, 40U}, true,
+                     q::GdnStateFormat::kFp16);
     for (std::uint32_t n : {1u, 2u, 3u, 5u, 8u, 37u, 99u}) {
       std::cout << "stable n=" << n << '\n';
       if (RunStableCase(n) != 0)
@@ -1123,6 +2204,26 @@ int main(int argc, char** argv) {
       std::cout << "stable decode n=" << n << '\n';
       if (RunStableDecodeCase(n) != 0)
         return 1;
+    }
+    for (std::uint32_t n = 1; n <= 8; ++n) {
+      std::cout << "fused decode n=" << n << '\n';
+      for (const auto format :
+           {q::GdnStateFormat::kFp32, q::GdnStateFormat::kFp16})
+        for (const bool speculative : {false, true})
+          for (const bool q8_1 : {false, true})
+            for (const bool project : {false, true})
+              CheckFusedDecode(n, format, speculative, q8_1, project);
+    }
+    for (const auto format :
+         {q::GdnStateFormat::kFp32, q::GdnStateFormat::kFp16}) {
+      std::cout << "chained GDN state "
+                << (format == q::GdnStateFormat::kFp16 ? "fp16" : "fp32")
+                << '\n';
+      CheckApplyGdnChains(format);
+      for (const auto route :
+           {ChainRoute::kFused, ChainRoute::kSeparate, ChainRoute::kStable})
+        CheckChainedPasses(format, route);
+      CheckChainedPasses(format, ChainRoute::kFused, true);
     }
     return 0;
   } catch (const std::exception& error) {

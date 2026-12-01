@@ -1,3 +1,4 @@
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -5,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -16,6 +18,8 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace {
+
+namespace q = gufo::models::qwen38_flash_next::rocm;
 
 // The model's routing: 512 experts, top-10 without replacement.
 constexpr int kExperts = 512;
@@ -286,6 +290,102 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
   (void)hipFree(d_ids);
 }
 
+// RouterFused (one launch: SmallGemm's router rows and RouterTopK) against
+// SmallGemm then RouterTopK, byte for byte: logits, IDs and weights for one
+// to eight tokens and each unquantized weight type, three launches in a row
+// (the counters return to zero).
+void CheckRouterFused(q::WeightType type, int tokens) {
+  constexpr int kK = 2560;
+  constexpr int kRows = kExperts + 1;
+  const std::size_t elements = std::size_t{kRows} * kK;
+  const std::size_t element_bytes = type == q::WeightType::kF32 ? 4 : 2;
+  std::vector<std::uint8_t> w(elements * element_bytes);
+  std::uint32_t random = 0x5EED0000U + tokens;
+  for (std::size_t i = 0; i < elements; ++i) {
+    const float v = static_cast<float>(
+                        static_cast<int>(NextRandom(&random) % 2048) - 1024) /
+                    16384.0F;
+    if (type == q::WeightType::kF32) {
+      std::memcpy(w.data() + 4 * i, &v, 4);
+    } else if (type == q::WeightType::kF16) {
+      const __half h = __float2half_rn(v);
+      std::memcpy(w.data() + 2 * i, &h, 2);
+    } else {
+      const auto bits = std::bit_cast<std::uint32_t>(v) >> 16;
+      const auto b16 = static_cast<std::uint16_t>(bits);
+      std::memcpy(w.data() + 2 * i, &b16, 2);
+    }
+  }
+  std::vector<float> x(std::size_t{8} * kK);
+  for (float& v : x)
+    v = static_cast<float>(static_cast<int>(NextRandom(&random) % 4096) -
+                           2048) /
+        512.0F;
+  void* d_w = nullptr;
+  float* d_x = nullptr;
+  void* d_state = nullptr;
+  CheckHip(hipMalloc(&d_w, w.size()), "router fused weights");
+  CheckHip(hipMalloc(&d_x, x.size() * sizeof(float)), "router fused input");
+  CheckHip(hipMalloc(&d_state, q::RouterFusedStateBytes()), "router state");
+  CheckHip(hipMemset(d_state, 0, q::RouterFusedStateBytes()), "router state");
+  CheckHip(hipMemcpy(d_w, w.data(), w.size(), hipMemcpyHostToDevice),
+           "upload router weights");
+  CheckHip(
+      hipMemcpy(d_x, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice),
+      "upload router input");
+  const auto run = [&](bool fused) {
+    const std::size_t logits = std::size_t{8} * kRows;
+    const std::size_t slots = std::size_t{8} * kUsed;
+    float* d_logits = nullptr;
+    float* d_weights = nullptr;
+    std::int32_t* d_ids = nullptr;
+    CheckHip(hipMalloc(&d_logits, logits * sizeof(float)), "logits");
+    CheckHip(hipMalloc(&d_weights, slots * sizeof(float)), "weights");
+    CheckHip(hipMalloc(&d_ids, slots * sizeof(std::int32_t)), "ids");
+    CheckHip(hipMemset(d_logits, 0x7F, logits * sizeof(float)), "fill");
+    CheckHip(hipMemset(d_weights, 0x7F, slots * sizeof(float)), "fill");
+    CheckHip(hipMemset(d_ids, 0x7F, slots * sizeof(std::int32_t)), "fill");
+    for (int pass = 0; pass < 3; ++pass) {
+      if (fused) {
+        if (!q::RouterFused(d_w, type, d_x, d_logits, d_ids, d_weights, tokens,
+                            kRows, kK, kExperts, kUsed, d_state, nullptr))
+          throw std::runtime_error("RouterFused declined a decode shape");
+      } else {
+        q::SmallGemm(d_w, type, d_x, d_logits, tokens, kRows, kK, nullptr);
+        q::RouterTopK(d_logits, kRows, d_ids, d_weights, tokens, kExperts,
+                      kUsed, nullptr);
+      }
+      CheckHip(hipDeviceSynchronize(), "router fused");
+    }
+    std::vector<std::uint8_t> bytes(logits * 4 + slots * 8);
+    CheckHip(
+        hipMemcpy(bytes.data(), d_logits, logits * 4, hipMemcpyDeviceToHost),
+        "download logits");
+    CheckHip(hipMemcpy(bytes.data() + logits * 4, d_weights, slots * 4,
+                       hipMemcpyDeviceToHost),
+             "download weights");
+    CheckHip(hipMemcpy(bytes.data() + logits * 4 + slots * 4, d_ids, slots * 4,
+                       hipMemcpyDeviceToHost),
+             "download ids");
+    (void)hipFree(d_logits);
+    (void)hipFree(d_weights);
+    (void)hipFree(d_ids);
+    return bytes;
+  };
+  if (run(false) != run(true))
+    throw std::runtime_error("RouterFused differs from SmallGemm + RouterTopK");
+  std::vector<std::uint8_t> counters(q::RouterFusedStateBytes());
+  CheckHip(hipMemcpy(counters.data(), d_state, counters.size(),
+                     hipMemcpyDeviceToHost),
+           "router counters");
+  for (const auto byte : counters)
+    if (byte != 0)
+      throw std::runtime_error("RouterFused left its counters set");
+  (void)hipFree(d_w);
+  (void)hipFree(d_x);
+  (void)hipFree(d_state);
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +400,11 @@ int main() {
     CheckRouter(17, 1024, 32, 1);
     CheckRouter(17, 1024, 1, 3);
     std::cout << "Router softmax, ties, guards and replay: passed\n";
+    for (const auto type :
+         {q::WeightType::kF32, q::WeightType::kF16, q::WeightType::kBF16})
+      for (int tokens = 1; tokens <= 8; ++tokens)
+        CheckRouterFused(type, tokens);
+    std::cout << "RouterFused equals SmallGemm + RouterTopK: passed\n";
     bool ok = true;
     for (int n_tokens : {37, 512, 2048}) {
       const auto ids = MakeIds(n_tokens, 0x1234ABCDU + n_tokens);

@@ -18,8 +18,10 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "src/core/hip/host_allocations.hpp"
@@ -109,18 +111,19 @@ private:
 
 /// Per-sequence state on the device: recurrent SSM state, KV and indexer
 /// caches, PLE conv history, plus the host-side n-gram window. A
-/// The KVarN plan of one forward over rows [start, start + rows): passes of
-/// at most 128 rows quantize a group that ends inside the pass in each layer
-/// (hip::PlanKvarnPass), wider prompt chunks write a staging buffer and
-/// quantize their completed groups after attention (hip::PlanKvarnPrefill).
+/// The KVarN plan of one forward over rows [start, start + rows): decode and
+/// verification passes of at most 128 rows quantize a group that ends inside
+/// the pass in each layer (hip::PlanKvarnPass); prompt chunks of any width
+/// write a staging buffer and quantize their completed groups before
+/// attention (hip::PlanKvarnPrefill).
 struct KvarnPass {
   bool prefill{false};
   std::uint32_t start{0};
   std::uint32_t rows{0};
-  /// Prefill: staging row 0's position, and the end of the record rows the
-  /// chunk reads.
+  /// Prefill: staging row 0's position (the chunk's cell start), and the
+  /// first group start the chunk quantizes (its group floor).
   std::uint32_t staging_first{0};
-  std::uint32_t quant_end{0};
+  std::uint32_t quant_first{hip::kKvarnSinkTokens};
   std::uint32_t flushed_end{hip::kKvarnSinkTokens};
 };
 
@@ -212,6 +215,12 @@ public:
   void SetCancellationCheck(std::function<bool()> check);
   [[nodiscard]] bool CheckCancellation(std::string* error) const;
   [[nodiscard]] bool Cancelled() const noexcept { return cancelled_; }
+  /// Whether the last ForwardWide failed or was cancelled and put the
+  /// session back exactly where it was before that pass (recurrent states,
+  /// histories, n-gram history, no pending batch): it may decode again.
+  [[nodiscard]] bool WidePassUndone() const noexcept {
+    return wide_pass_undone_;
+  }
   [[nodiscard]] std::uint64_t MutationEpoch() const noexcept {
     return mutation_epoch_;
   }
@@ -255,6 +264,9 @@ private:
     void* state{nullptr};          ///< [v_heads][d][d], GdnStateFormat
     RollbackRows conv_snapshots;   ///< [max_spec-1][kernel-1][channels]
     RollbackRows state_snapshots;  ///< GdnRollbackRowFloats records
+    /// [kGdnChainSlots][GdnRollbackRecordFloats]: the update rows of the
+    /// chained state (GdnChainWords), allocated with the session.
+    float* ring{nullptr};
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
@@ -281,6 +293,9 @@ private:
     std::uint32_t mtp_position;  ///< first position of the draft batch
     std::int32_t hidden_row;     ///< kept trunk row the draft reads, or -1
     std::uint32_t mtp_blocks;    ///< complete predictor indexer blocks
+    /// The chain words of a chained Forward; read only by the pass that
+    /// uploaded them (other passes upload their own control).
+    GdnChainWords gdn_chain;
   };
   struct MtpState {
     __half* k_cache{nullptr};
@@ -301,6 +316,7 @@ private:
 
   mutable bool cancelled_{false};
   std::uint64_t mutation_epoch_{0};
+  bool wide_pass_undone_{false};  ///< WidePassUndone()
   const Executor* owner_{nullptr};
   qwen::vision::DeviceInput vision_input_;
   std::uint32_t max_context_{0};
@@ -370,6 +386,23 @@ private:
   mutable NgramCounters ngram_counters_;
   std::uint32_t spec_base_{0};    ///< position before the speculative batch
   std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
+  /// The chained recurrent state (GdnChainWords; plan/serving/FN-F-NOTES.md
+  /// item 6): the update rows from ring slot chain_start_ that the states in
+  /// memory still lack, the FP16 rounding mask by slot, whether the pending
+  /// speculative batch chained its rows, and whether a failed chained pass
+  /// left the layers inconsistent (Executor::MaterializeGdn and chained
+  /// passes refuse until DropGdnChain). Mutable: const readers (snapshots,
+  /// captures) apply the chain, possibly from another thread, under
+  /// gdn_chain_mutex_.
+  mutable std::mutex gdn_chain_mutex_;
+  mutable std::uint32_t chain_start_{0};
+  mutable std::uint32_t chain_rows_{0};
+  mutable std::uint32_t chain_round_{0};
+  mutable bool chain_spec_{false};
+  mutable bool chain_broken_{false};
+  /// Forgets the chain, for writers that overwrite every state (reset,
+  /// restores). The ring keeps its addresses.
+  void DropGdnChain() const noexcept;
   MtpState mtp_;
   Control* control_{nullptr};
   std::uint32_t blocks_{0};  ///< host shadow of Control::blocks
@@ -664,6 +697,20 @@ public:
   [[nodiscard]] bool Rollback(Session& session, std::uint32_t keep,
                               std::string* error_msg,
                               float* logits = nullptr) const;
+  /// Where MaterializeGdn applies a chain: on the executor stream, ordered
+  /// before the caller's next pass on it (no wait), or, for an idle session
+  /// read on other streams (snapshots, continuation captures, possibly from
+  /// another thread while a peer records a graph on the executor stream), on
+  /// a stream of its own, waited for.
+  enum class MaterializeOn : std::uint8_t { kStream, kIdle };
+  /// Stores the chained recurrent state (Session::chain_rows_) of every
+  /// linear layer. Every reader of the states or convolution histories other
+  /// than a chained decode Forward calls this first. False with an error
+  /// while the pending speculative batch is chained or after a failed
+  /// chained pass.
+  [[nodiscard]] bool MaterializeGdn(const Session& session,
+                                    std::string* error_msg,
+                                    MaterializeOn on) const;
 
   /// Runs the draft block over `tokens` (at most max_batch) at the session's
   /// MTP position. The hidden input of token i is the trunk residual of row
@@ -682,6 +729,11 @@ public:
     /// Draft through the small head (the output() prefix plus the
     /// session's draft table) when the model has one.
     bool draft_subset{false};
+    /// A greedy small-head draft that reads only the argmax and candidates
+    /// near it (MtpConfidenceRuleApplies, no Han/logit-bias rerank) may
+    /// score the prefix through the copy's two-bit sketch (DraftLogits).
+    /// Serial drafts only: MtpHeads ignores it.
+    bool sketch{false};
   };
   struct MtpHeadItem {
     Session* session;
@@ -796,6 +848,22 @@ public:
   [[nodiscard]] const std::string& wide_unavailable() const noexcept {
     return wide_unavailable_;
   }
+  /// The load-time decode overlap measurement (CalibrateDecodeOverlap):
+  /// whether 1-8-row decode passes overlap the Q8_0 shared expert and
+  /// prefetch weights, and each layout's fastest one-row pass over the
+  /// measured layers (0 when nothing was measured).
+  struct DecodeOverlapCalibration {
+    bool measured{false};
+    bool overlap{false};
+    bool prefetch{false};
+    double serial_ms{0};
+    double overlap_ms{0};
+  };
+  [[nodiscard]] DecodeOverlapCalibration decode_overlap_calibration()
+      const noexcept {
+    return {overlap_serial_ms_ > 0, decode_overlap_, decode_prefetch_,
+            overlap_serial_ms_, overlap_overlapped_ms_};
+  }
   /// Rows one pass may take now: wide_batch while the wide scratch is
   /// mapped, otherwise max_batch.
   [[nodiscard]] std::uint32_t pass_rows() const noexcept {
@@ -873,6 +941,9 @@ public:
     /// separately.
     std::uint64_t prefill_dense_rows{0}, prefill_dense_rotation_groups{0},
         prefill_dense_gemm_groups{0}, prefill_plain_rows{0};
+    /// Of prefill_dense_rotation_groups, those whose input the producer
+    /// epilogue had already rotated (no rotation launched).
+    std::uint64_t prefill_dense_prerotated{0};
     /// Prefill forks actually queued for the shared MLP.
     std::uint64_t prefill_shared_overlaps{0};
     /// Plain prefill rows using FP16 WMMA, including singleton/tail chunks.
@@ -1077,6 +1148,14 @@ private:
              std::string* error_msg) const;
   bool Dense(const DeviceTensor& w, const float* x, float* out,
              std::uint32_t n_tokens, std::string* error_msg) const;
+  /// Whether DenseSharedSlices covers Dense(a) and Dense(b) here: two
+  /// decode/verify views of one EXL3 tensor (the indexer's index_qk_proj).
+  bool SharedSlices(const DeviceTensor& a, const DeviceTensor& b) const;
+  /// Dense(a, x, out_a) then Dense(b, x, out_b) with one projection pass of
+  /// their shared tensor and the same values (Exl3ProjectionSlices).
+  bool DenseSharedSlices(const DeviceTensor& a, float* out_a,
+                         const DeviceTensor& b, float* out_b, const float* x,
+                         std::uint32_t n_tokens, std::string* error_msg) const;
   /// Cache-only MTP uses the packed GGUF slice or the separate EXL3 K/V
   /// group. Separate outputs retain the full attention path's arithmetic.
   bool MtpKvProjection(const DeviceLayer& layer, const float* x,
@@ -1133,9 +1212,39 @@ private:
   /// defer_res: the caller's next mixer and combine read res (EXL3
   /// prefill attention combine); a four-lane combine with a deferred norm
   /// may then leave its update to them (exl3_res_pending_).
+  /// `next`: a GGUF decode combine whose next mixer HcMix runs immediately
+  /// after, with nothing reading res, xn or block_out in between, is left
+  /// to that mixer's single HcMixQ8Fused launch (FusedMixer; see
+  /// pending_combine_).
   void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                const float* inject_w = nullptr, bool defer_res = false,
-               AbliterationSite ablation = {}) const;
+               AbliterationSite ablation = {},
+               const DeviceMixer* next = nullptr) const;
+  /// Whether HcMix runs a decode batch of `m` as one HcMixQ8Fused launch:
+  /// GGUF Q8_0 mixers of the model's geometry, 1 to 8 decode rows. EXL3
+  /// keeps its separate kernels (its epilogue rotates the EXL3 input slabs).
+  bool FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const;
+  /// Launches the combine (and MoE epilogue) a Combine left to a fused
+  /// mixer that did not follow; nothing when none is pending.
+  void FlushPendingCombine() const;
+  /// Forgets, without running it, any fused-mixer combine, deferred decode
+  /// MoE epilogue or deferral permission an earlier (cancelled or failed)
+  /// pass left: its operands belong to that pass, never to the next one.
+  void DropPendingDispatch() const {
+    pending_combine_ = {};
+    moe_vec_pending_ = false;
+    moe_defer_ok_ = false;
+  }
+  /// Moe's deferred decode epilogue into s_.block_out (moe_vec_pending_).
+  void PendingMoeEpilogue(std::uint32_t n_tokens) const;
+  struct PendingCombine;
+  /// HcMix of `m` as one HcMixQ8Fused launch that also runs the pending
+  /// combine `p` (and its MoE epilogue). `handled` is false, with nothing
+  /// launched, when the launch rejects the operands; otherwise returns
+  /// whether the rest of the mixer (a quantized inject projection) ran.
+  bool FusedHcMix(const DeviceMixer& m, const PendingCombine& p, float* mixed,
+                  float* inject, std::uint32_t n_tokens, std::string* error_msg,
+                  bool* handled) const;
   /// An EXL3 prefill combine's residual update left out of `res` for the
   /// FFN mixer's recomputed norm and the next combine.
   struct PendingResidual {
@@ -1187,6 +1296,29 @@ private:
                       std::string* error_msg) const;
   /// Whether side_stream_ is part of a graph capture (no synchronize).
   [[nodiscard]] bool SideCapturing() const;
+  /// Decode weight prefetch (upstream #1433): inside a Run pass of at most
+  /// kVecBatch decode rows, queues reads of the first `a_bytes`/`b_bytes` of
+  /// each weight on weight_prefetch_stream_ once the main stream reaches
+  /// this point, so that the later projection reads them from the MALL.
+  /// Exact: only the cache state changes.
+  void PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
+                       std::size_t a_bytes, const DeviceTensor* b = nullptr,
+                       std::size_t b_bytes = 0) const;
+  /// Orders the main stream after the queued prefetches (end of every Run
+  /// pass, so of every capture).
+  void JoinWeightPrefetch() const;
+  /// Zeroes the fused decode launches' counters (RouterFused, the fused GDN,
+  /// HcMixQ8Fused) on stream_ after a pass failed part-way, so a launch that
+  /// never ran to completion cannot leave them set for the next pass. Not while
+  /// capturing.
+  void ResetFusedCounters() const;
+  /// The down weights a decode pass of mixer `m` reads (HcMix): the Q8_0
+  /// copy on EXL3 models that keep one, else `down`.
+  [[nodiscard]] const DeviceTensor& DecodeMixerDown(
+      const DeviceMixer& m) const noexcept {
+    return model_->output().exl3 != nullptr && !m.down_q8.empty() ? m.down_q8
+                                                                  : m.down;
+  }
   /// Orders the main stream after the work queued on side_stream_.
   bool JoinSide(std::string* error_msg) const;
   /// Decode/verify: queues `enqueue`'s launches on side_stream_ after the
@@ -1215,20 +1347,26 @@ private:
   /// The session's draft table as a weight of kMtpDraftExtraRows rows.
   DeviceTensor DraftTable(const Session& session) const noexcept;
   /// Small-head draft logits: prefix rows, then the table rows with empty
-  /// slots at -infinity. `q4k_prefix` (sampled drafts) scores the prefix
-  /// from the 4-bit copy when one exists; otherwise from the EXL3 head.
+  /// slots at -infinity. With a 4-bit prefix copy (has_draft_copy()), a
+  /// Q8_0 head's drafts always score the prefix from it; an EXL3 head's
+  /// only with `q4k_prefix` (sampled drafts) or `sketch`, otherwise from
+  /// the EXL3 head. `sketch` (a greedy draft under MtpConfidenceRule) reads
+  /// the copy's two-bit sketch: the prefix rows near its argmax get the
+  /// copy's exact logits, the other prefix rows -infinity.
   bool DraftLogits(const Session& session, const float* x, float* logits,
-                   std::string* error_msg, bool q4k_prefix) const;
-  /// Logits of the Q4_K draft head prefix (DeviceModel::draft_output() of
-  /// an EXL3 head) for one row `x`.
-  bool DraftPrefixQ4K(const float* x, float* logits,
-                      std::string* error_msg) const;
+                   std::string* error_msg, bool q4k_prefix,
+                   bool sketch = false) const;
+  /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
+  /// for `rows` (1..Scratch::kDraftHeadRows) rows `x`, [rows][prefix]. Each
+  /// row's logits are the same at any `rows`.
+  bool DraftPrefixQ4K(const float* x, float* logits, std::string* error_msg,
+                      std::uint32_t rows = 1) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
-  /// returned IDs are remapped to token IDs.
+  /// returned IDs are remapped to token IDs. `sketch`: see DraftLogits.
   bool MtpHead(const DeviceMixer& head, const float* res, bool token,
-               bool candidates, const Session* draft,
-               std::string* error_msg) const;
+               bool candidates, const Session* draft, std::string* error_msg,
+               bool sketch = false) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
@@ -1240,13 +1378,38 @@ private:
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
-               bool draft_subset) const;
+               bool draft_subset, bool sketch = false) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
            bool synchronize = true) const;
+  /// The host-side dispatch state a pass advances. A pass that is executed
+  /// and then recorded again must restore it first (Run), as must a pass
+  /// that only measures (CalibrateDecodeOverlap).
+  [[nodiscard]] auto DispatchState() const {
+    return std::tie(
+        moe_pending_, defer_residual_, res_deferred_, shexp_half_ready_,
+        q8t_src_, q8t_rows_, q8t_cols_, q8t_tiled_, xn_q8_combined_, half_src_,
+        half_rows_, half_cols_, half_bf16_, xn_half_, inject_parts_,
+        inject_fused_, q8_slot_, xn_q8_ready_, mixed_q8_ready_,
+        xn_deferred_.res, xn_deferred_.gamma, xn_deferred_.rows,
+        exl3_moe_defer_, exl3_moe_pending_.layer, exl3_moe_pending_.rows,
+        xn_q8t_norm_.res, xn_q8t_norm_.gamma, xn_q8t_norm_.rows, exl3_rotated_,
+        exl3_res_pending_, pending_combine_, moe_vec_pending_);
+  }
+  /// A copy of the DispatchState values, to assign back to it.
+  [[nodiscard]] auto SavedDispatch() const {
+    return std::apply(
+        [](const auto&... fields) { return std::make_tuple(fields...); },
+        DispatchState());
+  }
+  /// Times every layer's one-row MoE with and without the Q8_0 shared-expert
+  /// overlap and keeps the faster layout in decode_overlap_ (upstream
+  /// #1107). Create calls it once, after carving scratch. Touches only
+  /// scratch and restores DispatchState: no session or model state.
+  bool CalibrateDecodeOverlap(std::string* error_msg);
 
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};
@@ -1262,6 +1425,64 @@ private:
   hipEvent_t side_start_{nullptr};
   hipEvent_t side_done_{nullptr};
   mutable bool side_pending_{false};  ///< side_done_ not yet waited on
+  /// MaterializeGdn(kIdle)'s stream (never the executor stream, which a
+  /// peer may be recording a graph on).
+  hipStream_t chain_stream_{nullptr};
+  /// Decode passes chain their recurrent state (GdnChainWords). Always on;
+  /// GPU tests turn it off for reference runs (ExecutorTestAccess).
+  bool gdn_chain_enabled_{true};
+  /// The chain words of the chained Forward in progress, or null:
+  /// LinearAttention chains only while it is set.
+  mutable const GdnChainWords* gdn_chain_{nullptr};
+  /// Set by ForwardWide around an inner segment's LinearAttention: the
+  /// speculative pass also stores its end state (GdnChain::store).
+  mutable bool gdn_store_records_{false};
+  /// With gdn_store_records_: where that segment stores its end state
+  /// instead of in place (GdnChain::store_to), or null.
+  mutable void* gdn_store_to_{nullptr};
+  /// Set once ForwardWide launches its first GDN segment (its failure then
+  /// marks the session's recurrent state inconsistent).
+  mutable bool wide_gdn_written_{false};
+  /// Puts `session` back to its state before a failed or cancelled
+  /// ForwardWide (see Session::WidePassUndone). False when a device copy
+  /// fails; the caller then marks the recurrent state inconsistent.
+  bool UndoWidePass(Session& session, const NgramHistory& ngram,
+                    std::string* error_msg) const;
+  /// Whether 1-8-row decode passes run the Q8_0 shared expert on
+  /// side_stream_ (upstream #1048/#1107). Their graphs then fork and join
+  /// once per MoE layer; what those dependencies cost depends on the
+  /// runtime (cheap on Linux/ROCm 10.1, about 50 us per layer on
+  /// Windows/TheRock 10.0), so Create measures both layouts
+  /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap; EXL3
+  /// decode keeps its own fused shared MLP overlap.
+  bool decode_overlap_{false};
+  /// CalibrateDecodeOverlap's fastest serial and overlapped passes.
+  double overlap_serial_ms_{0};
+  double overlap_overlapped_ms_{0};
+  /// Decode weight prefetch (PrefetchWeights): a read-only stream that warms
+  /// the last-level cache with weights a later kernel of the pass reads,
+  /// while short latency-bound kernels leave DRAM idle.
+  hipStream_t weight_prefetch_stream_{nullptr};
+  hipEvent_t weight_prefetch_fork_{nullptr};
+  hipEvent_t weight_prefetch_done_{nullptr};
+  mutable bool weight_prefetch_pending_{false};
+  /// Set while Run executes or records a pass: only there is every queued
+  /// prefetch joined before the pass ends.
+  mutable bool weight_prefetch_scope_{false};
+  /// Set with decode_overlap_ in Create: both depend on cheap cross-stream
+  /// dependencies inside decode graphs. EXL3 models have no Q8_0 shared
+  /// expert to measure, so they keep it off until a GPU A/B qualifies it.
+  bool decode_prefetch_{false};
+  /// Zeroed counters of the block-range fused decode launches (upstream
+  /// #1459), each back at zero when its launch ends. One per executor: the
+  /// launches run in stream order on stream_.
+  void* router_fused_state_{nullptr};   ///< RouterFused
+  void* gdn_fused_state_{nullptr};      ///< GatedDeltaNet's fused decode
+  void* indexer_fused_state_{nullptr};  ///< IndexerDecodeFused
+  /// IndexerDecodeFused's projection-free launch on side_stream_ (the EXL3
+  /// decode indexer branch), which may run beside a main-stream launch.
+  void* indexer_side_fused_state_{nullptr};
+  void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused (upstream #894)
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
@@ -1354,8 +1575,13 @@ private:
     float* mtp_res;
     ArgmaxCandidate* mtp_argmax;
     std::int32_t* mtp_token;
-    /// Expert IDs (all zero) of the Q4_K draft head prefix's rows.
+    /// Expert IDs (all zero) of the Q4_K draft head prefix's rows, one per
+    /// batched draft row.
+    static constexpr std::uint32_t kDraftHeadRows = 8;
     std::int32_t* draft_head_ids;
+    /// The draft head sketch's two counters (qfn_mmq_q4_K_sketch_vec):
+    /// zero between launches.
+    std::uint32_t* draft_sketch_counters;
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
@@ -1385,6 +1611,22 @@ private:
                         std::uint32_t rows, std::string* error,
                         const Exl3DenseWorkspace* workspace = nullptr,
                         hipStream_t launch_stream = nullptr) const;
+  /// Rows of `x` a producer epilogue (the GDN output norm) already rotated
+  /// into Exl3DenseRotationSlab() for the prefill projection `linear`;
+  /// forgotten by the next Exl3DensePrefill, which skips that rotation.
+  struct Exl3PrefillRotated {
+    const float* x{nullptr};
+    std::uint32_t rows{0};
+    const quant::exl3::DeviceLinear* linear{nullptr};
+  };
+  /// The trellis X3 route of Exl3DensePrefill (rotated input, fused GEMM).
+  /// `pre`: the producer's rotation, used when it covers this whole call.
+  bool Exl3DensePrefillFused(std::span<const DeviceTensor* const> weights,
+                             std::span<float* const> outputs, const float* x,
+                             std::uint32_t rows, std::string* error,
+                             const Exl3DenseWorkspace* workspace,
+                             hipStream_t launch_stream,
+                             Exl3PrefillRotated pre) const;
   Exl3PrefillScratch exl3_prefill_{};
   std::size_t exl3_prefill_scratch_bytes_{0};
   [[nodiscard]] Exl3PrefillScratch Exl3PrefillView() const;
@@ -1392,6 +1634,10 @@ private:
                  std::initializer_list<float*> outputs, const float* x,
                  std::uint32_t rows, std::string* error,
                  std::size_t shape_basis_n = 0) const;
+  /// Whether Exl3Group projects `weights` as one fast group (equal rate and
+  /// codebook) outside prefill; otherwise it projects each weight alone.
+  [[nodiscard]] bool Exl3FastGroup(
+      std::initializer_list<const DeviceTensor*> weights) const;
   bool PlainDensePrefill(const DeviceTensor& weight, const float* x, float* out,
                          std::uint32_t rows, std::string* error) const;
   bool Exl3Experts(const DeviceLayer& layer, const float* x, float* out,
@@ -1481,16 +1727,18 @@ private:
   /// pair completes before another pass, so the executor owns them. Segment
   /// s >= 1 uses wide_segments_[s - 1]: its own GDN update records and
   /// convolution/PLE prefix rows, and the convolution/PLE history at its
-  /// start. The recurrence of segments s >= 1 starts from wide_state_ (one
-  /// state per linear layer): the state before the pass with the records of
-  /// every earlier segment committed, so the live state keeps its value
-  /// before the pass as for an ordinary verification. For the production
-  /// geometry (36 linear layers) that is 45.7 MiB per segment past the first
-  /// plus 108 MiB of wide_state_ (54 MiB for FP16 state), 428 MiB at 64 rows
-  /// (WideSegmentFloats, WideStateBytes), allocated by ReserveDecodeScratch
-  /// or else on first
-  /// use, and until then reserved with the other lazy scratch
-  /// (DeferredScratchBytes).
+  /// start. Segment 0 reads the live state and stores its end to
+  /// wide_state_ (one state per linear layer); the middle segments run on
+  /// wide_state_ in place; the last one reads it and stores its end to the
+  /// live state (GdnChain::store/store_to). Before the pass the live state is
+  /// copied to wide_base_. So after the pass the live state holds every row
+  /// (a full acceptance commits nothing), wide_state_ the last segment's
+  /// start and wide_base_ the state before the pass (RollbackWide). For the
+  /// production geometry (36 linear layers) that is 45.7 MiB per segment
+  /// past the first plus 216 MiB of wide_state_ and wide_base_ (108 MiB for
+  /// FP16 state), 536 MiB at 64 rows (WideSegmentFloats, WideStateBytes),
+  /// allocated by ReserveDecodeScratch or else on first use, and until then
+  /// reserved with the other lazy scratch (DeferredScratchBytes).
   struct WideSegment {
     std::vector<RollbackRows> conv;   ///< per layer, linear layers only
     std::vector<RollbackRows> state;  ///< per layer, linear layers only
@@ -1500,6 +1748,20 @@ private:
   };
   mutable std::vector<WideSegment> wide_segments_;
   mutable std::vector<void*> wide_state_;  ///< per layer, linear layers only
+  /// Per linear layer: the live state before the pending wide verification
+  /// (the last segment writes the live state; RollbackWide restores a
+  /// prefix that ends before the last segment from here).
+  mutable std::vector<void*> wide_base_;
+  /// Per linear layer: the convolution history before the pending wide
+  /// pass; and the PLE history (or null without PLE). With wide_base_ they
+  /// let a failed or cancelled ForwardWide undo itself (UndoWidePass).
+  mutable std::vector<float*> wide_conv_base_;
+  mutable float* wide_ple_base_{nullptr};
+  /// The owner's states were copied to the bases for the pass in progress.
+  mutable bool wide_bases_taken_{false};
+  /// The pass in progress overwrote the owner's MTP target hidden rows
+  /// (which no base keeps): a failure after that cannot be undone.
+  mutable bool wide_hidden_written_{false};
   mutable std::vector<float*> wide_allocations_;
   mutable Session::Control* wide_controls_{nullptr};
   /// Rows of the completed wide verification, or 0.
@@ -1536,7 +1798,7 @@ private:
   mutable hip::HostAllocations host_allocations_;
   float* host_emb_{nullptr};
   /// KVarN prompt-chunk staging, one layer at a time: K and V rows of
-  /// hip::KvarnStagingRows(max_batch) positions.
+  /// max_batch + kKvarnCellTokens positions (a chunk and its cell lead).
   __half* kvarn_staging_k_{nullptr};
   __half* kvarn_staging_v_{nullptr};
   mutable std::vector<std::uint32_t> host_rows_;
@@ -1565,12 +1827,10 @@ private:
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
   std::uint32_t* counts_host_{nullptr};
-  std::int32_t* tiles_host_{nullptr};         ///< routed tile map staging
-  mutable std::uint32_t routed_max_rows_{0};  ///< 0 = no readback yet
-  mutable std::uint32_t routed_n_tiles_{0};   ///< routed_tile_rows_ tiles
-  mutable std::uint32_t routed_64_tiles_{0};  ///< wide batches' down tiles
-  mutable std::uint32_t routed_pair_offset_{0};
-  mutable std::uint32_t routed_pair_tiles_{0};
+  std::int32_t* tiles_host_{nullptr};           ///< routed tile map staging
+  mutable std::uint32_t routed_max_rows_{0};    ///< 0 = no readback yet
+  mutable std::uint32_t routed_n_tiles_{0};     ///< routed_tile_rows_ tiles
+  mutable std::uint32_t routed_wide_tiles_{0};  ///< prefill 128-row tiles
   mutable std::uint32_t routed_tile_rows_{48};  ///< token rows per tile
   mutable int routed_tile_cols_{0};
   float* logits_host_{nullptr};
@@ -1599,6 +1859,33 @@ private:
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};
+  /// A GGUF decode combine left to the next mixer's one-launch HcMixQ8Fused
+  /// (see Combine): HcCombineQ8_1's operands when Combine ran.
+  struct PendingCombine {
+    const DeviceMixer* mixer{nullptr};
+    float* res{nullptr};
+    const float* gamma{nullptr};
+    float* block_out{nullptr};
+    const float* inject{nullptr};
+    std::uint32_t inject_parts{1};
+    float* xn{nullptr};
+    void* xn_q8{nullptr};
+    std::uint32_t n{0};
+    /// block_out is the decode MoE epilogue's, still to be computed from
+    /// its slot rows (moe_vec_pending_ when Combine ran).
+    bool moe{false};
+  };
+  mutable PendingCombine pending_combine_{};
+  /// Set by a decode Moe whose MoeEpilogue was left to the Combine that
+  /// follows (moe_defer_ok_): it folds it into the next fused mixer or
+  /// launches it first.
+  mutable bool moe_vec_pending_{false};
+  /// Set by the forward around a decode Moe whose next Combine joins the
+  /// next layer's fused mixer.
+  mutable bool moe_defer_ok_{false};
+  /// Set by the forward around HcMix: the first weight the mixer's consumer
+  /// reads, warmed by the fused mixer's idle blocks (HcFusedMix::next).
+  mutable const DeviceTensor* mix_next_{nullptr};
   /// Moe's router also built exl3_'s routed decode tiles for its IDs; the
   /// following Exl3Experts consumes (and clears) it.
   mutable bool exl3_tiles_ready_{false};
@@ -1616,6 +1903,15 @@ private:
   mutable const float* q8t_src_{nullptr};
   mutable std::uint32_t q8t_rows_{0};
   mutable std::size_t q8t_cols_{0};
+  /// Layout of what q8t_src_ names in s_.x_q8t: true for the W8A8 tiles
+  /// (QuantizeQ8Tiled, SwigluQ8Tiled, the F16 HC epilogue), false for
+  /// qfn_mmq_quantize_q8_1 rows (QuantizeBatch and the batch epilogues).
+  /// A reader reuses the buffer only in its own layout.
+  mutable bool q8t_tiled_{false};
+  /// Set by CombineBatch when it published xn's Q8_1 rows (xn_q8_ready_ or
+  /// q8t_src_ == xn); HcMixBatch(normed) trusts them only then and clears
+  /// it. Anything that rewrites xn in between clears it.
+  mutable bool xn_q8_combined_{false};
   mutable const float* half_src_{nullptr};
   mutable std::uint32_t half_rows_{0};
   mutable std::size_t half_cols_{0};
@@ -1667,9 +1963,12 @@ private:
   mutable ReadyRows xn_q8_ready_;
   mutable ReadyRows mixed_q8_ready_;
   /// Replays `keep` of the deferred n-token speculative batch into every
-  /// recurrent state (nothing for n <= 1).
+  /// recurrent state (nothing for n <= 1). With `conv_restored` and a proper
+  /// prefix of a narrow batch, the same launch may also copy every layer's
+  /// convolution history row back; it then sets *conv_restored.
   bool CommitGdnStates(Session& session, std::uint32_t keep, std::uint32_t n,
-                       std::string* error_msg) const;
+                       std::string* error_msg,
+                       bool* conv_restored = nullptr) const;
   /// Keeps all of a speculative batch that was never rolled back (before a
   /// new forward overwrites its records).
   bool CommitPendingSpeculation(Session& session, std::string* error_msg) const;
@@ -1683,6 +1982,16 @@ private:
     const quant::exl3::DeviceLinear* consumers[gufo::hip::kExl3FastMaxGroup]{};
   };
   mutable Exl3RotatedRows exl3_rotated_;
+  /// See Exl3PrefillRotated.
+  mutable Exl3PrefillRotated exl3_prefill_rotated_;
+  /// Whether the GDN epilogue rotates ssm_out's prefill input itself.
+  /// Always on; ExecutorTestAccess turns it off to compare the separate
+  /// rotation bit for bit.
+  bool exl3_producer_rotation_{true};
+  /// The FP16 slab (and its elements) main-stream EXL3 dense prefill
+  /// rotates its input into.
+  [[nodiscard]] std::pair<std::uint16_t*, std::size_t> Exl3DenseRotationSlab()
+      const noexcept;
   /// Slabs for `rows` (1..8) decode rows of the given complete EXL3 fast-path
   /// projections (equal k and rate), or count 0 when they do not apply.
   [[nodiscard]] Exl3InputSlabs Exl3Slabs(

@@ -633,6 +633,18 @@ std::optional<RowPin> BorrowedRows::PinOrCopyHosted(
   CopyParts(parts, destination);
   return std::nullopt;
 }
+std::optional<RowPin> BorrowedRows::PinUnlessHosted(
+    std::size_t offset, std::size_t size, std::stop_token stop) const {
+  auto& r = *state_;
+  std::unique_lock lock(r.mutex);
+  if (!r.changed.wait(lock, stop, [&] { return !r.closing; }) ||
+      stop.stop_requested())
+    throw std::runtime_error("borrowed row read cancelled");
+  std::vector<std::span<const std::byte>> parts;
+  if (r.HostedParts(offset, size, parts))
+    return std::nullopt;
+  return PinLocked();
+}
 RowPin BorrowedRows::PinLocked() const {
   auto& r = *state_;
   if (r.Retired())

@@ -617,6 +617,15 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
           out[mt][t][i] = fmaf(row_alpha[row], out[mt][t][i],
                                column[t] * (g[mt][i] + zero));
         }
+      // FP16 blocks of 7 and 8 rows: finish this pass's update here.
+      // Otherwise the compiler sinks the t = 0 update past the t = 1
+      // product, keeping its row alphas and zero sums live across it, and
+      // spills (rows 8: 38 VGPRs; the pin is 6-8 % faster at 1K-4K; FN-F).
+      // Pinning the quantized path too is mixed (rows 7 up to 4.5 % slower).
+      if constexpr (kSpread && Rows >= 7)
+#pragma unroll
+        for (unsigned mt = 0; mt < MT; ++mt)
+          asm volatile("" : "+v"(out[mt][t]));
     }
   };
 

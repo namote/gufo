@@ -1603,6 +1603,59 @@ void Buckets(unsigned rows, bool shared, unsigned tile_rows, int bits) {
   for (const auto& bucket : Read(descriptors, capacity))
     Require(bucket.count == 0, "zero-row stale descriptor");
 }
+
+// The chunked (counting sort) bucket build against the per-expert scan:
+// offsets, descriptors, slots and inverse byte for byte, at the model's 512
+// experts with skewed routing and at chunk boundaries (255/256/257 slots).
+void ChunkedBuckets(unsigned assignments, unsigned experts, unsigned tile_rows,
+                    bool invalid = false) {
+  const unsigned capacity =
+      std::min(assignments, experts + assignments / tile_rows);
+  std::vector<std::int32_t> ids(assignments);
+  std::uint32_t state = 0x9E3779B9U ^ assignments;
+  for (auto& id : ids) {
+    state = state * 1664525U + 1013904223U;
+    // A quarter of the slots go to eight hot experts.
+    id = static_cast<std::int32_t>(
+        (state >> 8) % 4 == 0 ? (state >> 16) % 8 : (state >> 12) % experts);
+    // Unrouted slots (-1, past the bank) are skipped by both routes.
+    if (invalid && (state >> 20) % 7 == 0)
+      id = (state >> 24) % 2 == 0 ? -1 : static_cast<std::int32_t>(experts);
+  }
+  Buffers buffers;
+  auto* di = buffers.Copy(ids);
+  const auto run = [&](bool chunked) {
+    auto* offsets = buffers.Make<std::uint32_t>(experts + 1);
+    auto* slots = buffers.Make<std::int32_t>(assignments);
+    auto* inverse = buffers.Make<std::int32_t>(assignments);
+    auto* descriptors = buffers.Make<gpu::Exl3ExpertBucket>(capacity);
+    auto* count = buffers.Make<std::uint32_t>(1);
+    const auto temp_bytes = gpu::Exl3BucketChunkBytes(assignments, experts);
+    auto* temp = buffers.Make<std::uint8_t>(temp_bytes);
+    gpu::Exl3BuildExpertBuckets(di, assignments, experts, tile_rows, offsets,
+                                slots, descriptors, count, capacity, nullptr,
+                                inverse, chunked ? temp : nullptr,
+                                chunked ? temp_bytes : 0);
+    struct Result {
+      std::vector<std::uint32_t> offsets;
+      std::vector<std::int32_t> slots, inverse;
+      std::vector<gpu::Exl3ExpertBucket> buckets;
+      std::uint32_t count;
+    };
+    return Result{Read(offsets, experts + 1), Read(slots, assignments),
+                  Read(inverse, assignments), Read(descriptors, capacity),
+                  Read(count, 1)[0]};
+  };
+  const auto reference = run(false);
+  const auto chunked = run(true);
+  Require(chunked.offsets == reference.offsets, "chunked bucket offsets");
+  Require(chunked.slots == reference.slots, "chunked bucket slots");
+  Require(chunked.inverse == reference.inverse, "chunked bucket inverse");
+  Require(chunked.count == reference.count, "chunked bucket count");
+  Require(std::memcmp(chunked.buckets.data(), reference.buckets.data(),
+                      capacity * sizeof(gpu::Exl3ExpertBucket)) == 0,
+          "chunked bucket descriptors");
+}
 }  // namespace
 
 // Both adapters must pass the independent FP64 stage/output bars, poisoned
@@ -2364,6 +2417,14 @@ int main(int argc, char** argv) {
           for (unsigned rows : {1U, 3U, 17U, 33U, 65U})
             for (bool shared : {false, true})
               Buckets(rows, shared, tile_rows, bits);
+      if (!rates_only && bits == 4)
+        for (unsigned assignments : {1U, 255U, 256U, 257U, 16384U, 32768U})
+          ChunkedBuckets(assignments, 512, 64);
+      if (!rates_only && bits == 4) {
+        ChunkedBuckets(4097, 512, 64, true);
+        ChunkedBuckets(3000, 300, 16);
+        ChunkedBuckets(777, 300, 32, true);
+      }
     }
     // Fractional-rate decoding also uses the live-row routed path.
     DownFixtures(3, true);

@@ -271,7 +271,9 @@ TextPreparedPrompt PrepareQwenPrompt(
           options,
           encoder && has_images ? encoder->identity() : std::string_view{},
           max_context, request.cache_prompt ? &image_cache : nullptr,
-          request.cache_prompt));
+          // A persisting request that reuses nothing still writes its
+          // system-prompt checkpoint (TextRunnerPool::Acquire).
+          request.cache_prompt || request.cache_persist));
   const auto method = models::qwen::vision::SystemPrefixMethodName(
       prompt->system_prefix_method);
   Logger::LogFormatted(LogLevel::kDebug, "cache",
@@ -2895,6 +2897,9 @@ public:
                 // start: one selection block (compress ratio).
                 .prefill_alignment =
                     std::max<std::size_t>(1, model_->config().compress_ratio),
+                // A lone prompt step (nothing else prefilling, capturing or
+                // decoding) may take one wide pass while a session is free.
+                .lone_prefill_tokens = model_->WidePassStatus().rows,
             },
         .persistence = persistence_,
     };
@@ -3323,11 +3328,11 @@ public:
           "Qwen3.8-Flash-Next prefill has no remaining input");
     }
     const std::size_t remaining = prompt.size() - offset;
-    const std::size_t consumed =
-        StepTokens(offset, max_input_tokens, remaining,
-                   remaining <= model_->PrefillThroughCapacity()
-                       ? model_->PrefillThroughCapacity()
-                       : model_->PrefillCapacity());
+    // A step whose budget allows more than a narrow pass (nothing decodes
+    // beside it) takes a wide pass when its scratch can be mapped now.
+    const std::size_t consumed = StepTokens(
+        offset, max_input_tokens, remaining,
+        StepCapacity(remaining, max_input_tokens, state.lone_prefill()));
     const std::size_t next_position = offset + consumed;
     const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));
     // The next step most likely takes the same budget; its n-gram rows are
@@ -3338,10 +3343,9 @@ public:
                           : prompt.subspan(next_position);
     const std::size_t after = rest.size();
     const auto next = QwenFlashNextEngineTokens(rest.subspan(
-        0, std::min<std::size_t>({max_input_tokens, after,
-                                  after <= model_->PrefillThroughCapacity()
-                                      ? model_->PrefillThroughCapacity()
-                                      : model_->PrefillCapacity()})));
+        0, std::min<std::size_t>(
+               {max_input_tokens, after,
+                StepCapacity(after, max_input_tokens, state.lone_prefill())})));
     std::string error;
     qfn.session().SetDynamicPromptLength(prompt.size());
     if (!qfn.session().Sync(prefix, &error, next)) {
@@ -3360,8 +3364,9 @@ public:
       std::size_t offset, std::size_t budget,
       std::size_t boundary) const override {
     const auto& qfn = RequireQwenFlashNextState(state);
-    const auto consumed = StepTokens(offset, budget, prompt.size() - offset,
-                                     model_->PrefillThroughCapacity());
+    const auto consumed = StepTokens(
+        offset, budget, prompt.size() - offset,
+        StepThrough(prompt.size() - offset, budget, state.lone_prefill()));
     if (boundary <= offset + 1 || boundary >= offset + consumed ||
         offset + consumed - boundary > model_->PrefillCheckpointTail())
       return std::nullopt;
@@ -3379,8 +3384,9 @@ public:
     auto& qfn = RequireQwenFlashNextState(state);
     if (!checkpoint || !capture || offset != qfn.position())
       throw std::logic_error("invalid component in-pass checkpoint request");
-    const auto consumed = StepTokens(offset, budget, prompt.size() - offset,
-                                     model_->PrefillThroughCapacity());
+    const auto consumed = StepTokens(
+        offset, budget, prompt.size() - offset,
+        StepThrough(prompt.size() - offset, budget, state.lone_prefill()));
     const auto next_position = offset + consumed;
     const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));
     double capture_ms = 0;
@@ -3621,7 +3627,80 @@ public:
             totals.disk_reads};
   }
 
+  // A prefill that ends without a decode step (cancelled, failed, or a stop
+  // token sampled from its logits) keeps the wide pass scratch, since decode
+  // steps release it. Idle, nothing will use it soon: give it back.
+  void Idle() const override {
+    if (const auto bytes = model_->ReleaseWidePasses(); bytes != 0)
+      Logger::Info("prefill",
+                   "event=wide_pass_released reason=idle bytes=" +
+                       std::to_string(bytes) + " unmap_ms=" +
+                       std::to_string(model_->WidePassStatus().unmap_ms));
+  }
+
 private:
+  /// Model::StepCapacity, logging each mapping and refusal of the wide pass
+  /// scratch.
+  [[nodiscard]] std::size_t StepCapacity(std::size_t remaining,
+                                         std::size_t budget, bool lone) const {
+    const auto capacity =
+        model_->StepCapacity(remaining, WideBudget(budget, lone));
+    LogWidePasses();
+    return capacity;
+  }
+  [[nodiscard]] std::size_t StepThrough(std::size_t remaining,
+                                        std::size_t budget, bool lone) const {
+    const auto through =
+        model_->StepThrough(remaining, WideBudget(budget, lone));
+    LogWidePasses();
+    return through;
+  }
+  /// The budget the wide decision sees: only a lone step (nothing else in
+  /// flight, TextRunnerState::lone_prefill) may exceed a narrow pass. A step
+  /// beside others gives a mapped wide set back first, so their KV pages
+  /// and snapshot pins are not refused while it is held; the next lone step
+  /// maps it again.
+  [[nodiscard]] std::size_t WideBudget(std::size_t budget, bool lone) const {
+    if (lone)
+      return budget;
+    if (const auto bytes = model_->ReleaseWidePasses(); bytes != 0)
+      Logger::Info("prefill",
+                   "event=wide_pass_released reason=peers bytes=" +
+                       std::to_string(bytes) + " unmap_ms=" +
+                       std::to_string(model_->WidePassStatus().unmap_ms));
+    return std::min<std::size_t>(budget, model_->PrefillThroughCapacity());
+  }
+  /// One line per mapping; a refusal only when its reason changes.
+  void LogWidePasses() const {
+    const auto status = model_->WidePassStatus();
+    const bool mapped = status.maps != logged_wide_maps_;
+    const bool refused = status.refusals != logged_wide_refusals_ &&
+                         status.refused != logged_wide_refused_;
+    logged_wide_maps_ = status.maps;
+    logged_wide_refusals_ = status.refusals;
+    if (mapped)
+      logged_wide_refused_.clear();
+    else if (refused)
+      logged_wide_refused_ = status.refused;
+    if (!mapped && !refused)
+      return;
+    Logger::Info(
+        "prefill",
+        std::string("event=wide_pass ") +
+            (mapped ? "status=mapped"
+                    : "status=refused reason=" + status.refused) +
+            " rows=" + std::to_string(status.rows) +
+            " bytes=" + std::to_string(status.bytes) +
+            " device_free=" + std::to_string(status.device_free) +
+            " host_available=" + std::to_string(status.host_available) +
+            (mapped ? " map_ms=" + std::to_string(status.map_ms) +
+                          " releases=" + std::to_string(status.releases) +
+                          " last_unmap_ms=" + std::to_string(status.unmap_ms)
+                    : ""));
+  }
+  mutable std::uint64_t logged_wide_maps_{0};
+  mutable std::uint64_t logged_wide_refusals_{0};
+  mutable std::string logged_wide_refused_;
   /// Tokens one prefill step takes from `offset`. A step the pass capacity
   /// ends before the prompt stops on a selection block (prefill_alignment),
   /// as the serving runner ends budget-limited ones, so the next step
@@ -4091,6 +4170,16 @@ bool InferenceBackend::load(
             .abliteration_updates = impl_->profile_updates,
             .hc_mode =
                 hc_mode.value_or(models::qwen38_flash_next::kDefaultHcMode),
+            // A session alone on the server takes 14K-row passes and plans
+            // its captures around them. With several sessions a prompt step
+            // goes wide only when the scheduler finds it lone
+            // (lone_prefill_tokens), so a request arriving meanwhile waits
+            // for at most one 6,144-row pass, and plans keep narrow passes.
+            .wide_pass_rows =
+                session_count <= 1
+                    ? models::qwen38_flash_next::kWidePassRows
+                    : models::qwen38_flash_next::kLoneWidePassRows,
+            .plan_wide_passes = session_count <= 1,
         },
         &load_error);
     if (model == nullptr) {
@@ -4098,6 +4187,18 @@ bool InferenceBackend::load(
                "Failed to create Qwen3.8-Flash-Next model: " + load_error);
       return false;
     }
+    // Wide prompt passes map their scratch only when the host can still pin
+    // it: the cgroup-aware reading the snapshot budgets use.
+    model->SetHostAvailableSampler([] { return HostAvailableBytes(); });
+    {
+      const auto wide = model->WidePassStatus();
+      Logger::Info("loader",
+                   "event=wide_pass_scratch rows=" + std::to_string(wide.rows) +
+                       " bytes=" + std::to_string(wide.bytes) +
+                       (wide.rows != 0 ? "" : " unavailable=" + wide.refused));
+    }
+    Logger::Info("loader",
+                 "event=decode_overlap " + model->DecodeOverlapSummary());
     // Wide copy verification (Executor::ForwardWide) reserves its lazy
     // segment scratch beside the sessions (ResourceClaim). Narrow the width
     // until the configured sessions fit, rather than refusing a session
@@ -4124,7 +4225,8 @@ bool InferenceBackend::load(
     {
       const auto deferred = model->DeferredScratchBytes();
       std::string reserve_error;
-      if (model->ReserveDecodeScratch(&reserve_error))
+      const bool reserved = model->ReserveDecodeScratch(&reserve_error);
+      if (reserved)
         Logger::Info(
             "loader",
             "event=decode_scratch_reserved bytes=" +
@@ -4134,6 +4236,26 @@ bool InferenceBackend::load(
         Logger::Warn("loader",
                      "event=decode_scratch_reserved status=deferred reason=" +
                          reserve_error);
+      // One short request on a temporary session loads the kernels' code
+      // objects and grows the first-use arenas before the server reports
+      // ready (Model::WarmUp); serving sessions are untouched. Skipped when
+      // the decode scratch could not be reserved: the warm-up would then
+      // allocate it here instead of where the budgets expect.
+      if (reserved) {
+        const auto started = std::chrono::steady_clock::now();
+        std::string warm_error;
+        const bool warmed = model->WarmUp(&warm_error);
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+        if (warmed)
+          Logger::Info("loader", "event=warmup ms=" + std::to_string(ms) + " " +
+                                     Logger::MemoryStatus());
+        else
+          Logger::Warn("loader",
+                       "event=warmup status=failed ms=" + std::to_string(ms) +
+                           " reason=" + warm_error);
+      }
     }
     Logger::Info("loader",
                  "event=hc_mode mode=" +
@@ -5579,8 +5701,12 @@ InferenceBackend::Result InferenceBackend::chat(
     effective_sampling.reasoning_budget =
         RequestReasoning(request, effective_sampling, state->han_tokens,
                          state->scheduler->runner(), prompt->tokens);
+  // A request that reuses nothing still writes the system-prompt checkpoint
+  // when it persists (TextRunnerPool::Acquire), as a cold reusing one does.
   const std::size_t system_prefix_tokens =
-      request.cache_prompt ? prompt->system_prefix_tokens : 0;
+      request.cache_prompt || request.cache_persist
+          ? prompt->system_prefix_tokens
+          : 0;
   return impl_->GenerateScheduled(
       state, std::move(prompt->tokens), request_start, max_tokens,
       effective_sampling, is_cancelled, on_token, request.client_id,
@@ -5687,8 +5813,12 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   const std::string client_id =
       request.client_id.empty() ? "anonymous" : request.client_id;
   // Before Submit moves the tokens: argument evaluation order is unspecified.
+  // A request that reuses nothing still writes the system-prompt checkpoint
+  // when it persists (TextRunnerPool::Acquire), as a cold reusing one does.
   const std::size_t system_prefix_tokens =
-      request.cache_prompt ? prompt->system_prefix_tokens : 0;
+      request.cache_prompt || request.cache_persist
+          ? prompt->system_prefix_tokens
+          : 0;
   auto scheduled_request = state->scheduler->Submit(
       std::move(prompt->tokens), max_tokens, state->Applied(effective_sampling),
       is_cancelled, stream_output,

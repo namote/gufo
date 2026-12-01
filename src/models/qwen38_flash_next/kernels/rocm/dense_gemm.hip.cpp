@@ -27,16 +27,6 @@ __global__ void PrepareExl3DensePrefillKernel(
 
 }  // namespace
 
-// Keep the separate four-tap convolution's F32 rounding order when its
-// inputs come from the projection's LDS tile.
-__device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
-                                               float x2, float x3) {
-  float acc = __fmaf_rn(w.x, x0, __fmul_rn(w.y, x1));
-  acc = __fmaf_rn(w.z, x2, acc);
-  acc = __fmaf_rn(w.w, x3, acc);
-  return SiluF(acc);
-}
-
 constexpr unsigned kSsmProjectionTileTokens = 32;
 
 // The fused projection leaves each 32-token tile's first and last three
@@ -174,11 +164,15 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const int wave_tok = wave_id % WN;
   // Group row tiles for the narrow HC up projection. The tile grid's row
   // count is divisible by kRowGroup; every dot product keeps its K order.
-  const unsigned row_group = blockIdx.y / kRowGroup;
-  const unsigned within = (blockIdx.y % kRowGroup) * gridDim.x + blockIdx.x;
+  // Passes over 4,096 rows take the grouped raster order (upstream #933).
+  const RasterTile tile = GroupedRasterTile<BN>();
+  const unsigned row_group = tile.row_tile / kRowGroup;
+  const unsigned within =
+      (tile.row_tile % kRowGroup) * tile.group_width + tile.group_tile;
   const int r_block =
       (first_row_tile + row_group * kRowGroup + within % kRowGroup) * BM;
-  const int t_block = (within / kRowGroup) * BN;
+  const int t_block =
+      (tile.token_tile - tile.group_tile + within / kRowGroup) * BN;
   const auto token_of = [&](int local) { return t_block + local; };
 
   // SSM thread tid owns row tid and K block p of the stage. Other paths
@@ -507,6 +501,14 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             v[0] = lo;
             v[1] = hi;
           }
+          // The token's cache row, resolved once: inside the store loop the
+          // half stores may alias the position and the block table, so every
+          // store reloaded both (FN-F: 544 B of private memory, +16 % on this
+          // kernel at depth 32K).
+          const std::size_t kv_row =
+              query || gate
+                  ? 0
+                  : KvWriteRow(attention.kv_blocks, *attention.position + tok);
 #pragma unroll
           for (unsigned c = 0; c < 8; ++c) {
             const unsigned col = c * 32 + lane_id;
@@ -515,15 +517,11 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             else if (gate)
               attention.gate[tok * width + head * dim + col] = v[c];
             else if (key)
-              attention.keys[KvWriteRow(attention.kv_blocks,
-                                        *attention.position + tok) *
-                                 kvwidth +
-                             head * dim + col] = __float2half_rn(v[c]);
+              attention.keys[kv_row * kvwidth + head * dim + col] =
+                  __float2half_rn(v[c]);
             else
-              attention.values[KvWriteRow(attention.kv_blocks,
-                                          *attention.position + tok) *
-                                   kvwidth +
-                               head * dim + col] = __float2half_rn(v[c]);
+              attention.values[kv_row * kvwidth + head * dim + col] =
+                  __float2half_rn(v[c]);
           }
         }
       }

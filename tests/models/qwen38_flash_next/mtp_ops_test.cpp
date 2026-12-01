@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -14,9 +15,12 @@
 #include <string>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
+#include "src/models/qwen38_flash_next/draft_head_q4k.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
@@ -474,10 +478,216 @@ void CheckScoreLogprobs(std::uint32_t vocab) {
   std::cout << "Score log-softmax vocab=" << vocab << " passed\n";
 }
 
+// Deterministic values in [-1, 1).
+struct DraftRandom {
+  std::uint64_t state;
+  float Next() {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<float>(state >> 40) / static_cast<float>(1 << 23) - 1.0F;
+  }
+};
+
+// QuantizeQ8_0ToQ4K (the Q4_K draft prefix of a Q8_0 head) equals the CPU
+// reference: each superblock's dequantized Q8_0 values through
+// q4k::QuantizeSuperblock (ggml's quantize_row_q4_K_ref), byte for byte.
+void CheckQ8_0DraftCopy() {
+  namespace q4k = gufo::models::qwen38_flash_next::q4k;
+  constexpr std::uint32_t kRows = 97, kCols = 2560;
+  constexpr std::size_t kQ8Block = 34;
+  constexpr std::size_t kBlocks = std::size_t{kRows} * kCols / 32;
+  std::vector<std::uint8_t> q8(kBlocks * kQ8Block);
+  DraftRandom random{3};
+  for (std::size_t b = 0; b < kBlocks; ++b) {
+    std::uint8_t* block = q8.data() + b * kQ8Block;
+    // Scales over several binades, a zero block and a few all-max blocks.
+    const float d =
+        b % 41 == 7 ? 0.0F : std::ldexp(1.0F, static_cast<int>(b % 9) - 14);
+    const std::uint16_t h = q4k::HalfBits(d);
+    block[0] = static_cast<std::uint8_t>(h & 0xFF);
+    block[1] = static_cast<std::uint8_t>(h >> 8);
+    for (int i = 0; i < 32; ++i) {
+      int code = static_cast<int>(random.Next() * 127.0F);
+      if (b % 53 == 11)
+        code = i % 2 == 0 ? 127 : -127;
+      if (b % 29 == 5)
+        code = std::abs(code);  // all positive: a nonzero minimum
+      block[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(code));
+    }
+  }
+  std::vector<q4k::Block> expected(kBlocks / 8);
+  for (std::size_t sb = 0; sb < expected.size(); ++sb) {
+    float values[256];
+    for (int b = 0; b < 8; ++b) {
+      const std::uint8_t* block = q8.data() + (sb * 8 + b) * kQ8Block;
+      const float d = q4k::HalfFloat(static_cast<std::uint16_t>(
+          block[0] | static_cast<std::uint16_t>(block[1]) << 8));
+      for (int i = 0; i < 32; ++i)
+        values[32 * b + i] =
+            static_cast<float>(static_cast<std::int8_t>(block[2 + i])) * d;
+    }
+    q4k::QuantizeSuperblock(values, 1, &expected[sb]);
+  }
+  auto device_q8 = Allocate<std::uint8_t>(q8.size());
+  auto device_q4k = Allocate<q4k::Block>(expected.size());
+  CheckHip(
+      hipMemcpy(device_q8.get(), q8.data(), q8.size(), hipMemcpyHostToDevice),
+      "Q8_0 head upload");
+  q::QuantizeQ8_0ToQ4K(device_q8.get(), device_q4k.get(), kRows, kCols,
+                       nullptr);
+  std::vector<q4k::Block> actual(expected.size());
+  CheckHip(hipMemcpy(actual.data(), device_q4k.get(),
+                     actual.size() * sizeof(q4k::Block), hipMemcpyDeviceToHost),
+           "Q4_K copy download");
+  for (std::size_t sb = 0; sb < actual.size(); ++sb)
+    if (std::memcmp(&actual[sb], &expected[sb], sizeof(q4k::Block)) != 0)
+      throw std::runtime_error(
+          "Q8_0 -> Q4_K draft copy differs at superblock " +
+          std::to_string(sb));
+  std::cout << "Q8_0 -> Q4_K draft copy: " << actual.size()
+            << " superblocks equal the CPU reference\n";
+}
+
+// The greedy sketch head (qfn_mmq_q4_K_sketch_vec over SketchQ4K's codes):
+// over several inputs its argmax is the dense Q4_K head's (qfn_mmq_moe_vec,
+// one expert, as DraftPrefixQ4K launches it), every finite row is that
+// head's logit byte for byte, the rest are -infinity, and the counters are
+// zero again. Batched dense rows equal their one-row launches.
+void CheckDraftSketch() {
+  namespace q4k = gufo::models::qwen38_flash_next::q4k;
+  constexpr std::uint32_t kRows = 4133, kCols = 2560;  // ragged row count
+  constexpr std::uint32_t kPerRow = kCols / 256;
+  constexpr std::uint32_t kGroups = kRows * (kCols / 32);
+  std::vector<q4k::Block> weights(std::size_t{kRows} * kPerRow);
+  DraftRandom random{19};
+  std::vector<float> row(kCols);
+  for (std::uint32_t r = 0; r < kRows; ++r) {
+    // Row norms vary like a head's; a few rows are zero.
+    const float scale = r % 397 == 5 ? 0.0F : 0.03F + 0.04F * (r % 7) / 6.0F;
+    for (auto& v : row)
+      v = random.Next() * scale;
+    for (std::uint32_t s = 0; s < kPerRow; ++s)
+      q4k::QuantizeSuperblock(row.data() + 256 * s, 1,
+                              &weights[std::size_t{r} * kPerRow + s]);
+  }
+  auto device_w = Allocate<q4k::Block>(weights.size() + 32);
+  CheckHip(
+      hipMemset(device_w.get(), 0, (weights.size() + 32) * sizeof(q4k::Block)),
+      "Q4_K head clear");
+  CheckHip(
+      hipMemcpy(device_w.get(), weights.data(),
+                weights.size() * sizeof(q4k::Block), hipMemcpyHostToDevice),
+      "Q4_K head upload");
+  auto codes = Allocate<q::DraftSketchGroup>(kGroups);
+  auto scales = Allocate<std::uint8_t>(kGroups);
+  auto row_scales = Allocate<float>(kRows);
+  auto counters = Allocate<std::uint32_t>(2);
+  CheckHip(hipMemset(counters.get(), 0, 2 * sizeof(std::uint32_t)),
+           "sketch counters clear");
+  q::SketchQ4K(device_w.get(), codes.get(), scales.get(), row_scales.get(),
+               kRows, kCols, nullptr);
+  constexpr int kInputs = 12, kBatch = 6;  // two 4-token planes
+  auto ids = Allocate<std::int32_t>(kBatch);
+  CheckHip(hipMemset(ids.get(), 0, kBatch * sizeof(std::int32_t)),
+           "head IDs clear");
+  auto device_x = Allocate<float>(std::size_t{kInputs} * kCols);
+  auto dense = Allocate<float>(std::size_t{kInputs} * kRows);
+  auto batched = Allocate<float>(std::size_t{kInputs} * kRows);
+  auto sketched = Allocate<float>(kRows);
+  std::vector<float> x(std::size_t{kInputs} * kCols);
+  for (int i = 0; i < kInputs; ++i)
+    for (std::uint32_t k = 0; k < kCols; ++k)
+      x[static_cast<std::size_t>(i) * kCols + k] =
+          random.Next() * (2.0F + static_cast<float>(i % 4));
+  CheckHip(hipMemcpy(device_x.get(), x.data(), x.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "sketch inputs upload");
+  const int q4k_type = static_cast<int>(gufo::core::GgmlType::kQ4_K);
+  for (int i = 0; i < kInputs; ++i)
+    if (qfn_mmq_moe_vec(q4k_type, device_w.get(),
+                        device_x.get() + static_cast<std::size_t>(i) * kCols,
+                        ids.get(),
+                        dense.get() + static_cast<std::size_t>(i) * kRows,
+                        kRows, kCols, 1, 1, 1, nullptr) != 0)
+      throw std::runtime_error("dense Q4_K draft head failed");
+  for (int i = 0; i < kInputs; i += kBatch)
+    if (qfn_mmq_moe_vec(q4k_type, device_w.get(),
+                        device_x.get() + static_cast<std::size_t>(i) * kCols,
+                        ids.get(),
+                        batched.get() + static_cast<std::size_t>(i) * kRows,
+                        kRows, kCols, kBatch, 1, 1, nullptr) != 0)
+      throw std::runtime_error("batched Q4_K draft head failed");
+  std::vector<float> expected(std::size_t{kInputs} * kRows);
+  std::vector<float> rows_batched(expected.size());
+  CheckHip(hipMemcpy(expected.data(), dense.get(),
+                     expected.size() * sizeof(float), hipMemcpyDeviceToHost),
+           "dense logits download");
+  CheckHip(
+      hipMemcpy(rows_batched.data(), batched.get(),
+                rows_batched.size() * sizeof(float), hipMemcpyDeviceToHost),
+      "batched logits download");
+  if (std::memcmp(expected.data(), rows_batched.data(),
+                  expected.size() * sizeof(float)) != 0)
+    throw std::runtime_error(
+        "batched Q4_K draft rows differ from one-row "
+        "launches");
+  std::size_t rescored_total = 0;
+  for (int i = 0; i < kInputs; ++i) {
+    if (qfn_mmq_q4_K_sketch_vec(
+            codes.get(), scales.get(), row_scales.get(), device_w.get(),
+            device_x.get() + static_cast<std::size_t>(i) * kCols,
+            sketched.get(), counters.get(), kRows, kCols, 10.0F, nullptr) != 0)
+      throw std::runtime_error("sketch draft head failed");
+    std::vector<float> actual(kRows);
+    std::uint32_t words[2] = {1, 1};
+    CheckHip(hipMemcpy(actual.data(), sketched.get(), kRows * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "sketch logits download");
+    CheckHip(
+        hipMemcpy(words, counters.get(), sizeof(words), hipMemcpyDeviceToHost),
+        "sketch counters download");
+    if (words[0] != 0 || words[1] != 0)
+      throw std::runtime_error("sketch counters are not zero after a launch");
+    const auto want =
+        std::span(expected).subspan(static_cast<std::size_t>(i) * kRows, kRows);
+    std::uint32_t best_dense = 0, best_sketch = 0;
+    std::size_t rescored = 0;
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      if (want[r] > want[best_dense])
+        best_dense = r;
+      if (actual[r] > actual[best_sketch])
+        best_sketch = r;
+      if (std::isfinite(actual[r])) {
+        ++rescored;
+        if (std::bit_cast<std::uint32_t>(actual[r]) !=
+            std::bit_cast<std::uint32_t>(want[r]))
+          throw std::runtime_error("sketch row " + std::to_string(r) +
+                                   " is not the dense Q4_K logit");
+      } else if (actual[r] != -std::numeric_limits<float>::infinity()) {
+        throw std::runtime_error("an unscored sketch row is not -infinity");
+      }
+    }
+    if (best_dense != best_sketch)
+      throw std::runtime_error("sketch argmax " + std::to_string(best_sketch) +
+                               " differs from the dense argmax " +
+                               std::to_string(best_dense));
+    if (rescored == 0 || rescored == kRows)
+      throw std::runtime_error("sketch margin rescored " +
+                               std::to_string(rescored) + " of " +
+                               std::to_string(kRows) + " rows");
+    rescored_total += rescored;
+  }
+  std::cout << "Draft head sketch: argmax and rescored rows equal the dense "
+               "Q4_K head over "
+            << kInputs << " inputs (" << rescored_total / kInputs
+            << " rows rescored on average), counters cleared\n";
+}
+
 }  // namespace
 
 int main() {
   try {
+    CheckQ8_0DraftCopy();
+    CheckDraftSketch();
     CheckRemapDraftIds();
     CheckScoreLogprobs(257);
     CheckScoreLogprobs(248320);

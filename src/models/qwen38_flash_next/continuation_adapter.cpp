@@ -13,6 +13,7 @@
 
 #include "src/core/hip/snapshot_copy.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 #include "src/models/qwen38_flash_next/runtime/executor.hpp"
 
 namespace gufo::models::qwen38_flash_next {
@@ -423,9 +424,11 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   std::vector<Rows> result;
   while (first < end) {
     const auto remaining = end - first;
-    const auto capacity = remaining <= model_->PrefillThroughCapacity()
-                              ? model_->PrefillThroughCapacity()
-                              : model_->PrefillCapacity();
+    // Plans assume the widest passes, which a lone prompt takes when the
+    // host has the memory (Model::StepCapacity); rows do not depend on it.
+    const auto capacity = remaining <= model_->PlannedThrough()
+                              ? model_->PlannedThrough()
+                              : model_->PlannedChunk();
     first += std::min<Rows>(remaining, capacity);
     result.push_back(first);
   }
@@ -581,6 +584,9 @@ void ContinuationAdapter::BeginRestore(
   state.session->session_->PrepareKvRestoreRows(target);
   state.restored_blocks = std::move(restored);
   state.session->session_->PreserveSnapshots(0, 0);
+  // The loads overwrite every recurrent state and history: a decode chain
+  // left by the slot's previous request no longer applies.
+  state.session->session_->DropGdnChain();
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});
@@ -682,13 +688,21 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
               : attention.kvarn_v);
       const auto sink = std::min<Rows>(target, hip::kKvarnSinkTokens);
       add(base, sink * width);
-      const auto tail = std::max<Rows>(
-          hip::kKvarnSinkTokens,
-          target / hip::kKvarnGroupTokens * hip::kKvarnGroupTokens);
-      if (target > tail) {
-        const auto physical = hip::KvarnFp16Row(tail);
-        add(base + physical * width, (target - tail) * width, false,
-            physical * width);
+      // The FP16 rows of the frontier's cell (a prompt chunk continuing it
+      // reads them, KvarnSource), with the partial group decode reads, in
+      // ring pieces split at group starts, where the ring may wrap.
+      // The payload holds them after the sink at their offset in the cell
+      // (cache::PrivateStateBytes: the sink and target % cell rows; in the
+      // first cell, the sink's own offsets stay unused).
+      const Rows cell = KvarnCellStart(static_cast<std::uint32_t>(target));
+      for (Rows p = std::max<Rows>(hip::kKvarnSinkTokens, cell); p < target;) {
+        const Rows piece = std::min<Rows>(
+            target, (p / hip::kKvarnGroupTokens + 1) * hip::kKvarnGroupTokens);
+        const auto physical =
+            std::size_t{KvarnPlaneRow(static_cast<std::uint32_t>(p))};
+        add(base + physical * width, (piece - p) * width, false,
+            (hip::kKvarnSinkTokens + (p - cell)) * width);
+        p = piece;
       }
       break;
     }
@@ -728,7 +742,10 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
 cache::Completion ContinuationAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
     cache::Stream& stream) {
-  if (bytes.size() != Component(id).descriptor.state_bytes)
+  if (bytes.size() !=
+      cache::PrivateStateBytes(
+          Component(id).descriptor,
+          As(const_cast<cache::Slot&>(slot)).CaptureState().position_))
     throw std::invalid_argument("incorrect Flash-Next private buffer size");
   return CapturePrivatePiece(slot, id, 0, bytes, stream);
 }
@@ -740,10 +757,22 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     throw std::logic_error(
         "cannot capture an invalid or speculative Flash-Next frontier");
   const auto& component = Component(id);
-  const auto total = component.descriptor.state_bytes;
+  const auto total = cache::PrivateStateBytes(component.descriptor,
+                                              state.CaptureState().position_);
   if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || bytes.size() > total - offset)
     throw std::invalid_argument("invalid Flash-Next private piece");
+  // The live recurrent states may lack a decode chain's rows (GdnChainWords):
+  // store them first, on the chain stream (this may run beside a peer's
+  // graph recording on the executor stream). Checkpoint views never chain.
+  if (!state.checkpoint && (component.part == ContinuationPart::kConvolution ||
+                            component.part == ContinuationPart::kRecurrent)) {
+    std::string error;
+    if (!model_->executor_->MaterializeGdn(
+            *state.session->session_, &error,
+            rocm::Executor::MaterializeOn::kIdle))
+      throw std::runtime_error("Flash-Next recurrent chain failed: " + error);
+  }
   std::array<std::byte, kContinuationMetadataBytes> host_metadata{};
   if (component.part == ContinuationPart::kMetadata) {
     auto& session = *state.session;
@@ -821,7 +850,9 @@ cache::Completion ContinuationAdapter::LoadPrivate(
   if (!state.restoring || state.failed)
     throw std::logic_error("Flash-Next load requires an unfailed restore");
   try {
-    if (bytes.size() != Component(id).descriptor.state_bytes)
+    if (bytes.size() !=
+        cache::PrivateStateBytes(Component(id).descriptor,
+                                 state.expected.at(id.value - 1).valid_rows))
       throw std::invalid_argument("incorrect Flash-Next private buffer size");
     return LoadPrivatePiece(slot, id, 0, bytes, stream);
   } catch (...) {
@@ -837,7 +868,8 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     throw std::logic_error("Flash-Next load requires an unfailed restore");
   try {
     const auto& component = Component(id);
-    const auto total = component.descriptor.state_bytes;
+    const auto total = cache::PrivateStateBytes(
+        component.descriptor, state.expected.at(id.value - 1).valid_rows);
     if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
         offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("invalid Flash-Next private piece");
@@ -886,8 +918,11 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
       : Pool(component.part)
           ? (Draft(component.part) ? native.mtp_.blocks : native.blocks_)
           : (Draft(component.part) ? native.mtp_.position : native.position_);
+  // Private state may name rows too (cache::PrivateStateBytes): only append
+  // components have row transfers.
   const auto row = component.descriptor.row_bytes;
-  if (!row || first > end || end > rows || bytes.size() != (end - first) * row)
+  if (component.descriptor.kind != cache::ComponentKind::kAppendRows || !row ||
+      first > end || end > rows || bytes.size() != (end - first) * row)
     throw std::invalid_argument("invalid Flash-Next row capture");
   const auto region = RowRegion(state, component, first, end);
   return Transfer(
@@ -942,7 +977,8 @@ struct ContinuationAdapter::RetainedBlock {
 
 bool ContinuationAdapter::RetainsRows(cache::ComponentId id) const {
   const auto& component = Component(id);
-  return kv_pool_ && component.descriptor.row_bytes &&
+  return kv_pool_ &&
+         component.descriptor.kind == cache::ComponentKind::kAppendRows &&
          component.part != ContinuationPart::kTokens;
 }
 
@@ -1049,7 +1085,8 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
   try {
     const auto& component = Component(id);
     const auto row = component.descriptor.row_bytes;
-    if (!row || first > end || end > state.expected[id.value - 1].valid_rows ||
+    if (component.descriptor.kind != cache::ComponentKind::kAppendRows ||
+        !row || first > end || end > state.expected[id.value - 1].valid_rows ||
         bytes.size() != (end - first) * row)
       throw std::invalid_argument("invalid Flash-Next row restore");
     Region region;
@@ -1132,9 +1169,10 @@ bool ContinuationAdapter::Validate(
     if (std::ranges::count(positions, expected) != 1)
       return refuse();
     const auto& descriptor = descriptors_[i];
-    const auto total = descriptor.row_bytes
-                           ? expected.valid_rows * descriptor.row_bytes
-                           : descriptor.state_bytes;
+    const auto total =
+        descriptor.kind == cache::ComponentKind::kAppendRows
+            ? expected.valid_rows * descriptor.row_bytes
+            : cache::PrivateStateBytes(descriptor, expected.valid_rows);
     if (!Covered(state.coverage[i], total))
       return refuse();
   }
@@ -1183,13 +1221,18 @@ bool ContinuationAdapter::Validate(
     return refuse();
   }
   if (native.kvarn_) {
+    // Records reach the group floor; the ring holds FP16 rows from the
+    // frontier's cell start (PrivateRegion), so a rewind before it is
+    // refused (written_end past the ring's reach of the group before).
     const auto base = std::max(
         hip::kKvarnSinkTokens,
         metadata.target / hip::kKvarnGroupTokens * hip::kKvarnGroupTokens);
+    const auto held =
+        std::max(hip::kKvarnSinkTokens, KvarnCellStart(metadata.target));
     native.kvarn_tail_ = {
-        base, base == hip::kKvarnSinkTokens
+        base, held == hip::kKvarnSinkTokens
                   ? metadata.target
-                  : std::max(metadata.target, base + hip::kKvarnTailRingTokens -
+                  : std::max(metadata.target, held + kKvarnRingTokens -
                                                   hip::kKvarnGroupTokens + 1)};
     native.kvarn_pass_ = {};
   }

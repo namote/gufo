@@ -134,6 +134,13 @@ def check_disk_spacing(grown_log, restored_log, report, restored_report=None):
     exempt = ("learned", "prompt_end")
     prompt_ends = {checkpoint_id for action, reason, _, purpose, checkpoint_id in grown
                    if (action, reason) == ("stored", "saved") and purpose == "prompt_end"}
+    # The persistence queue replaces a pending write with a later one that
+    # extends it (persistence_incomplete reason="superseded"); such a capture,
+    # typically the previous turn's prompt end while the writer lags, never
+    # reaches disk and anchors no spacing either.
+    unwritten = {int(checkpoint_id) for checkpoint_id in re.findall(
+        r"schema=component-cache-v1 event=persistence_incomplete checkpoint_id=(\d+) "
+        r'reason="superseded"', grown_log)}
     # With checkpoint IDs, ownership is stronger than the approximate token
     # window: an owned ordinary checkpoint just below it still participates
     # in spacing. Learned shared boundaries are explicitly exempt and do not
@@ -160,9 +167,10 @@ def check_disk_spacing(grown_log, restored_log, report, restored_report=None):
                      if (action, reason) == ("stored", "saved") and
                      purpose not in exempt and tokens <= measured["total"]]
             # A turn whose only capture is its off-step prompt end skipped
-            # its spacing checkpoints too.
-            if (not set(measured["checkpoint_ids"]) - prompt_ends and prior and
-                    measured["total"] - max(prior) < MIN_STEP and
+            # its spacing checkpoints too, whether that prompt end was
+            # published or superseded in the queue before its write.
+            if (not set(measured["checkpoint_ids"]) - prompt_ends - unwritten and
+                    prior and measured["total"] - max(prior) < MIN_STEP and
                     measured.get("cached", 0) >= turns[index - 1] - 16):
                 early_skips += 1
             earlier_ids.update(measured["checkpoint_ids"])

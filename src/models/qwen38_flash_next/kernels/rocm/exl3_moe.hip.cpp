@@ -798,6 +798,78 @@ __global__ __launch_bounds__(256) void FillBucketSlots(const std::int32_t* ids,
   }
 }
 
+// The same buckets and slots in O(assignments) work (counting sort), for a
+// caller-supplied scratch of kBucketChunkSlots-slot chunk histograms. Every
+// kernel is atomic-free in its results: LDS atomics only count, and each
+// slot's place is its expert's offset, the expert's rows in earlier chunks
+// and its rank among the chunk's earlier slots, which is the per-expert
+// assignment order FillBucketSlots emits. The per-expert-scan kernels above
+// reread all IDs once per expert (0.08 + 0.26 ms per layer at pp2048).
+constexpr unsigned kBucketChunkSlots = 256;
+constexpr unsigned kBucketChunkMaxExperts = 1024;
+
+__global__ __launch_bounds__(256) void CountBucketChunks(
+    const std::int32_t* ids, unsigned assignments, unsigned experts,
+    unsigned* chunk_counts) {
+  __shared__ unsigned histogram[kBucketChunkMaxExperts];
+  for (unsigned e = threadIdx.x; e < experts; e += 256)
+    histogram[e] = 0;
+  __syncthreads();
+  const unsigned slot = blockIdx.x * kBucketChunkSlots + threadIdx.x;
+  if (slot < assignments) {
+    const int expert = ids[slot];
+    if (expert >= 0 && static_cast<unsigned>(expert) < experts)
+      atomicAdd(&histogram[expert], 1U);
+  }
+  __syncthreads();
+  for (unsigned e = threadIdx.x; e < experts; e += 256)
+    chunk_counts[std::size_t{blockIdx.x} * experts + e] = histogram[e];
+}
+
+// Thread per expert: chunk counts become the expert's rows in earlier
+// chunks (exclusive), and offsets[expert + 1] its total, as CountBuckets
+// leaves it for DescribeBuckets.
+__global__ __launch_bounds__(256) void ScanBucketChunks(unsigned* chunk_counts,
+                                                        unsigned chunks,
+                                                        unsigned experts,
+                                                        unsigned* offsets) {
+  const unsigned expert = blockIdx.x * 256 + threadIdx.x;
+  if (expert >= experts)
+    return;
+  unsigned total = 0;
+  for (unsigned c = 0; c < chunks; ++c) {
+    unsigned* count = chunk_counts + std::size_t{c} * experts + expert;
+    const unsigned rows = *count;
+    *count = total;
+    total += rows;
+  }
+  offsets[expert + 1] = total;
+}
+
+__global__ __launch_bounds__(256) void FillBucketChunks(
+    const std::int32_t* ids, unsigned assignments, unsigned experts,
+    const unsigned* offsets, const unsigned* chunk_counts, std::int32_t* slots,
+    std::int32_t* inverse) {
+  __shared__ int chunk_ids[kBucketChunkSlots];
+  const unsigned first = blockIdx.x * kBucketChunkSlots;
+  const unsigned slot = first + threadIdx.x;
+  chunk_ids[threadIdx.x] = slot < assignments ? ids[slot] : -1;
+  __syncthreads();
+  const int expert = chunk_ids[threadIdx.x];
+  if (slot >= assignments || expert < 0 ||
+      static_cast<unsigned>(expert) >= experts)
+    return;
+  unsigned rank = 0;
+  for (unsigned j = 0; j < threadIdx.x; ++j)
+    rank += chunk_ids[j] == expert;
+  const unsigned packed =
+      offsets[expert] +
+      chunk_counts[std::size_t{blockIdx.x} * experts + expert] + rank;
+  slots[packed] = static_cast<std::int32_t>(slot);
+  if (inverse != nullptr)
+    inverse[slot] = static_cast<std::int32_t>(packed);
+}
+
 __device__ __forceinline__ unsigned BucketExpert(const unsigned* offsets,
                                                  unsigned experts,
                                                  unsigned row) {
@@ -1299,35 +1371,15 @@ __global__ void GatherHead(const float* values, float* logits, unsigned prefix,
 
 }  // namespace
 
-void Exl3Projection(const DeviceTensor& w, const float* x, float* out,
-                    std::uint32_t rows, const Exl3Scratch& scratch,
-                    hipStream_t stream, bool fast,
-                    const std::uint16_t* rotated) {
-  if (w.exl3 == nullptr) {
-    WeightType type;
-    switch (w.type) {
-      case core::GgmlType::kF32:
-        type = WeightType::kF32;
-        break;
-      case core::GgmlType::kF16:
-        type = WeightType::kF16;
-        break;
-      case core::GgmlType::kBF16:
-        type = WeightType::kBF16;
-        break;
-      default:
-        throw std::invalid_argument("unsupported EXL3 plain operand");
-    }
-    SmallGemmStable(w.data, type, x, out, rows, w.rows, w.cols, stream);
-    Check();
-    return;
-  }
-  const auto& l = *w.exl3;
-  const bool slice = w.output_begin != 0 || w.rows != l.n;
-  if (slice && (scratch.slice == nullptr ||
-                scratch.slice_elements < std::size_t{rows} * l.n))
-    throw std::runtime_error("EXL3 output view exceeds slice scratch");
-  auto* target = slice ? scratch.slice : out;
+namespace {
+
+/// The complete l.n-row projection of `rows` input rows into `target`
+/// (row stride l.n): the launch sequence Exl3Projection runs for one
+/// tensor, shared by its sliced and complete views.
+void Exl3ProjectInto(const ex::DeviceLinear& l, const float* x, float* target,
+                     std::uint32_t rows, bool slice, const Exl3Scratch& scratch,
+                     hipStream_t stream, bool fast,
+                     const std::uint16_t* rotated) {
   const auto& s = scratch.projection;
   const gufo::hip::Exl3FastWorkspace ws{
       s.fast_input,         s.fast_input_elements, s.fast_counters,
@@ -1357,10 +1409,72 @@ void Exl3Projection(const DeviceTensor& w, const float* x, float* out,
   } else {
     ex::LaunchReferenceProjection(l, x, l.k, rows, target, l.n, s, stream);
   }
+}
+
+void CopySlice(const DeviceTensor& w, const float* target, float* out,
+               std::uint32_t rows, hipStream_t stream) {
+  hipLaunchKernelGGL(
+      CopyColumns, dim3((std::size_t{rows} * w.rows + 255) / 256), dim3(256), 0,
+      stream, target, out, rows, w.exl3->n, w.output_begin, w.rows);
+}
+
+float* SliceTarget(const Exl3Scratch& scratch, const ex::DeviceLinear& l,
+                   std::uint32_t rows) {
+  if (scratch.slice == nullptr ||
+      scratch.slice_elements < std::size_t{rows} * l.n)
+    throw std::runtime_error("EXL3 output view exceeds slice scratch");
+  return scratch.slice;
+}
+
+}  // namespace
+
+void Exl3Projection(const DeviceTensor& w, const float* x, float* out,
+                    std::uint32_t rows, const Exl3Scratch& scratch,
+                    hipStream_t stream, bool fast,
+                    const std::uint16_t* rotated) {
+  if (w.exl3 == nullptr) {
+    WeightType type;
+    switch (w.type) {
+      case core::GgmlType::kF32:
+        type = WeightType::kF32;
+        break;
+      case core::GgmlType::kF16:
+        type = WeightType::kF16;
+        break;
+      case core::GgmlType::kBF16:
+        type = WeightType::kBF16;
+        break;
+      default:
+        throw std::invalid_argument("unsupported EXL3 plain operand");
+    }
+    SmallGemmStable(w.data, type, x, out, rows, w.rows, w.cols, stream);
+    Check();
+    return;
+  }
+  const auto& l = *w.exl3;
+  const bool slice = w.output_begin != 0 || w.rows != l.n;
+  auto* target = slice ? SliceTarget(scratch, l, rows) : out;
+  Exl3ProjectInto(l, x, target, rows, slice, scratch, stream, fast, rotated);
   if (slice)
-    hipLaunchKernelGGL(
-        CopyColumns, dim3((std::size_t{rows} * w.rows + 255) / 256), dim3(256),
-        0, stream, target, out, rows, l.n, w.output_begin, w.rows);
+    CopySlice(w, target, out, rows, stream);
+  Check();
+}
+
+void Exl3ProjectionSlices(const DeviceTensor& a, float* out_a,
+                          const DeviceTensor& b, float* out_b, const float* x,
+                          std::uint32_t rows, const Exl3Scratch& scratch,
+                          hipStream_t stream, bool fast) {
+  if (a.exl3 == nullptr || a.exl3 != b.exl3 ||
+      (a.output_begin == 0 && a.rows == a.exl3->n) ||
+      (b.output_begin == 0 && b.rows == b.exl3->n))
+    throw std::logic_error("EXL3 slice pair requires two views of one tensor");
+  const auto& l = *a.exl3;
+  auto* target = SliceTarget(scratch, l, rows);
+  // Exactly the launches each view's Exl3Projection runs (a view never takes
+  // the rotated hand-off), once, then each view's column copy.
+  Exl3ProjectInto(l, x, target, rows, true, scratch, stream, fast, nullptr);
+  CopySlice(a, target, out_a, rows, stream);
+  CopySlice(b, target, out_b, rows, stream);
   Check();
 }
 
@@ -1502,13 +1616,32 @@ void Exl3BuildExpertBuckets(const std::int32_t* ids, std::uint32_t assignments,
                             Exl3ExpertBucket* buckets,
                             std::uint32_t* bucket_count,
                             std::uint32_t max_buckets, hipStream_t stream,
-                            std::int32_t* inverse) {
+                            std::int32_t* inverse, void* temp,
+                            std::size_t temp_bytes) {
   if (experts == 0 || (tile_rows != 16 && tile_rows != 32 && tile_rows != 64))
     throw std::invalid_argument("EXL3 buckets need experts and 16/32/64 rows");
   const auto bound = std::min<std::uint64_t>(
       assignments, std::uint64_t{experts} + assignments / tile_rows);
   if (max_buckets < bound)
     throw std::invalid_argument("EXL3 bucket descriptor capacity too small");
+  const unsigned chunks =
+      (assignments + kBucketChunkSlots - 1) / kBucketChunkSlots;
+  if (assignments != 0 && experts <= kBucketChunkMaxExperts &&
+      temp != nullptr &&
+      temp_bytes >= Exl3BucketChunkBytes(assignments, experts)) {
+    auto* chunk_counts = static_cast<unsigned*>(temp);
+    hipLaunchKernelGGL(CountBucketChunks, dim3(chunks), dim3(kBucketChunkSlots),
+                       0, stream, ids, assignments, experts, chunk_counts);
+    hipLaunchKernelGGL(ScanBucketChunks, dim3((experts + 255) / 256), dim3(256),
+                       0, stream, chunk_counts, chunks, experts, offsets);
+    hipLaunchKernelGGL(DescribeBuckets, dim3(1), dim3(1024), 0, stream, offsets,
+                       experts, tile_rows, buckets, bucket_count, max_buckets);
+    hipLaunchKernelGGL(FillBucketChunks, dim3(chunks), dim3(kBucketChunkSlots),
+                       0, stream, ids, assignments, experts, offsets,
+                       chunk_counts, slots, inverse);
+    Check();
+    return;
+  }
   hipLaunchKernelGGL(CountBuckets, dim3(experts), dim3(256), 0, stream, ids,
                      assignments, offsets);
   hipLaunchKernelGGL(DescribeBuckets, dim3(1), dim3(1024), 0, stream, offsets,
@@ -1516,6 +1649,13 @@ void Exl3BuildExpertBuckets(const std::int32_t* ids, std::uint32_t assignments,
   hipLaunchKernelGGL(FillBucketSlots, dim3(experts), dim3(256), 0, stream, ids,
                      assignments, offsets, slots, inverse);
   Check();
+}
+
+std::size_t Exl3BucketChunkBytes(std::uint32_t assignments,
+                                 std::uint32_t experts) {
+  const std::size_t chunks =
+      (std::size_t{assignments} + kBucketChunkSlots - 1) / kBucketChunkSlots;
+  return chunks * experts * sizeof(unsigned);
 }
 
 void Exl3RotateExpertBuckets(const ex::DeviceLinear* bank, const float* input,
@@ -1728,10 +1868,13 @@ void PrefillExperts(const DeviceLayer& layer, const float* x,
   const auto& g = layer.ffn_gate_exps;
   const auto& u = layer.ffn_up_exps;
   const auto& d = layer.ffn_down_exps;
-  Exl3BuildExpertBuckets(ids, assignments, g.experts, tile_rows,
-                         scratch.offsets, scratch.slots, scratch.buckets,
-                         scratch.bucket_count, scratch.max_buckets, stream,
-                         scratch.inverse);
+  // The gate/up slab is written only by the rotation that follows: until
+  // then it holds the bucket build's chunk histograms (stream order).
+  Exl3BuildExpertBuckets(
+      ids, assignments, g.experts, tile_rows, scratch.offsets, scratch.slots,
+      scratch.buckets, scratch.bucket_count, scratch.max_buckets, stream,
+      scratch.inverse, scratch.input,
+      std::size_t{assignments} * g.cols * sizeof(std::uint16_t));
   const auto projection = [&](const DeviceTensor& bank, float* target) {
     gemm(bank.device_exl3, scratch.buckets, scratch.bucket_count,
          scratch.max_buckets, tile_rows, scratch.input, target, bank.cols,

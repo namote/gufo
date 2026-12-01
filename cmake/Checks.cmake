@@ -84,4 +84,5 @@ add_custom_target(check-pr
     --timeout 60 -R "^(${gufo_pr_pattern})$"
   DEPENDS gufo ${gufo_pr_targets}
     $<$<NOT:$<BOOL:${WIN32}>>:cache_disk_faults>
+    $<$<NOT:$<BOOL:${WIN32}>>:cache_disk_faults_writer>
   USES_TERMINAL VERBATIM)

@@ -55,6 +55,28 @@ __device__ __forceinline__ void RotateIntoSlabs(const float (&v)[4],
                                                 unsigned lane, unsigned first,
                                                 unsigned row,
                                                 const Exl3InputSlabs& slabs) {
+  if (slabs.row_major != 0) {
+    // RotateInputSegment's arithmetic (Exl3RotateRowsGrouped's), stored
+    // row-major for the prefill GEMM.
+    const auto* suh = reinterpret_cast<const _Float16*>(slabs.suh[0]);
+    auto* out = reinterpret_cast<_Float16*>(slabs.out) +
+                std::size_t{row} * slabs.k + first;
+    float w[4] = {v[0], v[1], v[2], v[3]};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      asm volatile("" : "+v"(w[j]));
+      w[j] = w[j] * static_cast<float>(suh[first + j]);
+      asm volatile("" : "+v"(w[j]));
+    }
+    hip::exl3::Butterfly128(w, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      w[j] *= hip::exl3::kHadamardScale;
+      asm volatile("" : "+v"(w[j]));
+      out[j] = static_cast<_Float16>(w[j]);
+    }
+    return;
+  }
   for (unsigned c = 0; c < slabs.count; ++c) {
     const SlabTarget target = SlabOf(slabs, c);
     float w[4] = {v[0], v[1], v[2], v[3]};
@@ -79,7 +101,7 @@ __device__ __forceinline__ std::size_t KvRow(const std::uint32_t* kv_blocks,
 __device__ __forceinline__ std::size_t KvWriteRow(
     const std::uint32_t* kv_blocks, std::uint32_t pos) {
   if (reinterpret_cast<std::uintptr_t>(kv_blocks) == kKvarnFp16RowTag)
-    return hip::KvarnFp16Row(pos);
+    return KvarnPlaneRow(pos);
   return KvRow(kv_blocks, pos);
 }
 
@@ -337,52 +359,144 @@ __device__ __forceinline__ std::size_t KvarnRecordOffset(
   return (plane_row * kv_heads + kv) * kKvarnRecord<Bits>.bytes;
 }
 
-/// Eight FP16 values, dims d0..d0+7 of KV head `kv`, of position j's K or V
-/// row as a query at position `query` reads it (KvarnReadView). Records
-/// dequantize as (code * scale + zero) * column in FP32, rounded once to
-/// FP16 as the fake-quantized cache stores them.
-template<int Bits>
-__device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v, bool key,
-                                            std::uint32_t query,
-                                            std::uint32_t j, std::uint32_t kv,
-                                            std::uint32_t d0) {
-  const std::size_t row_width = std::size_t{v.kv_heads} * hip::kKvarnHeadDim;
-  const auto fp16 = [&](const __half* base, std::size_t row) {
-    return *reinterpret_cast<const uint4*>(base + row * row_width +
-                                           kv * hip::kKvarnHeadDim + d0);
-  };
-  if (v.k_staging != nullptr && j >= v.staging_first)
-    return fp16(key ? v.k_staging : v.v_staging, j - v.staging_first);
-  if (j < hip::kKvarnSinkTokens)
-    return fp16(key ? v.k_fp16 : v.v_fp16, j);
+/// Entry `index` of a block table. kUniform: `index` is the same in every
+/// lane of the wave, so the read is one scalar load (constant address space).
+/// It then waits on its own counter instead of behind the wave's outstanding
+/// K/V prefetches, which a vector load of the table would have to do.
+template<bool kUniform>
+__device__ __forceinline__ std::uint32_t BlockTableEntry(
+    const std::uint32_t* table, std::uint32_t index) {
+  if constexpr (kUniform) {
+    // Only a C-style cast converts between address spaces.
+    using ConstantU32 = const __attribute__((address_space(4))) std::uint32_t;
+    const auto* constant = (ConstantU32*)table;  // NOLINT
+    return constant[__builtin_amdgcn_readfirstlane(index)];
+  } else {
+    return table[index];
+  }
+}
+
+/// KvRow for a position that is the same in every lane of the wave, read with
+/// a scalar load. Rows of a layer fit 32 bits (a layer holds the pool's
+/// blocks x 256 tokens).
+__device__ __forceinline__ std::uint32_t UniformKvRow(
+    const std::uint32_t* kv_blocks, std::uint32_t pos) {
+  pos = __builtin_amdgcn_readfirstlane(pos);
+  if (kv_blocks == nullptr)
+    return pos;
+  return (BlockTableEntry<true>(kv_blocks, pos >> hip::kKvBlockShift)
+          << hip::kKvBlockShift) +
+         (pos & (hip::kKvBlockTokens - 1));
+}
+
+/// Where a query at position `query` reads position j's K and V rows
+/// (KvarnReadView), resolved once so that the row loads skip the position
+/// tests and the block-table read. Bits 31-30 name the plane, bits 29-0 the
+/// row: an FP16 sink or tail ring row, a staging row, or a record row
+/// (plane row << 7 | token in its group). The positions of a 16-aligned run
+/// that does not cross staging_first or a group start have consecutive
+/// sources.
+///
+/// A prompt chunk's view (`cells`) gives a query the records of the groups
+/// that ended before its 2048-token cell (KvarnCellStart; groups its own
+/// chunk completed are quantized from staging before attention) and FP16
+/// rows from the cell start on: a prompt row reads the same values whatever
+/// pass it runs in (one pass, or a split at a cache boundary or a scheduler
+/// budget). Decode and verification rows read every complete group's
+/// records (KvarnReadGroups).
+constexpr std::uint32_t kKvarnSourceShift = 30;
+constexpr std::uint32_t kKvarnSourceRow = (1u << kKvarnSourceShift) - 1;
+constexpr std::uint32_t kKvarnFromFp16 = 0;
+constexpr std::uint32_t kKvarnFromStaging = 1;
+constexpr std::uint32_t kKvarnFromRecord = 2;
+
+/// kUniform: j is the same in every lane (the table read is scalar).
+template<bool kUniform = false>
+__device__ __forceinline__ std::uint32_t KvarnSource(const KvarnReadView& v,
+                                                     std::uint32_t query,
+                                                     std::uint32_t j) {
   const std::uint32_t end =
-      v.quant_end != 0
+      v.cells ? max(hip::kKvarnSinkTokens, KvarnCellStart(query))
+      : v.quant_end != 0
           ? v.quant_end
           : hip::kKvarnGroupTokens * (1 + hip::KvarnReadGroups(query));
-  if (j >= end)
-    return fp16(key ? v.k_fp16 : v.v_fp16, hip::KvarnFp16Row(j));
+  const bool record = j >= hip::kKvarnSinkTokens && j < end;
+  if (v.k_staging != nullptr && j >= v.staging_first && !record)
+    return (kKvarnFromStaging << kKvarnSourceShift) | (j - v.staging_first);
+  if (j < hip::kKvarnSinkTokens)
+    return j;
+  if (!record)
+    return KvarnPlaneRow(j);
   const std::uint32_t group = j >> hip::kKvarnGroupShift;
-  const std::uint32_t t = j & (hip::kKvarnGroupTokens - 1);
+  // Plane rows stay below 2^23 (a billion tokens) to fit the field.
+  const std::uint32_t plane_row =
+      v.blocks == nullptr ? group
+                          : BlockTableEntry<kUniform>(
+                                v.blocks, group / hip::kKvarnGroupsPerBlock) *
+                                    hip::kKvarnGroupsPerBlock +
+                                group % hip::kKvarnGroupsPerBlock;
+  return (kKvarnFromRecord << kKvarnSourceShift) |
+         (plane_row << hip::kKvarnGroupShift) |
+         (j & (hip::kKvarnGroupTokens - 1));
+}
+
+/// Eight FP16 values, dims d0..d0+7 of KV head `kv`, of the K (`key`) or V
+/// row at `source` (KvarnSource). Records dequantize as
+/// (code * scale + zero) * column in FP32, rounded once to FP16 as the
+/// fake-quantized cache stores them. Records are 16-byte aligned, so the
+/// eight per-channel factors of d0..d0+7 are one 16-byte load.
+template<int Bits, bool key>
+__device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
+                                            std::uint32_t source,
+                                            std::uint32_t kv,
+                                            std::uint32_t d0) {
+  constexpr auto kRecord = kKvarnRecord<Bits>;
+  const std::uint32_t plane = source >> kKvarnSourceShift;
+  const std::uint32_t row = source & kKvarnSourceRow;
+  if (plane != kKvarnFromRecord) {
+    const __half* base = plane == kKvarnFromStaging
+                             ? (key ? v.k_staging : v.v_staging)
+                             : (key ? v.k_fp16 : v.v_fp16);
+    return *reinterpret_cast<const uint4*>(
+        base + (std::size_t{row} * v.kv_heads + kv) * hip::kKvarnHeadDim + d0);
+  }
+  const std::uint32_t t = row & (hip::kKvarnGroupTokens - 1);
   const std::uint8_t* record =
-      v.records + KvarnRecordOffset<Bits>(v.blocks, v.kv_heads, group, kv);
+      v.records +
+      (std::size_t{row >> hip::kKvarnGroupShift} * v.kv_heads + kv) *
+          kRecord.bytes;
+  constexpr std::size_t codes = key ? kRecord.k_codes : kRecord.v_codes;
   const std::uint32_t word = reinterpret_cast<const std::uint32_t*>(
-      record +
-      (key ? kKvarnRecord<Bits>.k_codes
-           : kKvarnRecord<Bits>.v_codes))[t * (hip::kKvarnHeadDim * Bits / 32) +
-                                          d0 / 8];
+      record + codes)[t * (hip::kKvarnHeadDim * Bits / 32) + d0 / 8];
   unsigned high = 0;
   if constexpr (Bits == 6)
     high = reinterpret_cast<const std::uint16_t*>(
-        record +
-        (key ? kKvarnRecord<Bits>.k_codes : kKvarnRecord<Bits>.v_codes) +
-        t * (hip::kKvarnHeadDim * Bits / 8) + hip::kKvarnHeadDim / 2)[d0 / 8];
+        record + codes + t * (hip::kKvarnHeadDim * Bits / 8) +
+        hip::kKvarnHeadDim / 2)[d0 / 8];
+  // K: scale and zero per channel, column per token; V the other way.
   const auto* scale = reinterpret_cast<const __half*>(
-      record + (key ? kKvarnRecord<Bits>.k_scale : kKvarnRecord<Bits>.v_scale));
+      record + (key ? kRecord.k_scale : kRecord.v_scale));
   const auto* zero = reinterpret_cast<const __half*>(
-      record + (key ? kKvarnRecord<Bits>.k_zero : kKvarnRecord<Bits>.v_zero));
+      record + (key ? kRecord.k_zero : kRecord.v_zero));
   const auto* column = reinterpret_cast<const __half*>(
-      record +
-      (key ? kKvarnRecord<Bits>.k_column : kKvarnRecord<Bits>.v_column));
+      record + (key ? kRecord.k_column : kRecord.v_column));
+  union Half8 {
+    uint4 u;
+    __half h[8];
+  };
+  Half8 channel_a{};  // K scale or V column
+  Half8 channel_b{};  // K zero
+  __half token_a{};   // K column or V scale
+  __half token_b{};   // V zero
+  if constexpr (key) {
+    channel_a.u = *reinterpret_cast<const uint4*>(scale + d0);
+    channel_b.u = *reinterpret_cast<const uint4*>(zero + d0);
+    token_a = column[t];
+  } else {
+    channel_a.u = *reinterpret_cast<const uint4*>(column + d0);
+    token_a = scale[t];
+    token_b = zero[t];
+  }
   _Float16 h[8];
 #pragma unroll
   for (std::uint32_t i = 0; i < 8; ++i) {
@@ -390,10 +504,9 @@ __device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v, bool key,
     const std::uint32_t nibble = (i % 2 == 0) ? i / 2 : 4 + i / 2;
     const auto code = static_cast<float>(((word >> (4 * nibble)) & 15U) |
                                          (((high >> (2 * i)) & 3U) << 4));
-    // K: scale and zero per channel, column per token; V the other way.
-    const float s = __half2float(key ? scale[d0 + i] : scale[t]);
-    const float z = __half2float(key ? zero[d0 + i] : zero[t]);
-    const float c = __half2float(key ? column[t] : column[d0 + i]);
+    const float s = __half2float(key ? channel_a.h[i] : token_a);
+    const float z = __half2float(key ? channel_b.h[i] : token_b);
+    const float c = __half2float(key ? token_a : channel_a.h[i]);
     h[i] = static_cast<_Float16>((code * s + z) * c);
   }
   return *reinterpret_cast<const uint4*>(h);
@@ -487,6 +600,222 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
       __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070206U);
   lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
   hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
+}
+
+/// Tile order of the wide prefill GEMMs (grid.x token tiles, grid.y row
+/// tiles; upstream #933): token tiles go in groups of kRasterTokens rows,
+/// and each group sweeps every row tile in launch order before the next
+/// group starts. A group's activations stay in the caches while the weights
+/// stream past, as in a 4,096-row pass; one sweep over a 14K-row pass would
+/// re-read them from memory for every row tile. Grids of at most 4,096
+/// rows keep their order; a narrow pass of 4,097-4,224 rows gets a second
+/// group one token tile wide. Only the block-to-tile assignment changes, so
+/// every output tile is computed by the same code from the same operands.
+constexpr unsigned kRasterTokens = 4096;
+struct RasterTile {
+  unsigned token_tile;  // absolute token tile
+  unsigned group_tile;  // token tile within its group
+  unsigned row_tile;
+  unsigned group_width;  // token tiles in this group
+};
+template<int BN>
+__device__ __forceinline__ RasterTile GroupedRasterTile() {
+  static_assert(kRasterTokens % BN == 0);
+  constexpr unsigned kGroupTiles = kRasterTokens / BN;
+  const unsigned per_group = kGroupTiles * gridDim.y;
+  const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
+  const unsigned group = linear / per_group;
+  const unsigned first = group * kGroupTiles;
+  const unsigned width = min(kGroupTiles, gridDim.x - first);
+  const unsigned rem = linear - (group * per_group);
+  return {first + (rem % width), rem % width, rem / width, width};
+}
+
+/// One weight row of SmallGemmKernel on the calling wave: the row is read
+/// once (four consecutive elements per lane per step) while up to eight
+/// tokens accumulate in registers, then a wave reduction per token.
+template<WeightType type, unsigned tokens, bool kWhole = false,
+         bool stable = false, bool kHcDown = false, bool kTailVector = false,
+         unsigned kDeepSteps = 0>
+__device__ __forceinline__ void SmallGemmRow(const void* w, const float* x,
+                                             float* out, std::uint32_t m,
+                                             std::uint32_t k, std::uint32_t row,
+                                             std::uint32_t lane) {
+  static_assert(!kHcDown || (stable && type == WeightType::kF16));
+  const auto* wrow =
+      static_cast<const std::uint8_t*>(w) + RowBytes(type, k) * row;
+  // A lane's steps are loaded kSteps at a time so their reads overlap (one
+  // step at a time leaves a decode-sized projection latency-bound); the
+  // steps still accumulate one after another, in order. kDeepSteps (whole
+  // passes only) keeps more of a long row's steps in flight.
+  static_assert(kDeepSteps == 0 || kWhole);
+  constexpr unsigned kSteps = kDeepSteps != 0                   ? kDeepSteps
+                              : stable || kWhole || tokens <= 2 ? 4
+                                                                : 2;
+  const std::uint32_t stride = warpSize * 4;
+  float acc[tokens] = {};
+  for (std::uint32_t i_base = lane * 4; i_base < k; i_base += stride * kSteps) {
+    float wv[kSteps][4];
+    float xv[kSteps][tokens][4];
+#pragma unroll
+    for (unsigned st = 0; st < kSteps; ++st) {
+      const std::uint32_t i0 = i_base + st * stride;
+      if constexpr (kWhole || kTailVector) {
+        if constexpr (kTailVector) {
+          // HC-up has K=320: a lane's four values are wholly valid or
+          // absent. Do not read the missing steps of the four-step pass.
+          if (i0 >= k) {
+#pragma unroll
+            for (unsigned r = 0; r < 4; ++r) {
+              wv[st][r] = 0.0F;
+#pragma unroll
+              for (unsigned j = 0; j < tokens; ++j)
+                xv[st][j][r] = 0.0F;
+            }
+            continue;
+          }
+        }
+        // Rows of whole passes (k a multiple of stride * kSteps): every step
+        // is in range, so the four elements arrive as one load: 16 bytes for
+        // F32, 8 bytes for F16/BF16 (widened exactly, as RowElement does).
+        if constexpr (type == WeightType::kF32) {
+          const float4 w4 = reinterpret_cast<const float4*>(
+              static_cast<const void*>(wrow))[i0 / 4];
+          wv[st][0] = w4.x;
+          wv[st][1] = w4.y;
+          wv[st][2] = w4.z;
+          wv[st][3] = w4.w;
+        } else {
+          static_assert(type == WeightType::kF16 || type == WeightType::kBF16);
+          const ushort4 h4 = reinterpret_cast<const ushort4*>(
+              static_cast<const void*>(wrow))[i0 / 4];
+          if constexpr (type == WeightType::kBF16) {
+            wv[st][0] = Bf16ToF32(h4.x);
+            wv[st][1] = Bf16ToF32(h4.y);
+            wv[st][2] = Bf16ToF32(h4.z);
+            wv[st][3] = Bf16ToF32(h4.w);
+          } else {
+            wv[st][0] = __half2float(__ushort_as_half(h4.x));
+            wv[st][1] = __half2float(__ushort_as_half(h4.y));
+            wv[st][2] = __half2float(__ushort_as_half(h4.z));
+            wv[st][3] = __half2float(__ushort_as_half(h4.w));
+          }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < tokens; ++j) {
+          const float4 x4 = reinterpret_cast<const float4*>(
+              x + static_cast<std::size_t>(j) * k)[i0 / 4];
+          xv[st][j][0] = x4.x;
+          xv[st][j][1] = x4.y;
+          xv[st][j][2] = x4.z;
+          xv[st][j][3] = x4.w;
+        }
+        continue;
+      }
+#pragma unroll
+      for (unsigned r = 0; r < 4; ++r) {
+        wv[st][r] = i0 + r < k ? RowElement(wrow, type, i0 + r) : 0.0f;
+      }
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j) {
+        const float* xr = x + static_cast<std::size_t>(j) * k + i0;
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+          xv[st][j][r] = i0 + r < k ? xr[r] : 0.0f;
+        }
+      }
+    }
+#pragma unroll
+    for (unsigned st = 0; st < kSteps; ++st) {
+      const std::uint32_t i0 = i_base + st * stride;
+      if (!kWhole && i0 >= k) {
+        break;
+      }
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j) {
+        if constexpr (stable) {
+          // EXL3's unquantized operands keep FP32 inputs and an explicit
+          // FMA chain in every phase, including ragged HC mixer widths.
+          float a = acc[j];
+#pragma unroll
+          for (unsigned r = 0; r < 4; ++r) {
+            const float w32 = Materialize(wv[st][r]);
+            const float x32 = Materialize(xv[st][j][r]);
+            a = Materialize(__builtin_fmaf(w32, x32, a));
+          }
+          acc[j] = a;
+          continue;
+        }
+        if constexpr (kWhole) {
+          // The bounds-checked path compiles acc + dot to one FMA chain
+          // from acc in element order; spelled out so it cannot reassociate.
+          float a = acc[j];
+#pragma unroll
+          for (unsigned r = 0; r < 4; ++r) {
+            a = __builtin_fmaf(wv[st][r], xv[st][j][r], a);
+          }
+          acc[j] = Materialize(a);
+          continue;
+        }
+        float dot = 0.0f;
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+          dot += wv[st][r] * xv[st][j][r];
+        }
+        acc[j] = Materialize(acc[j] + dot);
+      }
+    }
+  }
+#pragma unroll
+  for (unsigned j = 0; j < tokens; ++j) {
+    const float total = WaveSum(acc[j]);
+    if (lane == 0) {
+      // Preserve the F32 store boundary of SmallGemmStable + SiluScale. The
+      // reduction and every input product above are shared with that path.
+      out[static_cast<std::size_t>(j) * m + row] =
+          kHcDown ? SiluF(Materialize(total) * 0.25F) : total;
+    }
+  }
+}
+
+// The separate four-tap convolution's F32 rounding order (SsmConv4Kernel),
+// for kernels that convolve their inputs themselves (the projection's LDS
+// tile, the fused decode GDN).
+__device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
+                                               float x2, float x3) {
+  float acc = __fmaf_rn(w.x, x0, __fmul_rn(w.y, x1));
+  acc = __fmaf_rn(w.z, x2, acc);
+  acc = __fmaf_rn(w.w, x3, acc);
+  return SiluF(acc);
+}
+
+/// Block-range fusion (one launch running consecutive phases as block
+/// ranges): a producer block publishes its writes, then counts itself done.
+__device__ __forceinline__ void FusedDone(unsigned* counter) {
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __hip_atomic_fetch_add(counter, 1u, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_AGENT);
+  }
+}
+
+/// Waits for `count` done producer blocks, then reads their writes from L2.
+/// Producers occupy lower block indices and never wait, so they always run.
+__device__ __forceinline__ void FusedWait(unsigned* counter, unsigned count) {
+  if (threadIdx.x == 0) {
+    while (__hip_atomic_load(counter, __ATOMIC_ACQUIRE,
+                             __HIP_MEMORY_SCOPE_AGENT) < count) {
+      __builtin_amdgcn_s_sleep(1);
+    }
+  }
+  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
+/// Zeroes a counter no other block of this launch uses any more.
+__device__ __forceinline__ void FusedClear(unsigned* counter) {
+  __hip_atomic_store(counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 }  // namespace

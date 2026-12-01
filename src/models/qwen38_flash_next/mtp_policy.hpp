@@ -252,6 +252,33 @@ private:
   double reach_{1.0};
 };
 
+/// A serial greedy or sampled decode cycle, as MtpConfidenceRuleApplies sees
+/// it. Named fields keep call sites from swapping the flags.
+struct MtpCycleScope {
+  bool sampled{false};
+  bool planned_batch{false};  ///< a jointly planned greedy batch
+  bool deferred_head{false};  ///< drafted later in a batched cycle
+  std::uint32_t occupancy{1};
+  bool explored{false};  ///< the request has observed acceptance
+};
+
+/// Whether a cycle ends its chain by draft confidence (MtpConfidenceRule):
+/// a greedy cycle decoded serially (no deferred head, no jointly planned
+/// batch) at occupancy <= 1, once the request has observed acceptance. The
+/// session count does not matter. The serve path's serial step always
+/// reports occupancy 1 (QwenFlashNextTextRunner::DecodeStep), so every
+/// decoder without a batched plan gets the rule, and a queued, prefilling or
+/// capturing peer does not turn it off (it only disables wide copies). This
+/// is upstream's scope for its lone gate (kMtpAloneGateProbability, #1459).
+/// The first cycle keeps the length controller's width: widening a short
+/// reply's first cycle slowed it (plan W9 ABBA, a 9-token reply +12.9 ms).
+/// Sampled requests and planned batches keep the length controller.
+[[nodiscard]] constexpr bool MtpConfidenceRuleApplies(
+    const MtpCycleScope& cycle) noexcept {
+  return !cycle.sampled && !cycle.planned_batch && !cycle.deferred_head &&
+         cycle.occupancy <= 1 && cycle.explored;
+}
+
 // Runtime costs belong to a physical batch, not an individual sequence.
 // Separate occupancy/context bins avoid applying shallow C1 timings to C8.
 // Greedy output is independent of the chosen width; sampled requests keep

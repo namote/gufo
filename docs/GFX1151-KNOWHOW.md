@@ -4889,3 +4889,631 @@ I17 of `plan/inkling2/` (`I17-BRIEF.md`, `I17-NOTES.md`): the combined GPU pass 
 - **Quality set** (seed 1, 8 math + 4 code with asserts): q8 a 12/12, q8 d 12/12, stored d 12/12. **Loop gate** (I8 loop prompt, seeds 1-4, lines repeated >= 3 times): q8 a: one benign 3x quote of the input line, two seeds cut at 6,000 tokens; q8 d: seeds 2 and 4 loop in the thought (33x and 78x "Maybe ..."), seed 3 25x; stored d: seed 1 180x, seed 2 15x. Temperature 0.75 alone loops in the thought on both precisions; the official preset (T 1) did not. **`pi_agent.py`** 8 cases: stored d 8/8, q8 a 8/8, q8 d failed at 03-edit (9 repeated `cat` calls without the edit, then the client disconnected; one sample).
 - **Flash-Next matched check, new binary** (window 3, Flash-Next production flags from the installed supervisor, `runtime-20261127a` (A) against the I17 build `d9ed631e...` (B), A B A B, greedy; `reg/fnx.jsonl`): C1 decode 39.5 / 39.4 / 39.4 / 39.4, 62.6 / 61.4 / 61.5 / 62.5, 36.0 / 35.9 / 35.9 / 36.0 tok/s; 116,803-token prompt prefill 1,148 / 1,145 / 1,145 / 1,145 tok/s (TTFT 101.8 / 102.1 / 102.1 / 102.1 s), decode 43.5 / 43.6 / 43.4 / 43.5; cached second turn (117,059 of 117,078 reused) TTFT 191.7 / 184.8 / 187.0 / 183.4 ms, decode 44.7 / 44.3 / 44.5 / 44.6. Every request within 1 % and 10 ms between A and B: no regression; the new binary was approved for Flash-Next production.
 - **Production since 2026-11-30 01:29: Flash-Next again** (user decision, instead of the approved Inkling 1M switch), run `a770d5dc6300`, unchanged flags (4 x 1,048,576 YaRN, kvarn-k4v4, 30 GB KV pool, MTP, typical acceptance) on the new runtime `runtime-20261130a/gufo` (sha256 `d9ed631e...`, the final I17 build: TGN 6 removed, all 178 `fast.hip` kernels instruction-identical to the measured build). Startup: `kv_pool_created blocks=12392 bytes=29997760512`, `speculative=mtp`, `typical_acceptance=1`, `sessions=4`, pins 388.6 MB, fallback 0; MemAvailable 17.7 GB at ready. Smoke passes (tool call and result, cached 364 tokens; image; cached second turn). Inkling stopped; its installed supervisor is unchanged (runtime-20261129a, 4 x 524,288); the 1M x 4 + 50 GB pool supervisor is prepared in `tools/serving/inkling2/gufo-server.py` (runtime-20261130a). Backup and rollback: `~/projects/_backup/gufo-server-20261130-flash-next-new-runtime/`.
+
+## 2026-11-30 Flash-Next against upstream main
+
+FN-B (`plan/serving/FN-MATCHED-BENCH-BRIEF.md`, `plan/serving/FN-MATCHED-BENCH-NOTES.md`; evidence `build/b1/pass-20261130fnb/`). Ours = `runtime-20261130a` (`d9ed631e…`, 4105c4b1); upstream = main b53be212 built in the same pinned ROCm 10.1 RelWithDebInfo closure (`build/fnb-up/`, `223af60c…`; Rust 1.88, no XRT/NPU module, no Loom). Same UD-Q4_K_XL GGUF + shared-Q8_0 MTP (re-downloaded, sha256 = upstream's identities), upstream's `bench.json` settings, `tools/bench/model-bench.py` over HTTP, fp16 KV, greedy, thinking off. One window 10:15-11:12, production stopped, `host_preflight.sh` OK, page cache dropped before every server; up ours up ours. Per request; the two alternations agree within 1-2 %.
+- **Single AR pp2048 / tg128** (upstream r1/r2 -> ours r1/r2): d0 pp 1857/1838 -> 1790/1761 (1098/1110 -> 1140/1159 ms, +4 %: under 5 %), tg 31.1 -> 28.9 (4114 -> 4429/4437 ms, -7.1 %); d32K pp 1674/1660 -> 1531/1511 (-9 %, +115-123 ms), tg 31.0 -> 28.8 (-7.3 %); d128K pp 1496/1476 -> 1403/1395 (-6 %, +81-91 ms), tg 30.6 -> 28.4 (-7.1 %). d0 text identical; deeper hashes differ (ours caches one prompt token fewer: cache_n 32764 vs 32765).
+- **Single MTP** (mixed / repetitive, tg tok/s): d0 pp 1744 -> 1705 (-2 %), mixed 44.3 -> 42.4 (-4.3 %), repetitive 155.1 -> 152.2 (-1.9 %); d32K pp 1621 -> 1463 (-10 %), mixed 48.2 -> 45.9 (-4.8 %), repetitive 157.0 -> 146.6 (-6.6 %). Upstream accepts up to 15 drafts per step on repetitive text (ours 13.22 at most; the draft length is ours 7 adaptive, upstream per model).
+- **Served path** (`gufo serve` C1 MTP, context 133760; all completion hashes identical between builds): short decode 45.4 / 75.8 / 39.6 -> 42.0 / 67.8 / 37.0 tok/s (-7.6 / -10.6 / -6.6 %); 116,803-token prompt prefill 1742 / 1731 -> 1590 / 1582 tok/s (-8.7 %, +6.2 s), its decode 49.8 -> 45.4 (-8.8 %); cached second turn decode 56.2 -> 47.8 (-15 %), its 275-token prefill 161 -> 173 tok/s (ours faster).
+- **Loading** (cold page cache, UD-Q4, context 133760): upstream 21 s, ours 66 s.
+- **Multi AR** upstream C1 / C2 / C4 31.1 / 53.9 / 90.7 tok/s (C2 alone without a preceding C1 47.6). Ours not measurable with this method: the exact-repeat prepared prompt is re-prefilled (`live_frontier_capture_refused cause=no_disk_cache`, `acquire reuse=none live_agreed=2040`; our fork has no RAM checkpoint tier). With `--cache-disk` the frontier capture is only queued to disk when the measured request arrives, so it misses too. Upstream: `acquire reuse=ram`.
+- **EXL3 c03 against UD-Q4, ours** (d0, fp16 KV, `--hc-mode fp16`): pp2048 1296 vs 1775 (-27 %), tg 29.1 vs 28.9, MTP mixed 41.6 vs 42.4, repetitive 139.7 vs 152.2. Profile: EXL3's `HalfPrefillGemmKernel` (2,580 ms traced) plus rotations (~236 ms) replace UD-Q4's dense/routed F16 + W8A8 GEMMs (~2,090 ms). The 1,5xx vs 1,801 gap is mostly the format; the code gap at d0 on UD-Q4 is 4 %.
+- **Kernel attribution (rocprofv3, traced ms, upstream -> ours).** pp2048 d0: GDN 137 (fused `GdnPrefillKernel`, #895, which we reverted as not byte-identical) -> 293 (`GdnRowSplit` + epilogue + prep); routed experts 839 (`RoutedPair`/`RoutedDown`, #890) -> 880; dense F16 910 -> 1001; prefill attention 65 -> 86. Decode (tg128): upstream runs `mul_mat_vec_q8_ahead`, `GdnDecodeFusedKernel`, `RouterFusedKernel`, `HcMixQ8FusedKernel` (#1459, #894) and side-stream `PrefetchRangesKernel` (#1433); ours runs the unfused kernels (`qfn_q8_hc_down`, `SmallGemm`, `HcCombine`, `GdnKernel`, `RouterTopK`, `SiluScaleQ8` ...); decode `AttentionKernel` 25 -> 48 ms. Long prefill: upstream runs a lone 32K prefix in wide passes (#1265 / #933), ours in 4,096-row chunks.
+
+## 2026-11-30 FN-D: pre-existing failures found in the FN-C pass
+
+FN-D (`plan/serving/FN-D-BRIEF.md`, `plan/serving/FN-D-NOTES.md`; evidence `build/b1/pass-fnd/`: `windowE.log`, `window.log`, `windowC.log`, `windowC2.log`, `windowC3.log`, `out/`, `func/`, `logs/`). Candidate: `build/fnc-all` = FN-C merge + FN-E removal of Change A and the fold + FN-D fixes, all uncommitted; final gufo 09129844. Pinned ROCm 10.1, preflight OK in every window.
+- **Matched-text control (window E).** noa (FN-C without Change A) and ours (4105c4b1), A B A B, c03 d0:
+  - x3 single-ar: both sha e24514881b62.
+  - x3 single-mtp: drafts 119/65 in both arms; tg 41.49 / 41.73 (noa) vs 41.49 / 41.57 (ours).
+  - gufo bench MTP, d0: sha 75a056e3, 39 cycles, 112/88; 55.4 / 55.1 ms per cycle (noa) vs 55.9 / 56.3 (ours).
+  - gufo bench MTP, d32768: sha d856f78e, 10 cycles, 118/118.
+  - Same text and counters, and noa is about 1 % faster: c03's −5 % MTP d0 came from Change A changing the greedy text. Change A was dropped.
+- **mtp_audit c03 segmentation (fixed).**
+  - Cause: MTP q_proj is 6-bit and k/v are 8-bit. The full route's {q,k,v} Exl3Group is not fast-group (rates differ), so it falls back to per-weight Dense. The cache-only {k,v} group took the grouped fast kernel, with a different K split.
+  - Fix: `Executor::Exl3FastGroup`; MtpKvProjection mirrors the full route's choice.
+  - Fixed: c03 and UD-Q4 audits PASS.
+  - Reverted control: fails at kv_only chunk=1 with K 50/16896 and V 33/16896 values differing. The fixture case q_bits=6 fails reverted, passes fixed.
+- **Cold prefill split depended on disk contents (fixed).**
+  - `CaptureRefused` now answers as on an empty disk for a lease that reuses nothing (cache_prompt=false, or a miss with cached 0), counting only its own captures. The legacy grid does the same, and a cache_prompt=false request is never a shared-prefix leader.
+  - c03 K4V4 + 30 GB pool `cache` suite ×3: all pass, including the thinking-tool-cancel cold replay.
+  - Still open: c03 production config with disk, multi-ar C4 "output differs from its isolated AR reference" (twice, also after the cold-miss change; no-disk passes). Not yet diagnosed.
+- **Exact retry waits for its own prompt end (fixed).**
+  - Deadline capped at 2 s, not shrunk when a shorter boundary publishes first. The awaited write does not yield to busy slots, for at most 2 s.
+  - Results: multi-ar disk C2 restores 2040 with prefill 0 (wait 413 ms, release=not_pending). tool-choice-cache passes on UD-Q4 and c03.
+- **cache-edits (fixed).** A cache_prompt=false request computes and shares its system-prompt checkpoint when it persists to a disk. Passes on UD-Q4 and c03.
+- **Multi-ar with a disk, decode tok/s:**
+
+  | Config | C1 | C2 | C4 | Per request (C2 / C4) |
+  |---|---|---|---|---|
+  | UD-Q4 fp16 no pool, ours (fnd) | 30.45 | 41.77 | 83.57 | 20.9 / 20.9 |
+  | UD-Q4 fp16 no pool, upstream | 30.96 | 53.73 | 90.28 | 26.9 / 22.6 |
+  | Same, no disk, cand (W2) | — | — | — | 26.8 / ~22.5 |
+  | c03 K4V4 + pool, with disk | — | — | — | 23.2–23.3 / 17.9–18.5 |
+  | c03 K4V4 + pool, no disk | — | — | — | 23.3–23.4 / 18.4–18.5 |
+
+  - The UD-Q4 C2 loss is already in the FN-C candidate (W2 mard-cand 21.3 / 21.4); 4105c4b1 cannot run multi-ar.
+  - The production config shows −0 to 3 % at C4 and no C2 loss.
+  - Cause not found: the rocprofv3 traces of the served runs wrote no database (the server is stopped by SIGTERM). Open.
+- **CPU tests.**
+  - serve_cli_test passes (the help lists kvarn-k6v6).
+  - cache_disk_faults_test passes: the gate is now preloaded into a C++ writer built with the gufo toolchain, not the container's system-glibc Python.
+  - kernel_resources_test: the table is re-based for clang 24; it now fails only on 9 hot spills (KVarN partials rows 7/8, SmallBatch Q4_K 6/7, HalfPrefill Q4_K/IQ4_XS gate-up, WmmaCausalAttention<32,16,false>).
+  - exl3_quant_tools: hc/ retargeted to 4105c4b1 with the probe pinned to HcMode::kQ8 (b27bf34c).
+
+## 2026-12-01 FN-G: KVarN prompt split dependence and the UD-Q4 disk decode loss
+
+Evidence: `build/b1/pass-fng/` (`windowG1.log`, `out/split-*`, `logs/q4-*.server.log`). Candidate fnc-all gufo 09129844. Window G1 00:48–01:05 held the build lock throughout.
+
+- **Cause of the c03 multi-ar C4 disk failure.** KVarN Flash-Next prefill gives different bits for different pass splits, and the server's split depends on peers.
+  - A prompt chunk of more than 128 rows read one fixed record range, the groups ended before the chunk start, and every later row as FP16 from staging.
+  - A pass of 128 rows or fewer (for example the 8-row tail after a cache boundary) ran the per-query kernel, which reads by position.
+  - The scheduler bounds a step to 512 rows while a decoder or a short prefill waits, and cache boundaries split passes, so the same prompt gets different bits beside peers.
+- **Engine reproducer** (`qwen38_flash_next_continuation_adapter_test --interleaved-split-only`, shared-pool slots, 2040-token prompt).
+  - Bit for bit equal to the lone 2032 + 8 split: peers' passes between a request's passes, and a capture at the boundary.
+  - Different on c03 KVarN k4v4, at boundaries 2032 and 1920: one 2040-row pass, a first step of 512 rows, and 512-row chunks.
+  - All these shapes are equal with FP16 KV, on c03 and on UD-Q4.
+  - The batched decode of the four split slots was equal to the lone decode for the first 32 tokens.
+- **UD-Q4 fp16 decode with a disk** (my client: 2385-token prompt, 128 tokens, 2 sessions; per-request decode tok/s).
+
+  | Phase-2 slots | Disk | tok/s |
+  |---|---|---|
+  | C2, both restored from disk | yes | 26.7 / 26.7 |
+  | C2, both restored from memory (third server) | yes | 26.6 / 26.6 |
+  | C2, both cold-prefilled in their own slot | no | 25.8 / 25.9 |
+  | C1, live continuation | yes | 30.5 |
+  | C1, restored | yes | 30.4 |
+
+  - The bench's slow shape (20.9) is one live-continued slot plus one disk-restored slot (mard3-fnd). A disk restore alone is not slow.
+- **rocprofv3 on a served gufo hangs at exit.** The same hang occurred with a graceful stop: gufo logged its shutdown at 00:56:30, but the process was still alive at 01:04 (4 % CPU) until the container was removed. The trace was kernel + memory-copy + HIP runtime, so no database was written. Profile served runs another way (host perf, or a kernel-trace-only run with a bounded wait).
+
+## 2026-12-01 FN-F: closing the Flash-Next gaps to upstream b53be212
+
+Evidence: `build/b1/pass-fnf/window.log` (01:13–03:41). The window held the build lock, stopped production first and restored it at the end. Arms:
+- `up` = b53be212 (`223af60c`);
+- `cand` = fnc-all (`f26bbd9a`);
+- `fnf` = FN-F (`b99c566c`, worktree `gufo-fnf`);
+- `nox` = fnf with `kGdnChainExl3 = false`.
+
+Notes: `plan/serving/FN-F-NOTES.md`. Static diagnosis method: per-pass windows of the rocprofv3 DBs, delimited by EmbedKernel grid, so a d32K bench compares only the measured 2048-row pass.
+
+### Static diagnosis
+From the W2 traces, upstream against cand.
+- **pp2048, d0 and d32K.** `GdnPrefillKernel` is about +10 ms per pass.
+  - Our instance dual-issues less: per token step, 96 VOPD + 158 single VALU against 127 + 90.
+  - Same VGPRs and the same compile flags.
+  - Reading the scalars after the u/p chains gave identical ISA, so that change was rejected. Still open.
+- **pp2048 at d32K, packed-QKV attention epilogue.** +7 ms, 544 B private segment: `KvWriteRow` sat inside the store loop.
+- **pp2048 at d32K, sparse WMMA attention.** +5 ms. The FN-C scalar block-table reads share lgkmcnt with LDS.
+- **AR decode, per token.**
+  - Main-chain busy was 0.6 ms less than upstream, but the span was 2.25 ms more.
+  - The prefetch branch overlapped main work 5.3 ms against 9.1 ms: one decode-graph branch shares a HW queue with the prefetch branch (clr parallel-stream placement, `DEBUG_HIP_DYNAMIC_QUEUES`).
+- **Fused GDN decode.** 1.46 against 1.35 ms per token (1.55 against 1.16 at d32K): upstream chains the recurrent state.
+- **GDN commit.** `GdnRestoreLayers::kMax` was 32 while the model has 36 GDN layers, so every MTP commit fell back to 36 launches plus 36 memcpys.
+- **GGUF draft head.** The UD-Q4 output head is Q8_0, so each GGUF draft step read about 267 MB of prefix through Dense. Upstream reads a Q4_K copy, plus a two-bit sketch for greedy drafts.
+
+### Kept
+- **Attention epilogue row hoisted.** Private segment 544 → 0 B. The epilogue kernel at pp2048 d32K went from 53.5 (cand) to parity with upstream: Dense total −1.3 ms against up.
+- **IndexerDecodeFusedKernel.** Upstream #1459, GGUF only.
+- **`kMax` 40.**
+- **Chained GDN state** (upstream #1459, ported without GdnPending because our records equal its ring rows), GGUF and EXL3.
+- **GGUF Q4_K draft-prefix copy and greedy sketch**, GGUF and EXL3 greedy.
+- **Bits.**
+  - Greedy hashes are unchanged, cand against fnf: AR and MTP at d0 and d32K, UD-Q4 and c03 (fp16 and q8-calibrated).
+  - GPU tests: all 15 named op tests pass; session_test on UD-Q4 and c03 ("chained recurrent state: every reader exact"); continuation_adapter including chained_capture.
+
+### Rejected
+- **WMMA table entries loaded a sweep step ahead** (global vector loads instead of scalar reads). Sparse WMMA got slower: 106.5 ms against 102.5 (cand) and 97.2 (up) per pp2048 pass at d32K, and +1 ms at d0. Reverted.
+
+### UD-Q4, upstream / cand / FN-F
+Median of 2, A B A B. cand is from W2 (pass-fnc), same image.
+
+| Metric | up | cand | fnf | fnf vs up |
+|---|---|---|---|---|
+| AR tg d0 | 31.11 | 30.62 | 31.22 | +0.4 % |
+| AR tg d32K | 31.05 | 30.51 | 31.16 | +0.4 % |
+| AR tg d128K | 30.63 | 30.11 | 30.77 | +0.4 % |
+| AR pp2048 d0 | 1832 | 1829 | 1841 | +0.5 % |
+| AR pp2048 d32K | 1661 | 1595 | 1601 | **−3.6 %** |
+| AR pp2048 d128K | 1467 | 1470 | 1477 | +0.7 % |
+| MTP mixed tg d0 / d32K | 44.25 / 48.17 | 44.46 / 48.09 | 46.35 / 52.56 | +4.7 / +9.1 % |
+| MTP repetitive tg d0 / d32K | 155.3 / 156.8 | 155.9 / 150.7 | 159.9 / 153.9 | +3.0 / **−1.8 %** |
+| MTP pp d0 / d32K | 1747 / 1618 | 1782 / 1545 | 1787 / 1556 | +2.3 / **−3.8 %** |
+| multi-ar C1 / C2 / C4 | 31.08 / 53.86 / 90.67 | 30.55 / 53.53 / 90.09 | 31.25 / 53.48 / 90.09 | +0.5 / −0.7 / −0.6 % |
+| served shorts decode (3 prompts) | 45.44 / 75.76 / 39.61 | 43.93 / 70.31 / 38.79 | 46.93 / 76.52 / 39.91 | +3.3 / +1.0 / +0.8 % |
+| served 116,803-token prefill | 1735 | 1732 | 1747 | +0.7 % |
+| served 116,803-token decode | 49.73 | 47.63 | 50.46 | +1.5 % |
+| served second turn, 57 tokens, decode | 56.2 | 50.1 | 54.1 | **−3.7 %** |
+
+Notes on the remaining losses:
+- **Second turn.** 21 rounds against 20 (draft policy), at the same per-round cost (50.1 against 50.7 ms).
+- **pp at d32K, served.**
+  - The ttft gap is +53 ms. Under the profiler the measured pass is only +9 ms busy (GDN prefill +7.7, WMMA +4.6 to +9), and fnf's span is shorter than upstream's (1172 against 1196 ms).
+  - Under `gufo bench` (traced) fnf reaches 1743 against up's 1765.
+  - Most of the served gap is therefore host or serving work around the pass. In the logs, ours has held_refused, capture_refused and snapshot_skipped at prompt end; upstream captures 322 MB and records a retention point at 34816. Needs a debug-log run.
+
+### Other measurements
+- **Served GPU_MAX_HW_QUEUES, fnf shorts and 116K.** Cap 2 (serve's) and 4 are identical: 46.9 / 76.5 / 39.9 and 50.4 tok/s. The rocprof queue experiment did not run: a nested `/usr/bin/env` inside prof.sh loaded the nix glibc. Redo by passing the env through prof.sh.
+- **c03, gufo bench, fp16 KV, cand → fnf** (median of 2):
+
+  | hc-mode | AR tg d0 | AR tg d32K | MTP tg d0 | MTP tg d32K | pp2048 d0 | pp2048 d32K |
+  |---|---|---|---|---|---|---|
+  | fp16 | 29.27 → 29.70 (+1.5 %) | 28.94 → 29.37 (+1.5 %) | 59.58 → 61.56 (+3.3 %) | 111.0 → 112.7 (+1.5 %) | 1430 → 1429 | 1345 → 1344 |
+  | q8-calibrated | 33.03 → 33.1 (+0.2 %; run 2 32.65) | 32.71 → 33.20 (+1.5 %) | 66.06 → 69.92 (+5.8 %) | 119.0 → 120.9 (+1.6 %) | 1549 → 1549 | 1442 → 1439 |
+
+- **c03 EXL3 chain, nox against fnf** (q8-calibrated, A B A B): AR tg d0 33.12 → 33.47 (+1.1 %), d32K 32.80 → 33.24 (+1.3 %), MTP tg d0 68.41 → 70.37 (+2.9 %), pp unchanged. Chaining stays on for EXL3.
+- **c03 production config served** (4 sessions, K4V4, 30 GB pool, typical acceptance, sampled), cand → fnf, q8-calibrated, 2 runs each, deterministic within an arm:
+  - shorts: 43.68 / 73.52 / 40.62 → 47.8 / 76.09 / 42.22 (+9.4 / +3.5 / +3.9 %);
+  - 116,803-token prompt: decode 50.85 → 52.99 (+4.2 %), prefill 1341 → 1338 (−0.3 %);
+  - texts differ between arms: drafts change with the EXL3 greedy sketch, and typical acceptance depends on the drafts;
+  - fp16, 1 run: shorts 43.25 / 67.65 / 39.1 → 43.1 / 69.23 / 38.93, 116K decode 44.16 → 38.15. Different texts: the fnf text took 63 draft rounds against 99, so this needs per-cycle numbers before any conclusion.
+- **Part B spill microbench** (`build/fnf-spill/bench-20261130T165255Z.log`, 27B shapes, 9 rounds, every arm bit-exact):
+  - `KvarnDecodePartials<·,8>`, pin (empty asm on the FP16-path output): −6 to −9 % at 1-4K context, −1 to −2 % at 16-64K, 0 spills. Rows 7 neutral.
+  - `WmmaCausalAttention<32,16,false>`, V base rematerialized: −5 % at start 0, −13 to −18 % at depth, 0 spills.
+  - HalfPrefill Q4_K/IQ4_XS gate-up:
+    - no cached IQ4_XS header: −1.7 to −2.8 %, still 8 B;
+    - full remat: +5 to +8 %.
+  - SmallBatch Q4_K wave64:
+    - B7: every no-spill variant +4 to +21 %;
+    - B6: MinWaves ±1 %, step variants +16 %.
+  - SmallBatch B7 64-bit index: step 1 −17 to −19 %, 0 B.
+- **Regression found.** Functional `text-cancel` fails on fnf (UD-Q4 and c03): a cancelled MTP request leaves no held prompt-end capture, so the discarded-assistant follow-up re-prefills 30 tokens from the disk point at 156. It passed 6/6 on cand. Under diagnosis (item 6 chain plus capture).
+
+### FN-G window G2 (2026-12-01 04:06–05:07): the KVarN position-rule fix, pre (gufo 09129844) vs post (gufo df6d5c5a)
+
+The fix: every prompt row reads the records of the groups that ended at or before it, as decode does.
+- A chunk quantizes the groups it completes before attention.
+- WMMA launches split at a group start.
+- Prompt passes of 128 rows or fewer take the prompt-chunk plan.
+
+Evidence: `build/b1/pass-fng/windowG2.log`, `out/`, `qual/`, `logs/`, `srv/`.
+
+- **Correctness, all pass:**
+  - The split reproducer is bit for bit on c03 k4v4 (2032, 1920, 2036, and 2996 of 3100, against one pass, 512-row steps and chunks, with batched decode) and on UD-Q4 fp16.
+  - shared-kvarn adapter test (c03) passes.
+  - kvarn_ops k4 is exact (16/16 bitwise); kvarn_ops k6 passes within tolerance (max 1.6e-4).
+  - Inkling k6v6 + DSpark cache test: ALL PASS.
+  - **c03 multi-ar with a disk, 3×: C4 exact in all three** (it failed before). C1 29.0, C2 46.5–46.6, C4 78.6 tok/s.
+- **Quality, c03 k4v4** (rq_logits_probe --kvarn, prefill path in 512-row chunks, 32,760 BF16-teacher positions; paired window CI):
+
+  | | pre | post | post − pre |
+  |---|---|---|---|
+  | KL | 0.04405 | 0.04853 | +0.00448 [+0.0018, +0.0084] |
+  | top-1 | 90.39 % | 90.12 % | −0.27 pt [−0.65, +0.13] |
+  | Δ NLL | −0.00867 | −0.00865 | +0.00002 [−0.0051, +0.0050] |
+
+  KL is worse beyond noise (+10 %); NLL and top-1 are unchanged within noise.
+- **Prefill speed, c03 production KV** (A B A B; the gufo bench rows are kvarn-k4v4 MTP):
+
+  | | pre | post | post vs pre |
+  |---|---|---|---|
+  | pp2048 d0 | 1349.8 / 1343.1 | 1343.0 / 1339.6 | −0.4 % |
+  | pp2048 d32768 | 1240.5 / 1236.5 | 1231.5 / 1230.7 | −0.6 % |
+  | 116,803-token served prompt (production config, pp) | 1286.8 / 1286.4 | 1280.9 / 1280.2 | −0.5 % |
+  | its ttft (ms) | 90874 / 90904 | 91292 / 91351 | +0.5 % |
+
+  Both post arms are below both pre arms in every row.
+- **pi_agent** on the production config (post): 8/8.
+- **UD-Q4 fp16 with a disk, multi-ar against upstream b53be212** (A B A B, per-request decode tok/s, server inter-token ms):
+
+  | | C1 | C2 | C4 |
+  |---|---|---|---|
+  | ours | 30.4 / 30.4 (33.2 ms) | 20.8–20.9 (48.2–49.0 ms) | 20.8–20.9 (48.4–48.7 ms) |
+  | upstream | 31.0 / 31.0 (32.3 ms) | 26.9 (37.2 ms) | 22.6 (44.2–44.3 ms) |
+
+  - With a disk, our C2 step costs the same as our C4 step (48.3 against 48.4 ms).
+  - The C2-only bench with a disk is 42.2 aggregate, against 53.3 without a disk.
+  - Host perf of the decode thread (3 s, 2 kHz): with a disk the thread spends most of its time in `BusyWaitSignal` (1774 of 3402 samples; 1359 of 2563 without a disk). So the extra time is GPU work, not host overhead. Malloc is about 6 % of the thread's samples with a disk, against about 1 % without.
+  - rocprofv3 `--kernel-trace` alone also hangs at gufo serve exit: no database after a 240 s wait.
+
+### FN-F part B (27B spills), production changes in gufo-fnf-spill
+
+#### Qwen3.8 27B over-budget spills: measured cost and fixes
+
+The 9 kernels `tools/ci/check-kernel-resources.py` failed on after the clang 24 re-base. The static audit in FN-E said each one costs "about nothing" because the spills sat outside the hot loops; this was never measured. The microbench (`build/fnf-spill/bench/`, `spill_bench`) compiles each production source unchanged with its production flags (the `prod` arm, which reproduces the binary's VGPR/spill/scratch exactly) next to text-patched no-spill copies. Each arm's launches are replayed from a graph over inputs rotated past 256 MiB. Rounds are 9 with a shuffled order, and each arm's change is per round against prod. Every arm's output was bit-identical to prod. Log: `build/fnf-spill/bench-20261130T165255Z.log`.
+
+**Lesson:** a spill outside the hot loop is not free when the kernel at that shape is short or sits on the critical path. Rebuilding a per-lane value from an opaque `tid` (`asm volatile("" : "+v"(t))`), or pinning an accumulator with an empty asm so the compiler cannot sink its update across a loop, removed every spill here at no arithmetic change. Lower launch bounds (MinWaves) and smaller token steps are the wrong lever for the small-batch GEMMs: the occupancy or reuse they cost is worth more than the spill.
+
+| Kernel (prod VGPR/spill/scratch) | Shape | Variant (VGPR/spill) | Change vs prod | Decision |
+|---|---|---|---|---|
+| KvarnDecodePartials<4,8> (256/38/156 B) | ctx 1K / 4K / 16K / 64K, 128-row tail; 4K tail 8 | `pin`: FP16-path asm pin of `out[mt][t]` per pass (234/0) | -6.3 / -7.3 / -1.7 / -1.3 %; -1.6 % | **kept** |
+| KvarnDecodePartials<2,8> (256/38/156 B) | same | `pin` (230/0) | -7.0 / -7.7 / -1.2 / -0.4 %; -1.2 % | **kept** |
+| KvarnDecodePartials<4,7> (256/7/32 B) | same | `pin` (229/0) | -1.3 / -1.1~ / -0.2~ / -0.1~ %; -0.0~ % | **kept** (neutral) |
+| KvarnDecodePartials<2,7> (256/7/32 B) | same | `pin` (226/0) | -0.7 / -0.8 / +0.5~ / +0.4~ %; +0.3~ % | **kept** (neutral) |
+| KvarnDecodePartials rows 7/8 | same | `pin_all`: pin in the quantized path too (219-235/0) | rows 8 -9.4 to +1.8 %; rows 7 up to +4.5 % (4K tail 7) | rejected |
+| KvarnDecodePartials rows 8 | - | `fence`: LDS memory fence per pass | no change in spills (38) | rejected (static) |
+| WmmaCausalAttention<32,16,false> (256/3/16 B) | 512 rows at start 0 / 4K / 16K paged; 128 rows at 16K paged; 4K flat | `vbase`: V row base rebuilt from an opaque tid (244/0) | -5.1 / -14.1 / -13.5 / -13.0 / -17.9 % | **kept** |
+| WmmaCausalAttention<32,16,false> | same | `remat`: `vbase` plus the softmax lane (252/0) | -3.9 / -10.0 / -9.9 / -10.9 / -15.2 % | rejected (`vbase` faster) |
+| HalfPrefillGemm Q4_K/IQ4_XS gate-up (192/3/16 B) | m 17408, k 5120, batch 2048 / 1024 / 512 | `noiqcache`: no cached IQ4_XS header for this pair (192/1/8 B) | -1.7 / -1.8 / -2.8 % | **kept**; 8 B allowed |
+| HalfPrefillGemm Q4_K/IQ4_XS gate-up | same | `remat_all`: fetch/commit index from an opaque tid (192/0) | +7.7 / +6.2 / +5.3 % | rejected |
+| HalfPrefillGemm Q4_K/IQ4_XS gate-up | same | `remat`: fetch index only (192/5) | +10.9 / +10.7 / +11.2 % | rejected |
+| HalfPrefillGemm Q4_K/IQ4_XS gate-up | - | `stage2`: StageK 2 (192/20) | - | rejected (static) |
+| SmallBatch Q4_K B7 wave64 (120/3/16 B) | m 6144 / 10240 / 12288, k 5120 | MinWaves 10 (122/0) | +5.6 / +18.3 / +17.2 % | rejected; 16 B allowed |
+| SmallBatch Q4_K B7 wave64 | same | MinWaves 8 (123/0) | +8.5 / +21.4 / +19.6 % | rejected |
+| SmallBatch Q4_K B7 wave64 | same | token step 1 (120/3) | +3.6 / +5.3 / +6.6 % | rejected |
+| SmallBatch Q4_K B6 wave64 (120/3/16 B) | m 17408 / 34816, k 5120 | MinWaves 10 (119/0) | +1.1 / -0.8 % | rejected (noise); 16 B allowed |
+| SmallBatch Q4_K B6 wave64 | same | MinWaves 8 (115/0) | +1.3 / -0.5 % | rejected (noise) |
+| SmallBatch Q4_K B6 wave64 | same | token step 3 / 2 / 1 (81-83/0) | +15.6-18.1 % | rejected |
+| SmallBatch Q4_K B7 wave32, 64-bit index (120/8/36 B) | m 6144 / 17408, k 5120 (not reached by 27B shapes) | token step 1 (93/0) | -17.0 / -18.7 % | **kept** |
+| SmallBatch Q4_K B7 wave32, 64-bit index | same | MinWaves 10 / 8 (129/0, 126/0) | +6.4 to +13.2 % | rejected |
+
+`~` marks a per-round range that spans zero. The production edits are in `attention_kvarn.hip` (`values`, rows 7 and 8 only: rows 1-6 never spilled and were not measured, so they keep their code), `attention_wmma.hip` (`load_v`), `prefill_fp16.hip` (`CacheIqHeader`) and `prefill_quant_gemm.hip` (the 64-bit fallback launch). The SmallBatch wave64 B6/B7 (16 B) and the gate-up (8 B) allowances in `tools/ci/kernel-resources.json` cite this entry. Not re-measured end to end: the kernel deltas are the evidence; FN-F's combined pass covers serving.
+
+- After the changes: `check-kernel-resources.py` gives 0 kernels over budget (was 9).
+- The 27B op tests pass on GPU (rerun window R4, rc=0): kvarn ops, kvarn decode with the model, kvarn reference, WMMA prefill ops, KV block-table ops, q4kxl quant ops, prefill quant GEMM ops, kquant GEMV ops.
+
+### FN-F rerun window (05:09–05:56, `build/b1/pass-fnf/window2.log`)
+
+- **text-cancel.**
+  - Cause: FN-D 2.6 also shares the system-prefix checkpoint for non-reusing persisting requests. The cancelled `cache_prompt=false` turn wrote a 156-token checkpoint ahead of its own 172. The follow-up's publication wait then gave up (the gain was below kMinimumGainTokens) and prefilled 30 tokens.
+  - Fix: share the system prefix only when it lies more than kSharedCheckpointSlack (64) below the request's own prompt checkpoint.
+  - Result: the functional `cache` + `long-context` + `cache-edits` suites pass in full on UD-Q4 and on c03 production (K4V4 + pool, q8-calibrated). Ported to fnc-all.
+- **single-ar with `--log-progress`** (up r1/r2 → fnf r1/r2):
+  - d0: pp 1733/1720 → 1738/1734, tg 31.06/31.09 → 31.04/31.18.
+  - d32K: pp 1616/1607 → 1616/1613, tg 31.03/30.99 → 31.17/31.18.
+  - d128K: pp 1482/1471 → 1491/1487, tg 30.61/30.63 → 30.19/30.78.
+  - `--log-progress` itself costs both arms about 100 ms of pp at d0.
+  - With it on in both arms, d32K pp is at parity. The −3.6 % gap without the flag therefore remains inconclusive: it is matched only under different log settings.
+- **First served short request** (28 tokens, the first request after load): prefill 172 ms against upstream's 142 ms (chunk_tps 162/197). The second and third requests are faster than upstream (212 against 194, 232 against 212). This is a first-use cost after load; not yet attributed.
+- **GGUF sampled MTP** (temperature 0.7, top-p 0.8, 6 prompts × 3 seeds, 2 runs, cand → fnf):
+  - acceptance 0.604 → 0.595 (Q4_K draft copy against the Q8_0 prefix);
+  - mean decode 49.74 → 51.84 tok/s (+4.2 %), wall throughput +3.4 %;
+  - texts differ (3 of 18 the same), as expected when the draft head changes.
+
+### FN-G windows G3–G4 (2026-12-01): the UD-Q4 disk C2/C4 decode "loss" is a phase offset
+
+Evidence: `build/b1/pass-fng/windowG3.log`, `windowG4.log`, `logs/st-*`, `logs/g4-*`.
+- **G3 (06:01–06:05, no disk, two identical prompts, 128 tokens, per-request decode tok/s):**
+
+  | | started in the same step | second started 0.45 s later |
+  |---|---|---|
+  | upstream b53be212 | 26.9 / 26.9 | 21.8 / 21.8 |
+  | ours df6d5c5a | 25.8 / 25.9 (the second queued for its own cold prefill, so not in step) | 23.8 / 23.9 |
+
+  - Identical greedy streams decoded in step route one token's experts per batched step. Out of step they route two. MoE work scales with the experts used (`ExpertCounts`).
+  - Out of step, ours is faster than upstream (23.8 vs 21.8).
+  - With a disk, the multi-ar bench C2 shape puts our second request out of step:
+    - the first continues the slot that prefilled the prompt;
+    - the second waits about 450 ms (exact-retry publication wait) for the prompt end's disk write.
+  - That is why our disk C2 step (48.3 ms) costs as much as C4 (48.4 ms), against upstream's 37.2 ms. Upstream restores both from RAM checkpoints in the same step.
+- **Fix: `HeldElsewhere` (component_text_cache).** A request whose whole prompt is a busy slot's held prompt end (host pieces) restores it into a cold slot at once.
+- **G4 (06:10–06:21), gufo 2aef85b7:**
+  - **c03 production config with a disk:**
+    - Held points restored into slots 2, 3 and 4.
+    - C2 23.5 / 23.5 (was 23.2–23.3).
+    - **C4 19.6–19.7 (was 18.4–18.5, +6 %).**
+    - The C4 preparations restore instead of cold prefill.
+    - C4 output exact.
+  - **UD-Q4 (no KV pool): unchanged.** An adapter that retains no device rows holds no prompt end on a disk, so the disk write lends slot rows instead:
+
+    | | C1 | C2 | C4 |
+    |---|---|---|---|
+    | ours | 30.4 | 20.8–20.9 | 20.8–20.9 |
+    | upstream | 31.0 | 26.9 | 22.6 |
+
+  - **Functional cache, cache-edits and tool-choice-cache (UD-Q4 disk):** all pass except text-cancel. That failure is the FN-D 2.6 issue, fixed by FN-F and since ported to fnc-all.
+- **Attempt not kept: hold prompt ends for non-retaining adapters on disk (host copies of every row).**
+  - It changes the lent-row write semantics that several unit tests encode: RowReclaimWaitsForPendingDiskWrites, RowReclaimSkipsSlotsQueuedWritesRead, ShortReplayWaitsForPublication, SnapshotHostsRowsQueuedJobsObserve.
+  - It also adds a synchronous whole-state host copy per prompt end; the reviewer suggested a cap of a quarter of the rewind arenas.
+  - Reverted pending a decision. Saved as `build/b1/pass-fng/component_text_cache.cpp.nonretaining-attempt`.
+
+### FN-F final window (06:30–07:44, `build/b1/pass-fnf/window3.log`)
+
+fnf `7d080b09` adds two changes:
+- part B merged in;
+- a null kernel block table for sessions without a KV pool. The table is the identity there, so the kernels skip every K/V, record and pooled-key table load. Bits are unchanged; pooled sessions are untouched. A separate reviewer found no blockers.
+
+**Correctness.**
+- All 9 GPU op tests pass, as do the 27B spill tests.
+- session_test and continuation_adapter pass on UD-Q4 (null-table path).
+- Greedy hashes are unchanged from cand (AR and MTP, d0 and d32K).
+- Functional `cache` + `long-context` + `cache-edits` pass in full on UD-Q4 (no pool) and on c03 production.
+
+**Timing, matched A B A B, no `--log-progress`** (up r1/r2 → fnf r1/r2):
+
+| Metric | up | fnf | Δ |
+|---|---|---|---|
+| single-ar d0 | pp 1831/1823, tg 31.13/31.10 | pp 1845/1842, tg 31.28/31.21 | +0.8 %, +0.4 % |
+| single-ar d32K | pp 1660/1655, tg 31.03/31.05 | pp 1616/1614, tg 31.23/31.16 | **−2.6 %**, +0.5 % |
+| single-ar d128K | pp 1474/1468, tg 30.64/30.64 | pp 1487/1484, tg 30.83/30.76 | +0.9 %, +0.5 % |
+| gufo bench pp2048 @ d32768 (engine only) | 1735/1746 | 1724/1731 | −0.8 % |
+| single-mtp mixed tg d0 / d32K | 44.27/44.29, 48.22/48.16 | 46.41/46.35, 52.63/52.58 | +4.7 %, +9.2 % |
+| single-mtp repetitive tg d0 / d32K | 155.0/155.6, 156.7/156.6 | 159.9/159.8, 154.1/153.9 | +3.0 %, **−1.7 %** |
+| single-mtp pp d0 / d32K | 1744/1751, 1613/1615 | 1789/1790, 1566/1566 | +2.4 %, **−3.0 %** |
+| multi-ar C1 / C2 / C4 | 31.10/31.14, 53.90/53.89, 90.58/90.53 | 31.25/31.23, 53.51/53.51, 90.12/89.97 | +0.4 %, −0.7 %, −0.6 % |
+| served shorts decode | 45.39 / 75.77 / 39.55 | 46.89 / 76.50 / 39.85 | +3.3 / +1.0 / +0.8 % |
+| served 116K prefill / decode | 1736 / 49.67 | 1757 / 50.43 | +1.2 / +1.5 % |
+| served second turn decode (57 tokens) | 56.19 | 54.18 | −3.6 % (one more draft round) |
+| served first short prefill (first request after load) | 195.5 tok/s | 156.2 tok/s | first-use cost |
+
+Effect of the null table, against the main window:
+- AR pp @ d32K: 1601 → 1615 (+0.9 %);
+- MTP pp @ d32K: 1556 → 1566;
+- MTP repetitive @ d32K and multi-ar C2/C4: unchanged.
+
+Where the d32K pp gap sits: the engine-only gap is −0.8 % (GDN prefill codegen, about 8 ms per pass), while served it is −2.6 %. So about 25 ms per request is serving-side; the prompt-end capture path is the suspect.
+
+GDN prefill codegen: ISA-only compiles of our kernel with upstream's token step and commit inlined gave the same dual-issue counts as our source, with the same toolchain store path. The cause is not the source shape; still open.
+
+### FN-F window 4 (2026-12-01 09:49–11:01, `build/b1/pass-fnf/window4.out`)
+
+Binaries:
+- fnf `5ad2779e`: FN-F plus fnc-all synced, i.e. the cache fixes (0)/(1)/(2), the FN-G cell rule and tail, the text-cancel fix and the GDN prefill loop form (`GdnPassCheckpoints`);
+- cand: fnc-all `4aba9555`;
+- up: b53be212.
+
+The window ran on a slower host state than window 3: upstream's 2034-token served ttft was 1180 → 1246 ms (+5.5 %) on both arms.
+
+**UD-Q4, A B A B against upstream:**
+
+| Metric | up | fnf | Δ |
+|---|---|---|---|
+| gufo bench pp2048 @ d32768 (engine) | 1760.8 / 1758.4 | 1759.6 / 1752.6 | −0.1 / −0.3 %, parity |
+| gufo bench pp2060 @ d32764 | 1743.8 / 1712.3 | 1732.4 / 1731.5 | inconclusive |
+| single-ar pp d0 / d32K / d128K | 1624·1719 / 1606·1610 / 1482·1468 | 1722·1710 / 1564·1557 / 1469·1462 | noisy / **−2.9 %** / −0.6 % |
+| single-ar tg d0 / d32K / d128K | 30.49·31.05 / 31.03·31.04 / 30.62·30.63 | 31.16·31.12 / 31.12·31.19 / 30.75·30.81 | +0.2…+2 % |
+| single-mtp mixed tg d0 / d32K | 42.8·44.3 / 48.2·48.2 | 46.0·45.9 / 47.6·47.6 | +4 % / −1.2 % |
+| single-mtp repetitive tg d0 / d32K | 155.4·155.2 / 156.7·156.9 | 149.5·150.1 / 153.9·154.1 | **−3.6 %** / −1.8 % |
+| multi-ar C1 / C2 / C4 (disk) | 30.83·31.01 / 53.68·53.78 / 90.31·90.26 | 31.06·31.12 / 53.34·53.24 / 89.88·89.83 | +0.5 / −0.8 / −0.5 % |
+| E3 rocprof bench MTP tg128 @ d32768 | 118.46 | 114.45 | −3.4 % |
+
+**Attributions:**
+- **Served d32K pp −2.9 %:** this is the no-disk rewind capture of cache fix (1), which runs before the first token. r7 has ms=172 against copy_ms=34; the rest is pinned-arena allocation, because the pool held 3 × 64 MiB warmed and needed 15. r9 adds 33 ms.
+- **r8 (prompt sharing 32536):** missed completely, reuse=none, ttft 17.3 s against 0.32 s upstream. KeepSuperseded's quarter-of-HeldBudget per-point cap (just under 15 × 64 MiB) refused to keep r6's point when r7 captured a new one.
+- **The mixed d32K MTP drop from window 3 (52.6 → 47.6):** r9 accepted 76 in 52 rounds before and 69 in 58 rounds now. r9 follows r8, so the cold prefill changed r9's state bits. It is not a drafting change.
+- **Repetitive d0 (159.8 → 149.5):** same work as window 3 (119 accepted / 119 proposed / 9 rounds in both windows; upstream does 120 in 8 rounds). Partly host state; the fnf-specific part is still open.
+- **E3 decode window** (after the last 2048-row pass): busy 1075 against 1039 ms. Per kernel family, fnf against up:
+  - `mul_mat_vec_moe_batch` (wave64) 236.1 ms against upstream's `mul_mat_vec_moe_batch_split_{single,multi}_w32` 220.8 (#1321);
+  - RestoreGdnStateKernel 468 launches / 21.5 ms, against 0 (wide-verification segment rebuilds and commit), plus about 7 ms of copies;
+  - GdnDecodeFused 24.4 against 33.9;
+  - `qfn_q8_hc_down_kernel` 829 against 341 launches (upstream #1459 routes 9–48 rows to the matrix tiles);
+  - `quantize_q8_1` 2612 against 1336 (no batch Q8 fusion);
+  - `fillBufferAligned` 1422 against 235 (QuantizeBatch padding memsets).
+- **GDN prefill, total over the E3 run:** 3655 against 3555 ms. gdn_prefill_bench cand → fnf (loop form): gguf 2.543 / 2.579 → 2.593 / 2.589 ms, exl3 2.192 / 2.252 → 2.257 / 2.208 ms. **The VOPD count fix (331 → 478) gives no kernel time.**
+- **E2:** the arena warm-up runs at load (3 arenas, 30 ms). The first real requests after a warm-up request match upstream (pp ±0.3 %, tg +0.7…+2.9 %). The very first 14-token request is 151–154 ms ttft against 116 ms; about 4 ms of that is the rewind capture.
+
+**c03 production (fnf):**
+- C1 / C2 / C4: 29.4 / 51.6 / 86.0.
+- C4 exact in all 3 runs: every completion hash is f75799f8 at every concurrency.
+- pi_agent: 8/8.
+- Payload sizes near 172 tokens: 172 prompt 140,755,792 B; 180 prompt_end 140,968,816 B; 186 prompt_end 141,128,584 B.
+
+**Functional:**
+- UD-Q4 cache ×3: run 2 fails cache-edits `cache_edit_last_user` (unchanged prefix not reused). The queued learned checkpoint 2504 became unrestorable mid-write: the writer drops host piece owners, and fix (0) no longer waits.
+- c03 ×3: runs 1 and 2 fail disk-spacing ("first turn was not written to disk"). The first turn's 2444 spacing write was superseded in a queue about 6 writes behind, after fix (0) removed the exact-retry wait and its `hurry`.
+- text-cancel passes ×3 on both models.
+
+**FN-G checks:**
+- c03 interleaved split: PASS.
+- shared-kvarn: CheckSharedKvarn passes for AR and MTP at 127–2049. CheckSharedReferences failed on a test bug: the restore lambda keyed on `row_bytes`, not on the component kind, after the variable tail. The test is fixed.
+
+### FN-F window 5 (2026-12-01 11:24–13:27, `build/b1/pass-fnf/window5.out`)
+
+**Binaries:**
+- fnf `6d7848b5` adds, on top of window 4's fnf:
+  - verify-path ports from upstream: wave32 MoE split (#1321), hc_down routing (#1459), batch HC-mix/combine Q8 fusion with q8t reuse (#1321, GGUF; layout-keyed);
+  - GDN wide segments store their end state, and the wide commit is one fused RestoreGdnLayers launch from a source state;
+  - cache round 3: the kept previous rewind point, commit-time rewind rows, queued restore holds, a bounded hurry;
+  - FN-G kind fixes.
+- w4 = window 4's fnf `5ad2779e`; up = b53be212; cand = fnc-all `70a190ae`.
+
+**Correctness:**
+- 16 GPU op tests pass, including routed_wmma_ops, projection_ops, hc_mix_ops, gdn_ops and exl3_wide_verification.
+- c03 split and shared-kvarn (fixed test) pass; UD-Q4 session/adapter pass.
+- Greedy hashes and draft counts are identical between w4 and fnf (AR and MTP, d0 and d32K).
+- Oracle check against the BF16 teacher at 16-row prefill passes: cand and fnf prefill logits are bit-identical on UD-Q4 (KL 0.039087) and c03 K4V4 (KL 0.043244).
+- Functional (cache, long-context, cache-edits, tool-choice-cache): 3/3 on UD-Q4 and 3/3 on c03, so window 4's disk-spacing and cache-edits failures are gone.
+- c03 C4 exact (f75799f8); pi_agent 8/8.
+
+**Timing, UD-Q4, up r1/r2 against fnf r1/r2:**
+
+| Metric | up | fnf | Δ |
+|---|---|---|---|
+| single-mtp repetitive tg d0 / d32K | 155.1·155.2 / 152.6·156.8 | 152.4·155.7 / 158.0·158.1 | −0.8 % / +2.2 % (w4: 150.2 / 154.0) |
+| single-mtp mixed tg d0 / d32K | 43.9·44.3 / 48.2·48.2 | 45.7·46.0 / 47.7·47.3 | +4 % / −1.5 % (r8 missed in MTP, see below) |
+| single-ar pp d0 / d32K / d128K | 1727·1723 / 1614·1605 / 1470·1459 | 1728·1725 / 1581·1577 / 1464·1457 | 0 / **−2.0 %** / −0.2 % |
+| single-ar tg d0 / d32K / d128K | 31.09 / 31.06·31.04 / 30.66·30.62 | 31.13·31.01 / 31.19·31.19 / 30.79·30.54 | +0.2…+0.4 % |
+| gufo bench pp2048 @ d32768 | 1733.6 / 1733.3 | 1729.8 / 1727.1 | −0.3 % |
+| bench MTP tg128 @ d32768 (rocprof) | 118.46 (w4 window) | 119.68 | +1.0 % |
+| multi-ar disk C1 / C2 / C4 | 31.05·31.04 / 53.73·53.79 / 90.30·90.40 | 31.12·31.11 / 54.07·54.11 / 91.66·91.48 | +0.2 / +0.6 / +1.3 % |
+
+- **Multi-ar per request (measured 128-token turns):**
+  - C2: fnf 27.0 against up 26.9 tok/s;
+  - C4: fnf 22.9 against up 22.6;
+  - queue_ms: fnf 0.8–1.0 against up 11–20.
+- **E3 decode window (rocprof):**
+  - wall 1048 against upstream's 1073 ms; busy 1043 against 1039;
+  - RestoreGdnStateKernel is gone;
+  - RestoreGdnLayersKernel: 5 launches, 10.6 ms (the wide commit);
+  - GdnDecodeFused 25.7 against 33.9;
+  - the MoE split kernels match upstream: 137.6 / 83.7 against 136.6 / 84.2;
+  - group_moe_batch_split 4.12 against 2.63 ms, because the scratch-free two-pass rewrite;
+  - quantize_q8_1: 1126 against 1336 launches.
+- **Single-ar d32K serving (cache round 3):**
+  - r8 restores the kept point (rewind_restored point=held 32536): ttft 302 against 322 ms.
+  - r7 / r9 ttft is +23 / +27 ms. The boundary capture allocates about 18 ms of arenas because the two kept points hold the pooled ones.
+  - The commit-time row copy: alloc 122 ms on r7, then 29–32 ms of copy once pooled.
+- **MTP mode:** r8 missed (cached 0, ttft 17.9 s). At commit, the deferred rows are admitted separately and pack into one extra arena beyond the 1 GiB rewind room (`rewind_refused reason=arena_budget bytes=892779520`).
+- **E2:** the first 14-token request has ttft 159.5 against 113.7 ms. The warm-up (9 arenas, 100 ms) runs at load; about 4.5 ms is the boundary rewind capture; the rest happens before any cache event.
+
+**c03 production served (q8-calibrated, 4 sessions, K4V4), w4 against fnf, this run's rows only:**
+- shorts tg: 44.76·44.87 / 75.67·75.82 / 41.64·41.66 against 44.83·44.77 / 75.69·75.76 / 41.62·41.66;
+- 116K: prefill 1338.5·1339.3 against 1339.2·1337.9; decode 50.14·50.74 against 50.28·50.20;
+- identical shas; equal within noise.
+- (prod.jsonl is cumulative, so the window log also printed window 1's fq1 rows.)
+
+### FN-F window 6 (2026-12-01 13:57–15:35, `build/b1/pass-fnf/window6.out`)
+
+**Binaries.** fnf `cd5ed3a6` = window 5's fnf (`6d7848b5`, here "w5") plus:
+- **GDN wide verification:** the last segment stores its end state straight to the live state (`GdnChain::store_to`). A full-accept pass therefore commits nothing, and `wide_base_` (+108 MiB FP32) keeps the pre-pass state.
+- **Exact undo:** a cancelled or failed wide pass is undone exactly (GDN, conv, PLE, n-gram, KVarN flushed_end, MTP position), and the session stays valid.
+- **Kernels:**
+  - single-pass, scratch-free `group_moe_batch_split`;
+  - EXL3 batch Q8 reuse (xn Q8 rows from the combine, SiluScale→Q8 for the HC up when `down_q8`/Q8_0 up exist);
+  - EXL3 `index_qk_proj` projected once per decode, with both slices copied, plus a projection-free fused indexer tail.
+- **Cache round 4:** the boundary reservation uses `PackedArenaBytes`, the arena pool is refilled after the commit copy, and stable boundaries under 64 tokens are skipped.
+
+**Correctness**
+- Greedy hashes and draft counts are identical, w5 against fnf, on:
+  - UD-Q4 AR / MTP at d0 and d32K;
+  - c03 q8-calibrated K4V4 AR / MTP at d0 and d32K;
+  - c03 hc fp16 MTP.
+- GPU op tests: 15/16. The failure is the new `WideVerificationCancel`, only the "250 rewound" raw-state comparison; its continuation is bitwise equal. The test snapshotted the unmaterialized GDN chain, because Rollback(1) trims the chain without writing the state. Test fixed.
+- c03 split / shared-kvarn and UD-Q4 session / adapter pass.
+- Functional ×3 passes on both models. c03 C4 exact. pi_agent 8/8.
+
+**Timing, UD-Q4, up r1/r2 against fnf r1/r2:**
+
+| Metric | up | fnf | Δ |
+|---|---|---|---|
+| single-ar pp d0 / d32K / d128K | 1729.7·1721.2 / 1600.5·1602.1 / 1469.2·1461.3 | 1726.2·1724.1 / 1600.8·1604.9 / 1467.6·1466.7 | 0 / **+0.1 %** / +0.1 % |
+| single-ar tg d0 / d32K / d128K | 30.66·31.11 / 31.02·31.07 / 30.61·30.64 | 31.09·31.13 / 31.22·31.19 / 30.82·30.80 | +0.4…+0.6 % |
+| single-mtp repetitive tg d0 / d32K | 155.4·155.3 / 156.6·157.2 | 157.5·157.4 / 159.6·159.7 | **+1.3 % / +1.8 %** |
+| single-mtp mixed tg d0 / d32K | 44.23·44.16 / 48.03·48.22 | 46.02·45.68 / 47.68·47.65 | +3.8 % / −0.9 % |
+| multi-ar disk C1 / C2 / C4 | 31.04·31.06 / 53.83·53.74 / 90.40·90.52 | 31.19·31.15 / 54.29·54.26 / 91.62·91.57 | +0.4 / +0.9 / +1.3 % |
+
+- **Multi-ar per request:** C2 27.1–27.2 against 26.9; C4 22.9 against 22.6; queue_ms about 1 against 7–26.
+- **single-mtp r8:** restores the kept point, 306 against 331 ms. r9 gets one fewer accepted draft (69/58 against 70/57), and so do the 8-token requests (4/3 against 5/2). The difference is in the draft head, not the cache.
+- **First request after load** (`--log-progress`): ttft 144.0 against 113.7 ms, with prefill 101 against 129 tok/s. Later short requests are faster than upstream: prompt_ms 124/122/116 against 135/133/128.
+  - The remaining gap is first-prefill only. Likely cause: lazy code-object loading, because the split HIP files are about 14 more fat binaries than upstream's single `kernels.hip.cpp`.
+  - The `HIP_ENABLE_DEFERRED_LOADING=0` control did not start (rocblas symbol failure).
+  - A load-time `Model::WarmUp` is written and will be measured in window 7.
+
+**c03 production served (q8-calibrated)**, w5 / fnf / fnf / w5:
+- shorts tg: 44.81 / 44.88 / 44.84 / 44.83; 75.66 / 75.81 / 75.83 / 75.73; 41.61 / 41.66 / 41.67 / 41.65;
+- 116K prefill 1339.1 / 1339.9 / 1339.0 / 1339.7, decode 50.40 / 50.89 / 50.80 / 50.88;
+- identical shas.
+
+**c03 MTP verify (rocprof, tg128 d0, q8-calibrated K4V4):**
+- Verify passes are mostly 3 rows: 78 of 101 embeds have grid 768. None are 9–16 rows, so the GGUF wave32 split for more than 8 rows does not apply.
+- EXL3 RoutedGemv is 546 of 1783 ms busy (31 %).
+- Per call, by rows 1 / 2 / 3 / 4 / 5:
+  - gate+up: 113 / 109 / 164 / 168 / 236 µs;
+  - down: 54 / 62 / 95 / 107 / 123 µs.
+- Cost follows the number of (row, expert) slots. A grouped EXL3 path would gain only from experts shared across rows; that overlap has not been measured.
+
+### FN-F window 7 (2026-12-01 16:19–16:41, `build/b1/pass-fnf/window7.out`)
+
+fnf `794158fb` = window 6's fnf (`cd5ed3a6`, "w6") + `Model::WarmUp` at load + the WideVerificationCancel snapshot fix.
+- **Tests:** exl3_wide_verification passes, including both cancel variants (AR and KVarN, rewound case included). session_test passes in default mode (CheckWarmUp) and with --draft-vocab-only (CheckWarmUpRelease). The UD-Q4 MTP greedy hash is unchanged (37/117/91, 4f097b22bb50).
+- **First request after load, UD-Q4 (14-token prompt), up r1/r2 against fnf r1/r2:**
+  - ttft 113.7 / 114.8 against **95.1 / 95.2 ms**; prefill 129.3 / 128.2 against 152.8 / 153.1 tok/s.
+  - The warm-up takes 251–256 ms of load time (load_completed 23.14–23.28 s against 23.35–23.43 s).
+  - The following short requests are unchanged (prompt_ms 124 / 122 / 117 against upstream 135 / 134 / 128).
+  - So the first-request cost was lazy code-object loading across the split HIP files, and the warm-up at load removes it.
+- **c03 production config, first short request, w6 against fnf:** ttft 466.8 against **215.0 ms**, pp 61.3 against 135.8 tok/s. The other shorts are equal, with identical shas.
+- **EXL3 routed expert overlap**, measured with the diagnostics build `build/fnf-diag` (c03 q8-calibrated K4V4, MTP tg128 d0, GUFO_ROUTE_STATS=1, graphs off). Unique experts / (row, expert) slots per non-prefill call:
+
+  | rows | calls | unique / slots |
+  |---|---|---|
+  | 2 | 90 | 0.596 |
+  | 3 | 1920 | **0.631** (18.9 of 30) |
+  | 4 | 48 | 0.455 |
+  | 5 | 48 | 0.555 |
+
+  A grouped EXL3 routed path that reads each unique expert once would cut verify-pass expert weight reads by about 37 % at 3 rows. RoutedGemv is 31 % of c03 MTP decode, so the upper bound is roughly 11 % of decode. Not built yet.
+
+### FN-G window G6 (2026-12-01 08:04–08:59): the KVarN cell rule and the busy-slot fork
+
+Evidence: `build/b1/pass-fng/windowG6.log`, `logs/g6-*`, `art/g6-*`, `qual/`, `func/g6-*`.
+- Binaries:
+  - cand: fnc-all gufo `e5c043ba` (cell rule, HeldElsewhere, fork, FN-F text-cancel port);
+  - pre: FN-D candidate `09129844`;
+  - up: b53be212.
+- **Cell rule:**
+  - A prompt row at p reads records only for groups ended before its 2048-token cell (`KvarnCellStart(p)`), and FP16 from the cell start.
+  - The ring is 2304 rows (Flash-Next only).
+  - Staging starts at the cell start.
+  - The snapshot tail holds the sink plus the frontier cell (128 + 2048 rows, compact).
+  - Decode and verify keep the position rule.
+
+**Results**
+
+- **Split reproducer:** c03 K4V4 and UD-Q4 fp16, cases 2040/2032, 2040/1920, 2040/2036 and 3100/2996, all bit-identical (PASS).
+- **Other tests:** kvarn_ops k4 (21 launches bitwise), kvarn_ops k6 (in tolerance), shared-kvarn c03 and Inkling k6v6 DSpark all pass.
+- **c03 K4V4 quality against the BF16 teacher (32,760 records, paired with the G2 pre run):**
+
+  | | pre | position rule (G2, rejected) | cell rule |
+  |---|---|---|---|
+  | KL | 0.04405 | 0.04853 | **0.04324** |
+
+  - Cell − pre: KL −0.0008 (token CI [−0.0017, +0.0000]); ΔNLL −0.0047 (CI [−0.0074, −0.0020]); top-1 +0.0042.
+  - **The cell rule is better than pre on every metric.**
+- **Prefill (pre → cell, A B A B):**
+
+  | Metric | pre | cell | Δ |
+  |---|---|---|---|
+  | pp2048 d0 | 1347.9 / 1344.0 | 1344.8 / 1344.4 | −0.1 % |
+  | pp2048 d32K | 1240.7 / 1237.1 | 1235.6 / 1235.4 | −0.3 % |
+  | 116K served prefill | 1285.0 / 1287.4 | 1282.4 / 1282.2 | −0.3 % |
+
+  The pre/cand binaries differ in more than the rule, so the −0.1 to −0.3 % is not attributed. 116K served decode was 37.4 → 44.3 (other fnc-all changes).
+- **c03 multi-ar C4 with a disk:** exact ×4 (×3 plus once in B); all C2/C4 hashes match C1 and the reference. Decode C1/C2/C4 is 28.96 / 51.7 / 86.2.
+- **pi_agent:** 8/8.
+- **Memory, c03 production config:**
+  - session device bytes 226.5 → 248.2 MB and 256.4 → 278.1 MB, so about **+21.7 MB per session** (+87 MB at 4 sessions). This is outside the 30 GB KV pool; the pool is unchanged at 29,997,760,512 B.
+  - **The KVarN snapshot grows by 44 MB per checkpoint:** a 172-token payload is 142.8 → 186.9 MB (+31 %), because the tail component is fixed-size at 128 + 2048 rows. This adds to host-held points, RAM and disk writes.
+- **UD-Q4 disk multi-ar, A B A B against upstream:**
+
+  | | C1 | C2 | C4 |
+  |---|---|---|---|
+  | cand | 30.44 / 30.42 | 53.50 / 53.52 | 90.15 / 89.99 |
+  | up | 31.01 / 31.05 | 53.76 / 53.80 | 90.26 / 90.45 |
+  | Δ | −1.9 % | −0.5 % | −0.3 % |
+
+  - Per-request measured decode: C2 26.7–26.8 vs 26.9, C4 22.5 vs 22.6.
+  - **The busy-slot fork never succeeded:** 4 × `restore_failed reason="forked state has no decode frontier"` per run, on UD-Q4 and on c03.
+  - The waiting preparation requests then waited about 1.3 s and re-prefilled 2040 tokens (upstream: 8-token RAM hit).
+- **The fork is unsafe and was removed.**
+  - It copies a slot that the scheduler is decoding. The copy raced the source's first decode step: the token was sampled, so there was no frontier, while the position was still at the prompt end.
+  - A copy could equally pair a stepped recurrent state with an older frontier.
+  - It was reverted, with its unit test. 83 unit cases pass.
+  - The saved copies are `component_text_cache*.cpp.with-fork` in the FN-G scratchpad.
+  - The intended option (b), restoring from the queued disk write's host payload, is still to do.
+- **Functional cache suites:**
+  - UD-Q4 disk: all pass, including text-cancel.
+  - c03: all pass except **text-cancel**: "interrupted conversation lost its prefix", cached 0.
+    - The retry waited for the queued prompt-end write; the release was `cost_bound` after 294 ms, behind 187 MB writes of about 45–55 ms each, plus a 484 ms yield. It then missed.
+    - FN-F's c03 runs passed with 143 MB payloads, so the 44 MB-larger cell-rule payloads plausibly tip this timing.
+    - Restoring from the queued payload (option b) removes the wait.
+
+### FN-G: variable-size KVarN snapshot tail (FN-F window4, 2026-12-01, ended 11:01)
+- **Change:**
+  - A private component may name rows; its size is then `PrivateStateBytes = state_bytes + (rows % rows_per_chunk) * row_bytes`.
+  - The Flash-Next KVarN K and V tails hold the sink plus `target % 2048` rows (layout_version 2; payload versions 23 and 24).
+  - 27B and Inkling adapters and layouts tell component types apart by kind, use the shared formula, and assert that their private components have no rows.
+- **c03 production, near 172 tokens (window4):** payload 140,755,792 B (172 prompt), 140,968,816 B (180 prompt_end) and 141,128,584 B (186 prompt_end). That is down from 186.9 MB with the fixed cell tail, and below the pre-cell-rule 142.8 MB.
+- **Other window4 checks:**
+  - c03 split identity, plus the new restore round trip: PASS.
+  - c03 C4 with a disk: exact ×3.
+  - text-cancel: passed ×3 on c03 and ×3 on UD-Q4.
+  - pi_agent: 8/8.
+- **`--shared-kvarn-only` on c03:** failed in window4 only through a test bug. The restore lambda told private components by `row_bytes`. The fixed test reruns in FN-F's next window.
+- **FN-F window5 (ended 13:27), fnf with the FN-G hardening:**
+  - c03 split identity: PASS.
+  - c03 `--shared-kvarn-only` with the fixed test: PASS, every case including shared_references.
+  - c03 C4 with a disk: exact (f75799f8 at every concurrency), 86.2 tok/s.
+  - Functional suites: all pass ×3 on UD-Q4 and ×3 on c03 production, including disk-spacing, cache-edits and text-cancel.
+  - pi_agent: 8/8.
+- **UD-Q4 multi-ar with a disk, window5 (fnf against upstream b53be212, A B A B, `logs/c1mard5-*`):**
+
+  | | C1 / C2 / C4 aggregate | Per-request C2 | Per-request C4 |
+  |---|---|---|---|
+  | fnf | 31.12 / 54.07 / 91.66 and 31.11 / 54.11 / 91.48 | 27.0–27.1, queue 0.8–0.9 ms | 22.9, queue 0.8–1.0 ms |
+  | upstream | 31.05 / 53.73 / 90.30 and 31.04 / 53.79 / 90.40 | 26.9, queue 12–20 ms | 22.6, queue 11–20 ms |
+  | Δ | +0.2 / +0.6 / +1.3 % | | |
+
+  - All requests were cache=memory hits.
+  - The out-of-step 20.9 shape from G4 is gone. fnf carries FN-F's restore from the queued disk write; the G6 26.7 had been a failed-fork artifact. The UD-Q4 disk gap (FN-G problem 2) is closed.
+- **FN-F window6 (ended 15:35), confirming the window5 result.** UD-Q4 disk multi-ar, fnf against upstream:
+
+  | | C1 | C2 | C4 |
+  |---|---|---|---|
+  | fnf | 31.19 / 31.15 | 54.29 / 54.26 | 91.62 / 91.57 |
+  | upstream | 31.04 / 31.06 | 53.83 / 53.74 | 90.40 / 90.52 |
+  | Δ | +0.4 % | +0.9 % | +1.3 % |
+
+  - Per request at C2: fnf 27.1–27.2 tok/s, queue 0.8–1.0 ms; upstream 26.9, queue 16–26 ms.
+  - Per request at C4: fnf 22.9; upstream 22.6.
+  - Other checks: c03 C4 exact, functional suites 3/3 on both models, pi_agent 8/8.

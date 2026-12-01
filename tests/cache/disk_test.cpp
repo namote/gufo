@@ -174,6 +174,22 @@ void Format() {
   rows.tail.reset();
   // Each chunk size fits u64, but the complete component does not.
   Reject([&] { (void)EncodeManifest(m); });
+  // Private state naming rows holds state_bytes plus the rows past the last
+  // multiple of rows_per_chunk (cache::PrivateStateBytes): 16 + 3 % 2 * 4.
+  m = Manifest();
+  auto& windowed = m.components[1];
+  windowed.descriptor.row_bytes = 4;
+  windowed.descriptor.rows_per_chunk = 2;
+  assert(PrivateStateBytes(windowed.descriptor, 3) == 20);
+  assert(PrivateStateBytes(windowed.descriptor, 4) == 16);
+  assert(PrivateStateMaxBytes(windowed.descriptor) == 20);
+  Reject([&] { (void)EncodeManifest(m); });
+  windowed.private_state->bytes = 20;
+  decoded = DecodeManifest(EncodeManifest(m));
+  assert(decoded.components[1].descriptor.rows_per_chunk == 2 &&
+         decoded.components[1].private_state->bytes == 20);
+  windowed.descriptor.rows_per_chunk = 0;  // rows named without a window
+  Reject([&] { (void)EncodeManifest(m); });
 }
 void ChecksumReference() {
   std::vector<std::uint8_t> storage(65536 + 16);

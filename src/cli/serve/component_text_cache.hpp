@@ -36,13 +36,30 @@ inline constexpr std::size_t kReassignmentSnapshotBytes = std::size_t{4} << 30;
 // seconds apart), while an idle server returns the pinned memory to the host
 // and the RAM cache within a minute.
 inline constexpr std::chrono::milliseconds kReassignmentSnapshotIdle{60000};
+// Default room for held prompt ends (ComponentCacheResources), on a cache
+// without a disk: the host copy a request keeps of its complete prompt,
+// taken after its first token as a disk cache's prompt-end capture is, so an
+// unchanged retry restores it in place (a recurrent state cannot rewind to
+// it). It stays with its slot until the slot is reset or has been idle for
+// reassignment_snapshot_idle. The room is at most a quarter of the host
+// snapshot budget, a point at most a quarter of the room; a new one evicts
+// the least recently used idle slot's held prompt end when it does not fit.
+// With a disk cache and device-retained rows, the prompt end's queued disk
+// write is held the same way, in the rewind arenas, until it publishes.
+
+inline constexpr std::size_t kHeldCaptureBytes = std::size_t{4} << 30;
 
 // Model-independent serving orchestration; the model supplies physical storage
 // and binds its ordinary execution facade to adapter-owned slots. There is no
-// RAM checkpoint tier: a request continues its slot's live frontier, or
-// restores a disk checkpoint. Captures go to disk through the persistence
-// queue; private states, tails and rows the slot cannot lend are copied first
-// into the bounded host arenas of the snapshot pool.
+// RAM checkpoint tier: a request continues its slot's live frontier (also
+// past its stable boundary while a queued capture attests the fallback),
+// rewinds its slot to a point kept there (a rewind point, or the held prompt
+// end of the request that left it: in memory within kHeldCaptureBytes without
+// a disk, or with one only while its queued disk write is pending), or
+// restores a disk checkpoint. Captures go to
+// disk through the persistence queue; private states, tails and rows the slot
+// cannot lend are copied first into the bounded host arenas of the snapshot
+// pool.
 struct ComponentCacheResources {
   std::shared_ptr<void> owner;
   std::unique_ptr<cache::Adapter> adapter;
@@ -76,6 +93,13 @@ struct ComponentCacheResources {
   std::size_t reassignment_snapshot_arena_bytes{std::size_t{64} << 20};
   std::chrono::milliseconds reassignment_snapshot_idle{
       kReassignmentSnapshotIdle};
+  // Pool the arenas of a short prompt's capture at startup, so the first
+  // capture after load does not pin them before its first token.
+  bool warm_snapshot_arenas{true};
+  // Snapshot-arena bytes held prompt ends may occupy at once (whole arenas;
+  // kHeldCaptureBytes) on a cache without a disk, whose snapshot pool grows
+  // by this much. Zero keeps no held prompt ends.
+  std::size_t held_capture_bytes{kHeldCaptureBytes};
   // Optional allocator of snapshot arenas, `staging` otherwise. The copy
   // overwrites every byte the writer reads, so it need not touch the pages.
   cache::StagingAllocator snapshot_allocate;
@@ -114,7 +138,10 @@ public:
     [[nodiscard]] std::size_t CaptureBytes() const;
     [[nodiscard]] std::size_t CaptureBytes(std::size_t boundary) const;
     // True when the disk would not take a capture at `boundary` (no disk
-    // cache, a prompt kept off the disk, or within the disk step).
+    // cache, a prompt kept off the disk, or within the disk step). A lease
+    // that reuses nothing (cache_prompt=false, or a miss) counts only its
+    // own captures, as on an empty disk, so its prefill passes do not depend
+    // on what the disk holds.
     [[nodiscard]] bool CaptureRefused(std::size_t boundary) const;
     [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Capture();
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
@@ -139,9 +166,12 @@ public:
   // restorable boundary; admission may wait for it instead of prefilling.
   // A nonzero checkpoint ID follows that one job, even if another deeper job
   // is submitted later. Its current gain may shrink as usable cache improves.
+  // What is already usable is found as Acquire finds it, with the request's
+  // `stable` boundary.
   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
       std::span<const ContinuationToken> prompt,
-      const TextPromptContext* context, std::uint64_t checkpoint_id = 0) const;
+      const TextPromptContext* context, std::uint64_t checkpoint_id = 0,
+      std::size_t stable = 0) const;
   // Zero when the estimate itself fails (no metadata room).
   [[nodiscard]] std::size_t CachedPrefixTokens(
       std::span<const ContinuationToken>, const TextPromptContext*,
@@ -203,8 +233,10 @@ public:
   // uncovered frontier once more.
   std::size_t WriteBackIdle(std::chrono::milliseconds idle_for) noexcept;
   // Release idle points only after exact disk publication and after writers
-  // drop their sources; queue uncovered points first. Call on the scheduler
-  // thread after observing no running or queued requests; admission must wait.
+  // drop their sources; queue uncovered points first. Held prompt ends idle
+  // for reassignment_snapshot_idle go too (not counted). Call on the
+  // scheduler thread after observing no running or queued requests;
+  // admission must wait.
   std::size_t ReleaseIdleRewinds(std::chrono::milliseconds idle_for);
   // Before admitting `prompt` (same arguments as Acquire). False while the
   // slot it would use, its live frontier's or the one cold assignment takes,
@@ -220,6 +252,9 @@ public:
                                       const TextPromptContext* context,
                                       bool reuse, std::size_t stable);
   [[nodiscard]] bool WriteBackDeferred() const noexcept;
+  // Snapshot-arena bytes the held prompt ends of a cache without a disk
+  // occupy (whole arenas).
+  [[nodiscard]] std::size_t HeldPromptEndBytes() const noexcept;
   // The disk writer has pending or active jobs, whose pinned host memory
   // (reassignment snapshots, staging) it releases when they finish.
   [[nodiscard]] bool HostWritesPending() const;

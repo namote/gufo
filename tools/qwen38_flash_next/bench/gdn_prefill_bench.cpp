@@ -1,7 +1,9 @@
 // GDN prefill microbenchmark at the Flash-Next shape (16 key heads, 48 value
 // heads, head dim 128, conv kernel 4): GatedDeltaNet on the EXL3 prefill
-// route (row split, stable conv, F32 output) for a 2,048-token chunk, plus a
-// checkpointed call and a chunk-split replay of the same tokens.
+// route (row split, stable conv, F32 output; GdnPrefillConvKernel) or, with
+// `gguf`, the GGUF route (separate convolution, then GdnPrefillKernel) for a
+// 2,048-token chunk, plus a checkpointed call and a chunk-split replay of the
+// same tokens.
 //
 // Prints the mean time per call and FNV-1a hashes of the outputs, the final
 // recurrent and conv states and the checkpoint state, so two builds can be
@@ -9,7 +11,7 @@
 // scheduling does. "chunk invariance" checks that 2048 tokens as 1 x 2048,
 // 2 x 1024 and 1000 + 1048 leave the same final state and outputs.
 //
-//   qwen38_flash_next_gdn_prefill_bench [tokens] [iterations]
+//   qwen38_flash_next_gdn_prefill_bench [tokens] [iterations] [exl3|gguf]
 #include <hip/hip_runtime.h>
 
 #include <chrono>
@@ -122,7 +124,11 @@ struct State {
   Buffer<float> conv, state, scratch, qn, kn, raw, out;
 };
 
+/// The EXL3 route (stable conv); false runs the GGUF route.
+bool stable_route = true;
+
 /// One GatedDeltaNet prefill call over tokens [first, first + n) of `in`.
+
 void Run(const Inputs& in, State& s, std::uint32_t first, std::uint32_t n,
          q::GdnCheckpoint checkpoint = {}) {
   if (!q::GatedDeltaNet(
@@ -133,7 +139,7 @@ void Run(const Inputs& in, State& s, std::uint32_t first, std::uint32_t n,
           s.qn.data, s.kn.data, s.raw.data, s.state.data,
           s.out.data + std::size_t{first} * kZ, nullptr, {}, {}, n, kKHeads,
           kVHeads, kDim, kKernel, true, false, kEps, nullptr, nullptr,
-          checkpoint, 0, nullptr, nullptr, true))
+          checkpoint, 0, nullptr, nullptr, stable_route))
     throw std::runtime_error("GatedDeltaNet launch failed");
 }
 
@@ -143,6 +149,10 @@ int main(int argc, char** argv) {
   try {
     const std::uint32_t tokens = argc > 1 ? std::stoul(argv[1]) : 2048;
     const int iterations = argc > 2 ? std::stoi(argv[2]) : 20;
+    if (argc > 3 && std::string(argv[3]) != "exl3" &&
+        std::string(argv[3]) != "gguf")
+      throw std::runtime_error("route must be exl3 or gguf");
+    stable_route = argc <= 3 || std::string(argv[3]) == "exl3";
     // The chunk-invariance splits below need nonempty chunks.
     if (tokens < 64 || iterations < 1)
       throw std::runtime_error("tokens must be at least 64, iterations >= 1");

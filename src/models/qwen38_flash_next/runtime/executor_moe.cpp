@@ -30,9 +30,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   const Config& c = config();
   routed_max_rows_ = 0;
   routed_n_tiles_ = 0;
-  routed_64_tiles_ = 0;
-  routed_pair_tiles_ = 0;
-  routed_pair_offset_ = 0;
+  routed_wide_tiles_ = 0;
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
@@ -60,13 +58,10 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
     }
   };
   if (WidePrefill(n_tokens)) {
-    // Prefill batches: 64-token tiles for the down projection, then 128-token
-    // tiles for the paired gate/up projections.
-    append(64);
-    routed_64_tiles_ = n_tiles;
-    routed_pair_offset_ = n_tiles;
+    // Prefill batches: one map of 128-token tiles serves the paired gate/up
+    // and the down projections.
     append(128);
-    routed_pair_tiles_ = n_tiles - routed_pair_offset_;
+    routed_wide_tiles_ = n_tiles;
   } else {
     append(routed_tile_rows_);
     routed_n_tiles_ = n_tiles;
@@ -234,23 +229,38 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     if (diagnostics_active_)
       ++cycle_diagnostics_.prefill_shared_overlaps;
   }
-  // Router logits and the shared-expert gate come out of one GEMM.
-  if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
-    return false;
-  }
   // An EXL3 decode call of one routed chunk also builds its expert tiles in
   // the router launch (Exl3RoutedMlp skips its counter reset and BuildTiles).
   exl3_tiles_ready_ = l.ffn_gate_exps.exl3 != nullptr && !prefill_phase &&
                       n_tokens <= 64 &&
                       n_tokens * used <= kExl3FusedTileAssignments &&
                       exl3_.route_arrivals != nullptr;
-  if (exl3_tiles_ready_)
-    RouterTopKTiles(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-                    c.num_experts, used, exl3_.tiles, exl3_.tile_count,
-                    exl3_.route_arrivals, Exl3RouteTileRows(n_tokens), stream_);
-  else
-    RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-               c.num_experts, used, stream_);
+  // A GGUF decode pass projects and selects in one launch (RouterFused, the
+  // same SmallGemm rows and top-k block); Dense would take SmallGemm here.
+  const bool router_fused =
+      !exl3_tiles_ready_ && l.router.exl3 == nullptr &&
+      model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
+      stream_ != side_stream_ &&  // one counter block, main stream only
+      l.router.rows == c.num_experts + 1 &&
+      (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
+       l.router.type == GgmlType::kBF16) &&
+      RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
+                  s_.weights, n_tokens, l.router.rows, l.router.cols,
+                  c.num_experts, used, router_fused_state_, stream_);
+  if (!router_fused) {
+    // Router logits and the shared-expert gate come out of one GEMM.
+    if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+      return false;
+    }
+    if (exl3_tiles_ready_)
+      RouterTopKTiles(s_.router, c.num_experts + 1, s_.ids, s_.weights,
+                      n_tokens, c.num_experts, used, exl3_.tiles,
+                      exl3_.tile_count, exl3_.route_arrivals,
+                      Exl3RouteTileRows(n_tokens), stream_);
+    else
+      RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
+                 c.num_experts, used, stream_);
+  }
   if (l.ffn_gate_exps.exl3 == nullptr && ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
@@ -281,8 +291,19 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       !exl3_overlap && !prefill_phase && !last_only &&
       full_exl3(l.shexp_gate) && full_exl3(l.shexp_up) &&
       full_exl3(l.shexp_down) && l.ffn_gate_exps.exl3 != nullptr;
+  // A Q8_0 decode pass of 1-8 rows overlaps too where Create measured it to
+  // pay for its joins (decode_overlap_, upstream #1048/#1107). Its fork and
+  // join stay inside a graph capture: side_stream_ joins the capture through
+  // side_start_, the main stream joins back through side_done_. The shared
+  // expert then quantizes its rows into s_.x_q8 slots on the side stream;
+  // the routed vector kernels on the main stream read only producer rows
+  // (ReadyQ8) or their own per-stream scratch. The intermediate 9-32-row
+  // route keeps its serial dispatch until it is separately qualified. Rows
+  // are the total token rows, not sessions.
   const bool overlap = exl3_decode_overlap ||
-                       (!exl3_overlap && ExpertMatrixRows(n_tokens) &&
+                       (!exl3_overlap &&
+                        (ExpertMatrixRows(n_tokens) ||
+                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
                         !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
                         l.shexp_up.type == GgmlType::kQ8_0 &&
                         l.shexp_down.type == GgmlType::kQ8_0);
@@ -377,6 +398,79 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
 }
 
+bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
+  decode_overlap_ = false;
+  const auto& layers = model_->layers();
+  // Only Q8_0 shared experts take this overlap (see Moe).
+  const auto q8_shared = [](const DeviceLayer& l) {
+    return l.shexp_gate.type == GgmlType::kQ8_0 &&
+           l.shexp_up.type == GgmlType::kQ8_0 &&
+           l.shexp_down.type == GgmlType::kQ8_0 && !l.shexp_gate.empty() &&
+           l.ffn_gate_exps.exl3 == nullptr;
+  };
+  if (std::none_of(layers.begin(), layers.end(), q8_shared))
+    return true;
+  // One decode row through every layer: the weights stream from memory as
+  // they do in decode instead of being reread from cache.
+  std::vector<float> row(config().hidden_size);
+  for (std::size_t i = 0; i < row.size(); ++i)
+    row[i] = 0.1F * std::sin(static_cast<float>(i) * 0.13F);
+  if (!Check(hipMemcpy(s_.mixed, row.data(), row.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "overlap calibration input", error_msg))
+    return false;
+  // Time eager passes, not graph replays: the fork/join cost shows up in
+  // eager passes too, so they rank the layouts the same way (upstream:
+  // Windows/TheRock 10.0 eager 9.8 ms serial vs 12.7 ms overlapped, replays
+  // 8.9 vs 12.9 ms; capturing a graph this early left decode 0.7 % slower).
+  // Alternate the layouts and keep each one's fastest pass; the first round
+  // grows the GEMM tier's arena and is not timed. As upstream, this times one
+  // row eagerly (host launch cost included), so it is biased against graph
+  // replays; it only decides whether the joins are cheap on this runtime.
+  const auto dispatch = SavedDispatch();
+  double best[2] = {std::numeric_limits<double>::infinity(),
+                    std::numeric_limits<double>::infinity()};
+  for (int round = 0; round < 4; ++round) {
+    for (int layout = 0; layout < 2; ++layout) {
+      decode_overlap_ = layout == 1;
+      const auto start = std::chrono::steady_clock::now();
+      for (const auto& l : layers) {
+        if (!q8_shared(l))
+          continue;
+        // In decode the HC mixer rewrites each layer's MoE input, which
+        // invalidates the converted-input caches: clear them here too, so
+        // every layer converts its input as it would.
+        DropReadyQ8();
+        q8t_src_ = nullptr;
+        half_src_ = nullptr;
+        if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg)) {
+          decode_overlap_ = false;
+          DispatchState() = dispatch;
+          return false;
+        }
+      }
+      if (!Check(hipStreamSynchronize(stream_), "overlap calibration",
+                 error_msg)) {
+        decode_overlap_ = false;
+        DispatchState() = dispatch;
+        return false;
+      }
+      const std::chrono::duration<double> elapsed =
+          std::chrono::steady_clock::now() - start;
+      if (round > 0)
+        best[layout] = std::min(best[layout], elapsed.count());
+    }
+  }
+  DispatchState() = dispatch;
+  overlap_serial_ms_ = best[0] * 1e3;
+  overlap_overlapped_ms_ = best[1] * 1e3;
+  // The overlap must win by about 2 %: near-ties keep the serial layout,
+  // since one eager row is only a proxy for graph-replayed decode. The
+  // layouts' outputs are identical, so either choice changes only speed.
+  decode_overlap_ = best[1] < 0.98 * best[0];
+  return true;
+}
+
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
   return ExpertMatrixRows(n_tokens) &&
@@ -427,12 +521,12 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                                      ? WeightType::kQ5_K
                                      : WeightType::kQ4_K;
     const bool gated_ok =
-        routed_64_tiles_ != 0
-            ? RoutedGatedF16Gemm(
-                  l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
-                  s_.routed_tiles + routed_pair_offset_, routed_pair_tiles_,
-                  s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half,
-                  c.expert_ff, c.hidden_size, stream_)
+        routed_wide_tiles_ != 0
+            ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                 gate_type, x_half, s_.routed_tiles,
+                                 routed_wide_tiles_, s_.routed_bounds,
+                                 s_.rows_token, s_.rows_slot, up_half,
+                                 c.expert_ff, c.hidden_size, stream_)
             : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
                              s_.routed_tiles, routed_n_tiles_,
                              routed_tile_rows_, s_.routed_bounds, s_.rows_token,
@@ -450,15 +544,15 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const WeightType down_type = l.ffn_down_exps.type == GgmlType::kQ8_0
                                      ? WeightType::kQ8_0
                                      : WeightType::kQ5_1;
-    // Prefill takes the 64-token down tiles: they decode each expert's
-    // weights over more rows, also where narrower tiles would be fewer.
-    const bool wide_down = routed_64_tiles_ != 0;
+    // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
+    // rows' weights once for up to 128 tokens.
+    const bool wide_down = routed_wide_tiles_ != 0;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
     if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
                        s_.routed_tiles,
-                       wide_down ? routed_64_tiles_ : routed_n_tiles_,
-                       wide_down ? 64 : routed_tile_rows_, s_.routed_bounds,
+                       wide_down ? routed_wide_tiles_ : routed_n_tiles_,
+                       wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
                        s_.rows_slot, s_.rows_slot, nullptr, nullptr,
                        reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
                        c.expert_ff, stream_)) {
@@ -493,6 +587,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
+  } else if (moe_defer_ok_ && out == s_.block_out &&
+             used <= kFusedMoeEpilogueSlots) {
+    // The combine that follows computes it inside the next layer's fused
+    // mixer (Combine), or launches it there.
+    moe_vec_pending_ = true;
   } else {
     MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
                 c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);

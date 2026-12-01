@@ -110,6 +110,15 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(qwen38_flash_next_exl3_wmma_ceiling_bench PRIVATE
     gufo_qwen38_flash_next)
 
+  # FN-C item 9b: the chunked expert buckets against the route they replace
+  # (tools/qwen38_flash_next/bench/exl3_prefill_glue_bench.hip).
+  add_executable(qwen38_flash_next_exl3_prefill_glue_bench EXCLUDE_FROM_ALL
+    ${QFN_BENCH_DIR}/exl3_prefill_glue_bench.hip)
+  set_source_files_properties(${QFN_BENCH_DIR}/exl3_prefill_glue_bench.hip
+    PROPERTIES LANGUAGE HIP)
+  target_link_libraries(qwen38_flash_next_exl3_prefill_glue_bench PRIVATE
+    gufo_qwen38_flash_next)
+
   # One binary, cases by stage: decode (exl3_ops_test.cpp, main), prefill and
   # MTP, sharing exl3_ops_fixture.hpp.
   add_qwen38_flash_next_test(exl3_ops gufo_qwen38_flash_next_reference "hip;gpu;gfx1151;exl3")

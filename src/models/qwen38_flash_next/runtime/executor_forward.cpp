@@ -4,6 +4,21 @@
 #include "src/models/qwen38_flash_next/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
+namespace {
+
+/// EXL3 decode passes chain their recurrent state too (GdnKernel<false>);
+/// the one switch if a measurement shows the serial replay losing there.
+constexpr bool kGdnChainExl3 = true;
+
+/// Ring slots [first, first + count) (GdnChainWords::round bits).
+std::uint32_t ChainSlots(std::uint32_t first, std::uint32_t count) {
+  std::uint32_t mask = 0;
+  for (std::uint32_t t = 0; t < count; ++t)
+    mask |= 1U << ((first + t) % kGdnChainSlots);
+  return mask;
+}
+
+}  // namespace
 
 bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
                                std::string* error_msg) const {
@@ -24,8 +39,26 @@ bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
 }
 
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
-                   const std::function<bool()>& body, std::string* error_msg,
+                   const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize) const {
+  // Every pass (and so every capture) ends with its weight prefetches
+  // joined, however it exits.
+  const auto body = [&] {
+    // Nor does a pass inherit or leave a fused-mixer combine or deferred
+    // MoE epilogue (a cancelled pass can return between Combine and HcMix):
+    // dropped, never run, also when the pass throws.
+    struct Join {
+      const Executor* executor;
+      bool outer;
+      ~Join() {
+        executor->JoinWeightPrefetch();
+        executor->weight_prefetch_scope_ = outer;
+        executor->DropPendingDispatch();
+      }
+    } join{this, std::exchange(weight_prefetch_scope_, true)};
+    DropPendingDispatch();
+    return pass();
+  };
   // Host counters must observe each executed operation. Captured/replayed
   // bodies would either duplicate or omit them, as with MtpTrace copies.
   graph = graph && !diagnostics_active_ && !session.activation_observer_;
@@ -55,19 +88,12 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       // record identical commands while the GPU executes it. Short prefix
       // and draft graphs keep their existing route. No second pass is launched.
       if (synchronize && (key & (std::uint64_t{1} << 40)) == 0) {
-        auto dispatch = std::tie(
-            moe_pending_, defer_residual_, res_deferred_, shexp_half_ready_,
-            q8t_src_, q8t_rows_, q8t_cols_, half_src_, half_rows_, half_cols_,
-            half_bf16_, xn_half_, inject_parts_, inject_fused_, q8_slot_,
-            xn_q8_ready_, mixed_q8_ready_, xn_deferred_.res, xn_deferred_.gamma,
-            xn_deferred_.rows, exl3_moe_defer_, exl3_moe_pending_.layer,
-            exl3_moe_pending_.rows, xn_q8t_norm_.res, xn_q8t_norm_.gamma,
-            xn_q8t_norm_.rows, exl3_rotated_, exl3_res_pending_);
-        const auto before = std::apply(
-            [](const auto&... fields) { return std::make_tuple(fields...); },
-            dispatch);
-        if (!body())
+        auto dispatch = DispatchState();
+        const auto before = SavedDispatch();
+        if (!body()) {
+          ResetFusedCounters();
           return false;
+        }
         // Producer readiness and alternating scratch addresses must match
         // the executed pass when the graph records its kernel arguments.
         dispatch = before;
@@ -103,6 +129,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         if (captured != nullptr) {
           (void)hipGraphDestroy(captured);
         }
+        ResetFusedCounters();
         return false;
       }
       const bool instantiated =
@@ -120,6 +147,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     }
   } else {
     if (!body()) {
+      ResetFusedCounters();
       return false;
     }
     session.warmed_.insert(key);
@@ -155,10 +183,32 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     AssignError(error_msg, "prefill checkpoint does not match this pass");
     return false;
   }
-  if (n == 0 || n > options_.max_batch ||
+  // A prompt pass wider than max_batch runs on the wide scratch set, which
+  // only AcquireWidePasses() maps (upstream #1265).
+  const bool wide_pass = n > options_.max_batch;
+  if (n == 0 || n > pass_rows() ||
+      (wide_pass && (mode != ForwardMode::kPrefill || score_pass_)) ||
       (speculative && n > options_.max_speculative)) {
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
+  }
+  // Declared before every guard that drains the stream on failure, so the
+  // narrow set returns only after this pass's work is done or drained;
+  // ReleaseWidePasses() leaves the set mapped while the flag is set.
+  struct WidePassScope {
+    const Executor* executor;
+    bool wide;
+    ~WidePassScope() {
+      if (wide) {
+        executor->UseRows(executor->narrow_s_, executor->narrow_extras_,
+                          executor->options_.max_batch);
+        executor->wide_pass_running_ = false;
+      }
+    }
+  } wide_scope{this, wide_pass};
+  if (wide_pass) {
+    wide_pass_running_ = true;
+    UseRows(wide_s_, wide_extras_, wide_pass_rows_);
   }
   if (n_logits > n ||
       n_logits > (score_pass_ ? max_score_rows() : options_.max_logit_rows)) {
@@ -206,6 +256,22 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         (void)hipStreamSynchronize(stream);
     }
   } pinned_inputs{stream_};
+  // A decode pass chains its recurrent state (GdnChainWords, FN-F item 6);
+  // every other pass reads the states as they are, so the chain is stored
+  // first (ordered on the stream before this pass).
+  const bool chain = gdn_chain_enabled_ && !prefill_phase &&
+                     checkpoint == nullptr && n <= kVecBatch && !score_pass_ &&
+                     (kGdnChainExl3 || model_->output().exl3 == nullptr);
+  if (!chain && !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
+    return false;
+  if (chain) {
+    const std::lock_guard lock(session.gdn_chain_mutex_);
+    if (session.chain_broken_) {
+      AssignError(error_msg,
+                  "a failed decode pass left the recurrent state inconsistent");
+      return false;
+    }
+  }
   session.EnsureKvRows(start_pos + n);
   // Start the disk rows before protecting checkpoint rows, which can commit
   // device pages: layer 0 alone cannot hide the whole read.
@@ -248,6 +314,39 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   control_host_->mtp_position = session.mtp_.position;
   control_host_->mtp_blocks = session.mtp_.blocks;
   control_host_->hidden_row = -1;
+  // The chain words this pass uploads with its control (only this pass reads
+  // them). The pass stores the replayed state first (a flush) when its rows
+  // would take the chain past kGdnChainRows; its rows go to the slots after
+  // the chain.
+  bool flush = false;
+  std::uint32_t first_slot = 0;
+  if (chain) {
+    const std::lock_guard lock(session.gdn_chain_mutex_);
+    flush = session.chain_rows_ + n > kGdnChainRows;
+    first_slot = (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
+    control_host_->gdn_chain = {session.chain_start_, session.chain_rows_,
+                                flush ? 1U : 0U, session.chain_round_};
+  } else {
+    control_host_->gdn_chain = {};
+  }
+  struct ChainScope {
+    const GdnChainWords*& words;
+    ~ChainScope() { words = nullptr; }
+  } chain_scope{gdn_chain_};
+  gdn_chain_ = chain ? &session.control_->gdn_chain : nullptr;
+  // A chained pass that fails or throws may have flushed or appended in
+  // some layers only: the session refuses chained passes and readers until
+  // a reset or restore drops the chain.
+  struct ChainFailure {
+    const Session& session;
+    bool armed;
+    ~ChainFailure() {
+      if (armed) {
+        const std::lock_guard lock(session.gdn_chain_mutex_);
+        session.chain_broken_ = true;
+      }
+    }
+  } chain_failure{session, chain};
   // Sparse selection only changes the result once a query can see more
   // than the token budget; every layer of this model shares one ratio.
   const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
@@ -267,7 +366,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
                             (std::uint64_t{score_pass_} << 36) |
-                            (std::uint64_t{Detects(session)} << 38);
+                            (std::uint64_t{Detects(session)} << 38) |
+                            (std::uint64_t{chain} << 39);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -295,6 +395,20 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
+  }
+  if (chain) {
+    // The rows now follow the chain (after the flushed state's, if any);
+    // their slots' FP16 roundings are this pass's: one after its last row.
+    const std::lock_guard lock(session.gdn_chain_mutex_);
+    if (flush) {
+      session.chain_start_ = first_slot;
+      session.chain_rows_ = 0;
+    }
+    session.chain_rows_ += n;
+    session.chain_round_ = (session.chain_round_ & ~ChainSlots(first_slot, n)) |
+                           1U << ((first_slot + n - 1) % kGdnChainSlots);
+    session.chain_spec_ = speculative;
+    chain_failure.armed = false;
   }
   if (n_logits > 0 && logits != nullptr) {
     std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
@@ -442,6 +556,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool embeddings_ready) const {
   const Config& c = config();
   exl3_res_pending_ = {};  // only a failed earlier pass can leave one
+  DropPendingDispatch();   // nor a fused-mixer combine or MoE epilogue
   // Dynamic-abliteration detectors read the residual exactly where the
   // collector does (the observer below): after the layer's last combine and
   // any residual projection, the last row of a prefill pass, every row
@@ -485,10 +600,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                  : std::array<const DeviceTensor*, 3>{&l.attn_q, &l.attn_k,
                                                       &l.attn_v};
     const std::size_t mixer_count = l.linear ? (l.ssm_in.empty() ? 2 : 0) : 3;
-    if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-               half_only, false, std::span(mixer_rotate.data(), mixer_count))) {
+    // The fused decode mixer warms the first projection that reads `mixed`.
+    mix_next_ = l.linear ? (l.ssm_in.empty() ? &l.ssm_qkv : &l.ssm_in)
+                         : (l.attn_qkv.empty() ? &l.attn_q : &l.attn_qkv);
+    const bool mixed_ok =
+        HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
+              half_only, false, std::span(mixer_rotate.data(), mixer_count));
+    mix_next_ = nullptr;
+    if (!mixed_ok)
       return false;
-    }
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile. An
     // all-rows observer (answer collection) reads every row of every layer:
@@ -528,6 +648,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
             : nullptr;
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
+    // The next layer's attention mixer, when it follows this layer's last
+    // combine in this pass with nothing reading the residual in between:
+    // a decode combine (and MoE epilogue) then joins its fused launch.
+    const DeviceMixer* const next_mixer =
+        next_norm != nullptr && il + 1 < end_layer &&
+                !session.activation_observer_ && !detect
+            ? &layers[il + 1].hc_attn
+            : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
     // and the checkpoint frontier consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
@@ -551,20 +679,39 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // block_out.
       Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
               l.ffn_gate_exps.exl3 != nullptr,
-              AbliterationAt(session, il, false));
+              AbliterationAt(session, il, false), &l.hc_ffn);
       const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
-      if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                 false, no_f32, shared_rotate))
+      mix_next_ = &l.router;
+      const bool mixed_ok =
+          HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
+                false, no_f32, shared_rotate);
+      mix_next_ = nullptr;
+      if (!mixed_ok)
         return false;
       // Only the combine below reads this MoE output: EXL3 prefill folds the
-      // expert sum into it.
+      // expert sum into it. A decode MoE epilogue runs in the next layer's
+      // fused mixer when the combine below joins it.
       exl3_moe_defer_ = prefill_phase;
-      const bool moe_ok = Moe(l, s_.mixed, s_.block_out, rows, error_msg);
+      bool moe_ok = false;
+      {
+        // Cleared however Moe exits.
+        struct DeferScope {
+          const Executor* executor;
+          ~DeferScope() { executor->moe_defer_ok_ = false; }
+        } defer_scope{this};
+        moe_defer_ok_ = next_mixer != nullptr && FusedMixer(*next_mixer, rows);
+        moe_ok = Moe(l, s_.mixed, s_.block_out, rows, error_msg);
+      }
       exl3_moe_defer_ = false;
       if (!moe_ok)
         return false;
+      // The next layer's attention mixer follows the MoE epilogue (upstream
+      // #1433).
+      if (il + 1 < end_layer)
+        PrefetchWeights(rows, &DecodeMixerDown(layers[il + 1].hc_attn),
+                        kPrefetchMixerBytes);
       Combine(s_.res, next_norm, rows, next_inject, false,
-              AbliterationAt(session, il, true));
+              AbliterationAt(session, il, true), next_mixer);
       if (residual_settings != nullptr) {
         // ON disables the deferring MoE combine and this combine defers
         // nothing; settle any update still pending regardless, so the
@@ -611,6 +758,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   // Every layer's FFN combine consumes its deferred update; never leave one
   // across a split forward or to the head.
   ApplyPendingResidual();
+  FlushPendingCombine();
   if (end_layer < c.num_layers) {
     return true;
   }
@@ -680,6 +828,18 @@ bool Executor::CommitPendingSpeculation(Session& session,
   // A pending batch nobody rolled back keeps every token, as the in-place
   // recurrence did before deferral.
   const auto n = std::exchange(session.spec_tokens_, 0U);
+  {
+    // A chained batch's rows are already in the chain.
+    const std::lock_guard lock(session.gdn_chain_mutex_);
+    if (std::exchange(session.chain_spec_, false))
+      return true;
+    // A failed chained verification left no records to commit.
+    if (session.chain_broken_ && n > 1) {
+      AssignError(error_msg,
+                  "a failed decode pass left the recurrent state inconsistent");
+      return false;
+    }
+  }
   return CommitGdnStates(session, n, n, error_msg);
 }
 
@@ -691,6 +851,35 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     AssignError(error_msg, "rollback outside the pending speculative batch");
     return false;
   }
+  // A chained batch's rows are the chain's last n: drop the rejected ones
+  // (no state write) before the hook below, whose captures may read the
+  // states, and mark the kept prefix's end for the FP16 rounding.
+  bool chained = false;
+  {
+    const std::lock_guard lock(session.gdn_chain_mutex_);
+    // A failed or cancelled wide pass left mixed per-layer states
+    // (ForwardWide): nothing can be committed from them.
+    if (!session.chain_spec_ && session.chain_broken_ && n > 1) {
+      AssignError(error_msg,
+                  "a failed decode pass left the recurrent state inconsistent");
+      return false;
+    }
+    chained = std::exchange(session.chain_spec_, false);
+    if (chained) {
+      if (session.chain_rows_ < n) {
+        session.chain_broken_ = true;
+        AssignError(error_msg, "chained rollback outside its pass");
+        return false;
+      }
+      const std::uint32_t first =
+          (session.chain_start_ + session.chain_rows_ - n) % kGdnChainSlots;
+      session.chain_rows_ -= n - keep;
+      session.chain_round_ |= 1U << ((first + keep - 1) % kGdnChainSlots);
+      // No record of this batch exists to commit later, whatever happens
+      // below.
+      session.spec_tokens_ = 0;
+    }
+  }
   if (session.continuation_hooks_ && keep < n) {
     const auto end = session.spec_base_ + keep;
     session.continuation_hooks_->BeforeWrite(
@@ -699,9 +888,36 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   }
   session.spec_tokens_ = 0;
   // The batch left each recurrent state at its value before the batch:
-  // commit the kept prefix, accepted in full or not.
-  if (!CommitGdnStates(session, keep, n, error_msg))
+  // commit the kept prefix, accepted in full or not. A chained batch's kept
+  // rows stay in the chain; only the kept history is copied back, in one
+  // launch.
+  bool conv_restored = false;
+  if (chained) {
+    if (keep < n) {
+      GdnRestoreLayers histories;
+      bool fits = true;
+      for (auto& l : session.linear_) {
+        if (l.state == nullptr)
+          continue;
+        if (histories.count == GdnRestoreLayers::kMax) {
+          fits = false;
+          break;
+        }
+        histories.conv[histories.count] = l.conv_state;
+        histories.conv_src[histories.count++] = l.conv_snapshots.rows[keep - 1];
+      }
+      const std::size_t conv_elems =
+          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+      conv_restored =
+          fits && conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
+          CopyGdnHistories(histories, static_cast<std::uint32_t>(conv_elems),
+                           stream_);
+      if (!Check(hipGetLastError(), "history rollback", error_msg))
+        return false;
+    }
+  } else if (!CommitGdnStates(session, keep, n, error_msg, &conv_restored)) {
     return false;
+  }
   if (logits != nullptr &&
       !Check(hipMemcpyAsync(
                  logits_host_,
@@ -713,8 +929,9 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   }
   // Snapshot and continuation captures copy the states on other streams:
   // settle the commit first.
+  // (A chained batch queued nothing; captures apply the chain themselves.)
   if (keep == n && logits == nullptr) {
-    return n <= 1 ||
+    return n <= 1 || chained ||
            Check(hipStreamSynchronize(stream_), "rollback commit", error_msg);
   }
   if (keep < n) {
@@ -722,10 +939,11 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
         static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
     const std::size_t slot = keep - 1;
     // A wide batch's convolution and PLE histories were cut back with its
-    // recurrent states (RollbackWide).
+    // recurrent states (RollbackWide); the batched commit may have copied
+    // the convolution histories as well.
     const bool wide = n > kWideSegmentRows;
     for (auto& l : session.linear_) {
-      if (l.state == nullptr || wide) {
+      if (l.state == nullptr || wide || conv_restored) {
         continue;
       }
       if (!Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],

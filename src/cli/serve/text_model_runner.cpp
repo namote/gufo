@@ -733,13 +733,16 @@ struct TextRunnerPool::Impl {
        std::optional<TextRunnerDiskCacheOptions> disk_cache_options)
       : validated(ValidateRunner(std::move(model_runner), state_count)) {
     if (validated.runner->UsesComponentCache()) {
-      // No RAM checkpoint tier: the host ceiling bounds only what the slots
-      // pin as they allocate (ComponentTextCache).
+      // No RAM checkpoint tier (only per-slot rewind points and held prompt
+      // ends, as retained device rows and snapshot-pool arenas): the host
+      // ceiling bounds what the slots pin as they allocate
+      // (ComponentTextCache).
       const auto resources = validated.runner->ResourceClaim();
       const auto ceiling = resources.retained_snapshot_ceiling_bytes.value_or(
           resources.retained_snapshot_capacity_bytes.value_or(0));
       component_cache = std::make_unique<ComponentTextCache>(
           validated.runner, state_count, disk_cache_options, ceiling);
+      component_disk = disk_cache_options.has_value();
       if (disk_cache_options) {
         shared_prefix_min_tokens = disk_cache_options->shared_prefix_min_tokens;
         shared_prefix_max_boundaries =
@@ -808,6 +811,8 @@ struct TextRunnerPool::Impl {
   std::size_t shared_prefix_min_tokens{
       TextRunnerDiskCacheOptions{}.shared_prefix_min_tokens};
   std::size_t shared_prefix_max_boundaries{0};
+  // The component cache writes checkpoints to a disk.
+  bool component_disk{false};
 };
 
 std::shared_ptr<const sampling::TokenConstraint>
@@ -907,7 +912,8 @@ struct TextRunnerPool::Request::Impl {
        std::vector<std::size_t> shared_prefix_boundaries,
        const sampling::SamplingConfig& sampling_config,
        std::shared_ptr<const TextPromptContext> prompt_context,
-       std::size_t cache_prefix_tokens, bool overlap_snapshots)
+       std::size_t cache_prefix_tokens, bool overlap_snapshots,
+       bool reuse_prompt)
       : runner(std::move(model_runner)),
         disk_store(std::move(persistent_store)),
         lease(std::move(state_lease)),
@@ -956,7 +962,8 @@ struct TextRunnerPool::Request::Impl {
       stable_prefix_position = 0;
     // So does a prompt snapshot target short of the prompt, as a stable
     // boundary just past a reused frontier is: the complete prompt is
-    // offered after the first token instead.
+    // offered after the first token instead. A request that reuses nothing
+    // still splits there whatever the disk holds (CaptureRefused).
     if (lease.component() && count > prefill_offset && count < prompt.size() &&
         lease.CaptureRefused(count))
       count = prompt.size();
@@ -1039,8 +1046,11 @@ struct TextRunnerPool::Request::Impl {
             prompt.size() - position > tail &&
             position != snapshot_tokens.size() &&
             position != stable_prefix_position &&
-            !lease.HasSnapshotFor(
-                std::span<const TextRunnerToken>(prompt).first(position)))
+            // A request that reuses nothing (or missed) splits as on an
+            // empty cache: identical cold requests then run the same passes.
+            (!reuse_prompt || prefill_offset == 0 ||
+             !lease.HasSnapshotFor(
+                 std::span<const TextRunnerToken>(prompt).first(position))))
           checkpoints.push_back(position);
       }
     }
@@ -1673,7 +1683,8 @@ void TextRunnerPool::Request::PrepareBatchExecution() {
       dynamic_cast<TextRunnerState&>(impl_->lease.state()));
 }
 
-TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
+TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
+                                                 bool lone) {
   if (!*this) {
     throw std::logic_error("text runner request is empty");
   }
@@ -1733,6 +1744,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   }
 
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  state.SetLonePrefill(lone);
   bool in_pass = false;
   if (!impl_->disk_store && !impl_->prompt_snapshot_attempted &&
       impl_->prefill_offset < snapshot_position &&
@@ -2653,15 +2665,29 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     Request request(std::make_unique<Request::Impl>(
         impl_->validated.runner, nullptr, ServingCacheLease(std::move(lease)),
         std::move(prompt), std::vector<std::size_t>{}, sampling_config,
-        std::move(context), cache_prefix_tokens, capacity() > 1));
+        std::move(context), cache_prefix_tokens, capacity() > 1, reuse_prompt));
     request.impl_->request_memory = std::move(request_memory);
     request.impl_->cancelled = is_cancelled;
+    // The next conversation under the same system prompt restores this
+    // one's checkpoint where they diverge, from a live slot or disk; shorter
+    // system prompts prefill faster than they restore. A request that reuses
+    // nothing still writes it when it persists to a disk, so a later
+    // conversation under the same system prompt can restore it, unless its
+    // own prompt checkpoint lies within the shared checkpoint slack: a
+    // follow-up then restores that one, and a system-prefix capture queued
+    // ahead of it would publish first and end the follow-up's publication
+    // wait on the shallower boundary (functional text-cancel).
+    const std::size_t own_checkpoint = cache_prefix_tokens != 0
+                                           ? cache_prefix_tokens
+                                           : request.prompt_tokens();
+    const bool share_system =
+        reuse_prompt ||
+        (persist && impl_->component_disk &&
+         system_prefix_tokens + Request::kSharedCheckpointSlack <
+             own_checkpoint);
+    if (share_system && system_prefix_tokens >= impl_->shared_prefix_min_tokens)
+      (void)request.ShareCheckpoint(system_prefix_tokens);
     if (reuse_prompt) {
-      // The next conversation under the same system prompt restores this
-      // one's checkpoint where they diverge, from a live slot or disk; shorter
-      // system prompts prefill faster than they restore.
-      if (system_prefix_tokens >= impl_->shared_prefix_min_tokens)
-        (void)request.ShareCheckpoint(system_prefix_tokens);
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->context.get(), true);
       if (common >=
@@ -2800,12 +2826,20 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
       impl_->validated.runner, persist ? impl_->disk_store : nullptr,
       std::move(lease), std::move(prompt), std::move(boundaries),
       sampling_config, std::move(context), cache_prefix_tokens,
-      impl_->cache->capacity() > 1));
+      impl_->cache->capacity() > 1, reuse_prompt));
   request.impl_->request_memory = std::move(request_memory);
   request.impl_->cancelled = is_cancelled;
   // The next conversation under the same system prompt restores this one's
-  // checkpoint where they diverge, from RAM or disk.
-  if (reuse_prompt && system_prefix_tokens >= impl_->shared_prefix_min_tokens)
+  // checkpoint where they diverge, from RAM or disk. A non-reusing request
+  // skips it within the shared checkpoint slack of its own prompt checkpoint,
+  // as the component path does (here only for consistency: this path has no
+  // publication wait).
+  const std::size_t own_checkpoint =
+      cache_prefix_tokens != 0 ? cache_prefix_tokens : request.prompt_tokens();
+  if ((reuse_prompt || (persist && impl_->disk_store != nullptr &&
+                        system_prefix_tokens + Request::kSharedCheckpointSlack <
+                            own_checkpoint)) &&
+      system_prefix_tokens >= impl_->shared_prefix_min_tokens)
     (void)request.ShareCheckpoint(system_prefix_tokens);
   // Prompts that diverge from a retained one after a long common prefix,
   // such as new conversations under one system prompt, publish a checkpoint
@@ -2840,9 +2874,9 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
 
 std::optional<TextPendingPublication> TextRunnerPool::PendingPublication(
     std::span<const TextRunnerToken> prompt, const TextPromptContext* context,
-    std::uint64_t checkpoint_id) const {
+    std::uint64_t checkpoint_id, std::size_t stable) const {
   return impl_->component_cache ? impl_->component_cache->PendingPublication(
-                                      prompt, context, checkpoint_id)
+                                      prompt, context, checkpoint_id, stable)
                                 : std::nullopt;
 }
 

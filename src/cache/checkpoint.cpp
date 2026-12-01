@@ -54,7 +54,7 @@ void ValidateDescriptors(std::span<const ComponentDescriptor> descriptors) {
         throw std::invalid_argument("invalid append component geometry");
       (void)Bytes(d.rows_per_chunk, d.row_bytes);
     } else if (d.kind != ComponentKind::kPrivateState || !d.state_bytes ||
-               d.row_bytes || d.rows_per_chunk) {
+               !PrivateRowsValid(d)) {
       throw std::invalid_argument("invalid private component geometry");
     }
   }
@@ -564,7 +564,7 @@ std::shared_ptr<const Checkpoint> ExecutionHistory::Capture(
     auto& component = checkpoint->components_.back();
     if (d.kind == ComponentKind::kPrivateState) {
       const PayloadRequest r{d.id, ResourceCategory::kPrivateState, 0, end,
-                             d.state_bytes};
+                             PrivateStateBytes(d, end)};
       component.private_state.emplace(Payload{});
       save(*component.private_state, r);
     } else {
@@ -691,7 +691,7 @@ std::size_t ExecutionHistory::NewPayloadBytes(
     if (!positions_.empty() && p.valid_rows < positions_[i].valid_rows)
       throw std::invalid_argument("capture estimate rewound without restore");
     if (d.kind == ComponentKind::kPrivateState) {
-      bytes = Add(bytes, d.state_bytes);
+      bytes = Add(bytes, PrivateStateBytes(d, p.valid_rows));
       continue;
     }
     const auto full = p.valid_rows - p.valid_rows % d.rows_per_chunk;

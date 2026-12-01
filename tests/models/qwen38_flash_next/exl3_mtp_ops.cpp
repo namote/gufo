@@ -3,10 +3,11 @@
 
 #include "tests/models/qwen38_flash_next/exl3_ops_fixture.hpp"
 
-void MtpExecutorCatchUp(bool batched) {
-  BeginCase(batched ? "executor EXL3 ragged batch cache-only YaRN"
-                    : "executor EXL3 scalar cache-only YaRN");
-  MtpExecutorFixture f;
+void MtpExecutorCatchUp(bool batched, int q_bits) {
+  BeginCase(std::string(batched ? "executor EXL3 ragged batch cache-only YaRN"
+                                : "executor EXL3 scalar cache-only YaRN") +
+            " q_bits=" + std::to_string(q_bits));
+  MtpExecutorFixture f(16, 128, 6, false, 0, 128, 8, q_bits);
   auto& exec = *f.exec;
   using Access = gpu::ExecutorTestAccess;
   const unsigned sessions = batched ? 3 : 1;

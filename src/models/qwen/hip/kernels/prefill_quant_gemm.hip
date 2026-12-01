@@ -1400,8 +1400,14 @@ void LaunchKQuantSmallBatchTyped(const void* w, const float* fp32_x, float* y,
         return;
       }
     }
+    // Q4 batch 7 finishes one token's dots at a time: the whole step spilled
+    // here, and token step 1 is 17-19 % faster (FN-F). Same products and
+    // order.
+    constexpr std::size_t kTokensPerStep =
+        WType == core::GgmlType::kQ4_K && Batch == 7 ? 1 : Batch;
     SmallBatchKQuantExactFp32GEMMKernel<kKQuantSmallBatchWarps, Batch,
-                                        RowsPerWave, WType>
+                                        RowsPerWave, WType, 1, 12, 1, false,
+                                        kTokensPerStep>
         <<<grid, block, 0, stream>>>(w, fp32_x, y, m, k);
   };
 #define GUFO_KQUANT_SMALL_BATCH(N)   \

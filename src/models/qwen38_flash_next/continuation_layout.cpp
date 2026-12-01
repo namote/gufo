@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 
 namespace gufo::models::qwen38_flash_next {
 namespace {
@@ -72,10 +73,17 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                   hip::KvarnValueOrder::kTokenMajor, kvarn_bits)
                 .row_bytes,
             0, layer);
-        const auto tail =
-            std::size_t{hip::kKvarnFp16Tokens} * c.AttentionKvDim() * 2;
-        add(ContinuationPart::kKvarnKeyTail, 0, tail, layer);
-        add(ContinuationPart::kKvarnValueTail, 0, tail, layer);
+        // The FP16 sink, then the frontier cell's rows: private state that
+        // grows by one row per token and restarts at each cell
+        // (cache::PrivateStateBytes).
+        const auto width = std::size_t{c.AttentionKvDim()} * 2;
+        for (const auto part : {ContinuationPart::kKvarnKeyTail,
+                                ContinuationPart::kKvarnValueTail}) {
+          add(part, 0, hip::kKvarnSinkTokens * width, layer, 2);
+          auto& d = components_.back().descriptor;
+          d.row_bytes = width;
+          d.rows_per_chunk = kKvarnCellTokens;
+        }
       } else {
         add(ContinuationPart::kKey, std::size_t{c.AttentionKvDim()} * 2, 0,
             layer);
@@ -137,7 +145,8 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
 std::size_t ContinuationLayout::PrivateBytes() const noexcept {
   std::size_t bytes = 0;
   for (const auto& component : components_)
-    bytes += component.descriptor.state_bytes;
+    if (component.descriptor.kind == cache::ComponentKind::kPrivateState)
+      bytes += cache::PrivateStateMaxBytes(component.descriptor);
   return bytes;
 }
 std::vector<ContinuationBackingClass> ContinuationLayout::BackingPlan(
@@ -164,7 +173,8 @@ std::size_t ContinuationLayout::RowBytes(std::uint32_t target,
   const auto positions = Positions(target, draft, blocks, draft_blocks);
   std::size_t bytes = 0;
   for (std::size_t i = 0; i < components_.size(); ++i)
-    bytes += components_[i].descriptor.row_bytes * positions[i].valid_rows;
+    if (components_[i].descriptor.kind == cache::ComponentKind::kAppendRows)
+      bytes += components_[i].descriptor.row_bytes * positions[i].valid_rows;
   return bytes;
 }
 }  // namespace gufo::models::qwen38_flash_next

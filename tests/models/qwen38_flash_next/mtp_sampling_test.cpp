@@ -946,6 +946,37 @@ void CheckConfidenceRule() {
       "draft confidence is the candidate softmax");
   Require(qfn::DraftConfidence(c, 5) == -1.0,
           "a token outside the candidates has no confidence");
+
+  // Scope: a serial greedy cycle after its first observed cycle. The session
+  // count is not an input: a lone request on a four-session server drafts as
+  // on a one-session server.
+  using qfn::MtpConfidenceRuleApplies;
+  const qfn::MtpCycleScope lone{.occupancy = 1, .explored = true};
+  Require(MtpConfidenceRuleApplies(lone),
+          "a lone greedy request uses the confidence rule");
+  auto first = lone;
+  first.explored = false;
+  Require(!MtpConfidenceRuleApplies(first),
+          "the first cycle keeps the controller width");
+  auto sampled = lone;
+  sampled.sampled = true;
+  Require(!MtpConfidenceRuleApplies(sampled),
+          "sampled requests keep the length controller");
+  auto planned = lone;
+  planned.planned_batch = true;
+  auto deferred = lone;
+  deferred.deferred_head = true;
+  Require(
+      !MtpConfidenceRuleApplies(planned) && !MtpConfidenceRuleApplies(deferred),
+      "planned and batched cycles keep their width");
+  auto cohort = lone;
+  cohort.occupancy = 2;
+  Require(!MtpConfidenceRuleApplies(cohort),
+          "a cycle priced for a cohort keeps the controller");
+  auto unpriced = lone;
+  unpriced.occupancy = 0;
+  Require(MtpConfidenceRuleApplies(unpriced),
+          "occupancy 0 counts as decoding alone, as upstream's <= 1");
 }
 
 int main() {

@@ -9,12 +9,9 @@ import time
 import unittest
 
 LIBRARY = Path(sys.argv.pop(1)).resolve()
-SCRIPT = """import os,sys
-with open(sys.argv[1], 'wb') as output:
-    output.write(sys.argv[2].encode())
-    output.flush()
-    os.fsync(output.fileno())
-"""
+# The gate is preloaded into a writer built with the same toolchain (as into
+# gufo), not into this interpreter, whose C library may differ.
+WRITER = Path(sys.argv.pop(1)).resolve()
 
 
 class DiskGateTest(unittest.TestCase):
@@ -33,7 +30,7 @@ class DiskGateTest(unittest.TestCase):
             if manifest_only:
                 environment["GUFO_TEST_DISK_MANIFEST_ONLY"] = "1"
             blocked = armed and inside and (not manifest_only or payload.startswith("GUFOMNF2"))
-            process = subprocess.Popen([sys.executable, "-c", SCRIPT, str(target), payload],
+            process = subprocess.Popen([str(WRITER), str(target), payload],
                                        env=environment, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
             try:

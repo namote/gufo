@@ -595,19 +595,36 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
                 .bytes;
         const std::uint64_t records =
             std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;
-        const std::uint64_t tail =
-            h.position > base ? std::uint64_t{h.position - base} * row : 0;
-        const std::size_t tail_row = hip::KvarnFp16Row(base) * h.kv_row;
+        // The ring rows of the position's cell (KvarnSource), in at most
+        // two runs where the ring wraps.
+        const std::uint32_t held =
+            std::max(hip::kKvarnSinkTokens, KvarnCellStart(h.position));
+        const std::uint32_t tail_rows =
+            h.position > held ? h.position - held : 0;
+        const std::uint32_t first_rows =
+            std::min(tail_rows, kKvarnPlaneTokens - KvarnPlaneRow(held));
+        const std::size_t tail_row =
+            std::size_t{KvarnPlaneRow(held)} * h.kv_row;
+        const std::size_t wrap_row =
+            std::size_t{hip::kKvarnSinkTokens} * h.kv_row;
+        const std::uint64_t first_tail = std::uint64_t{first_rows} * row;
+        const std::uint64_t wrapped_tail =
+            std::uint64_t{tail_rows - first_rows} * row;
         if (!region(at != nullptr ? at->kvarn_k : nullptr, sink,
                     "KVarN K sink") ||
             !region(at != nullptr ? at->kvarn_v : nullptr, sink,
                     "KVarN V sink") ||
             !region(at != nullptr ? at->kvarn_records + record : nullptr,
                     records, "KVarN records") ||
-            !region(at != nullptr ? at->kvarn_k + tail_row : nullptr, tail,
-                    "KVarN K tail") ||
-            !region(at != nullptr ? at->kvarn_v + tail_row : nullptr, tail,
-                    "KVarN V tail"))
+            !region(at != nullptr ? at->kvarn_k + tail_row : nullptr,
+                    first_tail, "KVarN K tail") ||
+            !region(at != nullptr ? at->kvarn_v + tail_row : nullptr,
+                    first_tail, "KVarN V tail") ||
+            (wrapped_tail != 0 &&
+             (!region(at != nullptr ? at->kvarn_k + wrap_row : nullptr,
+                      wrapped_tail, "KVarN K tail (wrapped)") ||
+              !region(at != nullptr ? at->kvarn_v + wrap_row : nullptr,
+                      wrapped_tail, "KVarN V tail (wrapped)"))))
           return 0;
       } else if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes,
                          "K cache", std::uint64_t{h.kv_row} * sizeof(__half)) ||
@@ -713,6 +730,11 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
                 "snapshot with a pending speculative batch; roll back first");
     return false;
   }
+  // The payload copies the recurrent states on other streams, possibly while
+  // a peer records a graph on the executor stream: store a chain on the
+  // chain stream and wait for it.
+  if (!MaterializeGdn(session, error_msg, MaterializeOn::kIdle))
+    return false;
   if (hidden_rows > session.position_ ||
       hidden_rows > options_.max_speculative) {
     AssignError(error_msg, "kept trunk rows exceed the position or batch");
@@ -1024,6 +1046,9 @@ bool Executor::RestoreSnapshot(Session& session,
     session.snapshots_->Preserve(trunk_keep, draft_keep, trunk_blocks,
                                  draft_blocks);
   }
+  // Every recurrent state and history is overwritten below: a chain no
+  // longer applies (and no rollback rows may be read for it).
+  session.DropGdnChain();
   // If restoration fails after a partial write, no provenance may survive.
   session.snapshot_lineage_.reset();
   // Every live state region is overwritten below. Retain only scratch that
@@ -1166,17 +1191,20 @@ bool Executor::RestoreSnapshot(Session& session,
   session.blocks_ = h.blocks;
   if (session.kvarn_) {
     // The payload's records end at the group floor and its ring rows start
-    // there, so a rewind before it must be refused: written_end is raised
-    // past the ring's reach of the group before (hip::PlanKvarnPass).
+    // at the position's cell, so a rewind before that must be refused:
+    // written_end is raised past the ring's reach of the group before
+    // (hip::PlanKvarnPass).
     const std::uint32_t base =
         std::max(hip::kKvarnSinkTokens,
                  h.position >> hip::kKvarnGroupShift << hip::kKvarnGroupShift);
+    const std::uint32_t held =
+        std::max(hip::kKvarnSinkTokens, KvarnCellStart(h.position));
     session.kvarn_tail_ = {
         .flushed_end = base,
         .written_end =
-            base == hip::kKvarnSinkTokens
+            held == hip::kKvarnSinkTokens
                 ? h.position
-                : std::max(h.position, base + hip::kKvarnTailRingTokens -
+                : std::max(h.position, held + kKvarnRingTokens -
                                            hip::kKvarnGroupTokens + 1)};
     session.kvarn_pass_ = {};
   }

@@ -229,7 +229,10 @@ void Inkling2CacheAdapter::CapturePrivateInto(const Inkling2Slot& slot,
                                               std::size_t offset,
                                               std::span<std::byte> out) const {
   const auto& session = slot.session();
-  const auto total = c.descriptor.state_bytes;
+  const auto total = cache::PrivateStateBytes(
+      c.descriptor, slot.boundary != nullptr
+                        ? slot.boundary->cp->position
+                        : SessionStateAccess::Position(session));
   if (offset > total || out.size() > total - offset)
     throw std::invalid_argument("invalid Inkling 2 private capture range");
   if (out.empty())
@@ -360,10 +363,15 @@ cache::Completion Inkling2CacheAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
     cache::Stream&) {
   const auto& c = layout_.Component(id);
-  if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
-      bytes.size() != c.descriptor.state_bytes)
-    throw std::invalid_argument("incorrect Inkling 2 private buffer");
   auto& s = AsSlot(const_cast<cache::Slot&>(slot));
+  if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
+      (s.IsValid() &&
+       bytes.size() !=
+           cache::PrivateStateBytes(
+               c.descriptor, s.boundary != nullptr
+                                 ? s.boundary->cp->position
+                                 : SessionStateAccess::Position(s.session()))))
+    throw std::invalid_argument("incorrect Inkling 2 private buffer");
   if (!s.IsValid())
     throw std::logic_error("cannot read an invalid Inkling 2 slot");
   engine_->Synchronize();
@@ -565,7 +573,9 @@ cache::Completion Inkling2CacheAdapter::LoadPrivate(
   auto& s = AsSlot(slot);
   if (!s.restoring || s.failed)
     throw std::logic_error("Inkling 2 load requires an unfailed restore");
-  if (bytes.size() != layout_.Component(id).descriptor.state_bytes) {
+  if (bytes.size() !=
+      cache::PrivateStateBytes(layout_.Component(id).descriptor,
+                               s.expected.at(id.value - 1).valid_rows)) {
     s.failed = true;
     s.ClearStaging();
     throw std::invalid_argument("incorrect Inkling 2 private buffer size");
@@ -581,7 +591,8 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
     throw std::logic_error("Inkling 2 load requires an unfailed restore");
   try {
     const auto& c = layout_.Component(id);
-    const auto total = c.descriptor.state_bytes;
+    const auto total = cache::PrivateStateBytes(
+        c.descriptor, s.expected.at(id.value - 1).valid_rows);
     if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
         offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("invalid Inkling 2 private piece");

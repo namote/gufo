@@ -188,10 +188,11 @@ struct KvarnPassPlan {
   std::string_view error;
 };
 
-[[nodiscard]] constexpr KvarnPassPlan PlanKvarnPass(const KvarnTail& tail,
-                                                    std::uint32_t start,
-                                                    std::uint32_t rows) {
-  constexpr std::uint32_t kRing = kKvarnTailRingTokens;
+/// `ring`: the tail ring's tokens (a model may keep a longer one).
+[[nodiscard]] constexpr KvarnPassPlan PlanKvarnPass(
+    const KvarnTail& tail, std::uint32_t start, std::uint32_t rows,
+    std::uint32_t ring = kKvarnTailRingTokens) {
+  const std::uint32_t kRing = ring;
   const auto group_floor = [](std::uint32_t position) {
     return std::max(kKvarnSinkTokens,
                     position >> kKvarnGroupShift << kKvarnGroupShift);
@@ -245,9 +246,9 @@ struct KvarnPrefillPlan {
   std::string_view error;
 };
 
-[[nodiscard]] constexpr KvarnPrefillPlan PlanKvarnPrefill(const KvarnTail& tail,
-                                                          std::uint32_t start,
-                                                          std::uint32_t rows) {
+[[nodiscard]] constexpr KvarnPrefillPlan PlanKvarnPrefill(
+    const KvarnTail& tail, std::uint32_t start, std::uint32_t rows,
+    std::uint32_t ring = kKvarnTailRingTokens) {
   const auto group_floor = [](std::uint32_t position) {
     return std::max(kKvarnSinkTokens,
                     position >> kKvarnGroupShift << kKvarnGroupShift);
@@ -260,7 +261,7 @@ struct KvarnPrefillPlan {
   std::uint32_t flushed = tail.flushed_end;
   if (start < flushed) {
     const std::uint32_t reopened = group_floor(start);
-    if (reopened + kKvarnTailRingTokens < tail.written_end) {
+    if (reopened + ring < tail.written_end) {
       plan.error =
           "KVarN cannot rewind into a quantized group whose FP16 rows the "
           "tail ring no longer holds";

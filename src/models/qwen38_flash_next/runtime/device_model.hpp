@@ -91,9 +91,23 @@ public:
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
   /// The leading output() rows the MTP draft head scores (see
-  /// draft_vocab.hpp): a Q4_K copy of an EXL3 head, else those rows in
-  /// place; empty when the draft projects the full vocabulary.
+  /// draft_vocab.hpp): a Q4_K copy of an EXL3 or Q8_0 head
+  /// (has_draft_copy()), else those rows in place; empty when the draft
+  /// projects the full vocabulary.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
+  /// Whether draft_output() is the Q4_K copy (SetDraftVocab).
+  [[nodiscard]] bool has_draft_copy() const noexcept {
+    return draft_copy_bytes_ != 0;
+  }
+  /// A two-bit sketch of the Q4_K copy (SketchQ4K, 2.25 bits per weight),
+  /// read by the greedy drafts that only need the rows near the argmax
+  /// exact (Executor::DraftLogits); codes == nullptr without one.
+  struct DraftSketch {
+    const void* codes{nullptr};  ///< DraftSketchGroup (kernels.hpp)
+    const std::uint8_t* scales{nullptr};
+    const float* row_scales{nullptr};
+  };
+  const DraftSketch& draft_sketch() const noexcept { return draft_sketch_; }
   /// Special tokens above the prefix: the first rows of each session's
   /// draft table.
   std::span<const std::int32_t> draft_specials() const noexcept {
@@ -104,21 +118,24 @@ public:
     return output_.rows == 0 ? 0 : output_bytes_ / output_.rows;
   }
   /// Drafts score output() rows [0, prefix_rows) plus a per-session table
-  /// that starts with `specials`. The prefix rows of an EXL3 head are
-  /// converted to a GGML Q4_K copy once, here (draft_output() then has type
-  /// kQ4_K and no EXL3 descriptor); the table rows keep the EXL3 head; other
-  /// heads are scored in place. Draft proposals only
+  /// that starts with `specials`. The prefix rows of an EXL3 or Q8_0 head
+  /// are converted to a GGML Q4_K copy once, here (draft_output() then has
+  /// type kQ4_K and no EXL3 descriptor), with its two-bit sketch beside it;
+  /// the table rows keep the head; other heads are scored in place. Draft
+  /// proposals only
   /// steer speculation: the target still verifies every token, so greedy
   /// text is unchanged. Sampled text can differ: a smaller head changes
   /// acceptance, and so the later random draws.
   [[nodiscard]] bool SetDraftVocab(std::uint32_t prefix_rows,
                                    std::vector<std::int32_t> specials,
                                    std::string* error_msg);
-  /// Frees the Q4_K draft head copy, so drafts read the EXL3 prefix in
-  /// place, when the sessions would not fit beside it. Only before any
-  /// executor pass or session uses it. Returns the bytes freed.
+  /// Frees the Q4_K draft head copy and its sketch, so drafts read the
+  /// head's prefix in place, when the sessions would not fit beside them.
+  /// Only before any executor pass or session uses them. Returns the bytes
+  /// freed.
   std::size_t ReleaseDraftHeadCopy() noexcept;
-  /// Bytes ReleaseDraftHeadCopy would free, or 0 without a copy.
+  /// Bytes ReleaseDraftHeadCopy would free (copy and sketch), or 0 without
+  /// a copy.
   [[nodiscard]] std::size_t DraftHeadCopyBytes() const noexcept;
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
@@ -137,12 +154,17 @@ public:
 private:
   DeviceModel() = default;
   friend struct ExecutorTestAccess;
+  /// Sketches the Q4_K draft copy (draft_sketch()); skipped on failure.
+  void BuildDraftSketch() noexcept;
 
   Config config_;
   DeviceTensor token_embd_;
   DeviceTensor output_;
   std::size_t output_bytes_{0};
   DeviceTensor draft_output_;
+  std::size_t draft_copy_bytes_{0};  ///< draft_output_.data's allocation
+  DraftSketch draft_sketch_;
+  std::size_t draft_sketch_bytes_{0};  ///< draft_sketch_.codes' allocation
   std::vector<std::int32_t> draft_specials_;
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;

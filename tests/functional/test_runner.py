@@ -678,6 +678,15 @@ class FunctionalRunnerTest(unittest.TestCase):
         result = check_disk_spacing(grown, restored, report, restored_report)
         self.assertEqual(result["stored_tokens"], [2396, 5956])
         self.assertEqual(result["pre_capture_skips"], 5)
+        # A lagging writer supersedes a queued prompt end with the next one;
+        # its turn wrote nothing and still counts as skipped.
+        superseded = grown
+        for id_, total in ((102, 2680), (104, 3240)):
+            superseded = superseded.replace(
+                f"event=published tokens={total} checkpoint_id={id_} purpose=prompt_end",
+                f'event=persistence_incomplete checkpoint_id={id_} reason="superseded"')
+        result = check_disk_spacing(superseded, restored, report, restored_report)
+        self.assertEqual(result["pre_capture_skips"], 5)
         # An ordinary checkpoint within the step is still a spacing failure,
         # and a prompt end does not stand in for the learned branch point.
         with self.assertRaises(ValueError):

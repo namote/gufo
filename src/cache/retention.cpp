@@ -272,7 +272,7 @@ std::array<std::uint64_t, 4> RetentionPolicy::PressureOrder(
   std::size_t rows = 0, state = 0;
   for (const auto& c : e.checkpoint->Components())
     if (c.descriptor.kind == ComponentKind::kPrivateState)
-      state += c.descriptor.state_bytes;
+      state += PrivateStateBytes(c.descriptor, c.position.valid_rows);
     else
       rows += c.position.valid_rows * c.descriptor.row_bytes;
   const auto turnover = ledger_.Limits().ram_bytes;

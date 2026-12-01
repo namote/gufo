@@ -20,6 +20,7 @@
 /// launch is asynchronous on `stream`. Weights referenced here are device
 /// pointers in their GGUF encoding.
 #include "src/models/qwen38_flash_next/kernels/rocm/exl3_prefill_combine.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 /// Rows [previous span's end_row, end_row) use one session's device
@@ -87,12 +88,15 @@ struct DeferredResidual {
 /// with input_rotated): consumer c's slab starts at out + c * 8 * k and holds
 /// the producer's rows rotated with suh[c], M = pass_rows
 /// (Exl3FastPassRows of the row count). count == 0: no slabs.
+/// Nonzero `row_major` (one consumer): the EXL3 prefill layout instead, the
+/// rotated rows [row][k] at `out`, the slab Exl3RotateRowsGrouped writes.
 struct Exl3InputSlabs {
   const std::uint16_t* suh[gufo::hip::kExl3FastMaxGroup]{};
   std::uint16_t* out{nullptr};
   std::uint32_t count{0};
   std::uint32_t pass_rows{0};
   std::uint32_t k{0};
+  std::uint32_t row_major{0};
 };
 
 /// Host launch values, copied into kernel arguments before returning. The
@@ -121,10 +125,17 @@ void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
 /// rows indexed by position.
 inline constexpr std::uint32_t kKvPooledRatio = 4;
 
+/// Flash-Next's KVarN FP16 plane (kvarn_plane.hpp).
+using qwen38_flash_next::kKvarnCellTokens;
+using qwen38_flash_next::kKvarnPlaneTokens;
+using qwen38_flash_next::kKvarnRingTokens;
+using qwen38_flash_next::KvarnCellStart;
+using qwen38_flash_next::KvarnPlaneRow;
+
 /// A `kv_blocks` value for the K/V writers (PrepareAttention,
 /// AttentionF16Gemm, StoreKv) of a KVarN session: position p goes to row
-/// hip::KvarnFp16Row(p) of the session's FP16 sink and tail ring
-/// ([kKvarnFp16Tokens][kv row] per layer) instead of a block-table row.
+/// KvarnPlaneRow(p) of the session's FP16 sink and tail ring
+/// ([kKvarnPlaneTokens][kv row] per layer) instead of a block-table row.
 /// Readers never take it.
 inline constexpr std::uintptr_t kKvarnFp16RowTag = 1;
 inline const std::uint32_t* KvarnFp16Rows() noexcept {
@@ -132,7 +143,7 @@ inline const std::uint32_t* KvarnFp16Rows() noexcept {
 }
 
 /// Rotates the K and V rows of positions [*start_pos, *start_pos + n_tokens)
-/// in a KVarN FP16 sink/tail ring (hip::KvarnFp16Row, rows of kv_heads x 256
+/// in a KVarN FP16 sink/tail ring (KvarnPlaneRow, rows of kv_heads x 256
 /// halves) in place by the normalized 256-point Hadamard, as the KVarN
 /// store writes them (src/core/hip/detail/kvarn_device.hpp Fwht256).
 /// With `staging_first` other than kKvarnRingRows the rows are a contiguous
@@ -172,15 +183,19 @@ bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
 /// One layer's KVarN K/V as the attention kernels read it
 /// (plan/exl3/archive/F1-KVARN-DESIGN.md 4). Position j of a query at position
 /// p is
-///   * a staging row when `k_staging` is set and j >= staging_first (the rows
-///     a prompt chunk writes, and the ring rows before it);
-///   * a sink row for j < 128;
-///   * a k4v4 token-major record row for j < quant_end, or with quant_end
-///     zero for j < 128 * (1 + hip::KvarnReadGroups(p)) (decode and passes);
-///   * otherwise a tail ring row (hip::KvarnFp16Row).
+///   * a sink row for j < 128 (from staging in a chunk starting in the sink);
+///   * a k4v4 token-major record row for 128 <= j < end: with `cells` (a
+///     prompt chunk) end is p's cell start, the groups that ended before its
+///     2048-token cell (KvarnCellStart; a chunk quantizes the groups it
+///     completes before attention); otherwise quant_end, or with quant_end
+///     zero 128 * (1 + hip::KvarnReadGroups(p)), every group that ended at or
+///     before p (decode and verification rows);
+///   * otherwise a staging row when `k_staging` is set and j >= staging_first
+///     (the rows a prompt chunk writes, and the ring rows before it);
+///   * otherwise a tail ring row (KvarnPlaneRow).
 /// Rows are in the rotated frame: rotate queries in and the context out.
 struct KvarnReadView {
-  const __half* k_fp16{nullptr};  ///< [kKvarnFp16Tokens][kv_heads * 256]
+  const __half* k_fp16{nullptr};  ///< [kKvarnPlaneTokens][kv_heads * 256]
   const __half* v_fp16{nullptr};
   const __half* k_staging{nullptr};
   const __half* v_staging{nullptr};
@@ -190,6 +205,9 @@ struct KvarnReadView {
   std::uint32_t quant_end{0};
   std::uint32_t kv_heads{0};
   int bits{4};
+  /// A prompt chunk's view: a query reads records only before its cell
+  /// (KvarnCellStart), FP16 rows from there on (staging and the ring).
+  bool cells{false};
 };
 
 /// The in-pass group flush of one layer: when the pass of `n_tokens` rows at
@@ -243,10 +261,97 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
 }
 /// Commits `keep` (1..n) tokens of a deferred n-token speculative batch to
 /// `state` (stored as `format`), the arithmetic of the recurrence (bit for
-/// bit its final state for keep == n).
+/// bit its final state for keep == n). A non-null `src` (same format and
+/// size, not overlapping `state` unless equal) is the starting state
+/// instead: the result is that of copying src to state first; keep == 0
+/// then copies its bits.
 void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
                      std::uint32_t keep, std::uint32_t n, std::uint32_t k_heads,
-                     std::uint32_t v_heads, hipStream_t stream);
+                     std::uint32_t v_heads, hipStream_t stream,
+                     const void* src = nullptr);
+/// Every linear-attention layer's commit of one speculative batch
+/// (RestoreGdnLayers): RestoreGdnState's inputs per layer, and the
+/// convolution history row to copy back (conv_src to conv) when a proper
+/// prefix is kept, or null.
+struct GdnRestoreLayers {
+  static constexpr int kMax = 40;  // 36 GDN layers (FN-F: 32 always fell back)
+  void* state[kMax]{};
+  /// Optional starting state per layer (RestoreGdnState's `src`).
+  const void* src[kMax]{};
+  RollbackRows rows[kMax]{};
+  float* conv[kMax]{};
+  const float* conv_src[kMax]{};
+  int count{0};
+};
+// Passed by value as a kernel argument (at most 4 KiB).
+static_assert(sizeof(GdnRestoreLayers) <= 4096);
+/// RestoreGdnState of every layer plus its convolution history copy
+/// (conv_elems floats, where conv_src is set) in one launch, with
+/// RestoreGdnState's arithmetic (upstream #1433). False, with nothing
+/// queued, when there are too many layers; the caller then commits the
+/// layers one by one.
+bool RestoreGdnLayers(const GdnRestoreLayers& layers, GdnStateFormat format,
+                      std::uint32_t keep, std::uint32_t n,
+                      std::uint32_t k_heads, std::uint32_t v_heads,
+                      std::uint32_t conv_elems, hipStream_t stream);
+/// The convolution history copies of RestoreGdnLayers alone (conv_src to
+/// conv where conv_src is set; states and rows are ignored), one launch.
+/// False, with nothing queued, when there are too many layers.
+bool CopyGdnHistories(const GdnRestoreLayers& layers, std::uint32_t conv_elems,
+                      hipStream_t stream);
+
+/// Chained recurrent state (upstream #1459, plan/serving/FN-F-NOTES.md item
+/// 6). A decode pass leaves its update rows (keys, decays, betas and errors
+/// in the GdnRollbackRecordFloats layout) in a per-layer ring of
+/// kGdnChainSlots instead of storing the state. The state in memory then
+/// lacks the `rows` rows from ring slot `start`; the next chained pass
+/// replays them with RestoreGdnState's arithmetic before its own rows, and
+/// ApplyGdnChains stores them for every other reader. The host flushes (the
+/// pass stores the replayed state first) before a pass would take the chain
+/// past kGdnChainRows, so a pass never overwrites a slot it replays.
+inline constexpr std::uint32_t kGdnChainSlots = 24;
+inline constexpr std::uint32_t kGdnChainRows = 16;
+static_assert(kGdnChainSlots >= kGdnChainRows + 8);
+static_assert(kGdnChainSlots <= 32);  // GdnChainWords::round
+struct GdnChainWords {
+  std::uint32_t start;  ///< first ring slot of the chain
+  std::uint32_t rows;   ///< update rows the state in memory still lacks
+  std::uint32_t flush;  ///< nonzero: store the replayed state first
+  /// Bit s: an FP16 state rounds after the row in slot s (the end of a pass
+  /// or of a kept verification prefix), as storing it would have.
+  std::uint32_t round;
+};
+/// GatedDeltaNet's chain of one layer: chained only when both are set.
+struct GdnChain {
+  const GdnChainWords* words = nullptr;  ///< device, read at run time
+  float* ring = nullptr;  ///< [kGdnChainSlots][GdnRollbackRecordFloats]
+  /// Unchained speculative pass only: write the update records and still
+  /// store the end state in place (a wide verification's inner segment,
+  /// which the next segment starts from). The recurrence's arithmetic is
+  /// RestoreGdnState's, so the stored state equals the records' replay.
+  bool store = false;
+  /// With `store`: the end state goes here (same format and size as the
+  /// pass's state, not overlapping it) instead of in place; the pass's state
+  /// keeps its start (a wide verification's last segment writes the live
+  /// state from wide_state_).
+  void* store_to = nullptr;
+};
+/// Every linear-attention layer's chain (ApplyGdnChains).
+struct GdnChainLayers {
+  static constexpr int kMax = 40;
+  void* state[kMax]{};  ///< GdnStateFormat
+  const float* ring[kMax]{};
+  int count{0};
+};
+static_assert(sizeof(GdnChainLayers) <= 4096);
+/// Stores every layer's state followed by `rows` update rows from ring slot
+/// `start` (with the FP16 roundings of `round`), RestoreGdnState's
+/// arithmetic, one launch. False, with nothing queued, when there are too
+/// many layers or more rows than ring slots.
+bool ApplyGdnChains(const GdnChainLayers& layers, GdnStateFormat format,
+                    std::uint32_t start, std::uint32_t rows,
+                    std::uint32_t round, std::uint32_t k_heads,
+                    std::uint32_t v_heads, hipStream_t stream);
 
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
 enum class WeightType : std::uint32_t {
@@ -258,6 +363,19 @@ enum class WeightType : std::uint32_t {
   kQ5_K = 13,
   kBF16 = 30,
 };
+
+/// Byte ranges a decode pass reads soon (weights): PrefetchRangesKernelLaunch
+/// reads them so that their later reads hit the last-level cache (MALL).
+struct PrefetchRanges {
+  static constexpr int kMax = 4;
+  const void* data[kMax]{};
+  std::size_t bytes[kMax]{};  ///< multiples of 16
+  int count{0};
+};
+/// Reads every range of `ranges` with `blocks` blocks of 256 threads; the
+/// values are discarded. Only the cache state changes (upstream #1433).
+void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
+                                std::uint32_t blocks, hipStream_t stream);
 
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
 void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
@@ -358,6 +476,62 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
                    std::uint32_t inject_parts, const float* gamma, float* xn,
                    void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                    std::uint32_t streams, float eps, hipStream_t stream);
+/// Operands of HcMixQ8Fused: the decode combine HcCombineQ8_1 would run
+/// (res, block_out, inject, gamma, xn, xn_q8), the next mixer's Q8_0
+/// projections with its SiluScaleQ8_1 rows (lo, lo_q8 of `lo_q8_cols`), and
+/// HcMixEpilogue's outputs; a null `inject_w` writes no inject partials.
+struct HcFusedMix {
+  const void* down;  ///< Q8_0 [rank][streams * hidden]
+  const void* up;    ///< Q8_0 [streams * hidden][rank]
+  float* res;
+  const float* block_out;
+  const float* inject;
+  std::uint32_t inject_parts;
+  const float* gamma;
+  float* xn;
+  void* xn_q8;
+  float* lo;
+  void* lo_q8;
+  std::uint32_t lo_q8_cols;
+  const float* inject_w;
+  float* mixed;
+  void* mixed_q8;     ///< optional Q8_1 rows of mixed
+  float* inject_out;  ///< HcInjectParts(hidden) partials per logit
+  std::uint32_t hidden;
+  std::uint32_t streams;
+  std::uint32_t rank;
+  float eps;
+  float scale;  ///< the SiLU input scale, 1 / streams
+  /// Optional: the first `next_bytes` (a multiple of 16) of the weights the
+  /// next kernel reads, loaded into the cache by blocks left idle.
+  const void* next{nullptr};
+  std::size_t next_bytes{0};
+  /// Optional: MoeEpilogue's operands. With `moe_out`, the launch first runs
+  /// MoeEpilogueKernel (1 to 16 slots) into `moe_block_out`, which must be
+  /// `block_out`, and the combine waits for it.
+  const float* moe_out{nullptr};  ///< F32 slot rows [t][k][hidden]
+  float* moe_block_out{nullptr};
+  const float* moe_weights{nullptr};
+  const float* moe_shared{nullptr};
+  const float* moe_gate{nullptr};  ///< per token, at moe_gate_stride
+  std::uint32_t moe_gate_stride{0};
+  std::uint32_t moe_k{0};
+};
+/// Most routed slots HcMixQ8Fused's MoE epilogue sums (MoeEpilogueKernel's
+/// unrolled route).
+inline constexpr std::uint32_t kHcMixFusedMoeSlots = 16;
+/// Device bytes of HcMixQ8Fused's counters and intermediates. Allocate them
+/// zeroed once; every launch leaves its counters zero again, so captured
+/// graphs replay it. Launches sharing one state must be stream-ordered.
+std::size_t HcMixQ8FusedStateBytes();
+/// A GGUF decode batch's (1..8 tokens) HcCombineQ8_1, Q8_0 down projection,
+/// SiluScaleQ8_1, Q8_0 up projection and HcMixEpilogue (with mixed's Q8_1
+/// rows) in one launch, optionally preceded by MoeEpilogue: byte for byte
+/// their outputs (the up projection's gate rows are not stored). Only the
+/// model's 4 x 2560 streams and rank 320; false, with nothing launched,
+/// otherwise.
+bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
+                  hipStream_t stream);
 /// HcCombine writing the normalized output as F16, the width the next
 /// mixer's projection and epilogue consume on the F16 mixer input route.
 /// A non-null `xn_q8` also receives the norm quantized into the tiled Q8
@@ -472,6 +646,26 @@ std::size_t DraftHeadQ4KChunkFloats(std::uint32_t cols);
 void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
                        std::uint32_t rows, void* q4k, float* scratch_a,
                        float* scratch_b, hipStream_t stream);
+/// GGML Q4_K bytes of `rows` Q8_0 rows (cols % 256 == 0): each superblock's
+/// dequantized values through the same quantize_row_q4_K_ref arithmetic
+/// (draft_head_q4k.hpp). The Q4_K draft head prefix of a Q8_0 head (upstream
+/// #1459). Throws std::runtime_error on a launch failure.
+void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream);
+/// Two-bit codes of 32 draft-head weights (upstream #1459): weight
+/// 16 h + 4 s + b is bits 8 b + 2 s of words[h], so (word >> 2 s) &
+/// 0x03030303 holds the codes of four consecutive weights in the byte order
+/// of their Q8_1 inputs. Code c stands for (c - 1.5) times the group's scale.
+struct DraftSketchGroup {
+  std::uint32_t words[2];
+};
+/// A two-bit sketch of Q4_K rows (cols % 256 == 0, at most 256 groups of
+/// 32): per group one DraftSketchGroup and one byte e, the group's scale
+/// being row_scales[row] * 2^(-e / 16). Throws std::runtime_error on a
+/// launch failure.
+void SketchQ4K(const void* q4k, DraftSketchGroup* codes, std::uint8_t* scales,
+               float* row_scales, std::size_t rows, std::uint32_t cols,
+               hipStream_t stream);
 /// F16 values (count % 32 == 0) to ggml Q8_0 blocks: d = amax / 127 as
 /// F16, codes round(x * (1 / d)), each step IEEE-rounded like the host's.
 void QuantizeHalfQ8_0(const void* half, void* q8, std::size_t count,
@@ -580,7 +774,8 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// projection's F32 output over the same rows) turns it into
 /// silu(gate) * result.
 /// `tile_rows` is the token rows per tile the map was built with: 16 or 48,
-/// or 64 for Q5_1/Q8_0.
+/// or 128 for the prefill down projection (Q5_1/Q8_0, F16 output and no
+/// `swiglu_gate`). Every tile height gives each row the same bits.
 /// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
 /// and tile widths return false.
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
@@ -592,7 +787,8 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
 
 /// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. Uses the same
 /// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two
-/// projections share one launch and never materialize the gate output.
+/// projections share one launch and never materialize the gate output;
+/// every row equals the separate gate and up launches bit for bit.
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* pad_bounds,
@@ -651,6 +847,19 @@ struct GdnCheckpoint {
   std::uint32_t tokens = 0;
 };
 
+/// The alpha/beta projection GatedDeltaNet runs itself:
+/// out [t][2 * v_heads] = SmallGemm(w [2 * v_heads][k], x [t][k]); `out` is
+/// the call's `alpha_beta`.
+struct GdnAlphaBeta {
+  const void* w = nullptr;
+  WeightType type = WeightType::kF32;
+  const float* x = nullptr;
+  std::uint32_t k = 0;
+  float* out = nullptr;
+};
+/// Bytes of the zeroed device state GatedDeltaNet's fused decode launch takes.
+std::size_t GdnFusedStateBytes();
+
 /// Gated DeltaNet over a chunk of tokens for one layer. Runs the causal
 /// conv (with rolling `conv_state`, [kernel-1][channels]) and the recurrence
 /// on `state` ([v_heads][d][d]) sequentially over tokens, parallel over heads
@@ -665,7 +874,11 @@ struct GdnCheckpoint {
 /// instead, and the live recurrent state keeps its value before the batch
 /// until RestoreGdnState commits the kept prefix.
 /// Scratch: `conv_scratch` ((n_tokens + kernel) * channels), `qn`/`kn`
-/// (n_tokens * k_heads * d), `raw` (n_tokens * v_heads * d).
+/// (n_tokens * k_heads * d), `raw` (n_tokens * v_heads * d). The `row_split`
+/// route for 128-wide heads without snapshots (prefill) runs norms, gates,
+/// recurrence and epilogue as one launch (with `stable_conv` and F32 rows,
+/// the convolution too) and leaves `qn`, `kn` and `raw` untouched; it waits
+/// for `z_ready` before that launch.
 /// `state` and `checkpoint.state` are stored as `state_format`.
 /// `qkv` rows are `qkv_stride` floats apart and `z` rows `z_stride`, so a
 /// stacked [qkv|z] projection feeds both without unpacking. A non-null
@@ -680,6 +893,21 @@ struct GdnCheckpoint {
 /// speculative snapshots. A non-null `out_slabs` with one consumer (F32
 /// `out` rows, d == 128, k == v_heads * d) also receives the rows rotated
 /// for the EXL3 output projection; its count is zeroed when it does not.
+/// A non-null `fused_state` (GdnFusedStateBytes of zeroed device memory,
+/// zero again after) runs a decode pass of one to eight rows with F32 rows
+/// (no `out_q8`/`out_half`, slabs, checkpoint or `stable_conv`) in one
+/// launch with the same values. A non-null `projection.w` computes
+/// `alpha_beta` first (F32/F16/BF16 weights; `projection.out` must be
+/// `alpha_beta`): inside that launch when it runs, else as SmallGemm. A
+/// non-null `fused_route` reports whether the fused launch ran.
+/// A `chain` with both pointers set chains the state (GdnChainWords): the
+/// pass replays the chain, stores the state only on a flush, writes its
+/// update rows to the ring (not to `state_snapshots`, which must be empty)
+/// and leaves the state otherwise as it was. Only decode passes of one to
+/// eight rows without checkpoint, prefill route or wider convolution take
+/// it; for any other pass the call returns false before launching anything.
+/// A `chain` with only `store` set keeps a speculative pass's records and
+/// also stores its end state (GdnChain::store).
 bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t z_stride, const float* alpha_beta,
                    const float* conv_w, const float* a, const float* dt,
@@ -694,7 +922,9 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
                    hipEvent_t z_ready = nullptr, bool stable_conv = false,
                    Exl3InputSlabs* out_slabs = nullptr,
-                   GdnStateFormat state_format = GdnStateFormat::kFp32);
+                   GdnStateFormat state_format = GdnStateFormat::kFp32,
+                   void* fused_state = nullptr, GdnAlphaBeta projection = {},
+                   bool* fused_route = nullptr, GdnChain chain = {});
 
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.
@@ -801,6 +1031,47 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
                        const YarnRope& yarn = {},
                        const std::uint32_t* kv_blocks = nullptr);
 
+/// Bytes of the zeroed device state IndexerDecodeFused takes.
+std::size_t IndexerFusedStateBytes();
+
+struct IndexerFusedArgs {
+  const void* wk;  ///< key projection [dim][k]
+  const void* wq;  ///< query projection [heads * dim][k], same type
+  WeightType type;
+  const float* x;  ///< [n_tokens][k]
+  std::uint32_t k;
+  float* ik;    ///< raw keys [n_tokens][dim]
+  float* iq;    ///< normalized, rotated queries [n_tokens][heads][dim]
+  float* ring;  ///< raw key ring [capacity][dim]
+  const float* q_gamma;
+  const float* k_gamma;
+  __half* blocks;  ///< pooled block keys (PooledRow through kv_blocks)
+  const std::uint32_t* first_block;
+  const std::uint32_t* start_pos;
+  std::uint32_t n_tokens, heads, dim, ratio, rotary_dim;
+  float theta, eps;
+  std::uint32_t capacity;     ///< ring rows, a power of two
+  std::uint32_t pool_blocks;  ///< PoolIndexerBlocks' grid_blocks
+  const qwen::vision::DeviceRope* rope;
+  YarnRope yarn;
+  const std::uint32_t* kv_blocks;  ///< PoolIndexerBlocks' kv_blocks
+  void* state;  ///< IndexerFusedStateBytes() of zeroed device memory
+  /// False: ik and iq already hold the raw projections (wk, wq, type, x and
+  /// k are unused) and the launch runs only the store, norm/RoPE and pool.
+  bool project{true};
+};
+
+/// One launch for a sparse decode pass's indexer (upstream #1459): the key
+/// and query projections (SmallGemm's whole-pass rows), StoreRows of the
+/// keys, RmsNormRows and Rope of the queries and PoolIndexerBlocks, with the
+/// same values; with project false, the same launch without the
+/// projections (EXL3 models, whose index_qk_proj runs before it). Each
+/// stream that launches it needs its own state. Returns false without
+/// launching for a shape it does not cover. Blocks of a range wait on the
+/// previous range's counter and assume in-order block dispatch, as
+/// RouterFused does.
+bool IndexerDecodeFused(const IndexerFusedArgs& args, hipStream_t stream);
+
 /// Per query t (position *start_pos + first_token + t): scores every
 /// complete block below its own tail, keeps the `budget` highest, and
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
@@ -898,6 +1169,15 @@ void RouterTopKTiles(const float* logits, std::uint32_t stride,
                      Exl3RouteTile* tiles, std::uint32_t* tile_count,
                      std::uint32_t* arrivals, std::uint32_t tile_rows,
                      hipStream_t stream);
+/// Bytes of the zeroed device state RouterFused takes.
+std::size_t RouterFusedStateBytes();
+/// SmallGemm of the router rows (logits [t][m], rows `m` apart) and RouterTopK
+/// over their first `n_experts` columns in one launch, with the same values.
+/// Returns false without launching for a shape it does not cover.
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::int32_t* ids, float* weights, std::uint32_t n_tokens,
+                 std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream);
 
 /// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
 ///           + sigmoid(gate[t * gate_stride]) * shared[t][i].

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -14,9 +15,21 @@
 #include "src/cache/slot.hpp"
 #include "src/core/hip/kv_block_pool.hpp"
 #include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen38_flash_next/runtime/executor.hpp"
 #include "tests/models/qwen38_flash_next/mtp_replay.hpp"
 
 namespace qfn = gufo::models::qwen38_flash_next;
+
+namespace gufo::models::qwen38_flash_next::rocm {
+// The pending decode chain (GdnChainWords) of a session.
+struct ExecutorTestAccess {
+  static std::uint32_t ChainRows(const qwen38_flash_next::Session& session) {
+    const std::lock_guard lock(session.session_->gdn_chain_mutex_);
+    return session.session_->chain_rows_;
+  }
+};
+}  // namespace gufo::models::qwen38_flash_next::rocm
 namespace cache = gufo::cache;
 namespace sampling = gufo::sampling;
 void FailNextResetSubmission();
@@ -60,9 +73,10 @@ Checkpoint Capture(qfn::ContinuationAdapter& adapter, cache::Slot& slot,
   constexpr std::size_t piece = (1 << 20) + 13;
   for (const auto& component : adapter.Components()) {
     const auto rows = result.positions[component.id.value - 1].valid_rows;
-    auto& bytes = result.bytes.emplace_back(component.row_bytes
-                                                ? rows * component.row_bytes
-                                                : component.state_bytes);
+    const bool row_kind = component.kind == cache::ComponentKind::kAppendRows;
+    auto& bytes = result.bytes.emplace_back(
+        row_kind ? rows * component.row_bytes
+                 : cache::PrivateStateBytes(component, rows));
     void* mapped{};
     if (registered && !bytes.empty())
       Require(hipHostMalloc(&mapped, bytes.size(), hipHostMallocDefault) ==
@@ -73,7 +87,7 @@ Checkpoint Capture(qfn::ContinuationAdapter& adapter, cache::Slot& slot,
     const auto buffer =
         mapped ? std::span(static_cast<std::byte*>(mapped), bytes.size())
                : std::span(bytes);
-    if (component.row_bytes) {
+    if (row_kind) {
       for (cache::Rows first = 0; first < rows;) {
         const auto end = std::min(rows, first + 97);
         auto stream = streams.TryAcquire();
@@ -131,7 +145,7 @@ void Load(qfn::ContinuationAdapter& adapter, cache::Slot& slot,
     const auto bytes = native_rows && !(*native_rows)[i].Bytes().empty()
                            ? (*native_rows)[i].Bytes()
                            : std::span<const std::byte>(checkpoint.bytes[i]);
-    if (component.row_bytes) {
+    if (component.kind == cache::ComponentKind::kAppendRows) {
       const auto rows = checkpoint.positions[i].valid_rows;
       for (cache::Rows end = rows; end;) {
         const auto first = end > 97 ? end - 97 : 0;
@@ -180,7 +194,7 @@ struct Guard final : cache::MutationGuard {
         first >= borrowed->positions[id.value - 1].valid_rows)
       return;
     const auto& component = adapter->Components()[id.value - 1];
-    if (!component.row_bytes)
+    if (component.kind != cache::ComponentKind::kAppendRows)
       return;
     const auto rows = borrowed->positions[id.value - 1].valid_rows;
     auto& bytes = preserved[id.value - 1];
@@ -327,6 +341,48 @@ void CheckSlotReuse(const std::shared_ptr<qfn::Model>& model, bool mtp) {
           "explicit reset retained rollback scratch");
   std::cout << (mtp ? "MTP" : "AR")
             << ",slot_reuse,sampled/greedy/cancellation/reset,PASS\n";
+}
+/// Captures and restores around a pending decode chain (GdnChainWords,
+/// plan/serving/FN-F-NOTES.md item 6): the source has chained rows its
+/// states in memory lack (captures must store them first) and the
+/// destination has its own chain from an earlier request (the restore must
+/// drop it). The restored slot must continue exactly as the source.
+void CheckChainedCapture(const std::shared_ptr<qfn::Model>& model, bool mtp) {
+  gufo::hip::TransferPool streams(2);
+  qfn::ContinuationAdapter adapter(
+      model,
+      mtp ? gufo::core::SessionMode::kSpeculative
+          : gufo::core::SessionMode::kAutoregressive,
+      4096, {'c', 'h', 'a', 'i', 'n'});
+  Guard source_guard, destination_guard;
+  auto source = adapter.CreateSlot(source_guard);
+  auto destination = adapter.CreateSlot(destination_guard);
+  source_guard.adapter = destination_guard.adapter = &adapter;
+  source_guard.streams = destination_guard.streams = &streams;
+  source_guard.slot = source.get();
+  destination_guard.slot = destination.get();
+  auto& a = adapter.GetSession(*source);
+  auto& b = adapter.GetSession(*destination);
+  std::string error;
+  Require(a.Sync(model->Tokenize("Continue: red, blue, red, blue,"), &error) &&
+              b.Sync(model->Tokenize("Write a haiku about rain."), &error),
+          error);
+  (void)Decode(a, 5);
+  (void)Decode(b, 3);
+  using Access = qfn::rocm::ExecutorTestAccess;
+  Require(Access::ChainRows(a) != 0 && Access::ChainRows(b) != 0,
+          "decode left no chain to capture around");
+  const auto checkpoint = Capture(adapter, *source, streams);
+  Load(adapter, *destination, checkpoint, streams);
+  Require(adapter.Validate(*destination, checkpoint.positions),
+          "chained restore rejected");
+  SameLogits(a, b);
+  Require(Capture(adapter, *destination, streams).bytes == checkpoint.bytes,
+          "chained restore differs from its capture");
+  Require(Decode(a, 12) == Decode(b, 12),
+          "restore around a decode chain changed continuation tokens");
+  SameLogits(a, b);
+  std::cout << (mtp ? "MTP" : "AR") << ",chained_capture,PASS\n";
 }
 void CheckInPass(const std::shared_ptr<qfn::Model>& model, bool mtp,
                  std::span<const std::int32_t> prompt) {
@@ -476,7 +532,7 @@ void CheckTransferAndGuardLifetime(const std::shared_ptr<qfn::Model>& model,
     std::vector<std::vector<std::byte>> expected;
     for (const auto& component : adapter.Components()) {
       const auto rows = positions[component.id.value - 1].valid_rows;
-      if (!component.row_bytes || !rows)
+      if (component.kind != cache::ComponentKind::kAppendRows || !rows)
         continue;
       auto& oracle = expected.emplace_back(rows * component.row_bytes);
       auto transfer = streams.TryAcquire();
@@ -500,7 +556,7 @@ void CheckTransferAndGuardLifetime(const std::shared_ptr<qfn::Model>& model,
       std::size_t next = 0;
       for (const auto& component : adapter.Components()) {
         const auto rows = positions[component.id.value - 1].valid_rows;
-        if (component.row_bytes && rows)
+        if (component.kind == cache::ComponentKind::kAppendRows && rows)
           pins[component.id.value - 1] = borrowed[next++]->Pin();
       }
       Guard destination_guard;
@@ -613,8 +669,10 @@ void Check(const std::shared_ptr<qfn::Model>& model, bool mtp,
   auto& a = adapter.GetSession(*source);
   auto& b = adapter.GetSession(*destination);
   std::string error;
-  const auto capacity = model->PrefillCapacity();
-  const auto through = model->PrefillThroughCapacity();
+  // Plans assume the widest passes, which stay below this 16,384 context.
+  const auto capacity = model->PlannedChunk();
+  const auto through = model->PlannedThrough();
+  Require(through < 16384, "widest pass reaches the test context");
   Require(adapter.PlanPrefill(*source, 0, through) ==
               std::vector<cache::Rows>{through},
           "prefill plan split a supported tail");
@@ -779,7 +837,7 @@ void Check(const std::shared_ptr<qfn::Model>& model, bool mtp,
   a.Reset();
   Require(!source_guard.release_failed, "reset preservation failed");
   for (std::size_t i = 0; i < adapter.Components().size(); ++i)
-    if (adapter.Components()[i].row_bytes &&
+    if (adapter.Components()[i].kind == cache::ComponentKind::kAppendRows &&
         reset_checkpoint.positions[i].valid_rows)
       Require(source_guard.detached[i],
               "reset failed to preserve borrowed component");
@@ -1042,6 +1100,133 @@ void CheckSharedKvarn(const std::shared_ptr<qfn::Model>& model, bool mtp,
   Require(pool->free_blocks() == pool->blocks(), "shared reset leaked blocks");
 }
 
+// A prompt's output must not depend on how its prefill is split into passes:
+// a cache boundary's split (2032 + 8 rows), a step bounded by a decoder beside
+// it (512-row steps), one pass, peers' passes between its own, or a capture
+// reading the slot at the boundary. KVarN prompt rows read the records of the
+// groups that ended before them (KvarnSource) whatever pass they run in; the
+// server's step budget follows its peers, so without that the multi-ar C4
+// check differed from its lone reference (FN-G). Splits fall on selection
+// blocks (prefill_alignment); a pass starting off one, after an unaligned
+// reused frontier, groups its first sparse queries differently, for FP16 KV
+// as well.
+void CheckInterleavedSplit(const std::shared_ptr<qfn::Model>& model,
+                           std::span<const std::int32_t> prompt,
+                           std::uint32_t length, std::uint32_t boundary) {
+  const auto mode = gufo::core::SessionMode::kAutoregressive;
+  constexpr std::uint32_t context = 4096;
+  const auto geometry = model->KvGeometry(mode, context);
+  auto pool = std::make_shared<gufo::hip::KvBlockPool>(
+      std::vector<gufo::hip::KvBlockPlane>(geometry.planes().begin(),
+                                           geometry.planes().end()),
+      geometry.blocks() * 8);
+  qfn::ContinuationAdapter adapter(model, mode, context, {'s', 'p', 'l'}, pool);
+  gufo::hip::TransferPool streams(2);
+  std::array<Guard, 8> guards;
+  std::array<std::unique_ptr<cache::Slot>, 8> slots;
+  for (std::size_t i = 0; i < slots.size(); ++i)
+    slots[i] = adapter.CreateSlot(guards[i]);
+  std::string error;
+  const auto first = prompt.first(boundary);
+  const auto whole = prompt.first(length);
+  auto& captured = adapter.GetSession(*slots[0]);
+  auto& a = adapter.GetSession(*slots[1]);
+  auto& b = adapter.GetSession(*slots[2]);
+  auto& lone = adapter.GetSession(*slots[3]);
+  auto& bulk = adapter.GetSession(*slots[4]);
+  // A first step bounded to the scheduler's active-decode budget (512 rows,
+  // a decoder beside it), and a prompt prefilled entirely in such steps.
+  auto& bounded = adapter.GetSession(*slots[5]);
+  auto& chunked = adapter.GetSession(*slots[6]);
+  // Reference: lone split with a capture at the boundary (multi-ar C1).
+  Require(captured.Sync(first, &error), error);
+  const auto at_boundary = Capture(adapter, *slots[0], streams);
+  Require(captured.Sync(whole, &error), error);
+  (void)Capture(adapter, *slots[0], streams);
+  // Two cold peers, passes interleaved (C4 with a disk).
+  Require(a.Sync(first, &error) && b.Sync(first, &error) &&
+              a.Sync(whole, &error) && b.Sync(whole, &error),
+          error);
+  // Lone split without a capture, and one unsplit pass (C4 without a disk).
+  Require(lone.Sync(first, &error) && lone.Sync(whole, &error), error);
+  Require(bulk.Sync(whole, &error), error);
+  Require(bounded.Sync(prompt.first(512), &error) &&
+              bounded.Sync(first, &error) && bounded.Sync(whole, &error),
+          error);
+  for (std::uint32_t end = 512; end < boundary; end += 512)
+    Require(chunked.Sync(prompt.first(end), &error), error);
+  Require(chunked.Sync(first, &error) && chunked.Sync(whole, &error), error);
+  // The boundary checkpoint restored into a cold slot: its KVarN tail holds
+  // the sink and the boundary cell's rows only, it captures again to the
+  // same bytes, and the continued prompt matches the lone split.
+  std::string tail_failures;
+  for (std::size_t i = 0; i < adapter.Components().size(); ++i) {
+    const auto& d = adapter.Components()[i];
+    if (d.kind != cache::ComponentKind::kPrivateState || !d.rows_per_chunk)
+      continue;
+    const auto expected =
+        d.state_bytes + boundary % d.rows_per_chunk * d.row_bytes;
+    if (at_boundary.bytes[i].size() != expected)
+      tail_failures += " tail_bytes";
+  }
+  Load(adapter, *slots[7], at_boundary, streams);
+  Require(adapter.Validate(*slots[7], at_boundary.positions),
+          "restored boundary checkpoint is invalid");
+  if (Capture(adapter, *slots[7], streams).bytes != at_boundary.bytes)
+    tail_failures += " recapture";
+  auto& restored = adapter.GetSession(*slots[7]);
+  Require(restored.Sync(whole, &error), error);
+  const auto same = [](const qfn::Session& x, const qfn::Session& y) {
+    return x.Logits().size() == y.Logits().size() &&
+           std::memcmp(x.Logits().data(), y.Logits().data(),
+                       x.Logits().size_bytes()) == 0;
+  };
+  const std::array<const char*, 8> names{"captured", "peer_a",  "peer_b",
+                                         "lone",     "bulk",    "bounded",
+                                         "chunked",  "restored"};
+  const std::array<qfn::Session*, 8> sessions{
+      &captured, &a, &b, &lone, &bulk, &bounded, &chunked, &restored};
+  std::string failures = tail_failures;
+  for (std::size_t i = 1; i < sessions.size(); ++i)
+    if (!same(*sessions[i], captured))
+      failures += std::string(" prefill_logits:") + names[i];
+  // One batched greedy decode (the server's sessions: four) of three split
+  // slots and the unsplit one: every split must decode the unsplit prompt's
+  // tokens. (Batch = lone is checked elsewhere.)
+  constexpr std::size_t kSteps = 32;
+  constexpr std::array<std::size_t, 4> decoded{7, 1, 2, 4};  // 4: unsplit
+  std::array<std::vector<std::int32_t>, 4> batched;
+  std::vector<sampling::SamplerState> samplers;
+  samplers.reserve(decoded.size());
+  for (const auto index : decoded) {
+    const auto history = sessions[index]->Tokens();
+    samplers.emplace_back(
+        sampling::SamplingConfig{.temperature = 0.0F},
+        std::vector<sampling::TokenId>(history.begin(), history.end()));
+  }
+  for (std::size_t step = 0; step < kSteps; ++step) {
+    std::array<qfn::Session::DecodeResult, 4> results;
+    std::array<qfn::Session::BatchOutcome, 4> outcomes;
+    std::vector<qfn::Session::DecodeRequest> requests;
+    for (std::size_t i = 0; i < decoded.size(); ++i)
+      requests.push_back({sessions[decoded[i]], 1, &samplers[i], &results[i],
+                          false, &outcomes[i]});
+    Require(qfn::Session::DecodeBatch(requests, &error), error);
+    for (std::size_t i = 0; i < decoded.size(); ++i)
+      batched[i].insert(batched[i].end(), results[i].tokens.begin(),
+                        results[i].tokens.end());
+  }
+  for (std::size_t i = 0; i + 1 < decoded.size(); ++i)
+    if (batched[i] != batched.back())
+      failures += std::string(" batched_decode:") + names[decoded[i]];
+  for (auto& slot : slots)
+    Require(adapter.Invalidate(*slot), "split fixture reset failed");
+  std::cout << "AR,interleaved_split," << length << ',' << boundary << ','
+            << (failures.empty() ? "PASS" : "FAIL" + failures) << std::endl;
+  Require(failures.empty(),
+          "prefill output depends on its pass split:" + failures);
+}
+
 void CheckSharedReferences(const std::shared_ptr<qfn::Model>& model, bool mtp,
                            std::span<const std::int32_t> prompt,
                            bool reservation_only = false) {
@@ -1082,7 +1267,7 @@ void CheckSharedReferences(const std::shared_ptr<qfn::Model>& model, bool mtp,
     std::vector<std::vector<Piece>> pieces(adapter.Components().size());
     std::size_t retained = 0;
     for (const auto& d : adapter.Components()) {
-      if (!d.row_bytes)
+      if (d.kind != cache::ComponentKind::kAppendRows)
         continue;
       const auto end = saved.positions[d.id.value - 1].valid_rows;
       for (cache::Rows first = 0; first < end; first += d.rows_per_chunk) {
@@ -1103,7 +1288,7 @@ void CheckSharedReferences(const std::shared_ptr<qfn::Model>& model, bool mtp,
       adapter.BeginRestore(slot, saved.positions);
       for (std::size_t i = adapter.Components().size(); i-- > 0;) {
         const auto& d = adapter.Components()[i];
-        if (!d.row_bytes) {
+        if (d.kind == cache::ComponentKind::kPrivateState) {
           auto stream = streams.TryAcquire();
           Wait(adapter.LoadPrivate(slot, d.id, saved.bytes[i], *stream));
           continue;
@@ -1234,18 +1419,52 @@ int main(int argc, char** argv) {
       argc == 6 && std::string_view(argv[5]) == "--policy-only";
   const bool reuse_only =
       argc == 6 && std::string_view(argv[5]) == "--reuse-only";
+  // The production KV storage: KVarN k4v4 slots of a shared pool, narrow
+  // passes as on a server of several sessions.
+  const bool split_fp16 =
+      argc == 6 && std::string_view(argv[5]) == "--interleaved-split-fp16-only";
+  const bool split_only =
+      split_fp16 ||
+      (argc == 6 && std::string_view(argv[5]) == "--interleaved-split-only");
   if ((argc != 5 && !guard_only && !image_only && !in_pass_only &&
-       !policy_only && !reuse_only && !shared_kvarn_only) ||
+       !policy_only && !reuse_only && !shared_kvarn_only && !split_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: continuation_adapter_test --model FIRST.gguf "
                  "--mtp-model MTP.gguf "
                  "[--guard-only|--image-only|--in-pass-only|--policy-only|"
-                 "--reuse-only|--shared-kvarn-only]\n";
+                 "--reuse-only|--shared-kvarn-only|"
+                 "--interleaved-split-only|--interleaved-split-fp16-only]\n";
     return 77;
   }
   try {
     std::string error;
+    if (split_only) {
+      auto model = qfn::Model::Load(argv[2],
+                                    {.max_context = 4096,
+                                     .decode_concurrency = 4,
+                                     .kvarn = !split_fp16,
+                                     .kvarn_bits = 4,
+                                     .wide_pass_rows = qfn::kLoneWidePassRows,
+                                     .plan_wide_passes = false},
+                                    &error);
+      Require(bool(model), error);
+      // The multi-ar shape (a 2032-token stable prefix and eight rows of
+      // assistant framing), a group-aligned split, a split inside a 16-query
+      // tile, and a prompt past the sparse-attention budget.
+      const auto pattern = model->Tokenize(
+          "Virtual memory maps pages to physical storage, and a scheduler "
+          "decides which request runs next on the shared device. ");
+      Require(!pattern.empty(), "empty prompt pattern");
+      std::vector<std::int32_t> prompt(3100);
+      for (std::size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = pattern[i % pattern.size()];
+      CheckInterleavedSplit(model, prompt, 2040, 2032);
+      CheckInterleavedSplit(model, prompt, 2040, 1920);
+      CheckInterleavedSplit(model, prompt, 2040, 2036);
+      CheckInterleavedSplit(model, prompt, 3100, 2996);
+      return 0;
+    }
     auto model = qfn::Model::Load(
         argv[2],
         {.max_context = 16384,
@@ -1262,6 +1481,8 @@ int main(int argc, char** argv) {
     if (reuse_only) {
       CheckSlotReuse(model, false);
       CheckSlotReuse(model, true);
+      CheckChainedCapture(model, false);
+      CheckChainedCapture(model, true);
       return 0;
     }
     const auto pattern = model->Tokenize(
@@ -1311,6 +1532,8 @@ int main(int argc, char** argv) {
       CheckLearnedDraftPolicy(model);
       CheckSlotReuse(model, false);
       CheckSlotReuse(model, true);
+      CheckChainedCapture(model, false);
+      CheckChainedCapture(model, true);
     }
     CheckImages(model, false);
     CheckImages(model, true);

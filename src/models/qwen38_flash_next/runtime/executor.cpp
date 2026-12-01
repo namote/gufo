@@ -424,9 +424,6 @@ namespace {
 constexpr std::size_t kArenaRowBytes = std::size_t{1} << 20;
 /// Alignment of the wide set's buffers inside the arena (hipMalloc's).
 constexpr std::size_t kArenaAlignment = 256;
-/// Device memory a wide pass needs beyond its scratch set: its own K/V,
-/// indexer and checkpoint pages.
-constexpr std::size_t kWidePassSpare = std::size_t{1} << 30;
 /// Host memory left to the OS, the RAM cache and other processes after the
 /// wide set is mapped (kHostSnapshotHeadroomBytes in serve).
 constexpr std::uint64_t kWidePassHostFloor = std::uint64_t{4} << 30;
@@ -848,7 +845,17 @@ void Executor::ProjectResidual(float* res, const Session& session,
     }
 }
 
+void Session::DropGdnChain() const noexcept {
+  const std::lock_guard lock(gdn_chain_mutex_);
+  chain_rows_ = 0;
+  chain_round_ = 0;
+  chain_spec_ = false;
+  chain_broken_ = false;
+}
+
 void Session::Reset(bool reuse_mtp) {
+  // Every state is zeroed below: the chain's rows no longer apply.
+  DropGdnChain();
   if (kv_pool_) {
     const auto result = hipStreamSynchronize(owner_->stream());
     if (result != hipSuccess)
@@ -924,12 +931,17 @@ Executor::~Executor() {
   if (counts_ready_ != nullptr) {
     (void)hipEventDestroy(counts_ready_);
   }
-  for (hipEvent_t event : {side_start_, side_done_}) {
+  for (hipEvent_t event : {side_start_, side_done_, weight_prefetch_fork_,
+                           weight_prefetch_done_}) {
     if (event != nullptr)
       (void)hipEventDestroy(event);
   }
   if (side_stream_ != nullptr)
     (void)hipStreamDestroy(side_stream_);
+  if (weight_prefetch_stream_ != nullptr)
+    (void)hipStreamDestroy(weight_prefetch_stream_);
+  if (chain_stream_ != nullptr)
+    (void)hipStreamDestroy(chain_stream_);
   if (stream_ != nullptr) {
     qfn_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
@@ -959,7 +971,18 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Wide prompt passes run on a second set of the row buffers, reserved as
   // address space now and mapped only while AcquireWidePasses() holds them
   // (upstream #1265). Without virtual memory every pass is narrow.
-  if (options.wide_batch > e->options_.max_batch) {
+  // GGUF experts outside the WMMA route take the MMQ routed GEMMs, whose
+  // stack pool only grows: a wide pass would keep a larger block for the
+  // process's life. Such models stay narrow.
+  const bool mmq_experts = std::any_of(
+      model.layers().begin(), model.layers().end(), [&](const auto& layer) {
+        return !layer.ffn_gate_exps.empty() &&
+               layer.ffn_gate_exps.exl3 == nullptr &&
+               !e->WmmaExperts(layer, options.wide_batch);
+      });
+  if (options.wide_batch > e->options_.max_batch && mmq_experts) {
+    e->wide_unavailable_ = "mmq_routed_experts";
+  } else if (options.wide_batch > e->options_.max_batch) {
     int device = 0;
     std::string reason;
     if (hipGetDevice(&device) != hipSuccess) {
@@ -1008,7 +1031,17 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
-             "side stream join event", error_msg)) {
+             "side stream join event", error_msg) ||
+      !Check(hipStreamCreate(&e->weight_prefetch_stream_),
+             "weight prefetch stream", error_msg) ||
+      !Check(hipStreamCreateWithFlags(&e->chain_stream_, hipStreamNonBlocking),
+             "recurrent chain stream", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->weight_prefetch_fork_,
+                                     hipEventDisableTiming),
+             "weight prefetch fork event", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->weight_prefetch_done_,
+                                     hipEventDisableTiming),
+             "weight prefetch join event", error_msg)) {
     return nullptr;
   }
   if (hipblasCreate(&e->blas_) != HIPBLAS_STATUS_SUCCESS ||
@@ -1169,6 +1202,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
       error_msg);
   s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
+  e->router_fused_state_ =
+      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
+  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
+  e->indexer_fused_state_ =
+      Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
+  e->indexer_side_fused_state_ =
+      Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
+  e->hc_fused_state_ =
+      Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
   if (c.ple_layer >= 0) {
     s.ple_history_scratch =
         f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
@@ -1256,7 +1298,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (model.has_mtp()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     s.mtp_token = Alloc<std::int32_t>(a, 1, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, 1, error_msg);
+    s.draft_head_ids =
+        Alloc<std::int32_t>(a, Scratch::kDraftHeadRows, error_msg);
+    s.draft_sketch_counters = Alloc<std::uint32_t>(a, 2, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
@@ -1326,6 +1370,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->wide_extras_ = {};
     }
   }
+  if (!e->CalibrateDecodeOverlap(error_msg))
+    return nullptr;
+  // The weight prefetch adds cross-stream dependencies of the same kind as
+  // the shared-expert overlap; where those cost more than the overlap saves
+  // (upstream #1107), the prefetch would too. EXL3 (nothing measured) stays
+  // off until a GPU A/B on c03 qualifies it.
+  e->decode_prefetch_ = e->decode_overlap_;
   return e;
 }
 
@@ -1462,8 +1513,9 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
     s.ple_conv = s.xn;
   }
   if (options_.kvarn) {
+    // A prompt chunk stages the FP16 rows of its first cell before it too.
     const std::size_t staging =
-        hip::KvarnStagingRows(T) * std::size_t{c.AttentionKvDim()};
+        (std::size_t{T} + kKvarnCellTokens) * std::size_t{c.AttentionKvDim()};
     extras.kvarn_k = static_cast<__half*>(bytes(staging * sizeof(__half)));
     extras.kvarn_v = static_cast<__half*>(bytes(staging * sizeof(__half)));
   }
@@ -1642,6 +1694,15 @@ std::unique_ptr<Session> Executor::CreateSession(
   }
   s->kv_pool_ = std::move(pool);
   const auto& kv = s->kv_pool_ ? s->kv_pool_->geometry() : logical;
+  // The attention kernels keep a layer's token row (KvRow) and a KVarN
+  // record row (KvarnSource: plane row << 7 in 30 bits) in 32 bits.
+  if (std::uint64_t{kv.blocks()} * hip::kKvBlockTokens >
+          (std::uint64_t{1} << 32) ||
+      std::uint64_t{kv.blocks()} * hip::kKvarnGroupsPerBlock >=
+          (std::uint64_t{1} << 23)) {
+    AssignError(error_msg, "Flash-Next KV pool has too many blocks");
+    return nullptr;
+  }
   auto* kv_rows = s->kv_pool_ ? static_cast<std::byte*>(s->kv_pool_->data())
                               : Alloc<std::byte>(a, kv.bytes(), error_msg,
                                                  &s->allocated_bytes_);
@@ -1670,10 +1731,16 @@ std::unique_ptr<Session> Executor::CreateSession(
     return kv_rows + kv.plane_offset(plane) + slot * kv.layer_pitch(plane);
   };
   s->kv_table_ = kv_table;
+  // Kernels read the block table only when it is not the identity: without a
+  // pool the rows are contiguous, and a null table makes every K/V, record
+  // and pooled-key lookup the position itself (KvRow, KvarnRecordOffset,
+  // PooledRow), with no table load in the attention loops (FN-F: the WMMA
+  // prefill tile and the decode key rows paid for these reads at depth).
+  const std::uint32_t* const kernel_table = s->kv_pool_ ? kv_table : nullptr;
   const std::uint32_t attention_layers =
       c.num_layers / c.full_attention_interval;
   const std::size_t fp16_layer =
-      std::size_t{hip::kKvarnFp16Tokens} * c.AttentionKvDim();
+      std::size_t{kKvarnPlaneTokens} * c.AttentionKvDim();
   s->state_format_ = options_.recurrent_state;
   if (options_.kvarn) {
     s->kvarn_ = true;
@@ -1696,6 +1763,14 @@ std::unique_ptr<Session> Executor::CreateSession(
           Alloc<float>(a, conv_elems, error_msg, &s->allocated_bytes_);
       l.state = Alloc<std::uint8_t>(a, GdnStateBytes(), error_msg,
                                     &s->allocated_bytes_);
+      // The chained state's update rows (GdnChainWords), for the
+      // session's life: captured graphs keep their address.
+      l.ring = Alloc<float>(
+          a,
+          std::size_t{kGdnChainSlots} *
+              GdnRollbackRecordFloats(c.ssm_num_k_heads, c.ssm_num_v_heads,
+                                      c.ssm_head_dim),
+          error_msg, &s->allocated_bytes_);
     } else {
       auto& at = s->attention_[il];
       if (layout.fp16_trunk) {
@@ -1712,7 +1787,7 @@ std::unique_ptr<Session> Executor::CreateSession(
       }
       at.block_k =
           reinterpret_cast<__half*>(plane_layer(layout.pooled, kv_slot));
-      at.kv_blocks = kv_table;
+      at.kv_blocks = kernel_table;
       ++kv_slot;
       at.index_k = Alloc<float>(
           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
@@ -1742,7 +1817,7 @@ std::unique_ptr<Session> Executor::CreateSession(
         reinterpret_cast<__half*>(plane_layer(layout.values, draft_slot));
     s->mtp_.block_k =
         reinterpret_cast<__half*>(plane_layer(layout.pooled, kv_slot));
-    s->mtp_.kv_blocks = kv_table;
+    s->mtp_.kv_blocks = kernel_table;
     s->mtp_.index_k =
         Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
                      error_msg, &s->allocated_bytes_);
@@ -1780,20 +1855,23 @@ void Executor::FlushKvarnGroups(const Session& session, std::uint32_t first,
                                 std::uint32_t groups) const {
   const Config& c = config();
   const std::uint32_t attention = c.num_layers / c.full_attention_interval;
-  const std::size_t layer =
-      std::size_t{hip::kKvarnFp16Tokens} * c.AttentionKvDim();
+  const std::size_t layer = std::size_t{kKvarnPlaneTokens} * c.AttentionKvDim();
   KvarnQuantizeGroups(
       session.kvarn_fp16_, session.kvarn_fp16_ + std::size_t{attention} * layer,
       layer, session.kvarn_records_, session.kvarn_records_pitch_,
-      session.kv_table_, c.num_kv_heads, attention, first, groups, stream_,
-      kKvarnRingRows, options_.kvarn_bits);
+      session.kv_pool_ ? session.kv_table_ : nullptr, c.num_kv_heads, attention,
+      first, groups, stream_, kKvarnRingRows, options_.kvarn_bits);
 }
 
 bool Executor::PlanKvarn(Session& session, std::uint32_t start, std::uint32_t n,
                          std::string* error_msg) const {
   KvarnPass pass{.start = start, .rows = n};
-  if (n <= hip::kKvarnMaxPassRows) {
-    const auto plan = hip::PlanKvarnPass(session.kvarn_tail_, start, n);
+  // Every prompt pass is a prompt chunk, however short (a cache boundary's
+  // tail, a budget's remainder): its rows then run the fused prefill kernel
+  // with the same record ranges whatever the split (KvarnSource).
+  if (n <= hip::kKvarnMaxPassRows && !prefill_phase) {
+    const auto plan =
+        hip::PlanKvarnPass(session.kvarn_tail_, start, n, kKvarnRingTokens);
     if (!plan.error.empty()) {
       AssignError(error_msg, std::string(plan.error));
       return false;
@@ -1801,19 +1879,34 @@ bool Executor::PlanKvarn(Session& session, std::uint32_t start, std::uint32_t n,
     FlushKvarnGroups(session, plan.first_group, plan.groups);
     pass.flushed_end = plan.flushed_end;
   } else {
-    const auto plan = hip::PlanKvarnPrefill(session.kvarn_tail_, start, n);
+    const auto plan =
+        hip::PlanKvarnPrefill(session.kvarn_tail_, start, n, kKvarnRingTokens);
     if (!plan.error.empty()) {
       AssignError(error_msg, std::string(plan.error));
       return false;
     }
+    // The chunk's lead (its cell's rows before it) must still be in the ring.
+    if (start < session.kvarn_tail_.written_end &&
+        std::max(hip::kKvarnSinkTokens, KvarnCellStart(start)) +
+                kKvarnRingTokens <
+            session.kvarn_tail_.written_end) {
+      AssignError(error_msg,
+                  "KVarN cannot rewind into a cell whose FP16 rows the tail "
+                  "ring no longer holds");
+      return false;
+    }
     FlushKvarnGroups(session, plan.first_group, plan.groups);
     pass.prefill = true;
-    // A chunk inside the sink stages from position 0 and stores its sink
-    // rows afterwards; otherwise the ring rows of its first group lead.
-    pass.staging_first = start < hip::kKvarnSinkTokens ? 0 : plan.target;
-    pass.quant_end = plan.target;
+    // Staging starts at the chunk's cell: the rows before the chunk in that
+    // cell lead (from the sink and the ring), since its first rows read them
+    // in FP16 (KvarnSource). A chunk in the first cell stages from position
+    // 0 and stores its sink rows afterwards.
+    pass.staging_first = KvarnCellStart(start);
+    // The groups before plan.target are records already (flushed above).
+    pass.quant_first = plan.target;
     pass.flushed_end = plan.flushed_end;
-    if (start + n - pass.staging_first > hip::KvarnStagingRows(scratch_rows_)) {
+    if (start + n - pass.staging_first >
+        std::size_t{scratch_rows_} + kKvarnCellTokens) {
       AssignError(error_msg, "KVarN prompt chunk exceeds its staging rows");
       return false;
     }
@@ -1923,8 +2016,13 @@ std::size_t Executor::SessionBytes(
   // width, or a wide copy's) plus the draft block's own row (h).
   const std::size_t hidden_rows =
       std::size_t{std::max(options_.max_speculative, max_copy_rows())} + 1;
+  // The chained state's ring (Session::LinearState::ring), every mode.
+  const std::size_t ring =
+      std::size_t{kGdnChainSlots} * GdnRollbackRecordFloats(c.ssm_num_k_heads,
+                                                            c.ssm_num_v_heads,
+                                                            c.ssm_head_dim);
   return ((linear * conv + ple) * (rollback_depth + 1) +
-          linear * rollback_state) *
+          linear * (rollback_state + ring)) *
              sizeof(float) +
          linear * state * GdnStateElementBytes(options_.recurrent_state) +
          kv_blocks + attention * index + sizeof(Session::Control) +
@@ -1984,7 +2082,13 @@ std::size_t Executor::WideStateBytes() const {
   const auto& c = config();
   const std::size_t linear =
       c.num_layers - c.num_layers / c.full_attention_interval;
-  return linear * GdnStateBytes();
+  // wide_state_ and wide_base_, then wide_conv_base_ and wide_ple_base_.
+  const std::size_t conv =
+      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() * sizeof(float);
+  const std::size_t ple = c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} *
+                                                 c.HcDim() * sizeof(float)
+                                           : 0;
+  return 2 * linear * GdnStateBytes() + linear * conv + ple;
 }
 
 std::size_t Executor::WideSegmentFloats() const {
@@ -2024,13 +2128,27 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
       return false;
     wide_allocations_.push_back(allocation);
     wide_state_.assign(c.num_layers, nullptr);
+    wide_base_.assign(c.num_layers, nullptr);
+    wide_conv_base_.assign(c.num_layers, nullptr);
     auto* next = reinterpret_cast<std::uint8_t*>(allocation);
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (!c.IsLinearLayer(il))
         continue;
       wide_state_[il] = next;
       next += GdnStateBytes();
+      wide_base_[il] = next;
+      next += GdnStateBytes();
     }
+    const std::size_t conv_bytes = std::size_t{c.ssm_conv_kernel - 1} *
+                                   c.SsmConvChannels() * sizeof(float);
+    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+      if (!c.IsLinearLayer(il))
+        continue;
+      wide_conv_base_[il] = reinterpret_cast<float*>(next);
+      next += conv_bytes;
+    }
+    wide_ple_base_ =
+        c.ple_layer >= 0 ? reinterpret_cast<float*>(next) : nullptr;
   }
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
@@ -2131,6 +2249,102 @@ bool Executor::ForkSide(const std::function<bool()>& enqueue,
     return false;
   }
   return ok;
+}
+
+std::size_t WeightBytes(const DeviceTensor& w) {
+  if (w.exl3 != nullptr)
+    return w.exl3->TrellisBytes();
+  const std::size_t n = std::size_t{w.rows} * w.cols * w.experts;
+  switch (w.type) {
+    case GgmlType::kF32:
+      return n * 4;
+    case GgmlType::kF16:
+    case GgmlType::kBF16:
+      return n * 2;
+    case GgmlType::kQ8_0:
+      return n / 32 * 34;
+    case GgmlType::kQ5_1:
+      return n / 32 * 24;
+    case GgmlType::kIQ4_NL:
+      return n / 32 * 18;
+    case GgmlType::kQ4_K:
+      return n / 256 * 144;
+    case GgmlType::kQ5_K:
+      return n / 256 * 176;
+    case GgmlType::kQ6_K:
+      return n / 256 * 210;
+    default:
+      return 0;
+  }
+}
+
+void Executor::PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
+                               std::size_t a_bytes, const DeviceTensor* b,
+                               std::size_t b_bytes) const {
+  if (!decode_prefetch_ || !weight_prefetch_scope_ || prefill_phase ||
+      n_tokens > kVecBatch)
+    return;
+  PrefetchRanges ranges;
+  for (auto [w, bytes] : {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
+    if (w == nullptr || w->empty() || bytes == 0)
+      continue;
+    bytes = std::min(bytes, WeightBytes(*w)) / 16 * 16;
+    if (bytes == 0)
+      continue;
+    // The kernel reads 16-byte words; device allocations are aligned far
+    // more, so an unaligned start is skipped rather than read.
+    if (reinterpret_cast<std::uintptr_t>(w->data) % 16 != 0)
+      continue;
+    ranges.data[ranges.count] = w->data;
+    ranges.bytes[ranges.count++] = bytes;
+  }
+  if (ranges.count == 0)
+    return;
+  if (hipEventRecord(weight_prefetch_fork_, stream_) != hipSuccess ||
+      hipStreamWaitEvent(weight_prefetch_stream_, weight_prefetch_fork_, 0) !=
+          hipSuccess)
+    return;
+  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks, weight_prefetch_stream_);
+  weight_prefetch_pending_ = true;
+  assert(hipPeekAtLastError() == hipSuccess && "weight prefetch launch");
+}
+
+void Executor::ResetFusedCounters() const {
+  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream_, &status) != hipSuccess ||
+      status != hipStreamCaptureStatusNone)
+    return;
+  if (router_fused_state_ != nullptr)
+    (void)hipMemsetAsync(router_fused_state_, 0, RouterFusedStateBytes(),
+                         stream_);
+  if (gdn_fused_state_ != nullptr)
+    (void)hipMemsetAsync(gdn_fused_state_, 0, GdnFusedStateBytes(), stream_);
+  if (indexer_fused_state_ != nullptr)
+    (void)hipMemsetAsync(indexer_fused_state_, 0, IndexerFusedStateBytes(),
+                         stream_);
+  if (indexer_side_fused_state_ != nullptr)
+    (void)hipMemsetAsync(indexer_side_fused_state_, 0, IndexerFusedStateBytes(),
+                         stream_);
+  if (hc_fused_state_ != nullptr)
+    (void)hipMemsetAsync(hc_fused_state_, 0, HcMixQ8FusedStateBytes(), stream_);
+  if (s_.draft_sketch_counters != nullptr)
+    (void)hipMemsetAsync(s_.draft_sketch_counters, 0, 2 * sizeof(std::uint32_t),
+                         stream_);
+}
+
+void Executor::JoinWeightPrefetch() const {
+  if (!weight_prefetch_pending_)
+    return;
+  weight_prefetch_pending_ = false;
+  if (hipEventRecord(weight_prefetch_done_, weight_prefetch_stream_) ==
+          hipSuccess &&
+      hipStreamWaitEvent(stream_, weight_prefetch_done_, 0) == hipSuccess)
+    return;
+  // Not while a graph captures the stream: capture cleanup discards it.
+  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(weight_prefetch_stream_, &status) == hipSuccess &&
+      status == hipStreamCaptureStatusNone)
+    (void)hipStreamSynchronize(weight_prefetch_stream_);
 }
 
 bool Executor::JoinSide(std::string* error_msg) const {

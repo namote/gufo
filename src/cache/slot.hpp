@@ -90,6 +90,11 @@ public:
   [[nodiscard]] std::optional<RowPin> PinOrCopyHosted(
       std::size_t offset, std::span<std::byte> destination,
       std::stop_token = {}) const;
+  // A pin of `size` bytes at `offset`, or nullopt when host copies cover
+  // them (CopyHosted then serves them: coverage only grows), decided
+  // atomically with Host and slot resets.
+  [[nodiscard]] std::optional<RowPin> PinUnlessHosted(
+      std::size_t offset, std::size_t size, std::stop_token = {}) const;
   [[nodiscard]] ComponentId Component() const;
   [[nodiscard]] Rows First() const;
   [[nodiscard]] Rows End() const;

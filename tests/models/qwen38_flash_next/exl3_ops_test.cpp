@@ -121,6 +121,44 @@ void Projection(unsigned k, unsigned n, int bits,
       Near(actual, expected, 1e-5, "restored output slice vs FP64");
     }
   }
+  if (n == 640) {
+    // Decode/verify indexer: one shared pass plus two copies
+    // (Exl3ProjectionSlices) must equal the two sliced Exl3Projection calls
+    // bit for bit, key view first as the executor passes them.
+    auto query = weight.weight, key = weight.weight;
+    query.rows = 512;
+    key.output_begin = 512;
+    key.rows = 128;
+    auto* separate_q = buffers.Make<float>(8 * 512);
+    auto* separate_k = buffers.Make<float>(8 * 128);
+    auto* shared_q = buffers.Make<float>(8 * 512 + 16);
+    auto* shared_k = buffers.Make<float>(8 * 128 + 16);
+    const auto bits_of = [](const float* p, std::size_t count) {
+      std::vector<std::uint32_t> out(count);
+      Check(hipMemcpy(out.data(), p, count * 4, hipMemcpyDeviceToHost));
+      return out;
+    };
+    const auto untouched = [](const std::vector<std::uint32_t>& v) {
+      return std::all_of(v.begin(), v.end(),
+                         [](auto word) { return word == 0x7F7F7F7FU; });
+    };
+    for (unsigned rows : {1U, 2U, 3U, 4U, 5U, 8U}) {
+      BeginCase(Shape("indexer shared slices", k, n, bits, rows));
+      Check(hipMemset(shared_q, 0x7F, (8 * 512 + 16) * sizeof(float)));
+      Check(hipMemset(shared_k, 0x7F, (8 * 128 + 16) * sizeof(float)));
+      gpu::Exl3Projection(key, dx, separate_k, rows, scratch, nullptr);
+      gpu::Exl3Projection(query, dx, separate_q, rows, scratch, nullptr);
+      gpu::Exl3ProjectionSlices(key, shared_k, query, shared_q, dx, rows,
+                                scratch, nullptr);
+      Require(bits_of(shared_k, rows * 128) == bits_of(separate_k, rows * 128),
+              "shared key slice differs from its own projection in bits");
+      Require(bits_of(shared_q, rows * 512) == bits_of(separate_q, rows * 512),
+              "shared query slice differs from its own projection in bits");
+      Require(untouched(bits_of(shared_q + rows * 512, 16)) &&
+                  untouched(bits_of(shared_k + rows * 128, 16)),
+              "shared slices wrote beyond their rows");
+    }
+  }
 }
 
 // gate_up_half: K3.5 gate/up banks (Vemloir Flash-Next), K5 down.
@@ -787,10 +825,14 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--mtp-kv-executor") {
       MtpExecutorCatchUp(false);
       MtpExecutorCatchUp(true);
+      MtpExecutorCatchUp(false, 6);
+      MtpExecutorCatchUp(true, 6);
       return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--wide-verification") {
       WideVerification();
+      WideVerificationCancel(false);
+      WideVerificationCancel(true);
       WideDecodeAllocations();
       return 0;
     }
@@ -821,6 +863,7 @@ int main(int argc, char** argv) {
     for (int bits : {5, 6, 7, 8})
       Projection(256, 640, bits);
     Projection(640, 2560, 7);
+    Projection(2560, 640, 5, {1U, 3U});  // the indexer's index_qk_proj
     Projection(2560, 6144, 7, {1U, 3U});
     Projection(2560, 10240, 7, {1U});
     Projection(6144, 2560, 7, {1U});

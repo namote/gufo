@@ -407,6 +407,164 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
             << ", boundaries and replay exact\n";
 }
 
+// IndexerDecodeFused (one launch) against the separate launches the
+// executor otherwise makes on a GGUF model (EXL3 models never take it)
+// (SmallGemm key and query projections, StoreRows, RmsNormRows, Rope,
+// PoolIndexerBlocks): byte for byte on the raw keys, the queries, the ring and
+// the pooled blocks, in three launches (counters must return to zero), with and
+// without a paged block table and YaRN.
+void CheckIndexerFused(unsigned tokens, q::WeightType type, unsigned start,
+                       unsigned capacity, bool paged, float factor) {
+  constexpr unsigned k = 2560, rotary = 64;
+  constexpr float theta = 1000000.0F, eps = 1e-6F;
+  const auto yarn =
+      factor == 1.0F
+          ? gufo::models::qwen38_flash_next::YarnRope{}
+          : gufo::models::qwen38_flash_next::MakeYarnRope(
+                {.factor = factor, .original_context = 262144}, rotary, theta);
+  const auto to_weight = [&](const std::vector<float>& v) {
+    std::vector<std::uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (type == q::WeightType::kF16) {
+        const __half h = __float2half(v[i]);
+        std::memcpy(&out[i], &h, 2);
+      } else {
+        std::uint32_t bits;
+        std::memcpy(&bits, &v[i], 4);
+        out[i] = static_cast<std::uint16_t>(bits >> 16);
+      }
+    }
+    return out;
+  };
+  auto* d_wk =
+      Upload(to_weight(MakeValues(std::size_t{kDim} * k, 0x1111U, 0.05F)));
+  auto* d_wq = Upload(
+      to_weight(MakeValues(std::size_t{kHeads} * kDim * k, 0x2222U, 0.05F)));
+  auto* d_x = Upload(MakeValues(std::size_t{tokens} * k, 0x3333U, 1.0F));
+  auto* d_qg = Upload(MakeValues(kDim, 0x4444U, 1.0F));
+  auto* d_kg = Upload(MakeValues(kDim, 0x5555U, 1.0F));
+  const unsigned first = start / kRatio;
+  const unsigned pool_grid = (tokens + kRatio - 1) / kRatio + 1;
+  // The pooled-row table maps 64-block pages (256 tokens / ratio 4) in
+  // reverse order when paged.
+  const unsigned total_blocks = (start + tokens) / kRatio + 8;
+  const unsigned pages = total_blocks / 64 + 2;
+  std::vector<std::uint32_t> table(pages);
+  for (unsigned i = 0; i < pages; ++i)
+    table[i] = pages - 1 - i;
+  auto* d_table = paged ? Upload(table) : nullptr;
+  const std::size_t block_rows = std::size_t{pages} * 64;
+  const auto ring0 = MakeValues(std::size_t{capacity} * kDim, 0x6666U, 1.0F);
+  const std::vector<__half> blocks0(block_rows * kDim, __float2half(3.0F));
+  auto* d_first = Upload(std::vector<unsigned>{first});
+  auto* d_start = Upload(std::vector<unsigned>{start});
+  void* d_state = nullptr;
+  CheckHip(hipMalloc(&d_state, q::IndexerFusedStateBytes()), "state");
+  CheckHip(hipMemset(d_state, 0, q::IndexerFusedStateBytes()), "state zero");
+  struct Out {
+    std::vector<float> ik, iq, ring;
+    std::vector<__half> blocks;
+  };
+  // tail: the projections run separately (SmallGemm, as an EXL3 model's
+  // index_qk_proj does before it), then the projection-free fused launch.
+  const auto run = [&](bool fused, bool tail = false) {
+    auto* d_ring = Upload(ring0);
+    auto* d_blocks = Upload(blocks0);
+    auto* d_ik = Upload(std::vector<float>(std::size_t{tokens} * kDim, -7.0F));
+    auto* d_iq =
+        Upload(std::vector<float>(std::size_t{tokens} * kHeads * kDim, -7.0F));
+    if (fused) {
+      if (tail) {
+        q::SmallGemm(d_wk, type, d_x, d_ik, tokens, kDim, k, nullptr);
+        q::SmallGemm(d_wq, type, d_x, d_iq, tokens, kHeads * kDim, k, nullptr);
+      }
+      const bool ok = q::IndexerDecodeFused({.wk = d_wk,
+                                             .wq = d_wq,
+                                             .type = type,
+                                             .x = d_x,
+                                             .k = k,
+                                             .ik = d_ik,
+                                             .iq = d_iq,
+                                             .ring = d_ring,
+                                             .q_gamma = d_qg,
+                                             .k_gamma = d_kg,
+                                             .blocks = d_blocks,
+                                             .first_block = d_first,
+                                             .start_pos = d_start,
+                                             .n_tokens = tokens,
+                                             .heads = kHeads,
+                                             .dim = kDim,
+                                             .ratio = kRatio,
+                                             .rotary_dim = rotary,
+                                             .theta = theta,
+                                             .eps = eps,
+                                             .capacity = capacity,
+                                             .pool_blocks = pool_grid,
+                                             .rope = nullptr,
+                                             .yarn = yarn,
+                                             .kv_blocks = d_table,
+                                             .state = d_state,
+                                             .project = !tail},
+                                            nullptr);
+      if (!ok)
+        throw std::runtime_error("fused indexer refused its shape");
+    } else {
+      q::SmallGemm(d_wk, type, d_x, d_ik, tokens, kDim, k, nullptr);
+      q::StoreRows(d_ik, d_ring, tokens, kDim, d_start, capacity, nullptr);
+      q::SmallGemm(d_wq, type, d_x, d_iq, tokens, kHeads * kDim, k, nullptr);
+      q::RmsNormRows(d_iq, d_qg, d_iq, tokens * kHeads, kDim, 1, eps, nullptr);
+      q::Rope(d_iq, tokens, kHeads, kDim, rotary, d_start, theta, nullptr,
+              nullptr, yarn);
+      q::PoolIndexerBlocks(d_ring, d_kg, d_blocks, d_first, d_start, tokens,
+                           pool_grid, kRatio, kDim, rotary, theta, eps,
+                           capacity, nullptr, nullptr, yarn, d_table);
+    }
+    CheckHip(hipDeviceSynchronize(), "indexer run");
+    Out out{Download(d_ik, std::size_t{tokens} * kDim),
+            Download(d_iq, std::size_t{tokens} * kHeads * kDim),
+            Download(d_ring, ring0.size()), Download(d_blocks, blocks0.size())};
+    for (void* p : {static_cast<void*>(d_ring), static_cast<void*>(d_blocks),
+                    static_cast<void*>(d_ik), static_cast<void*>(d_iq)})
+      CheckHip(hipFree(p), "free indexer run");
+    return out;
+  };
+  const auto same = [](const auto& a, const auto& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+  };
+  const Out ref = run(false);
+  for (int launch = 0; launch < 6; ++launch) {
+    const Out got = run(true, launch % 2 == 1);
+    if (!same(got.ik, ref.ik) || !same(got.iq, ref.iq) ||
+        !same(got.ring, ref.ring) || !same(got.blocks, ref.blocks))
+      throw std::runtime_error(
+          std::string(launch % 2 == 1 ? "projection-free " : "") +
+          "fused indexer differs from the separate launches: tokens=" +
+          std::to_string(tokens) + " start=" + std::to_string(start) +
+          " launch=" + std::to_string(launch));
+    std::vector<unsigned> counters(q::IndexerFusedStateBytes() /
+                                   sizeof(unsigned));
+    CheckHip(
+        hipMemcpy(counters.data(), d_state, counters.size() * sizeof(unsigned),
+                  hipMemcpyDeviceToHost),
+        "counters");
+    for (unsigned c : counters)
+      if (c != 0)
+        throw std::runtime_error("fused indexer left a counter set");
+  }
+  for (void* p :
+       {static_cast<void*>(d_wk), static_cast<void*>(d_wq),
+        static_cast<void*>(d_x), static_cast<void*>(d_qg),
+        static_cast<void*>(d_kg), static_cast<void*>(d_first),
+        static_cast<void*>(d_start), d_state, static_cast<void*>(d_table)})
+    if (p != nullptr)
+      CheckHip(hipFree(p), "free indexer input");
+  std::cout << "fused indexer tokens=" << tokens << " start=" << start
+            << " capacity=" << capacity << (paged ? " paged" : "")
+            << " factor=" << factor
+            << ": byte-identical (with and without projections)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +575,11 @@ int main() {
     CheckPooling(29, 16);     // batch wraps the raw-key ring
     CheckPooling(65533, 16);  // many wraps; absolute rotary position retained
     CheckPooling(65533, 16, 2.5F);
+    for (unsigned n = 1; n <= 8; ++n)
+      CheckIndexerFused(n, q::WeightType::kBF16, 4093 + n, 16, n % 2 == 0,
+                        n == 3 ? 2.5F : 1.0F);
+    CheckIndexerFused(8, q::WeightType::kF16, 65533, 16, true, 1.0F);
+    CheckIndexerFused(1, q::WeightType::kBF16, 32767, 64, false, 1.0F);
     bool ok = true;
     ok = Run(100, 20000, 0x1234ABCDU) && ok;  // deep, ragged group
     ok = Run(7, 131069, 0x2468ACE0U) && ok;

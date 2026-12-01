@@ -111,11 +111,16 @@ def check_cache_edits(client, model, checks, chat_result, server_log=None):
         # Miss diagnostics exist only on misses. Check that a full re-prefill
         # really is the reported late-divergence failure, not an evicted entry
         # or a fixture that accidentally rewrote the prompt head.
+        # The component cache names the same miss no_compatible_boundary; its
+        # checkpoint depth is then the deepest compatible boundary, below the
+        # common prefix (docs/KV-CACHE.md).
         if reused == 0:
-            assert detail["cache_miss_reason"] == "prefix_changed", evidence
+            assert detail["cache_miss_reason"] in (
+                "prefix_changed", "no_compatible_boundary"), evidence
             common = detail["cache_common_prefix_tokens"]
             assert common * 10 >= prompt * 9, evidence
-            assert detail["cache_checkpoint_tokens"] > common, evidence
+            if detail["cache_miss_reason"] == "prefix_changed":
+                assert detail["cache_checkpoint_tokens"] > common, evidence
             failures.append(f"{label}: unchanged prefix was not reused: {evidence}")
         else:
             assert detail["cache_hit"] and prefilled < prompt, evidence

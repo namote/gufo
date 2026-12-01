@@ -28,6 +28,7 @@
 #include "src/core/session_mode.hpp"
 #include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen38_flash_next/exl3_weights.hpp"
+#include "src/models/qwen38_flash_next/hc_mode.hpp"
 #include "src/models/qwen38_flash_next/native_metadata.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/runtime/device_model.hpp"
@@ -264,6 +265,7 @@ int main(int argc, char** argv) {
     std::size_t top_k = 256, prefix = 2048, batch = 512, window_limit = 8,
                 position_limit = std::numeric_limits<std::size_t>::max();
     bool kvarn = false, prefill_reference = false;
+    q::HcMode hc_mode = q::kDefaultHcMode;
     int kvarn_bits = 4;
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
@@ -303,7 +305,12 @@ int main(int argc, char** argv) {
         kvarn_bits = 6;
       } else if (arg == "--kvarn")
         kvarn = true;
-      else if (arg == "--label")
+      else if (arg == "--hc-mode") {
+        const auto parsed = q::ParseHcMode(value());
+        Require(parsed.has_value(),
+                "--hc-mode must be fp16, q8 or q8-calibrated");
+        hc_mode = *parsed;
+      } else if (arg == "--label")
         label = value();
       else if (arg == "--toolchain")
         toolchain = value();
@@ -320,7 +327,8 @@ int main(int argc, char** argv) {
             "[--reference PREFIX] [--top-k 256] [--prefix 2048] "
             "[--positions-limit 512] [--windows-limit 8] [--batch 512] "
             "[--prefill-reference] "
-            "[--kvarn|--kvarn-k6v6] [--label TEXT] [--toolchain TEXT]");
+            "[--kvarn|--kvarn-k6v6] [--hc-mode fp16|q8|q8-calibrated] "
+            "[--label TEXT] [--toolchain TEXT]");
     Require(top_k >= 1 && top_k <= 1024, "--top-k must be 1..1024");
     Require(batch >= 1 && batch <= 4096, "--batch must be 1..4096");
     Require(window_limit > 0 && position_limit > 0, "empty collection");
@@ -363,10 +371,14 @@ int main(int argc, char** argv) {
     Require(bool(reader), error);
     const bool exl3 =
         reader->FindMetadata(gufo::quant::exl3::kCheckpointKey) != nullptr;
-    auto weights =
-        exl3 ? q::LoadExl3Model(model_path, *reader, q::kDefaultHcMode, &error)
-             : q::ModelWeights::Bind(*reader, &error);
+    // As the engine loads it (serve's --hc-mode): q8-calibrated needs a
+    // native EXL3 pack with its sidecar.
+    Require(exl3 || hc_mode != q::HcMode::kQ8Calibrated,
+            "--hc-mode q8-calibrated requires a native EXL3 pack");
+    auto weights = exl3 ? q::LoadExl3Model(model_path, *reader, hc_mode, &error)
+                        : q::ModelWeights::Bind(*reader, &error);
     Require(bool(weights), error);
+    weights->hc_mode = hc_mode;
     const auto& c = weights->config;
     Require(c.vocab_size == 248320, "unexpected Flash-Next vocabulary");
     std::unique_ptr<q::NgramTable> ngram;
@@ -459,6 +471,7 @@ int main(int argc, char** argv) {
     meta["model"] = model_path;
     meta["backend"] = exl3 ? "exl3" : "gguf";
     meta["label"] = label;
+    meta["hc_mode"] = std::string(q::HcModeName(hc_mode));
     meta["toolchain"] = toolchain;
     meta["compiler"] = std::string(__VERSION__);
     meta["hip_version"] = std::to_string(HIP_VERSION_MAJOR) + "." +

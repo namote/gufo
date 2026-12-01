@@ -3,9 +3,11 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <latch>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -18,6 +20,7 @@
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/runtime/executor.hpp"
 #include "tests/models/qwen38_flash_next/mtp_replay.hpp"
 #include "tests/support/sampling_cases.hpp"
 
@@ -187,6 +190,354 @@ void CheckFailureRecovery(const std::shared_ptr<qfn::Model>& model) {
       << "cancelled forward/restore recover exactly; rollback starts empty\n";
 }
 
+// A pass cancelled part-way can stop between a decode combine and the fused
+// HC mixer that would have run it (HcMixQ8Fused, item 5c), with a deferred
+// MoE epilogue pending as well. That leftover must never run in the next
+// pass: batch decode, MTP batch decode and score passes on peers right after
+// the cancel give the uncancelled results exactly, and the cancelled session
+// resyncs to the uncancelled logits.
+namespace gufo::models::qwen38_flash_next::rocm {
+// Turns the chained recurrent state (GdnChainWords) off for reference runs
+// and reads the chain's length.
+struct ExecutorTestAccess {
+  static void SetGdnChain(Model& model, bool on) {
+    model.executor_->gdn_chain_enabled_ = on;
+  }
+  static std::uint32_t ChainRows(const qwen38_flash_next::Session& session) {
+    const std::lock_guard lock(session.session_->gdn_chain_mutex_);
+    return session.session_->chain_rows_;
+  }
+  static std::size_t DraftHeadCopyBytes(const Model& model) {
+    return model.device_->DraftHeadCopyBytes();
+  }
+};
+}  // namespace gufo::models::qwen38_flash_next::rocm
+
+/// Every reader of the recurrent states while a decode chain is pending
+/// (plan/serving/FN-F-NOTES.md item 6): session A decodes chained, B with
+/// chaining off, from the same prompt, and each reader must see the same
+/// bytes or logits. A reader that forgot to store the chain would read A's
+/// stale states. Readers: snapshot payloads (also restored into a chained
+/// session), scoring passes, a batch pass with a peer, a prefill extension,
+/// MTP verifications with rejected suffixes (when the model has MTP), and a
+/// reset.
+void CheckChainedReaders(const std::shared_ptr<qfn::Model>& model) {
+  using Access = qfn::rocm::ExecutorTestAccess;
+  struct Restore {
+    qfn::Model& model;
+    ~Restore() { Access::SetGdnChain(model, true); }
+  } restore_chain{*model};
+  std::string error;
+  const auto mode = model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                                    : gufo::core::SessionMode::kAutoregressive;
+  const auto prompt = model->Tokenize(
+      "Continue the list with one color per item: red, blue, green, red,");
+  auto a = model->CreateSession(mode, 512, &error);
+  auto b = model->CreateSession(mode, 512, &error);
+  auto c = model->CreateSession(mode, 512, &error);
+  Require(a && b && c && a->Sync(prompt, &error) && b->Sync(prompt, &error),
+          error);
+  // Run `step` on A chained, then on B unchained.
+  const auto both = [&](const auto& step) {
+    Access::SetGdnChain(*model, true);
+    step(*a);
+    Access::SetGdnChain(*model, false);
+    step(*b);
+    Access::SetGdnChain(*model, true);
+  };
+  const auto same_logits = [&](const std::string& what) {
+    RequireExact(b->Logits(), a->Logits(), "chained " + what + " logits");
+  };
+  const auto same_snapshot = [&](const std::string& what) {
+    std::unique_ptr<qfn::SessionSnapshot> sa, sb;
+    both([&](qfn::Session& s) {
+      auto& out = &s == a.get() ? sa : sb;
+      out = s.SaveSnapshot(&error);
+      Require(out != nullptr, error);
+    });
+    Require(sa->bytes().size() == sb->bytes().size() &&
+                std::memcmp(sa->bytes().data(), sb->bytes().data(),
+                            sa->bytes().size()) == 0,
+            "chained snapshot differs: " + what);
+    return sa;
+  };
+  const auto evaluate = [&](std::uint32_t count, std::uint32_t seed) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const auto token = prompt[(seed + i * 7) % prompt.size()];
+      both([&](qfn::Session& s) { Require(s.Evaluate(token, &error), error); });
+      same_logits("decode");
+    }
+  };
+  // Three rows: a short chain.
+  evaluate(3, 1);
+  Require(Access::ChainRows(*a) == 3 && Access::ChainRows(*b) == 0,
+          "decode passes did not chain as expected");
+  auto snapshot = same_snapshot("after three rows");
+  // Past a flush (16 rows).
+  evaluate(17, 5);
+  Require(Access::ChainRows(*a) != 0, "no chain after the flush");
+  same_snapshot("after a flush");
+  // A snapshot restored into a session with a pending chain drops it.
+  Access::SetGdnChain(*model, true);
+  Require(c->Sync(prompt, &error) && c->Evaluate(prompt[2], &error), error);
+  Require(Access::ChainRows(*c) != 0, "peer did not chain");
+  Require(c->RestoreSnapshot(*snapshot, &error), error);
+  Require(c->Evaluate(prompt[4], &error), error);
+  {
+    auto reference = model->CreateSession(mode, 512, &error);
+    Access::SetGdnChain(*model, false);
+    Require(reference && reference->RestoreSnapshot(*snapshot, &error) &&
+                reference->Evaluate(prompt[4], &error),
+            error);
+    Access::SetGdnChain(*model, true);
+    RequireExact(reference->Logits(), c->Logits(),
+                 "restore into a chained session");
+  }
+  // MTP verifications (rejected suffixes roll the chain back).
+  if (model->HasMtp()) {
+    int chained_cycles = 0;
+    for (int cycle = 0; cycle < 6; ++cycle) {
+      std::vector<std::int32_t> ta, tb;
+      both([&](qfn::Session& s) {
+        sampling::SamplerState sampler(sampling::SamplingConfig{});
+        qfn::Session::DecodeResult result;
+        Require(s.DecodeStep(6, sampler, &result, &error, false), error);
+        (&s == a.get() ? ta : tb) = result.tokens;
+      });
+      Require(ta == tb, "chained MTP tokens differ");
+      // A wide copy verification (ForwardWide) stores the chain instead.
+      chained_cycles += Access::ChainRows(*a) != 0;
+      same_logits("MTP");
+    }
+    Require(chained_cycles != 0, "no MTP cycle chained");
+    same_snapshot("after MTP cycles");
+  }
+  evaluate(2, 3);
+  // A batch pass with a peer reads the states as they are.
+  {
+    auto pa = model->CreateSession(mode, 512, &error);
+    auto pb = model->CreateSession(mode, 512, &error);
+    Require(pa && pb && pa->RestoreSnapshot(*snapshot, &error) &&
+                pb->RestoreSnapshot(*snapshot, &error),
+            error);
+    const auto token = prompt[3];
+    Access::SetGdnChain(*model, true);
+    const std::array chained{qfn::Session::AdvanceRequest{a.get(), token},
+                             qfn::Session::AdvanceRequest{pa.get(), token}};
+    Require(qfn::Session::EvaluateBatch(chained, &error), error);
+    Access::SetGdnChain(*model, false);
+    const std::array plain{qfn::Session::AdvanceRequest{b.get(), token},
+                           qfn::Session::AdvanceRequest{pb.get(), token}};
+    Require(qfn::Session::EvaluateBatch(plain, &error), error);
+    Access::SetGdnChain(*model, true);
+    same_logits("batch");
+  }
+  evaluate(4, 2);
+  // Scoring passes.
+  {
+    const auto answer = model->Tokenize(" yellow, blue, red.");
+    std::vector<sampling::TokenLogprobs> la, lb;
+    both([&](qfn::Session& s) {
+      Require(s.ScoreTokens(answer, &s == a.get() ? &la : &lb, &error), error);
+    });
+    Require(la.size() == lb.size(), "chained scoring rows differ");
+    for (std::size_t i = 0; i < la.size(); ++i)
+      Require(la[i].selected.token == lb[i].selected.token &&
+                  la[i].selected.logprob == lb[i].selected.logprob,
+              "chained scoring logprobs differ");
+    same_logits("scoring");
+  }
+  evaluate(5, 4);
+  // A prefill extension.
+  {
+    std::vector<std::int32_t> extended(a->Tokens().begin(), a->Tokens().end());
+    for (int i = 0; i < 12; ++i)
+      extended.push_back(prompt[(i * 5) % prompt.size()]);
+    both([&](qfn::Session& s) { Require(s.Sync(extended, &error), error); });
+    same_logits("prefill extension");
+  }
+  evaluate(6, 6);
+  same_snapshot("final");
+  // A chained peer's snapshot taken on another thread while a session
+  // records its decode graph on the executor stream: the chain is stored on
+  // its own stream, outside the capture.
+  {
+    evaluate(2, 7);
+    Require(Access::ChainRows(*a) != 0, "no chain before the peer snapshot");
+    auto d = model->CreateSession(mode, 512, &error);
+    Require(d && d->Sync(prompt, &error) && d->Evaluate(prompt[0], &error),
+            error);
+    std::unique_ptr<qfn::SessionSnapshot> concurrent;
+    std::string snapshot_error;
+    unsigned checks = 0;
+    d->SetCancellationCheck([&] {
+      // Forward checks once before capture and again at its first layer.
+      if (++checks == 2)
+        concurrent = std::async(std::launch::async, [&] {
+                       return a->SaveSnapshot(&snapshot_error);
+                     }).get();
+      return false;
+    });
+    const bool evaluated = d->Evaluate(prompt[1], &error);
+    d->SetCancellationCheck({});
+    Require(evaluated, error + "; peer snapshot: " + snapshot_error);
+    Require(concurrent != nullptr, snapshot_error);
+    Access::SetGdnChain(*model, false);
+    const auto expected = b->SaveSnapshot(&error);
+    Access::SetGdnChain(*model, true);
+    Require(
+        expected != nullptr &&
+            expected->bytes().size() == concurrent->bytes().size() &&
+            std::memcmp(expected->bytes().data(), concurrent->bytes().data(),
+                        expected->bytes().size()) == 0,
+        "a chained peer snapshot during graph capture differs");
+    auto reference = model->CreateSession(mode, 512, &error);
+    Access::SetGdnChain(*model, false);
+    Require(reference && reference->Sync(prompt, &error) &&
+                reference->Evaluate(prompt[0], &error) &&
+                reference->Evaluate(prompt[1], &error),
+            error);
+    Access::SetGdnChain(*model, true);
+    RequireExact(reference->Logits(), d->Logits(),
+                 "peer snapshot changed the recorded decode graph");
+  }
+  // A reset drops the chain.
+  both([&](qfn::Session& s) {
+    s.Reset();
+    Require(s.Sync(prompt, &error) && s.Evaluate(prompt[1], &error), error);
+  });
+  same_logits("after reset");
+  std::cout << "chained recurrent state: every reader exact\n";
+}
+
+void CheckCancelledFusedMixer(const std::shared_ptr<qfn::Model>& model) {
+  std::string error;
+  const auto mode = model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                                    : gufo::core::SessionMode::kAutoregressive;
+  const auto prompt =
+      model->Tokenize("Summarize why caches matter for decode speed.");
+  auto a = model->CreateSession(mode, 256, &error);
+  auto b = model->CreateSession(mode, 256, &error);
+  auto c = model->CreateSession(mode, 256, &error);
+  Require(a && b && c && a->Sync(prompt, &error), error);
+  const std::vector<float> a_expected(a->Logits().begin(), a->Logits().end());
+  const auto snapshot = a->SaveSnapshot(&error);
+  Require(snapshot != nullptr, error);
+  const auto restore = [&](qfn::Session* s) {
+    Require(s->RestoreSnapshot(*snapshot, &error), error);
+  };
+  restore(b.get());
+  restore(c.get());
+  const auto token = prompt.front();
+  const std::array advance{qfn::Session::AdvanceRequest{b.get(), token},
+                           qfn::Session::AdvanceRequest{c.get(), token}};
+  const auto evaluate = [&](std::vector<float>* b_logits,
+                            std::vector<float>* c_logits) {
+    Require(qfn::Session::EvaluateBatch(advance, &error), error);
+    b_logits->assign(b->Logits().begin(), b->Logits().end());
+    c_logits->assign(c->Logits().begin(), c->Logits().end());
+  };
+  struct Decoded {
+    std::vector<std::int32_t> b_tokens, c_tokens;
+    std::vector<float> b_logits, c_logits;
+  };
+  const auto decode = [&](Decoded* d) {
+    sampling::SamplerState sb(sampling::SamplingConfig{}),
+        sc(sampling::SamplingConfig{});
+    qfn::Session::DecodeResult rb, rc;
+    const std::array requests{
+        qfn::Session::DecodeRequest{b.get(), 4, &sb, &rb, false},
+        qfn::Session::DecodeRequest{c.get(), 4, &sc, &rc, false}};
+    Require(qfn::Session::DecodeBatch(requests, &error), error);
+    d->b_tokens = rb.tokens;
+    d->c_tokens = rc.tokens;
+    d->b_logits.assign(b->Logits().begin(), b->Logits().end());
+    d->c_logits.assign(c->Logits().begin(), c->Logits().end());
+  };
+  const auto answer = model->Tokenize(" They avoid slow memory reads.");
+  const auto score = [&](std::vector<sampling::TokenLogprobs>* scored) {
+    std::string score_error;
+    bool ok = false;
+    scored->clear();
+    const std::array requests{qfn::Session::ScoreRequest{
+        c.get(), prompt, answer, scored, &score_error, &ok}};
+    qfn::Session::ScoreBatch(requests);
+    Require(ok, score_error);
+  };
+  const auto same_scores = [](const std::vector<sampling::TokenLogprobs>& x,
+                              const std::vector<sampling::TokenLogprobs>& y) {
+    if (x.size() != y.size())
+      return false;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      if (x[i].selected.token != y[i].selected.token ||
+          std::memcmp(&x[i].selected.logprob, &y[i].selected.logprob,
+                      sizeof(double)) != 0 ||
+          x[i].top.size() != y[i].top.size())
+        return false;
+      for (std::size_t j = 0; j < x[i].top.size(); ++j)
+        if (x[i].top[j].token != y[i].top[j].token ||
+            std::memcmp(&x[i].top[j].logprob, &y[i].top[j].logprob,
+                        sizeof(double)) != 0)
+          return false;
+    }
+    return true;
+  };
+  // Peers are restored before each run (and before A's cancel below), so the
+  // run is the next executor pass after the cancelled one.
+  const auto peers = [&] {
+    restore(b.get());
+    restore(c.get());
+  };
+  std::vector<float> b_eval, c_eval;
+  peers();
+  evaluate(&b_eval, &c_eval);
+  Decoded decoded;
+  peers();
+  decode(&decoded);
+  std::vector<sampling::TokenLogprobs> scored;
+  peers();
+  score(&scored);
+  // Cancels A's next forward at check k: with one check per layer, these
+  // land after some layers' combines, before the next mixer. In speculative
+  // mode the MTP catch-up adds checks first (one between the MTP combine and
+  // its mixer), so the range is wide enough to reach target layers 1..8 in
+  // both modes. Only the GGUF Q8_0 mixer geometry takes the fused mixer.
+  const auto cancel = [&](unsigned k) {
+    restore(a.get());
+    peers();
+    unsigned checks = 0;
+    a->SetCancellationCheck([&] { return ++checks >= k; });
+    const bool advanced = a->Evaluate(token, &error);
+    a->SetCancellationCheck({});
+    Require(!advanced && !a->IsValid(), "forward ignored cancellation");
+  };
+  for (unsigned k = 2; k <= 12; ++k) {
+    const std::string at = " after a cancel at check " + std::to_string(k);
+    std::vector<float> b_now, c_now;
+    cancel(k);
+    evaluate(&b_now, &c_now);
+    RequireExact(b_eval, b_now, "batch evaluate changed" + at);
+    RequireExact(c_eval, c_now, "batch evaluate changed" + at);
+    cancel(k);
+    Decoded now;
+    decode(&now);
+    Require(
+        now.b_tokens == decoded.b_tokens && now.c_tokens == decoded.c_tokens,
+        "batch decode tokens changed" + at);
+    RequireExact(decoded.b_logits, now.b_logits, "batch decode changed" + at);
+    RequireExact(decoded.c_logits, now.c_logits, "batch decode changed" + at);
+    cancel(k);
+    std::vector<sampling::TokenLogprobs> scored_now;
+    score(&scored_now);
+    Require(same_scores(scored, scored_now), "score pass changed" + at);
+    cancel(k);
+    Require(a->Sync(prompt, &error) && a->IsValid(), error);
+    RequireExact(a_expected, a->Logits(), "resync changed" + at);
+  }
+  std::cout << "cancelled passes leave no fused-mixer work to peers, scoring "
+               "or the resync\n";
+}
+
 void CheckRollbackReuse(const std::shared_ptr<qfn::Model>& model) {
   std::string error;
   const auto prompt = model->Tokenize("Continue: red, blue, red, blue,");
@@ -236,6 +587,97 @@ void CheckRollbackReuse(const std::shared_ptr<qfn::Model>& model) {
           "explicit reset retained rollback");
   std::cout
       << "rollback restore is bounded, reuses warm rows and replays exactly\n";
+}
+
+/// The load-time warm-up (Model::WarmUp) runs on a temporary session: a
+/// session created after it computes the same logits and drafts the same
+/// tokens as one that ran cold, before it.
+void CheckWarmUp(const std::shared_ptr<qfn::Model>& model) {
+  std::string error;
+  const auto prompt = model->Tokenize("Name three colors of the rainbow:");
+  const auto mode = model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                                    : gufo::core::SessionMode::kAutoregressive;
+  struct Run {
+    std::vector<float> prompt_logits, step_logits;
+    std::vector<std::int32_t> tokens;
+  };
+  const auto run = [&] {
+    auto session = model->CreateSession(mode, 256, &error);
+    Require(session && session->Sync(prompt, &error), error);
+    Run out;
+    out.prompt_logits.assign(session->Logits().begin(),
+                             session->Logits().end());
+    sampling::SamplerState sampler(sampling::SamplingConfig{});
+    qfn::Session::DecodeResult step;
+    Require(session->DecodeStep(6, sampler, &step, &error, false), error);
+    out.step_logits.assign(session->Logits().begin(), session->Logits().end());
+    out.tokens = step.tokens;
+    return out;
+  };
+  const auto cold = run();
+  Require(model->WarmUp(&error), error);
+  const auto warm = run();
+  RequireExact(cold.prompt_logits, warm.prompt_logits,
+               "warm-up changed prompt logits");
+  Require(cold.tokens == warm.tokens, "warm-up changed decoded tokens");
+  RequireExact(cold.step_logits, warm.step_logits,
+               "warm-up changed decode logits");
+  std::cout << "load warm-up leaves later sessions bit-identical\n";
+}
+
+/// Serving order on fresh models: the warm-up's temporary session must not
+/// keep ReleaseDraftHeadCopy from freeing the copy, and a session created
+/// after warm-up and release samples exactly as one on a model that only
+/// released (the warm-up's sampled settings and seed).
+void CheckWarmUpRelease(
+    const std::function<std::shared_ptr<qfn::Model>()>& load) {
+  using Access = qfn::rocm::ExecutorTestAccess;
+  std::string error;
+  struct Run {
+    std::vector<float> prompt_logits, step_logits;
+    std::vector<std::int32_t> tokens;
+  };
+  const auto run = [&](qfn::Model& model, bool warm) {
+    if (warm)
+      Require(model.WarmUp(&error), error);
+    const auto copy = Access::DraftHeadCopyBytes(model);
+    Require(model.ReleaseDraftHeadCopy() == copy,
+            "draft head copy not released after warm-up");
+    Require(Access::DraftHeadCopyBytes(model) == 0, "draft head copy kept");
+    const auto prompt = model.Tokenize("Name three colors of the rainbow:");
+    auto session = model.CreateSession(
+        model.HasMtp() ? gufo::core::SessionMode::kSpeculative
+                       : gufo::core::SessionMode::kAutoregressive,
+        256, &error);
+    Require(session && session->Sync(prompt, &error), error);
+    Run out;
+    out.prompt_logits.assign(session->Logits().begin(),
+                             session->Logits().end());
+    sampling::SamplingConfig config;
+    config.temperature = 0.7F;
+    config.top_k = 20;
+    config.top_p = 0.8F;
+    config.seed = 1;
+    sampling::SamplerState sampler(config);
+    qfn::Session::DecodeResult step;
+    Require(session->DecodeStep(6, sampler, &step, &error, false), error);
+    out.step_logits.assign(session->Logits().begin(), session->Logits().end());
+    out.tokens = step.tokens;
+    return out;
+  };
+  auto model = load();
+  const auto warm = run(*model, true);
+  model.reset();
+  model = load();
+  const auto cold = run(*model, false);
+  RequireExact(cold.prompt_logits, warm.prompt_logits,
+               "warm-up and release changed prompt logits");
+  Require(cold.tokens == warm.tokens,
+          "warm-up and release changed sampled tokens");
+  RequireExact(cold.step_logits, warm.step_logits,
+               "warm-up and release changed decode logits");
+  std::cout << "warm-up keeps the draft head copy releasable and sampling "
+               "bit-identical\n";
 }
 
 void CheckImageSnapshotAttachment(const std::shared_ptr<qfn::Model>& model) {
@@ -1857,11 +2299,16 @@ void CheckServingEos(const std::shared_ptr<qfn::Model>& model) {
         "scalar MTP executed EOS or trailing work after the forced boundary");
     const auto replay = backend.complete(prompts[row], 8, config);
     // This backend has no disk cache. Its live frontier is past the prompt,
-    // and there is deliberately no RAM checkpoint tier to rewind it.
-    Require(replay.tokens == references[row].tokens &&
-                replay.prefill_tokens == references[row].prefill_tokens &&
-                replay.prefill_tokens > 0,
-            "scalar EOS cold replay changed tokens or prefill work");
+    // so the slot's held prompt end (taken after the first token, bounded by
+    // held_capture_bytes) serves the unchanged replay: the whole prompt is
+    // restored from host memory and nothing is prefilled again.
+    Require(references[row].prefill_tokens > 0 &&
+                replay.tokens == references[row].tokens &&
+                replay.prompt_tokens == references[row].prompt_tokens &&
+                replay.cached_prompt_tokens == replay.prompt_tokens &&
+                replay.prefill_tokens == 0,
+            "scalar EOS replay from the held prompt end changed tokens or "
+            "prefill work");
   }
   std::array<std::future<Backend::Result>, 2> pending;
   std::latch ready(pending.size());
@@ -2210,6 +2657,17 @@ int main(int argc, char** argv) {
                                &error);
       Require(model != nullptr, error);
       CheckSampledDraftHead(model);
+      model.reset();
+      CheckWarmUpRelease([&] {
+        auto fresh = qfn::Model::Load(argv[2],
+                                      {.max_context = 6145,
+                                       .mtp_model_path = argv[4],
+                                       .max_draft_tokens = 7,
+                                       .decode_concurrency = 1},
+                                      &error);
+        Require(fresh != nullptr, error);
+        return fresh;
+      });
       return 0;
     }
     if (lookup_only) {
@@ -2233,6 +2691,8 @@ int main(int argc, char** argv) {
       CheckDraftPolicySnapshots(model);
       return 0;
     }
+    // First on the freshly loaded model: its cold run is the first use.
+    CheckWarmUp(model);
     CheckSnapshotDuringGraphCapture(model, false);
     CheckSnapshotDuringGraphCapture(model, true);
     CheckSnapshotDuringGraphCapture(model, true, true);
@@ -2245,7 +2705,27 @@ int main(int argc, char** argv) {
     if (!batch_only) {
       CheckExecutionModes(model, 2048, true);
       CheckPrefillChunks(model);
+      // A lone session takes wide passes that hold the whole 6,145-token
+      // context, so the continuation must run on narrow passes to span
+      // several capacity-limited steps.
+      model.reset();
+      model = qfn::Model::Load(argv[2],
+                               {.max_context = 6145,
+                                .mtp_model_path = argv[4],
+                                .max_draft_tokens = 7,
+                                .decode_concurrency = 8U,
+                                .wide_pass_rows = 0},
+                               &error);
+      Require(model != nullptr, error);
       CheckUnalignedContinuationPasses(model);
+      model.reset();
+      model = qfn::Model::Load(argv[2],
+                               {.max_context = 6145,
+                                .mtp_model_path = argv[4],
+                                .max_draft_tokens = 7,
+                                .decode_concurrency = 8U},
+                               &error);
+      Require(model != nullptr, error);
       CheckPrefetchHints(model);
     }
     if (prefill_only)
@@ -2255,6 +2735,8 @@ int main(int argc, char** argv) {
       CheckDraftPolicySnapshots(model);
     }
     CheckFailureRecovery(model);
+    CheckChainedReaders(model);
+    CheckCancelledFusedMixer(model);
     CheckRollbackReuse(model);
     CheckImageSnapshotAttachment(model);
     CheckBatchFailureIsolation(model);

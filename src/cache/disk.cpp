@@ -121,9 +121,9 @@ void Validate(const DiskManifest& m) {
            tail.value().bytes != Multiply(d.row_bytes, remaining)))
         Invalid();
     } else if (d.kind == ComponentKind::kPrivateState) {
-      if (d.row_bytes || d.rows_per_chunk || !d.state_bytes ||
-          !c.chunks.empty() || tail || !private_state ||
-          private_state->bytes != d.state_bytes ||
+      if (!PrivateRowsValid(d) || !d.state_bytes || !c.chunks.empty() || tail ||
+          !private_state ||
+          private_state->bytes != PrivateStateBytes(d, c.position.valid_rows) ||
           c.position.valid_rows != m.tokens.size())
         Invalid();
     } else

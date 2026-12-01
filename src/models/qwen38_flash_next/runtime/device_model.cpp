@@ -568,32 +568,47 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
         static_cast<std::uint32_t>(id) >= output_.rows)
       return fail("draft special tokens must lie above the prefix");
   }
+  if (draft_copy_bytes_ != 0)
+    return fail("draft vocabulary is already set");
   draft_output_ = output_;
   draft_output_.rows = prefix_rows;
-  if (output_.exl3 != nullptr && output_.output_begin == 0 &&
-      output_.cols % 256 == 0 && output_.exl3->k == output_.cols) {
-    // Drafts read a 4-bit (GGML Q4_K) copy of the EXL3 head's prefix (upstream
-    // #1209): the head is the larger part of each draft step's weight
-    // traffic, and its proposals are verified, so this changes acceptance
-    // only. The table rows above the prefix keep the EXL3 head.
-    // Optional: without it the draft reads the EXL3 prefix in place.
+  const bool exl3_copy = output_.exl3 != nullptr && output_.output_begin == 0 &&
+                         output_.cols % 256 == 0 &&
+                         output_.exl3->k == output_.cols;
+  // A Q8_0 head (UD-Q4_K_XL's output.weight) also gets the copy (upstream
+  // #1459): 267 -> 142 MB read per draft over the 98,304-row prefix.
+  const bool q8_copy = output_.exl3 == nullptr &&
+                       output_.type == core::GgmlType::kQ8_0 &&
+                       output_.cols % 256 == 0;
+  if (exl3_copy || q8_copy) {
+    // Drafts read a 4-bit (GGML Q4_K) copy of the head's prefix (upstream
+    // #1209 on EXL3, #1459 on Q8_0): the head is the larger part of each
+    // draft step's weight traffic, and its proposals are verified, so this
+    // changes acceptance only. The table rows above the prefix keep the
+    // head. Optional: without it the draft reads the head prefix in place.
     const std::size_t bytes =
         std::size_t{prefix_rows} * (output_.cols / 256) * 144;
-    const std::size_t scratch_floats = DraftHeadQ4KChunkFloats(output_.cols);
+    const std::size_t scratch_floats =
+        exl3_copy ? DraftHeadQ4KChunkFloats(output_.cols) : 0;
     void* q4k = nullptr;
     float* scratch_a = nullptr;
     float* scratch_b = nullptr;
     std::string failure;
     if (hip::AllocateDevice(&q4k, bytes + kTailMargin) != hipSuccess ||
-        hip::AllocateDevice(&scratch_a, scratch_floats * sizeof(float)) !=
-            hipSuccess ||
-        hip::AllocateDevice(&scratch_b, scratch_floats * sizeof(float)) !=
-            hipSuccess) {
+        (exl3_copy &&
+         (hip::AllocateDevice(&scratch_a, scratch_floats * sizeof(float)) !=
+              hipSuccess ||
+          hip::AllocateDevice(&scratch_b, scratch_floats * sizeof(float)) !=
+              hipSuccess))) {
       failure = "device allocation failed";
     } else {
       try {
-        BuildDraftHeadQ4K(*output_.exl3, prefix_rows, q4k, scratch_a, scratch_b,
-                          nullptr);
+        if (exl3_copy)
+          BuildDraftHeadQ4K(*output_.exl3, prefix_rows, q4k, scratch_a,
+                            scratch_b, nullptr);
+        else
+          QuantizeQ8_0ToQ4K(output_.data, q4k, prefix_rows,
+                            static_cast<std::uint32_t>(output_.cols), nullptr);
         if (hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0,
                            kTailMargin, nullptr) != hipSuccess)
           failure = "tail clear failed";
@@ -610,15 +625,17 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     if (failure.empty()) {
       allocations_.push_back(q4k);
       bytes_ += bytes + kTailMargin;
+      draft_copy_bytes_ = bytes + kTailMargin;
       draft_output_.data = q4k;
       draft_output_.type = core::GgmlType::kQ4_K;
       draft_output_.exl3 = nullptr;
       draft_output_.device_exl3 = nullptr;
+      BuildDraftSketch();
     } else {
       (void)hipFree(q4k);
       std::fprintf(stderr,
                    "qwen38_flash_next: Q4_K draft head copy skipped (%s); "
-                   "drafts read the EXL3 head prefix\n",
+                   "drafts read the head prefix in place\n",
                    failure.c_str());
     }
   }
@@ -626,11 +643,56 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
   return true;
 }
 
+void DeviceModel::BuildDraftSketch() noexcept {
+  // Greedy drafts that read only the rows near the argmax exactly find them
+  // in a two-bit sketch of the copy and rescore those (upstream #1459:
+  // 71 MB instead of 142 MB per draft). Optional, like the copy.
+  const std::size_t rows = draft_output_.rows;
+  const auto cols = static_cast<std::uint32_t>(draft_output_.cols);
+  if (cols % 256 != 0 || cols > 3072 || rows == 0)
+    return;
+  const std::size_t groups = rows * (cols / 32);
+  const std::size_t code_bytes = groups * sizeof(DraftSketchGroup);
+  const std::size_t bytes =
+      code_bytes + rows * sizeof(float) + groups + kTailMargin;
+  void* sketch = nullptr;
+  std::string failure;
+  if (hip::AllocateDevice(&sketch, bytes) != hipSuccess) {
+    failure = "device allocation failed";
+  } else {
+    auto* codes = static_cast<DraftSketchGroup*>(sketch);
+    auto* row_scales = reinterpret_cast<float*>(
+        static_cast<std::uint8_t*>(sketch) + code_bytes);
+    auto* scales = reinterpret_cast<std::uint8_t*>(row_scales + rows);
+    try {
+      SketchQ4K(draft_output_.data, codes, scales, row_scales, rows, cols,
+                nullptr);
+      if (hipMemsetAsync(scales + groups, 0, kTailMargin, nullptr) !=
+          hipSuccess)
+        failure = "tail clear failed";
+    } catch (const std::exception& e) {
+      failure = e.what();
+    }
+    if (hipStreamSynchronize(nullptr) != hipSuccess && failure.empty())
+      failure = "sketch failed";
+    (void)hipGetLastError();
+    if (failure.empty()) {
+      allocations_.push_back(sketch);
+      bytes_ += bytes;
+      draft_sketch_bytes_ = bytes;
+      draft_sketch_ = {codes, scales, row_scales};
+      return;
+    }
+  }
+  (void)hipFree(sketch);
+  std::fprintf(stderr,
+               "qwen38_flash_next: draft head sketch skipped (%s); greedy "
+               "drafts read the Q4_K copy\n",
+               failure.c_str());
+}
+
 std::size_t DeviceModel::DraftHeadCopyBytes() const noexcept {
-  if (draft_output_.type != core::GgmlType::kQ4_K || output_.exl3 == nullptr)
-    return 0;
-  return std::size_t{draft_output_.rows} * (draft_output_.cols / 256) * 144 +
-         kTailMargin;
+  return draft_copy_bytes_ == 0 ? 0 : draft_copy_bytes_ + draft_sketch_bytes_;
 }
 
 std::size_t DeviceModel::ReleaseDraftHeadCopy() noexcept {
@@ -638,10 +700,18 @@ std::size_t DeviceModel::ReleaseDraftHeadCopy() noexcept {
   if (bytes == 0)
     return 0;
   void* copy = draft_output_.data;
+  void* sketch = const_cast<void*>(draft_sketch_.codes);
   (void)hipDeviceSynchronize();
   (void)hipFree(copy);
   std::erase(allocations_, copy);
+  if (sketch != nullptr) {
+    (void)hipFree(sketch);
+    std::erase(allocations_, sketch);
+  }
   bytes_ -= bytes;
+  draft_copy_bytes_ = 0;
+  draft_sketch_bytes_ = 0;
+  draft_sketch_ = {};
   const auto rows = draft_output_.rows;
   draft_output_ = output_;
   draft_output_.rows = rows;

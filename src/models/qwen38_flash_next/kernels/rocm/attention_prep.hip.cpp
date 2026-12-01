@@ -197,7 +197,7 @@ __global__ void StoreKvKernel(const float* src, __half* cache,
 /// buffer whose row 0 holds `staging_first`.
 __device__ __forceinline__ std::size_t KvarnFp16RowOf(
     std::uint32_t pos, std::uint32_t staging_first) {
-  return staging_first == kKvarnRingRows ? hip::KvarnFp16Row(pos)
+  return staging_first == kKvarnRingRows ? KvarnPlaneRow(pos)
                                          : pos - staging_first;
 }
 
@@ -293,7 +293,7 @@ __launch_bounds__(512) __global__ void KvarnQuantizeBoundaryKernel(
   const std::size_t row_width = std::size_t{kv_heads} * hip::kKvarnHeadDim;
   const __half* src =
       (key ? k_rows : v_rows) +
-      hip::KvarnFp16Row(group * hip::kKvarnGroupTokens) * row_width +
+      KvarnPlaneRow(group * hip::kKvarnGroupTokens) * row_width +
       kv * hip::kKvarnHeadDim;
   hip::kvarn_detail::KvarnQuantizeTile<Bits, kKvarnOrder, Bits>(
       src, row_width,

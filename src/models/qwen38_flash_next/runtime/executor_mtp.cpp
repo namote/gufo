@@ -8,6 +8,18 @@
 #include "src/models/qwen38_flash_next/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
+namespace {
+
+/// Draft head prefix rows whose sketch logit lies within this margin of the
+/// largest get their exact logit (DraftLogits). Upstream #1459: over 3,500
+/// real greedy drafts the exact argmax lay at most 5.9 below the largest
+/// sketch logit (mean sketch error 0.66); a row outside it only changes a
+/// draft, never verified text. Unlike upstream, rows outside the margin
+/// become -infinity, so DraftConfidence sums exact terms only (the dropped
+/// tail weighs at most 64 e^-10). NaN inputs leave every prefix row -inf.
+constexpr float kDraftSketchMargin = 10.0F;
+
+}  // namespace
 
 bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
                                std::span<const std::int32_t> ids,
@@ -68,14 +80,34 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
 
 bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, std::string* error_msg,
-                           bool q4k_prefix) const {
+                           bool q4k_prefix, bool sketch) const {
   const auto& prefix = model_->draft_output();
-  if (q4k_prefix && prefix.type == core::GgmlType::kQ4_K &&
-      model_->output().exl3 != nullptr) {
-    // The 4-bit prefix copy, then the table rows from the EXL3 head alone
-    // (a zero prefix selects every table row's segment).
-    if (!DraftPrefixQ4K(x, logits, error_msg))
+  const bool exl3 = model_->output().exl3 != nullptr;
+  const auto& sk = model_->draft_sketch();
+  const bool sketched = sketch && sk.codes != nullptr;
+  if (model_->has_draft_copy() && (!exl3 || q4k_prefix || sketched)) {
+    // The 4-bit prefix copy, or for a sketched greedy draft its rows near
+    // the argmax (the rest -infinity); then the table rows from the head.
+    if (sketched) {
+      if (qfn_mmq_q4_K_sketch_vec(
+              sk.codes, sk.scales, sk.row_scales, prefix.data, x, logits,
+              s_.draft_sketch_counters, static_cast<int>(prefix.rows),
+              static_cast<int>(prefix.cols), kDraftSketchMargin,
+              stream_) != 0) {
+        AssignError(error_msg, "Q4_K draft head sketch failed");
+        return false;
+      }
+    } else if (!DraftPrefixQ4K(x, logits, error_msg)) {
       return false;
+    }
+    if (!exl3) {
+      if (!Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
+        return false;
+      MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
+                      kMtpDraftExtraRows, stream_);
+      return true;
+    }
+    // A zero prefix selects every table row's segment of the EXL3 head.
     Exl3DraftHead(model_->output(), x, logits + prefix.rows, 0,
                   session.mtp_.draft_ids, kMtpDraftExtraRows, exl3_, stream_);
     if (diagnostics_active_ &&
@@ -84,7 +116,7 @@ bool Executor::DraftLogits(const Session& session, const float* x,
       return false;
     return true;
   }
-  if (model_->output().exl3 != nullptr) {
+  if (exl3) {
     Exl3DraftHead(model_->output(), x, logits, prefix.rows,
                   session.mtp_.draft_ids, kMtpDraftExtraRows, exl3_, stream_);
     if (diagnostics_active_) {
@@ -104,14 +136,17 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 }
 
 bool Executor::DraftPrefixQ4K(const float* x, float* logits,
-                              std::string* error_msg) const {
-  // One routed expert of one token: each row's logits are the same in any
-  // batch.
+                              std::string* error_msg,
+                              std::uint32_t rows) const {
+  // One routed expert per row: each row's logits are the same in any batch
+  // (one wave per row and output pair, the row's own Q8_1 input).
   const auto& prefix = model_->draft_output();
-  if (s_.draft_head_ids == nullptr ||
+  if (s_.draft_head_ids == nullptr || rows == 0 ||
+      rows > Scratch::kDraftHeadRows ||
       qfn_mmq_moe_vec(static_cast<int>(core::GgmlType::kQ4_K), prefix.data, x,
                       s_.draft_head_ids, logits, static_cast<int>(prefix.rows),
-                      static_cast<int>(prefix.cols), 1, 1, 1, stream_) != 0) {
+                      static_cast<int>(prefix.cols), static_cast<int>(rows), 1,
+                      1, stream_) != 0) {
     AssignError(error_msg, "Q4_K draft head projection failed");
     return false;
   }
@@ -122,6 +157,12 @@ bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
                                std::uint32_t rows,
                                std::string* error_msg) const {
   if (l.attn_qkv.empty() && model_->output().exl3 != nullptr) {
+    // Full MTP execution projects Q/K/V as one fast group only when the
+    // three share rate and codebook (Exl3Group); otherwise each alone, as
+    // here (c03 stores Q at 6 bits, K and V at 8).
+    if (!prefill_phase && !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v}))
+      return Dense(l.attn_k, x, s_.k, rows, error_msg) &&
+             Dense(l.attn_v, x, s_.v, rows, error_msg);
     // Omit Q while retaining the full group's W/TN launch geometry and
     // therefore exactly the K/V reduction used by full MTP execution.
     const auto basis =
@@ -164,7 +205,7 @@ bool Executor::StoreMtpKv(const DeviceLayer& l, const Session& session,
 
 bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                        bool candidates, const Session* draft,
-                       std::string* error_msg) const {
+                       std::string* error_msg, bool sketch) const {
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows =
       draft != nullptr ? prefix + kMtpDraftExtraRows : model_->output().rows;
@@ -173,8 +214,10 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
     cycle_diagnostics_.head_segments += (rows + 127) / 128;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr
-            // Only sampled drafts read the 4-bit prefix copy (see MtpHeads).
-            ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg, !token)
+            // The 4-bit prefix copy: every Q8_0-head draft, an EXL3 head's
+            // sampled ones; sketched greedy drafts through its sketch.
+            ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg, !token,
+                          sketch && token)
             : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))) {
     return false;
   }
@@ -527,6 +570,8 @@ bool Executor::MtpForward(Session& session,
   // Captured graphs bake in the head; key on the one this draft reads.
   const bool subset = UseDraftSubset(session, output.draft_subset) &&
                       (output.token != nullptr || output.candidates != nullptr);
+  const bool sketch = subset && output.sketch && output.token != nullptr &&
+                      model_->draft_sketch().codes != nullptr;
   const std::uint64_t key =
       static_cast<std::uint64_t>(n) |
       (static_cast<std::uint64_t>(hidden_row < 0) << 32) |
@@ -534,12 +579,12 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{subset} << 46);
+      (std::uint64_t{subset} << 46) | (std::uint64_t{sketch} << 47);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,
                    graph ? graph_pool : pool, hidden_source, output.trace,
-                   output.kv_only, subset);
+                   output.kv_only, subset, sketch);
   };
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
@@ -562,11 +607,13 @@ bool Executor::MtpForward(Session& session,
 bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        bool token, bool candidates, std::string* error_msg,
                        std::uint32_t pool_grid, const float* hidden_source,
-                       MtpTrace* trace, bool kv_only, bool draft_subset) const {
+                       MtpTrace* trace, bool kv_only, bool draft_subset,
+                       bool sketch) const {
   const Config& c = config();
   // s_.mtp_res aliases s_.res: a failed trunk pass must not leave its
   // deferred attention update for this pass's first combine.
   exl3_res_pending_ = {};
+  DropPendingDispatch();
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;
@@ -720,14 +767,21 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     if (!Dense(l.attn_out, s_.ctx, s_.block_out, tail_rows, error_msg))
       return false;
   }
-  Combine(s_.mtp_res, l.hc_ffn.norm.f32(), tail_rows);
+  // A trace reads the residual before the mixer: only then is the combine
+  // not left to the fused decode mixer.
+  Combine(s_.mtp_res, l.hc_ffn.norm.f32(), tail_rows, nullptr, false, {},
+          trace == nullptr ? &l.hc_ffn : nullptr);
   if (trace && !copy_trace(s_.mtp_res + tail_last, trace->attention))
     return false;
   if (!session.CheckCancellation(error_msg))
     return false;
   const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
-  if (!HcMix(l.hc_ffn, s_.mtp_res, true, s_.mixed, s_.inject, tail_rows,
-             error_msg, false, false, shared_rotate) ||
+  mix_next_ = &l.router;
+  const bool mixed_ok =
+      HcMix(l.hc_ffn, s_.mtp_res, true, s_.mixed, s_.inject, tail_rows,
+            error_msg, false, false, shared_rotate);
+  mix_next_ = nullptr;
+  if (!mixed_ok ||
       (trace && !copy_trace(s_.mixed + static_cast<std::size_t>(tail_rows - 1) *
                                            c.hidden_size,
                             trace->ffn_input))) {
@@ -769,7 +823,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   return (!token && !candidates) ||
          MtpHead(l.nextn_head, last, token, candidates,
-                 draft_subset ? &session : nullptr, error_msg);
+                 draft_subset ? &session : nullptr, error_msg, sketch);
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
