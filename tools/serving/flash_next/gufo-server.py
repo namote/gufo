@@ -23,8 +23,9 @@ STATE = ROOT / 'server-state.json'
 IMAGE = 'ai-tools/gufo-eval:native-exl3-vision-rocm101'
 IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468'
 MODEL = '/home/m2on/projects/models/llm/flash-next-exl3-gufo-c03'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261130a'
-GUFO_SHA256 = 'd9ed631e23abff609d075756a9dff0487a15f3b0839bf8ca1299706d1ba0b7b6'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261201a'
+GUFO_SHA256 = '19e6f0e5fa4893411ac1e7dd9ff382a8bc9c6ae02bcae8a4a6dabc5ce6180fd4'
+HC_MODE = 'q8-calibrated'
 # Abliteration profiles shipped in RUNTIME/abliteration (docs/SERVER.md, Dynamic
 # abliteration). fnx: refusal, writer, layer-36 direction, attention 2, mlp 0.5;
 # requests enable it per call. pol-avg: political, layer-19 direction, residual 1,
@@ -160,6 +161,8 @@ def build_command(state):
                 *(['--enable-yarn'] if ENABLE_YARN else []), '--context', str(CONTEXT), '--sessions', str(SESSIONS),
                 '--kv-cache-type', KV_CACHE_TYPE,
                 '--kv-pool-bytes', str(KV_POOL_BYTES),
+                # GPTQ-calibrated Q8_0 HC mixers (FN-C W4: faster decode, KL within noise; user 2026-11-30).
+                '--hc-mode', HC_MODE,
                 '--cache-disk', '/cache/continuations', '--cache-disk-bytes', str(DISK_CACHE_BYTES),
                 '--temperature', str(TEMPERATURE), '--top-k', '20', '--top-p', '0.95', '--min-p', '0',
                 '--repeat-penalty', '1', '--han-scale', str(HAN_SCALE),
@@ -188,7 +191,7 @@ def supervise():
              'context_per_session': CONTEXT, 'sessions': SESSIONS, 'active_reserve_bytes': ACTIVE_RESERVE_BYTES,
              'memory_critical_bytes': MEMORY_CRITICAL_BYTES, 'memory_low_grace_seconds': MEMORY_LOW_GRACE_SECONDS,
              'gpu_diagnostics_policy': 'log_only', 'runtime_resource_stop_guard': 'host_memory',
-             'kv_pool_bytes': KV_POOL_BYTES, 'kv_cache_type': KV_CACHE_TYPE,
+             'kv_pool_bytes': KV_POOL_BYTES, 'kv_cache_type': KV_CACHE_TYPE, 'hc_mode': HC_MODE,
              'enable_yarn': ENABLE_YARN, 'yarn_factor': CONTEXT / 262144 if ENABLE_YARN else 1, 'ram_cache_bytes': RAM_CACHE_BYTES,
              'thinking': 'on', 'reasoning_effort': 'low', 'vision_model': VISION,
              'disk_cache_bytes': DISK_CACHE_BYTES, 'disk_cache_directory': str(CACHE_ROOT / 'continuations')}
