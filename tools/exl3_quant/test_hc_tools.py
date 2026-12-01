@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import shutil
 import hashlib
 import json
 
@@ -34,16 +33,21 @@ class HcTools(unittest.TestCase):
                 cache_provenance(objects, reference, None, '12345678abcd')
 
     def check_instrument(self, module, files, hook, marker, saves):
-        # The current tree's anchors: each patch point matches exactly once,
-        # and a second run fails before writing anything.
+        # The tools instrument a `git archive` of an explicit revision, so
+        # check the anchors against the recorded base revision, not the
+        # working tree: each patch point matches exactly once, and a second
+        # run fails before writing anything.
         with patch.object(sys, 'path', [str(REPO), *sys.path]):
             instrument = __import__('tools.exl3_quant.hc.' + module,
                                     fromlist=['instrument']).instrument
+        origin = json.loads((REPO / 'tools/exl3_quant/hc/ORIGIN.json').read_text())
+        base = origin['retarget']['new_base']
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel in files:
                 target = root / rel; target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(REPO / rel, target)
+                target.write_bytes(subprocess.check_output(
+                    ['git', '-C', str(REPO), 'show', f'{base}:{rel}']))
             changed = instrument(root)
             self.assertEqual(set(changed), set(files) | {hook})
             hc = (root / files[0]).read_text()

@@ -69,8 +69,7 @@ void CheckLogprobs(const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
     }
     gufo::server::InferenceBackend backend;
     Expect(backend.load(model, &error, 256, 2, {.decode_active_tokens = 8},
-                        {.max_pending_requests_per_client = 2}, mode, {},
-                        {.capacity_bytes = std::size_t{1} << 30}),
+                        {.max_pending_requests_per_client = 2}, mode),
            error);
     for (const float temperature : {0.F, 0.7F}) {
       gufo::sampling::SamplingConfig config;
