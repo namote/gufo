@@ -5517,3 +5517,11 @@ Evidence: `build/b1/pass-fng/windowG6.log`, `logs/g6-*`, `art/g6-*`, `qual/`, `f
   - Per request at C2: fnf 27.1–27.2 tok/s, queue 0.8–1.0 ms; upstream 26.9, queue 16–26 ms.
   - Per request at C4: fnf 22.9; upstream 22.6.
   - Other checks: c03 C4 exact, functional suites 3/3 on both models, pi_agent 8/8.
+
+### 2026-12-01 production: 8 sessions sharing a 35 GB KV pool (Flash-Next c03, runtime-20261201a, hc q8-calibrated)
+
+- Switch from 4 x 30 GB (user decision). Pool: 35e9 B = about 14,460 blocks of 256 rows, about 3.7M live tokens across all sessions.
+- After load: GTT used 111.0 GB, MemAvailable 9.3 GiB (4 x 30 GB: about 104.3 GB GTT).
+- 8 concurrent short requests (about 50-token prompt, 300 tokens, temperature 0.7): 12.3-14.7 tok/s each, 104.3 tok/s total; lowest MemAvailable 6.5 GiB.
+- Same with one 116,829-token prompt in place of a short (64 tokens out): the long one 125.5 s wall; the 7 shorts 13.1-15.9 tok/s each (97.5 total), 42-48 s wall while sharing the prefill; lowest MemAvailable 5.1 GiB. No failure.
+- Not measured: several long prompts in flight at once, a full pool. The supervisor's memory monitor only warns (under 8 GiB).
