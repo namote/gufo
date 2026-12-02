@@ -1,5 +1,29 @@
 # Qwen3.8 Flash-Next quality
 
+## Flash-Next KVarN cache precision, December 2, 2026
+
+The c03 EXL3 weights and calibrated Q8 HC were fixed on gfx1151. Each cache
+scored the same 128 scalar decode positions after a 2,048-token prefix in
+three corpus-a01 windows (two English, one Korean). The independent reference
+is the saved Hugging Face BF16 prefill run. The metrics include differences
+in model weights and execution paths as well as cache precision.
+
+| KV | KL on reference top 256 plus rest ↓ | Target NLL minus reference | Top-1 agreement |
+| --- | ---: | ---: | ---: |
+| FP16 | 0.052522 | +0.005957 | 85.94% |
+| K4V4 | 0.063170 | +0.018070 | 86.98% |
+| K6V6 | 0.056560 | +0.007517 | 87.24% |
+| K8V8 | 0.054901 | +0.010502 | 86.46% |
+
+The CPU quantizer and gfx1151 produced identical codes and FP16 scale,
+zero and column values on all 96 test tiles per width with the precise
+writer. Across 21 attention read cases per width, maximum absolute
+differences from the unpacked operator control were 0, 0.000230 and 0.000362
+for K4, K6 and K8. The sample covers 384 model predictions and cannot
+estimate the frequency of premature EOS in long multimodal conversations.
+Local results are in `build/k8v8/score.json` and `final-ops-{4,6,8}.log`
+under the same directory.
+
 Artifact retention, November9: `build/exl3-hc` was removed after completion at
 user request. All24 logits/metadata and compact source/log/result evidence are
 preserved in `models/eval/flash-next/hc-history-20261109` outside this repo.

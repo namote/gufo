@@ -6,6 +6,7 @@
 #include <bit>
 #include <iterator>
 
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 #include "src/models/qwen38_flash_next/runtime/executor_snapshot.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -951,9 +952,9 @@ Executor::~Executor() {
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                            NgramTable* ngram, Options options,
                                            std::string* error_msg) {
-  if (options.kvarn_bits != 4 && options.kvarn_bits != 6) {
+  if (!SupportedKvarnBits(options.kvarn_bits)) {
     if (error_msg)
-      *error_msg = "KVarN bits must be 4 or 6";
+      *error_msg = "KVarN bits must be 4, 6 or 8";
     return nullptr;
   }
   if (options.recurrent_state != GdnStateFormat::kFp32 &&

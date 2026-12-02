@@ -1039,15 +1039,27 @@ void CheckSharedKvarn(const std::shared_ptr<qfn::Model>& model, bool mtp,
       std::memcpy(&executor_bytes, wrong.data() + 24, sizeof(executor_bytes));
       Require(executor_bytes >= 8 && executor_bytes <= wrong.size(),
               "native snapshot executor length invalid");
+      const auto old_version =
+          qfn::Session::SnapshotPayloadVersion(model->RecurrentState(), false);
+      std::memcpy(wrong.data() + 8, &old_version, sizeof(old_version));
+      Require(!oracle->RestoreSnapshot(wrong, &error),
+              "native snapshot accepted legacy KVarN arithmetic");
+      std::memcpy(wrong.data() + 8, bytes.data() + 8, sizeof(old_version));
       const auto base = wrong.size() - executor_bytes;
       const std::string_view expected_magic =
-          model->KvarnBits() == 6 ? "QFNSNAK6" : "QFNSNAPK";
+          model->KvarnBits() == 8   ? "QFNSNAK8"
+          : model->KvarnBits() == 6 ? "QFNSNAK6"
+                                    : "QFNSNAPK";
       Require(std::memcmp(wrong.data() + base, expected_magic.data(), 8) == 0,
               "native snapshot did not record selected KV codec");
-      wrong[base + 6] = model->KvarnBits() == 6 ? 'P' : 'K';
-      wrong[base + 7] = model->KvarnBits() == 6 ? 'K' : '6';
-      Require(!oracle->RestoreSnapshot(wrong, &error),
-              "native snapshot accepted the other KV codec");
+      for (const std::string_view other :
+           {"QFNSNAPK", "QFNSNAK6", "QFNSNAK8"}) {
+        if (other == expected_magic)
+          continue;
+        std::memcpy(wrong.data() + base, other.data(), other.size());
+        Require(!oracle->RestoreSnapshot(wrong, &error),
+                "native snapshot accepted the other KV codec");
+      }
       Require(oracle->RestoreSnapshot(bytes, &error), error);
     }
     const auto expected = Decode(*oracle, 12, boundary == 2049);
@@ -1406,9 +1418,12 @@ int main(int argc, char** argv) {
       argc == 6 &&
       (std::string_view(argv[5]) == "--shared-kvarn-only" ||
        std::string_view(argv[5]) == "--shared-k6v6-only" ||
+       std::string_view(argv[5]) == "--shared-k8v8-only" ||
        std::string_view(argv[5]) == "--shared-fp16-only" || reservation_only);
   const int kvarn_bits =
-      argc == 6 && std::string_view(argv[5]) == "--shared-k6v6-only" ? 6 : 4;
+      argc == 6 && std::string_view(argv[5]) == "--shared-k8v8-only"   ? 8
+      : argc == 6 && std::string_view(argv[5]) == "--shared-k6v6-only" ? 6
+                                                                       : 4;
   const bool guard_only =
       argc == 6 && std::string_view(argv[5]) == "--guard-only";
   const bool image_only =
@@ -1433,7 +1448,8 @@ int main(int argc, char** argv) {
     std::cerr << "Usage: continuation_adapter_test --model FIRST.gguf "
                  "--mtp-model MTP.gguf "
                  "[--guard-only|--image-only|--in-pass-only|--policy-only|"
-                 "--reuse-only|--shared-kvarn-only|"
+                 "--reuse-only|--shared-kvarn-only|--shared-k6v6-only|--shared-"
+                 "k8v8-only|"
                  "--interleaved-split-only|--interleaved-split-fp16-only]\n";
     return 77;
   }

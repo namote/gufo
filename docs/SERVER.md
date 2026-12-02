@@ -83,13 +83,13 @@ Text serving defaults match llama.cpp for context and generation length:
 | `--sessions` | `1` |
 | Thinking / reasoning effort | Enabled; Qwen `xhigh`, DeepSeek `high` |
 
-`--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6` selects attention KV storage; a
+`--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6|kvarn-k8v8` selects attention KV storage; a
 model takes an explicit value only when it stores KV that way. Qwen3.8-27B
 defaults to `kvarn-k4v2` and serves the KVarN values: the prefix cache and disk checkpoints keep the
 quantized group records and only the valid FP16 sink and tail rows (layout
 versions 5 and 6; checkpoints of the earlier 3 and 4 are refused), and `--kv-pool-bytes` holds about 4.9 (k4v2) or
 3.7 (k4v4) times the FP16 tokens. Flash-Next defaults to FP16 KV and also accepts
-`kvarn-k4v4` and `kvarn-k6v6`; with `--kv-pool-bytes 0` each session allocates its own full-context KV.
+`kvarn-k4v4`, `kvarn-k6v6` and `kvarn-k8v8`. The 8-bit format stores one unsigned code per channel of each quantized key and value. The sink, recent rows and MTP attention KV retain FP16. With `--kv-pool-bytes 0`, each session allocates its own full-context KV.
 Inkling 2 Mini defaults to `kvarn-k6v6` for its 8 global visits (window rings
 and the DSpark layer stay FP16; see [KV-CACHE.md](KV-CACHE.md#inkling-2-mini))
 and also takes `fp16`, `kvarn-k4v2` and `kvarn-k4v4`. On a 9,176-token dump

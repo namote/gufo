@@ -275,12 +275,12 @@ __device__ __forceinline__ void KvarnQuantizeTile(
     const __half* __restrict__ src, std::size_t row_stride,
     std::uint8_t* __restrict__ record, bool key) {
 #pragma clang fp contract(off)
-  static_assert(VBits == 2 || VBits == 4 || VBits == 6);
-  static_assert(KBits == 4 || KBits == 6);
+  static_assert(VBits == 2 || VBits == 4 || VBits == 6 || VBits == 8);
+  static_assert(KBits == 4 || KBits == 6 || KBits == 8);
   static_assert(
-      (Order == KvarnValueOrder::kChannelMajor && KBits == 4 && VBits != 6) ||
+      (Order == KvarnValueOrder::kChannelMajor && KBits == 4 && VBits <= 4) ||
           (Order == KvarnValueOrder::kTokenMajor && VBits == KBits),
-      "6-bit records require token-major K6V6");
+      "wide records require symmetric token-major storage");
   constexpr KvarnRecordLayout R = KvarnRecord(VBits, Order, KBits);
   constexpr unsigned kWaves = 16;
   __shared__ float2 channel_part[kWaves][kDim];
@@ -579,16 +579,24 @@ __device__ __forceinline__ void KvarnQuantizeTile(
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
       unsigned word = 0, high = 0;
+      std::uint64_t bytes = 0;
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
         const float q =
             fminf(fmaxf(rintf((cur[i][j] - low[j]) / step[j]), 0.0F), kKeyMax);
         const unsigned nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
-        word |= (static_cast<unsigned>(q) & 15U) << (4 * nibble);
+        if constexpr (KBits == 8)
+          bytes |= static_cast<std::uint64_t>(q) << (8 * j);
+        else
+          word |= (static_cast<unsigned>(q) & 15U) << (4 * nibble);
         if constexpr (KBits == 6)
           high |= (static_cast<unsigned>(q) >> 4) << (2 * j);
       }
-      codes[(8 * wave + i) * (kDim * KBits / 32) + lane] = word;
+      if constexpr (KBits == 8)
+        reinterpret_cast<std::uint64_t*>(
+            codes)[(8 * wave + i) * (kDim / 8) + lane] = bytes;
+      else
+        codes[(8 * wave + i) * (kDim * KBits / 32) + lane] = word;
       if constexpr (KBits == 6)
         reinterpret_cast<std::uint16_t*>(record + R.k_codes +
                                          (8 * wave + i) * (kDim * KBits / 8) +
@@ -622,6 +630,7 @@ __device__ __forceinline__ void KvarnQuantizeTile(
       const float step = fmaxf((hi - lo) / kValueMax, 1e-10F);
       const unsigned token = 8 * wave + i;
       [[maybe_unused]] unsigned token_word = 0, token_high = 0;
+      [[maybe_unused]] std::uint64_t token_bytes = 0;
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
         const unsigned q = static_cast<unsigned>(
@@ -630,7 +639,10 @@ __device__ __forceinline__ void KvarnQuantizeTile(
         if constexpr (Order == KvarnValueOrder::kTokenMajor) {
           // The K packing: channels 8l..8l+7 of this token in one word.
           const unsigned nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
-          token_word |= (q & 15U) << (4 * nibble);
+          if constexpr (VBits == 8)
+            token_bytes |= std::uint64_t{q} << (8 * j);
+          else
+            token_word |= (q & 15U) << (4 * nibble);
           if constexpr (VBits == 6)
             token_high |= (q >> 4) << (2 * j);
           (void)channel;
@@ -645,9 +657,13 @@ __device__ __forceinline__ void KvarnQuantizeTile(
         }
       }
       if constexpr (Order == KvarnValueOrder::kTokenMajor) {
-        reinterpret_cast<unsigned*>(
-            record + R.v_codes)[token * (kDim * VBits / 32) + lane] =
-            token_word;
+        if constexpr (VBits == 8)
+          reinterpret_cast<std::uint64_t*>(
+              record + R.v_codes)[token * (kDim / 8) + lane] = token_bytes;
+        else
+          reinterpret_cast<unsigned*>(
+              record + R.v_codes)[token * (kDim * VBits / 32) + lane] =
+              token_word;
         if constexpr (VBits == 6)
           reinterpret_cast<std::uint16_t*>(record + R.v_codes +
                                            token * (kDim * VBits / 8) +

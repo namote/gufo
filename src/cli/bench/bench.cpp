@@ -939,6 +939,7 @@ int RunQwen38FlashNextBenchmark(
   }
 
   std::string error;
+  const int kv_bits = FlashNextKvBits(options.kv_cache_type);
   auto model = qfn::Model::Load(
       options.model_path,
       qfn::ModelOptions{
@@ -947,10 +948,8 @@ int RunQwen38FlashNextBenchmark(
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
           // ResolveKvCacheType accepted the request before the load.
-          .kvarn = options.kv_cache_type == KvCacheType::kKvarnK4V4 ||
-                   options.kv_cache_type == KvCacheType::kKvarnK6V6,
-          .kvarn_bits =
-              options.kv_cache_type == KvCacheType::kKvarnK6V6 ? 6 : 4,
+          .kvarn = kv_bits != 0,
+          .kvarn_bits = kv_bits ? kv_bits : 4,
           .recurrent_state =
               options.recurrent_state == hip::QwenRecurrentStateStorage::kFp16
                   ? qfn::rocm::GdnStateFormat::kFp16
@@ -964,11 +963,7 @@ int RunQwen38FlashNextBenchmark(
     return 1;
   }
   PrintModelLoadTime(model_load_start);
-  std::cout << "KV cache: "
-            << (model->Kvarn()
-                    ? (model->KvarnBits() == 6 ? "kvarn-k6v6" : "kvarn-k4v4")
-                    : "fp16")
-            << '\n';
+  std::cout << "KV cache: " << model->KvCacheName() << '\n';
   std::cout << "HC mode: " << qfn::HcModeName(model->hc_mode()) << '\n';
   if (rope_scaling) {
     std::cout << "[YaRN]: factor=" << rope_scaling->factor

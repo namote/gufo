@@ -25,6 +25,7 @@
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/dynamic_abliteration.hpp"
 #include "src/models/qwen38_flash_next/hc_mode.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -247,9 +248,12 @@ public:
   /// with a KV-only route then run them as their own sub-batch).
   [[nodiscard]] std::uint64_t MixedKvOnlyCohorts() const noexcept;
   [[nodiscard]] bool IsNativeExl3() const noexcept;
-  /// Whether sessions keep trunk K/V as KVarN k4v4 (ModelOptions::kvarn).
+  /// Whether sessions keep trunk K/V as KVarN (ModelOptions::kvarn).
   [[nodiscard]] bool Kvarn() const noexcept { return options_.kvarn; }
   [[nodiscard]] int KvarnBits() const noexcept { return options_.kvarn_bits; }
+  [[nodiscard]] std::string_view KvCacheName() const noexcept {
+    return FlashNextKvName(Kvarn(), KvarnBits());
+  }
   /// Recurrent state storage (ModelOptions::recurrent_state).
   [[nodiscard]] rocm::GdnStateFormat RecurrentState() const noexcept {
     return options_.recurrent_state;
@@ -558,8 +562,16 @@ public:
   /// recurrent bytes and their own executor header magic. FP32 payloads keep
   /// kSnapshotPayloadVersion, so existing FP32 checkpoints stay valid.
   static constexpr std::uint32_t kFp16StateSnapshotPayloadVersion = 24;
+  // KVarN records and saved logits depend on the precise group quantizer.
+  static constexpr std::uint32_t kStrictKvarnSnapshotPayloadVersion = 25;
+  static constexpr std::uint32_t kStrictKvarnFp16StateSnapshotPayloadVersion =
+      26;
   [[nodiscard]] static constexpr std::uint32_t SnapshotPayloadVersion(
-      rocm::GdnStateFormat format) noexcept {
+      rocm::GdnStateFormat format, bool kvarn = false) noexcept {
+    if (kvarn)
+      return format == rocm::GdnStateFormat::kFp16
+                 ? kStrictKvarnFp16StateSnapshotPayloadVersion
+                 : kStrictKvarnSnapshotPayloadVersion;
     return format == rocm::GdnStateFormat::kFp16
                ? kFp16StateSnapshotPayloadVersion
                : kSnapshotPayloadVersion;

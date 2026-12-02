@@ -28,7 +28,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        int kvarn_bits,
                                        rocm::GdnStateFormat recurrent_state)
     : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
-  if ((kvarn_bits != 4 && kvarn_bits != 6) || !context ||
+  if (!SupportedKvarnBits(kvarn_bits) || !context ||
       context > c.MaxContextLength() || !ratio_ || !c.full_attention_interval ||
       !c.num_layers || !c.AttentionKvDim() || !c.indexer_head_dim ||
       !c.indexer_top_k || !c.ssm_conv_kernel || !c.ssm_head_dim ||

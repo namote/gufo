@@ -22,6 +22,7 @@
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/exl3_weights.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/native_metadata.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -191,9 +192,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,
                                    std::string* error_msg) {
   std::shared_ptr<Model> m(new Model());
-  if (options.kvarn_bits != 4 && options.kvarn_bits != 6) {
+  if (!SupportedKvarnBits(options.kvarn_bits)) {
     if (error_msg)
-      *error_msg = "KVarN bits must be 4 or 6";
+      *error_msg = "KVarN bits must be 4, 6 or 8";
     return nullptr;
   }
   if (options.decode_concurrency == 0 || options.decode_concurrency > 8) {
@@ -974,7 +975,8 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshotImpl(
   std::uint8_t* out = snapshot->data_.get();
   const SessionSnapshotHeader header{
       .magic = kSessionSnapshotMagic,
-      .version = SnapshotPayloadVersion(model_->RecurrentState()),
+      .version =
+          SnapshotPayloadVersion(model_->RecurrentState(), model_->Kvarn()),
       .vocab_size = model_->VocabSize(),
       .token_count = token_count,
       .hidden_rows = hidden_rows,
@@ -1039,7 +1041,8 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   }
   std::memcpy(&header, payload.data(), sizeof(header));
   if (header.magic != kSessionSnapshotMagic ||
-      header.version != SnapshotPayloadVersion(model_->RecurrentState())) {
+      header.version !=
+          SnapshotPayloadVersion(model_->RecurrentState(), model_->Kvarn())) {
     AssignError(error_msg, "session snapshot format is not supported");
     return false;
   }

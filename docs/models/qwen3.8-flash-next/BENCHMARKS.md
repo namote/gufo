@@ -1,5 +1,21 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Flash-Next KV widths, December 2, 2026
+
+Same c03 EXL3 weights, gfx1151 ROCm 10.1, calibrated Q8 HC, MTP with six
+draft tokens, C1. Gufo bench ran PP2048 and TG128 with two repetitions at
+depth zero (TG starts from the 16-token benchmark prefix).
+
+| Executable and KV | PP2048 tok/s | TG128 tok/s |
+| --- | ---: | ---: |
+| Prior deployment K4V4 | 1455.34 | 75.38 |
+| Precise writer K4V4 | 1452.83 | 74.47 |
+| Precise writer K6V6 | 1453.56 | 74.60 |
+| Precise writer K8V8 | 1456.59 | 76.13 |
+
+TG128 stays within the FP16 read region at this depth. The measurements
+characterize this workload only. Local logs are in `build/k8v8/bench-*.log`.
+
 Artifact retention, November9: `build/exl3-hc` was removed after completion at
 user request. All24 logits/metadata and compact source/log/result evidence are
 preserved in `models/eval/flash-next/hc-history-20261109` outside this repo.

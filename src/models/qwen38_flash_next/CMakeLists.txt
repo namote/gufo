@@ -67,6 +67,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/routed_f16.hip.cpp
     ${QFN_ROCM_DIR}/dense_gemm.hip.cpp
     ${QFN_ROCM_DIR}/recurrent.hip.cpp
+    ${QFN_ROCM_DIR}/kvarn_quantize.hip.cpp
     ${QFN_ROCM_DIR}/attention_prep.hip.cpp
     ${QFN_ROCM_DIR}/attention_select.hip.cpp
     ${QFN_ROCM_DIR}/attention.hip.cpp
@@ -102,8 +103,9 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp PROPERTIES LANGUAGE HIP)
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
-  # The draft head quantizer keeps ggml's IEEE single-precision rounding.
+  # Both quantizers need IEEE division and explicit rounding at code boundaries.
   set_source_files_properties(${QFN_ROCM_DIR}/draft_head.hip.cpp
+    ${QFN_ROCM_DIR}/kvarn_quantize.hip.cpp
     PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
   target_compile_definitions(gufo_qwen38_flash_next PRIVATE QFN_ROCM_BUILD=1)
   target_compile_options(gufo_qwen38_flash_next PRIVATE

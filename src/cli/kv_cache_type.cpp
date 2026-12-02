@@ -15,6 +15,7 @@ struct TextModelKv {
   bool k4v2;
   bool k4v4;
   bool k6v6;
+  bool k8v8;
   // the type without --kv-cache-type (FP16-KV models; others keep their own)
   KvCacheType default_type;
 };
@@ -26,19 +27,20 @@ struct TextModelKv {
 // plan/exl3/archive/F1-KVARN-DESIGN.md). DeepSeek V4 Flash: E4M3 FP8 KV
 // (ds4_rocm_fp8_kv.hip.hpp).
 constexpr TextModelKv kTextModels[] = {
-    {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false,
+    {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false, false,
      KvCacheType::kKvarnK4V2},
-    {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true, true,
+    {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true, true, true,
      KvCacheType::kFp16},
-    {"deepseek4", "DeepSeek V4 Flash", "FP8", false, false, false, false,
+    {"deepseek4", "DeepSeek V4 Flash", "FP8", false, false, false, false, false,
      KvCacheType::kFp16},
-    {"gemma4", "Gemma 4", "", false, false, false, false, KvCacheType::kFp16},
+    {"gemma4", "Gemma 4", "", false, false, false, false, false,
+     KvCacheType::kFp16},
     // Inkling 2 Mini: KVarN k6v6 for the global visits by default (I8: +0.000
     // KL on decode, +0.004 on prefill at 9k against fp16, the same speed, 2.5x
     // smaller checkpoints; plan/inkling2/I8-RESULTS.md D-I5-1); fp16, k4v2 and
     // k4v4 on request (src/models/inkling2/kvarn_layout.hpp,
     // plan/inkling2/I5-DESIGN.md).
-    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true,
+    {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true, false,
      KvCacheType::kKvarnK6V6},
 };
 
@@ -47,7 +49,8 @@ TextModelKv FindTextModel(std::string_view architecture) {
     if (model.architecture == architecture)
       return model;
   }
-  return {architecture, {}, {}, false, false, false, false, KvCacheType::kFp16};
+  return {architecture,      {}, {}, false, false, false, false, false,
+          KvCacheType::kFp16};
 }
 
 std::string TextModelName(const TextModelKv& model) {
@@ -59,8 +62,9 @@ std::string TextModelName(const TextModelKv& model) {
 }  // namespace
 
 std::optional<KvCacheType> ParseKvCacheType(std::string_view value) noexcept {
-  for (const auto type : {KvCacheType::kFp16, KvCacheType::kKvarnK4V2,
-                          KvCacheType::kKvarnK4V4, KvCacheType::kKvarnK6V6}) {
+  for (const auto type :
+       {KvCacheType::kFp16, KvCacheType::kKvarnK4V2, KvCacheType::kKvarnK4V4,
+        KvCacheType::kKvarnK6V6, KvCacheType::kKvarnK8V8}) {
     if (value == KvCacheTypeName(type))
       return type;
   }
@@ -68,6 +72,8 @@ std::optional<KvCacheType> ParseKvCacheType(std::string_view value) noexcept {
 }
 
 std::string_view KvCacheTypeName(KvCacheType type) noexcept {
+  if (type == KvCacheType::kKvarnK8V8)
+    return "kvarn-k8v8";
   if (type == KvCacheType::kKvarnK6V6)
     return "kvarn-k6v6";
   return hip::QwenKvCacheStorageName(QwenKvCacheStorageFor(type));
@@ -78,19 +84,21 @@ void RegisterKvCacheTypeOption(ArgParser& parser,
                                std::string_view group) {
   parser.AddCustomOption(
       "", "--kv-cache-type", "TYPE",
-      "Attention KV storage: fp16, kvarn-k4v2, kvarn-k4v4 or kvarn-k6v6, where "
+      "Attention KV storage: fp16, kvarn-k4v2, kvarn-k4v4, kvarn-k6v6 or "
+      "kvarn-k8v8, where "
       "the model "
       "stores it (default: per model; kvarn-k4v2 on Qwen3.8-27B, fp16 on "
-      "Flash-Next, which also takes kvarn-k4v4 and kvarn-k6v6; kvarn-k6v6 "
-      "on Inkling 2 Mini, which takes all four)",
+      "Flash-Next, which also takes kvarn-k4v4, kvarn-k6v6 and kvarn-k8v8; "
+      "kvarn-k6v6 "
+      "on Inkling 2 Mini, which also takes fp16, kvarn-k4v2 and kvarn-k4v4)",
       group,
       [target](std::string_view, std::string_view value, std::string* error) {
         const auto type = ParseKvCacheType(value);
         if (!type) {
           if (error != nullptr)
             *error =
-                "--kv-cache-type must be fp16, kvarn-k4v2, kvarn-k4v4 or "
-                "kvarn-k6v6";
+                "--kv-cache-type must be fp16, kvarn-k4v2, kvarn-k4v4, "
+                "kvarn-k6v6 or kvarn-k8v8";
           return false;
         }
         *target = type;
@@ -120,7 +128,8 @@ bool ResolveKvCacheType(std::string_view architecture,
   const bool accepted = *requested == KvCacheType::kFp16        ? model.fp16
                         : *requested == KvCacheType::kKvarnK4V2 ? model.k4v2
                         : *requested == KvCacheType::kKvarnK4V4 ? model.k4v4
-                                                                : model.k6v6;
+                        : *requested == KvCacheType::kKvarnK6V6 ? model.k6v6
+                                                                : model.k8v8;
   if (accepted) {
     *resolved = requested;
     return true;
@@ -139,6 +148,8 @@ bool ResolveKvCacheType(std::string_view architecture,
         accepts += " and kvarn-k4v4";
       if (model.k6v6)
         accepts += " and kvarn-k6v6";
+      if (model.k8v8)
+        accepts += " and kvarn-k8v8";
       *error = "--kv-cache-type " + std::string(KvCacheTypeName(*requested)) +
                " is not supported by " + TextModelName(model) + "; its KV " +
                "cache is " + std::string(model.kv_storage) +
@@ -147,6 +158,21 @@ bool ResolveKvCacheType(std::string_view architecture,
     }
   }
   return false;
+}
+
+int FlashNextKvBits(std::optional<KvCacheType> type) {
+  switch (type.value_or(KvCacheType::kFp16)) {
+    case KvCacheType::kFp16:
+      return 0;
+    case KvCacheType::kKvarnK4V4:
+      return 4;
+    case KvCacheType::kKvarnK6V6:
+      return 6;
+    case KvCacheType::kKvarnK8V8:
+      return 8;
+    default:
+      throw std::invalid_argument("unsupported Flash-Next KV format");
+  }
 }
 
 hip::QwenKvCacheStorage QwenKvCacheStorageFor(KvCacheType type) {
@@ -158,7 +184,8 @@ hip::QwenKvCacheStorage QwenKvCacheStorageFor(KvCacheType type) {
     case KvCacheType::kKvarnK4V4:
       return hip::QwenKvCacheStorage::kKvarnK4V4;
     case KvCacheType::kKvarnK6V6:
-      throw std::invalid_argument("K6V6 requires the Flash-Next backend");
+    case KvCacheType::kKvarnK8V8:
+      throw std::invalid_argument("unsupported Qwen3.8-27B KV format");
   }
   return hip::QwenKvCacheStorage::kFp16;
 }

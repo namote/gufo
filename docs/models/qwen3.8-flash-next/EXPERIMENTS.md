@@ -1,5 +1,14 @@
 # Qwen3.8 Flash-Next experiments
 
+## Flash-Next K8V8 and group quantizer precision, December 2, 2026
+
+Rejected the fast-math K8 writer. One uniform K tile had four codes that
+differed from the CPU quantizer, above the existing limit of three. Compiling
+the two group writers with IEEE arithmetic produced exact records for every
+tested tile and width. The reader keeps its existing arithmetic. Strict
+KVarN checkpoints use payload versions 25 and 26 (FP32 and FP16 recurrent
+state) to prevent resuming from earlier rounded values. [Quality](QUALITY.md).
+
 Artifact retention, November9: `build/exl3-hc` was removed after completion at
 user request. All24 logits/metadata and compact source/log/result evidence are
 preserved in `models/eval/flash-next/hc-history-20261109` outside this repo.

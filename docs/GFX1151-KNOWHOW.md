@@ -5526,3 +5526,23 @@ Evidence: `build/b1/pass-fng/windowG6.log`, `logs/g6-*`, `art/g6-*`, `qual/`, `f
 - Same with one 116,829-token prompt in place of a short (64 tokens out): the long one 125.5 s wall; the 7 shorts 13.1-15.9 tok/s each (97.5 total), 42-48 s wall while sharing the prefill; lowest MemAvailable 5.1 GiB. No failure.
 - Not measured: several long prompts in flight at once, a full pool. The supervisor's memory monitor only warns (under 8 GiB).
 - Rejected after real use the same evening: with 6 conversations of 44K-105K tokens in flight, MemAvailable fell to 4.0 GiB (under the 4.29 GiB host reserve) and 8 image requests failed with "image needs more memory than the server can free"; the 4 GiB snapshot-arena budget was full (held_refused reason=arena_budget). Production moved to **8 sessions with a 30 GB pool** (user): MemAvailable 11.3 GiB idle after load, a 256x256 image request succeeded (4.0 s).
+
+### Flash-Next c03 KVarN quantizer rounding and K8V8, December 2, 2026
+
+On gfx1151 the target fast-math flags compiled the error term of the compensated
+`TwoSum` to zero. The old K4/K6 writers met the operator tolerance but only
+65/96 K4 tiles matched exactly. In the initial K8 build, one uniform K tile
+had four different codes at the same balancing iteration, over the limit of
+three. Compiling only the group and pass-boundary writers without fast math and
+implicit FP contraction gave byte-exact CPU records on 96/96 tiles **at each
+width**, covering Gaussian, uniform and stretched input. Both ring copies
+matched. The 21 attention reader cases per width passed. Native and shared
+continuation tests passed across sink, record and 2,048-token cell boundaries
+through position 4,096, with and without MTP.
+
+The top-256-plus-rest KL against the saved BF16 prefill teacher over 384
+matched decode positions was 0.052522 (FP16), 0.063170 (K4), 0.056560 (K6)
+and 0.054901 (K8). The same c03 and calibrated Q8 HC weights served all four
+runs. K8 occupies 67,840 bytes per 128-token group per KV head. See
+[quality and sample limits](models/qwen3.8-flash-next/QUALITY.md) and
+[matched timings](models/qwen3.8-flash-next/BENCHMARKS.md).

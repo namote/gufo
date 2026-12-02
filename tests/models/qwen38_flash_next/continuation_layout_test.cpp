@@ -154,9 +154,9 @@ void CheckKvarn(bool mtp, int bits = 4) {
     const auto groups = target / 128 > 1 ? target / 128 - 1 : 0;
     const auto positions =
         layout.Positions(target, draft, target / 4, draft / 4);
+    const auto record_bytes = 2U * 128 * 256 * bits / 8 + 2304U;
     const auto expected =
-        std::size_t{target} * 4 +
-        std::size_t{groups} * 12 * 2 * (bits == 6 ? 51456 : 35072) +
+        std::size_t{target} * 4 + std::size_t{groups} * 12 * 2 * record_bytes +
         std::size_t{target / 4} * 12 * 256 +
         (mtp ? std::size_t{draft} * 2048 + std::size_t{draft / 4} * 256 : 0);
     Require(layout.RowBytes(target, draft, target / 4, draft / 4) == expected,
@@ -164,8 +164,7 @@ void CheckKvarn(bool mtp, int bits = 4) {
     for (const auto& component : layout.Components()) {
       const auto& d = component.descriptor;
       if (component.part == qfn::ContinuationPart::kKvarnRecords) {
-        Require(d.row_bytes == (bits == 6 ? 102912U : 70144U) &&
-                    d.rows_per_chunk == 1,
+        Require(d.row_bytes == 2 * record_bytes && d.rows_per_chunk == 1,
                 "KVarN token-major record schema changed");
         Require(positions[d.id.value - 1].valid_rows == groups,
                 "KVarN component position is not a completed group count");
@@ -263,6 +262,7 @@ int main() {
       CheckFp16RecurrentState(mtp);
       CheckKvarn(mtp);
       CheckKvarn(mtp, 6);
+      CheckKvarn(mtp, 8);
       CheckExtendedContext(mtp);
       CheckBacking(mtp, 32768, 2, 8ULL << 30, 32, 2 * 32768);
       CheckBacking(mtp, 32768, 2, 2ULL << 30, 8, 2 * 4096);

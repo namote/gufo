@@ -2807,14 +2807,14 @@ public:
                   model_->config().rope_scaling),
               model_->IsNativeExl3(),
               models::qwen38_flash_next::Session::SnapshotPayloadVersion(
-                  model_->RecurrentState()),
+                  model_->RecurrentState(), model_->Kvarn()),
               device_code,
               models::qwen38_flash_next::HcModeName(model_->hc_mode()),
               models::qwen38_flash_next::rocm::GdnStateFormatName(
                   model_->RecurrentState())),
           .payload_version =
               models::qwen38_flash_next::Session::SnapshotPayloadVersion(
-                  model_->RecurrentState()),
+                  model_->RecurrentState(), model_->Kvarn()),
       };
       component_identity_ = persistence_->compatibility_identity;
     } else {
@@ -2867,18 +2867,13 @@ public:
         .model_id = model_->ModelName(),
         .state_abi =
             std::string(kQwenFlashNextStateAbi) +
-            (model_->Kvarn()
-                 ? (model_->KvarnBits() == 6 ? "+kvarn-k6v6" : "+kvarn-k4v4")
-                 : "") +
+            (model_->Kvarn() ? "+" + std::string(model_->KvCacheName()) : "") +
             (model_->RecurrentState() ==
                      models::qwen38_flash_next::rocm::GdnStateFormat::kFp16
                  ? "+fp16-recurrent"
                  : ""),
         .max_context = max_context_,
-        .kv_cache_type =
-            model_->Kvarn()
-                ? (model_->KvarnBits() == 6 ? "kvarn-k6v6" : "kvarn-k4v4")
-                : "fp16",
+        .kv_cache_type = std::string(model_->KvCacheName()),
         .kv_layout_version = 4,
         .capabilities =
             TextRunnerCapabilities{
@@ -4143,6 +4138,7 @@ bool InferenceBackend::load(
                "Unsupported Qwen3.8-Flash-Next chat template: " + load_error);
       return false;
     }
+    const int kv_bits = cli::FlashNextKvBits(resolved_kv_cache_type);
     // The model owns prefill geometry for both bulk and scheduled requests.
     auto model = models::qwen38_flash_next::Model::Load(
         model_path,
@@ -4157,10 +4153,8 @@ bool InferenceBackend::load(
             .decode_concurrency = static_cast<std::uint32_t>(
                 std::clamp<std::size_t>(session_count, 1, 8)),
             .rope_scaling = rope_scaling,
-            .kvarn = resolved_kv_cache_type == cli::KvCacheType::kKvarnK4V4 ||
-                     resolved_kv_cache_type == cli::KvCacheType::kKvarnK6V6,
-            .kvarn_bits =
-                resolved_kv_cache_type == cli::KvCacheType::kKvarnK6V6 ? 6 : 4,
+            .kvarn = kv_bits != 0,
+            .kvarn_bits = kv_bits ? kv_bits : 4,
             .recurrent_state =
                 resolved_recurrent_state ==
                         hip::QwenRecurrentStateStorage::kFp16
@@ -5286,9 +5280,8 @@ public:
     // collect.cpp loads FP16 K/V, the default HC mode, no YaRN, and prefill
     // passes of up to 4224 rows.
     if (model_->Kvarn())
-      identity.deviations.push_back(model_->KvarnBits() == 6
-                                        ? "kv-cache-type kvarn-k6v6"
-                                        : "kv-cache-type kvarn-k4v4");
+      identity.deviations.push_back("kv-cache-type " +
+                                    std::string(model_->KvCacheName()));
     if (model_->hc_mode() != fn::kDefaultHcMode)
       identity.deviations.push_back(
           "hc-mode " + std::string(fn::HcModeName(model_->hc_mode())));

@@ -311,9 +311,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->Kvarn() ? model_->KvarnBits() : 16);
   put(model_->Kvarn() ? hip::kKvarnGroupTokens : 0);
   put(static_cast<std::uint32_t>(hip::KvarnValueOrder::kTokenMajor));
-  // FP16 recurrent state has its own payload version; FP32 keeps the
-  // earlier identity bytes.
-  put(Session::SnapshotPayloadVersion(model_->RecurrentState()));
+  // Capture the arithmetic and recurrent storage of this model.
+  put(Session::SnapshotPayloadVersion(model_->RecurrentState(),
+                                      model_->Kvarn()));
   put(context);
   put(mode == core::SessionMode::kSpeculative);
   put(model_->executor_->max_speculative());

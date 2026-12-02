@@ -96,6 +96,14 @@ __device__ __forceinline__ std::size_t KvRow(const std::uint32_t* kv_blocks,
   return hip::KvRowInLayer(hip::KvBlockTable{kv_blocks, 0}, pos);
 }
 
+/// Row of position `pos` in a KVarN FP16 sink/tail ring, or in a staging
+/// buffer whose row 0 holds `staging_first`.
+__device__ __forceinline__ std::size_t KvarnFp16RowOf(
+    std::uint32_t pos, std::uint32_t staging_first) {
+  return staging_first == kKvarnRingRows ? KvarnPlaneRow(pos)
+                                         : pos - staging_first;
+}
+
 /// Row a K/V writer stores position `pos` at: KvRow, or the KVarN FP16 sink
 /// and tail ring row for kKvarnFp16RowTag (kernels.hpp).
 __device__ __forceinline__ std::size_t KvWriteRow(
@@ -440,6 +448,20 @@ __device__ __forceinline__ std::uint32_t KvarnSource(const KvarnReadView& v,
          (j & (hip::kKvarnGroupTokens - 1));
 }
 
+template<class Launch>
+inline void DispatchKvarnBits(int bits, Launch launch) {
+  switch (bits) {
+    case 4:
+      return launch.template operator()<4>();
+    case 6:
+      return launch.template operator()<6>();
+    case 8:
+      return launch.template operator()<8>();
+    default:
+      throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
+  }
+}
+
 /// Eight FP16 values, dims d0..d0+7 of KV head `kv`, of the K (`key`) or V
 /// row at `source` (KvarnSource). Records dequantize as
 /// (code * scale + zero) * column in FP32, rounded once to FP16 as the
@@ -466,13 +488,17 @@ __device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
       (std::size_t{row >> hip::kKvarnGroupShift} * v.kv_heads + kv) *
           kRecord.bytes;
   constexpr std::size_t codes = key ? kRecord.k_codes : kRecord.v_codes;
-  const std::uint32_t word = reinterpret_cast<const std::uint32_t*>(
-      record + codes)[t * (hip::kKvarnHeadDim * Bits / 32) + d0 / 8];
-  unsigned high = 0;
-  if constexpr (Bits == 6)
-    high = reinterpret_cast<const std::uint16_t*>(
-        record + codes + t * (hip::kKvarnHeadDim * Bits / 8) +
-        hip::kKvarnHeadDim / 2)[d0 / 8];
+  const auto* row_codes = record + codes + t * (hip::kKvarnHeadDim * Bits / 8);
+  std::uint64_t bytes = 0;
+  std::uint32_t word = 0, high = 0;
+  if constexpr (Bits == 8) {
+    bytes = reinterpret_cast<const std::uint64_t*>(row_codes)[d0 / 8];
+  } else {
+    word = reinterpret_cast<const std::uint32_t*>(row_codes)[d0 / 8];
+    if constexpr (Bits == 6)
+      high = reinterpret_cast<const std::uint16_t*>(
+          row_codes + hip::kKvarnHeadDim / 2)[d0 / 8];
+  }
   // K: scale and zero per channel, column per token; V the other way.
   const auto* scale = reinterpret_cast<const __half*>(
       record + (key ? kRecord.k_scale : kRecord.v_scale));
@@ -502,8 +528,10 @@ __device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
   for (std::uint32_t i = 0; i < 8; ++i) {
     // Channels c..c+7 of a word: c + 2i in nibble i, c + 2i + 1 in i + 4.
     const std::uint32_t nibble = (i % 2 == 0) ? i / 2 : 4 + i / 2;
-    const auto code = static_cast<float>(((word >> (4 * nibble)) & 15U) |
-                                         (((high >> (2 * i)) & 3U) << 4));
+    const float code =
+        Bits == 8 ? static_cast<float>((bytes >> (8 * i)) & 255U)
+                  : static_cast<float>(((word >> (4 * nibble)) & 15U) |
+                                       (((high >> (2 * i)) & 3U) << 4));
     const float s = __half2float(key ? channel_a.h[i] : token_a);
     const float z = __half2float(key ? channel_b.h[i] : token_b);
     const float c = __half2float(key ? token_a : channel_a.h[i]);

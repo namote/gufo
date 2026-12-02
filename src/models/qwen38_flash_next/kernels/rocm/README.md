@@ -16,7 +16,8 @@ holds one stage:
 | `exl3_moe.hip.cpp` (+ `exl3_moe.hpp`, `exl3_prefill_combine.hpp`) | EXL3 routed expert decode GEMVs and prefill buckets, MoE combine |
 | `moe_glue.hip.cpp` | Router top-k, expert counts, expert-output epilogues |
 | `recurrent.hip.cpp` | Gated DeltaNet, SSM convolution, PLE gate/conv/inject, rolling history |
-| `attention_prep.hip.cpp` | Q/gate unpack, RoPE, K/V stores, KVarN rotation and quantization |
+| `attention_prep.hip.cpp` | Q/gate unpack, RoPE, K/V stores, KVarN rotation |
+| `kvarn_quantize.hip.cpp` | KVarN group and pass-boundary writers with IEEE arithmetic |
 | `attention_select.hip.cpp` | Sparse-attention indexer: key rows, pooled blocks, block selection |
 | `attention.hip.cpp` | Selected-block decode attention and WMMA causal prefill attention |
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |

@@ -172,28 +172,28 @@ kvarn::QuantizedTile Unpack(const std::uint8_t* record, bool key) {
     std::memcpy(v.data(), record + offset, 2 * n);
     return v;
   };
-  // Both K and token-major V codes: word t * 32 + c / 8 holds channels
-  // c..c+7 of token t, c + 2i in nibble i and c + 2i + 1 in nibble i + 4.
-  const auto* words = reinterpret_cast<const std::uint32_t*>(
-      record + (key ? kRecord.k_codes : kRecord.v_codes));
+  const auto* packed = record + (key ? kRecord.k_codes : kRecord.v_codes);
+  const auto* words = reinterpret_cast<const std::uint32_t*>(packed);
   out.codes.resize(std::size_t{kDim} * kGroup);
   for (std::uint32_t t = 0; t < kGroup; ++t)
     for (std::uint32_t c = 0; c < kDim; ++c) {
+      // The reference tile: K rows are channels, V rows are tokens.
+      auto& code = out.codes[key ? std::size_t{c} * kGroup + t
+                                 : std::size_t{t} * kDim + c];
+      if (bits == 8) {
+        code = packed[t * kDim + c];
+        continue;
+      }
       const std::uint32_t j = c % 8;
       const std::uint32_t nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
-      auto code = static_cast<std::uint8_t>(
+      code = static_cast<std::uint8_t>(
           (words[t * (kDim * bits / 32) + c / 8] >> (4 * nibble)) & 15);
       if (bits == 6) {
         std::uint16_t high;
         std::memcpy(&high,
-                    record + (key ? kRecord.k_codes : kRecord.v_codes) +
-                        t * (kDim * bits / 8) + kDim / 2 + (c / 8) * 2,
-                    2);
+                    packed + t * (kDim * bits / 8) + kDim / 2 + (c / 8) * 2, 2);
         code |= ((high >> (2 * j)) & 3) << 4;
       }
-      // The reference tile: K rows are channels, V rows are tokens.
-      out.codes[key ? std::size_t{c} * kGroup + t : std::size_t{t} * kDim + c] =
-          code;
     }
   if (key) {
     out.scale = halves(kRecord.k_scale, kDim);
@@ -921,8 +921,10 @@ int main(int argc, char** argv) {
   try {
     if (argc == 2 && std::string_view(argv[1]) == "--k6v6")
       bits = 6;
+    else if (argc == 2 && std::string_view(argv[1]) == "--k8v8")
+      bits = 8;
     else if (argc != 1)
-      throw std::invalid_argument("usage: kvarn_ops_test [--k6v6]");
+      throw std::invalid_argument("usage: kvarn_ops_test [--k6v6|--k8v8]");
     kRecord = hip::KvarnRecord(bits, kOrder, bits);
     std::cout << "KV bits=" << bits << ", record bytes=" << kRecord.bytes
               << "\n";

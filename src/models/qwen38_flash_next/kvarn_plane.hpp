@@ -2,10 +2,30 @@
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_KVARN_PLANE_HPP_
 
 #include <cstdint>
+#include <string_view>
 
 #include "src/core/hip/kvarn_layout.hpp"
 
 namespace gufo::models::qwen38_flash_next {
+
+[[nodiscard]] constexpr bool SupportedKvarnBits(int bits) {
+  return bits == 4 || bits == 6 || bits == 8;
+}
+
+[[nodiscard]] constexpr std::string_view FlashNextKvName(bool kvarn, int bits) {
+  if (!kvarn)
+    return "fp16";
+  switch (bits) {
+    case 4:
+      return "kvarn-k4v4";
+    case 6:
+      return "kvarn-k6v6";
+    case 8:
+      return "kvarn-k8v8";
+    default:
+      return "invalid";
+  }
+}
 
 /// Flash-Next's KVarN FP16 plane: the shared layout's sink (group 0) and a
 /// tail ring longer than its kKvarnTailRingTokens. A prompt row reads the

@@ -413,6 +413,8 @@ constexpr std::array<char, 8> kSnapshotKvarnMagic{'Q', 'F', 'N', 'S',
                                                   'N', 'A', 'P', 'K'};
 constexpr std::array<char, 8> kSnapshotKvarn6Magic{'Q', 'F', 'N', 'S',
                                                    'N', 'A', 'K', '6'};
+constexpr std::array<char, 8> kSnapshotKvarn8Magic{'Q', 'F', 'N', 'S',
+                                                   'N', 'A', 'K', '8'};
 constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
                                              'N', 'A', 'P', '6'};
 /// FP16 recurrent state (GdnStateFormat::kFp16): the same three layouts with
@@ -422,10 +424,17 @@ constexpr std::array<char, 8> HalfStateMagic(std::array<char, 8> magic) {
   magic[5] = 'H';
   return magic;
 }
-constexpr std::array<char, 8> kHalfSnapshotKvarnMagic =
-    HalfStateMagic(kSnapshotKvarnMagic);
-constexpr std::array<char, 8> kHalfSnapshotKvarn6Magic =
-    HalfStateMagic(kSnapshotKvarn6Magic);
+constexpr int SnapshotKvarnBits(std::array<char, 8> magic) {
+  if (magic[5] == 'H')
+    magic[5] = 'A';
+  if (magic == kSnapshotKvarn8Magic)
+    return 8;
+  if (magic == kSnapshotKvarn6Magic)
+    return 6;
+  if (magic == kSnapshotKvarnMagic)
+    return 4;
+  return 0;
+}
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -473,9 +482,22 @@ namespace {
 SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
                                   const Session& session) {
   SnapshotHeader h{};
-  h.magic = session.kvarn() ? (session.kvarn_bits() == 6 ? kSnapshotKvarn6Magic
-                                                         : kSnapshotKvarnMagic)
-                            : kSnapshotMagic;
+  h.magic = kSnapshotMagic;
+  if (session.kvarn()) {
+    switch (session.kvarn_bits()) {
+      case 4:
+        h.magic = kSnapshotKvarnMagic;
+        break;
+      case 6:
+        h.magic = kSnapshotKvarn6Magic;
+        break;
+      case 8:
+        h.magic = kSnapshotKvarn8Magic;
+        break;
+      default:
+        throw std::invalid_argument("unsupported KVarN snapshot width");
+    }
+  }
   if (session.state_format() == GdnStateFormat::kFp16)
     h.magic = HalfStateMagic(h.magic);
   h.num_layers = c.num_layers;
@@ -571,13 +593,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   for (std::uint32_t il = 0; il < h.num_layers; ++il) {
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
-      if (h.magic == kSnapshotKvarnMagic || h.magic == kSnapshotKvarn6Magic ||
-          h.magic == kHalfSnapshotKvarnMagic ||
-          h.magic == kHalfSnapshotKvarn6Magic) {
-        const int bits = h.magic == kSnapshotKvarn6Magic ||
-                                 h.magic == kHalfSnapshotKvarn6Magic
-                             ? 6
-                             : 4;
+      if (const int bits = SnapshotKvarnBits(h.magic)) {
         // The sink, the records of every group before the position's group
         // floor (FinishKvarn keeps them quantized) and the FP16 tail rows
         // after it, all copied when captured: a rewind can requantize a

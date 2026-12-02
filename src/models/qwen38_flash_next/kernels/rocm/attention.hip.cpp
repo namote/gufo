@@ -4,6 +4,7 @@
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -1373,8 +1374,8 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                hipStream_t stream, std::uint32_t* lists, std::uint32_t* counts,
                std::uint32_t list_capacity, const std::uint32_t* kv_blocks,
                const KvarnReadView* kvarn, std::uint32_t dense_prefix) {
-  if (kvarn != nullptr && kvarn->bits != 4 && kvarn->bits != 6)
-    throw std::invalid_argument("KVarN bits must be 4 or 6");
+  if (kvarn && !SupportedKvarnBits(kvarn->bits))
+    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
 
   if (d != 256) {
     return;  // the kernel is written for the model's 256-wide heads
@@ -1412,21 +1413,16 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                        partials, start_pos, heads, kv_heads, d, ratio, lists,
                        counts, list_capacity, kv_blocks, view, dense_prefix);
   };
-  if (kvarn != nullptr && kvarn->bits == 6) {
+  const auto launch_attention = [&]<int Bits>() {
     if (n_tokens <= 2)
-      launch(AttentionKernel<2, 6>, 2);
+      launch(AttentionKernel<2, Bits>, 2);
     else
-      launch(AttentionKernel<4, 6>, 4);
-  } else if (kvarn != nullptr) {
-    if (n_tokens <= 2)
-      launch(AttentionKernel<2, 4>, 2);
-    else
-      launch(AttentionKernel<4, 4>, 4);
-  } else if (n_tokens <= 2) {
-    launch(AttentionKernel<2, 0>, 2);
-  } else {
-    launch(AttentionKernel<4, 0>, 4);
-  }
+      launch(AttentionKernel<4, Bits>, 4);
+  };
+  if (kvarn)
+    DispatchKvarnBits(kvarn->bits, launch_attention);
+  else
+    launch_attention.template operator()<0>();
   if (z > 1) {
     hipLaunchKernelGGL(AttentionMergeKernel, dim3(heads, n_tokens),
                        dim3(kThreads), 0, stream, partials, out, heads, d, z);
@@ -1453,8 +1449,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          bool last_only, const std::uint32_t* kv_blocks,
                          const KvarnReadView* kvarn,
                          std::uint32_t gate_stride) {
-  if (kvarn != nullptr && kvarn->bits != 4 && kvarn->bits != 6)
-    throw std::invalid_argument("KVarN bits must be 4 or 6");
+  if (kvarn && !SupportedKvarnBits(kvarn->bits))
+    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
 
   if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
       n_tokens == 0) {
@@ -1483,24 +1479,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
     const dim3 grid(
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
         kWmmaKvHeads);
-    if (kvarn != nullptr && kvarn->bits == 6)
+    const auto launch = [&]<int Bits>() {
       hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, 6>), grid,
-          dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group, kv_blocks, *kvarn,
-          gate_stride);
-    else if (kvarn != nullptr)
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, 4>), grid,
-          dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group, kv_blocks, *kvarn,
-          gate_stride);
-    else
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true>), grid,
-          dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, Bits>),
+          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
           mask_words, out, start_pos, n_tokens, first_group, kv_blocks,
-          KvarnReadView{}, gate_stride);
+          kvarn ? *kvarn : KvarnReadView{}, gate_stride);
+    };
+    if (kvarn)
+      DispatchKvarnBits(kvarn->bits, launch);
+    else
+      launch.template operator()<0>();
     return true;
   }
   const std::uint32_t first_group =
@@ -1508,22 +1497,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
   const dim3 grid(
       (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
       kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
-  if (kvarn != nullptr && kvarn->bits == 6)
+  const auto launch = [&]<int Bits>() {
     hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, 6>), grid,
-        dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-        out, start_pos, n_tokens, first_group, kv_blocks, *kvarn, gate_stride);
-  else if (kvarn != nullptr)
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, 4>), grid,
-        dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-        out, start_pos, n_tokens, first_group, kv_blocks, *kvarn, gate_stride);
+        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, Bits>),
+        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+        mask_words, out, start_pos, n_tokens, first_group, kv_blocks,
+        kvarn ? *kvarn : KvarnReadView{}, gate_stride);
+  };
+  if (kvarn)
+    DispatchKvarnBits(kvarn->bits, launch);
   else
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false>), grid,
-        dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-        out, start_pos, n_tokens, first_group, kv_blocks, KvarnReadView{},
-        gate_stride);
+    launch.template operator()<0>();
   return true;
 }
 

@@ -147,6 +147,12 @@ if (ENGINE_ENABLE_HIP)
       select_ops verification_sampling kvarn_ops)
     add_qwen38_flash_next_test(${name} gufo_qwen38_flash_next "hip;gpu;gfx1151")
   endforeach()
+  foreach(width IN ITEMS 6 8)
+    add_test(NAME qwen38_flash_next.kvarn_ops_k${width}v${width}
+      COMMAND qwen38_flash_next_kvarn_ops_test --k${width}v${width})
+    set_tests_properties(qwen38_flash_next.kvarn_ops_k${width}v${width} PROPERTIES
+      LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  endforeach()
   add_test(NAME qwen38_flash_next.mtp_kv
     COMMAND qwen38_flash_next_attention_ops_test --mtp-kv)
   add_test(NAME qwen38_flash_next.mtp_kv_group

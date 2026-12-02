@@ -70,9 +70,9 @@ Runs and rejected attempts are recorded in
   - Router, restore and combine glue is fused into the neighbouring kernels,
     and side branches overlap the shared MLP and the attention indexer.
 - **Quantized KV cache.** `--kv-cache-type` accepts `fp16`, `kvarn-k4v2`,
-  `kvarn-k4v4` and `kvarn-k6v6`, where the model stores them. Flash-Next
-  takes `fp16`, `kvarn-k4v4` and `kvarn-k6v6`; Qwen3.8 27B defaults to
-  `kvarn-k4v2`; Inkling 2 Mini takes all four (kvarn-k6v6 by default). KVarN types
+  `kvarn-k4v4`, `kvarn-k6v6` and `kvarn-k8v8`, where the model stores them. Flash-Next
+  takes `fp16` and the symmetric 4-, 6- and 8-bit formats. Qwen3.8 27B defaults to
+  `kvarn-k4v2`. Inkling 2 Mini takes FP16, K4V2, K4V4 and K6V6 (default). KVarN types
   store rotated quantized records after an FP16 sink group.
 - **Block-paged, shared KV.** Attention KV lives in 256-token blocks in one
   physical pool.

@@ -22,8 +22,9 @@ void Expect(bool condition, const char* message) {
 }
 
 void TestParse() {
-  for (const auto type : {KvCacheType::kFp16, KvCacheType::kKvarnK4V2,
-                          KvCacheType::kKvarnK4V4, KvCacheType::kKvarnK6V6}) {
+  for (const auto type :
+       {KvCacheType::kFp16, KvCacheType::kKvarnK4V2, KvCacheType::kKvarnK4V4,
+        KvCacheType::kKvarnK6V6, KvCacheType::kKvarnK8V8}) {
     Expect(
         gufo::cli::ParseKvCacheType(gufo::cli::KvCacheTypeName(type)) == type,
         "canonical names round-trip");
@@ -63,7 +64,8 @@ void TestOption() {
   const std::array<const char*, 2> bad_args = {"--kv-cache-type", "q4"};
   error.clear();
   Expect(!invalid.Parse(bad_args, &error) && !bad &&
-             error.find("fp16, kvarn-k4v2, kvarn-k4v4 or kvarn-k6v6") !=
+             error.find(
+                 "fp16, kvarn-k4v2, kvarn-k4v4, kvarn-k6v6 or kvarn-k8v8") !=
                  std::string::npos,
          "invalid values name the accepted set");
 }
@@ -128,14 +130,15 @@ void TestRefusals() {
     }
   }
   {
-    // Flash-Next stores KVarN k4v4 only (plan/exl3/archive/F1-KVARN-DESIGN.md).
+    // Flash-Next stores symmetric KVarN records.
     bool accepted = true;
     std::string error;
     (void)Resolve("qwen4exp", KvCacheType::kKvarnK4V2, &accepted, &error);
-    Expect(!accepted && error ==
-                            "--kv-cache-type kvarn-k4v2 is not supported by "
-                            "Qwen3.8-Flash-Next; its KV cache is FP16, so it "
-                            "accepts fp16 and kvarn-k4v4 and kvarn-k6v6",
+    Expect(!accepted &&
+               error ==
+                   "--kv-cache-type kvarn-k4v2 is not supported by "
+                   "Qwen3.8-Flash-Next; its KV cache is FP16, so it "
+                   "accepts fp16 and kvarn-k4v4 and kvarn-k6v6 and kvarn-k8v8",
            "Flash-Next refuses kvarn-k4v2 by name");
     accepted = false;
     error.clear();
@@ -166,6 +169,14 @@ void TestPolicy() {
          "Flash-Next K6V6 accepted");
   (void)Resolve("qwen35", KvCacheType::kKvarnK6V6, &accepted, &error);
   Expect(!accepted, "Other Qwen backend rejects K6V6");
+  Expect(Resolve("qwen4exp", KvCacheType::kKvarnK8V8, &accepted, &error) ==
+                 KvCacheType::kKvarnK8V8 &&
+             accepted,
+         "Flash-Next K8V8 accepted");
+  for (auto arch : {"qwen35", "inkling2_loop"}) {
+    (void)Resolve(arch, KvCacheType::kKvarnK8V8, &accepted, &error);
+    Expect(!accepted, "other runtimes reject K8V8");
+  }
   bool threw = false;
   try {
     (void)gufo::cli::QwenExecutionPolicyFor(KvCacheType::kKvarnK6V6);

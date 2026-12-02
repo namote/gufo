@@ -702,6 +702,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
     std::cerr << "Unsupported Flash-Next chat template: " << error << '\n';
     return nullptr;
   }
+  const int kv_bits = FlashNextKvBits(opt.kv_cache_type);
   auto model = models::qwen38_flash_next::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
@@ -710,9 +711,8 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
        // ResolvePromptKvCacheType accepted the request before the load.
-       .kvarn = opt.kv_cache_type == KvCacheType::kKvarnK4V4 ||
-                opt.kv_cache_type == KvCacheType::kKvarnK6V6,
-       .kvarn_bits = opt.kv_cache_type == KvCacheType::kKvarnK6V6 ? 6 : 4,
+       .kvarn = kv_bits != 0,
+       .kvarn_bits = kv_bits ? kv_bits : 4,
        .hc_mode =
            opt.hc_mode.value_or(models::qwen38_flash_next::kDefaultHcMode)},
       &error);

@@ -17,6 +17,7 @@ enum class KvCacheType : std::uint8_t {
   kKvarnK4V2,
   kKvarnK4V4,
   kKvarnK6V6,
+  kKvarnK8V8,
 };
 
 /// Parses the one canonical spelling of each type.
@@ -45,6 +46,9 @@ void RegisterKvCacheTypeOption(ArgParser& parser,
                                       std::optional<KvCacheType> requested,
                                       std::optional<KvCacheType>* resolved,
                                       std::string* error);
+
+/// Symmetric record width for a resolved Flash-Next cache, zero for FP16.
+[[nodiscard]] int FlashNextKvBits(std::optional<KvCacheType> type);
 
 /// Qwen3.8-27B executor storage for a resolved type.
 [[nodiscard]] hip::QwenKvCacheStorage QwenKvCacheStorageFor(KvCacheType type);

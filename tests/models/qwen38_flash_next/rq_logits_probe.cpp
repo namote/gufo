@@ -29,6 +29,7 @@
 #include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen38_flash_next/exl3_weights.hpp"
 #include "src/models/qwen38_flash_next/hc_mode.hpp"
+#include "src/models/qwen38_flash_next/kvarn_plane.hpp"
 #include "src/models/qwen38_flash_next/native_metadata.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/runtime/device_model.hpp"
@@ -300,9 +301,9 @@ int main(int argc, char** argv) {
         position_limit = number();
       else if (arg == "--prefill-reference")
         prefill_reference = true;
-      else if (arg == "--kvarn-k6v6") {
+      else if (arg == "--kvarn-k6v6" || arg == "--kvarn-k8v8") {
         kvarn = true;
-        kvarn_bits = 6;
+        kvarn_bits = arg == "--kvarn-k8v8" ? 8 : 6;
       } else if (arg == "--kvarn")
         kvarn = true;
       else if (arg == "--hc-mode") {
@@ -319,16 +320,16 @@ int main(int argc, char** argv) {
       else
         throw std::invalid_argument("unknown argument " + arg);
     }
-    Require(!model_path.empty() && !windows_path.empty() &&
-                !out_prefix.empty() &&
-                (path_name == "prefill" || path_name == "decode"),
-            "Usage: qwen38_flash_next_rq_logits_probe MODEL.gguf "
-            "--windows windows.json --path prefill|decode --out PREFIX "
-            "[--reference PREFIX] [--top-k 256] [--prefix 2048] "
-            "[--positions-limit 512] [--windows-limit 8] [--batch 512] "
-            "[--prefill-reference] "
-            "[--kvarn|--kvarn-k6v6] [--hc-mode fp16|q8|q8-calibrated] "
-            "[--label TEXT] [--toolchain TEXT]");
+    Require(
+        !model_path.empty() && !windows_path.empty() && !out_prefix.empty() &&
+            (path_name == "prefill" || path_name == "decode"),
+        "Usage: qwen38_flash_next_rq_logits_probe MODEL.gguf "
+        "--windows windows.json --path prefill|decode --out PREFIX "
+        "[--reference PREFIX] [--top-k 256] [--prefix 2048] "
+        "[--positions-limit 512] [--windows-limit 8] [--batch 512] "
+        "[--prefill-reference] "
+        "[--kvarn|--kvarn-k6v6|--kvarn-k8v8] [--hc-mode fp16|q8|q8-calibrated] "
+        "[--label TEXT] [--toolchain TEXT]");
     Require(top_k >= 1 && top_k <= 1024, "--top-k must be 1..1024");
     Require(batch >= 1 && batch <= 4096, "--batch must be 1..4096");
     Require(window_limit > 0 && position_limit > 0, "empty collection");
@@ -478,8 +479,7 @@ int main(int argc, char** argv) {
                           std::to_string(HIP_VERSION_MINOR) + "." +
                           std::to_string(HIP_VERSION_PATCH);
     meta["path"] = path_name;
-    meta["kv_cache"] =
-        kvarn ? (kvarn_bits == 6 ? "kvarn-k6v6" : "kvarn-k4v4") : "fp16";
+    meta["kv_cache"] = std::string(q::FlashNextKvName(kvarn, kvarn_bits));
     meta["vocab_size"] = std::size_t{c.vocab_size};
     meta["top_k"] = top_k;
     meta["prefix"] = path_name == "prefill" ? 0 : prefix;
