@@ -48,9 +48,7 @@ ENABLE_YARN = CONTEXT > 262144
 RAM_CACHE_BYTES = 0  # RAM checkpoint tier removed (c597eed1); kept for the state record
 SESSIONS = 8
 DRAFT_TOKENS = 6
-KV_CACHE_TYPE = 'kvarn-k6v6'
-# Eight native contexts need 8 × 1,025 K6V6 blocks including MTP.
-# Each block is 3,207,168 bytes. The 25 GiB pool holds 8,369 blocks.
+KV_CACHE_TYPE = 'kvarn-k4v4'
 KV_POOL_BYTES = 25 * 2**30
 DISK_CACHE_BYTES = 100 * 2**30
 CACHE_ROOT = ROOT / 'cache-c03'
