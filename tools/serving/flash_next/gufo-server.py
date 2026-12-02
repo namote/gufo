@@ -32,7 +32,7 @@ HC_MODE = 'q8-calibrated'
 # with an L38 detector (threshold 0.7) that turns it ON for requests without an
 # abliteration member.
 ABLITERATION_PROFILES = '/candidate/abliteration'
-TEMPERATURE = 0.75
+TEMPERATURE = 1.0
 # Scale Han-ideograph token probability by 0.1 in the final answer only, not in thinking
 # (docs/SERVER.md --han-scale, --han-scale-scope); requests may override.
 HAN_SCALE = 0.1
@@ -47,6 +47,7 @@ DISK_MIN_FREE_BYTES = 100 * 2**30
 ENABLE_YARN = CONTEXT > 262144
 RAM_CACHE_BYTES = 0  # RAM checkpoint tier removed (c597eed1); kept for the state record
 SESSIONS = 8
+DRAFT_TOKENS = 6
 KV_CACHE_TYPE = 'kvarn-k6v6'
 # Eight native contexts need 8 × 1,025 K6V6 blocks including MTP.
 # Each block is 3,207,168 bytes. The 25 GiB pool holds 8,369 blocks.
@@ -151,7 +152,7 @@ def build_command(state):
         command += ['--group-add', str(gid)]
     command += [IMAGE_ID, 'serve', 'llm', '--host', BIND_HOST, '--port', '18740',
                 '--model', '/models/fnx/', '--served-model-name', 'gufo-flash-next',
-                '--speculative', 'mtp', '--mtp-model', '/models/fnx/', '--draft-tokens', '7', '--think', 'on', '--typical-acceptance', 'on',
+                '--speculative', 'mtp', '--mtp-model', '/models/fnx/', '--draft-tokens', str(DRAFT_TOKENS), '--think', 'on', '--typical-acceptance', 'off',
                 '--reasoning-effort', 'low',
                 *(['--enable-yarn'] if ENABLE_YARN else []), '--context', str(CONTEXT), '--sessions', str(SESSIONS),
                 '--kv-cache-type', KV_CACHE_TYPE,
@@ -178,7 +179,7 @@ def supervise():
              'pid': os.getpid(), 'status': 'preflight', 'image': IMAGE, 'image_id': IMAGE_ID,
              'model': MODEL, 'runtime': RUNTIME, 'elf_sha256': GUFO_SHA256, 'temperature': TEMPERATURE,
              'han_scale': HAN_SCALE, 'han_scale_scope': HAN_SCALE_SCOPE,
-             'draft_tokens': 7, 'url': URL, 'bind_host': BIND_HOST, 'logs': str(out), 'seconds': None,
+             'draft_tokens': DRAFT_TOKENS, 'url': URL, 'bind_host': BIND_HOST, 'logs': str(out), 'seconds': None,
              'supervisor_script': str(Path(__file__).resolve()),
              'request_timeout_ms': 0, 'stall_timeout_ms': 0, 'max_tokens': -1,
              'max_request_bytes': MAX_REQUEST_BYTES,
