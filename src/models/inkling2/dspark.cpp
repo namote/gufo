@@ -79,12 +79,16 @@ struct Drafter::Impl {
   float* qs = nullptr;
   float* ikv;  // injection K | V [n][2048]
   int *d_anchor, *d_pos, *d_prev, *d_tokens;
-  // pinned host staging: [anchor, pos] in, [tokens 8 | confidences 8] out
+  // pinned host staging: [anchor, pos] in, tokens and confidences out
   // (hip::HostAllocations: long-term pinned, else hipHostMalloc; used only
   // through hipMemcpyAsync)
   ::gufo::hip::HostAllocations host_pinned;
   int* h_in = nullptr;
-  float* h_out = nullptr;
+  struct HostProposals {
+    std::array<int, kMaxDraft> tokens;
+    std::array<float, kMaxDraft> confidence;
+  };
+  HostProposals* h_out = nullptr;
   // work items of n = 1 .. 8 rows (one item each) for injections
   int* small_items = nullptr;
   int *it_n, *it_e, *it_s, *it_c;  // GEMM work items (n rows)
@@ -459,7 +463,7 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.blk_items = I.Alloc<int>(4);
     Check(I.host_pinned.Allocate(&I.h_in, 2 * kMaxSessions * sizeof(int)),
           "pinned");
-    Check(I.host_pinned.Allocate(&I.h_out, 16 * kMaxSessions * sizeof(float)),
+    Check(I.host_pinned.Allocate(&I.h_out, kMaxSessions * sizeof(*I.h_out)),
           "pinned");
     I.small_items = I.Alloc<int>(8 * 4);
     {
@@ -874,14 +878,15 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
     if (any_more) {  // read this step's probabilities to decide on the next
       for (int g = 0; g < S; ++g)
         if (live[g] && req[g].more != nullptr)
-          Check(hipMemcpyAsync(I.h_out + 16 * g + 8, I.d_conf + g * 8,
+          Check(hipMemcpyAsync(I.h_out[g].confidence.data(), I.d_conf + g * 8,
                                static_cast<std::size_t>(i) * 4,
                                hipMemcpyDeviceToHost, s),
                 "confidence");
       Check(hipStreamSynchronize(s), "propose step");
       for (int g = 0; g < S; ++g)
         if (live[g] && req[g].more != nullptr &&
-            !(*req[g].more)(i, I.h_out + 16 * g + 8))
+            (I.h_out[g].confidence[i - 1] == 0.f ||
+             !(*req[g].more)(i, I.h_out[g].confidence.data())))
           live[g] = false;
     }
     if (std::none_of(live.begin(), live.begin() + S, [](bool b) { return b; }))
@@ -889,19 +894,26 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   }
   for (int g = 0; g < S; ++g) {
     const std::size_t d = static_cast<std::size_t>(req[g].done);
-    Check(hipMemcpyAsync(I.h_out + 16 * g, I.d_tokens + g * 8, d * 4,
+    Check(hipMemcpyAsync(I.h_out[g].tokens.data(), I.d_tokens + g * 8, d * 4,
                          hipMemcpyDeviceToHost, s),
           "drafts");
-    Check(hipMemcpyAsync(I.h_out + 16 * g + 8, I.d_conf + g * 8, d * 4,
+    Check(hipMemcpyAsync(I.h_out[g].confidence.data(), I.d_conf + g * 8, d * 4,
                          hipMemcpyDeviceToHost, s),
           "confidence");
   }
   Check(hipStreamSynchronize(s), "propose sync");
   for (int g = 0; g < S; ++g) {
-    const std::size_t d = static_cast<std::size_t>(req[g].done);
-    std::memcpy(req[g].out, I.h_out + 16 * g, d * 4);
+    // A proposal row without finite logits ends the chain. Already queued
+    // Markov steps used the last valid prev and their proposals are discarded.
+    const int* tokens = I.h_out[g].tokens.data();
+    const int* end = std::find(tokens, tokens + req[g].done, -1);
+    req[g].done = static_cast<int>(end - tokens);
+    if (req[g].done == 0)
+      continue;
+    std::memcpy(req[g].out, tokens, req[g].done * sizeof(*tokens));
     if (req[g].confidence != nullptr)
-      std::memcpy(req[g].confidence, I.h_out + 16 * g + 8, d * 4);
+      std::memcpy(req[g].confidence, I.h_out[g].confidence.data(),
+                  req[g].done * sizeof(float));
   }
 }
 

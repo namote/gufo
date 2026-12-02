@@ -776,6 +776,12 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
     auto weights = QwenModelWeights::LoadFromGguf(*reader, &why, &refs);
     if (!weights)
       return fail(why);
+    const auto generation =
+        metadata.GetMetadataUint32(qwen::kGenerationVocabKey);
+    if (!generation || *generation == 0 ||
+        *generation > weights->config.vocab_size)
+      return fail("invalid native generation vocabulary size");
+    weights->config.generation_vocab_size = *generation;
     weights->exl3_storage = storage;
     qwen::ValidateNativeSources(metadata);
     loaded.image_bytes = image->size();

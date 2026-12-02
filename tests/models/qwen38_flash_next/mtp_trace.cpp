@@ -101,7 +101,8 @@ int RunMtpTrace(const MtpTraceOptions& o) {
 
   // The replay stops a chain at a drafted stop token, as PrepareDecode does.
   std::string stops;
-  for (std::uint32_t id = 0; id < model->VocabSize(); ++id)
+  const auto logical = model->config().GenerationVocabSize();
+  for (std::uint32_t id = 0; id < logical; ++id)
     if (model->IsStopToken(static_cast<std::int32_t>(id)))
       stops += (stops.empty() ? "" : ",") + std::to_string(id);
   out << "{\"stop_tokens\":[" << stops << "],\"depth\":" << o.depth
@@ -142,8 +143,8 @@ int RunMtpTrace(const MtpTraceOptions& o) {
     std::vector<std::string> lines;
     bool stop = false;
     for (std::uint32_t pos = 0; pos < o.max_tokens; ++pos) {
-      const auto anchor =
-          static_cast<std::int32_t>(sampler.Sample(session->Logits()));
+      const auto anchor = static_cast<std::int32_t>(
+          sampler.Sample(session->Logits().first(logical)));
       if (model->IsStopToken(anchor)) {
         stop = true;
         break;

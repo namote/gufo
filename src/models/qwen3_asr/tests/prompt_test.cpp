@@ -7,10 +7,12 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "src/models/qwen/qwen2_bpe.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
 
 namespace qwen3_asr = gufo::models::qwen3_asr;
@@ -26,6 +28,15 @@ void Check(bool condition, std::string_view message) {
   if (!condition) {
     Fail(message);
   }
+}
+
+void CheckMergeLines(std::string_view input,
+                     const std::vector<std::string>& expected) {
+  std::istringstream stream{std::string(input)};
+  std::vector<std::string> lines;
+  gufo::models::qwen::ReadQwen2Merges(
+      stream, [&](const std::string& line) { lines.push_back(line); });
+  Check(lines == expected, "merge line/header parsing differs");
 }
 
 std::uint16_t ReadU16(std::istream& input) {
@@ -100,7 +111,12 @@ std::vector<Element> ReadNpy(const std::filesystem::path& path,
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool tokenizer_only =
+      argc == 2 && std::string_view(argv[1]) == "--tokenizer-only";
+  Check(argc == 1 || tokenizer_only, "unexpected arguments");
+  CheckMergeLines("#version: 0.2\r\n# #\r\n## ##\r\n", {"# #", "## ##"});
+  CheckMergeLines("#version: word\r\n# #\r\n", {"#version: word", "# #"});
   const char* configured_model = std::getenv("QWEN3_ASR_MODEL_ROOT");
   const std::filesystem::path model_root =
       configured_model != nullptr ? configured_model
@@ -113,8 +129,9 @@ int main() {
                                       : "/home/fbozzo/projects/strix-halo.cpp/"
                                         "artifacts/qwen3_asr/official";
   if (!std::filesystem::is_regular_file(model_root / "vocab.json") ||
-      !std::filesystem::is_regular_file(artifacts / "prompt_ids.npy") ||
-      !std::filesystem::is_regular_file(artifacts / "generated_ids.npy")) {
+      (!tokenizer_only &&
+       (!std::filesystem::is_regular_file(artifacts / "prompt_ids.npy") ||
+        !std::filesystem::is_regular_file(artifacts / "generated_ids.npy")))) {
     std::cerr << "SKIP qwen3_asr_prompt_test: model or artifacts unavailable\n";
     return 77;
   }
@@ -122,6 +139,32 @@ int main() {
   qwen3_asr::Tokenizer tokenizer;
   std::string error;
   Check(qwen3_asr::Tokenizer::Load(model_root, &tokenizer, &error), error);
+  if (tokenizer_only) {
+    Check(tokenizer.Encode("meeting about Strix Halo") ==
+              std::vector<std::uint32_t>({61249, 911, 4509, 941, 45249}),
+          "context tokenization differs from the official tokenizer");
+    Check(tokenizer.Encode("language English<asr_text>") ==
+              std::vector<std::uint32_t>({11528, 6364, 151704}),
+          "forced-language suffix tokenization differs");
+
+    // Qwen2Tokenizer goldens from the official 1.7B vocabulary and merges.
+    Check(tokenizer.Encode("##") == std::vector<std::uint32_t>({565}) &&
+              tokenizer.Encode("####") == std::vector<std::uint32_t>({820}),
+          "hash-prefixed merge rules were lost");
+    Check(tokenizer.Encode("가") == std::vector<std::uint32_t>({19969}) &&
+              tokenizer.Encode("e\u0301") == std::vector<std::uint32_t>({963}),
+          "decomposed context differs from official NFC tokenization");
+    Check(tokenizer.Encode("##<asr_text>가") ==
+              std::vector<std::uint32_t>({565, 151704, 19969}),
+          "normalization or splitting changed an added token");
+    Check(tokenizer.Encode("x\n  #include") ==
+                  std::vector<std::uint32_t>({87, 198, 220, 671, 997}) &&
+              tokenizer.Encode("１０") ==
+                  std::vector<std::uint32_t>({20109, 26022}),
+          "BPE merged across official pre-tokenizer boundaries");
+    std::cout << "PASS qwen3_asr tokenizer\n";
+    return 0;
+  }
   const std::vector<std::int32_t> expected_prompt =
       ReadNpy<std::int32_t>(artifacts / "prompt_ids.npy", "<i4");
   const std::vector<std::uint32_t> prompt = qwen3_asr::BuildPrompt(
@@ -133,13 +176,6 @@ int main() {
     Check(prompt[index] == static_cast<std::uint32_t>(expected_prompt[index]),
           "official prompt token differs");
   }
-
-  Check(tokenizer.Encode("meeting about Strix Halo") ==
-            std::vector<std::uint32_t>({61249, 911, 4509, 941, 45249}),
-        "context tokenization differs from the official tokenizer");
-  Check(tokenizer.Encode("language English<asr_text>") ==
-            std::vector<std::uint32_t>({11528, 6364, 151704}),
-        "forced-language suffix tokenization differs");
 
   const std::vector<std::int32_t> generated =
       ReadNpy<std::int32_t>(artifacts / "generated_ids.npy", "<i4");

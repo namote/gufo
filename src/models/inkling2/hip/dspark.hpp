@@ -130,7 +130,8 @@ void QuantPtBf16(hipStream_t s, const uint16_t* src, int n, int8_t* q,
 
 /// tokens[row] = map[argmax(logits[0, n))] (first maximum; map null: the
 /// index itself), also *prev; conf[row] = the softmax probability of that
-/// maximum.
+/// maximum. Nonfinite logits are excluded. With no candidates, writes -1
+/// and zero confidence, keeping the previous valid token for queued steps.
 void Argmax(hipStream_t s, const float* logits, int n, const int* map,
             float* ws, int* tokens, int row, int* prev, float* conf);
 
@@ -148,6 +149,7 @@ void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
 /// min-p floor dropped; the token where the running sum first passes u
 /// (the target sampler's linear draw with the uniform it will use), mapped
 /// through `map`, goes to tokens[row] and *prev, its p to conf[row].
+/// Nonfinite logits and empty rows are handled as in Argmax.
 /// ws: 3 * 128 + 1 floats.
 void CoupledSample(hipStream_t s, const float* logits, int n, const int* map,
                    float softcap, float temperature, float min_p, float u,

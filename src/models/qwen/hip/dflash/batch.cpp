@@ -284,7 +284,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
     const auto& request = requests[index];
     const auto* executor = request.executor;
     if (executor == nullptr || executor->model_ != coordinator.model_ ||
-        request.anchor >= config.vocab_size ||
+        request.anchor >= config.GenerationVocabSize() ||
         draft.mask_token_id >= config.vocab_size ||
         request.position != executor->injected_context_len_ ||
         request.position >= executor->max_context_ ||
@@ -517,8 +517,8 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
       weights.selector_successor.data, scratch.tokens, scratch.confidences,
       scratch.partial_scores, scratch.partial_ids, scratch.uniforms,
       scratch.candidates, scratch.probabilities,
-      std::span(sequences).first(requests.size()), config.vocab_size,
-      draft.selector_rank, draft.selector_top_k, stream);
+      std::span(sequences).first(requests.size()), config.GenerationVocabSize(),
+      draft.selector_rank, draft.selector_top_k, stream, config.vocab_size);
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& proposal = proposals[index];

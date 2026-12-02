@@ -807,13 +807,16 @@ void TestExactCandidatePrefix() {
 
 void TestDraftSamplingControls() {
   using namespace gufo;
-  constexpr std::size_t vocab = 2051, rows = 4, count = 8, rank = 16;
+  constexpr std::size_t vocab = 2051, stride = vocab + 3, rows = 4, count = 8,
+                        rank = 16;
   const std::array<sampling::TokenId, count> ids{3,    4,    5,    6,
                                                  1025, 1026, 1027, 2048};
-  std::vector<float> logits(rows * vocab, -20.0F);
-  for (std::size_t row = 0; row < rows; ++row)
+  std::vector<float> logits(rows * stride, -20.0F);
+  for (std::size_t row = 0; row < rows; ++row) {
     for (std::size_t i = 0; i < count; ++i)
-      logits[row * vocab + ids[i]] = 4.0F - float(i / 2) * 0.2F;
+      logits[row * stride + ids[i]] = 4.0F - float(i / 2) * 0.2F;
+    std::fill_n(logits.data() + row * stride + vocab, stride - vocab, 100.f);
+  }
   for (int policy = 0; policy < 8; ++policy) {
     sampling::SamplingConfig config{
         .temperature = 0.7F,
@@ -885,7 +888,7 @@ void TestDraftSamplingControls() {
     hip::kernels::LaunchDFlashSelectorBatch(
         d_logits, hidden, codebook, codebook, tokens, nullptr, partial,
         partial_ids, draws, candidates, probabilities, sequences, vocab, rank,
-        count, nullptr);
+        count, nullptr, stride);
     std::array<std::uint32_t, rows + 1> actual{};
     std::array<std::uint32_t, rows * count> actual_ids{};
     std::array<float, rows * count> actual_probabilities{};
@@ -909,7 +912,7 @@ void TestDraftSamplingControls() {
       Expect(std::ranges::equal(sorted, ids), "selector candidate set changed");
       std::vector<float> scores(vocab, -INFINITY);
       for (auto id : ids)
-        scores[id] = logits[row * vocab + id];
+        scores[id] = logits[row * stride + id];
       const auto distribution = expected.Distribution(scores);
       double cumulative = 0.0;
       bool checked = false;

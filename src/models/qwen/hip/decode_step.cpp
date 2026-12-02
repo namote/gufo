@@ -63,7 +63,6 @@ void ExecuteDecodeStep(
   (void)token_id;
   const auto& config = weights.config;
   const std::size_t hidden_size = config.hidden_size;
-  const std::size_t vocab_size = config.vocab_size;
   const std::size_t attention_size = config.AttentionSize();
   const std::size_t kv_size =
       static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
@@ -400,7 +399,8 @@ void ExecuteDecodeStep(
 
     // 5. Parallel GPU Argmax
     LaunchBatchedGPUArgmax(decode_scratch.logits.data(), d_out_token, 1,
-                           vocab_size, ffn_scratch.out, arena.stream);
+                           config.GenerationVocabSize(), ffn_scratch.out,
+                           arena.stream);
   }
 }
 

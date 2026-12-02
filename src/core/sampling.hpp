@@ -198,10 +198,12 @@ struct TokenLogprobs {
   std::vector<TokenLogprob> top;
 };
 
-/// Full-vocabulary log-softmax before any sampling transformations.
+/// Full-vocabulary log-softmax before any sampling transformations. When set,
+/// candidate_count limits selected and alternative token IDs to the tokenizer
+/// prefix. Model head padding still contributes to the raw denominator.
 [[nodiscard]] std::optional<TokenLogprobs> CollectLogprobs(
     std::span<const float> logits, TokenId selected,
-    std::optional<std::uint32_t> count);
+    std::optional<std::uint32_t> count, std::size_t candidate_count = 0);
 
 /// A normalized, post-filter sampling distribution.
 class SamplingDistribution {

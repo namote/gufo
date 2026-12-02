@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/core/json.hpp"
+#include "src/models/qwen/qwen2_bpe.hpp"
 #include "src/models/qwen3_asr/bpe.hpp"
 
 namespace gufo::models::qwen3_asr {
@@ -165,12 +166,8 @@ void Tokenizer::EnsureEncodingTokenizer() const {
     throw std::runtime_error("cannot open " +
                              (model_root_ / "merges.txt").string());
   }
-  std::string line;
-  while (std::getline(merge_file, line)) {
-    if (!line.empty() && !line.starts_with('#')) {
-      merges.push_back(line);
-    }
-  }
+  qwen::ReadQwen2Merges(
+      merge_file, [&](const std::string& line) { merges.push_back(line); });
   std::string tokenizer_error;
   auto implementation = tokenization::BpeTokenizer::CreateFromVocabulary(
       tokens_, merges, added_tokens_, &tokenizer_error,

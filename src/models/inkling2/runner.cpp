@@ -1390,6 +1390,8 @@ public:
       const std::size_t at = pos + static_cast<std::size_t>(j) + 1;
       g::TextDecodeSelection sel;
       if (gpu_sampled != nullptr && at < max_context_) {
+        if (gpu_sampled[j] < 0)
+          throw std::runtime_error("target logits contain no finite values");
         const auto tk = static_cast<g::TextRunnerToken>(gpu_sampled[j]);
         const bool stop = st.stop_at_eos() && tok_->IsStop(tk);
         sel = {.stop = stop,
@@ -1418,6 +1420,8 @@ public:
                  .piece = stop ? std::string{} : Piece(st, tk)};
         } else if (at >= max_context_) {
           sel = {.stop = true, .piece = {}};
+        } else if (amax[j] < 0) {
+          throw std::runtime_error("target logits contain no finite values");
         } else if (working.CanSelectArgmax(
                        static_cast<sampling::TokenId>(amax[j]), false) &&
                    RunnerAllowsToken(
@@ -1963,10 +1967,14 @@ public:
           const auto& l = lanes[k];
           try {
             const std::size_t at = l.ss->position();
-            if (gpu_lin[k]) {
+            if (gpu_lin[k] && at >= max_context_) {
+              l.st->pending = g::TextDecodeSelection{.stop = true, .piece = {}};
+            } else if (gpu_lin[k]) {
+              if (gpu_samp[k] < 0)
+                throw std::runtime_error(
+                    "target logits contain no finite values");
               const auto tk = static_cast<g::TextRunnerToken>(gpu_samp[k]);
-              const bool stop = at >= max_context_ ||
-                                (l.st->stop_at_eos() && tok_->IsStop(tk));
+              const bool stop = l.st->stop_at_eos() && tok_->IsStop(tk);
               l.st->pending = g::TextDecodeSelection{
                   .stop = stop,
                   .token = tk,
@@ -1987,6 +1995,9 @@ public:
               } else if (at >= max_context_) {
                 l.st->pending =
                     g::TextDecodeSelection{.stop = true, .piece = {}};
+              } else if (amax[k] < 0) {
+                throw std::runtime_error(
+                    "target logits contain no finite values");
               } else if (working[l.i].CanSelectArgmax(
                              static_cast<sampling::TokenId>(amax[k]), false) &&
                          RunnerAllowsToken(

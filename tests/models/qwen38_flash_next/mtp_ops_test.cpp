@@ -44,7 +44,8 @@ auto Allocate(std::size_t count) {
   return std::unique_ptr<T, DeviceDelete>(pointer);
 }
 
-void CheckPenaltyArgmax(std::uint32_t vocab) {
+void CheckPenaltyArgmax(std::uint32_t vocab, std::uint32_t padding = 0) {
+  const auto stride = vocab + padding;
   namespace sampling = gufo::sampling;
   // Ragged vocabularies end at the allocation boundary, with every MTP width.
   for (unsigned rows = 1; rows <= 7; ++rows) {
@@ -64,13 +65,13 @@ void CheckPenaltyArgmax(std::uint32_t vocab) {
                                      std::vector<sampling::TokenId>{0, 1, 0});
       sampler.Accept(0);
       sampler.Accept(vocab - 1);
-      std::vector<float> logits(std::size_t(rows) * vocab);
+      std::vector<float> logits(std::size_t(rows) * stride, 1.0e30F);
       std::vector<sampling::TokenPenalty> counts;
       q::GreedyPenaltyRows batch{};
       std::vector<int> expected(rows, -1);
       for (unsigned row = 0; row < rows; ++row) {
         auto values =
-            std::span(logits).subspan(std::size_t(row) * vocab, vocab);
+            std::span(logits).subspan(std::size_t(row) * stride, vocab);
         for (unsigned i = 0; i < vocab; ++i)
           values[i] =
               float(int((i * 7919U + row * 31U) % 65521U) - 32768) / 32768;
@@ -112,7 +113,8 @@ void CheckPenaltyArgmax(std::uint32_t vocab) {
       batch.penalties = device_counts.get();
       q::PenalizedArgmax(device_logits.get(), batch, config.repeat_penalty,
                          config.frequency_penalty, config.presence_penalty,
-                         partial.get(), output.get(), rows, vocab, nullptr);
+                         partial.get(), output.get(), rows, vocab, nullptr,
+                         stride);
       std::vector<q::ArgmaxCandidate> actual(rows);
       CheckHip(hipMemcpy(actual.data(), output.get(), rows * sizeof(actual[0]),
                          hipMemcpyDeviceToHost),
@@ -124,6 +126,25 @@ void CheckPenaltyArgmax(std::uint32_t vocab) {
                                    std::to_string(vocab) +
                                    " row=" + std::to_string(row) +
                                    " mode=" + std::to_string(mode));
+      }
+      if (padding && mode == 0) {
+        // Physical padding has the largest logit in every row.
+        auto ids = Allocate<std::uint32_t>(rows);
+        const auto scratch_size = 2 * rows * ((vocab - 1) / 4096 + 1);
+        auto scratch = Allocate<float>(scratch_size);
+        gufo::hip::LaunchBatchedGPUArgmax(device_logits.get(), ids.get(), rows,
+                                          vocab, {scratch.get(), scratch_size},
+                                          nullptr, stride);
+        std::vector<std::uint32_t> greedy(rows);
+        CheckHip(hipMemcpy(greedy.data(), ids.get(), rows * sizeof(greedy[0]),
+                           hipMemcpyDeviceToHost),
+                 "padded greedy predictions");
+        for (unsigned row = 0; row < rows; ++row) {
+          const auto values =
+              std::span(logits).subspan(std::size_t(row) * stride, vocab);
+          if (greedy[row] != gufo::sampling::SamplerState{}.Sample(values))
+            throw std::runtime_error("padded greedy argmax differs from CPU");
+        }
       }
       std::vector<float> retained(logits.size());
       CheckHip(
@@ -692,6 +713,7 @@ int main() {
     CheckScoreLogprobs(257);
     CheckScoreLogprobs(248320);
     CheckPenaltyArgmax(257);
+    CheckPenaltyArgmax(4099, 5);
     CheckPenaltyArgmax(248320);
     CheckArgmax(1);
     CheckArgmax(257);

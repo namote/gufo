@@ -493,7 +493,8 @@ std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
     const auto token = source <= position
                            ? tokens[source]
                            : proposal.tokens[source - position - 1];
-    if (std::size_t(token) >= executor_->GetModel().GetConfig().vocab_size ||
+    if (std::size_t(token) >=
+            executor_->GetModel().GetConfig().GenerationVocabSize() ||
         std::ranges::find(lookup_boundaries_, token) !=
             lookup_boundaries_.end())
       break;

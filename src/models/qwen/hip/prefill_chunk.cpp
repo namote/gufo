@@ -58,7 +58,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   const auto& config = weights_.config;
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t intermediate_size = config.intermediate_size;
-  const std::size_t vocab_size = config.vocab_size;
   const std::size_t batch_size = prompt_tokens.size();
   const std::size_t attention_size = config.AttentionSize();
   const std::size_t kv_size =
@@ -867,15 +866,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   // 6. GPU Argmax. The sampled-token view enters its documented alias epoch
   // only after all SSM layer uses of alpha have completed.
   auto* d_out_token = scratch.decode.sampled_token.data();
-  LaunchGPUArgmax(scratch.decode.logits.data(), d_out_token, vocab_size,
-                  arena_.stream);
+  LaunchGPUArgmax(scratch.decode.logits.data(), d_out_token,
+                  config.GenerationVocabSize(), arena_.stream);
 
   std::uint32_t next_token_id = 0;
   HIP_CHECK(hipMemcpyAsync(&next_token_id, d_out_token, sizeof(std::uint32_t),
                            hipMemcpyDeviceToHost, arena_.stream));
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
 
-  const auto result = CheckedSampleToken(next_token_id, config.vocab_size);
+  const auto result =
+      CheckedSampleToken(next_token_id, config.GenerationVocabSize());
   write.Commit(start_pos + static_cast<std::uint32_t>(batch_size), true);
   return result;
 }

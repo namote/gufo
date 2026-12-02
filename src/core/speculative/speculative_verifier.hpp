@@ -122,6 +122,18 @@ public:
   [[nodiscard]] virtual std::size_t VocabularySize() const noexcept {
     return 0;
   }
+  [[nodiscard]] std::span<const float> GenerationLogits(
+      std::span<const float> raw) const {
+    const std::size_t width = VocabularySize();
+    if (width > raw.size())
+      throw std::runtime_error("target logit row is too short");
+    return width ? raw.first(width) : raw;
+  }
+  [[nodiscard]] std::optional<sampling::TokenLogprobs> CollectLogprobs(
+      std::span<const float> raw, tokenization::TokenId token,
+      std::optional<std::uint32_t> count) const {
+    return sampling::CollectLogprobs(raw, token, count, VocabularySize());
+  }
   [[nodiscard]] virtual tokenization::TokenId SampleLastLogits(
       sampling::SamplerState& sampler) {
     const auto logits = CopyLastLogits();
@@ -129,7 +141,7 @@ public:
       throw std::runtime_error(
           "target executor did not retain sampled decode logits");
     }
-    return sampler.Sample(logits);
+    return sampler.Sample(GenerationLogits(logits));
   }
   [[nodiscard]] virtual tokenization::TokenId SampleVerificationLogits(
       std::size_t row, sampling::SamplerState& sampler) {
@@ -138,7 +150,7 @@ public:
       throw std::runtime_error(
           "target executor did not retain verification logits");
     }
-    return sampler.Sample(logits);
+    return sampler.Sample(GenerationLogits(logits));
   }
   [[nodiscard]] virtual SampledVerificationResult VerifySampledToken(
       std::size_t row, tokenization::TokenId draft_token,
@@ -150,7 +162,8 @@ public:
       throw std::runtime_error(
           "target executor did not retain verification logits");
     }
-    const auto target_distribution = sampler.Distribution(logits);
+    const auto target_distribution =
+        sampler.Distribution(GenerationLogits(logits));
     const double target_probability =
         target_distribution.probability(draft_token);
     if (sampler.Uniform() * draft_token_probability < target_probability) {

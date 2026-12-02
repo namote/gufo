@@ -797,7 +797,9 @@ public:
       // greedy sampling or omits the previously published pending token.
       if (!resume_tokens_.empty() && !frontier_logits_.empty()) {
         sampling::SamplerState greedy;
-        frontier_ = greedy.Sample(frontier_logits_);
+        frontier_ = greedy.Sample(
+            std::span(frontier_logits_)
+                .first(model_->GetConfig().GenerationVocabSize()));
       }
     }
     frontier_published_ = false;
@@ -882,8 +884,9 @@ public:
         frontier_ = SelectFrontier(sampler);
       const auto logprobs =
           sampler.config().logprobs
-              ? sampling::CollectLogprobs(CopyFrontierLogits(), *frontier_,
-                                          sampler.config().logprobs)
+              ? sampling::CollectLogprobs(
+                    CopyFrontierLogits(), *frontier_, sampler.config().logprobs,
+                    model_->GetConfig().GenerationVocabSize())
               : std::nullopt;
       if (!AppendSpeculativeSelection(*frontier_, sampler, result, logprobs))
         return false;
@@ -964,7 +967,9 @@ public:
     sequence_.resize(position_);
     frontier_logits_ = std::move(rollback_logits_);
     sampling::SamplerState greedy;
-    frontier_ = greedy.Sample(frontier_logits_);
+    frontier_ =
+        greedy.Sample(std::span(frontier_logits_)
+                          .first(model_->GetConfig().GenerationVocabSize()));
     frontier_published_ = false;
     resume_tokens_ = std::move(rollback_tokens_);
     rollback_position_.reset();
@@ -1433,14 +1438,17 @@ public:
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override {
     return std::make_shared<const sampling::ConstraintVocabulary>(
-        model_->GetTokenizer().GetVocabSize(), [this](std::uint32_t id) {
+        VocabularySize(), [this](std::uint32_t id) {
           const auto& tokenizer = model_->GetTokenizer();
           return sampling::ConstraintVocabulary::Piece{
               tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
         });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
-    return static_cast<std::uint32_t>(model_->GetTokenizer().GetVocabSize());
+    return model_->GetConfig().generation_vocab_size
+               ? model_->GetConfig().generation_vocab_size
+               : static_cast<std::uint32_t>(
+                     model_->GetTokenizer().GetVocabSize());
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
@@ -1611,8 +1619,9 @@ public:
     const TextRunnerToken token = qwen.SelectFrontier(sampler);
     auto logprobs =
         sampler.config().logprobs
-            ? sampling::CollectLogprobs(qwen.CopyFrontierLogits(), token,
-                                        sampler.config().logprobs)
+            ? sampling::CollectLogprobs(
+                  qwen.CopyFrontierLogits(), token, sampler.config().logprobs,
+                  model_->GetConfig().GenerationVocabSize())
             : std::nullopt;
     if (EndsTurn(qwen, model_->GetTokenizer(), token))
       return {.stop = true,
@@ -3055,14 +3064,14 @@ public:
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override {
     return std::make_shared<const sampling::ConstraintVocabulary>(
-        model_->tokenizer().GetVocabSize(), [this](std::uint32_t id) {
+        model_->config().GenerationVocabSize(), [this](std::uint32_t id) {
           const auto& tokenizer = model_->tokenizer();
           return sampling::ConstraintVocabulary::Piece{
               tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
         });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
-    return static_cast<std::uint32_t>(model_->tokenizer().GetVocabSize());
+    return model_->config().GenerationVocabSize();
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
@@ -3444,13 +3453,15 @@ public:
       throw std::runtime_error(
           "Qwen3.8-Flash-Next token selection has no logits");
     }
-    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    const auto logical = model_->config().GenerationVocabSize();
+    const auto token =
+        static_cast<std::int32_t>(sampler.Sample(logits.first(logical)));
     const bool stop = EndsTurn(qfn, *model_, token);
     return {.stop = stop,
             .token = static_cast<TextRunnerToken>(token),
             .piece = stop ? std::string{} : model_->TokenText(token),
-            .logprobs = sampling::CollectLogprobs(logits, token,
-                                                  sampler.config().logprobs)};
+            .logprobs = sampling::CollectLogprobs(
+                logits, token, sampler.config().logprobs, logical)};
   }
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {

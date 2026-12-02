@@ -12,6 +12,7 @@
 #include "src/core/json.hpp"
 #include "src/core/quant/exl3/format.hpp"
 #include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/native_metadata.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -361,6 +362,36 @@ void MetadataRejections() {
   reject(altered("\"ignore_merges\":false", "\"ignore_merges\":true"),
          "tokenizer contract");
   reject(altered("\"lstrip\":false", "\"lstrip\":true"), "tokenizer contract");
+  // The embedding/output head has five rows, but only two tokenizer IDs.
+  // ID 1 is a real EOS. Synthetic tail pieces still describe physical rows.
+  std::ofstream(dir / "config.json")
+      << R"({"quantization_config":{"quant_method":"exl3"},"text_config":{"model_type":"qwen4_exp_text","vocab_size":5}})";
+  std::ofstream(dir / "tokenizer_config.json")
+      << R"({"eos_token":"<|endoftext|>","pad_token":"<|endoftext|>"})";
+  std::ofstream(dir / "model.safetensors.index.json")
+      << R"({"weight_map":{"x":"weights.safetensors","y":"weights.safetensors"}})";
+  auto small = altered("248044", "1");
+  small.replace(small.find("\"vocab\":{}"), 10, "\"vocab\":{\"x\":0}");
+  const auto finish = [&](const std::string& fixture) {
+    std::ofstream(dir / "tokenizer.json") << fixture;
+    gufo::models::qwen::NativePackMetadata pack(dir, "qwen4_exp_text");
+    return pack.Finish(std::nullopt);
+  };
+  const auto padded = finish(small);
+  Check(
+      padded->GetMetadataUint32("gufo.exl3.generation_vocab_size") == 2 &&
+          padded->GetMetadataStringArray("tokenizer.ggml.tokens").size() == 5 &&
+          padded->GetMetadataUint32("tokenizer.ggml.eos_token_id") == 1,
+      "native generation vocabulary, physical rows and EOS");
+  small.replace(small.find("\"id\":1"), 6, "\"id\":2");
+  try {
+    (void)finish(small);
+    throw std::logic_error("native tokenizer accepted an interior hole");
+  } catch (const std::runtime_error& error) {
+    Check(std::string_view(error.what()).find("native vocabulary has holes") !=
+              std::string_view::npos,
+          error.what());
+  }
   std::ofstream(dir / "model.safetensors.index.json")
       << R"({"weight_map":{"x":"../escape"}})";
   reject(tokenizer, "invalid native shard name");

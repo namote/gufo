@@ -458,7 +458,8 @@ __global__ void __launch_bounds__(256)
   scale[r] = sc;
 }
 // logits[r] = base[r] + sum_j pt[j][r] lat[j] + cb[r] from the int8 table:
-// four rows per thread, shared across NS sessions so `pt` (16 MB) is read once per Markov step.
+// four rows per thread, shared across NS sessions so `pt` (16 MB) is read once
+// per Markov step.
 template<int NS>
 __global__ void __launch_bounds__(256)
     k_lr_logits8_batch(const int8_t* __restrict__ pt,
@@ -580,7 +581,8 @@ typedef int v8i __attribute__((ext_vector_type(8)));
 typedef int v4i_a2 __attribute__((ext_vector_type(4), aligned(2)));
 
 // Per-32-element Q8_0 quantization of F16 activations [nrows][K] into
-// WMMA-coalesced tiles [ntiles][K/32][2][16] (v4i) and [ntiles][K/32][16] (f32).
+// WMMA-coalesced tiles [ntiles][K/32][2][16] (v4i) and [ntiles][K/32][16]
+// (f32).
 __global__ void __launch_bounds__(256)
     k_quant_q8(const _Float16* __restrict__ x, int nrows, int K,
                v4i* __restrict__ qa, float* __restrict__ qs) {
@@ -715,7 +717,8 @@ __global__ void __launch_bounds__(256)
   const int lo = blockIdx.x * per, hi = min(n, lo + per);
   float v = -INFINITY;
   for (int i = lo + threadIdx.x; i < hi; i += 256)
-    v = fmaxf(v, softcapf(x[i], cap));
+    if (isfinite(x[i]))
+      v = fmaxf(v, softcapf(x[i], cap));
   __shared__ float red[8];
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
@@ -732,6 +735,8 @@ __global__ void __launch_bounds__(256)
 // pass 2: block sums of the weights
 __device__ __forceinline__ float cs_weight(float l, float cap, float m, float t,
                                            float floor_) {
+  if (!isfinite(l))
+    return 0.f;
   const float c = softcapf(l, cap);
   return c >= floor_ ? __expf((c - m) / t) : 0.f;
 }
@@ -783,21 +788,31 @@ __global__ void __launch_bounds__(256)
     for (int b = 0; b < kCsBlocks; ++b)
       z += ws[kCsBlocks + b];
     const float target = u * z;
-    float run = 0.f;
-    int c = kCsBlocks - 1;
+    float run = 0.f, start = 0.f;
+    int c = -1;
     for (int b = 0; b < kCsBlocks; ++b) {
-      const float nxt = run + ws[kCsBlocks + b];
-      if (target < nxt) {
+      const float mass = ws[kCsBlocks + b];
+      const float nxt = run + mass;
+      if (mass > 0.f) {
         c = b;
-        break;
+        start = run;
+        if (target < nxt)
+          break;
       }
       run = nxt;
     }
     chunk = c;
-    before = run;
+    before = start;
     total = z;
   }
   __syncthreads();
+  if (chunk < 0) {
+    if (threadIdx.x == 0) {
+      tokens[row] = -1;
+      conf[row] = 0.f;
+    }
+    return;
+  }
   const int per = (n + kCsBlocks - 1) / kCsBlocks;
   const int lo = chunk * per, hi = min(n, lo + per);
   // each thread sums its slice of the chunk, then thread 0 walks the slices
@@ -810,22 +825,38 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
   if (threadIdx.x == 0) {
     const float target = u * total;
-    float run = before;
-    int tok = hi - 1;
+    // The FP32 draw may round up to 1 and differently grouped sums can
+    // round differently. Fall back to the last positive mass at each level.
+    float run = before, start = before;
+    int slice = -1;
     for (int th = 0; th < 256; ++th) {
-      if (target < run + part[th]) {
-        const int b0 = lo + th * sl, b1 = min(hi, b0 + sl);
-        for (int i = b0; i < b1; ++i) {
-          const float w = cs_weight(x[i], cap, m, t, floor_);
-          run += w;
-          if (target < run) {
-            tok = i;
-            break;
-          }
-        }
-        break;
+      const float next = run + part[th];
+      if (part[th] > 0.f) {
+        slice = th;
+        start = run;
+        if (target < next)
+          break;
       }
-      run += part[th];
+      run = next;
+    }
+    int tok = -1;
+    if (slice >= 0) {
+      const int b0 = lo + slice * sl, b1 = min(hi, b0 + sl);
+      run = start;
+      for (int i = b0; i < b1; ++i) {
+        const float w = cs_weight(x[i], cap, m, t, floor_);
+        if (w > 0.f) {
+          tok = i;
+          run += w;
+          if (target < run)
+            break;
+        }
+      }
+    }
+    if (tok < 0) {
+      tokens[row] = -1;
+      conf[row] = 0.f;
+      return;
     }
     const int id = map ? map[tok] : tok;
     tokens[row] = id;
@@ -844,7 +875,7 @@ __global__ void __launch_bounds__(256)
   int ix = 0x7fffffff;
   for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
     const float y = x[i];
-    if (y > v) {
+    if (isfinite(y) && y > v) {
       v = y;
       ix = i;
     }
@@ -874,7 +905,8 @@ __global__ void __launch_bounds__(256)
   // sum of exp(x - bm) over this block's elements
   float z = 0.f;
   for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
-    z += __expf(x[i] - bm);
+    if (isfinite(x[i]))
+      z += __expf(x[i] - bm);
   z = wsum(z);
   if (threadIdx.x % 32 == 0)
     bz[w] = z;
@@ -901,6 +933,11 @@ __global__ void k_argmax2(const float* ws, int nb, const int* map, int* tokens,
       v = y;
       ix = i;
     }
+  }
+  if (!isfinite(v)) {
+    tokens[row] = -1;
+    conf[row] = 0.f;
+    return;
   }
   float z = 0.f;
   for (int b = 0; b < nb; ++b)

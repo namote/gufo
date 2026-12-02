@@ -559,13 +559,13 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
   if (output_.empty() || output_.rows == 0 ||
       (output_.exl3 == nullptr && output_bytes_ % output_.rows != 0))
     return fail("draft vocabulary needs a row-addressable output head");
-  if (prefix_rows == 0 || prefix_rows >= output_.rows)
+  if (prefix_rows == 0 || prefix_rows >= config_.GenerationVocabSize())
     return fail("draft vocabulary prefix must leave rows out");
   if (output_.exl3 != nullptr && prefix_rows % 128 != 0)
     return fail("EXL3 draft prefix must cover complete Hadamard segments");
   for (const auto id : specials) {
     if (id < static_cast<std::int32_t>(prefix_rows) ||
-        static_cast<std::uint32_t>(id) >= output_.rows)
+        static_cast<std::uint32_t>(id) >= config_.GenerationVocabSize())
       return fail("draft special tokens must lie above the prefix");
   }
   if (draft_copy_bytes_ != 0)

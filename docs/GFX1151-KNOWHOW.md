@@ -5412,7 +5412,7 @@ fnf `794158fb` = window 6's fnf (`cd5ed3a6`, "w6") + `Model::WarmUp` at load + t
   | 4 | 48 | 0.455 |
   | 5 | 48 | 0.555 |
 
-  A grouped EXL3 routed path that reads each unique expert once would cut verify-pass expert weight reads by about 37 % at 3 rows. RoutedGemv is 31 % of c03 MTP decode, so the upper bound is roughly 11 % of decode. Not built yet.
+  Current decode already groups an expert’s assignment rows in `Exl3RouteTile` and reuses each fetched trellis tile across those rows in `RoutedGemvBody`. The measured overlap describes the opportunity that this implementation exploits. It cannot be counted again as a prospective speed gain.
 
 ### FN-G window G6 (2026-12-01 08:04–08:59): the KVarN cell rule and the busy-slot fork
 
@@ -5546,3 +5546,61 @@ and 0.054901 (K8). The same c03 and calibrated Q8 HC weights served all four
 runs. K8 occupies 67,840 bytes per 128-token group per KV head. See
 [quality and sample limits](models/qwen3.8-flash-next/QUALITY.md) and
 [matched timings](models/qwen3.8-flash-next/BENCHMARKS.md).
+
+### Flash-Next EXL3 verify gate/up, December 3, 2026
+
+gfx1151, pinned ROCm 10.1, 5-bit mul1, 2560×640, two projections, ten assignments per token. The standalone screen uses rotating weights across separate 128-expert gate and up banks, deterministic ragged tiles, and four alternating pairs of 120 timed launches per variant. Gate and up outputs are bitwise identical on the checked input at widths 1, 3 and 4. At three tokens the median baseline → candidate times are:
+
+| Change | Gate/up (µs) |
+| --- | ---: |
+| Two adjacent output tiles per wave | 152.0 → 160.6 |
+| Stage exact-size rows separately | 158.6 → 163.5 |
+| Two waves per block | 159.2 → 165.0 |
+| Eight waves per block | 158.1 → 193.3 |
+| Compile-time input/output dimensions | 159.3 → 158.6 |
+| Two trellis tiles prefetched | 154.5 → 181.0 |
+| Eight trellis tiles prefetched | 153.9 → 158.9 |
+
+No 5-bit candidate gave a meaningful speedup on the three-row shape. Keep the 5-bit dispatch. Some variants improved the one-row control: two-tile prefetch measured 92.7 → 89.3 µs there. No full-model speedup was established. Sources and raw measurements are under `build/b1/audit-1203/routed/` (`first`, `stage`, `wave2`, `wave8`, `fixed`, `ahead2`, `ahead8`).
+
+For the actual c03 pack, safetensors metadata records four-bit mul1 for **all** 24,576 trunk and 512 MTP experts per projection. The separate four-bit screen uses 19 unique experts for 30 assignments at R3 and 19 for 40 at R4. Four rotating test schedules per width compared both output projections bitwise. All matched.
+
+| Four-bit change | R1 (µs) | R3 (µs) | R4 (µs) |
+| --- | ---: | ---: | ---: |
+| One coalesced dword per lane with wrapped neighbor shuffles | 71.0 → 70.7 | 170.9 → 168.9 | 175.5 → 168.3 |
+| Packed integer mul1 product | 71.3 → 70.9 | 172.3 → 169.0 | 173.3 → 162.3 |
+
+The packed product was rejected after matched end-to-end qualification on c03/K8V8. In an original/packed/packed/original crossover with five repetitions per depth and executable, short TG128 was 47.09/46.93/47.05/47.02 tok/s and d2048 TG128 was 62.82/63.54/63.58/63.54 tok/s. A previous 43.53 tok/s short reading did not reproduce. All 40 sequences and draft counts agreed within their depth. Build work was paused. Across 681 samples of KFD process state, only the active benchmark registered a compute context. The standalone µs measurements above refer to kernel time. Raw measurements: `build/b1/audit-1203/routed/c03-{shuffle,mul}.log`.
+
+### Flash-Next 128K prefill prefix conversion, December 3, 2026
+
+Pinned CPU core 0, GCC -O3 from the production ROCm closure. The full serving adapter’s signed-ID conversion, engine prefix check and suffix insertion were reproduced for 131,072 IDs at 512 per chunk. The 14 alternating run medians were 15.26 ms over all 256 chunks and 0.84 ms when comparing prior IDs with `memcmp` and converting only the suffix. The reproduced sequences matched. Token conversion is too small to justify a new session interface against observed long-model prefill times (over 100 s). No model inference was timed in this screen. Sources and runs: `build/b1/audit-1203/prefix/`.
+
+
+### Flash-Next c03 sampled decode after full host preflight, December 3, 2026
+
+The daily fstrim service ran 01:36:57–01:39:55 KST and overlapped part of the
+initial series. The later four-leg crossover began after it exited. A third
+series ran `tools/bench/host_preflight.sh` separately for each executable,
+with no other KFD compute process observed in 609 samples. Immediately after
+the flush/drop/compaction, Cached was 626672, 607540 and 607000 KiB for the
+deployment, selected build and packed-hash experiment. TG128 at short/deep
+prefix was 47.08/63.55, 47.03/63.49 and 47.08/63.65 tok/s respectively.
+The single cold loads took 34.10, 34.48 and 45.96 s. Report startup independently
+of token-generation speed. All 30 generated sequences matched their depth's
+output hash and acceptance counts. [Configuration and reproduction](models/qwen3.8-flash-next/BENCHMARKS.md).
+
+At temperature 0 with MTP6 and the same full preflight before each executable,
+TG128 at short/d2048 was 74.91/65.75 tok/s on the deployment and 75.29/65.68
+on the selected build (four repetitions per depth). All eight per-build output
+hashes, MTP and lookup counts matched. Raw logs: `build/b1/audit-1203/ab/greedy-{base,stable}-mtp.log`.
+
+With the same c03/K8V8 build pair, both long-context and cache runs passed all
+11 histories (395 proposed, 319 accepted per run). Of 692 initial per-request
+timings, 89 exceeded the 5%/10 ms gate. A reverse-order cold replay of the 17
+requests through long JSON stop and text cancellation had 6 of 216 timings
+above the gate. JSON stop and the first resumed request measured 117.0/124.4 ms
+on the original deployment run and 161.5/200.7 ms on the original candidate;
+the replay measured 166.2/190.4 ms on deployment and 168.3/185.3 ms on candidate.
+Across both pairs, 48 of these 216 timings remain inconclusive and 168 pass.
+All request outputs and cache work matched. See `build/b1/audit-1203/ab/flagged-live-1-qualification.json`.

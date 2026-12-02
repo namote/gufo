@@ -45,6 +45,16 @@ int main(int argc, char** argv) {
       gufo::models::qwen3_tts::Tokenizer::Load(model_root, &tokenizer, &error),
       error);
   std::vector<std::uint32_t> ids;
+  Check(tokenizer.Encode("##", &ids, &error), error);
+  Check(ids == std::vector<std::uint32_t>({565}), "hash-pair BPE differs");
+  Check(tokenizer.Encode("####", &ids, &error), error);
+  Check(ids == std::vector<std::uint32_t>({820}), "nested hash BPE differs");
+  Check(tokenizer.Encode("１０", &ids, &error), error);
+  Check(ids == std::vector<std::uint32_t>({20109, 26022}),
+        "Unicode digit boundaries differ");
+  Check(tokenizer.Encode("x\n  #include", &ids, &error), error);
+  Check(ids == std::vector<std::uint32_t>({87, 198, 220, 671, 997}),
+        "whitespace boundaries differ");
   Check(tokenizer.EncodeAssistantPrompt(kText, &ids, &error), error);
   const std::vector<std::uint32_t> expected = {
       151644, 77091, 198,   785,   8171,   879,   12163,  13,    4392,

@@ -1078,11 +1078,12 @@ template<bool Partial = false, bool MapIndices = false>
 __global__ void BatchedArgmaxKernel(const float* __restrict__ logits,
                                     std::uint32_t* __restrict__ out_tokens,
                                     std::size_t vocab_size,
+                                    std::size_t row_stride,
                                     float* partial_values = nullptr,
                                     std::uint32_t* partial_tokens = nullptr) {
   const std::size_t row = Partial ? blockIdx.y : blockIdx.x;
   const std::size_t tid = threadIdx.x;
-  const float* row_logits = logits + (row * vocab_size);
+  const float* row_logits = logits + (row * row_stride);
   const std::size_t begin = Partial ? blockIdx.x * kArgmaxTile : 0;
   const std::size_t end = Partial && begin + kArgmaxTile < vocab_size
                               ? begin + kArgmaxTile
@@ -1149,7 +1150,12 @@ hipError_t PrepareBatchedGPUArgmax() {
 
 void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
                             std::size_t batch_size, std::size_t vocab_size,
-                            std::span<float> scratch, hipStream_t stream) {
+                            std::span<float> scratch, hipStream_t stream,
+                            std::size_t row_stride) {
+  if (row_stride == 0)
+    row_stride = vocab_size;
+  if (row_stride < vocab_size)
+    throw std::invalid_argument("argmax row stride is shorter than vocabulary");
   if (batch_size == 0 || vocab_size == 0) {
     return;
   }
@@ -1162,14 +1168,14 @@ void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
     BatchedArgmaxKernel<true><<<dim3(static_cast<unsigned>(partials),
                                      static_cast<unsigned>(batch_size)),
                                 256, 0, stream>>>(
-        logits, out_tokens, vocab_size, scratch.data(), indices);
+        logits, out_tokens, vocab_size, row_stride, scratch.data(), indices);
     BatchedArgmaxKernel<false, true>
         <<<static_cast<unsigned>(batch_size), 256, 0, stream>>>(
-            scratch.data(), out_tokens, partials, nullptr, indices);
+            scratch.data(), out_tokens, partials, partials, nullptr, indices);
   } else {
     BatchedArgmaxKernel<>
         <<<static_cast<unsigned int>(batch_size), 256, 0, stream>>>(
-            logits, out_tokens, vocab_size);
+            logits, out_tokens, vocab_size, row_stride);
   }
 }
 
@@ -1287,17 +1293,16 @@ const std::uint32_t* DeviceTokenSet::Get(
               words.begin());
   const auto bytes = words.size() * sizeof(std::uint32_t);
   HIP_CHECK(hipMalloc(&words_, bytes));
-  HIP_CHECK(hipMemcpyAsync(words_, words.data(), bytes,
-                           hipMemcpyHostToDevice, stream));
+  HIP_CHECK(hipMemcpyAsync(words_, words.data(), bytes, hipMemcpyHostToDevice,
+                           stream));
   HIP_CHECK(hipStreamSynchronize(stream));
   source_ = set;
   vocab_size_ = vocab_size;
   return words_;
 }
 
-void LaunchTokenSetBias(float* logits, const std::uint32_t* tokens,
-                        float bias, std::size_t vocab_size,
-                        hipStream_t stream) {
+void LaunchTokenSetBias(float* logits, const std::uint32_t* tokens, float bias,
+                        std::size_t vocab_size, hipStream_t stream) {
   if (logits == nullptr || tokens == nullptr || vocab_size == 0)
     throw std::invalid_argument("invalid token set bias launch");
   TokenSetBiasKernel<<<static_cast<unsigned int>(

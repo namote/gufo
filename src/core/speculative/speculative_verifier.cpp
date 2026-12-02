@@ -199,7 +199,7 @@ public:
   }
 
   std::size_t VocabularySize() const noexcept override {
-    return executor_.GetConfig().vocab_size;
+    return executor_.GetConfig().GenerationVocabSize();
   }
 
   std::string_view DecodeToken(
@@ -520,9 +520,9 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
       .hit_eos = IsStopToken(next, request.eos_id),
   };
   if (request.sampler.config().logprobs)
-    prepared.immediate->logprobs.push_back(
-        *sampling::CollectLogprobs(target_executor_->CopyLastLogits(), next,
-                                   request.sampler.config().logprobs));
+    prepared.immediate->logprobs.push_back(*target_executor_->CollectLogprobs(
+        target_executor_->CopyLastLogits(), next,
+        request.sampler.config().logprobs));
 }
 
 void SpeculativeVerifier::PrepareProposalVerification(
@@ -661,10 +661,10 @@ SpeculativeVerifier::ProcessVerificationChunk(
     return device_resident_sampling
                ? target_executor_->SampleVerificationLogits(row,
                                                             working_sampler)
-               : working_sampler.Sample(
+               : working_sampler.Sample(target_executor_->GenerationLogits(
                      std::span<const float>(verification.logits)
                          .subspan(row * verification.vocab_size,
-                                  verification.vocab_size));
+                                  verification.vocab_size)));
   };
   if (prepared.target_only) {
     target_executor_->FinishVerification();
@@ -697,7 +697,7 @@ SpeculativeVerifier::ProcessVerificationChunk(
                       .next_token_logits = std::move(logits),
                       .hit_eos = IsStopToken(next, eos_id)};
     if (sampler.config().logprobs)
-      result.logprobs.push_back(*sampling::CollectLogprobs(
+      result.logprobs.push_back(*target_executor_->CollectLogprobs(
           prepared.capture_logits ? std::span<const float>(verification.logits)
                                         .first(verification.vocab_size)
                                   : target_executor_->CopyVerificationLogits(0),
@@ -750,7 +750,8 @@ SpeculativeVerifier::ProcessVerificationChunk(
     const auto target_row = std::span<const float>(
         verification.logits.data() + (local_row * verification.vocab_size),
         verification.vocab_size);
-    const auto target_distribution = working_sampler.Distribution(target_row);
+    const auto target_distribution = working_sampler.Distribution(
+        target_executor_->GenerationLogits(target_row));
     const double target_probability =
         target_distribution.probability(proposal.tokens[accepted_count]);
     if (working_sampler.Uniform() * draft_probability < target_probability) {
@@ -787,7 +788,7 @@ SpeculativeVerifier::ProcessVerificationChunk(
                     .subspan((index - chunk_begin) * verification.vocab_size,
                              verification.vocab_size)
               : target_executor_->CopyVerificationLogits(index - chunk_begin);
-      prepared.logprobs.push_back(*sampling::CollectLogprobs(
+      prepared.logprobs.push_back(*target_executor_->CollectLogprobs(
           row, proposal.tokens[index], sampler.config().logprobs));
     }
   }
@@ -811,7 +812,7 @@ SpeculativeVerifier::ProcessVerificationChunk(
                   .subspan(correction_row_index * verification.vocab_size,
                            verification.vocab_size)
             : target_executor_->CopyVerificationLogits(correction_row_index);
-    prepared.logprobs.push_back(*sampling::CollectLogprobs(
+    prepared.logprobs.push_back(*target_executor_->CollectLogprobs(
         row, correction_token, sampler.config().logprobs));
   }
   std::vector<float> frontier;
@@ -1017,7 +1018,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
                       .next_token_logits = std::move(next_logits),
                       .hit_eos = hit_eos};
     if (logprobs)
-      result.logprobs.push_back(*sampling::CollectLogprobs(
+      result.logprobs.push_back(*target_executor_->CollectLogprobs(
           target_executor_->CopyLastLogits(), next, logprobs));
     return result;
   }
@@ -1046,7 +1047,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
                       .next_token_logits = std::move(next_logits),
                       .hit_eos = hit_eos};
     if (logprobs)
-      result.logprobs.push_back(*sampling::CollectLogprobs(
+      result.logprobs.push_back(*target_executor_->CollectLogprobs(
           target_executor_->CopyLastLogits(), next, logprobs));
     return result;
   }
@@ -1093,7 +1094,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     append_target_hidden(tentative_target_hidden);
     target_predictions.push_back(target_prediction);
     if (logprobs)
-      probabilities.push_back(*sampling::CollectLogprobs(
+      probabilities.push_back(*target_executor_->CollectLogprobs(
           target_executor_->CopyLastLogits(), target_prediction, logprobs));
     if (target_prediction != proposal.tokens[index] ||
         IsStopToken(target_prediction, eos_id)) {
@@ -1152,7 +1153,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
 
   if (logprobs) {
     probabilities.resize(accepted_count);
-    probabilities.push_back(*sampling::CollectLogprobs(
+    probabilities.push_back(*target_executor_->CollectLogprobs(
         target_executor_->CopyLastLogits(), correction_token, logprobs));
   }
   StepResult result;

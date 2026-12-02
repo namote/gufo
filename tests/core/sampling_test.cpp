@@ -639,6 +639,13 @@ void TestRawLogprobs() {
   Expect(tied->top.size() == 3 && tied->top[0].token == 0 &&
              std::abs(tied->selected.logprob + std::log(3.0)) < 1e-12,
          "ties have deterministic token order and exact normalization");
+  const std::vector<float> padded{1, 2, 9};
+  const auto raw_padded = CollectLogprobs(padded, 1, 0);
+  const auto limited = CollectLogprobs(padded, 1, 20, 2);
+  Expect(limited->selected.logprob == raw_padded->selected.logprob &&
+             limited->top.size() == 2 && limited->top[0].token == 1 &&
+             limited->top[1].token == 0,
+         "head padding contributes to raw scores but has no token alternative");
   const auto twenty = CollectLogprobs(std::vector<float>(32, 0), 31, 20);
   Expect(twenty->top.size() == 20 && twenty->top.back().token == 19 &&
              twenty->selected.token == 31,

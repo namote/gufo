@@ -57,7 +57,8 @@ function(gufo_qwen3_asr_register_tests)
     ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/prompt_test.cpp)
   target_link_libraries(qwen3_asr_prompt_test PRIVATE gufo_qwen3_asr)
   add_test(NAME qwen3_asr_prompt_test COMMAND qwen3_asr_prompt_test)
-  set_tests_properties(qwen3_asr_prompt_test PROPERTIES
+  add_test(NAME qwen3_asr_tokenizer_test COMMAND qwen3_asr_prompt_test --tokenizer-only)
+  set_tests_properties(qwen3_asr_prompt_test qwen3_asr_tokenizer_test PROPERTIES
     LABELS "cpu;models;qwen3-asr;tokenizer;prompt;quality;external-model"
     SKIP_RETURN_CODE 77)
 

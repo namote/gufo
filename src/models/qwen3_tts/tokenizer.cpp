@@ -1,10 +1,5 @@
 #include "src/models/qwen3_tts/tokenizer.hpp"
 
-#include <unicode/normalizer2.h>
-#include <unicode/stringpiece.h>
-#include <unicode/uchar.h>
-#include <unicode/unistr.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -20,6 +15,7 @@
 
 #include "src/core/json.hpp"
 #include "src/models/qwen/control_tokens.hpp"
+#include "src/models/qwen/qwen2_bpe.hpp"
 
 namespace gufo::models::qwen3_tts {
 namespace {
@@ -127,187 +123,6 @@ bool DecodeUtf8(std::string_view text, std::vector<Codepoint>* output,
   return true;
 }
 
-bool IsLetterOrMark(std::uint32_t value) {
-  const std::int8_t category = u_charType(static_cast<UChar32>(value));
-  return category == U_UPPERCASE_LETTER || category == U_LOWERCASE_LETTER ||
-         category == U_TITLECASE_LETTER || category == U_MODIFIER_LETTER ||
-         category == U_OTHER_LETTER || category == U_NON_SPACING_MARK ||
-         category == U_COMBINING_SPACING_MARK || category == U_ENCLOSING_MARK;
-}
-
-bool IsNumber(std::uint32_t value) {
-  const std::int8_t category = u_charType(static_cast<UChar32>(value));
-  return category == U_DECIMAL_DIGIT_NUMBER || category == U_LETTER_NUMBER ||
-         category == U_OTHER_NUMBER;
-}
-
-bool IsSpace(std::uint32_t value) {
-  return u_isUWhiteSpace(static_cast<UChar32>(value)) != 0 ||
-         (value >= 0x1CU && value <= 0x1FU);
-}
-
-std::size_t ContractionLength(const std::vector<Codepoint>& points,
-                              std::size_t index) {
-  static constexpr std::array<std::string_view, 7> kContractions = {
-      "'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
-  if (points[index].value != '\'') {
-    return 0;
-  }
-  for (const std::string_view candidate : kContractions) {
-    if (candidate.size() > points.size() - index) {
-      continue;
-    }
-    bool matches = true;
-    for (std::size_t offset = 1; offset < candidate.size(); ++offset) {
-      std::uint32_t got = points[index + offset].value;
-      if (got >= 'A' && got <= 'Z') {
-        got += 'a' - 'A';
-      }
-      if (got != static_cast<unsigned char>(candidate[offset])) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      return candidate.size();
-    }
-  }
-  return 0;
-}
-
-std::string Slice(std::string_view text, const std::vector<Codepoint>& points,
-                  std::size_t begin, std::size_t end) {
-  return std::string(text.substr(points[begin].begin,
-                                 points[end - 1].end - points[begin].begin));
-}
-
-bool NormalizeNfc(std::string_view input, std::string* output,
-                  std::string* error) {
-  UErrorCode status = U_ZERO_ERROR;
-  const icu::Normalizer2* normalizer = icu::Normalizer2::getNFCInstance(status);
-  if (U_FAILURE(status) || normalizer == nullptr) {
-    SetError(error, "Qwen3-TTS ICU NFC normalizer is unavailable");
-    return false;
-  }
-  const icu::UnicodeString source = icu::UnicodeString::fromUTF8(
-      icu::StringPiece(input.data(), static_cast<std::int32_t>(input.size())));
-  icu::UnicodeString normalized;
-  normalizer->normalize(source, normalized, status);
-  if (U_FAILURE(status)) {
-    SetError(error, "cannot normalize Qwen3-TTS prompt as NFC");
-    return false;
-  }
-  output->clear();
-  normalized.toUTF8String(*output);
-  return true;
-}
-
-bool Pretokenize(std::string_view input, std::vector<std::string>* pieces,
-                 std::string* error) {
-  std::string text;
-  if (!NormalizeNfc(input, &text, error)) {
-    return false;
-  }
-  std::vector<Codepoint> points;
-  if (!DecodeUtf8(text, &points, error)) {
-    return false;
-  }
-  pieces->clear();
-  std::size_t index = 0;
-  while (index < points.size()) {
-    const std::size_t contraction = ContractionLength(points, index);
-    if (contraction != 0) {
-      pieces->push_back(Slice(text, points, index, index + contraction));
-      index += contraction;
-      continue;
-    }
-
-    const std::uint32_t value = points[index].value;
-    std::optional<std::size_t> letter_start;
-    if (IsLetterOrMark(value)) {
-      letter_start = index;
-    } else if (value != '\r' && value != '\n' && !IsNumber(value) &&
-               index + 1 < points.size() &&
-               IsLetterOrMark(points[index + 1].value)) {
-      letter_start = index + 1;
-    }
-    if (letter_start.has_value()) {
-      std::size_t stop = *letter_start;
-      while (stop < points.size() && IsLetterOrMark(points[stop].value)) {
-        ++stop;
-      }
-      pieces->push_back(Slice(text, points, index, stop));
-      index = stop;
-      continue;
-    }
-
-    if (IsNumber(value)) {
-      std::size_t stop = index + 1;
-      while (stop < points.size() && stop - index < 3 &&
-             IsNumber(points[stop].value)) {
-        ++stop;
-      }
-      pieces->push_back(Slice(text, points, index, stop));
-      index = stop;
-      continue;
-    }
-
-    const std::size_t punctuation_start =
-        index + (value == ' ' && index + 1 < points.size() &&
-                         !IsSpace(points[index + 1].value) &&
-                         !IsLetterOrMark(points[index + 1].value) &&
-                         !IsNumber(points[index + 1].value)
-                     ? 1
-                     : 0);
-    std::size_t stop = punctuation_start;
-    while (stop < points.size() && !IsSpace(points[stop].value) &&
-           !IsLetterOrMark(points[stop].value) &&
-           !IsNumber(points[stop].value)) {
-      ++stop;
-    }
-    if (stop > punctuation_start) {
-      while (stop < points.size() &&
-             (points[stop].value == '\r' || points[stop].value == '\n')) {
-        ++stop;
-      }
-      pieces->push_back(Slice(text, points, index, stop));
-      index = stop;
-      continue;
-    }
-
-    if (IsSpace(value)) {
-      std::size_t whitespace_end = index + 1;
-      while (whitespace_end < points.size() &&
-             IsSpace(points[whitespace_end].value)) {
-        ++whitespace_end;
-      }
-      std::optional<std::size_t> newline_end;
-      for (std::size_t cursor = index; cursor < whitespace_end; ++cursor) {
-        if (points[cursor].value == '\r' || points[cursor].value == '\n') {
-          newline_end = cursor + 1;
-        }
-      }
-      std::size_t piece_end = 0;
-      if (newline_end.has_value()) {
-        piece_end = *newline_end;
-      } else if (whitespace_end == points.size()) {
-        piece_end = whitespace_end;
-      } else if (whitespace_end - index > 1) {
-        piece_end = whitespace_end - 1;
-      } else {
-        piece_end = index + 1;
-      }
-      pieces->push_back(Slice(text, points, index, piece_end));
-      index = piece_end;
-      continue;
-    }
-
-    SetError(error, "cannot pre-tokenize Qwen3-TTS prompt");
-    return false;
-  }
-  return true;
-}
-
 std::string PairKey(std::string_view left, std::string_view right) {
   std::string key;
   key.reserve(left.size() + right.size() + 1);
@@ -366,12 +181,8 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
       throw std::runtime_error("cannot open " +
                                (model_root / "merges.txt").string());
     }
-    std::string line;
     std::uint32_t rank = 0;
-    while (std::getline(merges, line)) {
-      if (line.empty() || line.starts_with('#')) {
-        continue;
-      }
+    qwen::ReadQwen2Merges(merges, [&](const std::string& line) {
       const std::size_t separator = line.find(' ');
       if (separator == std::string::npos || separator == 0 ||
           separator + 1 == line.size()) {
@@ -384,7 +195,7 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
                .second) {
         throw std::runtime_error("duplicate tokenizer merge entry");
       }
-    }
+    });
 
     const json::Value* decoder = tokenizer_config.find("added_tokens_decoder");
     if (decoder == nullptr || !decoder->is_object()) {
@@ -491,7 +302,10 @@ bool Tokenizer::EncodePlain(std::string_view text,
                             std::vector<std::uint32_t>* ids,
                             std::string* error) const {
   std::vector<std::string> pieces;
-  if (!Pretokenize(text, &pieces, error)) {
+  try {
+    pieces = qwen::Qwen2Pieces(text);
+  } catch (const std::runtime_error& exception) {
+    SetError(error, exception.what());
     return false;
   }
   for (const std::string& piece : pieces) {

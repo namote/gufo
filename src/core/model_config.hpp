@@ -19,6 +19,8 @@ struct ModelConfig {
   std::uint32_t num_key_value_heads{4};
   std::uint32_t head_dim{256};
   std::uint32_t vocab_size{248320};  ///< 248320 for Qwen3.5/3.8
+  std::uint32_t generation_vocab_size{
+      0};  ///< Tokenizer prefix, zero uses the whole head.
   std::uint32_t context_length{32768};
   std::uint32_t full_attention_interval{
       4};  ///< 3 linear attention + 1 full attention
@@ -32,6 +34,10 @@ struct ModelConfig {
   float rope_theta{10000000.0F};
   float rope_scale{1.0F};
   bool is_text_only{true};
+
+  [[nodiscard]] constexpr std::uint32_t GenerationVocabSize() const noexcept {
+    return generation_vocab_size ? generation_vocab_size : vocab_size;
+  }
 
   [[nodiscard]] constexpr std::uint32_t AttentionSize() const noexcept {
     return num_attention_heads * head_dim;

@@ -108,7 +108,8 @@ void CheckLogprobs(const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
         Expect(!entries.empty() && entries.front().id == actual.tokens[index],
                "logprob records lost sampled-token alignment");
         for (const auto& entry : entries) {
-          Expect(static_cast<std::size_t>(entry.id) < logits.size() &&
+          Expect(static_cast<std::size_t>(entry.id) <
+                         reference->GetConfig().GenerationVocabSize() &&
                      std::isfinite(entry.logprob),
                  "invalid logprob token or nonfinite probability");
           const double expected =

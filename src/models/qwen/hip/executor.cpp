@@ -43,6 +43,7 @@ QwenExecutionPolicy RequireSupportedPolicy(QwenExecutionPolicy policy) {
       config.num_key_value_heads,
       config.head_dim,
       config.vocab_size,
+      config.GenerationVocabSize(),
       max_context,
       1U,  // Captured decode always computes logits.
   };
@@ -78,8 +79,8 @@ QwenGpuExecutor::QwenGpuExecutor(
              std::move(kv_pool)),
       graph_key_(BuildGraphCaptureKey(weights_, policy_, max_context)),
       h_logits_(weights_.config.vocab_size, 0.0F) {
-  AllocateGpuSamplingWorkspace(&sampling_workspace_, weights_.config.vocab_size,
-                               max_context);
+  AllocateGpuSamplingWorkspace(
+      &sampling_workspace_, weights_.config.GenerationVocabSize(), max_context);
   if (weights_.exl3_storage != nullptr)
     arena_.AllocateExl3(MaxExl3InputWidth(weights_.config));
   detail::EmitQwenExecutionPolicy(policy_.Fingerprint());
@@ -120,8 +121,8 @@ QwenGpuMemoryUsage QwenGpuExecutor::EstimateMemoryUsage(
     QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv) {
   auto usage = QwenGpuArena::EstimateMemoryUsage(config, max_context, policy,
                                                  shared_scratch, shared_kv);
-  usage.temporary_scratch_bytes +=
-      EstimateGpuSamplingWorkspaceBytes(config.vocab_size, max_context);
+  usage.temporary_scratch_bytes += EstimateGpuSamplingWorkspaceBytes(
+      config.GenerationVocabSize(), max_context);
   // Reserve the bounded fallback for eight requests with eight rows each.
   // Large arenas reuse FFN scratch and normally retain fewer rows.
   const std::size_t rows = std::min<std::size_t>(max_context, 64);
@@ -396,7 +397,8 @@ tokenization::TokenId QwenGpuExecutor::SampleLastLogits(
     sampling::SamplerState& sampler) {
   CheckReset();
   if (sampler.NeedsConstraintMask())
-    return sampler.Sample(CopyLastLogits());
+    return sampler.Sample(
+        CopyLastLogits().first(weights_.config.GenerationVocabSize()));
   auto parameters = PrepareGpuSamplingParameters(sampler);
   if (sampler.config().uses_random_sampling()) {
     parameters.uniform = sampler.Uniform();
@@ -405,7 +407,7 @@ tokenization::TokenId QwenGpuExecutor::SampleLastLogits(
   auto scratch = arena_.GetScratchView();
   auto* const d_out_token = scratch.decode.sampled_token.data();
   LaunchGPUSampling(scratch.decode.logits.data(), d_out_token,
-                    weights_.config.vocab_size, parameters,
+                    weights_.config.GenerationVocabSize(), parameters,
                     sampler.penalties().data(), sampler.penalties().size(),
                     &sampling_workspace_, arena_.stream);
 
@@ -413,7 +415,7 @@ tokenization::TokenId QwenGpuExecutor::SampleLastLogits(
   HIP_CHECK(hipMemcpyAsync(&token, d_out_token, sizeof(token),
                            hipMemcpyDeviceToHost, arena_.stream));
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
-  return CheckedSampleToken(token, weights_.config.vocab_size);
+  return CheckedSampleToken(token, weights_.config.GenerationVocabSize());
 }
 
 tokenization::TokenId QwenGpuExecutor::SampleCachedLogits(
@@ -423,7 +425,7 @@ tokenization::TokenId QwenGpuExecutor::SampleCachedLogits(
     throw std::invalid_argument(
         "cached Qwen frontier has the wrong vocabulary");
   if (sampler.NeedsConstraintMask())
-    return sampler.Sample(logits);
+    return sampler.Sample(logits.first(weights_.config.GenerationVocabSize()));
   auto scratch = arena_.GetScratchView();
   HIP_CHECK(hipMemcpyAsync(scratch.decode.logits.data(), logits.data(),
                            logits.size_bytes(), hipMemcpyHostToDevice,
@@ -449,14 +451,15 @@ GpuSamplingParameters QwenGpuExecutor::PrepareGpuSamplingParameters(
       .repeat_penalty = config.repeat_penalty,
       .frequency_penalty = config.frequency_penalty,
       .presence_penalty = config.presence_penalty,
-      .han_tokens = han_bias != 0 ? han_tokens_.Get(config.han_tokens,
-                                                    weights_.config.vocab_size,
-                                                    arena_.stream)
-                                  : nullptr,
+      .han_tokens = han_bias != 0
+                        ? han_tokens_.Get(config.han_tokens,
+                                          weights_.config.GenerationVocabSize(),
+                                          arena_.stream)
+                        : nullptr,
       .han_bias = static_cast<float>(han_bias),
       // This position's phase offsets, as for the Han offset above.
-      .logit_bias =
-          logit_bias_.Row(sampler, weights_.config.vocab_size, arena_.stream),
+      .logit_bias = logit_bias_.Row(
+          sampler, weights_.config.GenerationVocabSize(), arena_.stream),
   };
 }
 
@@ -467,7 +470,8 @@ tokenization::TokenId QwenGpuExecutor::SampleVerificationLogits(
     throw std::out_of_range("Qwen verification logit row is unavailable");
   }
   if (sampler.NeedsConstraintMask())
-    return sampler.Sample(CopyVerificationLogits(row));
+    return sampler.Sample(CopyVerificationLogits(row).first(
+        weights_.config.GenerationVocabSize()));
   auto parameters = PrepareGpuSamplingParameters(sampler);
   if (sampler.config().uses_random_sampling()) {
     parameters.uniform = sampler.Uniform();
@@ -475,15 +479,16 @@ tokenization::TokenId QwenGpuExecutor::SampleVerificationLogits(
   auto scratch = arena_.GetScratchView();
   auto* const d_out_token = scratch.decode.sampled_token.data();
   LaunchGPUSampling(d_verification_logits_ + (row * weights_.config.vocab_size),
-                    d_out_token, weights_.config.vocab_size, parameters,
-                    sampler.penalties().data(), sampler.penalties().size(),
-                    &sampling_workspace_, arena_.stream);
+                    d_out_token, weights_.config.GenerationVocabSize(),
+                    parameters, sampler.penalties().data(),
+                    sampler.penalties().size(), &sampling_workspace_,
+                    arena_.stream);
 
   tokenization::TokenId token = 0;
   HIP_CHECK(hipMemcpyAsync(&token, d_out_token, sizeof(token),
                            hipMemcpyDeviceToHost, arena_.stream));
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
-  return CheckedSampleToken(token, weights_.config.vocab_size);
+  return CheckedSampleToken(token, weights_.config.GenerationVocabSize());
 }
 
 QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
@@ -504,7 +509,8 @@ QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
   }
 
   if (sampler.NeedsConstraintMask()) {
-    const auto target = sampler.Distribution(CopyVerificationLogits(row));
+    const auto target = sampler.Distribution(CopyVerificationLogits(row).first(
+        weights_.config.GenerationVocabSize()));
     if (sampler.Uniform() * draft_token_probability <
         target.probability(draft_token)) {
       sampler.Accept(draft_token);
@@ -525,12 +531,12 @@ QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
   auto* const d_out_token = scratch.decode.sampled_token.data();
   LaunchGPUSpeculativeSampling(
       d_verification_logits_ + (row * weights_.config.vocab_size), d_out_token,
-      sampling_workspace_.speculative_accepted, weights_.config.vocab_size,
-      parameters, draft_token, static_cast<float>(draft_token_probability),
-      draft_candidate_ids.data(), draft_candidate_probabilities.data(),
-      draft_candidate_ids.size(), acceptance_uniform, residual_uniform,
-      sampler.penalties().data(), sampler.penalties().size(),
-      &sampling_workspace_, arena_.stream);
+      sampling_workspace_.speculative_accepted,
+      weights_.config.GenerationVocabSize(), parameters, draft_token,
+      static_cast<float>(draft_token_probability), draft_candidate_ids.data(),
+      draft_candidate_probabilities.data(), draft_candidate_ids.size(),
+      acceptance_uniform, residual_uniform, sampler.penalties().data(),
+      sampler.penalties().size(), &sampling_workspace_, arena_.stream);
 
   QwenSampledVerificationResult result;
   std::uint32_t accepted = 0;
@@ -540,7 +546,7 @@ QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
                            sizeof(accepted), hipMemcpyDeviceToHost,
                            arena_.stream));
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
-  if (result.token >= weights_.config.vocab_size || accepted > 1)
+  if (result.token >= weights_.config.GenerationVocabSize() || accepted > 1)
     throw std::runtime_error(
         "target logit distribution contains no finite values");
   result.accepted = accepted != 0U;

@@ -1773,12 +1773,11 @@ __global__ void __launch_bounds__(576) k_mix(MixJob j, float eps) {
     o.z *= scale * w.z;
     o.w *= scale * w.w;
   }
-  float* ob = q < 4 && j.outq[q]
-                  ? j.outq[q] + toff
-                  : j.out +
-                        (j.ostride ? (size_t)tok * j.ostride
-                                   : (size_t)tok * j.nq * 2304) +
-                        (size_t)q * 2304;
+  float* ob = q < 4 && j.outq[q] ? j.outq[q] + toff
+                                 : j.out +
+                                       (j.ostride ? (size_t)tok * j.ostride
+                                                  : (size_t)tok * j.nq * 2304) +
+                                       (size_t)q * 2304;
   ((float4*)ob)[i] = o;
   if (q < 4 && j.outh[q]) {
     _Float16* hb = static_cast<_Float16*>(j.outh[q]) + toff + 4 * i;
@@ -1997,9 +1996,9 @@ __device__ __forceinline__ void kvprep_block(const KvPrepArgs& a, int kvh,
   const float kf = fminf(1.0f, a.qk_thr / (sqrtf(kss) + 1e-6f));
   const float vf = rsqrtf(vss * (1.0f / 128.0f) + a.eps);
   // A KVarN global visit keeps its FP16 rows in the plane (sink, tail ring).
-  const int cell =
-      slot->plane ? static_cast<int>(::gufo::hip::KvarnFp16Row(pos))
-                  : pos % slot->cap;
+  const int cell = slot->plane
+                       ? static_cast<int>(::gufo::hip::KvarnFp16Row(pos))
+                       : pos % slot->cap;
   ((__half*)slot->k)[(size_t)cell * 1024 + c] = __float2half(kc * kf);
   ((__half*)slot->v)[(size_t)cell * 1024 + c] = __float2half(vc * vf);
 }
@@ -3537,10 +3536,10 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
             for (int c = 0; c < 2; c++)
 #pragma unroll
               for (int g = 0; g < 2; g++)
-                bf[c][g] = *(const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g +
-                                                  ln) *
-                                                     STR +
-                                                 ks * 16];
+                bf[c][g] =
+                    *(const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g + ln) *
+                                              STR +
+                                          ks * 16];
 #pragma unroll
             for (int t = 0; t < NTC; t++) {
 #pragma unroll
@@ -5118,7 +5117,7 @@ __global__ void __launch_bounds__(256)
   int ix = 0x7fffffff;
   for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
     const float y = xr[i];
-    if (y > v) {  // NaN and -inf never win, as in the greedy sampler
+    if (isfinite(y) && y > v) {
       v = y;
       ix = i;
     }
@@ -5162,7 +5161,7 @@ __global__ void k_rows_argmax2(const float* ws, int nb, int* out) {
       ix = i;
     }
   }
-  out[r] = ix == 0x7fffffff ? 0 : ix;
+  out[r] = ix == 0x7fffffff ? -1 : ix;
 }
 void RowsArgmax(hipStream_t s, const float* x, int rows, int n, float* ws,
                 int* out) {
@@ -5318,25 +5317,33 @@ __global__ void __launch_bounds__(256) k_ls_pick(LinearSampleArgs a) {
     // within it the crossing token, else its last allowed token. Every
     // fallback is an allowed token.
     int sel = -1, last = -1;
+    double last_start = before;
     for (int th = 0; th < 256; ++th) {
-      if (part[th] > 0.0)
+      if (part[th] > 0.0) {
         last = th;
+        last_start = run;
+      }
       if (target < run + part[th]) {
         sel = th;
         break;
       }
       run += part[th];
     }
-    if (sel < 0)
+    if (sel < 0) {
       sel = last;
-    int tok = hi - 1;  // only when the row allows no token at all
+      run = last_start;
+    }
+    int tok = -1;
     if (sel >= 0) {
       const int b0 = lo + sel * sl, b1 = min(hi, b0 + sl);
       for (int i = b0; i < b1; ++i) {
         const float y = x[i];
         if (isfinite(y) && static_cast<double>(y) >= thr) {
+          const double weight = exp((static_cast<double>(y) - m) * inv_t);
+          if (weight == 0.0)
+            continue;
           tok = i;
-          run += exp((static_cast<double>(y) - m) * inv_t);
+          run += weight;
           if (target < run)
             break;
         }

@@ -1262,7 +1262,7 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
                      float repeat, float frequency, float presence,
                      PenaltyArgmaxCandidate* partial, ArgmaxCandidate* out,
                      std::uint32_t rows, std::uint32_t vocab,
-                     hipStream_t stream);
+                     hipStream_t stream, std::uint32_t row_stride = 0);
 
 void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
                             ArgmaxCandidate* out, std::uint32_t rows,
@@ -1281,7 +1281,8 @@ void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
 void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
                             std::uint32_t* ids, std::uint32_t* scratch_ids,
                             sampling::LogitCandidate* out, std::uint32_t rows,
-                            std::uint32_t vocab, hipStream_t stream);
+                            std::uint32_t vocab, hipStream_t stream,
+                            std::uint32_t row_stride = 0);
 
 /// Draft logits of empty table slots (table[i] < 0) become -infinity.
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,

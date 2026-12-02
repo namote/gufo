@@ -23,6 +23,11 @@
 
 namespace gufo::models::qwen {
 
+/// Total bytes of the distinct source files stamped for this pack.
+inline constexpr char kSourceBytesKey[] = "gufo.exl3.source_bytes";
+
+inline constexpr char kGenerationVocabKey[] = "gufo.exl3.generation_vocab_size";
+
 /// Member `key` of `value`; throws when it is missing.
 [[nodiscard]] const json::Value& NativeMember(const json::Value& value,
                                               const char* key);

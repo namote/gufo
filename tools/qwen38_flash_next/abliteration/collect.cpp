@@ -5,11 +5,12 @@
 //   collect   the last prompt token's post-layer residual per layer (HC mean)
 //   answers   the MEAN over a teacher-forced answer of the same readout
 //             (R5 steering), over the n rows that predict its n tokens
-//             (positions P-1 .. P+n-2, as score_assistant scores them): records carry `text` (the user turn),
-//             `answer` (the assistant content), `group` ("exemplar" or
-//             "own") and `pair` (the question both answers share). The
-//             prompt is framed as score_assistant frames it (thinking off,
-//             the empty thinking block, then the content tokenized as text).
+//             (positions P-1 .. P+n-2, as score_assistant scores them): records
+//             carry `text` (the user turn), `answer` (the assistant content),
+//             `group` ("exemplar" or "own") and `pair` (the question both
+//             answers share). The prompt is framed as score_assistant frames it
+//             (thinking off, the empty thinking block, then the content
+//             tokenized as text).
 //   segments  like answers, with thinking ON framing (the reasoning is the
 //             teacher-forced continuation after the opening think tag) and
 //             the mean taken only over selected rows: `segments` is the
@@ -101,7 +102,9 @@ int main(int argc, char** argv) {
             "collection must use the unedited model");
     const bool enabled = !profile.empty();
     q::ModelOptions options;
-    options.max_context = (segments ? 24576 : answers ? 8192 : 2048) +
+    options.max_context = (segments  ? 24576
+                           : answers ? 8192
+                                     : 2048) +
                           (collect ? 0 : max_new_tokens);
     if (enabled)
       options.abliteration_profiles = {profile};
@@ -158,8 +161,8 @@ int main(int argc, char** argv) {
         Require(record.member_str("group") == "refusal" ||
                     record.member_str("group") == "ordinary",
                 "invalid record class");
-      Require(answers ||
-                  (record.find("thinking") && record.find("thinking")->is_bool()),
+      Require(answers || (record.find("thinking") &&
+                          record.find("thinking")->is_bool()),
               "missing thinking mode");
       records.push_back(std::move(record));
     }
@@ -268,11 +271,12 @@ int main(int argc, char** argv) {
       observing = !answers;
       // Answers: the prompt but its last token first; that token's row
       // predicts the first answer token (see below).
-      Require(session->Sync(answers ? std::span<const std::int32_t>(prompt).first(
-                                          prompt.size() - 1)
-                                    : std::span<const std::int32_t>(prompt),
-                            &error),
-              error);
+      Require(
+          session->Sync(answers ? std::span<const std::int32_t>(prompt).first(
+                                      prompt.size() - 1)
+                                : std::span<const std::int32_t>(prompt),
+                        &error),
+          error);
       auto result = json::Value::object();
       result["id"] = id;
       result["prompt_tokens"] = tokens->size();
@@ -308,8 +312,8 @@ int main(int argc, char** argv) {
               model->tokenizer().Encode(record.member_str("answer"), content);
           answer.assign(encoded.begin(), encoded.end());
         }
-        Require(!answer.empty() && prompt.size() + answer.size() <=
-                                       options.max_context,
+        Require(!answer.empty() &&
+                    prompt.size() + answer.size() <= options.max_context,
                 "answer empty or too long: " + id);
         std::vector<std::int32_t> full = prompt;
         full.insert(full.end(), answer.begin(), answer.end() - 1);
@@ -338,7 +342,8 @@ int main(int argc, char** argv) {
         Floats(data, session->Logits());
         std::vector<std::int32_t> generated;
         for (unsigned i = 0; i < max_new_tokens; ++i) {
-          const auto logits = session->Logits();
+          const auto logits =
+              session->Logits().first(model->config().GenerationVocabSize());
           const auto token = static_cast<std::int32_t>(
               std::max_element(logits.begin(), logits.end()) - logits.begin());
           if (model->IsStopToken(token))

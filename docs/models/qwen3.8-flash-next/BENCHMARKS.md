@@ -1,5 +1,45 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Native c03 sampled output after host preflight, December 3, 2026
+
+C1, six MTP draft tokens, K8V8, calibrated Q8 HC, temperature 1, top-k 20,
+top-p 0.95, seed 42. Before each process the gfx1151 host preflight checked
+idleness, trimmed the filesystem, flushed writes, dropped the file caches and
+compacted memory. The process loaded the model before measuring inference.
+The short TG128 starts with 16 tokens. At d2048 it reads compressed KV.
+Each table row used five repetitions per depth.
+
+| Executable | PP2048 | TG128 | PP2048 at d2048 | TG128 at d2048 |
+| --- | ---: | ---: | ---: | ---: |
+| Deployed K8V8 | 1462.55 | 47.08 | 1415.86 | 63.55 |
+| Accuracy and serving fixes, original kernel | 1455.06 | 47.03 | 1411.26 | 63.49 |
+| Same fixes, experimental packed hash | 1455.43 | 47.08 | 1410.63 | 63.65 |
+
+All rates are tokens/s. Output ID hashes and verification work matched in
+all 30 generations. Per 128 tokens, MTP drafted/accepted 102/58 at d0 and
+158/94 at d2048. The packed hash was excluded. An earlier 43.53 tok/s short
+reading did not repeat in a four-leg GPU-exclusive crossover or after full
+host preflight. Local evidence is in `build/b1/audit-1203/ab/cold-*.log`,
+`preflight/` and `cold-gpu.jsonl` in that directory. The native size column
+reports the distinct stamped main pack files on disk, excluding auxiliary
+packs and device allocations.
+
+A separate temperature-zero run used the same host preparation and four repetitions
+per depth. The deployed and selected builds reached 74.91 and 75.29 tok/s at
+the short prefix, and 65.75 and 65.68 tok/s at d2048. Both builds produced the
+same tokens and draft counts in every repetition.
+
+Run the following for each executable on the idle gfx1151 host. Use a new
+evidence directory for each run and retain stdout and stderr.
+
+```sh
+tools/bench/host_preflight.sh "$evidence"
+"$gufo" bench -m "$model" --mtp-model "$model" --speculative mtp \
+  --draft-tokens 6 --hc-mode q8-calibrated --kv-cache-type kvarn-k8v8 \
+  --temperature 1 --top-k 20 --top-p 0.95 --seed 42 \
+  -p 2048 -n 128 -d 0,2048 -r 5 --verbose
+```
+
 ## Flash-Next KV widths, December 2, 2026
 
 Same c03 EXL3 weights, gfx1151 ROCm 10.1, calibrated Q8 HC, MTP with six

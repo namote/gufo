@@ -487,8 +487,8 @@ __device__ void MergeSelectorLists(float* scores, uint32_t* ids,
 __global__ void dflash_selector_partial_topk_kernel(
     const float* __restrict__ logits, float* __restrict__ partial_scores,
     uint32_t* __restrict__ partial_ids, uint32_t vocab_size,
-    uint32_t selector_top_k) {
-  logits += uint64_t(blockIdx.y) * vocab_size;
+    uint32_t selector_top_k, uint32_t row_stride) {
+  logits += uint64_t(blockIdx.y) * row_stride;
   partial_scores += uint64_t(blockIdx.y) * gridDim.x * selector_top_k;
   partial_ids += uint64_t(blockIdx.y) * gridDim.x * selector_top_k;
   __shared__ float shared_scores[kSelectorThreads * kMaxSelectorTopK];
@@ -928,8 +928,9 @@ void LaunchDFlashSelectorStep(
   const std::uint32_t partial_count =
       (vocab_size + kSelectorTokensPerBlock - 1U) / kSelectorTokensPerBlock;
   dflash_selector_partial_topk_kernel<<<partial_count, kSelectorThreads, 0,
-                                        stream>>>(
-      logits, partial_scores, partial_ids, vocab_size, selector_top_k);
+                                        stream>>>(logits, partial_scores,
+                                                  partial_ids, vocab_size,
+                                                  selector_top_k, vocab_size);
   dflash_selector_finalize_kernel<<<1, kSelectorThreads, 0, stream>>>(
       partial_scores, partial_ids, projected_hidden,
       static_cast<const hip_bfloat16*>(predecessor_codebook_bf16),
@@ -947,9 +948,12 @@ void LaunchDFlashSelectorBatch(
     std::uint32_t* candidate_ids, float* candidate_probabilities,
     std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
-    hipStream_t stream) {
-  if (sequences.empty() || sequences.size() > 8 || logits == nullptr ||
-      projected_hidden == nullptr || predecessor_codebook_bf16 == nullptr ||
+    hipStream_t stream, std::uint32_t row_stride) {
+  if (!row_stride)
+    row_stride = vocab_size;
+  if (row_stride < vocab_size || sequences.empty() || sequences.size() > 8 ||
+      logits == nullptr || projected_hidden == nullptr ||
+      predecessor_codebook_bf16 == nullptr ||
       successor_codebook_bf16 == nullptr || tokens == nullptr ||
       partial_scores == nullptr || partial_ids == nullptr || vocab_size == 0 ||
       selector_rank == 0 || selector_top_k == 0 ||
@@ -975,7 +979,8 @@ void LaunchDFlashSelectorBatch(
       kSelectorTokensPerBlock);
   dflash_selector_partial_topk_kernel<<<dim3(partial_count, rows),
                                         kSelectorThreads, 0, stream>>>(
-      logits, partial_scores, partial_ids, vocab_size, selector_top_k);
+      logits, partial_scores, partial_ids, vocab_size, selector_top_k,
+      row_stride);
   dflash_selector_finalize_batch_kernel<<<sequences.size(), kSelectorThreads, 0,
                                           stream>>>(
       partial_scores, partial_ids, projected_hidden,

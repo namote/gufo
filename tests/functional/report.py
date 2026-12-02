@@ -253,7 +253,8 @@ def render_models(args, plan, summary):
     if args.authorize != 'success':
         state, description = 'error', 'Authorization or planning failed'
     elif not expected and args.smoke == 'skipped':
-        description = 'No functional impact in supported categories'
+        description = ('Local verification required' if plan.get('obligations') else
+                       'No functional impact in supported categories')
     elif args.smoke == 'cancelled':
         state, description = 'error', 'Selected model checks cancelled'
     elif not summary or set(items) != expected or len(summary.get('models', [])) != len(expected) or observed_groups != expected_groups or len(rows) != len(expected_groups):
@@ -305,6 +306,8 @@ def render_models(args, plan, summary):
             lines += ['', '⚠️ Speed comparison is incomplete.']
         if item.get('timing_error'):
             lines += ['', 'Timing runner: ' + short(item['timing_error'], ERROR_CHARS)]
+    for check in sorted({item['check'] for item in plan.get('obligations', [])}):
+        lines += ['', 'Local verification: ' + check]
     for row in plan.get('disabled', []):
         lines += ['', f"⚠️ {definitions[row['id']]['title']} not run: {row['reason']}."]
     if args.benchmark:

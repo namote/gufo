@@ -1019,3 +1019,9 @@ SHA-identical duplicate ELFs (all source, result and unique binaries retained),
 then restored original SHA166953…/settings and real API answer42. Qualified
 production incremental objects remain. No new GPU error in either window.
 See `RESTORE-RECOVERY.json`, `FINAL-SERVICE.json` and cleanup receipts.
+
+### December 3, 2026 — EXL3 routed verify gate/up
+
+Seven cold-bank 5-bit mul1 screens on gfx1151 preserved gate/up output bits across R1, R3 and R4. At R3, changing prefetch depth, waves per block, adjacent output tiles per wave or LDS row staging slowed the kernel. Specializing the projection shape moved 159.3 to 158.6 µs. The existing dispatch is retained. [Per-variant paired measurements](../../GFX1151-KNOWHOW.md#flash-next-exl3-verify-gateup-december-3-2026).
+
+The c03 pack uses 4-bit mul1 across every routed gate/up bank. A separate matched screen found bitwise-equivalent packed mul1 integer hashing reduced R3 gate/up from 172.3 to 169.0 µs and R4 from 173.3 to 162.3 µs. One coalesced dword per lane plus neighbor shuffles gave a smaller reduction. Rejected for default dispatch after a matched full-model crossover. With competing builds paused and one ROCm compute process observed at a time, short TG128 was 47.09 and 47.02 tok/s with the original kernel, 46.93 and 47.05 with the packed product. At depth 2048 the respective results were 62.82 and 63.54 versus 63.54 and 63.58 tok/s. Outputs and draft counts matched. [Four-bit results](../../GFX1151-KNOWHOW.md#flash-next-exl3-verify-gateup-december-3-2026).

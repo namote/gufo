@@ -76,13 +76,16 @@ void TokenizerContract(const json::Value& tokenizer) {
       fail();
 }
 
-std::string Stamp(const std::filesystem::path& p) {
+std::string Stamp(const std::filesystem::path& p,
+                  std::uint64_t* bytes = nullptr) {
   auto file = platform::ReadOnlyMappedFile::Open(p);
   platform::FileInfo info{};
   std::error_code ec;
   if (!file.valid() || !platform::Stat(file.PlatformHandle(), &info, ec) ||
       !info.regular)
     throw std::runtime_error("cannot identify native source " + p.string());
+  if (bytes)
+    *bytes = info.size;
   return std::to_string(info.device) + ":" + std::to_string(info.inode) + ":" +
          std::to_string(info.size) + ":" + std::to_string(info.modified_ns) +
          ":" + std::to_string(info.changed_ns);
@@ -142,10 +145,18 @@ NativePackMetadata::NativePackMetadata(
   for (const auto name : optional_files)
     if (std::filesystem::is_regular_file(directory / name))
       names.emplace(name);
+  std::uint64_t source_bytes = 0;
   for (const auto& name : names) {
+    std::uint64_t bytes;
     file_names_.push_back(name);
-    stamps_.push_back(Stamp(directory / name));
+    stamps_.push_back(Stamp(directory / name, &bytes));
+    if (bytes > UINT64_MAX - source_bytes)
+      throw std::runtime_error("native pack source sizes overflow");
+    source_bytes += bytes;
   }
+  metadata_.emplace_back(
+      kSourceBytesKey,
+      core::GgufMetadataValue{core::GgufValueType::kUint64, source_bytes});
   if (Stamp(index_path) != index_stamp)
     throw std::runtime_error("native index changed while loading");
   config_ = json::parse(Read(directory / "config.json"));
@@ -236,6 +247,7 @@ std::unique_ptr<core::GgufReader> NativePackMetadata::Finish(
   if (padding == seen.begin() ||
       std::find(padding, seen.end(), true) != seen.end())
     throw std::runtime_error("native vocabulary has holes");
+  U32(kGenerationVocabKey, padding - seen.begin());
   for (auto i = static_cast<std::size_t>(padding - seen.begin());
        i < tokens.size(); ++i) {
     tokens[i] = "[PAD" + std::to_string(i) + "]";

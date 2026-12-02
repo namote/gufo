@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen/qwen2_bpe.hpp"
+
 namespace gufo::models::qwen3_asr::tokenization {
 
 namespace {
@@ -286,6 +288,14 @@ std::vector<TokenId> BpeTokenizer::BpeMergeChunk(std::string_view chunk) const {
   return word_tokens;
 }
 
+void BpeTokenizer::EncodePlain(std::string_view input,
+                               std::vector<TokenId>& tokens) const {
+  for (const auto& piece : qwen::Qwen2Pieces(input)) {
+    const auto ids = BpeMergeChunk(piece);
+    tokens.insert(tokens.end(), ids.begin(), ids.end());
+  }
+}
+
 std::vector<TokenId> BpeTokenizer::Encode(
     std::string_view text, const TokenizerOptions& options) const {
   std::vector<TokenId> tokens;
@@ -304,8 +314,7 @@ std::vector<TokenId> BpeTokenizer::Encode(
   }
 
   if (!options.parse_special_tokens || special_token_to_id_.empty()) {
-    const auto chunk_tokens = BpeMergeChunk(text);
-    tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
+    EncodePlain(text, tokens);
   } else {
     // Scan text for special token delimiters
     std::size_t pos = 0;
@@ -328,16 +337,12 @@ std::vector<TokenId> BpeTokenizer::Encode(
 
       if (next_special_pos == std::string_view::npos) {
         // No more special tokens; encode remainder
-        const auto chunk = text.substr(pos);
-        const auto chunk_tokens = BpeMergeChunk(chunk);
-        tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
+        EncodePlain(text.substr(pos), tokens);
         break;
       }
 
       if (next_special_pos > pos) {
-        const auto chunk = text.substr(pos, next_special_pos - pos);
-        const auto chunk_tokens = BpeMergeChunk(chunk);
-        tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
+        EncodePlain(text.substr(pos, next_special_pos - pos), tokens);
       }
 
       tokens.push_back(matched_id);

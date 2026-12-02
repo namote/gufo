@@ -271,7 +271,8 @@ int RunReal(qfn::Model& model, std::span<const Token> prompt,
       max_logit_difference = std::max(
           max_logit_difference, std::abs(logits[v] - reference_logits[i][v]));
     kls.push_back(Kl(LogSoftmax(reference_logits[i]), LogSoftmax(logits)));
-    if (Argmax(logits) == reference_tokens[i])
+    if (Argmax(logits.first(model.config().GenerationVocabSize())) ==
+        reference_tokens[i])
       ++agree;
     else if (first_disagreement == reference_tokens.size())
       first_disagreement = i;
@@ -284,7 +285,8 @@ int RunReal(qfn::Model& model, std::span<const Token> prompt,
   std::vector<Token> tokens;
   start = Clock::now();
   for (std::uint32_t i = 0; i < steps; ++i) {
-    tokens.push_back(Argmax(session->Logits()));
+    tokens.push_back(
+        Argmax(session->Logits().first(model.config().GenerationVocabSize())));
     if (model.IsStopToken(tokens.back()))
       break;
     Require(session->Evaluate(tokens.back(), &error),
@@ -443,7 +445,7 @@ int main(int argc, char** argv) {
       const auto logits = session->Logits();
       reference_logits.emplace_back(logits.begin(), logits.end());
       reference_logprobs.push_back(LogSoftmax(logits));
-      reference_tokens.push_back(Argmax(logits));
+      reference_tokens.push_back(Argmax(logits.first(c.GenerationVocabSize())));
       if (model->IsStopToken(reference_tokens.back()))
         break;
       evaluate(reference_tokens.back());
@@ -525,7 +527,8 @@ int main(int argc, char** argv) {
               std::max(max_logit_difference,
                        std::abs(logits[v] - reference_logits[i][v]));
         kls.push_back(Kl(reference_logprobs[i], LogSoftmax(logits)));
-        if (Argmax(logits) == reference_tokens[i])
+        if (Argmax(logits.first(c.GenerationVocabSize())) ==
+            reference_tokens[i])
           ++agree;
         else if (first_disagreement == reference_tokens.size())
           first_disagreement = i;
@@ -537,7 +540,8 @@ int main(int argc, char** argv) {
       restore(initial);
       std::vector<Token> tokens;
       for (std::uint32_t i = 0; i < steps; ++i) {
-        tokens.push_back(Argmax(session->Logits()));
+        tokens.push_back(
+            Argmax(session->Logits().first(c.GenerationVocabSize())));
         if (model->IsStopToken(tokens.back()))
           break;
         forward(tokens.back(), n + i);

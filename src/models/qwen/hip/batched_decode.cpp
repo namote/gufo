@@ -545,7 +545,8 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
                    hidden_size, arena.stream, arena.Exl3Scratch());
   LaunchBatchedGPUArgmax(coordinator->d_verification_logits_,
                          scratch.decode.prompt_tokens.data(), batch_size,
-                         vocab_size, scratch.ffn.out, arena.stream);
+                         config.GenerationVocabSize(), scratch.ffn.out,
+                         arena.stream, vocab_size);
 
   std::array<std::uint32_t, kMaxDecodeBatch> host_frontiers{};
   HIP_CHECK(hipMemcpyAsync(
@@ -567,7 +568,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   HIP_CHECK(hipStreamSynchronize(arena.stream));
 
   for (std::size_t row = 0; row < batch_size; ++row)
-    (void)CheckedSampleToken(host_frontiers[row], vocab_size);
+    (void)CheckedSampleToken(host_frontiers[row], config.GenerationVocabSize());
   for (std::size_t i = 0; i < items.size(); ++i)
     writes[i].Commit(items[i].position + 1, true);
   return {host_frontiers.begin(),
@@ -1027,8 +1028,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
                    batch_size, vocab_size, hidden_size, arena_.stream,
                    arena_.Exl3Scratch());
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
-  LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, batch_size, vocab_size,
-                         scratch.ffn.out, arena_.stream);
+  LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, batch_size,
+                         config.GenerationVocabSize(), scratch.ffn.out,
+                         arena_.stream, vocab_size);
   std::array<tokenization::TokenId, kMaxRows> host_predictions{};
   HIP_CHECK(hipMemcpyAsync(host_predictions.data(), d_out_tokens,
                            batch_size * sizeof(tokenization::TokenId),
@@ -1052,7 +1054,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
   }
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
   for (std::size_t row = 0; row < batch_size; ++row)
-    (void)CheckedSampleToken(host_predictions[row], vocab_size);
+    (void)CheckedSampleToken(host_predictions[row],
+                             config.GenerationVocabSize());
   std::vector<std::vector<tokenization::TokenId>> predictions;
   predictions.reserve(items.size());
   for (std::size_t index = 0; index < items.size(); ++index) {

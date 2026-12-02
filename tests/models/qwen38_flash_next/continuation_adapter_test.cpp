@@ -1490,6 +1490,8 @@ int main(int argc, char** argv) {
          .kvarn_bits = kvarn_bits},
         &error);
     Require(bool(model), error);
+    Require((qfn::Session::ScorePackRows(*model) != 0) == !model->Kvarn(),
+            "scoring pack capacity must match the model's scoring path");
     if (policy_only) {
       CheckLearnedDraftPolicy(model);
       return 0;

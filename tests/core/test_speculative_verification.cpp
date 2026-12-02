@@ -224,9 +224,11 @@ class SampledTargetExecutor final
     : public gufo::speculative::ISpeculativeTargetExecutor {
 public:
   explicit SampledTargetExecutor(std::vector<float> target_logits,
-                                 bool repeat_logits = false)
+                                 bool repeat_logits = false,
+                                 std::size_t candidate_count = 0)
       : target_logits_(std::move(target_logits)),
-        repeat_logits_(repeat_logits) {}
+        repeat_logits_(repeat_logits),
+        candidate_count_(candidate_count) {}
 
   void Reset() noexcept override {
     state_.clear();
@@ -248,7 +250,10 @@ public:
     last_logits_ = state_.size() == 2 || repeat_logits_
                        ? target_logits_
                        : std::vector<float>{0.0F, -INFINITY, -INFINITY};
-    return gufo::sampling::SampleLogits(last_logits_, 0.0F, nullptr);
+    const auto candidates =
+        std::span(last_logits_)
+            .first(candidate_count_ ? candidate_count_ : last_logits_.size());
+    return gufo::sampling::SampleLogits(candidates, 0.0F, nullptr);
   }
 
   void SaveState(std::uint32_t valid_context) override {
@@ -267,7 +272,7 @@ public:
   std::size_t SampleCalls() const noexcept { return sample_calls_; }
 
   std::size_t VocabularySize() const noexcept override {
-    return target_logits_.size();
+    return candidate_count_ ? candidate_count_ : target_logits_.size();
   }
   std::size_t StateSize() const noexcept { return state_.size(); }
 
@@ -299,6 +304,7 @@ public:
 private:
   std::vector<float> target_logits_;
   bool repeat_logits_{false};
+  std::size_t candidate_count_{0};
   std::size_t sample_calls_{0};
   std::size_t last_batch_size_{0};
   std::size_t verification_rows_{0};
@@ -1486,7 +1492,8 @@ void TestSpeculativeLogprobs() {
       for (const unsigned budget : {1U, 3U}) {
         for (const std::int64_t seed : {3, 17, 101}) {
           const auto run = [&](bool collect) {
-            SampledTargetExecutor target({-INFINITY, 0.4F, 0.2F}, true);
+            SampledTargetExecutor target({-INFINITY, 0.4F, 0.2F, 10.F}, true,
+                                         3);
             SpeculativeOptions options;
             options.max_draft_tokens = options.initial_draft_tokens = 2;
             options.enable_adaptive_draft_length = false;
@@ -1541,10 +1548,15 @@ void TestSpeculativeLogprobs() {
                            result.accepted_count == result.draft_count;
               Expect(result.logprobs.size() == result.emitted_tokens.size(),
                      "one logprob per accepted or replacement token");
-              const double z =
-                  std::log(std::exp(double(0.4F)) + std::exp(double(0.2F)));
+              const double z = std::log(std::exp(double(0.4F)) +
+                                        std::exp(double(0.2F)) + std::exp(10.));
               for (std::size_t i = 0; i < result.logprobs.size(); ++i) {
                 const auto& value = result.logprobs[i].selected;
+                Expect(value.token < 3 && result.logprobs[i].top.size() == 2 &&
+                           result.logprobs[i].top[0].token == 1 &&
+                           result.logprobs[i].top[1].token == 2,
+                       "head padding cannot be emitted or returned as an "
+                       "alternative");
                 Expect(value.token == result.emitted_tokens[i],
                        "speculative metadata follows token order");
                 const double expected =

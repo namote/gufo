@@ -8,6 +8,7 @@
 
 | 문서 | 내용 |
 | --- | --- |
+| [research/GUFO-CODE-AUDIT-20261203.md](research/GUFO-CODE-AUDIT-20261203.md) | Gufo 정확도·속도·메모리·I/O 점검과 적용 순서, 항목별 검증 기준 |
 | [inkling2/PLAN.md](inkling2/PLAN.md) | Inkling 2 Mini 이식 계획: 공식 무게 그대로 GGUF 변환(I1), 본류 확장 연결층·엔진 이식(I2–I3), 우리 캐시 트리·KVarN(I4–I5), 본류·우리 최적화(I6–I7), 통합 검사(I8) |
 | [exl3/HANDOFF.md](exl3/HANDOFF.md) | **먼저 읽을 문서.** 지금 배포된 Flash-Next 서비스(c03, 1M YaRN, K4V4, 시간 분배 스케줄러)와 다음 작업 |
 | [serving/CONCURRENCY-PLAN.md](serving/CONCURRENCY-PLAN.md) | 동시 접속 성능 계획과 결과(S0 측정, 시간 분배, 혼합 배치 기각) |

@@ -962,7 +962,7 @@ kernels::DFlashSampling QwenDFlashGpuExecutor::PrepareDraftSampling(
   const auto& config = sampler->config();
   // The Han set is resident, so it survives the scratch-capacity fallback.
   kernels::DFlashSampling han;
-  const auto vocab_size = model_->GetConfig().vocab_size;
+  const auto vocab_size = model_->GetConfig().GenerationVocabSize();
   if (config.han_bias() != 0) {
     han.han_tokens = han_tokens_.Get(config.han_tokens, vocab_size, stream);
     han.han_bias = static_cast<float>(sampler->han_bias());
@@ -1053,7 +1053,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
 
   draft_count = std::min(draft_count,
                          df_cfg.block_size > 0 ? df_cfg.block_size - 1U : 0U);
-  if (anchor_token >= vocab_size || df_cfg.mask_token_id >= vocab_size ||
+  if (anchor_token >= cfg.GenerationVocabSize() ||
+      df_cfg.mask_token_id >= vocab_size ||
       current_pos != injected_context_len_ || current_pos >= max_context_) {
     throw std::invalid_argument(
         "DFlash block token or committed position is invalid");
@@ -1253,8 +1254,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
       out_candidate_probabilities != nullptr
           ? d_selector_candidate_probabilities_
           : nullptr,
-      sequences, vocab_size, df_cfg.selector_rank, df_cfg.selector_top_k,
-      stream_);
+      sequences, cfg.GenerationVocabSize(), df_cfg.selector_rank,
+      df_cfg.selector_top_k, stream_, vocab_size);
 
   const auto token_copy =
       hipMemcpyAsync(tokens.data(), d_out_token_ + 1U,

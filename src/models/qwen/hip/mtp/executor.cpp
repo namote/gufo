@@ -262,14 +262,15 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
   LaunchGEMV(weights.output.data, weights.output.type, d_feedback_hidden_,
              d_logits_, config.vocab_size, hidden, stream_,
              models::qwen::QwenGemmMode::kHipMtp);
-  LaunchGPUArgmax(d_logits_, d_out_token_, config.vocab_size, stream_);
+  LaunchGPUArgmax(d_logits_, d_out_token_, config.GenerationVocabSize(),
+                  stream_);
   tokenization::TokenId result = 0;
   const auto copy_error = hipMemcpyAsync(&result, d_out_token_, sizeof(result),
                                          hipMemcpyDeviceToHost, stream_);
   if (copy_error != hipSuccess || hipStreamSynchronize(stream_) != hipSuccess) {
     throw std::runtime_error("MTP GPU result synchronization failed");
   }
-  return CheckedSampleToken(result, config.vocab_size);
+  return CheckedSampleToken(result, config.GenerationVocabSize());
 }
 
 std::span<const float> QwenMtpGpuExecutor::CopyLastHidden() {

@@ -922,18 +922,22 @@ struct DiskStore::Impl {
       stats.managed_bytes -= st.size;
     }
   }
-  bool Referenced(const platform::Directory& directory, DiskFileId id) const {
+  bool AnyReferencedFile(const platform::Directory& directory,
+                         auto&& matches) const {
+    if (&directory == &manifests)
+      return std::ranges::any_of(
+          entries, [&](const auto& entry) { return matches(entry.file_); });
+    if (&directory == &temporary)
+      return false;
     for (const auto& entry : entries) {
-      if (&directory == &manifests && entry.file_ == id)
-        return true;
       for (const auto& c : entry.manifest_->components) {
         if (&directory == &chunks)
           for (const auto& p : c.chunks)
-            if (p.file == id)
+            if (matches(p.file))
               return true;
         if (&directory == &private_files)
           for (auto p : {c.tail, c.private_state})
-            if (p && p->file == id)
+            if (p && matches(p->file))
               return true;
       }
     }
@@ -945,27 +949,57 @@ struct DiskStore::Impl {
           "cache durability outcome uncertain; run orphan recovery before "
           "publication or retirement");
   }
+  void ReclaimDirectory(const platform::Directory& directory) {
+    // Index one namespace at a time while the store mutex keeps its
+    // manifest references stable. Under metadata pressure use the read-only
+    // linear lookup so cleanup can still release disk space.
+    std::size_t count = 0;
+    AnyReferencedFile(directory, [&](DiskFileId) {
+      ++count;
+      return false;
+    });
+    ResourceReservation reservation;
+    std::vector<DiskFileId> files;
+    if (count) {
+      try {
+        reservation = ledger->Reserve(ResourceCategory::kMetadata,
+                                      Multiply(count, sizeof(DiskFileId)));
+      } catch (const ResourceExhausted&) {
+        // Fall back to checking the manifests as each file is visited.
+      }
+      if (reservation) {
+        files.reserve(count);
+        AnyReferencedFile(directory, [&](DiskFileId id) {
+          files.push_back(id);
+          return false;
+        });
+        std::ranges::sort(files);
+      }
+    }
+    Scan(directory, [&](const auto& name, const auto&) {
+      const auto id = ParseName(name);
+      if (!id)
+        return;
+      const bool referenced =
+          reservation
+              ? std::ranges::binary_search(files, *id)
+              : count && AnyReferencedFile(directory, [&](DiskFileId ref) {
+                  return ref == *id;
+                });
+      if (!referenced)
+        Remove(directory, name);
+    });
+    Sync(directory);
+  }
   void Reclaim() {
     // Any incomplete cleanup must establish deletion durability before its
     // released byte capacity can fund another publication.
     recovery_required = true;
     // Even invalid manifests are removed and that removal made durable before
     // dependencies: a crash must never resurrect a manifest with deleted bytes.
-    Scan(manifests, [&](const auto& name, const auto&) {
-      auto id = ParseName(name);
-      if (id && !Referenced(manifests, *id))
-        Remove(manifests, name);
-    });
-    Sync(manifests);
     for (const platform::Directory* directory :
-         {&chunks, &private_files, &temporary}) {
-      Scan(*directory, [&](const auto& name, const auto&) {
-        auto id = ParseName(name);
-        if (id && !Referenced(*directory, *id))
-          Remove(*directory, name);
-      });
-      Sync(*directory);
-    }
+         {&manifests, &chunks, &private_files, &temporary})
+      ReclaimDirectory(*directory);
     // A failed unlink syscall can leave its outcome uncertain. Reconcile the
     // conservative charge with the actual namespace after successful cleanup.
     std::uint64_t managed{};

@@ -45,6 +45,14 @@ class PlanTest(unittest.TestCase):
     def models(self, *paths, **kwargs):
         return {item['id'] for item in self.plan(*paths, **kwargs)['models']}
 
+    def test_private_inkling_requires_local_coverage(self):
+        path = 'src/models/inkling2/hip/fast.hip'
+        plan = self.plan(path)
+        self.assertFalse(plan['models'])
+        self.assertEqual([row['path'] for row in plan['obligations']], [path])
+        self.assertIn('inkling2_spec_test', plan['obligations'][0]['check'])
+        self.assertEqual(self.models(path, 'src/core/sampling.cpp'), {'flash-next-q4'})
+
     def test_shared_llm_uses_only_flash_next(self):
         for path in ('src/core/sampling.cpp', 'src/cache/cache.cpp',
                      'src/models/qwen/tokenizer.cpp', 'src/models/qwen/vision/encoder.hip',

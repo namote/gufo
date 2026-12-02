@@ -58,6 +58,13 @@ std::vector<float> Logits(Executor& executor) {
   return {view.begin(), view.end()};
 }
 
+Token GeneratedArgmax(std::span<const float> logits, const Executor& executor) {
+  const auto eligible =
+      logits.first(executor.GetConfig().GenerationVocabSize());
+  return static_cast<Token>(std::ranges::max_element(eligible) -
+                            eligible.begin());
+}
+
 bool ByteEqual(std::span<const float> a, std::span<const float> b) {
   return a.size() == b.size() &&
          std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
@@ -294,8 +301,7 @@ void CheckMixedContextBatch(const Executor& owner, bool replay) {
         }
         Expect(exact, "mixed-context batching changed target logits");
         const auto& logits = expected[row][step];
-        const auto next = static_cast<Token>(std::ranges::max_element(logits) -
-                                             logits.begin());
+        const auto next = GeneratedArgmax(logits, owner);
         const std::size_t batch_row =
             (row + sessions.size() - coordinator) % sessions.size();
         Expect(predictions[batch_row] == next,
@@ -362,9 +368,7 @@ void CheckConcurrencyWidths(const Executor& owner) {
                            expected_features[row][0]),
              "concurrent decoding changed target logits or draft features");
       const auto& logits = expected_logits[row][0];
-      Expect(predictions[row] ==
-                 static_cast<Token>(std::ranges::max_element(logits) -
-                                    logits.begin()),
+      Expect(predictions[row] == GeneratedArgmax(logits, owner),
              "concurrent decoding changed the target prediction");
     }
     std::cout << "concurrency width=" << width << " logits/features exact=1\n";
@@ -415,9 +419,7 @@ void CheckConcurrencyWidths(const Executor& owner) {
         for (std::size_t step = 0; step < item.tokens.size(); ++step) {
           const auto& logits = expected_logits[row][step];
           Expect(ByteEqual(session.CopyVerificationLogits(step), logits) &&
-                     verified[index][step] ==
-                         static_cast<Token>(std::ranges::max_element(logits) -
-                                            logits.begin()),
+                     verified[index][step] == GeneratedArgmax(logits, owner),
                  "concurrent verification changed logits or predictions");
         }
         const std::size_t committed = item.tokens.size() / 2 + 1;
@@ -464,9 +466,7 @@ void CheckConcurrencyWidths(const Executor& owner) {
         const auto& expected = expected_logits[row][offset + local];
         Expect(
             ByteEqual(sessions[row]->CopyVerificationLogits(local), expected) &&
-                predictions[index][local] ==
-                    static_cast<Token>(std::ranges::max_element(expected) -
-                                       expected.begin()),
+                predictions[index][local] == GeneratedArgmax(expected, owner),
             "appended verification chunk changed logits or features");
       }
     }

@@ -156,7 +156,7 @@ void ConvResid(hipStream_t s, const ConvResidArgs& a, int nb = 1);
 void CommitVerifyConv(hipStream_t s, const SlotEntry* tbl, const float* cap,
                       int keep, int row0 = 0);
 /// out[r] = the first maximum of the finite values of row r of x [rows][n]
-/// (ws: rows * 64 * 2 floats).
+/// or -1 if none are finite (ws: rows * 64 * 2 floats).
 void RowsArgmax(hipStream_t s, const float* x, int rows, int n, float* ws,
                 int* out);
 /// GPU linear sampling (temperature + optional min_p, FP64 softmax weights)
@@ -170,7 +170,7 @@ struct LinearSampleArgs {
   const float* min_p;  // [rows] (device)
   const double* u;     // [rows] (device)
   double* ws;          // [rows][129] (device)
-  int* out;            // [rows] (device)
+  int* out;            // [rows] (device), -1 if the sampled row is empty
 };
 void RowsLinearSample(hipStream_t s, const LinearSampleArgs& a);
 

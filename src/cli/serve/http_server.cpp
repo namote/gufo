@@ -103,19 +103,17 @@ bool ReadUntil(std::string& out, int fd, std::string_view delim) {
   return true;
 }
 
-bool ReadN(std::string& out, int fd, std::size_t n) {
-  out.reserve(n);
-  std::size_t got = 0;
+bool ReadBody(std::string& out, int fd, std::size_t content_length) {
+  out.reserve(content_length);
   char buf[4096];
-  while (got < n) {
-    const std::size_t want = std::min(sizeof(buf), n - got);
+  while (out.size() < content_length) {
+    const std::size_t want = std::min(sizeof(buf), content_length - out.size());
     const std::intptr_t r = net::Receive(fd, buf, want, 0);
     if (r < 0 && net::IsSocketInterrupted())
       continue;
     if (r <= 0)
       return false;
     out.append(buf, static_cast<std::size_t>(r));
-    got += static_cast<std::size_t>(r);
   }
   return true;
 }
@@ -2800,18 +2798,16 @@ void HttpServer::handle_connection(int client_fd,
 
         const auto parsed_length = ParseContentLength(req);
         const std::size_t content_length = parsed_length.value_or(0);
-        const std::size_t remaining =
-            content_length > body.size() ? content_length - body.size() : 0;
         if (!valid_headers || !parsed_length.has_value()) {
           ok = false;
         } else if (content_length > BodyLimit(req)) {
           payload_too_large = true;
         } else if (content_length > 0) {
-          if (remaining > 0) {
+          if (body.size() < content_length) {
             // A HTTP/1.0 request's expectation is ignored (RFC 9110 10.1.1).
             ok = (!http11 || !ExpectsContinue(req) ||
                   SendAll(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")) &&
-                 ReadN(body, client_fd, remaining);
+                 ReadBody(body, client_fd, content_length);
           } else {
             ok = true;
           }
@@ -2955,9 +2951,9 @@ void HttpServer::handle_connection(int client_fd,
           connected = SendAll(client_fd, "0\r\n\r\n");
       }
     } else {
-      const auto payload = BuildResponse(resp);
+      const auto head = BuildResponseHead(resp, resp.body.size());
       response_started = true;
-      connected = SendAll(client_fd, payload);
+      connected = SendAll(client_fd, head) && SendAll(client_fd, resp.body);
     }
     response_sent.store(true, std::memory_order_release);
     std::string outcome = connected ? "completed" : "disconnected";

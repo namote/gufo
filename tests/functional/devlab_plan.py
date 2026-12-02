@@ -36,7 +36,7 @@ def timing_checks(model, reasons):
 def select(paths, data, tier='pr', ar=False, benchmark=False):
     manifest = json.loads((HERE / 'impact.json').read_text())
     impact.validate(manifest, impact.suite_names(HERE / 'run.py'))
-    selected, resolutions = {}, []
+    selected, resolutions, local_checks = {}, [], []
     for path in sorted(set(paths)):
         if PurePosixPath(path).is_absolute() or '..' in PurePosixPath(path).parts:
             raise ValueError('Expected repository-relative path: ' + path)
@@ -47,6 +47,8 @@ def select(paths, data, tier='pr', ar=False, benchmark=False):
             {'id': 'unmapped-conservative-fallback', 'owners': list(data['representatives'])}]
         resolutions.append({'path': path, 'rules': [rule['id'] for rule in rules]})
         for rule in rules:
+            if 'local_check' in rule:
+                local_checks.append({'path': path, 'rule': rule['id'], 'check': rule['local_check']})
             for owner in rule['owners']:
                 models = [data['representatives'].get(owner, owner)]
                 if owner == 'tts' and tier == 'full':
@@ -62,7 +64,7 @@ def select(paths, data, tier='pr', ar=False, benchmark=False):
     disabled = [{'id': key, 'reason': data.get('disabled', {})[key], 'reasons': selected.pop(key)}
                 for key in sorted(selected) if key in data.get('disabled', {})]
     result = {'schema': 2, 'tier': tier, 'paths': resolutions, 'models': [], 'groups': [],
-              'deferred': [], 'release_only': [], 'out_of_scope': [], 'obligations': [],
+              'deferred': [], 'release_only': [], 'out_of_scope': [], 'obligations': local_checks,
               'disabled': disabled, 'scope': sorted(selected), 'benchmark': benchmark,
               'timing_qualification': 'paired main/candidate server phases; no averaging across requests'}
     for key, reasons in sorted(selected.items()):

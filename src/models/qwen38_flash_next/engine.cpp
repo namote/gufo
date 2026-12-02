@@ -143,7 +143,8 @@ private:
 template<class Target>
 std::vector<std::optional<sampling::TokenLogprobs>> CollectRowLogprobs(
     std::span<const float> raw, std::size_t vocab, std::uint32_t rows,
-    const Target& target, std::optional<std::uint32_t> count) {
+    const Target& target, std::optional<std::uint32_t> count,
+    std::size_t generation_vocab) {
   constexpr std::uint32_t kLogprobWorkers = 8;
   std::vector<std::optional<sampling::TokenLogprobs>> values(rows);
   const auto workers = std::min(rows, kLogprobWorkers);
@@ -151,7 +152,7 @@ std::vector<std::optional<sampling::TokenLogprobs>> CollectRowLogprobs(
     for (auto i = first; i < rows; i += workers)
       values[i] = sampling::CollectLogprobs(
           raw.subspan(std::size_t{i} * vocab, vocab),
-          static_cast<sampling::TokenId>(target(i)), count);
+          static_cast<sampling::TokenId>(target(i)), count, generation_vocab);
   };
   std::vector<std::future<void>> others;
   others.reserve(workers ? workers - 1 : 0);
@@ -291,10 +292,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->device_) {
     return nullptr;
   }
-  if (m->mtp_weights_ && m->device_->output().rows > kMtpDraftVocab) {
+  if (m->mtp_weights_ && c.GenerationVocabSize() > kMtpDraftVocab) {
     std::vector<std::int32_t> specials;
-    for (std::uint32_t id = kMtpDraftVocab; id < m->device_->output().rows;
-         ++id)
+    for (std::uint32_t id = kMtpDraftVocab; id < c.GenerationVocabSize(); ++id)
       if (m->tokenizer_->IsSpecialToken(id))
         specials.push_back(static_cast<std::int32_t>(id));
     // A vocabulary with more special tokens than table rows drafts over the
@@ -698,7 +698,12 @@ bool Session::SyncDraftVocab(std::string* error_msg) {
   const auto tabled = static_cast<std::uint32_t>(draft_vocab_.rare().size());
   draft_added_.clear();
   draft_vocab_.CatchUp(
-      tokens_, [&](std::int32_t token) { return model_->InDraftSubset(token); },
+      tokens_,
+      [&](std::int32_t token) {
+        return static_cast<std::uint32_t>(token) >=
+                   model_->config().GenerationVocabSize() ||
+               model_->InDraftSubset(token);
+      },
       &draft_added_);
   return exec.AppendDraftRows(*session_, first + tabled, draft_added_,
                               error_msg);
@@ -1648,7 +1653,7 @@ bool Session::ScorePromptImpl(std::span<const std::int32_t> prompt,
 }
 
 std::size_t Session::ScorePackRows(const Model& model) noexcept {
-  return model.executor_->max_batch();
+  return model.Kvarn() ? 0 : model.executor_->max_batch();
 }
 
 void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
@@ -1882,11 +1887,16 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   }
   const std::size_t available = std::min(cap - pending.chain.size(),
                                          lookup_.IndexedTokens() - match.start);
-  if (available < minimum)
+  const auto source = std::span(tokens_).subspan(match.start, available);
+  const auto logical = model_->config().GenerationVocabSize();
+  const auto end = std::ranges::find_if(source, [logical](auto token) {
+    return static_cast<std::uint32_t>(token) >= logical;
+  });
+  if (static_cast<std::size_t>(end - source.begin()) < minimum)
     return false;
   std::size_t count = 0;
-  for (; count < available; ++count) {
-    const std::int32_t token = tokens_[match.start + count];
+  for (auto it = source.begin(); it != end; ++it, ++count) {
+    const std::int32_t token = *it;
     pending.chain.push_back(token);
     if (pending.sampled) {
       // A point-mass proposal: accepted with the target's p(token), and a
@@ -1978,9 +1988,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     result->stop = true;
     return true;
   }
-  const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
-  auto anchor_logprobs =
-      sampling::CollectLogprobs(logits_, anchor, sampler.config().logprobs);
+  const auto logical = model_->config().GenerationVocabSize();
+  const auto anchor = static_cast<std::int32_t>(
+      sampler.Sample(std::span(logits_).first(logical)));
+  auto anchor_logprobs = sampling::CollectLogprobs(
+      logits_, anchor, sampler.config().logprobs, logical);
   if (is_stop(anchor)) {
     result->terminal_logprobs = std::move(anchor_logprobs);
     result->stop = true;
@@ -2158,6 +2170,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
   const auto anchor = chain.front();
   const auto k = static_cast<std::uint32_t>(chain.size());
   const auto vocab = model_->VocabSize();
+  const auto logical = model_->config().GenerationVocabSize();
   const auto is_stop = [&](std::int32_t token) {
     return request.stop_at_eos && model_->IsStopToken(token);
   };
@@ -2179,7 +2192,9 @@ bool Session::FinishDecode(const DecodeRequest& request,
   std::uint32_t keep = 1;
   std::optional<std::int32_t> correction;
   std::optional<std::int32_t> stop_token;
-  bool cpu_rows = false;
+  // Full-row verification starts on the host. Compact verification may
+  // download a suffix later if the target constraint changes.
+  std::uint32_t first_host_row = gpu_verification ? k : 0;
   const auto download_remaining = [&](std::uint32_t first) {
     verify_logits_.resize(std::max<std::size_t>(exec.max_speculative(), k) *
                           vocab);
@@ -2187,7 +2202,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
         std::span(verify_logits_).subspan(first * vocab, (k - first) * vocab);
     if (!exec.ReadVerificationRows(first, rows, error_msg))
       return false;
-    cpu_rows = true;
+    first_host_row = first;
     return true;
   };
   std::array<std::span<const sampling::LogitCandidate>,
@@ -2208,7 +2223,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
     }
   }
   while (keep < k) {
-    if (gpu_greedy && !cpu_rows) {
+    if (gpu_greedy && first_host_row == k) {
       const auto& prediction = greedy[keep - 1];
       if (!std::isfinite(prediction.value)) {
         AssignError(error_msg, "logit distribution contains no finite values");
@@ -2237,15 +2252,15 @@ bool Session::FinishDecode(const DecodeRequest& request,
       continue;
     }
     if (sampled) {
-      if (gpu_verification && !cpu_rows && sampler.NeedsConstraintMask() &&
+      if (first_host_row == k && sampler.NeedsConstraintMask() &&
           !download_remaining(keep - 1))
         return false;
       const auto verified =
-          gpu_verification && !cpu_rows
-              ? VerifyMtpProposal(candidates[keep - 1], vocab,
+          first_host_row == k
+              ? VerifyMtpProposal(candidates[keep - 1], logical,
                                   proposals[keep - 1], sampler)
               : VerifyMtpProposal(std::span<const float>(verify_logits_)
-                                      .subspan((keep - 1) * vocab, vocab),
+                                      .subspan((keep - 1) * vocab, logical),
                                   proposals[keep - 1], sampler);
       const auto token = static_cast<std::int32_t>(verified.token);
       const bool accepted = verified.accepted;
@@ -2263,7 +2278,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
       continue;
     }
     const auto decision = VerifyDraft(std::span<const float>(verify_logits_)
-                                          .subspan((keep - 1) * vocab, vocab),
+                                          .subspan((keep - 1) * vocab, logical),
                                       chain[keep], sampler, is_stop);
     if (decision != DraftDecision::kAccept) {
       result->stop = decision == DraftDecision::kStop;
@@ -2271,7 +2286,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
         auto copy = sampler;
         stop_token = static_cast<std::int32_t>(
             copy.Sample(std::span<const float>(verify_logits_)
-                            .subspan((keep - 1) * vocab, vocab)));
+                            .subspan((keep - 1) * vocab, logical)));
       }
       break;
     }
@@ -2279,26 +2294,34 @@ bool Session::FinishDecode(const DecodeRequest& request,
   }
   if (sampler.config().logprobs) {
     const auto rows = keep - 1 + (stop_token ? 1 : 0);
-    std::vector<float> raw(rows * vocab);
-    if (rows && !exec.ReadVerificationRows(0, raw, error_msg))
+    // Reuse the unchanged verification logits already downloaded. Compact
+    // verification without a fallback needs temporary storage only for
+    // this request's accepted rows, even for a wide copy.
+    std::vector<float> temporary;
+    if (first_host_row == k)
+      temporary.resize(std::size_t{rows} * vocab);
+    auto raw = std::span(first_host_row == k ? temporary : verify_logits_)
+                   .first(std::size_t{rows} * vocab);
+    auto missing =
+        raw.first(std::size_t{std::min(rows, first_host_row)} * vocab);
+    if (!missing.empty() && !exec.ReadVerificationRows(0, missing, error_msg))
       return false;
     auto values = CollectRowLogprobs(
         raw, vocab, rows,
         [&](std::uint32_t i) {
           return i + 1 < keep ? chain[i + 1] : *stop_token;
         },
-        sampler.config().logprobs);
+        sampler.config().logprobs, logical);
     for (std::uint32_t i = 0; i + 1 < keep; ++i)
       result->logprobs.push_back(std::move(*values[i]));
     if (stop_token)
       result->terminal_logprobs = std::move(values[keep - 1]);
   }
-  if (!exec.Rollback(
-          *session_, keep, error_msg,
-          gpu_verification && !cpu_rows ? logits_.data() : nullptr)) {
+  if (!exec.Rollback(*session_, keep, error_msg,
+                     first_host_row == k ? logits_.data() : nullptr)) {
     return false;
   }
-  if (!gpu_verification || cpu_rows) {
+  if (first_host_row != k) {
     std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
                 logits_.begin());
   }

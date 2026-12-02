@@ -399,7 +399,7 @@ public:
   /// requests publish nothing. KVarN and image sessions, and longer
   /// sequences, take ScorePrompt. Each request reports its own outcome.
   static void ScoreBatch(std::span<const ScoreRequest> requests);
-  /// Rows one scoring pack may hold.
+  /// Rows one scoring pack may hold; zero for models that score separately.
   [[nodiscard]] static std::size_t ScorePackRows(const Model& model) noexcept;
   struct DecodeResult {
     std::vector<std::int32_t> tokens;

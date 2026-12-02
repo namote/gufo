@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
       const auto logits = executor.CopyLastLogits();
       reference_logits.emplace_back(logits.begin(), logits.end());
       reference_logprobs.push_back(LogSoftmax(logits));
-      reference_tokens.push_back(Argmax(logits));
+      reference_tokens.push_back(Argmax(logits.first(c.GenerationVocabSize())));
       if (tokenizer.IsStopToken(reference_tokens.back()))
         break;
       (void)executor.ForwardToken(reference_tokens.back(), n + i);
@@ -292,7 +292,8 @@ int main(int argc, char** argv) {
         kls.push_back(Kl(reference_logprobs[i], logprobs));
         if (record)
           recorded.push_back(std::move(logprobs));
-        if (Argmax(logits) == reference_tokens[i])
+        if (Argmax(logits.first(c.GenerationVocabSize())) ==
+            reference_tokens[i])
           ++agree;
         else if (first_disagreement == reference_tokens.size())
           first_disagreement = i;
@@ -304,7 +305,8 @@ int main(int argc, char** argv) {
       session.Restore(initial);
       std::vector<Token> tokens;
       for (std::uint32_t i = 0; i < steps; ++i) {
-        tokens.push_back(Argmax(executor.CopyLastLogits()));
+        tokens.push_back(
+            Argmax(executor.CopyLastLogits().first(c.GenerationVocabSize())));
         if (tokenizer.IsStopToken(tokens.back()))
           break;
         forward(tokens.back(), n + i);
@@ -379,14 +381,16 @@ int main(int argc, char** argv) {
         const auto logits = real_executor.CopyLastLogits();
         const auto logprobs = LogSoftmax(logits);
         kls.push_back(Kl(reference_logprobs[i], logprobs));
-        const auto top = Argmax(logits);
+        const auto top = Argmax(logits.first(c.GenerationVocabSize()));
         if (top == reference_tokens[i])
           ++agree;
         else if (first_disagreement == reference_tokens.size())
           first_disagreement = i;
         if (with_fake) {
           fake_kls.push_back(Kl(fake->second[i], logprobs));
-          fake_agree += top == Argmax(fake->second[i]);
+          fake_agree +=
+              top ==
+              Argmax(std::span(fake->second[i]).first(c.GenerationVocabSize()));
         }
         if (i + 1 < reference_tokens.size())
           (void)real_executor.ForwardToken(reference_tokens[i],
@@ -398,7 +402,8 @@ int main(int argc, char** argv) {
       (void)real_executor.ForwardPromptBatch(prompt);
       std::vector<Token> tokens;
       for (std::uint32_t i = 0; i < steps; ++i) {
-        tokens.push_back(Argmax(real_executor.CopyLastLogits()));
+        tokens.push_back(Argmax(
+            real_executor.CopyLastLogits().first(c.GenerationVocabSize())));
         if (tokenizer.IsStopToken(tokens.back()))
           break;
         (void)real_executor.ForwardToken(tokens.back(), n + i);

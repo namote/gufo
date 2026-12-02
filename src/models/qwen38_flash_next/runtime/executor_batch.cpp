@@ -733,7 +733,8 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                   ? a++
                   : b++;
   const auto rows_of = [&](std::uint32_t i) {
-    return static_cast<std::uint32_t>(slot[i] < subset_rows ? kSmall : vocab);
+    return static_cast<std::uint32_t>(
+        slot[i] < subset_rows ? kSmall : config().GenerationVocabSize());
   };
   const auto logits_of = [&](std::uint32_t i) {
     if (mixed)

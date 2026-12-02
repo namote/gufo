@@ -16,6 +16,7 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -178,8 +179,10 @@ int main(int argc, char** argv) {
     if (i < tokens.size()) {
       token = tokens[i];
     } else {
+      const auto eligible = std::span(logits).first(c.GenerationVocabSize());
       token = static_cast<std::int32_t>(
-          std::max_element(logits.begin(), logits.end()) - logits.begin());
+          std::max_element(eligible.begin(), eligible.end()) -
+          eligible.begin());
       tokens.push_back(token);
     }
     const auto start = std::chrono::steady_clock::now();

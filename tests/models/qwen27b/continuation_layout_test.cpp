@@ -6,6 +6,8 @@
 #include <string>
 #include <tuple>
 
+#include "src/models/qwen/continuation_frontier.hpp"
+
 namespace qwen = gufo::models::qwen;
 namespace hip = gufo::hip;
 namespace cache = gufo::cache;
@@ -24,6 +26,35 @@ void Reject(F&& fn) {
   }
   Require(rejected, "invalid geometry/frontier was accepted");
 }
+void CheckPaddedFrontier() {
+  gufo::core::ModelConfig config;
+  config.vocab_size = 8;
+  config.generation_vocab_size = 5;
+  qwen::ContinuationMetadata metadata;
+  metadata.has_next = 1;
+  metadata.next = 4;
+  qwen::FrontierMetadata frontier;
+  frontier.has_token = frontier.published = 1;
+  frontier.token = 4;
+  frontier.logits = 8;
+  frontier.pending = 2;
+  frontier.tokens = {1, 4, 7};
+  Require(frontier.Valid(metadata, config), "last tokenizer id was rejected");
+  for (auto* id : {&metadata.next, &frontier.token, &frontier.tokens[1]}) {
+    *id = 5;
+    Require(!frontier.Valid(metadata, config), "padded frontier id accepted");
+    *id = 4;
+  }
+  frontier.logits = 5;
+  Require(!frontier.Valid(metadata, config), "truncated raw frontier accepted");
+  frontier.logits = 8;
+  frontier.pending = qwen::kContinuationPendingTokens + 1;
+  Require(!frontier.Valid(metadata, config), "oversize pending list accepted");
+  config.generation_vocab_size = 0;
+  frontier.pending = 3;
+  Require(frontier.Valid(metadata, config), "unpadded GGUF frontier rejected");
+}
+
 void Check(bool fp16, hip::QwenRecurrentStateStorage recurrent) {
   gufo::core::ModelConfig c;
   c.num_layers = 64;
@@ -196,6 +227,7 @@ int main() {
                                    hip::QwenRecurrentStateStorage::kBf16,
                                    hip::QwenRecurrentStateStorage::kFp16})
         Check(fp16, recurrent);
+    CheckPaddedFrontier();
     CheckKvarn();
     CheckKvarnRows();
     std::cout << "Qwen continuation geometry: PASS\n";

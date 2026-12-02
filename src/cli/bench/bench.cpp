@@ -26,6 +26,7 @@
 #include "src/core/sampling.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
 
@@ -42,6 +43,14 @@
 namespace gufo::cli {
 
 namespace {
+
+double ArtifactSizeGiB(const core::GgufReader& reader) {
+  const auto bytes =
+      reader.GetSize()
+          ? reader.GetSize()
+          : reader.GetMetadataUint64(models::qwen::kSourceBytesKey).value_or(0);
+  return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+}
 
 void PrintModelLoadTime(std::chrono::steady_clock::time_point start,
                         bool success = true) {
@@ -493,8 +502,7 @@ int RunDeepSeekBenchmark(
       return 1;
     }
   }
-  const double size_gib =
-      static_cast<double>(reader->GetSize()) / (1024.0 * 1024.0 * 1024.0);
+  const double size_gib = ArtifactSizeGiB(*reader);
   const auto model_name = model->ModelName();
 
   std::cout << "| " << std::left << std::setw(32) << "model"
@@ -1037,8 +1045,7 @@ int RunQwen38FlashNextBenchmark(
     }
   }
 
-  const double size_gib =
-      static_cast<double>(reader->GetSize()) / (1024.0 * 1024.0 * 1024.0);
+  const double size_gib = ArtifactSizeGiB(*reader);
   const auto model_name = model->ModelName();
   std::cout << "| " << std::left << std::setw(32) << "model"
             << " | " << std::right << std::setw(10) << "size"
@@ -1468,8 +1475,7 @@ int RunBench(std::span<const char* const> args) {
   }
   const std::string model_name =
       config.model_name + " " + reader->GetQuantizationLabel();
-  const double model_size_gib =
-      static_cast<double>(reader->GetSize()) / (1024.0 * 1024.0 * 1024.0);
+  const double model_size_gib = ArtifactSizeGiB(*reader);
   std::uint64_t parameter_count = 0;
   for (const auto& tensor : reader->GetTensors()) {
     parameter_count += tensor.ElementCount();
@@ -1504,7 +1510,10 @@ int RunBench(std::span<const char* const> args) {
 
   std::ostringstream ss_size, ss_params;
   ss_size << std::fixed << std::setprecision(2) << model_size_gib << " GiB";
-  ss_params << std::fixed << std::setprecision(2) << model_params_b << " B";
+  if (parameter_count)
+    ss_params << std::fixed << std::setprecision(2) << model_params_b << " B";
+  else
+    ss_params << "n/a";
 
   const std::string_view backend_name = "ROCm (HIP)";
   const auto print_result = [&](std::string_view test_name,

@@ -785,8 +785,9 @@ void CheckPrefillChunks(const std::shared_ptr<qfn::Model>& model) {
           "prefill chunking changed logits: length=" + std::to_string(length) +
               " boundary=" + std::to_string(boundary) +
               " step=" + std::to_string(step));
+      const auto eligible = logits.first(model->config().GenerationVocabSize());
       const auto token = static_cast<std::int32_t>(
-          std::max_element(logits.begin(), logits.end()) - logits.begin());
+          std::ranges::max_element(eligible) - eligible.begin());
       Require(bulk->Evaluate(token, &error) && split->Evaluate(token, &error),
               error);
       history.push_back(token);
@@ -1257,10 +1258,10 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
     for (unsigned replay = 0; replay < 2; ++replay) {
       std::vector<qfn::Session::AdvanceRequest> advances;
       for (std::size_t i = 0; i < width; ++i) {
+        const auto eligible =
+            serial[i]->Logits().first(model->config().GenerationVocabSize());
         const auto token = static_cast<std::int32_t>(
-            std::max_element(serial[i]->Logits().begin(),
-                             serial[i]->Logits().end()) -
-            serial[i]->Logits().begin());
+            std::ranges::max_element(eligible) - eligible.begin());
         Require(serial[i]->Evaluate(token, &error), error);
         advances.push_back({batched[i].get(), token});
         serial_samplers[i].Accept(token);
@@ -1328,8 +1329,10 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
         // the final cycle, without consuming either request's real state.
         auto serial_next = serial_samplers[i];
         auto batch_next = batch_samplers[i];
-        Require(serial_next.Sample(serial[i]->Logits()) ==
-                        batch_next.Sample(batched[i]->Logits()) &&
+        Require(serial_next.Sample(serial[i]->Logits().first(
+                    model->config().GenerationVocabSize())) ==
+                        batch_next.Sample(batched[i]->Logits().first(
+                            model->config().GenerationVocabSize())) &&
                     serial_next.rng_state() == batch_next.rng_state(),
                 "batched next draw or deferred residual differs");
         if (serial_samplers[i].config().uses_random_sampling()) {
@@ -1455,8 +1458,10 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
         RequireExact(serial[i]->Logits(), batched[i]->Logits(),
                      "lookup changed batched target logits");
         auto left = samplers[i], right = twins[i];
-        Require(left.Sample(serial[i]->Logits()) ==
-                        right.Sample(batched[i]->Logits()) &&
+        Require(left.Sample(serial[i]->Logits().first(
+                    model->config().GenerationVocabSize())) ==
+                        right.Sample(batched[i]->Logits().first(
+                            model->config().GenerationVocabSize())) &&
                     left.rng_state() == right.rng_state(),
                 "lookup changed the deferred sampled correction");
       }
@@ -1868,7 +1873,7 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
                         R"("additionalProperties":false})"),
       true);
   json->vocabulary = std::make_shared<sampling::ConstraintVocabulary>(
-      model->tokenizer().GetVocabSize(), [&](std::uint32_t id) {
+      model->config().GenerationVocabSize(), [&](std::uint32_t id) {
         const auto& tokenizer = model->tokenizer();
         return sampling::ConstraintVocabulary::Piece{
             tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
@@ -2214,9 +2219,10 @@ void CheckExecutionModes(const std::shared_ptr<qfn::Model>& model,
   Require(ar_snapshot && mtp_snapshot &&
               ar_snapshot->SizeBytes() < mtp_snapshot->SizeBytes(),
           "AR snapshot includes predictor state");
+  const auto eligible =
+      ar->Logits().first(model->config().GenerationVocabSize());
   const auto anchor = static_cast<std::int32_t>(
-      std::max_element(ar->Logits().begin(), ar->Logits().end()) -
-      ar->Logits().begin());
+      std::ranges::max_element(eligible) - eligible.begin());
   const std::array<qfn::Session::AdvanceRequest, 2> mixed{
       {{ar.get(), anchor}, {mtp.get(), anchor}}};
   Require(qfn::Session::EvaluateBatch(mixed, &error), error);
@@ -2274,7 +2280,7 @@ void CheckServingEos(const std::shared_ptr<qfn::Model>& model) {
           R"({"type":"object","properties":{},"additionalProperties":false})"),
       true);
   constraint->vocabulary = std::make_shared<sampling::ConstraintVocabulary>(
-      model->VocabSize(), [&](std::uint32_t token) {
+      model->config().GenerationVocabSize(), [&](std::uint32_t token) {
         return sampling::ConstraintVocabulary::Piece{
             .text = model->IsStopToken(token) ? "" : "{}",
             .stop = model->IsStopToken(token),
@@ -2523,7 +2529,11 @@ void CheckLogprobs(const std::shared_ptr<qfn::Model>& model) {
       "Continue this list: red blue green red blue green red blue green");
   const std::vector<sampling::TokenId> history(prompt.begin(), prompt.end());
   for (const bool mtp : {false, true}) {
-    for (const float temperature : {0.F, 0.7F}) {
+    for (const auto [temperature, top_k] :
+         {std::pair{0.F, 20}, std::pair{0.7F, 20}, std::pair{0.7F, 65}}) {
+      // A top-k beyond the compact verification width exercises full-row MTP.
+      if (!mtp && top_k == 65)
+        continue;
       const auto mode = mtp ? gufo::core::SessionMode::kSpeculative
                             : gufo::core::SessionMode::kAutoregressive;
       auto observed = model->CreateSession(mode, 256, &error);
@@ -2536,7 +2546,7 @@ void CheckLogprobs(const std::shared_ptr<qfn::Model>& model) {
               error);
       sampling::SamplingConfig config;
       config.temperature = temperature;
-      config.top_k = 20;
+      config.top_k = top_k;
       config.seed = 73;
       sampling::SamplerState a(config, history);
       config.logprobs = 5;
@@ -2561,6 +2571,8 @@ void CheckLogprobs(const std::shared_ptr<qfn::Model>& model) {
           for (const float value : logits)
             sum += std::exp(double(value) - maximum);
           const auto check = [&](const sampling::TokenLogprob& entry) {
+            Require(entry.token < model->config().GenerationVocabSize(),
+                    "generated probabilities include a padded token");
             const double expected_lp =
                 (double(logits[entry.token]) - maximum) - std::log(sum);
             Require(std::abs(entry.logprob - expected_lp) < 1e-5,
@@ -2582,8 +2594,11 @@ void CheckLogprobs(const std::shared_ptr<qfn::Model>& model) {
               "observation changed speculative acceptance");
       if (mtp)
         Require(x.drafted > 0, "logprob fixture must execute drafts");
+      if (top_k == 65)
+        Require(x.accepted > 0, "full-row logprob fixture must accept drafts");
       std::cout << "logprobs mtp=" << mtp << " temperature=" << temperature
-                << " tokens=" << generated << " drafted=" << x.drafted << '\n';
+                << " top_k=" << top_k << " tokens=" << generated
+                << " drafted=" << x.drafted << '\n';
     }
   }
 }

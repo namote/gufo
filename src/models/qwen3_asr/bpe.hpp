@@ -1,14 +1,6 @@
 // Byte-level BPE tokenizer for this model's 151936-token Qwen2 vocabulary.
 //
-// Copied from src/models/qwen/tokenizer.{hpp,cpp} so that src/models/qwen3_asr
-// builds without depending on another model's sources. The encode and decode
-// algorithms are unchanged -- the generated token IDs are part of this model's
-// quality contract, so this copy must stay behaviourally identical rather than
-// being "improved" independently.
-//
-// The GGUF and binary-vocabulary constructors are omitted: this model loads a
-// safetensors checkpoint and only ever builds from an explicit vocabulary, and
-// dropping the GGUF path is what removes the last src/core dependency.
+// Encoding follows the Qwen2 NFC and pre-tokenization rules before byte BPE.
 
 #ifndef GUFO_MODELS_QWEN3_ASR_BPE_HPP_
 #define GUFO_MODELS_QWEN3_ASR_BPE_HPP_
@@ -98,6 +90,7 @@ private:
 
   BpeTokenizer() = default;
 
+  void EncodePlain(std::string_view input, std::vector<TokenId>& tokens) const;
   void InitializeByteTokens(bool eager_decoded_tokens = true);
   std::vector<TokenId> BpeMergeChunk(std::string_view chunk) const;
 

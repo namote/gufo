@@ -11,6 +11,7 @@
 #include "src/core/json.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/models/qwen/native_pack.hpp"
 
 namespace gufo::models::qwen38_flash_next {
 namespace {
@@ -235,6 +236,11 @@ std::shared_ptr<Exl3Storage> Open(const std::filesystem::path& path,
     Fail("EXL3 metadata sidecars are not supported; pass the pack directory");
   c.vocab_size = static_cast<std::uint32_t>(
       metadata.GetMetadataStringArray("tokenizer.ggml.tokens").size());
+  c.generation_vocab_size =
+      metadata.GetMetadataUint32(qwen::kGenerationVocabKey)
+          .value_or(c.vocab_size);
+  if (!c.generation_vocab_size || c.generation_vocab_size > c.vocab_size)
+    Fail("invalid native generation vocabulary");
   auto storage = std::make_shared<Exl3Storage>();
   storage->checkpoint =
       std::make_shared<ex::Checkpoint>(ex::Checkpoint::Open(path));

@@ -306,8 +306,10 @@ void CheckStorage(const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
                                  vocab * sizeof(float)) == 0;
     for (std::size_t i = 0; i < vocab; ++i)
       max_abs = std::max(max_abs, std::abs(scalar[i] - batch[i]));
-    Expect(Argmax(scalar) == Argmax(batch) &&
-               predictions[row] == static_cast<Token>(Argmax(scalar)),
+    const auto logical = kvarn.GetConfig().GenerationVocabSize();
+    const auto greedy =
+        static_cast<Token>(Argmax(std::span(scalar).first(logical)));
+    Expect(greedy == Argmax(batch.first(logical)) && predictions[row] == greedy,
            name + ": verification row " + std::to_string(row) +
                " predicts differently from decoding");
   }

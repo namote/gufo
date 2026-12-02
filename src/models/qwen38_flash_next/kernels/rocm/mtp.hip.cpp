@@ -153,15 +153,13 @@ __device__ PenaltyArgmaxCandidate PenaltyArgmaxBlock(
   return best;
 }
 
-__global__ void PenaltyArgmaxPartialKernel(const float* logits,
-                                           GreedyPenaltyRows penalties,
-                                           float repeat, float frequency,
-                                           float presence,
-                                           PenaltyArgmaxCandidate* partial,
-                                           std::uint32_t vocab) {
+__global__ void PenaltyArgmaxPartialKernel(
+    const float* logits, GreedyPenaltyRows penalties, float repeat,
+    float frequency, float presence, PenaltyArgmaxCandidate* partial,
+    std::uint32_t vocab, std::uint32_t row_stride) {
   __shared__ PenaltyArgmaxCandidate shared[kThreads / 32];
   const unsigned row = blockIdx.y;
-  const auto* src = logits + std::size_t(row) * vocab;
+  const auto* src = logits + std::size_t(row) * row_stride;
   PenaltyArgmaxCandidate best{-INFINITY, INT32_MAX};
   for (unsigned token = blockIdx.x * kThreads + threadIdx.x; token < vocab;
        token += kArgmaxParts * kThreads) {
@@ -279,7 +277,7 @@ template<bool First>
 __global__ void VerificationCandidateTileKernel(
     const float* logits, GreedyPenaltyRows penalties,
     const std::uint32_t* input, std::uint32_t* output, std::uint32_t size,
-    std::uint32_t vocab, std::uint32_t stride) {
+    std::uint32_t vocab, std::uint32_t stride, std::uint32_t row_stride) {
   using Sort = hipcub::BlockRadixSort<float, kThreads, 4, std::uint32_t>;
   __shared__ Sort::TempStorage scratch;
   __shared__ unsigned excluded[kMtpCandidateTile / 32];
@@ -325,7 +323,7 @@ __global__ void VerificationCandidateTileKernel(
         id = UINT32_MAX;
     }
     float value =
-        id < vocab ? logits[std::size_t(row) * vocab + id] : -INFINITY;
+        id < vocab ? logits[std::size_t(row) * row_stride + id] : -INFINITY;
     // Every pass ranks the same key: the logit plus its Han and logit-bias
     // offsets.
     if (penalties.han_tokens != nullptr && id < vocab &&
@@ -350,7 +348,8 @@ __global__ void VerificationCandidateTileKernel(
 
 __global__ void GatherVerificationCandidatesKernel(
     const float* logits, GreedyPenaltyRows penalties, const std::uint32_t* ids,
-    sampling::LogitCandidate* out, std::uint32_t vocab, std::uint32_t stride) {
+    sampling::LogitCandidate* out, std::uint32_t vocab, std::uint32_t stride,
+    std::uint32_t row_stride) {
   const auto row = blockIdx.x;
   const auto count =
       kMtpCandidates + penalties.offsets[row + 1] - penalties.offsets[row];
@@ -364,7 +363,8 @@ __global__ void GatherVerificationCandidatesKernel(
     destination[i] =
         id < vocab
             ? sampling::LogitCandidate{id,
-                                       logits[std::size_t(row) * vocab + id]}
+                                       logits[std::size_t(row) * row_stride +
+                                              id]}
             : sampling::LogitCandidate{UINT32_MAX, -INFINITY};
   }
 }
@@ -482,13 +482,16 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
                      float repeat, float frequency, float presence,
                      PenaltyArgmaxCandidate* partial, ArgmaxCandidate* out,
                      std::uint32_t rows, std::uint32_t vocab,
-                     hipStream_t stream) {
-  if (rows == 0 || rows > 7 || vocab == 0)
+                     hipStream_t stream, std::uint32_t row_stride) {
+  if (!row_stride)
+    row_stride = vocab;
+  if (row_stride < vocab || rows == 0 || rows > 7 || vocab == 0)
     throw std::invalid_argument("invalid penalty argmax shape");
   PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
-      logits, penalties, repeat, frequency, presence, partial, vocab);
+      logits, penalties, repeat, frequency, presence, partial, vocab,
+      row_stride);
   PenaltyArgmaxFinishKernel<<<rows, kThreads, 0, stream>>>(logits, partial, out,
-                                                           vocab);
+                                                           row_stride);
 }
 
 __global__ void MaskDraftLogitsKernel(float* logits, const std::int32_t* table,
@@ -593,28 +596,33 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab) {
 void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
                             std::uint32_t* ids, std::uint32_t* scratch_ids,
                             sampling::LogitCandidate* out, std::uint32_t rows,
-                            std::uint32_t vocab, hipStream_t stream) {
-  if (!logits || !ids || !scratch_ids || !out || !vocab || !rows || rows > 7)
+                            std::uint32_t vocab, hipStream_t stream,
+                            std::uint32_t row_stride) {
+  if (!row_stride)
+    row_stride = vocab;
+  if (row_stride < vocab || !logits || !ids || !scratch_ids || !out || !vocab ||
+      !rows || rows > 7)
     throw std::invalid_argument("invalid verification candidate shape");
   const auto stride = MtpCandidateWorkspaceSize(vocab);
   const auto tiles = [](std::uint32_t n) { return 1U + (n - 1U) / 1024; };
   auto size = vocab;
   auto blocks = tiles(size);
   VerificationCandidateTileKernel<true>
-      <<<dim3(blocks, rows), kThreads, 0, stream>>>(logits, penalties, nullptr,
-                                                    ids, size, vocab, stride);
+      <<<dim3(blocks, rows), kThreads, 0, stream>>>(
+          logits, penalties, nullptr, ids, size, vocab, stride, row_stride);
   auto* source = ids;
   auto* destination = scratch_ids;
   while (blocks > 1) {
     size = blocks * kMtpCandidates;
     blocks = tiles(size);
     VerificationCandidateTileKernel<false>
-        <<<dim3(blocks, rows), kThreads, 0, stream>>>(
-            logits, penalties, source, destination, size, vocab, stride);
+        <<<dim3(blocks, rows), kThreads, 0, stream>>>(logits, penalties, source,
+                                                      destination, size, vocab,
+                                                      stride, row_stride);
     std::swap(source, destination);
   }
   GatherVerificationCandidatesKernel<<<rows, kThreads, 0, stream>>>(
-      logits, penalties, source, out, vocab, stride);
+      logits, penalties, source, out, vocab, stride, row_stride);
 }
 
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,

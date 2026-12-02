@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
           n = std::min<int>(depth,
                             static_cast<int>(engine->VerifyRows(*sp)) - 1);
           if (n > 0)
-            engine->Propose(*sp, anchor, n, d, conf);
+            n = engine->Propose(*sp, anchor, n, d, conf);
         }
         const auto c1 = SC::now();
         std::vector<std::int32_t> rows{anchor};

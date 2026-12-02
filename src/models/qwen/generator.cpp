@@ -80,7 +80,9 @@ std::vector<tokenization::TokenId> QwenGenerator::Generate(
   sampling::SamplerState sampler(options.sampling, prompt_tokens);
 
   // 2. Decode first generated token
-  auto next_token = sampler.Sample(arena_.logits);
+  const auto logits =
+      std::span(arena_.logits).first(weights_.config.GenerationVocabSize());
+  auto next_token = sampler.Sample(logits);
   std::size_t cur_pos = prompt_tokens.size();
 
   // 3. Auto-regressive decode loop
@@ -103,7 +105,7 @@ std::vector<tokenization::TokenId> QwenGenerator::Generate(
 
     ForwardModel(next_token, static_cast<std::uint32_t>(cur_pos), weights_,
                  kv_cache_, ssm_cache_, arena_, arena_.logits);
-    next_token = sampler.Sample(arena_.logits);
+    next_token = sampler.Sample(logits);
     ++cur_pos;
   }
 

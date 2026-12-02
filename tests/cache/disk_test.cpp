@@ -423,6 +423,41 @@ void Cleanup() {
                         "other/old.kvc", "link.kvc"})
     assert(fs::exists(d.path / p));
 }
+void OrphanNamespaces(bool full_ledger) {
+  Directory d;
+  {
+    DiskStore layout(ledger, d.path, UINT64_MAX);
+  }
+  const auto m = Manifest();
+  Payloads(d.path, m);
+  Put(d.path, m);
+  const auto root = d.path / "v2";
+  // Names are scoped to their directories. A valid chunk and a valid private
+  // payload each have an unreferenced namesake in the opposite namespace.
+  const auto private_orphan = root / "private" / DiskFileName(Id(1));
+  const auto chunk_orphan = root / "chunks" / DiskFileName(Id(2));
+  const auto temporary = root / "tmp" / DiskFileName(Id(7));
+  for (const auto& path : {private_orphan, chunk_orphan, temporary})
+    Write(path, std::array<std::uint8_t, 1>{42});
+  constexpr std::size_t limit = 1 << 20;
+  ResourceLedger local{{limit, limit, 0, 0}};
+  DiskStore store(local, d.path, UINT64_MAX);
+  const auto used = local.Snapshot().ram_bytes;
+  if (full_ledger)
+    local.ConstrainLimits({used, used, 0, 0});
+  const auto before = store.Stats().managed_bytes;
+  store.ReclaimOrphans();
+  store.WaitForReclamation();
+  assert(local.Snapshot().ram_bytes == used);
+  assert(store.Stats().managed_bytes + 3 == before);
+  assert(store.Entries().size() == 1);
+  for (const auto& path : {private_orphan, chunk_orphan, temporary})
+    assert(!fs::exists(path));
+  assert(fs::exists(root / "chunks" / DiskFileName(Id(1))));
+  assert(fs::exists(root / "private" / DiskFileName(Id(2))));
+  assert(fs::exists(root / "private" / DiskFileName(Id(3))));
+  assert(fs::exists(root / "manifests" / DiskFileName(Id(7))));
+}
 void InterruptedCleanup() {
   Directory d;
   const std::array<std::uint8_t, 4> legacy{'G', 'U', 'F', 'O'};
@@ -859,6 +894,8 @@ int main() {
   Index();
   Conflicts();
   Cleanup();
+  OrphanNamespaces(false);
+  OrphanNamespaces(true);
   BudgetAndDirectories();
   CapacityBeforePayloadReads();
   VerifiedDependencies();

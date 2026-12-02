@@ -250,6 +250,8 @@ std::shared_ptr<const QwenMtpGpuModel> QwenMtpGpuModel::Create(
     }
     return nullptr;
   }
+  weights->config.generation_vocab_size =
+      target_weights.config.generation_vocab_size;
   weights->token_embedding = target_weights.token_embd;
   weights->output = target_weights.output;
   const double pack_seconds =

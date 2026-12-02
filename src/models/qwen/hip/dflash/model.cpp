@@ -358,6 +358,7 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
 
     // Unconditionally bind GPU device pointers from the target model for tied
     // weights
+    weights.config.generation_vocab_size = target_config.generation_vocab_size;
     weights.token_embedding = target_model->GetWeights().token_embd;
     weights.output = target_model->GetWeights().output;
     weights.output_rotation = target_model->GetWeights().head_in_rotation;

@@ -1,5 +1,31 @@
 # Qwen3.8 Flash-Next quality
 
+## Native c03 output domain and stream continuity, December 3, 2026
+
+Native EXL3 generation is limited to the tokenizer's 248,077 IDs. The
+248,320-row head remains intact for teacher-forced scoring, raw logprob
+normalization, verifier row addressing and cache persistence. On c03/K8V8,
+the 384 decode records (three corpus-a01 windows, 2048-token prefix, top-256
+plus tail) reproduced the prior K8V8 binary artifact byte for byte, SHA-256
+`274a76a1693046e889500435e8404592c331b2aff591233aba2be5cbf94d4339`.
+The same BF16 comparison gives KL 0.054901. This validates the retained sample.
+
+With the calibrated Q8 HC pack and six MTP drafts, the baseline and selected
+server produced identical text hashes and finish reasons in all five HTTP
+probes. Streaming 128 tokens alone took 3.667 vs 3.661 s. With seven
+simultaneous 121-token teacher-scoring requests, the largest content-event
+gap fell from 2.108 to 0.361 s while total stream time was 5.460 vs 5.453 s.
+The scheduler shared time between scoring and generation. Content-event gap
+p95 rose from 0.049 to 0.264 s. The seven score responses previously arrived
+together at 2.10–2.11 s and now completed progressively from 0.36 to 3.99 s.
+With top-k 65 and logprobs enabled the times were 3.165 vs 3.166 s.
+
+The greedy raw prefix asking for the literal Qwen terminator after a backtick
+still chose `<|im_end|>`. Pi 1.5.0's `literal-protocol` case completed in
+9.0 s, including successful file write, read and shell execution. Its actual
+tool results and session are retained in
+`build/b1/audit-1203/ab/pi/00-literal-protocol/`.
+
 ## Flash-Next KVarN cache precision, December 2, 2026
 
 The c03 EXL3 weights and calibrated Q8 HC were fixed on gfx1151. Each cache

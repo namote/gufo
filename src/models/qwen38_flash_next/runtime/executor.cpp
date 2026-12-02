@@ -1321,7 +1321,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     }
     std::construct_at(e->mtp_candidates_host_);
     e->mtp_candidates_host_->size =
-        std::min<std::size_t>(c.vocab_size, kMtpCandidates);
+        std::min<std::size_t>(c.GenerationVocabSize(), kMtpCandidates);
     const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(

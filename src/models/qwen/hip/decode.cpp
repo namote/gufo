@@ -141,7 +141,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
                            hipMemcpyDeviceToHost, arena_.stream));
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
 
-  const auto result = CheckedSampleToken(next_token_id, config.vocab_size);
+  const auto result =
+      CheckedSampleToken(next_token_id, config.GenerationVocabSize());
   write.Commit(pos + 1, true);
   return result;
 }

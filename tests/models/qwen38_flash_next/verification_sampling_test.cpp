@@ -89,11 +89,13 @@ void Compare(std::span<const float> full, std::span<const float> compact,
   }
 }
 
-void Run(unsigned vocab, unsigned rows, unsigned mode, bool bench) {
+void Run(unsigned vocab, unsigned rows, unsigned mode, bool bench,
+         unsigned padding = 0) {
+  const auto logit_stride = vocab + padding;
   constexpr auto keep = q::kMtpCandidates;
   const auto stride = q::rocm::MtpCandidateWorkspaceSize(vocab);
   const float inf = std::numeric_limits<float>::infinity();
-  std::vector<float> logits(std::size_t(rows) * vocab);
+  std::vector<float> logits(std::size_t(rows) * logit_stride, 1.0e30F);
   std::vector<sampling::TokenPenalty> penalties;
   std::vector<sampling::SamplerState> states;
   q::rocm::GreedyPenaltyRows batch{};
@@ -124,7 +126,8 @@ void Run(unsigned vocab, unsigned rows, unsigned mode, bool bench) {
     const auto counts = state.penalties();
     penalties.insert(penalties.end(), counts.begin(), counts.end());
     batch.offsets[row + 1] = penalties.size();
-    auto values = std::span(logits).subspan(std::size_t(row) * vocab, vocab);
+    auto values =
+        std::span(logits).subspan(std::size_t(row) * logit_stride, vocab);
     for (unsigned i = 0; i < vocab; ++i)
       values[i] = float(int((i * 7919U + row * 71U) % 65521U) - 32768) / 4096;
     if (mode == 3)
@@ -157,7 +160,7 @@ void Run(unsigned vocab, unsigned rows, unsigned mode, bool bench) {
   const auto select = [&] {
     q::rocm::VerificationCandidates(gpu_logits.get(), batch, ids.get(),
                                     scratch.get(), gpu_output.get(), rows,
-                                    vocab, nullptr);
+                                    vocab, nullptr, logit_stride);
     Check(hipMemcpy(output.data(), gpu_output.get(), count * sizeof(output[0]),
                     hipMemcpyDeviceToHost));
   };
@@ -165,9 +168,9 @@ void Run(unsigned vocab, unsigned rows, unsigned mode, bool bench) {
   std::vector<float> compact(logits.size(), -inf);
   for (unsigned row = 0; row < rows; ++row) {
     const auto full =
-        std::span(logits).subspan(std::size_t(row) * vocab, vocab);
+        std::span(logits).subspan(std::size_t(row) * logit_stride, vocab);
     auto reconstructed =
-        std::span(compact).subspan(std::size_t(row) * vocab, vocab);
+        std::span(compact).subspan(std::size_t(row) * logit_stride, vocab);
     const auto result = std::span(output).subspan(
         row * keep + batch.offsets[row],
         keep + batch.offsets[row + 1] - batch.offsets[row]);
@@ -222,7 +225,7 @@ void Run(unsigned vocab, unsigned rows, unsigned mode, bool bench) {
                             keep + batch.offsets[row + 1] - batch.offsets[row]))
                   : states[row].Distribution(
                         std::span(downloaded)
-                            .subspan(std::size_t(row) * vocab, vocab));
+                            .subspan(std::size_t(row) * logit_stride, vocab));
           sink += distribution.entries()[0].value;
         }
         if (repeat >= 2)
@@ -248,6 +251,7 @@ int main(int argc, char** argv) {
       for (unsigned rows : {1, 3, 7})
         Run(248320, rows, 1, true);
     } else {
+      Run(1025, 3, 1, false, 7);
       for (unsigned vocab : {67, 1023, 1025, 248320})
         for (unsigned rows = 1; rows <= 7; ++rows)
           for (unsigned mode = 0; mode < 7; ++mode)

@@ -234,11 +234,12 @@ void LaunchGPUArgmax(const float* logits, std::uint32_t* out_token,
 /// state.
 hipError_t PrepareBatchedGPUArgmax();
 
-/// Computes one argmax per row of a [batch_size, vocab_size] logits matrix.
+/// Reduce the valid prefix of each logit row. A zero stride means vocab_size.
 void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
                             std::size_t batch_size, std::size_t vocab_size,
                             std::span<float> scratch,
-                            hipStream_t stream = nullptr);
+                            hipStream_t stream = nullptr,
+                            std::size_t row_stride = 0);
 
 /// Batched Embedding lookup for B tokens
 void LaunchBatchedEmbeddingLookup(const void* table, core::GgmlType type,

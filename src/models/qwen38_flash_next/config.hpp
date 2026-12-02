@@ -24,6 +24,8 @@ struct Config {
   std::uint32_t num_layers_all{0};  ///< block_count, includes the MTP block.
   std::uint32_t hidden_size{0};     ///< n_embd, 2560.
   std::uint32_t vocab_size{0};      ///< 248320.
+  std::uint32_t
+      generation_vocab_size{};  ///< Native tokenizer IDs before head padding.
   std::uint32_t context_length{0};  ///< 262144.
   float rms_eps{1e-6F};
 
@@ -79,6 +81,9 @@ struct Config {
   // Speculative MTP block (`nextn`), present in the draft sidecar only.
   std::uint32_t nextn_layers{0};
 
+  [[nodiscard]] std::uint32_t GenerationVocabSize() const noexcept {
+    return generation_vocab_size ? generation_vocab_size : vocab_size;
+  }
   [[nodiscard]] std::uint32_t HcDim() const noexcept {
     return hc_count * hidden_size;
   }

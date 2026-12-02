@@ -34,7 +34,8 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
   const auto& output = model_->output();
   const std::size_t row_bytes = model_->output_row_bytes();
   for (std::size_t i = 0; i < ids.size(); ++i) {
-    if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= output.rows) {
+    if (ids[i] < 0 ||
+        static_cast<std::uint32_t>(ids[i]) >= config().GenerationVocabSize()) {
       AssignError(error_msg, "draft table token out of range");
       return false;
     }
@@ -207,11 +208,11 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                        bool candidates, const Session* draft,
                        std::string* error_msg, bool sketch) const {
   const std::uint32_t prefix = model_->draft_output().rows;
-  const std::uint32_t rows =
-      draft != nullptr ? prefix + kMtpDraftExtraRows : model_->output().rows;
+  const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
+                                              : config().GenerationVocabSize();
   if (diagnostics_active_ && draft == nullptr &&
       model_->output().exl3 != nullptr)
-    cycle_diagnostics_.head_segments += (rows + 127) / 128;
+    cycle_diagnostics_.head_segments += (model_->output().rows + 127) / 128;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr
             // The 4-bit prefix copy: every Q8_0-head draft, an EXL3 head's
@@ -365,18 +366,18 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                               hipMemcpyHostToDevice, stream_),
                "verification penalty upload", error_msg))
       return false;
-    const auto& config = sampler.config();
+    const auto& penalties_config = sampler.config();
     PenalizedArgmax(
-        VerificationLogits(), batch, config.repeat_penalty,
-        config.frequency_penalty, config.presence_penalty,
+        VerificationLogits(), batch, penalties_config.repeat_penalty,
+        penalties_config.frequency_penalty, penalties_config.presence_penalty,
         reinterpret_cast<PenaltyArgmaxCandidate*>(s_.mtp_scratch_ids),
-        s_.mtp_argmax, rows, vocab, stream_);
+        s_.mtp_argmax, rows, config().GenerationVocabSize(), stream_, vocab);
   } else {
     gufo::hip::LaunchBatchedGPUArgmax(
-        VerificationLogits(), s_.mtp_ids, rows, vocab,
+        VerificationLogits(), s_.mtp_ids, rows, config().GenerationVocabSize(),
         {reinterpret_cast<float*>(s_.mtp_scratch_ids),
          MtpCandidateWorkspaceSize(vocab)},
-        stream_);
+        stream_, vocab);
     GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids, s_.mtp_argmax,
                            static_cast<std::uint32_t>(rows), vocab, stream_);
   }
@@ -475,7 +476,8 @@ bool Executor::SampledMtpCandidates(
     return false;
   VerificationCandidates(VerificationLogits(), batch, verification_ids_,
                          verification_scratch_ids_, verification_candidates_,
-                         rows, config().vocab_size, stream_);
+                         rows, config().GenerationVocabSize(), stream_,
+                         config().vocab_size);
   const auto count = rows * kMtpCandidates + penalties.size();
   const bool copied = Check(
       hipMemcpyAsync(verification_candidates_host_, verification_candidates_,

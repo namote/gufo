@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "src/core/hip/snapshot_copy.hpp"
+#include "src/models/qwen/continuation_frontier.hpp"
 
 namespace gufo::models::qwen {
 namespace {
@@ -76,13 +77,6 @@ struct DraftMetadata {
   speculative::PromptLookup<tokenization::TokenId>::State lookup;
 };
 static_assert(sizeof(DraftMetadata) <= kContinuationMetadataBytes);
-struct FrontierMetadata {
-  std::uint32_t version{1}, has_token{}, token{}, published{}, logits{},
-      pending{};
-  std::array<std::uint32_t, 2> reserved{};
-  std::array<std::uint32_t, kContinuationPendingTokens> tokens{};
-};
-static_assert(sizeof(FrontierMetadata) <= kContinuationFrontierMetadataBytes);
 // Leads the KVarN tail state: the slot's tail at the checkpoint, flushed to
 // its base (KvarnTailBase) and written to its position.
 struct KvarnTailHeader {
@@ -1242,24 +1236,14 @@ bool ContinuationAdapter::Validate(
   if (metadata.version != 1 ||
       metadata.position != state.expected.front().valid_rows ||
       metadata.logits_valid > 1 || metadata.has_next > 1 ||
-      (metadata.has_next && metadata.next >= c.vocab_size) ||
       (metadata.image_bytes != 0 && metadata.image_bytes != 32))
     return refuse();
   try {
     FrontierMetadata frontier_metadata{};
     std::memcpy(&frontier_metadata, state.frontier_bytes.data(),
                 sizeof(frontier_metadata));
-    if (frontier_metadata.version != 1 || frontier_metadata.has_token > 1 ||
-        frontier_metadata.published > 1 ||
-        frontier_metadata.pending > kContinuationPendingTokens ||
-        (frontier_metadata.logits &&
-         frontier_metadata.logits != c.vocab_size) ||
-        (frontier_metadata.has_token &&
-         frontier_metadata.token >= c.vocab_size))
+    if (!frontier_metadata.Valid(metadata, c))
       return refuse();
-    for (std::size_t i = 0; i < frontier_metadata.pending; ++i)
-      if (frontier_metadata.tokens[i] >= c.vocab_size)
-        return refuse();
     state.frontier.token =
         frontier_metadata.has_token
             ? std::optional<tokenization::TokenId>{frontier_metadata.token}

@@ -202,12 +202,16 @@ constexpr std::size_t kSkipBlock = 64;
 
 }  // namespace
 
-std::optional<TokenLogprobs> CollectLogprobs(
-    std::span<const float> logits, TokenId selected,
-    std::optional<std::uint32_t> count) {
+std::optional<TokenLogprobs> CollectLogprobs(std::span<const float> logits,
+                                             TokenId selected,
+                                             std::optional<std::uint32_t> count,
+                                             std::size_t candidate_count) {
   if (!count)
     return std::nullopt;
-  if (*count > 20 || selected >= logits.size())
+  if (candidate_count == 0)
+    candidate_count = logits.size();
+  if (*count > 20 || candidate_count > logits.size() ||
+      selected >= candidate_count)
     throw std::invalid_argument("invalid logprob selection");
   double maximum = -std::numeric_limits<double>::infinity();
   for (const float value : logits) {
@@ -227,7 +231,7 @@ std::optional<TokenLogprobs> CollectLogprobs(
   };
   TokenLogprobs result{.selected = entry(selected)};
   if (*count) {
-    std::vector<TokenId> ids(logits.size());
+    std::vector<TokenId> ids(candidate_count);
     for (std::size_t i = 0; i < ids.size(); ++i)
       ids[i] = static_cast<TokenId>(i);
     const auto size = std::min<std::size_t>(*count, ids.size());
