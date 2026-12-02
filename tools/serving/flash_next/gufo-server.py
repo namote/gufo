@@ -23,8 +23,8 @@ STATE = ROOT / 'server-state.json'
 IMAGE = 'ai-tools/gufo-eval:native-exl3-vision-rocm101'
 IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468'
 MODEL = '/home/m2on/projects/models/llm/flash-next-exl3-gufo-c03'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261201a'
-GUFO_SHA256 = '19e6f0e5fa4893411ac1e7dd9ff382a8bc9c6ae02bcae8a4a6dabc5ce6180fd4'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261202-k8v8'
+GUFO_SHA256 = '8f08599c614ebb98c9192bbfbfc96038cb0324177fa52844e47a04b7d4e69de6'
 HC_MODE = 'q8-calibrated'
 # Abliteration profiles shipped in RUNTIME/abliteration (docs/SERVER.md, Dynamic
 # abliteration). fnx: refusal, writer, layer-36 direction, attention 2, mlp 0.5;
@@ -48,7 +48,7 @@ ENABLE_YARN = CONTEXT > 262144
 RAM_CACHE_BYTES = 0  # RAM checkpoint tier removed (c597eed1); kept for the state record
 SESSIONS = 8
 DRAFT_TOKENS = 6
-KV_CACHE_TYPE = 'kvarn-k4v4'
+KV_CACHE_TYPE = 'kvarn-k8v8'
 KV_POOL_BYTES = 25 * 2**30
 DISK_CACHE_BYTES = 100 * 2**30
 CACHE_ROOT = ROOT / 'cache-c03'
