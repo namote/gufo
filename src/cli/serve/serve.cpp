@@ -627,6 +627,7 @@ void PrintServeHelp(std::string_view program_name,
     bool enable_yarn = false;
     std::string abliteration_profiles;
     std::string logit_bias_profiles;
+    std::string han_scale_extra_token;
     std::optional<KvCacheType> kv_cache_type;
     std::optional<hip::QwenRecurrentStateStorage> recurrent_state;
     std::optional<models::qwen38_flash_next::HcMode> hc_mode;
@@ -674,6 +675,10 @@ void PrintServeHelp(std::string_view program_name,
     RegisterSamplingOptions(parser, &sampling_config, "Sampling Defaults", true,
                             true);
     RegisterHanScaleOption(parser, &sampling_config, "Sampling Defaults");
+    parser.AddOption("", "--han-scale-extra-token", "TEXT",
+                     "Include an exact token piece and its space-prefixed form "
+                     "in the Han scale",
+                     "Sampling Defaults", &han_scale_extra_token);
     RegisterTypicalAcceptanceOption(parser, &sampling_config,
                                     "Sampling Defaults");
     RegisterLoopGuardOption(parser, &sampling_config, "Sampling Defaults");
@@ -1290,6 +1295,7 @@ int RunServe(std::span<const char* const> args) {
     bool enable_yarn = false;
     std::string abliteration_profiles;
     std::string logit_bias_profiles;
+    std::string han_scale_extra_token;
     std::optional<KvCacheType> kv_cache_type;
     std::optional<hip::QwenRecurrentStateStorage> recurrent_state;
     std::optional<models::qwen38_flash_next::HcMode> hc_mode;
@@ -1347,6 +1353,10 @@ int RunServe(std::span<const char* const> args) {
     RegisterSamplingOptions(llm_parser, &sampling_config, "Sampling Defaults",
                             true, true);
     RegisterHanScaleOption(llm_parser, &sampling_config, "Sampling Defaults");
+    llm_parser.AddOption("", "--han-scale-extra-token", "TEXT",
+                         "Include an exact token piece and its space-prefixed "
+                         "form in the Han scale",
+                         "Sampling Defaults", &han_scale_extra_token);
     RegisterTypicalAcceptanceOption(llm_parser, &sampling_config,
                                     "Sampling Defaults");
     RegisterLoopGuardOption(llm_parser, &sampling_config, "Sampling Defaults");
@@ -1599,7 +1609,7 @@ int RunServe(std::span<const char* const> args) {
     }
     std::string err;
     ModelLoadLog load_log("text", model);
-    backend = std::make_shared<server::InferenceBackend>();
+    backend = std::make_shared<server::InferenceBackend>(han_scale_extra_token);
     backend->set_profile_updates(allow_profile_updates);
     // The disk snapshot tier is walked during load, which can take minutes.
     // Answer 503 `Loading model` on the port meanwhile, as llama-server does,

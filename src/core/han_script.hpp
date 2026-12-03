@@ -84,12 +84,18 @@ namespace gufo::sampling {
 /// Builds the Han set of a vocabulary from each token's decoded bytes.
 template<typename DecodeToken>
 [[nodiscard]] std::shared_ptr<const TokenSet> BuildHanTokens(
-    std::size_t vocabulary_size, DecodeToken&& decode) {
+    std::size_t vocabulary_size, DecodeToken&& decode,
+    std::string_view extra_token = {}) {
   auto set = std::make_shared<TokenSet>();
   set->words.assign((vocabulary_size + 31) / 32, 0);
   for (std::size_t token = 0; token < vocabulary_size; ++token) {
     const std::string text = decode(static_cast<TokenId>(token));
-    if (IsHanToken(text)) {
+    const std::string_view piece(text);
+    const bool extra =
+        !extra_token.empty() &&
+        (piece == extra_token ||
+         (piece.starts_with(' ') && piece.substr(1) == extra_token));
+    if (IsHanToken(text) || extra) {
       set->words[token / 32] |= std::uint32_t{1} << (token % 32);
       ++set->count;
     }

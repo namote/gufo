@@ -76,7 +76,7 @@ public:
   using TextGenerationBackend::complete;
   using TextGenerationBackend::start_chat;
 
-  InferenceBackend();
+  explicit InferenceBackend(std::string han_scale_extra_token = {});
   ~InferenceBackend() override;
 
   InferenceBackend(const InferenceBackend&) = delete;

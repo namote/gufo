@@ -1721,7 +1721,9 @@ Qwen 27B DFlash drafts are ranked with the same offset.
 Returned logprobs stay the raw model log probabilities, as with penalties.
 Qwen 27B and Qwen3.8-Flash-Next apply it; other models ignore it, and the
 option logs a warning there. The loader logs `event=han_tokens_prepared` with
-the vocabulary's Han token count.
+the size of the scaled token set. The server option `--han-scale-extra-token TEXT`
+adds tokens decoding to exactly TEXT or a single ASCII space followed by TEXT
+to this set. These tokens follow the same scale and scope as the ideographs.
 
 `--han-scale-scope SCOPE` and the request field `han_scale_scope` (a Gufo
 extension; `null` inherits) choose where the scale applies: `all` (the

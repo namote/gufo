@@ -442,13 +442,15 @@ std::shared_ptr<const models::qwen::AbliterationSettings> AbliterationSelected(
 // The Han tokens (--han-scale) of a runner whose samplers apply them, built
 // once from the vocabulary while the model loads.
 std::shared_ptr<const sampling::TokenSet> PrepareHanTokens(
-    const TextModelRunner& runner) {
+    const TextModelRunner& runner, std::string_view extra_token) {
   const auto started = Clock::now();
-  auto set = sampling::BuildHanTokens(runner.VocabularySize(),
-                                      [&](sampling::TokenId token) {
-                                        const TextRunnerToken id = token;
-                                        return runner.Decode(std::span(&id, 1));
-                                      });
+  auto set = sampling::BuildHanTokens(
+      runner.VocabularySize(),
+      [&](sampling::TokenId token) {
+        const TextRunnerToken id = token;
+        return runner.Decode(std::span(&id, 1));
+      },
+      extra_token);
   using Milliseconds = std::chrono::duration<double, std::milli>;
   Logger::Info(
       "loader",
@@ -3747,6 +3749,7 @@ std::shared_ptr<TextModelRunner> CreateQwenFlashNextTextRunner(
 #endif
 
 struct InferenceBackend::Impl {
+  std::string han_scale_extra_token;
   /// `--allow-profile-updates` (set_profile_updates).
   bool profile_updates{false};
   /// Serializes runtime profile updates.
@@ -3931,7 +3934,10 @@ struct InferenceBackend::Impl {
 #endif
 };
 
-InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {}
+InferenceBackend::InferenceBackend(std::string han_scale_extra_token)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->han_scale_extra_token = std::move(han_scale_extra_token);
+}
 
 InferenceBackend::~InferenceBackend() = default;
 
@@ -4487,7 +4493,8 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
         speculative_options, disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint, session_count,
         cache_config.kv_pool_bytes, execution_policy);
-    new_state->han_tokens = PrepareHanTokens(*runner);
+    new_state->han_tokens =
+        PrepareHanTokens(*runner, impl_->han_scale_extra_token);
     new_state->logit_bias = std::make_shared<const sampling::LogitBiasCatalog>(
         runner->VocabularySize(), std::vector<sampling::LogitBiasProfile>{});
     new_state->model_id = runner->Descriptor().model_id;
@@ -4678,7 +4685,8 @@ bool InferenceBackend::load(
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint,
         cache_config.kv_pool_bytes);
-    new_state->han_tokens = PrepareHanTokens(*runner);
+    new_state->han_tokens =
+        PrepareHanTokens(*runner, impl_->han_scale_extra_token);
     new_state->logit_bias = std::make_shared<const sampling::LogitBiasCatalog>(
         runner->VocabularySize(), std::vector<sampling::LogitBiasProfile>{});
     new_state->model_id = runner->Descriptor().model_id;

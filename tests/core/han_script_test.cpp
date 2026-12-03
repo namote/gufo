@@ -117,6 +117,18 @@ std::shared_ptr<const TokenSet> Set(std::size_t size,
 }
 
 void TestBuild() {
+  const std::vector<std::string> pieces{"ش",  " ش", "س", "شمس",
+                                        "면", "中", "",  " "};
+  const auto decode = [&](TokenId id) { return pieces[id]; };
+  const auto plain = BuildHanTokens(pieces.size(), decode);
+  Expect(plain->count == 1 && plain->Contains(5), "default Han set");
+  const auto extra = BuildHanTokens(pieces.size(), decode, "ش");
+  Expect(extra->count == 3 && extra->Contains(0) && extra->Contains(1) &&
+             extra->Contains(5),
+         "extra token with and without a leading space");
+  const auto prefixed = BuildHanTokens(pieces.size(), decode, " ش");
+  Expect(prefixed->count == 2 && prefixed->Contains(1) && prefixed->Contains(5),
+         "exact extra token may start with whitespace");
   const auto set = Set(70, {0, 31, 32, 69});
   Expect(set->count == 4 && set->words.size() == 3, "set size");
   for (TokenId token = 0; token < 72; ++token)
