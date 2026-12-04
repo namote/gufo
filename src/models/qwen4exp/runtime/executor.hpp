@@ -38,6 +38,7 @@
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
+#include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/runtime/blaslt.hpp"
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 
@@ -837,6 +838,11 @@ public:
   [[nodiscard]] const Config& config() const noexcept {
     return model_->config();
   }
+  /// The config-level kernel routes, decided once by Create
+  /// (route::RoutePolicyFor). Shape-level predicates stay calls.
+  [[nodiscard]] const route::RoutePolicy& routes() const noexcept {
+    return routes_;
+  }
   [[nodiscard]] std::uint32_t max_batch() const noexcept {
     return options_.max_batch;
   }
@@ -1417,6 +1423,7 @@ private:
   bool CalibrateDecodeOverlap(std::string* error_msg);
 
   const DeviceModel* model_{nullptr};
+  route::RoutePolicy routes_;
   NgramTable* ngram_{nullptr};
   Options options_;
   [[nodiscard]] std::shared_ptr<SnapshotAllocator> GetSnapshotAllocator() const;

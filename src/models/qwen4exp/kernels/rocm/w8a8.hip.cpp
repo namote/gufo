@@ -735,7 +735,7 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
   }
   // Qwen's wave64 matrix kernel with four row groups improves the model's
   // large output projections while preserving every K32 accumulator update.
-  if (batch >= 1024 && m == 2560 && k == 6144) {
+  if (route::W8A8Wave64OutProjection(batch, m, k)) {
     W8A8GemmWave64(w, x_tiled, out, batch, m, k, stream);
     return true;
   }

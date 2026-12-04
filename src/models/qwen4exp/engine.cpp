@@ -1334,10 +1334,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     // than the model's independently configured native context length.
     if ((checkpoint || consume) && boundary > tokens_.size() &&
         boundary < tokens_.size() + n &&
-        tokens_.size() + n >
-            rocm::WmmaCausalAttentionContextLimit(
-                model_->config().num_heads, model_->config().num_kv_heads,
-                model_->config().head_dim, model_->config().compress_ratio)) {
+        tokens_.size() + n > model_->executor_->routes().wmma_context_limit) {
       n = boundary - tokens_.size();
     }
     const auto chunk = tokens.subspan(off, n);

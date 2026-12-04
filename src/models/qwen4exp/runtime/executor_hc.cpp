@@ -19,8 +19,7 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // One counter block per executor, used in stream order on stream_.
   return hc_fused_state_ != nullptr && stream_ != side_stream_ &&
          model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
-         n_tokens >= 1 && n_tokens <= kVecBatch &&
-         route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank) &&
+         n_tokens >= 1 && n_tokens <= kVecBatch && routes_.fused_hc_mixer &&
          UnpaddedQ8(c.HcDim()) && UnpaddedQ8(c.hidden_size) &&
          m.down.exl3 == nullptr && m.down.type == GgmlType::kQ8_0 &&
          m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
@@ -370,8 +369,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   const bool extras =
       n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
-      xn_half_ && n_tokens >= 96 && extras &&
-      route::HcFusedProjection(c.hc_count, c.hidden_size, c.hc_low_rank) &&
+      xn_half_ && n_tokens >= 96 && extras && routes_.hc_fused_projection &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   // EXL3 decode/verify reads the Q8_0 copy the prefill W8A8 route uses:

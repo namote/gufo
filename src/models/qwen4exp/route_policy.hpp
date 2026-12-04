@@ -12,6 +12,36 @@
 // and qualified for those dimensions; keep the constants here equal to the
 // ones in the kernels (static_asserts in the .hip.cpp files check it).
 // Pure host code: no HIP, so the CPU test can cover every decision.
+//
+// Two kinds of decision, and where each is taken:
+//
+// * Config-level: the answer depends on the Config only. RoutePolicyFor
+//   evaluates them once; Executor::Create stores the result and call sites
+//   read Executor::routes():
+//     fused_hc_mixer       executor_hc.cpp (one-launch decode HC mixer)
+//     hc_fused_projection  executor_hc.cpp (wide prefill HC pair)
+//     wmma_context_limit   executor_attention.cpp (last-query masks),
+//                          engine.cpp (checkpoint split at the WMMA limit)
+// * Shape-level: the predicate takes the actual tensor rows/cols, token or
+//   batch count of one launch, so it stays a call at the launch site:
+//     DenseF16WideTile, RowTilesDivide   dense_gemm.hip.cpp
+//     HcDownTiles                        small_gemm/w8a8.hip.cpp
+//     HcDownDeepF16                      executor_hc.cpp, executor_batch.cpp
+//     HcDownSiluQ8                       executor_hc.cpp
+//     HcDownMmqSpecial, WideBatchChunk   executor_batch.cpp
+//     AttentionQkvEpilogue               executor_attention.cpp,
+//                                        dense_gemm.hip.cpp
+//     SsmFusedConv                       executor_gdn.cpp, dense_gemm.hip.cpp
+//     SsmOutHalf                         executor_gdn.cpp
+//     W8A8Wave64OutProjection            w8a8.hip.cpp W8A8Gemm
+//     BlasLtOwnsHiddenK                  blaslt.cpp
+//   RoutePolicy also records the value each takes on the tensors the loader
+//   binds for the Config (tests and logging). RoutedDownByExpert is not called:
+//   the mmq kernels test K == 640 themselves (vendored code), and it records
+//   that condition here.
+//
+// Profile-level facts (precision, MTP costs, kernels qualified) are not
+// routes: they live in profiles.hpp.
 
 #include <array>
 #include <cstdint>
@@ -302,9 +332,10 @@ inline constexpr std::array<core::GgmlType, 5> kRoutedExpertFormats = {
     core::GgmlType::kQ4_K, core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
     core::GgmlType::kQ5_1, core::GgmlType::kQ8_0};
 
-/// Every Config-level decision, for tests and logging. The executor applies
-/// the predicates above to the actual tensor shapes; these are the values
-/// they take on the tensors the loader binds for `c`.
+/// Every decision for one Config. Executor::Create stores it; the
+/// config-level fields (see the top of this file) are what the runtime reads,
+/// the others are the values the shape-level predicates take on the tensors
+/// the loader binds for `c` (tests and logging).
 struct RoutePolicy {
   bool fused_hc_mixer{false};
   bool hc_fused_projection{false};

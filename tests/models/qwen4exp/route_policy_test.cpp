@@ -260,6 +260,25 @@ void CheckQwen4() {
               "Qwen4 shape selected a tuned batch chunk");
 }
 
+// The config-level fields the executor stores (Executor::routes) and its call
+// sites read: each equals the call the runtime made before it stored them.
+void CheckStoredRoutes(const qfn::Config& c) {
+  const route::RoutePolicy p = route::RoutePolicyFor(c);
+  Require(p.fused_hc_mixer ==
+              route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
+          "stored fused HC mixer equals executor_hc.cpp's former call");
+  Require(
+      p.hc_fused_projection ==
+          route::HcFusedProjection(c.hc_count, c.hidden_size, c.hc_low_rank),
+      "stored HC projection equals executor_hc.cpp's former call");
+  // attention.hip.cpp WmmaCausalAttentionContextLimit, which the runtime
+  // called before, returns this value (static_assert there).
+  Require(p.wmma_context_limit ==
+              route::WmmaPrefillContextLimit(c.num_heads, c.num_kv_heads,
+                                             c.head_dim, c.compress_ratio),
+          "stored WMMA limit equals the former call");
+}
+
 bool SameDims(const qfn::ProfileDims& a, const qfn::ProfileDims& b) {
   return a.layers == b.layers && a.hidden == b.hidden &&
          a.hc_low_rank == b.hc_low_rank && a.heads == b.heads &&
@@ -407,6 +426,8 @@ int main() {
     CheckRowGroups();
     CheckFlashNext();
     CheckQwen4();
+    CheckStoredRoutes(FlashNext());
+    CheckStoredRoutes(Qwen4());
     CheckUploadEncoding();
   } catch (const std::exception& e) {
     std::cerr << "route_policy_test: " << e.what() << '\n';

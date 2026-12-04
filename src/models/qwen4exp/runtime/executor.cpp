@@ -966,6 +966,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
 
   std::unique_ptr<Executor> e(new Executor());
   e->model_ = &model;
+  // Every config-level route, decided once for this model.
+  e->routes_ = route::RoutePolicyFor(model.config());
   e->ngram_ = ngram;
   e->options_ = options;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);

@@ -20,8 +20,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // The generic fallback consumes every query's selector mask. Only prune
   // masks when WMMA can honor the same last-query restriction; otherwise
   // uninitialized masks can produce NaNs and invalid downstream routing IDs.
-  const auto wmma_limit = WmmaCausalAttentionContextLimit(
-      c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio);
+  const auto wmma_limit = routes_.wmma_context_limit;
   const auto live_context = std::uint64_t{start_pos} + n_tokens;
   last_only = last_only && MatrixRows(n_tokens) && wmma_limit != 0 &&
               (s.kvarn_pass == nullptr || s.kvarn_pass->prefill) &&
