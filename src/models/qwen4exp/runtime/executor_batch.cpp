@@ -950,7 +950,9 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   }
   // Three matrix tiles help 33–48 rows; four tiles cost more than two
   // 32-row launches. Small outputs with long K sweeps stay at eight.
-  const auto chunk = route::WideBatchChunk(w.rows, w.cols, rows, kDecodeRows);
+  const auto chunk =
+      route::WideBatchChunk(routes_.wide_batch, config().hidden_size, w.rows,
+                            w.cols, rows, kDecodeRows);
   if (chunk == 32 && rows >= 64) {
     const auto full = rows / 32 * 32;
     return project(0, full) && (full == rows || project(full, rows - full));

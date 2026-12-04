@@ -407,11 +407,15 @@ static int moe_vector_projection(int weight_type, const void* W,
   const size_t nbytes_q8_1 =
       (size_t)n_tokens * ne10_padded * sizeof(block_q8_1) / QK8_1;
   // The down projection's slot rows are quantized in expert order, so the
-  // slots that share an expert read its weights in the same block.
+  // slots that share an expert read its weights in the same block. K 640 is
+  // Flash-Next's down view, K 512 Qwen4-35B-A3B's (with its Q5_K banks; upstream
+  // gufo src/models/qwen4_35b_a3b/kernels/rocm/mmq/q4n_mmq.hip.cpp@816c2f8a).
+  // route::RoutedDownByExpert records this condition.
   const bool by_expert =
       !gated && !W_b && !X_q8 &&
-      (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0) && K == 640 &&
-      n_expert_used == 1 && n_tokens > 1;
+      (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
+       type == GGML_TYPE_Q5_K) &&
+      (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
   const size_t group_bytes =

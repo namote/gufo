@@ -23,6 +23,7 @@
 //     wmma_prefill         executor_attention.cpp (which WMMA prefill kernel)
 //     wmma_context_limit   executor_attention.cpp (last-query masks),
 //                          engine.cpp (checkpoint split at the WMMA limit)
+//     wide_batch           executor_batch.cpp (WideBatchChunk's rule)
 // * Shape-level: the predicate takes the actual tensor rows/cols, token or
 //   batch count of one launch, so it stays a call at the launch site:
 //     DenseF16WideTile, RowTilesDivide   dense_gemm.hip.cpp
@@ -40,8 +41,8 @@
 //     BlasLtOwnsHiddenK                  blaslt.cpp
 //   RoutePolicy also records the value each takes on the tensors the loader
 //   binds for the Config (tests and logging). RoutedDownByExpert is not called:
-//   the mmq kernels test K == 640 themselves (vendored code), and it records
-//   that condition here.
+//   the mmq kernels test K == 640 / 512 themselves (vendored code), and it
+//   records that condition here.
 //
 // Profile-level facts (precision, MTP costs, kernels qualified) are not
 // routes: they live in profiles.hpp.
@@ -76,6 +77,7 @@ inline constexpr std::uint32_t kQkvRowsQwen4 = 9216;  // (2*16 + 2*2) * 256
 inline constexpr std::uint32_t kSsmInRowsQwen4 = 12288;
 inline constexpr std::uint32_t kSsmChannelsQwen4 = 8192;
 inline constexpr std::uint32_t kSsmValueDimQwen4 = 4096;
+inline constexpr std::uint32_t kExpertFfQwen4 = 512;
 /// WmmaCausalAttentionKernel's union mask: 2048 words of 32 blocks of four
 /// tokens (attention.hip.cpp kWmmaMaxMaskWords).
 inline constexpr std::uint32_t kWmmaMaskTokens = 2048U * 32U * 4U;  // 262144
@@ -224,18 +226,48 @@ enum class HcProjection : std::uint8_t { kNone, kRowGroup8, kRowGroup32 };
   return HcDownTiles(rows, cols);
 }
 
+/// Which Q8_0 batch projections (executor_batch.cpp DenseBatch) take the
+/// 32-row integer matrix tiles instead of eight-row vector chunks.
+enum class WideBatch : std::uint8_t {
+  /// Only the shapes tuned for Flash-Next: K 2560 with at least 1024 rows,
+  /// and the 320 x 10240 HC down projection.
+  kFlashNextShapes,
+  /// Every matrix of at least 256 rows (upstream gufo
+  /// qwen4_35b_a3b/kernels/rocm/batch.cpp@816c2f8a DenseBatch): the eight-row
+  /// launches re-read the weights once per eight rows, which made the MTP
+  /// block's catch-up over a Qwen4 prompt 2553 launches.
+  kTallMatrices,
+};
+
+/// Hidden 2048 (Qwen4) takes upstream's rule; anything else keeps the
+/// Flash-Next shape list.
+[[nodiscard]] constexpr WideBatch WideBatchRule(std::uint32_t hidden) noexcept {
+  return hidden == kHiddenQwen4 ? WideBatch::kTallMatrices
+                                : WideBatch::kFlashNextShapes;
+}
+
 /// Rows of a Q8_0 batch projection chunk (executor_batch.cpp DenseBatch):
-/// 32 (48 for a 33..48 row batch of a tall K 2560 matrix) where the shape was
-/// tuned for Flash-Next, else `decode_rows`. Every value is a legal chunk
-/// for M >= 256, so the generic value is correct everywhere.
+/// 32 (48 for a 33..48 row batch of a matrix with K = hidden and at least
+/// 8192 rows) where `rule` takes the matrix tiles, else `decode_rows`. Every
+/// value is a legal chunk for M >= 256, so the generic value is correct
+/// everywhere.
 [[nodiscard]] constexpr std::uint32_t WideBatchChunk(
-    std::uint32_t w_rows, std::uint32_t w_cols, std::uint32_t batch_rows,
+    WideBatch rule, std::uint32_t hidden, std::uint32_t w_rows,
+    std::uint32_t w_cols, std::uint32_t batch_rows,
     std::uint32_t decode_rows) noexcept {
-  const bool tuned = (w_cols == kHiddenFlash && w_rows >= 1024) ||
-                     (w_cols == kRankFlash && w_rows == kHcDimFlash);
-  if (!tuned)
+  bool tiles = false;
+  switch (rule) {
+    case WideBatch::kFlashNextShapes:
+      tiles = (w_cols == kHiddenFlash && w_rows >= 1024) ||
+              (w_cols == kRankFlash && w_rows == kHcDimFlash);
+      break;
+    case WideBatch::kTallMatrices:
+      tiles = w_rows >= 256;
+      break;
+  }
+  if (!tiles)
     return decode_rows;
-  return w_cols == kHiddenFlash && w_rows >= 8192 && batch_rows > 32 &&
+  return w_cols == hidden && w_rows >= 8192 && batch_rows > 32 &&
                  batch_rows <= 48
              ? 48U
              : 32U;
@@ -373,9 +405,11 @@ enum class WmmaPrefill : std::uint8_t { kNone, kHeads24, kHeads16 };
 }
 
 /// Down projection of the routed experts takes the by-expert slot route
-/// (mmq K == 640 specializations). Fallback: the default launch_moe.
+/// (mmq K == 640 specializations, and K == 512 from upstream gufo
+/// qwen4_35b_a3b mmq@816c2f8a with its Q5_K banks). Fallback: the default
+/// launch_moe.
 [[nodiscard]] constexpr bool RoutedDownByExpert(std::uint32_t k) noexcept {
-  return k == kExpertFfFlash;
+  return k == kExpertFfFlash || k == kExpertFfQwen4;
 }
 
 /// Down projection of the routed experts on the F16 WMMA route
@@ -538,6 +572,7 @@ struct RoutePolicy {
   bool hc_down_deep_f16{false};
   bool hc_down_silu_q8{false};
   bool hc_down_mmq_special{false};
+  WideBatch wide_batch{WideBatch::kFlashNextShapes};
   DenseF16Tile hc_up_tile{DenseF16Tile::kGeneric};
   QkvEpilogue attention_qkv_epilogue{QkvEpilogue::kNone};
   SsmConv ssm_fused_conv{SsmConv::kNone};
@@ -563,6 +598,7 @@ struct RoutePolicy {
   p.hc_down_silu_q8 =
       HcDownSiluQ8(c.hc_count, c.hc_low_rank, c.hc_low_rank, hc_dim);
   p.hc_down_mmq_special = HcDownMmqSpecial(c.hc_low_rank, hc_dim);
+  p.wide_batch = WideBatchRule(c.hidden_size);
   p.hc_up_tile = DenseF16WideTile(hc_dim, c.hc_low_rank, 1024);
   p.attention_qkv_epilogue =
       AttentionQkvEpilogueKernel(qkv_rows, c.hidden_size, c.num_heads,

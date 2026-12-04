@@ -119,8 +119,9 @@ void CheckLegacyEquivalence() {
   for (auto w_rows : dims)
     for (auto w_cols : dims)
       for (auto r : rows)
-        Require(route::WideBatchChunk(w_rows, w_cols, r, 8) ==
-                    LegacyChunk(w_cols, w_rows, r, 8),
+        Require(route::WideBatchChunk(route::WideBatch::kFlashNextShapes, 2560,
+                                      w_rows, w_cols, r,
+                                      8) == LegacyChunk(w_cols, w_rows, r, 8),
                 "WideBatchChunk differs from the legacy expression");
   // The exact-shape launcher gates, as the old literals.
   for (std::uint32_t h : {0U, 2048U, 2560U, 3072U})
@@ -282,6 +283,8 @@ void CheckFlashNext() {
   Require(p.hc_down_deep_f16, "Flash-Next HcDownSiluF16 deep steps");
   Require(p.hc_down_silu_q8, "Flash-Next HcDownSiluQ8_1");
   Require(p.hc_down_mmq_special, "Flash-Next mmq 320 x 10240 routes");
+  Require(p.wide_batch == route::WideBatch::kFlashNextShapes,
+          "Flash-Next keeps its tuned batch chunk shapes");
   Require(p.hc_up_tile == DenseF16Tile::kHcUpGrouped8,
           "Flash-Next HC up row group 8");
   Require(p.attention_qkv_epilogue == route::QkvEpilogue::kHeads24,
@@ -338,16 +341,28 @@ void CheckQwen4() {
   Require(route::BlasLtOwnsHiddenK(2048, c.hidden_size) &&
               !route::BlasLtOwnsHiddenK(2560, c.hidden_size),
           "Qwen4 blaslt ownership follows its hidden size");
-  Require(!p.routed_down_by_expert, "Qwen4 routed down K == 512 is default");
+  Require(p.routed_down_by_expert, "Qwen4 routed down K == 512 by expert");
   // Shapes a Qwen4 tensor can have never select a tuned tile or chunk.
   for (std::uint64_t m : {2048ULL, 4096ULL, 8192ULL, 9216ULL, 12288ULL})
     for (std::uint64_t k : {256ULL, 512ULL, 2048ULL, 4096ULL, 8192ULL})
       Require(route::DenseF16WideTile(m, k, 4096) == DenseF16Tile::kGeneric,
               "Qwen4 shape selected a tuned DenseF16 tile");
-  for (std::uint32_t rows : {2048U, 8192U, 9216U, 12288U})
+  // Q8_0 batch projections: every matrix of at least 256 rows takes the
+  // 32-row tiles, 48 for 33..48 rows of a K 2048 matrix of >= 8192 rows
+  // (upstream batch.cpp@816c2f8a).
+  Require(p.wide_batch == route::WideBatch::kTallMatrices,
+          "Qwen4 takes upstream's batch chunk rule");
+  for (std::uint32_t rows : {0U, 8U, 64U, 255U, 256U, 2048U, 8192U, 9216U})
     for (std::uint32_t cols : {256U, 512U, 2048U, 4096U, 8192U})
-      Require(route::WideBatchChunk(rows, cols, 40, 8) == 8,
-              "Qwen4 shape selected a tuned batch chunk");
+      for (std::uint32_t batch : {9U, 32U, 33U, 48U, 49U, 2047U}) {
+        const std::uint32_t want =
+            rows < 256                                                    ? 8U
+            : (cols == 2048 && rows >= 8192 && batch > 32 && batch <= 48) ? 48U
+                                                                          : 32U;
+        Require(route::WideBatchChunk(p.wide_batch, c.hidden_size, rows, cols,
+                                      batch, 8) == want,
+                "Qwen4 batch chunk differs from upstream's rule");
+      }
 }
 
 // The config-level fields the executor stores (Executor::routes) and its call
@@ -360,6 +375,8 @@ void CheckStoredRoutes(const qfn::Config& c) {
   Require(p.hc_projection == route::HcFusedProjectionKernel(
                                  c.hc_count, c.hidden_size, c.hc_low_rank),
           "stored HC projection equals executor_hc.cpp's former call");
+  Require(p.wide_batch == route::WideBatchRule(c.hidden_size),
+          "stored batch chunk rule follows the hidden size");
   // attention.hip.cpp WmmaCausalAttentionContextLimit, which the runtime
   // called before, returns this value (static_assert there).
   Require(p.wmma_context_limit ==

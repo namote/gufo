@@ -837,15 +837,21 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              int k, int rows, int tokens, int experts_used,
                              int input_stride, hipStream_t stream,
                              const int32_t* dst_slots) {
-    // dst_slots (expert-ordered slot rows) is only used by the down view.
-    GGML_ASSERT(!dst_slots || (k == 640 && experts_used == 1 && tokens > 1 &&
-                               (type == GGML_TYPE_Q5_1 ||
-                                type == GGML_TYPE_Q8_0)));
+    // dst_slots (expert-ordered slot rows) is only used by the down view:
+    // the routed down projections of Flash-Next (K 640) and Qwen4-35B-A3B
+    // (K 512; Q5_K view from upstream gufo
+    // src/models/qwen4_35b_a3b/kernels/rocm/mmq/mmvq.hip.cpp@816c2f8a).
+    const bool down_view =
+        (k == 640 || k == 512) && experts_used == 1 && tokens > 1;
+    GGML_ASSERT(!dst_slots ||
+                (down_view &&
+                 (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
+                  type == GGML_TYPE_Q5_K)));
     switch (type) {
         case GGML_TYPE_Q5_1:
           // Down projection slots have independent inputs. Wider row tiles
           // reuse each short input without changing its dot-product sum.
-          if (k == 640 && experts_used == 1 && tokens > 1) {
+          if (down_view) {
             if (tokens > 20) {
               launch_moe<GGML_TYPE_Q5_1, 8>(
                   weights, input, ids, output, k, rows, tokens, experts_used,
@@ -863,7 +869,7 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
         case GGML_TYPE_Q8_0:
           // Down projection slots have independent inputs. Four rows reuse
           // each short input across more weights without changing its sum.
-          if (k == 640 && experts_used == 1 && tokens > 1) {
+          if (down_view) {
             launch_moe<GGML_TYPE_Q8_0, 4>(weights, input, ids, output, k, rows,
                                           tokens, experts_used, input_stride,
                                           stream, dst_slots);
@@ -877,6 +883,14 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                                           experts_used, input_stride, stream);
             break;
         case GGML_TYPE_Q5_K:
+          // Qwen4-35B-A3B's Q5_K down banks (layers 0-15, the MTP block):
+          // four rows per wave, as Q8_0, without changing any sum.
+          if (down_view) {
+            launch_moe<GGML_TYPE_Q5_K, 4>(weights, input, ids, output, k, rows,
+                                          tokens, experts_used, input_stride,
+                                          stream, dst_slots);
+            break;
+          }
             launch_moe<GGML_TYPE_Q5_K>(weights, input, ids, output, k, rows, tokens,
                                           experts_used, input_stride, stream);
             break;
