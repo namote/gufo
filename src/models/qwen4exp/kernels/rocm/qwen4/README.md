@@ -26,6 +26,7 @@ Rules for a file here:
 | `kernels.hpp` | | Launchers; each takes the arguments of the shared launcher it replaces |
 | `wmma_attention.hip.cpp` | `WmmaCausalAttentionKernel` (16 query heads) | `Attention` per-query prefill (route::WmmaPrefill::kHeads16) |
 | `routed_down.hip.cpp` | `RoutedDownF16Kernel<kQ5_K>` | mmq routed experts of the Q5_K-down layers (route::RoutedDown::kQ5K) |
+| `hc_mix_fused.hip.cpp` | `HcMixQ8FusedKernel<kTokens, 2048, 256>` | the separate decode HC kernels (HcCombineQ8_1, Q8_0 down, SiluScaleQ8_1, Q8_0 up, HcMixEpilogue) for 1-8 tokens, byte for byte (route::FusedHcMixerKernel::kHidden2048Rank256) |
 | `dense_gemm.hip.cpp` | `DenseF16GEMMKernel` epilogues for 16 heads and 8192 conv channels, `HcMixF16Gemm` with 32-row-tile groups, the four-row-tile SSM output projection | Dense + PrepareAttention, Dense + SsmConv, W8A8 down + Dense up + mixer, W8A8 output projection |
 
 Upstream paths are under `src/models/qwen4_35b_a3b/kernels/rocm/` at

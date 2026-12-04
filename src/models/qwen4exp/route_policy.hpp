@@ -119,13 +119,27 @@ enum class DenseF16Tile : std::uint8_t {
   return DenseF16Tile::kGeneric;
 }
 
-/// One-launch decode HC mixer (hc.hip.cpp HcMixQ8FusedKernel: kFusedHidden
-/// 2560, kFusedRank 320, a rank row of ten Q8_0 blocks mapped onto lanes as
-/// 8 + 2). Fallback: HcCombineQ8_1 plus the separate HC projections.
-[[nodiscard]] constexpr bool FusedHcMixer(std::uint32_t hc_count,
-                                          std::uint32_t hidden,
-                                          std::uint32_t rank) noexcept {
-  return hc_count == 4 && hidden == kHiddenFlash && rank == kRankFlash;
+/// The one-launch decode HC mixer, one kernel per geometry (each hard-codes
+/// its hidden size, rank and lane mapping).
+enum class FusedHcMixerKernel : std::uint8_t {
+  kNone,  ///< HcCombineQ8_1 plus the separate HC projections
+  /// hc.hip.cpp HcMixQ8FusedKernel: hidden 2560, rank 320 (a rank row of ten
+  /// Q8_0 blocks mapped onto lanes as 8 + 2)
+  kHidden2560Rank320,
+  /// qwen4/hc_mix_fused.hip.cpp HcMixQ8FusedQwen4Kernel: hidden 2048, rank
+  /// 256 (eight blocks, one per four lanes)
+  kHidden2048Rank256,
+};
+
+[[nodiscard]] constexpr FusedHcMixerKernel FusedHcMixer(
+    std::uint32_t hc_count, std::uint32_t hidden, std::uint32_t rank) noexcept {
+  if (hc_count != 4)
+    return FusedHcMixerKernel::kNone;
+  if (hidden == kHiddenFlash && rank == kRankFlash)
+    return FusedHcMixerKernel::kHidden2560Rank320;
+  if (hidden == kHiddenQwen4 && rank == kRankQwen4)
+    return FusedHcMixerKernel::kHidden2048Rank256;
+  return FusedHcMixerKernel::kNone;
 }
 
 /// Wide prefill HC projection pair HcDownF16Gemm + HcMixF16Gemm (fixed
@@ -479,7 +493,7 @@ inline constexpr std::array<core::GgmlType, 5> kRoutedExpertFormats = {
 /// the others are the values the shape-level predicates take on the tensors
 /// the loader binds for `c` (tests and logging).
 struct RoutePolicy {
-  bool fused_hc_mixer{false};
+  FusedHcMixerKernel fused_hc_mixer{FusedHcMixerKernel::kNone};
   HcProjection hc_projection{HcProjection::kNone};
   bool hc_down_deep_f16{false};
   bool hc_down_silu_q8{false};

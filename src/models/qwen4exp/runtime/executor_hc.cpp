@@ -19,7 +19,8 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // One counter block per executor, used in stream order on stream_.
   return hc_fused_state_ != nullptr && stream_ != side_stream_ &&
          model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
-         n_tokens >= 1 && n_tokens <= kVecBatch && routes_.fused_hc_mixer &&
+         n_tokens >= 1 && n_tokens <= kVecBatch &&
+         routes_.fused_hc_mixer != route::FusedHcMixerKernel::kNone &&
          UnpaddedQ8(c.HcDim()) && UnpaddedQ8(c.hidden_size) &&
          m.down.exl3 == nullptr && m.down.type == GgmlType::kQ8_0 &&
          m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
@@ -281,7 +282,11 @@ bool Executor::FusedHcMix(const DeviceMixer& m, const PendingCombine& p,
     mix.moe_block_out = p.block_out;
   }
   // A rejected launch ran nothing: the caller takes the separate kernels.
-  if (!HcMixQ8Fused(hc_fused_state_, mix, n_tokens, stream_))
+  const bool launched =
+      routes_.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2048Rank256
+          ? HcMixQ8FusedQwen4(hc_fused_state_, mix, n_tokens, stream_)
+          : HcMixQ8Fused(hc_fused_state_, mix, n_tokens, stream_);
+  if (!launched)
     return false;
   *handled = true;
   inject_fused_ = nullptr;

@@ -455,19 +455,27 @@ std::vector<std::uint8_t> Bytes(HipBuffer<T>* buffer) {
 /// from poisoned outputs, all on one `state` shared with every other call
 /// (the counters must be back at zero after each launch). `with_next` also
 /// warms a weight buffer, which must stay unchanged and change nothing.
+/// `qwen4` runs the Qwen4-35B-A3B kernel (HcMixQ8FusedQwen4, hidden 2048,
+/// rank 256) against the same separate kernels at that geometry.
 void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
                            float input_scale, bool with_moe, bool with_next,
-                           bool one_part = false) {
-  constexpr std::uint32_t kRank = 320;
-  constexpr std::size_t kDim = std::size_t{kStreams} * kHidden;
+                           bool one_part = false, bool qwen4 = false) {
+  const std::uint32_t hidden = qwen4 ? 2048 : kHidden;
+  const std::uint32_t kRank = qwen4 ? 256 : 320;
+  const std::size_t kDim = std::size_t{kStreams} * hidden;
+  const auto fused = [qwen4](void* st, const q::HcFusedMix& m, std::uint32_t n,
+                             hipStream_t stream) {
+    return qwen4 ? q::HcMixQ8FusedQwen4(st, m, n, stream)
+                 : q::HcMixQ8Fused(st, m, n, stream);
+  };
   constexpr float kEps = 1e-6F;
   // The combine reads `parts` partials per logit: the previous mixer's
   // HcInjectParts, or one (a mixer without F32 inject weights before it).
-  const std::uint32_t parts = one_part ? 1 : q::HcInjectParts(kHidden);
+  const std::uint32_t parts = one_part ? 1 : q::HcInjectParts(hidden);
   const std::uint32_t lo_cols =
       static_cast<std::uint32_t>(qfn_mmq_q8_1_bytes(1, kRank) / 36 * 32);
   const std::size_t rows = std::size_t{tokens} * kDim;
-  const std::size_t mixed_count = std::size_t{tokens} * kHidden;
+  const std::size_t mixed_count = std::size_t{tokens} * hidden;
   const std::size_t inject_count = std::size_t{tokens} * kStreams * parts;
   // About upstream's weight scale. At 1e-3 steps a quarter of a down sum
   // falls below -88 for about one lo value in ten, where SiLU's __expf
@@ -492,10 +500,11 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   HipBuffer<float> d_block_out(mixed_count), d_inject(inject_count);
   HipBuffer<float> d_gamma(kDim), d_inject_w(kStreams * kDim);
   Upload(&d_block_out, block_out);
-  // The MoE epilogue's operands: ten slot rows per token, their weights, the
-  // shared expert's rows and its gate logit, one of 513 router columns.
-  constexpr std::uint32_t kSlots = 10;
-  constexpr std::uint32_t kGateStride = 513;
+  // The MoE epilogue's operands: ten (Qwen4: eight) slot rows per token,
+  // their weights, the shared expert's rows and its gate logit, one of 513
+  // (257) router columns.
+  const std::uint32_t kSlots = qwen4 ? 8 : 10;
+  const std::uint32_t kGateStride = qwen4 ? 257 : 513;
   const std::size_t slot_count = mixed_count * kSlots;
   HipBuffer<float> d_moe_rows(slot_count),
       d_moe_w(std::size_t{tokens} * kSlots);
@@ -517,7 +526,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
     // The reference's block_out is the separate epilogue's.
     q::MoeEpilogue(d_moe_rows.get(), d_moe_w.get(), d_moe_shared.get(),
                    d_moe_gate.get() + kGateStride - 1, kGateStride,
-                   d_block_out.get(), tokens, kSlots, kHidden, nullptr);
+                   d_block_out.get(), tokens, kSlots, hidden, nullptr);
     CheckHip(hipDeviceSynchronize(), "MoE epilogue reference");
   }
   Upload(&d_inject, inject);
@@ -533,15 +542,17 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
       "next weights");
 
   struct Outputs {
-    explicit Outputs(std::uint32_t n, std::uint32_t lo_q8_cols)
-        : res(std::size_t{n} * kDim),
-          xn(std::size_t{n} * kDim),
-          xn_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n), kDim)),
-          lo(std::size_t{n} * kRank),
+    Outputs(std::uint32_t n, std::uint32_t lo_q8_cols, std::uint32_t width,
+            std::uint32_t low_rank)
+        : res(std::size_t{n} * kStreams * width),
+          xn(std::size_t{n} * kStreams * width),
+          xn_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n),
+                                   static_cast<int>(kStreams * width))),
+          lo(std::size_t{n} * low_rank),
           lo_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n), lo_q8_cols)),
-          mixed(std::size_t{n} * kHidden),
-          mixed_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n), kHidden)),
-          inject(std::size_t{n} * kStreams * q::HcInjectParts(kHidden)) {}
+          mixed(std::size_t{n} * width),
+          mixed_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n), width)),
+          inject(std::size_t{n} * kStreams * q::HcInjectParts(width)) {}
     HipBuffer<float> res, xn;
     HipBuffer<std::uint8_t> xn_q8;
     HipBuffer<float> lo;
@@ -569,12 +580,15 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   // Dense(m.down, xn) with the combine's ready Q8_1 rows and Dense(m.up, lo
   // Q8Input) both call qfn_mmq_q8_0_dense_vec_preq (executor_dense.cpp),
   // which takes qfn_q8_hc_down_kernel<n> for 320 x 10240 and
-  // mul_mat_vec_q8<n> (scatter for n > 1) for 10240 x 320 at 1..8 rows.
-  Outputs ref(tokens, lo_cols), out(tokens, lo_cols);
+  // mul_mat_vec_q8<n> (scatter for n > 1) for 10240 x 320 at 1..8 rows;
+  // at Qwen4's 256 x 8192 the down takes mul_mat_vec_q8_ahead<4> (one row)
+  // or mul_mat_vec_q8<n> (scatter), the up mul_mat_vec_q8<n> over 8 blocks.
+  Outputs ref(tokens, lo_cols, hidden, kRank),
+      out(tokens, lo_cols, hidden, kRank);
   reset(&ref, 0x5A);
   if (!q::HcCombineQ8_1(ref.res.get(), d_block_out.get(), d_inject.get(), parts,
                         d_gamma.get(), ref.xn.get(), ref.xn_q8.get(), tokens,
-                        kHidden, kStreams, kEps, nullptr) ||
+                        hidden, kStreams, kEps, nullptr) ||
       qfn_mmq_q8_0_dense_vec_preq(d_down.get(), nullptr, ref.xn_q8.get(),
                                   ref.lo.get(), kRank, static_cast<int>(tokens),
                                   kDim, nullptr) != 0 ||
@@ -585,7 +599,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
                                   kRank, nullptr) != 0)
     throw std::runtime_error("decode mixer reference rejected");
   q::HcMixEpilogue(ref.xn.get(), d_gate.get(), w_inject, ref.mixed.get(),
-                   with_inject ? ref.inject.get() : nullptr, tokens, kHidden,
+                   with_inject ? ref.inject.get() : nullptr, tokens, hidden,
                    kStreams, nullptr, ref.mixed_q8.get());
   CheckHip(hipDeviceSynchronize(), "decode mixer reference");
 
@@ -605,7 +619,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
                     out.mixed.get(),
                     out.mixed_q8.get(),
                     with_inject ? out.inject.get() : nullptr,
-                    kHidden,
+                    hidden,
                     kStreams,
                     kRank,
                     kEps,
@@ -657,7 +671,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
     if (with_inject)
       check(ref.inject, out.inject, "inject partials");
     // Every counter is zero again for the next launch or replay.
-    std::vector<unsigned> counters(5 + 3 + 1 + kHidden / 256);
+    std::vector<unsigned> counters(5 + 3 + 1 + hidden / 256);
     CheckHip(
         hipMemcpy(counters.data(), state, counters.size() * sizeof(unsigned),
                   hipMemcpyDeviceToHost),
@@ -669,7 +683,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   };
   for (int launch = 0; launch < 3; ++launch) {
     reset(&out, static_cast<unsigned char>(0xA5 + launch));
-    if (!q::HcMixQ8Fused(state, mix, tokens, nullptr))
+    if (!fused(state, mix, tokens, nullptr))
       throw std::runtime_error("fused decode mixer rejected");
     CheckHip(hipDeviceSynchronize(), "fused decode mixer");
     compare("eager");
@@ -680,7 +694,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
     Upload(&out.inject, inject);
     q::HcFusedMix aliased = mix;
     aliased.inject = out.inject.get();
-    if (!q::HcMixQ8Fused(state, aliased, tokens, nullptr))
+    if (!fused(state, aliased, tokens, nullptr))
       throw std::runtime_error("fused decode mixer rejected");
     CheckHip(hipDeviceSynchronize(), "aliased fused decode mixer");
     compare("in-place inject");
@@ -691,7 +705,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   hipGraphExec_t exec = nullptr;
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
            "capture");
-  const bool captured = q::HcMixQ8Fused(state, mix, tokens, stream);
+  const bool captured = fused(state, mix, tokens, stream);
   CheckHip(hipStreamEndCapture(stream, &graph), "capture end");
   if (!captured)
     throw std::runtime_error("fused decode mixer capture rejected");
@@ -725,20 +739,35 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   }
   // Out-of-range shapes launch nothing.
   q::HcFusedMix bad = mix;
-  bad.rank = 256;
-  if (q::HcMixQ8Fused(state, bad, tokens, nullptr) ||
-      q::HcMixQ8Fused(state, mix, 9, nullptr) ||
-      q::HcMixQ8Fused(state, mix, 0, nullptr))
+  bad.rank = qwen4 ? 320 : 256;
+  if (fused(state, bad, tokens, nullptr) || fused(state, mix, 9, nullptr) ||
+      fused(state, mix, 0, nullptr))
     throw std::runtime_error("fused decode mixer accepted a bad shape");
-  std::cout << "HC fused decode mixer exact (" << what << ")\n";
+  std::cout << "HC fused decode mixer exact (" << (qwen4 ? "Qwen4, " : "")
+            << what << ")\n";
 }
 
 int main() {
   try {
     {
       // One zeroed state for every launch, as the executor keeps it.
-      HipBuffer<std::uint8_t> state(q::HcMixQ8FusedStateBytes());
+      HipBuffer<std::uint8_t> state(std::max(q::HcMixQ8FusedStateBytes(),
+                                             q::HcMixQ8FusedQwen4StateBytes()));
       CheckHip(hipMemset(state.get(), 0, state.bytes()), "clear fused state");
+      // Qwen4-35B-A3B's kernel first, on the same state the executor shares.
+      for (std::uint32_t n = 1; n <= 8; ++n)
+        CheckFusedDecodeMixer(state.get(), n, true, 1.0F, n % 2 == 1, n >= 4,
+                              false, true);
+      for (std::uint32_t n : {1U, 3U, 8U}) {
+        CheckFusedDecodeMixer(state.get(), n, false, 1.0F, true, true, false,
+                              true);
+        CheckFusedDecodeMixer(state.get(), n, true, 0.0001F, false, true, false,
+                              true);
+        CheckFusedDecodeMixer(state.get(), n, true, 10000.0F, true, true, false,
+                              true);
+        CheckFusedDecodeMixer(state.get(), n, true, 1.0F, true, true, true,
+                              true);
+      }
       for (std::uint32_t n = 1; n <= 8; ++n)
         CheckFusedDecodeMixer(state.get(), n, true, 1.0F, n % 2 == 1, n >= 4);
       for (std::uint32_t n : {1U, 2U, 5U, 8U}) {

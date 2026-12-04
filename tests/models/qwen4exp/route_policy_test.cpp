@@ -125,10 +125,14 @@ void CheckLegacyEquivalence() {
     for (std::uint32_t r : {0U, 256U, 320U, 384U})
       for (std::uint32_t hc : {0U, 1U, 4U}) {
         const bool legacy = hc == 4 && h == 2560 && r == 320;
-        Require(route::FusedHcMixer(hc, h, r) == legacy, "fused mixer gate");
+        const bool qwen4 = hc == 4 && h == 2048 && r == 256;
+        Require(route::FusedHcMixer(hc, h, r) ==
+                    (legacy  ? route::FusedHcMixerKernel::kHidden2560Rank320
+                     : qwen4 ? route::FusedHcMixerKernel::kHidden2048Rank256
+                             : route::FusedHcMixerKernel::kNone),
+                "fused mixer gate");
         Require(route::HcFusedProjection(hc, h, r) == legacy,
                 "fused projection gate");
-        const bool qwen4 = hc == 4 && h == 2048 && r == 256;
         Require(route::HcFusedProjectionKernel(hc, h, r) ==
                     (legacy  ? route::HcProjection::kRowGroup8
                      : qwen4 ? route::HcProjection::kRowGroup32
@@ -269,7 +273,8 @@ void CheckFlashNext() {
               2 * c.AttentionQDim() + 2 * c.AttentionKvDim() == 13312 &&
               c.SsmConvChannels() + c.SsmValueDim() == 16384,
           "Flash-Next tensor shapes");
-  Require(p.fused_hc_mixer, "Flash-Next fused HC mixer (2560/320)");
+  Require(p.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2560Rank320,
+          "Flash-Next fused HC mixer (2560/320)");
   Require(p.hc_projection == route::HcProjection::kRowGroup8,
           "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
   Require(p.hc_down_deep_f16, "Flash-Next HcDownSiluF16 deep steps");
@@ -304,7 +309,8 @@ void CheckQwen4() {
               c.SsmValueDim() == 4096,
           "Qwen4 tensor shapes");
   // Every route written for the Flash-Next dimensions only is off.
-  Require(!p.fused_hc_mixer, "Qwen4 fused HC mixer must be off (rank 256)");
+  Require(p.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2048Rank256,
+          "Qwen4 fused HC mixer (2048/256, qwen4/hc_mix_fused.hip.cpp)");
   Require(p.hc_projection == route::HcProjection::kRowGroup32,
           "Qwen4 fused HC projection with the 32-tile mixer");
   Require(!p.hc_down_deep_f16, "Qwen4 HcDownSiluF16 deep steps must be off");

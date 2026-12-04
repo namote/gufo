@@ -532,6 +532,14 @@ std::size_t HcMixQ8FusedStateBytes();
 /// otherwise.
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream);
+/// HcMixQ8Fused at Qwen4-35B-A3B's 4 x 2048 streams and rank 256
+/// (qwen4/hc_mix_fused.hip.cpp): byte for byte the separate kernels'
+/// outputs at that geometry; false, with nothing launched, for any other.
+/// Its state is HcMixQ8FusedQwen4StateBytes() zeroed bytes, under the same
+/// rules.
+std::size_t HcMixQ8FusedQwen4StateBytes();
+bool HcMixQ8FusedQwen4(void* state, const HcFusedMix& mix,
+                       std::uint32_t n_tokens, hipStream_t stream);
 /// HcCombine writing the normalized output as F16, the width the next
 /// mixer's projection and epilogue consume on the F16 mixer input route.
 /// A non-null `xn_q8` also receives the norm quantized into the tiled Q8

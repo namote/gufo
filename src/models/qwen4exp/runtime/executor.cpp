@@ -429,6 +429,12 @@ constexpr std::size_t kArenaAlignment = 256;
 /// wide set is mapped (kHostSnapshotHeadroomBytes in serve).
 constexpr std::uint64_t kWidePassHostFloor = std::uint64_t{4} << 30;
 
+/// One state serves whichever fused decode HC mixer the routes select
+/// (route::FusedHcMixerKernel); both kernels keep their counters first.
+std::size_t HcFusedStateBytes() {
+  return std::max(HcMixQ8FusedStateBytes(), HcMixQ8FusedQwen4StateBytes());
+}
+
 /// One profile's rows and detector column; given back when the last table
 /// (or session) holding it lets go.
 struct AbliterationLease {
@@ -1212,8 +1218,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
   e->indexer_side_fused_state_ =
       Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
-  e->hc_fused_state_ =
-      Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
+  e->hc_fused_state_ = Alloc<std::uint8_t>(a, HcFusedStateBytes(), error_msg);
   if (c.ple_layer >= 0) {
     s.ple_history_scratch =
         f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
@@ -2329,7 +2334,7 @@ void Executor::ResetFusedCounters() const {
     (void)hipMemsetAsync(indexer_side_fused_state_, 0, IndexerFusedStateBytes(),
                          stream_);
   if (hc_fused_state_ != nullptr)
-    (void)hipMemsetAsync(hc_fused_state_, 0, HcMixQ8FusedStateBytes(), stream_);
+    (void)hipMemsetAsync(hc_fused_state_, 0, HcFusedStateBytes(), stream_);
   if (s_.draft_sketch_counters != nullptr)
     (void)hipMemsetAsync(s_.draft_sketch_counters, 0, 2 * sizeof(std::uint32_t),
                          stream_);
