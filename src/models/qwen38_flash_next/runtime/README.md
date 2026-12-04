@@ -16,3 +16,4 @@ model) and its `Session`s. The implementation is split by stage:
 | `executor_snapshot.{hpp,cpp}` | Session snapshots, prefill checkpoints, the saved-session format |
 | `executor_batch.cpp` | Batched decode across sessions |
 | `executor_internal.hpp` | Private helpers shared by the executor files |
+| [`../route_policy.hpp`](../route_policy.hpp) | Which shape-specialized kernel routes a size profile may take (fused HC mixer, QKV/SSM epilogues, row groups, WMMA prefill attention, ...); a route is off unless the dimensions equal the ones its kernel was written for, and the generic route named beside each predicate runs instead |

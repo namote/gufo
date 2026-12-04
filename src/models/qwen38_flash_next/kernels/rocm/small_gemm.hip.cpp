@@ -3,6 +3,7 @@
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -128,7 +129,8 @@ void LaunchHcDownDeep(const void* w, const float* x, float* out,
 }
 
 void HcDownSiluF16(const void* w, const float* x, float* out,
-                   std::uint32_t n_tokens, hipStream_t stream) {
+                   std::uint32_t n_tokens, hipStream_t stream, std::uint32_t m,
+                   std::uint32_t k) {
   // The fused SiLU compiled differently for some rows despite nominally
   // identical source expressions. Keep the established F32 store boundary.
   // Steps in flight are bounded by the live x registers (4 * tokens each);
@@ -138,8 +140,10 @@ void HcDownSiluF16(const void* w, const float* x, float* out,
                         reinterpret_cast<std::uintptr_t>(x)) %
                            16 ==
                        0;
-  if (!aligned || n_tokens == 0 || n_tokens > 6) {
-    SmallGemmStable(w, WeightType::kF16, x, out, n_tokens, 320, 10240, stream);
+  // The deep-step launches are sized for 320 x 10240 (their step counts need
+  // K % (128 * steps) == 0); other shapes take the generic launch.
+  if (!aligned || n_tokens == 0 || n_tokens > 6 || !route::HcDownTiles(m, k)) {
+    SmallGemmStable(w, WeightType::kF16, x, out, n_tokens, m, k, stream);
   } else {
     switch (n_tokens) {
       case 1:
@@ -162,7 +166,7 @@ void HcDownSiluF16(const void* w, const float* x, float* out,
         break;
     }
   }
-  SiluScale(out, 0.25F, std::size_t{n_tokens} * 320, stream);
+  SiluScale(out, 0.25F, std::size_t{n_tokens} * m, stream);
 }
 
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,

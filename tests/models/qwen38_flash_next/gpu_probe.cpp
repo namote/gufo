@@ -37,6 +37,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -646,6 +647,18 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (const char* tap = std::getenv("GUFO_GPU_LAYER_DUMP")) {
+    // Probe-only tap: post-layer residual rows of every pass, per layer.
+    const std::string tap_path = tap;
+    session->SetActivationObserver(
+        [tap_path](std::uint32_t, std::span<const float> rows) {
+          if (std::FILE* f = std::fopen(tap_path.c_str(), "ab")) {
+            std::fwrite(rows.data(), sizeof(float), rows.size(), f);
+            std::fclose(f);
+          }
+        },
+        true);
+  }
   std::vector<float> gpu_logits;
   std::vector<float> nll;  ///< --nll: per-position next-token NLL
   std::size_t logit_rows = 0;

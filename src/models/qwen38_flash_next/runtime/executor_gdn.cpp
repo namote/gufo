@@ -49,7 +49,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
     if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= scratch_rows_ && DenseF16Route(l.ssm_in, n_tokens)) {
+        n_tokens <= scratch_rows_ && DenseF16Route(l.ssm_in, n_tokens) &&
+        route::SsmFusedConv(l.ssm_in.rows, l.ssm_in.cols, channels)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       // The Z rows feed only the output norm: the side stream computes them
       // beside the convolution boundary and the alpha/beta GEMM. The fused
@@ -119,7 +120,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= scratch_rows_;
   const bool half_output =
-      tiled && l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144;
+      tiled && route::SsmOutHalf(l.ssm_out.rows, l.ssm_out.cols);
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.

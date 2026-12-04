@@ -588,10 +588,11 @@ constexpr std::uint32_t kHcDecodeMaxRows = 8;
 /// k_padded, lo_q8) in the same launch: each block owns one 32-row Q8_1
 /// group and finishes it in-block. Same arithmetic as
 /// qfn_mmq_q8_0_dense_vec_preq plus SiluScaleQ8_1. False on an unsupported
-/// call or a launch error.
+/// call or a launch error (including weights whose K, `cols`, is not 10240).
 bool HcDownSiluQ8_1(const void* weights, const void* input, float* lo,
                     float scale, std::uint32_t rows, std::uint32_t k_padded,
-                    void* lo_q8, hipStream_t stream);
+                    void* lo_q8, hipStream_t stream,
+                    std::uint32_t cols = 10240);
 /// Resolves HcDownSiluQ8_1's kernels before serving, without launching.
 hipError_t PrepareHcDecodeKernels();
 /// gate[i] = silu(gate[i]) * up[i], in place in `gate`.
@@ -625,6 +626,9 @@ bool SigmoidMulQ8_1(float* x, const float* g, std::size_t count, void* x_q8,
 /// Converts `count` floats to BF16 (or F16) for a 16-bit hipBLAS GEMM.
 void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
                        hipStream_t stream);
+/// In place: `count` BF16 values become the same values as F16 (exact for
+/// magnitudes in the F16 normal range; one thread per element).
+void ConvertBf16ToF16InPlace(void* data, std::size_t count, hipStream_t stream);
 
 /// W8A8 route for wide batches over Q8_0 weights: activations quantized per
 /// 32-wide block into the tiled fragment layout (`Q8TiledBytes(batch, k)`
@@ -681,14 +685,19 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 
 /// Q8_0 HC down projection [320,10240], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
+/// `rows` x `cols` describe the weights; the tiles are fixed, so any shape
+/// but 320 x 10240 launches nothing and returns false.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream);
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rows = 320, std::uint32_t cols = 10240);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
 /// Fixed geometry: 24 query heads, two KV heads, 256 dimensions, 64 rotary.
 /// Requires at least 1024 tokens; cache capacity must include position +
-/// tokens.
+/// tokens. `heads`, `kv_heads` and `hidden` (K) describe the weights; the
+/// defaults are the fixed geometry, and any other launches nothing and
+/// returns false (route_policy.hpp AttentionQkvEpilogue).
 /// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
@@ -697,7 +706,9 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
                       const YarnRope& yarn = {},
-                      const std::uint32_t* kv_blocks = nullptr);
+                      const std::uint32_t* kv_blocks = nullptr,
+                      std::uint32_t heads = 24, std::uint32_t kv_heads = 2,
+                      std::uint32_t hidden = 2560);
 
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
@@ -798,8 +809,11 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 
 /// Exact F16 320 x 10240 HC down projection followed by SiLU(x / 4).
 /// Uses SmallGemmStable's explicit FMA chain and F32 boundary at every width.
+/// `m` x `k` describe the weights; only 320 x 10240 has the deep-step
+/// launches, any other shape runs SmallGemmStable at its own size.
 void HcDownSiluF16(const void* w, const float* x, float* out,
-                   std::uint32_t n_tokens, hipStream_t stream);
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t m = 320, std::uint32_t k = 10240);
 
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.

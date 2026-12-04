@@ -5,6 +5,7 @@
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -764,11 +765,18 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope,
-                      const YarnRope& yarn, const std::uint32_t* kv_blocks) {
+                      const YarnRope& yarn, const std::uint32_t* kv_blocks,
+                      std::uint32_t heads, std::uint32_t kv_heads,
+                      std::uint32_t hidden) {
   if (n_tokens == 0 || weights == nullptr || input == nullptr ||
       q_gamma == nullptr || k_gamma == nullptr || query == nullptr ||
       gate == nullptr || keys == nullptr || values == nullptr ||
       position == nullptr)
+    return false;
+  // The epilogue's tile roles (48 query/gate tiles, two key, two value) and
+  // the GEMM shape below are the 24-head, hidden-2560 geometry's.
+  if (!route::AttentionQkvEpilogue(2 * (heads + kv_heads) * 256, hidden, heads,
+                                   kv_heads, 256, 64))
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
                                          keys,    values,  position, kv_blocks,
@@ -805,6 +813,9 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
       (inject_w != nullptr && inject == nullptr)) {
     return false;
   }
+  // The grouped raster order has no remainder: the row tiles divide by 8.
+  if (!route::RowTilesDivide(4 * hidden, 8))
+    return false;
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
   hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
                      dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
@@ -896,8 +907,9 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
     return false;
   }
   if (input_stride != 0 && input_stride != k) {
-    if (batch < 1024 || m != 2560 || k != 6144 || input_stride < k ||
-        input_stride % 8 != 0)
+    if (route::DenseF16WideTile(m, k, batch) !=
+            route::DenseF16Tile::kOutProjGrouped5 ||
+        input_stride < k || input_stride % 8 != 0)
       return false;
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 5, false, false,
                                            false, false, false, true>),
@@ -924,10 +936,13 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
     constexpr int kBN = 128;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
                     static_cast<unsigned int>((m + kWideBM - 1) / kWideBM));
-    if (m == 10240 && k == 320 && batch >= 1024) {
+    // The row-group and BK 2 routes are tuned to specific shapes; every other
+    // shape takes the plain tile (route_policy.hpp).
+    const auto tile = route::DenseF16WideTile(m, k, batch);
+    if (tile == route::DenseF16Tile::kHcUpGrouped8) {
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 8>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
-    } else if (batch >= 1024 && m == 2560 && k == 6144) {
+    } else if (tile == route::DenseF16Tile::kOutProjGrouped5) {
       // The output projection's activation is 50 MB at 4,096 tokens. In
       // grid order the resident blocks each walk a different token tile of
       // it; walking five row tiles of a token tile first shares each
@@ -935,12 +950,12 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
       // changes.
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1, 5>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
-    } else if (batch >= 1024 && (m == 16384 || m == 13312) && k == 2560) {
+    } else if (tile == route::DenseF16Tile::kSsmQkvTile) {
       // Eight row groups reuse each weight fragment across all token tiles
       // and keep fewer weight fragments live. K accumulation is unchanged.
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
-    } else if (batch >= 1024 && m == 2560) {
+    } else if (tile == route::DenseF16Tile::kSharedDownGrouped2) {
       // Shared-expert down: pairs of row tiles per token tile (-11 %).
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 2>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
@@ -969,7 +984,8 @@ bool HcUpF16Gemm(const void* w, const __half* x, __half* gate,
   if (batch >= 96) {
     const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
                     static_cast<unsigned int>((m + 255) / 256));
-    if (m == 10240 && k == 320 && batch >= 1024)
+    if (route::DenseF16WideTile(m, k, batch) ==
+        route::DenseF16Tile::kHcUpGrouped8)
       hipLaunchKernelGGL(
           (DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, false, false, false, false,
                               false, false, false, kF16, false, true>),
@@ -996,7 +1012,7 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, std::uint32_t checkpoint_tokens,
                      hipStream_t z_stream, hipEvent_t z_start) {
-  if (n_tokens == 0 || m != 16384 || k != 2560 || channels != 10240 ||
+  if (n_tokens == 0 || !route::SsmFusedConv(m, k, channels) ||
       kernel != kSsmConvTaps) {
     return false;
   }

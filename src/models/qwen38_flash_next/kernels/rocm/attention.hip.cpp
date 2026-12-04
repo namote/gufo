@@ -5,6 +5,7 @@
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen38_flash_next/kvarn_plane.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -597,6 +598,13 @@ constexpr std::uint32_t kWmmaKStride = kWmmaHeadDim + 8;
 // Union-mask capacity of the live visible extent: one bit per 4-token block,
 // 262,144 visible tokens. Rows may be strided wider.
 constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
+// WmmaCausalAttentionContextLimit is route::WmmaPrefillContextLimit: the
+// packed sparse window (four queries x GQA 12 = 48 rows, three row blocks)
+// and the register-held mask words exist for these constants only.
+static_assert(kWmmaQueryHeads == route::kQueryHeadsFlash &&
+              kWmmaKvHeads == route::kKvHeadsFlash &&
+              kWmmaHeadDim == route::kHeadDimFlash && kWmmaRatio == 4 &&
+              kWmmaMaxMaskWords * kWmmaRatio * 32 == route::kWmmaMaskTokens);
 
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2
 /// heads (a row block is 16 queries of one head, grid.y over head pairs).

@@ -19,8 +19,8 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // One counter block per executor, used in stream order on stream_.
   return hc_fused_state_ != nullptr && stream_ != side_stream_ &&
          model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
-         n_tokens >= 1 && n_tokens <= kVecBatch && c.hc_count == 4 &&
-         c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+         n_tokens >= 1 && n_tokens <= kVecBatch &&
+         route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank) &&
          UnpaddedQ8(c.HcDim()) && UnpaddedQ8(c.hidden_size) &&
          m.down.exl3 == nullptr && m.down.type == GgmlType::kQ8_0 &&
          m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
@@ -359,14 +359,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     xn_q8_ready_ = {};
     if (half_src_ == s_.xn)
       half_src_ = nullptr;
+    // s_.xn is rewritten below: a tiled Q8 copy of its earlier rows is stale.
+    // The writer is a batched mixer (HcMixBatch) or a wide down projection
+    // before a layer without `next_norm` (the PLE layer).
+    if (q8t_src_ == s_.xn)
+      q8t_src_ = nullptr;
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
   const bool extras =
       n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
-      xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      xn_half_ && n_tokens >= 96 && extras &&
+      route::HcFusedProjection(c.hc_count, c.hidden_size, c.hc_low_rank) &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   // EXL3 decode/verify reads the Q8_0 copy the prefill W8A8 route uses:
@@ -378,15 +383,16 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // (SiLU, scale, quantize) for the Q8_0 up projection: one launch fewer,
   // the same arithmetic, no block waiting for another.
   const bool q8_decode_silu =
-      q8_decode_down && n_tokens <= kHcDecodeMaxRows && c.hc_count == 4 &&
-      c.hc_low_rank == 320 && m.down_q8.type == GgmlType::kQ8_0 &&
-      m.down_q8.rows == 320 && m.down_q8.cols == 10240 &&
-      m.up.type == GgmlType::kQ8_0 && m.up.cols == c.hc_low_rank;
+      q8_decode_down && n_tokens <= kHcDecodeMaxRows &&
+      route::HcDownSiluQ8(c.hc_count, c.hc_low_rank, m.down_q8.rows,
+                          m.down_q8.cols) &&
+      m.down_q8.type == GgmlType::kQ8_0 && m.up.type == GgmlType::kQ8_0 &&
+      m.up.cols == c.hc_low_rank;
   const bool fused_down =
       !q8_down && !q8_decode_down && model_->output().exl3 != nullptr &&
       !xn_half_ && !MatrixRows(n_tokens) && m.down.type == GgmlType::kF16 &&
-      m.up.type == GgmlType::kF16 && m.down.rows == 320 &&
-      m.down.cols == 10240 && c.hc_count == 4 && c.hc_low_rank == 320;
+      m.up.type == GgmlType::kF16 &&
+      route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
   // EXL3 prefill stores the HC gate as F16 (the Q8_0 up GEMM's F16-store
   // variant), halving its write and the vectorized epilogue's read.
   const bool half_gate =
@@ -397,8 +403,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
-                       reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_)) {
+                       reinterpret_cast<__half*>(s_.hc_gate), n_tokens, stream_,
+                       m.down.rows, m.down.cols)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -420,7 +426,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
               static_cast<std::uint32_t>(
                   qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 *
                   32),
-              s_.lo_q8_1, stream_)) {
+              s_.lo_q8_1, stream_, m.down_q8.cols)) {
         AssignError(error_msg, "fused HC down projection failed");
         return false;
       }
@@ -428,7 +434,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       if (!Dense(m.down_q8, s_.xn, s_.lo, n_tokens, error_msg))
         return false;
     } else if (fused_down) {
-      HcDownSiluF16(m.down.data, s_.xn, s_.lo, n_tokens, stream_);
+      HcDownSiluF16(m.down.data, s_.xn, s_.lo, n_tokens, stream_, m.down.rows,
+                    m.down.cols);
     } else if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg)) {
       return false;
     }

@@ -15,6 +15,7 @@
 #include "src/models/qwen38_flash_next/exl3_weights.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
@@ -62,6 +63,15 @@ struct Uploader {
   /// EXL3 pack: under HcMode::kQ8 its F16 HC up weights are replaced by
   /// Q8_0 copies.
   bool exl3_model{false};
+  /// Keep the router's F32 weights (Flash-Next narrows them to F16): a
+  /// 256-expert router is sensitive to F16 rounding, which flips near-tied
+  /// top-k choices against the F32 reference.
+  bool f32_router{false};
+  /// Dense BF16 projections (Qwen4) upload as F16: the wide route then
+  /// rounds activations to F16 (11 mantissa bits) instead of BF16 (8).
+  bool bf16_as_f16{false};
+  /// Device tensors converted in place from BF16 to F16 after the upload.
+  std::vector<std::pair<void*, std::size_t>> bf16_conversions;
   /// Places every mixer's down/up weights, the draft block's included.
   HcMode hc_mode{kDefaultHcMode};
   bool ok{true};
@@ -223,6 +233,13 @@ struct Uploader {
                          nullptr);
     d.data = ptr;
     d.type = t.type;
+    // Matrices only: a BF16 vector (norm, bias) is read through `.f32()` and
+    // would be corrupted by an in-place conversion to half bits.
+    if (bf16_as_f16 && t.type == core::GgmlType::kBF16 && t.experts == 1 &&
+        t.rows > 1) {
+      d.type = core::GgmlType::kF16;
+      bf16_conversions.emplace_back(ptr, t.cols * t.rows);
+    }
     d.cols = static_cast<std::uint32_t>(t.cols);
     d.rows = static_cast<std::uint32_t>(t.rows);
     d.experts = static_cast<std::uint32_t>(t.experts);
@@ -282,9 +299,11 @@ struct Uploader {
   /// Uploads matrices of one type stacked along rows; every input shares
   /// `cols`. An F32 stack (router logits, GDN alpha/beta: the only
   /// unquantized projections) is narrowed to F16, which the wide-batch GEMM
-  /// tier runs at speed. A Q8_0 stack merges projections of one input into
-  /// a single decode GEMV.
-  DeviceTensor Stack(std::initializer_list<const TensorRef*> parts) {
+  /// tier runs at speed, unless `keep_f32` is set (the router of a non-
+  /// Flash-Next profile: near-tied top-k choices flip at F16). A Q8_0 stack
+  /// merges projections of one input into a single decode GEMV.
+  DeviceTensor Stack(std::initializer_list<const TensorRef*> parts,
+                     bool keep_f32 = false) {
     DeviceTensor d;
     if (!ok) {
       return d;
@@ -328,7 +347,8 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    if (type == core::GgmlType::kQ8_0 || type == core::GgmlType::kF16) {
+    if (type == core::GgmlType::kQ8_0 || type == core::GgmlType::kF16 ||
+        keep_f32) {
       if (Measuring()) {
         return d;
       }
@@ -340,7 +360,7 @@ struct Uploader {
       d.rows = static_cast<std::uint32_t>(rows);
       if (type == core::GgmlType::kQ8_0)
         max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
-      else
+      else if (type == core::GgmlType::kF16)
         max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
       return d;
     }
@@ -497,7 +517,7 @@ struct Uploader {
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
     d.ple_conv1d = Copy(l.ple_conv1d);
-    d.router = Stack({&l.router, &l.shexp_gate_inp});
+    d.router = Stack({&l.router, &l.shexp_gate_inp}, f32_router);
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
     d.ffn_down_exps = Copy(l.ffn_down_exps);
@@ -722,6 +742,16 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
     std::string* error_msg) {
+  // The metadata loader recognizes more size profiles than the kernels are
+  // validated for; refuse those before allocating device weights.
+  if (!GeometryHasKernels(w.config.geometry)) {
+    if (error_msg != nullptr) {
+      *error_msg = "no validated HIP kernels for the " +
+                   std::string(GeometryName(w.config.geometry)) +
+                   " size profile";
+    }
+    return nullptr;
+  }
   // The CPU reference also reads Q6_K, but the production embedding, dense
   // and routed kernels do not. Reject it before allocating device weights.
   const auto supported = [&](const TensorRef& t) {
@@ -768,6 +798,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!stager) {
     return nullptr;
   }
+  const route::PrecisionPolicy precision =
+      route::PrecisionPolicyFor(w.config.geometry);
   // Measure first: the placement is decided once, from the bytes this walk
   // will request of the device heap.
   std::uint64_t measured = 0;
@@ -785,6 +817,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     measure.mtp_checkpoint_base = mtp_checkpoint_base;
     measure.exl3_model = w.exl3_storage != nullptr;
     measure.hc_mode = w.hc_mode;
+    measure.f32_router = precision.router_f32;
+    measure.bf16_as_f16 = precision.bf16_matrices_as_f16;
     (void)measure.Model(w, mtp, shard_count);
     if (!measure.ok) {
       return nullptr;
@@ -800,6 +834,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   up.mtp_checkpoint_base = mtp_checkpoint_base;
   up.exl3_model = w.exl3_storage != nullptr;
   up.hc_mode = w.hc_mode;
+  up.f32_router = precision.router_f32;
+  up.bf16_as_f16 = precision.bf16_matrices_as_f16;
   Uploaded uploaded = up.Model(w, mtp, shard_count);
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
@@ -818,6 +854,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
   for (const auto& c : up.q8_conversions)
     QuantizeHalfQ8_0(c.source, c.destination, c.count, nullptr);
+  for (const auto& [data, count] : up.bf16_conversions)
+    ConvertBf16ToF16InPlace(data, count, nullptr);
   const auto status = hipDeviceSynchronize();
   if (status != hipSuccess) {
     if (error_msg != nullptr) {

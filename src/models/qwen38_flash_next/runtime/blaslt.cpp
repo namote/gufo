@@ -4,6 +4,7 @@
 #include <hipblaslt/hipblaslt-ext.hpp>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
@@ -14,16 +15,18 @@ void AssignError(std::string* error, const char* message) {
   }
 }
 
-bool OwnF16(hipDataType type, int k) {
+bool OwnF16(hipDataType type, int k, std::uint32_t hidden) {
   // Every F16 projection of the hidden row (router, GDN alpha/beta at any
   // expert count): library plans are chosen per token count, so a row's
   // logits would depend on its pass width.
-  return type == HIP_R_16F && k == 2560;
+  return type == HIP_R_16F &&
+         route::BlasLtOwnsHiddenK(static_cast<std::uint32_t>(k), hidden);
 }
 
-bool OwnBf16(hipDataType type, int m, int k) {
+bool OwnBf16(hipDataType type, int m, int k, std::uint32_t hidden) {
   // The indexer query and key projections, and a TP2 rank's halves.
-  return type == HIP_R_16BF && k == 2560 &&
+  return type == HIP_R_16BF &&
+         route::BlasLtOwnsHiddenK(static_cast<std::uint32_t>(k), hidden) &&
          (m == 512 || m == 256 || m == 128 || m == 64);
 }
 
@@ -55,9 +58,11 @@ BlasLt::~BlasLt() {
   }
 }
 
-std::unique_ptr<BlasLt> BlasLt::Create(hipStream_t stream, std::string* error) {
+std::unique_ptr<BlasLt> BlasLt::Create(hipStream_t stream, std::string* error,
+                                       std::uint32_t hidden) {
   std::unique_ptr<BlasLt> blas(new BlasLt());
   blas->stream_ = stream;
+  blas->hidden_ = hidden;
   if (hipblasLtCreate(&blas->handle_) != HIPBLAS_STATUS_SUCCESS) {
     AssignError(error, "hipblasLtCreate failed");
     return nullptr;
@@ -140,7 +145,7 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // Library edge tiles change the accumulation order when the same token
   // moves within a batch. Router and recurrent-gate errors then amplify across
   // layers. Keep one K reduction for every row and prefill chunk size.
-  if (OwnF16(type, k)) {
+  if (OwnF16(type, k, hidden_)) {
     return UnquantizedF16Gemm(weights, static_cast<const __half*>(input), out,
                               n, m, k, stream_);
   }
@@ -148,7 +153,7 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // at a block rotated by the tile's index in the batch, so a token's indexer
   // score depended on its position modulo 128 tokens within the prefill
   // chunk, and a top-k near-tie could select another key with the chunking.
-  if (OwnBf16(type, m, k)) {
+  if (OwnBf16(type, m, k, hidden_)) {
     return DenseBf16Gemm(weights, input, out, n, m, k, stream_);
   }
   Plan* p = FindPlan(type, m, n, k, error);
@@ -161,7 +166,7 @@ bool BlasLt::Prepare(hipDataType type, int m, int n, int k,
     AssignError(error, "hipBLASLt dimensions must be positive");
     return false;
   }
-  return OwnF16(type, k) || OwnBf16(type, m, k) ||
+  return OwnF16(type, k, hidden_) || OwnBf16(type, m, k, hidden_) ||
          FindPlan(type, m, n, k, error) != nullptr;
 }
 
@@ -176,8 +181,9 @@ BlasLt::Plan* BlasLt::FindPlan(hipDataType type, int m, int n, int k,
   return p.get();
 }
 
-bool BlasLt::UsesOwnKernel(hipDataType type, int m, int k) {
-  return OwnF16(type, k) || OwnBf16(type, m, k);
+bool BlasLt::UsesOwnKernel(hipDataType type, int m, int k,
+                           std::uint32_t hidden) {
+  return OwnF16(type, k, hidden) || OwnBf16(type, m, k, hidden);
 }
 
 bool BlasLt::LibraryGemm(const void* weights, const void* input, float* out,

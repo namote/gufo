@@ -3,6 +3,7 @@
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -1104,6 +1105,14 @@ constexpr std::uint32_t kFusedMaxTokens = 8;
 constexpr std::uint32_t kFusedMoeSlots = kHcMixFusedMoeSlots;
 static_assert(kFusedParts * kThreads == kFusedHidden &&
               kFusedParts * kFusedWaves == kFusedUnits);
+// The routes that reach this kernel are decided by route::FusedHcMixer.
+static_assert(kFusedHidden == route::kHiddenFlash &&
+              kFusedRank == route::kRankFlash);
+// HcMixQ8FusedKernel maps four lanes to each Q8_0 block of a rank row and
+// lanes 0-7 also take the row's last two blocks (`second`): a rank row of
+// exactly ten blocks. Another rank gives wrong sums without any error, so
+// a changed rank must rework the lane mapping before this assert is edited.
+static_assert(kFusedRankBlocks == 10);
 
 struct HcFusedState {
   unsigned taken[5];  ///< items taken: combine rows, down tiles, mix units,

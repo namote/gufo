@@ -1060,7 +1060,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Pinned host staging serves both scratch sets: Tw is the widest pass.
   const std::size_t T = e->options_.max_batch;
   const std::size_t Tw = e->max_pass_rows_;
-  e->blaslt_ = BlasLt::Create(e->stream_, error_msg);
+  e->blaslt_ = BlasLt::Create(e->stream_, error_msg, c.hidden_size);
   if (e->blaslt_ == nullptr) {
     return nullptr;
   }

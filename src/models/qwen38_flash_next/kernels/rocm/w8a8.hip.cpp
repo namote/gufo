@@ -4,6 +4,7 @@
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_internal.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
@@ -513,9 +514,9 @@ hipError_t PrepareHcDownSiluQ8() {
 
 bool HcDownSiluQ8_1(const void* weights, const void* input, float* lo,
                     float scale, std::uint32_t rows, std::uint32_t k_padded,
-                    void* lo_q8, hipStream_t stream) {
+                    void* lo_q8, hipStream_t stream, std::uint32_t cols) {
   if (rows == 0 || rows > kHcDecodeMaxRows || k_padded < 320 ||
-      k_padded % 32 != 0)
+      k_padded % 32 != 0 || !route::HcDownTiles(320, cols))
     return false;
   LaunchHcDownSiluQ8(weights, input, lo, scale, rows, k_padded, lo_q8, stream);
   return hipGetLastError() == hipSuccess;
@@ -650,8 +651,10 @@ void LaunchW8A8Tail(const void* w, const void* x_tiled,
 }
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr)
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rows, std::uint32_t cols) {
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      !route::HcDownTiles(rows, cols))
     return false;
   const std::size_t tiled = W8A8TailSplit(n_tokens, 10240);
   if (tiled <= kW8A8NarrowMaxTokens) {

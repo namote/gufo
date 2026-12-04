@@ -9,6 +9,7 @@
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 #include "src/models/qwen38_flash_next/runtime/executor.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -226,15 +227,16 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
     return qfn_mmq_q8_1_bytes(padded, static_cast<int>(cols)) <=
            Q8TiledBytes(scratch_rows_, model_->max_q8_cols());
   };
-  const bool fused_down = !gguf && m.down.type == core::GgmlType::kF16 &&
-                          m.down.rows == 320 && m.down.cols == 10240 &&
-                          c.hc_count == 4 && c.hc_low_rank == 320;
+  const bool fused_down =
+      !gguf && m.down.type == core::GgmlType::kF16 &&
+      route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
   // An EXL3 model's down reads the Q8_0 copy the single-request route uses.
   const bool q8_down = !gguf && !m.down_q8.empty();
   const float scale = 1.0F / static_cast<float>(c.hc_count);
   bool up_done = false;
   if (fused_down && !q8_down) {
-    HcDownSiluF16(m.down.data, s_.xn, s_.lo, rows, stream_);
+    HcDownSiluF16(m.down.data, s_.xn, s_.lo, rows, stream_, m.down.rows,
+                  m.down.cols);
   } else {
     if (!DenseBatch(q8_down ? m.down_q8 : m.down, s_.xn, s_.lo, rows, error))
       return false;
@@ -938,17 +940,13 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                w.cols, stream_) == 0 ||
            Fail(error, "batched Q8 projection failed");
   };
-  if (w.rows == 320 && w.cols == 10240) {
+  if (route::HcDownMmqSpecial(w.rows, w.cols)) {
     const auto full = rows / kDecodeRows * kDecodeRows;
     return project(0, full) && (full == rows || project(full, rows - full));
   }
   // Three matrix tiles help 33–48 rows; four tiles cost more than two
   // 32-row launches. Small outputs with long K sweeps stay at eight.
-  const auto chunk =
-      ((w.cols == 2560 && w.rows >= 1024) || (w.cols == 320 && w.rows == 10240))
-          ? (w.cols == 2560 && w.rows >= 8192 && rows > 32 && rows <= 48 ? 48U
-                                                                         : 32U)
-          : kDecodeRows;
+  const auto chunk = route::WideBatchChunk(w.rows, w.cols, rows, kDecodeRows);
   if (chunk == 32 && rows >= 64) {
     const auto full = rows / 32 * 32;
     return project(0, full) && (full == rows || project(full, rows - full));

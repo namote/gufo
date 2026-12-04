@@ -268,16 +268,16 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const bool fused_projection =
         !projections_ready && WidePrefill(n_tokens) &&
         n_tokens <= scratch_rows_ && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
-        c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-        c.rotary_dim == 64;
+        route::AttentionQkvEpilogue(l.attn_qkv.rows, l.attn_qkv.cols,
+                                    c.num_heads, c.num_kv_heads, c.head_dim,
+                                    c.rotary_dim);
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
           l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate, write_k,
           write_v, n_tokens, pos, c.rope_theta, c.rms_eps, stream_, s.rope,
-          yarn_, write_rows);
+          yarn_, write_rows, c.num_heads, c.num_kv_heads, l.attn_qkv.cols);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;

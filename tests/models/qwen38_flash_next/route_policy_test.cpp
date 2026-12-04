@@ -1,0 +1,285 @@
+// Route decisions of the shape-specialized kernels (route_policy.hpp): every
+// decision equals the condition the code applied before the header existed
+// for Flash-Next, and the Qwen4-35B-A3B profile takes the generic routes.
+
+#include "src/models/qwen38_flash_next/route_policy.hpp"
+
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace qfn = gufo::models::qwen38_flash_next;
+namespace route = qfn::route;
+using route::DenseF16Tile;
+
+namespace {
+
+void Require(bool condition, const char* message) {
+  if (!condition)
+    throw std::runtime_error(message);
+}
+
+qfn::Config FlashNext() {
+  qfn::Config c;
+  c.geometry = qfn::Geometry::kFlashNext;
+  c.num_layers = 48;
+  c.num_layers_all = 49;
+  c.hidden_size = 2560;
+  c.vocab_size = 248320;
+  c.context_length = 262144;
+  c.hc_count = 4;
+  c.hc_low_rank = 320;
+  c.full_attention_interval = 4;
+  c.num_heads = 24;
+  c.num_kv_heads = 2;
+  c.head_dim = 256;
+  c.rotary_dim = 64;
+  c.indexer_heads = 4;
+  c.indexer_head_dim = 128;
+  c.indexer_top_k = 2048;
+  c.compress_ratio = 4;
+  c.ssm_conv_kernel = 4;
+  c.ssm_head_dim = 128;
+  c.ssm_num_k_heads = 16;
+  c.ssm_num_v_heads = 48;
+  c.ssm_inner_size = 6144;
+  c.num_experts = 512;
+  c.num_experts_used = 10;
+  c.expert_ff = 640;
+  c.shared_expert_ff = 640;
+  c.ple_layer = 1;
+  c.ple_head_dim = 160;
+  return c;
+}
+
+qfn::Config Qwen4() {
+  qfn::Config c = FlashNext();
+  c.geometry = qfn::Geometry::kQwen4_35bA3b;
+  c.num_layers = 40;
+  c.num_layers_all = 40;
+  c.hidden_size = 2048;
+  c.context_length = 1048576;
+  c.hc_low_rank = 256;
+  c.num_heads = 16;
+  c.ssm_num_v_heads = 32;
+  c.ssm_inner_size = 4096;
+  c.num_experts = 256;
+  c.num_experts_used = 8;
+  c.expert_ff = 512;
+  c.shared_expert_ff = 512;
+  c.ple_head_dim = 128;
+  return c;
+}
+
+// The conditions as they were written before route_policy.hpp, quoted from
+// dense_gemm.hip.cpp DenseF16Gemm / HcUpF16Gemm. `batch >= 96` and m > 512
+// already hold where the chain runs.
+DenseF16Tile LegacyDenseF16Tile(std::uint64_t m, std::uint64_t k,
+                                std::uint64_t batch) {
+  if (m == 10240 && k == 320 && batch >= 1024)
+    return DenseF16Tile::kHcUpGrouped8;
+  if (batch >= 1024 && m == 2560 && k == 6144)
+    return DenseF16Tile::kOutProjGrouped5;
+  if (batch >= 1024 && (m == 16384 || m == 13312) && k == 2560)
+    return DenseF16Tile::kSsmQkvTile;
+  if (batch >= 1024 && m == 2560)
+    return DenseF16Tile::kSharedDownGrouped2;
+  return DenseF16Tile::kGeneric;
+}
+
+// executor_batch.cpp DenseBatch, before WideBatchChunk.
+std::uint32_t LegacyChunk(std::uint32_t cols, std::uint32_t rows,
+                          std::uint32_t batch, std::uint32_t decode_rows) {
+  return ((cols == 2560 && rows >= 1024) || (cols == 320 && rows == 10240))
+             ? (cols == 2560 && rows >= 8192 && batch > 32 && batch <= 48 ? 48U
+                                                                          : 32U)
+             : decode_rows;
+}
+
+void CheckLegacyEquivalence() {
+  const std::uint64_t ms[] = {0,     8,     64,    256,   320,  512,  640,
+                              2048,  2560,  4096,  5120,  6144, 8192, 9216,
+                              10240, 12288, 13312, 16384, 20480};
+  const std::uint64_t ks[] = {0,    32,   256,  320,  512,  640,  2048,
+                              2560, 4096, 5120, 6144, 8192, 10240};
+  const std::uint64_t batches[] = {0, 1, 95, 96, 512, 1023, 1024, 4096};
+  for (auto m : ms)
+    for (auto k : ks)
+      for (auto b : batches)
+        Require(route::DenseF16WideTile(m, k, b) == LegacyDenseF16Tile(m, k, b),
+                "DenseF16WideTile differs from the legacy chain");
+  const std::uint32_t dims[] = {0,    128,  256,  320,   640,   1024, 2048,
+                                2560, 8192, 8193, 10240, 13312, 16384};
+  const std::uint32_t rows[] = {0, 1, 8, 32, 33, 47, 48, 49, 64, 96};
+  for (auto w_rows : dims)
+    for (auto w_cols : dims)
+      for (auto r : rows)
+        Require(route::WideBatchChunk(w_rows, w_cols, r, 8) ==
+                    LegacyChunk(w_cols, w_rows, r, 8),
+                "WideBatchChunk differs from the legacy expression");
+  // The exact-shape launcher gates, as the old literals.
+  for (std::uint32_t h : {0U, 2048U, 2560U, 3072U})
+    for (std::uint32_t r : {0U, 256U, 320U, 384U})
+      for (std::uint32_t hc : {0U, 1U, 4U}) {
+        const bool legacy = hc == 4 && h == 2560 && r == 320;
+        Require(route::FusedHcMixer(hc, h, r) == legacy, "fused mixer gate");
+        Require(route::HcFusedProjection(hc, h, r) == legacy,
+                "fused projection gate");
+      }
+  for (std::uint32_t r : {0U, 256U, 320U, 10240U})
+    for (std::uint32_t c : {0U, 8192U, 10240U, 2560U}) {
+      Require(route::HcDownTiles(r, c) == (r == 320 && c == 10240),
+              "HC down tiles gate");
+      Require(route::HcDownMmqSpecial(r, c) == (r == 320 && c == 10240),
+              "HC down mmq gate");
+      Require(route::HcDownDeepF16(4, 320, r, c) == (r == 320 && c == 10240),
+              "HC down deep gate");
+      Require(!route::HcDownDeepF16(4, 256, r, c) &&
+                  !route::HcDownSiluQ8(2, 320, r, c),
+              "HC down deep gate needs rank 320 and four streams");
+    }
+  for (std::uint32_t rows : {9216U, 13312U})
+    for (std::uint32_t cols : {2048U, 2560U})
+      for (std::uint32_t heads : {16U, 24U})
+        Require(route::AttentionQkvEpilogue(rows, cols, heads, 2, 256, 64) ==
+                    (rows == 13312 && cols == 2560 && heads == 24),
+                "attention epilogue gate");
+  Require(!route::AttentionQkvEpilogue(13312, 2560, 24, 4, 256, 64) &&
+              !route::AttentionQkvEpilogue(13312, 2560, 24, 2, 128, 64) &&
+              !route::AttentionQkvEpilogue(13312, 2560, 24, 2, 256, 32),
+          "attention epilogue gate checks kv heads, head dim and rotary");
+  for (std::uint64_t m : {12288ULL, 16384ULL})
+    for (std::uint64_t k : {2048ULL, 2560ULL})
+      for (std::uint64_t ch : {8192ULL, 10240ULL})
+        Require(route::SsmFusedConv(m, k, ch) ==
+                    (m == 16384 && k == 2560 && ch == 10240),
+                "ssm conv gate");
+  Require(route::SsmOutHalf(2560, 6144) && !route::SsmOutHalf(2048, 4096) &&
+              !route::SsmOutHalf(2560, 4096) && !route::SsmOutHalf(2048, 6144),
+          "ssm out gate");
+  Require(route::W8A8Wave64OutProjection(1024, 2560, 6144) &&
+              !route::W8A8Wave64OutProjection(1023, 2560, 6144) &&
+              !route::W8A8Wave64OutProjection(1024, 2048, 4096),
+          "wave64 gate");
+  Require(route::WmmaPrefillContextLimit(24, 2, 256, 4) == 262144 &&
+              route::WmmaPrefillContextLimit(16, 2, 256, 4) == 0 &&
+              route::WmmaPrefillContextLimit(24, 2, 256, 8) == 0 &&
+              route::WmmaPrefillContextLimit(24, 4, 256, 4) == 0 &&
+              route::WmmaPrefillContextLimit(24, 2, 128, 4) == 0,
+          "wmma gate");
+  Require(route::BlasLtOwnsHiddenK(2560, 2560) &&
+              !route::BlasLtOwnsHiddenK(2048, 2560) &&
+              route::BlasLtOwnsHiddenK(2048, 2048) &&
+              !route::BlasLtOwnsHiddenK(2560, 2048) &&
+              !route::BlasLtOwnsHiddenK(0, 0),
+          "blaslt ownership");
+}
+
+void CheckRowGroups() {
+  // The grouped raster order has no remainder handling.
+  Require(route::RowTilesDivide(10240, 8) && route::RowTilesDivide(2560, 5) &&
+              route::RowTilesDivide(2560, 2),
+          "Flash-Next row groups must divide");
+  // Qwen4: eight tiles of 256 rows (out projection, shared down) do not
+  // divide by five; the HC up projection's 32 tiles divide by eight.
+  Require(!route::RowTilesDivide(2048, 5) && route::RowTilesDivide(2048, 2) &&
+              route::RowTilesDivide(8192, 8) && !route::RowTilesDivide(0, 1) &&
+              !route::RowTilesDivide(100, 1) && !route::RowTilesDivide(256, 0),
+          "row group divisibility");
+}
+
+void CheckFlashNext() {
+  const qfn::Config c = FlashNext();
+  const route::RoutePolicy p = route::RoutePolicyFor(c);
+  // Derived tensor shapes: attn_qkv 13312 x 2560, ssm_in 16384 x 2560,
+  // HC down 320 x 10240.
+  Require(c.HcDim() == 10240 && c.SsmConvChannels() == 10240 &&
+              2 * c.AttentionQDim() + 2 * c.AttentionKvDim() == 13312 &&
+              c.SsmConvChannels() + c.SsmValueDim() == 16384,
+          "Flash-Next tensor shapes");
+  Require(p.fused_hc_mixer, "Flash-Next fused HC mixer (2560/320)");
+  Require(p.hc_fused_projection, "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
+  Require(p.hc_down_deep_f16, "Flash-Next HcDownSiluF16 deep steps");
+  Require(p.hc_down_silu_q8, "Flash-Next HcDownSiluQ8_1");
+  Require(p.hc_down_mmq_special, "Flash-Next mmq 320 x 10240 routes");
+  Require(p.hc_up_tile == DenseF16Tile::kHcUpGrouped8,
+          "Flash-Next HC up row group 8");
+  Require(p.attention_qkv_epilogue, "Flash-Next QKV epilogue");
+  Require(p.ssm_fused_conv, "Flash-Next SSM fused conv");
+  Require(p.ssm_out_half, "Flash-Next SSM out half route");
+  Require(p.ssm_out_tile == DenseF16Tile::kOutProjGrouped5,
+          "Flash-Next out projection row group 5");
+  Require(p.shared_down_tile == DenseF16Tile::kSharedDownGrouped2,
+          "Flash-Next shared down row group 2");
+  Require(p.w8a8_wave64_out_projection, "Flash-Next wave64 out projection");
+  Require(p.wmma_context_limit == 262144, "Flash-Next WMMA 262144 tokens");
+  Require(p.blaslt_owns_hidden_k, "Flash-Next blaslt k == 2560");
+  Require(p.routed_down_by_expert, "Flash-Next routed down K == 640");
+  Require(p.mtp_costs_measured, "Flash-Next MTP costs are measured");
+  // The deployed numerics: changing either flag changes production output.
+  Require(!p.precision.router_f32, "Flash-Next router stays F16");
+  Require(!p.precision.bf16_matrices_as_f16,
+          "Flash-Next keeps BF16 weights as BF16");
+}
+
+void CheckQwen4() {
+  const qfn::Config c = Qwen4();
+  const route::RoutePolicy p = route::RoutePolicyFor(c);
+  Require(c.HcDim() == 8192 && c.SsmConvChannels() == 8192 &&
+              2 * c.AttentionQDim() + 2 * c.AttentionKvDim() == 9216 &&
+              c.SsmConvChannels() + c.SsmValueDim() == 12288 &&
+              c.SsmValueDim() == 4096,
+          "Qwen4 tensor shapes");
+  // Every route written for the Flash-Next dimensions is off.
+  Require(!p.fused_hc_mixer, "Qwen4 fused HC mixer must be off (rank 256)");
+  Require(!p.hc_fused_projection, "Qwen4 fused HC projection must be off");
+  Require(!p.hc_down_deep_f16, "Qwen4 HcDownSiluF16 deep steps must be off");
+  Require(!p.hc_down_silu_q8, "Qwen4 HcDownSiluQ8_1 must be off");
+  Require(!p.hc_down_mmq_special, "Qwen4 mmq 320 x 10240 must be off");
+  Require(p.hc_up_tile == DenseF16Tile::kGeneric, "Qwen4 HC up is plain");
+  Require(!p.attention_qkv_epilogue, "Qwen4 QKV epilogue must be off");
+  Require(!p.ssm_fused_conv, "Qwen4 SSM fused conv must be off");
+  Require(!p.ssm_out_half, "Qwen4 SSM out half route must be off");
+  Require(p.ssm_out_tile == DenseF16Tile::kGeneric,
+          "Qwen4 out projection must not use row group 5");
+  Require(p.shared_down_tile == DenseF16Tile::kGeneric,
+          "Qwen4 shared down is plain");
+  Require(!p.w8a8_wave64_out_projection, "Qwen4 wave64 route must be off");
+  Require(p.wmma_context_limit == 0,
+          "Qwen4 WMMA prefill must be off (24 heads, GQA 12)");
+  Require(p.blaslt_owns_hidden_k, "Qwen4 owns its hidden-size K");
+  Require(route::BlasLtOwnsHiddenK(2048, c.hidden_size) &&
+              !route::BlasLtOwnsHiddenK(2560, c.hidden_size),
+          "Qwen4 blaslt ownership follows its hidden size");
+  Require(!p.routed_down_by_expert, "Qwen4 routed down K == 512 is default");
+  Require(!p.mtp_costs_measured, "Qwen4 has no measured MTP costs");
+  // Shapes a Qwen4 tensor can have never select a tuned tile or chunk.
+  for (std::uint64_t m : {2048ULL, 4096ULL, 8192ULL, 9216ULL, 12288ULL})
+    for (std::uint64_t k : {256ULL, 512ULL, 2048ULL, 4096ULL, 8192ULL})
+      Require(route::DenseF16WideTile(m, k, 4096) == DenseF16Tile::kGeneric,
+              "Qwen4 shape selected a tuned DenseF16 tile");
+  for (std::uint32_t rows : {2048U, 8192U, 9216U, 12288U})
+    for (std::uint32_t cols : {256U, 512U, 2048U, 4096U, 8192U})
+      Require(route::WideBatchChunk(rows, cols, 40, 8) == 8,
+              "Qwen4 shape selected a tuned batch chunk");
+  Require(p.precision.router_f32, "Qwen4 router must stay F32");
+  Require(p.precision.bf16_matrices_as_f16,
+          "Qwen4 BF16 matrices must run with F16 activations");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    CheckLegacyEquivalence();
+    CheckRowGroups();
+    CheckFlashNext();
+    CheckQwen4();
+  } catch (const std::exception& e) {
+    std::cerr << "route_policy_test: " << e.what() << '\n';
+    return 1;
+  }
+  std::cout << "route_policy_test: ok\n";
+  return 0;
+}

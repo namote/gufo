@@ -21,8 +21,11 @@ public:
   BlasLt(const BlasLt&) = delete;
   BlasLt& operator=(const BlasLt&) = delete;
 
-  [[nodiscard]] static std::unique_ptr<BlasLt> Create(hipStream_t stream,
-                                                      std::string* error_msg);
+  /// `hidden` is the model's hidden size: the projections of the hidden row
+  /// (K == hidden) run the position-invariant own kernels (route_policy.hpp
+  /// BlasLtOwnsHiddenK). The default is the Flash-Next size.
+  [[nodiscard]] static std::unique_ptr<BlasLt> Create(
+      hipStream_t stream, std::string* error_msg, std::uint32_t hidden = 2560);
 
   /// Prepare descriptors and load the solution library without launching a
   /// GEMM or reading model data. Gemm uses the same exact-shape plan.
@@ -38,7 +41,8 @@ public:
                                  float* out, hipDataType type, int m, int n,
                                  int k, std::string* error_msg);
   /// Whether Gemm runs its own position-invariant kernel for this shape.
-  [[nodiscard]] static bool UsesOwnKernel(hipDataType type, int m, int k);
+  [[nodiscard]] static bool UsesOwnKernel(hipDataType type, int m, int k,
+                                          std::uint32_t hidden = 2560);
 
 private:
   BlasLt() = default;
@@ -52,6 +56,7 @@ private:
 
   hipblasLtHandle_t handle_{nullptr};
   hipStream_t stream_{nullptr};
+  std::uint32_t hidden_{2560};
   std::map<std::array<int, 4>, std::unique_ptr<Plan>> plans_;
 };
 

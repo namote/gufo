@@ -246,6 +246,23 @@ bool SigmoidMulQ8_1(float* x, const float* g, std::size_t count, void* x_q8,
   return true;
 }
 
+__global__ void Bf16ToF16Kernel(std::uint16_t* data, std::size_t count) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= count)
+    return;
+  const std::uint32_t wide = static_cast<std::uint32_t>(data[i]) << 16;
+  const float value = __uint_as_float(wide);
+  const __half half = __float2half(value);
+  data[i] = __half_as_ushort(half);
+}
+
+void ConvertBf16ToF16InPlace(void* data, std::size_t count,
+                             hipStream_t stream) {
+  hipLaunchKernelGGL(Bf16ToF16Kernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, static_cast<std::uint16_t*>(data), count);
+}
+
 void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
                        hipStream_t stream) {
   if (bf16) {

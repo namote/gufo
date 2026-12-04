@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 
 #include "src/models/qwen38_flash_next/cpu_ops.hpp"
@@ -616,6 +618,13 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
     HcMix(l.hc_ffn, res, mixed, inject);
     Moe(l, mixed, block_out);
     HcCombine(res, block_out, inject);
+    // Probe-only tap (default off): post-layer residual, appended per layer.
+    if (const char* tap = std::getenv("GUFO_REF_LAYER_DUMP")) {
+      if (std::FILE* f = std::fopen(tap, "ab")) {
+        std::fwrite(res.data(), sizeof(float), res.size(), f);
+        std::fclose(f);
+      }
+    }
   }
   if (!hc_out.empty()) {
     std::copy(res.begin(), res.end(), hc_out.begin());
