@@ -317,6 +317,70 @@ void TestQuantizedRows() {
   std::filesystem::remove(path);
 }
 
+// Q8_0 (Qwen4's 128-wide table): 4 blocks of 34 bytes per row, so rows do not
+// align to pages and some straddle a page boundary under direct I/O.
+void TestQ8Rows() {
+  const auto path =
+      std::filesystem::temp_directory_path() / "qwen38_ngram_q8.bin";
+  constexpr std::uint32_t dim = 128;
+  constexpr std::uint32_t rows = 300;
+  constexpr std::uint64_t offset = 4096 + 96;
+  const auto quant = [](std::uint32_t row, std::uint32_t col) {
+    return static_cast<std::int8_t>(
+        static_cast<int>((row * 7 + col * 13) % 255) - 127);
+  };
+  const auto scale = [](std::uint32_t row, std::uint32_t block) {
+    return (row + block) % 2 == 0 ? 0.25F : -1.5F;  // exact halves
+  };
+  {
+    std::ofstream file(path, std::ios::binary);
+    file.seekp(offset);
+    for (std::uint32_t row = 0; row < rows; ++row) {
+      for (std::uint32_t block = 0; block < dim / 32; ++block) {
+        const std::uint16_t half = scale(row, block) == 0.25F ? 0x3400 : 0xBE00;
+        file.write(reinterpret_cast<const char*>(&half), sizeof(half));
+        for (std::uint32_t i = 0; i < 32; ++i)
+          file.put(static_cast<char>(quant(row, block * 32 + i)));
+      }
+    }
+    Check(file.good(), "Q8_0 fixture written");
+  }
+  std::string error;
+  auto table =
+      OpenTable(path, offset, rows, dim, gufo::core::GgmlType::kQ8_0, &error);
+  Check(table != nullptr, error.c_str());
+  if (table) {
+    Check(table->RowBytes() == 136, "Q8_0 row is 4 blocks of 34 bytes");
+    const auto gather = [&](std::span<const std::uint32_t> ids) {
+      std::vector<float> out(ids.size() * dim + 16, -123.0F);
+      Check(table->Read(ids, std::span(out).first(ids.size() * dim)),
+            "Q8_0 gather completes");
+      for (std::size_t i = 0; i < ids.size(); ++i)
+        for (std::uint32_t col = 0; col < dim; ++col)
+          Check(
+              out[i * dim + col] == scale(ids[i], col / 32) *
+                                        static_cast<float>(quant(ids[i], col)),
+              "Q8_0 exact decoded value");
+      for (std::size_t i = ids.size() * dim; i < out.size(); ++i)
+        Check(out[i] == -123.0F, "Q8_0 output guard");
+    };
+    // Row 29 straddles the 8192-byte page edge of the fixture.
+    const std::array<std::uint32_t, 7> cold{0, 29, 30, 299, 30, 0, 150};
+    gather(cold);
+    gather(cold);
+    const std::array<std::uint32_t, 5> mixed{299, 1, 30, 2, 151};
+    gather(mixed);
+    std::filesystem::resize_file(path, 0);
+    gather(cold);
+    std::string bad;
+    Check(OpenTable(path, 0, 1, 100, gufo::core::GgmlType::kQ8_0, &bad) ==
+              nullptr,
+          "Q8_0 width not a multiple of 32 rejected");
+  }
+  table.reset();
+  std::filesystem::remove(path);
+}
+
 // Widely spaced rows exercise cache eviction, including simultaneous readers
 // whose compressed rows map to the same bounded-cache slot.
 void TestDistantRows() {
@@ -486,6 +550,7 @@ int main() {
   TestHash();
   TestTable();
   TestQuantizedRows();
+  TestQ8Rows();
   TestDistantRows();
   TestCounters();
   if (failures != 0) {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
@@ -13,16 +14,48 @@
 
 namespace gufo::models::qwen38_flash_next {
 
+/// The `qwen4exp` size profiles the loader recognizes. Every profile shares the
+/// layer pattern, attention, indexer, DeltaNet head and PLE geometry; they
+/// differ in the dimensions listed in config.cpp.
+enum class Geometry : std::uint8_t {
+  /// Qwen3.8-Flash-Next: 48 trunk layers, hidden 2560.
+  kFlashNext,
+  /// Qwen4-35B-A3B: 40 trunk layers, hidden 2048.
+  kQwen4_35bA3b,
+};
+
+[[nodiscard]] std::string_view GeometryName(Geometry geometry) noexcept;
+
+/// Whether the HIP kernels and runtime are validated for a profile. The
+/// metadata loader accepts every profile; `DeviceModel::Upload` refuses a
+/// profile for which this is false, so a model whose dimensions the kernels
+/// do not yet handle never reaches them. Set a profile's entry when its
+/// kernel audit items are done.
+[[nodiscard]] constexpr bool GeometryHasKernels(Geometry geometry) noexcept {
+  // Exhaustive switch, no default: a new profile fails to compile (-Wswitch)
+  // until someone decides whether its kernels are qualified.
+  switch (geometry) {
+    case Geometry::kFlashNext:
+      return true;
+    case Geometry::kQwen4_35bA3b:
+      // Runs the generic routes (runtime/route_policy.hpp turns the
+      // Flash-Next-specific fast paths off for its shapes).
+      return true;
+  }
+  return false;
+}
+
 /// Architecture parameters of a `qwen4exp` GGUF artifact. Every value is read
 /// from the file; the fixed limits below only bound what this runtime was
-/// written and validated for (Qwen3.8-Flash-Next, 48 trunk layers).
+/// written and validated for (the `Geometry` profiles).
 struct Config {
   static constexpr std::uint32_t kMaxPleHeads = 16;
   static constexpr std::uint32_t kMaxPleNgram = 3;
 
+  Geometry geometry{Geometry::kFlashNext};  ///< Set by FromGguf.
   std::uint32_t num_layers{0};      ///< Trunk layers (MTP block excluded).
   std::uint32_t num_layers_all{0};  ///< block_count, includes the MTP block.
-  std::uint32_t hidden_size{0};     ///< n_embd, 2560.
+  std::uint32_t hidden_size{0};     ///< n_embd, e.g. 2560 on Flash-Next.
   std::uint32_t vocab_size{0};      ///< 248320.
   std::uint32_t
       generation_vocab_size{};  ///< Native tokenizer IDs before head padding.
@@ -134,8 +167,8 @@ struct Config {
   /// PLE/SSM parameters are intentionally excluded: the draft is full
   /// attention.
   [[nodiscard]] bool MtpMatches(const Config& trunk) const noexcept {
-    return nextn_layers == 1 && num_layers == trunk.num_layers &&
-           hidden_size == trunk.hidden_size &&
+    return nextn_layers == 1 && geometry == trunk.geometry &&
+           num_layers == trunk.num_layers && hidden_size == trunk.hidden_size &&
            context_length == trunk.context_length && rms_eps == trunk.rms_eps &&
            hc_count == trunk.hc_count && hc_low_rank == trunk.hc_low_rank &&
            num_heads == trunk.num_heads && num_kv_heads == trunk.num_kv_heads &&

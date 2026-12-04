@@ -1,8 +1,14 @@
 #include "src/models/qwen38_flash_next/weights.hpp"
 
+#include <cstring>
+#include <deque>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <utility>
+#include <vector>
+
+#include "src/core/quant/ggml_dequant.hpp"
 
 namespace gufo::models::qwen38_flash_next {
 namespace {
@@ -44,6 +50,10 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error;
   bool ok{true};
+  /// Float copies of tensors the file stores in a narrower format; the
+  /// bound TensorRefs point into them (memory_owned).
+  std::shared_ptr<std::deque<std::vector<float>>> converted{
+      std::make_shared<std::deque<std::vector<float>>>()};
 
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
@@ -114,20 +124,121 @@ struct Binder {
     return t;
   }
 
+  /// Row slice [first, first + rows) of `whole`. Every supported format stores
+  /// rows independently, so the slice is a byte-offset view of the same
+  /// payload; bounds were checked for the whole tensor.
+  static TensorRef RowSlice(const TensorRef& whole, std::uint64_t first,
+                            std::uint64_t rows) {
+    TensorRef t = whole;
+    const std::size_t skip = whole.RowBytes() * first;
+    t.data = static_cast<const std::uint8_t*>(whole.data) + skip;
+    t.file_offset = whole.file_offset + skip;
+    t.rows = rows;
+    return t;
+  }
+
+  /// Binds two projections of one input that Flash-Next stores as separate
+  /// tensors and Qwen4 as one `combined` tensor whose first `first_rows` rows
+  /// are `first`. Exactly one layout must be present.
+  void Pair(const std::string& combined, const std::string& first_name,
+            std::uint64_t first_rows, const std::string& second_name,
+            std::uint64_t second_rows, std::uint64_t cols,
+            std::initializer_list<GgmlType> types, TensorRef& first,
+            TensorRef& second) {
+    const bool has_combined = reader.FindTensor(combined) != nullptr;
+    const bool has_first = reader.FindTensor(first_name) != nullptr;
+    const bool has_second = reader.FindTensor(second_name) != nullptr;
+    if (has_combined && (has_first || has_second)) {
+      Fail("tensor " + combined + " conflicts with " + first_name + " / " +
+           second_name + "; the file has both layouts");
+    } else if (has_combined) {
+      const TensorRef whole =
+          Get(combined, cols, first_rows + second_rows, 1, types);
+      if (!whole.empty()) {
+        first = RowSlice(whole, 0, first_rows);
+        second = RowSlice(whole, first_rows, second_rows);
+      }
+    } else if (!has_first && !has_second) {
+      Fail("missing tensors: need either " + first_name + " + " + second_name +
+           " or " + combined);
+    } else {
+      first = Get(first_name, cols, first_rows, 1, types);
+      second = Get(second_name, cols, second_rows, 1, types);
+    }
+  }
+
+  /// A float vector stored as F32, F16 or BF16; narrower formats are widened
+  /// exactly into memory kept alive by `converted`.
+  TensorRef FloatVector(const std::string& name, std::uint64_t cols,
+                        std::uint64_t rows) {
+    TensorRef t = Get(name, cols, rows, 1,
+                      {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16});
+    if (t.empty() || t.type == GgmlType::kF32) {
+      return t;
+    }
+    std::vector<float> values(cols * rows);
+    const auto* src = static_cast<const std::uint8_t*>(t.data);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, src + 2 * i, 2);
+      if (t.type == GgmlType::kF16) {
+        values[i] = quant::Fp16ToFloat(bits);
+      } else {
+        const std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16;
+        std::memcpy(&values[i], &wide, sizeof(float));
+      }
+    }
+    converted->push_back(std::move(values));
+    t.data = converted->back().data();
+    t.type = GgmlType::kF32;
+    t.memory_owned = true;
+    t.file_offset = 0;
+    return t;
+  }
+
+  /// Binds the mixer's down/up/inject matrices. Flash-Next stores `_down` and
+  /// `_inject` separately; Qwen4 stores `_down_inject`, whose first
+  /// hc_low_rank rows are the down projection and last hc_count rows the
+  /// inject rows. Exactly one form must be present.
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
+    const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
+                        GgmlType::kF32};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    m.up =
-        Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    if (with_inject) {
-      m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+    const std::string combined_name = prefix + "_down_inject.weight";
+    const bool combined =
+        with_inject && reader.FindTensor(combined_name) != nullptr;
+    if (combined) {
+      if (reader.FindTensor(prefix + "_down.weight") != nullptr ||
+          reader.FindTensor(prefix + "_inject.weight") != nullptr) {
+        Fail("tensor " + combined_name + " conflicts with " + prefix +
+             "_down.weight / " + prefix +
+             "_inject.weight; the file has both HC mixer layouts");
+        return m;
+      }
+      const TensorRef whole =
+          Get(combined_name, hc_dim, c.hc_low_rank + c.hc_count, 1,
+              {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+      if (!whole.empty()) {
+        m.down = RowSlice(whole, 0, c.hc_low_rank);
+        m.inject = RowSlice(whole, c.hc_low_rank, c.hc_count);
+      }
+    } else {
+      if (with_inject &&
+          reader.FindTensor(prefix + "_down.weight") == nullptr &&
+          reader.FindTensor(prefix + "_inject.weight") == nullptr) {
+        Fail("missing HC mixer tensors: need either " + prefix +
+             "_down.weight + " + prefix + "_inject.weight or " + combined_name);
+        return m;
+      }
+      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, dense);
+      if (with_inject) {
+        m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
+                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+      }
     }
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, dense);
     return m;
   }
 
@@ -147,16 +258,16 @@ struct Binder {
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-      l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight",
+           c.SsmConvChannels(), p + "attn_gate.weight", c.SsmValueDim(), hidden,
+           dense, l.ssm_qkv, l.ssm_gate);
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-                        {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
-      l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+      // Qwen4's combined tensor holds the beta rows first, then alpha.
+      Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight",
+           c.ssm_num_v_heads, p + "ssm_alpha.weight", c.ssm_num_v_heads, hidden,
+           {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0}, l.ssm_beta,
+           l.ssm_alpha);
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -194,8 +305,8 @@ struct Binder {
           Get(p + "ple_norm_query.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_norm_conv =
           Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
-      l.ple_conv1d = Get(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim, 1,
-                         {GgmlType::kF32});
+      l.ple_conv1d =
+          FloatVector(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim);
     }
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
@@ -229,6 +340,25 @@ struct Binder {
 };
 
 }  // namespace
+
+HcMixer BindHcMixer(const core::GgufReader& reader, const std::string& prefix,
+                    const Config& config, bool with_inject,
+                    std::string* error_msg) {
+  Binder b{reader, error_msg};
+  HcMixer m = b.Mixer(prefix, config, with_inject);
+  return b.ok ? m : HcMixer{};
+}
+
+LayerWeights BindLayer(
+    const core::GgufReader& reader, const Config& config, std::uint32_t il,
+    bool linear, bool ple, bool nextn,
+    std::shared_ptr<std::deque<std::vector<float>>>& converted,
+    std::string* error_msg) {
+  Binder b{reader, error_msg};
+  LayerWeights l = b.Layer(config, il, linear, ple, nextn);
+  converted = b.converted;
+  return b.ok ? l : LayerWeights{};
+}
 
 std::size_t TensorRef::RowBytes() const noexcept {
   if (!exl3.empty())
@@ -280,8 +410,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     if (rows < c.ple_rows) {
       b.Fail("per_layer_token_embd.weight is missing or too short");
     } else {
-      w.ple_table = b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows,
-                          1, {GgmlType::kIQ4_NL, GgmlType::kBF16});
+      w.ple_table =
+          b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
+                {GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kQ8_0});
     }
   }
   w.layers.reserve(c.num_layers);
@@ -292,6 +423,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   if (!b.ok) {
     return std::nullopt;
   }
+  w.converted = b.converted;
   return w;
 }
 
@@ -317,6 +449,7 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
   if (!b.ok) {
     return std::nullopt;
   }
+  m.converted = b.converted;
   return m;
 }
 

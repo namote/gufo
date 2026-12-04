@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -71,7 +73,52 @@ struct Reader {
   }
 };
 
+/// The dimensions that differ between size profiles.
+struct Dims {
+  std::uint32_t layers;
+  std::uint32_t hidden;
+  std::uint32_t hc_low_rank;
+  std::uint32_t heads;
+  std::uint32_t ssm_v_heads;
+  std::uint32_t experts;
+  std::uint32_t experts_used;
+  std::uint32_t expert_ff;
+  std::uint32_t shared_expert_ff;
+  std::uint32_t ple_head_dim;
+};
+
+constexpr std::pair<Geometry, Dims> kProfiles[] = {
+    {Geometry::kFlashNext, {48, 2560, 320, 24, 48, 512, 10, 640, 640, 160}},
+    {Geometry::kQwen4_35bA3b, {40, 2048, 256, 16, 32, 256, 8, 512, 512, 128}},
+};
+
+/// The profile whose dimensions equal `c`'s. The PLE head dimension only
+/// counts when the artifact carries a PLE layer.
+std::optional<Geometry> MatchGeometry(const Config& c) {
+  for (const auto& [geometry, d] : kProfiles) {
+    if (c.num_layers == d.layers && c.hidden_size == d.hidden &&
+        c.hc_low_rank == d.hc_low_rank && c.num_heads == d.heads &&
+        c.ssm_num_v_heads == d.ssm_v_heads && c.num_experts == d.experts &&
+        c.num_experts_used == d.experts_used && c.expert_ff == d.expert_ff &&
+        c.shared_expert_ff == d.shared_expert_ff &&
+        (c.ple_layer < 0 || c.ple_head_dim == d.ple_head_dim)) {
+      return geometry;
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+std::string_view GeometryName(Geometry geometry) noexcept {
+  switch (geometry) {
+    case Geometry::kFlashNext:
+      return "flash-next";
+    case Geometry::kQwen4_35bA3b:
+      return "qwen4-35b-a3b";
+  }
+  return "unknown";
+}
 
 std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
                                        bool require_trunk,
@@ -243,26 +290,38 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
     r.Fail("qwen4exp metadata describes an unsupported shape");
     return std::nullopt;
   }
-  // These dimensions select specialized attention, indexer, DeltaNet and
-  // expert kernels. Reject other profiles before allocating or launching;
-  // satisfying divisibility alone does not make a shape executable.
-  if (c.num_layers != 48 || c.nextn_layers > 1 || c.hidden_size != 2560 ||
-      c.hc_count != 4 || c.hc_low_rank != 320 ||
-      c.full_attention_interval != 4 || c.num_heads != 24 ||
+  // Satisfying divisibility alone does not make a shape executable. First
+  // the structure every size profile shares, then the profile itself; whether
+  // the kernels handle a profile is decided later (GeometryHasKernels).
+  if (c.nextn_layers > 1 || c.hc_count != 4 || c.full_attention_interval != 4 ||
       c.num_kv_heads != 2 || c.head_dim != 256 || c.rotary_dim != 64 ||
       c.rope_sections != std::array<std::uint32_t, 4>{11, 11, 10, 0} ||
       c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
       c.indexer_top_k != 2048 || c.compress_ratio != 4 ||
       c.ssm_conv_kernel != 4 || c.ssm_head_dim != 128 ||
-      c.ssm_num_k_heads != 16 || c.ssm_num_v_heads != 48 ||
-      c.num_experts != 512 || c.num_experts_used != 10 || c.expert_ff != 640 ||
-      c.shared_expert_ff != 640 ||
+      c.ssm_num_k_heads != 16 ||
       (c.ple_layer >= 0 &&
        (c.ple_ngram_size != 3 || c.ple_heads_per_ngram != 8 ||
-        c.ple_head_dim != 160 || c.ple_conv_kernel != 4))) {
-    r.Fail("unsupported Qwen3.8-Flash-Next kernel geometry");
+        c.ple_conv_kernel != 4))) {
+    r.Fail("unsupported qwen4exp structure (shared geometry mismatch)");
     return std::nullopt;
   }
+  const auto geometry = MatchGeometry(c);
+  if (!geometry) {
+    r.Fail("unsupported qwen4exp size profile: layers=" +
+           std::to_string(c.num_layers) +
+           " hidden=" + std::to_string(c.hidden_size) +
+           " hc_low_rank=" + std::to_string(c.hc_low_rank) +
+           " heads=" + std::to_string(c.num_heads) +
+           " ssm_v_heads=" + std::to_string(c.ssm_num_v_heads) +
+           " experts=" + std::to_string(c.num_experts) + "/" +
+           std::to_string(c.num_experts_used) +
+           " expert_ff=" + std::to_string(c.expert_ff) + "/" +
+           std::to_string(c.shared_expert_ff) +
+           " ple_head_dim=" + std::to_string(c.ple_head_dim));
+    return std::nullopt;
+  }
+  c.geometry = *geometry;
   if (require_trunk) {
     if (c.num_layers == 0 || c.num_layers % c.full_attention_interval != 0) {
       r.Fail("qwen4exp trunk layer count is not a multiple of the interval");

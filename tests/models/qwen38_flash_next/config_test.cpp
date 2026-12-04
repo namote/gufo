@@ -243,6 +243,123 @@ void CheckMalformedMetadata() {
   assert(draft && trunk && draft->MtpMatches(*trunk));
 }
 
+// Qwen4-35B-A3B: the same layer pattern and attention, smaller dimensions.
+Metadata Qwen4Metadata() {
+  auto fields = ValidMetadata();
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"block_count", 40},
+           {"embedding_length", 2048},
+           {"context_length", 1048576},
+           {"hyper_connection.low_rank", 256},
+           {"attention.head_count", 16},
+           {"ssm.time_step_rank", 32},
+           {"ssm.inner_size", 4096},
+           {"expert_count", 256},
+           {"expert_used_count", 8},
+           {"expert_feed_forward_length", 512},
+           {"expert_shared_feed_forward_length", 512}}) {
+    fields[std::string{"qwen4exp."} + key] = value;
+  }
+  std::vector<std::uint64_t> ratios(40);
+  for (std::size_t i = 3; i < ratios.size(); i += 4)
+    ratios[i] = 4;
+  fields["qwen4exp.attention.compress_ratios"] = ratios;
+  return fields;
+}
+
+void AddPle(Metadata& fields, std::uint32_t head_dim) {
+  fields["qwen4exp.ple.layers"] = std::vector<std::uint64_t>{1};
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"ple.ngram_size", 3},
+           {"ple.heads_per_ngram", 8},
+           {"ple.conv_kernel", 4},
+           {"ple.eos_token_id", 248044},
+           {"embedding_length_per_layer_input", head_dim}}) {
+    fields[std::string{"qwen4exp."} + key] = value;
+  }
+  fields["qwen4exp.ple.layer_multipliers"] =
+      std::vector<std::uint64_t>{23703573157769, 20109073645365, 8052911324071};
+  std::vector<std::uint64_t> offsets, vocab;
+  for (std::uint64_t h = 0; h < 16; ++h) {
+    offsets.push_back(h * 10000000);
+    vocab.push_back(10000019);
+  }
+  fields["qwen4exp.ple.head_offsets"] = offsets;
+  fields["qwen4exp.ple.head_vocab_sizes"] = vocab;
+}
+
+void CheckSizeProfiles() {
+  const auto flash = Parse(ValidMetadata());
+  Require(flash && flash->geometry == qfn::Geometry::kFlashNext,
+          "Flash-Next metadata not recognized");
+  const auto q4 = Parse(Qwen4Metadata());
+  Require(q4 && q4->geometry == qfn::Geometry::kQwen4_35bA3b,
+          "Qwen4-35B-A3B metadata not recognized");
+  Require(q4->hidden_size == 2048 && q4->num_layers == 40 &&
+              q4->ssm_num_v_heads == 32 && q4->SsmValueDim() == 4096 &&
+              q4->context_length == 1048576,
+          "Qwen4-35B-A3B dimensions misread");
+  Require(qfn::GeometryHasKernels(qfn::Geometry::kFlashNext),
+          "Flash-Next must have kernels");
+  // Qwen4 runs the generic routes (route_policy.hpp); keep this expectation
+  // in step with GeometryHasKernels.
+  Require(qfn::GeometryHasKernels(qfn::Geometry::kQwen4_35bA3b),
+          "Qwen4 kernels not enabled");
+
+  // A profile is all-or-nothing: one dimension of the other profile fails.
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"embedding_length", 2560},
+           {"hyper_connection.low_rank", 320},
+           {"attention.head_count", 24},
+           {"expert_count", 512},
+           {"expert_used_count", 10},
+           {"expert_feed_forward_length", 640},
+           {"expert_shared_feed_forward_length", 640}}) {
+    auto wrong = Qwen4Metadata();
+    wrong[std::string{"qwen4exp."} + key] = value;
+    Require(!Parse(wrong), "mixed size profile accepted");
+  }
+  auto wrong_ssm = Qwen4Metadata();
+  wrong_ssm["qwen4exp.ssm.time_step_rank"] = std::uint32_t{48};
+  wrong_ssm["qwen4exp.ssm.inner_size"] = std::uint32_t{6144};
+  Require(!Parse(wrong_ssm), "Flash-Next DeltaNet heads on Qwen4 accepted");
+
+  // The PLE head dimension is part of the profile when a PLE layer exists.
+  auto q4_ple = Qwen4Metadata();
+  AddPle(q4_ple, 128);
+  const auto with_ple = Parse(q4_ple);
+  Require(with_ple && with_ple->ple_head_dim == 128 &&
+              with_ple->geometry == qfn::Geometry::kQwen4_35bA3b,
+          "Qwen4 PLE metadata rejected");
+  AddPle(q4_ple, 160);
+  Require(!Parse(q4_ple), "Flash-Next PLE head dimension on Qwen4 accepted");
+  auto flash_ple = ValidMetadata();
+  AddPle(flash_ple, 160);
+  Require(Parse(flash_ple).has_value(), "Flash-Next PLE metadata rejected");
+  AddPle(flash_ple, 128);
+  Require(!Parse(flash_ple), "Qwen4 PLE head dimension on Flash-Next accepted");
+
+  // The separate Qwen4 MTP sidecar: trunk plus one block.
+  auto sidecar = Qwen4Metadata();
+  sidecar["qwen4exp.block_count"] = std::uint32_t{41};
+  sidecar["qwen4exp.nextn_predict_layers"] = std::uint32_t{1};
+  std::get<std::vector<std::uint64_t>>(
+      sidecar["qwen4exp.attention.compress_ratios"])
+      .push_back(4);
+  const auto draft = Parse(sidecar, false);
+  Require(draft && draft->MtpMatches(*q4), "Qwen4 MTP sidecar rejected");
+  // The unsloth main file carries the MTP block itself: 41 blocks, one nextn.
+  const auto main_with_mtp = Parse(sidecar, true);
+  Require(main_with_mtp && main_with_mtp->num_layers == 40 &&
+              main_with_mtp->nextn_layers == 1 &&
+              main_with_mtp->geometry == qfn::Geometry::kQwen4_35bA3b,
+          "Qwen4 main file with an MTP block rejected");
+  Require(!draft->MtpMatches(*flash), "Qwen4 MTP matched a Flash-Next trunk");
+}
+
 void CheckScaledContext() {
   qfn::Config c;
   c.context_length = 262144;
@@ -267,6 +384,7 @@ void CheckScaledContext() {
 int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
+  CheckSizeProfiles();
   CheckScaledContext();
   std::cout << "Flash-Next metadata checks passed.\n";
 }

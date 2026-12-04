@@ -96,7 +96,8 @@ public:
 private:
   enum class PreTokenizer : std::uint8_t {
     kNone,
-    kQwen35,
+    kQwen35,  ///< NFC, then the Qwen split regex.
+    kQwen4,   ///< The same split regex without NFC.
   };
 
   struct PairHash {

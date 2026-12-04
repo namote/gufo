@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
@@ -144,6 +145,9 @@ struct LayerWeights {
 
 struct ModelWeights {
   std::shared_ptr<Exl3Storage> exl3_storage;
+  /// Float copies of tensors the GGUF stores narrower (PLE conv); the
+  /// `memory_owned` TensorRefs of this model point into them.
+  std::shared_ptr<std::deque<std::vector<float>>> converted;
   Config config;
   TensorRef token_embd;  ///< [hidden -> vocab]
   TensorRef output;      ///< [hidden -> vocab]
@@ -160,11 +164,31 @@ struct ModelWeights {
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 };
 
+/// Binds one hyper-connection mixer named `<prefix>_{norm,down,up,inject}` or
+/// `<prefix>_{norm,down_inject,up}`; see the layouts in weights.cpp. Returns an
+/// empty mixer and sets `error_msg` on failure.
+[[nodiscard]] HcMixer BindHcMixer(const core::GgufReader& reader,
+                                  const std::string& prefix,
+                                  const Config& config, bool with_inject,
+                                  std::string* error_msg = nullptr);
+
+/// Binds one decoder layer's tensors (`blk.<il>.*`); `converted` receives any
+/// widened float copies, which the returned layer's `memory_owned` tensors
+/// point into, so the caller must keep it alive as long as the layer. Returns
+/// an empty layer and sets `error_msg` on failure.
+[[nodiscard]] LayerWeights BindLayer(
+    const core::GgufReader& reader, const Config& config, std::uint32_t il,
+    bool linear, bool ple, bool nextn,
+    std::shared_ptr<std::deque<std::vector<float>>>& converted,
+    std::string* error_msg = nullptr);
+
 /// The MTP draft block from the `shared-*` sidecar: one attention layer with
 /// its own hyper-connection mixers and experts; token embedding and LM head
 /// are borrowed from the trunk.
 struct MtpWeights {
   std::shared_ptr<Exl3Storage> exl3_storage;
+  /// Keeps widened tensors of `block` alive (see ModelWeights::converted).
+  std::shared_ptr<std::deque<std::vector<float>>> converted;
   Config config;
   LayerWeights block;
 

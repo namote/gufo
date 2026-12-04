@@ -294,6 +294,43 @@ void TestUnicodeContractionBoundary() {
          "Unicode contraction prevents a merge into the following word");
 }
 
+// Qwen4 shares the Qwen3.5 split regex and vocabulary but its tokenizer.json
+// has no NFC normalizer: a combining sequence must stay decomposed.
+void TestQwen4PreTokenizer() {
+  const auto encode = [](const char* pre, std::string_view text) {
+    GgufTokenizerBuilder builder;
+    builder.AddMetadataString("tokenizer.ggml.model", "gpt2");
+    builder.AddMetadataString("tokenizer.ggml.pre", pre);
+    // Byte-level spellings of e, 0xCC, 0x81, 0xC3, 0xA9.
+    builder.AddMetadataStringArray(
+        "tokenizer.ggml.tokens",
+        {"e", "\u00CC", "\u0123", "\u00C3", "\u00A9", "\u0120", "e\u0120"});
+    builder.AddMetadataStringArray("tokenizer.ggml.merges", {"e \u0120"});
+    auto binary = builder.Build();
+    std::string error;
+    auto reader = gufo::core::GgufReader::OpenMemory(binary.data(),
+                                                     binary.size(), &error);
+    Expect(reader != nullptr, error);
+    auto tokenizer =
+        gufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &error);
+    Expect(tokenizer != nullptr, error);
+    return tokenizer->Encode(text);
+  };
+  using Ids = std::vector<gufo::tokenization::TokenId>;
+  Expect(encode("qwen35", "e\u0301") == Ids({3, 4}),
+         "qwen35 normalizes to NFC");
+  Expect(encode("qwen4", "e\u0301") == Ids({0, 1, 2}),
+         "qwen4 keeps decomposed text and still splits as one word");
+  // An unknown pre-tokenizer neither normalizes nor splits: the merge crosses
+  // the word boundary that the Qwen regex would put before the space.
+  Expect(encode("qwen36", "e\u0301") == Ids({0, 1, 2}),
+         "unknown pre does not normalize");
+  Expect(encode("qwen36", "e e") == Ids({6, 0}), "unknown pre stays unsplit");
+  Expect(encode("qwen4", "e e") == Ids({0, 5, 0}), "qwen4 splits words");
+  Expect(encode("qwen4", "\u00E9") == Ids({3, 4}),
+         "qwen4 encodes precomposed text unchanged");
+}
+
 void TestEmptyAndSpecialEdgeCases() {
   std::vector<std::string> tokens = {std::string(kEndOfText), "a", "b", "c"};
   std::vector<std::string> merges = {};
@@ -369,6 +406,7 @@ int main() {
   TestGgufTokenizerLoading();
   TestStopTokensFollowVocabulary();
   TestUnicodeContractionBoundary();
+  TestQwen4PreTokenizer();
   TestEmptyAndSpecialEdgeCases();
   TestCorpusConformance();
   std::cout << "All QwenTokenizer tests passed successfully!\n";
