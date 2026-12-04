@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "src/models/qwen/hip/kernels/abliteration_row.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -245,4 +246,8 @@ void AbliterateResidualBatchRows(float* res, const float* directions,
   Launch(res, directions, spans, layer, qwen::AbliterationPoint::kResidual,
          layers, tokens, hidden, streams, stream);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{Project};
+
 }  // namespace gufo::models::qwen4exp::rocm

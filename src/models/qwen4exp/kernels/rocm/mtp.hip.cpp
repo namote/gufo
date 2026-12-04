@@ -4,6 +4,7 @@
 
 #include <hipcub/block/block_radix_sort.hpp>
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -642,5 +643,8 @@ void ScoreLogprobs(const float* logits, const std::int32_t* targets,
   hipLaunchKernelGGL(ScoreLogprobsKernel, dim3(rows), dim3(kThreads), 0, stream,
                      logits, targets, out, vocab);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{MtpHiddenKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

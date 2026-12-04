@@ -2,6 +2,7 @@
 // updates and the norm read back from the residual.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -1900,5 +1901,8 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                      nullptr);
   return false;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{HcCombineKernel<float>};
 
 }  // namespace gufo::models::qwen4exp::rocm

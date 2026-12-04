@@ -1,4 +1,5 @@
 #include "qfn_mmq_prelude.h"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 namespace qfn_mmq {
 #include "common.hpp"
@@ -177,3 +178,7 @@ extern "C" int qfn_mmq_build_ids_maps(
     qfn_mmq::ggml_hip_launch_mm_ids_helper(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, stream);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+static const gufo::models::qwen4exp::rocm::CodeObjectAnchor kCodeObject{
+    qfn_mmq::mm_ids_rank_kernel};

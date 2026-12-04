@@ -13,6 +13,7 @@
 // constants, renamed so profiles tell the two apart.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
@@ -908,5 +909,9 @@ bool WmmaCausalAttention16(const float* q, const float* gate,
     launch.template operator()<0>();
   return true;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{
+    Qwen4WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, 0>};
 
 }  // namespace gufo::models::qwen4exp::rocm::qwen4

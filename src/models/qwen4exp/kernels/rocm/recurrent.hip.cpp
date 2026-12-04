@@ -5,6 +5,7 @@
 
 #include <cassert>
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -2344,5 +2345,8 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                      v_heads, eps, items, active, nullptr);
   return hipGetLastError() == hipSuccess;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{PleGateKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

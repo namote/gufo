@@ -14,6 +14,7 @@
 
 #include "src/models/qwen/hip/ops/plain_prefill_stable.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen4exp/rope_scaling.hpp"
@@ -1634,7 +1635,7 @@ int main(int argc, char** argv) {
       CheckHcDownSilu();
       return 0;
     }
-    CheckHip(q::PrepareW8A8GemmWave64(), "prepare wide Q8 projection");
+    CheckHip(q::LoadCodeObjects(true), "load the kernel code objects");
     if (qfn_mmq_init(0) != 0)
       throw std::runtime_error("prepare quantized decode projections");
     CheckRoutedQ8Placement();

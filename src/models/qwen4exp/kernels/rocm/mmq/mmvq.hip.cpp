@@ -1,4 +1,5 @@
 #include "qfn_mmq_prelude.h"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 namespace qfn_mmq {
 #include "mmvq.hpp"
 #include "unary.hpp"
@@ -1220,5 +1221,9 @@ void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
   mul_mat_vec_q4k_rescore<<<(rows + 31) / 32, 32, 0, stream>>>(
       weights, input, output, counters, counters + 1, k, rows, margin);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+static const gufo::models::qwen4exp::rocm::CodeObjectAnchor kCodeObject{
+    group_moe_slots};
 
 }  // namespace qfn_mmq

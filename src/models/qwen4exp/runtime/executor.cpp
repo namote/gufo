@@ -6,6 +6,7 @@
 #include <bit>
 #include <iterator>
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor_snapshot.hpp"
 
@@ -1021,7 +1022,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
-  if (!Check(PrepareW8A8GemmWave64(), "wide Q8 GEMM preparation", error_msg))
+  // The code objects of this model's kernel translation units, so no
+  // request pays a load on its first launch of a kernel prefill did not use.
+  if (!Check(LoadCodeObjects(model.output().exl3 != nullptr),
+             "kernel code object load", error_msg))
     return nullptr;
   if (!Check(PrepareHcDecodeKernels(), "HC decode kernel preparation",
              error_msg))

@@ -2,6 +2,7 @@
 // F32 to F16/BF16 narrowing for hipBLAS inputs.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -283,5 +284,8 @@ void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
                        count);
   }
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{SiluScaleKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

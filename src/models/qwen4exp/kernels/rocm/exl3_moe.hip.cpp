@@ -7,6 +7,7 @@
 #include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -2203,5 +2204,8 @@ void Exl3DraftHead(const DeviceTensor& head, const float* x, float* logits,
                        s.head_segments);
   Check();
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{CopyColumns, CodeObjectUse::kExl3Weights};
 
 }  // namespace gufo::models::qwen4exp::rocm

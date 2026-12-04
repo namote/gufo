@@ -14,6 +14,7 @@
 // instantiation is launched; Q5_1 and Q8_0 keep the original kernel.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 
@@ -365,5 +366,8 @@ bool RoutedDownQ5KF16Gemm(const void* w, const __half* x,
                      rows_in, rows_out, out, m, k);
   return true;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{Qwen4RoutedDownF16Kernel<WeightType::kQ5_K>};
 
 }  // namespace gufo::models::qwen4exp::rocm::qwen4

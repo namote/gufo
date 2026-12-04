@@ -14,8 +14,9 @@ pool without the ggml graph runtime. Gufo owns scheduling and HIP graphs.
 The kernels use native HIP runtime, hipBLAS and HIP numeric types. The
 upstream runtime aliases, NVIDIA capability dispatch and PTX branches have
 been removed; retained matrix fragments use AMD WMMA/MFMA. Headers use the
-`.hpp` suffix. `src/models/deepseek_v4_flash/kernels/rocm/mmq/` holds a
-separate copy of the same commit, adapted for that model.
+`.hpp` suffix. Each translation unit registers one kernel with
+`../code_objects.hpp`, so the executor loads its code object at creation.
+`src/models/deepseek_v4_flash/kernels/rocm/mmq/` holds a separate copy of the same commit, adapted for that model.
 
 When importing an upstream fix, preserve the Gufo namespace, adapter and
 HIP-only dispatch, update the pin, and run the Flash-Next operator tests

@@ -1,15 +1,8 @@
 #include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
-
-hipError_t PrepareW8A8GemmWave64() {
-  hipFuncAttributes attributes{};
-  return hipFuncGetAttributes(
-      &attributes, reinterpret_cast<const void*>(
-                       gufo::hip::WKQuantA8BlockedWmmaGEMMKernel<
-                           128, 128, 2, 4, 1, core::GgmlType::kQ8_0, 64>));
-}
 
 void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
                     std::size_t batch, std::size_t m, std::size_t k,
@@ -22,5 +15,10 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
                                             core::GgmlType::kQ8_0, 64>
       <<<grid, 256, 0, stream>>>(w, x_tiled, out, batch, m, k);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{
+    gufo::hip::WKQuantA8BlockedWmmaGEMMKernel<128, 128, 2, 4, 1,
+                                              core::GgmlType::kQ8_0, 64>};
 
 }  // namespace gufo::models::qwen4exp::rocm

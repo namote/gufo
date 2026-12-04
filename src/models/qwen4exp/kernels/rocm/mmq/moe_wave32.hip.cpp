@@ -1,5 +1,6 @@
 // Wave32 split batched Q4_K MoE gate/up kernels (compiled without -mwavefrontsize64).
 #include "qfn_mmq_prelude.h"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 namespace qfn_mmq {
 #include "mmvq.hpp"
 #include "unary.hpp"
@@ -241,5 +242,9 @@ void mul_mat_vec_moe_batch_wave32_split(const void* gate, const void* up,
           gate, up, input, storage, output, k, rows, tokens, experts_used,
           input_stride);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+static const gufo::models::qwen4exp::rocm::CodeObjectAnchor kCodeObject{
+    mul_mat_vec_moe_batch_split_single_w32};
 
 }  // namespace qfn_mmq

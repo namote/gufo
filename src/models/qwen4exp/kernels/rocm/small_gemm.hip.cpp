@@ -2,6 +2,7 @@
 // the HC down projection's stable deep-step F16 route.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -204,5 +205,9 @@ void SmallGemmStable(const void* w, WeightType type, const float* x, float* out,
       throw std::logic_error("unsupported small projection format");
   }
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{
+    SmallGemmKernel<WeightType::kF16, 1, false, true>};
 
 }  // namespace gufo::models::qwen4exp::rocm

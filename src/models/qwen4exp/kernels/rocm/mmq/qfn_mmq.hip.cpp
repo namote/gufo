@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // HIP adapters for the llama.cpp-derived quantized kernels. See VENDOR.md.
 #include "qfn_mmq_prelude.h"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 namespace qfn_mmq {
 #include "qfn_mmq.h"
 #include "common.hpp"
@@ -793,4 +794,9 @@ template void mul_mat_q_case<GGML_TYPE_Q5_1>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q5_K>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+
+// Loaded at executor creation (code_objects.hpp).
+static const gufo::models::qwen4exp::rocm::CodeObjectAnchor kCodeObject{
+    qfn_mmq_sanitize_f32_kernel};
+
 } // namespace qfn_mmq

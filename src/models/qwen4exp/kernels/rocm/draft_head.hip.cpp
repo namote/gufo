@@ -14,6 +14,7 @@
 
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/models/qwen4exp/draft_head_q4k.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 #pragma clang fp contract(off)
@@ -240,5 +241,8 @@ void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
     Check(hipGetLastError(), "quantize launch");
   }
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{TransposeKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -1,4 +1,5 @@
 // Flash-Next KVarN group and pass-boundary writers.
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -95,5 +96,8 @@ void KvarnQuantizeGroups(const __half* k_rows, const __half* v_rows,
   };
   DispatchKvarnBits(bits, launch);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{KvarnQuantizeGroupsKernel<4>};
 
 }  // namespace gufo::models::qwen4exp::rocm

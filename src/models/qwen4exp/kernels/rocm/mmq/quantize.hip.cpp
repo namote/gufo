@@ -1,4 +1,5 @@
 #include "qfn_mmq_prelude.h"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 namespace qfn_mmq {
 #include "quantize.hpp"
 #include <cstdint>
@@ -269,5 +270,9 @@ void quantize_mmq_q8_1_hip(
             break;
     }
 }
+
+// Loaded at executor creation (code_objects.hpp).
+static const gufo::models::qwen4exp::rocm::CodeObjectAnchor kCodeObject{
+    quantize_q8_1};
 
 }  // namespace qfn_mmq

@@ -3,6 +3,7 @@
 // HC down F16 GEMM and the decode HC down GEMV (HcDownSiluQ8_1).
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -777,5 +778,8 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
   }
   return true;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{QuantizeQ8TiledVec4Kernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -18,6 +18,7 @@
 // renamed so profiles tell them from the Flash-Next ones.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -902,5 +903,8 @@ bool DenseF16SsmGemm8192(const void* w, const __half* x, const float* conv_w,
       channels, m);
   return true;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{Qwen4SsmConvBoundaryKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm::qwen4

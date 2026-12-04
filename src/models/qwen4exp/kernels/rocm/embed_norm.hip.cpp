@@ -1,6 +1,7 @@
 // Token embedding lookup, RMSNorm rows and the decode weight prefetch.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -139,5 +140,8 @@ void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
   hipLaunchKernelGGL(PrefetchRangesKernel, dim3(blocks), dim3(256), 0, stream,
                      ranges, nullptr);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{EmbedKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -2,6 +2,7 @@
 // expert-output epilogues.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -556,5 +557,8 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{MoeEpilogueKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

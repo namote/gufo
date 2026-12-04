@@ -23,6 +23,7 @@
 // Routed by route::FusedHcMixer (route_policy.hpp), stored once in the
 // executor's RoutePolicy.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -595,5 +596,8 @@ bool HcMixQ8FusedQwen4(void* state, const HcFusedMix& mix,
                              stream);
   return true;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{HcMixQ8FusedQwen4Kernel<1>};
 
 }  // namespace gufo::models::qwen4exp::rocm

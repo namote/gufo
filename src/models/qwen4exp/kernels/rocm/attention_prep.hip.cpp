@@ -3,6 +3,7 @@
 // gated-context row passes.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -513,5 +514,8 @@ void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream) {
   hipLaunchKernelGGL(RotateHeadRowsKernel, dim3((rows + 7) / 8), dim3(256), 0,
                      stream, x, rows);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{UnpackQGateKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

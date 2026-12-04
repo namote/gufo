@@ -4,6 +4,7 @@
 // prefill problem setup.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -1058,5 +1059,8 @@ void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
   hipLaunchKernelGGL(PrepareExl3DensePrefillKernel, dim3(1), dim3(32), 0,
                      stream, args, rotations, gemms);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{SsmConvBoundaryKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

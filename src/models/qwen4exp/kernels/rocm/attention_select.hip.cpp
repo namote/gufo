@@ -2,6 +2,7 @@
 // per-query block selection.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -698,5 +699,8 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                      stream, mask, scores, start_pos, first_token, ratio,
                      budget, mask_words, max_blocks);
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{StoreRowsKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

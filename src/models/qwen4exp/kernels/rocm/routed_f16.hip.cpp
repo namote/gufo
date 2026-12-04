@@ -2,6 +2,7 @@
 // their assignment compaction, padding bounds and scatter.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -1287,5 +1288,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                      tiles, pad_bounds, rows_in, rows_out, out, m, k);
   return true;
 }
+
+// Loaded at executor creation (code_objects.hpp).
+const CodeObjectAnchor kCodeObject{RoutedPadBoundsKernel};
 
 }  // namespace gufo::models::qwen4exp::rocm

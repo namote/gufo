@@ -1,5 +1,24 @@
 # gfx1151 optimization know-how
 
+## Qwen4-35B-A3B long prompts, code-object loads and draft passes, December 5, 2026 (not deployed)
+
+Brief `plan/qwen4/FINISH-BRIEF.md`, base `86f80aa8`.
+
+1. **Long prompts with MTP: no failure, nothing ported.** Upstream's `Q8RowsThatFit` split exists because its MTP in-pass prefill projects `nextn_fc_hidden` over `n * hc_count` rows at K 2048 against an x_q8t sized for 4,096 columns. Ours sizes x_q8t from `max_q8_cols`, 8,192 on this GGUF (the Q8_0 HC down projections, K = `hc_count * hidden`), and `MtpForward` refuses `n > scratch_rows_`, so `pad8(4n) * 2048 <= pad128(T) * 8192` holds for every pass. Checked through `gufo serve` (the `prompt` CLI caps context at 4,096) with raw prompts of 3,636, 10,012 and 47,499 tokens: Qwen4 AR, MTP own block and Q8_0 sidecar, and Flash-Next c03 with MTP all completed; Qwen4 MTP greedy text equals AR on all three (own block 22/15, 23/20, 24/17 drafted/accepted; sidecar 23/15, 24/18, 23/17). `bench --speculative mtp -p 8192` (own block pp 3249 / 3224, sidecar 3282) and `-p 2048 -d 32768` (own block) ran. The margin depends on a Q8_0 matrix with K >= `hc_count * hidden` staying in the upload; if that changes, port the split.
+2. **Code objects loaded at executor creation (kept).** Each of the 27 kernel translation units under `kernels/rocm/` registers one kernel it already launches (`code_objects.hpp`, `CodeObjectAnchor`); `Executor::Create` calls `LoadCodeObjects`, which queries each anchor's attributes (`hipFuncGetAttributes` loads the code object without a launch). `exl3_moe.hip.cpp` (194 ms to load) is marked `CodeObjectUse::kExl3Weights` and skipped for GGUF models. It replaces `PrepareW8A8GemmWave64`. `kerncmp.py`: 11,321 of 11,321 gfx1151 symbols identical. HIP API trace of `prompt -n 16` (rocprofv3): Qwen4 hipLaunchKernel stalls over 0.5 ms 14 / 40.5 ms -> 1 / 2.6 ms, attribute queries at creation 31.0 -> 72.7 ms; Flash-Next stalls 354 -> 112 ms (the rest is gufo_core's EXL3 GEMV and hipBLASLt modules), creation +259 ms. Unprofiled, alternated three times (`prompt -n 16`, generation tok/s including the first decode token): Qwen4 AR 55.87 / 56.92 / 56.77 -> 58.51 / 58.58 / 58.59 (about 10 ms less on the first request), MTP own block 90.44 / 90.81 / 91.01 -> 91.02 / 91.34 / 91.36, Flash-Next 29.71 / 29.84 / 29.77 -> 29.86 / 29.87 / 29.86; model load Qwen4 14.53 -> 14.36 s (noise), Flash-Next 26.99 -> 27.16 s (the loads move from the first request to load). MTP greedy equals AR (sidecar, own block); Flash-Next short/mid/long greedy outputs identical; `qwen4exp_projection_ops_test` passes.
+3. **Draft passes (analysis, nothing changed).** Agent D's traces (`bench --speculative mtp --mtp-model Q4 -p 2048 -n 128 -r 1 --seed 1`), split per forward at `Embed*`, counted per decode cycle as (draft passes before the verify, verify rows):
+
+| cycles | ours | upstream |
+| --- | ---: | ---: |
+| (1, 2) | 39 | 46 |
+| (2, 2): second draft computed, then dropped | 11 | - |
+| (2, 3) | 13 | 22 |
+| (3, 3): third draft computed, then dropped | 4 | - |
+| (3, 4) | 3 | 3 |
+| (1, 1): AR backoff, KV-only catch-up | 1 | - |
+
+   The extra passes are drafts `MtpConfidenceRule` computes and then drops (reach below 0.3 / 0.4 after the draft's own probability), 15 per rep, plus one KV-only catch-up; upstream's gate decides before drafting from the previous draft's confidence and verifies every computed draft. The rule variants that avoid the dropped passes are D's rejected experiments above. Per draft pass ours launches 65 kernels to upstream's 60 (0.990 vs 0.941 ms kernel time): three `MtpCandidateTileKernel<64>` (23 us) plus `ArgmaxPartial`/`ArgmaxFinish`, a second `RemapDraftIds` and a second download where upstream runs one `ArgmaxConfidenceKernel` (5 us); one more `quantize_q8_1` before the sketch; `mul_mat_vec_q4k_rescore` 63 vs 43 us (ours writes -inf to every prefix row outside the margin so the candidate softmax reads exact logits only); the router 6 vs 16 us in our favour. About 50 us per pass, 5-6 ms per tg128 rep (0.3 %); the dropped passes about 15 ms per rep (0.9 %). Too small to show in a quick bench; not attempted.
+
 ## Qwen4-35B-A3B MTP and decode against upstream: trace comparison, December 5, 2026 (not deployed)
 
 Brief `plan/qwen4/OVERTAKE-BRIEF.md`. rocprofv3 kernel traces of `bench -m Q4 --speculative mtp --mtp-model Q4 -p 2048 -n 128 -r 1/2 --seed 1` (the GGUF's own block) and `bench -p 512 -n 128 -r 1` (AR), ours (`4a8323bf` + candidates) against upstream `816c2f8a`, split per forward at each `Embed*` launch (trunk prefill, the draft block's prompt catch-up, draft passes, verify passes).
