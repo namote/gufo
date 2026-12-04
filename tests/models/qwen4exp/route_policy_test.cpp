@@ -23,7 +23,7 @@ void Require(bool condition, const char* message) {
 
 qfn::Config FlashNext() {
   qfn::Config c;
-  c.geometry = qfn::Geometry::kFlashNext;
+  c.profile = qfn::Profile::kFlashNext;
   c.num_layers = 48;
   c.num_layers_all = 49;
   c.hidden_size = 2560;
@@ -56,7 +56,7 @@ qfn::Config FlashNext() {
 
 qfn::Config Qwen4() {
   qfn::Config c = FlashNext();
-  c.geometry = qfn::Geometry::kQwen4_35bA3b;
+  c.profile = qfn::Profile::kQwen4_35bA3b;
   c.num_layers = 40;
   c.num_layers_all = 40;
   c.hidden_size = 2048;
@@ -217,11 +217,6 @@ void CheckFlashNext() {
   Require(p.wmma_context_limit == 262144, "Flash-Next WMMA 262144 tokens");
   Require(p.blaslt_owns_hidden_k, "Flash-Next blaslt k == 2560");
   Require(p.routed_down_by_expert, "Flash-Next routed down K == 640");
-  Require(p.mtp_costs_measured, "Flash-Next MTP costs are measured");
-  // The deployed numerics: changing either flag changes production output.
-  Require(!p.precision.router_f32, "Flash-Next router stays F16");
-  Require(!p.precision.bf16_matrices_as_f16,
-          "Flash-Next keeps BF16 weights as BF16");
 }
 
 void CheckQwen4() {
@@ -254,7 +249,6 @@ void CheckQwen4() {
               !route::BlasLtOwnsHiddenK(2560, c.hidden_size),
           "Qwen4 blaslt ownership follows its hidden size");
   Require(!p.routed_down_by_expert, "Qwen4 routed down K == 512 is default");
-  Require(!p.mtp_costs_measured, "Qwen4 has no measured MTP costs");
   // Shapes a Qwen4 tensor can have never select a tuned tile or chunk.
   for (std::uint64_t m : {2048ULL, 4096ULL, 8192ULL, 9216ULL, 12288ULL})
     for (std::uint64_t k : {256ULL, 512ULL, 2048ULL, 4096ULL, 8192ULL})
@@ -264,9 +258,81 @@ void CheckQwen4() {
     for (std::uint32_t cols : {256U, 512U, 2048U, 4096U, 8192U})
       Require(route::WideBatchChunk(rows, cols, 40, 8) == 8,
               "Qwen4 shape selected a tuned batch chunk");
-  Require(p.precision.router_f32, "Qwen4 router must stay F32");
-  Require(p.precision.bf16_matrices_as_f16,
+}
+
+bool SameDims(const qfn::ProfileDims& a, const qfn::ProfileDims& b) {
+  return a.layers == b.layers && a.hidden == b.hidden &&
+         a.hc_low_rank == b.hc_low_rank && a.heads == b.heads &&
+         a.ssm_v_heads == b.ssm_v_heads && a.experts == b.experts &&
+         a.experts_used == b.experts_used && a.expert_ff == b.expert_ff &&
+         a.shared_expert_ff == b.shared_expert_ff &&
+         a.ple_head_dim == b.ple_head_dim;
+}
+
+// The whole profile table (profiles.hpp), field by field. Changing a value
+// here changes what a profile loads, how it uploads or how it drafts.
+void CheckProfileTable() {
+  using gufo::tokenization::ChatTemplateFamily;
+  Require(qfn::kProfiles.size() == 2, "two profiles");
+
+  const qfn::ProfileTraits flash = qfn::Traits(qfn::Profile::kFlashNext);
+  Require(flash.name == "flash-next" &&
+              qfn::ProfileName(qfn::Profile::kFlashNext) == "flash-next",
+          "Flash-Next name");
+  Require(SameDims(flash.dims, {.layers = 48,
+                                .hidden = 2560,
+                                .hc_low_rank = 320,
+                                .heads = 24,
+                                .ssm_v_heads = 48,
+                                .experts = 512,
+                                .experts_used = 10,
+                                .expert_ff = 640,
+                                .shared_expert_ff = 640,
+                                .ple_head_dim = 160}),
+          "Flash-Next dimensions");
+  // The deployed numerics: changing either flag changes production output.
+  Require(!flash.precision.router_f32, "Flash-Next router stays F16");
+  Require(!flash.precision.bf16_matrices_as_f16,
+          "Flash-Next keeps BF16 weights as BF16");
+  Require(flash.kernels_qualified, "Flash-Next kernels are qualified");
+  Require(flash.chat_family == ChatTemplateFamily::kQwen38,
+          "Flash-Next formats Qwen3.8 prompts");
+  Require(
+      flash.mtp_costs == &qfn::kFlashNextMtpCosts && flash.mtp_costs_measured,
+      "Flash-Next prices drafts with its measured table");
+
+  const qfn::ProfileTraits q4 = qfn::Traits(qfn::Profile::kQwen4_35bA3b);
+  Require(q4.name == "qwen4-35b-a3b" &&
+              qfn::ProfileName(qfn::Profile::kQwen4_35bA3b) == "qwen4-35b-a3b",
+          "Qwen4 name");
+  Require(SameDims(q4.dims, {.layers = 40,
+                             .hidden = 2048,
+                             .hc_low_rank = 256,
+                             .heads = 16,
+                             .ssm_v_heads = 32,
+                             .experts = 256,
+                             .experts_used = 8,
+                             .expert_ff = 512,
+                             .shared_expert_ff = 512,
+                             .ple_head_dim = 128}),
+          "Qwen4 dimensions");
+  Require(q4.precision.router_f32, "Qwen4 router must stay F32");
+  Require(q4.precision.bf16_matrices_as_f16,
           "Qwen4 BF16 matrices must run with F16 activations");
+  Require(q4.kernels_qualified, "Qwen4 kernels are qualified");
+  Require(q4.chat_family == ChatTemplateFamily::kQwen4,
+          "Qwen4 formats Qwen4 prompts");
+  // Unmeasured on Qwen4: the Flash-Next table, marked as such.
+  Require(q4.mtp_costs == &qfn::kFlashNextMtpCosts && !q4.mtp_costs_measured,
+          "Qwen4 borrows the Flash-Next MTP table, unmeasured");
+
+  // Corners of the measured table, so an edit of its values shows here.
+  const qfn::MtpCostTable& t = qfn::kFlashNextMtpCosts;
+  Require(t.cycle_ms[0][0][0] == 35.2F && t.cycle_ms[0][4][7] == 338.7F &&
+              t.cycle_ms[2][0][0] == 36.2F && t.cycle_ms[2][4][7] == 377.8F &&
+              t.sampled_subset_ms[0][0] == 35.3F &&
+              t.sampled_subset_ms[2][7] == 85.1F,
+          "Flash-Next MTP cost table values");
 }
 
 }  // namespace
@@ -336,6 +402,7 @@ void CheckUploadEncoding() {
 
 int main() {
   try {
+    CheckProfileTable();
     CheckLegacyEquivalence();
     CheckRowGroups();
     CheckFlashNext();

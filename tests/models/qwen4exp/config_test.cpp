@@ -295,20 +295,20 @@ void AddPle(Metadata& fields, std::uint32_t head_dim) {
 
 void CheckSizeProfiles() {
   const auto flash = Parse(ValidMetadata());
-  Require(flash && flash->geometry == qfn::Geometry::kFlashNext,
+  Require(flash && flash->profile == qfn::Profile::kFlashNext,
           "Flash-Next metadata not recognized");
   const auto q4 = Parse(Qwen4Metadata());
-  Require(q4 && q4->geometry == qfn::Geometry::kQwen4_35bA3b,
+  Require(q4 && q4->profile == qfn::Profile::kQwen4_35bA3b,
           "Qwen4-35B-A3B metadata not recognized");
   Require(q4->hidden_size == 2048 && q4->num_layers == 40 &&
               q4->ssm_num_v_heads == 32 && q4->SsmValueDim() == 4096 &&
               q4->context_length == 1048576,
           "Qwen4-35B-A3B dimensions misread");
-  Require(qfn::GeometryHasKernels(qfn::Geometry::kFlashNext),
+  Require(qfn::Traits(qfn::Profile::kFlashNext).kernels_qualified,
           "Flash-Next must have kernels");
   // Qwen4 runs the generic routes (route_policy.hpp); keep this expectation
-  // in step with GeometryHasKernels.
-  Require(qfn::GeometryHasKernels(qfn::Geometry::kQwen4_35bA3b),
+  // in step with ProfileTraits::kernels_qualified.
+  Require(qfn::Traits(qfn::Profile::kQwen4_35bA3b).kernels_qualified,
           "Qwen4 kernels not enabled");
 
   // A profile is all-or-nothing: one dimension of the other profile fails.
@@ -335,7 +335,7 @@ void CheckSizeProfiles() {
   AddPle(q4_ple, 128);
   const auto with_ple = Parse(q4_ple);
   Require(with_ple && with_ple->ple_head_dim == 128 &&
-              with_ple->geometry == qfn::Geometry::kQwen4_35bA3b,
+              with_ple->profile == qfn::Profile::kQwen4_35bA3b,
           "Qwen4 PLE metadata rejected");
   AddPle(q4_ple, 160);
   Require(!Parse(q4_ple), "Flash-Next PLE head dimension on Qwen4 accepted");
@@ -358,7 +358,7 @@ void CheckSizeProfiles() {
   const auto main_with_mtp = Parse(sidecar, true);
   Require(main_with_mtp && main_with_mtp->num_layers == 40 &&
               main_with_mtp->nextn_layers == 1 &&
-              main_with_mtp->geometry == qfn::Geometry::kQwen4_35bA3b,
+              main_with_mtp->profile == qfn::Profile::kQwen4_35bA3b,
           "Qwen4 main file with an MTP block rejected");
   Require(!draft->MtpMatches(*flash), "Qwen4 MTP matched a Flash-Next trunk");
 }

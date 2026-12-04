@@ -242,6 +242,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
   const Config& c = m->weights_->config;
+  m->batch_policy_.emplace(*Traits(c.profile).mtp_costs);
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +
                                std::to_string(c.MaxContextLength()) +
@@ -678,7 +679,8 @@ Session::Session(std::shared_ptr<Model> model,
                  std::unique_ptr<rocm::Session> session)
     : model_(std::move(model)),
       session_(std::move(session)),
-      draft_length_(model_->options_.max_draft_tokens,
+      draft_length_(*Traits(model_->config().profile).mtp_costs,
+                    model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
@@ -2422,7 +2424,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
     return true;
   }
   if (pending.lookup != 0)
-    model_->batch_policy_.SkipCycle();
+    model_->batch_policy_->SkipCycle();
   float* logits = !pending.speculative       ? logits_.data()
                   : pending.gpu_verification ? nullptr
                                              : verify_logits_.data();
@@ -2624,7 +2626,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     r.session->ApplyDynamicAbliteration();
   std::optional<std::uint32_t> batch_drafts;
   std::uint32_t batch_context = 0;
-  auto& policy = requests.front().session->model_->batch_policy_;
+  auto& policy = *requests.front().session->model_->batch_policy_;
   if (std::ranges::all_of(
           requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
       std::ranges::none_of(requests, [](const auto& request) {

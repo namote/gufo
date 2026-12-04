@@ -41,9 +41,11 @@ struct MtpLengthState {
 // and a fully accepted, budget-limited chain are censored observations.
 class MtpLengthController {
 public:
-  explicit MtpLengthController(std::uint32_t limit,
-                               std::uint32_t concurrency = 1)
-      : limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
+  /// `costs` is the loaded profile's table (ProfileTraits::mtp_costs).
+  MtpLengthController(const MtpCostTable& costs, std::uint32_t limit,
+                      std::uint32_t concurrency = 1)
+      : costs_(&costs),
+        limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
         concurrency_(std::clamp(concurrency, 1U, 8U)) {
     Reset();
   }
@@ -167,7 +169,8 @@ private:
                                          std::uint32_t concurrency,
                                          bool sampled_subset) const noexcept {
     const auto costs = MtpCycleCosts(
-        context, concurrency == 0 ? concurrency_ : concurrency, sampled_subset);
+        *costs_, context, concurrency == 0 ? concurrency_ : concurrency,
+        sampled_subset);
     float survival = 1.0F;
     float expected_tokens = 1.0F;  // The sampled target anchor.
     float best_score = 1.0F;       // Ordinary target decoding.
@@ -190,6 +193,7 @@ private:
     return best;
   }
 
+  const MtpCostTable* costs_;
   std::uint32_t limit_;
   std::uint32_t concurrency_;
   MtpLengthState state_{};
@@ -285,6 +289,10 @@ struct MtpCycleScope {
 // the deterministic per-session policy to preserve seeded replay.
 class MtpBatchController {
 public:
+  /// `costs` is the loaded profile's table (ProfileTraits::mtp_costs).
+  explicit MtpBatchController(const MtpCostTable& costs) noexcept
+      : costs_(&costs) {}
+
   struct Row {
     const MtpLengthController* acceptance;
     std::uint32_t budget;
@@ -312,7 +320,7 @@ public:
     // and the first usable sample can still contain lazy allocation work.
     if (stable && cell.samples[0] != 0 && cell.samples[1] < 2)
       return 1;
-    auto costs = MtpCycleCosts(context, rows.size());
+    auto costs = MtpCycleCosts(*costs_, context, rows.size());
     const float scale = cell.samples[0] ? cell.ms[0] / costs[0] : 1.0F;
     for (unsigned width = 0; width <= cap; ++width)
       costs[width] =
@@ -401,6 +409,7 @@ private:
                       std::uint32_t context) const noexcept {
     return cells_[concurrency - 1][ContextBin(context)];
   }
+  const MtpCostTable* costs_;
   std::array<std::array<Cell, 8>, 8> cells_{};
   std::size_t last_concurrency_{0};
   unsigned last_context_bin_{0};

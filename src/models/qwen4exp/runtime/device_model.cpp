@@ -19,6 +19,7 @@
 #include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen4exp/profiles.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -902,11 +903,11 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::string* error_msg) {
   // The metadata loader recognizes more size profiles than the kernels are
   // validated for; refuse those before allocating device weights.
-  if (!GeometryHasKernels(w.config.geometry)) {
+  const ProfileTraits traits = Traits(w.config.profile);
+  if (!traits.kernels_qualified) {
     if (error_msg != nullptr) {
       *error_msg = "no validated HIP kernels for the " +
-                   std::string(GeometryName(w.config.geometry)) +
-                   " size profile";
+                   std::string(traits.name) + " size profile";
     }
     return nullptr;
   }
@@ -938,8 +939,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!stager) {
     return nullptr;
   }
-  const route::PrecisionPolicy precision =
-      route::PrecisionPolicyFor(w.config.geometry);
+  const PrecisionPolicy precision = traits.precision;
   // Measure first: the placement is decided once, from the bytes this walk
   // will request of the device heap.
   std::uint64_t measured = 0;

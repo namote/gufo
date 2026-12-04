@@ -321,7 +321,8 @@ private:
   std::atomic<bool> sessions_created_{false};
   std::unique_ptr<rocm::Executor> executor_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
-  MtpBatchController batch_policy_;
+  /// Set by Load from the profile's MTP cost table.
+  std::optional<MtpBatchController> batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.

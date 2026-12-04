@@ -18,6 +18,9 @@
 namespace qfn = gufo::models::qwen4exp;
 namespace sampling = gufo::sampling;
 
+// The table every Flash-Next policy prices drafts with (profiles.hpp).
+const qfn::MtpCostTable& kCosts = qfn::kFlashNextMtpCosts;
+
 void Require(bool condition, const char* message) {
   if (!condition)
     throw std::runtime_error(message);
@@ -26,7 +29,7 @@ void Require(bool condition, const char* message) {
 void CheckBatchBackoffRecovery() {
   // Captured at the first solo decision after a greedy TP2 batch. Its
   // acceptance estimates favor drafting, but the old retry interval is 13.
-  qfn::MtpLengthController ordinary(7, 2), recovered(7, 2);
+  qfn::MtpLengthController ordinary(kCosts, 7, 2), recovered(kCosts, 7, 2);
   auto state = ordinary.State();
   constexpr std::array<std::uint32_t, 7> successes{
       1078325013U, 1069007103U, 1075288886U, 1069547520U,
@@ -57,7 +60,7 @@ void CheckBatchBackoffRecovery() {
           "backoff recovery changed acceptance or exploration history");
   Require(ordinary.Choose(7, 150, 1) == 0 && recovered.Choose(7, 150, 1) != 0,
           "recovered session did not resume drafting alone");
-  qfn::MtpLengthController restored(7, 2);
+  qfn::MtpLengthController restored(kCosts, 7, 2);
   Require(restored.Restore(b), "recovered state could not be restored");
   for (unsigned budget = 0; budget <= 7; ++budget)
     Require(restored.Choose(budget, 150, 1) == recovered.Choose(budget, 150, 1),
@@ -77,7 +80,7 @@ void CheckBatchBackoffRecovery() {
 }
 
 void CheckLengthController() {
-  qfn::MtpLengthController controller(7);
+  qfn::MtpLengthController controller(kCosts, 7);
   const auto initial = controller.Choose(7);
   Require(controller.Choose(0) == 0, "empty draft budget was ignored");
   Require(controller.Choose(1) == 1, "one-draft budget was ignored");
@@ -96,7 +99,7 @@ void CheckLengthController() {
   }
   Require(controller.Choose(7) == 0,
           "unprofitable speculation did not back off to AR");
-  qfn::MtpLengthController backed_off(7);
+  qfn::MtpLengthController backed_off(kCosts, 7);
   Require(backed_off.Restore(controller.State()), "backoff restore failed");
   for (unsigned i = 0; i < 16; ++i) {
     Require(controller.Choose(7) == 0 && backed_off.Choose(7) == 0,
@@ -109,7 +112,7 @@ void CheckLengthController() {
   controller.Reset();
   Require(controller.Choose(7) == initial, "reset retained old acceptance");
   controller.Observe(5, 6);
-  qfn::MtpLengthController restored(7);
+  qfn::MtpLengthController restored(kCosts, 7);
   Require(restored.Restore(controller.State()), "controller restore failed");
   for (unsigned budget = 0; budget <= 8; ++budget) {
     Require(restored.Choose(budget) == controller.Choose(budget),
@@ -121,8 +124,8 @@ void CheckLengthController() {
           "invalid controller state accepted");
 
   // The unverified suffix is not additional evidence of failure.
-  qfn::MtpLengthController short_tail(7);
-  qfn::MtpLengthController long_tail(7);
+  qfn::MtpLengthController short_tail(kCosts, 7);
+  qfn::MtpLengthController long_tail(kCosts, 7);
   for (unsigned accepted : {2U, 0U, 1U, 2U, 1U, 0U}) {
     short_tail.Observe(accepted, accepted + 1);
     long_tail.Observe(accepted, 7);
@@ -132,8 +135,8 @@ void CheckLengthController() {
     }
   }
   for (unsigned limit = 1; limit <= 7; ++limit) {
-    qfn::MtpLengthController a(limit);
-    qfn::MtpLengthController b(limit);
+    qfn::MtpLengthController a(kCosts, limit);
+    qfn::MtpLengthController b(kCosts, limit);
     for (unsigned cycle = 0; cycle < 32; ++cycle) {
       const auto budget = cycle % 10;
       const auto length = a.Choose(budget);
@@ -148,7 +151,7 @@ void CheckLengthController() {
       }
     }
   }
-  qfn::MtpLengthController early_failure(7), late_failure(7);
+  qfn::MtpLengthController early_failure(kCosts, 7), late_failure(kCosts, 7);
   for (unsigned i = 0; i < 12; ++i) {
     early_failure.Observe(0, 7);
     late_failure.Observe(4, 7);
@@ -160,7 +163,8 @@ void CheckLengthController() {
 void CheckOccupancyOverride() {
   // About half of the first drafts are accepted: one draft pays for itself at
   // the C1 cost row but not at C8, where a lone request would fall back to AR.
-  qfn::MtpLengthController configured_8(7, 8), configured_1(7, 1), lone(7, 8);
+  qfn::MtpLengthController configured_8(kCosts, 7, 8),
+      configured_1(kCosts, 7, 1), lone(kCosts, 7, 8);
   for (unsigned i = 0; i < 12; ++i) {
     const unsigned accepted = i % 2;
     configured_8.Observe(accepted, 1);
@@ -273,7 +277,7 @@ void CheckCompactProposals() {
 }
 
 void CheckCalibratedCosts() {
-  qfn::MtpLengthController single(7, 1), concurrent(7, 8);
+  qfn::MtpLengthController single(kCosts, 7, 1), concurrent(kCosts, 7, 8);
   auto state = single.State();
   state.successes.fill(6.0F);
   state.failures.fill(4.0F);
@@ -289,7 +293,7 @@ void CheckCalibratedCosts() {
           "measured verification cost did not change the AR break-even point");
 
   for (unsigned c = 1; c <= 8; ++c) {
-    qfn::MtpLengthController perfect(7, c);
+    qfn::MtpLengthController perfect(kCosts, 7, c);
     for (unsigned cycle = 0; cycle < 8; ++cycle) {
       const auto length = perfect.Choose(7);
       perfect.Observe(length, length);
@@ -297,7 +301,7 @@ void CheckCalibratedCosts() {
     Require(perfect.Choose(7) == 7,
             "perfect acceptance did not retain the fastest measured width");
     for (unsigned depth : {0, 4096, 32768, 131072, 262144}) {
-      const auto costs = qfn::MtpCycleCosts(depth, c);
+      const auto costs = qfn::MtpCycleCosts(kCosts, depth, c);
       Require(costs[0] > 0, "AR baseline cost is not positive");
       for (std::size_t i = 1; i < costs.size(); ++i)
         Require(std::isfinite(costs[i]) && costs[i] > costs[i - 1],
@@ -307,7 +311,7 @@ void CheckCalibratedCosts() {
 }
 
 void CheckSampledSubsetCosts() {
-  qfn::MtpLengthController single(7), configured_8(7, 8);
+  qfn::MtpLengthController single(kCosts, 7), configured_8(kCosts, 7, 8);
   Require(single.Choose(7, 4096, 0, true) == single.Choose(7, 4096),
           "sampled prior widened the first cycle before any acceptance");
   auto state = single.State();
@@ -323,8 +327,8 @@ void CheckSampledSubsetCosts() {
   Require(single.Choose(7, 0, 0, true) > single.Choose(7),
           "cheaper sampled proposals did not widen a profitable chain");
   for (unsigned context : {0, 2048, 4096, 32768, 131072, 262144}) {
-    const auto full = qfn::MtpCycleCosts(context, 1);
-    const auto subset = qfn::MtpCycleCosts(context, 1, true);
+    const auto full = qfn::MtpCycleCosts(kCosts, context, 1);
+    const auto subset = qfn::MtpCycleCosts(kCosts, context, 1, true);
     for (unsigned width = 1; width < subset.size(); ++width) {
       Require(std::isfinite(subset[width]) && subset[width] > subset[width - 1],
               "sampled-head extrapolation crosses verification widths");
@@ -333,8 +337,8 @@ void CheckSampledSubsetCosts() {
                 "sampled-head cost lost its measured relative saving");
     }
     for (unsigned c = 2; c <= 8; ++c)
-      Require(qfn::MtpCycleCosts(context, c, true) ==
-                  qfn::MtpCycleCosts(context, c),
+      Require(qfn::MtpCycleCosts(kCosts, context, c, true) ==
+                  qfn::MtpCycleCosts(kCosts, context, c),
               "C1 sampled-head calibration changed a concurrent cost");
     for (unsigned budget = 0; budget <= 8; ++budget) {
       Require(configured_8.Choose(budget, context, 0, true) ==
@@ -348,7 +352,7 @@ void CheckSampledSubsetCosts() {
 
   // Restoring after head fallback must replay the same policy decisions.
   // Neither switching heads nor changing the output budget adds RNG state.
-  qfn::MtpLengthController replay(7);
+  qfn::MtpLengthController replay(kCosts, 7);
   for (unsigned cycle = 0; cycle < 64; ++cycle) {
     Require(replay.Restore(single.State()), "sampled-head restore failed");
     const bool subset = cycle % 3 != 0;
@@ -372,12 +376,12 @@ void CheckSampledSubsetCosts() {
 }
 
 void CheckBatchProfitability() {
-  qfn::MtpLengthController a(7), b(7);
+  qfn::MtpLengthController a(kCosts, 7), b(kCosts, 7);
   for (unsigned i = 0; i < 12; ++i) {
     a.Observe(7, 7);
     b.Observe(7, 7);
   }
-  qfn::MtpBatchController policy;
+  qfn::MtpBatchController policy(kCosts);
   std::array<qfn::MtpBatchController::Row, 2> rows{{{&a, 7}, {&b, 7}}};
   Require(policy.Choose(rows, 0) > 0,
           "transient occupancy paid an unnecessary plain control");
@@ -413,7 +417,7 @@ void CheckBatchProfitability() {
   // Copies can leave the physical batch with an AR cost but no measured
   // neural widths. Repeatedly widening probes never measures a steady cost:
   // Observe correctly discards every transition's preceding catch-up work.
-  qfn::MtpBatchController after_copy;
+  qfn::MtpBatchController after_copy(kCosts);
   for (unsigned i = 0; i < 3; ++i)
     after_copy.Observe(2, 0, 0, 50.0F);
   for (unsigned i = 0; i < 3; ++i) {
@@ -423,12 +427,12 @@ void CheckBatchProfitability() {
   }
   Require(after_copy.Choose(rows, 0) > 1,
           "qualifying one draft permanently capped speculative width");
-  qfn::MtpLengthController rising_a(7), rising_b(7);
+  qfn::MtpLengthController rising_a(kCosts, 7), rising_b(kCosts, 7);
   rising_a.Observe(4, 4);
   rising_b.Observe(4, 4);
   const std::array<qfn::MtpBatchController::Row, 2> rising{
       {{&rising_a, 7}, {&rising_b, 7}}};
-  qfn::MtpBatchController measured;
+  qfn::MtpBatchController measured(kCosts);
   for (unsigned i = 0; i < 3; ++i)
     measured.Observe(2, 0, 0, 50.0F);
   for (unsigned i = 0; i < 3; ++i)

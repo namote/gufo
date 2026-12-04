@@ -20,7 +20,7 @@ namespace gufo::models::qwen4exp {
 // --yarn-factor 4 --context 1048576 --batch 4224. Allocation and C1 graph
 // capture are warmed outside the measurement; each row is the median of three
 // complete cycles. Use --depth N to audit one depth. See benchmarks.
-inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
+inline constexpr float kFlashNextMtpCycleMilliseconds[3][5][8] = {
     {
         // Context 0
         {35.2F, 43.6F, 51.6F, 60.7F, 66.8F, 75.7F, 83.4F, 90.2F},         // C1
@@ -54,11 +54,24 @@ inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
 // above remain separate: pricing the smaller head as a full projection
 // unnecessarily shortens profitable draft chains. See the model's ROCM.md.
 // Full target-row transfers also retain the original curve in the engine.
-inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
+inline constexpr float kFlashNextMtpSampledSubsetMilliseconds[3][8] = {
     {35.3F, 42.0F, 48.6F, 56.3F, 60.7F, 68.0F, 74.9F, 80.1F},
     {36.0F, 43.5F, 50.3F, 57.4F, 62.3F, 70.5F, 78.4F, 84.4F},
     {36.2F, 43.6F, 50.2F, 57.1F, 62.7F, 71.0F, 78.9F, 85.1F},
 };
+
+/// The MTP draft cycle costs of one profile; profiles.hpp selects the table
+/// (ProfileTraits::mtp_costs).
+struct MtpCostTable {
+  /// Milliseconds per cohort cycle: [context 0/4096/32768][occupancy
+  /// C1/C2/C4/C6/C8][draft width 1..8].
+  const float (&cycle_ms)[3][5][8];
+  /// The C1 sampled-prefix head: [context][draft width 1..8].
+  const float (&sampled_subset_ms)[3][8];
+};
+
+inline constexpr MtpCostTable kFlashNextMtpCosts{
+    kFlashNextMtpCycleMilliseconds, kFlashNextMtpSampledSubsetMilliseconds};
 
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,
@@ -67,7 +80,7 @@ inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
 // Intermediate capacities use the next measured cohort. Context costs
 // interpolate, then extrapolate the measured QSA slope to the native limit.
 [[nodiscard]] inline std::array<float, 8> MtpCycleCosts(
-    std::uint32_t context, std::uint32_t concurrency,
+    const MtpCostTable& table, std::uint32_t context, std::uint32_t concurrency,
     bool sampled_subset = false) noexcept {
   const auto cohort = concurrency <= 1   ? 0
                       : concurrency <= 2 ? 1
@@ -80,11 +93,11 @@ inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
           ? static_cast<float>(context) / 4096.0F
           : static_cast<float>(std::min(context, 262144U) - 4096) / 28672.0F;
   const auto* low_row = sampled_subset && cohort == 0
-                            ? kMtpSampledSubsetMilliseconds[interval]
-                            : kMtpCycleMilliseconds[interval][cohort];
+                            ? table.sampled_subset_ms[interval]
+                            : table.cycle_ms[interval][cohort];
   const auto* high_row = sampled_subset && cohort == 0
-                             ? kMtpSampledSubsetMilliseconds[interval + 1]
-                             : kMtpCycleMilliseconds[interval + 1][cohort];
+                             ? table.sampled_subset_ms[interval + 1]
+                             : table.cycle_ms[interval + 1][cohort];
   std::array<float, 8> costs{};
   for (std::size_t i = 0; i < costs.size(); ++i) {
     const auto low = low_row[i];

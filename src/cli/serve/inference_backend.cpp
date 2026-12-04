@@ -2772,13 +2772,10 @@ public:
   }
 
   /// The compiled prompt formatter of the loaded model: `qwen4exp` carries
-  /// both Qwen3.8-Flash-Next and Qwen4, and the geometry tells them apart
-  /// (the loader checked that it agrees with the GGUF's chat template).
+  /// both Qwen3.8-Flash-Next and Qwen4, and the profile's traits name the
+  /// family (the loader checked that it agrees with the GGUF's template).
   [[nodiscard]] tokenization::ChatTemplateFamily ChatFamily() const {
-    return model_->config().geometry ==
-                   models::qwen4exp::Geometry::kQwen4_35bA3b
-               ? tokenization::ChatTemplateFamily::kQwen4
-               : tokenization::ChatTemplateFamily::kQwen38;
+    return models::qwen4exp::Traits(model_->config().profile).chat_family;
   }
   QwenFlashNextTextRunner(std::shared_ptr<QwenFlashNextModel> model,
                           std::uint32_t max_context, bool use_mtp,
@@ -4167,20 +4164,18 @@ bool InferenceBackend::load(
       return false;
     }
     // `qwen4exp` carries Qwen3.8-Flash-Next and Qwen4: the prompt formatter
-    // the chat template selects must be the one the geometry runs with.
-    // Checked before the heavy model creation; Model::Load reports a file
-    // whose metadata does not parse.
-    if (const auto geometry_config =
+    // the chat template selects must be the one the profile runs with
+    // (ProfileTraits::chat_family). Checked before the heavy model creation;
+    // Model::Load reports a file whose metadata does not parse.
+    if (const auto profile_config =
             models::qwen4exp::Config::FromGguf(*reader, true);
-        geometry_config &&
-        (geometry_config->geometry ==
-         models::qwen4exp::Geometry::kQwen4_35bA3b) !=
-            (tokenization::QwenChatTemplate::FamilyFromGguf(*reader) ==
-             tokenization::ChatTemplateFamily::kQwen4)) {
+        profile_config &&
+        models::qwen4exp::Traits(profile_config->profile).chat_family !=
+            tokenization::QwenChatTemplate::FamilyFromGguf(*reader)) {
       SetError(error,
                "qwen4exp chat template does not match the model geometry (" +
-                   std::string(models::qwen4exp::GeometryName(
-                       geometry_config->geometry)) +
+                   std::string(
+                       models::qwen4exp::ProfileName(profile_config->profile)) +
                    "): refusing to format prompts with the wrong family");
       return false;
     }

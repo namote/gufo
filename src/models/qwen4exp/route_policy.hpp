@@ -214,44 +214,6 @@ enum class DenseF16Tile : std::uint8_t {
   return k == kExpertFfFlash;
 }
 
-/// mtp_costs.hpp holds cycle times measured on Flash-Next; for another
-/// profile they only mistune the draft width (never correctness).
-[[nodiscard]] inline bool MtpCostsMeasured(const Config& c) noexcept {
-  return c.hidden_size == kHiddenFlash && c.num_layers == 48 &&
-         c.num_experts == 512 && c.num_experts_used == 10;
-}
-
-/// Numeric choices the device upload makes per size profile. They are
-/// independent of the shape routes above and of each other.
-struct PrecisionPolicy {
-  /// The router matrix (and the shared-expert gate stacked with it) stays F32
-  /// on the device. Narrowing it to F16 flips near-tied top-k expert choices.
-  bool router_f32{false};
-  /// BF16 weight matrices are converted to F16 in place after upload, so the
-  /// wide GEMM rounds activations to F16 (11 mantissa bits) rather than BF16
-  /// (8). Matrices only: BF16 vectors are read as F32 and are never touched.
-  bool bf16_matrices_as_f16{false};
-};
-
-/// The numerics each profile ships with. An exhaustive switch with no
-/// default: a new `Geometry` fails to compile (-Wswitch) until its precision
-/// is decided here, instead of silently inheriting another profile's.
-[[nodiscard]] constexpr PrecisionPolicy PrecisionPolicyFor(
-    Geometry geometry) noexcept {
-  switch (geometry) {
-    case Geometry::kFlashNext:
-      // The deployed numerics (F16 router, no BF16 conversion). Pinned by
-      // route_policy_test: changing them changes production output.
-      return {.router_f32 = false, .bf16_matrices_as_f16 = false};
-    case Geometry::kQwen4_35bA3b:
-      // Qwen4 stores attention, DeltaNet and shared experts in BF16 and has
-      // 256 near-tied routing choices; both fixes were needed to match
-      // llama.cpp (docs/GFX1151-KNOWHOW.md, Qwen4 accuracy bring-up).
-      return {.router_f32 = true, .bf16_matrices_as_f16 = true};
-  }
-  return {};
-}
-
 /// Tensor roles whose stored format the upload may change. The role selects
 /// the kernels that read the tensor, so the same format can be handled
 /// differently per role.
@@ -344,7 +306,6 @@ inline constexpr std::array<core::GgmlType, 5> kRoutedExpertFormats = {
 /// the predicates above to the actual tensor shapes; these are the values
 /// they take on the tensors the loader binds for `c`.
 struct RoutePolicy {
-  PrecisionPolicy precision;
   bool fused_hc_mixer{false};
   bool hc_fused_projection{false};
   bool hc_down_deep_f16{false};
@@ -360,12 +321,10 @@ struct RoutePolicy {
   std::uint32_t wmma_context_limit{0};
   bool blaslt_owns_hidden_k{false};
   bool routed_down_by_expert{false};
-  bool mtp_costs_measured{false};
 };
 
 [[nodiscard]] inline RoutePolicy RoutePolicyFor(const Config& c) noexcept {
   RoutePolicy p;
-  p.precision = PrecisionPolicyFor(c.geometry);
   const std::uint32_t hc_dim = c.HcDim();
   const std::uint32_t qkv_rows = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
   p.fused_hc_mixer = FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank);
@@ -392,7 +351,6 @@ struct RoutePolicy {
                                                  c.head_dim, c.compress_ratio);
   p.blaslt_owns_hidden_k = BlasLtOwnsHiddenK(c.hidden_size, c.hidden_size);
   p.routed_down_by_expert = RoutedDownByExpert(c.expert_ff);
-  p.mtp_costs_measured = MtpCostsMeasured(c);
   return p;
 }
 
