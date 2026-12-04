@@ -61,6 +61,21 @@ Accuracy (against the w2 F32 reference dumps; before: max KL 0.026, top-1 4/5 an
 
 Still open: upstream runs a `BSS_BH` hipBLASLt GEMM (2 calls, 15.5 ms) that we do not, and our HC-up `DenseF16GEMM<256,128,1,4,2,32>` is 37.9 vs 36.0 ms; decode now matches under the tracer (17.74 ms per token both), so any remaining tg gap must show in the matched window.
 
+## Qwen4-35B-A3B final matched window against upstream, December 5, 2026, 06:35 (not deployed)
+
+Evidence `build/q4perf/w6-20261205T063509/`, HEAD `1ed3bdce` (adds the 32-row MTP catch-up tiles, the K 512 by-expert routed down and code objects loaded at executor creation), same setup as the 04:14 window below.
+
+| tok/s | upstream | ours | ratio |
+| --- | ---: | ---: | ---: |
+| pp2048 (d0 / d8192 / d32768) | 3423 / 3348 / 3133 | 3545 / 3404 / 3223 | **1.036 / 1.017 / 1.029** |
+| tg128 (d0 / d8192 / d32768) | 58.78 / 56.28 / 56.15 | 58.44 / 56.04 / 55.88 | 0.994 / 0.996 / 0.995 |
+| MTP, Q8_0 sidecar: pp2048 / tg128 | 3296 / 75.73 | 3393 / 76.45 | **1.029 / 1.010** |
+| MTP, own block: pp2048 / tg128 | 3251 / 82.35 | 3346 / 81.09 | **1.029** / 0.985 |
+
+Control: deployed c03 1465.5 / 75.40 / 1420.9 / 65.41; new build on c03 1449.7 ± 19.5 / 76.09 / 1420.2 / 65.40 (one slow pp2048 rep; device code is identical per `kerncmp`, so read as noise). Accuracy unchanged from 04:14 (max KL 0.0061 / 0.0124, top-1 5/5 and 10/10), MTP greedy equals AR (sidecar and own block), Korean chat coherent, Flash-Next outputs identical.
+
+Still behind: AR decode 0.4-0.6 % (identical kernels and launches under tracing) and MTP own block 1.5 %, of which about 0.9 % is drafts that `MtpConfidenceRule` computes and then drops (upstream decides before computing) and 0.3 % the heavier candidate/rescore kernels per draft pass (agent E's analysis below); the policy variants tried so far were slower.
+
 ## Qwen4-35B-A3B after the upload-format fix: matched window against upstream, December 5, 2026, 04:14 (not deployed)
 
 Evidence `build/q4perf/w5-20261205T041410/`, HEAD `c640b7dc` (F32 HC inject rows, F16 DeltaNet alpha/beta, F16 router), otherwise the same setup as the 03:05 window below.
