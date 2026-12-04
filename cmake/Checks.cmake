@@ -30,12 +30,12 @@ set(gufo_pr_targets
   bench_cli_test prompt_cli_test kv_cache_type_test eval_http_client_test
   qwen_tokenizer_test qwen_chat_template_test qwen_chat_template_qwen4_test
   qwen27b_continuation_layout_test
-  qwen38_flash_next_config_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_rope_scaling_test qwen38_flash_next_hc_mode_test
-  qwen38_flash_next_continuation_layout_test
-  qwen38_flash_next_activation_collection_test
-  qwen38_flash_next_weights_test qwen38_flash_next_route_policy_test
-  qwen38_flash_next_host_reencode_test
+  qwen4exp_config_test qwen4exp_mtp_sampling_test
+  qwen4exp_rope_scaling_test qwen4exp_hc_mode_test
+  qwen4exp_continuation_layout_test
+  qwen4exp_activation_collection_test
+  qwen4exp_weights_test qwen4exp_route_policy_test
+  qwen4exp_host_reencode_test
   ds4_sampling_test ds4_chat_template_test ds4_cli_test
   qwen3_asr_config_test qwen3_asr_audio_api_test
   embedding_gemma2_config_test embedding_gemma2_embeddings_api_test
@@ -46,20 +46,20 @@ set(gufo_pr_targets
   video_api_test minimax_h3_sampling_test minimax_h3_runtime_test)
 set(gufo_pr_tests ${gufo_pr_targets})
 list(REMOVE_ITEM gufo_pr_tests
-  qwen38_flash_next_config_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_rope_scaling_test qwen38_flash_next_hc_mode_test
-  qwen38_flash_next_continuation_layout_test
-  qwen38_flash_next_activation_collection_test
-  qwen38_flash_next_weights_test qwen38_flash_next_route_policy_test
-  qwen38_flash_next_host_reencode_test
+  qwen4exp_config_test qwen4exp_mtp_sampling_test
+  qwen4exp_rope_scaling_test qwen4exp_hc_mode_test
+  qwen4exp_continuation_layout_test
+  qwen4exp_activation_collection_test
+  qwen4exp_weights_test qwen4exp_route_policy_test
+  qwen4exp_host_reencode_test
   ds4_sampling_test ds4_chat_template_test ds4_cli_test)
 list(APPEND gufo_pr_tests
-  "qwen38_flash_next\\.config" "qwen38_flash_next\\.mtp_sampling"
-  "qwen38_flash_next\\.rope_scaling" "qwen38_flash_next\\.hc_mode"
-  "qwen38_flash_next\\.continuation_layout"
-  "qwen38_flash_next\\.activation_collection"
-  "qwen38_flash_next\\.weights" "qwen38_flash_next\\.route_policy"
-  "qwen38_flash_next\\.host_reencode"
+  "qwen4exp\\.config" "qwen4exp\\.mtp_sampling"
+  "qwen4exp\\.rope_scaling" "qwen4exp\\.hc_mode"
+  "qwen4exp\\.continuation_layout"
+  "qwen4exp\\.activation_collection"
+  "qwen4exp\\.weights" "qwen4exp\\.route_policy"
+  "qwen4exp\\.host_reencode"
   "ds4\\.sampling" "ds4\\.template" "ds4\\.cli"
   gufo_version gufo_help serve_cli_test eval_http_test functional_runner_test
   cache_workloads_test cache_disk_faults_test

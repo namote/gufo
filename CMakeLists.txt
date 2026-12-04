@@ -162,7 +162,7 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
-add_subdirectory(src/models/qwen38_flash_next)
+add_subdirectory(src/models/qwen4exp)
 
 # Qwen3-TTS — CPU reference + HIP kernels (CustomVoice 12Hz).
 add_subdirectory(src/models/qwen3_tts)
@@ -394,13 +394,13 @@ target_include_directories(gufo_kv_cache_type PUBLIC ${CMAKE_SOURCE_DIR})
 # Text model artifacts (GGUF files and native EXL3 pack directories).
 add_library(gufo_model_artifact STATIC src/cli/model_artifact.cpp)
 target_link_libraries(gufo_model_artifact PUBLIC gufo_core
-  gufo_qwen38_flash_next)
+  gufo_qwen4exp)
 
 add_library(gufo_llm_cli STATIC
   src/cli/bench/bench.cpp
   src/cli/prompt/prompt.cpp)
 target_link_libraries(gufo_llm_cli PUBLIC gufo_core gufo_kv_cache_type
-  gufo_model_artifact gufo_qwen38_flash_next)
+  gufo_model_artifact gufo_qwen4exp)
 if(ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_llm_cli PUBLIC gufo_deepseek_v4_flash)
 endif()
@@ -441,7 +441,7 @@ add_library(gufo_http STATIC
   src/models/deepseek_v4_flash/tool_calls.cpp
 )
 target_link_libraries(gufo_http PUBLIC gufo_logging gufo_core gufo_qwen3_tts gufo_qwen3_asr gufo_qwen_image_21 gufo_embedding_gemma2
-  gufo_qwen38_flash_next
+  gufo_qwen4exp
   # Inkling 2's call scanner (text/tool_dialect.cpp), host-only.
   gufo_inkling2_dialect)
 
@@ -809,13 +809,13 @@ if (BUILD_TESTING)
       -s ${CMAKE_CURRENT_SOURCE_DIR}/tools/serving/flash_next -p "test_*.py")
   set_tests_properties(flash_next_serving_test PROPERTIES LABELS "cpu;tools" TIMEOUT 30)
 
-  # R5 coding-set evaluation tools (tools/qwen38_flash_next/coding_eval): code
+  # R5 coding-set evaluation tools (tools/qwen4exp/coding_eval): code
   # extraction, the test harness on our own snippets, scoring and the request
   # contract; no Docker or server. Standard library only, POSIX process groups.
   if (NOT WIN32)
   add_test(NAME flash_next_coding_eval_test
     COMMAND ${Python3_EXECUTABLE} -B -m unittest discover
-      -s ${CMAKE_CURRENT_SOURCE_DIR}/tools/qwen38_flash_next/coding_eval -p "test_*.py")
+      -s ${CMAKE_CURRENT_SOURCE_DIR}/tools/qwen4exp/coding_eval -p "test_*.py")
   set_tests_properties(flash_next_coding_eval_test PROPERTIES LABELS "cpu;tools" TIMEOUT 60)
   endif()
 
@@ -853,7 +853,7 @@ if (BUILD_TESTING)
   endif()
 
   add_subdirectory(tests/models/deepseek_v4_flash)
-  add_subdirectory(tests/models/qwen38_flash_next)
+  add_subdirectory(tests/models/qwen4exp)
 
   if(ENGINE_ENABLE_HIP)
     add_executable(chat_template_hf_token_golden_test

@@ -127,7 +127,7 @@ keeps payload version 19 and its earlier identity, so existing checkpoints
 stay valid. Because FP16 rounds per pass, a checkpoint restore plus suffix or
 an MTP verification is not bit-equal to a cold single pass. Quality
 tools: `qwen27b_state_compare` (tests/models/qwen27b/state_compare.cpp) and
-`qwen38_flash_next_gpu_probe --state-compare` (tests/models/qwen38_flash_next/gpu_probe.cpp).
+`qwen4exp_gpu_probe --state-compare` (tests/models/qwen4exp/gpu_probe.cpp).
 
 Qwen chat prompts are bounded by the session context, not a fixed size: the
 rendered template may use up to 128 bytes per context token (at least 1 MiB).
@@ -656,7 +656,7 @@ admission.
 #### Additive (steering) profiles
 
 A Flash-Next v2 profile with `"mode": "add"` (R5, written by
-`tools/qwen38_flash_next/abliteration/fit_steering.py`) adds instead of
+`tools/qwen4exp/abliteration/fit_steering.py`) adds instead of
 removing: at each site of layer L, `y += a_L * d_L`, where `d_L` is that
 layer's own direction (`directions[L]`, or its projected row with
 `direction_kind: "projected"`) and `a_L` the site's strength (`attention`,
@@ -685,7 +685,7 @@ A combination holds at most 8 additive profiles, and they count toward the
 #### Dynamic abliteration
 
 On Flash-Next a profile may carry a detector, the optional v2 member
-`trigger` written by `tools/qwen38_flash_next/abliteration/fit_trigger.py`:
+`trigger` written by `tools/qwen4exp/abliteration/fit_trigger.py`:
 
 ```json
 {"trigger": {"schema": "gufo-abliteration-trigger-v1", "layer": 38,
@@ -714,7 +714,7 @@ detector: the score is `<h, direction>`, where `h` is the post-layer residual
 of the detector's layer averaged over the four HC streams, read at the same
 point as the activation collector (after the layer's last combine and any
 residual projection; `rocm::Executor::ForwardBody` and
-`tools/qwen38_flash_next/abliteration/collect.cpp`). A prefill pass scores
+`tools/qwen4exp/abliteration/collect.cpp`). A prefill pass scores
 its last row (the last prompt token once the prompt is complete); decode,
 batched decode, MTP verification and wide copy verification score every row,
 and only rows the session keeps count (rejected drafts do not). Generated
@@ -873,7 +873,7 @@ keeps sharing it.
 With `--collect-dir DIR`, a Flash-Next server collects steering and
 abliteration activations itself, on the loaded model, as keyed jobs that a
 client starts and polls. A job runs the records of
-`tools/qwen38_flash_next/abliteration/collect.cpp` in one of its modes and
+`tools/qwen4exp/abliteration/collect.cpp` in one of its modes and
 writes that tool's collection layout, so `fit_steering.py` and `prepare.py`
 read it unchanged.
 
@@ -2023,7 +2023,7 @@ ends with `<|im_start|>assistant\n<think>\n`. Then:
 
 The reasoning is tokenized as message text, separately from the content: cut
 a trace where a pre-token ends (after the blank line that ends a thought, as
-`tools/qwen38_flash_next/abliteration/recheck_objective.py` does) so the two
+`tools/qwen4exp/abliteration/recheck_objective.py` does) so the two
 halves tokenize as the whole would. Thinking turned off (`reasoning_effort:
 "none"`, `enable_thinking: false`) returns 400 here, as explicitly enabled
 thinking does for a scored message without reasoning. The reasoning is part
@@ -2085,7 +2085,7 @@ units run back to back. Scoring requests
 neither wait for nor lead a shared prompt prefix.
 
 A server dedicated to scoring (for example SPSA training with
-`tools/qwen38_flash_next/abliteration/spsa.py`) does not need the production
+`tools/qwen4exp/abliteration/spsa.py`) does not need the production
 context, and packing needs many resident sessions:
 
 ```sh

@@ -9,7 +9,7 @@ Sets (`set.kind`):
   Default sampling is the server's (the thinking preset); the seed is
   `seed_base` + the problem's index in the file after the `split` filter,
   as think_eval.py.
-* `coding`: an R5 coding set folder (tools/qwen38_flash_next/coding_eval):
+* `coding`: an R5 coding set folder (tools/qwen4exp/coding_eval):
   the request is generate.py's (greedy, thinking off, 600 tokens, unless a
   configuration overrides them; THINK_XHIGH is the R5 think-xhigh sampling
   with thinking on); answers are graded by its sandbox (`runner`: docker;
@@ -63,7 +63,7 @@ import time
 import data
 
 HERE = Path(__file__).resolve().parent
-CODING = HERE.parent / 'qwen38_flash_next' / 'coding_eval'
+CODING = HERE.parent / 'qwen4exp' / 'coding_eval'
 
 BOXED_SUFFIX = '\n\nPut the final answer in \\boxed{}.'
 DEFAULT_MODEL = 'gufo-flash-next'

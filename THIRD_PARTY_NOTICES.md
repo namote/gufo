@@ -48,7 +48,7 @@ CMake installs these with `LICENSE`, `NOTICE` and this inventory under
 adapted code. Model-private changes and import boundaries are recorded in the
 [DS4 provenance](src/models/deepseek_v4_flash/UPSTREAM.md),
 [DS4 HIP import](src/models/deepseek_v4_flash/kernels/rocm/mmq/VENDOR.md),
-[Flash-Next HIP import](src/models/qwen38_flash_next/kernels/rocm/mmq/VENDOR.md),
+[Flash-Next HIP import](src/models/qwen4exp/kernels/rocm/mmq/VENDOR.md),
 [Inkling 2 Mini import](src/models/inkling2/THIRD_PARTY.md)
 and [H3 quality record](docs/models/minimax-h3/QUALITY.md).
 

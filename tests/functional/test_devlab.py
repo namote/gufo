@@ -65,7 +65,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.models(private), {'deepseek4'})
         self.assertEqual(self.models(private, 'src/core/sampling.cpp'), {'deepseek4', 'flash-next-q4'})
         self.assertEqual(self.models('src/models/qwen/hip/attention.hip'), {'qwen27-q4'})
-        self.assertEqual(self.models('src/models/qwen38_flash_next/engine.cpp'), {'flash-next-q4'})
+        self.assertEqual(self.models('src/models/qwen4exp/engine.cpp'), {'flash-next-q4'})
 
     def test_global_changes_cover_one_representative_per_category(self):
         self.assertEqual(self.models('src/cli/serve/serve.cpp'),

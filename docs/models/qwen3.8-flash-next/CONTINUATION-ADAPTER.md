@@ -89,7 +89,7 @@ numerical contract, not a restore oracle. Additional cases cover empty/reset
 state, guarded overwrite/release, missing bytes, submission failure, independent
 capture streams during a peer's graph execution and image continuation.
 
-`qwen38_flash_next_continuation_probe` is an explicitly built production tool.
+`qwen4exp_continuation_probe` is an explicitly built production tool.
 It commits and touches 4 GiB of backing before filling every admitted live slot.
 At 32k and 100k it measures private capture, full row materialization and a
 cross-slot restore; it re-captures every piece and compares it exactly before

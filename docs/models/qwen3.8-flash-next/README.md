@@ -18,9 +18,9 @@ Original unquantized-model and GGUF-conversion parity remain unqualified.
 | [PROMPT-CHECKPOINTS.md](PROMPT-CHECKPOINTS.md) | Qualification of the prompt-checkpoint path (2026-10-06) |
 | `artifacts/` | Recorded JSON evidence and `charts/` that the documents above cite (history; not edited) |
 
-Code: [src/models/qwen38_flash_next/](../../../src/models/qwen38_flash_next/README.md);
-tests: [tests/models/qwen38_flash_next/](../../../tests/models/qwen38_flash_next/README.md);
-tools: [tools/qwen38_flash_next/](../../../tools/qwen38_flash_next/README.md).
+Code: [src/models/qwen4exp/](../../../src/models/qwen4exp/README.md);
+tests: [tests/models/qwen4exp/](../../../tests/models/qwen4exp/README.md);
+tools: [tools/qwen4exp/](../../../tools/qwen4exp/README.md).
 
 ## Native EXL3 text/MTP/vision
 
@@ -166,7 +166,7 @@ returns it to eight. The wide pass (`Executor::ForwardWide`) runs the
 projections, routed experts and head once over every row on the decode batch
 route, and the recurrent state, attention and PLE as consecutive segments of
 at most eight rows, so each row's logits equal those of consecutive ordinary
-verifications (`qwen38_flash_next.exl3_wide_verification` checks logits,
+verifications (`qwen4exp.exl3_wide_verification` checks logits,
 hidden rows, state and continuation after cutting back to any kept prefix).
 Later segments keep their deferred GDN update records and convolution/PLE
 prefix rows in executor-owned buffers and start their recurrence from one
@@ -223,10 +223,10 @@ hidden states and mRoPE. Image snapshots require matching prompt attachment.
 
 ## Tools and artifacts
 
-Model tests are in `tests/models/qwen38_flash_next`, focused microbenchmarks and
-model tools in [`tools/qwen38_flash_next`](../../../tools/qwen38_flash_next/README.md). [Quality](QUALITY.md) summarizes qualification and focused checks.
+Model tests are in `tests/models/qwen4exp`, focused microbenchmarks and
+model tools in [`tools/qwen4exp`](../../../tools/qwen4exp/README.md). [Quality](QUALITY.md) summarizes qualification and focused checks.
 Build a microbenchmark with
-`nix develop -c tools/bench/build.sh tools/qwen38_flash_next/bench/experiments/projection_plans_bench.hip`;
+`nix develop -c tools/bench/build.sh tools/qwen4exp/bench/experiments/projection_plans_bench.hip`;
 `dense_blaslt_sweep.hip` times hipBLASLt on the dense prefill shapes.
 No historical logit dump is required. New retained result summaries belong in
 `artifacts/`; generated traces stay in the ignored top-level `artifacts/` tree.

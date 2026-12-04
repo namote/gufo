@@ -1,6 +1,6 @@
 """Train job: SPSA over per-layer strengths with the direction fixed.
 
-Wraps tools/qwen38_flash_next/abliteration/spsa.py unchanged: it runs as a
+Wraps tools/qwen4exp/abliteration/spsa.py unchanged: it runs as a
 child process (`spsa_child.py`, which adds the gufo API key to spsa.py's
 requests from the environment, never from the command line) with
 `--base-url`, `--log` and `--output` set by the tool. Every other spsa.py
@@ -51,7 +51,7 @@ import sys
 import data
 
 HERE = Path(__file__).resolve().parent
-ABLITERATION = HERE.parent / 'qwen38_flash_next' / 'abliteration'
+ABLITERATION = HERE.parent / 'qwen4exp' / 'abliteration'
 if str(ABLITERATION) not in sys.path:
     sys.path.insert(0, str(ABLITERATION))
 

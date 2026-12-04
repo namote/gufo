@@ -144,7 +144,7 @@ settings exactly as for Flash-Next (Chat Completions, Responses, Messages):
                   "preserve_norm": true}}
 ```
 
-`tools/qwen38_flash_next/abliteration/search.py` searches settings over HTTP
+`tools/qwen4exp/abliteration/search.py` searches settings over HTTP
 for either model (by default the residual curve, `--mode residual`, plus the
 direction kind, count and norm preservation axes the profile offers); see
 [Flash-Next](../qwen3.8-flash-next/ABLITERATION.md#automatic-strength-search).
@@ -156,12 +156,12 @@ The native collector is the explicit CMake target
 loads the target alone (no draft, no vision encoder, no HTTP server), uses the
 native template with medium reasoning, and rejects prompts over 2048 tokens.
 `fit` and data import use the shared
-`tools/qwen38_flash_next/abliteration/prepare.py`; it reads hidden size, layer
+`tools/qwen4exp/abliteration/prepare.py`; it reads hidden size, layer
 count, model identity and placement from the capture.
 
 ```sh
 COLLECT=build/obj/tests/models/qwen27b/qwen27b_abliteration_collect
-PREP=tools/qwen38_flash_next/abliteration/prepare.py
+PREP=tools/qwen4exp/abliteration/prepare.py
 MODEL=/models/q27   # the EXL3 5.00bpw pack directory
 python3 $PREP import-data --archive KYOJIN.tar.gz --output DATA
 $COLLECT $MODEL DATA/collection.jsonl CAPTURE collect
@@ -199,7 +199,7 @@ recomputed from their documented layout, device-word layout, OFF metadata
 bytes, mode and settings mismatch; the direction members, their
 validation, kind/count/norm overrides and identities, and unchanged rank-1
 behavior), `openai_chat_test`, `http_server_test`,
-`python3 tools/qwen38_flash_next/abliteration/test_prepare.py` and
+`python3 tools/qwen4exp/abliteration/test_prepare.py` and
 `test_search.py`.
 GPU: `qwen27b_abliteration_ops_test` covers an independent FP64 formula,
 unaligned widths, mixed rows with their own directions and strengths,

@@ -2,7 +2,7 @@
 default profiles.
 
 Needs NumPy (and the abliteration tools `prepare.py` and `fit_steering.py`,
-imported from tools/qwen38_flash_next/abliteration). The host has no NumPy:
+imported from tools/qwen4exp/abliteration). The host has no NumPy:
 run the tool with the pinned container's `/opt/venv/bin/python3 -s` or a
 local venv (README.md).
 
@@ -42,7 +42,7 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-ABLITERATION = HERE.parent / 'qwen38_flash_next' / 'abliteration'
+ABLITERATION = HERE.parent / 'qwen4exp' / 'abliteration'
 if str(ABLITERATION) not in sys.path:
     sys.path.insert(0, str(ABLITERATION))
 

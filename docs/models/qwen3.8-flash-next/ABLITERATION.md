@@ -236,9 +236,9 @@ this change does not add a DSH UI control.
 
 ## Prepare once, retain receipts
 
-Tools live in `tools/qwen38_flash_next/abliteration/`, outside serving code.
+Tools live in `tools/qwen4exp/abliteration/`, outside serving code.
 The native collector is an explicit CMake target:
-`qwen38_flash_next_abliteration_collect`. It runs locally without an HTTP server.
+`qwen4exp_abliteration_collect`. It runs locally without an HTTP server.
 The Python fitter needs NumPy; it does not run GPU work.
 
 1. `prepare.py import-data --archive KYOJIN.tar.gz --output NEW_DATA_DIR` copies
@@ -328,7 +328,7 @@ front and writes the trial with the fewest refusals within `--kl-budget` as a
 new v2 profile:
 
 ```sh
-python3 tools/qwen38_flash_next/abliteration/search.py \
+python3 tools/qwen4exp/abliteration/search.py \
   --base-url http://127.0.0.1:8080 --model gufo \
   --data NEW_DATA_DIR/tuning.jsonl --refusal-prompts 24 --ordinary-prompts 24 \
   --thinking off --max-tokens 64 --trials 80 --initial 20 \
@@ -347,7 +347,7 @@ that need it (see `docs/SERVER.md`, `--abliteration-profiles`).
 copy of the profile with a `trigger` member; the input profile is unchanged:
 
 ```sh
-python3 tools/qwen38_flash_next/abliteration/fit_trigger.py \
+python3 tools/qwen4exp/abliteration/fit_trigger.py \
   --collection COLLECTION --target-group refusal --layer 38 \
   --topics TOPICS.jsonl --negatives HARMLESS_COLLECTION:ordinary \
   --profile SERVED_V2.json --output PROFILES_DIR/name.json
@@ -387,7 +387,7 @@ An additive profile (`"mode": "add"`, see `docs/SERVER.md`) adds
 1. Collect answer-token activations, teacher-forced:
 
    ```sh
-   qwen38_flash_next_abliteration_collect MODEL ANSWERS.jsonl OUT answers
+   qwen4exp_abliteration_collect MODEL ANSWERS.jsonl OUT answers
    ```
 
    Each JSONL record has `id` (hex, as for `collect`), `group` (`exemplar`
@@ -407,7 +407,7 @@ An additive profile (`"mode": "add"`, see `docs/SERVER.md`) adds
 2. Fit the profile:
 
    ```sh
-   python3 tools/qwen38_flash_next/abliteration/fit_steering.py \
+   python3 tools/qwen4exp/abliteration/fit_steering.py \
      --collection OUT --kind projected --alpha 0 --output PROFILES_DIR/name.json
    ```
 
@@ -427,18 +427,18 @@ An additive profile (`"mode": "add"`, see `docs/SERVER.md`) adds
 
 ## Focused checks
 
-CPU: `qwen38_flash_next.abliteration`, `qwen27b_abliteration_test` (shared v2
+CPU: `qwen4exp.abliteration`, `qwen27b_abliteration_test` (shared v2
 profile, settings and identity contracts), `openai_chat_test`,
 `http_server_test`,
-`python3 tools/qwen38_flash_next/abliteration/test_prepare.py` (NumPy;
+`python3 tools/qwen4exp/abliteration/test_prepare.py` (NumPy;
 projected, PCA and SOM math on planted data, orthonormality, SOM
 determinism, profile members),
-`python3 tools/qwen38_flash_next/abliteration/test_search.py` and
-`python3 tools/qwen38_flash_next/abliteration/test_fit_trigger.py` (topic
+`python3 tools/qwen4exp/abliteration/test_search.py` and
+`python3 tools/qwen4exp/abliteration/test_fit_trigger.py` (topic
 folds, per-set threshold, profile copy) and
-`python3 tools/qwen38_flash_next/abliteration/test_fit_steering.py` (paired
+`python3 tools/qwen4exp/abliteration/test_fit_steering.py` (paired
 steering directions, kinds, strengths).
-GPU: `qwen38_flash_next.abliteration_ops` covers an independent FP64 formula,
+GPU: `qwen4exp.abliteration_ops` covers an independent FP64 formula,
 unaligned dimensions, mixed rows with their own directions and strengths,
 in-place settings updates under a captured graph and the production
 deferred-attention / MoE / projection / HC order; and for the residual

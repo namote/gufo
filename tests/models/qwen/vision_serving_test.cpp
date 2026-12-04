@@ -11,7 +11,7 @@
 #include "src/core/gguf_identity.hpp"
 #include "src/core/image.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen4exp/engine.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace {
@@ -74,7 +74,7 @@ void CheckConcurrent(Backend& backend,
 }
 
 void CheckFlashIncrementalOracle(
-    const std::shared_ptr<models::qwen38_flash_next::Model>& model,
+    const std::shared_ptr<models::qwen4exp::Model>& model,
     const server::ChatRequest& request, const Backend::Result& cached) {
   const auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
@@ -197,7 +197,7 @@ void CheckQwenIncrementalOracle(
 
 void CheckAppendSnapshotOracle(
     const std::shared_ptr<const hip::QwenGpuModel>& qwen,
-    const std::shared_ptr<models::qwen38_flash_next::Model>& flash,
+    const std::shared_ptr<models::qwen4exp::Model>& flash,
     const std::filesystem::path& images) {
   auto request = ImageRequest(images / "red.png");
   request.messages.emplace_back(tokenization::ChatRole::kAssistant, "Red.");
@@ -267,7 +267,7 @@ void CheckAppendSnapshotOracle(
         config.top_k = 20;
         config.seed = 1234;
         sampling::SamplerState a(config, full->tokens), b(config, full->tokens);
-        models::qwen38_flash_next::Session::DecodeResult left, right;
+        models::qwen4exp::Session::DecodeResult left, right;
         Require(delayed->DecodeStep(4, a, &left, &error) &&
                     restored->DecodeStep(4, b, &right, &error),
                 error);
@@ -369,9 +369,9 @@ int main(int argc, char** argv) {
     // greedy controller is allowed to choose a different width for each batch.
     speculative.dflash_policy = speculative::DFlashDraftPolicy::kFixed;
     std::shared_ptr<const hip::QwenGpuModel> qwen;
-    std::shared_ptr<models::qwen38_flash_next::Model> qfn;
+    std::shared_ptr<models::qwen4exp::Model> qfn;
     if (flash) {
-      qfn = models::qwen38_flash_next::Model::Load(
+      qfn = models::qwen4exp::Model::Load(
           model_path, {.max_context = context, .mtp_model_path = draft},
           &error);
       Require(qfn != nullptr && qfn->VisionEncoder() != nullptr, error);

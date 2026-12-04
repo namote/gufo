@@ -236,7 +236,7 @@ jobs:
 
       - name: Build application and test binaries
         run: |
-          cmake --build --preset windows-release --parallel $env:NUMBER_OF_PROCESSORS --target gufo gufo-server component_text_cache_test qwen38_flash_next_ngram_test gpu_queues_test bandwidth_test allocation_benchmark_test
+          cmake --build --preset windows-release --parallel $env:NUMBER_OF_PROCESSORS --target gufo gufo-server component_text_cache_test qwen4exp_ngram_test gpu_queues_test bandwidth_test allocation_benchmark_test
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
           ccache --show-stats
 
@@ -252,7 +252,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'gufo diagnose --section platform failed' }
           cmake --build --preset windows-release --parallel $env:NUMBER_OF_PROCESSORS --target check-pr
           if ($LASTEXITCODE -ne 0) { throw 'check-pr failed' }
-          ctest --test-dir build/windows-release --output-on-failure --no-tests=error --timeout 60 -R '^(qwen38_flash_next\.ngram|gpu_queues_test|bandwidth_test|allocation_benchmark_test)$'
+          ctest --test-dir build/windows-release --output-on-failure --no-tests=error --timeout 60 -R '^(qwen4exp\.ngram|gpu_queues_test|bandwidth_test|allocation_benchmark_test)$'
           if ($LASTEXITCODE -ne 0) { throw 'diagnostics and ngram tests failed' }
 
       # Everything gufo.exe loads, so the Devlab runner downloads one artifact

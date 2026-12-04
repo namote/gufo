@@ -173,7 +173,7 @@ void TestFlashNextYarnRule() {
   Expect(options && options->enable_yarn, "--enable-yarn parses");
   Expect(gufo::cli::FlashNextBenchContext(*options) == 262048,
          "depth + prompt + 1 sizes the benchmark context");
-  std::optional<gufo::models::qwen38_flash_next::RopeScaling> scaling;
+  std::optional<gufo::models::qwen4exp::RopeScaling> scaling;
   std::string error;
   Expect(!gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling,
                                                &error) &&
@@ -204,8 +204,8 @@ void TestFlashNextYarnRule() {
   Expect(gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling,
                                               &error) &&
              scaling && scaling->original_context == 262144 &&
-             gufo::models::qwen38_flash_next::ScaledContextLength(
-                 *scaling, 262144) >= 264097,
+             gufo::models::qwen4exp::ScaledContextLength(*scaling, 262144) >=
+                 264097,
          "--enable-yarn derives a factor covering the benchmark context");
 
   const std::array<const char*, 6> generation = {
@@ -234,7 +234,7 @@ void TestKvCacheTypeOption() {
 }
 
 void TestHcModeOption() {
-  using gufo::models::qwen38_flash_next::HcMode;
+  using gufo::models::qwen4exp::HcMode;
   const auto absent = gufo::cli::ParseBenchOptions(std::array{"model.gguf"});
   Expect(absent && !absent->hc_mode, "no HC mode selects fp16");
   const auto calibrated = gufo::cli::ParseBenchOptions(

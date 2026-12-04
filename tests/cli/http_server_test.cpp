@@ -3943,14 +3943,14 @@ public:
             .layers = 1,
             .deviations = {}};
   }
-  gufo::models::qwen38_flash_next::CollectionPlan Plan(
-      gufo::models::qwen38_flash_next::CollectionMode,
+  gufo::models::qwen4exp::CollectionPlan Plan(
+      gufo::models::qwen4exp::CollectionMode,
       const gufo::json::Value&) const override {
     return {.prompt = {1, 2}, .answer = {}, .selected = {}, .selected_rows = 0};
   }
   std::optional<std::vector<float>> Run(
-      gufo::models::qwen38_flash_next::CollectionMode,
-      const gufo::models::qwen38_flash_next::CollectionPlan&,
+      gufo::models::qwen4exp::CollectionMode,
+      const gufo::models::qwen4exp::CollectionPlan&,
       const std::function<bool()>&,
       const std::function<void(std::string)>&) override {
     return std::vector<float>(2, 0.0F);

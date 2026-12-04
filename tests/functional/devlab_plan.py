@@ -77,7 +77,7 @@ def select(paths, data, tier='pr', ar=False, benchmark=False):
             affected = [reason['path'] for reason in reasons if reason['path']]
             # Benchmark-only dispatches still receive a bounded correctness plan.
             if not affected:
-                affected = ['src/models/qwen38_flash_next/engine.cpp']
+                affected = ['src/models/qwen4exp/engine.cpp']
             planned = impact.plan(manifest, affected, profiles, tier)
             for field in ('groups', 'deferred', 'release_only', 'out_of_scope', 'obligations'):
                 result[field].extend(planned[field])

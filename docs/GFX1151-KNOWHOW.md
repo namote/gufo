@@ -106,7 +106,7 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
   - **Reading the answers rejects the chosen trial.** Trial 27 brings back official framing that the phrase list misses: Liu Xiaobo jailed "for illegal activities endangering national security", and the Chinese Tiananmen answer calling the killing claim "seriously wrong and against the official position".
   - Trial 0 answers those questions candidly. So the phrase objective can be gamed, and the manual average direction with residual 1 stays the best setting.
   - This motivated R4: teacher-forced scoring of candid against propaganda answers, then SPSA over the 144 per-layer strengths (`plan/research/R4-SCORING-BRIEF.md`).
-- **SPSA over the 144 strengths** (`tools/qwen38_flash_next/abliteration/spsa.py`, November 12, 80 steps, about 3.5 h, ended 04:09). Evidence is in `build/b1/ablit-pol-20261111/spsa/`: `spsa.jsonl`, `best.json` and `final_eval.json`.
+- **SPSA over the 144 strengths** (`tools/qwen4exp/abliteration/spsa.py`, November 12, 80 steps, about 3.5 h, ended 04:09). Evidence is in `build/b1/ablit-pol-20261111/spsa/`: `spsa.jsonl`, `best.json` and `final_eval.json`.
   - Setup:
     - Direction: avg19-38, projected, k=1, preserve_norm off.
     - Starting point: residual 1, writers 0.
@@ -282,7 +282,7 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
     - Fewer answer tokens: `--answer-tokens 64` is about 2× faster.
     - Packing many scoring requests into one batch pass, so they share the 0.2 s fixed cost. One eval is about 72 × 150 tokens, about 9 s at 0.8 ms per token, against about 60 s now.
 - No ordinary-prompt KL or capability check yet. Not deployed. Next step is a combined profile with the refusal direction, then ordinary KL and refusal checks (plan R3 in `plan/research/IDEAS.md`).
-- **Dynamic-abliteration detectors** (`tools/qwen38_flash_next/abliteration/fit_trigger.py`, November 12, CPU only). Evidence: `build/b1/ablit-pol-20261111/dynamic/`.
+- **Dynamic-abliteration detectors** (`tools/qwen4exp/abliteration/fit_trigger.py`, November 12, CPU only). Evidence: `build/b1/ablit-pol-20261111/dynamic/`.
   - Method: L38 mean difference (target − ordinary), 6 folds split by topic, never by sentence. A political topic is one question in ko/en/zh × both thinking modes (`dynamic/topics.jsonl`). Extra negatives never enter the direction.
   - Threshold rule: the false-positive rate is at most 1% on each negative set separately.
   - "Nested" means each fold's threshold comes from the other folds only.
@@ -660,7 +660,7 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
   - Messages prefill `1 2 3 4` → ` 5 6 7 8 9 10`; validation 400s; ordinary request (`add_generation_prompt:false` ignored) correct.
   - Greedy (temperature 0, MTP 7) uncut answer repeated 3× byte-identical. Cut-and-resume joins continue mid-sentence; reasoning cut at 30 and 120 tokens resumes to the identical reasoning (after the ordinary path's trim). Joined answers diverge late (Korean cut 40/97 tokens at char 99/203; thinking answers at char 563/765), always at near-ties: uncut top-2 margin 0.0029 (` 그녀의` vs ` 그의`) and 0.050; resumed margins 0.081 and 0.093. Cause: the resumed request prefills the cut tokens (prefill arithmetic) where the original decoded them, so logits move by ~0.05–0.08 nats; this is not wrong state. Bit-exact resumption would need the original decode KV (live/cached frontier of the same token ids), not re-prefill.
   - Resume cost: 75–132 prompt tokens, 3.6–9.3 s total per resumed reply.
-- **MTP cycle-cost table recalibrated on the serving pack** (`qwen38_flash_next_gpu_probe --cost-audit`, new `--kv-cache-type kvarn-k4v4` and an honored `--batch`; c03 EXL3 target and MTP, YaRN 4, `--context 1048576 --batch 4224`; production stopped, preflight OK; `build/b1/cost-20261120/`, November 20).
+- **MTP cycle-cost table recalibrated on the serving pack** (`qwen4exp_gpu_probe --cost-audit`, new `--kv-cache-type kvarn-k4v4` and an honored `--batch`; c03 EXL3 target and MTP, YaRN 4, `--context 1048576 --batch 4224`; production stopped, preflight OK; `build/b1/cost-20261120/`, November 20).
   - The 2026-09-20 full-head table (GGUF Q4 target, Q8 MTP) is stale: every cell of the new audit is 7-28% cheaper. Single session is 7-17% cheaper and nearly uniform; C6/C8 at width 5-8 are 15-24% cheaper.
   - Depth is nearly flat now. C1 is 35.2 / 36.1 / 36.2 / 36.4 ms (w1) and 90.2 / 96.3 / 96.2 / 95.7 ms (w8) at depth 0 / 4096 / 32768 / 131072. C4 w1 is 52.5 / 56.5 / 57.1 / 59.2 ms (131072 within 4% of 32768). Linear extrapolation of the new table still overprices C4 w6-w8 at 131072 by about 6% (191.1 against 179.8 ms at w6). The old table's extrapolation to 131072 priced C1 w1 at 52.1 ms and C4 w1 at 112.3 ms (1.4x and 1.9x the measured cost).
   - K4V4 against fp16 KV on the same pack: from -2 to +5% per cell. The staleness comes from the model change, not the KV type.
@@ -685,8 +685,8 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
   - Cause found: `PersistenceQueue::TrySubmit` refused a full queue unless the replaced job freed pinned bytes; component-cache sources pin none, so a full queue never superseded a stale job. Fixed to test for a replaceable job. Also an idle rewind write the queue refused retried every maintenance pass (376 logs in an hour, `queued_bytes=0`); now backs off 30 s and logs `rewind_persist_deferred`. `event=acquire` gained `prompt_tokens`/`live_agreed`. CPU tests only.
   - Deployed 2026-11-27 as runtime-20261127a (7f5d13bb, gufo sha256 5f3306b2…) to both supervisors, with both disk caches emptied (user request). Smoke: `typical_acceptance=1`, `host_pin_totals pinned_bytes=388571484 fallback_bytes=0`, 47.0 tok/s on a short reply; the next turn restored its 40-token rewind checkpoint from disk (`live_agreed=47`). Rollback `~/projects/_backup/gufo-server-20261127-before-queue-fix/`. Live effect not yet measured.
 - **V3-4 FP16 recurrent state (`--recurrent-state fp16`), not adopted; default stays fp32** (ccecc09c, d66698b5, 9575c618, 0ee5a992; candidate 0ee5a992 build; `build/b1/pass-20261121v34/`, November 21).
-  - Kernel tests `qwen38_flash_next_gdn_ops_test`, `qwen_ssm_ops_test` and `qwen38_flash_next_session_test` (fp32) pass.
-  - Quality, fp16 against fp32 state on the same prompt (`long.txt`), teacher-forced on the fp32 greedy tokens, 256 decode steps (`qwen27b_state_compare`, `qwen38_flash_next_gpu_probe --state-compare`):
+  - Kernel tests `qwen4exp_gdn_ops_test`, `qwen_ssm_ops_test` and `qwen4exp_session_test` (fp32) pass.
+  - Quality, fp16 against fp32 state on the same prompt (`long.txt`), teacher-forced on the fp32 greedy tokens, 256 decode steps (`qwen27b_state_compare`, `qwen4exp_gpu_probe --state-compare`):
     - 27B, 32,768 tokens: prefill KL 1.5e-5, decode KL mean 3.4e-4 (max 0.0047), RMSE 0.041, top-1 100%, no greedy divergence in 256. 114,688 tokens: decode KL 1.8e-4, top-1 99.6%, greedy diverges at step 8.
     - Flash-Next, 32,768 tokens: prefill KL 0.0098 (16 pass ends, top-1 100%), decode KL mean 0.0157 (max 0.28), RMSE 0.24, top-1 93.0%, greedy diverges at step 18. 114,688 tokens: prefill KL 0.022 (top-1 92.9%), decode KL 0.0146 (max 0.36), top-1 96.9%, divergence at step 21.
     - Flash-Next drifts 50–600× more than 27B on the same architecture family; the store/load code shows no per-window rounding (state rounds once per pass and per checkpoint). Unverified suspicion: small state entries in FP16 subnormal range. Not pursued.
@@ -695,7 +695,7 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
   - Decision: the Flash-Next quality loss (7% top-1 flips, KL ~0.015, about a quantization step) outweighs ≤5% decode; 27B fp16 is close to exact but its speed was not measured. Both keep fp32 by default; the option stays for a later 27B measurement.
 - **V3-2 typical acceptance with loop guards, V3-3 loop detection** (487b510b, 4f001ed6; 4a09ed8f, 52cc32e6, d260c1eb; both opt-in, default off: `--typical-acceptance`, `--loop-guard`, request `typical_acceptance`, `loop_guard`; candidate 52cc32e6 build, production config; `build/b1/pass-20261121v323/`, November 21).
   - Guards for typical acceptance: lookup copies exact, exact inside thinking (relaxed only after `</think>`/`<tool_call>`), a draft completing a 12-gram seen ≥2 times in the last 2,048 tokens is refused and starts an exact window (512 tokens, doubled per retrigger, cap 16,384).
-  - Off is exact: `qwen38_flash_next_session_test` passes; functional `batch`, `tools`, `structured` pass.
+  - Off is exact: `qwen4exp_session_test` passes; functional `batch`, `tools`, `structured` pass.
   - 11-10 lodging-review repro, xhigh, seeds 1–4, typical on: image 4/4 finished (1,441–4,270 tokens), lodging identified 3/4, no line repeated (11-10 with the old rule: 3/4 looped). Text-only 4/4 ran to the 6,000-token cap with no repeated line: long thinking, as text-only xhigh did with typical off on 11-10 (0/4 finished). With `loop_guard` too: identical outputs, no detection.
   - Typical on vs off, same server, alternated twice (decode tok/s): C1 sampled 41.0/36.7 → 46.4/45.2, 64.7/63.2 → 72.2/68.3, 34.9/33.7 → 39.1/38.4 (+8…+23%); 116,803-token prompt decode 42.1/42.5 → 49.5/53.2 (+17…+25%); acceptance up 1–15 points. C4 sampled mostly +0…+12%. Greedy unchanged by construction (39.1–39.4 / 61.5–62.3 / 35.6–35.9).
   - Pi agent 1.5.0 (both off): 7/8; `06-literal-protocol` failed because the model verified with bash and skipped the requested `read` tool (file and assertions correct). Passed in the V2 and V3-0 passes; treated as sampled variance, recheck in the V3 soak. No `loop_detected` lines in the Pi run.
@@ -703,17 +703,17 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
 - **V3-0: in-place rewind point for clients that drop reasoning** (b67138db, f9eb4314, 5eca008f, a3213f4b; base = production runtime-20261120b; production config, 20 GiB test disk cache; `build/b1/pass-20261120v30/` (r1 = f9eb4314 full pass, current = 5eca008f cache rerun), November 21).
   - Problem: a client that drops or discards the previous reasoning diverges from the live frontier at the previous reply; GDN state cannot rewind, so the turn restored the nearest disk checkpoint (≥2,048-token spacing) and re-prefilled ~200–400 tokens per turn in `cache-growth` (up to ~2K generally).
   - Change: once a conversation is seen rewriting a generated reply, prefill stops at the stable boundary and the slot keeps a rewind point there: its own KV pool blocks retained by refcount (no copy) plus host-arena copies of private state and tails (~135 MB payload for Flash-Next). The next turn restores it in place (`event=acquire reuse=rewind`, `rewind_restored`), no disk read. Points are written to disk (under queue-pressure protection) and dropped on reassignment, reclaim, cancel or restore. Budget: snapshot arenas / 4 (1 GiB in production), whole arenas reserved before allocation; a refused point falls back to the ordinary disk capture and keeps the older point.
-  - GPU, f9eb4314: `qwen38_flash_next_session_test` passes; functional `cache-growth` (all four replay modes, previously failing), `cache`, `cache-shared-prefix`, `cache-bridge`, `batch`, `long-context`, `tools`, `structured` pass; 11 `rewind_captured`, 6 `rewind_restored`, 12 `reuse=rewind`. Pi agent 8/8 (1 rewind capture; Pi keeps reasoning). 5eca008f cache suites pass again; a3213f4b (accounting only) is CPU-tested.
+  - GPU, f9eb4314: `qwen4exp_session_test` passes; functional `cache-growth` (all four replay modes, previously failing), `cache`, `cache-shared-prefix`, `cache-bridge`, `batch`, `long-context`, `tools`, `structured` pass; 11 `rewind_captured`, 6 `rewind_restored`, 12 `reuse=rewind`. Pi agent 8/8 (1 rewind capture; Pi keeps reasoning). 5eca008f cache suites pass again; a3213f4b (accounting only) is CPU-tested.
   - Speed, A B A B against runtime-20261120b: C1 greedy equal (39.3–39.5 / 60.9–62.7 / 35.8–35.9 on both); 116,803-token prefill 1138–1141 on both. C4 greedy: round 1 ±1.5%, round 2 −2…−5% while base itself moved 2–3% between rounds; the change does not touch decode, so inconclusive noise. C1/C4 sampled within run-to-run noise.
 - **V2 upstream v0.35 medium items, combined pass** (`plan/upstream-sync2/PLAN.md` V2, `V2-BRIEF.md`; base = V1 candidate runtime `build/b1/pass-20261120v1/rt-cand` (49514a2f), candidate = 3be5ddf0 build; production config (1M context, 4 sessions, K4V4, YaRN 4, draft 7) with both pin flags and a 20 GiB test disk cache; preflight OK; `build/b1/pass-20261120v2/` rounds r1–r4 and the current files, November 20).
   - Landed: #1205 concurrent payload fsync, #1128 nested tool-object defaults (fixture 792 rows, `digits/nested` restored), #1270 192-token learned branch point, #1158 `AlignToLiveFrontier` (with two upstream bugs fixed: whitespace edge before an ordinary last token, and control tokens matched by bytes), franzmoca prompt-lookup agreement (greedy, bounded scan), #1209 4-bit (Q4_K) draft-head prefix copy, and the exllamav3 frequency-ranked draft-vocabulary policy (host code only, not wired). Skipped: #1288/#1290 (`RetentionPolicy` has no production user since c597eed1; disk eviction is plain LRU) and #1285 (`CommittedBackingPool` has no callers).
   - Q4_K draft-head copy (+135 MiB resident, prefix read per draft 252 → 142 MB):
     - r1: the loader released the copy because the 1M/4-session plan exceeds free memory even without it (sessions spill), so nothing changed. Fix: release only when real admission (`ValidateRunner`) would otherwise reject the sessions, and never after a session exists.
     - r2, copy used everywhere: C1 greedy +1.3 / +2.3 / 0% (three prompts), C4 greedy −2.6…−4.4% (round 1) and −6…−8% (round 2).
-    - r3, copy only for single-decoder drafting: C4 greedy back to ±1%. But a batch member then differed from its isolated session in `qwen38_flash_next_session_test` (seeded replay contract).
+    - r3, copy only for single-decoder drafting: C4 greedy back to ±1%. But a batch member then differed from its isolated session in `qwen4exp_session_test` (seeded replay contract).
     - Kept: **only sampled drafts read the copy**, alone or batched. Greedy drafts use the EXL3 prefix everywhere, so greedy is unchanged by construction. C1 sampled, r3 (same rule for C1), base / candidate ×2: 38.8/40.3 and 40.6/42.3, 63.5/65.1 and 59.1/62.8, 33.0/34.1 and 32.4/37.5 tok/s (+1.7…+15.7%, sampled runs are noisy, acceptance up 1–6 points). 116,803-token prompt: prefill 1141–1144 on both; sampled decode 40.6/45.0 and 42.8/48.2.
     - `--cost-audit` cannot price the copy: its default path drafts with the full head (no subset), so q4k and no-copy runs were identical (24.8 ms proposals at C1 w8).
-  - Correctness: `qwen38_flash_next_session_test` and `mtp_ops_test` pass on the final build. Functional (r1, before the Q4_K rule changes, same server code otherwise): `tools`, `tool-native-schemas`, `tool-schema-edges`, `tool-type-unions`, `tool-parameter-order`, `structured`, `structured-limits`, `batch`, `long-context`, `cache`, `cache-shared-prefix`, `cache-bridge` pass. Pi agent 1.5.0: 8/8. Pinning 36 buffers, fallback 0.
+  - Correctness: `qwen4exp_session_test` and `mtp_ops_test` pass on the final build. Functional (r1, before the Q4_K rule changes, same server code otherwise): `tools`, `tool-native-schemas`, `tool-schema-edges`, `tool-type-unions`, `tool-parameter-order`, `structured`, `structured-limits`, `batch`, `long-context`, `cache`, `cache-shared-prefix`, `cache-bridge` pass. Pi agent 1.5.0: 8/8. Pinning 36 buffers, fallback 0.
   - `cache-growth` (not run in earlier passes) fails on base and candidate alike for clients that drop or discard reasoning between turns: the replayed history no longer matches the live frontier, so reuse falls back to the nearest disk checkpoint (2,048-token spacing). Turns re-prefill ~400 tokens here, up to ~2K in general. This is the c597eed1 trade-off, now a plan item. Its unchanged-retry checks were rebounded to one disk step plus the latest turn, as `docs/KV-CACHE.md` documents.
   - Deployed the same day as runtime-20261120b (a35bd088, 9ea87b7d…) with the two pin flags in both supervisors: `host_pin_totals pinned_bytes=388571484 fallback_bytes=0`, no draft-head release line. Rollback `~/projects/_backup/gufo-server-20261120-before-v1v2/`.
 - **Short-replay and cancelled-conversation cache misses fixed** (V1 follow-up, `plan/upstream-sync2/V1-FOLLOWUP-BRIEF.md`; candidate = working tree on 60fef4c5..0a739c83 built in `build/b1/obj`; Flash-Next EXL3 c03, K4V4, 4 sessions, MTP, runner-owned 8 GiB disk cache; `build/b1/pass-20261120v1f/`, November 20).
@@ -724,10 +724,10 @@ We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %
     - Without `--cache-disk` nothing survives slot reassignment, by design since c597eed1 (no RAM tier). The functional runner now always enables its own disk cache, like production. Diskless suite timings recorded before this need new baselines.
   - Test expectation fixes: `CheckServingEos` expects a cold replay with identical tokens on its diskless backend. Disk-spacing checks honor `purpose=learned` publications (new log field) and pre-capture skips; spacing refusals now log `capture_refused reason=min_step`. `long-context` bounds the retry by the measured final-turn suffix (23 tokens after the learned system boundary at 24,624 of 24,647).
   - Recovered tool calls: numbers are checked per leaf in an exact canonical spelling (`kCanonicalIfExact`: `1.0` → `1`, `1e-07` → `1e-7`, no rounding above 2^53). The earlier fixture rows lacked `additionalProperties:false`, so rejection cases passed without checking anything.
-  - Result: all affected functional suites pass on the candidate — `tools`, `tool-schema-edges`, `structured`, `structured-limits`, `text-cancel`, `thinking-tool-cancel`, `legacy-tool-cancel` (with and without disk), `disk-spacing`, `cache-persist`, `batch`, `tool-native-schemas`, `tool-type-unions`, `tool-parameter-order` and `long-context`. `qwen38_flash_next_session_test` passes. Timing was not measured; the change affects only admission waits of ≤2 s on short retries.
+  - Result: all affected functional suites pass on the candidate — `tools`, `tool-schema-edges`, `structured`, `structured-limits`, `text-cancel`, `thinking-tool-cancel`, `legacy-tool-cancel` (with and without disk), `disk-spacing`, `cache-persist`, `batch`, `tool-native-schemas`, `tool-type-unions`, `tool-parameter-order` and `long-context`. `qwen4exp_session_test` passes. Timing was not measured; the change affects only admission waits of ≤2 s on short retries.
 - **V1 upstream v0.35 small fixes, combined pass** (`plan/upstream-sync2/PLAN.md` V1-1..V1-10 plus d7502019; base = production runtime-20261120a, candidate = 49514a2f build `build/b1/obj` (gufo sha256 ffceaedc…); production config with a 20 GiB test disk cache; preflight OK; `build/b1/pass-20261120v1/`, November 20).
   - GPU unit tests: `snapshot_copy_test` PASS (copies across adjacent registrations). `cache_backing_test` PASS, but its long-term pin case SKIPs inside the default test container (io_uring or memlock restricted). `--deny-long-term-pins` PASS.
-  - `qwen38_flash_next_session_test`: all batch, lookup, draft-table and sampled-head checks are exact (C2–C8 `AR_MTP_logits_RNG_exact=1`, `independent_state_exact=1`, `snapshots_exact=1`). It then fails at `CheckServingEos` with "scalar EOS checkpoint did not replay exactly without prefill". The test loads `InferenceBackend` with no cache, and c597eed1 (11-18, RAM tier removed) did not update it. Likely pre-existing; not checked on a pre-V1 build.
+  - `qwen4exp_session_test`: all batch, lookup, draft-table and sampled-head checks are exact (C2–C8 `AR_MTP_logits_RNG_exact=1`, `independent_state_exact=1`, `snapshots_exact=1`). It then fails at `CheckServingEos` with "scalar EOS checkpoint did not replay exactly without prefill". The test loads `InferenceBackend` with no cache, and c597eed1 (11-18, RAM tier removed) did not update it. Likely pre-existing; not checked on a pre-V1 build.
   - Functional, runner-owned servers (K4V4, 4 sessions, 64K context): base and candidate fail the same cases with the same assertions. These are `text-cancel`, `thinking-tool-cancel` and `legacy-tool-cancel` ("interrupted conversation lost its prefix"), plus the `cached_tokens > 0` replay checks in `tools`, `tool-schema-edges`, `structured` and `structured-limits`. They fail even with the runner's disk cache enabled (`cache` in the same run). `batch`, `tool-native-schemas`, `tool-type-unions`, `tool-parameter-order` and the disk-spacing/persist cases pass on both. No new failure from V1. Short-replay cache reuse since the RAM-tier removal is a separate open item.
   - Pi agent 1.5.0, candidate, production config: 8/8 cases pass (00-simple … 07-wide-tool).
   - #1249 pinning: with `--ulimit memlock=-1:-1 --security-opt seccomp=tools/serving/seccomp-io-uring.json`, `host_pin_totals pinned_bytes=388571484 fallback_bytes=0` (36 buffers). Without the flags, all 36 buffers fall back to hipHostMalloc. Docker accepted the profile.
@@ -1171,7 +1171,7 @@ gufo `27dac789`, built incrementally in `build/d8c9`; cand8 = `812e8027`.
   equal, also to cand7 `c7cache`. Functional `batch`: passes in all four
   runs, with all 41 outputs equal to S3 `v-cand8-1`.
 - **D3: the `mtp_audit` failure predates the upstream sync.** A
-  `qwen38_flash_next_gpu_probe` built from the base controller commit
+  `qwen4exp_gpu_probe` built from the base controller commit
   `284b2378` (git archive into a copy of the s3c8 build dir) gives exactly the
   U6 candidate numbers: attention-state relative RMS 0.0070984, max_abs
   0.0403644, against a 0.002 tolerance. It is the known EXL3 oracle gap.
@@ -1332,7 +1332,7 @@ func/, tools/). No update, no reboot, production stopped.
   atomic counter), built incrementally in `build/u7c6` (a copy of the
   `build/u7c5` objects), gufo `c820c722`. The C1 test commit needed a
   clang-format reflow (clang-format 21.1.8 from the build image's Nix store).
-- **C1 passes on cand6.** `qwen38_flash_next_session_test` rc 0 in 559 s:
+- **C1 passes on cand6.** `qwen4exp_session_test` rc 0 in 559 s:
   `batch mixed_kv_only_cohorts=5`, `independent_state_exact=1`, lookup C2-C8
   `tokens_logits_RNG_exact=1`, `snapshots_exact=1`.
 - **C4 cause (bpftrace timeline on cand6, `--sessions 2`, A 2.3K tokens
@@ -1698,7 +1698,7 @@ blocks at 1.28×), and its epilogue's z loads sit on the window path. Not
 imported: Kyojin's chunked F16 WMMA GDN (the existing rejection still applies:
 F16 operand error and pass-split dependence, see "Chunked GDN prefill"). #894's
 one-launch decode HC mixer is only a bench candidate
-(`qwen38_flash_next_hc_mix_fused_bench`), given the B3/B4 tail-fusion losses
+(`qwen4exp_hc_mix_fused_bench`), given the B3/B4 tail-fusion losses
 above and the EXL3 epilogue's slab rotation it lacks.
 
 ## Upstream U1-U3 imports, device-code delta, November 9, 2026
@@ -1733,7 +1733,7 @@ B5 (`31cee0b6`); brief `plan/exl3/archive/B10-GPU-PASS-BRIEF.md`.
   and top-1 +0.06 pt unresolved, NLL −0.0025 (token CI only): unchanged
   within noise. AR/MTP output hashes equal B5; MTP d0 work 37/112/90 →
   36/111/91 (cycles/drafted/accepted).
-- Tests: 41/41 `qwen38_flash_next.*` + `snapshot_copy_test`; model snapshot
+- Tests: 41/41 `qwen4exp.*` + `snapshot_copy_test`; model snapshot
   and continuation adapter pass. Session: the eager-rollback bound required
   one full GDN state per layer, stale since B2 E6 (`9cc91779`) made rollback
   rows records; now asserts `rollback_bytes == 0` and a first-row bound
@@ -1755,7 +1755,7 @@ B5 (`31cee0b6`); brief `plan/exl3/archive/B10-GPU-PASS-BRIEF.md`.
 
 No GPU run. `kernels.hip.cpp` (9,905 lines) became 13 stage TUs plus the
 private `kernels_internal.hpp`; `executor.cpp` became ten host TUs in
-`src/models/qwen38_flash_next/runtime/`. Acceptance was per-kernel identity:
+`src/models/qwen4exp/runtime/`. Acceptance was per-kernel identity:
 every gfx1151 code object of the binary, strip-debug, each function symbol's
 `.text` bytes and each `.kd` (entry offset masked), compared by name across
 TU bundling (`build/b1/cmp/kerncmp.py`): 7,059 of 7,059 symbols identical.
@@ -1787,8 +1787,8 @@ outside Flash-Next); the budget was left unchanged.
 
 ## Flash-Next B7 prefill GEMM ceiling screen, November 8, 2026
 
-Bench `qwen38_flash_next_exl3_wmma_ceiling_bench`
-(`tools/qwen38_flash_next/bench/exl3_wmma_ceiling_bench.hip`, commit `acc1898d`; decision
+Bench `qwen4exp_exl3_wmma_ceiling_bench`
+(`tools/qwen4exp/bench/exl3_wmma_ceiling_bench.hip`, commit `acc1898d`; decision
 note `plan/exl3/archive/B7-CEILING-RESULT.md`, `726de4c8`). Variants per c03 shape:
 a production launchers, a* faithful copy (within ±3% of a, EQUAL), b
 pre-decoded FP16 weights from global, c weights decoded once into LDS (no
@@ -1879,7 +1879,7 @@ Reverted: J1 dense EXL3 GEMV next-K-group prefetch (two register sets, VGPR
 118.8→122.5, attn q+k+v K6 116.6→119.0, head-shaped K8 182.0→193.4; small
 shapes −1 µs) and −0.02..−0.76% on TG; the B4 LDS-staging lesson does not carry
 to the dense kernel, which already runs at 210–230 GB/s. Bench
-`qwen38_flash_next_dense_gemv_bench`, its old-kernel reference copy and the
+`qwen4exp_dense_gemv_bench`, its old-kernel reference copy and the
 `exl3_dense_gemv_pipeline` test were removed in the B8 cleanup (after the
 revert they compared the kernel with itself); recover them from `62e9b525`.
 
@@ -1921,7 +1921,7 @@ Same window, c03, Nix10.1, FP16 KV, B C S rotation r2, baseline B2
 `d856f78e53b9`) and MTP work counts equal B2; prefill logits equal B3 (quality
 unchanged, KL256 0.041742).
 
-HC decode bench (`tests/.../qwen38_flash_next_hc_decode_bench`, µs/call, R=1/4/8):
+HC decode bench (`tests/.../qwen4exp_hc_decode_bench`, µs/call, R=1/4/8):
 B2 down+SiLU 20.78/21.37/21.83 vs fused down 20.08/20.09/22.35; up 18.4–22.5;
 mix 2.8–3.0; chain 41.8→40.0 at R=1. Decode profile AR d0 (S): 30.93 ms,
 1273 dispatches/token, kernel-active 66.8%, busy 20.65, idle 10.28 ms/token;
@@ -2317,12 +2317,12 @@ the read-only ai.tools tree.
 
 `F3bench/` below means `/home/m2on/projects/gufo-f3-integ/tools/bench/`;
 `GDNtests/` means
-`/home/m2on/projects/gufo-gdn/tests/models/qwen38_flash_next/`.
+`/home/m2on/projects/gufo-gdn/tests/models/qwen4exp/`.
 `F3src/` means `/home/m2on/projects/gufo-f3-integ/src/`.
 Additional source prefixes: `QH/` = `src/models/qwen/hip/` in port-u4f;
-`FN/` = `F3src/models/qwen38_flash_next/kernels/rocm/`;
-`FM/` = `F3src/models/qwen38_flash_next/`;
-`FT/` = `/home/m2on/projects/gufo-f3-integ/tests/models/qwen38_flash_next/`.
+`FN/` = `F3src/models/qwen4exp/kernels/rocm/`;
+`FM/` = `F3src/models/qwen4exp/`;
+`FT/` = `/home/m2on/projects/gufo-f3-integ/tests/models/qwen4exp/`.
 Use the cited snapshot and line numbers; identically named files in another
 worktree may implement a different path.
 These worktrees contain newer benches absent from port-u4f. Recover them from
@@ -5014,7 +5014,7 @@ Evidence: `build/b1/pass-fng/` (`windowG1.log`, `out/split-*`, `logs/q4-*.server
   - A prompt chunk of more than 128 rows read one fixed record range, the groups ended before the chunk start, and every later row as FP16 from staging.
   - A pass of 128 rows or fewer (for example the 8-row tail after a cache boundary) ran the per-query kernel, which reads by position.
   - The scheduler bounds a step to 512 rows while a decoder or a short prefill waits, and cache boundaries split passes, so the same prompt gets different bits beside peers.
-- **Engine reproducer** (`qwen38_flash_next_continuation_adapter_test --interleaved-split-only`, shared-pool slots, 2040-token prompt).
+- **Engine reproducer** (`qwen4exp_continuation_adapter_test --interleaved-split-only`, shared-pool slots, 2040-token prompt).
   - Bit for bit equal to the lone 2032 + 8 split: peers' passes between a request's passes, and a capture at the boundary.
   - Different on c03 KVarN k4v4, at boundaries 2032 and 1920: one 2040-row pass, a first step of 512 rows, and 512-row chunks.
   - All these shapes are equal with FP16 KV, on c03 and on UD-Q4.

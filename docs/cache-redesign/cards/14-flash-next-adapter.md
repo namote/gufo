@@ -235,15 +235,15 @@ Reproduction (select a mode and depth explicitly):
 
 ```sh
 nix develop -c cmake --build --preset gpu-test \
-  --target qwen38_flash_next_continuation_adapter_test
-build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_continuation_adapter_test \
+  --target qwen4exp_continuation_adapter_test
+build/gpu-test/tests/models/qwen4exp/qwen4exp_continuation_adapter_test \
   --model /persist/models/qwen38-flash-next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
   --mtp-model /persist/models/qwen38-flash-next/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
 
 nix develop -c cmake --preset release -DGUFO_BUILD_TOOLS=ON
 nix develop -c cmake --build --preset release \
-  --target qwen38_flash_next_continuation_probe
-build/release/src/models/qwen38_flash_next/qwen38_flash_next_continuation_probe \
+  --target qwen4exp_continuation_probe
+build/release/src/models/qwen4exp/qwen4exp_continuation_probe \
   --model /persist/models/qwen38-flash-next/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
   --mtp-model /persist/models/qwen38-flash-next/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
   --mode mtp --context 100000 --sessions 2 --round-trip

@@ -6,14 +6,14 @@
 #include <string_view>
 
 #include "src/cli/arg_parser.hpp"
-#include "src/models/qwen38_flash_next/hc_mode.hpp"
+#include "src/models/qwen4exp/hc_mode.hpp"
 
 namespace gufo::cli {
 
 /// Registers Flash-Next's `--hc-mode`; an absent option leaves `*target`
 /// empty, which loads fp16. Other models reject an explicit value.
 inline void RegisterHcModeOption(
-    ArgParser& parser, std::optional<models::qwen38_flash_next::HcMode>* target,
+    ArgParser& parser, std::optional<models::qwen4exp::HcMode>* target,
     std::string_view group) {
   parser.AddCustomOption(
       "", "--hc-mode", "MODE",
@@ -22,7 +22,7 @@ inline void RegisterHcModeOption(
       "required) (default: fp16)",
       group,
       [target](std::string_view, std::string_view value, std::string* error) {
-        const auto mode = models::qwen38_flash_next::ParseHcMode(value);
+        const auto mode = models::qwen4exp::ParseHcMode(value);
         if (!mode) {
           if (error != nullptr)
             *error = "--hc-mode must be fp16, q8 or q8-calibrated";

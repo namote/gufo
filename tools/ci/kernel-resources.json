@@ -480,16 +480,16 @@
   "_ZN4gufo6models16embedding_gemma23hip12_GLOBAL__N_119WmmaAttentionKernelILi512EEEvPKtS6_S6_PtPKjS9_jjjjj": {
    "max_scratch": 52
   },
-  "_ZN4gufo6models17qwen38_flash_next4rocm12_GLOBAL__N_118QuantizeQ8_0KernelEPKhmPNS1_3q4k5BlockE": {
+  "_ZN4gufo6models8qwen4exp4rocm12_GLOBAL__N_118QuantizeQ8_0KernelEPKhmPNS1_3q4k5BlockE": {
    "max_scratch": 2320
   },
-  "_ZN4gufo6models17qwen38_flash_next4rocm12_GLOBAL__N_121QuantizeColumnsKernelEPKfjjPNS1_3q4k5BlockE": {
+  "_ZN4gufo6models8qwen4exp4rocm12_GLOBAL__N_121QuantizeColumnsKernelEPKfjjPNS1_3q4k5BlockE": {
    "max_scratch": 1296
   },
-  "_ZN4gufo6models17qwen38_flash_next4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb0ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
+  "_ZN4gufo6models8qwen4exp4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb0ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
    "max_scratch": 544
   },
-  "_ZN4gufo6models17qwen38_flash_next4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb1ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
+  "_ZN4gufo6models8qwen4exp4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb1ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
    "max_scratch": 544
   },
   "_ZN4gufo6models8inkling23hip12_GLOBAL__N_112conv_state_kEPKfPfii": {

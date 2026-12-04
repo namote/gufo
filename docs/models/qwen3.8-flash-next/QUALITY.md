@@ -1425,7 +1425,7 @@ context exceeds 262,144 tokens.
 
 ## Reproduce
 
-Tests live in [`tests/models/qwen38_flash_next`](../../../tests/models/qwen38_flash_next).
+Tests live in [`tests/models/qwen4exp`](../../../tests/models/qwen4exp).
 Use `--batch-only`, `--sampling-only`, `--prefill-only` or `--cache-only` on the
 session test; the snapshot test covers persistent image/text state.
 
@@ -1436,8 +1436,8 @@ For independent MTP checks:
 
 ```sh
 nix develop -c cmake --build --preset gpu-test \
-  --target qwen38_flash_next_model_tests qwen38_flash_next_gpu_probe
-nix develop -c build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe \
+  --target qwen4exp_model_tests qwen4exp_gpu_probe
+nix develop -c build/gpu-test/tests/models/qwen4exp/qwen4exp_gpu_probe \
   --model "$MODEL" --mtp-model "$MTP" --batch 2048 --mtp-audit
 ```
 
@@ -1448,20 +1448,20 @@ weights. [Vision reproduction](../qwen3.8-27b/QUALITY.md#vision).
 
 ### F32 reference fixtures
 
-[`tests/fixtures/qwen38_flash_next/f32_reference`](../../../tests/fixtures/qwen38_flash_next/f32_reference)
+[`tests/fixtures/qwen4exp/f32_reference`](../../../tests/fixtures/qwen4exp/f32_reference)
 holds the CPU F32 reference's log-sum-exp and top-256 logits for 2,479 prefill
 positions over four prompts (documentation, C++ source, chat, tool calls),
 for the model shards and reference revision in its `manifest.json`. Score
 a build in about a minute, without the CPU reference:
 
 ```sh
-F=tests/fixtures/qwen38_flash_next/f32_reference
-PROBE=build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe
+F=tests/fixtures/qwen4exp/f32_reference
+PROBE=build/gpu-test/tests/models/qwen4exp/qwen4exp_gpu_probe
 for p in docs:2048 code:512 chat:512 tools:512; do
   "$PROBE" --model "$MODEL" --prompt-file "$F/prompts/${p%%:*}.txt" \
     --batch "${p##*:}" --context 4096 --logit-rows 256 --dump "dumps/${p%%:*}.bin"
 done
-nix develop -c python3 tools/qwen38_flash_next/f32_reference.py compare \
+nix develop -c python3 tools/qwen4exp/f32_reference.py compare \
   --manifest "$F/manifest.json" --dumps dumps [--against main-dumps]
 ```
 
@@ -1470,7 +1470,7 @@ token count and a hash of the token ids; `compare` rejects dumps whose sidecar d
 manifest. `--against` adds paired KL and next-token NLL intervals (overall
 and per prompt) against a second build. Regenerate the
 fixtures when the shards or the reference change: run
-`qwen38_flash_next_reference_probe --tokens ... --dump` alone (no GPU model
+`qwen4exp_reference_probe --tokens ... --dump` alone (no GPU model
 resident: 661 tokens took 858 s, against 46 s per token beside the GPU
 model), then `f32_reference.py write`. `gpu_probe --nll` measures the
 next-token NLL over a long prompt file in 2,048-token passes.

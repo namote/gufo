@@ -61,9 +61,9 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/native_pack.hpp"
-#include "src/models/qwen38_flash_next/activation_collection.hpp"
-#include "src/models/qwen38_flash_next/continuation_adapter.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen4exp/activation_collection.hpp"
+#include "src/models/qwen4exp/continuation_adapter.hpp"
+#include "src/models/qwen4exp/engine.hpp"
 #endif
 
 namespace gufo::server {
@@ -110,7 +110,7 @@ struct AbliterationPromptContext final : QwenImageContext {
   /// Flash-Next: the profiles the settings resolved against, snapshotted
   /// when the request was prepared (a later profile update never changes
   /// it); null for Qwen3.8-27B.
-  std::shared_ptr<const models::qwen38_flash_next::AbliterationTable> table;
+  std::shared_ptr<const models::qwen4exp::AbliterationTable> table;
 };
 
 /// A Flash-Next request without an `abliteration` member while a profile
@@ -119,11 +119,11 @@ struct AbliterationPromptContext final : QwenImageContext {
 struct DynamicAbliterationContext final : QwenImageContext {
   /// The profiles (and detectors) snapshotted when the request was
   /// prepared.
-  std::shared_ptr<const models::qwen38_flash_next::AbliterationTable> table;
+  std::shared_ptr<const models::qwen4exp::AbliterationTable> table;
 };
 
 /// The profile table a request's context snapshotted; null without one.
-std::shared_ptr<const models::qwen38_flash_next::AbliterationTable>
+std::shared_ptr<const models::qwen4exp::AbliterationTable>
 ContextAbliterationTable(const TextPromptContext* context) {
   if (const auto* on = dynamic_cast<const AbliterationPromptContext*>(context))
     return on->table;
@@ -349,7 +349,7 @@ std::shared_ptr<const models::qwen::vision::Prompt> QwenPrompt(
 std::shared_ptr<const AbliterationPromptContext> AbliterationContext(
     const std::shared_ptr<const TextPromptContext>& base,
     std::shared_ptr<const models::qwen::AbliterationSettings> settings,
-    std::shared_ptr<const models::qwen38_flash_next::AbliterationTable> table =
+    std::shared_ptr<const models::qwen4exp::AbliterationTable> table =
         nullptr) {
   auto context = std::make_shared<AbliterationPromptContext>();
   context->settings = std::move(settings);
@@ -371,8 +371,8 @@ std::shared_ptr<const AbliterationPromptContext> AbliterationContext(
 TextPreparedPrompt SelectAbliteration(
     TextPreparedPrompt result, const ChatRequest& request,
     const AbliterationProfileList& profiles, bool dynamic = false,
-    const std::shared_ptr<const models::qwen38_flash_next::AbliterationTable>&
-        table = nullptr) {
+    const std::shared_ptr<const models::qwen4exp::AbliterationTable>& table =
+        nullptr) {
   if (!request.abliteration) {
     // An explicit OFF, and scoring (dynamic false), never detect.
     if (!dynamic || request.abliteration_specified ||
@@ -416,8 +416,8 @@ TextScoringPrompt PrepareQwenScoring(
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
     const AbliterationProfileList& profiles,
-    const std::shared_ptr<const models::qwen38_flash_next::AbliterationTable>&
-        table = nullptr,
+    const std::shared_ptr<const models::qwen4exp::AbliterationTable>& table =
+        nullptr,
     tokenization::ChatTemplateFamily family =
         tokenization::ChatTemplateFamily::kQwen38) {
   auto split = SplitScoringRequest(request, family);
@@ -2683,8 +2683,8 @@ bool FingerprintArtifactFile(std::string_view label,
 constexpr std::string_view kQwenFlashNextStateAbi =
     "qwen38-flash-next-rocm-session-v1";
 
-using QwenFlashNextModel = models::qwen38_flash_next::Model;
-using QwenFlashNextSession = models::qwen38_flash_next::Session;
+using QwenFlashNextModel = models::qwen4exp::Model;
+using QwenFlashNextSession = models::qwen4exp::Session;
 
 std::vector<std::int32_t> QwenFlashNextEngineTokens(
     std::span<const TextRunnerToken> tokens) {
@@ -2730,12 +2730,10 @@ public:
   }
 
   [[nodiscard]] QwenFlashNextSession& session() const { return *session_; }
-  [[nodiscard]] models::qwen38_flash_next::ContinuationAdapter& adapter()
-      const {
+  [[nodiscard]] models::qwen4exp::ContinuationAdapter& adapter() const {
     if (adapter_ == nullptr)
       throw std::logic_error("Flash-Next state has no continuation adapter");
-    return dynamic_cast<models::qwen38_flash_next::ContinuationAdapter&>(
-        *adapter_);
+    return dynamic_cast<models::qwen4exp::ContinuationAdapter&>(*adapter_);
   }
   [[nodiscard]] cache::Slot& slot() const { return *slot_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
@@ -2778,7 +2776,7 @@ public:
   /// (the loader checked that it agrees with the GGUF's chat template).
   [[nodiscard]] tokenization::ChatTemplateFamily ChatFamily() const {
     return model_->config().geometry ==
-                   models::qwen38_flash_next::Geometry::kQwen4_35bA3b
+                   models::qwen4exp::Geometry::kQwen4_35bA3b
                ? tokenization::ChatTemplateFamily::kQwen4
                : tokenization::ChatTemplateFamily::kQwen38;
   }
@@ -2834,19 +2832,17 @@ public:
               artifact_fingerprint, use_mtp_ ? mtp_fingerprint : std::string{},
               use_mtp_, max_context_, max_draft_tokens_,
               model_->DecodeConcurrency(),
-              models::qwen38_flash_next::RopePositionPolicy(
+              models::qwen4exp::RopePositionPolicy(
                   model_->config().rope_scaling),
               model_->IsNativeExl3(),
-              models::qwen38_flash_next::Session::SnapshotPayloadVersion(
+              models::qwen4exp::Session::SnapshotPayloadVersion(
                   model_->RecurrentState(), model_->Kvarn()),
-              device_code,
-              models::qwen38_flash_next::HcModeName(model_->hc_mode()),
-              models::qwen38_flash_next::rocm::GdnStateFormatName(
+              device_code, models::qwen4exp::HcModeName(model_->hc_mode()),
+              models::qwen4exp::rocm::GdnStateFormatName(
                   model_->RecurrentState()),
               ChatFamily()),
-          .payload_version =
-              models::qwen38_flash_next::Session::SnapshotPayloadVersion(
-                  model_->RecurrentState(), model_->Kvarn()),
+          .payload_version = models::qwen4exp::Session::SnapshotPayloadVersion(
+              model_->RecurrentState(), model_->Kvarn()),
       };
       component_identity_ = persistence_->compatibility_identity;
     } else {
@@ -2858,11 +2854,10 @@ public:
                << "draft_max_tokens=" << max_draft_tokens_ << '\n'
                << "draft_cost_concurrency=" << model_->DecodeConcurrency()
                << '\n'
-               << "hc_mode="
-               << models::qwen38_flash_next::HcModeName(model_->hc_mode())
+               << "hc_mode=" << models::qwen4exp::HcModeName(model_->hc_mode())
                << '\n';
       if (model_->RecurrentState() ==
-          models::qwen38_flash_next::rocm::GdnStateFormat::kFp16)
+          models::qwen4exp::rocm::GdnStateFormat::kFp16)
         identity << "recurrent_state=fp16\n";
       const auto canonical = identity.str();
       component_identity_.assign(canonical.begin(), canonical.end());
@@ -2873,7 +2868,7 @@ public:
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const override {
     return CreateHipComponentCacheResources(
-        std::make_unique<models::qwen38_flash_next::ContinuationAdapter>(
+        std::make_unique<models::qwen4exp::ContinuationAdapter>(
             model_,
             use_mtp_ ? core::SessionMode::kSpeculative
                      : core::SessionMode::kAutoregressive,
@@ -2884,8 +2879,7 @@ public:
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
-    auto& flash =
-        dynamic_cast<models::qwen38_flash_next::ContinuationAdapter&>(adapter);
+    auto& flash = dynamic_cast<models::qwen4exp::ContinuationAdapter&>(adapter);
     return std::make_unique<QwenFlashNextTextRunnerState>(
         flash.GetSession(slot), adapter, slot);
   }
@@ -2901,7 +2895,7 @@ public:
             std::string(kQwenFlashNextStateAbi) +
             (model_->Kvarn() ? "+" + std::string(model_->KvCacheName()) : "") +
             (model_->RecurrentState() ==
-                     models::qwen38_flash_next::rocm::GdnStateFormat::kFp16
+                     models::qwen4exp::rocm::GdnStateFormat::kFp16
                  ? "+fp16-recurrent"
                  : ""),
         .max_context = max_context_,
@@ -3141,8 +3135,7 @@ public:
   }
 
   static AbliterationProfileList TableProfiles(
-      const std::shared_ptr<const models::qwen38_flash_next::AbliterationTable>&
-          table) {
+      const std::shared_ptr<const models::qwen4exp::AbliterationTable>& table) {
     return table ? table->List() : AbliterationProfileList{};
   }
 
@@ -3236,9 +3229,8 @@ public:
     const bool detects =
         dynamic_cast<const DynamicAbliterationContext*>(context.get()) && table;
     session.ConfigureDynamicAbliteration(
-        detects
-            ? models::qwen38_flash_next::Model::StartDynamicAbliteration(table)
-            : nullptr,
+        detects ? models::qwen4exp::Model::StartDynamicAbliteration(table)
+                : nullptr,
         detects ? table : nullptr);
   }
 
@@ -3763,8 +3755,7 @@ private:
 
 #if defined(ENGINE_ENABLE_HIP)
 std::shared_ptr<TextModelRunner> CreateQwenFlashNextTextRunner(
-    std::shared_ptr<models::qwen38_flash_next::Model> model,
-    std::uint32_t max_context) {
+    std::shared_ptr<models::qwen4exp::Model> model, std::uint32_t max_context) {
   return std::make_shared<QwenFlashNextTextRunner>(std::move(model),
                                                    max_context, false, 0);
 }
@@ -3793,7 +3784,7 @@ struct InferenceBackend::Impl {
     std::string hc_mode;
     /// The Flash-Next model, whose profiles runtime updates replace; null
     /// for other models.
-    std::shared_ptr<models::qwen38_flash_next::Model> flash_next;
+    std::shared_ptr<models::qwen4exp::Model> flash_next;
     /// The runner's Han tokens; null where its samplers ignore han_scale.
     std::shared_ptr<const sampling::TokenSet> han_tokens;
     /// The runner's logit-bias profiles (none until
@@ -3972,7 +3963,7 @@ bool InferenceBackend::load(
     const std::string& vision_model_path, TextRunnerCacheOptions cache_config,
     bool enable_yarn, std::optional<cli::KvCacheType> kv_cache_type,
     const std::string& abliteration_profiles,
-    std::optional<models::qwen38_flash_next::HcMode> hc_mode,
+    std::optional<models::qwen4exp::HcMode> hc_mode,
     std::optional<hip::QwenRecurrentStateStorage> recurrent_state,
     std::optional<models::inkling2::DensePrecision> inkling_dense_precision) {
 #if defined(ENGINE_ENABLE_HIP)
@@ -4076,11 +4067,10 @@ bool InferenceBackend::load(
   }
   // Static YaRN changes every request, so a context above Flash-Next's
   // native one needs --enable-yarn. Checked before any weights load.
-  std::optional<models::qwen38_flash_next::RopeScaling> rope_scaling;
-  if (architecture == "qwen4exp" &&
-      !models::qwen38_flash_next::ResolveRopeScaling(
-          max_context, qwen4exp_native_context, enable_yarn, &rope_scaling,
-          error)) {
+  std::optional<models::qwen4exp::RopeScaling> rope_scaling;
+  if (architecture == "qwen4exp" && !models::qwen4exp::ResolveRopeScaling(
+                                        max_context, qwen4exp_native_context,
+                                        enable_yarn, &rope_scaling, error)) {
     return false;
   }
 
@@ -4181,24 +4171,24 @@ bool InferenceBackend::load(
     // Checked before the heavy model creation; Model::Load reports a file
     // whose metadata does not parse.
     if (const auto geometry_config =
-            models::qwen38_flash_next::Config::FromGguf(*reader, true);
+            models::qwen4exp::Config::FromGguf(*reader, true);
         geometry_config &&
         (geometry_config->geometry ==
-         models::qwen38_flash_next::Geometry::kQwen4_35bA3b) !=
+         models::qwen4exp::Geometry::kQwen4_35bA3b) !=
             (tokenization::QwenChatTemplate::FamilyFromGguf(*reader) ==
              tokenization::ChatTemplateFamily::kQwen4)) {
       SetError(error,
                "qwen4exp chat template does not match the model geometry (" +
-                   std::string(models::qwen38_flash_next::GeometryName(
+                   std::string(models::qwen4exp::GeometryName(
                        geometry_config->geometry)) +
                    "): refusing to format prompts with the wrong family");
       return false;
     }
     const int kv_bits = cli::FlashNextKvBits(resolved_kv_cache_type);
     // The model owns prefill geometry for both bulk and scheduled requests.
-    auto model = models::qwen38_flash_next::Model::Load(
+    auto model = models::qwen4exp::Model::Load(
         model_path,
-        models::qwen38_flash_next::ModelOptions{
+        models::qwen4exp::ModelOptions{
             .max_context = max_context,
             .mtp_model_path =
                 speculative_config.backend == TextSpeculativeBackend::kMtp
@@ -4214,21 +4204,19 @@ bool InferenceBackend::load(
             .recurrent_state =
                 resolved_recurrent_state ==
                         hip::QwenRecurrentStateStorage::kFp16
-                    ? models::qwen38_flash_next::rocm::GdnStateFormat::kFp16
-                    : models::qwen38_flash_next::rocm::GdnStateFormat::kFp32,
+                    ? models::qwen4exp::rocm::GdnStateFormat::kFp16
+                    : models::qwen4exp::rocm::GdnStateFormat::kFp32,
             .abliteration_profiles = profile_files,
             .abliteration_updates = impl_->profile_updates,
-            .hc_mode =
-                hc_mode.value_or(models::qwen38_flash_next::kDefaultHcMode),
+            .hc_mode = hc_mode.value_or(models::qwen4exp::kDefaultHcMode),
             // A session alone on the server takes 14K-row passes and plans
             // its captures around them. With several sessions a prompt step
             // goes wide only when the scheduler finds it lone
             // (lone_prefill_tokens), so a request arriving meanwhile waits
             // for at most one 6,144-row pass, and plans keep narrow passes.
-            .wide_pass_rows =
-                session_count <= 1
-                    ? models::qwen38_flash_next::kWidePassRows
-                    : models::qwen38_flash_next::kLoneWidePassRows,
+            .wide_pass_rows = session_count <= 1
+                                  ? models::qwen4exp::kWidePassRows
+                                  : models::qwen4exp::kLoneWidePassRows,
             .plan_wide_passes = session_count <= 1,
         },
         &load_error);
@@ -4257,8 +4245,8 @@ bool InferenceBackend::load(
         speculative_config.backend == TextSpeculativeBackend::kMtp &&
         hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
       const std::size_t sessions = std::max<std::size_t>(session_count, 1);
-      for (std::uint32_t rows = models::qwen38_flash_next::Model::kWideCopyRows;
-           ; rows -= 8) {
+      for (std::uint32_t rows = models::qwen4exp::Model::kWideCopyRows;;
+           rows -= 8) {
         model->LimitCopyRows(rows);
         if (rows == 8 ||
             sessions * model->SessionBytes(core::SessionMode::kSpeculative,
@@ -4307,10 +4295,10 @@ bool InferenceBackend::load(
                            " reason=" + warm_error);
       }
     }
-    Logger::Info("loader",
-                 "event=hc_mode mode=" +
-                     std::string(models::qwen38_flash_next::HcModeName(
-                         model->hc_mode())));
+    Logger::Info(
+        "loader",
+        "event=hc_mode mode=" +
+            std::string(models::qwen4exp::HcModeName(model->hc_mode())));
     if (rope_scaling) {
       Logger::Info(
           "loader",
@@ -4655,13 +4643,14 @@ bool InferenceBackend::load(
   }
 }
 
-bool InferenceBackend::load(
-    std::shared_ptr<models::qwen38_flash_next::Model> model, std::string* error,
-    std::uint32_t max_context, std::size_t session_count,
-    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
-    TextSpeculativeConfig speculative_config,
-    TextDiskCacheConfig disk_cache_config,
-    TextRunnerCacheOptions cache_config) {
+bool InferenceBackend::load(std::shared_ptr<models::qwen4exp::Model> model,
+                            std::string* error, std::uint32_t max_context,
+                            std::size_t session_count,
+                            TextPrefillPolicy prefill_policy,
+                            TextSchedulerPolicy scheduler_policy,
+                            TextSpeculativeConfig speculative_config,
+                            TextDiskCacheConfig disk_cache_config,
+                            TextRunnerCacheOptions cache_config) {
   if (model == nullptr) {
     SetError(error, "Qwen3.8-Flash-Next model must not be null");
     return false;
@@ -4715,8 +4704,7 @@ bool InferenceBackend::load(
     new_state->flash_next = model;
     new_state->supports_typical_acceptance =
         speculative_config.backend == TextSpeculativeBackend::kMtp;
-    new_state->hc_mode =
-        models::qwen38_flash_next::HcModeName(model->hc_mode());
+    new_state->hc_mode = models::qwen4exp::HcModeName(model->hc_mode());
     auto runner = std::make_shared<QwenFlashNextTextRunner>(
         std::move(model), max_context,
         speculative_config.backend == TextSpeculativeBackend::kMtp,
@@ -5120,7 +5108,7 @@ std::vector<sampling::LogitBiasProfile> WithLogitBiasProfile(
 AbliterationInfo InferenceBackend::put_abliteration_profile(
     std::string_view name, std::string_view body) {
 #if defined(ENGINE_ENABLE_HIP)
-  namespace fn = models::qwen38_flash_next;
+  namespace fn = models::qwen4exp;
   const std::lock_guard<std::mutex> update(impl_->update_mutex);
   const auto state = impl_->Snapshot();
   const auto model = state ? state->flash_next : nullptr;
@@ -5161,7 +5149,7 @@ AbliterationInfo InferenceBackend::put_abliteration_profile(
 AbliterationInfo InferenceBackend::delete_abliteration_profile(
     std::string_view name) {
 #if defined(ENGINE_ENABLE_HIP)
-  namespace fn = models::qwen38_flash_next;
+  namespace fn = models::qwen4exp;
   const std::lock_guard<std::mutex> update(impl_->update_mutex);
   const auto state = impl_->Snapshot();
   const auto model = state ? state->flash_next : nullptr;
@@ -5196,7 +5184,7 @@ AbliterationInfo InferenceBackend::delete_abliteration_profile(
 
 #if defined(ENGINE_ENABLE_HIP)
 void InferenceBackend::ApplyAbliterationProfiles(
-    const models::qwen38_flash_next::AbliterationProfileSet& profiles,
+    const models::qwen4exp::AbliterationProfileSet& profiles,
     std::string_view action, std::string_view name) {
   const auto state = impl_->Snapshot();
   const auto model = state->flash_next;
@@ -5323,7 +5311,7 @@ public:
         shared_(std::make_shared<Shared>()) {}
 
   [[nodiscard]] CollectionModelIdentity Identity() const override {
-    namespace fn = models::qwen38_flash_next;
+    namespace fn = models::qwen4exp;
     const auto& config = model_->config();
     CollectionModelIdentity identity;
     identity.model_identity = model_->ArtifactIdentity();
@@ -5350,19 +5338,19 @@ public:
     return identity;
   }
 
-  [[nodiscard]] models::qwen38_flash_next::CollectionPlan Plan(
-      models::qwen38_flash_next::CollectionMode mode,
+  [[nodiscard]] models::qwen4exp::CollectionPlan Plan(
+      models::qwen4exp::CollectionMode mode,
       const json::Value& record) const override {
-    return models::qwen38_flash_next::PlanCollectionRecord(
-        model_->tokenizer(), mode, record, Context(mode));
+    return models::qwen4exp::PlanCollectionRecord(model_->tokenizer(), mode,
+                                                  record, Context(mode));
   }
 
   [[nodiscard]] std::optional<std::vector<float>> Run(
-      models::qwen38_flash_next::CollectionMode mode,
-      const models::qwen38_flash_next::CollectionPlan& plan,
+      models::qwen4exp::CollectionMode mode,
+      const models::qwen4exp::CollectionPlan& plan,
       const std::function<bool()>& cancelled,
       const std::function<void(std::string)>& step) override {
-    namespace fn = models::qwen38_flash_next;
+    namespace fn = models::qwen4exp;
     const auto& config = model_->config();
     auto record = std::make_shared<Record>(
         fn::CollectionFeeds(mode, plan),
@@ -5420,11 +5408,11 @@ private:
     std::uint32_t context{0};
   };
   struct Record {
-    Record(std::vector<models::qwen38_flash_next::CollectionFeed> feeds,
-           models::qwen38_flash_next::CollectionReadout readout)
+    Record(std::vector<models::qwen4exp::CollectionFeed> feeds,
+           models::qwen4exp::CollectionReadout readout)
         : feeds(std::move(feeds)), readout(std::move(readout)) {}
-    std::vector<models::qwen38_flash_next::CollectionFeed> feeds;
-    models::qwen38_flash_next::CollectionReadout readout;
+    std::vector<models::qwen4exp::CollectionFeed> feeds;
+    models::qwen4exp::CollectionReadout readout;
     std::size_t feed{0};
     /// Tokens of feeds[feed] the session holds.
     std::size_t fed{0};
@@ -5434,8 +5422,8 @@ private:
   };
 
   [[nodiscard]] std::uint32_t Context(
-      models::qwen38_flash_next::CollectionMode mode) const {
-    return std::min(models::qwen38_flash_next::CollectionContext(mode),
+      models::qwen4exp::CollectionMode mode) const {
+    return std::min(models::qwen4exp::CollectionContext(mode),
                     model_->MaxContext());
   }
 

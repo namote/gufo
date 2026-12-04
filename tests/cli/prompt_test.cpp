@@ -218,7 +218,7 @@ void TestKvCacheTypeFlag() {
 }
 
 void TestHcModeFlag() {
-  using gufo::models::qwen38_flash_next::HcMode;
+  using gufo::models::qwen4exp::HcMode;
   const auto absent = gufo::cli::ParsePromptOptions(std::array{"Hello"});
   assert(absent && !absent->hc_mode.has_value());
   const auto q8 =

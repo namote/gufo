@@ -23,7 +23,7 @@
 namespace gufo::server {
 namespace {
 namespace fs = std::filesystem;
-namespace qfn = models::qwen38_flash_next;
+namespace qfn = models::qwen4exp;
 
 constexpr std::string_view kJobsPath = "/v1/abliteration/jobs";
 

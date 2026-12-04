@@ -23,7 +23,7 @@
 
 namespace fs = std::filesystem;
 namespace json = gufo::json;
-namespace q = gufo::models::qwen38_flash_next;
+namespace q = gufo::models::qwen4exp;
 using gufo::server::CollectionJobError;
 using gufo::server::CollectionJobOptions;
 using gufo::server::CollectionJobService;

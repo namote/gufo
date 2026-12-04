@@ -558,7 +558,7 @@ class TestJobTest(GufoTest):
         self.assertIn('unique', job.state['error'])
 
     def test_coding_set(self):
-        sys.path.insert(0, str(HERE.parent / 'qwen38_flash_next' / 'coding_eval'))
+        sys.path.insert(0, str(HERE.parent / 'qwen4exp' / 'coding_eval'))
         import sandbox
         problem = dict(
             id='list-01', split='eval', lang='en', category='list', difficulty='easy',

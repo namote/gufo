@@ -1,6 +1,6 @@
 // Qwen3.8-27B standalone native activation/evaluation collector. No HTTP
 // service, no draft and no weight edits; completed prompt receipts are reused
-// after interruption. Mirrors tools/qwen38_flash_next/abliteration/collect.cpp.
+// after interruption. Mirrors tools/qwen4exp/abliteration/collect.cpp.
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>

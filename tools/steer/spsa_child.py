@@ -19,7 +19,7 @@ if PARENT:
     if os.getppid() != int(PARENT):  # the parent died before prctl
         sys.exit(1)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'qwen38_flash_next' / 'abliteration'))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'qwen4exp' / 'abliteration'))
 import spsa  # noqa: E402
 
 KEY = os.environ.pop('STEER_GUFO_API_KEY', None)

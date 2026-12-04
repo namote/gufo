@@ -295,7 +295,7 @@ Coding with thinking: the configuration
 ## Objective
 
 The objective job turns traces into spsa.py rows with
-`tools/qwen38_flash_next/abliteration/recheck_objective.py` (imported): math
+`tools/qwen4exp/abliteration/recheck_objective.py` (imported): math
 sets give re-check pairs (harmful and redundant re-checks against the forward
 thought after them), keep rows (useful re-checks, and first confirmations
 with `keep_first_confirmations`) and guard rows (the final answer after the
@@ -409,7 +409,7 @@ and sign-aligned to L45). R11 also moves the direction, inside a small
 subspace, starting from R10's best strengths.
 
 1. **Basis (offline, NumPy; pinned container).**
-   `tools/qwen38_flash_next/abliteration/direction_basis.py` reads the
+   `tools/qwen4exp/abliteration/direction_basis.py` reads the
    collection the direction was fitted from and pools each pair's projected
    difference at L40-L47. Each layer's rows are scaled to a unit mean and
    sign-aligned to L45, as `build/b1/r10/newavg.py` aligns them. It removes
@@ -419,7 +419,7 @@ subspace, starting from R10's best strengths.
 
    ```sh
    python3 -I tools/docker/pinned_rocm101.py run --build-dir build/lbias --source . -- sh -c \
-       'cd /build/source && /opt/venv/bin/python3 -s -I tools/qwen38_flash_next/abliteration/direction_basis.py \
+       'cd /build/source && /opt/venv/bin/python3 -s -I tools/qwen4exp/abliteration/direction_basis.py \
           --collection build/b1/r10/collect/rcx-e1142a4f3142 \
           --base-profile build/b1/r10/rt10/abliteration/recheck-avgx.json \
           --layers 40-47 --ref-layer 45 --direction-layer 45 -k 6 --output build/b1/r11/basis-avgx-k6.json'

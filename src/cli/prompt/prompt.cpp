@@ -33,7 +33,7 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen4exp/engine.hpp"
 #endif
 
 namespace gufo::cli {
@@ -687,7 +687,7 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
                                     encoder->identity(), kDefaultContext));
 }
 
-std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
+std::shared_ptr<models::qwen4exp::Model> LoadFlashNextModel(
     const PromptOptions& opt, const core::GgufReader& reader,
     std::chrono::steady_clock::time_point load_start) {
   std::string error;
@@ -704,7 +704,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
     return nullptr;
   }
   const int kv_bits = FlashNextKvBits(opt.kv_cache_type);
-  auto model = models::qwen38_flash_next::Model::Load(
+  auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
        .mtp_model_path =
@@ -714,8 +714,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
        // ResolvePromptKvCacheType accepted the request before the load.
        .kvarn = kv_bits != 0,
        .kvarn_bits = kv_bits ? kv_bits : 4,
-       .hc_mode =
-           opt.hc_mode.value_or(models::qwen38_flash_next::kDefaultHcMode)},
+       .hc_mode = opt.hc_mode.value_or(models::qwen4exp::kDefaultHcMode)},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
   if (!model)
@@ -724,8 +723,8 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
 }
 
 int GenerateFlashNextResponse(const PromptOptions& opt,
-                              const models::qwen38_flash_next::Model& model,
-                              models::qwen38_flash_next::Session& session,
+                              const models::qwen4exp::Model& model,
+                              models::qwen4exp::Session& session,
                               std::span<const tokenization::TokenId> prompt,
                               std::string* reply = nullptr) {
   if (prompt.empty() || prompt.size() >= session.ContextSize() ||
@@ -745,7 +744,7 @@ int GenerateFlashNextResponse(const PromptOptions& opt,
   const auto stats_before = session.Statistics();
   const auto start = std::chrono::steady_clock::now();
   while (generated.size() < opt.max_tokens) {
-    models::qwen38_flash_next::Session::DecodeResult decoded;
+    models::qwen4exp::Session::DecodeResult decoded;
     if (!session.DecodeStep(opt.max_tokens - generated.size(), sampler,
                             &decoded, &error)) {
       std::cerr << "Flash-Next decode failed: " << error << '\n';
@@ -1320,8 +1319,8 @@ int RunChat(std::span<const char* const> args) {
   std::unique_ptr<hip::QwenGpuExecutor> gpu_executor;
   std::shared_ptr<models::qwen::vision::Encoder> vision_encoder;
   std::unique_ptr<speculative::SpeculativeVerifier> verifier;
-  std::shared_ptr<models::qwen38_flash_next::Model> flash_model;
-  std::unique_ptr<models::qwen38_flash_next::Session> flash_session;
+  std::shared_ptr<models::qwen4exp::Model> flash_model;
+  std::unique_ptr<models::qwen4exp::Session> flash_session;
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
     flash_model = LoadFlashNextModel(opt, *reader, model_load_start);
     if (!flash_model)

@@ -27,7 +27,7 @@
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/qwen/native_pack.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen4exp/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -892,7 +892,7 @@ int RunQwen38FlashNextBenchmark(
     const BenchOptions& options,
     const std::shared_ptr<const core::GgufReader>& reader,
     std::chrono::steady_clock::time_point model_load_start) {
-  namespace qfn = models::qwen38_flash_next;
+  namespace qfn = models::qwen4exp;
   int device_count = 0;
   if (hipGetDeviceCount(&device_count) != hipSuccess || device_count == 0) {
     std::cerr << "Error: no HIP GPU is available for Qwen3.8-Flash-Next\n";
@@ -1201,8 +1201,7 @@ std::size_t FlashNextBenchContext(const BenchOptions& options) {
 
 bool ResolveFlashNextBenchYarn(
     const BenchOptions& options, std::uint32_t native,
-    std::optional<models::qwen38_flash_next::RopeScaling>* scaling,
-    std::string* error) {
+    std::optional<models::qwen4exp::RopeScaling>* scaling, std::string* error) {
   const std::size_t context = FlashNextBenchContext(options);
   if (context > std::numeric_limits<std::uint32_t>::max()) {
     *scaling = std::nullopt;
@@ -1210,7 +1209,7 @@ bool ResolveFlashNextBenchYarn(
       *error = "benchmark workload exceeds the context range";
     return false;
   }
-  return models::qwen38_flash_next::ResolveRopeScaling(
+  return models::qwen4exp::ResolveRopeScaling(
       static_cast<std::uint32_t>(context), native, options.enable_yarn, scaling,
       error);
 }

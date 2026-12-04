@@ -16,7 +16,7 @@ python3 tools/llama_parity/cases.py "$OUT"
 g++ -std=c++17 -Icommon -Iinclude -Iggml/include -Ivendor -Isrc \
   /path/to/gufo/tools/llama_parity/llama_probe.cpp -Lbuild-rocm/bin \
   -lllama-common -lllama -lggml -lggml-base -Wl,-rpath,$PWD/build-rocm/bin -o "$OUT/llama_probe"
-"$OUT/llama_probe" QWEN38_FLASH_NEXT.gguf "$OUT/cases_qwen.tsv" > "$OUT/llama_qwen.tsv" 2>/dev/null
+"$OUT/llama_probe" QWEN4EXP.gguf "$OUT/cases_qwen.tsv" > "$OUT/llama_qwen.tsv" 2>/dev/null
 "$OUT/llama_probe" DEEPSEEK_V4_FLASH.gguf "$OUT/cases_deepseek.tsv" > "$OUT/llama_deepseek.tsv" 2>/dev/null
 # In this tree, after `cmake --build --preset cpu-test --target gufo_core`:
 g++ -std=c++20 -I. tools/llama_parity/gufo_probe.cpp build/cpu-test/libgufo_core.a \

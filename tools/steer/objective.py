@@ -1,6 +1,6 @@
 """Objective job: reasoning traces -> SPSA objective rows (pairs, keep, guard).
 
-Wraps tools/qwen38_flash_next/abliteration/recheck_objective.py (imported,
+Wraps tools/qwen4exp/abliteration/recheck_objective.py (imported,
 not copied): math sets give re-check pairs, keep rows and guard rows through
 its `build`, coding sets give guard rows from answers that pass every hidden
 test through its `build_code_guard` (build/b1/r10/code_guard.py's rows).
@@ -36,7 +36,7 @@ import sys
 import data
 
 HERE = Path(__file__).resolve().parent
-ABLITERATION = HERE.parent / 'qwen38_flash_next' / 'abliteration'
+ABLITERATION = HERE.parent / 'qwen4exp' / 'abliteration'
 if str(ABLITERATION) not in sys.path:
     sys.path.insert(0, str(ABLITERATION))
 

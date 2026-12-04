@@ -107,12 +107,12 @@ Runs and rejected attempts are recorded in
   - [`tools/serving/flash_next`](tools/serving/flash_next/README.md): the
     serving supervisor, with an installer that records its git revision and
     file hashes.
-  - [`tools/qwen38_flash_next`](tools/qwen38_flash_next/README.md): the
+  - [`tools/qwen4exp`](tools/qwen4exp/README.md): the
     model's benches, probes and specs.
 - **Readable model code.** Flash-Next code is split by stage:
-  - [`kernels/rocm`](src/models/qwen38_flash_next/kernels/rocm/README.md)
+  - [`kernels/rocm`](src/models/qwen4exp/kernels/rocm/README.md)
     holds HC, GDN, attention, MoE glue, MTP and the GEMMs.
-  - [`runtime/`](src/models/qwen38_flash_next/runtime/README.md) holds the
+  - [`runtime/`](src/models/qwen4exp/runtime/README.md) holds the
     executor.
   - After the split, all 7,059 device symbols were identical to the build
     before it.

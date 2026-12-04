@@ -7,7 +7,7 @@
 #include "src/core/json.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/models/qwen/native_metadata.hpp"
-#include "src/models/qwen38_flash_next/native_metadata.hpp"
+#include "src/models/qwen4exp/native_metadata.hpp"
 
 namespace gufo::cli {
 
@@ -44,7 +44,7 @@ std::unique_ptr<core::GgufReader> OpenModelArtifact(
   if (model_type == "qwen3_5_text")
     return models::qwen::OpenNativeMetadata(path, error);
   if (model_type == "qwen4_exp_text")
-    return models::qwen38_flash_next::OpenArtifactMetadata(path, error);
+    return models::qwen4exp::OpenArtifactMetadata(path, error);
   if (error)
     *error = "unsupported EXL3 pack directory (text_config.model_type \"" +
              model_type + "\")";

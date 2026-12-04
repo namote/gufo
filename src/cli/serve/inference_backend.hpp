@@ -16,8 +16,8 @@
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
-#include "src/models/qwen38_flash_next/abliteration.hpp"
-#include "src/models/qwen38_flash_next/hc_mode.hpp"
+#include "src/models/qwen4exp/abliteration.hpp"
+#include "src/models/qwen4exp/hc_mode.hpp"
 
 namespace gufo::hip {
 class QwenGpuModel;
@@ -27,7 +27,7 @@ namespace gufo::models::deepseek_v4_flash {
 class Model;
 }
 
-namespace gufo::models::qwen38_flash_next {
+namespace gufo::models::qwen4exp {
 class Model;
 }
 
@@ -92,22 +92,21 @@ public:
   /// `recurrent_state` is `--recurrent-state` (empty: fp32).
   /// `inkling_dense_precision` is Inkling 2 Mini's
   /// `--inkling-dense-precision` (empty: stored); other models reject it.
-  bool load(
-      const std::string& model_path, std::string* error,
-      std::uint32_t max_context = 0, std::size_t session_count = 1,
-      TextPrefillPolicy prefill_policy = {},
-      TextSchedulerPolicy scheduler_policy = {},
-      const TextSpeculativeConfig& speculative_config = {},
-      const TextDiskCacheConfig& disk_cache_config = {},
-      const std::string& vision_model_path = {},
-      TextRunnerCacheOptions cache_config = {}, bool enable_yarn = false,
-      std::optional<cli::KvCacheType> kv_cache_type = std::nullopt,
-      const std::string& abliteration_profiles = {},
-      std::optional<models::qwen38_flash_next::HcMode> hc_mode = std::nullopt,
-      std::optional<hip::QwenRecurrentStateStorage> recurrent_state =
-          std::nullopt,
-      std::optional<models::inkling2::DensePrecision> inkling_dense_precision =
-          std::nullopt);
+  bool load(const std::string& model_path, std::string* error,
+            std::uint32_t max_context = 0, std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            const TextSpeculativeConfig& speculative_config = {},
+            const TextDiskCacheConfig& disk_cache_config = {},
+            const std::string& vision_model_path = {},
+            TextRunnerCacheOptions cache_config = {}, bool enable_yarn = false,
+            std::optional<cli::KvCacheType> kv_cache_type = std::nullopt,
+            const std::string& abliteration_profiles = {},
+            std::optional<models::qwen4exp::HcMode> hc_mode = std::nullopt,
+            std::optional<hip::QwenRecurrentStateStorage> recurrent_state =
+                std::nullopt,
+            std::optional<models::inkling2::DensePrecision>
+                inkling_dense_precision = std::nullopt);
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.
@@ -134,9 +133,8 @@ public:
   /// Installs a previously loaded Qwen3.8-Flash-Next model with
   /// request-owned sessions, the model's tokenizer, and host-memory
   /// continuation snapshots.
-  bool load(std::shared_ptr<models::qwen38_flash_next::Model> model,
-            std::string* error, std::uint32_t max_context = 0,
-            std::size_t session_count = 1,
+  bool load(std::shared_ptr<models::qwen4exp::Model> model, std::string* error,
+            std::uint32_t max_context = 0, std::size_t session_count = 1,
             TextPrefillPolicy prefill_policy = {},
             TextSchedulerPolicy scheduler_policy = {},
             TextSpeculativeConfig speculative_config = {},
@@ -265,7 +263,7 @@ private:
   /// Publishes `profiles` on the Flash-Next model between scheduler steps,
   /// then the /props summaries. Throws ProfileUpdateError.
   void ApplyAbliterationProfiles(
-      const models::qwen38_flash_next::AbliterationProfileSet& profiles,
+      const models::qwen4exp::AbliterationProfileSet& profiles,
       std::string_view action, std::string_view name);
   /// Swaps in a new catalog of `profiles` (an empty combination cache).
   void ReplaceLogitBiasProfiles(
@@ -280,8 +278,7 @@ private:
 /// The serving text runner of a loaded Flash-Next model, autoregressive and
 /// without persistence (model tests drive TextRunnerPool with it).
 [[nodiscard]] std::shared_ptr<TextModelRunner> CreateQwenFlashNextTextRunner(
-    std::shared_ptr<models::qwen38_flash_next::Model> model,
-    std::uint32_t max_context);
+    std::shared_ptr<models::qwen4exp::Model> model, std::uint32_t max_context);
 #endif
 
 }  // namespace gufo::server

@@ -3,7 +3,7 @@
 
 // In-server activation collection (`gufo serve --collect-dir DIR`):
 // `POST /v1/abliteration/jobs` starts a keyed job that runs the records of
-// tools/qwen38_flash_next/abliteration/collect.cpp's collect, answers or
+// tools/qwen4exp/abliteration/collect.cpp's collect, answers or
 // segments mode on the loaded model as low-priority scheduler work and writes
 // that tool's collection layout (manifest.json, <id>.json, <id>.f32) under
 // DIR/<name>; `GET /v1/abliteration/jobs/{key}?since=n` polls it.
@@ -21,7 +21,7 @@
 
 #include "src/cli/serve/http_server.hpp"
 #include "src/core/json.hpp"
-#include "src/models/qwen38_flash_next/activation_collection.hpp"
+#include "src/models/qwen4exp/activation_collection.hpp"
 
 namespace gufo::server {
 
@@ -53,17 +53,17 @@ public:
   virtual ~CollectionRunner() = default;
   [[nodiscard]] virtual CollectionModelIdentity Identity() const = 0;
   /// Frames and tokenizes a validated record
-  /// (models::qwen38_flash_next::PlanCollectionRecord). Throws
+  /// (models::qwen4exp::PlanCollectionRecord). Throws
   /// std::invalid_argument when the record cannot run.
-  [[nodiscard]] virtual models::qwen38_flash_next::CollectionPlan Plan(
-      models::qwen38_flash_next::CollectionMode mode,
+  [[nodiscard]] virtual models::qwen4exp::CollectionPlan Plan(
+      models::qwen4exp::CollectionMode mode,
       const json::Value& record) const = 0;
   /// Runs one record's passes as low-priority work and returns its
   /// [layers][hidden] readout; nullopt once `cancelled` returns true.
   /// `step` reports what the record waits for. Throws on failure.
   [[nodiscard]] virtual std::optional<std::vector<float>> Run(
-      models::qwen38_flash_next::CollectionMode mode,
-      const models::qwen38_flash_next::CollectionPlan& plan,
+      models::qwen4exp::CollectionMode mode,
+      const models::qwen4exp::CollectionPlan& plan,
       const std::function<bool()>& cancelled,
       const std::function<void(std::string)>& step) = 0;
   /// Frees what a job held (its session) after its last record.

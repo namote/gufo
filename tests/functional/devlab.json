@@ -274,8 +274,8 @@
       "id": "private-flash-next",
       "priority": 20,
       "paths": [
-        "src/models/qwen38_flash_next/**",
-        "tests/models/qwen38_flash_next/**"
+        "src/models/qwen4exp/**",
+        "tests/models/qwen4exp/**"
       ],
       "owners": [
         "flash-next-q4"
