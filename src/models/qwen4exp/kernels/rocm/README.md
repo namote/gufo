@@ -1,8 +1,10 @@
-# Flash-Next HIP kernels
+# qwen4exp HIP kernels
 
 **Start with [`kernels.hpp`](kernels.hpp)**: every launcher the runtime calls,
-grouped by stage, with its layout and rounding contract. Each translation unit
-holds one stage:
+grouped by stage, with its layout and rounding contract. The files here are
+shared by every profile (most were written for the Flash-Next dimensions;
+`../../route_policy.hpp` decides when another profile takes them). Each
+translation unit holds one stage:
 
 | File | Stage |
 | --- | --- |
@@ -22,7 +24,8 @@ holds one stage:
 | `attention.hip.cpp` | Selected-block decode attention and WMMA causal prefill attention |
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
 | `kernels_internal.hpp` | Private device helpers shared by the TUs above |
-| `mmq/` | Quantized GEMMs adapted from llama.cpp ([VENDOR.md](mmq/VENDOR.md)) |
+| `mmq/` | Quantized GEMMs adapted from llama.cpp ([VENDOR.md](mmq/VENDOR.md)), and the native Q6_K output-head GEMV imported from upstream gufo |
+| [`qwen4/`](qwen4/README.md) | Kernels of the Qwen4 profile imported from upstream gufo, each with its `path@commit` provenance (none yet) |
 
 Device code must stay byte-identical when code moves between these files; see
 the note at the top of `kernels_internal.hpp`.
