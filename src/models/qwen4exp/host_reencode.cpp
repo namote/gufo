@@ -47,7 +47,7 @@ void EncodeRows(core::GgmlType type, const std::uint8_t* src,
                 std::size_t src_row_bytes, std::size_t first, std::size_t last,
                 std::size_t cols, std::uint8_t* dst) {
   const std::size_t blocks = cols / kQ8_0BlockElements;
-  std::vector<float> values(type == core::GgmlType::kQ6_K ? cols : 0);
+  std::vector<float> values(type == core::GgmlType::kIQ4_NL ? 0 : cols);
   for (std::size_t r = first; r < last; ++r) {
     const std::uint8_t* in = src + r * src_row_bytes;
     std::uint8_t* out = dst + (r - first) * blocks * kQ8_0BlockBytes;
@@ -66,7 +66,10 @@ void EncodeRows(core::GgmlType type, const std::uint8_t* src,
       }
       continue;
     }
-    quant::DequantizeQ6_K(in, values.data(), cols);
+    if (type == core::GgmlType::kQ5_K)
+      quant::DequantizeQ5_K(in, values.data(), cols);
+    else
+      quant::DequantizeQ6_K(in, values.data(), cols);
     for (std::size_t b = 0; b < blocks; ++b) {
       const float* x = values.data() + b * kQ8_0BlockElements;
       float amax = 0.0F;

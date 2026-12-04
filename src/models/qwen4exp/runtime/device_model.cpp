@@ -390,18 +390,30 @@ struct Uploader {
     return {};
   }
 
+  /// A dense or HC mixer matrix (route::UploadRole::kDenseMatrix).
+  DeviceTensor Dense(const TensorRef& t) {
+    return Projection(t, route::UploadRole::kDenseMatrix);
+  }
+
   // GGUF packs [fc_embedding | fc_hidden] across each row. Split on a
-  // quantization-block boundary without dequantizing or changing any weight.
+  // quantization-block boundary of the uploaded format (a re-encoded Q5_K
+  // matrix is split as Q8_0) without changing any uploaded weight.
   void SplitMtpProjection(const TensorRef& t, DeviceTensor& embedding,
                           DeviceTensor& hidden) {
     if (t.empty() || !ok)
       return;
-    const auto combined = Copy(t);
+    const bool reencoded =
+        t.exl3.empty() &&
+        route::UploadEncodingFor(route::UploadRole::kDenseMatrix, t.type) ==
+            route::UploadEncoding::kQ8_0;
+    const auto combined = Dense(t);
     if (!ok || (!Measuring() && !stager.Finish(error))) {
       Fail("MTP projection upload failed");
       return;
     }
-    const std::size_t row_bytes = t.SizeBytes() / t.rows / 2;
+    const std::size_t full_row_bytes =
+        reencoded ? Q8_0Bytes(1, t.cols) : t.SizeBytes() / t.rows;
+    const std::size_t row_bytes = full_row_bytes / 2;
     const std::size_t part_bytes = row_bytes * t.rows;
     for (std::uint32_t part = 0; part < 2; ++part) {
       auto& dst = part == 0 ? embedding : hidden;
@@ -431,7 +443,7 @@ struct Uploader {
     }
     std::erase(allocations, combined.data);
     (void)hipFree(combined.data);
-    bytes -= t.SizeBytes() + kTailMargin;
+    bytes -= full_row_bytes * t.rows + kTailMargin;
   }
 
   /// Uploads matrices of one type stacked along rows; every input shares
@@ -578,9 +590,9 @@ struct Uploader {
       return {};
     }
     DeviceMixer d{Copy(m.norm),
-                  Copy(m.down),
-                  Copy(plan.calibrated ? m.up_q8 : m.up),
-                  Copy(m.inject),
+                  Dense(m.down),
+                  plan.calibrated ? Copy(m.up_q8) : Dense(m.up),
+                  Dense(m.inject),
                   {}};
     if (plan.calibrated) {
       d.down_q8 = Copy(m.down_q8);
@@ -624,8 +636,8 @@ struct Uploader {
     if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
     } else {
-      d.ssm_qkv = Copy(l.ssm_qkv);
-      d.ssm_gate = Copy(l.ssm_gate);
+      d.ssm_qkv = Dense(l.ssm_qkv);
+      d.ssm_gate = Dense(l.ssm_gate);
     }
     d.ssm_conv1d = Copy(l.ssm_conv1d);
     if (l.linear) {
@@ -634,23 +646,23 @@ struct Uploader {
     d.ssm_dt = Copy(l.ssm_dt);
     d.ssm_a = Copy(l.ssm_a);
     d.ssm_norm = Copy(l.ssm_norm);
-    d.ssm_out = Copy(l.ssm_out);
+    d.ssm_out = Dense(l.ssm_out);
     if (!l.linear && stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
       d.attn_qkv = Stack({&l.attn_q, &l.attn_k, &l.attn_v});
     } else {
-      d.attn_q = Copy(l.attn_q);
-      d.attn_k = Copy(l.attn_k);
-      d.attn_v = Copy(l.attn_v);
+      d.attn_q = Dense(l.attn_q);
+      d.attn_k = Dense(l.attn_k);
+      d.attn_v = Dense(l.attn_v);
     }
-    d.attn_out = Copy(l.attn_out);
+    d.attn_out = Dense(l.attn_out);
     d.attn_q_norm = Copy(l.attn_q_norm);
     d.attn_k_norm = Copy(l.attn_k_norm);
-    d.indexer_q = Copy(l.indexer_q);
-    d.indexer_k = Copy(l.indexer_k);
+    d.indexer_q = Dense(l.indexer_q);
+    d.indexer_k = Dense(l.indexer_k);
     d.indexer_q_norm = Copy(l.indexer_q_norm);
     d.indexer_k_norm = Copy(l.indexer_k_norm);
-    d.ple_key = Copy(l.ple_key);
-    d.ple_value = Copy(l.ple_value);
+    d.ple_key = Dense(l.ple_key);
+    d.ple_value = Dense(l.ple_value);
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
@@ -662,14 +674,14 @@ struct Uploader {
         Projection(l.ffn_up_exps, route::UploadRole::kRoutedExperts);
     d.ffn_down_exps =
         Projection(l.ffn_down_exps, route::UploadRole::kRoutedExperts);
-    d.shexp_gate = Copy(l.shexp_gate);
-    d.shexp_up = Copy(l.shexp_up);
-    d.shexp_down = Copy(l.shexp_down);
+    d.shexp_gate = Dense(l.shexp_gate);
+    d.shexp_up = Dense(l.shexp_up);
+    d.shexp_down = Dense(l.shexp_down);
     d.nextn_enorm = Copy(l.nextn_enorm);
     d.nextn_hnorm = Copy(l.nextn_hnorm);
     if (!l.nextn_fc_embedding.empty()) {
-      d.nextn_fc_embedding = Copy(l.nextn_fc_embedding);
-      d.nextn_fc_hidden = Copy(l.nextn_fc_hidden);
+      d.nextn_fc_embedding = Dense(l.nextn_fc_embedding);
+      d.nextn_fc_hidden = Dense(l.nextn_fc_hidden);
     } else {
       SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding,
                          d.nextn_fc_hidden);

@@ -406,7 +406,11 @@ enum class RoutedDown : std::uint8_t { kNone, kShared, kQ5K };
 enum class UploadRole : std::uint8_t {
   kTokenEmbedding,  ///< embedding gather (Q8_0, BF16, F16, F32 kernels)
   kOutputHead,      ///< logits projection (the same formats)
-  kRoutedExperts    ///< gate/up/down expert banks (Q4_K, Q5_K, Q5_1, Q8_0)
+  kRoutedExperts,   ///< gate/up/down expert banks (Q4_K, Q5_K, Q5_1, Q8_0)
+  /// Every other weight matrix: attention, DeltaNet, indexer, PLE and shared
+  /// expert projections, the HC mixer down/up/inject rows and the MTP block's
+  /// eh_proj (the dense GEMV/GEMM kernels: Q8_0, BF16, F16, F32)
+  kDenseMatrix
 };
 
 /// How a tensor is placed on the device.
@@ -437,15 +441,21 @@ enum class UploadEncoding : std::uint8_t {
     case UploadRole::kRoutedExperts:
       return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
              type == GgmlType::kQ5_1 || type == GgmlType::kQ8_0;
+    case UploadRole::kDenseMatrix:
+      return type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ||
+             type == GgmlType::kF16 || type == GgmlType::kF32;
   }
   return false;
 }
 
 /// The upload of a tensor, decided by its role and stored format only (no
 /// profile check): a format the role's kernels read is uploaded as stored, so
-/// files without IQ4_NL or Q6_K (Flash-Next packs, Qwen4 UD-Q8_K_XL) upload
-/// byte for byte. UD-Q4_K_XL: IQ4_NL token_embd, Q6_K output head and Q6_K
-/// ffn_down_exps of layers 16-39; UD-Q6_K_XL: Q6_K expert banks.
+/// files without IQ4_NL, Q5_K or Q6_K outside the routed banks (Flash-Next
+/// packs, Qwen4 UD-Q8_K_XL and the Q8_0 MTP file) upload byte for byte.
+/// UD-Q4_K_XL: IQ4_NL token_embd, Q6_K output head and Q6_K ffn_down_exps of
+/// layers 16-39, and its MTP block (blk.40) with Q5_K dense and HC matrices,
+/// which upstream gufo also re-encodes to Q8_0 at upload; UD-Q6_K_XL: Q6_K
+/// expert banks.
 [[nodiscard]] constexpr UploadEncoding UploadEncodingFor(
     UploadRole role, core::GgmlType type) noexcept {
   using core::GgmlType;
@@ -464,6 +474,11 @@ enum class UploadEncoding : std::uint8_t {
     case UploadRole::kRoutedExperts:
       return type == GgmlType::kQ6_K ? UploadEncoding::kQ8_0
                                      : UploadEncoding::kUnsupported;
+    case UploadRole::kDenseMatrix:
+      // Bounded: one more rounding (host_reencode.hpp states the bound).
+      return type == GgmlType::kQ5_K || type == GgmlType::kQ6_K
+                 ? UploadEncoding::kQ8_0
+                 : UploadEncoding::kUnsupported;
   }
   return UploadEncoding::kUnsupported;
 }
@@ -487,6 +502,11 @@ inline constexpr std::array<core::GgmlType, 6> kVocabMatrixFormats = {
 inline constexpr std::array<core::GgmlType, 5> kRoutedExpertFormats = {
     core::GgmlType::kQ4_K, core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
     core::GgmlType::kQ5_1, core::GgmlType::kQ8_0};
+/// Formats the binder accepts for the dense and HC mixer matrices
+/// (kDenseMatrix).
+inline constexpr std::array<core::GgmlType, 6> kDenseMatrixFormats = {
+    core::GgmlType::kQ8_0, core::GgmlType::kBF16, core::GgmlType::kF16,
+    core::GgmlType::kF32,  core::GgmlType::kQ5_K, core::GgmlType::kQ6_K};
 
 /// Every decision for one Config. Executor::Create stores it; the
 /// config-level fields (see the top of this file) are what the runtime reads,

@@ -18,6 +18,16 @@ namespace {
 
 using core::GgmlType;
 
+/// HC inject rows (alone or below the down rows in `_down_inject`): F32,
+/// Q8_0 or BF16 as stored, Q5_K and Q6_K re-encoded to Q8_0 at upload
+/// (route::UploadRole::kDenseMatrix). No inject kernel reads F16.
+constexpr GgmlType kInjectFormats[] = {GgmlType::kF32, GgmlType::kQ8_0,
+                                       GgmlType::kBF16, GgmlType::kQ5_K,
+                                       GgmlType::kQ6_K};
+/// DeltaNet beta/alpha rows (read as F32, BF16 or Q8_0, never re-encoded).
+constexpr GgmlType kSsmGateFormats[] = {GgmlType::kF32, GgmlType::kBF16,
+                                        GgmlType::kQ8_0};
+
 struct Format {
   std::uint32_t block;
   std::uint32_t bytes;
@@ -154,7 +164,7 @@ struct Binder {
   void Pair(const std::string& combined, const std::string& first_name,
             std::uint64_t first_rows, const std::string& second_name,
             std::uint64_t second_rows, std::uint64_t cols,
-            std::initializer_list<GgmlType> types, TensorRef& first,
+            std::span<const GgmlType> types, TensorRef& first,
             TensorRef& second) {
     const bool has_combined = reader.FindTensor(combined) != nullptr;
     const bool has_first = reader.FindTensor(first_name) != nullptr;
@@ -214,8 +224,8 @@ struct Binder {
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32};
+    // The upload re-encodes Q5_K and Q6_K (UD-Q4_K_XL's MTP block) to Q8_0.
+    const std::span<const GgmlType> dense = route::kDenseMatrixFormats;
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     const std::string combined_name = prefix + "_down_inject.weight";
     const bool combined =
@@ -228,9 +238,8 @@ struct Binder {
              "_inject.weight; the file has both HC mixer layouts");
         return m;
       }
-      const TensorRef whole =
-          Get(combined_name, hc_dim, c.hc_low_rank + c.hc_count, 1,
-              {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+      const TensorRef whole = Get(
+          combined_name, hc_dim, c.hc_low_rank + c.hc_count, 1, kInjectFormats);
       if (!whole.empty()) {
         m.down = RowSlice(whole, 0, c.hc_low_rank);
         m.inject = RowSlice(whole, c.hc_low_rank, c.hc_count);
@@ -246,7 +255,7 @@ struct Binder {
       m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, dense);
       if (with_inject) {
         m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+                       kInjectFormats);
       }
     }
     m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, dense);
@@ -260,8 +269,8 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32};
+    // The upload re-encodes Q5_K and Q6_K (UD-Q4_K_XL's MTP block) to Q8_0.
+    const std::span<const GgmlType> dense = route::kDenseMatrixFormats;
     const std::span<const GgmlType> experts = route::kRoutedExpertFormats;
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
@@ -276,8 +285,7 @@ struct Binder {
       // Qwen4's combined tensor holds the beta rows first, then alpha.
       Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight",
            c.ssm_num_v_heads, p + "ssm_alpha.weight", c.ssm_num_v_heads, hidden,
-           {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0}, l.ssm_beta,
-           l.ssm_alpha);
+           kSsmGateFormats, l.ssm_beta, l.ssm_alpha);
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});

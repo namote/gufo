@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/models/qwen4exp/host_reencode.hpp"
+
 namespace qfn = gufo::models::qwen4exp;
 namespace route = qfn::route;
 using route::DenseF16Tile;
@@ -498,6 +500,30 @@ void CheckUploadEncoding() {
     Require(
         enc(UploadRole::kRoutedExperts, type) != UploadEncoding::kUnsupported,
         "accepted routed formats upload");
+  // Dense and HC mixer matrices: the dense kernels' formats as stored; the
+  // Q5_K (and Q6_K) matrices of UD-Q4_K_XL's MTP block re-encoded to Q8_0;
+  // every format the binder accepts has an upload; no other K-quant.
+  for (const auto type :
+       {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32})
+    Require(enc(UploadRole::kDenseMatrix, type) == UploadEncoding::kAsStored,
+            "dense formats the kernels read are not touched");
+  Require(
+      enc(UploadRole::kDenseMatrix, GgmlType::kQ5_K) == UploadEncoding::kQ8_0 &&
+          enc(UploadRole::kDenseMatrix, GgmlType::kQ6_K) ==
+              UploadEncoding::kQ8_0,
+      "Q5_K / Q6_K dense matrices -> Q8_0");
+  Require(enc(UploadRole::kDenseMatrix, GgmlType::kQ4_K) ==
+                  UploadEncoding::kUnsupported &&
+              enc(UploadRole::kDenseMatrix, GgmlType::kIQ4_NL) ==
+                  UploadEncoding::kUnsupported,
+          "undecodable dense formats are refused");
+  for (const auto type : route::kDenseMatrixFormats) {
+    const auto e = enc(UploadRole::kDenseMatrix, type);
+    Require(e == UploadEncoding::kAsStored || e == UploadEncoding::kQ8_0,
+            "accepted dense formats upload as stored or as Q8_0");
+    Require(e != UploadEncoding::kQ8_0 || qfn::CanEncodeQ8_0(type),
+            "every dense re-encoding has a host encoder");
+  }
   // The Q8_0 copy of a native Q6_K head only exists for a draft head.
   Require(route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, true) &&
               !route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, false) &&

@@ -19,7 +19,7 @@ Everything here is in `gufo::models::qwen4exp`; the GPU code is in its
 | `engine.*` | The Gufo-facing API: one resident model, sessions, shared projection batches |
 | `continuation_*` | Continuation-cache adapter: state inventory, capacity checks and hooks |
 | `mtp_*.hpp`, `draft_vocab.hpp`, `continuation_hooks.hpp` | MTP draft policy, cost tables (selected per profile in `profiles.hpp`), sampling and the draft vocabulary; host callbacks of adapter-owned sessions |
-| `host_reencode.*` | Host re-encoding of IQ4_NL and Q6_K to Q8_0 on upload |
+| `host_reencode.*` | Host re-encoding of IQ4_NL, Q6_K and Q5_K to Q8_0 on upload |
 | `reference.*`, `cpu_ops.*` | Scalar F32 reference model (`gufo_qwen4exp_reference`, built only by validation targets) |
 | [`kernels/rocm/`](kernels/rocm/) | HIP device code. `kernels.hpp` declares the model kernel launchers, `exl3_moe.hpp` the EXL3 routed expert launchers and `exl3_prefill_combine.hpp` the EXL3 prefill MoE combine. The `*.hip.cpp` files hold one stage each: `embed_norm`, `hc`, `activation`, `small_gemm`, `w8a8`, `routed_f16`, `dense_gemm`, `recurrent` (GDN, SSM convolution, PLE), `attention_prep`, `kvarn_quantize`, `attention_select` (indexer), `attention` (decode and WMMA prefill), `moe_glue` and `mtp`. They share the private `kernels_internal.hpp`. `exl3_moe.hip.cpp` holds the EXL3 routed expert GEMMs, and `w8a8_wave64.hip.cpp` the wave64 W8A8 GEMM |
 | `kernels/rocm/mmq/` | Quantized GEMM kernels adapted from llama.cpp in the `qfn_mmq` namespace; see its [VENDOR.md](kernels/rocm/mmq/VENDOR.md) |

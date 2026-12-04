@@ -14,14 +14,19 @@
 // int8, so the Q8_0 block keeps d and stores the code book values. Dequantizing
 // the Q8_0 block gives bit-identical floats.
 //
-// Q6_K -> Q8_0 rounds once more. For each 32-element block with amax = max
-// |x| of the exactly dequantized Q6_K values, d = F16(amax / 127) and
+// Q6_K and Q5_K -> Q8_0 round once more. For each 32-element block with
+// amax = max |x| of the exactly dequantized Q6_K or Q5_K values (a Q5_K
+// value d * sc * q - dmin * m is affine in its 5-bit code, which no int8
+// code book holds exactly), d = F16(amax / 127) and
 // q = round(x / d) (d is stepped up one F16 ulp at a time in the subnormal
 // range until no code exceeds 127). Then |x - d * q| <= d / 2 for every
 // element; for a normal d (amax >= 127 * 2^-14) that is <= amax / 254 *
 // (1 + 2^-11), at most 0.40 % of the block's largest weight, and the error is
 // zero for a block whose elements are all zero. (Q6_K itself carries about
-// 6 bits per element, so the added error is comparable with its own.)
+// 6 bits per element and Q5_K about 5, so the added error is at most
+// comparable with their own.) Q5_K is the format of the dense and HC
+// tensors of the MTP block (blk.40) in Unsloth's Qwen4 UD-Q4_K_XL file,
+// which upstream also re-encodes to Q8_0 at upload.
 
 #include <cstddef>
 #include <cstdint>
@@ -46,16 +51,17 @@ inline constexpr std::size_t kQ8_0BlockBytes = 34;
 [[nodiscard]] std::size_t UploadedRowBytes(core::GgmlType type,
                                            std::size_t cols) noexcept;
 
-/// Whether EncodeRowsQ8_0 reads `type` (IQ4_NL, Q6_K).
+/// Whether EncodeRowsQ8_0 reads `type` (IQ4_NL, Q6_K, Q5_K).
 [[nodiscard]] constexpr bool CanEncodeQ8_0(core::GgmlType type) noexcept {
-  return type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ6_K;
+  return type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ6_K ||
+         type == core::GgmlType::kQ5_K;
 }
 
 /// Round-to-nearest-even float -> IEEE half bits (exposed for tests).
 [[nodiscard]] std::uint16_t FloatToFp16Bits(float value) noexcept;
 
 /// Encodes `rows` consecutive rows of `cols` elements (cols a multiple of 256
-/// for Q6_K, 32 for IQ4_NL), each `src_row_bytes` apart, into
+/// for Q6_K and Q5_K, 32 for IQ4_NL), each `src_row_bytes` apart, into
 /// Q8_0Bytes(rows, cols) bytes at `dst`. Rows are independent.
 void EncodeRowsQ8_0(core::GgmlType type, const std::uint8_t* src,
                     std::size_t src_row_bytes, std::size_t rows,

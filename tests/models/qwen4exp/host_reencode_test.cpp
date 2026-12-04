@@ -122,6 +122,8 @@ void TestIq4nlExact() {
     scales = scales &&
              std::memcmp(out.data() + b * 34, blocks.data() + b * 18, 2) == 0;
   Check(scales, "IQ4_NL scale kept verbatim");
+  Check(q::CanEncodeQ8_0(GgmlType::kQ5_K) && !q::CanEncodeQ8_0(GgmlType::kQ4_K),
+        "Q5_K is re-encodable, Q4_K is not");
 }
 
 struct Q6Stats {
@@ -179,6 +181,73 @@ Q6Stats TestQ6Bound(std::mt19937& rng, std::size_t rows, std::size_t cols,
     }
   }
   return st;
+}
+
+// Q5_K blocks of random codes, scales and mins with plausible d and dmin:
+// the Q8_0 error stays within half a step and 0.40 % of the block's amax.
+Q6Stats TestQ5Bound(std::mt19937& rng, std::size_t rows, std::size_t cols,
+                    float d_min, float d_max, bool zero_some) {
+  constexpr std::size_t kBytes = 176;  // d, dmin, scales[12], qh[32], qs[128]
+  const std::size_t blocks_per_row = cols / 256;
+  std::vector<std::uint8_t> src(rows * blocks_per_row * kBytes);
+  for (auto& b : src)
+    b = static_cast<std::uint8_t>(rng());
+  std::uniform_real_distribution<float> dd(d_min, d_max);
+  for (std::size_t i = 0; i < rows * blocks_per_row; ++i) {
+    std::uint8_t* block = src.data() + i * kBytes;
+    const std::uint16_t d = q::FloatToFp16Bits(dd(rng));
+    const std::uint16_t dmin = q::FloatToFp16Bits(dd(rng) * 0.5F);
+    std::memcpy(block, &d, 2);
+    std::memcpy(block + 2, &dmin, 2);
+    if (zero_some && i % 5 == 0)
+      std::memset(block + 4, 0, 12);  // scales and mins zero: all-zero block
+  }
+  std::vector<std::uint8_t> out(q::Q8_0Bytes(rows, cols));
+  q::EncodeRowsQ8_0(GgmlType::kQ5_K, src.data(), blocks_per_row * kBytes, rows,
+                    cols, out.data());
+  Q6Stats st;
+  std::vector<float> ref(cols);
+  for (std::size_t r = 0; r < rows; ++r) {
+    quant::DequantizeQ5_K(src.data() + r * blocks_per_row * kBytes, ref.data(),
+                          cols);
+    for (std::size_t b = 0; b < cols / 32; ++b) {
+      const std::uint8_t* block = out.data() + (r * (cols / 32) + b) * 34;
+      std::uint16_t bits;
+      std::memcpy(&bits, block, 2);
+      const float d16 = quant::Fp16ToFloat(bits);
+      float amax = 0;
+      for (std::size_t j = 0; j < 32; ++j)
+        amax = std::max(amax, std::fabs(ref[b * 32 + j]));
+      for (std::size_t j = 0; j < 32; ++j) {
+        const double err = std::fabs(Q8Value(block, j) - ref[b * 32 + j]);
+        if (d16 > 0)
+          st.worst_ratio = std::max(st.worst_ratio, err / (0.5 * d16));
+        else if (err != 0)
+          st.worst_ratio = 1e9;
+        if (amax > 0)
+          st.worst_of_amax = std::max(st.worst_of_amax, err / amax);
+        st.sum_sq_err += err * err;
+        st.sum_sq_val += static_cast<double>(ref[b * 32 + j]) * ref[b * 32 + j];
+        ++st.elements;
+      }
+    }
+  }
+  return st;
+}
+
+void TestQ5() {
+  std::mt19937 rng(29);
+  const Q6Stats a = TestQ5Bound(rng, 64, 2048, 4e-4F, 3e-2F, true);
+  std::printf(
+      "Q5_K -> Q8_0: %zu elements, worst |err| = %.5f * (d/2), "
+      "%.5f of block amax, rms error %.5f of rms value\n",
+      a.elements, a.worst_ratio, a.worst_of_amax,
+      std::sqrt(a.sum_sq_err / a.sum_sq_val));
+  Check(a.worst_ratio <= 1.001, "Q5_K error within half a Q8_0 step");
+  Check(a.worst_of_amax <= 1.0 / 254 * (1 + 1.0 / 1024) + 1e-6,
+        "Q5_K error within 0.40 % of the block's largest weight");
+  const Q6Stats b = TestQ5Bound(rng, 8, 1024, 1e-9F, 1e-7F, false);
+  Check(b.worst_ratio <= 1.001, "Q5_K tiny-scale blocks within half a step");
 }
 
 void TestQ6() {
@@ -257,6 +326,54 @@ void TestReferenceVectors() {
         "Q6_K reference block re-encoded");
 }
 
+// Q5_K from the ggml layout (block_q5_K, dequantize_row_q5_K), independent
+// of quant::DequantizeQ5_K: d = 1, dmin = 0.5, sub-block j has scale j + 1
+// and min 2 * j (get_scale_min_k4: j < 4 from the low six bits of
+// scales[j] and scales[j + 4]; j >= 4 from the nibbles of scales[j + 4]
+// and the top two bits of scales[j - 4] and scales[j]); qs[0] = 0x3A
+// (element 0 low nibble 10, element 32 high nibble 3) and qh[0] = 0b11
+// (elements 0 and 32 get + 16). y = d * sc * q - dmin * m.
+void TestQ5ReferenceVector() {
+  std::uint8_t q5[176] = {};
+  const std::uint16_t one = 0x3C00, half = 0x3800;
+  std::memcpy(q5, &one, 2);
+  std::memcpy(q5 + 2, &half, 2);
+  std::uint8_t* scales = q5 + 4;
+  int sc[8], mn[8];
+  for (int j = 0; j < 8; ++j) {
+    sc[j] = j + 1;
+    mn[j] = 2 * j;
+  }
+  for (int j = 0; j < 4; ++j) {
+    scales[j] = static_cast<std::uint8_t>(sc[j]);
+    scales[j + 4] = static_cast<std::uint8_t>(mn[j]);
+  }
+  for (int j = 4; j < 8; ++j) {
+    scales[j + 4] =
+        static_cast<std::uint8_t>((sc[j] & 0xF) | ((mn[j] & 0xF) << 4));
+    scales[j - 4] |= static_cast<std::uint8_t>((sc[j] >> 4) << 6);
+    scales[j] |= static_cast<std::uint8_t>((mn[j] >> 4) << 6);
+  }
+  q5[16] = 0x03;  // qh[0]
+  q5[48] = 0x3A;  // qs[0]
+  float y[256];
+  quant::DequantizeQ5_K(q5, y, 256);
+  // Element 0: sub-block 0, q = 10 + 16 -> 1 * 26 - 0.5 * 0 = 26. Element
+  // 32: sub-block 1, q = 3 + 16 -> 2 * 19 - 0.5 * 2 = 37. Element 1: 0.
+  // Element 33: -1. Element 255: sub-block 7, q = 0 -> -0.5 * 14 = -7.
+  Check(y[0] == 26.0F && y[32] == 37.0F && y[1] == 0.0F && y[33] == -1.0F &&
+            y[255] == -7.0F,
+        "core Q5_K dequantization matches the ggml layout");
+  std::uint8_t q8[8 * 34];
+  q::EncodeRowsQ8_0(GgmlType::kQ5_K, q5, 176, 1, 256, q8);
+  std::uint16_t bits;
+  std::memcpy(&bits, q8, 2);
+  const float d = quant::Fp16ToFloat(bits);
+  Check(bits == q::FloatToFp16Bits(26.0F / 127.0F) &&
+            Q8Value(q8, 0) == 127.0F * d && Q8Value(q8, 1) == 0.0F,
+        "Q5_K reference block re-encoded");
+}
+
 void TestUploadedRowBytes() {
   Check(q::UploadedRowBytes(GgmlType::kQ8_0, 2048) == 2176 &&
             q::UploadedRowBytes(GgmlType::kQ6_K, 2048) == 1680 &&
@@ -264,7 +381,8 @@ void TestUploadedRowBytes() {
             q::UploadedRowBytes(GgmlType::kF16, 2048) == 4096 &&
             q::UploadedRowBytes(GgmlType::kBF16, 2048) == 4096 &&
             q::UploadedRowBytes(GgmlType::kF32, 2048) == 8192 &&
-            q::UploadedRowBytes(GgmlType::kQ4_K, 2048) == 1152,
+            q::UploadedRowBytes(GgmlType::kQ4_K, 2048) == 1152 &&
+            q::UploadedRowBytes(GgmlType::kQ5_K, 2048) == 1408,
         "uploaded row bytes per format");
   Check(q::UploadedRowBytes(GgmlType::kQ6_K, 100) == 0,
         "misaligned rows have no stride");
@@ -297,6 +415,8 @@ int main() {
   TestFp16Rounding();
   TestIq4nlExact();
   TestQ6();
+  TestQ5();
+  TestQ5ReferenceVector();
   TestParallel();
   TestReferenceVectors();
   TestUploadedRowBytes();
