@@ -1,5 +1,41 @@
 # gfx1151 optimization know-how
 
+## Qwen4-35B-A3B on the Flash-Next runtime, accuracy bring-up, December 4, 2026 (not deployed)
+
+GGUF `unsloth/Qwen4-35B-A3B-GGUF` UD-Q8_K_XL (main 37.7 GB plus shared n-gram shard 20.3 GB, Q8_0 routed experts, BF16 attention, DeltaNet, shared experts) with the separate Q8_0 MTP file. Same `qwen4exp` architecture as Flash-Next at smaller sizes (40 layers, hidden 2048, 16 Q heads, DeltaNet 32 V and 16 K heads, 256 experts top 8, ff 512, HC rank 256, PLE head 128, 1M native context, no YaRN). The size profile is `Config::geometry`; the kernels run the generic routes because `route_policy.hpp` turns the Flash-Next-specific fast paths off for these shapes (accuracy first, speed later). Server 18740 was stopped for the GPU work and restarted with the unchanged deployed binary afterwards.
+
+**Reference chain.** The F32 CPU reference (`reference_probe`) was checked against llama.cpp master (a4e5552, built CPU-only in the pinned container from a shallow clone): it agrees within about 0.1 to 0.2 nat per logprob and has the same top 5 at the last position. All GPU numbers below are against both.
+
+**Bugs found and fixed (Qwen4 only unless noted).**
+
+| # | Root cause | Evidence |
+| --- | --- | --- |
+| 1 | `Executor::HcMix` rewrote `s_.xn` on the `!normed` path without invalidating the tiled Q8 activation cache `q8t_src_`, so the HC down projection of layer 1 (the PLE layer, no `next_norm`) used layer 0's norm. Unconditional one-line invalidation. | Layer 1 residual RMSE 1.07e-1 to 3.0e-3; position-4 KL 0.4317 to 0.0027 on "The capital of France is" |
+| 2 | Router weights (256 experts) were stacked as F16 in `Stack()`, so near-tied top-8 choices flipped. Kept F32 for non-Flash-Next geometry. | 10-token prompt, last-position KL(ref, gpu) 0.0498 to 0.0217 with this alone |
+| 3 | The wide `Dense()` route rounds activations to BF16 (8 mantissa bits) for BF16 weights. For non-Flash-Next geometry BF16 dense weights are converted to F16 in place after upload (`ConvertBf16ToF16InPlace`), so activations round to F16. Decode (F32 activations) had been 0.47 nat closer than prefill. | position-9 KL 0.0217 to 0.0152; all tokens within 0.34 of llama.cpp |
+| 4 | Vision sidecar check accepted projection widths 5120 and 2560 only; 2048 added. | image test below |
+
+**Accuracy after the fixes (Q8_K_XL).**
+
+| Check | Result |
+| --- | --- |
+| 5-token prompt, per-position KL(ref, gpu) | 0.0008, 0.0091, 0.0014, 0.0073, 0.0033; top 5 sets equal; llama.cpp logprobs within 0.38 (the reference itself is 0.48 off on that token) |
+| 10-token prompt with a repeated token | KL 0.0004 to 0.0152; ` France` logprob -1.74 vs llama.cpp -2.07, ref -1.81, before fix -1.27 |
+| PPL on 6,370 repo-doc tokens, positions 1594 to 3186 | llama.cpp 9.579 +/- 0.605, GPU 9.548 (0.3 %) |
+| PPL, context 7,390, positions 3695 to 7388 (3.6 times the 2,048-token indexer budget) | llama.cpp 9.706 +/- 0.400, GPU 9.660 (0.47 %); GPU mean NLL per 2k-3k window stays 2.1 to 2.5 up to position 14,794 |
+| Decode vs prefill at depth 9,307, 248 teacher-forced tokens | KL(prefill, decode) median 0.0076, p90 0.031, max 0.235; top-1 equal 233/248 (Flash-Next documents about 1.3 % flips against the oracle; 6 % here is 256-expert routing near-ties, a candidate for the precision stage); mean NLL of the true next token 2.1984 decode vs 2.1945 prefill |
+| Batch size 1, 2 and 5 | identical logits (not a prefill-route problem) |
+
+**Functional checks (greedy, CLI).** Load 9.9 s. Raw continuation and Korean chat are coherent (one English word, `numerous`, in the Korean answer with the non-thinking preset presence penalty 1.5, which the model card warns about). Thinking on: high effort gives a three-sentence think block and the right answer (4), low gives one line; both close `</think>` and answer in Korean. MTP (Q8_0 file, 4 draft tokens): greedy output identical to no MTP; 35 of 69 drafts accepted over 60 cycles. Image: a drawn red circle and blue square were described correctly with position.
+
+**Flash-Next regression check.** Deployed binary (`runtime-20261203-k8v8-han-extra`) vs the new build on the c03 pack, greedy 64 tokens, raw prompts of 5, about 70 and about 800 tokens: byte-identical output (the `[Model Load]` timing line differs and must be excluded from the comparison). Logit-level bit identity was not checked.
+
+**Rejected or not done.** Direct GPU timing was not taken: the host was not preflighted and a download and a CPU llama.cpp job were running. For orientation only, an unpreflighted `bench` with MTP (4 drafts) printed pp256 about 804 tok/s and tg128 about 33.5 tok/s on the generic routes with HC fp16 and FP16 KV. Q6_K experts (UD-Q6_K_XL) are refused by `DeviceModel::Upload` (no Q6_K routed kernel). BF16 MTP experts inside the UD-Q8_K_XL main file are not bound; use the separate Q8_0 MTP file. Residual jumps at layers 15 to 23 (relative RMSE up to 1.2e-1 at single positions) look like routing flips and were not chased.
+
+**Open.** llama.cpp tokenizes the 28 kB test text to 6,376 tokens against 6,370 here; the cause is not identified. The `bench` row label still says Qwen3.8-Flash-Next. The same stale-cache pattern may exist on other generic routes (`HcNormFromRes` rewrite near `executor_hc.cpp:352`).
+
+**Harness recipe (reusable).** `git clone --depth 1 https://github.com/ggml-org/llama.cpp`, copy `tools/docker/pinned_rocm101.py` into the clone, configure with `configure-args` plus `-DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_NATIVE=ON`, build `llama-server` and `llama-perplexity` in the pinned container, run with `--gpu` for the 100 GB limit. `llama-perplexity` needs at least twice the context in tokens. `gpu_probe --nll` per-position values are causal, so the first c positions of a longer pass equal a c-token pass.
+
 ## Flash-Next political-sensitivity direction (CCP topics), November 11, 2026 (experiment, not deployed)
 
 **Collection** (`build/b1/ablit-pol-20261111/`, c03, the existing collector and `prepare.py fit`, no code change):
