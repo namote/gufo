@@ -47,6 +47,21 @@ Reading (analysis, not measurement): prefill is 91 % of Flash-Next's rate at abo
 
 **UD-Q4_K_XL / UD-Q6_K_XL loading (CPU-only, not yet run on the GPU).** Header audit of UD-Q4_K_XL: IQ4_NL `token_embd`, Q6_K `output.weight`, Q6_K `ffn_down_exps` of layers 16 to 39, F16 `ple_conv1d` (already widened); everything else is Q4_K/Q5_K routed gate/up, Q8_0 dense, F32 and BF16 (`indexer`, `ple_key/value`), all read as stored. Its `blk.40` MTP block (Q5_K dense, Q5_K `hc_*`) is not bound; use the separate MTP file. UD-Q6_K_XL: all routed banks Q6_K, Q8_0 head. `route::UploadEncodingFor(role, format)` re-encodes the IQ4_NL embedding to Q8_0 (bit-exact, tested on all code book values and random blocks) and Q6_K routed banks and embedding to Q8_0 on the host (bounded 64 MB chunks read through the file handle with the page cache dropped after each, 16 threads), keeps a Q6_K head as stored for the imported upstream `qfn_mmq_q6_K_dense_vec_preq` (up to 8 rows per launch, every target-logit path including `DenseBatch`), and refuses any other format the role's kernels cannot read. Only with an MTP head loaded does the Q6_K head also get a Q8_0 copy for the draft tables: 248,320 x 2,048 x 34/32 bytes = 540 MB. Q6_K to Q8_0 error, 131,072 synthetic elements: at most d/2 per element (0.39 % of the block's largest weight), RMS 0.45 % of the RMS value.
 
+**Matched against upstream, UD-Q4_K_XL, December 4, 2026, 23:48 (evidence `build/q4perf/w2-20261204T234802/`).** Same GGUF (unsloth UD-Q4_K_XL, both shards SHA-256 verified), same pinned container, host preflight before every process, upstream and ours alternated. Upstream is `816c2f8a` built from an export in `models/eval/gufo-upstream` (its own Qwen4 engine, FP16 KV and HC fixed); ours is `b8ea4061` (generic routes, FP16 KV, HC fp16). Upstream's run reproduces its published table (pp 3306 / tg 58.4).
+
+| tok/s | upstream | ours | ours / upstream |
+| --- | ---: | ---: | ---: |
+| pp2048 | 3426.35 | 2124.13 | 0.62 |
+| tg128 | 58.87 | 54.23 | 0.92 |
+| pp2048 @ d8192 | 3357.91 | 1972.44 | 0.59 |
+| tg128 @ d8192 | 56.40 | 52.48 | 0.93 |
+| pp2048 @ d32768 | 3182.08 | 1921.74 | 0.60 |
+| tg128 @ d32768 | 56.12 | 52.32 | 0.93 |
+| MTP (Q8_0 sidecar), pp2048 | 3299.32 | 2017.13 | 0.61 |
+| MTP (Q8_0 sidecar), tg128 | 75.76 | 71.86 | 0.95 |
+
+We are slower on every matched metric: prefill by about 40 %, decode by 7 to 8 %, MTP decode by 5 %. Accuracy of ours on this file against the F32 CPU reference (which reads the Q4 weights): 5-token prompt KL 0.0024 to 0.0183, 10-token prompt 0.0002 to 0.0314, top-1 equal at every position, top-5 sets differ at 4 of 10 positions. Batch width 1 (decode routes) against 2, 5 and 16 (prefill routes) changes logits by up to 1.76 with KL up to 0.031 and the same top-1; widths 2 and 5 are identical. MTP greedy output equals the no-MTP output byte for byte. Korean chat with thinking off is correct and fluent.
+
 **Harness recipe (reusable).** `git clone --depth 1 https://github.com/ggml-org/llama.cpp`, copy `tools/docker/pinned_rocm101.py` into the clone, configure with `configure-args` plus `-DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_NATIVE=ON`, build `llama-server` and `llama-perplexity` in the pinned container, run with `--gpu` for the 100 GB limit. `llama-perplexity` needs at least twice the context in tokens. `gpu_probe --nll` per-position values are causal, so the first c positions of a longer pass equal a c-token pass.
 
 ## Flash-Next political-sensitivity direction (CCP topics), November 11, 2026 (experiment, not deployed)
