@@ -100,6 +100,39 @@ void DeviceCodeHashChangesTheIdentity() {
   assert(Identity("") != Identity(first));
 }
 
+// Qwen4 formats prompts with its own compiled template, so its persisted
+// states carry their own model kind and template id and never mix with
+// Qwen3.8 ones; the Qwen3.8 identity above is byte for byte unchanged.
+void ChatFamilyChangesTheIdentity() {
+  using gufo::tokenization::ChatTemplateFamily;
+  const std::string code(64, '1');
+  const auto qwen38 = Identity(code);
+  const auto bytes = QwenFlashNextCompatibilityIdentity(
+      std::string(64, 'a'), std::string(64, 'b'), true, 8192, 7, 2,
+      "absolute-v1", true, 19, code, "fp16", "fp32",
+      ChatTemplateFamily::kQwen4);
+  const std::string qwen4(bytes.begin(), bytes.end());
+  // The default family is Qwen3.8: the full identity, pinned byte for byte
+  // by RecurrentStateChangesTheIdentity, does not depend on spelling it.
+  const auto explicit38 = QwenFlashNextCompatibilityIdentity(
+      std::string(64, 'a'), std::string(64, 'b'), true, 8192, 7, 2,
+      "absolute-v1", true, 19, code, "fp16", "fp32",
+      ChatTemplateFamily::kQwen38);
+  assert(std::string(explicit38.begin(), explicit38.end()) == qwen38);
+  assert(qwen4 != qwen38);
+  assert(qwen4.find("model_kind=qwen4-35b-a3b\n") != std::string::npos);
+  assert(qwen4.find("chat_template=qwen4-chat-compiled-v1\n") !=
+         std::string::npos);
+  assert(qwen4.find(
+             "chat_template_reference_sha256=" +
+             std::string(
+                 gufo::tokenization::QwenChatTemplate::Qwen4TemplateSha256()) +
+             "\n") != std::string::npos);
+  assert(qwen38.find("chat_template=qwen38-reasoning-compiled-v3\n") !=
+         std::string::npos);
+  assert(qwen38.find("model_kind=qwen38-flash-next\n") != std::string::npos);
+}
+
 template<typename T>
 void Put(std::vector<std::uint8_t>& image, std::size_t offset, T value) {
   std::memcpy(image.data() + offset, &value, sizeof(value));
@@ -182,6 +215,7 @@ int main(int argc, char** argv) {
   }
   DeviceCodeHashChangesTheIdentity();
   HcModeChangesTheIdentity();
+  ChatFamilyChangesTheIdentity();
   RecurrentStateChangesTheIdentity();
   FindsElfSections();
   ExecutableHashIsStable();

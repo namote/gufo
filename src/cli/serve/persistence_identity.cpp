@@ -23,7 +23,8 @@ std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
     std::uint32_t decode_concurrency, std::string_view position_policy,
     bool native, std::uint32_t payload_version,
     std::string_view device_code_sha256, std::string_view hc_mode,
-    std::string_view recurrent_state) {
+    std::string_view recurrent_state,
+    tokenization::ChatTemplateFamily chat_family) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen3.8-Flash-Next disk cache requires an artifact fingerprint");
@@ -37,12 +38,18 @@ std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
       native ? core::kNativeIdentityScheme : core::kGgufIdentityScheme;
   std::ostringstream identity;
   identity << "schema=gufo-text-continuation-v2\n"
-           << "model_kind=qwen38-flash-next\n"
+           << "model_kind="
+           << (chat_family == tokenization::ChatTemplateFamily::kQwen4
+                   ? "qwen4-35b-a3b"
+                   : "qwen38-flash-next")
+           << '\n'
            << "artifact_id=" << scheme << ':' << artifact_fingerprint << '\n'
            << "tokenizer=embedded-in-artifact\n"
-           << "chat_template=qwen38-reasoning-compiled-v3\n"
+           << "chat_template="
+           << tokenization::QwenChatTemplate::TemplateIdOf(chat_family) << '\n'
            << "chat_template_reference_sha256="
-           << tokenization::QwenChatTemplate::OfficialTemplateSha256() << '\n'
+           << tokenization::QwenChatTemplate::ReferenceSha256Of(chat_family)
+           << '\n'
            << "state_abi=qwen38-flash-next-rocm-session-v1\n"
            << "payload_layout=qfn-rocm-session-snapshot-v" << payload_version
            << '\n'

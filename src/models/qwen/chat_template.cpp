@@ -17,6 +17,7 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/models/qwen/chat_template_qwen4.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -29,12 +30,33 @@ std::size_t RenderedPromptBoundBytes(std::uint32_t context_tokens) noexcept {
 }
 
 ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
-                                           bool add_vision_id) {
+                                           bool add_vision_id,
+                                           ChatTemplateFamily family) {
   ChatTemplateOptions options;
+  options.family = family;
   options.add_vision_id = add_vision_id;
   options.enable_thinking = reasoning.enabled.value_or(options.enable_thinking);
   options.preserve_thinking =
       reasoning.preserve_thinking.value_or(options.preserve_thinking);
+  if (family == ChatTemplateFamily::kQwen4) {
+    // Qwen4 efforts are xhigh/high/low/off: off is disabled thinking, and
+    // an unset effort is high.
+    switch (reasoning.effort.value_or(ReasoningEffort::kHigh)) {
+      case ReasoningEffort::kMinimal:
+      case ReasoningEffort::kLow:
+        options.reasoning_effort = QwenReasoningEffort::kLow;
+        break;
+      case ReasoningEffort::kMedium:
+      case ReasoningEffort::kHigh:
+        options.reasoning_effort = QwenReasoningEffort::kHigh;
+        break;
+      case ReasoningEffort::kXHigh:
+      case ReasoningEffort::kMax:
+        options.reasoning_effort = QwenReasoningEffort::kXHigh;
+        break;
+    }
+    return options;
+  }
   switch (reasoning.effort.value_or(ReasoningEffort::kXHigh)) {
     case ReasoningEffort::kMinimal:
     case ReasoningEffort::kLow:
@@ -77,6 +99,29 @@ bool IsQwen38ReasoningTemplate(std::string_view value) {
   const std::string hash = TemplateSha256(value);
   return hash == QwenChatTemplate::OfficialTemplateSha256() ||
          hash == QwenChatTemplate::UnslothArtifactTemplateSha256();
+}
+
+bool IsQwen4ReasoningTemplate(std::string_view value) {
+  const std::string hash = TemplateSha256(value);
+  return hash == QwenChatTemplate::Qwen4TemplateSha256() ||
+         hash == QwenChatTemplate::Qwen4CompatTemplateSha256() ||
+         hash == QwenChatTemplate::Qwen4UnslothTemplateSha256();
+}
+
+bool IsQwenExpArchitecture(const core::GgufReader& reader) {
+  return reader.GetMetadataString("general.architecture") == "qwen4exp";
+}
+
+// An artifact that says it is Qwen4: the architecture `qwen4exp` is shared
+// with Qwen3.8-Flash-Next, whose tokenizer is "qwen35" and whose name says
+// Qwen3.8.
+bool IsQwen4Artifact(const core::GgufReader& reader) {
+  if (!IsQwenExpArchitecture(reader))
+    return false;
+  if (reader.GetMetadataString("tokenizer.ggml.pre") == "qwen4")
+    return true;
+  const auto name = reader.GetMetadataString("general.name");
+  return name.has_value() && name->find("Qwen4") != std::string_view::npos;
 }
 
 bool IsQwen38Artifact(const core::GgufReader& reader) {
@@ -153,6 +198,7 @@ void AppendReasoningInstruction(std::string& output,
     case QwenReasoningEffort::kMedium:
       return;
     case QwenReasoningEffort::kXHigh:
+    case QwenReasoningEffort::kHigh:
       output.append(kXHighReasoningInstruction);
       return;
   }
@@ -543,10 +589,15 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
 std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     const core::GgufReader& reader, std::string* error_msg) {
   auto template_str = reader.GetMetadataString("tokenizer.chat_template");
+  const bool qwen4_artifact = IsQwen4Artifact(reader);
   if (!template_str.has_value() || template_str->empty()) {
-    if (IsQwen38Artifact(reader)) {
+    if (qwen4_artifact || IsQwen38Artifact(reader) ||
+        IsQwenExpArchitecture(reader)) {
       if (error_msg != nullptr) {
-        *error_msg = "Qwen3.8 GGUF is missing tokenizer.chat_template metadata";
+        *error_msg = std::string(qwen4_artifact             ? "Qwen4"
+                                 : IsQwen38Artifact(reader) ? "Qwen3.8"
+                                                            : "qwen4exp") +
+                     " GGUF is missing tokenizer.chat_template metadata";
       }
       return nullptr;
     }
@@ -557,9 +608,37 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     }
     return CreateDefault();
   }
-  const Profile profile = IsQwen38ReasoningTemplate(*template_str)
-                              ? Profile::kQwen38Reasoning
-                              : Profile::kLegacyChatMl;
+  const Profile profile =
+      IsQwen4ReasoningTemplate(*template_str)    ? Profile::kQwen4Reasoning
+      : IsQwen38ReasoningTemplate(*template_str) ? Profile::kQwen38Reasoning
+                                                 : Profile::kLegacyChatMl;
+  // A pinned Qwen4 template belongs to a Qwen4 artifact and the reverse;
+  // every other pairing would format prompts with the wrong family.
+  if ((qwen4_artifact || profile == Profile::kQwen4Reasoning) &&
+      !(qwen4_artifact && profile == Profile::kQwen4Reasoning)) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          qwen4_artifact
+              ? "Qwen4 GGUF chat template SHA-256 is not a recognized pinned "
+                "version: " +
+                    TemplateSha256(*template_str)
+              : "GGUF carries the pinned Qwen4 chat template but does not "
+                "identify as Qwen4 (qwen4exp with tokenizer.ggml.pre "
+                "'qwen4' or a general.name containing 'Qwen4')";
+    }
+    return nullptr;
+  }
+  // The other qwen4exp artifact is Qwen3.8-Flash-Next. An unrecognized
+  // template there would silently get the Qwen3.8 formatter.
+  if (IsQwenExpArchitecture(reader) && profile == Profile::kLegacyChatMl) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          "qwen4exp GGUF chat template SHA-256 is not a recognized pinned "
+          "Qwen3.8 or Qwen4 version: " +
+          TemplateSha256(*template_str);
+    }
+    return nullptr;
+  }
   if (IsQwen38Artifact(reader) && profile != Profile::kQwen38Reasoning) {
     if (error_msg != nullptr) {
       *error_msg =
@@ -575,7 +654,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
 
 bool QwenChatTemplate::ValidateGgufTemplate(const core::GgufReader& reader,
                                             std::string* error_msg) {
-  if (!IsQwen38Artifact(reader)) {
+  if (!IsQwen38Artifact(reader) && !IsQwen4Artifact(reader) &&
+      !IsQwenExpArchitecture(reader)) {
     return true;
   }
   return CreateFromGguf(reader, error_msg) != nullptr;
@@ -590,8 +670,9 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
   }
   return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
       std::string(raw_template), TemplateSha256(raw_template),
-      IsQwen38ReasoningTemplate(raw_template) ? Profile::kQwen38Reasoning
-                                              : Profile::kLegacyChatMl));
+      IsQwen4ReasoningTemplate(raw_template)    ? Profile::kQwen4Reasoning
+      : IsQwen38ReasoningTemplate(raw_template) ? Profile::kQwen38Reasoning
+                                                : Profile::kLegacyChatMl));
 }
 
 std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
@@ -600,8 +681,28 @@ std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
       return "qwen-chatml-compiled-v1";
     case Profile::kQwen38Reasoning:
       return "qwen38-reasoning-compiled-v3";
+    case Profile::kQwen4Reasoning:
+      return "qwen4-chat-compiled-v1";
   }
   return "qwen-chatml-compiled-v1";
+}
+
+ChatTemplateFamily QwenChatTemplate::FamilyFromGguf(
+    const core::GgufReader& reader) {
+  const auto parsed = CreateFromGguf(reader);
+  return parsed != nullptr ? parsed->GetFamily() : ChatTemplateFamily::kQwen38;
+}
+
+std::string_view QwenChatTemplate::TemplateIdOf(
+    ChatTemplateFamily family) noexcept {
+  return family == ChatTemplateFamily::kQwen4 ? "qwen4-chat-compiled-v1"
+                                              : "qwen38-reasoning-compiled-v3";
+}
+
+std::string_view QwenChatTemplate::ReferenceSha256Of(
+    ChatTemplateFamily family) noexcept {
+  return family == ChatTemplateFamily::kQwen4 ? Qwen4TemplateSha256()
+                                              : OfficialTemplateSha256();
 }
 
 std::optional<std::string> QwenChatTemplate::Render(
@@ -624,6 +725,12 @@ std::optional<std::string> QwenChatTemplate::Render(
     image_offsets->clear();
   if (content_spans != nullptr)
     content_spans->clear();
+  if (stable_prefix_bytes != nullptr)
+    *stable_prefix_bytes = 0;
+  if (options.family == ChatTemplateFamily::kQwen4)
+    return detail::RenderQwen4(messages, tools, options, error_msg,
+                               image_offsets, stable_prefix_bytes,
+                               content_spans, system_prefix_bytes);
   if (messages.empty()) {
     if (error_msg != nullptr) {
       *error_msg = "No messages provided";
@@ -902,7 +1009,10 @@ std::vector<TokenId> EncodeAssistantContinuation(
     const ChatTemplateOptions& options) {
   std::string generated;
   std::vector<ContentSpan> spans;
-  if (options.continue_final_reasoning) {
+  if (options.family == ChatTemplateFamily::kQwen4) {
+    generated =
+        detail::Qwen4AssistantContinuationText(message, options, &spans);
+  } else if (options.continue_final_reasoning) {
     AppendContent(generated, &spans, message.thought);
   } else {
     if (options.enable_thinking || !message.thought.empty()) {
@@ -927,6 +1037,19 @@ std::string_view GenerationPrompt(bool enable_thinking) {
       ConcatControlText<kImStart, kAnsweredSuffix>();
   return enable_thinking ? std::string_view(kThinking.data(), kThinking.size())
                          : std::string_view(kAnswered.data(), kAnswered.size());
+}
+
+std::string_view GenerationPrompt(const ChatTemplateOptions& options) {
+  if (options.family != ChatTemplateFamily::kQwen4)
+    return GenerationPrompt(options.enable_thinking);
+  static constexpr std::string_view kOpen = "assistant\n";
+  static constexpr auto kThinking =
+      ConcatControlText<kImStart, kOpen, kThinkStart>();
+  static constexpr auto kOff =
+      ConcatControlText<kImStart, kOpen, kThinkStart, kThinkEnd>();
+  return options.enable_thinking
+             ? std::string_view(kThinking.data(), kThinking.size())
+             : std::string_view(kOff.data(), kOff.size());
 }
 
 std::optional<std::vector<TokenId>> QwenChatTemplate::RenderAndTokenize(
@@ -963,7 +1086,8 @@ std::vector<TokenId> QwenChatTemplate::EncodeRendered(
     const auto from = std::max(span.offset, begin);
     const auto to = std::min(span_end, end);
     const auto content_text = rendered.substr(from, to - from);
-    if (std::none_of(tokenizer.SpecialTokens().begin(),
+    if (!span.isolated &&
+        std::none_of(tokenizer.SpecialTokens().begin(),
                      tokenizer.SpecialTokens().end(), [&](const auto& token) {
                        return content_text.find(token.first) !=
                               std::string_view::npos;

@@ -213,14 +213,26 @@ struct QwenToolCallScan {
 /// argument coercion and OpenAI shaping stay with the API surface.
 [[nodiscard]] QwenToolCallScan ScanQwenToolCall(std::string_view text);
 
+/// Which compiled prompt formatter renders a conversation. Qwen3.8 is the
+/// default and the only one that existed before Qwen4; Qwen4 follows the
+/// official encoding_qwen4.py reference (see chat_template_qwen4.cpp).
+enum class ChatTemplateFamily : std::uint8_t {
+  kQwen38,
+  kQwen4,
+};
+
+/// Qwen3.8 renders kLow/kMedium/kXHigh. Qwen4 renders kLow/kHigh/kXHigh and
+/// treats kMedium as kHigh; its "off" is `enable_thinking == false`.
 enum class QwenReasoningEffort : std::uint8_t {
   kLow,
   kMedium,
   kXHigh,
+  kHigh,
 };
 
 /// Formatting options for rendering a conversation into a text prompt.
 struct ChatTemplateOptions {
+  ChatTemplateFamily family{ChatTemplateFamily::kQwen38};
   bool add_generation_prompt{true};
   /// Leave the final assistant open; add_generation_prompt must be false.
   bool continue_final_message{false};
@@ -237,8 +249,17 @@ struct ChatTemplateOptions {
 /// tokenized as text, never as framing: a `<|im_end|>` a client sends is the
 /// character string the client wrote, not a turn end inside the prompt (#383).
 struct ContentSpan {
+  constexpr ContentSpan() = default;
+  constexpr ContentSpan(std::size_t span_offset, std::size_t span_size,
+                        bool span_isolated = false)
+      : offset(span_offset), size(span_size), isolated(span_isolated) {}
+
   std::size_t offset{0};
   std::size_t size{0};
+  /// Tokenize this span on its own even when it spells no control token. The
+  /// Qwen4 reference encodes every data segment separately, so BPE never
+  /// merges across a span edge (for example "}" and the "\n" after it).
+  bool isolated{false};
 };
 
 /// Longest Qwen3.8 vocabulary entry in bytes (Flash-Next GGUF, 248,320
@@ -253,6 +274,11 @@ inline constexpr std::size_t kMaxRenderedBytesPerToken = 128;
 /// Suffix opened for a new assistant turn, outside the stable conversation.
 [[nodiscard]] std::string_view GenerationPrompt(bool enable_thinking);
 
+/// The same for the options' formatter family. Qwen4 ends with the
+/// `<think>` control token, followed by `</think>` when thinking is off.
+[[nodiscard]] std::string_view GenerationPrompt(
+    const ChatTemplateOptions& options);
+
 /// Closes a completed assistant turn's thinking block before its answer; it
 /// starts with the newline that ends the reasoning text.
 inline constexpr std::string_view kReasoningClose = "\n</think>\n\n";
@@ -261,10 +287,14 @@ inline constexpr std::string_view kReasoningClose = "\n</think>\n\n";
 /// str.strip strips.
 [[nodiscard]] std::string_view TrimReasoning(std::string_view reasoning);
 
-/// Resolve CLI/API controls against the official Qwen3.8 template defaults.
-/// Provider-neutral minimal/high/max map to native low/xhigh/xhigh.
+/// Resolve CLI/API controls against the official template defaults of
+/// `family`. Qwen3.8 (the default): provider-neutral minimal/high/max map to
+/// native low/xhigh/xhigh, unset is xhigh. Qwen4: minimal/low map to low,
+/// medium/high to high, xhigh/max to xhigh, unset is high, and disabled
+/// thinking is its "off" level.
 [[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
-    const ReasoningOptions& reasoning, bool add_vision_id = false);
+    const ReasoningOptions& reasoning, bool add_vision_id = false,
+    ChatTemplateFamily family = ChatTemplateFamily::kQwen38);
 
 /// Replayed generated tokens for presence/frequency penalties. Excludes the
 /// generation prompt and includes the standard reasoning close only when the
@@ -279,6 +309,7 @@ public:
   enum class Profile : std::uint8_t {
     kLegacyChatMl,
     kQwen38Reasoning,
+    kQwen4Reasoning,
   };
 
   ~QwenChatTemplate() = default;
@@ -293,8 +324,9 @@ public:
   [[nodiscard]] static std::unique_ptr<QwenChatTemplate> CreateFromGguf(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 
-  /// Validates that a Qwen3.8 artifact carries a recognized, pinned chat
-  /// template. Other Qwen model revisions retain their legacy formatter.
+  /// Validates that a Qwen3.8 or Qwen4 artifact (or any `qwen4exp` one)
+  /// carries a recognized, pinned chat template. Other Qwen model revisions
+  /// retain their legacy formatter.
   [[nodiscard]] static bool ValidateGgufTemplate(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 
@@ -309,7 +341,42 @@ public:
     return template_sha256_;
   }
   [[nodiscard]] Profile GetProfile() const noexcept { return profile_; }
+  [[nodiscard]] ChatTemplateFamily GetFamily() const noexcept {
+    return profile_ == Profile::kQwen4Reasoning ? ChatTemplateFamily::kQwen4
+                                                : ChatTemplateFamily::kQwen38;
+  }
   [[nodiscard]] std::string_view GetTemplateId() const noexcept;
+
+  /// The formatter family an artifact needs: Qwen4 only when its pinned
+  /// template is recognized, otherwise the Qwen3.8/legacy formatter (an
+  /// artifact CreateFromGguf refuses never reaches a formatter).
+  [[nodiscard]] static ChatTemplateFamily FamilyFromGguf(
+      const core::GgufReader& reader);
+
+  /// Persistence identity of a family's compiled formatter and the pinned
+  /// reference template it was derived from.
+  [[nodiscard]] static std::string_view TemplateIdOf(
+      ChatTemplateFamily family) noexcept;
+  [[nodiscard]] static std::string_view ReferenceSha256Of(
+      ChatTemplateFamily family) noexcept;
+
+  /// SHA-256 of the Qwen4 `tokenizer.chat_template` as embedded in the
+  /// official GGUF (LF line endings) and as shipped in the repository's
+  /// tokenizer-compat/chat_template.jinja (CRLF).
+  [[nodiscard]] static constexpr std::string_view
+  Qwen4TemplateSha256() noexcept {
+    return "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
+  }
+  [[nodiscard]] static constexpr std::string_view
+  Qwen4CompatTemplateSha256() noexcept {
+    return "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0";
+  }
+  /// The Unsloth UD GGUF template: the same prompts, with the assistant turn
+  /// written as '<think>' + reasoning + '</think>' + content.
+  [[nodiscard]] static constexpr std::string_view
+  Qwen4UnslothTemplateSha256() noexcept {
+    return "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
+  }
 
   [[nodiscard]] static constexpr std::string_view
   OfficialTemplateSha256() noexcept {

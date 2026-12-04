@@ -196,10 +196,12 @@ std::vector<AbliterationInfo> DescribeAbliteration(
   return result;
 }
 
-tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
-                                                  std::uint32_t max_context) {
-  auto options = tokenization::ResolveQwenChatOptions(request.reasoning,
-                                                      request.add_vision_id);
+tokenization::ChatTemplateOptions QwenChatOptions(
+    const ChatRequest& request, std::uint32_t max_context,
+    tokenization::ChatTemplateFamily family =
+        tokenization::ChatTemplateFamily::kQwen38) {
+  auto options = tokenization::ResolveQwenChatOptions(
+      request.reasoning, request.add_vision_id, family);
   options.continue_final_message = request.continue_final_message;
   options.continue_final_reasoning = request.continue_final_reasoning;
   options.add_generation_prompt = !request.continue_final_message;
@@ -212,15 +214,17 @@ tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
 // The text before tokenization. An image renders as its one placeholder, not
 // the visual tokens Prepare expands it into. Template errors are request
 // errors, as in Prepare.
-std::optional<std::string> RenderQwenPrompt(const ChatRequest& request,
-                                            std::uint32_t max_context) {
+std::optional<std::string> RenderQwenPrompt(
+    const ChatRequest& request, std::uint32_t max_context,
+    tokenization::ChatTemplateFamily family =
+        tokenization::ChatTemplateFamily::kQwen38) {
   std::string error;
   auto rendered = tokenization::QwenChatTemplate::Render(
       request.messages,
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
           : std::span<const tokenization::ChatTool>{request.tools},
-      QwenChatOptions(request, max_context), &error);
+      QwenChatOptions(request, max_context, family), &error);
   if (!rendered)
     throw std::invalid_argument(error);
   return rendered;
@@ -229,8 +233,10 @@ std::optional<std::string> RenderQwenPrompt(const ChatRequest& request,
 std::optional<std::size_t> CountQwenPromptTokens(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
-  const auto options = QwenChatOptions(request, max_context);
+    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
+    tokenization::ChatTemplateFamily family =
+        tokenization::ChatTemplateFamily::kQwen38) {
+  const auto options = QwenChatOptions(request, max_context, family);
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
@@ -258,10 +264,12 @@ std::optional<std::size_t> CountQwenPromptTokens(
 TextPreparedPrompt PrepareQwenPrompt(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
+    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
+    tokenization::ChatTemplateFamily family =
+        tokenization::ChatTemplateFamily::kQwen38) {
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
-  const auto options = QwenChatOptions(request, max_context);
+  const auto options = QwenChatOptions(request, max_context, family);
   auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, request.messages,
@@ -409,14 +417,16 @@ TextScoringPrompt PrepareQwenScoring(
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
     const AbliterationProfileList& profiles,
     const std::shared_ptr<const models::qwen38_flash_next::AbliterationTable>&
-        table = nullptr) {
-  auto split = SplitScoringRequest(request);
+        table = nullptr,
+    tokenization::ChatTemplateFamily family =
+        tokenization::ChatTemplateFamily::kQwen38) {
+  auto split = SplitScoringRequest(request, family);
   tokenization::TokenizerOptions content;
   content.parse_special_tokens = false;
   auto answer = tokenizer.Encode(split.answer, content);
   LimitScoredTokens(&answer, request);
   auto prompt = PrepareQwenPrompt(split.prompt, tokenizer, encoder, max_context,
-                                  image_cache);
+                                  image_cache, family);
   if (!split.reasoning.empty()) {
     const auto reasoning = tokenizer.Encode(split.reasoning, content);
     prompt.tokens.insert(prompt.tokens.end(), reasoning.begin(),
@@ -2762,6 +2772,16 @@ public:
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
   }
+
+  /// The compiled prompt formatter of the loaded model: `qwen4exp` carries
+  /// both Qwen3.8-Flash-Next and Qwen4, and the geometry tells them apart
+  /// (the loader checked that it agrees with the GGUF's chat template).
+  [[nodiscard]] tokenization::ChatTemplateFamily ChatFamily() const {
+    return model_->config().geometry ==
+                   models::qwen38_flash_next::Geometry::kQwen4_35bA3b
+               ? tokenization::ChatTemplateFamily::kQwen4
+               : tokenization::ChatTemplateFamily::kQwen38;
+  }
   QwenFlashNextTextRunner(std::shared_ptr<QwenFlashNextModel> model,
                           std::uint32_t max_context, bool use_mtp,
                           std::uint32_t max_draft_tokens,
@@ -2822,7 +2842,8 @@ public:
               device_code,
               models::qwen38_flash_next::HcModeName(model_->hc_mode()),
               models::qwen38_flash_next::rocm::GdnStateFormatName(
-                  model_->RecurrentState())),
+                  model_->RecurrentState()),
+              ChatFamily()),
           .payload_version =
               models::qwen38_flash_next::Session::SnapshotPayloadVersion(
                   model_->RecurrentState(), model_->Kvarn()),
@@ -3092,7 +3113,7 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_));
+        QwenChatOptions(request, max_context_, ChatFamily()));
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
@@ -3102,7 +3123,7 @@ public:
     const auto table = model_->Abliteration();
     auto prepared = SelectAbliteration(
         PrepareQwenPrompt(request, model_->tokenizer(), model_->VisionEncoder(),
-                          max_context_, image_cache_),
+                          max_context_, image_cache_, ChatFamily()),
         request, TableProfiles(table), true, table);
     // An unworkable combination is a 400 here, not a failure at admission.
     ValidateCombination(prepared.context.get());
@@ -3129,9 +3150,9 @@ public:
   [[nodiscard]] TextScoringPrompt PrepareScoring(
       const ChatRequest& request) const override {
     const auto table = model_->Abliteration();
-    return PrepareQwenScoring(request, model_->tokenizer(),
-                              model_->VisionEncoder(), max_context_,
-                              image_cache_, TableProfiles(table), table);
+    return PrepareQwenScoring(
+        request, model_->tokenizer(), model_->VisionEncoder(), max_context_,
+        image_cache_, TableProfiles(table), table, ChatFamily());
   }
 
   [[nodiscard]] std::vector<sampling::TokenLogprobs> ScoreTokens(
@@ -3194,12 +3215,12 @@ public:
       const ChatRequest& request) const override {
     return CountQwenPromptTokens(request, model_->tokenizer(),
                                  model_->VisionEncoder(), max_context_,
-                                 image_cache_);
+                                 image_cache_, ChatFamily());
   }
 
   [[nodiscard]] std::optional<std::string> RenderPrompt(
       const ChatRequest& request) const override {
-    return RenderQwenPrompt(request, max_context_);
+    return RenderQwenPrompt(request, max_context_, ChatFamily());
   }
 
   void SetPromptContext(
@@ -3292,7 +3313,8 @@ public:
       const ChatRequest& request) const override {
     return (request.continue_final_message
                 ? request.continue_final_reasoning
-                : QwenChatOptions(request, max_context_).enable_thinking)
+                : QwenChatOptions(request, max_context_, ChatFamily())
+                      .enable_thinking)
                ? TextGenerationBackend::InitialOutputState::kReasoning
                : TextGenerationBackend::InitialOutputState::kContent;
   }
@@ -4147,12 +4169,29 @@ bool InferenceBackend::load(
                "--min-draft-tokens 1");
       return false;
     }
-    // The compiled Qwen3.8 chat template renders through the artifact's
-    // own tokenizer (the same vocabulary and pre-tokenizer as Qwen3.8).
+    // The compiled Qwen3.8 or Qwen4 chat template renders through the
+    // artifact's own tokenizer (the same vocabulary as Qwen3.8).
     if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
                                                               &load_error)) {
+      SetError(error, "Unsupported qwen4exp chat template: " + load_error);
+      return false;
+    }
+    // `qwen4exp` carries Qwen3.8-Flash-Next and Qwen4: the prompt formatter
+    // the chat template selects must be the one the geometry runs with.
+    // Checked before the heavy model creation; Model::Load reports a file
+    // whose metadata does not parse.
+    if (const auto geometry_config =
+            models::qwen38_flash_next::Config::FromGguf(*reader, true);
+        geometry_config &&
+        (geometry_config->geometry ==
+         models::qwen38_flash_next::Geometry::kQwen4_35bA3b) !=
+            (tokenization::QwenChatTemplate::FamilyFromGguf(*reader) ==
+             tokenization::ChatTemplateFamily::kQwen4)) {
       SetError(error,
-               "Unsupported Qwen3.8-Flash-Next chat template: " + load_error);
+               "qwen4exp chat template does not match the model geometry (" +
+                   std::string(models::qwen38_flash_next::GeometryName(
+                       geometry_config->geometry)) +
+                   "): refusing to format prompts with the wrong family");
       return false;
     }
     const int kv_bits = cli::FlashNextKvBits(resolved_kv_cache_type);

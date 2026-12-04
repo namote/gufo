@@ -10,6 +10,7 @@
 
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/control_tokens.hpp"
 
 namespace gufo::server {
 
@@ -44,7 +45,8 @@ struct ScoringSplit {
 /// continuation inside the thinking block; nothing closes it. Throws
 /// std::invalid_argument for a request that cannot be scored.
 [[nodiscard]] inline ScoringSplit SplitScoringRequest(
-    const ChatRequest& request) {
+    const ChatRequest& request, tokenization::ChatTemplateFamily family =
+                                    tokenization::ChatTemplateFamily::kQwen38) {
   if (request.messages.size() < 2)
     throw std::invalid_argument(
         "score_assistant needs a conversation followed by the assistant "
@@ -80,8 +82,13 @@ struct ScoringSplit {
     split.reasoning = last.thought;
   } else if (thinking) {
     split.reasoning = std::string(tokenization::TrimReasoning(last.thought));
-    split.reasoning += tokenization::kReasoningClose.front();
-    split.reasoning_close = tokenization::kReasoningClose.substr(1);
+    if (family == tokenization::ChatTemplateFamily::kQwen4) {
+      // Qwen4 closes its tight think block directly after the reasoning.
+      split.reasoning_close = tokenization::kThinkEnd;
+    } else {
+      split.reasoning += tokenization::kReasoningClose.front();
+      split.reasoning_close = tokenization::kReasoningClose.substr(1);
+    }
   }
   split.prompt.messages.pop_back();
   split.prompt.reasoning.enabled = thinking;

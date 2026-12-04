@@ -674,16 +674,17 @@ std::shared_ptr<models::qwen::vision::Encoder> LoadQwenVision(
 std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
     const PromptOptions& opt, const tokenization::QwenTokenizer& tokenizer,
     std::span<const tokenization::ChatMessage> messages,
-    const std::shared_ptr<models::qwen::vision::Encoder>& encoder) {
+    const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
+    tokenization::ChatTemplateFamily family) {
   if (!encoder)
     throw std::invalid_argument(
         "image input requires a matching --mmproj BF16 sidecar");
   const auto reasoning = PromptReasoningOptions(opt);
   return std::make_shared<models::qwen::vision::Prompt>(
-      models::qwen::vision::Prepare(
-          tokenizer, messages, {},
-          tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
-          encoder->identity(), kDefaultContext));
+      models::qwen::vision::Prepare(tokenizer, messages, {},
+                                    tokenization::ResolveQwenChatOptions(
+                                        reasoning, opt.add_vision_id, family),
+                                    encoder->identity(), kDefaultContext));
 }
 
 std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
@@ -1049,6 +1050,10 @@ int RunPrompt(std::span<const char* const> args) {
   const std::shared_ptr<const gufo::core::GgufReader> reader(
       std::move(reader_owner));
   ResolvePromptSampling(*reader, &opt);
+  // qwen4exp carries Qwen3.8-Flash-Next and Qwen4: the pinned chat template
+  // selects the prompt formatter.
+  const auto chat_family =
+      tokenization::QwenChatTemplate::FamilyFromGguf(*reader);
   std::optional<KvCacheType> kv_cache_type;
   if (!ResolvePromptKvCacheType(*reader, opt, &kv_cache_type) ||
       !CheckPromptHcMode(*reader, opt)) {
@@ -1085,7 +1090,8 @@ int RunPrompt(std::span<const char* const> args) {
     const auto reasoning = PromptReasoningOptions(opt);
     const auto rendered = tokenization::QwenChatTemplate::Render(
         messages, {},
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
+        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
+                                             chat_family),
         nullptr, nullptr, nullptr, &content_spans);
     if (rendered.has_value()) {
       rendered_prompt = *rendered;
@@ -1119,7 +1125,7 @@ int RunPrompt(std::span<const char* const> args) {
       if (!opt.image_paths.empty()) {
         AttachImages(opt, messages.back());
         auto vision = PrepareVision(opt, model->tokenizer(), messages,
-                                    model->VisionEncoder());
+                                    model->VisionEncoder(), chat_family);
         session->ConfigureVision(vision);
         return GenerateFlashNextResponse(opt, *model, *session, vision->tokens);
       }
@@ -1143,8 +1149,8 @@ int RunPrompt(std::span<const char* const> args) {
         auto encoder = LoadQwenVision(opt, *reader);
         if (!opt.image_paths.empty()) {
           AttachImages(opt, messages.back());
-          auto vision =
-              PrepareVision(opt, gpu_exec->GetTokenizer(), messages, encoder);
+          auto vision = PrepareVision(opt, gpu_exec->GetTokenizer(), messages,
+                                      encoder, chat_family);
           prompt_tokens = vision->tokens;
           gpu_exec->ConfigureVision(std::move(vision), std::move(encoder));
         }
@@ -1281,6 +1287,10 @@ int RunChat(std::span<const char* const> args) {
   const std::shared_ptr<const gufo::core::GgufReader> reader(
       std::move(reader_owner));
   ResolvePromptSampling(*reader, &opt);
+  // qwen4exp carries Qwen3.8-Flash-Next and Qwen4: the pinned chat template
+  // selects the prompt formatter.
+  const auto chat_family =
+      tokenization::QwenChatTemplate::FamilyFromGguf(*reader);
   std::optional<KvCacheType> kv_cache_type;
   if (!ResolvePromptKvCacheType(*reader, opt, &kv_cache_type) ||
       !CheckPromptHcMode(*reader, opt)) {
@@ -1407,7 +1417,8 @@ int RunChat(std::span<const char* const> args) {
     std::vector<tokenization::ContentSpan> content_spans;
     const auto rendered_prompt = tokenization::QwenChatTemplate::Render(
         history, {},
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
+        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
+                                             chat_family),
         nullptr, nullptr, nullptr, &content_spans);
     if (!rendered_prompt.has_value()) {
       std::cerr << "Error formatting chat template.\n";
@@ -1427,7 +1438,8 @@ int RunChat(std::span<const char* const> args) {
         AttachImages(opt, history.back());
       first_turn = false;
       if (!opt.image_paths.empty()) {
-        auto vision = PrepareVision(opt, *tokenizer, history, vision_encoder);
+        auto vision = PrepareVision(opt, *tokenizer, history, vision_encoder,
+                                    chat_family);
         prompt_tokens = vision->tokens;
         if (flash_session)
           flash_session->ConfigureVision(vision);
@@ -1463,7 +1475,8 @@ int RunChat(std::span<const char* const> args) {
 
     std::cout << '\n';
     tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
-    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id)
+    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
+                                             chat_family)
             .enable_thinking) {
       constexpr std::string_view end = "</think>";
       const auto boundary = assistant_reply.find(end);
