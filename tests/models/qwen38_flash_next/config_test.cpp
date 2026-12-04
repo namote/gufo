@@ -5,9 +5,12 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <variant>
+
+#include "src/models/qwen/gguf_vocab.hpp"
 
 namespace qfn = gufo::models::qwen38_flash_next;
 
@@ -360,6 +363,27 @@ void CheckSizeProfiles() {
   Require(!draft->MtpMatches(*flash), "Qwen4 MTP matched a Flash-Next trunk");
 }
 
+void CheckGenerationVocabulary() {
+  using namespace gufo::core;
+  using gufo::models::qwen::GgufGenerationVocabSize;
+  const auto check = [](auto types, std::optional<std::uint32_t> expected) {
+    auto reader = GgufReader::FromMetadata(
+        {{"tokenizer.ggml.token_type", {GgufValueType::kArray, types}}});
+    std::string error;
+    Require(GgufGenerationVocabSize(*reader, 5, &error) == expected,
+            "incorrect GGUF generation vocabulary");
+    Require(error.empty() == expected.has_value(), "missing vocabulary error");
+  };
+  check(std::vector<std::int64_t>{1, 5, 3, 5, 5}, 3);
+  check(std::vector<std::uint64_t>{1, 5, 5, 5, 6}, 5);
+  check(std::vector<std::uint64_t>{1, 3, 6, 5, 5}, 3);
+  check(std::vector<std::int64_t>{1, 5}, 5);
+  check(std::vector<std::int64_t>(5, 5), std::nullopt);
+  auto no_types = GgufReader::FromMetadata({});
+  Require(GgufGenerationVocabSize(*no_types, 5, nullptr) == 5,
+          "missing optional type table changed generation vocabulary");
+}
+
 void CheckScaledContext() {
   qfn::Config c;
   c.context_length = 262144;
@@ -385,6 +409,7 @@ int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
   CheckSizeProfiles();
+  CheckGenerationVocabulary();
   CheckScaledContext();
   std::cout << "Flash-Next metadata checks passed.\n";
 }

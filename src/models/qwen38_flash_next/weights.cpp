@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/qwen/gguf_vocab.hpp"
 
 namespace gufo::models::qwen38_flash_next {
 namespace {
@@ -391,6 +392,11 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
       return std::nullopt;
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
+    const auto generation =
+        qwen::GgufGenerationVocabSize(reader, w.config.vocab_size, error_msg);
+    if (!generation)
+      return std::nullopt;
+    w.config.generation_vocab_size = *generation;
   }
   w.token_embd =
       b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, dense);
@@ -444,6 +450,7 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
   MtpWeights m;
   m.config = *config;
   m.config.vocab_size = trunk.vocab_size;
+  m.config.generation_vocab_size = trunk.generation_vocab_size;
   // The draft block is a full-attention layer at index num_layers.
   m.block = b.Layer(m.config, m.config.num_layers, false, false, true);
   if (!b.ok) {

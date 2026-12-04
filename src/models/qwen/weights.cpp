@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/core/quant/rotation.hpp"
+#include "src/models/qwen/gguf_vocab.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace gufo::models {
@@ -471,6 +472,12 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
 
   QwenModelWeights weights;
   weights.config = *config_opt;
+  const auto generation = qwen::GgufGenerationVocabSize(
+      reader, weights.config.vocab_size, error_msg);
+  if (!generation)
+    return std::nullopt;
+  if (*generation < weights.config.vocab_size)
+    weights.config.generation_vocab_size = *generation;
 
   weights.token_embd = ExtractTensorRef(reader, "token_embd.weight");
   weights.output_norm = ExtractTensorRef(reader, "output_norm.weight");
