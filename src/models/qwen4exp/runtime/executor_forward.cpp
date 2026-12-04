@@ -667,7 +667,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
-      defer_residual_ = WmmaExperts(l, rows);
+      // Deferring the combine's residual store pays only when nothing reads
+      // the residual before the MoE combine: a mixer whose inject projection
+      // is not F32 normalizes the residual again (HcMix).
+      defer_residual_ =
+          WmmaExperts(l, rows) &&
+          (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
       const bool no_f32 = prefill_phase && defer_residual_ &&

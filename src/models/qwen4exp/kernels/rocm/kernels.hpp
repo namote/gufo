@@ -683,10 +683,11 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
                     std::size_t batch, std::size_t m, std::size_t k,
                     hipStream_t stream);
 
-/// Q8_0 HC down projection [320,10240], SiLU(x / 4), then F16 output.
+/// Q8_0 HC down projection [rank, hc_dim], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
-/// `rows` x `cols` describe the weights; the tiles are fixed, so any shape
-/// but 320 x 10240 launches nothing and returns false.
+/// `rows` x `cols` describe the weights: 320 x 10240 (Flash-Next) or
+/// 256 x 8192 (Qwen4-35B-A3B, route::HcDownF16Tiles); any other shape
+/// launches nothing and returns false.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
                    std::uint32_t rows = 320, std::uint32_t cols = 10240);

@@ -50,7 +50,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // boundary rows remain available for the rolling history update.
     if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
         n_tokens <= scratch_rows_ && DenseF16Route(l.ssm_in, n_tokens) &&
-        route::SsmFusedConv(l.ssm_in.rows, l.ssm_in.cols, channels)) {
+        route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels) !=
+            route::SsmConv::kNone) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       // The Z rows feed only the output norm: the side stream computes them
       // beside the convolution boundary and the alpha/beta GEMM. The fused
@@ -59,11 +60,18 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       // them). Historical, before the fused kernel, when the recurrence
       // also overlapped: pp512 1,287 -> 1,330 tok/s, pp2048 and pp4096
       // within 1 % (shared-expert overlap on ROCm 10.1).
-      convolved = DenseF16SsmGemm(
-          l.ssm_in.data, static_cast<const __half*>(s_.x_half),
-          l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
-          l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel, stream_,
-          checkpoint.tokens, side_stream_, side_start_);
+      // DenseF16SsmGemm (10240 channels) or qwen4::DenseF16SsmGemm8192:
+      // the same arguments.
+      const auto ssm_gemm =
+          route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels) ==
+                  route::SsmConv::kQwen4
+              ? qwen4::DenseF16SsmGemm8192
+              : DenseF16SsmGemm;
+      convolved = ssm_gemm(l.ssm_in.data, static_cast<const __half*>(s_.x_half),
+                           l.ssm_conv1d.f32(), s.conv_state, s_.qkvz,
+                           s_.conv_scratch, n_tokens, l.ssm_in.rows,
+                           l.ssm_in.cols, channels, c.ssm_conv_kernel, stream_,
+                           checkpoint.tokens, side_stream_, side_start_);
       if (convolved) {
         if (!Check(hipEventRecord(side_done_, side_stream_), "side stream join",
                    error_msg)) {
@@ -119,8 +127,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const bool tiled = MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= scratch_rows_;
-  const bool half_output =
-      tiled && route::SsmOutHalf(l.ssm_out.rows, l.ssm_out.cols);
+  const auto out_f16 = route::SsmOutF16Kernel(l.ssm_out.rows, l.ssm_out.cols);
+  const bool half_output = tiled && out_f16 != route::SsmOutF16::kNone;
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
@@ -209,8 +217,16 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return true;
   }
   if (half_output) {
-    if (!DenseF16Gemm(l.ssm_out.data, out_half, out, n_tokens, l.ssm_out.rows,
-                      l.ssm_out.cols, stream_, half_stride)) {
+    // Padded rows of Qwen4's [2048, 4096] take its four-row-tile kernel;
+    // every other case DenseF16Gemm.
+    const bool four_tiles =
+        out_f16 == route::SsmOutF16::kRowGroup4 && half_stride != 0;
+    if (!(four_tiles ? qwen4::SsmOutF16Gemm(
+                           l.ssm_out.data, out_half, out, n_tokens,
+                           l.ssm_out.rows, l.ssm_out.cols, stream_, half_stride)
+                     : DenseF16Gemm(l.ssm_out.data, out_half, out, n_tokens,
+                                    l.ssm_out.rows, l.ssm_out.cols, stream_,
+                                    half_stride))) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
     }

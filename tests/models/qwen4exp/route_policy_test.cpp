@@ -1,6 +1,7 @@
 // Route decisions of the shape-specialized kernels (route_policy.hpp): every
 // decision equals the condition the code applied before the header existed
-// for Flash-Next, and the Qwen4-35B-A3B profile takes the generic routes.
+// for Flash-Next, and the Qwen4-35B-A3B profile takes the generic routes or
+// the imported Qwen4 kernels (kernels/rocm/qwen4/).
 
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -127,11 +128,22 @@ void CheckLegacyEquivalence() {
         Require(route::FusedHcMixer(hc, h, r) == legacy, "fused mixer gate");
         Require(route::HcFusedProjection(hc, h, r) == legacy,
                 "fused projection gate");
+        const bool qwen4 = hc == 4 && h == 2048 && r == 256;
+        Require(route::HcFusedProjectionKernel(hc, h, r) ==
+                    (legacy  ? route::HcProjection::kRowGroup8
+                     : qwen4 ? route::HcProjection::kRowGroup32
+                             : route::HcProjection::kNone),
+                "fused projection kernel");
+        Require(route::HcMixRowGroup32(h, r) == (h == 2048 && r == 256),
+                "HC mix 32-tile gate");
       }
   for (std::uint32_t r : {0U, 256U, 320U, 10240U})
     for (std::uint32_t c : {0U, 8192U, 10240U, 2560U}) {
       Require(route::HcDownTiles(r, c) == (r == 320 && c == 10240),
               "HC down tiles gate");
+      Require(route::HcDownF16Tiles(r, c) ==
+                  ((r == 320 && c == 10240) || (r == 256 && c == 8192)),
+              "HcDownF16Gemm shapes");
       Require(route::HcDownMmqSpecial(r, c) == (r == 320 && c == 10240),
               "HC down mmq gate");
       Require(route::HcDownDeepF16(4, 320, r, c) == (r == 320 && c == 10240),
@@ -150,25 +162,83 @@ void CheckLegacyEquivalence() {
               !route::AttentionQkvEpilogue(13312, 2560, 24, 2, 128, 64) &&
               !route::AttentionQkvEpilogue(13312, 2560, 24, 2, 256, 32),
           "attention epilogue gate checks kv heads, head dim and rotary");
+  for (std::uint32_t rows : {9216U, 13312U})
+    for (std::uint32_t cols : {2048U, 2560U})
+      for (std::uint32_t heads : {16U, 24U}) {
+        const auto kernel =
+            route::AttentionQkvEpilogueKernel(rows, cols, heads, 2, 256, 64);
+        Require(kernel == (rows == 13312 && cols == 2560 && heads == 24
+                               ? route::QkvEpilogue::kHeads24
+                           : rows == 9216 && cols == 2048 && heads == 16
+                               ? route::QkvEpilogue::kHeads16
+                               : route::QkvEpilogue::kNone),
+                "attention epilogue kernel");
+      }
+  Require(route::AttentionQkvEpilogueKernel(9216, 2048, 16, 4, 256, 64) ==
+                  route::QkvEpilogue::kNone &&
+              route::AttentionQkvEpilogueKernel(9216, 2048, 16, 2, 128, 64) ==
+                  route::QkvEpilogue::kNone &&
+              route::AttentionQkvEpilogueKernel(9216, 2048, 16, 2, 256, 32) ==
+                  route::QkvEpilogue::kNone,
+          "16-head epilogue checks kv heads, head dim and rotary");
   for (std::uint64_t m : {12288ULL, 16384ULL})
     for (std::uint64_t k : {2048ULL, 2560ULL})
       for (std::uint64_t ch : {8192ULL, 10240ULL})
         Require(route::SsmFusedConv(m, k, ch) ==
                     (m == 16384 && k == 2560 && ch == 10240),
                 "ssm conv gate");
+  for (std::uint64_t m : {12288ULL, 16384ULL})
+    for (std::uint64_t k : {2048ULL, 2560ULL})
+      for (std::uint64_t ch : {8192ULL, 10240ULL})
+        Require(
+            route::SsmFusedConvKernel(m, k, ch) ==
+                (m == 16384 && k == 2560 && ch == 10240 ? route::SsmConv::kFlash
+                 : m == 12288 && k == 2048 && ch == 8192
+                     ? route::SsmConv::kQwen4
+                     : route::SsmConv::kNone),
+            "ssm conv kernel");
   Require(route::SsmOutHalf(2560, 6144) && !route::SsmOutHalf(2048, 4096) &&
               !route::SsmOutHalf(2560, 4096) && !route::SsmOutHalf(2048, 6144),
           "ssm out gate");
+  Require(
+      route::SsmOutF16Kernel(2560, 6144) == route::SsmOutF16::kRowGroup5 &&
+          route::SsmOutF16Kernel(2048, 4096) == route::SsmOutF16::kRowGroup4 &&
+          route::SsmOutF16Kernel(2560, 4096) == route::SsmOutF16::kNone &&
+          route::SsmOutF16Kernel(2048, 6144) == route::SsmOutF16::kNone,
+      "ssm out kernel");
+  Require(route::RoutedWmmaDown(gufo::core::GgmlType::kQ8_0) ==
+                  route::RoutedDown::kShared &&
+              route::RoutedWmmaDown(gufo::core::GgmlType::kQ5_1) ==
+                  route::RoutedDown::kShared &&
+              route::RoutedWmmaDown(gufo::core::GgmlType::kQ5_K) ==
+                  route::RoutedDown::kQ5K &&
+              route::RoutedWmmaDown(gufo::core::GgmlType::kQ4_K) ==
+                  route::RoutedDown::kNone &&
+              route::RoutedWmmaDown(gufo::core::GgmlType::kQ6_K) ==
+                  route::RoutedDown::kNone,
+          "routed WMMA down formats");
   Require(route::W8A8Wave64OutProjection(1024, 2560, 6144) &&
               !route::W8A8Wave64OutProjection(1023, 2560, 6144) &&
               !route::W8A8Wave64OutProjection(1024, 2048, 4096),
           "wave64 gate");
   Require(route::WmmaPrefillContextLimit(24, 2, 256, 4) == 262144 &&
-              route::WmmaPrefillContextLimit(16, 2, 256, 4) == 0 &&
+              route::WmmaPrefillContextLimit(16, 2, 256, 4) == 262144 &&
+              route::WmmaPrefillContextLimit(32, 2, 256, 4) == 0 &&
+              route::WmmaPrefillContextLimit(16, 4, 256, 4) == 0 &&
               route::WmmaPrefillContextLimit(24, 2, 256, 8) == 0 &&
               route::WmmaPrefillContextLimit(24, 4, 256, 4) == 0 &&
               route::WmmaPrefillContextLimit(24, 2, 128, 4) == 0,
           "wmma gate");
+  Require(
+      route::WmmaPrefillKernel(24, 2, 256, 4) == route::WmmaPrefill::kHeads24 &&
+          route::WmmaPrefillKernel(16, 2, 256, 4) ==
+              route::WmmaPrefill::kHeads16 &&
+          route::WmmaPrefillKernel(16, 2, 256, 8) ==
+              route::WmmaPrefill::kNone &&
+          route::WmmaPrefillKernel(16, 2, 128, 4) ==
+              route::WmmaPrefill::kNone &&
+          route::WmmaPrefillKernel(12, 2, 256, 4) == route::WmmaPrefill::kNone,
+      "wmma kernel choice");
   Require(route::BlasLtOwnsHiddenK(2560, 2560) &&
               !route::BlasLtOwnsHiddenK(2048, 2560) &&
               route::BlasLtOwnsHiddenK(2048, 2048) &&
@@ -200,21 +270,27 @@ void CheckFlashNext() {
               c.SsmConvChannels() + c.SsmValueDim() == 16384,
           "Flash-Next tensor shapes");
   Require(p.fused_hc_mixer, "Flash-Next fused HC mixer (2560/320)");
-  Require(p.hc_fused_projection, "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
+  Require(p.hc_projection == route::HcProjection::kRowGroup8,
+          "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
   Require(p.hc_down_deep_f16, "Flash-Next HcDownSiluF16 deep steps");
   Require(p.hc_down_silu_q8, "Flash-Next HcDownSiluQ8_1");
   Require(p.hc_down_mmq_special, "Flash-Next mmq 320 x 10240 routes");
   Require(p.hc_up_tile == DenseF16Tile::kHcUpGrouped8,
           "Flash-Next HC up row group 8");
-  Require(p.attention_qkv_epilogue, "Flash-Next QKV epilogue");
-  Require(p.ssm_fused_conv, "Flash-Next SSM fused conv");
-  Require(p.ssm_out_half, "Flash-Next SSM out half route");
+  Require(p.attention_qkv_epilogue == route::QkvEpilogue::kHeads24,
+          "Flash-Next QKV epilogue");
+  Require(p.ssm_fused_conv == route::SsmConv::kFlash,
+          "Flash-Next SSM fused conv");
+  Require(p.ssm_out_half == route::SsmOutF16::kRowGroup5,
+          "Flash-Next SSM out half route");
   Require(p.ssm_out_tile == DenseF16Tile::kOutProjGrouped5,
           "Flash-Next out projection row group 5");
   Require(p.shared_down_tile == DenseF16Tile::kSharedDownGrouped2,
           "Flash-Next shared down row group 2");
   Require(p.w8a8_wave64_out_projection, "Flash-Next wave64 out projection");
   Require(p.wmma_context_limit == 262144, "Flash-Next WMMA 262144 tokens");
+  Require(p.wmma_prefill == route::WmmaPrefill::kHeads24,
+          "Flash-Next WMMA 24-head kernel");
   Require(p.blaslt_owns_hidden_k, "Flash-Next blaslt k == 2560");
   Require(p.routed_down_by_expert, "Flash-Next routed down K == 640");
 }
@@ -227,23 +303,29 @@ void CheckQwen4() {
               c.SsmConvChannels() + c.SsmValueDim() == 12288 &&
               c.SsmValueDim() == 4096,
           "Qwen4 tensor shapes");
-  // Every route written for the Flash-Next dimensions is off.
+  // Every route written for the Flash-Next dimensions only is off.
   Require(!p.fused_hc_mixer, "Qwen4 fused HC mixer must be off (rank 256)");
-  Require(!p.hc_fused_projection, "Qwen4 fused HC projection must be off");
+  Require(p.hc_projection == route::HcProjection::kRowGroup32,
+          "Qwen4 fused HC projection with the 32-tile mixer");
   Require(!p.hc_down_deep_f16, "Qwen4 HcDownSiluF16 deep steps must be off");
   Require(!p.hc_down_silu_q8, "Qwen4 HcDownSiluQ8_1 must be off");
   Require(!p.hc_down_mmq_special, "Qwen4 mmq 320 x 10240 must be off");
   Require(p.hc_up_tile == DenseF16Tile::kGeneric, "Qwen4 HC up is plain");
-  Require(!p.attention_qkv_epilogue, "Qwen4 QKV epilogue must be off");
-  Require(!p.ssm_fused_conv, "Qwen4 SSM fused conv must be off");
-  Require(!p.ssm_out_half, "Qwen4 SSM out half route must be off");
+  Require(p.attention_qkv_epilogue == route::QkvEpilogue::kHeads16,
+          "Qwen4 16-head QKV epilogue");
+  Require(p.ssm_fused_conv == route::SsmConv::kQwen4,
+          "Qwen4 SSM fused conv over 8192 channels");
+  Require(p.ssm_out_half == route::SsmOutF16::kRowGroup4,
+          "Qwen4 SSM out F16 route, four row tiles");
   Require(p.ssm_out_tile == DenseF16Tile::kGeneric,
           "Qwen4 out projection must not use row group 5");
   Require(p.shared_down_tile == DenseF16Tile::kGeneric,
           "Qwen4 shared down is plain");
   Require(!p.w8a8_wave64_out_projection, "Qwen4 wave64 route must be off");
-  Require(p.wmma_context_limit == 0,
-          "Qwen4 WMMA prefill must be off (24 heads, GQA 12)");
+  // Imported upstream kernels (kernels/rocm/qwen4/).
+  Require(p.wmma_prefill == route::WmmaPrefill::kHeads16 &&
+              p.wmma_context_limit == 262144,
+          "Qwen4 WMMA prefill takes the 16-head kernel");
   Require(p.blaslt_owns_hidden_k, "Qwen4 owns its hidden-size K");
   Require(route::BlasLtOwnsHiddenK(2048, c.hidden_size) &&
               !route::BlasLtOwnsHiddenK(2560, c.hidden_size),
@@ -267,10 +349,9 @@ void CheckStoredRoutes(const qfn::Config& c) {
   Require(p.fused_hc_mixer ==
               route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
           "stored fused HC mixer equals executor_hc.cpp's former call");
-  Require(
-      p.hc_fused_projection ==
-          route::HcFusedProjection(c.hc_count, c.hidden_size, c.hc_low_rank),
-      "stored HC projection equals executor_hc.cpp's former call");
+  Require(p.hc_projection == route::HcFusedProjectionKernel(
+                                 c.hc_count, c.hidden_size, c.hc_low_rank),
+          "stored HC projection equals executor_hc.cpp's former call");
   // attention.hip.cpp WmmaCausalAttentionContextLimit, which the runtime
   // called before, returns this value (static_assert there).
   Require(p.wmma_context_limit ==

@@ -369,9 +369,12 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   const bool extras =
       n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
-      xn_half_ && n_tokens >= 96 && extras && routes_.hc_fused_projection &&
-      m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
-      m.up.cols == c.hc_low_rank;
+      xn_half_ && n_tokens >= 96 && extras &&
+      routes_.hc_projection != route::HcProjection::kNone &&
+      m.down.type == GgmlType::kQ8_0 &&
+      route::HcDownF16Tiles(m.down.rows, m.down.cols) &&
+      m.down.rows == c.hc_low_rank && m.up.type == GgmlType::kQ8_0 &&
+      m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
   // EXL3 decode/verify reads the Q8_0 copy the prefill W8A8 route uses:
   // 3.4 instead of 6.6 MB per mixer and token step.
   const bool q8_decode_down = !q8_down && model_->output().exl3 != nullptr &&
@@ -490,13 +493,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   half_src_ = nullptr;
   if (xn_half_) {
     if (fused_projection) {
-      if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
-                        s_.xn_half,
-                        fused_inject && !inject_done ? m.inject.f32() : nullptr,
-                        half_only || no_f32 ? nullptr : mixed,
-                        static_cast<__half*>(s_.x_half),
-                        half_only ? nullptr : s_.x_q8t, inject, n_tokens,
-                        c.hidden_size, c.hc_low_rank, stream_)) {
+      // Flash-Next's eight-row-tile groups or Qwen4's 32 (route::
+      // HcProjection): the same arguments, the same outputs.
+      const auto mix = routes_.hc_projection == route::HcProjection::kRowGroup32
+                           ? qwen4::HcMixF16Gemm32
+                           : HcMixF16Gemm;
+      if (!mix(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
+               s_.xn_half,
+               fused_inject && !inject_done ? m.inject.f32() : nullptr,
+               half_only || no_f32 ? nullptr : mixed,
+               static_cast<__half*>(s_.x_half), half_only ? nullptr : s_.x_q8t,
+               inject, n_tokens, c.hidden_size, c.hc_low_rank, stream_)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }
@@ -572,6 +579,14 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       if (half_src_ == s_.xn)
         half_src_ = nullptr;
       ApplyPendingResidual();
+      // The norm reads the residual itself: a combine's deferred update of
+      // it (res_deferred_) is owed first, and the combine that would have
+      // applied it then finds nothing deferred.
+      if (res_deferred_ && res == s_.res) {
+        HcApplyDeferred(s_.res, s_.block_out, s_.hc_defer_w, n_tokens,
+                        c.hidden_size, stream_);
+        res_deferred_ = false;
+      }
       RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                   c.rms_eps, stream_);
     }

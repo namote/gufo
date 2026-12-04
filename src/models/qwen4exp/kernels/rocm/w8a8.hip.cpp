@@ -654,20 +654,26 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
                    std::uint32_t rows, std::uint32_t cols) {
   if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
-      !route::HcDownTiles(rows, cols))
+      !route::HcDownF16Tiles(rows, cols))
     return false;
-  const std::size_t tiled = W8A8TailSplit(n_tokens, 10240);
+  // Flash-Next [320, 10240], Qwen4-35B-A3B [256, 8192]: whole 64-row tiles
+  // (upstream src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp@816c2f8a;
+  // the same kernels, launched over the actual rank and K).
+  static_assert(route::kRankFlash % 64 == 0 && route::kRankQwen4 % 64 == 0 &&
+                route::kHcDimFlash <= kW8A8TailMaxK &&
+                route::kHcDimQwen4 <= kW8A8TailMaxK);
+  const std::size_t tiled = W8A8TailSplit(n_tokens, cols);
   if (tiled <= kW8A8NarrowMaxTokens) {
     hipLaunchKernelGGL(
         (W8A8BlockedWmmaGEMMKernel<32, 128, 8, 1, 8, true, true>),
-        dim3(10, (tiled + 127) / 128), dim3(kThreads), 0, stream, w, x_tiled,
-        out, tiled, 320, 10240);
+        dim3(rows / 32, (tiled + 127) / 128), dim3(kThreads), 0, stream, w,
+        x_tiled, out, tiled, rows, cols);
   } else {
     hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
-                       dim3((tiled + 127) / 128, 5), dim3(kThreads), 0, stream,
-                       w, x_tiled, out, tiled, 320, 10240);
+                       dim3((tiled + 127) / 128, rows / 64), dim3(kThreads), 0,
+                       stream, w, x_tiled, out, tiled, rows, cols);
   }
-  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, 320, 10240, stream);
+  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, rows, cols, stream);
   return true;
 }
 

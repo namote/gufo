@@ -477,8 +477,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-         (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
-          l.ffn_down_exps.type == GgmlType::kQ8_0) &&
+         route::RoutedWmmaDown(l.ffn_down_exps.type) !=
+             route::RoutedDown::kNone &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
 }
 
@@ -541,21 +541,29 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
     }
-    const WeightType down_type = l.ffn_down_exps.type == GgmlType::kQ8_0
-                                     ? WeightType::kQ8_0
-                                     : WeightType::kQ5_1;
+    const auto down_route = route::RoutedWmmaDown(l.ffn_down_exps.type);
+    const WeightType down_type =
+        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                  : WeightType::kQ5_1;
     // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
     // rows' weights once for up to 128 tokens.
     const bool wide_down = routed_wide_tiles_ != 0;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
-                       s_.routed_tiles,
-                       wide_down ? routed_wide_tiles_ : routed_n_tiles_,
-                       wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
-                       s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-                       reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                       c.expert_ff, stream_)) {
+    if (!(wide_down && down_route == route::RoutedDown::kQ5K
+              ? qwen4::RoutedDownQ5KF16Gemm(
+                    l.ffn_down_exps.data, up_half, s_.routed_tiles,
+                    routed_wide_tiles_, s_.routed_bounds, s_.rows_slot,
+                    s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
+                    c.hidden_size, c.expert_ff, stream_)
+              : RoutedF16Gemm(
+                    l.ffn_down_exps.data, down_type, up_half, s_.routed_tiles,
+                    wide_down ? routed_wide_tiles_ : routed_n_tiles_,
+                    wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
+                    s_.rows_slot, s_.rows_slot, nullptr, nullptr,
+                    reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                    c.expert_ff, stream_))) {
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }

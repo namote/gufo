@@ -74,7 +74,10 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/attention.hip.cpp
     ${QFN_ROCM_DIR}/moe_glue.hip.cpp
     ${QFN_ROCM_DIR}/mtp.hip.cpp
-    ${QFN_ROCM_DIR}/draft_head.hip.cpp)
+    ${QFN_ROCM_DIR}/draft_head.hip.cpp
+    ${QFN_ROCM_DIR}/qwen4/dense_gemm.hip.cpp
+    ${QFN_ROCM_DIR}/qwen4/routed_down.hip.cpp
+    ${QFN_ROCM_DIR}/qwen4/wmma_attention.hip.cpp)
   # Host runtime: the device-resident model, the executor by stage and the
   # batched multi-session decode.
   set(QFN_RUNTIME_SOURCES

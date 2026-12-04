@@ -4,6 +4,26 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
+namespace {
+
+/// The WMMA prefill attention kernel `kernel` selects (route::WmmaPrefill);
+/// the arguments are WmmaCausalAttention's. False, launching nothing, when
+/// no kernel applies.
+template<typename... Args>
+bool WmmaPrefillAttention(route::WmmaPrefill kernel, Args&&... args) {
+  switch (kernel) {
+    case route::WmmaPrefill::kHeads24:
+      return WmmaCausalAttention(std::forward<Args>(args)...);
+    case route::WmmaPrefill::kHeads16:
+      return qwen4::WmmaCausalAttention16(std::forward<Args>(args)...);
+    case route::WmmaPrefill::kNone:
+      break;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          const float* x, float* out, std::uint32_t n_tokens,
                          const std::uint32_t* pos,
@@ -264,15 +284,21 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   if (side_indexer && !ForkSide(indexer, error_msg))
     return false;
   if (!l.attn_qkv.empty()) {
-    const bool fused_projection =
-        !projections_ready && WidePrefill(n_tokens) &&
-        n_tokens <= scratch_rows_ && DenseF16Route(l.attn_qkv, n_tokens) &&
-        route::AttentionQkvEpilogue(l.attn_qkv.rows, l.attn_qkv.cols,
-                                    c.num_heads, c.num_kv_heads, c.head_dim,
-                                    c.rotary_dim);
+    // The fused projection for the head geometry: AttentionF16Gemm (24
+    // heads) or qwen4::AttentionF16Gemm16, which take the same arguments.
+    const auto epilogue = route::AttentionQkvEpilogueKernel(
+        l.attn_qkv.rows, l.attn_qkv.cols, c.num_heads, c.num_kv_heads,
+        c.head_dim, c.rotary_dim);
+    const bool fused_projection = !projections_ready && WidePrefill(n_tokens) &&
+                                  n_tokens <= scratch_rows_ &&
+                                  DenseF16Route(l.attn_qkv, n_tokens) &&
+                                  epilogue != route::QkvEpilogue::kNone;
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
-      prepared = AttentionF16Gemm(
+      const auto qkv_gemm = epilogue == route::QkvEpilogue::kHeads16
+                                ? qwen4::AttentionF16Gemm16
+                                : AttentionF16Gemm;
+      prepared = qkv_gemm(
           l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate, write_k,
           write_v, n_tokens, pos, c.rope_theta, c.rms_eps, stream_, s.rope,
@@ -427,8 +453,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                  : s_.attn_gate + at(row);
     };
     return (dense_rows == rows ||
-            WmmaCausalAttention(
-                s_.q + at(dense_rows), gate(dense_rows), s.k_cache, s.v_cache,
+            WmmaPrefillAttention(
+                routes_.wmma_prefill, s_.q + at(dense_rows), gate(dense_rows),
+                s.k_cache, s.v_cache,
                 mask ? mask + std::size_t{first + dense_rows} * mask_words_
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
@@ -436,11 +463,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                 c.compress_ratio, stream_, last, s.kv_blocks, nullptr,
                 gate_stride)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
-            WmmaCausalAttention(s_.q + at(0), gate(0), s.k_cache, s.v_cache,
-                                nullptr, mask_words_, s_.ctx + at(0),
-                                dense_rows, pos, c.num_heads, c.num_kv_heads,
-                                c.head_dim, c.compress_ratio, stream_, last,
-                                s.kv_blocks, nullptr, gate_stride));
+            WmmaPrefillAttention(
+                routes_.wmma_prefill, s_.q + at(0), gate(0), s.k_cache,
+                s.v_cache, nullptr, mask_words_, s_.ctx + at(0), dense_rows,
+                pos, c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
+                stream_, last, s.kv_blocks, nullptr, gate_stride));
   };
   if (checkpoint_tokens != 0 && checkpoint_tokens < n_tokens) {
     // Sparse tiles compact the union of their queries' selected keys.
@@ -570,8 +597,8 @@ bool Executor::KvarnAttention(const DeviceLayer& l,
       // last_only computes only the last row: its segment alone.
       if (!last_only || next == n_tokens) {
         const bool dense = row < dense_rows;
-        attended = WmmaCausalAttention(
-            s_.q + at(row), nullptr, nullptr, nullptr,
+        attended = WmmaPrefillAttention(
+            routes_.wmma_prefill, s_.q + at(row), nullptr, nullptr, nullptr,
             dense || mask == nullptr ? nullptr
                                      : mask + std::size_t{row} * mask_words_,
             mask_words_, s_.ctx + at(row), next - row, start_pos + row,

@@ -14,6 +14,7 @@
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -1056,12 +1057,23 @@ std::vector<__half> RoutedDown(const Routing& r, const void* w,
                                std::uint32_t tile_rows) {
   std::uint32_t n = 0;
   auto* tiles = r.Tiles(tile_rows, &n);
-  auto* out = Upload(std::vector<__half>(r.slots * m, __float2half(-7.0F)));
-  if (!q::RoutedF16Gemm(w, type, x, tiles, n, tile_rows, r.d_bounds,
-                        r.d_rows_slot, r.d_rows_slot, nullptr, nullptr, out, m,
-                        k, nullptr))
+  // A guard after the rows: no launch may write past its last slot row.
+  constexpr std::size_t kGuard = 1 << 16;
+  auto* out =
+      Upload(std::vector<__half>(r.slots * m + kGuard, __float2half(-7.0F)));
+  // Q5_K's 128-row tiles run on the Qwen4 kernel (executor_moe.cpp).
+  const bool q5k_wide = type == q::WeightType::kQ5_K && tile_rows == 128;
+  if (!(q5k_wide ? gufo::models::qwen4exp::rocm::qwen4::RoutedDownQ5KF16Gemm(
+                       w, x, tiles, n, r.d_bounds, r.d_rows_slot, r.d_rows_slot,
+                       out, m, k, nullptr)
+                 : q::RoutedF16Gemm(w, type, x, tiles, n, tile_rows, r.d_bounds,
+                                    r.d_rows_slot, r.d_rows_slot, nullptr,
+                                    nullptr, out, m, k, nullptr)))
     throw std::runtime_error("routed down launch rejected");
   CheckHip(hipDeviceSynchronize(), "routed down launch");
+  for (const __half h : Download(out + r.slots * m, kGuard))
+    if (__half2float(h) != -7.0F)
+      throw std::runtime_error("routed down wrote past its rows");
   auto host = Download(out, r.slots * m);
   (void)hipFree(tiles);
   (void)hipFree(out);
@@ -1075,11 +1087,22 @@ std::vector<__half> RoutedDown(const Routing& r, const void* w,
 /// separate tiles), and every separate tile height against the paired route,
 /// bit for bit. Model shapes (640 x 2560 gate/up, top-10, ragged buckets
 /// over many experts; 2560 x 640 down).
+/// Model shapes of a routed expert layer.
+struct ExpertShape {
+  std::size_t m;     ///< expert ff (gate/up rows, down K)
+  std::size_t k;     ///< hidden (gate/up K, down rows)
+  std::size_t used;  ///< experts per token
+};
+constexpr ExpertShape kFlashNextExperts{640, 2560, 10};
+constexpr ExpertShape kQwen4Experts{512, 2048, 8};
+
 bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
                      const std::vector<std::uint8_t>* gate_bytes = nullptr,
                      const std::vector<std::uint8_t>* up_bytes = nullptr,
-                     std::size_t experts = 128) {
-  constexpr std::size_t m = 640, k = 2560, used = 10, n_tokens = 1619;
+                     std::size_t experts = 128,
+                     ExpertShape shape = kFlashNextExperts,
+                     std::size_t n_tokens = 1619) {
+  const std::size_t m = shape.m, k = shape.k, used = shape.used;
   const auto gate =
       gate_bytes ? *gate_bytes : MakePacked(gate_type, experts, m, k, 0xA11CE);
   const auto up =
@@ -1105,8 +1128,9 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
   for (std::size_t i = 0; i < x.size(); ++i)
     x[i] = __float2half(Uniform(&state, (i / k) % 3 == 0 ? 0.05F : 3.0F));
   auto* d_x = Upload(x);
-  const std::string name =
-      std::string(TypeName(gate_type)) + "/" + TypeName(down_type);
+  const std::string name = std::string(TypeName(gate_type)) + "/" +
+                           TypeName(down_type) + " " + std::to_string(m) + "x" +
+                           std::to_string(k);
   bool ok = true;
   const Routing all(ids, 0, n_tokens, used, experts);
   const auto paired = PairedSwiglu(all, d_gate, d_up, gate_type, d_x, m, k);
@@ -1128,12 +1152,16 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
   }
   // Short passes: a restored prompt's tail, ragged middle chunks, and the
   // smallest wide passes.
-  for (const auto [first, count] : {std::array<std::size_t, 2>{n_tokens - 7, 7},
-                                    std::array<std::size_t, 2>{n_tokens - 1, 1},
-                                    std::array<std::size_t, 2>{n_tokens - 9, 9},
-                                    std::array<std::size_t, 2>{300, 33},
-                                    std::array<std::size_t, 2>{701, 95},
-                                    std::array<std::size_t, 2>{1000, 96}}) {
+  for (const auto [first, count] :
+       {std::array<std::size_t, 2>{n_tokens - 7, 7},
+        std::array<std::size_t, 2>{n_tokens - 1, 1},
+        std::array<std::size_t, 2>{n_tokens - 9, 9},
+        std::array<std::size_t, 2>{300, 33},
+        std::array<std::size_t, 2>{701, 95},
+        std::array<std::size_t, 2>{1000, 96}, std::array<std::size_t, 2>{8, 8},
+        std::array<std::size_t, 2>{1, 1023},
+        std::array<std::size_t, 2>{0, 1024},
+        std::array<std::size_t, 2>{n_tokens - 1025, 1025}}) {
     const Routing part(ids, first, count, used, experts);
     const std::string what = name + " " + std::to_string(count) +
                              "-token pass at " + std::to_string(first);
@@ -1175,8 +1203,22 @@ int main() {
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
       for (const auto down : {q::WeightType::kQ5_1, q::WeightType::kQ8_0})
         routes = CheckPassRoutes(gate, down) && routes;
+    // Qwen4-35B-A3B: 256 experts, top 8, 512 x 2048, Q5_K down (its 128-row
+    // tiles on qwen4::RoutedDownQ5KF16Gemm) and the Q8_0 re-encoded down.
+    for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
+      for (const auto down : {q::WeightType::kQ5_K, q::WeightType::kQ8_0})
+        routes = CheckPassRoutes(gate, down, nullptr, nullptr, 256,
+                                 kQwen4Experts, 2049) &&
+                 routes;
     if (!routes)
       throw std::runtime_error("routed expert rows depend on the pass route");
+    // Qwen4 Q5_K down view: single-expert slot rows, 2048 x 512.
+    for (std::uint32_t tile : {16U, 48U})
+      routes = Ok(Run(q::WeightType::kQ5_K, 3000, 1, 64, 2048, 512,
+                      0x5A5A0D00U + tile, tile)) &&
+               routes;
+    if (!routes)
+      throw std::runtime_error("Q5_K down view exceeds its tolerance");
     ReportVectorAccuracy();
     CheckVectorGrouping();
     CheckVectorGrouping(true);

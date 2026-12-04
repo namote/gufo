@@ -21,7 +21,22 @@ Rules for a file here:
   predicate in [`../../../route_policy.hpp`](../../../route_policy.hpp), never
   a test of the profile at the call site.
 
-The directory is empty so far. The one upstream kernel imported before it
+| File | Upstream source | Replaces, for Qwen4 shapes |
+| --- | --- | --- |
+| `kernels.hpp` | | Launchers; each takes the arguments of the shared launcher it replaces |
+| `wmma_attention.hip.cpp` | `WmmaCausalAttentionKernel` (16 query heads) | `Attention` per-query prefill (route::WmmaPrefill::kHeads16) |
+| `routed_down.hip.cpp` | `RoutedDownF16Kernel<kQ5_K>` | mmq routed experts of the Q5_K-down layers (route::RoutedDown::kQ5K) |
+| `dense_gemm.hip.cpp` | `DenseF16GEMMKernel` epilogues for 16 heads and 8192 conv channels, `HcMixF16Gemm` with 32-row-tile groups, the four-row-tile SSM output projection | Dense + PrepareAttention, Dense + SsmConv, W8A8 down + Dense up + mixer, W8A8 output projection |
+
+Upstream paths are under `src/models/qwen4_35b_a3b/kernels/rocm/` at
+`816c2f8a`; each file's header names what it took. Each file is a copy of
+this engine's Flash-Next kernel (which keeps its KVarN, block-table and
+gate-stride extensions) with upstream's Qwen4 change applied, and its
+kernels are renamed (`Qwen4...`) so profiles tell them apart. The HC down
+projection needed no new kernel: `../w8a8.hip.cpp` `HcDownF16Gemm` launches
+its existing tiles over rank 256 (route::HcDownF16Tiles).
+
+The one upstream kernel imported before this directory
 existed, the native Q6_K output-head GEMV (`mul_mat_vec_q6k_dense` and
 `qfn_mmq_q6_K_dense_vec_preq`, from
 `src/models/qwen4_35b_a3b/kernels/rocm/mmq/mmvq.hip.cpp@816c2f8a` and
