@@ -78,6 +78,9 @@ int qfn_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
 int qfn_mmq_q8_0_vec1_plain_preq(const void* W_q8_0, const void* X_q8,
                                  float* out_f32, int M, int K,
                                  hipStream_t stream);
+// A Q6_K output head kept in its GGUF format, 1-8 caller-quantized rows.
+int qfn_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
+                                int M, int N, int K, hipStream_t stream);
 int qfn_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
                                 int K, hipStream_t stream);

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -10,6 +11,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace q = gufo::models::qwen38_flash_next;
 using gufo::core::GgmlType;
@@ -257,17 +260,23 @@ void TestTruncated() {
 
 // ---- Whole linear layer: combined qkv|gate, beta|alpha and a narrow PLE conv.
 
+// Hidden size and expert width of the synthetic layer; the Q4_K / Q6_K expert
+// formats need 256-wide rows.
+std::uint32_t g_layer_hidden = 32;
+std::uint32_t g_layer_ff = 32;
+
 q::Config LayerGeometry() {
   q::Config c;
-  c.hidden_size = 32;
-  c.hc_count = 4;  // hc_dim 128
+  c.hidden_size = g_layer_hidden;
+  c.hc_count = 4;  // hc_dim 4 * hidden
   c.hc_low_rank = 4;
   c.ssm_conv_kernel = 4;
   c.ssm_head_dim = 4;
   c.ssm_num_k_heads = 2;  // key dim 8
   c.ssm_num_v_heads = 4;  // value dim 16, conv channels 32
   c.num_experts = 2;
-  c.expert_ff = c.shared_expert_ff = 32;
+  c.expert_ff = g_layer_ff;
+  c.shared_expert_ff = 32;
   c.ple_heads = 2;
   c.ple_head_dim = 4;  // ple dim 8
   c.ple_conv_kernel = 4;
@@ -280,6 +289,12 @@ std::size_t Bytes(GgmlType type, std::size_t elements) {
       return 4 * elements;
     case GgmlType::kQ8_0:
       return elements / 32 * 34;
+    case GgmlType::kQ4_K:
+      return elements / 256 * 144;
+    case GgmlType::kQ5_K:
+      return elements / 256 * 176;
+    case GgmlType::kQ6_K:
+      return elements / 256 * 210;
     default:
       return 2 * elements;
   }
@@ -297,6 +312,8 @@ struct LayerForm {
   bool combined_qkv_gate{false};
   bool combined_beta_alpha{false};
   GgmlType ple_conv{GgmlType::kF32};
+  GgmlType expert_gate_up{GgmlType::kQ8_0};
+  GgmlType expert_down{GgmlType::kQ8_0};
 };
 
 // Every tensor of a linear PLE layer 1 of LayerGeometry().
@@ -304,44 +321,45 @@ std::vector<Spec> LinearLayer(const LayerForm& f) {
   const std::string p = "blk.1.";
   const auto F = GgmlType::kF32;
   const auto Q = GgmlType::kQ8_0;
+  const std::uint64_t H = g_layer_hidden, D = 4 * H, X = g_layer_ff;
   std::vector<Spec> t;
   for (const char* m : {"hc_attn", "hc_ffn"}) {
     const std::string n = p + m;
-    t.push_back(Tensor(n + "_norm.weight", {128}, F));
-    t.push_back(Tensor(n + "_down.weight", {128, 4}, Q));
-    t.push_back(Tensor(n + "_up.weight", {4, 128}, F));
-    t.push_back(Tensor(n + "_inject.weight", {128, 4}, F));
+    t.push_back(Tensor(n + "_norm.weight", {D}, F));
+    t.push_back(Tensor(n + "_down.weight", {D, 4}, Q));
+    t.push_back(Tensor(n + "_up.weight", {4, D}, F));
+    t.push_back(Tensor(n + "_inject.weight", {D, 4}, F));
   }
   if (f.combined_qkv_gate) {
-    t.push_back(Tensor(p + "attn_qkv_gate.weight", {32, 48}, Q));
+    t.push_back(Tensor(p + "attn_qkv_gate.weight", {H, 48}, Q));
   } else {
-    t.push_back(Tensor(p + "attn_qkv.weight", {32, 32}, Q));
-    t.push_back(Tensor(p + "attn_gate.weight", {32, 16}, Q));
+    t.push_back(Tensor(p + "attn_qkv.weight", {H, 32}, Q));
+    t.push_back(Tensor(p + "attn_gate.weight", {H, 16}, Q));
   }
   t.push_back(Tensor(p + "ssm_conv1d.weight", {4, 32}, F));
   if (f.combined_beta_alpha) {
-    t.push_back(Tensor(p + "ssm_beta_alpha.weight", {32, 8}, Q));
+    t.push_back(Tensor(p + "ssm_beta_alpha.weight", {H, 8}, Q));
   } else {
-    t.push_back(Tensor(p + "ssm_alpha.weight", {32, 4}, Q));
-    t.push_back(Tensor(p + "ssm_beta.weight", {32, 4}, Q));
+    t.push_back(Tensor(p + "ssm_alpha.weight", {H, 4}, Q));
+    t.push_back(Tensor(p + "ssm_beta.weight", {H, 4}, Q));
   }
   t.push_back(Tensor(p + "ssm_dt.bias", {4}, F));
   t.push_back(Tensor(p + "ssm_a", {4}, F));
   t.push_back(Tensor(p + "ssm_norm.weight", {4}, F));
-  t.push_back(Tensor(p + "ssm_out.weight", {16, 32}, F));
-  t.push_back(Tensor(p + "ple_key.weight", {8, 128}, F));
-  t.push_back(Tensor(p + "ple_value.weight", {8, 32}, F));
+  t.push_back(Tensor(p + "ssm_out.weight", {16, H}, F));
+  t.push_back(Tensor(p + "ple_key.weight", {8, D}, F));
+  t.push_back(Tensor(p + "ple_value.weight", {8, H}, F));
   for (const char* n : {"ple_norm_key", "ple_norm_query", "ple_norm_conv"})
-    t.push_back(Tensor(p + n + ".weight", {128}, F));
-  t.push_back(Tensor(p + "ple_conv1d.weight", {4, 128}, f.ple_conv));
-  t.push_back(Tensor(p + "ffn_gate_inp.weight", {32, 2}, F));
-  t.push_back(Tensor(p + "ffn_gate_exps.weight", {32, 32, 2}, Q));
-  t.push_back(Tensor(p + "ffn_up_exps.weight", {32, 32, 2}, Q));
-  t.push_back(Tensor(p + "ffn_down_exps.weight", {32, 32, 2}, Q));
-  t.push_back(Tensor(p + "ffn_gate_inp_shexp.weight", {32}, F));
-  t.push_back(Tensor(p + "ffn_gate_shexp.weight", {32, 32}, Q));
-  t.push_back(Tensor(p + "ffn_up_shexp.weight", {32, 32}, Q));
-  t.push_back(Tensor(p + "ffn_down_shexp.weight", {32, 32}, Q));
+    t.push_back(Tensor(p + n + ".weight", {D}, F));
+  t.push_back(Tensor(p + "ple_conv1d.weight", {4, D}, f.ple_conv));
+  t.push_back(Tensor(p + "ffn_gate_inp.weight", {H, 2}, F));
+  t.push_back(Tensor(p + "ffn_gate_exps.weight", {H, X, 2}, f.expert_gate_up));
+  t.push_back(Tensor(p + "ffn_up_exps.weight", {H, X, 2}, f.expert_gate_up));
+  t.push_back(Tensor(p + "ffn_down_exps.weight", {X, H, 2}, f.expert_down));
+  t.push_back(Tensor(p + "ffn_gate_inp_shexp.weight", {H}, F));
+  t.push_back(Tensor(p + "ffn_gate_shexp.weight", {H, 32}, Q));
+  t.push_back(Tensor(p + "ffn_up_shexp.weight", {H, 32}, Q));
+  t.push_back(Tensor(p + "ffn_down_shexp.weight", {32, H}, Q));
   return t;
 }
 
@@ -453,6 +471,83 @@ void TestLinearErrors() {
   Check(!l.bound && !l.error.empty(), "truncated layer file rejected");
 }
 
+// The Unsloth mixes: Q4_K gate/up with Q6_K down (UD-Q4_K_XL layers 16-39),
+// all-Q6_K banks (UD-Q6_K_XL) and Q5_K banks bind with the right shapes and
+// formats; a format outside the routed list is refused.
+void TestExpertFormats() {
+  payloads.clear();
+  g_layer_hidden = 256;
+  g_layer_ff = 256;
+  const struct {
+    GgmlType gate_up, down;
+  } cases[] = {{GgmlType::kQ4_K, GgmlType::kQ6_K},
+               {GgmlType::kQ6_K, GgmlType::kQ6_K},
+               {GgmlType::kQ5_K, GgmlType::kQ5_K},
+               {GgmlType::kQ8_0, GgmlType::kQ8_0}};
+  for (const auto& c : cases) {
+    auto l = BindLinear(
+        LinearLayer({true, true, GgmlType::kF32, c.gate_up, c.down}));
+    Check(l.bound, l.error.c_str());
+    const auto& w = l.weights;
+    Check(w.ffn_gate_exps.type == c.gate_up &&
+              w.ffn_up_exps.type == c.gate_up &&
+              w.ffn_down_exps.type == c.down && w.ffn_gate_exps.experts == 2 &&
+              w.ffn_down_exps.cols == 256 && w.ffn_down_exps.rows == 256,
+          "routed expert formats bind as stored");
+    Check(w.ffn_down_exps.SizeBytes() == Bytes(c.down, 2 * 256 * 256),
+          "routed expert byte size follows the stored format");
+  }
+  auto bad = BindLinear(LinearLayer(
+      {true, true, GgmlType::kF32, GgmlType::kQ4_K, GgmlType::kIQ4_NL}));
+  Check(!bad.bound && bad.error.find("unsupported format") != std::string::npos,
+        "IQ4_NL is not a routed expert format");
+  g_layer_hidden = 32;
+  g_layer_ff = 32;
+}
+
+// A real GGUF header (GUFO_QFN_BIND_GGUF: a model file, or a header-only
+// sparse copy of one, the first shard of a split set): the whole trunk binds,
+// and every vocabulary matrix and routed bank has an upload for its role.
+// Skipped without the variable (not a pass for the real files).
+void TestRealHeader() {
+  const char* path = std::getenv("GUFO_QFN_BIND_GGUF");
+  if (path == nullptr || *path == 0) {
+    std::printf("real-header bind: skipped (GUFO_QFN_BIND_GGUF unset)\n");
+    return;
+  }
+  namespace route = q::route;
+  std::string error;
+  auto reader = gufo::core::GgufReader::OpenFile(path, &error);
+  Check(reader != nullptr, error.c_str());
+  if (reader == nullptr)
+    return;
+  auto w = q::ModelWeights::Bind(*reader, &error);
+  Check(w.has_value(), error.c_str());
+  if (!w.has_value())
+    return;
+  const auto show = [](const char* name, const q::TensorRef& t,
+                       route::UploadRole role) {
+    const auto e = route::UploadEncodingFor(role, t.type);
+    std::printf("  %s %s -> encoding %d\n", name,
+                std::string(gufo::core::ToString(t.type)).c_str(),
+                static_cast<int>(e));
+    Check(e != route::UploadEncoding::kUnsupported, name);
+    return e;
+  };
+  std::printf("real-header bind: %s, %zu layers\n", path, w->layers.size());
+  show("token_embd", w->token_embd, route::UploadRole::kTokenEmbedding);
+  show("output", w->output, route::UploadRole::kOutputHead);
+  std::size_t reencoded = 0;
+  for (const auto& l : w->layers)
+    for (const auto* t : {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps}) {
+      const auto e =
+          route::UploadEncodingFor(route::UploadRole::kRoutedExperts, t->type);
+      Check(e != route::UploadEncoding::kUnsupported, "routed bank format");
+      reencoded += e == route::UploadEncoding::kQ8_0;
+    }
+  std::printf("  routed banks re-encoded to Q8_0: %zu\n", reencoded);
+}
+
 void TestPleConvWidening() {
   payloads.clear();
   // 1, -2, 0.5 and the smallest subnormal 2^-24.
@@ -499,6 +594,8 @@ int main() {
   TestLinearSeparate();
   TestLinearErrors();
   TestPleConvWidening();
+  TestExpertFormats();
+  TestRealHeader();
   if (failures != 0) {
     std::fprintf(stderr, "%d failures\n", failures);
     return 1;

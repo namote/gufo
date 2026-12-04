@@ -90,6 +90,13 @@ public:
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
+  /// The output head as stored when it is Q6_K and the native Q6_K kernel
+  /// reads it (route::UploadEncoding::kNativeQ6K). Every target-logit path
+  /// reads this tensor. With an MTP head loaded
+  /// (route::NeedsQ8DraftHeadCopy), output() is a separate Q8_0 re-encoding
+  /// for the draft tables and the Q4_K draft copy; without one, output() is
+  /// this same tensor. Empty for any other head format.
+  const DeviceTensor& output_q6k() const noexcept { return output_q6k_; }
   /// The leading output() rows the MTP draft head scores (see
   /// draft_vocab.hpp): a Q4_K copy of an EXL3 or Q8_0 head
   /// (has_draft_copy()), else those rows in place; empty when the draft
@@ -160,6 +167,7 @@ private:
   Config config_;
   DeviceTensor token_embd_;
   DeviceTensor output_;
+  DeviceTensor output_q6k_;
   std::size_t output_bytes_{0};
   DeviceTensor draft_output_;
   std::size_t draft_copy_bytes_{0};  ///< draft_output_.data's allocation

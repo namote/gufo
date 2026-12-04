@@ -4,12 +4,14 @@
 #include <deque>
 #include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/gguf_vocab.hpp"
+#include "src/models/qwen38_flash_next/route_policy.hpp"
 
 namespace gufo::models::qwen38_flash_next {
 namespace {
@@ -66,6 +68,14 @@ struct Binder {
   /// Binds `name` with the exact shape and one of the accepted formats.
   TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
                 std::uint64_t experts, std::initializer_list<GgmlType> types,
+                bool required = true) {
+    return Get(name, cols, rows, experts,
+               std::span<const GgmlType>(types.begin(), types.size()),
+               required);
+  }
+
+  TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
+                std::uint64_t experts, std::span<const GgmlType> types,
                 bool required = true) {
     TensorRef t;
     const auto* info = reader.FindTensor(name);
@@ -252,8 +262,7 @@ struct Binder {
     const std::uint64_t hc_dim = c.HcDim();
     const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
                         GgmlType::kF32};
-    const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0};
+    const std::span<const GgmlType> experts = route::kRoutedExpertFormats;
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -381,8 +390,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
+  const std::span<const GgmlType> vocab_formats = route::kVocabMatrixFormats;
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
@@ -399,9 +407,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     w.config.generation_vocab_size = *generation;
   }
   w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, dense);
-  w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
+      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, vocab_formats);
+  w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
+                   vocab_formats, false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }

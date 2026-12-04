@@ -67,8 +67,46 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
   return true;
 }
 
+bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
+                       std::string* error_msg) const {
+  // Imported from upstream gufo Executor::HeadQ6K
+  // (src/models/qwen4_35b_a3b/kernels/rocm/executor.cpp@816c2f8a).
+  const DeviceTensor& w = model_->output_q6k();
+  constexpr std::uint32_t kRows = 8;
+  for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
+    const std::uint32_t rows = std::min(kRows, n_tokens - r0);
+    const float* src = x + static_cast<std::size_t>(r0) * w.cols;
+    Q8Input q;
+    if (!Quantize(src, rows, w.cols, &q, error_msg))
+      return false;
+    const void* input = q.data;
+    if (input == nullptr) {
+      // A prefill pass defers quantization to its tiled kernels; these rows
+      // take the decode layout in one of the alternating slots.
+      void* slot = s_.x_q8[q8_slot_];
+      q8_slot_ ^= 1u;
+      if (qfn_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
+                                static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "activation quantization failed");
+        return false;
+      }
+      input = slot;
+    }
+    if (qfn_mmq_q6_K_dense_vec_preq(
+            w.data, input, out + static_cast<std::size_t>(r0) * w.rows,
+            static_cast<int>(w.rows), static_cast<int>(rows),
+            static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "Q6_K output head projection failed");
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
+  if (&w == &model_->output() && !model_->output_q6k().empty())
+    return Dense(w, q.x, out, q.n, error_msg);
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
@@ -508,6 +546,8 @@ bool Executor::PlainDensePrefill(const DeviceTensor& w, const float* x,
 
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
+  if (&w == &model_->output() && !model_->output_q6k().empty())
+    return HeadQ6K(x, out, n_tokens, error_msg);
   if (prefill_phase && w.exl3 != nullptr)
     return Exl3DensePrefill({&w}, {out}, x, n_tokens, error_msg);
   if (diagnostics_active_ && prefill_phase && model_->output().exl3 != nullptr)

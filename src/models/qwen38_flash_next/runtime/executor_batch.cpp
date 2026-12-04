@@ -920,6 +920,10 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
 
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
+  // A native Q6_K head: every width reads it (eight rows per launch), so a
+  // row's logits do not depend on the batch occupancy.
+  if (&w == &model_->output() && !model_->output_q6k().empty())
+    return HeadQ6K(x, out, rows, error);
   if (w.exl3 != nullptr ||
       (model_->output().exl3 != nullptr && w.type != core::GgmlType::kQ8_0) ||
       rows <= kDecodeRows)

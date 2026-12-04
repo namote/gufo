@@ -12,6 +12,7 @@ add_library(gufo_qwen38_flash_next STATIC
   ngram.cpp
   native_metadata.cpp
   rope_scaling.cpp
+  host_reencode.cpp
   weights.cpp)
 
 target_include_directories(gufo_qwen38_flash_next PUBLIC ${PROJECT_SOURCE_DIR})

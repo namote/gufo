@@ -7,12 +7,16 @@
 #include <cstdio>
 #include <initializer_list>
 #include <map>
+#include <span>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/weight_upload.hpp"
+#include "src/core/platform/fs.hpp"
 #include "src/models/qwen38_flash_next/exl3_weights.hpp"
+#include "src/models/qwen38_flash_next/host_reencode.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/route_policy.hpp"
@@ -27,6 +31,11 @@ namespace {
 /// activation padding and contribute nothing).
 constexpr std::size_t kTailMargin = 4096;
 
+/// Host re-encoding (CopyAsQ8_0): at most this many Q8_0 bytes are built at a
+/// time, by at most this many threads.
+constexpr std::size_t kReencodeChunkBytes = 64U << 20;
+constexpr std::size_t kReencodeWorkers = 16;
+
 struct Conversion {
   void* source;
   void* destination;
@@ -40,6 +49,8 @@ struct Conversion {
 struct Uploaded {
   DeviceTensor token_embd;
   DeviceTensor output;
+  /// The Q6_K head as stored, when the native kernel reads it.
+  DeviceTensor output_q6k;
   DeviceMixer hc_head;
   std::vector<DeviceLayer> layers;
   DeviceLayer mtp;
@@ -72,6 +83,16 @@ struct Uploader {
   bool bf16_as_f16{false};
   /// Device tensors converted in place from BF16 to F16 after the upload.
   std::vector<std::pair<void*, std::size_t>> bf16_conversions;
+  /// The mapped shards in upload order (Upload's `shards`): the host
+  /// re-encoding reads its source through their file handles.
+  std::span<const core::GgufMappedRegion> regions;
+  /// An MTP draft head is loaded: a native Q6_K output head then also gets
+  /// the Q8_0 copy its draft tables read (route::NeedsQ8DraftHeadCopy).
+  bool draft_head{false};
+  /// Source rows and Q8_0 output of the current host re-encoding chunk,
+  /// reused across tensors so the resident host memory stays bounded.
+  std::vector<std::uint8_t> reencode_source;
+  std::vector<std::uint8_t> reencode_buffer;
   /// Places every mixer's down/up weights, the draft block's included.
   HcMode hc_mode{kDefaultHcMode};
   bool ok{true};
@@ -250,6 +271,122 @@ struct Uploader {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     }
     return d;
+  }
+
+  /// `t` re-encoded to Q8_0 on the host (host_reencode.hpp) and uploaded.
+  /// Rows are converted in chunks of at most kReencodeChunkBytes output by up
+  /// to kReencodeWorkers threads, each chunk copied to the device before the
+  /// next is built. The source rows are read from the shard's file handle and
+  /// their page cache is dropped after each chunk (as the stager does); a
+  /// memory image without a handle is read through its mapping.
+  DeviceTensor CopyAsQ8_0(const TensorRef& t) {
+    DeviceTensor d;
+    if (t.empty() || !ok)
+      return d;
+    if (!CanEncodeQ8_0(t.type) || t.memory_owned || t.safetensors ||
+        !t.exl3.empty()) {
+      Fail("no host Q8_0 re-encoding for " + std::string(t.name));
+      return d;
+    }
+    const std::size_t rows = t.rows * t.experts;
+    const std::size_t size = Q8_0Bytes(rows, t.cols);
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+      Fail("device allocation failed for " + std::string(t.name) + " (" +
+           std::to_string(size) + " bytes as Q8_0)");
+      return d;
+    }
+    if (Measuring())
+      return d;
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    const std::size_t row_bytes = Q8_0Bytes(1, t.cols);
+    const std::size_t src_row_bytes = t.RowBytes();
+    const std::size_t chunk_rows =
+        std::max<std::size_t>(1, kReencodeChunkBytes / row_bytes);
+    const std::size_t shard = shard_base + t.shard;
+    const platform::PlatformFile file = shard < regions.size()
+                                            ? regions[shard].file_descriptor
+                                            : platform::kInvalidFile;
+    const bool from_file = file != platform::kInvalidFile;
+    reencode_buffer.resize(std::min(rows, chunk_rows) * row_bytes);
+    if (from_file)
+      reencode_source.resize(std::min(rows, chunk_rows) * src_row_bytes);
+    const std::size_t workers = std::clamp<std::size_t>(
+        std::thread::hardware_concurrency(), 1, kReencodeWorkers);
+    for (std::size_t first = 0; first < rows; first += chunk_rows) {
+      const std::size_t count = std::min(chunk_rows, rows - first);
+      const std::uint64_t offset = t.file_offset + first * src_row_bytes;
+      const std::size_t length = count * src_row_bytes;
+      const std::uint8_t* src =
+          static_cast<const std::uint8_t*>(t.data) + first * src_row_bytes;
+      if (from_file) {
+        std::size_t done = 0;
+        while (done < length) {
+          std::error_code ec;
+          const std::size_t got = platform::ReadAt(
+              file, offset + done, reencode_source.data() + done, length - done,
+              ec);
+          if (got == 0 && ec == std::errc::interrupted)
+            continue;  // EINTR: retry, as the stager's ReadFully does
+          if (got == 0) {
+            Fail("read failed for " + std::string(t.name) +
+                 (ec ? ": " + ec.message() : std::string(": end of file")));
+            return d;
+          }
+          done += got;
+        }
+        src = reencode_source.data();
+      }
+      EncodeRowsQ8_0Parallel(t.type, src, src_row_bytes, count, t.cols,
+                             reencode_buffer.data(), workers);
+      if (from_file)
+        (void)platform::Advise(file, platform::AdviseHint::kDontNeed, offset,
+                               length);
+      if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + first * row_bytes,
+                    reencode_buffer.data(), count * row_bytes,
+                    hipMemcpyHostToDevice) != hipSuccess) {
+        Fail("upload failed for " + std::string(t.name));
+        return d;
+      }
+    }
+    if (hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
+        hipSuccess) {
+      Fail("tail clear failed for " + std::string(t.name));
+      return d;
+    }
+    d.data = ptr;
+    d.type = core::GgmlType::kQ8_0;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    if (t.experts == 1)
+      max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    return d;
+  }
+
+  /// `t` placed as route::UploadEncodingFor decides for its role. A format
+  /// no kernel of the role reads is refused. kNativeQ6K uploads the bytes as
+  /// stored; Model() adds the head's Q8_0 draft copy.
+  DeviceTensor Projection(const TensorRef& t, route::UploadRole role) {
+    if (t.empty() || !ok || !t.exl3.empty())
+      return Copy(t);
+    switch (route::UploadEncodingFor(role, t.type)) {
+      case route::UploadEncoding::kAsStored:
+        return Copy(t);
+      case route::UploadEncoding::kNativeQ6K:
+        // HeadQ6K quantizes up to eight activation rows into s_.x_q8, which
+        // is sized from max_q8_cols; a Q6_K head must count like a Q8_0 one.
+        max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+        return Copy(t);
+      case route::UploadEncoding::kQ8_0:
+        return CopyAsQ8_0(t);
+      case route::UploadEncoding::kUnsupported:
+        break;
+    }
+    Fail("unsupported HIP tensor format " +
+         std::string(core::ToString(t.type)) + " for " + std::string(t.name));
+    return {};
   }
 
   // GGUF packs [fc_embedding | fc_hidden] across each row. Split on a
@@ -518,9 +655,12 @@ struct Uploader {
     d.ple_norm_conv = Copy(l.ple_norm_conv);
     d.ple_conv1d = Copy(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp}, f32_router);
-    d.ffn_gate_exps = Copy(l.ffn_gate_exps);
-    d.ffn_up_exps = Copy(l.ffn_up_exps);
-    d.ffn_down_exps = Copy(l.ffn_down_exps);
+    d.ffn_gate_exps =
+        Projection(l.ffn_gate_exps, route::UploadRole::kRoutedExperts);
+    d.ffn_up_exps =
+        Projection(l.ffn_up_exps, route::UploadRole::kRoutedExperts);
+    d.ffn_down_exps =
+        Projection(l.ffn_down_exps, route::UploadRole::kRoutedExperts);
     d.shexp_gate = Copy(l.shexp_gate);
     d.shexp_up = Copy(l.shexp_up);
     d.shexp_down = Copy(l.shexp_down);
@@ -540,9 +680,24 @@ struct Uploader {
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards) {
     Uploaded u;
-    u.token_embd = Copy(w.token_embd);
-    u.output =
-        w.output.data == w.token_embd.data ? u.token_embd : Copy(w.output);
+    u.token_embd = Projection(w.token_embd, route::UploadRole::kTokenEmbedding);
+    const route::UploadEncoding head =
+        w.output.exl3.empty()
+            ? route::UploadEncodingFor(route::UploadRole::kOutputHead,
+                                       w.output.type)
+            : route::UploadEncoding::kAsStored;
+    if (w.output.data == w.token_embd.data) {
+      u.output = u.token_embd;
+    } else if (head == route::UploadEncoding::kNativeQ6K) {
+      // Every target logit reads the Q6_K head (Executor::HeadQ6K). output()
+      // is its Q8_0 copy only when a draft head will read that copy.
+      u.output_q6k = Projection(w.output, route::UploadRole::kOutputHead);
+      u.output = route::NeedsQ8DraftHeadCopy(head, draft_head)
+                     ? CopyAsQ8_0(w.output)
+                     : u.output_q6k;
+    } else {
+      u.output = Projection(w.output, route::UploadRole::kOutputHead);
+    }
     u.hc_head = Mixer(w.hc_head);
     u.layers.reserve(w.layers.size());
     for (const auto& l : w.layers) {
@@ -752,24 +907,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     }
     return nullptr;
   }
-  // The CPU reference also reads Q6_K, but the production embedding, dense
-  // and routed kernels do not. Reject it before allocating device weights.
-  const auto supported = [&](const TensorRef& t) {
-    if (t.type != core::GgmlType::kQ6_K)
-      return true;
-    if (error_msg != nullptr)
-      *error_msg = "unsupported HIP tensor format Q6_K: " + std::string(t.name);
-    return false;
-  };
-  const auto layer_supported = [&](const LayerWeights& l) {
-    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
-  };
-  if (!supported(w.token_embd) || !supported(w.output) ||
-      !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
-      (mtp != nullptr && !layer_supported(mtp->block))) {
-    return nullptr;
-  }
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   const auto regions = reader.GetMappedRegions();
@@ -818,6 +955,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     measure.exl3_model = w.exl3_storage != nullptr;
     measure.hc_mode = w.hc_mode;
     measure.f32_router = precision.router_f32;
+    measure.regions = shards;
+    measure.draft_head = mtp != nullptr;
     measure.bf16_as_f16 = precision.bf16_matrices_as_f16;
     (void)measure.Model(w, mtp, shard_count);
     if (!measure.ok) {
@@ -835,6 +974,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   up.exl3_model = w.exl3_storage != nullptr;
   up.hc_mode = w.hc_mode;
   up.f32_router = precision.router_f32;
+  up.regions = shards;
+  up.draft_head = mtp != nullptr;
   up.bf16_as_f16 = precision.bf16_matrices_as_f16;
   Uploaded uploaded = up.Model(w, mtp, shard_count);
   if (!up.ok || !stager->Finish(error_msg)) {
@@ -843,7 +984,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   assert(up.requested == measured);
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
-  m->output_bytes_ = w.output.SizeBytes();
+  m->output_q6k_ = uploaded.output_q6k;
+  // The row stride of the head as uploaded (re-encoded to Q8_0, or BF16
+  // converted to F16 in place); an EXL3 head keeps the file's size.
+  m->output_bytes_ =
+      uploaded.output.exl3 != nullptr
+          ? w.output.SizeBytes()
+          : std::size_t{uploaded.output.rows} *
+                UploadedRowBytes(uploaded.output.type, uploaded.output.cols);
   m->hc_head_ = uploaded.hc_head;
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;

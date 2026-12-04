@@ -941,6 +941,105 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
   }
 }
 
+// Q6_K dense projection (an output head kept in its GGUF format) of 1..8
+// rows, imported from upstream gufo
+// src/models/qwen4_35b_a3b/kernels/rocm/mmq/mmvq.hip.cpp@816c2f8a: one wave
+// per weight row, upstream's vec_dot_q6_K_q8_1 per lane and one 32-lane
+// reduction per input, so a row's logits do not depend on the batch width.
+template<int ncols_dst>
+__launch_bounds__(32, 1) static __global__
+    void mul_mat_vec_q6k_dense(const void* __restrict__ weights,
+                               const block_q8_1* __restrict__ input,
+                               float* __restrict__ output,
+                               const uint32_t ncols_x, const uint32_t nrows_x,
+                               const uint32_t stride_col_y) {
+  constexpr int qi = QI6_K;
+  constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x;
+  const int blocks_per_row = ncols_x / QK_K;
+  const int row_offset = row * blocks_per_row;
+  const int kqs = vdr * (lane % (qi / vdr));
+  float sum[ncols_dst] = {};
+  // vec_dot_q6_K_q8_1 with the weight decode hoisted out of the input loop:
+  // each input keeps its products, sum order and final scale.
+  const int iqs = kqs;
+  const int bq8_offset =
+      2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+  const int scale_offset =
+      (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+  const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    const int kby = kbx * (QK_K / QK8_1);
+    const block_q6_K* bq6_K =
+        static_cast<const block_q6_K*>(weights) + row_offset + kbx;
+    const int vl = get_int_b2(bq6_K->ql, iqs);
+    const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) +
+                                             iqs % (QI6_K / 4)) >>
+                   vh_shift;
+    const float d = bq6_K->d;
+    int vi[QR6_K];
+    int sc[QR6_K];
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+      sc[i] = bq6_K->scales[scale_offset + 4 * i];
+      const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+      const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+      vi[i] = __vsubss4((vil | vih), 0x20202020);
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      const block_q8_1* bq8_1 = input + j * stride_col_y + kby;
+      float sumf = 0.0f;
+#pragma unroll
+      for (int i = 0; i < QR6_K; ++i) {
+        const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+        const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+        sumf += d8 * (ggml_hip_dp4a(vi[i], u, 0) * sc[i]);
+      }
+      sum[j] += d * sumf;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < ncols_dst; ++j) {
+    sum[j] = warp_reduce_sum<32>(sum[j]);
+    if (lane == 0)
+      output[j * nrows_x + row] = sum[j];
+  }
+}
+
+template<int tokens>
+static void launch_q6k(const void* weights, const block_q8_1* input,
+                       float* output, int k, int rows, int input_stride,
+                       hipStream_t stream) {
+  if (tokens > 1) {
+    mul_mat_vec_q6k_dense<tokens><<<rows, 32, 0, stream>>>(
+        weights, input, output, k, rows, input_stride);
+  } else {
+    mul_mat_vec_q6k_dense<1><<<rows, 32, 0, stream>>>(weights, input, output,
+                                                      k, rows, input_stride);
+  }
+}
+
+void mul_mat_vec_q6k_dense_dispatch(const void* weights,
+                                    const block_q8_1* input, float* output,
+                                    int k, int rows, int tokens,
+                                    int input_stride, hipStream_t stream) {
+  GGML_ASSERT(k % QK_K == 0 && rows > 0 && tokens >= 1 && tokens <= 8);
+  switch (tokens) {
+    case 1: launch_q6k<1>(weights, input, output, k, rows, input_stride, stream); break;
+    case 2: launch_q6k<2>(weights, input, output, k, rows, input_stride, stream); break;
+    case 3: launch_q6k<3>(weights, input, output, k, rows, input_stride, stream); break;
+    case 4: launch_q6k<4>(weights, input, output, k, rows, input_stride, stream); break;
+    case 5: launch_q6k<5>(weights, input, output, k, rows, input_stride, stream); break;
+    case 6: launch_q6k<6>(weights, input, output, k, rows, input_stride, stream); break;
+    case 7: launch_q6k<7>(weights, input, output, k, rows, input_stride, stream); break;
+    default: launch_q6k<8>(weights, input, output, k, rows, input_stride, stream); break;
+  }
+}
+
 // The ordered unsigned image of a float: larger floats map to larger words,
 // and 0 lies below every finite value.
 static __device__ __forceinline__ uint32_t sketch_order(float v) {

@@ -13,8 +13,10 @@
 // ones in the kernels (static_asserts in the .hip.cpp files check it).
 // Pure host code: no HIP, so the CPU test can cover every decision.
 
+#include <array>
 #include <cstdint>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
 
 namespace gufo::models::qwen38_flash_next::route {
@@ -249,6 +251,94 @@ struct PrecisionPolicy {
   }
   return {};
 }
+
+/// Tensor roles whose stored format the upload may change. The role selects
+/// the kernels that read the tensor, so the same format can be handled
+/// differently per role.
+enum class UploadRole : std::uint8_t {
+  kTokenEmbedding,  ///< embedding gather (Q8_0, BF16, F16, F32 kernels)
+  kOutputHead,      ///< logits projection (the same formats)
+  kRoutedExperts    ///< gate/up/down expert banks (Q4_K, Q5_K, Q5_1, Q8_0)
+};
+
+/// How a tensor is placed on the device.
+enum class UploadEncoding : std::uint8_t {
+  kAsStored,  ///< the file's bytes, unchanged
+  /// Re-encoded to Q8_0 on the host while uploading. IQ4_NL is exact (same
+  /// 32-element blocks and F16 scale, the int8 code book is the value); Q6_K
+  /// rounds once more (host_reencode.hpp states the bound).
+  kQ8_0,
+  /// Output head only: the Q6_K bytes as stored, read by the native Q6_K
+  /// dense kernel in launches of up to eight rows (a row's logits do not
+  /// depend on the batch width). Draft-side tables need a Q8_0 head; see
+  /// NeedsQ8DraftHeadCopy.
+  kNativeQ6K,
+  /// No kernel reads this format in this role: the upload is refused.
+  kUnsupported
+};
+
+/// Whether the kernels of `role` read `type` as stored.
+[[nodiscard]] constexpr bool KernelsRead(UploadRole role,
+                                         core::GgmlType type) noexcept {
+  using core::GgmlType;
+  switch (role) {
+    case UploadRole::kTokenEmbedding:
+    case UploadRole::kOutputHead:
+      return type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ||
+             type == GgmlType::kF16 || type == GgmlType::kF32;
+    case UploadRole::kRoutedExperts:
+      return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
+             type == GgmlType::kQ5_1 || type == GgmlType::kQ8_0;
+  }
+  return false;
+}
+
+/// The upload of a tensor, decided by its role and stored format only (no
+/// profile check): a format the role's kernels read is uploaded as stored, so
+/// files without IQ4_NL or Q6_K (Flash-Next packs, Qwen4 UD-Q8_K_XL) upload
+/// byte for byte. UD-Q4_K_XL: IQ4_NL token_embd, Q6_K output head and Q6_K
+/// ffn_down_exps of layers 16-39; UD-Q6_K_XL: Q6_K expert banks.
+[[nodiscard]] constexpr UploadEncoding UploadEncodingFor(
+    UploadRole role, core::GgmlType type) noexcept {
+  using core::GgmlType;
+  if (KernelsRead(role, type))
+    return UploadEncoding::kAsStored;
+  switch (role) {
+    case UploadRole::kTokenEmbedding:
+      return type == GgmlType::kIQ4_NL || type == GgmlType::kQ6_K
+                 ? UploadEncoding::kQ8_0
+                 : UploadEncoding::kUnsupported;
+    case UploadRole::kOutputHead:
+      if (type == GgmlType::kQ6_K)
+        return UploadEncoding::kNativeQ6K;
+      return type == GgmlType::kIQ4_NL ? UploadEncoding::kQ8_0
+                                       : UploadEncoding::kUnsupported;
+    case UploadRole::kRoutedExperts:
+      return type == GgmlType::kQ6_K ? UploadEncoding::kQ8_0
+                                     : UploadEncoding::kUnsupported;
+  }
+  return UploadEncoding::kUnsupported;
+}
+
+/// A native Q6_K head also needs a Q8_0 re-encoding, but only for the MTP
+/// draft side: the per-session draft tables (rows copied by AppendDraftRows,
+/// projected through DraftTable), the Q4_K draft-prefix copy and its sketch
+/// (SetDraftVocab), and the in-place prefix without that copy. Every target
+/// logit reads the Q6_K head. Without a draft head nothing reads the copy.
+[[nodiscard]] constexpr bool NeedsQ8DraftHeadCopy(
+    UploadEncoding head, bool draft_head_loaded) noexcept {
+  return head == UploadEncoding::kNativeQ6K && draft_head_loaded;
+}
+
+/// Formats the binder accepts for token_embd and output.weight (the vocabulary
+/// matrices), and for the routed expert banks; each maps to an upload
+/// encoding other than kUnsupported for its role.
+inline constexpr std::array<core::GgmlType, 6> kVocabMatrixFormats = {
+    core::GgmlType::kQ8_0, core::GgmlType::kQ6_K, core::GgmlType::kIQ4_NL,
+    core::GgmlType::kBF16, core::GgmlType::kF16,  core::GgmlType::kF32};
+inline constexpr std::array<core::GgmlType, 5> kRoutedExpertFormats = {
+    core::GgmlType::kQ4_K, core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
+    core::GgmlType::kQ5_1, core::GgmlType::kQ8_0};
 
 /// Every Config-level decision, for tests and logging. The executor applies
 /// the predicates above to the actual tensor shapes; these are the values

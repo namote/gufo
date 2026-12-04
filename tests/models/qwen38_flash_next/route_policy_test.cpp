@@ -4,6 +4,7 @@
 
 #include "src/models/qwen38_flash_next/route_policy.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -270,12 +271,76 @@ void CheckQwen4() {
 
 }  // namespace
 
+// Upload formats (route::UploadEncodingFor): decided by role and stored
+// format only; a no-op for every format the kernels read as stored.
+void CheckUploadEncoding() {
+  using gufo::core::GgmlType;
+  using route::UploadEncoding;
+  using route::UploadRole;
+  const auto enc = route::UploadEncodingFor;
+  // UD-Q4_K_XL: IQ4_NL embedding, Q6_K head and Q6_K down experts.
+  Require(enc(UploadRole::kTokenEmbedding, GgmlType::kIQ4_NL) ==
+              UploadEncoding::kQ8_0,
+          "IQ4_NL embedding -> Q8_0");
+  Require(enc(UploadRole::kOutputHead, GgmlType::kQ6_K) ==
+              UploadEncoding::kNativeQ6K,
+          "Q6_K head -> native kernel");
+  Require(
+      enc(UploadRole::kOutputHead, GgmlType::kIQ4_NL) == UploadEncoding::kQ8_0,
+      "IQ4_NL head -> Q8_0");
+  Require(
+      enc(UploadRole::kRoutedExperts, GgmlType::kQ6_K) == UploadEncoding::kQ8_0,
+      "Q6_K experts -> Q8_0");
+  Require(enc(UploadRole::kTokenEmbedding, GgmlType::kQ6_K) ==
+              UploadEncoding::kQ8_0,
+          "Q6_K embedding -> Q8_0");
+  // Every format the Flash-Next packs and Qwen4 UD-Q8_K_XL contain in these
+  // roles uploads as stored: token_embd / output Q8_0 (BF16, F16, F32 also
+  // read), routed banks Q4_K, Q5_K, Q5_1, Q8_0.
+  for (const auto role : {UploadRole::kTokenEmbedding, UploadRole::kOutputHead})
+    for (const auto type :
+         {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32})
+      Require(enc(role, type) == UploadEncoding::kAsStored,
+              "vocabulary formats the kernels read are not touched");
+  for (const auto type :
+       {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ5_1, GgmlType::kQ8_0})
+    Require(enc(UploadRole::kRoutedExperts, type) == UploadEncoding::kAsStored,
+            "routed formats the kernels read are not touched");
+  // Formats no kernel of the role reads, without a re-encoding: refused.
+  Require(enc(UploadRole::kRoutedExperts, GgmlType::kIQ4_NL) ==
+                  UploadEncoding::kUnsupported &&
+              enc(UploadRole::kRoutedExperts, GgmlType::kBF16) ==
+                  UploadEncoding::kUnsupported &&
+              enc(UploadRole::kOutputHead, GgmlType::kQ4_K) ==
+                  UploadEncoding::kUnsupported &&
+              enc(UploadRole::kTokenEmbedding, GgmlType::kQ5_K) ==
+                  UploadEncoding::kUnsupported,
+          "undecodable formats are refused");
+  // Every format the binder accepts has an upload for its role.
+  for (const auto type : route::kVocabMatrixFormats)
+    for (const auto role :
+         {UploadRole::kTokenEmbedding, UploadRole::kOutputHead})
+      Require(enc(role, type) != UploadEncoding::kUnsupported,
+              "accepted vocabulary formats upload");
+  for (const auto type : route::kRoutedExpertFormats)
+    Require(
+        enc(UploadRole::kRoutedExperts, type) != UploadEncoding::kUnsupported,
+        "accepted routed formats upload");
+  // The Q8_0 copy of a native Q6_K head only exists for a draft head.
+  Require(route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, true) &&
+              !route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, false) &&
+              !route::NeedsQ8DraftHeadCopy(UploadEncoding::kAsStored, true) &&
+              !route::NeedsQ8DraftHeadCopy(UploadEncoding::kQ8_0, true),
+          "Q8_0 head copy only for a native Q6_K head with a draft head");
+}
+
 int main() {
   try {
     CheckLegacyEquivalence();
     CheckRowGroups();
     CheckFlashNext();
     CheckQwen4();
+    CheckUploadEncoding();
   } catch (const std::exception& e) {
     std::cerr << "route_policy_test: " << e.what() << '\n';
     return 1;

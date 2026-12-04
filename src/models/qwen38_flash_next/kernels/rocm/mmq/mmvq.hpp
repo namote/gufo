@@ -40,6 +40,12 @@ void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      const block_q8_1* input, float* output,
                                      uint32_t* counters, int k, int rows,
                                      float margin, hipStream_t stream);
+// Q6_K dense rows for 1..8 inputs (an output head kept in its GGUF format):
+// one wave per weight row, so a row's logits do not depend on the batch width.
+void mul_mat_vec_q6k_dense_dispatch(const void* weights,
+                                    const block_q8_1* input, float* output,
+                                    int k, int rows, int tokens,
+                                    int input_stride, hipStream_t stream);
 void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              const block_q8_1* input, const int32_t* ids, float* output,
                              int k, int rows, int tokens, int experts_used,

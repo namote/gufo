@@ -1146,6 +1146,11 @@ private:
   void DropReadyQ8() const;
   bool Dense(const DeviceTensor& w, const Q8Input& q, float* out,
              std::string* error_msg) const;
+  /// The Q6_K output head (DeviceModel::output_q6k) through the native
+  /// kernel, eight rows per launch at most, so a row's logits do not depend
+  /// on the batch width.
+  bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
+               std::string* error_msg) const;
   bool Dense(const DeviceTensor& w, const float* x, float* out,
              std::uint32_t n_tokens, std::string* error_msg) const;
   /// Whether DenseSharedSlices covers Dense(a) and Dense(b) here: two
