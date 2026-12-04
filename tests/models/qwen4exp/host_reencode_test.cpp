@@ -411,8 +411,53 @@ void TestParallel() {
 
 }  // namespace
 
+// DecodeRowsF32: the GGML dequantization row by row (Q8_0, Q6_K), exact
+// BF16 and F16 widening, rows at their stride.
+void TestDecodeF32() {
+  std::mt19937 rng(11);
+  std::uniform_int_distribution<int> byte(0, 255);
+  constexpr std::size_t cols = 512;
+  constexpr std::size_t rows = 3;
+  for (const GgmlType type : {GgmlType::kQ8_0, GgmlType::kQ6_K}) {
+    const std::size_t row_bytes = quant::QuantizedRowBytes(type, cols);
+    std::vector<std::uint8_t> src(rows * row_bytes);
+    for (auto& b : src)
+      b = static_cast<std::uint8_t>(byte(rng));
+    // Finite scales: F16 0x3C00-ish exponents in every block's scale bytes.
+    const std::size_t block_bytes = type == GgmlType::kQ8_0 ? 34 : 210;
+    const std::size_t scale_at = type == GgmlType::kQ8_0 ? 0 : 208;
+    for (std::size_t o = 0; o < src.size(); o += block_bytes)
+      src[o + scale_at + 1] = 0x2C;
+    std::vector<float> got(rows * cols), want(cols);
+    q::DecodeRowsF32(type, src.data(), row_bytes, rows, cols, got.data());
+    bool same = true;
+    for (std::size_t r = 0; r < rows; ++r) {
+      if (type == GgmlType::kQ8_0)
+        quant::DequantizeQ8_0(src.data() + r * row_bytes, want.data(), cols);
+      else
+        quant::DequantizeQ6_K(src.data() + r * row_bytes, want.data(), cols);
+      same = same && std::memcmp(want.data(), got.data() + r * cols,
+                                 cols * sizeof(float)) == 0;
+    }
+    Check(same, "DecodeRowsF32 equals the GGML dequantization");
+  }
+  const std::uint16_t halves[4] = {0x3C00, 0xC000, 0x0001, 0x7BFF};
+  float f16[4];
+  q::DecodeRowsF32(GgmlType::kF16,
+                   reinterpret_cast<const std::uint8_t*>(halves), 8, 1, 4, f16);
+  Check(f16[0] == 1.0F && f16[1] == -2.0F && f16[2] == 0x1p-24F &&
+            f16[3] == 65504.0F,
+        "F16 widens exactly");
+  const std::uint16_t bf[2] = {0x3F80, 0xC040};
+  float bf32[2];
+  q::DecodeRowsF32(GgmlType::kBF16, reinterpret_cast<const std::uint8_t*>(bf),
+                   4, 1, 2, bf32);
+  Check(bf32[0] == 1.0F && bf32[1] == -3.0F, "BF16 widens exactly");
+}
+
 int main() {
   TestFp16Rounding();
+  TestDecodeF32();
   TestIq4nlExact();
   TestQ6();
   TestQ5();

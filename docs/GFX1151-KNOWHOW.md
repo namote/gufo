@@ -1,5 +1,28 @@
 # gfx1151 optimization know-how
 
+## Qwen4-35B-A3B gap to upstream: cause and fix, December 5, 2026 (not deployed)
+
+Brief `plan/qwen4/GAP-BRIEF.md`. rocprofv3 kernel traces (`gufo bench -p 2048 -n 64 -r 1`, UD-Q4_K_XL, FP16 KV) of ours (`build/q4r`, `2d18ccbd`) and upstream `816c2f8a`, split per forward at the LM-head launch; timed pp2048 pass and mean decode token. Not the kernels: the imported kernels ran at the same speed on both sides. Three upload formats kept Qwen4 off routes upstream takes.
+
+| timed pp2048 pass, ms (launches) | ours before | upstream | ours after |
+| --- | ---: | ---: | ---: |
+| span / GPU busy | 727 / 718 (1550) | 603 / 593 (1268) | 584 / 575 (1242) |
+| `RmsNormKernel` (82 vs 5 calls) | 59.3 | 3.9 | - |
+| `QuantizeQ8TiledVec4Kernel` (162 vs 12) | 45.5 | 2.9 | - |
+| `W8A8BlockedWmma<64,128>` (192 vs 82) | 47.0 | 29.4 | - |
+| router: hipBLASLt F32 SGEMM vs `DenseF16GEMM<128,128>` | 41.3 | 7.8 | 7.8 |
+| decode token span (launches) | 18.36 (756) | 17.74 (644) | 17.74 (644) |
+
+1. **HC inject rows were Q8_0.** Qwen4 stores the four inject rows inside the Q8_0 `hc_*_down_inject`; every fused inject path (the deferring combines, `HcCombineMoeF16<…, kInject>`, `HcMixF16Gemm`, the decode `HcMixQ8FusedQwen4`) runs only for F32 rows, so each of the 80 mixers ran a separate norm + Q8 quantize + W8A8 (prefill) or GEMV + quantize (decode, 80 extra GEMV and 40 quantize launches per token). Upstream expands them to F32 at upload (`HcInjectUploadFor`). Fix: `route::UploadRole::kHcInject` -> `UploadEncoding::kF32` (host `DecodeRowsF32`, exact). pp2048 2838 -> 3280 (+15.6 %), d8192 2743 -> 3131, tg128 56.3 -> 57.7 (+2.4 %).
+2. **DeltaNet alpha/beta stayed a Q8_0 stack**, so the fused GGUF decode GDN launch (F32/F16/BF16 only) and the half-only prefill input were off (30 extra GEMV per token). Fix: `StackStorage::kHalf` (Q8_0 decoded on the host, narrowed to F16, as upstream's `expand_q8`). pp2048 3280 -> 3311, d8192 3131 -> 3188, tg same; decode launches now equal upstream's.
+3. **F32 router.** Kept F32 since the bring-up (near-tied routing), it ran hipBLASLt SGEMM in prefill (1 ms per layer) and the F32 `RouterFusedKernel` in decode (+0.25 ms per token). With item 1 in place the F16 router (upstream's) is at least as accurate here, so Qwen4's `PrecisionPolicy` now runs it F16. pp2048 3311 -> 3540 (+6.9 %), d8192 3188 -> 3400, tg128 57.7 -> 58.4 (+1.3 %), d8192 tg 55.5 -> 56.2.
+
+Quick benches are unpreflighted, same session, alternated (`bench -p 2048 -n 128 -d 0,8192 -r 2`, two pairs each): direction only; the matched preflighted window is still to run. Upstream's recorded matched numbers are pp2048 3408 / 3337 (d8192), tg 58.86 / 56.42.
+
+Accuracy (against the w2 F32 reference dumps; before: max KL 0.026, top-1 4/5 and 9/10): after all three, 5- and 10-token prompts at batch 1/5/16 max per-row KL 0.0061 / 0.0117 / 0.0124, top-1 5/5 and 10/10. Long-text NLL (3,635 positions, `gpu_probe --nll`) batch 2048 / 1025: before 1.9266 / 1.9229, items 1+2 1.9301 / 1.9248, all three 1.9224 / 1.9218. MTP greedy equals AR with the sidecar and the built-in block; Flash-Next c03 greedy short/mid/long identical to the deployed binary (no kernel source changed; c03 inject rows are host-widened F32 and its alpha/beta F32, so its upload is unchanged).
+
+Still open: upstream runs a `BSS_BH` hipBLASLt GEMM (2 calls, 15.5 ms) that we do not, and our HC-up `DenseF16GEMM<256,128,1,4,2,32>` is 37.9 vs 36.0 ms; decode now matches under the tracer (17.74 ms per token both), so any remaining tg gap must show in the matched window.
+
 ## Qwen4-35B-A3B after both imports: matched window against upstream, December 5, 2026, 03:05 (not deployed)
 
 Evidence `build/q4perf/w4-20261205T030454/`. HEAD `34688d0e` (prefill import `a81f4e86` plus the decode/MTP import), RelWithDebInfo `build/q4r`; upstream `816c2f8a`, same UD-Q4_K_XL GGUF, `tools/bench/host_preflight.sh` before every process, FP16 KV, temperature 0, default draft width.

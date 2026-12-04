@@ -9,8 +9,10 @@
 #include <map>
 #include <span>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/weight_upload.hpp"
@@ -366,6 +368,86 @@ struct Uploader {
     return d;
   }
 
+  /// Whether DecodeF32 reads `t`: a GGUF tensor of a decodable format.
+  [[nodiscard]] static bool HostDecodable(const TensorRef& t) {
+    return CanDecodeF32(t.type) && !t.memory_owned && !t.safetensors &&
+           t.exl3.empty() && t.experts == 1;
+  }
+
+  /// The values of `t` (HostDecodable) decoded to F32 on the host
+  /// (host_reencode.hpp DecodeRowsF32), for small tensors only (HC inject
+  /// rows, DeltaNet alpha/beta rows): read in one piece from the shard's
+  /// file handle, or the mapping without one. Empty after a Fail.
+  std::vector<float> DecodeF32(const TensorRef& t) {
+    const std::size_t src_row_bytes = t.RowBytes();
+    const std::size_t length = src_row_bytes * t.rows;
+    const std::size_t shard = shard_base + t.shard;
+    const platform::PlatformFile file = shard < regions.size()
+                                            ? regions[shard].file_descriptor
+                                            : platform::kInvalidFile;
+    const std::uint8_t* src = static_cast<const std::uint8_t*>(t.data);
+    std::vector<std::uint8_t> source;
+    if (file != platform::kInvalidFile) {
+      source.resize(length);
+      std::size_t done = 0;
+      while (done < length) {
+        std::error_code ec;
+        const std::size_t got =
+            platform::ReadAt(file, t.file_offset + done, source.data() + done,
+                             length - done, ec);
+        if (got == 0 && ec == std::errc::interrupted)
+          continue;  // EINTR: retry, as the stager's ReadFully does
+        if (got == 0) {
+          Fail("read failed for " + std::string(t.name) +
+               (ec ? ": " + ec.message() : std::string(": end of file")));
+          return {};
+        }
+        done += got;
+      }
+      src = source.data();
+    }
+    std::vector<float> values(std::size_t{t.rows} * t.cols);
+    DecodeRowsF32(t.type, src, src_row_bytes, t.rows, t.cols, values.data());
+    return values;
+  }
+
+  /// `t` decoded to F32 on the host (DecodeF32) and uploaded.
+  DeviceTensor CopyAsF32(const TensorRef& t) {
+    DeviceTensor d;
+    if (t.empty() || !ok)
+      return d;
+    if (!HostDecodable(t)) {
+      Fail("no host F32 decoding for " + std::string(t.name));
+      return d;
+    }
+    const std::size_t size = std::size_t{t.rows} * t.cols * sizeof(float);
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+      Fail("device allocation failed for " + std::string(t.name) + " (" +
+           std::to_string(size) + " bytes as F32)");
+      return d;
+    }
+    if (Measuring())
+      return d;
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    const std::vector<float> values = DecodeF32(t);
+    if (!ok)
+      return d;
+    if (hipMemcpy(ptr, values.data(), size, hipMemcpyHostToDevice) !=
+            hipSuccess ||
+        hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
+            hipSuccess) {
+      Fail("upload failed for " + std::string(t.name));
+      return d;
+    }
+    d.data = ptr;
+    d.type = core::GgmlType::kF32;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    return d;
+  }
+
   /// `t` placed as route::UploadEncodingFor decides for its role. A format
   /// no kernel of the role reads is refused. kNativeQ6K uploads the bytes as
   /// stored; Model() adds the head's Q8_0 draft copy.
@@ -382,6 +464,8 @@ struct Uploader {
         return Copy(t);
       case route::UploadEncoding::kQ8_0:
         return CopyAsQ8_0(t);
+      case route::UploadEncoding::kF32:
+        return CopyAsF32(t);
       case route::UploadEncoding::kUnsupported:
         break;
     }
@@ -458,14 +542,29 @@ struct Uploader {
     bytes -= full_row_bytes * t.rows + kTailMargin;
   }
 
+  /// How Stack stores its rows on the device.
+  enum class StackStorage : std::uint8_t {
+    /// F32 narrowed to F16 (the wide-batch GEMM tier runs F16 at speed);
+    /// Q8_0 and F16 as stored (a Q8_0 stack merges projections of one input
+    /// into a single decode GEMV).
+    kNative,
+    /// F32 kept (the router under PrecisionPolicy::router_f32: near-tied
+    /// top-k choices flip at F16); otherwise kNative.
+    kKeepF32,
+    /// F16 whatever the stored format: a Q8_0 stack is decoded to F32 on the
+    /// host first, then narrowed like an F32 one. The DeltaNet alpha/beta
+    /// rows: the fused GGUF decode launch projects them only from F32, F16 or
+    /// BF16 rows, and the wide prefill shares the F16 input of the stacked
+    /// SSM in-projection only with an F16 alpha/beta (upstream gufo
+    /// `device_model.cpp@816c2f8a` stacks them the same way, `expand_q8`).
+    kHalf
+  };
+
   /// Uploads matrices of one type stacked along rows; every input shares
-  /// `cols`. An F32 stack (router logits, GDN alpha/beta: the only
-  /// unquantized projections) is narrowed to F16, which the wide-batch GEMM
-  /// tier runs at speed, unless `keep_f32` is set (the router of a non-
-  /// Flash-Next profile: near-tied top-k choices flip at F16). A Q8_0 stack
-  /// merges projections of one input into a single decode GEMV.
+  /// `cols`. F32 stacks are the router logits and GDN alpha/beta (the only
+  /// unquantized projections); `storage` picks the device format.
   DeviceTensor Stack(std::initializer_list<const TensorRef*> parts,
-                     bool keep_f32 = false) {
+                     StackStorage storage = StackStorage::kNative) {
     DeviceTensor d;
     if (!ok) {
       return d;
@@ -473,15 +572,19 @@ struct Uploader {
     std::size_t rows = 0;
     std::size_t size = 0;
     const core::GgmlType type = (*parts.begin())->type;
+    const bool decode_q8 =
+        storage == StackStorage::kHalf && type == core::GgmlType::kQ8_0;
     for (const TensorRef* t : parts) {
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
           (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           type != core::GgmlType::kF16)) {
+           type != core::GgmlType::kF16) ||
+          (decode_q8 && !HostDecodable(*t))) {
         Fail("stacked upload needs F32, F16 or Q8_0 tensors of one shape");
         return d;
       }
       rows += t->rows;
-      size += t->SizeBytes();
+      size += decode_q8 ? std::size_t{t->rows} * t->cols * sizeof(float)
+                        : t->SizeBytes();
     }
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
@@ -493,6 +596,19 @@ struct Uploader {
       bytes += size + kTailMargin;
       std::size_t offset = 0;
       for (const TensorRef* t : parts) {
+        if (decode_q8) {
+          const std::vector<float> values = DecodeF32(*t);
+          if (!ok)
+            return d;
+          const std::size_t part = values.size() * sizeof(float);
+          if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset, values.data(),
+                        part, hipMemcpyHostToDevice) != hipSuccess) {
+            Fail("upload failed for " + std::string(t->name));
+            return d;
+          }
+          offset += part;
+          continue;
+        }
         const bool copied =
             t->memory_owned
                 ? hipMemcpyAsync(static_cast<std::uint8_t*>(ptr) + offset,
@@ -509,8 +625,9 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    if (type == core::GgmlType::kQ8_0 || type == core::GgmlType::kF16 ||
-        keep_f32) {
+    if ((type == core::GgmlType::kQ8_0 && !decode_q8) ||
+        type == core::GgmlType::kF16 ||
+        (type == core::GgmlType::kF32 && storage == StackStorage::kKeepF32)) {
       if (Measuring()) {
         return d;
       }
@@ -604,7 +721,7 @@ struct Uploader {
     DeviceMixer d{Copy(m.norm),
                   Dense(m.down),
                   plan.calibrated ? Copy(m.up_q8) : Dense(m.up),
-                  Dense(m.inject),
+                  Projection(m.inject, route::UploadRole::kHcInject),
                   {}};
     if (plan.calibrated) {
       d.down_q8 = Copy(m.down_q8);
@@ -653,7 +770,8 @@ struct Uploader {
     }
     d.ssm_conv1d = Copy(l.ssm_conv1d);
     if (l.linear) {
-      d.ssm_alpha_beta = Stack({&l.ssm_alpha, &l.ssm_beta});
+      d.ssm_alpha_beta =
+          Stack({&l.ssm_alpha, &l.ssm_beta}, StackStorage::kHalf);
     }
     d.ssm_dt = Copy(l.ssm_dt);
     d.ssm_a = Copy(l.ssm_a);
@@ -679,7 +797,9 @@ struct Uploader {
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
     d.ple_conv1d = Copy(l.ple_conv1d);
-    d.router = Stack({&l.router, &l.shexp_gate_inp}, f32_router);
+    d.router =
+        Stack({&l.router, &l.shexp_gate_inp},
+              f32_router ? StackStorage::kKeepF32 : StackStorage::kNative);
     d.ffn_gate_exps =
         Projection(l.ffn_gate_exps, route::UploadRole::kRoutedExperts);
     d.ffn_up_exps =

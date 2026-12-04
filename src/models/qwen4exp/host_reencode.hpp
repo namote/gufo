@@ -74,6 +74,21 @@ void EncodeRowsQ8_0Parallel(core::GgmlType type, const std::uint8_t* src,
                             std::size_t cols, std::uint8_t* dst,
                             std::size_t workers);
 
+/// Whether DecodeRowsF32 reads `type` (Q8_0, Q5_K, Q6_K, BF16, F16).
+[[nodiscard]] constexpr bool CanDecodeF32(core::GgmlType type) noexcept {
+  return type == core::GgmlType::kQ8_0 || type == core::GgmlType::kQ5_K ||
+         type == core::GgmlType::kQ6_K || type == core::GgmlType::kBF16 ||
+         type == core::GgmlType::kF16;
+}
+
+/// Decodes `rows` consecutive rows of `cols` elements, each `src_row_bytes`
+/// apart, into rows * cols floats at `dst`: the exact values the format
+/// stores (the GGML dequantization; BF16 and F16 widen exactly), with no
+/// further rounding.
+void DecodeRowsF32(core::GgmlType type, const std::uint8_t* src,
+                   std::size_t src_row_bytes, std::size_t rows,
+                   std::size_t cols, float* dst);
+
 }  // namespace gufo::models::qwen4exp
 
 #endif  // GUFO_MODELS_QWEN4EXP_HOST_REENCODE_HPP_

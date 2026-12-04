@@ -167,10 +167,12 @@ struct ProfileTraits {
                       .expert_ff = 512,
                       .shared_expert_ff = 512,
                       .ple_head_dim = 128},
-          // Qwen4 stores attention, DeltaNet and shared experts in BF16 and
-          // has 256 near-tied routing choices; both were needed to match
-          // llama.cpp (docs/GFX1151-KNOWHOW.md, Qwen4 accuracy bring-up).
-          PrecisionPolicy(/*router_f32=*/true, /*bf16_matrices_as_f16=*/true),
+          // Qwen4 stores attention, DeltaNet and shared experts in BF16; the
+          // F16 activations were needed to match llama.cpp (docs/GFX1151-
+          // KNOWHOW.md, Qwen4 accuracy bring-up). The router runs F16 as
+          // upstream's does: once the inject rows were F32 it measured as
+          // accurate as the F32 router (KNOWHOW, the gap-to-upstream entry).
+          PrecisionPolicy(/*router_f32=*/false, /*bf16_matrices_as_f16=*/true),
           // Runs the generic routes: route_policy.hpp turns the Flash-Next
           // shape-specialized kernels off for its dimensions.
           /*kernels_qualified=*/true, tokenization::ChatTemplateFamily::kQwen4,

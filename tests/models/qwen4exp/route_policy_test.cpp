@@ -424,7 +424,8 @@ void CheckProfileTable() {
                              .shared_expert_ff = 512,
                              .ple_head_dim = 128}),
           "Qwen4 dimensions");
-  Require(q4.precision.router_f32, "Qwen4 router must stay F32");
+  Require(!q4.precision.router_f32,
+          "Qwen4 router runs F16 (upstream's numerics, measured)");
   Require(q4.precision.bf16_matrices_as_f16,
           "Qwen4 BF16 matrices must run with F16 activations");
   Require(q4.kernels_qualified, "Qwen4 kernels are qualified");
@@ -524,6 +525,20 @@ void CheckUploadEncoding() {
     Require(e != UploadEncoding::kQ8_0 || qfn::CanEncodeQ8_0(type),
             "every dense re-encoding has a host encoder");
   }
+  // HC inject rows reach the device as F32 (the fused inject kernels read
+  // nothing else): F32 as stored, every other accepted format decoded.
+  Require(
+      enc(UploadRole::kHcInject, GgmlType::kF32) == UploadEncoding::kAsStored,
+      "F32 inject rows are not touched");
+  for (const auto type : {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
+                          GgmlType::kQ5_K, GgmlType::kQ6_K}) {
+    Require(enc(UploadRole::kHcInject, type) == UploadEncoding::kF32,
+            "inject rows decoded to F32");
+    Require(qfn::CanDecodeF32(type), "every inject decoding has a decoder");
+  }
+  Require(enc(UploadRole::kHcInject, GgmlType::kQ4_K) ==
+              UploadEncoding::kUnsupported,
+          "undecodable inject formats are refused");
   // The Q8_0 copy of a native Q6_K head only exists for a draft head.
   Require(route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, true) &&
               !route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, false) &&

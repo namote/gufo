@@ -18,13 +18,14 @@ namespace {
 
 using core::GgmlType;
 
-/// HC inject rows (alone or below the down rows in `_down_inject`): F32,
-/// Q8_0 or BF16 as stored, Q5_K and Q6_K re-encoded to Q8_0 at upload
-/// (route::UploadRole::kDenseMatrix). No inject kernel reads F16.
+/// HC inject rows (alone or below the down rows in `_down_inject`): every
+/// format reaches the device as F32 rows, decoded on the host where stored
+/// otherwise (route::UploadRole::kHcInject).
 constexpr GgmlType kInjectFormats[] = {GgmlType::kF32, GgmlType::kQ8_0,
                                        GgmlType::kBF16, GgmlType::kQ5_K,
                                        GgmlType::kQ6_K};
-/// DeltaNet beta/alpha rows (read as F32, BF16 or Q8_0, never re-encoded).
+/// DeltaNet beta/alpha rows (F32, BF16 or Q8_0; the device keeps them as F16,
+/// see DeviceModel's StackStorage::kHalf).
 constexpr GgmlType kSsmGateFormats[] = {GgmlType::kF32, GgmlType::kBF16,
                                         GgmlType::kQ8_0};
 

@@ -408,9 +408,16 @@ enum class UploadRole : std::uint8_t {
   kOutputHead,      ///< logits projection (the same formats)
   kRoutedExperts,   ///< gate/up/down expert banks (Q4_K, Q5_K, Q5_1, Q8_0)
   /// Every other weight matrix: attention, DeltaNet, indexer, PLE and shared
-  /// expert projections, the HC mixer down/up/inject rows and the MTP block's
+  /// expert projections, the HC mixer down/up rows and the MTP block's
   /// eh_proj (the dense GEMV/GEMM kernels: Q8_0, BF16, F16, F32)
-  kDenseMatrix
+  kDenseMatrix,
+  /// The HC mixer's inject rows ([hc_dim -> hc_count]): the fused inject
+  /// kernels (the combines, HcMixEpilogue, the fused decode mixer) read F32
+  /// rows only. Any other format would take a separate Dense projection per
+  /// mixer, with its own norm and activation quantization (upstream gufo
+  /// `device_model.cpp@816c2f8a` CopyF32 / HcInjectUploadFor likewise expands
+  /// Q8_0 and BF16 inject rows to F32).
+  kHcInject
 };
 
 /// How a tensor is placed on the device.
@@ -425,6 +432,9 @@ enum class UploadEncoding : std::uint8_t {
   /// depend on the batch width). Draft-side tables need a Q8_0 head; see
   /// NeedsQ8DraftHeadCopy.
   kNativeQ6K,
+  /// Decoded to F32 on the host while uploading (host_reencode.hpp
+  /// DecodeRowsF32): the values the format stores, no further rounding.
+  kF32,
   /// No kernel reads this format in this role: the upload is refused.
   kUnsupported
 };
@@ -444,18 +454,21 @@ enum class UploadEncoding : std::uint8_t {
     case UploadRole::kDenseMatrix:
       return type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ||
              type == GgmlType::kF16 || type == GgmlType::kF32;
+    case UploadRole::kHcInject:
+      return type == GgmlType::kF32;
   }
   return false;
 }
 
 /// The upload of a tensor, decided by its role and stored format only (no
-/// profile check): a format the role's kernels read is uploaded as stored, so
-/// files without IQ4_NL, Q5_K or Q6_K outside the routed banks (Flash-Next
-/// packs, Qwen4 UD-Q8_K_XL and the Q8_0 MTP file) upload byte for byte.
-/// UD-Q4_K_XL: IQ4_NL token_embd, Q6_K output head and Q6_K ffn_down_exps of
-/// layers 16-39, and its MTP block (blk.40) with Q5_K dense and HC matrices,
-/// which upstream gufo also re-encodes to Q8_0 at upload; UD-Q6_K_XL: Q6_K
-/// expert banks.
+/// profile check): a format the role's kernels read is uploaded as stored.
+/// Except for the HC inject rows (F32 always; GGUF files store them Q8_0 or
+/// Q5_K), files without IQ4_NL, Q5_K or Q6_K outside the routed banks
+/// (Flash-Next packs, Qwen4 UD-Q8_K_XL and the Q8_0 MTP file) upload byte for
+/// byte. UD-Q4_K_XL: IQ4_NL token_embd, Q6_K output head and Q6_K
+/// ffn_down_exps of layers 16-39, and its MTP block (blk.40) with Q5_K dense
+/// and HC down/up matrices, which upstream gufo also re-encodes to Q8_0 at
+/// upload; UD-Q6_K_XL: Q6_K expert banks.
 [[nodiscard]] constexpr UploadEncoding UploadEncodingFor(
     UploadRole role, core::GgmlType type) noexcept {
   using core::GgmlType;
@@ -478,6 +491,13 @@ enum class UploadEncoding : std::uint8_t {
       // Bounded: one more rounding (host_reencode.hpp states the bound).
       return type == GgmlType::kQ5_K || type == GgmlType::kQ6_K
                  ? UploadEncoding::kQ8_0
+                 : UploadEncoding::kUnsupported;
+    case UploadRole::kHcInject:
+      // Exact: the stored values, decoded once (a few rows per mixer).
+      return type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ||
+                     type == GgmlType::kF16 || type == GgmlType::kQ5_K ||
+                     type == GgmlType::kQ6_K
+                 ? UploadEncoding::kF32
                  : UploadEncoding::kUnsupported;
   }
   return UploadEncoding::kUnsupported;
