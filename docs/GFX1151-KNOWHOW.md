@@ -23,6 +23,21 @@ Accuracy (against the w2 F32 reference dumps; before: max KL 0.026, top-1 4/5 an
 
 Still open: upstream runs a `BSS_BH` hipBLASLt GEMM (2 calls, 15.5 ms) that we do not, and our HC-up `DenseF16GEMM<256,128,1,4,2,32>` is 37.9 vs 36.0 ms; decode now matches under the tracer (17.74 ms per token both), so any remaining tg gap must show in the matched window.
 
+## Qwen4-35B-A3B after the upload-format fix: matched window against upstream, December 5, 2026, 04:14 (not deployed)
+
+Evidence `build/q4perf/w5-20261205T041410/`, HEAD `c640b7dc` (F32 HC inject rows, F16 DeltaNet alpha/beta, F16 router), otherwise the same setup as the 03:05 window below.
+
+| tok/s | upstream | ours | ratio |
+| --- | ---: | ---: | ---: |
+| pp2048 (d0 / d8192 / d32768) | 3407 / 3342 / 3178 | 3535 / 3398 / 3216 | **1.038 / 1.017 / 1.012** |
+| tg128 (d0 / d8192 / d32768) | 58.78 / 56.38 / 56.16 | 58.30 / 56.14 / 55.98 | 0.992 / 0.996 / 0.997 |
+| MTP, Q8_0 sidecar: pp2048 / tg128 | 3285 / 75.76 (47 of 93 drafts) | 3271 / 76.05 (48 of 83) | 0.996 / 1.004 |
+| MTP, own block: pp2048 / tg128 | 3234 / 82.19 (56 of 100) | 3168 / 80.60 (56 of 97) | 0.980 / 0.981 |
+
+Control: deployed c03 1464.1 / 75.29 / 1422.1 / 65.59; new build on c03 1462.1 / 75.47 / 1419.4 / 65.42. Accuracy: max per-row KL 0.0061 (5 tokens) and 0.0117/0.0117/0.0124 (10 tokens, batch 1/5/16), top-1 5/5 and 10/10; MTP greedy equals AR (sidecar and own block); Korean chat coherent; Flash-Next outputs identical.
+
+The sidecar MTP lead of the 03:05 window (80.0 vs 75.8) came from the bench text, not speed: with the F32 router our greedy text accepted 59 of 90 drafts; with the F16 router it follows upstream's text (48 of 83). With the own block, acceptance now matches upstream (56 of 97 vs 56 of 100), so the remaining 2 % is per-cycle cost; MTP-mode prefill also trails (3168 vs 3234) while plain prefill leads.
+
 ## Qwen4-35B-A3B after both imports: matched window against upstream, December 5, 2026, 03:05 (not deployed)
 
 Evidence `build/q4perf/w4-20261205T030454/`. HEAD `34688d0e` (prefill import `a81f4e86` plus the decode/MTP import), RelWithDebInfo `build/q4r`; upstream `816c2f8a`, same UD-Q4_K_XL GGUF, `tools/bench/host_preflight.sh` before every process, FP16 KV, temperature 0, default draft width.
