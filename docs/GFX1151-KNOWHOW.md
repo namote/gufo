@@ -1,5 +1,24 @@
 # gfx1151 optimization know-how
 
+## Qwen4-35B-A3B after both imports: matched window against upstream, December 5, 2026, 03:05 (not deployed)
+
+Evidence `build/q4perf/w4-20261205T030454/`. HEAD `34688d0e` (prefill import `a81f4e86` plus the decode/MTP import), RelWithDebInfo `build/q4r`; upstream `816c2f8a`, same UD-Q4_K_XL GGUF, `tools/bench/host_preflight.sh` before every process, FP16 KV, temperature 0, default draft width.
+
+| tok/s | upstream | ours | ratio | ours before imports (w2) |
+| --- | ---: | ---: | ---: | ---: |
+| pp2048 | 3408 | 2831 | 0.83 | 2124 |
+| pp2048 @ d8192 / d32768 | 3337 / 3175 | 2741 / 2635 | 0.82 / 0.83 | 1972 / 1922 |
+| tg128 | 58.86 | 56.50 | 0.96 | 54.2 |
+| tg128 @ d8192 / d32768 | 56.42 / 56.19 | 54.09 / 54.15 | 0.96 | 52.5 / 52.3 |
+| MTP, Q8_0 sidecar, tg128 | 75.78 | 80.01 | **1.06** | 71.9 |
+| MTP, the GGUF's own block, tg128 | 82.30 | 81.10 | 0.985 | - |
+
+Control: deployed Flash-Next c03 (documented command, MTP 6, kvarn-k8v8, q8-calibrated HC) pp2048 1466.8, tg128 75.39, d2048 1423.5 / 65.43, so the host matches the recorded state; the new build on c03 gives 1461.3 / 75.56 / 1420.6 / 65.65 (same within noise).
+
+Accuracy in the same window (against the w2 F32 reference dumps): 5- and 10-token prompts at batch 1/5/16 max per-row KL 0.026/0.024/0.025, top-1 4/5 and 9/10 (the row-1 near-tie described below); MTP greedy output equals AR with both the sidecar and the built-in block; Korean chat coherent; Flash-Next c03 greedy outputs on the short, mid and long prompts identical to the deployed binary.
+
+Still behind: prefill by about 17 % at every depth and AR decode by 4 %. The built-in MTP block is 1.5 % behind; the sidecar is ahead.
+
 ## Qwen4-35B-A3B upstream prefill kernel import, December 5, 2026 (not deployed)
 
 Upstream gufo `816c2f8a` (`src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp`) is its own Flash-Next kernel file with a small Qwen4 delta (diff of its `qwen38_flash_next` and `qwen4_35b_a3b` copies: about 340 changed lines). Each delta was applied to a copy of this engine's Flash-Next kernel under `src/models/qwen4exp/kernels/rocm/qwen4/` (kernels renamed `Qwen4...`), routed through `route_policy.hpp` enums (`WmmaPrefill`, `RoutedDown`, `QkvEpilogue`, `SsmConv`, `SsmOutF16`, `HcProjection`). The HC down projection needed only a host launcher change (`HcDownF16Gemm` over rank 256 x 8192, `route::HcDownF16Tiles`). Device-code identity: per-kernel comparison of every gfx1151 code object (`kerncmp.py`, strip-debug, `.text` and masked `.kd`) between `ef60f51a` and the candidate: 11,273 of 11,273 existing symbols identical, 30 new `Qwen4...` symbols. Flash-Next c03 greedy 64-token outputs (short, mid, long raw prompts) are identical to the deployed ones.
