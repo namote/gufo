@@ -97,6 +97,31 @@ Items 4-5 of `plan/qwen4/IMPORT-BRIEF.md` on UD-Q4_K_XL. Timings are quick unpre
 
 **MTP from the GGUF's own block (kept).** `--mtp-model` may now name the UD-Q4_K_XL file itself: its `blk.40` (Q5_K attention, shared-expert, `nextn.eh_proj`, `hc_*_down_inject`, `hc_*_up` and `nextn.hc_head_*`; Q5_K routed banks; BF16 indexer) binds through the new `route::UploadRole::kDenseMatrix`: every dense and HC mixer matrix is placed by `UploadEncodingFor(role, format)` (Q8_0, BF16, F16, F32 as stored; Q5_K and Q6_K re-encoded to Q8_0 on the host, as upstream's `device_model.cpp@816c2f8a` does; anything else refused), so files without such tensors upload byte for byte. `host_reencode` gained Q5_K (`quant::DequantizeQ5_K`, then the Q6_K rule: F16 scale amax / 127, round to nearest; bound half a Q8_0 step, 0.40 % of the block's amax). CPU test on 131,072 random Q5_K elements: within the bound, plus an independent ggml-layout reference vector. The eh_proj split now splits the uploaded (Q8_0) rows. Results: trunk logits byte-identical (the trunk has no Q5_K dense tensor), MTP greedy output with the built-in block equals AR, Flash-Next identical. MTP tg128, `-p 2048 -n 128 -r 2`, alternated twice: built-in block 76.39 / 75.78 tok/s, Q8_0 sidecar 74.97 / 75.01 (+1-2 %; upstream reports 82.1 vs 75.9). The gap to upstream's gain is not the block's accuracy (both produce the AR text); the draft width is the suspect (next item).
 
+**Qwen4 MTP cost table (measured, not adopted).** `qwen4exp_gpu_probe --model Q4.gguf --mtp-model Q4.gguf --cost-audit 0 --context 65536` (and `--cost-audit 1 --sampled-head`), FP16 KV, 2048-row capacity, medians of three warmed cycles, unpreflighted. Milliseconds per cycle, widths 1..8:
+
+| depth, cohort | w1 | w2 | w3 | w4 | w5 | w6 | w7 | w8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0, C1 | 18.3 | 23.4 | 28.2 | 33.1 | 37.9 | 42.2 | 47.3 | 51.8 |
+| 0, C2 | 24.9 | 31.9 | 39.3 | 47.4 | 61.0 | 67.4 | 76.0 | 82.4 |
+| 0, C4 | 31.0 | 43.2 | 62.7 | 77.0 | 94.9 | 106.8 | 127.2 | 137.7 |
+| 0, C6 | 36.9 | 62.1 | 86.2 | 106.1 | 130.0 | 152.5 | 179.2 | 193.8 |
+| 0, C8 | 43.2 | 74.2 | 103.7 | 136.5 | 165.1 | 193.4 | 227.2 | 250.0 |
+| 4096, C1 | 19.3 | 24.3 | 29.2 | 34.2 | 39.1 | 43.6 | 48.9 | 53.4 |
+| 4096, C2 | 26.2 | 33.8 | 41.4 | 49.4 | 63.5 | 70.9 | 79.3 | 85.8 |
+| 4096, C4 | 33.6 | 46.7 | 66.9 | 80.4 | 99.5 | 111.8 | 133.7 | 146.2 |
+| 4096, C6 | 41.0 | 66.9 | 91.4 | 111.6 | 137.5 | 162.4 | 189.9 | 208.6 |
+| 4096, C8 | 48.9 | 80.6 | 111.1 | 144.4 | 175.8 | 207.8 | 241.8 | 269.3 |
+| 32768, C1 | 19.5 | 24.8 | 29.8 | 34.5 | 39.9 | 44.0 | 49.5 | 53.9 |
+| 32768, C2 | 26.6 | 34.3 | 41.9 | 49.7 | 64.3 | 70.8 | 79.3 | 86.3 |
+| 32768, C4 | 34.1 | 47.0 | 67.2 | 80.9 | 100.5 | 112.6 | 134.2 | 146.6 |
+| 32768, C6 | 41.7 | 67.9 | 92.5 | 112.4 | 138.3 | 162.7 | 192.0 | 210.0 |
+| 32768, C8 | 49.3 | 81.3 | 112.1 | 144.7 | 177.2 | 208.6 | 244.6 | 272.6 |
+| sampled head C1, depth 0 / 4096 / 32768 | 18.3 / 19.3 / 19.6 | 22.3 / 23.2 / 23.6 | 25.7 / 26.8 / 27.4 | 29.4 / 30.4 / 31.0 | 33.0 / 34.3 / 34.9 | 36.0 / 37.6 / 38.1 | 40.5 / 42.0 / 42.3 | 43.8 / 44.9 / 45.2 |
+
+Only ratios to width 1 matter to `MtpLengthController`: a draft costs relatively more here than in the Flash-Next table Qwen4 borrows (C1 width 4: 1.81x against 1.72x; C1 is about half Flash-Next's absolute time). Wired in as `kQwen4MtpCosts`, MTP tg128 (`-p 2048 -n 128 -r 2`, same session) was built-in block 75.34 / 76.52 and sidecar 75.04 / 71.23, against 76.39 / 75.78 and 74.97 / 75.01 with the Flash-Next table: no measurable difference, so `profiles.hpp` keeps the Flash-Next table (still marked unmeasured) and these values stay here for a preflighted decision. The width is therefore not what separates us from upstream's 82.1 tok/s with the built-in block; open. (`bench -d` is the context depth, not the draft count.)
+
+**Pre-existing bug fixed (review finding).** `DeviceModel` `SplitMtpProjection` freed the combined `nextn.eh_proj` buffer while a BF16 -> F16 conversion (`bf16_matrices_as_f16`, the Qwen4 profile) was still queued on it, so a BF16 eh_proj would have been converted in freed memory and its halves left as BF16 bytes typed F16. The queued conversion now moves to the two halves. No shipped file reaches it (the sidecar and UD-Q4_K_XL eh_proj are Q8_0 / Q5_K); compile-checked only.
+
 ## Flash-Next political-sensitivity direction (CCP topics), November 11, 2026 (experiment, not deployed)
 
 **Collection** (`build/b1/ablit-pol-20261111/`, c03, the existing collector and `prepare.py fit`, no code change):

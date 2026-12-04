@@ -441,6 +441,18 @@ struct Uploader {
     if (Measuring()) {
       return;
     }
+    // A BF16 matrix converted to F16 after upload (bf16_as_f16) was queued
+    // for conversion in the combined buffer freed below: the halves hold its
+    // BF16 bytes, so convert them instead (an elementwise conversion).
+    const auto queued = std::ranges::find_if(
+        bf16_conversions,
+        [&](const auto& entry) { return entry.first == combined.data; });
+    if (queued != bf16_conversions.end()) {
+      bf16_conversions.erase(queued);
+      for (const DeviceTensor* half : {&embedding, &hidden})
+        bf16_conversions.emplace_back(half->data,
+                                      std::size_t{half->cols} * half->rows);
+    }
     std::erase(allocations, combined.data);
     (void)hipFree(combined.data);
     bytes -= full_row_bytes * t.rows + kTailMargin;
