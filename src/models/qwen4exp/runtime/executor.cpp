@@ -1304,7 +1304,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
   // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
   // a Q8_0 down projection.
-  e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
+  e->wide_mixer_ = route::HcWideMixerGeometry(c.hc_count, c.hidden_size) &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   if (model.has_mtp()) {

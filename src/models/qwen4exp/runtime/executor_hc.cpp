@@ -78,8 +78,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     const auto& d = pending.layer->ffn_down_exps;
     const auto scratch = Exl3PrefillView();
     exl3_moe_fused = !ablation.on() && prefill_phase &&
-                     pending.rows == n_tokens && c.hc_count == 4 &&
-                     c.hidden_size % 128 == 0 && c.hidden_size <= 2560 &&
+                     pending.rows == n_tokens &&
+                     route::HcFourLaneCombine(c.hc_count, c.hidden_size) &&
                      d.rows == c.hidden_size && !handoff_.moe_pending &&
                      !handoff_.res_deferred &&
                      !(wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr);
@@ -213,8 +213,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // residual write and reread fewer per layer).
   const bool defer_now = defer_res && fixed_width && prefill_phase &&
                          xn_scale != nullptr && !exl3_moe_fused &&
-                         c.hc_count == 4 && c.hidden_size % 128 == 0 &&
-                         c.hidden_size <= 2560;
+                         route::HcFourLaneCombine(c.hc_count, c.hidden_size);
   if (HcCombine(
           res, s_.block_out, s_.inject, handoff_.inject_parts, gamma, s_.xn,
           n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
@@ -359,7 +358,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                            staging_.half_cols == c.HcDim();
     norm_from_res = res == d.res && m.norm.f32() == d.gamma &&
                     n_tokens == d.rows && MatrixRows(n_tokens) &&
-                    c.hc_count == 4 && c.hidden_size % 4 == 0 &&
+                    route::HcVec4Epilogue(c.hc_count, c.hidden_size) &&
                     !other_inject && (half_down || q8_down);
     if (!norm_from_res)
       HcNormFromRes(d.res, d.gamma, s_.xn_scale, s_.xn, d.rows, c.hidden_size,
@@ -412,7 +411,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // variant), halving its write and the vectorized epilogue's read.
   const bool half_gate = !fused_projection && format_.fixed_width_prefill &&
                          prefill_phase && !handoff_.xn_half && extras &&
-                         c.hc_count == 4 && c.hidden_size % 4 == 0 &&
+                         route::HcVec4Epilogue(c.hc_count, c.hidden_size) &&
                          m.up.type == GgmlType::kQ8_0 && m.up.rows % 8 == 0 &&
                          DenseF16Route(m.up, n_tokens) &&
                          m.up.cols <= half_input_cols_;
@@ -499,8 +498,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       half_only && (inject == nullptr || m.inject.empty() || fused_inject);
   const float* xn = s_.xn;
   const bool vectorized =
-      handoff_.xn_half ||
-      (MatrixRows(n_tokens) && c.hc_count == 4 && c.hidden_size % 4 == 0);
+      handoff_.xn_half || (MatrixRows(n_tokens) &&
+                           route::HcVec4Epilogue(c.hc_count, c.hidden_size));
   // `mixed` is being rewritten: whatever the input caches held of it is
   // stale. The wide F16 route also emits the F16 and tiled Q8 copies the
   // projections that follow read.

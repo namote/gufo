@@ -9,6 +9,12 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Executor shape rules into route_policy.hpp, December 5, 2026 (no measurement)
+
+Cleanup brief `plan/qwen4/CLEANUP-BRIEF.md` track X item 4. Nothing was measured; the rules moved verbatim, so every route stays as it was (kerncmp identical, `route_policy_test` checks each rule against its old literal test). The executor's HC four-lane combine legality (`HcFourLaneCombine`: 4 streams, hidden % 128 == 0, hidden <= 2560), the vec4 HC epilogue (`HcVec4Epilogue`), the wide-mixer geometry (`HcWideMixerGeometry`) and the dense F16 WMMA thresholds (`DenseF16Shape`: rows >= 2048, K <= 2560) now live in the "Executor shape rules" section at the end of `route_policy.hpp`.
+
+**TEMPORARY(unmeasured) list, Qwen4-35B-A3B.** The `DenseF16Shape` thresholds were measured on Flash-Next shapes only (the table in its comment). These Qwen4 Q8_0 shapes take the F16 route without a measurement against the int8 route: attention QKV 9216x2048 (Q 4096x2048 when split), SSM in 12288x2048 (q|k|v 8192x2048, z 4096x2048), HC up 8192x256, MTP eh_proj halves 2048x2048, shared expert down 2048x512 (the routed down has the same shape but takes the expert GEMMs). `route_policy_test` (`CheckDenseF16Unmeasured`) pins the list. Re-measure them in the Qwen4 performance stage (held item "F16-route thresholds re-measured on Qwen4") and replace the entry with the result.
+
 ## Qwen4-35B-A3B at 1M context: capacity, KV formats and needle prompts, December 5, 2026 (not deployed)
 
 Brief `plan/qwen4/LONG-CONTEXT-BRIEF.md`, HEAD `e2751190`. UD-Q4_K_XL with its own MTP block (`--speculative mtp --mtp-model` = the same file), `gufo serve -c 1048576` in the pinned container. The GGUF's native context is 1,048,576, so YaRN is not involved. Evidence is in the session scratchpad `impH/` (`cap/`, `acc/`, `long/`).

@@ -202,7 +202,7 @@ void Executor::PrepareHalfInput(const float* x, std::uint32_t rows,
 bool Executor::DenseF16Route(const DeviceTensor& w,
                              std::uint32_t n_tokens) const {
   return w.type == GgmlType::kQ8_0 && MatrixRows(n_tokens) &&
-         w.rows >= kDenseF16MinRows && w.cols <= kDenseF16MaxCols &&
+         route::DenseF16Shape(w.rows, w.cols) &&
          w.cols <= model_->max_half_cols();
 }
 

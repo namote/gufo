@@ -746,6 +746,64 @@ struct RoutePolicy {
   return p;
 }
 
+// ===========================================================================
+// Executor shape rules (cleanup track X). Host-side legality the executor
+// tests before it picks an HC combine, HC epilogue or dense GEMM route.
+// Shape rules only; no profile names.
+//
+//   rule                 kernel / caller
+//   HcFourLaneCombine    hc.hip.cpp HcCombine (four-lane, one block per
+//                        token); executor_hc.cpp fused EXL3 MoE epilogue and
+//                        deferred residual
+//   HcVec4Epilogue       HcMixEpilogueVec4*, HcNormFromRes; executor_hc.cpp
+//   HcWideMixerGeometry  executor.cpp wide_mixer_ (F16 / tiled Q8 norm)
+//   DenseF16Shape        executor_dense.cpp DenseF16Route
+// ===========================================================================
+
+/// HcCombine's four-lane kernel: four streams, 128-wide lanes and the hidden
+/// row held in registers (at most 2560). Only it fuses a deferred residual
+/// or an EXL3 MoE down epilogue into the combine.
+[[nodiscard]] constexpr bool HcFourLaneCombine(std::uint32_t hc_count,
+                                               std::uint32_t hidden) noexcept {
+  return hc_count == 4 && hidden % 128 == 0 && hidden <= 2560;
+}
+
+/// The vectorized four-stream HC epilogues read and write float4 rows.
+[[nodiscard]] constexpr bool HcVec4Epilogue(std::uint32_t hc_count,
+                                            std::uint32_t hidden) noexcept {
+  return hc_count == 4 && hidden % 4 == 0;
+}
+
+/// The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
+/// W8A8 down projection): four streams and 32-wide Q8 blocks of the hidden
+/// row. The caller also requires a Q8_0 down projection.
+[[nodiscard]] constexpr bool HcWideMixerGeometry(
+    std::uint32_t hc_count, std::uint32_t hidden) noexcept {
+  return hc_count == 4 && hidden % 32 == 0;
+}
+
+/// Wide dense Q8_0 projections take the F16 WMMA GEMM (F16 activation rows,
+/// weights dequantized as they are staged, no per-block scaling) when its
+/// 256-row tiles fill the device and the K sweep is short enough that the
+/// F16 rows stay cache-resident: measured per shape at 2048 tokens
+/// (W8A8 -> F16 ms): 16384x2560 5.7 -> 4.6, 13312x2560 4.3 -> 3.9,
+/// 10240x320 1.02 -> 0.79, 2560x2560 0.81 -> 0.74, 2560x640 0.24 -> 0.21;
+/// against 2560x6144 1.8 -> 2.1+, 640x2560 0.19 -> 0.23 and 320x10240
+/// 0.40 -> 1.3, which keep the int8 route.
+/// TEMPORARY(unmeasured): the thresholds come from Flash-Next shapes only.
+/// Qwen4's Q8_0 matrices that pass them were not measured against the int8
+/// route: attention QKV 9216x2048 (Q 4096x2048 when split), SSM in
+/// 12288x2048 (q|k|v 8192x2048, z 4096x2048), HC up 8192x256, MTP eh_proj
+/// halves 2048x2048, shared expert down 2048x512 (route_policy_test
+/// CheckDenseF16Unmeasured pins this list; KNOWHOW "Executor shape rules
+/// into route_policy.hpp").
+inline constexpr std::uint32_t kDenseF16MinRows = 2048;
+inline constexpr std::uint32_t kDenseF16MaxCols = 2560;
+[[nodiscard]] constexpr bool DenseF16Shape(std::uint32_t rows,
+                                           std::uint32_t cols) noexcept {
+  return rows >= kDenseF16MinRows && cols <= kDenseF16MaxCols;
+}
+
 }  // namespace gufo::models::qwen4exp::route
 
 #endif  // GUFO_MODELS_QWEN4EXP_ROUTE_POLICY_HPP_
