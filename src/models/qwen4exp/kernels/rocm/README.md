@@ -13,7 +13,7 @@ translation unit holds one stage:
 | `activation.hip.cpp` | SiLU, SwiGLU, sigmoid gates, F32 to F16/BF16 narrowing |
 | `small_gemm.hip.cpp` | Small-batch GGUF GEMMs and the stable HC down route |
 | `w8a8.hip.cpp`, `w8a8_wave64.hip.cpp` | Q8_0 x Q8 activation GEMMs (wave32 and the wave64 variant), activation tiling |
-| `dense_gemm.hip.cpp` | Dense F16/BF16 WMMA GEMM and its fused epilogues (QKV + norm + RoPE, HC up/mix, SSM projection, EXL3 plain prefill) |
+| `dense_gemm.hip.cpp` (+ `dense_gemm.hpp`, the kernel body shared with `qwen4/dense_gemm.hip.cpp`) | Dense F16/BF16 WMMA GEMM and its fused epilogues (QKV + norm + RoPE, HC up/mix, SSM projection, EXL3 plain prefill) |
 | `routed_f16.hip.cpp` | Routed expert GEMMs over GGUF weights |
 | `exl3_moe.hip.cpp` (+ `exl3_moe.hpp`, `exl3_prefill_combine.hpp`) | EXL3 routed expert decode GEMVs and prefill buckets, MoE combine |
 | `moe_glue.hip.cpp` | Router top-k, expert counts, expert-output epilogues |
