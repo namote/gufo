@@ -17,6 +17,7 @@
 
 #include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/logprobs.hpp"
+#include "src/cli/serve/request_too_large.hpp"
 #include "src/core/logit_bias.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
@@ -36,6 +37,9 @@ enum class TextGenerationErrorCode : std::uint8_t {
   kSchedulerStopping,
   kToolChoiceUnsatisfied,
   kDeviceLost,
+  /// The request was cancelled before its reply was complete (today only
+  /// by its client going away).
+  kCancelled,
 };
 
 /// A refused runtime profile update (`--allow-profile-updates`): the HTTP
@@ -142,6 +146,8 @@ public:
         return 503;
       case TextGenerationErrorCode::kToolChoiceUnsatisfied:
         return 502;
+      case TextGenerationErrorCode::kCancelled:
+        return 499;
     }
     return 500;
   }
@@ -163,18 +169,41 @@ public:
         return "tool_choice_unsatisfied";
       case TextGenerationErrorCode::kDeviceLost:
         return "device_lost";
+      case TextGenerationErrorCode::kCancelled:
+        return "cancelled";
     }
     return "generation_error";
   }
   [[nodiscard]] bool retryable() const noexcept {
     return code_ != TextGenerationErrorCode::kOutputLimit &&
            code_ != TextGenerationErrorCode::kToolChoiceUnsatisfied &&
-           code_ != TextGenerationErrorCode::kDeviceLost;
+           code_ != TextGenerationErrorCode::kDeviceLost &&
+           code_ != TextGenerationErrorCode::kCancelled;
   }
 
 private:
   TextGenerationErrorCode code_;
 };
+
+/// Inside a catch block of a reply that is not streamed, for a failure after
+/// admission: rethrows it, except that an engine std::length_error becomes an
+/// internal error, as the streaming path reports it.
+[[noreturn]] inline void RethrowAdmittedFailure() {
+  try {
+    throw;
+  } catch (const RequestTooLarge&) {
+    throw;
+  } catch (const std::length_error& error) {
+    throw std::runtime_error(error.what());
+  }
+}
+
+/// A reply that is not streamed answers a cancelled request with this, never
+/// with a successful partial reply.
+inline TextGenerationError CancelledReply() {
+  return TextGenerationError(TextGenerationErrorCode::kCancelled,
+                             "text generation request was cancelled");
+}
 
 struct ChatRequest {
   enum class ToolChoice : std::uint8_t {
@@ -535,9 +564,8 @@ public:
   [[nodiscard]] virtual ReasoningOptions reasoning_defaults() const {
     return {};
   }
-  /// The loaded tokenizer's control tokens, or null when it owns none. The
-  /// parser treats a pipe-wrapped spelling as call framing only when this trie
-  /// knows it; every other lookalike stays literal argument data (#383).
+  /// The phase generation starts in: reasoning, content, or decided by the
+  /// output (kAuto).
   [[nodiscard]] virtual InitialOutputState initial_output_state(
       const ChatRequest&) const {
     return InitialOutputState::kAuto;

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -363,6 +364,8 @@ const char* StatusReason(int status) noexcept {
       return "Service Unavailable";
     case 502:
       return "Bad Gateway";
+    case 499:
+      return "Client Closed Request";
     default:
       return "Internal Server Error";
   }
@@ -1828,18 +1831,34 @@ bool InterpretQwenParameter(
   return true;
 }
 
+/// Quote scans of one reply, one tracker per text the parser reads, so that
+/// the reparse after each streamed token reads only each text's new bytes
+/// (QuoteTracker::Reset). Every query reads the tracker its text was last
+/// scanned into.
+struct GenerationQuotes {
+  /// The reasoning phase, scanned for calls that end it implicitly.
+  QuoteTracker reasoning;
+  /// The text after reasoning (or the whole reply).
+  QuoteTracker content;
+  /// Qwen call parsing: the text from its start, then after the first,
+  /// second, ... complete call.
+  QuoteTracker calls;
+  std::deque<QuoteTracker> call_tails;
+};
+
 void ParseQwenCalls(
     std::string_view text, std::span<const tokenization::ChatTool> tools,
-    std::vector<ParsedToolCall>* calls,
+    std::vector<ParsedToolCall>* calls, GenerationQuotes& quotes,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
     bool require_schema = false, bool partial = false) {
-  QuoteTracker call_quotes;
-  call_quotes.Reset(text);
+  QuoteTracker* call_quotes = &quotes.calls;
+  call_quotes->Reset(text);
+  std::size_t complete_calls = 0;
   std::size_t cursor = 0;
   while ((cursor = text.find(tokenization::QwenToolSyntax::kCallOpen,
                              cursor)) != std::string_view::npos) {
-    if (call_quotes.QuotedAt(cursor) ||
-        (partial && call_quotes.UnclosedAt(cursor))) {
+    if (call_quotes->QuotedAt(cursor) ||
+        (partial && call_quotes->UnclosedAt(cursor))) {
       cursor += tokenization::QwenToolSyntax::kCallOpen.size();
       continue;
     }
@@ -1870,7 +1889,7 @@ void ParseQwenCalls(
     // unfinished: a declared call under the native grammar may still complete.
     const bool tentative = partial && syntax.canonical_header && schema &&
                            !require_schema &&
-                           !call_quotes.UnclosedAt(marker_begin);
+                           !call_quotes->UnclosedAt(marker_begin);
     if (syntax.native) {
       for (const auto& parameter : syntax.parameters) {
         // Recovery resumes after the rejected parameter, not after the call.
@@ -1926,7 +1945,7 @@ void ParseQwenCalls(
         std::ranges::none_of(
             tools, [&](const auto& tool) { return tool.name == call.name; }))
       complete = false;
-    if (complete && (require_schema || call_quotes.UnclosedAt(marker_begin))) {
+    if (complete && (require_schema || call_quotes->UnclosedAt(marker_begin))) {
       // An unfinished quotation is ambiguous. Restore the legacy fallback only
       // for a declared call whose complete arguments satisfy its schema.
       const auto tool =
@@ -1964,7 +1983,10 @@ void ParseQwenCalls(
       cursor = marker_begin + scan.end;
       // Parameter bytes belong to the call, not to prose quotation state.
       // An unmatched backtick in a file write must not quote the next call.
-      call_quotes.Reset(text, cursor);
+      if (quotes.call_tails.size() <= complete_calls)
+        quotes.call_tails.emplace_back();
+      call_quotes = &quotes.call_tails[complete_calls++];
+      call_quotes->Reset(text, cursor);
       if (spans)
         spans->emplace_back(marker_begin, cursor);
     }
@@ -2137,9 +2159,8 @@ ParsedGeneration ParseGenerationOnce(
     TextGenerationBackend::InitialOutputState initial_output_state,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required,
-    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
     bool partial = false, bool track_text = false) {
-  quotes.Reset(raw);
   ParsedGeneration parsed;
   const auto delimiters = ReasoningDelimiters(markers);
   const auto think_start_tag = delimiters.open;
@@ -2151,8 +2172,8 @@ ParsedGeneration ParseGenerationOnce(
       !tools.empty() && choice != ChatRequest::ToolChoice::kNone;
   const auto tool_marker = [recognize_tools, markers,
                             &quotes](std::string_view text) {
-    quotes.Reset(text);
-    return recognize_tools ? EarliestMarker(text, markers, quotes)
+    quotes.reasoning.Reset(text);
+    return recognize_tools ? EarliestMarker(text, markers, quotes.reasoning)
                            : std::string_view::npos;
   };
 
@@ -2176,7 +2197,7 @@ ParsedGeneration ParseGenerationOnce(
         return parsed;
       }
       reasoning_call_context = content;
-      unfinished_reasoning_quote = quotes.UnclosedAt(marker);
+      unfinished_reasoning_quote = quotes.reasoning.UnclosedAt(marker);
       SetParsedText(parsed, content.substr(marker), raw, track_text);
     } else {
       parsed.reasoning_content =
@@ -2229,7 +2250,7 @@ ParsedGeneration ParseGenerationOnce(
         SetParsedText(parsed, content.substr(0, think_start), raw, track_text);
         if (marker != std::string_view::npos) {
           reasoning_call_context = remaining;
-          unfinished_reasoning_quote = quotes.UnclosedAt(marker);
+          unfinished_reasoning_quote = quotes.reasoning.UnclosedAt(marker);
           parsed.text += remaining.substr(marker);
           if (track_text)
             parsed.text_spans.push_back(
@@ -2245,11 +2266,13 @@ ParsedGeneration ParseGenerationOnce(
     SetParsedText(parsed, content, raw, track_text);
   }
 
-  quotes.Reset(parsed.text);
-  const std::size_t marker = EarliestMarker(parsed.text, markers, quotes);
+  quotes.content.Reset(parsed.text);
+  const std::size_t marker =
+      EarliestMarker(parsed.text, markers, quotes.content);
   if (choice != ChatRequest::ToolChoice::kNone && !tools.empty() &&
       marker != std::string_view::npos) {
-    if (partial && (unfinished_reasoning_quote || quotes.UnclosedAt(marker)))
+    if (partial &&
+        (unfinished_reasoning_quote || quotes.content.UnclosedAt(marker)))
       return parsed;
     const auto text_from_tools = std::string_view(parsed.text).substr(marker);
     std::vector<std::pair<std::size_t, std::size_t>> spans;
@@ -2257,16 +2280,17 @@ ParsedGeneration ParseGenerationOnce(
     // Scanning both dialects would turn a literal call inside an argument into
     // an additional API invocation.
     if (text_from_tools.starts_with(tokenization::QwenToolSyntax::kCallOpen))
-      ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, nullptr,
+      ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, quotes, nullptr,
                      unfinished_reasoning_quote, partial);
     else if (IsInkling2Markers(markers))
-      ParseInkling2Calls(
-          text_from_tools, tools, &parsed.tool_calls, &spans,
-          partial && !unfinished_reasoning_quote && !quotes.UnclosedAt(marker));
+      ParseInkling2Calls(text_from_tools, tools, &parsed.tool_calls, &spans,
+                         partial && !unfinished_reasoning_quote &&
+                             !quotes.content.UnclosedAt(marker));
     else
-      ParseDsmlCalls(
-          text_from_tools, markers, tools, &parsed.tool_calls, &spans,
-          partial && !unfinished_reasoning_quote && !quotes.UnclosedAt(marker));
+      ParseDsmlCalls(text_from_tools, markers, tools, &parsed.tool_calls,
+                     &spans,
+                     partial && !unfinished_reasoning_quote &&
+                         !quotes.content.UnclosedAt(marker));
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });
@@ -2294,7 +2318,7 @@ ParsedGeneration ParseGenerationOnce(
           std::string(reasoning_call_context.substr(0, end));
       return parsed;
     }
-    if (parsed.tool_calls.empty() && quotes.UnclosedAt(marker) &&
+    if (parsed.tool_calls.empty() && quotes.content.UnclosedAt(marker) &&
         choice != ChatRequest::ToolChoice::kRequired) {
       return parsed;
     }
@@ -2312,22 +2336,22 @@ ParsedGeneration ParseGenerationOnce(
           AppendTextSpans(parsed.text_spans, old_spans,
                           part.data() - full.data(), part.size());
       };
-      append(ContentBefore(full, 0, marker, closers, quotes, tools));
+      append(ContentBefore(full, 0, marker, closers, quotes.content, tools));
       std::size_t cursor = marker;
       for (const auto& [begin, end] : spans) {
-        append(ContentBefore(full, cursor, marker + begin, closers, quotes,
-                             tools, cursor > marker));
+        append(ContentBefore(full, cursor, marker + begin, closers,
+                             quotes.content, tools, cursor > marker));
         cursor = marker + end;
       }
       if (!spans.empty()) {
-        auto unfinished = EarliestMarker(full, markers, quotes, cursor);
+        auto unfinished = EarliestMarker(full, markers, quotes.content, cursor);
         if (unfinished == std::string_view::npos && !enforce_required &&
             choice == ChatRequest::ToolChoice::kRequired)
           if (const auto held =
-                  HeldMarkerPrefix(full, full.size(), markers, quotes))
+                  HeldMarkerPrefix(full, full.size(), markers, quotes.content))
             unfinished = full.size() - held;
-        append(ContentBefore(full, cursor, unfinished, closers, quotes, tools,
-                             true));
+        append(ContentBefore(full, cursor, unfinished, closers, quotes.content,
+                             tools, true));
       }
       parsed.text = std::move(text);
       parsed.hide_tool_markup = true;
@@ -2337,7 +2361,7 @@ ParsedGeneration ParseGenerationOnce(
     // The streamed response drops it as the turn ends, and both transports
     // must report the same content.
     const auto part = ContentBefore(parsed.text, 0, parsed.text.size(), closers,
-                                    quotes, tools);
+                                    quotes.content, tools);
     std::vector<TextSourceSpan> spans;
     if (!part.empty())
       AppendTextSpans(spans, parsed.text_spans,
@@ -2359,7 +2383,7 @@ ParsedGeneration ParseGeneration(
     TextGenerationBackend::InitialOutputState initial_output_state,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required,
-    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
     bool partial = false, bool track_text = false) {
   auto parsed = ParseGenerationOnce(raw, initial_output_state, tools, choice,
                                     enforce_required, markers, closers, quotes,
@@ -2372,7 +2396,7 @@ ParsedGeneration ParseStructuredGenerationOnce(
     std::string_view raw, TextGenerationBackend::InitialOutputState initial,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
-    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
     bool partial = false, bool track_text = false) {
   ParsedGeneration parsed;
   const auto source = raw;
@@ -2391,13 +2415,14 @@ ParsedGeneration ParseStructuredGenerationOnce(
     if (raw.starts_with(think_start_tag))
       raw.remove_prefix(think_start_tag.size());
     const auto end = raw.find(think_end_tag);
-    quotes.Reset(raw);
+    quotes.reasoning.Reset(raw);
     const auto call =
         !tools.empty() && choice != ChatRequest::ToolChoice::kNone
-            ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers), quotes)
+            ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers),
+                                  quotes.reasoning)
             : std::string_view::npos;
     if (call < end) {
-      if (partial && quotes.UnclosedAt(call)) {
+      if (partial && quotes.reasoning.UnclosedAt(call)) {
         parsed.reasoning_open = true;
         return parsed;
       }
@@ -2418,8 +2443,8 @@ ParsedGeneration ParseStructuredGenerationOnce(
                            trimmed.empty() && !raw.empty() &&
                            ToolMarkerPrefix(raw, markers);
   const auto content = tool_only || held_opener ? raw : trimmed;
-  quotes.Reset(content);
-  if (const auto marker = EarliestMarker(content, markers, quotes);
+  quotes.content.Reset(content);
+  if (const auto marker = EarliestMarker(content, markers, quotes.content);
       !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       (tool_only || marker == 0) && marker != std::string_view::npos &&
       !content.substr(marker).starts_with(
@@ -2434,11 +2459,12 @@ ParsedGeneration ParseStructuredGenerationOnce(
   }
   constexpr std::string_view tool_start =
       tokenization::QwenToolSyntax::kCallOpen;
-  auto marker = tool_only ? EarliestMarker(content, markers, quotes) : 0;
+  auto marker =
+      tool_only ? EarliestMarker(content, markers, quotes.content) : 0;
   if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
       marker == std::string_view::npos) {
-    if (const auto held =
-            HeldMarkerPrefix(content, content.size(), markers, quotes)) {
+    if (const auto held = HeldMarkerPrefix(content, content.size(), markers,
+                                           quotes.content)) {
       marker = content.size() - held;
     }
   }
@@ -2451,7 +2477,7 @@ ParsedGeneration ParseStructuredGenerationOnce(
        ToolMarkerPrefix(content, markers))) {
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
-    ParseQwenCalls(content, tools, &call.tool_calls,
+    ParseQwenCalls(content, tools, &call.tool_calls, quotes,
                    tool_only ? &spans : nullptr, false, partial);
     if (tool_only) {
       const auto append = [&](std::string_view part) {
@@ -2463,18 +2489,19 @@ ParsedGeneration ParseStructuredGenerationOnce(
       };
       std::size_t cursor = 0;
       for (const auto& [begin, end] : spans) {
-        append(ContentBefore(content, cursor, begin, closers, quotes, tools,
-                             cursor > 0));
+        append(ContentBefore(content, cursor, begin, closers, quotes.content,
+                             tools, cursor > 0));
         cursor = end;
       }
       const auto tail = content.substr(cursor);
-      auto unfinished = EarliestMarker(content, markers, quotes, cursor);
+      auto unfinished =
+          EarliestMarker(content, markers, quotes.content, cursor);
       if (unfinished != std::string_view::npos) {
         unfinished -= cursor;
       } else if (!enforce_required &&
                  choice == ChatRequest::ToolChoice::kRequired) {
-        if (const auto held =
-                HeldMarkerPrefix(content, content.size(), markers, quotes)) {
+        if (const auto held = HeldMarkerPrefix(content, content.size(), markers,
+                                               quotes.content)) {
           unfinished = tail.size() - held;
         }
       }
@@ -2484,11 +2511,11 @@ ParsedGeneration ParseStructuredGenerationOnce(
                                    : std::min(cursor + limit, content.size());
       // The model repeats the framing of the call it just made; that echo is
       // markup, not prose the client should replay on the next turn (#383).
-      append(ContentBefore(content, cursor, stop, closers, quotes, tools,
-                           cursor > 0));
+      append(ContentBefore(content, cursor, stop, closers, quotes.content,
+                           tools, cursor > 0));
     }
     if (call.tool_calls.empty() && marker != std::string_view::npos &&
-        quotes.UnclosedAt(marker) &&
+        quotes.content.UnclosedAt(marker) &&
         choice != ChatRequest::ToolChoice::kRequired) {
       SetParsedText(parsed, raw, source, track_text);
       return parsed;
@@ -2510,9 +2537,9 @@ ParsedGeneration ParseStructuredGenerationOnce(
   // framing: the streamed response drops it as the turn ends, and both
   // transports must report the same content.
   SetParsedText(parsed,
-                tool_only
-                    ? ContentBefore(raw, 0, raw.size(), closers, quotes, tools)
-                    : raw,
+                tool_only ? ContentBefore(raw, 0, raw.size(), closers,
+                                          quotes.content, tools)
+                          : raw,
                 source, track_text);
   return parsed;
 }
@@ -2521,7 +2548,7 @@ ParsedGeneration ParseStructuredGeneration(
     std::string_view raw, TextGenerationBackend::InitialOutputState initial,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
-    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
     bool partial = false, bool track_text = false) {
   auto parsed = ParseStructuredGenerationOnce(
       raw, initial, tools, choice, enforce_required, tool_only, markers,
@@ -3205,7 +3232,7 @@ private:
 ParsedGeneration StreamingGeneration(
     const StreamingTextFilter& filter, const ChatRequest& chat,
     TextGenerationBackend::InitialOutputState initial, ToolMarkerSet markers,
-    ToolCloserSet closers, QuoteTracker& quotes, bool enforce_required,
+    ToolCloserSet closers, GenerationQuotes& quotes, bool enforce_required,
     bool partial = false, bool track_text = false) {
   // Native grammars establish argument framing before the value completes.
   // Recovery from unconstrained/JSON fallback text still requires a full call.
@@ -3502,7 +3529,16 @@ HttpResponse NonStreamingResponse(
     const ParsedChatRequest& request, TextGenerationBackend& backend,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
-  const auto result = generation->Wait();
+  TextGenerationBackend::Result result;
+  try {
+    result = generation->Wait();
+  } catch (...) {
+    RethrowAdmittedFailure();
+  }
+  if (result.cancelled) {
+    RecordServerMetrics(result);
+    throw CancelledReply();
+  }
   const auto format = generation->ToolFormat();
   const auto markers = ToolMarkers(format);
   const auto closers = ToolClosers(format);
@@ -3511,7 +3547,7 @@ HttpResponse NonStreamingResponse(
   std::string decoded = decoder.Push(result.text, true);
   if (!prefix.empty())
     decoded.insert(0, prefix);
-  QuoteTracker quotes;
+  GenerationQuotes quotes;
   ParsedGeneration generated =
       request.chat.response_format || request.chat.constrained_tools
           ? ParseStructuredGeneration(
@@ -3620,12 +3656,15 @@ HttpResponse NonStreamingResponse(
 }
 
 HttpResponse StreamingResponse(
-    const ParsedChatRequest& request, TextGenerationBackend& backend,
+    ParsedChatRequest parsed, TextGenerationBackend& backend,
     std::shared_ptr<TextGenerationBackend::GenerationRequest> generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
   const std::string id = RandomId("chatcmpl-");
   const long long created = Now();
-  const std::string model = request.model;
+  const std::string model = parsed.model;
+  // The stream body owns the request without copying its message history.
+  const auto shared_request =
+      std::make_shared<const ParsedChatRequest>(std::move(parsed));
   const auto format = generation->ToolFormat();
   const auto markers = ToolMarkers(format);
   const auto closers = ToolClosers(format);
@@ -3641,9 +3680,10 @@ HttpResponse StreamingResponse(
               {"X-Accel-Buffering", "no"},
           },
       .streaming_body =
-          [request, generation = std::move(generation), id, created, model,
-           initial_output_state, markers, closers,
+          [shared_request, generation = std::move(generation), id, created,
+           model, initial_output_state, markers, closers,
            stream_log](const HttpResponse::BodyWriter& writer) {
+            const ParsedChatRequest& request = *shared_request;
             bool connected = true;
             bool started = false;
             const auto begin = [&] {
@@ -3668,7 +3708,7 @@ HttpResponse StreamingResponse(
               pending_logprobs.reset();
               return writer(Sse(chunk));
             };
-            QuoteTracker quotes;
+            GenerationQuotes quotes;
             StreamingTextFilter filter(
                 initial_output_state,
                 [&](std::string_view text, bool is_reasoning,
@@ -3824,7 +3864,7 @@ HttpResponse StreamingResponse(
             }
           },
       .stream_log = std::move(stream_log),
-      .defer_stream_headers = !request.chat.return_progress,
+      .defer_stream_headers = !shared_request->chat.return_progress,
   };
 }
 
@@ -4706,12 +4746,15 @@ HttpResponse CreateCompatibilityResponse(
   const auto closers = ToolClosers(format);
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
-  const auto run = [generation, initial, chat, markers, closers,
+  // One copy of the request, shared by the stream body's copies of `run`.
+  const auto shared_chat = std::make_shared<const ChatRequest>(chat);
+  const auto run = [generation, initial, shared_chat, markers, closers,
                     model = requested_model.empty()
                                 ? backend.model_id()
                                 : std::string(requested_model),
                     stream_log, observe, count = sampling.logprobs,
                     timing](const HttpResponse::BodyWriter& writer) {
+    const ChatRequest& chat = *shared_chat;
     Output output(model, writer, chat);
     std::optional<ResponsesLogprobs> probabilities;
     if (observe)
@@ -4730,7 +4773,7 @@ HttpResponse CreateCompatibilityResponse(
     };
     if (writer && chat.return_progress && !begin())
       return json::Value();
-    QuoteTracker quotes;
+    GenerationQuotes quotes;
     StreamingTextFilter filter(
         initial,
         [&](std::string_view piece, bool reasoning,
@@ -4795,8 +4838,11 @@ HttpResponse CreateCompatibilityResponse(
               << ", max_inter_token;dur=" << result.max_inter_token_ms;
         *timing = value.str();
       }
-      if (result.cancelled)
+      if (result.cancelled) {
+        if (!writer)
+          throw CancelledReply();
         return json::Value();
+      }
       if (!begin())
         return json::Value();
       if (!writer && !observe)
@@ -4823,7 +4869,9 @@ HttpResponse CreateCompatibilityResponse(
       }
       return output.Complete(result);
     } catch (const std::exception& error) {
-      if (!writer || !started)
+      if (!writer)
+        RethrowAdmittedFailure();
+      if (!started)
         throw;
       const auto* generation_error =
           dynamic_cast<const TextGenerationError*>(&error);
@@ -4892,7 +4940,12 @@ HttpResponse ScoringResponse(
     const ParsedChatRequest& request,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>&
         generation) {
-  const auto result = generation->Wait();
+  TextGenerationBackend::Result result;
+  try {
+    result = generation->Wait();
+  } catch (...) {
+    RethrowAdmittedFailure();
+  }
   if (result.cancelled)
     return Error(499, "Client Closed Request", "scoring was cancelled",
                  "cancelled");
@@ -4968,7 +5021,7 @@ std::optional<HttpResponse> ValidateContinuation(
                  "tool_calls, scoring, or response_format",
                  "invalid_continue_final_message");
   if (chat.constrained_tools) {
-    QuoteTracker quotes;
+    GenerationQuotes quotes;
     const auto format = sampling::JsonConstraint::ToolFormat::kQwen;
     const auto prior = ParseStructuredGeneration(
         ContinuationPrefix(chat),
@@ -5036,8 +5089,8 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
     if (parsed.chat.score_assistant)
       return ScoringResponse(parsed, generation);
     if (parsed.stream) {
-      return StreamingResponse(parsed, backend, std::move(generation),
-                               initial_output_state);
+      return StreamingResponse(std::move(parsed), backend,
+                               std::move(generation), initial_output_state);
     }
     return NonStreamingResponse(parsed, backend, generation,
                                 initial_output_state);

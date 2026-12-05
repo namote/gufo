@@ -88,19 +88,33 @@ private:
 // Socket I/O helpers
 // ---------------------------------------------------------------------------
 
-bool ReadUntil(std::string& out, int fd, std::string_view delim) {
+// The request line and headers together. Real clients send a few KiB; the
+// cap keeps an unauthenticated peer from holding more memory than this per
+// connection before its credentials are checked.
+constexpr std::size_t kMaxHeaderBytes = std::size_t{64} * 1024;
+
+enum class HeaderRead : std::uint8_t { kComplete, kClosed, kTooLarge };
+
+/// Reads until the blank line that ends the headers. Each read searches only
+/// its new bytes (and the delimiter's possible start before them). `out` may
+/// hold body bytes read past the headers.
+HeaderRead ReadHeaders(std::string& out, int fd) {
+  constexpr std::string_view delim = "\r\n\r\n";
   char buf[4096];
-  while (out.find(delim) == std::string::npos) {
+  std::size_t searched = 0;
+  while (out.find(delim, searched) == std::string::npos) {
+    if (out.size() > kMaxHeaderBytes)
+      return HeaderRead::kTooLarge;
+    searched = out.size() < delim.size() ? 0 : out.size() - delim.size() + 1;
     const std::intptr_t n = net::Receive(fd, buf, sizeof(buf), 0);
     if (n < 0 && net::IsSocketInterrupted())
       continue;
     if (n <= 0)
-      return false;
+      return HeaderRead::kClosed;
     out.append(buf, static_cast<std::size_t>(n));
-    if (out.size() > (static_cast<std::size_t>(16) * 1024 * 1024))
-      return false;
   }
-  return true;
+  return out.find(delim) > kMaxHeaderBytes ? HeaderRead::kTooLarge
+                                           : HeaderRead::kComplete;
 }
 
 bool ReadBody(std::string& out, int fd, std::size_t content_length) {
@@ -1137,7 +1151,16 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
     };
   }
 
-  const auto res = generation->Wait();
+  TextGenerationBackend::Result res;
+  try {
+    res = generation->Wait();
+  } catch (...) {
+    RethrowAdmittedFailure();
+  }
+  if (res.cancelled) {
+    RecordServerMetrics(res);
+    throw CancelledReply();
+  }
 
   json::Value resp = json::Value::object();
   resp["id"] = id;
@@ -1532,9 +1555,20 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
     cache_persist = value->as_bool();
   }
 
-  const auto res =
-      b.complete(prompt, max_tokens, sampling_config, req.is_cancelled, {},
-                 req.client_id, stop_sequences, cache_prompt, cache_persist);
+  // Submission and the wait in one call: the scheduler reports the client's
+  // prompt as RequestTooLarge; any other length_error is the engine's.
+  TextGenerationBackend::Result res;
+  try {
+    res =
+        b.complete(prompt, max_tokens, sampling_config, req.is_cancelled, {},
+                   req.client_id, stop_sequences, cache_prompt, cache_persist);
+  } catch (...) {
+    RethrowAdmittedFailure();
+  }
+  if (res.cancelled) {
+    RecordServerMetrics(res);
+    throw CancelledReply();
+  }
 
   json::Value resp = json::Value::object();
   resp["content"] = core::Utf8Decoder{}.Push(res.text, true);
@@ -2725,13 +2759,16 @@ void HttpServer::handle_connection(int client_fd,
   try {
     bool ok = false;
     bool payload_too_large = false;
+    bool headers_too_large = false;
     {
       std::string buffer;
-      if (ReadUntil(buffer, client_fd, "\r\n\r\n")) {
-        // ReadUntil over-reads: `buffer` holds the headers, the blank line, and
-        // possibly some body bytes already. Split at the blank line and carry
-        // the over-read body bytes forward so we only read the remainder from
-        // the socket.
+      const auto header_read = ReadHeaders(buffer, client_fd);
+      headers_too_large = header_read == HeaderRead::kTooLarge;
+      if (header_read == HeaderRead::kComplete) {
+        // ReadHeaders over-reads: `buffer` holds the headers, the blank line,
+        // and possibly some body bytes already. Split at the blank line and
+        // carry the over-read body bytes forward so we only read the remainder
+        // from the socket.
         const auto delim_pos = buffer.find("\r\n\r\n");
         const std::string headers = buffer.substr(0, delim_pos);
         std::string body = buffer.substr(delim_pos + 4);
@@ -2821,9 +2858,24 @@ void HttpServer::handle_connection(int client_fd,
         }
         if (ok) {
           req.body = std::move(body);
-          req.is_cancelled = [client_fd] {
-            return IsPeerDisconnected(client_fd);
-          };
+          // Connection: close: nothing after the body is read, so a
+          // disconnect check may discard it. A WebSocket's frames are read
+          // by its handler and only peeked at here.
+          if (IsWebSocketUpgrade(req))
+            req.is_cancelled = [client_fd] {
+              return IsPeerDisconnected(client_fd);
+            };
+          else
+            // One check at a time reads the socket (a batch leader may
+            // poll a peer's check while its own thread does): a second
+            // caller reports the connection open rather than racing the
+            // first one's reads.
+            req.is_cancelled = [client_fd,
+                                reading = std::make_shared<std::mutex>()] {
+              const std::unique_lock lock(*reading, std::try_to_lock);
+              return lock.owns_lock() &&
+                     net::DiscardInputAndCheckClosed(client_fd);
+            };
         }
       }
     }
@@ -2852,6 +2904,12 @@ void HttpServer::handle_connection(int client_fd,
     if (payload_too_large) {
       resp = Err(413, "Payload Too Large", "request body is too large",
                  "invalid_request_error", "payload_too_large");
+    } else if (headers_too_large) {
+      resp = Err(431, "Request Header Fields Too Large",
+                 ("request headers exceed " + std::to_string(kMaxHeaderBytes) +
+                  " bytes")
+                     .c_str(),
+                 "invalid_request_error", "headers_too_large");
     } else if (!ok) {
       resp = Err(400, "Bad Request", "malformed request",
                  "invalid_request_error", "bad_request");
@@ -2992,6 +3050,10 @@ void HttpServer::handle_connection(int client_fd,
       reason = "Request Timeout";
     } else if (exception.http_status() == 429) {
       reason = "Too Many Requests";
+    } else if (exception.http_status() == 499) {
+      reason = "Client Closed Request";
+    } else if (exception.http_status() == 502) {
+      reason = "Bad Gateway";
     }
     HttpResponse resp = Err(exception.http_status(), reason, exception.what(),
                             "server_error", exception.stable_code());
@@ -3003,6 +3065,20 @@ void HttpServer::handle_connection(int client_fd,
                        response_started ? response_status : resp.status,
                        duration_ms,
                        std::string("error_code=") + exception.stable_code(),
+                       response_started ? "stream_error" : "failed");
+    trace_failure(resp);
+    if (!response_started)
+      (void)SendAll(client_fd, BuildResponse(resp));
+    response_sent.store(true, std::memory_order_release);
+  } catch (const RequestTooLarge& exception) {
+    // A deferred backend checks the prompt only when a stream body waits for
+    // it: the same 400 as a reply that is not streamed.
+    HttpResponse resp = Err(400, "Bad Request", exception.what(),
+                            "invalid_request_error", "context_length_exceeded");
+    resp.headers.emplace_back("X-Request-ID", req.request_id);
+    Logger::LogRequest(req.request_id, req.method, req.path,
+                       response_started ? response_status : resp.status,
+                       elapsed_ms(), "error_code=context_length_exceeded",
                        response_started ? "stream_error" : "failed");
     trace_failure(resp);
     if (!response_started)

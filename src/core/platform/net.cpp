@@ -165,6 +165,44 @@ bool IsPeerDisconnected(Socket socket) noexcept {
 #endif
 }
 
+bool DiscardInputAndCheckClosed(Socket socket) noexcept {
+  if (socket == kInvalidSocket)
+    return true;
+  // Enough for any trailing bytes a client sends after its body, while one
+  // call never spends long on a peer that keeps sending.
+  constexpr int kMaxReads = 16;
+  char buffer[4096];
+  for (int read = 0; read < kMaxReads; ++read) {
+#if defined(_WIN32)
+    WSAPOLLFD pfd{.fd = socket, .events = POLLRDNORM, .revents = 0};
+    const int polled = WSAPoll(&pfd, 1, 0);
+    if (polled < 0)
+      return true;
+    if (polled == 0)
+      return false;
+    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0)
+      return true;
+    if ((pfd.revents & (POLLRDNORM | POLLHUP)) == 0)
+      return false;
+    // Readable: this recv does not block.
+    const int n = ::recv(socket, buffer, sizeof(buffer), 0);
+    if (n == 0)
+      return true;
+    if (n < 0) {
+      const int err = WSAGetLastError();
+      return err != WSAEWOULDBLOCK && err != WSAEINTR && err != WSAETIMEDOUT;
+    }
+#else
+    const ssize_t n = ::recv(socket, buffer, sizeof(buffer), MSG_DONTWAIT);
+    if (n == 0)
+      return true;
+    if (n < 0)
+      return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+#endif
+  }
+  return false;
+}
+
 int LastSocketError() noexcept {
 #if defined(_WIN32)
   return WSAGetLastError();

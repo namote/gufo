@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/request_too_large.hpp"
+
 namespace gufo::server {
 
 struct RequestMemoryClaim {
@@ -71,10 +73,10 @@ struct MemoryCheck {
 inline constexpr const char* kRequestMemoryRefused =
     "image needs more memory than the server can free; try a smaller image";
 
-class RequestMemoryRefused : public std::length_error {
+class RequestMemoryRefused : public RequestTooLarge {
 public:
   explicit RequestMemoryRefused(std::string detail, bool logged = false)
-      : std::length_error(kRequestMemoryRefused),
+      : RequestTooLarge(kRequestMemoryRefused),
         detail_(std::move(detail)),
         logged_(logged) {}
   /// DescribeMemoryCheck of the refusal, for the server log.

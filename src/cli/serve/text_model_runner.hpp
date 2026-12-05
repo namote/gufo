@@ -85,7 +85,7 @@ struct TextRunnerCacheOptions {
   /// Legacy (non-component) runners only: their in-process snapshot cache
   /// takes min(model snapshot budget, kAutomaticMaxBytes) after session
   /// allocation, with at most kMaxEntries snapshots. Component-cache runners
-  /// (Qwen 27B, Flash-Next) keep no RAM checkpoint tier: continuations reuse
+  /// keep no RAM checkpoint tier: continuations reuse
   /// the live slot (or a point kept with it: a rewind point or the held
   /// prompt end, which with a disk lasts only while its write is queued), a
   /// capture still queued for the disk, then the disk cache.
@@ -617,7 +617,8 @@ public:
     std::size_t block_rows{0};
     // Extra rows mapped after each positive frontier (e.g. pooled-key guard).
     std::size_t row_guard_rows{0};
-    // Qwen checkpoints retain device blocks; host-only snapshots do not.
+    // Checkpoints that retain device blocks count against the pool;
+    // host-only snapshots do not.
     bool checkpoint_blocks_retained{true};
     // Complete shared prefixes stay immutable across later captures; growth
     // needs only new blocks, with no deferred frontier COW reservation debt.
@@ -741,6 +742,10 @@ public:
   [[nodiscard]] virtual TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const;
+  /// One step per decode, in order. One lane's failure never fails its
+  /// peers: a lane that fails reports it in its step's `failure` (or its
+  /// advance's `failure`) while the other lanes keep their results. Throw
+  /// only when no lane's outcome can be told apart.
   [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const;
   virtual void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const;
@@ -815,9 +820,6 @@ public:
   [[nodiscard]] virtual std::string MemoryReport(const TextRunnerState&) const {
     return {};
   }
-  /// Request-specific lazy storage, reserved before any cache restore/input
-  /// allocation. Null means no additional storage. Current physical free
-  /// memory must include retained idle slots, independently of this token.
   /// The request-specific storage ReserveRequestMemory would claim; empty
   /// when none. Fixed for a context, so callers may keep it while waiting.
   [[nodiscard]] virtual RequestMemoryClaim RequestMemoryClaimFor(
@@ -833,6 +835,10 @@ public:
     check.claim = claim;
     return check;
   }
+  /// Request-specific lazy storage, reserved before any cache restore/input
+  /// allocation. Null means no additional storage. Current physical free
+  /// memory must include retained idle slots, independently of this token.
+  /// Throws RequestMemoryRefused when the claim no longer fits.
   [[nodiscard]] virtual std::shared_ptr<void> ReserveRequestMemory(
       const TextPromptContext*) const {
     return {};
@@ -894,6 +900,9 @@ public:
     [[nodiscard]] std::size_t prompt_tokens() const noexcept;
     [[nodiscard]] bool prefill_complete() const noexcept;
     [[nodiscard]] std::span<const TextRunnerToken> prompt() const noexcept;
+    /// The prompt context the request was acquired with; null for none.
+    [[nodiscard]] std::shared_ptr<const TextPromptContext> context()
+        const noexcept;
     /// Prompt tokens already in model state, restored or prefilled.
     [[nodiscard]] std::size_t prefill_position() const noexcept;
     [[nodiscard]] std::span<const std::uint8_t> input_identity(
@@ -1051,6 +1060,9 @@ public:
   [[nodiscard]] bool HostWritesPending() const;
   [[nodiscard]] TextExecutionPlan SelectDecodePlan(
       std::size_t ready_requests) const;
+  /// Per-lane results: a lane the runner failed, or whose step cannot be
+  /// committed, carries `failure` and commits nothing; its peers commit
+  /// their tokens. Throws only for an invalid call or a whole-batch failure.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<Request*> requests, std::span<const std::size_t> max_tokens,
       const TextExecutionPlan& plan);

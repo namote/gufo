@@ -19,8 +19,20 @@ inline constexpr std::string_view kThinkEnd = "</think>";
 /// Own the scanned bytes rather than identifying a buffer by its address.
 class QuoteTracker {
 public:
+  /// Scans `text` with quoting starting at `origin`. When it extends the text
+  /// last scanned from the same origin, only the new bytes are read: the
+  /// scan is sequential, so its state after that prefix is the state a fresh
+  /// scan would reach there. A streamed reply reparsed per token thus reads
+  /// each byte once per tracker.
   void Reset(std::string_view text = {}, std::size_t origin = 0) {
     origin = std::min(origin, text.size());
+    if (origin == origin_ && text.size() >= text_.size() &&
+        text.substr(origin, text_.size() - origin) ==
+            std::string_view(text_).substr(origin)) {
+      Append(text.substr(text_.size()));
+      return;
+    }
+    origin_ = origin;
     text_.assign(origin, ' ');
     spans_.clear();
     unfinished_inline_.clear();
@@ -160,6 +172,8 @@ private:
   }
 
   std::string text_;
+  /// Where quoting starts in `text_` (Reset's origin); Append keeps it.
+  std::size_t origin_{0};
   std::vector<Span> spans_;
   std::vector<Span> unfinished_inline_;
   std::size_t bytes_scanned_{0};

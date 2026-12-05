@@ -1276,6 +1276,16 @@ void TestCompatibilityRequests() {
                                ? "context_length_exceeded"
                                : "invalid_prompt") != std::string::npos);
     }
+    // An engine length_error after admission is internal, as when streamed;
+    // a cancelled request is no successful reply.
+    server.backend->failure = 9;
+    const auto internal = server.Post(endpoint.path, body.dump());
+    ExpectStatus(internal, 500);
+    assert(internal.find("context_length_exceeded") == std::string::npos);
+    server.backend->failure = 10;
+    const auto cancelled = server.Post(endpoint.path, body.dump());
+    ExpectStatus(cancelled, 499);
+    assert(cancelled.find(R"("code":"cancelled")") != std::string::npos);
     server.backend->failure = 0;
     assert(last.sampling.han_scale_scope ==
            gufo::sampling::HanScaleScope::kAll);
@@ -2377,9 +2387,17 @@ void TestRawCompletionStreaming() {
             std::pair{"/v1/responses", R"({"input":"hello","stream":true})"},
         }) {
       const auto failed = server.Post(path, body);
-      ExpectStatus(failed, failure == 6 ? 200 : 500);
+      ExpectStatus(failed, failure == 6 ? 200 : failure == 1 ? 400 : 500);
       assert(failed.find("\"message\":\"" + message + "\"") !=
              std::string::npos);
+      if (failure == 1) {
+        // The client's prompt, found before the stream started: the 400 a
+        // reply that is not streamed reports.
+        assert(failed.find("\"code\":\"context_length_exceeded\"") !=
+               std::string::npos);
+        assert(failed.find("data: ") == std::string::npos);
+        continue;
+      }
       if (failure != 6) {
         assert(failed.find("Content-Type: application/json") !=
                std::string::npos);
@@ -2427,7 +2445,7 @@ void TestGenerationFailureLogsCause() {
   auto* previous_sink = std::clog.rdbuf(output.rdbuf());
   {
     RunningServer server;
-    for (const int failure : {1, 6}) {
+    for (const int failure : {4, 6}) {
       server.backend->failure = failure;
       for (const auto* path :
            {"/v1/completions", "/v1/chat/completions", "/v1/responses"}) {
@@ -2451,7 +2469,8 @@ void TestGenerationFailureLogsCause() {
     return found;
   };
   // Before streaming, the HTTP handler logs the cause with the request ID.
-  assert(count("event=server_exception reason=context exceeded") == 3);
+  assert(count("event=server_exception reason=unspecified launch failure") ==
+         3);
   // After streaming starts, each endpoint logs it once beside its stable code.
   assert(count("[ERROR] [chat] context exceeded") == 3);
 }
@@ -2993,6 +3012,65 @@ void TestPeerDisconnect() {
   net::CloseSocket(fd);
   assert(server.backend->finished.try_acquire_for(std::chrono::seconds(2)));
   assert(server.backend->disconnected);
+}
+
+// Bytes after the body (a trailing CRLF) must not hide the client's close
+// from a non-streaming request's disconnect check.
+// A non-streamed Chat Completion answers an engine length_error after
+// admission as internal (500) and a cancelled request as 499.
+void TestChatCompletionReplyErrors() {
+  RunningServer server;
+  const std::string chat =
+      R"({"model":"test","messages":[{"role":"user","content":"hi"}]})";
+  server.backend->failure = 9;
+  const auto internal = server.Post("/v1/chat/completions", chat);
+  ExpectStatus(internal, 500);
+  assert(internal.find("context_length_exceeded") == std::string::npos);
+  server.backend->failure = 10;
+  const auto cancelled = server.Post("/v1/chat/completions", chat);
+  ExpectStatus(cancelled, 499);
+  assert(cancelled.find(R"("code":"cancelled")") != std::string::npos);
+}
+
+void TestPeerDisconnectAfterTrailingBytes() {
+  RunningServer server;
+  server.backend->wait_for_disconnect = true;
+  const int fd = server.Connect();
+  const std::string body = R"({"prompt":"hi","max_tokens":128})";
+  const std::string request =
+      "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Type: application/json\r\nContent-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body + "\r\n";
+  assert(net::SendNoSignal(fd, request.data(), request.size()) ==
+         static_cast<std::intptr_t>(request.size()));
+  assert(server.backend->entered.try_acquire_for(std::chrono::seconds(2)));
+  net::CloseSocket(fd);
+  assert(server.backend->finished.try_acquire_for(std::chrono::seconds(2)));
+  assert(server.backend->disconnected);
+}
+
+// Headers past the documented cap are refused with 431, without waiting for
+// their end.
+void TestOversizedHeaders() {
+  RunningServer server;
+  const int fd = server.Connect();
+  const std::string request =
+      "GET /health HTTP/1.1\r\nHost: localhost\r\n"
+      "X-Padding: " +
+      std::string(70 * 1024, 'a') + "\r\n";
+  assert(net::SendNoSignal(fd, request.data(), request.size()) ==
+         static_cast<std::intptr_t>(request.size()));
+  std::string response;
+  char buffer[4096];
+  for (;;) {
+    const auto n = net::Receive(fd, buffer, sizeof(buffer), 0);
+    if (n <= 0)
+      break;
+    response.append(buffer, static_cast<std::size_t>(n));
+  }
+  net::CloseSocket(fd);
+  assert(response.starts_with("HTTP/1.1 431 "));
+  assert(response.find("headers_too_large") != std::string::npos);
 }
 
 void TestCompatibilityStopSequences() {
@@ -4085,6 +4163,9 @@ int main() {
   TestCompatibilityUtf8();
   TestListenBacklogHoldsConnectionBurst();
   TestPeerDisconnect();
+  TestPeerDisconnectAfterTrailingBytes();
+  TestChatCompletionReplyErrors();
+  TestOversizedHeaders();
   TestConnectionLimitIgnoresClosingConnections();
   TestStreamingFraming();
   TestSseHeartbeat();

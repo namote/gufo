@@ -42,8 +42,23 @@ constexpr std::size_t kScoringPromptTailTokens = 1024;
 constexpr std::size_t kScoringBatchRequests = 32;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 
+/// Streamed output buffered for consumers, server-wide. The total is shared
+/// by every streaming request, but a full total charges only the lagging
+/// streams: a request whose own backlog stays within its fair share (the
+/// total over the sessions) is never refused because others lag. Its piece
+/// is then reserved beyond the total, up to one fair share per session over
+/// it (`hard_limit`, twice the total): memory stays bounded however many
+/// unread streams a client leaves open.
 struct OutputBudget {
-  explicit OutputBudget(std::size_t byte_limit) : limit(byte_limit) {}
+  explicit OutputBudget(std::size_t byte_limit)
+      : limit(byte_limit), fair_share(byte_limit), hard_limit(byte_limit) {}
+
+  /// Sets the fair share for `sessions`; before any request is submitted.
+  void SetSessions(std::size_t sessions) noexcept {
+    sessions = std::max<std::size_t>(1, sessions);
+    fair_share = std::max<std::size_t>(1, limit / sessions);
+    hard_limit = limit + std::min(limit, fair_share * sessions);
+  }
 
   [[nodiscard]] bool TryReserve(std::size_t bytes) noexcept {
     std::size_t current = buffered_bytes.load(std::memory_order_relaxed);
@@ -52,13 +67,26 @@ struct OutputBudget {
       if (buffered_bytes.compare_exchange_weak(current, updated,
                                                std::memory_order_acq_rel,
                                                std::memory_order_relaxed)) {
-        std::size_t high_water =
-            max_buffered_bytes.load(std::memory_order_relaxed);
-        while (high_water < updated &&
-               !max_buffered_bytes.compare_exchange_weak(
-                   high_water, updated, std::memory_order_relaxed,
-                   std::memory_order_relaxed)) {
-        }
+        RecordHighWater(updated);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// The total is full: reserve anyway for a request whose backlog `own`
+  /// stays within its fair share with this piece.
+  [[nodiscard]] bool TryReserveFairShare(std::size_t own,
+                                         std::size_t bytes) noexcept {
+    if (own > fair_share || bytes > fair_share - own)
+      return false;
+    std::size_t current = buffered_bytes.load(std::memory_order_relaxed);
+    while (current <= hard_limit && bytes <= hard_limit - current) {
+      const std::size_t updated = current + bytes;
+      if (buffered_bytes.compare_exchange_weak(current, updated,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+        RecordHighWater(updated);
         return true;
       }
     }
@@ -71,7 +99,20 @@ struct OutputBudget {
     }
   }
 
+  void RecordHighWater(std::size_t updated) noexcept {
+    std::size_t high_water = max_buffered_bytes.load(std::memory_order_relaxed);
+    while (high_water < updated &&
+           !max_buffered_bytes.compare_exchange_weak(
+               high_water, updated, std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+  }
+
   const std::size_t limit;
+  /// The total over the sessions, and the most the total may reach through
+  /// fair shares; set once before any request is submitted.
+  std::size_t fair_share;
+  std::size_t hard_limit;
   std::atomic<std::size_t> buffered_bytes{0};
   std::atomic<std::size_t> max_buffered_bytes{0};
 };
@@ -357,7 +398,9 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
                           request->buffered_output_bytes) {
       reason = "request_buffer";
       buffered = request->buffered_output_bytes;
-    } else if (!request->output_budget->TryReserve(piece_bytes)) {
+    } else if (!request->output_budget->TryReserve(piece_bytes) &&
+               !request->output_budget->TryReserveFairShare(
+                   request->buffered_output_bytes, piece_bytes)) {
       reason = "total_buffer";
       buffered = request->buffered_output_bytes;
     } else {
@@ -619,6 +662,7 @@ struct TextGenerationScheduler::Impl {
           "text generation scheduler runner pool must not be null");
     }
     sessions = std::make_shared<SessionTable>(runner_pool->capacity());
+    output_budget->SetSessions(runner_pool->capacity());
     if (prefill_policy.decode_active_tokens == 0) {
       throw std::invalid_argument(
           "active-decode prefill budget must be at least one token");
@@ -916,7 +960,7 @@ struct TextGenerationScheduler::Impl {
     FlushPendingLoop(request);
     request->loop_monitor.reset();
     if (!classified)
-      failure = ClassifyFailure(std::move(failure));
+      failure = ClassifyFailure(request, std::move(failure));
     if (request->runner_request) {
       if (device_lost.load(std::memory_order_acquire)) {
         // Retain the lease, snapshots and their workers until process exit.
@@ -1013,6 +1057,23 @@ struct TextGenerationScheduler::Impl {
     } catch (...) {
       return failure;
     }
+  }
+
+  // The failure of a request its client cancelled or whose deadline passed
+  // (a runner reports a cancellation as one) is not taken as a sign of a
+  // lost device: no probe for it. A real loss shows at the next failure.
+  [[nodiscard]] std::exception_ptr ClassifyFailure(
+      const std::shared_ptr<ScheduledRequest>& request,
+      std::exception_ptr failure) noexcept {
+    bool stopping = false;
+    try {
+      stopping = DeadlineExceeded(request) || CancellationRequested(request);
+    } catch (...) {
+      // An unreadable cancellation check classifies the failure as usual.
+    }
+    if (stopping && !device_lost.load(std::memory_order_acquire))
+      return failure;
+    return ClassifyFailure(std::move(failure));
   }
 
   void CompleteDeadline(
@@ -1449,24 +1510,60 @@ struct TextGenerationScheduler::Impl {
         }
 
         const std::weak_ptr<ScheduledRequest> weak_request = request;
-        request->runner_request = runner_pool->Acquire(
-            std::move(request->prompt), request->sampling,
-            [weak_request, stop_token] {
-              const auto request = weak_request.lock();
-              return stop_token.stop_requested() || request == nullptr ||
-                     CancellationRequested(request) ||
-                     DeadlineExceeded(request);
-            },
-            std::move(request->prompt_context), request->cache_prompt,
-            request->cache_prefix_tokens, request->stop_at_eos,
-            request->system_prefix_tokens, request->cache_persist);
+        // A request claiming memory keeps its prompt until the claim is
+        // reserved: live headroom read again there may have moved since the
+        // check (a disk write started pinning host memory), and the request
+        // then waits as a check that said kWait would have it.
+        const bool claims_memory =
+            request->memory_claim && (request->memory_claim->persistent_bytes ||
+                                      request->memory_claim->scratch_bytes);
+        try {
+          request->runner_request = runner_pool->Acquire(
+              claims_memory ? request->prompt : std::move(request->prompt),
+              request->sampling,
+              [weak_request, stop_token] {
+                const auto request = weak_request.lock();
+                return stop_token.stop_requested() || request == nullptr ||
+                       CancellationRequested(request) ||
+                       DeadlineExceeded(request);
+              },
+              claims_memory ? request->prompt_context
+                            : std::move(request->prompt_context),
+              request->cache_prompt, request->cache_prefix_tokens,
+              request->stop_at_eos, request->system_prefix_tokens,
+              request->cache_persist);
+        } catch (const RequestMemoryRefused&) {
+          if (!claims_memory)
+            throw;
+          const auto now = Clock::now();
+          if (request->memory_wait_start &&
+              now - *request->memory_wait_start >= kMemoryWaitLimit)
+            throw;
+          if (!request->memory_wait_start)
+            request->memory_wait_start = now;
+          request->memory_checked = now;
+          slot_deferred.requests.push_back(std::move(request));
+          continue;
+        }
         // Each admission may restore or capture a checkpoint of its own.
         progress.fetch_add(1, std::memory_order_relaxed);
         if (!request->runner_request) {
           CompleteCancelled(request);
           continue;
         }
-        request->runner_request.ReserveRows(row_limit);
+        try {
+          request->runner_request.ReserveRows(row_limit);
+        } catch (const std::length_error&) {
+          // AdmissionReady counts the blocks the request maps, not the copy
+          // of a shared block its restored frontier splits. With residents
+          // that will return rows, wait for them as row growth does
+          // (TryGrowRows); alone, the pool cannot hold the request.
+          if (decoding.empty() && prefilling.empty() && capturing.empty())
+            throw;
+          ReturnToQueue(request);
+          waiting.push_front(std::move(request));
+          return;
+        }
         if (ProgressiveRows() && full_rows)
           kv_guarantor = request;
 
@@ -1864,6 +1961,18 @@ struct TextGenerationScheduler::Impl {
                  : request->readmitted_abliteration->triggered[0]) +
             " estimated_reprefill_tokens=" + std::to_string(remaining));
     return true;
+  }
+
+  /// Releases an admitted request's lease before any of its work ran, so it
+  /// can be admitted again: its prompt and context return to the request.
+  void ReturnToQueue(const std::shared_ptr<ScheduledRequest>& request) {
+    const auto prompt = request->runner_request.prompt();
+    std::vector<TextRunnerToken> tokens(prompt.begin(), prompt.end());
+    auto context = request->runner_request.context();
+    (void)request->runner_request.Cancel();
+    request->runner_request = {};
+    request->prompt = std::move(tokens);
+    request->prompt_context = std::move(context);
   }
 
   // A capture the last step started copies device state on a transfer stream
@@ -2393,16 +2502,9 @@ struct TextGenerationScheduler::Impl {
     return taken;
   }
 
+  // Generators only (PopGenerator); scoring runs in StepScoreBatch.
   void StepDecodeBatch(
-      const std::vector<std::shared_ptr<ScheduledRequest>>& batch) {
-    std::vector<std::shared_ptr<ScheduledRequest>> requests;
-    requests.reserve(batch.size());
-    for (const auto& request : batch) {
-      if (request->score_tokens.empty())
-        requests.push_back(request);
-      else
-        StepScoreBatch({request});
-    }
+      const std::vector<std::shared_ptr<ScheduledRequest>>& requests) {
     if (requests.empty())
       return;
     const auto selected_plan = runner_pool->SelectDecodePlan(requests.size());
@@ -2480,19 +2582,21 @@ struct TextGenerationScheduler::Impl {
     try {
       failures = runner_pool->AdvanceBatch(runner_requests, plan);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // One failure for the whole batch: probe the device once for it.
+      const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
         if (!CompleteIfStopped(item.request))
-          CompleteFailure(item.request, failure);
+          CompleteFailure(item.request, failure, true);
       }
       return;
     }
 
     // Classify every failed lane before committing a successful peer: its
     // snapshot/commit may also touch the context that just failed.
-    for (auto& failure : failures) {
+    for (std::size_t i = 0; i < failures.size(); ++i) {
+      auto& failure = failures[i];
       if (failure)
-        failure = ClassifyFailure(std::move(failure));
+        failure = ClassifyFailure(prepared[i].request, std::move(failure));
       if (device_lost.load(std::memory_order_acquire)) {
         for (const auto& item : prepared)
           CompleteFailure(item.request, device_lost_failure);
@@ -2585,17 +2689,20 @@ struct TextGenerationScheduler::Impl {
     try {
       steps = runner_pool->DecodeBatch(runner_requests, max_tokens, plan);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // One failure for the whole batch: probe the device once for it.
+      const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
         if (!CompleteIfStopped(item.request))
-          CompleteFailure(item.request, failure);
+          CompleteFailure(item.request, failure, true);
       }
       return;
     }
 
-    for (auto& step : steps) {
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+      auto& step = steps[index];
       if (step.failure)
-        step.failure = ClassifyFailure(std::move(step.failure));
+        step.failure =
+            ClassifyFailure(prepared[index].request, std::move(step.failure));
       if (device_lost.load(std::memory_order_acquire)) {
         for (const auto& item : prepared)
           CompleteFailure(item.request, device_lost_failure);
@@ -3588,19 +3695,18 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
         metadata.chat_template);
   const auto context = impl_->runner_pool->runner().Descriptor().max_context;
   if (prompt.size() >= context) {
-    throw std::length_error("prompt has " + std::to_string(prompt.size()) +
-                            " tokens but the context is " +
-                            std::to_string(context) +
-                            "; increase --context or shorten the conversation");
+    throw RequestTooLarge("prompt has " + std::to_string(prompt.size()) +
+                          " tokens but the context is " +
+                          std::to_string(context) +
+                          "; increase --context or shorten the conversation");
   }
   const std::size_t available = context - prompt.size();
   const bool scoring = !metadata.score_tokens.empty();
   if (scoring) {
     // The last scored token is not written.
     if (metadata.score_tokens.size() - 1 > available)
-      throw std::length_error(
-          "prompt and scored tokens exceed the context of " +
-          std::to_string(context) + " tokens");
+      throw RequestTooLarge("prompt and scored tokens exceed the context of " +
+                            std::to_string(context) + " tokens");
     if (publish_token_pieces || !metadata.stop_sequences.empty() ||
         metadata.return_progress)
       throw std::invalid_argument(

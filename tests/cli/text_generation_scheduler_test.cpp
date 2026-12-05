@@ -257,6 +257,19 @@ struct FakeControl {
   /// consecutive gates use different labels so each wait sees its own gate.
   std::deque<std::pair<TextRunnerToken, std::size_t>> next_prefill_gates;
   std::optional<TextRunnerToken> throw_advance_label;
+  /// DecodeBatch returns a step the pool cannot commit (no token, no stop)
+  /// for this label's lane after its state advanced.
+  std::optional<TextRunnerToken> malformed_decode_label;
+  /// The next reservations fail as a copy admission did not count would.
+  std::atomic<std::size_t> refused_reservations{0};
+  /// The next request-memory reservations fail although the check passed.
+  std::atomic<std::size_t> refused_memory_reservations{0};
+  /// DecodeBatch throws for the whole batch.
+  bool throw_decode_batch{false};
+  /// Advance of this label runs `on_cancelled_advance` (which cancels the
+  /// request) and then fails, as a runner reports a cancellation.
+  std::optional<TextRunnerToken> cancelled_advance_label;
+  std::function<void()> on_cancelled_advance;
   /// Wall time each prefill chunk of `slow_prefill_label` takes.
   std::optional<TextRunnerToken> slow_prefill_label;
   std::chrono::milliseconds slow_prefill_time{0};
@@ -429,6 +442,10 @@ public:
                         std::size_t rows) const override {
     if (!control_->row_pool)
       return;
+    if (control_->refused_reservations > 0) {
+      --control_->refused_reservations;
+      throw std::length_error("fake shared-block copy does not fit");
+    }
     auto& fake = RequireFakeState(state);
     const auto target = RowBlocks().AdmissionBlocks(rows, control_->max_context,
                                                     kRowBlockMargin);
@@ -541,6 +558,14 @@ public:
     if (!context)
       return {};
     return {.persistent_bytes = 1, .scratch_bytes = 1};
+  }
+  [[nodiscard]] std::shared_ptr<void> ReserveRequestMemory(
+      const gufo::server::TextPromptContext*) const override {
+    if (control_->refused_memory_reservations > 0) {
+      --control_->refused_memory_reservations;
+      throw gufo::server::RequestMemoryRefused("headroom moved");
+    }
+    return {};
   }
   [[nodiscard]] gufo::server::MemoryCheck CheckRequestMemory(
       gufo::server::RequestMemoryClaim claim, bool) const override {
@@ -815,6 +840,11 @@ public:
       if (control_->throw_advance_label == fake.label) {
         throw std::runtime_error("injected scheduler runner failure");
       }
+      if (control_->cancelled_advance_label == fake.label) {
+        lock.unlock();
+        control_->on_cancelled_advance();
+        throw std::runtime_error("generation cancelled");
+      }
       control_->events.push_back({
           .kind = EventKind::kAdvance,
           .label = fake.label,
@@ -879,8 +909,17 @@ public:
 
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const gufo::server::TextRunnerDecode> decodes) const override {
+    if (control_->throw_decode_batch)
+      throw std::runtime_error("injected whole-batch failure");
     auto steps = TextModelRunner::DecodeBatch(decodes);
     const auto width = std::min(control_->actual_batch_width, decodes.size());
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+      if (control_->malformed_decode_label ==
+          RequireFakeState(decodes[index].state.get()).label) {
+        steps[index].selections.clear();
+        steps[index].stop = false;
+      }
+    }
     for (auto& step : steps) {
       step.execution_plan = {.kind = width > 1 ? TextExecutionPlanKind::kBatched
                                                : TextExecutionPlanKind::kSerial,
@@ -1905,6 +1944,85 @@ void TestBatchFailureIsolation() {
   }
 }
 
+// A lane whose step the pool cannot commit fails alone; its peer keeps every
+// token it decoded in the same batches.
+void TestMalformedBatchLaneFailsAlone() {
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->batched_multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  control->malformed_decode_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  auto failed = scheduler->Submit({1}, 12, 0.0F);
+  control->WaitForPrefill(1);
+  auto healthy = scheduler->Submit({2}, 12, 0.0F);
+  control->ReleasePrefill();
+  bool threw = false;
+  try {
+    (void)failed.Wait();
+  } catch (const std::runtime_error& error) {
+    threw = std::string_view(error.what()).find("invalid batched decode") !=
+            std::string_view::npos;
+  }
+  Expect(threw, "the malformed lane reports its own defect");
+  Expect(healthy.Wait().tokens == ExpectedTokens(2, 12),
+         "a malformed lane does not fail or corrupt its batch peer");
+  Expect(control->device_probes == 1 && !scheduler->device_lost(),
+         "only the failed lane is probed");
+}
+
+// A whole-batch failure is one failure: the device is probed once for it,
+// not once per lane.
+void TestWholeBatchFailureProbesOnce() {
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->batched_multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  control->throw_decode_batch = true;
+  auto scheduler = MakeScheduler(control, 2);
+  auto first = scheduler->Submit({1}, 4, 0.0F);
+  control->WaitForPrefill(1);
+  auto second = scheduler->Submit({2}, 4, 0.0F);
+  control->ReleasePrefill();
+  for (auto* request : {&first, &second}) {
+    bool threw = false;
+    try {
+      (void)request->Wait();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    Expect(threw, "a whole-batch failure fails every lane");
+  }
+  Expect(control->device_probes == 1 && !scheduler->device_lost(),
+         "a whole-batch failure probes the device once");
+}
+
+// A lane that fails because its client cancelled completes as cancelled
+// without a device probe, and its peer finishes.
+void TestCancelledBatchLaneSkipsDeviceProbe() {
+  for (const bool speculative : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->multi_token_decode = speculative;
+    control->batched_multi_token_decode = speculative;
+    control->supports_batched_advance = true;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 2);
+    auto cancelled = scheduler->Submit({1}, 12, 0.0F);
+    control->on_cancelled_advance = [&cancelled] { cancelled.Cancel(); };
+    control->cancelled_advance_label = 1;
+    control->WaitForPrefill(1);
+    auto healthy = scheduler->Submit({2}, 12, 0.0F);
+    control->ReleasePrefill();
+    Expect(cancelled.Wait().cancelled, "the failed lane reports cancellation");
+    Expect(healthy.Wait().tokens == ExpectedTokens(2, 12),
+           "the peer of a cancelled lane completes");
+    Expect(control->device_probes == 0,
+           "a cancelled lane's failure never probes the device");
+  }
+}
+
 void TestBatchDeviceLossFailsSuccessfulPeers() {
   for (const bool speculative : {false, true}) {
     auto control = std::make_shared<FakeControl>();
@@ -2703,6 +2821,79 @@ void TestSlowConsumerOutputIsBoundedAndReclaimed() {
          "state is reusable after output backpressure cancellation");
 }
 
+// A full server-wide output total charges only lagging streams: a stream
+// whose consumer keeps up stays within its fair share (the total over the
+// sessions) and is not failed because another stream's unread output filled
+// the total.
+void TestFullOutputTotalSparesKeptUpStream() {
+  auto control = std::make_shared<FakeControl>();
+  // Three-byte pieces; the fair share (12 / 2 sessions) holds two of them.
+  auto scheduler =
+      MakeScheduler(control, 2, {},
+                    {
+                        .max_buffered_output_bytes_per_request = 12,
+                        .max_buffered_output_bytes_total = 12,
+                    });
+  auto lagging = scheduler->Submit({1}, 4, 0.0F, {}, true);
+  // The lagging stream completes without a read: its output fills the total.
+  const auto deadline = std::chrono::steady_clock::now() + kTestTimeout;
+  while (lagging.phase() != TextRequestPhase::kTerminal &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  Expect(scheduler->buffered_output_bytes() == 12,
+         "the lagging stream's unread output fills the total");
+  // Slow enough that the consumer always keeps within its fair share.
+  control->slow_advance_time = std::chrono::milliseconds(50);
+  auto kept_up = scheduler->Submit({2}, 6, 0.0F, {}, true);
+  std::string output;
+  try {
+    const auto result = kept_up.Wait([&](std::string_view piece) {
+      output += piece;
+      return true;
+    });
+    Expect(result.tokens == ExpectedTokens(2, 6) && !result.cancelled,
+           "a kept-up stream completes while the total is full");
+  } catch (const TextGenerationError& error) {
+    Expect(false, std::string("a kept-up stream was failed: ") + error.what());
+  }
+  Expect(output == "200201202203204205", "the kept-up stream's text arrives");
+  std::string lagged;
+  Expect(lagging.Wait([&](std::string_view piece) {
+                  lagged += piece;
+                  return true;
+                }).tokens == ExpectedTokens(1, 4) &&
+             lagged == "100101102103",
+         "the lagging stream keeps its output");
+  Expect(scheduler->buffered_output_bytes() == 0,
+         "consumed output leaves no reserved capacity");
+}
+
+// A row reservation that fails at admission although the admission check
+// passed (a shared-block copy it does not count) waits for the residents
+// instead of failing the request.
+void TestAdmissionReservationWaitsForResidents() {
+  auto control = std::make_shared<FakeControl>();
+  control->row_pool = std::make_shared<gufo::hip::KvBlockAllocator>(64);
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  auto resident = scheduler->Submit({1}, 6, 0.0F);
+  control->WaitForPrefill(1);
+  control->refused_reservations = 1;
+  auto admitted = scheduler->Submit({2}, 6, 0.0F);
+  control->ReleasePrefill();
+  Expect(resident.Wait().tokens == ExpectedTokens(1, 6),
+         "the resident completes");
+  try {
+    Expect(admitted.Wait().tokens == ExpectedTokens(2, 6),
+           "the refused admission completes after waiting");
+  } catch (const std::exception& error) {
+    Expect(false, std::string("a refused admission reservation failed: ") +
+                      error.what());
+  }
+  Expect(control->refused_reservations == 0,
+         "the admission reservation was refused once");
+}
+
 void TestGeneratedOutputLimitAppliesWithoutStreaming() {
   auto control = std::make_shared<FakeControl>();
   control->device_usable = false;
@@ -3037,6 +3228,19 @@ void TestImageMemoryWaitAndRefusal() {
   control->memory_fit = MemoryFit::kFits;
   Expect(waiting.Wait().tokens == ExpectedTokens(6, 1),
          "the waiting image proceeds once its memory fits");
+  // The check passed but the reservation finds less headroom: the image
+  // waits and proceeds instead of failing.
+  control->refused_memory_reservations = 1;
+  try {
+    Expect(scheduler->Submit({8}, 1, 0.0F, {}, false, image()).Wait().tokens ==
+               ExpectedTokens(8, 1),
+           "a refused reservation after a passing check waits");
+  } catch (const std::exception& error) {
+    Expect(false, std::string("a refused reservation failed the image: ") +
+                      error.what());
+  }
+  Expect(control->refused_memory_reservations == 0,
+         "the reservation was refused once");
 }
 
 void TestSessionStatesFollowAdmittedRequests() {
@@ -4933,6 +5137,9 @@ int main() {
   TestModelOwnedBatchMetrics();
   TestBatchFailureIsolation();
   TestBatchDeviceLossFailsSuccessfulPeers();
+  TestMalformedBatchLaneFailsAlone();
+  TestWholeBatchFailureProbesOnce();
+  TestCancelledBatchLaneSkipsDeviceProbe();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestLonePrefillStopsOnAdmissionInterval();
   TestArrivalDuringLonePrefillWaitsOneInterval();
@@ -4960,6 +5167,8 @@ int main() {
   TestCompletedAbandonedStreamReleasesOutputBudget();
   TestCompletedStreamOutlivesScheduler();
   TestGeneratedOutputLimitAppliesWithoutStreaming();
+  TestFullOutputTotalSparesKeptUpStream();
+  TestAdmissionReservationWaitsForResidents();
   TestMidGenerationAdmissionAndIsolatedTrajectories();
   TestMidGenerationRequestJoinsNextDecodeBatch();
   TestFifoReplacementAdmissionWithOneSlot();
