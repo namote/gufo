@@ -52,8 +52,25 @@ c03 greedy identical, Qwen4 accuracy set, new GPU tests, matched timing.
   draft acceptance drops), on GGUF and EXL3 heads. Cost about 12 MB read per
   token next to the head. Quality: merged head W + BA (CPU F32 reference)
   vs runtime logits; Korean/Japanese/Thai leakage counts with and without it;
-  MTP greedy == AR with it. The user will add more adapters, so the layer stays
-  general (any target matrix, several adapters per server, per request).
+  MTP greedy == AR with it.
+- The layer is general-purpose, not built for this adapter (user,
+  2026-12-05: "범용으로 만드려고 하는데 저거 하나만 타겟하는거 아닌거 알지?"):
+  - every matrix PEFT/llama.cpp LoRA can target: attention q/k/v/o (incl.
+    fused QKV), dense FFN gate/up/down (incl. fused gate/up), routed experts
+    (per-expert A/B, weighted in each model's routing order), shared expert,
+    output head and MTP heads, embeddings; HC/DeltaNet/indexer projections
+    where a model has them; GGUF and EXL3 (rotated inputs folded into A);
+  - every text model through the AdaptationSchema hooks, qwen4exp first,
+    then 27B, DeepSeek V4 Flash, inkling2;
+  - several adapters loaded per server, chosen per request, scale per
+    request, and stacking more than one adapter on a session;
+  - both formats: llama.cpp GGUF LoRA and PEFT safetensors
+    (`adapter_config.json` target_modules mapped to tensor names per model).
+  - Tests do not rely on the one real adapter: synthetic random adapters for
+    each target kind (attention, fused QKV, FFN, routed experts, shared
+    expert, head, MTP head, EXL3) checked against the merged-weight F32
+    reference, mixed adapters in one batch, stacking, and the no-adapter
+    path byte-identical (kerncmp + c03 greedy).
 - Cache adapters (three copies) last, with persisted keys pinned by tests.
 - Archive `dynamic_draft_vocab.hpp` + test to `plan/archive/deferred/` with a
   note in `plan/upstream-sync2/PLAN.md` (V2-F2).
