@@ -36,6 +36,19 @@ using gufo::server::LogLevel;
 using gufo::server::LogLevelFromName;
 using gufo::server::LogLevelName;
 
+// The bytes received so far hold `count` SSE keepalives.
+bool HasPings(const std::string& response, std::size_t count) {
+  std::size_t found = 0;
+  for (auto at = response.find(": ping\n\n"); at != std::string::npos;
+       at = response.find(": ping\n\n", at + 1))
+    ++found;
+  return found >= count;
+}
+
+bool HasPing(const std::string& response) {
+  return HasPings(response, 1);
+}
+
 void TestAuthorization() {
   RunningServer secured({.api_key = "test-secret"});
   for (const std::string path :
@@ -192,17 +205,21 @@ void TestContentTrace() {
   std::string stream_wire;
   std::string invalid_id;
   {
+    std::binary_semaphore first_token{0};
     RunningServer server(
         {.api_key = "test-secret",
          .sse_heartbeat_interval = std::chrono::milliseconds(5)});
     server.backend->SetOutput("<tool_call>leak");
+    const auto request = [](std::string_view route, std::string_view body,
+                            bool authorized = true) {
+      return "POST " + std::string(route) + " HTTP/1.1\r\n" +
+             (authorized ? "Authorization: Bearer test-secret\r\n" : "") +
+             "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+             std::string(body);
+    };
     const auto post = [&](std::string_view route, std::string_view body,
                           bool authorized = true) {
-      return server.Send(
-          "POST " + std::string(route) + " HTTP/1.1\r\n" +
-          (authorized ? "Authorization: Bearer test-secret\r\n" : "") +
-          "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
-          std::string(body));
+      return server.Send(request(route, body, authorized));
     };
     const auto plain = post("/v1/completions",
                             R"({"prompt":"private-prompt","max_tokens":8})");
@@ -212,12 +229,15 @@ void TestContentTrace() {
     // can name it.
     assert(server.backend->LastCall().trace_request == plain_id);
     // Admission commits the stream before a slow first token, so keepalives
-    // reach the client and must reach the trace too.
+    // reach the client and must reach the trace too. The token waits until
+    // the client has received a keepalive.
     server.backend->admit = true;
-    server.backend->token_delay = std::chrono::milliseconds(40);
-    const auto streamed =
-        post("/v1/completions",
-             R"({"prompt":"streamed-prompt","max_tokens":8,"stream":true})");
+    server.backend->before_token = [&] { first_token.acquire(); };
+    const auto streamed = server.SendAndRelease(
+        request("/v1/completions",
+                R"({"prompt":"streamed-prompt","max_tokens":8,"stream":true})"),
+        HasPing, [&] { first_token.release(); });
+    server.backend->before_token = nullptr;
     ExpectStatus(streamed, 200);
     stream_id = ResponseRequestId(streamed);
     stream_wire = ChunkedBody(streamed);
@@ -3340,9 +3360,19 @@ void TestStreamingFraming() {
 }
 
 void TestSseHeartbeat() {
+  // The stream stays idle after its first event until the client has seen
+  // the keepalives it expects, however late the heartbeat thread runs.
   RunningServer server(
       {.sse_heartbeat_interval = std::chrono::milliseconds(20)});
-  const auto response = server.Post("/sse-idle", "");
+  const auto response = server.SendAndRelease(
+      "POST /sse-idle HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+      [](const std::string& received) {
+        // Pings sent before the handler's first event do not count.
+        const auto first = received.find("data: first\n\n");
+        return first != std::string::npos &&
+               HasPings(received.substr(first), 2);
+      },
+      [&] { server.sse_idle.release(); });
   ExpectStatus(response, 200);
   const auto first = response.find("data: first\n\n");
   const auto ping = response.find(": ping\n\n", first);
@@ -3355,13 +3385,27 @@ void TestSseHeartbeat() {
   assert(response.find("data: [DONE]\n\n", last) != std::string::npos);
   assert(response.ends_with("0\r\n\r\n"));
 
-  const auto legacy = server.Send("POST /sse-idle HTTP/1.0\r\n\r\n");
+  const auto legacy =
+      server.SendAndRelease("POST /sse-idle HTTP/1.0\r\n\r\n", HasPing,
+                            [&] { server.sse_idle.release(); });
   assert(legacy.find("Transfer-Encoding:") == std::string::npos);
   assert(legacy.find(": ping\n\n") != std::string::npos);
   assert(legacy.ends_with("data: [DONE]\n\n"));
 
+  // Without a heartbeat an idle stream stays silent; a load-delayed run can
+  // only shorten the observed idle time, never add a ping.
   RunningServer disabled({.sse_heartbeat_interval = {}});
-  assert(disabled.Post("/sse-idle", "").find(": ping") == std::string::npos);
+  const auto silent = disabled.SendAndRelease(
+      "POST /sse-idle HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+      [](const std::string& received) {
+        return received.find("data: first\n\n") != std::string::npos;
+      },
+      [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        disabled.sse_idle.release();
+      });
+  assert(silent.find("data: last\n\n") != std::string::npos);
+  assert(silent.find(": ping") == std::string::npos);
 }
 
 void TestDeferredStreamHeaders() {
@@ -3425,6 +3469,7 @@ void TestDeferredStreamHeaders() {
 }
 
 void TestAdmittedStreamHeaders() {
+  std::binary_semaphore first_token{0};
   RunningServer server(
       {.sse_heartbeat_interval = std::chrono::milliseconds(5)});
   server.backend->admit = true;
@@ -3434,9 +3479,14 @@ void TestAdmittedStreamHeaders() {
        R"({"model":"test","messages":[{"role":"user","content":"hello"}],"stream":true})"},
       {"/v1/responses", R"({"input":"hello","stream":true})"}};
   // Admission commits headers, so keepalives cover prefill before a token.
-  server.backend->token_delay = std::chrono::milliseconds(40);
+  // The token waits until the client has received a keepalive.
+  server.backend->before_token = [&] { first_token.acquire(); };
   for (const auto& [path, body] : requests) {
-    const auto response = server.Post(path, body);
+    const std::string_view text(body);
+    const auto response = server.SendAndRelease(
+        "POST " + std::string(path) + " HTTP/1.1\r\nContent-Length: " +
+            std::to_string(text.size()) + "\r\n\r\n" + std::string(text),
+        HasPing, [&] { first_token.release(); });
     ExpectStatus(response, 200);
     const auto ping = response.find(": ping\n\n");
     assert(ping != std::string::npos);

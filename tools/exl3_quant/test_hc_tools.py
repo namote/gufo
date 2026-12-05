@@ -10,6 +10,7 @@ import json
 
 
 REPO = Path(__file__).resolve().parents[2]
+HC_FIXTURES = REPO / 'tools/exl3_quant/hc/fixtures'
 
 
 class HcTools(unittest.TestCase):
@@ -32,6 +33,35 @@ class HcTools(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cache_provenance(objects, reference, None, '12345678abcd')
 
+    def base_fixture(self):
+        # Byte copies of the recorded base revision's files, committed so the
+        # anchor checks need no repository history (pinned container, worktree
+        # links, source archives).
+        origin = json.loads((REPO / 'tools/exl3_quant/hc/ORIGIN.json').read_text())
+        base = origin['retarget']['new_base']
+        root = HC_FIXTURES / base
+        source = json.loads((root / 'SOURCE.json').read_text())
+        self.assertTrue(source['revision'].startswith(base))
+        return base, root, source
+
+    def test_base_fixture_matches_recorded_digests(self):
+        _, root, source = self.base_fixture()
+        for rel, digest in source['sha256'].items():
+            self.assertEqual(hashlib.sha256((root / rel).read_bytes()).hexdigest(), digest, rel)
+
+    def test_base_fixture_matches_repository_history(self):
+        base, root, source = self.base_fixture()
+        for rel in source['sha256']:
+            try:
+                shown = subprocess.run(['git', '-C', str(REPO), 'show', f'{source["revision"]}:{rel}'],
+                                       capture_output=True)
+            except FileNotFoundError:
+                self.skipTest('git is not installed here')
+            if shown.returncode != 0:
+                self.skipTest(f'revision {base} is not readable here: '
+                              + shown.stderr.decode(errors='replace').strip())
+            self.assertEqual(shown.stdout, (root / rel).read_bytes(), rel)
+
     def check_instrument(self, module, files, hook, marker, saves):
         # The tools instrument a `git archive` of an explicit revision, so
         # check the anchors against the recorded base revision, not the
@@ -40,14 +70,13 @@ class HcTools(unittest.TestCase):
         with patch.object(sys, 'path', [str(REPO), *sys.path]):
             instrument = __import__('tools.exl3_quant.hc.' + module,
                                     fromlist=['instrument']).instrument
-        origin = json.loads((REPO / 'tools/exl3_quant/hc/ORIGIN.json').read_text())
-        base = origin['retarget']['new_base']
+        _, fixture, source = self.base_fixture()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel in files:
+                self.assertIn(rel, source['sha256'])
                 target = root / rel; target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(subprocess.check_output(
-                    ['git', '-C', str(REPO), 'show', f'{base}:{rel}']))
+                target.write_bytes((fixture / rel).read_bytes())
             changed = instrument(root)
             self.assertEqual(set(changed), set(files) | {hook})
             hc = (root / files[0]).read_text()

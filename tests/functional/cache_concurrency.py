@@ -1,9 +1,10 @@
 """Check concurrent requests that share a prompt prefix prefill it once.
 
 Requests arriving together wait for a resident request to publish the prefix
-they share, then restore it. Each group spaces request admissions by 20 ms so its leader and arrival order
-match across builds while the long prefills remain concurrent. It checks answers
-and prefill work, and compares answers with uncached controls.
+they share, then restore it. Each group issues its requests in index order, 20 ms
+apart, so its leader and arrival order match across builds while the long
+prefills remain concurrent. It checks answers and prefill work, and compares
+answers with uncached controls.
 Groups that share too little, or nothing, must not wait at all.
 """
 
@@ -21,6 +22,25 @@ CODES = ("ALPHA", "BETA", "GAMMA", "DELTA")
 # Tokens after the point where two prompts diverge that a follower may still
 # prefill: the scheduler's checkpoint slack plus tokenizer merges at the split.
 TAIL_ALLOWANCE = 96
+# Gap between consecutive admissions of one cohort.
+ADMISSION_SPACING = .020
+
+
+def spaced_admission(size):
+    """Admit a cohort of `size` requests in index order, ADMISSION_SPACING apart.
+
+    Request i waits until request i-1 was admitted, however late its thread
+    woke, so a loaded host delays the cohort but never reorders its admissions.
+    Arrival at the server is still subject to scheduling after admission."""
+    admitted = [threading.Event() for _ in range(size)]
+
+    def admit(index):
+        if index:
+            admitted[index - 1].wait()
+            time.sleep(ADMISSION_SPACING)
+        admitted[index].set()
+
+    return admit
 
 
 def system_prompt(label, lines):
@@ -53,7 +73,7 @@ def abandon_request(client, body, delay):
 
 
 def check_cache_concurrency(client, model, checks, chat_result, concurrency,
-                            abandon=abandon_request):
+                            abandon=abandon_request, admission=spaced_admission):
     failures = []
     width = max(2, min(concurrency, len(CODES)))
     request = dict(model=model, temperature=0, seed=31,
@@ -80,11 +100,10 @@ def check_cache_concurrency(client, model, checks, chat_result, concurrency,
         return result
 
     def together(label, bodies, streaming=()):
-        barrier = threading.Barrier(len(bodies))
+        admit = admission(len(bodies))
 
         def send(index):
-            barrier.wait()
-            time.sleep(index * .020)
+            admit(index)
             return chat(f"{label}_{index}", bodies[index], index in streaming, record=False)
 
         with ThreadPoolExecutor(max_workers=len(bodies)) as pool:

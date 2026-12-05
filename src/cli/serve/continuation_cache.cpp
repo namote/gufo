@@ -685,17 +685,18 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     }
 
     lock.unlock();
-    if (is_cancelled && is_cancelled()) {
-      return {};
-    }
     // No slot could be captured, so this scan's records are the only answer
     // to "why was my checkpoint not reused?" — exactly the question contention
-    // raises. Emit them here instead of dropping them for the next poll;
-    // nothing is reserved yet, so a failure while formatting simply unwinds
-    // out of Acquire.
+    // raises. Emit them here instead of dropping them for the next poll, and
+    // before the cancellation check: a waiter cancelled after its first scan
+    // still reports it. Nothing is reserved yet, so a failure while formatting
+    // simply unwinds out of Acquire.
     if (debug_cache && !wait_reported && !skipped.empty()) {
       emit_candidate_skips(skipped);
       wait_reported = true;
+    }
+    if (is_cancelled && is_cancelled()) {
+      return {};
     }
     lock.lock();
     impl_->condition.wait_for(lock, kCancellationPollInterval);
