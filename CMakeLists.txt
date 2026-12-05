@@ -226,7 +226,7 @@ add_subdirectory(src/cache)
 if (ENGINE_ENABLE_HIP)
   add_library(gufo_hip_host STATIC src/core/hip/host_allocations.cpp
     src/core/hip/kv_block_pool.cpp src/core/hip/scratch_arena.cpp
-    src/core/hip/scratch_arena_vmm.cpp)
+    src/core/hip/scratch_arena_vmm.cpp src/core/hip/vmm_pages.cpp)
   target_link_libraries(gufo_hip_host PUBLIC hip::host gufo_platform)
   # HIP loads ROCr through libamdhip64's own RUNPATH, so a build tree runs
   # the unpatched runtime unless LD_LIBRARY_PATH names the patched one (the
@@ -372,6 +372,7 @@ if (ENGINE_ENABLE_HIP)
     src/models/minimax_h3/attention.hip
     src/core/hip/snapshot_copy.hip
     src/core/quant/exl3/gemv.hip
+    src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip
     src/core/hip/weight_upload.cpp
     src/models/qwen/speculative/speculative_verifier.cpp

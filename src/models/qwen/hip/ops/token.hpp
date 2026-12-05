@@ -10,14 +10,13 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/qwen/vision/rope.hpp"
+#include "src/kernels/rocm/rope.hpp"
+#include "src/kernels/rocm/sampling/argmax.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 namespace gufo::hip {
-
-inline constexpr std::uint32_t kInvalidSampleToken = UINT32_MAX;
 
 inline std::uint32_t CheckedSampleToken(std::uint32_t token,
                                         std::size_t vocab_size) {
@@ -225,21 +224,6 @@ void LaunchRoPE(float* q, float* k, std::uint32_t num_heads,
                 std::uint32_t rotary_dim, const std::uint32_t* d_pos,
                 float rope_theta, hipStream_t stream = nullptr,
                 const models::qwen::vision::DeviceRope* rope = nullptr);
-
-/// Computes parallel GPU argmax reduction over logits
-void LaunchGPUArgmax(const float* logits, std::uint32_t* out_token,
-                     std::size_t vocab_size, hipStream_t stream = nullptr);
-
-/// Resolves batched argmax kernels without running them or touching model
-/// state.
-hipError_t PrepareBatchedGPUArgmax();
-
-/// Reduce the valid prefix of each logit row. A zero stride means vocab_size.
-void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
-                            std::size_t batch_size, std::size_t vocab_size,
-                            std::span<float> scratch,
-                            hipStream_t stream = nullptr,
-                            std::size_t row_stride = 0);
 
 /// Batched Embedding lookup for B tokens
 void LaunchBatchedEmbeddingLookup(const void* table, core::GgmlType type,

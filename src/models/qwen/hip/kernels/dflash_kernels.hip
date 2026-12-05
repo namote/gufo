@@ -9,7 +9,7 @@
 #include <stdexcept>
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
-#include "src/models/qwen/hip/quant_ops.hpp"
+#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip::kernels {
 

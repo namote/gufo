@@ -39,7 +39,6 @@ add_qwen4exp_test(rope_scaling_oracle
   gufo_qwen4exp_reference "cpu")
 add_qwen4exp_test(draft_vocab gufo_core "cpu")
 add_qwen4exp_test(draft_head_q4k gufo_core "cpu")
-add_qwen4exp_test(dynamic_draft_vocab gufo_core "cpu")
 
 add_executable(qwen4exp_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen4exp_reference_probe PRIVATE

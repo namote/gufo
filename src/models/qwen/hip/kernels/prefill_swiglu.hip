@@ -9,7 +9,7 @@
 #include <cstdint>
 
 #include "src/models/qwen/hip/ops/swiglu.hpp"
-#include "src/models/qwen/hip/quant_ops.hpp"
+#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 

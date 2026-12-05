@@ -955,14 +955,6 @@ std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
               (first + offset) * row,
           (end - first) * row};
 }
-struct ContinuationAdapter::RetainedBlock {
-  RetainedBlock(std::shared_ptr<hip::KvBlockPool> pool, std::uint32_t block)
-      : pool(std::move(pool)), block(block) {}
-  ~RetainedBlock() { pool->Release(std::span(&block, 1)); }
-  std::shared_ptr<hip::KvBlockPool> pool;
-  std::uint32_t block;
-};
-
 bool ContinuationAdapter::RetainsRows(cache::ComponentId id) const {
   const auto& component = Component(id);
   return kv_pool_ &&
@@ -997,31 +989,11 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
   if ((logical + 1) * hip::kKvBlockTokens > stable)
     return {};
   const auto physical = native.kv_blocks_.at(logical);
-  std::shared_ptr<RetainedBlock> retained;
-  {
-    const std::lock_guard lock(retained_mutex_);
-    if (retained_.size() != kv_pool_->blocks())
-      retained_.resize(kv_pool_->blocks());
-    retained = retained_[physical].lock();
-  }
-  if (!retained) {
-    // A new retention exposes the block to independent streams. Wait for
-    // this session's own writes, outside the lock: draining the shared
-    // executor stream here made the capture wait for a peer's prefill.
-    state.WaitForWrites();
-    const std::lock_guard lock(retained_mutex_);
-    retained = retained_[physical].lock();
-    if (!retained) {
-      kv_pool_->Retain(std::span(&physical, 1));
-      try {
-        retained = std::make_shared<RetainedBlock>(kv_pool_, physical);
-      } catch (...) {
-        kv_pool_->Release(std::span(&physical, 1));
-        throw;
-      }
-      retained_[physical] = retained;
-    }
-  }
+  // A new retention exposes the block to independent streams. Wait for
+  // this session's own writes, outside the lock: draining the shared
+  // executor stream here made the capture wait for a peer's prefill.
+  auto retained =
+      retention_.Retain(kv_pool_, physical, [&] { state.WaitForWrites(); });
   const auto region =
       RowRegion(const_cast<State&>(state), component, first, end);
   if (region.pieces.size() != 1 || region.pieces.front().host)
@@ -1043,20 +1015,7 @@ Rows ContinuationAdapter::RetainedTokenRows(cache::ComponentId id,
 }
 
 bool ContinuationAdapter::OnlyRetained(const void* pointer) const {
-  if (!kv_pool_)
-    return false;
-  const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-  const auto base = reinterpret_cast<std::uintptr_t>(kv_pool_->data());
-  const auto& geometry = kv_pool_->geometry();
-  if (address < base || address - base >= geometry.bytes())
-    return false;
-  auto offset = address - base;
-  std::size_t plane = geometry.planes().size() - 1;
-  while (plane && offset < geometry.plane_offset(plane))
-    --plane;
-  offset =
-      (offset - geometry.plane_offset(plane)) % geometry.layer_pitch(plane);
-  return kv_pool_->references(offset / geometry.block_bytes(plane)) == 1;
+  return hip::KvBlockRetention::OnlyRetained(kv_pool_.get(), pointer);
 }
 
 cache::Completion ContinuationAdapter::CopyRowsIn(

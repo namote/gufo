@@ -12,6 +12,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/host_convert.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
@@ -20,13 +21,6 @@ namespace gufo::hip {
 namespace {
 
 constexpr std::size_t kPackChunkBytes = 8ULL << 20;
-
-[[nodiscard]] std::uint16_t FloatToBfloat16Bits(float value) noexcept {
-  std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-  const std::uint32_t rounding_bias = 0x7FFFU + ((bits >> 16U) & 1U);
-  bits += rounding_bias;
-  return static_cast<std::uint16_t>(bits >> 16U);
-}
 
 [[nodiscard]] const void* QuantizedRow(const models::QwenTensorRef& tensor,
                                        std::size_t row,
@@ -51,8 +45,7 @@ void ReadMatrixRow(const models::QwenTensorRef& tensor, std::size_t row,
     for (std::size_t column = 0; column < columns; ++column) {
       const auto bits =
           static_cast<const std::uint16_t*>(tensor.data)[offset + column];
-      output[column] =
-          std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16U);
+      output[column] = quant::Bf16ToFloat(bits);
     }
     return;
   }
@@ -141,7 +134,7 @@ models::QwenTensorRef PackMatrixBf16(const models::QwenTensorRef& source,
     }
     const std::size_t chunk_elements = count * columns;
     for (std::size_t index = 0; index < chunk_elements; ++index) {
-      bf16_rows[index] = FloatToBfloat16Bits(float_rows[index]);
+      bf16_rows[index] = quant::FloatToBf16Rne(float_rows[index]);
     }
     CopyToDevice(static_cast<std::uint8_t*>(device) +
                      (start * columns * sizeof(std::uint16_t)),

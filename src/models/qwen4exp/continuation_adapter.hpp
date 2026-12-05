@@ -4,6 +4,7 @@
 #include <mutex>
 
 #include "src/cache/adapter.hpp"
+#include "src/core/hip/kv_block_retention.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "src/models/qwen4exp/continuation_layout.hpp"
 #include "src/models/qwen4exp/engine.hpp"
@@ -87,7 +88,6 @@ public:
 
 private:
   class State;
-  struct RetainedBlock;
   struct Region;
   [[nodiscard]] State& As(cache::Slot&) const;
   [[nodiscard]] const State& As(const cache::Slot&) const;
@@ -106,8 +106,7 @@ private:
   [[nodiscard]] Region RowRegion(State&, const ContinuationComponent&,
                                  cache::Rows first, cache::Rows end) const;
   [[nodiscard]] cache::Rows BlockRows(const ContinuationComponent&) const;
-  mutable std::mutex retained_mutex_;
-  mutable std::vector<std::weak_ptr<RetainedBlock>> retained_;
+  mutable hip::KvBlockRetention retention_;
   std::shared_ptr<Model> model_;
   std::shared_ptr<hip::KvBlockPool> kv_pool_;
   core::SessionMode mode_;

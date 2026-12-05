@@ -1,5 +1,8 @@
-#ifndef GUFO_MODELS_QWEN_VISION_ROPE_HPP_
-#define GUFO_MODELS_QWEN_VISION_ROPE_HPP_
+#ifndef GUFO_KERNELS_ROCM_ROPE_HPP_
+#define GUFO_KERNELS_ROCM_ROPE_HPP_
+// Multimodal RoPE positions of the Qwen3.8 language trunks (27B and qwen4exp).
+// The namespace stays the one their kernels were compiled with, so kernels
+// taking a DeviceRope keep their device symbol names.
 #include <cstdint>
 namespace gufo::models::qwen::vision {
 struct DeviceRope {
