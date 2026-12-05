@@ -2244,10 +2244,10 @@ std::size_t TextRunnerPool::AdmissionRowBlocks(std::size_t rows) const {
   if (pool.block_rows == 0)
     return 0;
   const std::size_t context = impl_->validated.descriptor.max_context;
-  // Qwen and Flash-Next retain only complete blocks behind every writable
-  // frontier, and a restore copies the block it splits. Flash-Next includes
-  // the draft and pooled-indexer frontiers in that rule: later captures must
-  // not introduce COW debt after a growing request has reserved its rows.
+  // Runners with row blocks retain only complete blocks behind every
+  // writable frontier (a draft or pooled-indexer frontier included), and a
+  // restore copies the block it splits: later captures add no copy-on-write
+  // debt after a growing request has reserved its rows.
   return pool.AdmissionBlocks(rows, context, TextModelRunner::kRowBlockMargin);
 }
 
@@ -2553,6 +2553,29 @@ std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
   return failures;
 }
 
+namespace {
+
+/// Why a runner's batched decode step for one lane cannot be committed, or
+/// null when it can.
+[[nodiscard]] const char* DecodeStepDefect(const TextDecodeStep& step,
+                                           std::size_t max_tokens,
+                                           std::size_t lanes) noexcept {
+  if (step.execution_plan.physical_width == 0 ||
+      step.execution_plan.physical_width > lanes ||
+      (step.execution_plan.kind == TextExecutionPlanKind::kSerial &&
+       step.execution_plan.physical_width != 1))
+    return "text runner returned an invalid execution width";
+  if (step.selections.size() > max_tokens ||
+      (step.selections.empty() && !step.stop))
+    return "text runner returned an invalid batched decode step";
+  if (std::ranges::any_of(step.selections,
+                          [](const auto& selection) { return selection.stop; }))
+    return "text runner batched decode contains an embedded stop selection";
+  return nullptr;
+}
+
+}  // namespace
+
 std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
     std::span<Request*> requests, std::span<const std::size_t> max_tokens,
     const TextExecutionPlan& plan) {
@@ -2600,28 +2623,20 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
     throw std::runtime_error(
         "text runner returned an invalid decode batch size");
   }
+  // A malformed lane fails alone: its peers keep the tokens they decoded
+  // (one session's failure never fails its batch peers). The failed lane
+  // commits nothing and stays non-reusable; the scheduler invalidates it.
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto& step = steps[index];
     if (step.failure)
       continue;
+    if (const char* defect =
+            DecodeStepDefect(step, max_tokens[index], requests.size())) {
+      step.failure = std::make_exception_ptr(std::runtime_error(defect));
+      continue;
+    }
     auto& request = *requests[index]->impl_;
-    if (step.execution_plan.physical_width == 0 ||
-        step.execution_plan.physical_width > requests.size() ||
-        (step.execution_plan.kind == TextExecutionPlanKind::kSerial &&
-         step.execution_plan.physical_width != 1)) {
-      throw std::runtime_error(
-          "text runner returned an invalid execution width");
-    }
-    if (step.selections.size() > max_tokens[index] ||
-        (step.selections.empty() && !step.stop)) {
-      throw std::runtime_error(
-          "text runner returned an invalid batched decode step");
-    }
     for (const auto& selection : step.selections) {
-      if (selection.stop) {
-        throw std::runtime_error(
-            "text runner batched decode contains an embedded stop selection");
-      }
       request.sampler.Accept(selection.token);
       request.generated.push_back(selection.token);
     }

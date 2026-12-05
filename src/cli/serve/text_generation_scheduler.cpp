@@ -42,8 +42,15 @@ constexpr std::size_t kScoringPromptTailTokens = 1024;
 constexpr std::size_t kScoringBatchRequests = 32;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 
+/// Streamed output buffered for consumers, server-wide. The total is shared
+/// by every streaming request, but a full total charges only the lagging
+/// streams: a request whose own backlog stays within its fair share (the
+/// total over the sessions) is never refused because others lag. Its piece
+/// is then reserved beyond the total, which therefore overshoots by at most
+/// one fair share per streaming request.
 struct OutputBudget {
-  explicit OutputBudget(std::size_t byte_limit) : limit(byte_limit) {}
+  explicit OutputBudget(std::size_t byte_limit)
+      : limit(byte_limit), fair_share(byte_limit) {}
 
   [[nodiscard]] bool TryReserve(std::size_t bytes) noexcept {
     std::size_t current = buffered_bytes.load(std::memory_order_relaxed);
@@ -52,17 +59,22 @@ struct OutputBudget {
       if (buffered_bytes.compare_exchange_weak(current, updated,
                                                std::memory_order_acq_rel,
                                                std::memory_order_relaxed)) {
-        std::size_t high_water =
-            max_buffered_bytes.load(std::memory_order_relaxed);
-        while (high_water < updated &&
-               !max_buffered_bytes.compare_exchange_weak(
-                   high_water, updated, std::memory_order_relaxed,
-                   std::memory_order_relaxed)) {
-        }
+        RecordHighWater(updated);
         return true;
       }
     }
     return false;
+  }
+
+  /// The total is full: reserve anyway for a request whose backlog `own`
+  /// stays within its fair share with this piece.
+  [[nodiscard]] bool TryReserveFairShare(std::size_t own,
+                                         std::size_t bytes) noexcept {
+    if (own > fair_share || bytes > fair_share - own)
+      return false;
+    RecordHighWater(buffered_bytes.fetch_add(bytes, std::memory_order_acq_rel) +
+                    bytes);
+    return true;
   }
 
   void Release(std::size_t bytes) noexcept {
@@ -71,7 +83,18 @@ struct OutputBudget {
     }
   }
 
+  void RecordHighWater(std::size_t updated) noexcept {
+    std::size_t high_water = max_buffered_bytes.load(std::memory_order_relaxed);
+    while (high_water < updated &&
+           !max_buffered_bytes.compare_exchange_weak(
+               high_water, updated, std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+  }
+
   const std::size_t limit;
+  /// The total over the sessions; set once before any request is submitted.
+  std::size_t fair_share;
   std::atomic<std::size_t> buffered_bytes{0};
   std::atomic<std::size_t> max_buffered_bytes{0};
 };
@@ -357,7 +380,9 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
                           request->buffered_output_bytes) {
       reason = "request_buffer";
       buffered = request->buffered_output_bytes;
-    } else if (!request->output_budget->TryReserve(piece_bytes)) {
+    } else if (!request->output_budget->TryReserve(piece_bytes) &&
+               !request->output_budget->TryReserveFairShare(
+                   request->buffered_output_bytes, piece_bytes)) {
       reason = "total_buffer";
       buffered = request->buffered_output_bytes;
     } else {
@@ -619,6 +644,9 @@ struct TextGenerationScheduler::Impl {
           "text generation scheduler runner pool must not be null");
     }
     sessions = std::make_shared<SessionTable>(runner_pool->capacity());
+    output_budget->fair_share = std::max<std::size_t>(
+        1, output_budget->limit /
+               std::max<std::size_t>(1, runner_pool->capacity()));
     if (prefill_policy.decode_active_tokens == 0) {
       throw std::invalid_argument(
           "active-decode prefill budget must be at least one token");
@@ -916,7 +944,7 @@ struct TextGenerationScheduler::Impl {
     FlushPendingLoop(request);
     request->loop_monitor.reset();
     if (!classified)
-      failure = ClassifyFailure(std::move(failure));
+      failure = ClassifyFailure(request, std::move(failure));
     if (request->runner_request) {
       if (device_lost.load(std::memory_order_acquire)) {
         // Retain the lease, snapshots and their workers until process exit.
@@ -1013,6 +1041,23 @@ struct TextGenerationScheduler::Impl {
     } catch (...) {
       return failure;
     }
+  }
+
+  // A request its client cancelled or whose deadline passed is about to be
+  // completed as such: its failure (a runner reports a cancellation as one)
+  // says nothing about the device, so it is not probed for it.
+  [[nodiscard]] std::exception_ptr ClassifyFailure(
+      const std::shared_ptr<ScheduledRequest>& request,
+      std::exception_ptr failure) noexcept {
+    bool stopping = false;
+    try {
+      stopping = DeadlineExceeded(request) || CancellationRequested(request);
+    } catch (...) {
+      // An unreadable cancellation check classifies the failure as usual.
+    }
+    if (stopping && !device_lost.load(std::memory_order_acquire))
+      return failure;
+    return ClassifyFailure(std::move(failure));
   }
 
   void CompleteDeadline(
@@ -2393,16 +2438,9 @@ struct TextGenerationScheduler::Impl {
     return taken;
   }
 
+  // Generators only (PopGenerator); scoring runs in StepScoreBatch.
   void StepDecodeBatch(
-      const std::vector<std::shared_ptr<ScheduledRequest>>& batch) {
-    std::vector<std::shared_ptr<ScheduledRequest>> requests;
-    requests.reserve(batch.size());
-    for (const auto& request : batch) {
-      if (request->score_tokens.empty())
-        requests.push_back(request);
-      else
-        StepScoreBatch({request});
-    }
+      const std::vector<std::shared_ptr<ScheduledRequest>>& requests) {
     if (requests.empty())
       return;
     const auto selected_plan = runner_pool->SelectDecodePlan(requests.size());
@@ -2480,19 +2518,21 @@ struct TextGenerationScheduler::Impl {
     try {
       failures = runner_pool->AdvanceBatch(runner_requests, plan);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // One failure for the whole batch: probe the device once for it.
+      const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
         if (!CompleteIfStopped(item.request))
-          CompleteFailure(item.request, failure);
+          CompleteFailure(item.request, failure, true);
       }
       return;
     }
 
     // Classify every failed lane before committing a successful peer: its
     // snapshot/commit may also touch the context that just failed.
-    for (auto& failure : failures) {
+    for (std::size_t i = 0; i < failures.size(); ++i) {
+      auto& failure = failures[i];
       if (failure)
-        failure = ClassifyFailure(std::move(failure));
+        failure = ClassifyFailure(prepared[i].request, std::move(failure));
       if (device_lost.load(std::memory_order_acquire)) {
         for (const auto& item : prepared)
           CompleteFailure(item.request, device_lost_failure);
@@ -2585,17 +2625,20 @@ struct TextGenerationScheduler::Impl {
     try {
       steps = runner_pool->DecodeBatch(runner_requests, max_tokens, plan);
     } catch (...) {
-      const auto failure = std::current_exception();
+      // One failure for the whole batch: probe the device once for it.
+      const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
         if (!CompleteIfStopped(item.request))
-          CompleteFailure(item.request, failure);
+          CompleteFailure(item.request, failure, true);
       }
       return;
     }
 
-    for (auto& step : steps) {
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+      auto& step = steps[index];
       if (step.failure)
-        step.failure = ClassifyFailure(std::move(step.failure));
+        step.failure =
+            ClassifyFailure(prepared[index].request, std::move(step.failure));
       if (device_lost.load(std::memory_order_acquire)) {
         for (const auto& item : prepared)
           CompleteFailure(item.request, device_lost_failure);
