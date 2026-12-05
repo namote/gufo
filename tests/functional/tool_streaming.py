@@ -31,6 +31,14 @@ FUNCTION = {
 }
 
 
+# Thinking requests cap their reasoning, as Messages `thinking.budget_tokens`
+# does. Asked to match the long constants, greedy reasoning may transcribe
+# them until the output cap and never call (c03 reasoned through all 1024
+# tokens); the forced reasoning end leaves the call, which is what this
+# streams, inside the cap.
+REASONING_BUDGET = 256
+
+
 def request(model, api, thinking=False):
     prompt = (
         "Call record exactly once, with text, count, and values matching the "
@@ -44,26 +52,28 @@ def request(model, api, thinking=False):
             "in its schema; copy them exactly in the call. No visible prose."
         )
     common = dict(model=model, temperature=0)
+    budget = {"reasoning_budget_tokens": REASONING_BUDGET} if thinking else {}
     if api == "chat":
         return {**common, "messages": [{"role": "user", "content": prompt}],
                 "tools": [{"type": "function", "function": FUNCTION}],
                 "tool_choice": "required", "parallel_tool_calls": False,
                 "reasoning_effort": "low" if thinking else "none",
-                "max_completion_tokens": 1024, "seed": 347}
+                "max_completion_tokens": 1024, "seed": 347,
+                **({"extra_body": budget} if budget else {})}
     if api == "responses":
         return {**common, "input": prompt,
                 "tools": [{"type": "function", **FUNCTION}],
                 "tool_choice": "required", "parallel_tool_calls": False,
                 "reasoning": {"effort": "low" if thinking else "none"},
                 "max_output_tokens": 1024, "store": False,
-                "extra_body": {"seed": 347}}
+                "extra_body": {"seed": 347, **budget}}
     return {**common, "messages": [{"role": "user", "content": prompt}],
             "tools": [{"name": FUNCTION["name"],
                        "description": FUNCTION["description"],
                        "input_schema": FUNCTION["parameters"]}],
             "tool_choice": {"type": "tool", "name": "record",
                             "disable_parallel_tool_use": True},
-            "thinking": {"type": "enabled", "budget_tokens": 256}
+            "thinking": {"type": "enabled", "budget_tokens": REASONING_BUDGET}
                         if thinking else {"type": "disabled"},
             "output_config": {"effort": "low"},
             "max_tokens": 1024, "seed": 347}
