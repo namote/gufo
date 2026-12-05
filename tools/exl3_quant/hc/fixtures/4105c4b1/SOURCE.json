@@ -1,0 +1,10 @@
+{
+  "revision": "4105c4b11c45e35ff1d6ad809cd099473abf82e0",
+  "purpose": "byte copies of the executor files at ORIGIN.json retarget.new_base, so the prepare_capture and prepare_all_capture anchor tests run without repository history (pinned container, worktrees, source archives)",
+  "sha256": {
+    "src/models/qwen38_flash_next/runtime/executor_hc.cpp": "92116e3c96cb1e7641e8cd2fc070d1d508b9cc637a163419ab88a4830c4ca85d",
+    "src/models/qwen38_flash_next/runtime/executor_forward.cpp": "2646d4caeb1f465418571a87645933f7013479c776bc02360c7540555cc446af",
+    "src/models/qwen38_flash_next/runtime/executor_batch.cpp": "a1f30ad11781be48418ac8bf644389cf364dab68963fd7d94eb484662c524a85",
+    "tests/models/qwen38_flash_next/rq_logits_probe.cpp": "fa10d5723fd8a4f356312d0d4c416e1c831c5029f4b2848b4ea50e0a6d2eb569"
+  }
+}
