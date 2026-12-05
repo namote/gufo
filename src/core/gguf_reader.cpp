@@ -264,8 +264,11 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     if (shard->tensors_.size() >
             std::numeric_limits<std::size_t>::max() - actual_count ||
         shard->size_ >
-            std::numeric_limits<std::size_t>::max() - combined->size_)
+            std::numeric_limits<std::size_t>::max() - combined->size_) {
+      if (error_msg)
+        *error_msg = "Split GGUF tensor count or size overflows";
       return nullptr;
+    }
     actual_count += shard->tensors_.size();
     combined->size_ += shard->size_;
   }

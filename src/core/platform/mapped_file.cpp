@@ -405,42 +405,6 @@ void CloseFile(PlatformFile file) noexcept {
 #endif
 }
 
-std::size_t ReadFileAt(PlatformFile file, void* output, std::size_t bytes,
-                       std::uint64_t offset) noexcept {
-#if defined(_WIN32)
-  struct ThreadEvent {
-    HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    ~ThreadEvent() {
-      if (handle != nullptr)
-        CloseHandle(handle);
-    }
-  };
-  thread_local ThreadEvent event;
-  if (event.handle == nullptr)
-    return 0;
-  OVERLAPPED overlapped{};
-  overlapped.hEvent = event.handle;
-  ResetEvent(overlapped.hEvent);
-  overlapped.Offset = static_cast<DWORD>(offset);
-  overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
-  // ReadFile takes a DWORD count; larger requests return a short read.
-  const DWORD request = bytes < MAXDWORD ? static_cast<DWORD>(bytes) : MAXDWORD;
-  DWORD read_bytes = 0;
-  if (!ReadFile(static_cast<HANDLE>(file), output, request, &read_bytes,
-                &overlapped)) {
-    if (GetLastError() != ERROR_IO_PENDING ||
-        !GetOverlappedResult(static_cast<HANDLE>(file), &overlapped,
-                             &read_bytes, TRUE))
-      return 0;
-  }
-  return read_bytes;
-#else
-  const ssize_t read_bytes =
-      ::pread(file, output, bytes, static_cast<off_t>(offset));
-  return read_bytes > 0 ? static_cast<std::size_t>(read_bytes) : 0;
-#endif
-}
-
 std::optional<std::uint64_t> FileSizeBytes(PlatformFile file) noexcept {
 #if defined(_WIN32)
   LARGE_INTEGER size{};

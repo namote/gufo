@@ -700,7 +700,11 @@ void BoundTransfers() {
   for (const bool record_failure : {false, true}) {
     bool destroyed = false;
     auto owner = std::make_shared<Owner>(destroyed);
-    hip::TransferPool pool(1);
+    std::size_t reported = 0;
+    hip::TransferPool pool(1, [&](std::size_t retired, std::size_t capacity) {
+      assert(retired == 1 && capacity == 1);
+      ++reported;
+    });
     auto stream = pool.TryAcquire();
     stream->BindTo(owner->stream, owner);
     assert(stream->Native() == owner->stream);
@@ -721,6 +725,8 @@ void BoundTransfers() {
       assert(ran && !destroyed);
       stream.reset();
       assert(destroyed && !pool.TryAcquire());
+      // A failed pair retires once, with a report and a count.
+      assert(reported == 1 && pool.RetiredSlots() == 1 && pool.Capacity() == 1);
     } else {
       std::optional<cache::Completion> done(stream->Complete());
       assert(done->Wait() == Result::kSucceeded && ran);
@@ -728,6 +734,7 @@ void BoundTransfers() {
       assert(!destroyed && !pool.TryAcquire());
       done.reset();
       assert(destroyed && pool.TryAcquire());
+      assert(reported == 0 && pool.RetiredSlots() == 0);
     }
   }
   bool destroyed = false;

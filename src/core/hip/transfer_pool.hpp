@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 
 #include "src/cache/stream.hpp"
@@ -42,8 +43,14 @@ private:
 
 class TransferPool {
 public:
+  // Called once per retired pair, outside the pool lock, with the number of
+  // pairs retired so far and the capacity. It must not call back into the
+  // pool's leases; exceptions are swallowed.
+  using RetireObserver =
+      std::function<void(std::size_t retired, std::size_t capacity)>;
+
   // Creates all nonblocking streams and timing-disabled events at startup.
-  explicit TransferPool(std::size_t capacity);
+  explicit TransferPool(std::size_t capacity, RetireObserver on_retire = {});
   // Returns null on exhaustion, or when fewer than keep_free other pairs
   // would stay free (checked and claimed under one lock). No HIP
   // allocation/stream/event creation here. A pair returns only after BOTH
@@ -51,6 +58,12 @@ public:
   // rather than reused.
   [[nodiscard]] std::unique_ptr<TransferStream> TryAcquire(
       std::size_t keep_free = 0);
+
+  // Pairs quarantined after a HIP error so far; at most Capacity(). Once
+  // Capacity() - keep_free pairs are retired, TryAcquire(keep_free) declines
+  // every request for the rest of the process.
+  [[nodiscard]] std::size_t RetiredSlots() const noexcept;
+  [[nodiscard]] std::size_t Capacity() const noexcept;
 
 private:
   std::shared_ptr<detail::TransferPoolState> state_;

@@ -1171,7 +1171,15 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
     // HIP streams share the capped hardware queues (GPU_MAX_HW_QUEUES); the
     // pool size adds none. 96 lets a disk write keep its 48 read-ahead copies
     // in flight while kReservedTransferStreams stay free for foreground use.
-    hip::TransferPool streams{96};
+    hip::TransferPool streams{
+        96, [](std::size_t retired, std::size_t capacity) {
+          // A HIP error quarantines the pair for the rest of the process;
+          // once all but the reserved pairs are gone, every cache transfer
+          // is declined.
+          Logger::Warn("cache", "transfer stream retired after a HIP error (" +
+                                    std::to_string(retired) + " of " +
+                                    std::to_string(capacity) + " retired)");
+        }};
   };
   auto result = std::make_unique<ComponentCacheResources>();
   result->adapter = std::move(adapter);

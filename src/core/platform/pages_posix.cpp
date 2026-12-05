@@ -138,14 +138,21 @@ void* CloneMappedWeightsToAnonymousPages(const void* source_data,
   };
   {
     std::vector<std::jthread> workers;
-    for (std::size_t i = 1; i < std::min<std::size_t>(16, chunks); ++i)
-      workers.emplace_back(copy_chunk);
+    for (std::size_t i = 1; i < std::min<std::size_t>(16, chunks); ++i) {
+      try {
+        workers.emplace_back(copy_chunk);
+      } catch (...) {
+        // Thread exhaustion leaves the remaining chunks to the workers already
+        // started and this thread; chunks are claimed dynamically.
+        break;
+      }
+    }
     copy_chunk();
   }
   if (const auto error = failure.load(); error != 0) {
     munmap(host_copy, bytes);
     throw std::system_error(error, std::generic_category(),
-                            "cannot read mapped Qwen weights");
+                            "cannot read mapped weights");
   }
   return host_copy;
 }

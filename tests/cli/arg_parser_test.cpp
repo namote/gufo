@@ -46,6 +46,19 @@ void TestListParsing() {
   const std::array<const char*, 2> invalid_args = {"--n-depth", "4096,invalid"};
   assert(!parser.Parse(invalid_args, &err));
   assert(!err.empty());
+
+  for (const char* malformed : {"4096,8192,", "", ",4096", "4096,,8192"}) {
+    depths = {1};
+    err.clear();
+    const std::array<const char*, 2> malformed_args = {"--n-depth", malformed};
+    assert(!parser.Parse(malformed_args, &err));
+    assert(!err.empty());
+    assert((depths == std::vector<std::size_t>{1}));
+  }
+
+  const std::array<const char*, 2> single_args = {"--n-depth", "7"};
+  assert(parser.Parse(single_args, &err));
+  assert((depths == std::vector<std::size_t>{7}));
 }
 
 void TestPositionals() {

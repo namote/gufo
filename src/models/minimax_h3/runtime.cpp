@@ -8,8 +8,10 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
+#include "src/core/platform/fs.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
 
@@ -102,9 +104,13 @@ bool ReadExact(platform::PlatformFile descriptor, void* output,
   auto* destination = static_cast<std::byte*>(output);
   std::size_t completed = 0;
   while (completed < bytes) {
+    std::error_code ec;
     const std::size_t result =
-        platform::ReadFileAt(descriptor, destination + completed,
-                             bytes - completed, offset + completed);
+        platform::ReadAt(descriptor, offset + completed,
+                         destination + completed, bytes - completed, ec);
+    if (ec == std::errc::interrupted) {
+      continue;
+    }
     if (result == 0) {
       return false;
     }

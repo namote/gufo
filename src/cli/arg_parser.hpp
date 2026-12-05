@@ -424,10 +424,17 @@ private:
   static bool ParseValue(std::string_view val, std::vector<T>* target,
                          const std::string& opt_name, std::string* err) {
     std::vector<T> result;
-    std::size_t start = 0;
-    while (start < val.size()) {
+    if (val.empty()) {
+      if (err)
+        *err = "Empty list for " + opt_name;
+      return false;
+    }
+    // Every comma separates two elements, so a trailing comma leaves an empty
+    // final element that is rejected like any other empty element.
+    for (std::size_t start = 0;;) {
       auto comma = val.find(',', start);
-      if (comma == std::string_view::npos) {
+      const bool last = comma == std::string_view::npos;
+      if (last) {
         comma = val.size();
       }
       const std::string_view token = val.substr(start, comma - start);
@@ -446,6 +453,8 @@ private:
         return false;
       }
       result.push_back(num);
+      if (last)
+        break;
       start = comma + 1;
     }
     if (target != nullptr) {

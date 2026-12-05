@@ -14,9 +14,11 @@
 #include <memory>
 #include <numeric>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/models/minimax_h3/json.hpp"
@@ -223,9 +225,13 @@ bool LoadTensor(const ModelInventory& inventory,
     const std::size_t chunk = std::min(staging_bytes, output->bytes() - copied);
     std::size_t read_bytes = 0;
     while (read_bytes < chunk) {
-      const std::size_t result = platform::ReadFileAt(
-          file, static_cast<std::byte*>(staging) + read_bytes,
-          chunk - read_bytes, descriptor.file_offset + copied + read_bytes);
+      std::error_code read_error;
+      const std::size_t result =
+          platform::ReadAt(file, descriptor.file_offset + copied + read_bytes,
+                           static_cast<std::byte*>(staging) + read_bytes,
+                           chunk - read_bytes, read_error);
+      if (read_error == std::errc::interrupted)
+        continue;
       if (result == 0) {
         SetError(error, "short read loading MiniMax H3 VisualVAE tensor " +
                             descriptor.name);
