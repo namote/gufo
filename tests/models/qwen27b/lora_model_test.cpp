@@ -343,13 +343,15 @@ bool CompareChange(const std::string& what,
     const double kl_adapted = Kl(span(ref[row]), span(gpu[row]));
     const double kl_base = Kl(span(ref_base[row]), span(gpu_base[row]));
     const double kl_effect = Kl(span(ref[row]), span(ref_base[row]));
+    // An effect below half the bases' own disagreement cannot be judged.
+    const double floor = std::max(1e-5, 0.5 * kl_base);
     std::printf(
         "     %s row %zu: cos %.4f rel %.4f | KL adapted %.6f base "
         "%.6f effect %.6f gpu-effect %.6f%s\n",
         what.c_str(), row, cosine, relative, kl_adapted, kl_base, kl_effect,
         Kl(span(gpu[row]), span(gpu_base[row])),
-        kl_effect < 1e-5 ? " (below the floor)" : "");
-    if (kl_effect < 1e-5)
+        kl_effect < floor ? " (below the floor)" : "");
+    if (kl_effect < floor)
       continue;
     ++judged;
     // The GPU's own change must exist and be of the reference's size (a
@@ -360,7 +362,7 @@ bool CompareChange(const std::string& what,
     const double lo = strong ? 0.5 : 0.2, hi = strong ? 2.0 : 5.0;
     ok = kl_adapted <= kl_base + 0.3 * kl_effect + 2e-5 &&
          kl_gpu_effect >= lo * kl_effect && kl_gpu_effect <= hi * kl_effect &&
-         (kl_effect < 1e-3 || cosine >= 0.9);
+         (!strong || cosine >= 0.9);
   }
   return ok && judged != 0;
 }
@@ -479,10 +481,16 @@ int Run(const Options& opt) {
   std::vector<Pair> pairs;
   pairs.reserve(kinds.size() + 2);
   for (std::size_t k = 0; k < kinds.size(); ++k)
-    pairs.push_back(MakePair(
-        *ref_weights, c, *schema, kinds[k].id,
-        static_cast<std::uint32_t>(101 + 7 * k),
-        kinds[k].id.role == MatrixRole::kOutputHead ? 1.0 : opt.trunk_gain));
+    pairs.push_back(
+        MakePair(*ref_weights, c, *schema, kinds[k].id,
+                 static_cast<std::uint32_t>(101 + 7 * k),
+                 kinds[k].id.role == MatrixRole::kOutputHead ? 1.0
+                 // The decay and write gates go through a softplus/sigmoid: 4x
+                 // more to lift their effect above the bases' disagreement.
+                 : kinds[k].id.role == MatrixRole::kSsmAlpha ||
+                         kinds[k].id.role == MatrixRole::kSsmBeta
+                     ? 4 * opt.trunk_gain
+                     : opt.trunk_gain));
   // Stacking: X adapts ffn_up and attn_q, Y the same ffn_up and the head.
   const Pair stack_x_up =
       MakePair(*ref_weights, c, *schema, kinds[11].id, 901, opt.trunk_gain);

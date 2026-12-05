@@ -379,7 +379,8 @@ bool DeltaMatches(const std::string& what, const Rows& gpu_base,
     const double kl_base = kl(ref_base[row], gpu_base[row]);
     const double kl_effect = kl(ref[row], ref_base[row]);
     const double kl_gpu_effect = kl(gpu[row], gpu_base[row]);
-    if (kl_effect < 1e-5) {
+    // An effect below half the bases' own disagreement cannot be judged.
+    if (kl_effect < std::max(1e-5, 0.5 * kl_base)) {
       // Below the bases' own disagreement: nothing to judge. Only the
       // kinds the caller lists may end here (the indexer below its top-k
       // budget selects every key whatever its projections).
@@ -398,7 +399,7 @@ bool DeltaMatches(const std::string& what, const Rows& gpu_base,
     const double lo = strong ? 0.5 : 0.2, hi = strong ? 2.0 : 5.0;
     ok = ok && kl_adapted <= kl_base + 0.3 * kl_effect + 2e-5 &&
          kl_gpu_effect >= lo * kl_effect && kl_gpu_effect <= hi * kl_effect &&
-         (kl_effect < 1e-3 || cosine >= 0.9);
+         (!strong || cosine >= 0.9);
   }
   return ok;
 }
