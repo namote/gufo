@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN4EXP_KVARN_PLANE_HPP_
 #define GUFO_MODELS_QWEN4EXP_KVARN_PLANE_HPP_
 
+#include <algorithm>
 #include <cstdint>
 #include <string_view>
 
@@ -50,6 +51,31 @@ inline constexpr std::uint32_t kKvarnPlaneTokens =
 /// First position of the cell holding `position`.
 [[nodiscard]] constexpr std::uint32_t KvarnCellStart(std::uint32_t position) {
   return position / kKvarnCellTokens * kKvarnCellTokens;
+}
+/// First position whose FP16 ring row a frontier at `position` needs
+/// (KvarnSource): its cell start, past the sink.
+[[nodiscard]] constexpr std::uint32_t KvarnHeldStart(std::uint32_t position) {
+  return std::max(hip::kKvarnSinkTokens, KvarnCellStart(position));
+}
+/// The tail of a session resumed at `position` from a saved frontier: its
+/// records reach the group floor and its ring holds FP16 rows from the
+/// position's cell on, so a rewind before that is refused: written_end is
+/// raised past the ring's reach of the group before (hip::PlanKvarnPass).
+[[nodiscard]] constexpr hip::KvarnTail KvarnTailAt(std::uint32_t position) {
+  const std::uint32_t held = KvarnHeldStart(position);
+  return {
+      .flushed_end =
+          std::max(hip::kKvarnSinkTokens,
+                   position / hip::kKvarnGroupTokens * hip::kKvarnGroupTokens),
+      .written_end = held == hip::kKvarnSinkTokens
+                         ? position
+                         : std::max(position, held + kKvarnRingTokens -
+                                                  hip::kKvarnGroupTokens + 1)};
+}
+/// Whether a pass ending at `end` closes a group after the sink, which it
+/// quantizes at once: group (end >> kKvarnGroupShift) - 1 (FinishKvarn).
+[[nodiscard]] constexpr bool KvarnEndsGroup(std::uint32_t end) {
+  return end % hip::kKvarnGroupTokens == 0 && end > hip::kKvarnSinkTokens;
 }
 
 }  // namespace gufo::models::qwen4exp

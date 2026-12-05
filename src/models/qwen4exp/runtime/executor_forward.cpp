@@ -275,7 +275,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         session.position_ + static_cast<std::uint32_t>(tokens.size());
     session.continuation_hooks_->BeforeWrite(
         false, session.position_, end, session.blocks_,
-        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+        PooledBlocksAt(c, end, session.blocks_).after);
   }
   if (session.kvarn_ && !PlanKvarn(session, start_pos, n, error_msg))
     return false;
@@ -347,11 +347,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   } chain_failure{session, chain};
   // Sparse selection only changes the result once a query can see more
   // than the token budget; every layer of this model shares one ratio.
-  const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
-  const std::uint32_t complete =
-      c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
-  const std::uint32_t pool_grid =
-      sparse && complete > session.blocks_ ? complete - session.blocks_ : 0;
+  const auto pooled = PooledBlocksAt(c, start_pos + n, session.blocks_);
+  const bool sparse = pooled.sparse;
+  const std::uint32_t complete = pooled.complete;
+  const std::uint32_t pool_grid = pooled.pool;
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;

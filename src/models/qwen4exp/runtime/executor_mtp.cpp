@@ -548,8 +548,7 @@ bool Executor::MtpForward(Session& session,
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
-        pos + n > config().indexer_top_k ? (pos + n) / config().compress_ratio
-                                         : session.mtp_.blocks);
+        PooledBlocksAt(config(), pos + n, session.mtp_.blocks).after);
   session.PreserveSnapshots(session.position_, session.mtp_.position);
   ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
@@ -560,9 +559,10 @@ bool Executor::MtpForward(Session& session,
   control_host_->hidden_row = hidden_row;
   control_host_->mtp_blocks = session.mtp_.blocks;
   const auto& c = config();
-  const bool sparse = pos + n > c.indexer_top_k;
-  const auto complete = (pos + n) / c.compress_ratio;
-  const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+  const auto pooled = PooledBlocksAt(c, pos + n, session.mtp_.blocks);
+  const bool sparse = pooled.sparse;
+  const auto complete = pooled.complete;
+  const auto pool = pooled.pool;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = !diagnostics_active_ && output.trace == nullptr &&
                      hidden_source == nullptr && n <= kVecBatch &&

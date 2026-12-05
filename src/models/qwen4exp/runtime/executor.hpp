@@ -55,6 +55,24 @@ struct PrefillCheckpoint;
 struct SnapshotBlock;
 struct SnapshotChunk;
 
+/// The indexer's pooled blocks for a pass whose rows end at `end`, with
+/// `blocks` pooled before it. Sparse selection starts once a query sees more
+/// than indexer_top_k rows; from then on every complete block is pooled.
+struct PooledBlocks {
+  bool sparse{false};         ///< the pass selects blocks
+  std::uint32_t complete{0};  ///< blocks complete at `end`
+  std::uint32_t pool{0};      ///< blocks the pass pools
+  std::uint32_t after{0};     ///< blocks pooled after the pass
+};
+[[nodiscard]] inline PooledBlocks PooledBlocksAt(
+    const Config& c, std::uint32_t end, std::uint32_t blocks) noexcept {
+  // Config guarantees a nonzero compress_ratio.
+  const bool sparse = end > c.indexer_top_k;
+  const std::uint32_t complete = end / c.compress_ratio;
+  return {sparse, complete, sparse && complete > blocks ? complete - blocks : 0,
+          sparse ? complete : blocks};
+}
+
 /// Mutable checkpoint state is copied immediately; committed rows borrow
 /// append-only device storage until a rewind needs their shared device copy.
 /// Byte readers assemble the payload under the same lock used by writers.

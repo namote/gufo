@@ -451,10 +451,8 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
       mode_ == core::SessionMode::kSpeculative ? boundary - 1 : 0;
   return layout_.Positions(
       boundary, draft,
-      boundary > config.indexer_top_k ? boundary / config.compress_ratio
-                                      : native.blocks_,
-      draft > config.indexer_top_k ? draft / config.compress_ratio
-                                   : native.mtp_.blocks);
+      rocm::PooledBlocksAt(config, boundary, native.blocks_).after,
+      rocm::PooledBlocksAt(config, draft, native.mtp_.blocks).after);
 }
 const ContinuationComponent& ContinuationAdapter::Component(
     cache::ComponentId id) const {
@@ -1222,18 +1220,8 @@ bool ContinuationAdapter::Validate(
   }
   if (native.kvarn_) {
     // Records reach the group floor; the ring holds FP16 rows from the
-    // frontier's cell start (PrivateRegion), so a rewind before it is
-    // refused (written_end past the ring's reach of the group before).
-    const auto base = std::max(
-        hip::kKvarnSinkTokens,
-        metadata.target / hip::kKvarnGroupTokens * hip::kKvarnGroupTokens);
-    const auto held =
-        std::max(hip::kKvarnSinkTokens, KvarnCellStart(metadata.target));
-    native.kvarn_tail_ = {
-        base, held == hip::kKvarnSinkTokens
-                  ? metadata.target
-                  : std::max(metadata.target, held + kKvarnRingTokens -
-                                                  hip::kKvarnGroupTokens + 1)};
+    // frontier's cell start (PrivateRegion).
+    native.kvarn_tail_ = KvarnTailAt(metadata.target);
     native.kvarn_pass_ = {};
   }
   native.position_ = metadata.target;

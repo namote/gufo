@@ -423,7 +423,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         continue;
       session.continuation_hooks_->BeforeWrite(
           true, session.mtp_.position, end, session.mtp_.blocks,
-          end > c.indexer_top_k ? end / c.compress_ratio : session.mtp_.blocks);
+          PooledBlocksAt(c, end, session.mtp_.blocks).after);
     }
   }
   for (const auto& item : items)
@@ -512,10 +512,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         const auto pos = session.mtp_.position;
         StoreMtpIndexerRows(
             l, session, base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
-            n, pos,
-            pos + n > c.indexer_top_k
-                ? (pos + n) / c.compress_ratio - session.mtp_.blocks
-                : 0);
+            n, pos, PooledBlocksAt(c, pos + n, session.mtp_.blocks).pool);
       }
       return true;
     }
@@ -548,9 +545,10 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.index_capacity = session.index_capacity_;
       attention.block_k = session.mtp_.block_k;
       attention.kv_blocks = session.mtp_.kv_blocks;
-      const bool sparse = session.mtp_.position + n > c.indexer_top_k;
-      const auto complete = (session.mtp_.position + n) / c.compress_ratio;
-      const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+      const auto pooled =
+          PooledBlocksAt(c, session.mtp_.position + n, session.mtp_.blocks);
+      const bool sparse = pooled.sparse;
+      const auto pool = pooled.pool;
       if (!Attention(l, attention, s_.mixed, s_.block_out, n,
                      &session.control_->mtp_position,
                      &session.control_->mtp_blocks, session.mtp_.position, pool,
@@ -1203,9 +1201,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     rows += static_cast<std::uint32_t>(item.tokens.size());
     max_tokens =
         std::max(max_tokens, static_cast<std::uint32_t>(item.tokens.size()));
-    const auto end = item.session->position_ + item.tokens.size();
-    sparse[i] = c.compress_ratio > 0 && end > c.indexer_top_k;
-    complete[i] = c.compress_ratio > 0 ? end / c.compress_ratio : 0;
+    const auto pooled =
+        PooledBlocksAt(c,
+                       item.session->position_ +
+                           static_cast<std::uint32_t>(item.tokens.size()),
+                       item.session->blocks_);
+    sparse[i] = pooled.sparse;
+    complete[i] = pooled.complete;
   }
   if (rows > scratch_rows_) {
     return Fail(error, "decode batch exceeds executor capacity");
@@ -1222,7 +1224,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         continue;
       session.continuation_hooks_->BeforeWrite(
           false, session.position_, end, session.blocks_,
-          end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+          PooledBlocksAt(c, end, session.blocks_).after);
     }
   }
   // A chain stored below (MaterializeGdn on the stream) must be complete
@@ -1296,9 +1298,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       const auto count = std::min(kDecodeRows, n - first);
       const auto start = session.position_ + first;
       const auto end = start + count;
-      const bool seg_sparse = c.compress_ratio > 0 && end > c.indexer_top_k;
-      const auto seg_complete =
-          c.compress_ratio > 0 ? end / c.compress_ratio : 0;
+      const auto seg = PooledBlocksAt(c, end, blocks);
+      const bool seg_sparse = seg.sparse;
+      const auto seg_complete = seg.complete;
       auto* control = s == 0 ? session.control_ : wide_controls_ + s;
       out[used++] = {offsets[i] + first,
                      count,
@@ -1652,8 +1654,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             // wide pass, do so for this layer before its next segment.
             const auto end = seg.start + seg.count;
             if (attention.kvarn_k != nullptr && s + 1 < count &&
-                end % hip::kKvarnGroupTokens == 0 &&
-                end > hip::kKvarnSinkTokens)
+                KvarnEndsGroup(end))
               KvarnQuantizeGroups(attention.kvarn_k, attention.kvarn_v, 0,
                                   attention.kvarn_records, 0,
                                   attention.kv_blocks, c.num_kv_heads, 1,

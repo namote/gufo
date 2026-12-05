@@ -47,9 +47,10 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     logit_offsets[i] = logit_rows;
     rows += n;
     logit_rows += static_cast<std::uint32_t>(item.targets.size());
-    const auto end = item.session->position_ + n;
-    sparse[i] = c.compress_ratio > 0 && end > c.indexer_top_k;
-    complete[i] = c.compress_ratio > 0 ? end / c.compress_ratio : 0;
+    const auto pooled =
+        PooledBlocksAt(c, item.session->position_ + n, item.session->blocks_);
+    sparse[i] = pooled.sparse;
+    complete[i] = pooled.complete;
   }
   if (rows > options_.max_batch) {
     AssignError(error_msg, "a scoring pack exceeds the executor's rows");
@@ -111,7 +112,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     if (session.continuation_hooks_)
       session.continuation_hooks_->BeforeWrite(
           false, session.position_, end, session.blocks_,
-          end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+          PooledBlocksAt(c, end, session.blocks_).after);
     session.PreserveSnapshots(session.position_, session.mtp_.position);
     ++session.mutation_epoch_;
     session.spec_base_ = session.position_;

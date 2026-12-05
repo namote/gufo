@@ -1900,8 +1900,7 @@ bool Executor::PlanKvarn(Session& session, std::uint32_t start, std::uint32_t n,
     }
     // The chunk's lead (its cell's rows before it) must still be in the ring.
     if (start < session.kvarn_tail_.written_end &&
-        std::max(hip::kKvarnSinkTokens, KvarnCellStart(start)) +
-                kKvarnRingTokens <
+        KvarnHeldStart(start) + kKvarnRingTokens <
             session.kvarn_tail_.written_end) {
       AssignError(error_msg,
                   "KVarN cannot rewind into a cell whose FP16 rows the tail "
@@ -1936,8 +1935,7 @@ bool Executor::FinishKvarn(Session& session, std::string* error_msg) const {
       std::max(session.kvarn_tail_.written_end, end);
   // A pass ending exactly at a group end quantizes that group now, so the
   // records of every committed state reach its group floor (snapshots).
-  if (!pass.prefill && end % hip::kKvarnGroupTokens == 0 &&
-      end > hip::kKvarnSinkTokens && pass.flushed_end < end) {
+  if (!pass.prefill && KvarnEndsGroup(end) && pass.flushed_end < end) {
     FlushKvarnGroups(session, (end >> hip::kKvarnGroupShift) - 1, 1);
     session.kvarn_tail_.flushed_end = end;
     // The forward already synchronized; a snapshot capture right after it

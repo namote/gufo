@@ -345,15 +345,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   view.abliteration_add_first_ = source.abliteration_add_first_;
   view.attention_ = source.attention_;
   view.linear_.resize(source.linear_.size());
-  view.blocks_ = c.compress_ratio > 0 && view.position_ > c.indexer_top_k
-                     ? view.position_ / c.compress_ratio
-                     : source.blocks_;
+  view.blocks_ = PooledBlocksAt(c, view.position_, source.blocks_).after;
   view.mtp_ = source.mtp_;
   if (source.mtp_enabled_) {
     view.mtp_.position = view.position_ - 1;
-    view.mtp_.blocks = view.mtp_.position > c.indexer_top_k
-                           ? view.mtp_.position / c.compress_ratio
-                           : source.mtp_.blocks;
+    view.mtp_.blocks =
+        PooledBlocksAt(c, view.mtp_.position, source.mtp_.blocks).after;
     if (prefix > 1)
       view.mtp_.residual_valid = false;
   }
@@ -627,8 +624,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;
         // The ring rows of the position's cell (KvarnSource), in at most
         // two runs where the ring wraps.
-        const std::uint32_t held =
-            std::max(hip::kKvarnSinkTokens, KvarnCellStart(h.position));
+        const std::uint32_t held = KvarnHeldStart(h.position);
         const std::uint32_t tail_rows =
             h.position > held ? h.position - held : 0;
         const std::uint32_t first_rows =
@@ -916,14 +912,10 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
   const auto& c = config();
   auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session);
   h.position = position;
-  h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
-                 ? position / c.compress_ratio
-                 : session.blocks_;
+  h.blocks = PooledBlocksAt(c, position, session.blocks_).after;
   if (session.mtp_enabled_) {
     h.mtp_position = position - 1;
-    h.mtp_blocks = h.mtp_position > c.indexer_top_k
-                       ? h.mtp_position / c.compress_ratio
-                       : session.mtp_.blocks;
+    h.mtp_blocks = PooledBlocksAt(c, h.mtp_position, session.mtp_.blocks).after;
     h.hidden_rows =
         std::min(position - session.position_, options_.max_speculative);
   }
@@ -1230,21 +1222,8 @@ bool Executor::RestoreSnapshot(Session& session,
   session.blocks_ = h.blocks;
   if (session.kvarn_) {
     // The payload's records end at the group floor and its ring rows start
-    // at the position's cell, so a rewind before that must be refused:
-    // written_end is raised past the ring's reach of the group before
-    // (hip::PlanKvarnPass).
-    const std::uint32_t base =
-        std::max(hip::kKvarnSinkTokens,
-                 h.position >> hip::kKvarnGroupShift << hip::kKvarnGroupShift);
-    const std::uint32_t held =
-        std::max(hip::kKvarnSinkTokens, KvarnCellStart(h.position));
-    session.kvarn_tail_ = {
-        .flushed_end = base,
-        .written_end =
-            held == hip::kKvarnSinkTokens
-                ? h.position
-                : std::max(h.position, held + kKvarnRingTokens -
-                                           hip::kKvarnGroupTokens + 1)};
+    // at the position's cell.
+    session.kvarn_tail_ = KvarnTailAt(h.position);
     session.kvarn_pass_ = {};
   }
   session.mtp_.position = h.mtp_position;
