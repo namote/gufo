@@ -188,6 +188,8 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   // Layer `il` of segment i up to its FFN mixer.
   const auto mixer_block = [&](std::size_t i, std::uint32_t il) {
     auto& session = *items[i].session;
+    // The segment's projections are this session's rows only.
+    const LoraSessionScope lora_session(*this, session);
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
     const DeviceLayer& l = layers[il];
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, false, error_msg, true))
@@ -217,7 +219,15 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     return HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, n, error_msg,
                  false, false, shared_rotate);
   };
+  // Each session's LoRA hooks over its rows (the shared MoE spans them all).
+  std::array<LoraPassSpan, kScorePackSessions> lora_spans{};
+  for (std::size_t i = 0; i < items.size(); ++i)
+    lora_spans[i] = {
+        offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+        items[i].session};
   const auto body = [&]() -> bool {
+    const LoraPassScope lora_scope(*this,
+                                   std::span(lora_spans.data(), items.size()));
     for (std::size_t i = 0; i < items.size(); ++i)
       if (!Check(hipMemcpyAsync(items[i].session->control_, score_controls_ + i,
                                 sizeof(Session::Control), hipMemcpyHostToDevice,

@@ -181,12 +181,17 @@ bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
   }
   if (l.attn_qkv.empty())
     return Exl3Group({&l.attn_k, &l.attn_v}, {s_.k, s_.v}, x, rows, error_msg);
+  // A view of the stacked tensor: its K and V columns take their LoRA
+  // deltas here (the view itself has no hook).
+  const LoraNest nest(*this);
   auto kv = l.attn_qkv;
   const TensorRef layout{.type = kv.type, .cols = kv.cols};
   kv.data = static_cast<std::uint8_t*>(kv.data) +
             std::size_t{2} * config().AttentionQDim() * layout.RowBytes();
   kv.rows = 2 * config().AttentionKvDim();
-  return DenseBatch(kv, x, s_.qg, rows, error_msg);
+  return DenseBatch(kv, x, s_.qg, rows, error_msg) &&
+         LoraAfter(nest, l.attn_qkv, x, s_.qg, rows, error_msg, kv.rows,
+                   2 * config().AttentionQDim(), kv.rows);
 }
 
 bool Executor::StoreMtpKv(const DeviceLayer& l, const Session& session,
@@ -649,6 +654,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   // s_.mtp_res aliases s_.res and s_.mtp_embd aliases s_.mixed: a staging
   // entry or deferred update an earlier pass left names this pass's inputs.
   ResetPassState();
+  const LoraPassScope lora_scope(*this, session);
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;

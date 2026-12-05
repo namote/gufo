@@ -558,6 +558,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            PrefillCheckpoint* checkpoint,
                            bool embeddings_ready) const {
   const Config& c = config();
+  // The session's LoRA hooks for every row of this pass.
+  const LoraPassScope lora_scope(*this, session);
   if (first_layer == 0) {
     // A whole pass inherits nothing an earlier (possibly failed) one left.
     ResetPassState();
@@ -678,6 +680,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // experts) and tiled Q8 rows (shared expert).
       const bool no_f32 = prefill_phase && handoff_.defer_residual &&
                           rows <= scratch_rows_ &&
+                          LoraAllows(route::LoraFusedRoute::kFfnHalfMix, l) &&
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
                           l.shexp_up.type == GgmlType::kQ8_0;

@@ -137,11 +137,25 @@ public:
   };
   void ProposeBatch(hipStream_t s, std::span<Request> requests);
 
+  /// Adds a session's head delta to its proposal-head rows before any
+  /// draft is chosen (the target session's head LoRA: the drafter reads the
+  /// target head's rows): delta(stream, request index, x [rows][2304] (the
+  /// normed rows the head reads), y [rows][cols], cols, map) with column c
+  /// of y the target head's row map[c]. Called for every request with
+  /// drafts; null: none. Approximate: the delta reaches the W_U h term
+  /// only, not the folded latent and bias terms (W_U W_o lat, W_U b_o), so
+  /// a head-adapted session drafts with a partly adapted head; verification
+  /// keeps the output exact and only acceptance can suffer.
+  using HeadDelta = std::function<void(hipStream_t, std::size_t, const float*,
+                                       float*, int, int, const std::int32_t*)>;
+  void SetHeadDelta(HeadDelta delta) { head_delta_ = std::move(delta); }
+
 private:
   Drafter() = default;
   struct Impl;
   std::unique_ptr<Impl> impl_;
   std::size_t weight_bytes_ = 0;
+  HeadDelta head_delta_;
 };
 
 }  // namespace gufo::models::inkling2

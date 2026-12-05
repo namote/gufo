@@ -5,10 +5,12 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "src/cache/adapter.hpp"
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
@@ -42,6 +44,8 @@ struct Inkling2RunnerOptions {
   std::uint32_t max_draft_tokens{7};
   /// The image encoder (--mmproj); empty for text only.
   std::string vision_model_path;
+  /// `--lora` adapters, selectable per request (Engine::AttachLoras).
+  std::vector<adapt::LoraSpec> lora;
   /// sha256 of the model and drafter artifacts when a disk cache is
   /// configured; empty otherwise (checkpoints then stay in this process).
   std::string model_artifact_fingerprint;
@@ -68,5 +72,10 @@ struct Inkling2RunnerOptions {
 /// when the model cannot be served.
 [[nodiscard]] std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     const Inkling2RunnerOptions& options, std::string* error);
+
+/// The LoRA adapters a runner from CreateInkling2TextRunner loaded; null
+/// without any (or for another runner).
+[[nodiscard]] std::shared_ptr<const adapt::LoraRegistry> Inkling2Loras(
+    const server::TextModelRunner& runner);
 
 }  // namespace gufo::models::inkling2

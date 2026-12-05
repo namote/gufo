@@ -22,10 +22,10 @@
 #include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
-namespace gufo::models::qwen {
-// src/models/qwen/abliteration.hpp
+namespace gufo::adapt {
+// src/core/adapt/abliteration.hpp
 enum class AbliterationPoint : std::uint32_t;
-}  // namespace gufo::models::qwen
+}  // namespace gufo::adapt
 
 namespace gufo::models::qwen4exp::rocm {
 /// Rows [previous span's end_row, end_row) use one session's device
@@ -85,7 +85,7 @@ struct AbliterationAddSpan {
 void AbliterationAddBatchRows(float* output, const float* directions,
                               std::span<const AbliterationAddSpan> spans,
                               std::uint32_t layer,
-                              qwen::AbliterationPoint point,
+                              adapt::AbliterationPoint point,
                               std::uint32_t layers, std::uint32_t tokens,
                               std::uint32_t hidden, std::uint32_t streams,
                               hipStream_t stream);

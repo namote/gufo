@@ -252,18 +252,29 @@ public:
     return *model_;
   }
 
-  /// A target's per-session delta on the shared output head (a session's
-  /// LoRA): adds to `rows` logit rows (vocab floats each) the delta of their
-  /// head-input rows `x` (hidden floats each, unrotated), ordered on this
-  /// executor's stream. False with `error` set on failure.
-  using HeadDelta = std::function<bool(const float* x, float* logits,
-                                       std::uint32_t rows, std::string* error)>;
-  /// Every block's draft logits take `delta` after the head projection, so
-  /// proposals rank with the head the target verifies with. Empty: the
-  /// plain shared head. A rotated (EXL3) head cannot take one.
-  void SetHeadDelta(HeadDelta delta);
+  /// A per-session delta of the target head the drafter scores with (the
+  /// session's LoRA head delta): called after the head projection, on this
+  /// executor's stream, with the head's plain input rows x ([rows][hidden])
+  /// and the logits ([rows][vocab]) it adds to. It enqueues only and throws
+  /// on failure. A rotated head still passes the unrotated rows. Empty: none.
+  /// `active` says whether the delta currently launches anything; a block
+  /// keeps the plain rows of a rotated head only then.
+  using HeadDelta = std::function<void(const float* x, float* logits,
+                                       std::uint32_t rows, hipStream_t stream)>;
+  void SetHeadDelta(HeadDelta delta, std::function<bool()> active) {
+    head_delta_ = std::move(delta);
+    head_active_ = std::move(active);
+  }
 
 private:
+  HeadDelta head_delta_;
+  std::function<bool()> head_active_;
+  [[nodiscard]] bool HeadDeltaActive() const {
+    return head_delta_ && (!head_active_ || head_active_());
+  }
+  /// head_delta_ over `rows` head rows (see SetHeadDelta).
+  void AddHeadDelta(const float* x, float* logits, std::size_t rows,
+                    hipStream_t stream) const;
   [[nodiscard]] kernels::DFlashSampling PrepareDraftSampling(
       const sampling::SamplerState* sampler, hipStream_t stream);
   QwenDFlashGpuExecutor(std::shared_ptr<const QwenDFlashGpuModel> model,
@@ -274,9 +285,6 @@ private:
       continuation_hooks_->BeforeExecution();
   }
   models::qwen::ContinuationHooks* continuation_hooks_{};
-  HeadDelta head_delta_;
-  /// Adds head_delta_ to `rows` logit rows from their head-input rows.
-  void ApplyHeadDelta(const float* x, float* logits, std::uint32_t rows);
 
   bool InjectTargetContextChunk(std::span<const float> target_features,
                                 std::uint32_t position,
@@ -369,6 +377,21 @@ public:
 
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "QwenDFlashGpuDraftBackend";
+  }
+
+  /// The drafter scores with `target`'s head: the target session's head
+  /// LoRA (QwenGpuExecutor::AddDraftHeadLora) applies to the proposals too,
+  /// so verification keeps accepting them. Nothing without loaded adapters.
+  /// `target` must outlive this backend's proposals.
+  void ShareTargetHeadLora(const QwenGpuExecutor& target) {
+    if (!target.GetModel().Loras())
+      return;
+    executor_->SetHeadDelta(
+        [&target](const float* x, float* logits, std::uint32_t rows,
+                  hipStream_t stream) {
+          target.AddDraftHeadLora(x, logits, rows, stream);
+        },
+        [&target] { return target.AdaptsHead(); });
   }
 
   [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {

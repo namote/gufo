@@ -85,6 +85,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   if (abliteration != nullptr)
     graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
         graph_key.workload_identity, abliteration_residual ? 3 : 1);
+  // LoRA ON captures the hooks of the session's adapted matrices and their
+  // routes; OFF keeps the original key and launches. The kernels read the
+  // session's words on the device, so adapter and scale changes keep the
+  // captured graph.
+  const QwenLoraPass lora = LoraPass();
+  if (lora.active())
+    graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
+        graph_key.workload_identity, lora_mask_identity_);
   const QwenGraphRejection graph_rejections = ResolveQwenGraphRejections(
       compute_logits, use_split_k_decode,
       graph_executor_.IsEnabled() &&
@@ -113,7 +121,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
             ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
                               compute_logits, recurrent_state, &vision_input_,
                               kvarn_groups, abliteration,
-                              abliteration_directions, abliteration_residual);
+                              abliteration_directions, abliteration_residual,
+                              &lora, lora_plain_);
           });
       if (ok) {
         launch_captured_graph();
@@ -121,14 +130,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
         ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
                           compute_logits, recurrent_state, &vision_input_,
                           kvarn_groups, abliteration, abliteration_directions,
-                          abliteration_residual);
+                          abliteration_residual, &lora, lora_plain_);
       }
     }
   } else {
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
                       recurrent_state, &vision_input_, kvarn_groups,
                       abliteration, abliteration_directions,
-                      abliteration_residual);
+                      abliteration_residual, &lora, lora_plain_);
   }
 
   if (!compute_logits) {

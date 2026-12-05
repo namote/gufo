@@ -45,6 +45,9 @@ enum class MatrixRole : std::uint8_t {
   kSharedUp,
   kSharedDown,  ///< shared expert down (writer)
   kMtpProj,     ///< MTP block's input projection (eh_proj)
+  /// Routed experts' gate and up rows in one matrix, [experts][2 ff][in] in
+  /// the file's row order (Inkling 2's ffn_gate_up_exps).
+  kExpertGateUp,
   kCount
 };
 

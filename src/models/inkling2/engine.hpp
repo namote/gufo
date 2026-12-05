@@ -29,6 +29,7 @@ class StateAccount;
 class StatePages;
 }  // namespace gufo::mem
 
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/dspark.hpp"
@@ -146,6 +147,11 @@ public:
   /// The KVarN tail of the global visits (every visit writes the same
   /// positions); the reset tail for fp16.
   [[nodiscard]] const hip::KvarnTail& kvarn_tail() const { return kvarn_tail_; }
+  /// The stacked LoRA adapters of the session's passes
+  /// (Engine::ConfigureLora); null for none.
+  [[nodiscard]] const std::shared_ptr<const adapt::SessionLoras>& lora() const {
+    return lora_;
+  }
   /// Rows backed past a frontier: one prefill key tile.
   static constexpr std::size_t kKvMarginRows = 64;
 
@@ -192,6 +198,12 @@ private:
   hip::KvarnTail kvarn_tail_ = KvarnResetTail();
   /// The record regions (also in regions_), backed in sub-rows.
   std::vector<std::shared_ptr<mem::Region>> kvarn_regions_;
+  /// Per-session LoRA (Engine::ConfigureLora): the selection, the adapted
+  /// matrices (one bit per hip/lora.hpp LoraDevice matrix) and the device
+  /// words ([matrix][adapt::kMaxSessionLoras] LoraWord); null without any.
+  std::shared_ptr<const adapt::SessionLoras> lora_;
+  std::vector<bool> lora_mask_;
+  std::shared_ptr<void> lora_words_;
 };
 
 class Engine {
@@ -418,6 +430,25 @@ public:
   };
   void ProposeBatch(std::span<ProposeRequest> requests);
   void Step(Session& s, std::int32_t token, std::int32_t* argmax);
+
+  /// Per-session multi-LoRA (plan/shared/survey/host.md 3.2). AttachLoras
+  /// loads the `--lora` adapters onto the model's AdaptationSchema
+  /// (adaptation.hpp) and uploads each once; false with *error. Without it
+  /// (or with no specs) every pass keeps its routes and kernels.
+  [[nodiscard]] bool AttachLoras(std::span<const adapt::LoraSpec> specs,
+                                 std::string* error);
+  /// The loaded adapters; null without any.
+  [[nodiscard]] std::shared_ptr<const adapt::LoraRegistry> loras() const;
+  /// Selects `loras` (null or empty: none) for every later pass of `s`
+  /// (prefill, decode, verification and the DSpark proposal head). A
+  /// session's state depends on its selection; the caller's cache identity
+  /// carries it (the runner salts it). Adapted layers take unfused routes
+  /// for the adapted sessions' rows only, and steps with an adapted session
+  /// run without a decode graph; an unadapted row of a mixed batch keeps
+  /// its bits. Throws std::invalid_argument without loaded adapters or for
+  /// a selection of another registry.
+  void ConfigureLora(Session& s,
+                     std::shared_ptr<const adapt::SessionLoras> loras);
 
   /// Optional per-visit hidden-state tap for bisecting against llama.cpp:
   /// called with the visit index (0..47), a label ("l_out" or "ffn_inp") and

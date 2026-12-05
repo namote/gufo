@@ -816,8 +816,11 @@ int RunBench(std::span<const char* const> args) {
     std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
     return 1;
   }
-  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader)) {
-    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next\n";
+  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader) &&
+      reader->GetMetadataString("general.architecture").value_or("") !=
+          "qwen35") {
+    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next and the "
+                 "Qwen3.8 dense models\n";
     return 1;
   }
   if (IsQwen38FlashNext(*reader)) {
@@ -865,9 +868,10 @@ int RunBench(std::span<const char* const> args) {
   const std::size_t required_context =
       std::max<std::size_t>(4096, max_depth + max_test_tokens);
 
+  // `--lora`: every adapter stacks on the benchmark session.
   auto gpu_exec = hip::QwenGpuExecutor::CreateFromGguf(
       reader, &err, static_cast<std::uint32_t>(required_context),
-      QwenExecutionPolicyFor(kv_cache_type, recurrent_state));
+      QwenExecutionPolicyFor(kv_cache_type, recurrent_state), opt.lora);
   if (!gpu_exec) {
     std::cerr << "Error creating Qwen GPU executor: " << err << "\n";
     PrintModelLoadTime(model_load_start, false);
@@ -922,6 +926,7 @@ int RunBench(std::span<const char* const> args) {
     if (!draft) {
       throw std::runtime_error("DFlash2 initialization failed: " + err);
     }
+    draft->ShareTargetHeadLora(*gpu_exec);
     speculative::SpeculativeOptions options;
     options.max_draft_tokens = opt.draft_tokens;
     options.min_draft_tokens = opt.min_draft_tokens;
@@ -1140,11 +1145,13 @@ int RunBench(std::span<const char* const> args) {
               .max_context = static_cast<std::uint32_t>(required_context),
               .max_draft_tokens = opt.draft_tokens,
           };
-          draft_backend =
+          auto mtp =
               hip::QwenMtpGpuDraftBackend::Create(mtp_gpu_model, cfg, &err);
-          if (draft_backend == nullptr) {
+          if (mtp == nullptr) {
             throw std::runtime_error("MTP initialization failed: " + err);
           }
+          mtp->ShareTargetHeadLora(*gpu_exec);
+          draft_backend = std::move(mtp);
         }
 
         std::unique_ptr<speculative::SpeculativeVerifier> owned_spec_verifier;

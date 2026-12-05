@@ -2,9 +2,12 @@
 #include "src/models/qwen/hip/executor.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "src/core/hip/hip_utils.hpp"
@@ -99,6 +102,11 @@ QwenGpuExecutor::~QwenGpuExecutor() {
   }
   if (abliteration_device_ != nullptr)
     (void)hipFree(abliteration_device_);
+  for (void* p :
+       {static_cast<void*>(lora_words_), static_cast<void*>(lora_t_),
+        static_cast<void*>(lora_t_draft_), static_cast<void*>(lora_plain_)})
+    if (p != nullptr)
+      (void)hipFree(p);
   FreeGpuSamplingWorkspace(&sampling_workspace_);
 }
 
@@ -214,6 +222,129 @@ void QwenGpuExecutor::ConfigureAbliteration(
       settings->ResidualActive() != abliteration_->ResidualActive())
     graph_executor_.Reset();
   abliteration_ = std::move(settings);
+}
+
+void QwenGpuExecutor::ConfigureLora(
+    std::shared_ptr<const adapt::SessionLoras> loras, bool state_reset) {
+  if (loras && loras->empty())
+    loras = nullptr;
+  const auto* device = model_->LoraDevice();
+  if (loras && device == nullptr)
+    throw std::invalid_argument("no LoRA adapters are loaded (--lora)");
+  if (loras ? lora_ && lora_->identity == loras->identity : !lora_)
+    return;
+  std::vector<bool> mask;
+  std::vector<QwenLoraWord> words;
+  if (loras)
+    words = device->Words(*loras, &mask);
+  // A failed reset is rethrown by the next operation (CheckReset).
+  if (!state_reset)
+    Reset();
+  if (loras) {
+    const auto allocate = [](auto** target, std::size_t count) {
+      if (*target != nullptr)
+        return;
+      void* data = nullptr;
+      if (hipMalloc(&data, std::max<std::size_t>(1, count) *
+                               sizeof(**target)) != hipSuccess)
+        throw std::runtime_error("LoRA scratch allocation failed");
+      *target = static_cast<std::remove_reference_t<decltype(**target)>*>(data);
+    };
+    const std::size_t t_floats =
+        std::size_t{kQwenLoraChunkRows} * kernels::rocm::adapt::kTRowFloats;
+    allocate(&lora_words_, words.size());
+    allocate(&lora_t_, t_floats);
+    allocate(&lora_t_draft_, t_floats);
+    allocate(&lora_plain_,
+             std::size_t{kQwenLoraHeadRows} * weights_.config.hidden_size);
+    // In place, after every queued pass of this session's stream; a captured
+    // decode graph reads the new words at its next launch. Batched passes
+    // run on the coordinator's stream: as ConfigureAbliteration, a slot is
+    // never reconfigured while it is part of an in-flight batch.
+    if (hipMemcpyAsync(lora_words_, words.data(),
+                       words.size() * sizeof(QwenLoraWord),
+                       hipMemcpyHostToDevice, arena_.stream) != hipSuccess ||
+        hipStreamSynchronize(arena_.stream) != hipSuccess)
+      throw std::runtime_error("LoRA words upload failed");
+  }
+  // The adapted matrices decide which kernels a pass launches (the graph key
+  // carries them too).
+  std::uint64_t identity = 0;
+  if (loras) {
+    identity = 0xcbf29ce484222325ULL;
+    for (std::size_t m = 0; m < mask.size(); ++m)
+      identity = (identity ^ (mask[m] ? 2 * m + 1 : 2 * m)) * 0x100000001b3ULL;
+    identity |= 1;
+  }
+  if (identity != lora_mask_identity_)
+    graph_executor_.Reset();
+  bool batch_routes = false;
+  for (std::size_t m = 0; m < mask.size(); ++m) {
+    const auto role = device->Id(static_cast<int>(m)).role;
+    batch_routes =
+        batch_routes || (mask[m] && (role == adapt::MatrixRole::kFfnGate ||
+                                     role == adapt::MatrixRole::kFfnUp ||
+                                     role == adapt::MatrixRole::kFfnDown));
+  }
+  lora_batch_routes_ = batch_routes;
+  lora_ = std::move(loras);
+  lora_mask_ = std::move(mask);
+  lora_mask_identity_ = identity;
+}
+
+QwenLoraPass QwenGpuExecutor::LoraPass(hipStream_t stream) const {
+  if (!lora_)
+    return {};
+  const QwenLoraRows rows = LoraRows(std::numeric_limits<std::uint32_t>::max());
+  return QwenLoraPass(model_->LoraDevice(), std::span(&rows, 1), lora_t_,
+                      stream != nullptr ? stream : arena_.stream);
+}
+
+bool QwenGpuExecutor::AdaptsHead() const noexcept {
+  const auto* device = model_->LoraDevice();
+  if (!lora_ || device == nullptr)
+    return false;
+  const int m =
+      device->Matrix(adapt::MatrixRole::kOutputHead, adapt::kGlobalLayer);
+  return m >= 0 && static_cast<std::size_t>(m) < lora_mask_.size() &&
+         lora_mask_[static_cast<std::size_t>(m)];
+}
+
+void QwenGpuExecutor::AddDraftHeadLora(const float* x, float* logits,
+                                       std::uint32_t rows,
+                                       hipStream_t stream) const {
+  if (!AdaptsHead() || rows == 0)
+    return;
+  const QwenLoraRows session =
+      LoraRows(std::numeric_limits<std::uint32_t>::max());
+  const QwenLoraPass pass(model_->LoraDevice(), std::span(&session, 1),
+                          lora_t_draft_, stream);
+  pass.After(adapt::MatrixRole::kOutputHead, adapt::kGlobalLayer, x,
+             weights_.config.hidden_size, logits, weights_.config.vocab_size,
+             rows);
+}
+
+QwenLoraPass QwenGpuExecutor::BatchLoraPass(
+    std::span<QwenGpuExecutor* const> executors,
+    std::span<const std::uint32_t> end_rows, hipStream_t stream,
+    float** plain) {
+  *plain = nullptr;
+  std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows{};
+  const QwenGpuExecutor* adapted = nullptr;
+  if (executors.size() > rows.size() || executors.size() != end_rows.size())
+    throw std::invalid_argument("LoRA pass exceeds eight sessions");
+  for (std::size_t i = 0; i < executors.size(); ++i) {
+    rows[i] = executors[i]->LoraRows(end_rows[i]);
+    if (adapted == nullptr && executors[i]->lora_)
+      adapted = executors[i];
+  }
+  if (adapted == nullptr)
+    return {};
+  // The scratch of a session of the pass: it runs nothing else meanwhile.
+  *plain = adapted->lora_plain_;
+  return QwenLoraPass(adapted->model_->LoraDevice(),
+                      std::span(rows.data(), executors.size()),
+                      adapted->lora_t_, stream);
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(

@@ -20,9 +20,11 @@
 #include <vector>
 
 #include "src/core/adapt/lora_reference.hpp"
+#include "src/core/adapt/output_basis.hpp"
 #include "src/core/adapt/schema.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/platform/env.hpp"
+#include "src/core/quant/exl3/format.hpp"
 
 namespace {
 
@@ -564,6 +566,51 @@ void ReferenceCases() {
   }
 }
 
+// The EXL3 output fold: a delta added to the raw dots through the folded B
+// restores (svh * H, per 128-row block) to the plain delta B (A x), per
+// expert; refused shapes and zero scales leave an error.
+void OutputBasisCases() {
+  namespace ex = gufo::quant::exl3;
+  std::mt19937 rng(23);
+  constexpr std::uint32_t kOut = 256, kRank = 5, kExperts = 3;
+  auto b = Random(std::size_t{kExperts} * kOut * kRank, rng, 0.5f);
+  std::vector<std::uint16_t> svh(std::size_t{kExperts} * kOut);
+  std::uniform_real_distribution<double> scale(0.02, 0.2);
+  for (auto& v : svh)
+    v = ex::HalfFromDouble((rng() & 1 ? -1 : 1) * scale(rng));
+  auto folded = b;
+  std::string error;
+  Expect(gufo::adapt::FoldExl3OutputBasis(folded, kRank, kOut, kExperts, svh,
+                                          &error),
+         "EXL3 output fold: " + error);
+  const auto t = Random(kRank, rng, 1);
+  for (std::uint32_t e = 0; e < kExperts; ++e) {
+    std::vector<double> raw(kOut), plain(kOut);
+    for (std::uint32_t o = 0; o < kOut; ++o)
+      for (std::uint32_t r = 0; r < kRank; ++r) {
+        const auto at = (std::size_t{e} * kOut + o) * kRank + r;
+        raw[o] += double{folded[at]} * t[r];
+        plain[o] += double{b[at]} * t[r];
+      }
+    ex::HadamardBlocks(std::span<double>(raw));
+    for (std::uint32_t o = 0; o < kOut; ++o) {
+      const double restored =
+          raw[o] * ex::HalfToDouble(svh[std::size_t{e} * kOut + o]);
+      Expect(std::fabs(restored - plain[o]) <= 1e-4 * (1 + std::fabs(plain[o])),
+             "EXL3 output fold restores the plain delta");
+    }
+  }
+  auto copy = b;
+  Expect(!gufo::adapt::FoldExl3OutputBasis(copy, kRank, 200, kExperts,
+                                           std::span(svh).first(600)),
+         "EXL3 output fold refuses a partial Hadamard block");
+  svh[7] = 0;
+  Expect(!gufo::adapt::FoldExl3OutputBasis(copy, kRank, kOut, kExperts, svh,
+                                           &error) &&
+             !error.empty(),
+         "EXL3 output fold refuses a zero scale");
+}
+
 void SchemaCases() {
   const auto s = ToySchema();
   Expect(s.matrices().size() == 1 + 2 * 5, "schema size");
@@ -613,6 +660,7 @@ int main() {
   GgufCases(dir);
   PeftCases(dir);
   ReferenceCases();
+  OutputBasisCases();
   std::filesystem::remove_all(dir);
   std::cout << "lora adapter tests passed\n";
   return 0;

@@ -419,6 +419,14 @@ void QwenDFlashGpuExecutor::PrewarmBlockGemms() {
   HIP_CHECK(hipStreamSynchronize(stream_));
 }
 
+void QwenDFlashGpuExecutor::AddHeadDelta(const float* x, float* logits,
+                                         std::size_t rows,
+                                         hipStream_t stream) const {
+  if (rows == 0 || !HeadDeltaActive())
+    return;
+  head_delta_(x, logits, static_cast<std::uint32_t>(rows), stream);
+}
+
 void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
                                          const float* input, float* output,
                                          std::size_t batch_size,
@@ -824,23 +832,6 @@ void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
   HIP_CHECK(hipStreamSynchronize(stream_));
   injected_context_len_ = valid_context;
   history_floor_ = 0;
-}
-
-void QwenDFlashGpuExecutor::SetHeadDelta(HeadDelta delta) {
-  // The delta reads the head's input rows, which a rotated head overwrites.
-  if (delta && model_->GetWeights().output_rotation != nullptr)
-    throw std::invalid_argument(
-        "DFlash2: a rotated (EXL3) target head cannot take a head delta");
-  head_delta_ = std::move(delta);
-}
-
-void QwenDFlashGpuExecutor::ApplyHeadDelta(const float* x, float* logits,
-                                           std::uint32_t rows) {
-  if (!head_delta_ || rows == 0)
-    return;
-  std::string error;
-  if (!head_delta_(x, logits, rows, &error))
-    throw std::runtime_error("DFlash2 draft head delta failed: " + error);
 }
 
 void QwenDFlashGpuExecutor::Reset() noexcept {
@@ -1276,14 +1267,22 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
 
   // A rotated target head reads x' = H·D·x; the selector above read the
   // unrotated rows, which are not needed again.
+  // The head delta reads plain rows: the residual stream is free after the
+  // norm, so it keeps them while the head's rows are rotated in place.
+  const float* head_rows = d_block_normed_ + hidden_size;
+  if (weights.output_rotation != nullptr && HeadDeltaActive()) {
+    HIP_CHECK(hipMemcpyAsync(d_block_hidden_ + hidden_size, head_rows,
+                             draft_count * hidden_size * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_));
+    head_rows = d_block_hidden_ + hidden_size;
+  }
   if (weights.output_rotation != nullptr) {
     LaunchRotateRowsFp32(d_block_normed_ + hidden_size, weights.output_rotation,
                          draft_count, hidden_size, stream_);
   }
   RunBlockGemm(weights.output, d_block_normed_ + hidden_size, d_logits_,
                draft_count, vocab_size, hidden_size);
-  ApplyHeadDelta(d_block_normed_ + hidden_size, d_logits_,
-                 static_cast<std::uint32_t>(draft_count));
+  AddHeadDelta(head_rows, d_logits_, draft_count, stream_);
   TraceTensor(trace, "logits", d_logits_, draft_count * vocab_size, stream_);
 
   if (temperature > 0.0F) {

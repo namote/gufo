@@ -822,6 +822,13 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
     dsp::Gemv8(s, I.head, static_cast<int>(R), kE, I.h16, I.base, nrows, I.qa,
                I.qs);
   }
+  if (head_delta_)
+    for (int g = 0; g < S; ++g)
+      if (req[g].n > 0)
+        head_delta_(s, static_cast<std::size_t>(g),
+                    I.h + static_cast<std::size_t>(g) * B * kE,
+                    I.base + static_cast<std::size_t>(g) * B * R, B,
+                    static_cast<int>(R), I.head_ids);
   Check(hipMemsetAsync(I.state, 0, static_cast<std::size_t>(S) * 256 * 4, s),
         "rnn state");
   std::array<bool, kMaxSessions> live{};

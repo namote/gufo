@@ -315,21 +315,34 @@ bool ResolvePromptKvCacheType(const core::GgufReader& reader,
   return false;
 }
 
-// --hc-mode and --lora apply only to Flash-Next. False: refused, reason
-// printed.
+// --hc-mode applies only to Flash-Next; --lora to Flash-Next and the GPU
+// Qwen3.5/3.8 dense executor (its DFlash and MTP drafts share the head
+// delta). False: refused, reason printed.
 bool CheckPromptHcMode(const core::GgufReader& reader,
                        const PromptOptions& opt) {
-  if ((!opt.hc_mode && opt.lora.empty()) ||
-      reader.GetMetadataString("general.architecture").value_or("") ==
-          "qwen4exp")
+  const auto architecture =
+      reader.GetMetadataString("general.architecture").value_or("");
+  if (opt.hc_mode && architecture != "qwen4exp") {
+    std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
+    return false;
+  }
+  if (opt.lora.empty() || architecture == "qwen4exp")
     return true;
-  std::cerr << "Error: " << (opt.hc_mode ? "--hc-mode" : "--lora")
-            << " applies only to Qwen3.8-Flash-Next\n";
-  return false;
+  if (architecture != "qwen35" || opt.force_cpu) {
+    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next and the "
+                 "GPU Qwen3.8 dense models\n";
+    return false;
+  }
+  return true;
 }
 
-// The CPU generator keeps FP32 KV (QwenKvCache), so it takes no type.
+// The CPU generator keeps FP32 KV (QwenKvCache), so it takes no type, and
+// has no LoRA hooks.
 bool RequireCpuKvCacheType(const PromptOptions& opt) {
+  if (!opt.lora.empty()) {
+    std::cerr << "Error: the CPU Qwen generator does not take --lora\n";
+    return false;
+  }
   if (!opt.kv_cache_type)
     return true;
   std::cerr << "Error: the CPU Qwen generator does not take --kv-cache-type "
@@ -486,11 +499,13 @@ std::unique_ptr<speculative::SpeculativeVerifier> CreateQwenVerifier(
         .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
         .policy = speculative::ParseDFlashDraftPolicy(opt.draft_policy),
     };
-    draft_backend = hip::QwenDFlashGpuDraftBackend::CreateFromGguf(
+    auto dflash = hip::QwenDFlashGpuDraftBackend::CreateFromGguf(
         dflash_path, executor.GetSharedModel(), cfg, &err);
-    if (draft_backend == nullptr) {
+    if (dflash == nullptr) {
       throw std::runtime_error("Failed to initialize DFlash backend: " + err);
     }
+    dflash->ShareTargetHeadLora(executor);
+    draft_backend = std::move(dflash);
   } else if (opt.speculative_backend == "mtp") {
     std::string mtp_path = opt.mtp_model_path;
     if (mtp_path.empty()) {
@@ -501,11 +516,13 @@ std::unique_ptr<speculative::SpeculativeVerifier> CreateQwenVerifier(
         .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
         .vision_input = &executor.VisionInput(),
     };
-    draft_backend = hip::QwenMtpGpuDraftBackend::CreateFromGguf(
+    auto mtp = hip::QwenMtpGpuDraftBackend::CreateFromGguf(
         mtp_path, executor.GetSharedModel(), cfg, &err);
-    if (draft_backend == nullptr) {
+    if (mtp == nullptr) {
       throw std::runtime_error("Failed to initialize MTP backend: " + err);
     }
+    mtp->ShareTargetHeadLora(executor);
+    draft_backend = std::move(mtp);
   } else {
     throw std::invalid_argument("Unknown speculative backend: " +
                                 opt.speculative_backend);
@@ -811,7 +828,8 @@ int RunPrompt(std::span<const char* const> args) {
   if (!opt.force_cpu && hipGetDeviceCount(&dev_count) == hipSuccess &&
       dev_count > 0) {
     auto gpu_exec = gufo::hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, kDefaultContext, QwenExecutionPolicyFor(kv_cache_type));
+        reader, &err, kDefaultContext, QwenExecutionPolicyFor(kv_cache_type),
+        opt.lora);
     if (gpu_exec) {
       PrintModelLoadTime(model_load_start);
       auto prompt_tokens = encode_prompt(gpu_exec->GetTokenizer());
@@ -1004,7 +1022,8 @@ int RunChat(std::span<const char* const> args) {
   if (tokenizer == nullptr && !opt.force_cpu &&
       hipGetDeviceCount(&device_count) == hipSuccess && device_count > 0) {
     gpu_executor = hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, kDefaultContext, QwenExecutionPolicyFor(kv_cache_type));
+        reader, &err, kDefaultContext, QwenExecutionPolicyFor(kv_cache_type),
+        opt.lora);
     if (!gpu_executor) {
       std::cerr << "Error creating Qwen GPU executor: " << err << '\n';
       PrintModelLoadTime(model_load_start, false);

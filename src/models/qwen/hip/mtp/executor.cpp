@@ -262,6 +262,8 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
   LaunchGEMV(weights.output.data, weights.output.type, d_feedback_hidden_,
              d_logits_, config.vocab_size, hidden, stream_,
              models::qwen::QwenGemmMode::kHipMtp);
+  if (head_delta_ && (!head_active_ || head_active_()))
+    head_delta_(d_feedback_hidden_, d_logits_, 1, stream_);
   LaunchGPUArgmax(d_logits_, d_out_token_, config.GenerationVocabSize(),
                   stream_);
   tokenization::TokenId result = 0;

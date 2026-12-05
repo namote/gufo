@@ -116,6 +116,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // (Exl3Projection), whose rows the fused kernel does not reproduce.
     const bool indexed =
         sparse && s.index_k != nullptr && !shared_indexer &&
+        LoraAllows(route::LoraFusedRoute::kIndexerDecode, l) &&
         format_.fused_decode_kernels && !projections_ready &&
         !MatrixRows(n_tokens) &&
         stream_ != side_stream_ &&  // one counter block, main stream only
@@ -288,10 +289,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const auto epilogue = route::AttentionQkvEpilogueKernel(
         l.attn_qkv.rows, l.attn_qkv.cols, c.num_heads, c.num_kv_heads,
         c.head_dim, c.rotary_dim);
-    const bool fused_projection = !projections_ready && WidePrefill(n_tokens) &&
-                                  n_tokens <= scratch_rows_ &&
-                                  DenseF16Route(l.attn_qkv, n_tokens) &&
-                                  epilogue != route::QkvEpilogue::kNone;
+    const bool fused_projection =
+        !projections_ready && WidePrefill(n_tokens) &&
+        n_tokens <= scratch_rows_ && DenseF16Route(l.attn_qkv, n_tokens) &&
+        epilogue != route::QkvEpilogue::kNone &&
+        LoraAllows(route::LoraFusedRoute::kQkvEpilogue, l);
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       const auto qkv_gemm = epilogue == route::QkvEpilogue::kHeads16

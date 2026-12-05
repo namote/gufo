@@ -37,7 +37,11 @@ namespace {
 constexpr unsigned kShrinkThreads = 256;
 constexpr unsigned kShrinkChunk = 8;  // ranks reduced per pass over x
 constexpr unsigned kExpandThreads = 256;
-constexpr unsigned kExpandRows = 8;
+// Rows per expand block: a block whose rows share one session (a decode
+// row, a prompt chunk, a score pack segment) reads each B row once for all
+// of them.
+constexpr unsigned kExpandRows = 32;
+constexpr unsigned kExpandRankChunk = 8;  // B halves held in registers
 
 __device__ __forceinline__ const LoraWord* RowWords(const LoraSpans& spans,
                                                     std::uint32_t row) {
@@ -47,11 +51,23 @@ __device__ __forceinline__ const LoraWord* RowWords(const LoraSpans& spans,
   return nullptr;
 }
 
+/// The pair row `row` reads in `slot` (LoraRows), or -1 to skip the row.
+__device__ __forceinline__ int RowPair(const LoraSlot& slot,
+                                       const LoraRows& rows,
+                                       std::uint32_t row) {
+  if (rows.ids == nullptr)
+    return 0;
+  const std::int32_t e = rows.ids[row];
+  const std::int32_t experts =
+      slot.experts == 0 ? 1 : static_cast<std::int32_t>(slot.experts);
+  return e >= 0 && e < experts ? e : -1;
+}
+
 // One block per (row, stacked adapter j).
 __global__ void __launch_bounds__(kShrinkThreads)
     LoraShrinkKernel(const float* __restrict__ x, std::uint32_t ldx,
                      const LoraSlot* __restrict__ slots, LoraSpans spans,
-                     float* __restrict__ t) {
+                     float* __restrict__ t, LoraRows rows) {
   const std::uint32_t row = blockIdx.x;
   const unsigned j = blockIdx.y;
   const LoraWord* words = RowWords(spans, row);
@@ -61,8 +77,13 @@ __global__ void __launch_bounds__(kShrinkThreads)
   if (word.slot < 0)
     return;
   const LoraSlot slot = slots[word.slot];
+  const int pair = RowPair(slot, rows, row);
+  if (pair < 0)
+    return;
+  const __half* a = slot.a + std::size_t(pair) * slot.rank * slot.in;
   const float scale = word.scale * slot.scale;
-  const float* xr = x + std::size_t{row} * ldx;
+  const std::uint32_t x_row = rows.x_div > 1 ? row / rows.x_div : row;
+  const float* xr = x + std::size_t{x_row} * ldx;
   float* tr = t + std::size_t{row} * kTRowFloats + std::size_t{j} * kMaxRank;
   constexpr unsigned kWarps = kShrinkThreads / 32;
   __shared__ float partial[kWarps][kShrinkChunk];
@@ -76,8 +97,7 @@ __global__ void __launch_bounds__(kShrinkThreads)
 #pragma unroll
       for (unsigned k = 0; k < kShrinkChunk; ++k)
         if (k < count)
-          sums[k] +=
-              __half2float(slot.a[std::size_t{r0 + k} * slot.in + i]) * xi;
+          sums[k] += __half2float(a[std::size_t{r0 + k} * slot.in + i]) * xi;
     }
 #pragma unroll
     for (unsigned k = 0; k < kShrinkChunk; ++k) {
@@ -98,19 +118,31 @@ __global__ void __launch_bounds__(kShrinkThreads)
   }
 }
 
-// One thread per column, kExpandRows rows per block (grid.y).
+// One thread per column, kExpandRows rows per block (grid.y). A block whose
+// rows all read one words pointer (and no expert ids) loads each rank chunk
+// of its column's B row once, into registers, for every row of the block.
+// Other blocks (several sessions, or routed experts with a pair per row)
+// sum row by row.
 __global__ void __launch_bounds__(kExpandThreads)
     LoraExpandKernel(float* __restrict__ y, std::uint32_t ldy,
                      std::uint32_t cols, const std::int32_t* __restrict__ map,
                      std::uint32_t col_base, const LoraSlot* __restrict__ slots,
                      LoraSpans spans, const float* __restrict__ t,
-                     std::uint32_t rows) {
+                     std::uint32_t rows, LoraRows row_map) {
   __shared__ const LoraWord* row_words[kExpandRows];
+  __shared__ bool uniform;
   const std::uint32_t row0 = blockIdx.y * kExpandRows;
+  const unsigned n_rows = rows - row0 < kExpandRows ? rows - row0 : kExpandRows;
   if (threadIdx.x < kExpandRows)
-    row_words[threadIdx.x] = row0 + threadIdx.x < rows
-                                 ? RowWords(spans, row0 + threadIdx.x)
-                                 : nullptr;
+    row_words[threadIdx.x] =
+        threadIdx.x < n_rows ? RowWords(spans, row0 + threadIdx.x) : nullptr;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    bool same = row_map.ids == nullptr;
+    for (unsigned r = 1; same && r < n_rows; ++r)
+      same = row_words[r] == row_words[0];
+    uniform = same;
+  }
   __syncthreads();
   const std::uint32_t c = blockIdx.x * kExpandThreads + threadIdx.x;
   if (c >= cols)
@@ -119,7 +151,54 @@ __global__ void __launch_bounds__(kExpandThreads)
       map != nullptr ? map[c] : static_cast<std::int32_t>(col_base + c);
   if (brow < 0)
     return;
-  for (unsigned r = 0; r < kExpandRows; ++r) {
+  if (uniform) {
+    const LoraWord* words = row_words[0];
+    if (words == nullptr)
+      return;
+    float acc[kExpandRows] = {};
+    bool any = false;
+    for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
+      const LoraWord word = words[j];
+      if (word.slot < 0)
+        continue;
+      const LoraSlot& slot = slots[word.slot];
+      if (static_cast<std::uint32_t>(brow) >= slot.out)
+        continue;
+      any = true;
+      const __half* b = slot.b + std::size_t(brow) * slot.rank;
+      const float* tj =
+          t + std::size_t{row0} * kTRowFloats + std::size_t{j} * kMaxRank;
+      for (std::uint32_t k0 = 0; k0 < slot.rank; k0 += kExpandRankChunk) {
+        const unsigned count = slot.rank - k0 < kExpandRankChunk
+                                   ? slot.rank - k0
+                                   : kExpandRankChunk;
+        float bk[kExpandRankChunk];
+#pragma unroll
+        for (unsigned k = 0; k < kExpandRankChunk; ++k)
+          bk[k] = k < count ? __half2float(b[k0 + k]) : 0.0f;
+#pragma unroll
+        for (unsigned r = 0; r < kExpandRows; ++r) {
+          if (r < n_rows) {
+            const float* tr = tj + std::size_t{r} * kTRowFloats + k0;
+            float sum = 0;
+#pragma unroll
+            for (unsigned k = 0; k < kExpandRankChunk; ++k)
+              if (k < count)
+                sum += bk[k] * tr[k];
+            acc[r] += sum;
+          }
+        }
+      }
+    }
+    if (!any)
+      return;
+#pragma unroll
+    for (unsigned r = 0; r < kExpandRows; ++r)
+      if (r < n_rows)
+        y[std::size_t{row0 + r} * ldy + c] += acc[r];
+    return;
+  }
+  for (unsigned r = 0; r < n_rows; ++r) {
     const LoraWord* words = row_words[r];
     if (words == nullptr)
       continue;
@@ -134,7 +213,11 @@ __global__ void __launch_bounds__(kExpandThreads)
       const LoraSlot& slot = slots[word.slot];
       if (static_cast<std::uint32_t>(brow) >= slot.out)
         continue;
-      const __half* b = slot.b + std::size_t(brow) * slot.rank;
+      const int pair = RowPair(slot, row_map, row);
+      if (pair < 0)
+        continue;
+      const __half* b = slot.b + std::size_t(pair) * slot.out * slot.rank +
+                        std::size_t(brow) * slot.rank;
       const float* tj = tr + std::size_t{j} * kMaxRank;
       for (std::uint32_t k = 0; k < slot.rank; ++k)
         acc += __half2float(b[k]) * tj[k];
@@ -158,7 +241,8 @@ inline bool AnyLora(std::span<const LoraSpan> spans) {
 inline void LaunchLoraShrink(const float* x, std::uint32_t ldx,
                              const LoraSlot* slots,
                              std::span<const LoraSpan> spans, float* t,
-                             std::uint32_t rows, hipStream_t stream) {
+                             std::uint32_t rows, hipStream_t stream,
+                             LoraRows row_map = {}) {
   if (spans.size() > kMaxSpans)
     throw std::invalid_argument("LoRA launch exceeds eight sessions");
   if (rows == 0 || !AnyLora(spans))
@@ -168,7 +252,8 @@ inline void LaunchLoraShrink(const float* x, std::uint32_t ldx,
   for (std::size_t i = 0; i < spans.size(); ++i)
     s.spans[i] = spans[i];
   hipLaunchKernelGGL(LoraShrinkKernel, dim3(rows, kMaxSessionLoras),
-                     dim3(kShrinkThreads), 0, stream, x, ldx, slots, s, t);
+                     dim3(kShrinkThreads), 0, stream, x, ldx, slots, s, t,
+                     row_map);
 }
 
 /// y[row][c] += the stacked deltas for c in [0, cols) (see the header).
@@ -176,7 +261,8 @@ inline void LaunchLoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
                              const std::int32_t* map, std::uint32_t col_base,
                              const LoraSlot* slots,
                              std::span<const LoraSpan> spans, const float* t,
-                             std::uint32_t rows, hipStream_t stream) {
+                             std::uint32_t rows, hipStream_t stream,
+                             LoraRows row_map = {}) {
   if (spans.size() > kMaxSpans)
     throw std::invalid_argument("LoRA launch exceeds eight sessions");
   if (rows == 0 || cols == 0 || !AnyLora(spans))
@@ -189,7 +275,7 @@ inline void LaunchLoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
                      dim3((cols + kExpandThreads - 1) / kExpandThreads,
                           (rows + kExpandRows - 1) / kExpandRows),
                      dim3(kExpandThreads), 0, stream, y, ldy, cols, map,
-                     col_base, slots, s, t, rows);
+                     col_base, slots, s, t, rows, row_map);
 }
 
 }  // namespace

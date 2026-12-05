@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/text_sampling_defaults.hpp"
 #include "src/models/qwen/abliteration.hpp"
@@ -34,6 +35,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_pool.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
+#include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/kvarn.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
@@ -104,7 +106,8 @@ public:
                    abliteration = {},
                float* abliteration_directions = nullptr,
                sampling::TextModelPreset sampling_preset =
-                   sampling::TextModelPreset::kUnspecified);
+                   sampling::TextModelPreset::kUnspecified,
+               std::unique_ptr<const QwenLoraDevice> lora = nullptr);
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -115,12 +118,30 @@ public:
   /// `abliteration_profile`: the one profile file of
   /// `--abliteration-profiles` (no `trigger`), bound to this artifact's
   /// identity and the `writer-before-residual` placement. Empty loads none and
-  /// allocates nothing.
+  /// allocates nothing. `lora`: LoRA adapters (`--lora name=path[:scale]`),
+  /// resolved on models::qwen::AdaptationSchemaFor and uploaded once;
+  /// sessions select them (QwenGpuExecutor::ConfigureLora). None allocates
+  /// nothing.
   [[nodiscard]] static std::shared_ptr<const QwenGpuModel> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-      const std::string& abliteration_profile = {});
+      const std::string& abliteration_profile = {},
+      std::span<const adapt::LoraSpec> lora = {});
+
+  /// The loaded LoRA adapters; null without any.
+  [[nodiscard]] std::shared_ptr<const adapt::LoraRegistry> Loras()
+      const noexcept {
+    return lora_ ? lora_->registry() : nullptr;
+  }
+  /// Their device residency; null without any.
+  [[nodiscard]] const QwenLoraDevice* LoraDevice() const noexcept {
+    return lora_.get();
+  }
+  /// Every loaded adapter stacked in load order at its `--lora` scale (the
+  /// CLI's prompt and bench); null without any. Throws
+  /// std::invalid_argument for more than adapt::kMaxSessionLoras.
+  [[nodiscard]] std::shared_ptr<const adapt::SessionLoras> AllLoras() const;
 
   /// The loaded runtime projection profile, or null.
   [[nodiscard]] const models::qwen::AbliterationProfile* Abliteration()
@@ -171,6 +192,7 @@ private:
   std::size_t exl3_bytes_{0};
   std::shared_ptr<const models::qwen::AbliterationProfile> abliteration_;
   float* abliteration_directions_{nullptr};
+  std::unique_ptr<const QwenLoraDevice> lora_;
   sampling::TextModelPreset sampling_preset_{
       sampling::TextModelPreset::kUnspecified};
 };
@@ -716,10 +738,13 @@ public:
       std::string* error_msg = nullptr, std::uint32_t max_context = 4096,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
 
+  /// `lora` (`--lora`): adapters loaded with the model, every one stacked
+  /// on the created session (QwenGpuModel::AllLoras).
   [[nodiscard]] static std::unique_ptr<QwenGpuExecutor> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr, std::uint32_t max_context = 4096,
-      QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+      QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
+      std::span<const adapt::LoraSpec> lora = {});
 
   /// Generates tokens auto-regressively on GPU with streaming callback.
   std::vector<tokenization::TokenId> Generate(
@@ -795,6 +820,35 @@ public:
                ? abliteration_device_
                : nullptr;
   }
+  /// Selects this session's stacked LoRA adapters (the model's
+  /// Loras()->Select; null or empty OFF). Throws std::invalid_argument
+  /// without loaded adapters. A change resets the session unless
+  /// `state_reset` (as ConfigureAbliteration); the selection's words are
+  /// written in place to this session's device copy, which the decode graph
+  /// reads at run time, and only a change of the adapted matrices drops the
+  /// captured graph.
+  void ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras,
+                     bool state_reset = false);
+  /// The session's stacked adapters while ON, else null.
+  [[nodiscard]] const adapt::SessionLoras* ActiveLora() const noexcept {
+    return lora_.get();
+  }
+  /// The LoRA hooks of a pass of this session alone over `rows` rows
+  /// (inactive while OFF), on `stream` (default: the session's own).
+  [[nodiscard]] QwenLoraPass LoraPass(hipStream_t stream = nullptr) const;
+  /// Whether this session adapts the output head.
+  [[nodiscard]] bool AdaptsHead() const noexcept;
+  /// Whether this session's adapters take batched routes other sessions do
+  /// not (an adapted FFN runs unfused): batched passes never mix such a
+  /// session with others (ForwardTokenBatch, ForwardVerificationBatch).
+  [[nodiscard]] bool LoraChangesBatchRoutes() const noexcept {
+    return lora_batch_routes_;
+  }
+  /// The head delta of the DFlash drafter's proposal rows (plain normed rows
+  /// x, [rows][hidden]; logits [rows][vocab]) on `stream`, with a delta
+  /// scratch of its own. Launches nothing unless AdaptsHead().
+  void AddDraftHeadLora(const float* x, float* logits, std::uint32_t rows,
+                        hipStream_t stream) const;
   using ActivationObserver =
       std::function<void(std::uint32_t, std::span<const float>)>;
   /// Standalone collector only: after each layer of a prompt pass, the
@@ -1021,6 +1075,33 @@ private:
   /// AbliterationDeviceWords floats, allocated when first turned ON and kept
   /// until destruction (a captured graph points at it).
   float* abliteration_device_{nullptr};
+  /// LoRA (ConfigureLora): the selection, the matrices it adapts and its
+  /// device words; the delta scratch of the session's passes and of its
+  /// drafter's head, and the plain head rows. Allocated when first turned ON
+  /// and kept until destruction (a captured graph points at them).
+  std::shared_ptr<const adapt::SessionLoras> lora_;
+  std::vector<bool> lora_mask_;
+  std::uint64_t lora_mask_identity_{0};
+  bool lora_batch_routes_{false};
+  QwenLoraWord* lora_words_{nullptr};
+  float* lora_t_{nullptr};
+  float* lora_t_draft_{nullptr};
+  float* lora_plain_{nullptr};
+  /// This session's rows of a batched pass ending at `end_row`.
+  [[nodiscard]] QwenLoraRows LoraRows(std::uint32_t end_row) const noexcept {
+    return {end_row, lora_ ? lora_words_ : nullptr,
+            lora_ ? &lora_mask_ : nullptr};
+  }
+  /// A batched pass's LoRA hooks over `rows` (one per session) on `stream`;
+  /// inactive unless some session adapts a matrix.
+  [[nodiscard]] static QwenLoraPass BatchLoraPass(
+      std::span<QwenGpuExecutor* const> executors,
+      std::span<const std::uint32_t> end_rows, hipStream_t stream,
+      float** plain);
+  /// ForwardTokenBatch for `min_rows`..eight sessions: the LoRA route split
+  /// runs each group, even of one, through the batched routes.
+  [[nodiscard]] static std::vector<tokenization::TokenId> ForwardTokenBatchRows(
+      std::span<const QwenGpuBatchItem> items, std::size_t min_rows);
   ActivationObserver activation_observer_;
 };
 

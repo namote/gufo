@@ -446,6 +446,14 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     ResetPassState();  // nothing an earlier (cancelled) pass left applies
     if (!AnyActive(items))
       return true;
+    // Each session's LoRA hooks over its rows of the MTP block.
+    std::array<LoraPassSpan, kBatchSessions> lora_spans{};
+    for (std::size_t i = 0; i < items.size(); ++i)
+      lora_spans[i] = {
+          offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+          items[i].session};
+    const LoraPassScope lora_scope(*this,
+                                   std::span(lora_spans.data(), items.size()));
     if (!Check(hipMemcpyAsync(base.tokens, tokens_host_,
                               rows * sizeof(std::int32_t),
                               hipMemcpyHostToDevice, stream_),
@@ -534,6 +542,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       }
       ++session.mutation_epoch_;
       session.mtp_.residual_valid = false;
+      const LoraSessionScope lora_session(*this, session);
       Session::AttentionState attention;
       attention.rope = session.vision_input_.rope();
       attention.k_cache = session.mtp_.k_cache;
@@ -584,6 +593,13 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     }
     const auto tail_rows =
         compact_tail ? static_cast<std::uint32_t>(items.size()) : rows;
+    // The compacted tail holds one row per session.
+    std::optional<LoraPassScope> lora_tail;
+    if (compact_tail) {
+      for (std::size_t i = 0; i < items.size(); ++i)
+        lora_spans[i].first = static_cast<std::uint32_t>(i + 1);
+      lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()));
+    }
     UseScratch(tail);
     if (!DenseBatch(l.attn_out, tail.ctx, tail.block_out, tail_rows, error))
       return false;
@@ -913,6 +929,13 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
 
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
+  const LoraNest nest(*this);
+  return DenseBatchImpl(w, x, out, rows, error) &&
+         LoraAfter(nest, w, x, out, rows, error);
+}
+
+bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
+                              std::uint32_t rows, std::string* error) const {
   // A native Q6_K head: every width reads it (eight rows per launch), so a
   // row's logits do not depend on the batch occupancy.
   if (&w == &model_->output() && !model_->output_q6k().empty())
@@ -975,9 +998,9 @@ bool Executor::AttentionProjectionsBatch(const DeviceLayer& l, const float* x,
 
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
                                const float* x, float* out, std::uint32_t rows,
-                               std::string* error) const {
+                               std::string* error, bool fused) const {
   const Scratch base = s_;
-  const bool q8 = up.type == core::GgmlType::kQ8_0 &&
+  const bool q8 = fused && up.type == core::GgmlType::kQ8_0 &&
                   gate.type == core::GgmlType::kQ8_0 && up.rows == gate.rows &&
                   up.cols == gate.cols;
   if (q8 && !QuantizeBatch(x, rows, up.cols, error))
@@ -993,9 +1016,10 @@ bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
         return Fail(error, "batched gated Q8 projection failed");
     } else {
       UseScratch(RowScratch(base, r));
+      const LoraRowScope lora_rows(*this, r);
       const bool ok =
           GatedDense(up, gate, x + std::size_t{r} * up.cols,
-                     out + std::size_t{r} * up.rows, n, nullptr, error);
+                     out + std::size_t{r} * up.rows, n, nullptr, error, fused);
       UseScratch(base);
       if (!ok)
         return false;
@@ -1025,12 +1049,13 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
-  if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
-                       error) ||
+  if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows, error,
+                       LoraAllows(route::LoraFusedRoute::kSharedGatedQ8, l)) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
     return false;
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
-      l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
+      l.ffn_up_exps.type == core::GgmlType::kQ4_K &&
+      LoraAllows(route::LoraFusedRoute::kRoutedFused, l)) {
     // Share expert weights across request boundaries while retaining the
     // scalar Q8 activation quantization and dot-product reduction.
     if (qfn_mmq_moe_gated_vec(static_cast<int>(l.ffn_gate_exps.type),
@@ -1050,6 +1075,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   }
   for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
     UseScratch(RowScratch(base, r));
+    const LoraRowScope lora_rows(*this, r);
     const bool ok = MoeExperts(l, x + std::size_t{r} * c.hidden_size,
                                out + std::size_t{r} * c.hidden_size,
                                std::min(kDecodeRows, rows - r), error);
@@ -1215,6 +1241,14 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   }
   if (!AnyActive(items))
     return true;
+  // Each session's LoRA hooks over its rows of the batch.
+  std::array<LoraPassSpan, kBatchSessions> lora_spans{};
+  for (std::size_t i = 0; i < items.size(); ++i)
+    lora_spans[i] = {
+        offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+        items[i].session};
+  const LoraPassScope lora_scope(*this,
+                                 std::span(lora_spans.data(), items.size()));
   for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled()) {
@@ -1553,6 +1587,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                   c.AttentionQDim();
         }
         UseScratch(view);
+        // Attention's own projections (the indexer) cover this session's
+        // rows only.
+        const LoraSessionScope lora_session(*this, session);
         if (!session.CheckCancellation(nullptr)) {
           auto* output = l.linear ? s_.gdn_out : s_.ctx;
           const auto width = l.linear ? c.SsmValueDim() : c.AttentionQDim();

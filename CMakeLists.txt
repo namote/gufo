@@ -300,6 +300,10 @@ add_library(gufo_core STATIC
   src/core/adapt/lora_adapter.cpp
   src/core/adapt/lora_reference.cpp
   src/core/adapt/lora_registry.cpp
+  src/core/adapt/output_basis.cpp
+  src/core/adapt/abliteration.cpp
+  src/core/adapt/abliteration_table.cpp
+  src/core/adapt/dynamic_abliteration.cpp
   src/core/adapt/schema.cpp
   src/core/adapt/session_adaptation.cpp
   src/core/image.cpp

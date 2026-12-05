@@ -43,6 +43,17 @@ struct LoraSpans {
   std::uint32_t count;
 };
 
+/// How a launch's rows read x and pick an expert's pair. Row r reads x row
+/// r / x_div (x_div 0 counts as 1); with `ids`, an expert slot (experts > 0)
+/// uses pair ids[r], and a row whose id is outside [0, experts) is skipped.
+/// Without `ids` every slot uses pair 0 (dense matrices). Routed experts:
+/// the gate/up projections read token row r / used (x_div = used), the down
+/// projection its own assignment row (x_div = 1).
+struct LoraRows {
+  const std::int32_t* ids;
+  std::uint32_t x_div;
+};
+
 /// Per row: kMaxSessionLoras x kMaxRank FP32 values.
 inline constexpr std::size_t kTRowFloats =
     std::size_t{kMaxSessionLoras} * kMaxRank;

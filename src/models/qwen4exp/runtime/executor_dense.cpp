@@ -102,8 +102,8 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
   return true;
 }
 
-bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
-                     std::string* error_msg) const {
+bool Executor::DenseImpl(const DeviceTensor& w, const Q8Input& q, float* out,
+                         std::string* error_msg) const {
   if (&w == &model_->output() && !model_->output_q6k().empty())
     return Dense(w, q.x, out, q.n, error_msg);
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
@@ -124,8 +124,8 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
 
 bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
                           const float* x, float* out, std::uint32_t n_tokens,
-                          const DeviceTensor* down,
-                          std::string* error_msg) const {
+                          const DeviceTensor* down, std::string* error_msg,
+                          bool fused) const {
   if (prefill_phase && gate.exl3 != nullptr && up.exl3 != nullptr &&
       gate.cols == up.cols) {
     if (!Exl3DensePrefill({&gate, &up}, {out, s_.shexp_gate}, x, n_tokens,
@@ -136,7 +136,7 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
   }
   // Decode and verification use the same fused projections and activation.
   // A different SwiGLU rounding can change later activation quantization.
-  if (!MatrixRows(n_tokens) && up.type == GgmlType::kQ8_0 &&
+  if (fused && !MatrixRows(n_tokens) && up.type == GgmlType::kQ8_0 &&
       gate.type == GgmlType::kQ8_0 && up.rows == gate.rows &&
       up.cols == gate.cols) {
     Q8Input xq;
@@ -202,6 +202,7 @@ void Executor::PrepareHalfInput(const float* x, std::uint32_t rows,
 bool Executor::HalfOnlyMixer(const DeviceLayer& l,
                              std::uint32_t n_tokens) const {
   return WidePrefill(n_tokens) && l.linear &&
+         LoraAllows(route::LoraFusedRoute::kSsmHalfMixer, l) &&
          DenseF16Route(l.ssm_in, n_tokens) &&
          l.ssm_alpha_beta.type == GgmlType::kF16 &&
          l.ssm_alpha_beta.cols == l.ssm_in.cols;
@@ -242,7 +243,7 @@ std::pair<std::uint16_t*, std::size_t> Executor::Exl3DenseRotationSlab()
   return {rotated, capacity};
 }
 
-bool Executor::Exl3DensePrefill(
+bool Executor::Exl3DensePrefillImpl(
     std::initializer_list<const DeviceTensor*> weights,
     std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
     std::string* error, const Exl3DenseWorkspace* workspace,
@@ -455,10 +456,11 @@ const std::uint16_t* Executor::TakeExl3Rotated(
   return exl3_.rotated_input;
 }
 
-bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
-                         std::initializer_list<float*> outputs, const float* x,
-                         std::uint32_t rows, std::string* error,
-                         std::size_t shape_basis_n) const {
+bool Executor::Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
+                             std::initializer_list<float*> outputs,
+                             const float* x, std::uint32_t rows,
+                             std::string* error,
+                             std::size_t shape_basis_n) const {
   if (prefill_phase)
     return Exl3DensePrefill(weights, outputs, x, rows, error);
   try {
@@ -566,8 +568,8 @@ bool Executor::PlainDensePrefill(const DeviceTensor& w, const float* x,
   return true;
 }
 
-bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
-                     std::uint32_t n_tokens, std::string* error_msg) const {
+bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
+                         std::uint32_t n_tokens, std::string* error_msg) const {
   if (&w == &model_->output() && !model_->output_q6k().empty())
     return HeadQ6K(x, out, n_tokens, error_msg);
   if (prefill_phase && w.exl3 != nullptr)
@@ -694,10 +696,10 @@ bool Executor::SharedSlices(const DeviceTensor& a,
          view(b);
 }
 
-bool Executor::DenseSharedSlices(const DeviceTensor& a, float* out_a,
-                                 const DeviceTensor& b, float* out_b,
-                                 const float* x, std::uint32_t n_tokens,
-                                 std::string* error_msg) const {
+bool Executor::DenseSharedSlicesImpl(const DeviceTensor& a, float* out_a,
+                                     const DeviceTensor& b, float* out_b,
+                                     const float* x, std::uint32_t n_tokens,
+                                     std::string* error_msg) const {
   try {
     if (!SharedSlices(a, b))
       throw std::logic_error("shared EXL3 slices require two decode views");
@@ -722,6 +724,77 @@ bool Executor::DenseSharedSlices(const DeviceTensor& a, float* out_a,
     AssignError(error_msg, error.what());
     return false;
   }
+}
+
+// The hooked projections: the outermost call adds the LoRA deltas of the
+// adapted matrices it computed (LoraAfter); nested calls (an Impl reaching
+// another hooked projection) leave them to it.
+
+bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+                     std::string* error_msg) const {
+  const LoraNest nest(*this);
+  return DenseImpl(w, q, out, error_msg) &&
+         LoraAfter(nest, w, q.x, out, q.n, error_msg);
+}
+
+bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+                     std::uint32_t n_tokens, std::string* error_msg) const {
+  const LoraNest nest(*this);
+  return DenseImpl(w, x, out, n_tokens, error_msg) &&
+         LoraAfter(nest, w, x, out, n_tokens, error_msg);
+}
+
+bool Executor::DenseSharedSlices(const DeviceTensor& a, float* out_a,
+                                 const DeviceTensor& b, float* out_b,
+                                 const float* x, std::uint32_t n_tokens,
+                                 std::string* error_msg) const {
+  const LoraNest nest(*this);
+  return DenseSharedSlicesImpl(a, out_a, b, out_b, x, n_tokens, error_msg) &&
+         LoraAfter(nest, a, x, out_a, n_tokens, error_msg) &&
+         LoraAfter(nest, b, x, out_b, n_tokens, error_msg);
+}
+
+bool Executor::Exl3DensePrefill(
+    std::initializer_list<const DeviceTensor*> weights,
+    std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
+    std::string* error, const Exl3DenseWorkspace* workspace,
+    hipStream_t launch_stream) const {
+  const LoraNest nest(*this);
+  if (!Exl3DensePrefillImpl(weights, outputs, x, rows, error, workspace,
+                            launch_stream))
+    return false;
+  auto output = outputs.begin();
+  for (const auto* weight : weights) {
+    float* y = output == outputs.end() ? nullptr : *output++;
+    if (y == nullptr || !LoraAdapts(*weight))
+      continue;
+    // The hooks run on stream_ (route::LoraFusedRoute::kSharedSideStream
+    // keeps adapted matrices off the explicit stream).
+    if (launch_stream != nullptr && launch_stream != stream_) {
+      AssignError(error, "LoRA hook on an explicit projection stream");
+      return false;
+    }
+    if (!LoraAfter(nest, *weight, x, y, rows, error))
+      return false;
+  }
+  return true;
+}
+
+bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
+                         std::initializer_list<float*> outputs, const float* x,
+                         std::uint32_t rows, std::string* error,
+                         std::size_t shape_basis_n) const {
+  const LoraNest nest(*this);
+  if (!Exl3GroupImpl(weights, outputs, x, rows, error, shape_basis_n))
+    return false;
+  auto output = outputs.begin();
+  for (const auto* weight : weights) {
+    if (output == outputs.end())
+      break;
+    if (!LoraAfter(nest, *weight, x, *output++, rows, error))
+      return false;
+  }
+  return true;
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

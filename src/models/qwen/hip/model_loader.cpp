@@ -17,6 +17,7 @@
 #include "src/core/platform/prefault.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/exl3_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -423,7 +424,8 @@ QwenGpuModel::QwenGpuModel(
     std::shared_ptr<models::qwen::vision::Encoder> vision, void* rotation_signs,
     std::size_t exl3_bytes,
     std::shared_ptr<const models::qwen::AbliterationProfile> abliteration,
-    float* abliteration_directions, sampling::TextModelPreset sampling_preset)
+    float* abliteration_directions, sampling::TextModelPreset sampling_preset,
+    std::unique_ptr<const QwenLoraDevice> lora)
     : reader_(std::move(reader)),
       weights_(std::move(weights)),
       tokenizer_(std::move(tokenizer)),
@@ -433,7 +435,18 @@ QwenGpuModel::QwenGpuModel(
       exl3_bytes_(exl3_bytes),
       abliteration_(std::move(abliteration)),
       abliteration_directions_(abliteration_directions),
+      lora_(std::move(lora)),
       sampling_preset_(sampling_preset) {}
+
+std::shared_ptr<const adapt::SessionLoras> QwenGpuModel::AllLoras() const {
+  const auto registry = Loras();
+  if (!registry)
+    return nullptr;
+  std::vector<adapt::LoraChoice> all;
+  for (const auto& adapter : registry->adapters())
+    all.push_back({adapter.name, std::nullopt});
+  return std::make_shared<const adapt::SessionLoras>(registry->Select(all));
+}
 
 QwenGpuModel::~QwenGpuModel() {
   if (rotation_signs_ != nullptr) {
@@ -458,7 +471,8 @@ std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
 std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
     std::shared_ptr<models::qwen::vision::Encoder> vision,
-    const std::string& abliteration_profile) {
+    const std::string& abliteration_profile,
+    std::span<const adapt::LoraSpec> lora) {
   if (reader == nullptr) {
     if (error_msg != nullptr) {
       *error_msg = "GGUF reader must not be null";
@@ -565,6 +579,27 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     }
   }
 
+  // Before UploadRotationSigns: a rotated input group's A is folded with
+  // the host sign vectors.
+  std::unique_ptr<const QwenLoraDevice> lora_device;
+  if (!lora.empty()) {
+    std::string lora_error;
+    try {
+      auto registry = std::make_shared<const adapt::LoraRegistry>(
+          lora, models::qwen::AdaptationSchemaFor(weights_opt->config));
+      lora_device = QwenLoraDevice::Upload(std::move(registry), *weights_opt,
+                                           &lora_error);
+    } catch (const std::exception& e) {
+      lora_error = e.what();
+    }
+    if (!lora_device) {
+      ReleaseWeightRegions(weight_regions);
+      if (error_msg != nullptr)
+        *error_msg = lora_error.empty() ? "LoRA upload failed" : lora_error;
+      return nullptr;
+    }
+  }
+
   void* rotation_signs = nullptr;
   if (!UploadRotationSigns(*weights_opt, &rotation_signs, error_msg)) {
     ReleaseWeightRegions(weight_regions);
@@ -601,7 +636,7 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
       std::move(weight_regions), std::move(vision), rotation_signs, exl3_bytes,
       std::move(abliteration), abliteration_directions,
-      models::qwen::SamplingPresetOf(*artifact));
+      models::qwen::SamplingPresetOf(*artifact), std::move(lora_device));
 }
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
@@ -637,7 +672,8 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
-    std::uint32_t max_context, QwenExecutionPolicy policy) {
+    std::uint32_t max_context, QwenExecutionPolicy policy,
+    std::span<const adapt::LoraSpec> lora) {
   // Refuse before mapping weights; Create repeats the same check.
   if (const auto unsupported = QwenExecutionPolicyUnsupportedReason(policy);
       !unsupported.empty()) {
@@ -646,11 +682,22 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::CreateFromGguf(
     }
     return nullptr;
   }
-  auto model = QwenGpuModel::CreateFromGguf(std::move(reader), error_msg);
+  auto model =
+      QwenGpuModel::CreateFromGguf(std::move(reader), error_msg, {}, {}, lora);
   if (model == nullptr) {
     return nullptr;
   }
-  return Create(std::move(model), error_msg, max_context, policy);
+  auto executor = Create(model, error_msg, max_context, policy);
+  if (executor != nullptr && !lora.empty()) {
+    try {
+      executor->ConfigureLora(model->AllLoras());
+    } catch (const std::exception& e) {
+      if (error_msg != nullptr)
+        *error_msg = std::string("--lora: ") + e.what();
+      return nullptr;
+    }
+  }
+  return executor;
 }
 
 }  // namespace gufo::hip

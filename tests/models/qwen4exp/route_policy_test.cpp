@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
@@ -1009,8 +1010,67 @@ void CheckDenseF16Unmeasured() {
           "them or update the TEMPORARY(unmeasured) list");
 }
 
+// LoRA pass rules: a fused route survives exactly when the layer adapts
+// none of the projections it hides, and a hooked role is hidden only by
+// routes that have a materialising fallback.
+void CheckLoraRoutes() {
+  using R = gufo::adapt::MatrixRole;
+  using F = route::LoraFusedRoute;
+  constexpr F kAll[] = {
+      F::kQkvEpilogue,   F::kIndexerDecode,    F::kSsmConvGemm,
+      F::kSsmHalfMixer,  F::kAlphaBetaInGdn,   F::kSsmOutStaged,
+      F::kRouterFused,   F::kSharedGatedQ8,    F::kSharedDownStaged,
+      F::kSharedExl3Mlp, F::kSharedSideStream, F::kFfnHalfMix,
+      F::kRoutedFused,   F::kExl3Routed};
+  for (const auto fused : kAll) {
+    Require(route::LoraAllows(fused, 0), "an unadapted pass keeps a route");
+    Require(route::LoraHiddenRoles(fused) != 0, "a route hides some role");
+    Require(!route::LoraAllows(fused, route::LoraHiddenRoles(fused)),
+            "a pass adapting a hidden role leaves the route");
+    // The output head has its own delta and no route hides it.
+    Require(route::LoraAllows(fused, route::RoleBit(R::kOutputHead)),
+            "the head never blocks a route");
+    Require(
+        (route::LoraHiddenRoles(fused) & route::RoleBit(R::kOutputHead)) == 0,
+        "no route hides the head");
+  }
+  Require(!route::LoraAllows(F::kQkvEpilogue, route::RoleBit(R::kAttnV)),
+          "an adapted v leaves the QKV epilogue");
+  Require(route::LoraAllows(F::kQkvEpilogue, route::RoleBit(R::kAttnOut)),
+          "an adapted o keeps the QKV epilogue");
+  Require(!route::LoraAllows(F::kRoutedFused, route::RoleBit(R::kExpertDown)),
+          "an adapted expert down leaves the fused experts");
+  Require(!route::LoraAllows(F::kExl3Routed, route::RoleBit(R::kExpertGate)) &&
+              route::LoraAllows(F::kExl3Routed, route::RoleBit(R::kSharedUp)),
+          "only an adapted routed expert leaves the EXL3 expert route");
+  Require(route::LoraAllows(F::kSharedDownStaged, route::RoleBit(R::kSharedUp)),
+          "an adapted shared up keeps the staged shared down");
+  // Hooks: every hidden role is one a pass can adapt (else the rule could
+  // never fire), on GGUF and EXL3.
+  for (const auto fused : kAll) {
+    for (unsigned r = 0; r < static_cast<unsigned>(R::kCount); ++r) {
+      const auto role = static_cast<R>(r);
+      if ((route::LoraHiddenRoles(fused) & route::RoleBit(role)) != 0)
+        Require(qfn::LoraHooked(role, false) && qfn::LoraHooked(role, true),
+                "a hidden role is hooked");
+    }
+  }
+  Require(qfn::LoraHooked(R::kExpertDown, false) &&
+              qfn::LoraHooked(R::kExpertDown, true),
+          "routed experts hook on GGUF and EXL3");
+  Require(qfn::LoraHooked(R::kAttnQkv, true) &&
+              qfn::LoraHooked(R::kSharedDown, true) &&
+              qfn::LoraHooked(R::kOutputHead, true),
+          "EXL3 dense projections hook");
+  Require(qfn::LoraHooked(R::kMtpProj, false) &&
+              qfn::LoraHooked(R::kMtpProj, true) &&
+              !qfn::LoraHooked(R::kEmbedding, false),
+          "MTP eh_proj hooks; the embedding has no hook");
+}
+
 int main() {
   try {
+    CheckLoraRoutes();
     CheckProfileTable();
     CheckPinned(FlashNext(), "Flash-Next");
     CheckPinned(Qwen4(), "Qwen4");

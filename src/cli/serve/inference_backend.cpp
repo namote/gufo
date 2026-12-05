@@ -460,7 +460,8 @@ std::shared_ptr<QwenImageContext> CopyQwenContext(
   throw std::invalid_argument("invalid Qwen prompt context");
 }
 
-/// Flash-Next: the request's `lora` adapters (adapt::LoraRegistry::Select).
+/// Flash-Next and Qwen3.8-27B: the request's `lora` adapters
+/// (adapt::LoraRegistry::Select).
 /// Without `lora` the result is unchanged: no context, identity or bytes.
 /// With it the context carries the selection, and the text and every
 /// image-prefix cache identity are salted with the selection's identity
@@ -1529,10 +1530,12 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
-    return SelectAbliteration(
-        PrepareQwenPrompt(request, model_->GetTokenizer(),
-                          model_->VisionEncoder(), max_context_, image_cache_),
-        request, ListProfiles(model_->Abliteration()));
+    return SelectLora(
+        SelectAbliteration(PrepareQwenPrompt(request, model_->GetTokenizer(),
+                                             model_->VisionEncoder(),
+                                             max_context_, image_cache_),
+                           request, ListProfiles(model_->Abliteration())),
+        request, model_->Loras());
   }
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
@@ -1563,6 +1566,17 @@ public:
             "Qwen slot could not be reset for an abliteration settings change");
       qwen.executor().ConfigureAbliteration(std::move(abliteration),
                                             /*state_reset=*/true);
+    }
+    // LoRA adapters likewise: the request's cache identity carries the
+    // selection, so a matched slot already runs it.
+    auto lora = LoraSelected(context);
+    const auto* active_lora = qwen.executor().ActiveLora();
+    if (lora ? !active_lora || active_lora->identity != lora->identity
+             : active_lora != nullptr) {
+      if (!qwen.InvalidateChecked())
+        throw std::runtime_error(
+            "Qwen slot could not be reset for a LoRA adapter change");
+      qwen.executor().ConfigureLora(std::move(lora), /*state_reset=*/true);
     }
     qwen.executor().ConfigureVision(QwenPrompt(context),
                                     model_->VisionEncoder());
@@ -3119,6 +3133,8 @@ struct InferenceBackend::Impl {
     std::vector<AbliterationInfo> abliteration;
     /// Flash-Next's HyperConnection mode name; empty for other models.
     std::string hc_mode;
+    /// The loaded LoRA adapters (`--lora`); null without any.
+    std::shared_ptr<const adapt::LoraRegistry> loras;
     /// The Flash-Next model, whose profiles runtime updates replace; null
     /// for other models.
     std::shared_ptr<models::qwen4exp::Model> flash_next;
@@ -3364,8 +3380,11 @@ bool InferenceBackend::load(
     SetError(error, "--enable-yarn applies only to Qwen3.8-Flash-Next");
     return false;
   }
-  if (!lora.empty() && architecture != "qwen4exp") {
-    SetError(error, "--lora applies only to Qwen3.8-Flash-Next");
+  if (!lora.empty() && architecture != "qwen4exp" && architecture != "qwen35" &&
+      architecture != "inkling2_loop") {
+    SetError(error,
+             "--lora applies only to Qwen3.8-Flash-Next, Qwen3.8-27B and "
+             "Inkling 2 Mini");
     return false;
   }
   std::optional<cli::KvCacheType> resolved_kv_cache_type;
@@ -3416,7 +3435,8 @@ bool InferenceBackend::load(
                         std::move(resolved_disk_cache_config),
                         vision_model_path, cache_config, resolved_kv_cache_type,
                         inkling_dense_precision.value_or(
-                            models::inkling2::DensePrecision::kAsStored));
+                            models::inkling2::DensePrecision::kAsStored),
+                        lora);
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
     const bool mtp = speculative_config.backend == TextSpeculativeBackend::kMtp;
     const bool dflash =
@@ -3651,7 +3671,7 @@ bool InferenceBackend::load(
                              Logger::MemoryStatus());
   auto model = hip::QwenGpuModel::CreateFromGguf(
       reader, &load_error, std::move(vision),
-      profile_files.empty() ? std::string{} : profile_files.front());
+      profile_files.empty() ? std::string{} : profile_files.front(), lora);
   if (model == nullptr) {
     SetError(error, "Failed to create GPU model: " + load_error);
     return false;
@@ -3809,6 +3829,7 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
     new_state->supports_images = model->VisionEncoder() != nullptr;
     new_state->abliteration =
         DescribeAbliteration(ListProfiles(model->Abliteration()));
+    new_state->loras = model->Loras();
     auto runner = std::make_shared<QwenTextRunner>(
         std::move(model), max_context, std::move(dflash_model),
         speculative_options, disk_cache_config.model_artifact_fingerprint,
@@ -3907,6 +3928,7 @@ bool InferenceBackend::load(std::shared_ptr<models::qwen4exp::Model> model,
     new_state->abliteration =
         DescribeAbliteration(ListProfiles(model->AbliterationProfiles()));
     new_state->flash_next = model;
+    new_state->loras = model->Loras();
     new_state->supports_typical_acceptance =
         speculative_config.backend == TextSpeculativeBackend::kMtp;
     new_state->hc_mode = models::qwen4exp::HcModeName(model->hc_mode());
@@ -3955,7 +3977,8 @@ bool InferenceBackend::LoadInkling2(
     TextDiskCacheConfig disk_cache_config, const std::string& vision_model_path,
     TextRunnerCacheOptions cache_config,
     std::optional<cli::KvCacheType> kv_cache_type,
-    models::inkling2::DensePrecision dense_precision) {
+    models::inkling2::DensePrecision dense_precision,
+    const std::vector<adapt::LoraSpec>& lora) {
   // --kv-cache-type was resolved for inkling2_loop (kvarn-k6v6 by default;
   // KVarN compresses the global visits, plan/inkling2/I5-DESIGN.md).
   const auto kv = models::inkling2::ParseKvType(cli::KvCacheTypeName(
@@ -4070,6 +4093,7 @@ bool InferenceBackend::LoadInkling2(
                                      : std::string{},
             .max_draft_tokens = speculative_config.max_draft_tokens,
             .vision_model_path = vision_model_path,
+            .lora = lora,
             .model_artifact_fingerprint =
                 DiskCacheEnabled(disk_cache_config)
                     ? disk_cache_config.model_artifact_fingerprint
@@ -4101,6 +4125,7 @@ bool InferenceBackend::LoadInkling2(
         use_dspark && runner->Descriptor().capabilities.multi_token_decode;
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = runner->Descriptor().max_context;
+    new_state->loras = models::inkling2::Inkling2Loras(*runner);
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
       runner_disk_cache = TextRunnerDiskCacheOptions{
@@ -4168,8 +4193,8 @@ std::vector<std::string> InferenceBackend::lora_adapters() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
   std::vector<std::string> names;
-  if (state && state->flash_next && state->flash_next->Loras())
-    for (const auto& adapter : state->flash_next->Loras()->adapters())
+  if (state && state->loras)
+    for (const auto& adapter : state->loras->adapters())
       names.push_back(adapter.name);
   return names;
 #else

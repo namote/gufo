@@ -702,8 +702,19 @@ private:
                                 std::string* error_msg,
                                 std::span<const std::uint8_t> propose = {});
   template<class Request>
+  /// `residents`: the cohort's request count when it was split
+  /// (RunLoraSeparated); at least requests.size() is used.
   static bool RunIsolatedBatch(std::span<const Request> requests,
+                               std::string* error_msg,
+                               std::uint32_t residents = 0);
+  /// RunIsolatedBatch, but sessions with LoRA adapters and sessions without
+  /// never share a pass: an adapted session's fallback routes would change
+  /// an unadapted peer's arithmetic (route::LoraAllows is pass-wide).
+  template<class Request>
+  static bool RunLoraSeparated(std::span<const Request> requests,
                                std::string* error_msg);
+  /// Whether `session` runs with LoRA adapters (null: no).
+  [[nodiscard]] static bool Adapted(const Session* session) noexcept;
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
                               std::string* error_msg, std::uint32_t residents);
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
