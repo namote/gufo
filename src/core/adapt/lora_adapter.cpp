@@ -6,6 +6,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -98,10 +99,13 @@ struct SafeTensor {
 
 bool SafeToFloat(const SafeTensor& t, const std::string& data, std::size_t base,
                  std::vector<float>* out) {
+  const std::uint64_t width = t.dtype == "F32" ? 4 : 2;
   std::uint64_t n = 1;
-  for (const auto d : t.shape)
+  for (const auto d : t.shape) {
+    if (d != 0 && n > std::numeric_limits<std::uint64_t>::max() / width / d)
+      return false;
     n *= d;
-  const std::size_t width = t.dtype == "F32" ? 4 : 2;
+  }
   if (t.begin > t.end || base > data.size() || t.end > data.size() - base ||
       t.end - t.begin != n * width)
     return false;
@@ -413,8 +417,8 @@ std::optional<LoraAdapter> LoadPeftLora(const std::filesystem::path& path,
              std::nullopt;
     const SchemaMatrix& matrix = schema.matrices()[mapped->matrix];
     const auto rank = static_cast<std::uint32_t>(m.a->shape[0]);
-    if (rank == 0 || m.a->shape[1] != matrix.in || m.b->shape[1] != rank ||
-        m.b->shape[0] != matrix.out)
+    if (rank == 0 || m.a->shape[0] != rank || m.a->shape[1] != matrix.in ||
+        m.b->shape[1] != rank || m.b->shape[0] != matrix.out)
       return Fail(error_msg, where + ": " + module + " shapes A [" +
                                  std::to_string(m.a->shape[0]) + ", " +
                                  std::to_string(m.a->shape[1]) + "], B [" +

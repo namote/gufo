@@ -1098,6 +1098,11 @@ void TestLoraRequests() {
                            R"({"model":"test","input":"hi","lora":"style"})"),
                200);
   assert(server.backend->LastCall().chat.lora.front().name == "style");
+  ExpectStatus(
+      server.Post("/v1/chat/completions",
+                  R"({"model":"test",)" + messages + R"(,"lora":null})"),
+      200);
+  assert(server.backend->LastCall().chat.lora.empty());
   for (const std::string bad : {R"("missing")", R"({"name":"fix","scale":99})",
                                 R"(["fix","fix"])", R"(7)"}) {
     const auto response =
