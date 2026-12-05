@@ -3016,6 +3016,22 @@ void TestPeerDisconnect() {
 
 // Bytes after the body (a trailing CRLF) must not hide the client's close
 // from a non-streaming request's disconnect check.
+// A non-streamed Chat Completion answers an engine length_error after
+// admission as internal (500) and a cancelled request as 499.
+void TestChatCompletionReplyErrors() {
+  RunningServer server;
+  const std::string chat =
+      R"({"model":"test","messages":[{"role":"user","content":"hi"}]})";
+  server.backend->failure = 9;
+  const auto internal = server.Post("/v1/chat/completions", chat);
+  ExpectStatus(internal, 500);
+  assert(internal.find("context_length_exceeded") == std::string::npos);
+  server.backend->failure = 10;
+  const auto cancelled = server.Post("/v1/chat/completions", chat);
+  ExpectStatus(cancelled, 499);
+  assert(cancelled.find(R"("code":"cancelled")") != std::string::npos);
+}
+
 void TestPeerDisconnectAfterTrailingBytes() {
   RunningServer server;
   server.backend->wait_for_disconnect = true;
@@ -4148,6 +4164,7 @@ int main() {
   TestListenBacklogHoldsConnectionBurst();
   TestPeerDisconnect();
   TestPeerDisconnectAfterTrailingBytes();
+  TestChatCompletionReplyErrors();
   TestOversizedHeaders();
   TestConnectionLimitIgnoresClosingConnections();
   TestStreamingFraming();

@@ -2866,8 +2866,15 @@ void HttpServer::handle_connection(int client_fd,
               return IsPeerDisconnected(client_fd);
             };
           else
-            req.is_cancelled = [client_fd] {
-              return net::DiscardInputAndCheckClosed(client_fd);
+            // One check at a time reads the socket (a batch leader may
+            // poll a peer's check while its own thread does): a second
+            // caller reports the connection open rather than racing the
+            // first one's reads.
+            req.is_cancelled = [client_fd,
+                                reading = std::make_shared<std::mutex>()] {
+              const std::unique_lock lock(*reading, std::try_to_lock);
+              return lock.owns_lock() &&
+                     net::DiscardInputAndCheckClosed(client_fd);
             };
         }
       }
