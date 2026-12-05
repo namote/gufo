@@ -1479,13 +1479,6 @@ void Exl3ProjectionSlices(const DeviceTensor& a, float* out_a,
   Check();
 }
 
-void Exl3Gather(const float* x, const std::int32_t* rows, float* out,
-                std::uint32_t count, std::uint32_t width, hipStream_t stream) {
-  hipLaunchKernelGGL((MoveRows<false>),
-                     dim3((std::size_t{count} * width + 255) / 256), dim3(256),
-                     0, stream, x, rows, out, count, width);
-  Check();
-}
 void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,
                  std::uint32_t count, std::uint32_t width, hipStream_t stream) {
   hipLaunchKernelGGL((MoveRows<true>),

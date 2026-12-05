@@ -75,8 +75,6 @@ void Exl3ProjectionSlices(const DeviceTensor& a, float* out_a,
                           const DeviceTensor& b, float* out_b, const float* x,
                           std::uint32_t rows, const Exl3Scratch& scratch,
                           hipStream_t stream, bool fast = true);
-void Exl3Gather(const float* x, const std::int32_t* rows, float* out,
-                std::uint32_t count, std::uint32_t width, hipStream_t stream);
 void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,
                  std::uint32_t count, std::uint32_t width, hipStream_t stream);
 /// Optional device destinations for operator qualification. Copies occur
@@ -236,9 +234,13 @@ void Exl3PrefillDown(const DeviceTensor& down, std::uint32_t assignments,
                      float* scatter_out = nullptr, bool raw_only = false);
 
 /// Complete bucketed prefill dispatch using the shared X3 production adapter.
-/// Valid, distinct expert IDs per token are required. The caller retains
-/// scratch until all launches finish and performs the ordered MoE sum.
-/// Input/output and all scratch slabs must be disjoint.
+/// The runtime takes Exl3PrefillExpertsRaw + Exl3PrefillCombine; this
+/// restored-row route (with Exl3PrefillDown's non-raw branch,
+/// Exl3RotateExpertBuckets, Exl3ScatterExpertBuckets and Exl3RoutedDown) is
+/// kept as the operator tests' oracle for it (exl3_moe_kernel_test.cpp,
+/// exl3_prefill_ops.cpp). Valid, distinct expert IDs per token are required.
+/// The caller retains scratch until all launches finish and performs the
+/// ordered MoE sum. Input/output and all scratch slabs must be disjoint.
 void Exl3PrefillExperts(const DeviceLayer& layer, const float* x,
                         const std::int32_t* ids, float* out, std::uint32_t rows,
                         std::uint32_t used, std::uint32_t tile_rows,
