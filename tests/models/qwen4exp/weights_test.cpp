@@ -231,11 +231,30 @@ void TestRejections() {
   Check(wrong_rows.mixer.down.empty() &&
             wrong_rows.error.find("shape") != std::string::npos,
         "combined tensor with the wrong row count rejected");
+  // The combined rows upload as both a dense down projection and inject
+  // rows (route::UploadAccepts for each role): F16 suits both, Q4_K neither.
   auto f16 =
       Bind({Norm(), {combined.name, {32, 7}, GgmlType::kF16, 7 * 64}, Up()});
-  Check(f16.mixer.down.empty() &&
-            f16.error.find("unsupported format") != std::string::npos,
-        "combined F16 (inject slice type) rejected");
+  Check(f16.error.empty() && f16.mixer.down.type == GgmlType::kF16 &&
+            f16.mixer.inject.type == GgmlType::kF16,
+        "combined F16 binds for the down and inject roles");
+  auto separate_f16 =
+      Bind({Norm(),
+            down,
+            Up(),
+            {"blk.0.hc_attn_inject.weight", {32, 4}, GgmlType::kF16, 4 * 64}});
+  Check(separate_f16.error.empty() &&
+            separate_f16.mixer.inject.type == GgmlType::kF16,
+        "separate F16 inject rows bind");
+  g_hidden = 64;  // hc_dim 256: one Q4_K block per row
+  auto q4k = Bind(
+      {{"blk.0.hc_attn_norm.weight", {256}, GgmlType::kF32, 1024},
+       {combined.name, {256, 7}, GgmlType::kQ4_K, 7 * 144},
+       {"blk.0.hc_attn_up.weight", {3, 256}, GgmlType::kF32, 3 * 256 * 4}});
+  g_hidden = 8;
+  Check(q4k.mixer.down.empty() &&
+            q4k.error.find("unsupported format") != std::string::npos,
+        "combined Q4_K (no dense or inject upload) rejected");
   // The head mixer never reads the combined form.
   auto head = Bind(
       {{"output_hc_norm.weight", {32}, GgmlType::kF32, 128},

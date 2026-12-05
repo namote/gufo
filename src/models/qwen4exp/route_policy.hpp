@@ -577,7 +577,16 @@ enum class UploadRole : std::uint8_t {
   /// mixer, with its own norm and activation quantization (upstream gufo
   /// `device_model.cpp@816c2f8a` CopyF32 / HcInjectUploadFor likewise expands
   /// Q8_0 and BF16 inject rows to F32).
-  kHcInject
+  kHcInject,
+  /// The DeltaNet alpha/beta rows, stacked into one F16 matrix
+  /// (DeviceModel's StackStorage::kHalf): the fused GGUF decode launch
+  /// projects them only from F32, F16 or BF16 rows, and the wide prefill
+  /// shares the F16 input of the stacked SSM in-projection only with F16
+  /// alpha/beta. F16 rows are stacked as stored and F32 rows narrowed on the
+  /// device; every other format is decoded to F32 on the host first, then
+  /// narrowed like F32 (upstream gufo `device_model.cpp@816c2f8a` stacks
+  /// them the same way, `expand_q8`).
+  kSsmGate
 };
 
 /// How a tensor is placed on the device.
@@ -616,6 +625,8 @@ enum class UploadEncoding : std::uint8_t {
              type == GgmlType::kF16 || type == GgmlType::kF32;
     case UploadRole::kHcInject:
       return type == GgmlType::kF32;
+    case UploadRole::kSsmGate:
+      return type == GgmlType::kF32 || type == GgmlType::kF16;
   }
   return false;
 }
@@ -653,7 +664,8 @@ enum class UploadEncoding : std::uint8_t {
                  ? UploadEncoding::kQ8_0
                  : UploadEncoding::kUnsupported;
     case UploadRole::kHcInject:
-      // Exact: the stored values, decoded once (a few rows per mixer).
+    case UploadRole::kSsmGate:
+      // Exact: the stored values, decoded once (a few rows per layer).
       return type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ||
                      type == GgmlType::kF16 || type == GgmlType::kQ5_K ||
                      type == GgmlType::kQ6_K
@@ -661,6 +673,15 @@ enum class UploadEncoding : std::uint8_t {
                  : UploadEncoding::kUnsupported;
   }
   return UploadEncoding::kUnsupported;
+}
+
+/// Whether the binder accepts a tensor of `type` read in `role`: the upload
+/// has an encoding for it. The one source of every accepted-format list
+/// (weights.cpp binds by role; a tensor read in two roles, such as the HC
+/// mixer's combined down|inject rows, must be accepted by both).
+[[nodiscard]] constexpr bool UploadAccepts(UploadRole role,
+                                           core::GgmlType type) noexcept {
+  return UploadEncodingFor(role, type) != UploadEncoding::kUnsupported;
 }
 
 /// A native Q6_K head also needs a Q8_0 re-encoding, but only for the MTP
@@ -672,21 +693,6 @@ enum class UploadEncoding : std::uint8_t {
     UploadEncoding head, bool draft_head_loaded) noexcept {
   return head == UploadEncoding::kNativeQ6K && draft_head_loaded;
 }
-
-/// Formats the binder accepts for token_embd and output.weight (the vocabulary
-/// matrices), and for the routed expert banks; each maps to an upload
-/// encoding other than kUnsupported for its role.
-inline constexpr std::array<core::GgmlType, 6> kVocabMatrixFormats = {
-    core::GgmlType::kQ8_0, core::GgmlType::kQ6_K, core::GgmlType::kIQ4_NL,
-    core::GgmlType::kBF16, core::GgmlType::kF16,  core::GgmlType::kF32};
-inline constexpr std::array<core::GgmlType, 5> kRoutedExpertFormats = {
-    core::GgmlType::kQ4_K, core::GgmlType::kQ5_K, core::GgmlType::kQ6_K,
-    core::GgmlType::kQ5_1, core::GgmlType::kQ8_0};
-/// Formats the binder accepts for the dense and HC mixer matrices
-/// (kDenseMatrix).
-inline constexpr std::array<core::GgmlType, 6> kDenseMatrixFormats = {
-    core::GgmlType::kQ8_0, core::GgmlType::kBF16, core::GgmlType::kF16,
-    core::GgmlType::kF32,  core::GgmlType::kQ5_K, core::GgmlType::kQ6_K};
 
 /// Every decision for one Config. Executor::Create stores it; the
 /// config-level fields (see the top of this file) are what the runtime reads,

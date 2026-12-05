@@ -764,16 +764,6 @@ void CheckUploadEncoding() {
               enc(UploadRole::kTokenEmbedding, GgmlType::kQ5_K) ==
                   UploadEncoding::kUnsupported,
           "undecodable formats are refused");
-  // Every format the binder accepts has an upload for its role.
-  for (const auto type : route::kVocabMatrixFormats)
-    for (const auto role :
-         {UploadRole::kTokenEmbedding, UploadRole::kOutputHead})
-      Require(enc(role, type) != UploadEncoding::kUnsupported,
-              "accepted vocabulary formats upload");
-  for (const auto type : route::kRoutedExpertFormats)
-    Require(
-        enc(UploadRole::kRoutedExperts, type) != UploadEncoding::kUnsupported,
-        "accepted routed formats upload");
   // Dense and HC mixer matrices: the dense kernels' formats as stored; the
   // Q5_K (and Q6_K) matrices of UD-Q4_K_XL's MTP block re-encoded to Q8_0;
   // every format the binder accepts has an upload; no other K-quant.
@@ -791,13 +781,6 @@ void CheckUploadEncoding() {
               enc(UploadRole::kDenseMatrix, GgmlType::kIQ4_NL) ==
                   UploadEncoding::kUnsupported,
           "undecodable dense formats are refused");
-  for (const auto type : route::kDenseMatrixFormats) {
-    const auto e = enc(UploadRole::kDenseMatrix, type);
-    Require(e == UploadEncoding::kAsStored || e == UploadEncoding::kQ8_0,
-            "accepted dense formats upload as stored or as Q8_0");
-    Require(e != UploadEncoding::kQ8_0 || qfn::CanEncodeQ8_0(type),
-            "every dense re-encoding has a host encoder");
-  }
   // HC inject rows reach the device as F32 (the fused inject kernels read
   // nothing else): F32 as stored, every other accepted format decoded.
   Require(
@@ -812,12 +795,98 @@ void CheckUploadEncoding() {
   Require(enc(UploadRole::kHcInject, GgmlType::kQ4_K) ==
               UploadEncoding::kUnsupported,
           "undecodable inject formats are refused");
+  // DeltaNet alpha/beta: F32 and F16 stack as stored (F32 narrowed on the
+  // device), the rest decoded to F32 on the host first.
+  for (const auto type : {GgmlType::kF32, GgmlType::kF16})
+    Require(enc(UploadRole::kSsmGate, type) == UploadEncoding::kAsStored,
+            "F32 / F16 alpha/beta stack as stored");
+  for (const auto type :
+       {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kQ5_K, GgmlType::kQ6_K})
+    Require(enc(UploadRole::kSsmGate, type) == UploadEncoding::kF32,
+            "Q8_0 / BF16 / K-quant alpha/beta decoded on the host");
   // The Q8_0 copy of a native Q6_K head only exists for a draft head.
   Require(route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, true) &&
               !route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, false) &&
               !route::NeedsQ8DraftHeadCopy(UploadEncoding::kAsStored, true) &&
               !route::NeedsQ8DraftHeadCopy(UploadEncoding::kQ8_0, true),
           "Q8_0 head copy only for a native Q6_K head with a draft head");
+}
+
+// Every role x every GGML format: the formats the binder accepts
+// (route::UploadAccepts) are exactly the pinned lists, and each accepted
+// format has an upload path the uploader implements.
+void CheckUploadRoleFormats() {
+  using gufo::core::GgmlType;
+  using route::UploadEncoding;
+  using route::UploadRole;
+  constexpr GgmlType kAll[] = {
+      GgmlType::kF32,    GgmlType::kF16,   GgmlType::kQ4_0,
+      GgmlType::kQ4_1,   GgmlType::kQ5_0,  GgmlType::kQ5_1,
+      GgmlType::kQ8_0,   GgmlType::kQ8_1,  GgmlType::kQ2_K,
+      GgmlType::kQ3_K,   GgmlType::kQ4_K,  GgmlType::kQ5_K,
+      GgmlType::kQ6_K,   GgmlType::kQ8_K,  GgmlType::kIQ2_XXS,
+      GgmlType::kIQ4_NL, GgmlType::kIQ3_S, GgmlType::kIQ4_XS,
+      GgmlType::kI32,    GgmlType::kBF16};
+  struct Accepted {
+    UploadRole role;
+    const char* name;
+    std::vector<GgmlType> types;
+  };
+  const Accepted roles[] = {
+      {UploadRole::kTokenEmbedding,
+       "token embedding",
+       {GgmlType::kF32, GgmlType::kF16, GgmlType::kQ8_0, GgmlType::kQ6_K,
+        GgmlType::kIQ4_NL, GgmlType::kBF16}},
+      {UploadRole::kOutputHead,
+       "output head",
+       {GgmlType::kF32, GgmlType::kF16, GgmlType::kQ8_0, GgmlType::kQ6_K,
+        GgmlType::kIQ4_NL, GgmlType::kBF16}},
+      {UploadRole::kRoutedExperts,
+       "routed experts",
+       {GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kQ4_K, GgmlType::kQ5_K,
+        GgmlType::kQ6_K}},
+      {UploadRole::kDenseMatrix,
+       "dense matrix",
+       {GgmlType::kF32, GgmlType::kF16, GgmlType::kQ8_0, GgmlType::kQ5_K,
+        GgmlType::kQ6_K, GgmlType::kBF16}},
+      {UploadRole::kHcInject,
+       "HC inject",
+       {GgmlType::kF32, GgmlType::kF16, GgmlType::kQ8_0, GgmlType::kQ5_K,
+        GgmlType::kQ6_K, GgmlType::kBF16}},
+      {UploadRole::kSsmGate,
+       "SSM gate",
+       {GgmlType::kF32, GgmlType::kF16, GgmlType::kQ8_0, GgmlType::kQ5_K,
+        GgmlType::kQ6_K, GgmlType::kBF16}},
+  };
+  for (const Accepted& r : roles) {
+    for (const GgmlType type : kAll) {
+      const std::string at = std::string(r.name) + " " +
+                             std::string(gufo::core::ToString(type)) + ": ";
+      const bool listed =
+          std::find(r.types.begin(), r.types.end(), type) != r.types.end();
+      Require(route::UploadAccepts(r.role, type) == listed,
+              at + "accepted set differs from the pinned list");
+      switch (route::UploadEncodingFor(r.role, type)) {
+        case UploadEncoding::kAsStored:
+          Require(route::KernelsRead(r.role, type),
+                  at + "as stored only where the kernels read it");
+          break;
+        case UploadEncoding::kQ8_0:
+          Require(qfn::CanEncodeQ8_0(type), at + "needs a host Q8_0 encoder");
+          break;
+        case UploadEncoding::kF32:
+          Require(qfn::CanDecodeF32(type), at + "needs a host F32 decoder");
+          break;
+        case UploadEncoding::kNativeQ6K:
+          Require(r.role == UploadRole::kOutputHead && type == GgmlType::kQ6_K,
+                  at + "native Q6_K is the head's Q6_K only");
+          break;
+        case UploadEncoding::kUnsupported:
+          Require(!listed, at + "refused");
+          break;
+      }
+    }
+  }
 }
 
 int main() {
@@ -831,6 +900,7 @@ int main() {
     CheckQwen4();
     CheckSynthetic();
     CheckUploadEncoding();
+    CheckUploadRoleFormats();
   } catch (const std::exception& e) {
     std::cerr << "route_policy_test: " << e.what() << '\n';
     return 1;

@@ -1,5 +1,6 @@
 #include "src/models/qwen4exp/weights.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
@@ -17,17 +18,6 @@ namespace gufo::models::qwen4exp {
 namespace {
 
 using core::GgmlType;
-
-/// HC inject rows (alone or below the down rows in `_down_inject`): every
-/// format reaches the device as F32 rows, decoded on the host where stored
-/// otherwise (route::UploadRole::kHcInject).
-constexpr GgmlType kInjectFormats[] = {GgmlType::kF32, GgmlType::kQ8_0,
-                                       GgmlType::kBF16, GgmlType::kQ5_K,
-                                       GgmlType::kQ6_K};
-/// DeltaNet beta/alpha rows (F32, BF16 or Q8_0; the device keeps them as F16,
-/// see DeviceModel's StackStorage::kHalf).
-constexpr GgmlType kSsmGateFormats[] = {GgmlType::kF32, GgmlType::kBF16,
-                                        GgmlType::kQ8_0};
 
 struct Format {
   std::uint32_t block;
@@ -76,17 +66,38 @@ struct Binder {
     ok = false;
   }
 
-  /// Binds `name` with the exact shape and one of the accepted formats.
+  /// Binds `name` with the exact shape and one of `types` (tensors the
+  /// runtime reads on the host, or as F32 vectors).
   TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
                 std::uint64_t experts, std::initializer_list<GgmlType> types,
                 bool required = true) {
-    return Get(name, cols, rows, experts,
-               std::span<const GgmlType>(types.begin(), types.size()),
-               required);
+    return Get(
+        name, cols, rows, experts,
+        [&](GgmlType type) {
+          return std::find(types.begin(), types.end(), type) != types.end();
+        },
+        required);
   }
 
+  /// Binds a device weight read in every one of `roles`, with a format the
+  /// upload handles for each (route::UploadAccepts).
   TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
-                std::uint64_t experts, std::span<const GgmlType> types,
+                std::uint64_t experts,
+                std::initializer_list<route::UploadRole> roles,
+                bool required = true) {
+    return Get(
+        name, cols, rows, experts,
+        [&](GgmlType type) {
+          return std::all_of(roles.begin(), roles.end(), [&](auto role) {
+            return route::UploadAccepts(role, type);
+          });
+        },
+        required);
+  }
+
+  template<typename Accepts>
+  TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
+                std::uint64_t experts, const Accepts& accepts,
                 bool required = true) {
     TensorRef t;
     const auto* info = reader.FindTensor(name);
@@ -108,12 +119,8 @@ struct Binder {
            std::to_string(rows) + ", " + std::to_string(experts) + "]");
       return t;
     }
-    bool type_ok = false;
-    for (auto type : types) {
-      type_ok = type_ok || info->type == type;
-    }
     const Format format = FormatOf(info->type);
-    if (!type_ok || format.block == 0 || cols % format.block != 0) {
+    if (!accepts(info->type) || format.block == 0 || cols % format.block != 0) {
       Fail("tensor " + name + " has unsupported format " +
            std::string(core::ToString(info->type)));
       return t;
@@ -165,8 +172,7 @@ struct Binder {
   void Pair(const std::string& combined, const std::string& first_name,
             std::uint64_t first_rows, const std::string& second_name,
             std::uint64_t second_rows, std::uint64_t cols,
-            std::span<const GgmlType> types, TensorRef& first,
-            TensorRef& second) {
+            route::UploadRole role, TensorRef& first, TensorRef& second) {
     const bool has_combined = reader.FindTensor(combined) != nullptr;
     const bool has_first = reader.FindTensor(first_name) != nullptr;
     const bool has_second = reader.FindTensor(second_name) != nullptr;
@@ -175,7 +181,7 @@ struct Binder {
            second_name + "; the file has both layouts");
     } else if (has_combined) {
       const TensorRef whole =
-          Get(combined, cols, first_rows + second_rows, 1, types);
+          Get(combined, cols, first_rows + second_rows, 1, {role});
       if (!whole.empty()) {
         first = RowSlice(whole, 0, first_rows);
         second = RowSlice(whole, first_rows, second_rows);
@@ -184,8 +190,8 @@ struct Binder {
       Fail("missing tensors: need either " + first_name + " + " + second_name +
            " or " + combined);
     } else {
-      first = Get(first_name, cols, first_rows, 1, types);
-      second = Get(second_name, cols, second_rows, 1, types);
+      first = Get(first_name, cols, first_rows, 1, {role});
+      second = Get(second_name, cols, second_rows, 1, {role});
     }
   }
 
@@ -225,8 +231,8 @@ struct Binder {
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
-    // The upload re-encodes Q5_K and Q6_K (UD-Q4_K_XL's MTP block) to Q8_0.
-    const std::span<const GgmlType> dense = route::kDenseMatrixFormats;
+    constexpr auto dense = route::UploadRole::kDenseMatrix;
+    constexpr auto inject = route::UploadRole::kHcInject;
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     const std::string combined_name = prefix + "_down_inject.weight";
     const bool combined =
@@ -239,8 +245,11 @@ struct Binder {
              "_inject.weight; the file has both HC mixer layouts");
         return m;
       }
-      const TensorRef whole = Get(
-          combined_name, hc_dim, c.hc_low_rank + c.hc_count, 1, kInjectFormats);
+      // The first hc_low_rank rows upload as the down projection, the rest
+      // as inject rows: the format must suit both.
+      const TensorRef whole =
+          Get(combined_name, hc_dim, c.hc_low_rank + c.hc_count, 1,
+              {dense, inject});
       if (!whole.empty()) {
         m.down = RowSlice(whole, 0, c.hc_low_rank);
         m.inject = RowSlice(whole, c.hc_low_rank, c.hc_count);
@@ -253,13 +262,13 @@ struct Binder {
              "_down.weight + " + prefix + "_inject.weight or " + combined_name);
         return m;
       }
-      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, dense);
+      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, {dense});
       if (with_inject) {
-        m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                       kInjectFormats);
+        m.inject =
+            Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1, {inject});
       }
     }
-    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, dense);
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, {dense});
     return m;
   }
 
@@ -270,9 +279,13 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    // The upload re-encodes Q5_K and Q6_K (UD-Q4_K_XL's MTP block) to Q8_0.
-    const std::span<const GgmlType> dense = route::kDenseMatrixFormats;
-    const std::span<const GgmlType> experts = route::kRoutedExpertFormats;
+    // Device weights bind the formats their upload role handles
+    // (route::UploadEncodingFor; e.g. Q5_K and Q6_K dense matrices of
+    // UD-Q4_K_XL's MTP block are re-encoded to Q8_0).
+    const std::initializer_list<route::UploadRole> dense = {
+        route::UploadRole::kDenseMatrix};
+    const std::initializer_list<route::UploadRole> experts = {
+        route::UploadRole::kRoutedExperts};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -280,13 +293,13 @@ struct Binder {
     if (linear) {
       Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight",
            c.SsmConvChannels(), p + "attn_gate.weight", c.SsmValueDim(), hidden,
-           dense, l.ssm_qkv, l.ssm_gate);
+           route::UploadRole::kDenseMatrix, l.ssm_qkv, l.ssm_gate);
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
       // Qwen4's combined tensor holds the beta rows first, then alpha.
       Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight",
            c.ssm_num_v_heads, p + "ssm_alpha.weight", c.ssm_num_v_heads, hidden,
-           kSsmGateFormats, l.ssm_beta, l.ssm_alpha);
+           route::UploadRole::kSsmGate, l.ssm_beta, l.ssm_alpha);
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -399,7 +412,6 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const std::span<const GgmlType> vocab_formats = route::kVocabMatrixFormats;
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
@@ -415,10 +427,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
       return std::nullopt;
     w.config.generation_vocab_size = *generation;
   }
-  w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, vocab_formats);
+  w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
+                       {route::UploadRole::kTokenEmbedding});
   w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
-                   vocab_formats, false);
+                   {route::UploadRole::kOutputHead}, false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }
