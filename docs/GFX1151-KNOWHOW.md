@@ -1,5 +1,14 @@
 # gfx1151 optimization know-how
 
+This file is the chronological measurement log: newest entries first, every
+measured result, kept or rejected, recorded in the same commit (AGENTS.md).
+The procedure for using it is the
+[optimize-kernel skill](../.agents/skills/optimize-kernel/SKILL.md): new-model
+bring-up, fast paths by shape rule, temporary accuracy workarounds and the
+experiment loop. Reusable, model-agnostic lessons are distilled from this log
+into the skill's `references/` files with a citation back to the entry here;
+when an entry teaches something general, update the matching reference too.
+
 ## Qwen4-35B-A3B long prompts, code-object loads and draft passes, December 5, 2026 (not deployed)
 
 Brief `plan/qwen4/FINISH-BRIEF.md`, base `86f80aa8`.

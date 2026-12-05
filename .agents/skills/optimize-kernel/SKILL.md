@@ -1,217 +1,180 @@
 ---
 name: optimize-kernel
-description: Optimize Gufo inference on Strix Halo gfx1151 using focused profiles, independent quality checks, and matched end-to-end measurements.
+description: Procedure for making a Gufo model fast on Strix Halo gfx1151 - new-model bring-up (correctness, then profile against our own measured ceiling, upload formats, routes not taken, upstream last), fast paths by shape rule, temporary-workaround tracking, and the kernel experiment loop with independent quality checks and matched end-to-end measurements.
 metadata:
   origin: gufo
 ---
 
-# Optimize gfx1151 kernels
+# Optimize Gufo on gfx1151
 
-Before any gfx1151 kernel experiment, read docs/GFX1151-KNOWHOW.md and do not
-re-measure what it already records unless the code path changed. Keep it
-current: in the same commit as any measured result, kept or rejected, add or
-update its entry there with a citation. Put model-agnostic lessons in the main
-sections and model-only results under "Other (model-specific)". Replace stale
-entries instead of appending duplicates.
+This skill is the procedure. The lessons behind it are in `references/`, each
+with its evidence and a citation into
+[docs/GFX1151-KNOWHOW.md](../../../docs/GFX1151-KNOWHOW.md), which stays the
+chronological measurement log. Record every measured result, kept or rejected,
+in KNOWHOW in the same commit (AGENTS.md requires it). When a result teaches
+something that holds beyond one model, also add or correct the lesson in the
+matching reference file.
 
-Read the affected model's `docs/models/<model>/{BENCHMARKS,QUALITY,EXPERIMENTS}.md`
-and its launch code. Establish the timed scope and arithmetic contract before
-changing dispatch. Follow the user's machine, time, and Git instructions.
+## When to use
 
-## Fast experiment loop
+- A new model, size profile or quantization format is being brought up.
+- A model is slower than our ceiling, than upstream Gufo or than llama.cpp.
+- Any kernel, route, dispatch, upload-format or precision change on gfx1151.
+- Reviewing such a change.
 
-1. Keep baseline and candidate production binaries/objects. Use `nix build`, or the
-   `release` CMake preset with the same compiler/dependency versions. Test
-   binaries keep assertions and are for correctness, not headline timings.
-2. Start with one affected shape and one control. Use pp2048/tg128 for retained
-   end-to-end results; tiny prompts/outputs suffice to debug launches. For a
-   depth issue, try d16K/d32K first. Expand to d64K/d128K only when justified.
-3. Profile separately with `tools/prof/prof.py`; compare stage totals, launch
-   counts, GPU-busy time and wall span. Inspect allocator, synchronization,
-   sampling and cache I/O when GPU time does not explain latency.
-   Exclude model loading from request-time GPU utilization: a server trace here
-   looked 18% busy overall but was 87% busy during inference.
-   Warm each batch shape before calibration: large lazy allocations caused
-   100 ms stalls here. Use a median complete cycle when timings remain noisy.
-4. Change one mechanism, compile the affected target, then run its existing
-   analytic/operator check. Use `tools/bench/build.sh <name>` for standalone
-   HIP experiments; each result needs correctness alongside throughput.
-5. Compare unprofiled baseline/candidate under identical model, prompt, depth,
-   quantization, sampling, cache history and concurrency. Repeat only to resolve
-   noise. A microbenchmark gain must survive the full inference path.
-6. Keep the winning implementation as default. Delete rejected/dead routes;
-   do not add environment switches or duplicate tests to preserve experiments.
-   Record one concise retained/rejected row in `EXPERIMENTS.md`, current speeds
-   in `BENCHMARKS.md`, and actual quality evidence in `QUALITY.md`.
+## Before starting
 
-## Techniques that worked here
+1. Read the reference files for the area you touch. Do not re-measure what
+   they or KNOWHOW already record unless the code path, compiler, allocation
+   or workload changed; name that change.
+2. Read the model's `docs/models/<model>/{BENCHMARKS,QUALITY,EXPERIMENTS}.md`,
+   its profile table (`profiles.hpp` or equivalent), its route policy
+   (`route_policy.hpp` or equivalent) and the TEMPORARY list (below).
+3. Follow AGENTS.md for builds, GPU access and the iteration workflow: build
+   and CPU/unit checks per item, one combined correctness plus performance
+   pass at the end. Never build while a timing window runs.
 
-- **Bandwidth and cache:** measure `tools/bench/gfx1151_peak.hip`, not a spec
-  sheet. Previous large-buffer controls reached roughly 240 GB/s. The 32 MiB
-  MALL cache can make repeatedly reused small matrices look unrealistically
-  fast: rotate weights beyond cache capacity or reproduce full-model traffic.
-- **GEMV:** coalesce packed weight loads, stage shared activations in LDS,
-  fuse QKV or gate/up reads where useful, and preserve each dot product's
-  accumulation order. More fusion can increase VGPR pressure and spills.
-  Two-iteration prefetch helped the small 320×10240 HC projection; wider
-  prefetch and applying it to larger matrices did not. Preserve the actual
-  rounded products/FMA sequence, not just the algebraic formula.
-  Integer WMMA helped wider Q8 verification only after retaining four K8
-  partials and the original reduction tree. Reducing one result per thread
-  avoided duplicate wave sums. DPP xor/add helped GDN; fewer waves or smaller
-  scratch alone did not help.
-  Repeat identical inputs at different tile columns: fast-math gave routed
-  Q8 minitiles different contraction until the product/FMA order was explicit.
-- **Verification and concurrency:** reuse quantized weights across token and
-  request rows. Tune real ragged shapes, including 3–8 rows and partial tiles.
-  Batch the complete draft transformer body, not only the vocabulary head;
-  keep each request's KV, recurrence, acceptance and RNG state independent.
-  A request dimension in GDN's grid reduced launch overhead for shallow
-  verification. Use disjoint scratch and rollback pointers, skip cancelled
-  rows before touching state, and keep descriptor storage alive until completion.
-  Test both shared and disjoint expert routing: weight reuse benefits shared
-  experts, but single-request experts need a compact path.
-  Qualify draft controllers on both ordinary and perfect-acceptance prompts.
-  Context-dependent attention cost favored shorter blocks here, but treating
-  a capped accepted-run estimate as uncensored slowed perfect acceptance.
-  Compare completed-token rates; raw acceptance fractions depend on draft width.
-  Group independent small projections in the launch grid and quantize batch
-  activations once in idle prefill scratch. Preserve each row's original
-  dot-product specialization; larger generic GEMV tiles can be slower.
-  Ragged Q8 groups benefited from masking the final group's loads/stores,
-  avoiding a separate weight pass. Profile mixed cohorts too: saturated
-  full-block costs miss repeated partial verification and odd-cohort fallbacks.
-  For Q4 experts, grouping across the full batch improved weight reuse.
-  A bounded grid can consume a compact device list without downloading its
-  count. Qualify disjoint routing too; the same approach slowed Q5 mixed work.
-  Exact packed-integer transforms can help both: spreading Q5 high-bit
-  nibbles with multiply/mask removed shifts without changing dequantization.
-- **Wave mode and compiler:** selected quantized kernels need wave64 while
-  other paths use wave32. Match helper/caller wave modes per translation unit.
-  One wave64 helped batched Q4 gate/up while preserving separate 32-lane
-  reductions; Q5 down, wider output tiles and 16-input Q4 groups were slower.
-  Iterative ILP scheduling helped selected 16-row Q4/Q5 kernels; applying it
-  globally was not a win. Inspect VGPR/LDS/private scratch and ISA with
-  `tools/prof/isa_mix.py`; occupancy alone is not the optimization objective.
-  For wide register-cached softmax, a scheduling barrier after each exponential
-  removed spills while preserving the sum order. Cache only bounded row sizes.
-  FP32 selector queries also benefited from bounded load scheduling: grouping
-  16 dot-product chains removed scalar-register spills without changing scores.
-  Verify generated register use and full-model time; barriers elsewhere lost.
-- **Attention and selection:** exact partial top-k can avoid sorting the full
-  context. Preserve tie ordering and FP32 ranking. Pack existing KV bytes into
-  bounded scratch/head groups without changing persistent precision. Do not
-  change softmax reduction order without the model's numerical qualification.
-  Two 16-lane query heads per wave helped verification after preserving both
-  original 32-lane dot partials and their offset-16 addition. Scalar AR stayed
-  faster at 32 lanes; sharing KV across different query rows was slower.
-  In draft attention, prefetching 32 V rows before their original sequential
-  FMAs hid load latency; advance the ring slot instead of dividing each time.
-  Pairing query heads helped wider blocks. Wider prefetch and four-head groups
-  regressed; the component gain translated to about 1% in the complete model.
-  For long H3 attention, packing V once into dead projection scratch replaced
-  repeated scalar LDS gathers. Sharing K/V LDS in sequential phases retained
-  occupancy; transposing V anew inside every attention tile was slower.
-  Smaller vision attention tiles saved scratch and time at 4096 patches;
-  ragged BLAS tails changed rounding. Qualify complete GEMM/encoder outputs
-  and specialize only the shapes that retain both quality and speed.
-- **Fusion and memory:** split repeated embedding/hidden projections instead
-  of concatenating duplicate inputs. Respect full-width HC normalization.
-  Reuse scratch, allocate rollback depth on demand, and avoid carrying entire
-  prefill chunks into draft catch-up. Fuse short convolution/history saves
-  while values are in registers; require one owner per channel so another
-  token tile cannot overwrite history still being read. UMA has placement
-  costs: mapped quantized weights and copied reusable audio/DiT weights behave
-  differently.
-  Match production allocation in GEMV microbenchmarks: gate/up gains on
-  `hipMalloc` buffers disappeared with read-only mapped weights. Anonymous
-  huge pages improved Q4 AR by about 2%; bounded parallel copying kept warm
-  readiness below one second. Include startup cost and separate anonymous
-  model memory from the reclaimable file cache when judging that tradeoff.
-  Cold HIP registration/upload can serialize page faults. Prefault existing
-  mappings in bounded parallel chunks; this improved text/audio/image startup
-  without another weight copy. Measure launch-to-ready and the first request,
-  since image components load lazily. Fault only active component ranges.
-  Size snapshots by valid KV rows and recurrent layers, not context capacity;
-  Qwen's FP16 KV is token-major but its FP32 reference KV is head-major.
-  Qualify dirty tails, cancellation, disk reload and image continuation.
-  Recurrent rollback can retain one full state plus exact update operands,
-  replaying only rejected prefixes; this cut Flash-Next's seven-draft reserve
-  to about 147 MiB/session. Recording an intermediate changed fast-math
-  contraction here. Compare the original kernel directly, preserve each
-  rounded product/FMA (including lane tails), and test every rollback prefix.
-  After catch-up writes all attention KV rows, only final request rows need
-  the remaining predictor projections/FFN; reuse idle scratch and retain
-  scalar-tail arithmetic.
-  Repeated voice cloning can reuse an exact waveform-reference frontier:
-  preserve convolution history and attention KV, key it by actual codec IDs,
-  and qualify replacement/cancellation plus the decoder's context reset.
-  This saved more complete-request time than faster individual TTS GEMVs.
-  Finish a norm's existing descending sum tree within one wave to remove
-  barriers without reordering additions. Check the BF16 output boundaries.
-  Unrolling cached RMSNorm changed FMA contraction despite passing greedy
-  replay. Explicit fused square accumulation restored scalar/batched full-logit
-  agreement; test small unsaturated inputs and every verification width.
-  For BF16 image kernels, branchless round-to-nearest-even conversion and
-  fused gate/up, SiLU and output packing helped; retain NaN payload handling.
-  A BF16 activation has only 65,536 inputs: exhaust that domain before
-  substituting an intrinsic, including signed zero and subnormals.
-  Reuse overlapping convolution windows in LDS while keeping the original
-  channel/tap accumulation order. Fuse normalization/RoPE or activation only
-  after preserving every intermediate BF16 rounding boundary.
-  H3's fused gate/up projections retain two BF16 results before FP32 SwiGLU;
-  AdaLN and SwiGLU then write directly in the next projection's packed layout.
-  This removed a large gate/up tensor and a packing pass. Pairing even/odd
-  WMMA output lanes enabled contiguous vector stores with identical bytes.
-  Split large projection interiors from their single ragged tail to remove
-  repeated bounds work. Paired-lane vector stores also sped up row-major
-  output projections; benchmark the complete block after each change.
-  Count library reservations too: H3 retained 32 MiB per rocBLAS handle.
-  Delete unused handles and share handles only across sequential work.
-  Reuse tensors after their last read; remove `restrict` where in-place
-  residual writes now alias an input.
-  rocBLAS can rotate the K reduction per output tile: matching that rotation
-  made native ASR convolutions byte-exact to PyTorch. For attention, lane
-  swizzles change softmax sum groups; preserve those groups and explicit FMA
-  operands. A near-identical single block can still drift over 50 blocks.
-  Lossless weight packing can still be a poor trade: 2% TTS speed for over
-  2 GiB extra copies was rejected. Non-temporal loads won cold microbenchmarks
-  but lost complete TTS requests; always reproduce model cache traffic.
-- **Graphs:** verify replay actually launches every new operation. Side-stream
-  work during capture is not automatically included in the graph. Check the
-  relevant shallow/deep dispatch boundaries and unprofiled wall time.
-  Independent snapshot workers need nonblocking streams and thread-local
-  capture validation; global capture failed when a peer copied its frozen
-  state. Test that overlap and compare snapshot bytes and replay logits.
+## New-model bring-up checklist (mandatory, in this order)
 
-## Quality and reporting
+A new model starts on whatever routes its shapes happen to hit. Our past
+ports lost 40 % prefill to upstream because fast routes were gated on another
+model's exact dimensions, fast paths were switched off "for accuracy" and
+never switched back, and upload formats silently kept fused routes off
+(`references/new-model-lessons.md`). Do every step; write the result of each
+into the model's EXPERIMENTS.md or KNOWHOW entry.
 
-Use an independent operator formula or pinned official teacher; two Gufo
-paths agreeing does not prove upstream parity. Compare matched token histories
-and find the first changed layer if logits drift. Never relax tolerances or
-replace goldens to accept a speedup. Test finite outputs and awkward tails
-(e.g. 1/8/9/32/33 rows), not only aligned shapes. End ragged inputs at the
-allocation boundary; oversized shared scratch can conceal invalid reads.
-Moving FP32 expressions into a device helper changed contraction here.
-Capture the first failing operator's inputs for a small replay; include
-unsaturated activations, since large synthetic values can hide the difference.
-Repeat across process/runtime reloads as well as cached requests. TTS reference
-caching concealed a speaker-softmax race: all waves must consume a shared
-maximum before scratch is reused for sums. The small shape passed; the real
-1536-channel shape failed an independent FP64 check.
+1. **Correctness against an independent reference.** F32 CPU reference
+   checked against llama.cpp (or the official implementation); per-position
+   KL, top-1/top-5, long-text NLL; batch widths 1, 5, 16 and decode versus
+   prefill. Fix root causes (stale caches, stale deferred state, wrong
+   normalization source) before touching precision. Any precision or route
+   change made only to pass accuracy is a TEMPORARY workaround (rule below).
+2. **Profile immediately against our own ceiling**, not against upstream.
+   Preflight the host (`tools/bench/host_preflight.sh`), then:
+   - `tools/prof/prof.py` for wall span, GPU busy and idle gaps of the timed
+     pass;
+   - a rocprofv3 kernel trace split per forward pass (at `Embed*` or the
+     LM-head launch), giving per kernel: time, launch count, bytes moved and
+     % of the measured 240 GB/s read ceiling (GEMV/decode) or of the
+     measured WMMA rate (prefill GEMM);
+   - launches per decode token and per prefill pass, by layer type.
+   Tuned GEMVs reach 89-91 % of 240 GB/s; a decode at 55 % of it, or a norm
+   kernel launched 82 times per pass where 5 suffice, is a lead
+   (`references/bandwidth-and-gemv.md`, `references/measurement-and-preflight.md`).
+3. **Check every upload format feeds the fused routes.** For each tensor
+   role, list the stored format, the uploaded format and which kernels accept
+   it. A fused route that runs only for F32/F16 rows is silently off when the
+   file stores Q8_0 or BF16. Widen or re-encode at upload when the fused route
+   needs it (`references/memory-and-upload.md`).
+4. **List the routes the model is NOT taking, and why.** Dump the stored
+   route policy for the model's real tensors (route test or startup log) and
+   compare with the profile from step 2. Every generic fallback needs a reason:
+   unqualified kernel, missing format, TEMPORARY workaround, or a measured
+   loss. Fix each one under "Fast paths by general rule".
+5. **Only last: matched comparison against upstream Gufo and llama.cpp.** Same
+   file, preflighted host, alternated processes, a deployed-model control
+   that reproduces its recorded numbers. Use upstream's per-kernel trace to
+   find what is left, not as the target: every matched metric must at least
+   tie, and we aim for our ceiling.
 
-For state or speculative changes, cover greedy output, sampled p/q rejection
-and residual correction, seeded replay, EOS, multi-turn continuation and
-snapshot restore. Add images/cancellation when those paths change. Timing-based
-controllers are for greedy decoding; sampled execution must retain seeded
-replay. Full model sweeps are final qualification, not each iteration.
+## Fast paths by general rule (mandatory)
 
-Measure C1 plus affected C2/C4/C6/C8. Keep prompt and cache state identical when
-comparing CLI single-user and HTTP C1. Model serving tables report the sum of
-individual request decode rates; define the timed scope and retain request
-latencies in raw profiling artifacts. Time execution directly: an asynchronous
-snapshot outside the decode timer must not be subtracted again at completion.
-Raise the benchmark server's per-client queue limit for
-C8 from one host; a rejected request is not a throughput result. For H3,
-prefer an analytic case or one block/forward pass;
-do not generate full videos during routine kernel work.
+- A route is enabled by a **shape rule**: alignment, K and N ranges, row
+  count, rank, head count or format the kernel supports, stated as the
+  kernel's actual constraint (for example "every matrix of at least 256 rows",
+  "K a multiple of 32"). Never by one model's exact dimensions (`K == 2560`,
+  `rank == 320`) and never by a negated identity check (`profile != X`,
+  `!IsFlashNext`).
+- A shape rule is qualified by operator tests at the real shapes of every
+  supported model and at ragged ones: 1, 8, 9, 33, 1023, 1024, 1025 rows,
+  K/N tails, start offsets, graph replay, against the generic route or an
+  independent formula (byte-exact or an explicit bound).
+- The decision is made once, per Config, in the route policy table
+  (`route_policy.hpp`, `profiles.hpp` for the qwen4exp engine), with an
+  exhaustive `switch` so a new profile does not compile until every route is
+  decided. Call sites read the stored decision; the predicates stay pure and
+  CPU-tested.
+- When a kernel body really hard-codes a dimension, the rule names that
+  dimension as the kernel's constraint and a `static_assert` keeps the policy
+  and the kernel equal. Generalizing the kernel is preferred to adding a
+  per-model copy.
+- Existing exact-dimension gates are debt: when a model hits a generic route
+  because of one, convert that gate to a shape rule with operator tests
+  rather than adding the new model's dims beside the old ones.
+
+## Temporary workaround rule (mandatory)
+
+- Any precision or route change made to fix accuracy (F32 instead of F16,
+  Q8_0 instead of the fused format, a fast path turned off, a different
+  rounding point) is TEMPORARY until its root cause is known and fixed.
+- Mark it in code with a `// TEMPORARY(accuracy):` comment naming the
+  suspected cause and the KNOWHOW entry (heading and date), and add it to the
+  model's TEMPORARY list in `docs/models/<model>/EXPERIMENTS.md` (or the
+  bring-up KNOWHOW entry while the model has no docs page): what, why, the
+  speed it costs if known, the accuracy it bought.
+- When a root cause is fixed, re-measure each open workaround removed, speed
+  and accuracy together, against the same reference. Keep whichever wins
+  (accuracy within the model's gate first, then speed); delete the loser and
+  its list entry. Record both measurements in KNOWHOW.
+- Bring-up is not finished while the list has entries without a re-measure
+  after the last root-cause fix.
+
+## The experiment loop
+
+1. **Scope.** One mechanism, one affected shape and one control. Define the
+   timed scope (prefill pass, decode token, verify cycle) and the arithmetic
+   contract (stored dtypes, rounding points, reduction order, tie order)
+   before changing dispatch (`references/quality-and-numerics.md`).
+2. **Ceiling first.** Work out what the kernel should cost: bytes / 240 GB/s,
+   FLOPs / measured WMMA rate, launch count x launch cost. Stop optimizing a
+   kernel that is within a few % of its ceiling; look for a removable pass
+   or launch instead.
+3. **Check the rejected list** (`references/rejected-ideas.md`). Repeat a
+   rejected idea only with a materially changed path and an explicit reason.
+4. **Implement and verify the operator.** Build only the affected target.
+   Standalone HIP experiments use `tools/bench/build.sh <name>` with
+   production-matched allocation and cache state. Operator test at real and
+   ragged shapes against an independent oracle; byte-identity where the
+   contract allows it, otherwise a bound fixed before measuring. Device-code
+   identity of untouched kernels: per-kernel code-object comparison
+   (`build/b1/cmp/kerncmp.py`, outside the tree: strip-debug `.text` and
+   masked `.kd`).
+5. **Review** by a second agent, fix, re-review (AGENTS.md iteration loop).
+6. **Combined pass, once per batch of items.** Preflighted host, production
+   binaries (not assertion builds), unprofiled baseline and candidate
+   alternated in the same window, deployed-model control first. Accuracy
+   against the independent reference in the same pass. Judge per request and
+   phase at 5 % and 10 ms; keep inconclusive results visibly inconclusive
+   (`references/measurement-and-preflight.md`).
+7. **Adopt or delete.** The winner becomes the default without a switch.
+   Delete the losing route; do not keep environment switches for rejected
+   experiments. Record the result in KNOWHOW, current speeds in
+   BENCHMARKS.md, quality evidence in QUALITY.md, a retained/rejected row in
+   EXPERIMENTS.md, and any general lesson in `references/`.
+
+## Reporting
+
+- Report tok/s and per-kernel time with the controls: deployed-model
+  control numbers, host preflight result, revision, toolchain, file hashes.
+- Report % of ceiling for the kernels that matter, not only the ratio to
+  upstream.
+- Quick unpreflighted A/Bs are direction only; say so.
+- Measure C1 plus the affected C2/C4/C6/C8 cohorts for serving changes;
+  serving tables sum individual request decode rates.
+
+## References
+
+| File | Contents |
+| --- | --- |
+| `references/new-model-lessons.md` | What went wrong on past ports and the checks that catch it |
+| `references/measurement-and-preflight.md` | Host preflight, controls, noise, matched windows, tracing, what invalidated results |
+| `references/bandwidth-and-gemv.md` | Ceilings, decode GEMV, launch and fusion of the decode token |
+| `references/prefill-gemm-and-wmma.md` | WMMA rates, LDS, tiles, dense and routed prefill GEMM |
+| `references/attention.md` | Prefill and decode attention, KV formats, selection |
+| `references/moe-and-routing.md` | Routers, expert grouping, routed GEMV/GEMM, skew |
+| `references/mtp-and-speculative.md` | Draft policy, verification, cost tables, acceptance |
+| `references/hc-ssm-fusion.md` | Hyper-connection mixers, DeltaNet/GDN, deferred residuals, fusion boundaries |
+| `references/memory-and-upload.md` | Upload formats, re-encode, placement, page cache, startup, code objects, KV memory |
+| `references/quality-and-numerics.md` | References, KL, NLL, bit identity, kerncmp, numerical hardware quirks |
+| `references/rejected-ideas.md` | Measured losses, so nobody repeats them |
+| `references/other-workloads.md` | Audio, image, video and vision lessons |
