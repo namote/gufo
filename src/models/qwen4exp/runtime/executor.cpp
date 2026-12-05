@@ -706,7 +706,7 @@ void Executor::CombineAbliterationBlocks(
   const std::uint32_t site_count = 3 * layers;
   const auto plan = PlanAbliteration(parts, table.profiles);
   const auto stride = qwen::AbliterationWeightedWords(layers);
-  if (adds.size() > 8)
+  if (adds.size() > kMaxAdditiveProfiles)
     throw std::invalid_argument("abliteration: more than 8 additive profiles");
   if (plan.blocks.size() + adds.size() > kAbliterationMaxBlocks)
     throw std::invalid_argument(
@@ -2051,8 +2051,8 @@ std::size_t Executor::SessionBytes(
 std::size_t Executor::DeferredScratchBytes() const {
   const auto& c = config();
   std::size_t bytes = batch_logits_ == nullptr
-                          ? std::size_t{8} *
-                                std::min(8U, options_.max_logit_rows) *
+                          ? std::size_t{kBatchSessions} *
+                                std::min(kDecodeRows, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
   const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;

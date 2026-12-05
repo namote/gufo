@@ -96,6 +96,10 @@ private:
   [[nodiscard]] Region PrivateRegion(State&, const ContinuationComponent&,
                                      bool loading) const;
   [[nodiscard]] void* RowData(State&, const ContinuationComponent&) const;
+  /// The rows of an append component `native` holds: KVarN record groups,
+  /// pooled blocks, or positions of the trunk or draft block.
+  [[nodiscard]] static std::uint32_t FrontierRows(const rocm::Session& native,
+                                                  ContinuationPart part);
   [[nodiscard]] cache::Completion Transfer(
       State&, bool load, cache::Stream&,
       const std::function<void(gufo::hip::TransferStream&)>&);

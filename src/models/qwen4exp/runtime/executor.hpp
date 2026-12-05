@@ -55,6 +55,16 @@ struct PrefillCheckpoint;
 struct SnapshotBlock;
 struct SnapshotChunk;
 
+/// Sessions one batched pass packs (ForwardBatch, MtpForwardBatch, a
+/// decode cohort; ModelOptions::decode_concurrency's limit).
+inline constexpr std::uint32_t kBatchSessions = 8;
+/// Rows per session a batched decode verifies at once, and the row count of
+/// one decode segment of a wide pass.
+inline constexpr std::uint32_t kDecodeRows = 8;
+/// Additive abliteration profiles (R5) a model can hold: the bits of a
+/// site's additive mask.
+inline constexpr std::uint32_t kMaxAdditiveProfiles = 8;
+
 /// The indexer's pooled blocks for a pass whose rows end at `end`, with
 /// `blocks` pooled before it. Sparse selection starts once a query sees more
 /// than indexer_top_k rows; from then on every complete block is pooled.
@@ -1119,11 +1129,10 @@ private:
   /// A decode batch's additive profiles (R5) at `site` (writer or residual
   /// rows of `layer`), after its projection: one launch per additive slot
   /// any session uses. Returns which sessions added.
-  std::array<bool, 8> AddBatchSites(std::span<const BatchItem> items,
-                                    std::span<const std::uint32_t> offsets,
-                                    float* output, std::uint32_t layer,
-                                    std::uint32_t site, std::uint32_t rows,
-                                    bool residual) const;
+  std::array<bool, kBatchSessions> AddBatchSites(
+      std::span<const BatchItem> items, std::span<const std::uint32_t> offsets,
+      float* output, std::uint32_t layer, std::uint32_t site,
+      std::uint32_t rows, bool residual) const;
   friend struct ExecutorTestAccess;
 
   enum class DiagnosticStage { kTarget, kDraft, kHead, kCatchUp };

@@ -198,7 +198,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       *error_msg = "KVarN bits must be 4, 6 or 8";
     return nullptr;
   }
-  if (options.decode_concurrency == 0 || options.decode_concurrency > 8) {
+  if (options.decode_concurrency == 0 ||
+      options.decode_concurrency > rocm::kBatchSessions) {
     AssignError(error_msg, "decode concurrency must be between one and eight");
     return nullptr;
   }
@@ -2462,21 +2463,22 @@ bool Session::DecodeStep(std::size_t max_tokens,
 template<class Request>
 bool Session::RunIsolatedBatch(std::span<const Request> requests,
                                std::string* error_msg) {
-  if (requests.empty() || requests.size() > 8) {
+  constexpr auto kSessions = rocm::kBatchSessions;
+  if (requests.empty() || requests.size() > kSessions) {
     AssignError(error_msg, "batch must contain 1..8 sessions");
     return false;
   }
-  std::array<BatchOutcome, 8> outcomes{};
-  std::array<std::uint64_t, 8> epochs{};
-  std::array<sampling::SamplerState::DrawState, 8> draws{};
-  std::array<speculative::PromptLookup<>::State, 8> lookup_states{};
+  std::array<BatchOutcome, kSessions> outcomes{};
+  std::array<std::uint64_t, kSessions> epochs{};
+  std::array<sampling::SamplerState::DrawState, kSessions> draws{};
+  std::array<speculative::PromptLookup<>::State, kSessions> lookup_states{};
   std::vector<Request> active;
   active.reserve(requests.size());
   // Every session whose BeforeExecution succeeded may have batch work
   // submitted; mark the end of it once the batch and its retries return.
   struct AfterBatch {
     std::span<const Request> requests;
-    std::array<bool, 8> executed{};
+    std::array<bool, kSessions> executed{};
     ~AfterBatch() {
       for (std::size_t i = 0; i < requests.size(); ++i)
         if (executed[i])
@@ -2649,7 +2651,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       std::ranges::none_of(requests, [](const auto& request) {
         return request.sampler->config().uses_random_sampling();
       })) {
-    std::array<MtpBatchController::Row, 8> rows{};
+    std::array<MtpBatchController::Row, rocm::kBatchSessions> rows{};
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const auto& r = requests[i];
       const auto cap = std::min<std::size_t>(

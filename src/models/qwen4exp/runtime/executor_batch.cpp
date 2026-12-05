@@ -21,9 +21,6 @@ bool UnpaddedQ8(std::uint32_t k) {
          qfn_mmq_q8_1_bytes(1, static_cast<int>(k)) == k / 32 * 36;
 }
 
-constexpr std::uint32_t kBatchSessions = 8;
-constexpr std::uint32_t kDecodeRows = 8;
-
 bool Fail(std::string* error, const std::string& message) {
   if (error != nullptr) {
     *error = message;
@@ -631,9 +628,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     if (diagnostics_active_ && item.hidden_row >= 0)
       cycle_diagnostics_.catch_up_rows += item.tokens.size();
     item.session->mtp_.residual_valid = !item.kv_only;
-    if (item.session->mtp_.position > c.indexer_top_k)
-      item.session->mtp_.blocks =
-          item.session->mtp_.position / c.compress_ratio;
+    item.session->mtp_.blocks = PooledBlocksAt(c, item.session->mtp_.position,
+                                               item.session->mtp_.blocks)
+                                    .after;
   }
   return true;
 }
@@ -1065,14 +1062,14 @@ void Executor::AbliterateBatchOutput(std::span<const BatchItem> items,
                       rows, false);
 }
 
-std::array<bool, 8> Executor::AddBatchSites(
+std::array<bool, kBatchSessions> Executor::AddBatchSites(
     std::span<const BatchItem> items, std::span<const std::uint32_t> offsets,
     float* output, std::uint32_t layer, std::uint32_t site, std::uint32_t rows,
     bool residual) const {
   const Config& c = config();
-  std::array<bool, 8> added{};
+  std::array<bool, kBatchSessions> added{};
   // One launch per additive slot any session uses at this site.
-  for (std::uint32_t a = 0; a < 8; ++a) {
+  for (std::uint32_t a = 0; a < kMaxAdditiveProfiles; ++a) {
     std::array<AbliterationSpan, kBatchSessions> spans{};
     bool used = false;
     for (std::size_t i = 0; i < items.size(); ++i) {

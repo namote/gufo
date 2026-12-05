@@ -8,20 +8,6 @@
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
 namespace gufo::models::qwen4exp {
-namespace {
-bool IsDraft(ContinuationPart part) {
-  return part == ContinuationPart::kDraftKey ||
-         part == ContinuationPart::kDraftValue ||
-         part == ContinuationPart::kDraftPooledKeys ||
-         part == ContinuationPart::kDraftRawKeys ||
-         part == ContinuationPart::kDraftResidual;
-}
-bool IsPool(ContinuationPart part) {
-  return part == ContinuationPart::kPooledKeys ||
-         part == ContinuationPart::kDraftPooledKeys;
-}
-}  // namespace
-
 ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::uint32_t context,
                                        std::uint32_t kept_rows, bool kvarn,
@@ -46,8 +32,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
               : cache::ComponentKind::kPrivateState,
           row,
           row ? (part == ContinuationPart::kKvarnRecords ? cache::Rows{1}
-                 : IsPool(part) ? cache::Rows{256} / ratio_
-                                : cache::Rows{256})
+                 : IsPoolPart(part) ? cache::Rows{256} / ratio_
+                                    : cache::Rows{256})
               : 0,
           state},
          part,
@@ -126,7 +112,7 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
   std::vector<cache::ComponentPosition> positions;
   positions.reserve(components_.size());
   for (const auto& component : components_) {
-    const bool draft_part = IsDraft(component.part);
+    const bool draft_part = IsDraftPart(component.part);
     // Private state belongs to this target checkpoint, including the lagging
     // predictor's residual and raw ring. Its execution frontier is recorded
     // by the draft row components and private metadata.
@@ -136,8 +122,8 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
              ? target
          : component.part == ContinuationPart::kKvarnRecords
              ? hip::KvarnReadGroups(target)
-         : IsPool(component.part) ? (draft_part ? draft_blocks : blocks)
-                                  : (draft_part ? draft : target)});
+         : IsPoolPart(component.part) ? (draft_part ? draft_blocks : blocks)
+                                      : (draft_part ? draft : target)});
   }
   return positions;
 }

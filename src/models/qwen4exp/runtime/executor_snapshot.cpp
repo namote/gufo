@@ -404,34 +404,40 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   return checkpoint;
 }
 
-/// KVarN sessions' payloads (records, FP16 sink and tail rows in place of
-/// the FP16 K/V of the trunk layers). FP16 payloads keep kSnapshotMagic.
-constexpr std::array<char, 8> kSnapshotKvarnMagic{'Q', 'F', 'N', 'S',
-                                                  'N', 'A', 'P', 'K'};
-constexpr std::array<char, 8> kSnapshotKvarn6Magic{'Q', 'F', 'N', 'S',
-                                                   'N', 'A', 'K', '6'};
-constexpr std::array<char, 8> kSnapshotKvarn8Magic{'Q', 'F', 'N', 'S',
-                                                   'N', 'A', 'K', '8'};
-constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
-                                             'N', 'A', 'P', '6'};
-/// FP16 recurrent state (GdnStateFormat::kFp16): the same three layouts with
-/// 'H' for 'A', and two bytes per recurrent state element. FP32 payloads keep
-/// the magics, header and bytes they had before the format existed.
-constexpr std::array<char, 8> HalfStateMagic(std::array<char, 8> magic) {
-  magic[5] = 'H';
-  return magic;
-}
-constexpr int SnapshotKvarnBits(std::array<char, 8> magic) {
-  if (magic[5] == 'H')
-    magic[5] = 'A';
-  if (magic == kSnapshotKvarn8Magic)
-    return 8;
-  if (magic == kSnapshotKvarn6Magic)
-    return 6;
-  if (magic == kSnapshotKvarnMagic)
-    return 4;
+/// Saved-session magics by trunk K/V format (KVarN width, 0 for FP16 K/V)
+/// and recurrent-state format. KVarN payloads hold records and FP16 sink and
+/// tail rows in place of the trunk layers' FP16 K/V; FP16 recurrent state
+/// (GdnStateFormat::kFp16) has 'H' for 'A' at [5] and two bytes per state
+/// element. FP32-state payloads keep the magics, header and bytes they had
+/// before the state format existed. The KVarN width is not in
+/// SnapshotPayloadVersion (engine.hpp): disk persistence keys on the adapter
+/// identity, which carries KvarnBits (continuation_adapter.cpp).
+namespace {
+
+struct SnapshotMagic {
+  int kvarn_bits;
+  bool half_state;
+  std::array<char, 8> magic;
+};
+constexpr std::array<SnapshotMagic, 8> kSnapshotMagics{{
+    {0, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'P', '6'}},
+    {4, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'P', 'K'}},
+    {6, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'K', '6'}},
+    {8, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'K', '8'}},
+    {0, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'P', '6'}},
+    {4, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'P', 'K'}},
+    {6, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'K', '6'}},
+    {8, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'K', '8'}},
+}};
+/// The KVarN width a payload's magic records (0: FP16 K/V or unknown).
+constexpr int SnapshotKvarnBits(const std::array<char, 8>& magic) {
+  for (const auto& entry : kSnapshotMagics)
+    if (entry.magic == magic)
+      return entry.kvarn_bits;
   return 0;
 }
+
+}  // namespace
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -479,24 +485,15 @@ namespace {
 SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
                                   const Session& session) {
   SnapshotHeader h{};
-  h.magic = kSnapshotMagic;
-  if (session.kvarn()) {
-    switch (session.kvarn_bits()) {
-      case 4:
-        h.magic = kSnapshotKvarnMagic;
-        break;
-      case 6:
-        h.magic = kSnapshotKvarn6Magic;
-        break;
-      case 8:
-        h.magic = kSnapshotKvarn8Magic;
-        break;
-      default:
-        throw std::invalid_argument("unsupported KVarN snapshot width");
-    }
-  }
-  if (session.state_format() == GdnStateFormat::kFp16)
-    h.magic = HalfStateMagic(h.magic);
+  const int bits = session.kvarn() ? session.kvarn_bits() : 0;
+  const bool half = session.state_format() == GdnStateFormat::kFp16;
+  const auto entry =
+      std::ranges::find_if(kSnapshotMagics, [&](const SnapshotMagic& m) {
+        return m.kvarn_bits == bits && m.half_state == half;
+      });
+  if ((session.kvarn() && bits == 0) || entry == kSnapshotMagics.end())
+    throw std::invalid_argument("unsupported KVarN snapshot width");
+  h.magic = entry->magic;
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();

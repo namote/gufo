@@ -24,17 +24,6 @@ void Check(hipError_t result) {
   if (result != hipSuccess)
     throw std::runtime_error(hipGetErrorString(result));
 }
-bool Draft(ContinuationPart part) {
-  return part == ContinuationPart::kDraftKey ||
-         part == ContinuationPart::kDraftValue ||
-         part == ContinuationPart::kDraftPooledKeys ||
-         part == ContinuationPart::kDraftRawKeys ||
-         part == ContinuationPart::kDraftResidual;
-}
-bool Pool(ContinuationPart part) {
-  return part == ContinuationPart::kPooledKeys ||
-         part == ContinuationPart::kDraftPooledKeys;
-}
 struct Metadata {
   std::uint32_t version{2};
   std::uint32_t target{}, draft{}, blocks{}, draft_blocks{}, hidden_base{};
@@ -177,16 +166,16 @@ public:
     CaptureDuringGuard readable(*this);
     for (const auto& component : adapter.layout_.Components()) {
       if (component.descriptor.kind != cache::ComponentKind::kAppendRows ||
-          Draft(component.part) != draft)
+          IsDraftPart(component.part) != draft)
         continue;
       const bool records = component.part == ContinuationPart::kKvarnRecords;
-      const auto a = records                ? hip::KvarnReadGroups(first)
-                     : Pool(component.part) ? first_block
-                                            : first;
+      const auto a = records                      ? hip::KvarnReadGroups(first)
+                     : IsPoolPart(component.part) ? first_block
+                                                  : first;
       const auto b =
           records ? hip::KvarnReadGroups(end + hip::kKvarnGroupTokens - 1)
-          : Pool(component.part) ? end_block
-                                 : end;
+          : IsPoolPart(component.part) ? end_block
+                                       : end;
       if (a < b)
         guard.BeforeOverwrite(component.descriptor.id, a, b);
     }
@@ -218,29 +207,27 @@ public:
     BeforeExecution();
     GuardAll();
   }
+  /// The most rows an append component can hold at the slot's context.
+  [[nodiscard]] std::uint32_t RowsAtContext(ContinuationPart part) const {
+    return part == ContinuationPart::kKvarnRecords
+               ? hip::KvarnReadGroups(adapter.context_)
+           : IsPoolPart(part)
+               ? adapter.context_ / adapter.model_->config().compress_ratio + 1
+               : adapter.context_;
+  }
   void BeforeRelease() noexcept override {
     CaptureDuringGuard readable(*this);
     for (const auto& component : adapter.layout_.Components())
       if (component.descriptor.kind == cache::ComponentKind::kAppendRows)
-        guard.BeforeRelease(
-            component.descriptor.id, 0,
-            component.part == ContinuationPart::kKvarnRecords
-                ? hip::KvarnReadGroups(adapter.context_)
-            : Pool(component.part)
-                ? adapter.context_ / adapter.model_->config().compress_ratio + 1
-                : adapter.context_);
+        guard.BeforeRelease(component.descriptor.id, 0,
+                            RowsAtContext(component.part));
   }
   void GuardAll() {
     CaptureDuringGuard readable(*this);
     for (const auto& component : adapter.layout_.Components())
       if (component.descriptor.kind == cache::ComponentKind::kAppendRows)
-        guard.BeforeOverwrite(
-            component.descriptor.id, 0,
-            component.part == ContinuationPart::kKvarnRecords
-                ? hip::KvarnReadGroups(adapter.context_)
-            : Pool(component.part)
-                ? adapter.context_ / adapter.model_->config().compress_ratio + 1
-                : adapter.context_);
+        guard.BeforeOverwrite(component.descriptor.id, 0,
+                              RowsAtContext(component.part));
   }
   ContinuationAdapter& adapter;
   cache::MutationGuard& guard;
@@ -489,7 +476,7 @@ Rows ContinuationAdapter::BlockRows(
     const ContinuationComponent& component) const {
   return component.part == ContinuationPart::kKvarnRecords
              ? hip::kKvarnGroupsPerBlock
-         : Pool(component.part)
+         : IsPoolPart(component.part)
              ? hip::kKvBlockTokens / model_->config().compress_ratio
              : hip::kKvBlockTokens;
 }
@@ -707,7 +694,7 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
     case ContinuationPart::kRawKeys:
     case ContinuationPart::kDraftRawKeys: {
       const auto positions = loading ? state.expected : Positions(state);
-      const bool draft = Draft(component.part);
+      const bool draft = IsDraftPart(component.part);
       std::uint32_t position = 0, blocks = 0;
       for (std::size_t i = 0; i < positions.size(); ++i) {
         const auto part = layout_.Components()[i].part;
@@ -899,6 +886,15 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     throw;
   }
 }
+std::uint32_t ContinuationAdapter::FrontierRows(const rocm::Session& native,
+                                                ContinuationPart part) {
+  return part == ContinuationPart::kKvarnRecords
+             ? hip::KvarnReadGroups(native.position_)
+         : IsPoolPart(part)
+             ? (IsDraftPart(part) ? native.mtp_.blocks : native.blocks_)
+             : (IsDraftPart(part) ? native.mtp_.position : native.position_);
+}
+
 cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
                                                    cache::ComponentId id,
                                                    Rows first, Rows end,
@@ -909,13 +905,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   if (!state.IsValid())
     throw std::logic_error("cannot read an invalid Flash-Next slot");
   const auto& native = state.CaptureState();
-  const auto rows =
-      component.part == ContinuationPart::kKvarnRecords
-          ? hip::KvarnReadGroups(native.position_)
-      : component.part == ContinuationPart::kTokens ? native.position_
-      : Pool(component.part)
-          ? (Draft(component.part) ? native.mtp_.blocks : native.blocks_)
-          : (Draft(component.part) ? native.mtp_.position : native.position_);
+  const auto rows = FrontierRows(native, component.part);
   // Private state may name rows too (cache::PrivateStateBytes): only append
   // components have row transfers.
   const auto row = component.descriptor.row_bytes;
@@ -988,12 +978,7 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
   if (!RetainsRows(id) || !state.IsValid() || first >= end)
     return {};
   const auto& native = state.CaptureState();
-  const auto frontier =
-      component.part == ContinuationPart::kKvarnRecords
-          ? hip::KvarnReadGroups(native.position_)
-      : Pool(component.part)
-          ? (Draft(component.part) ? native.mtp_.blocks : native.blocks_)
-          : (Draft(component.part) ? native.mtp_.position : native.position_);
+  const auto frontier = FrontierRows(native, component.part);
   if (end > frontier)
     throw std::invalid_argument("retained Flash-Next rows exceed frontier");
   const auto rows = BlockRows(component);
@@ -1053,8 +1038,8 @@ Rows ContinuationAdapter::RetainedTokenRows(cache::ComponentId id,
   const auto part = Component(id).part;
   return part == ContinuationPart::kKvarnRecords
              ? (rows + 1) * hip::kKvarnGroupTokens
-         : Pool(part) ? rows * model_->config().compress_ratio
-                      : rows;
+         : IsPoolPart(part) ? rows * model_->config().compress_ratio
+                            : rows;
 }
 
 bool ContinuationAdapter::OnlyRetained(const void* pointer) const {
