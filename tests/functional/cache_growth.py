@@ -31,7 +31,7 @@ def retry_copy_refused(server_log, start, end, prompt_tokens):
         prompt_end_pending(server_log, start, end, prompt_tokens)
 
 
-def prompt_end_pending(server_log, start, end, prompt_tokens, wait_s=15.0):
+def prompt_end_pending(server_log, start, end, prompt_tokens, wait_s=60.0):
     """Whether the earlier request queued a prompt-end checkpoint of exactly
     `prompt_tokens` (purpose=prompt_end, docs/KV-CACHE.md) that published only
     after the retry was admitted: the retry's first acquire of that prompt
@@ -40,7 +40,9 @@ def prompt_end_pending(server_log, start, end, prompt_tokens, wait_s=15.0):
     acquire (`covered`, or `min_step` beside a rewind point), so the copy is
     not the retry's.
     Matched by token count: functional requests run one at a time. Waits up
-    to `wait_s` for the publication."""
+    to `wait_s` for the publication: a long-context prompt end (1.7 GB on
+    Flash-Next c03) queued behind a checkpoint of the same size published
+    22 s after the retry when the disk wrote at ~400 MB/s."""
     published = re.compile(rf"schema=component-cache-v1 event=published tokens={prompt_tokens} "
                            r"(?:\S+ )*purpose=prompt_end(?:\s|$)")
     acquire = re.compile(rf"schema=component-cache-v1 event=acquire .*prompt_tokens={prompt_tokens}(?:\s|$)")
