@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Held disk publication must respect saved prefill.
+"""A held disk publication must not cost a request its saved prefill.
 
-Opt-in GPU test, outside hosted CI. The cap expectation is a main timing
-control; candidate correctness uses the default bounded expectation.
+Opt-in GPU test, outside hosted CI.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -36,17 +34,6 @@ def signature(answer):
     return (answer["choices"], answer["usage"]["completion_tokens"])
 
 
-def answer_of(result):
-    # A waiter that re-prefills from a shallow checkpoint splits prefill into
-    # different passes than a cold run. That can change its reasoning text
-    # without a cache bug, as cache_growth.py notes, so compare the answer
-    # and whether it reasoned.
-    choice = result["choices"][0]
-    message = choice["message"]
-    return (message.get("content"), message.get("tool_calls"), choice["finish_reason"],
-            bool((message.get("reasoning_content") or "").strip()))
-
-
 def archive():
     rng = random.Random(617)
     words = ("configuration checkpoint retention validation filesystem scheduler "
@@ -56,9 +43,8 @@ def archive():
     return " ".join(rng.choice(words) for _ in range(55000))
 
 
-def run_case(args, command, case, report):
-    publish = case == "publish"
-    output = args.output / case
+def run_case(args, command, report):
+    output = args.output / "held"
     output.mkdir()
     disk, gate = output / "disk", output / "gate"
     gate.mkdir()
@@ -73,18 +59,13 @@ def run_case(args, command, case, report):
                    "GUFO_TEST_DISK_DIRECTORY": str(disk),
                    "GUFO_TEST_DISK_MANIFEST_ONLY": "1"}
     row = {"command": command, "status": "running", "requests": {}}
-    report["cases"][case] = row
+    report["cases"]["held"] = row
     write_json(args.output / "report.json", report)
     log = output / "server.log"
     release_lock = threading.Lock()
 
     def published():
         return [int(n) for n in re.findall(r"event=published tokens=(\d+)", log.read_text())]
-
-    def wait_events(stage):
-        return [dict(re.findall(r"(\w+)=([^\s]+)", line))
-                for line in log.read_text().splitlines()
-                if "event=publication_wait " in line and f"stage={stage} " in line]
 
     def chat(label, messages, cache=True):
         body = {"model": option(command, "--served-model-name", "publication-wait"),
@@ -110,7 +91,6 @@ def run_case(args, command, case, report):
                 row["release_time"] = time.time()
                 (gate / "release").touch()
 
-    timer = None
     try:
         with server(command, log, 300, environment):
             requested_mode = option(command, "--speculative", "off")
@@ -130,78 +110,55 @@ def run_case(args, command, case, report):
             wait_until(lambda: (gate / "blocked").exists(), 60, "held manifest")
             row["blocked_file"] = (gate / "blocked").read_text()
             # A new user message branches before the previous assistant tail.
-            # The pending semantic boundary matches but its live frontier does not.
+            # The deep prompt checkpoint matches it, but its write is queued
+            # behind the held manifest.
             follow = deep + [{"role": "user", "content":
                 "Updated final instruction: reply with only ACK."}]
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(chat, "waiter", follow)
-                try:
-                    if publish:
-                        starts = wait_until(lambda: wait_events("start"), 60,
-                                            "waiter admission wait")
-                        assert len(starts) == 1, starts
-                        row["wait_start"] = starts[0]
-                    timer = threading.Timer(.25 if publish else 130, release)
-                    timer.start()
-                    waited = future.result(timeout=240)
-                finally:
-                    if timer:
-                        timer.cancel()
-                    release()
-            wait_until(lambda: max(published()) >= 50000, 60, "deep publication")
+            try:
+                waited = chat("waiter", follow)
+                # The boundary it restored was not yet on disk.
+                before_release = published()
+            finally:
+                release()
+            prompt_tokens = waited["usage"]["prompt_tokens"]
+            # The waiter's own prompt end, queued behind the held manifest.
+            wait_until(lambda: prompt_tokens in published(), 120,
+                       "the waiter's prompt-end publication")
             retried = chat("retry", follow)
             cold = chat("cold", follow, cache=False)
             assert signature(retried) == signature(cold)
-            if publish:
-                assert signature(waited) == signature(cold)
-            else:
-                assert answer_of(waited) == answer_of(cold), (answer_of(waited), answer_of(cold))
+            assert signature(waited) == signature(cold)
             usage = waited["usage"]
             timing = usage["gufo"]
-            assert retried["usage"]["gufo"]["cache_disk_hit"], retried["usage"]
             assert cold["usage"]["cached_tokens"] == 0, cold["usage"]
             if option(command, "--speculative", "off") != "off":
                 assert usage.get("draft_tokens", 0) > 0, usage
-            if publish:
-                assert timing["cache_disk_hit"], timing
-                assert timing["prefill_tokens"] < 64, timing
-                start = row["wait_start"]
-                releases = [event for event in wait_events("release")
-                            if event["request"] == start["request"]
-                            and event["checkpoint_id"] == start["checkpoint_id"]]
-                assert len(releases) == 1, releases
-                ended = releases[0]
-                assert ended["release"] == "not_pending", ended
-                assert 0 < float(ended["wait_ms"]) < float(start["limit_ms"]), (start, ended)
-                row["wait_release"] = ended
-            else:
-                # Only a shallow seed checkpoint may be on disk while the deep
-                # one is held. The waiter may restore it, but not the held checkpoint.
-                assert usage["cached_tokens"] < 4096, usage
-                assert timing["prefill_tokens"] > 4096, timing
-                if args.expect == "cap":
-                    limit = 120000
-                else:
-                    starts = re.findall(r"event=publication_wait .*stage=start .*limit_ms=([\d.e+-]+)",
-                                        log.read_text())
-                    assert len(starts) == 1, starts
-                    limit = float(starts[0])
-                    assert 0 < limit < 60000, limit
-                    assert "release=cost_bound" in log.read_text()
-                queue = timing["queue_ms"]
-                assert limit * .95 <= queue <= limit + max(3, limit * .05), (queue, limit)
-                row["wait_limit_ms"] = limit
+            # A held disk queue costs no wait and no re-prefill: the waiter
+            # restores the deep checkpoint from the queued write's
+            # captured bytes (#617 bounded the wait it once needed).
+            text = log.read_text()
+            assert "event=publication_wait " not in text, "waiter parked"
+            assert not timing["cache_disk_hit"], timing
+            assert usage["cached_tokens"] >= 50000, usage
+            assert timing["prefill_tokens"] < 64, timing
+            assert usage["cached_tokens"] + timing["prefill_tokens"] == prompt_tokens, usage
+            queued = [int(n) for n in re.findall(r"event=rewind_restored .*point=queued tokens=(\d+)", text)]
+            assert usage["cached_tokens"] in queued, (queued, usage)
+            assert usage["cached_tokens"] not in before_release, (before_release, usage)
+            # Once published, the unchanged retry restores its whole prompt from disk.
+            usage = retried["usage"]
+            assert usage["gufo"]["cache_disk_hit"], usage
+            assert usage["cached_tokens"] == prompt_tokens, usage
+            assert usage["gufo"]["prefill_tokens"] == 0, usage
             # Qualify a real deep publication, not just a queued job. There
             # is no RAM checkpoint tier: every checkpoint is on disk only.
-            payloads = [int(n) for n in re.findall(r"event=published .*payload_bytes=(\d+)", log.read_text())]
+            payloads = [int(n) for n in re.findall(r"event=published .*payload_bytes=(\d+)", text)]
             assert payloads, "no publication"
             row.update(status="passed", max_payload_bytes=max(payloads))
     except BaseException as exc:
         row.update(status="failed", error=repr(exc))
         raise
     finally:
-        if timer:
-            timer.cancel()
         release()
         write_json(args.output / "report.json", report)
         shutil.rmtree(disk, ignore_errors=True)
@@ -211,8 +168,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fault-library", type=Path, required=True)
-    parser.add_argument("--case", action="append", choices=("bound", "publish"))
-    parser.add_argument("--expect", choices=("bounded", "cap"), default="bounded")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     args.output = args.output.resolve()
@@ -228,12 +183,11 @@ def main():
     if option(command, "--served-model-name") is None:
         command += ["--served-model-name", "publication-wait"]
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {**provenance(), "cases": {}, "expect": args.expect,
+    report = {**provenance(), "cases": {},
               "workload_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "fault_library_sha256": hashlib.file_digest(args.fault_library.open("rb"), "sha256").hexdigest()}
     try:
-        for case in dict.fromkeys(args.case or ("bound", "publish")):
-            run_case(args, command, case, report)
+        run_case(args, command, report)
     finally:
         report["status"] = "passed" if report["cases"] and all(
             row["status"] == "passed" for row in report["cases"].values()) else "failed"

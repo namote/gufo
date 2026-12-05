@@ -837,8 +837,11 @@ Known cache-work failures exit nonzero and retain controls/evidence; they are
 not skipped, marked as expected passes, or fixed in this test-only card.
 
 Publication-wait regression #617 uses the same process-local fault library,
-filtered to hold a manifest after its payload is written. It checks both an
-expired recomputation budget and publication before that budget expires:
+filtered to hold a manifest after its payload is written. While the deep prompt
+checkpoint's write is queued behind the held manifest, a follow-up branching
+after it must restore that checkpoint from the queued write's captured bytes
+(`rewind_restored point=queued`): no publication wait, no disk hit, fewer than
+64 prefilled tokens, and the cold answer exactly:
 
 ```sh
 nix develop -c python3 tests/functional/publication_wait.py \
@@ -847,19 +850,16 @@ nix develop -c python3 tests/functional/publication_wait.py \
   --mtp-model /path/to/mtp.gguf --speculative mtp --sessions 1 --context 65536
 ```
 
-The runner uses a fresh 8 GiB disk tier, requires an actual deep publication and
-disk restore, and retains all
-HTTP requests/responses and timings. It removes its own cache after each case.
-Use `--case bound --expect cap` only for a matched pre-fix main timing control;
-candidate correctness uses the default `bounded` expectation. The bound case
-schedules release after 130 seconds and releases earlier if the waiter finishes;
-the child-only helper has a longer safety timeout. The bound waiter re-prefills
-from the deepest checkpoint it can restore. That can be a shallow seed on disk, so the waiter must match the cold answer and reasoning
-mode, not the full reasoning text. The retry must still match cold exactly. The
-publication case waits for the scheduler's actual park before starting its
-250 ms release timer, then checks the matching request/checkpoint release before
-its deadline and a disk restore. These checks stay outside hosted CI and the
-routine API suites.
+The runner uses a fresh 8 GiB disk tier and retains all HTTP requests/responses
+and timings. It removes its own cache after the run. After releasing the gate it
+waits for the follow-up's own prompt end to publish; the unchanged retry must
+then restore the whole prompt from disk and match cold exactly. The bounded wait
+#617 added still applies when a queued write cannot be restored (its rows are
+gone); the scheduler and cache unit tests cover it, since this workload always
+keeps the queued bytes restorable. The former `bound`/`publish` cases and
+`--expect cap` were removed: since the cache restores from queued writes, the
+held publication never parks the follow-up. These checks stay outside hosted
+CI and the routine API suites.
 
 PR #677's staging-reclamation case (`--case reclaim`) is removed: it exercised
 RAM checkpoint reclamation, and Qwen27B and Flash-Next keep no RAM checkpoints.
