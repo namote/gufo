@@ -603,8 +603,7 @@ constexpr std::uint32_t kHcDecodeMaxRows = 8;
 /// call or a launch error (including weights whose K, `cols`, is not 10240).
 bool HcDownSiluQ8_1(const void* weights, const void* input, float* lo,
                     float scale, std::uint32_t rows, std::uint32_t k_padded,
-                    void* lo_q8, hipStream_t stream,
-                    std::uint32_t cols = 10240);
+                    void* lo_q8, hipStream_t stream, std::uint32_t cols);
 /// Resolves HcDownSiluQ8_1's kernels before serving, without launching.
 hipError_t PrepareHcDecodeKernels();
 /// gate[i] = silu(gate[i]) * up[i], in place in `gate`.
@@ -701,26 +700,25 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 /// returns false.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
-                   std::uint32_t rows = 320, std::uint32_t cols = 10240);
+                   std::uint32_t rows, std::uint32_t cols);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
 /// Fixed geometry: 24 query heads, two KV heads, 256 dimensions, 64 rotary.
 /// Requires at least 1024 tokens; cache capacity must include position +
-/// tokens. `heads`, `kv_heads` and `hidden` (K) describe the weights; the
-/// defaults are the fixed geometry, and any other launches nothing and
-/// returns false (route_policy.hpp AttentionQkvEpilogue).
+/// tokens. `heads`, `kv_heads` and `hidden` (K) describe the weights; any
+/// geometry other than the fixed one launches nothing and returns false
+/// (route_policy.hpp AttentionQkvEpilogue).
 /// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
                       float* gate, __half* keys, __half* values,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {},
-                      const std::uint32_t* kv_blocks = nullptr,
-                      std::uint32_t heads = 24, std::uint32_t kv_heads = 2,
-                      std::uint32_t hidden = 2560);
+                      const qwen::vision::DeviceRope* rope,
+                      const YarnRope& yarn, const std::uint32_t* kv_blocks,
+                      std::uint32_t heads, std::uint32_t kv_heads,
+                      std::uint32_t hidden);
 
 /// Exact Q8_0 HC up projection and F16-input mixer in groups of eight row
 /// tiles (route::HcProjection::kRowGroup8; Flash-Next's hidden 2560, rank
@@ -826,8 +824,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 /// `m` x `k` describe the weights; only 320 x 10240 has the deep-step
 /// launches, any other shape runs SmallGemmStable at its own size.
 void HcDownSiluF16(const void* w, const float* x, float* out,
-                   std::uint32_t n_tokens, hipStream_t stream,
-                   std::uint32_t m = 320, std::uint32_t k = 10240);
+                   std::uint32_t n_tokens, hipStream_t stream, std::uint32_t m,
+                   std::uint32_t k);
 
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.

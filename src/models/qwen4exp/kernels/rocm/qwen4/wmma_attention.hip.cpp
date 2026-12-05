@@ -912,6 +912,7 @@ bool WmmaCausalAttention16(const float* q, const float* gate,
 
 // Loaded at executor creation (code_objects.hpp).
 const CodeObjectAnchor kCodeObject{
-    Qwen4WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, 0>};
+    Qwen4WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, 0>,
+    CodeObjectUse::kWmmaPrefillHeads16};
 
 }  // namespace gufo::models::qwen4exp::rocm::qwen4

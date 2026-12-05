@@ -598,6 +598,7 @@ bool HcMixQ8FusedQwen4(void* state, const HcFusedMix& mix,
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{HcMixQ8FusedQwen4Kernel<1>};
+const CodeObjectAnchor kCodeObject{HcMixQ8FusedQwen4Kernel<1>,
+                                   CodeObjectUse::kHcMixerHidden2048};
 
 }  // namespace gufo::models::qwen4exp::rocm

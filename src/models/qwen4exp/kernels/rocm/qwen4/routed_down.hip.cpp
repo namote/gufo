@@ -368,6 +368,7 @@ bool RoutedDownQ5KF16Gemm(const void* w, const __half* x,
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{Qwen4RoutedDownF16Kernel<WeightType::kQ5_K>};
+const CodeObjectAnchor kCodeObject{Qwen4RoutedDownF16Kernel<WeightType::kQ5_K>,
+                                   CodeObjectUse::kRoutedDownQ5K};
 
 }  // namespace gufo::models::qwen4exp::rocm::qwen4

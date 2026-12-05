@@ -159,7 +159,7 @@ int main() {
     };
     const auto down_fused = [&](int c, hipStream_t s) {
       Require(q::HcDownSiluQ8_1(down[c], xq, lo_f, scale, rows, lo_cols,
-                                lo_q8_f, s),
+                                lo_q8_f, s, kHcDim),
               "fused down");
     };
     const auto up_gemv = [&](int c, hipStream_t s) {

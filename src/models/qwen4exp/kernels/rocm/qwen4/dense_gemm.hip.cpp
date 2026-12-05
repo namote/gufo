@@ -909,6 +909,7 @@ bool DenseF16SsmGemm8192(const void* w, const __half* x, const float* conv_w,
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{Qwen4SsmConvBoundaryKernel};
+const CodeObjectAnchor kCodeObject{Qwen4SsmConvBoundaryKernel,
+                                   CodeObjectUse::kDenseGemmQwen4};
 
 }  // namespace gufo::models::qwen4exp::rocm::qwen4
