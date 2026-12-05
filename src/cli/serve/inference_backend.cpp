@@ -1081,6 +1081,15 @@ private:
   std::vector<float> rollback_logits_;
 };
 
+// Reports one batched-advance lane's failure to its own slot, so its peers
+// keep their results; rethrows when the caller gave the lane no slot.
+void FailAdvanceLane(const TextRunnerAdvance& advance,
+                     std::exception_ptr failure) {
+  if (!advance.failure)
+    std::rethrow_exception(failure);
+  *advance.failure = std::move(failure);
+}
+
 QwenTextRunnerState& RequireQwenState(TextRunnerState& state) {
   auto* qwen = dynamic_cast<QwenTextRunnerState*>(&state);
   if (qwen == nullptr) {
@@ -1716,26 +1725,56 @@ public:
     samplers.reserve(decodes.size());
     requests.reserve(decodes.size());
     indices.reserve(decodes.size());
+    // A lane that fails its own preparation or publication fails alone; its
+    // peers keep their steps. A failure inside the shared verification
+    // cannot be told apart, so it fails every lane in it.
+    const auto fail = [&steps](std::size_t index) {
+      steps[index] = {};
+      steps[index].failure = std::current_exception();
+    };
     for (std::size_t index = 0; index < decodes.size(); ++index) {
       const auto& decode = decodes[index];
-      auto& state = RequireQwenState(decode.state.get());
-      states.push_back(&state);
       auto& sampler = samplers.emplace_back(decode.sampler.get());
-      if (state.PrepareSpeculativeDecode(decode.max_tokens, sampler,
-                                         steps[index])) {
-        requests.push_back(state.VerificationRequest(
-            decode.max_tokens - steps[index].selections.size(), sampler));
-        indices.push_back(index);
+      states.push_back(nullptr);
+      try {
+        auto& state = RequireQwenState(decode.state.get());
+        states.back() = &state;
+        // VerifyBatch rejects the whole batch for one invalid sampler.
+        sampler.config().Validate();
+        if (state.PrepareSpeculativeDecode(decode.max_tokens, sampler,
+                                           steps[index])) {
+          requests.push_back(state.VerificationRequest(
+              decode.max_tokens - steps[index].selections.size(), sampler));
+          indices.push_back(index);
+        }
+      } catch (...) {
+        fail(index);
       }
     }
-    auto verified = speculative::SpeculativeVerifier::VerifyBatch(requests);
+    std::vector<speculative::SpeculativeVerifier::StepResult> verified;
+    try {
+      verified = speculative::SpeculativeVerifier::VerifyBatch(requests);
+      if (verified.size() != requests.size()) {
+        throw std::runtime_error(
+            "Qwen batched verification returned an invalid result count");
+      }
+    } catch (...) {
+      for (const std::size_t index : indices)
+        fail(index);
+      indices.clear();
+    }
     for (std::size_t item = 0; item < indices.size(); ++item) {
       const std::size_t index = indices[item];
-      states[index]->FinishSpeculativeDecode(std::move(verified[item]),
-                                             samplers[index], steps[index]);
+      try {
+        states[index]->FinishSpeculativeDecode(std::move(verified[item]),
+                                               samplers[index], steps[index]);
+      } catch (...) {
+        fail(index);
+      }
     }
     for (std::size_t index = 0; index < decodes.size(); ++index)
-      decodes[index].sampler.get().SetRngState(samplers[index].rng_state());
+      if (!steps[index].failure)
+        decodes[index].sampler.get().SetRngState(samplers[index].rng_state());
     return steps;
   }
 
@@ -1750,27 +1789,58 @@ public:
           "Qwen batched decode requires two to eight sessions");
     }
 
+    // A lane that fails its own checks stays out of the pass and fails
+    // alone; its peers advance. Nothing is mutated before these checks.
     std::vector<hip::QwenGpuBatchItem> items;
     std::vector<QwenTextRunnerState*> states;
+    std::vector<const TextRunnerAdvance*> lanes;
     items.reserve(advances.size());
     states.reserve(advances.size());
+    lanes.reserve(advances.size());
     for (const auto& advance : advances) {
-      auto& qwen = RequireQwenState(advance.state.get());
-      if (!qwen.frontier().has_value()) {
-        throw std::logic_error("Qwen batched state has no retained frontier");
+      try {
+        auto& qwen = RequireQwenState(advance.state.get());
+        if (!qwen.frontier().has_value()) {
+          throw std::logic_error("Qwen batched state has no retained frontier");
+        }
+        const auto position = static_cast<std::uint32_t>(qwen.position());
+        qwen.executor().CheckBatchLane(position);
+        states.push_back(&qwen);
+        items.push_back({
+            .executor = &qwen.executor(),
+            .token_id = advance.token,
+            .position = position,
+        });
+        lanes.push_back(&advance);
+      } catch (...) {
+        FailAdvanceLane(advance, std::current_exception());
       }
-      states.push_back(&qwen);
-      items.push_back({
-          .executor = &qwen.executor(),
-          .token_id = advance.token,
-          .position = static_cast<std::uint32_t>(qwen.position()),
-      });
     }
+    if (lanes.size() == 1) {
+      try {
+        Advance(lanes.front()->state.get(), lanes.front()->token);
+      } catch (...) {
+        FailAdvanceLane(*lanes.front(), std::current_exception());
+      }
+      return;
+    }
+    if (lanes.empty())
+      return;
 
-    const auto frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
-    if (frontiers.size() != states.size()) {
-      throw std::runtime_error(
-          "Qwen batched decode returned an invalid frontier count");
+    // A failure inside the shared pass cannot be told apart per lane: every
+    // lane in it may have written its rows and recurrent state.
+    std::vector<tokenization::TokenId> frontiers;
+    try {
+      frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
+      if (frontiers.size() != states.size()) {
+        throw std::runtime_error(
+            "Qwen batched decode returned an invalid frontier count");
+      }
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (const auto* lane : lanes)
+        FailAdvanceLane(*lane, failure);
+      return;
     }
     for (std::size_t index = 0; index < states.size(); ++index) {
       states[index]->set_position(states[index]->position() + 1);
