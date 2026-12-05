@@ -911,9 +911,12 @@ public:
     /// Lets another request reuse this prompt's first common_tokens.
     ///
     /// Returns the position, at most common_tokens, where this request will
-    /// publish a RAM checkpoint before prefilling past it, reusing a planned
+    /// keep a checkpoint (in RAM, or a component cache's disk queue) before
+    /// prefilling past it, reusing a planned
     /// checkpoint within kSharedCheckpointSlack tokens. Zero when the runner
-    /// cannot snapshot or this request is no longer before that position.
+    /// cannot snapshot, its cache cannot keep the checkpoint for others (a
+    /// component cache without a disk), or this request is no longer before
+    /// that position.
     /// Other requests depend on it, waiting now or arriving later, so it is
     /// retained with continuation priority rather than as an optional copy.
     [[nodiscard]] std::size_t ShareCheckpoint(std::size_t common_tokens);

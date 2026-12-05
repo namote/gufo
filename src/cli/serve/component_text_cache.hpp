@@ -144,6 +144,10 @@ public:
     // own captures, as on an empty disk, so its prefill passes do not depend
     // on what the disk holds.
     [[nodiscard]] bool CaptureRefused(std::size_t boundary) const;
+    // Whether a checkpoint other requests wait for (SnapshotPurpose::
+    // kBranchPoint) can be kept for them. There is no RAM tier: only the
+    // disk keeps one, and only for a prompt that may go there.
+    [[nodiscard]] bool KeepsBranchPoints() const noexcept;
     [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Capture();
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
 
@@ -322,6 +326,7 @@ public:
   [[nodiscard]] std::size_t CaptureBytes() const;
   [[nodiscard]] std::size_t CaptureBytes(std::size_t boundary) const;
   [[nodiscard]] bool CaptureRefused(std::size_t boundary) const;
+  [[nodiscard]] bool KeepsBranchPoints() const noexcept;
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Capture();
   [[nodiscard]] std::optional<ComponentCacheMetrics> Metrics() const;
 

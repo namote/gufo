@@ -1626,6 +1626,11 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
   if (!capabilities.incremental_prefill || !capabilities.prefix_reuse ||
       !capabilities.snapshot || !capabilities.fork)
     return 0;
+  // A component cache keeps a shared checkpoint only on its disk. Without
+  // one, a peer would wait for a capture that is never kept and then
+  // prefill cold anyway, and the split pass would buy nothing.
+  if (!impl_->lease.KeepsBranchPoints())
+    return 0;
   // The complete prompt is retained only after decoding starts; share the
   // last prefill position instead so peers can start sooner.
   const auto target =

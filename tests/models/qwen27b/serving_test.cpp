@@ -443,8 +443,18 @@ void CheckGeneratedFrontierReuse(
     Backend oracle, forks;
     const auto mode =
         speculative ? draft : gufo::server::TextSpeculativeConfig{};
+    // Forks restore the leader's shared checkpoint from the disk queue, as
+    // in production: the component cache keeps no RAM checkpoints, so
+    // without --cache-disk only live frontiers are reused (docs/SERVER.md).
+    TemporaryDirectory directory("gufo-qwen-fork-cache");
+    const gufo::server::TextDiskCacheConfig disk{
+        .directory = directory.path(),
+        .model_artifact_fingerprint = std::string(64, 'a'),
+        .draft_model_artifact_fingerprint =
+            speculative ? std::string(64, 'b') : "",
+    };
     Expect(oracle.load(model, &error, 256, 1, {}, {}, mode), error);
-    Expect(forks.load(model, &error, 256, 4, {}, {}, mode), error);
+    Expect(forks.load(model, &error, 256, 4, {}, {}, mode, disk), error);
     const std::vector<gufo::tokenization::ChatMessage> messages{
         {Role::kUser,
          "Explain why careful reasoning and clear examples make technical "

@@ -113,6 +113,11 @@ bool ComponentTextCache::Lease::CaptureRefused(std::size_t boundary) const {
   return boundary != impl_->prompt.size() || impl_->NearRewind(boundary) ||
          cache.HoldsExactly(tokens, impl_->input);
 }
+bool ComponentTextCache::Lease::KeepsBranchPoints() const noexcept {
+  // As TryReserveSnapshot and CaptureDurable decide for a branch point.
+  return impl_->persist && impl_->cache->queue &&
+         impl_->cache->resources->copy_observed_rows;
+}
 std::size_t ComponentTextCache::Lease::CaptureBytes() const {
   return impl_->cache->CaptureCopyBytes(
       *impl_->entry->history,
@@ -404,6 +409,10 @@ std::size_t ServingCacheLease::CaptureBytes(std::size_t boundary) const {
 }
 bool ServingCacheLease::CaptureRefused(std::size_t boundary) const {
   return component_ && component_->CaptureRefused(boundary);
+}
+bool ServingCacheLease::KeepsBranchPoints() const noexcept {
+  // The legacy cache keeps branch points in RAM.
+  return !component_ || component_->KeepsBranchPoints();
 }
 std::unique_ptr<TextRunnerSnapshot> ServingCacheLease::Capture() {
   return component_->Capture();
