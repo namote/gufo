@@ -6,10 +6,6 @@
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
-/// EXL3 decode passes chain their recurrent state too (GdnKernel<false>);
-/// the one switch if a measurement shows the serial replay losing there.
-constexpr bool kGdnChainExl3 = true;
-
 /// Ring slots [first, first + count) (GdnChainWords::round bits).
 std::uint32_t ChainSlots(std::uint32_t first, std::uint32_t count) {
   std::uint32_t mask = 0;
@@ -260,8 +256,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // every other pass reads the states as they are, so the chain is stored
   // first (ordered on the stream before this pass).
   const bool chain = gdn_chain_enabled_ && !prefill_phase &&
-                     checkpoint == nullptr && n <= kVecBatch && !score_pass_ &&
-                     (kGdnChainExl3 || model_->output().exl3 == nullptr);
+                     checkpoint == nullptr && n <= kVecBatch && !score_pass_;
   if (!chain && !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
     return false;
   if (chain) {

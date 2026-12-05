@@ -465,10 +465,6 @@ public:
     /// once per pass (kernels.hpp GdnStateFormat). Snapshots, rewind points
     /// and continuation payloads carry the same format.
     GdnStateFormat recurrent_state{GdnStateFormat::kFp32};
-    /// Diagnostic chunk-policy hook for EXL3. Zero preserves the caller's
-    /// existing policy; a nonzero limit is bounded by max_batch. The caller
-    /// still supplies checkpoint/cancellation boundaries to PrefillChunkRows.
-    std::uint32_t exl3_prefill_chunk_rows{0};
   };
 
   ~Executor();
@@ -911,8 +907,6 @@ public:
   /// Bytes of one linear layer's recurrent state in state_format().
   [[nodiscard]] std::size_t GdnStateBytes() const noexcept;
 
-  [[nodiscard]] std::uint32_t PrefillChunkRows(
-      std::uint32_t requested, std::uint32_t until_checkpoint) const noexcept;
   /// Host-only estimate of the disjoint persistent bucket slabs. Zero means
   /// invalid geometry (error_msg explains); excludes existing stage gate/up,
   /// s_.down_e and the decode path's 64 * used exponents. Uses a 64-row tile.
@@ -1327,8 +1321,8 @@ private:
   /// copy on EXL3 models that keep one, else `down`.
   [[nodiscard]] const DeviceTensor& DecodeMixerDown(
       const DeviceMixer& m) const noexcept {
-    return model_->output().exl3 != nullptr && !m.down_q8.empty() ? m.down_q8
-                                                                  : m.down;
+    return format_.decode_mixer_copies && !m.down_q8.empty() ? m.down_q8
+                                                             : m.down;
   }
   /// Orders the main stream after the work queued on side_stream_.
   bool JoinSide(std::string* error_msg) const;
@@ -1414,8 +1408,55 @@ private:
   /// scratch and restores DispatchState: no session or model state.
   bool CalibrateDecodeOverlap(std::string* error_msg);
 
+  /// The executor's choices that follow the model's weight format, decided
+  /// once in Create (For). EXL3 models keep the arithmetic their port
+  /// established; GGUF models take the upstream-matched one-launch routes.
+  /// Call sites test the named choice, never the format.
+  struct FormatPolicy {
+    /// The model stores EXL3 weights: the EXL3-only facilities (the head's
+    /// draft prefix choice, grouped MTP Q/K/V, cycle diagnostics).
+    bool exl3_weights{false};
+    /// Plain weights other than Q8_0 project FP32 rows through the stable
+    /// small GEMM (Exl3Projection, Quantize skips their Q8_1 rows).
+    bool stable_projections{false};
+    /// The one-launch GGUF decode kernels: fused HC mixer, alpha/beta in
+    /// GatedDeltaNet, fused router, fused indexer.
+    bool fused_decode_kernels{true};
+    /// One HC combine kernel per phase at every width: prefill chunks take
+    /// the four-lane combine (with the F16 norm copy and the deferred
+    /// residual write) and the F16 gate and mixed copies and fused query
+    /// rows; decode and verify passes keep the per-stream combine.
+    bool fixed_width_prefill{false};
+    /// Decode/verify attention prepares Q, K and V in one PrepareAttention.
+    bool decode_prepare_attention{false};
+    /// Attention reads the first indexer_top_k positions as a dense prefix.
+    bool dense_attention_prefix{false};
+    /// Non-prefill HC mixers, single-request and batched, read the Q8_0
+    /// down copy (or the deep F16 down kernel) instead of the stored down
+    /// projection.
+    bool decode_mixer_copies{false};
+    /// Batched combines and mixers write Q8_1 rows of xn and mixed for the
+    /// Q8_0 projections that read them.
+    bool batch_q8_rows{true};
+    /// GatedDeltaNet's causal convolution uses its stable sum order.
+    bool stable_conv{false};
+    static FormatPolicy For(const DeviceModel& model) {
+      const bool exl3 = model.output().exl3 != nullptr;
+      return {.exl3_weights = exl3,
+              .stable_projections = exl3,
+              .fused_decode_kernels = !exl3,
+              .fixed_width_prefill = exl3,
+              .decode_prepare_attention = exl3,
+              .dense_attention_prefix = exl3,
+              .decode_mixer_copies = exl3,
+              .batch_q8_rows = !exl3,
+              .stable_conv = exl3};
+    }
+  };
+
   const DeviceModel* model_{nullptr};
   route::RoutePolicy routes_;
+  FormatPolicy format_;
   NgramTable* ngram_{nullptr};
   Options options_;
   [[nodiscard]] std::shared_ptr<SnapshotAllocator> GetSnapshotAllocator() const;

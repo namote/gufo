@@ -239,7 +239,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // same SmallGemm rows and top-k block); Dense would take SmallGemm here.
   const bool router_fused =
       !exl3_tiles_ready_ && l.router.exl3 == nullptr &&
-      model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
+      format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
       stream_ != side_stream_ &&  // one counter block, main stream only
       l.router.rows == c.num_experts + 1 &&
       (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||

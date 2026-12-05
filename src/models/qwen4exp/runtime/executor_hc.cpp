@@ -18,7 +18,7 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   const Config& c = config();
   // One counter block per executor, used in stream order on stream_.
   return hc_fused_state_ != nullptr && stream_ != side_stream_ &&
-         model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
+         format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
          n_tokens >= 1 && n_tokens <= kVecBatch &&
          routes_.fused_hc_mixer != route::FusedHcMixerKernel::kNone &&
          UnpaddedQ8(c.HcDim()) && UnpaddedQ8(c.hidden_size) &&
@@ -183,7 +183,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // combine writes those rows as well.
   // (Not for EXL3 prefill: every prefill chunk, tails included, must take
   // the same combine below.)
-  if (!(prefill_phase && model_->output().exl3 != nullptr) &&
+  if (!(prefill_phase && format_.fixed_width_prefill) &&
       !MatrixRows(n_tokens) && UnpaddedQ8(c.HcDim()) &&
       HcCombineQ8_1(res, s_.block_out, s_.inject, handoff_.inject_parts, gamma,
                     s_.xn, s_.xn_q8_1, n_tokens, c.hidden_size, c.hc_count,
@@ -193,11 +193,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   }
   // EXL3: prefill takes the four-lane combine at every chunk width (28 %
   // less time at 2,048 tokens); decode/verify keep the per-stream kernel.
-  const bool exl3 = model_->output().exl3 != nullptr;
+  const bool fixed_width = format_.fixed_width_prefill;
   // The next mixer's plain down projection reads this norm as F16: the
   // combine stores that copy too instead of a separate narrowing pass
   // rereading the F32 row.
-  const bool half_norm = exl3 && prefill_phase && n_tokens <= scratch_rows_ &&
+  const bool half_norm = fixed_width && prefill_phase &&
+                         n_tokens <= scratch_rows_ &&
                          c.HcDim() <= half_input_cols_;
   // Its F32 copy is then left out as well: the mixer recomputes it from the
   // residual and these scales.
@@ -210,14 +211,14 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // / HcNormFromRes) and the next combine rereads res: both add this
   // combine's update themselves, so res is not written here (one FP32
   // residual write and reread fewer per layer).
-  const bool defer_now = defer_res && exl3 && prefill_phase &&
+  const bool defer_now = defer_res && fixed_width && prefill_phase &&
                          xn_scale != nullptr && !exl3_moe_fused &&
                          c.hc_count == 4 && c.hidden_size % 128 == 0 &&
                          c.hidden_size <= 2560;
   if (HcCombine(
           res, s_.block_out, s_.inject, handoff_.inject_parts, gamma, s_.xn,
           n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
-          exl3 && !prefill_phase, exl3 && prefill_phase,
+          fixed_width && !prefill_phase, fixed_width && prefill_phase,
           half_norm && !q8_norm ? static_cast<__half*>(s_.x_half) : nullptr,
           xn_scale, exl3_moe_fused ? &exl3_moe : nullptr,
           q8_norm ? s_.xn_q8t : nullptr, defer_now ? s_.hc_defer_w : nullptr,
@@ -390,7 +391,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
   // EXL3 decode/verify reads the Q8_0 copy the prefill W8A8 route uses:
   // 3.4 instead of 6.6 MB per mixer and token step.
-  const bool q8_decode_down = !q8_down && model_->output().exl3 != nullptr &&
+  const bool q8_decode_down = !q8_down && format_.decode_mixer_copies &&
                               !handoff_.xn_half && !MatrixRows(n_tokens) &&
                               !m.down_q8.empty();
   // EXL3 decode/verify: each down block finishes its own Q8_1 group of lo
@@ -403,18 +404,18 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.down_q8.type == GgmlType::kQ8_0 && m.up.type == GgmlType::kQ8_0 &&
       m.up.cols == c.hc_low_rank;
   const bool fused_down =
-      !q8_down && !q8_decode_down && model_->output().exl3 != nullptr &&
+      !q8_down && !q8_decode_down && format_.decode_mixer_copies &&
       !handoff_.xn_half && !MatrixRows(n_tokens) &&
       m.down.type == GgmlType::kF16 && m.up.type == GgmlType::kF16 &&
       route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
   // EXL3 prefill stores the HC gate as F16 (the Q8_0 up GEMM's F16-store
   // variant), halving its write and the vectorized epilogue's read.
-  const bool half_gate =
-      !fused_projection && model_->output().exl3 != nullptr && prefill_phase &&
-      !handoff_.xn_half && extras && c.hc_count == 4 &&
-      c.hidden_size % 4 == 0 && m.up.type == GgmlType::kQ8_0 &&
-      m.up.rows % 8 == 0 && DenseF16Route(m.up, n_tokens) &&
-      m.up.cols <= half_input_cols_;
+  const bool half_gate = !fused_projection && format_.fixed_width_prefill &&
+                         prefill_phase && !handoff_.xn_half && extras &&
+                         c.hc_count == 4 && c.hidden_size % 4 == 0 &&
+                         m.up.type == GgmlType::kQ8_0 && m.up.rows % 8 == 0 &&
+                         DenseF16Route(m.up, n_tokens) &&
+                         m.up.cols <= half_input_cols_;
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
@@ -543,8 +544,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   } else if (vectorized) {
     // EXL3 prefill: the plain F16 projections of `mixed` (router, alpha/beta)
     // read these F16 rows instead of a separate narrowing pass.
-    auto* mixed_half = model_->output().exl3 != nullptr && prefill_phase &&
-                               extras && c.hidden_size <= half_input_cols_
+    auto* mixed_half = format_.fixed_width_prefill && prefill_phase && extras &&
+                               c.hidden_size <= half_input_cols_
                            ? static_cast<__half*>(s_.x_half)
                            : nullptr;
     bool half_written = mixed_half != nullptr;

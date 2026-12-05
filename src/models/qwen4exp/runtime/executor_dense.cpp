@@ -45,8 +45,7 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
   q->data = nullptr;
   q->n = n_tokens;
   q->k = k;
-  if ((model_->output().exl3 != nullptr && !q8_weight) ||
-      MatrixRows(n_tokens)) {
+  if ((format_.stable_projections && !q8_weight) || MatrixRows(n_tokens)) {
     return true;  // EXL3 consumes the original FP32 rows; wide Q8 stages per
                   // call
   }
@@ -551,14 +550,14 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return HeadQ6K(x, out, n_tokens, error_msg);
   if (prefill_phase && w.exl3 != nullptr)
     return Exl3DensePrefill({&w}, {out}, x, n_tokens, error_msg);
-  if (diagnostics_active_ && prefill_phase && model_->output().exl3 != nullptr)
+  if (diagnostics_active_ && prefill_phase && format_.exl3_weights)
     cycle_diagnostics_.prefill_plain_rows += n_tokens;
   // Prefill plain operands use the accepted FP16 activation boundary
   // at every width. Decode/verify retain the established FP32-input path.
   // An EXL3 model's plain Q8_0 weights (its mixer copies) take the Q8_0
   // routes below.
   if (w.exl3 != nullptr ||
-      (model_->output().exl3 != nullptr && w.type != GgmlType::kQ8_0)) {
+      (format_.stable_projections && w.type != GgmlType::kQ8_0)) {
     try {
       if (prefill_phase && w.exl3 == nullptr &&
           (w.type == GgmlType::kF16 || w.type == GgmlType::kBF16 ||

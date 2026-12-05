@@ -221,17 +221,16 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   // projection's whenever it is Q8_0 (GGUF, and EXL3's q8/calibrated
   // mixers, as HcMix does), mixed's for GGUF only (an EXL3 model's
   // projections of mixed read FP32 or rotated rows).
-  const bool gguf = model_->output().exl3 == nullptr;
   const auto q8t_fits = [&](std::uint32_t cols) {
     const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
     return qfn_mmq_q8_1_bytes(padded, static_cast<int>(cols)) <=
            Q8TiledBytes(scratch_rows_, model_->max_q8_cols());
   };
   const bool fused_down =
-      !gguf && m.down.type == core::GgmlType::kF16 &&
+      format_.decode_mixer_copies && m.down.type == core::GgmlType::kF16 &&
       route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
   // An EXL3 model's down reads the Q8_0 copy the single-request route uses.
-  const bool q8_down = !gguf && !m.down_q8.empty();
+  const bool q8_down = format_.decode_mixer_copies && !m.down_q8.empty();
   const float scale = 1.0F / static_cast<float>(c.hc_count);
   bool up_done = false;
   if (fused_down && !q8_down) {
@@ -278,7 +277,7 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   // A separate inject projection requantizes xn into x_q8t, so wide rows
   // then leave mixed to its consumers' own quantization.
   void* mixed_q8 = nullptr;
-  if (gguf && UnpaddedQ8(c.hidden_size)) {
+  if (format_.batch_q8_rows && UnpaddedQ8(c.hidden_size)) {
     if (rows <= kDecodeRows)
       mixed_q8 = s_.mixed_q8_1;
     else if (!separate_inject && q8t_fits(c.hidden_size))
@@ -313,7 +312,7 @@ void Executor::CombineBatch(float* res, const float* gamma,
   // projection (upstream #1321): GGUF, and EXL3 when every trunk mixer has
   // its Q8_0 down copy (hc_down_q8_, which HcMixBatch then reads). The same
   // kernel as HcCombine's decode one, so xn keeps its bits.
-  if (gamma != nullptr && (model_->output().exl3 == nullptr || hc_down_q8_) &&
+  if (gamma != nullptr && (format_.batch_q8_rows || hc_down_q8_) &&
       UnpaddedQ8(c.HcDim())) {
     if (rows <= kDecodeRows &&
         HcCombineQ8_1(res, s_.block_out, s_.inject, handoff_.inject_parts,
@@ -926,7 +925,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   if (&w == &model_->output() && !model_->output_q6k().empty())
     return HeadQ6K(x, out, rows, error);
   if (w.exl3 != nullptr ||
-      (model_->output().exl3 != nullptr && w.type != core::GgmlType::kQ8_0) ||
+      (format_.stable_projections && w.type != core::GgmlType::kQ8_0) ||
       rows <= kDecodeRows)
     return Dense(w, x, out, rows, error);
   if (w.type != core::GgmlType::kQ8_0) {
@@ -1678,7 +1677,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                 l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows,
                 l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
                 l.ssm_norm.f32(), c.ssm_num_k_heads, c.ssm_num_v_heads,
-                c.rms_eps, stream_, model_->output().exl3 != nullptr,
+                c.rms_eps, stream_, format_.stable_conv,
                 options_.recurrent_state))
           return Fail(error, "batched GatedDeltaNet launch failed");
       }
@@ -1697,8 +1696,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         AbliterateBatchRows(base.block_out, abliteration_directions_,
                             std::span(spans.data(), items.size()), il, false,
                             c.num_layers, rows, c.hidden_size, stream_);
-        (void)AddBatchSites(items, offsets, base.block_out, il,
-                            (false ? c.num_layers : 0) + il, rows, false);
+        (void)AddBatchSites(items, offsets, base.block_out, il, il, rows,
+                            false);
       }
       CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
@@ -1722,7 +1721,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                             std::span(spans.data(), items.size()), il, true,
                             c.num_layers, rows, c.hidden_size, stream_);
         (void)AddBatchSites(items, offsets, base.block_out, il,
-                            (true ? c.num_layers : 0) + il, rows, false);
+                            c.num_layers + il, rows, false);
       }
       CombineBatch(base.res, next_norm, rows);
       normed = next_norm != nullptr;

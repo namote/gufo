@@ -83,7 +83,7 @@ bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, std::string* error_msg,
                            bool q4k_prefix, bool sketch) const {
   const auto& prefix = model_->draft_output();
-  const bool exl3 = model_->output().exl3 != nullptr;
+  const bool exl3 = format_.exl3_weights;
   const auto& sk = model_->draft_sketch();
   const bool sketched = sketch && sk.codes != nullptr;
   if (model_->has_draft_copy() && (!exl3 || q4k_prefix || sketched)) {
@@ -157,7 +157,7 @@ bool Executor::DraftPrefixQ4K(const float* x, float* logits,
 bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
                                std::uint32_t rows,
                                std::string* error_msg) const {
-  if (l.attn_qkv.empty() && model_->output().exl3 != nullptr) {
+  if (l.attn_qkv.empty() && format_.exl3_weights) {
     // Full MTP execution projects Q/K/V as one fast group only when the
     // three share rate and codebook (Exl3Group); otherwise each alone, as
     // here (c03 stores Q at 6 bits, K and V at 8).
@@ -210,8 +210,7 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
                                               : config().GenerationVocabSize();
-  if (diagnostics_active_ && draft == nullptr &&
-      model_->output().exl3 != nullptr)
+  if (diagnostics_active_ && draft == nullptr && format_.exl3_weights)
     cycle_diagnostics_.head_segments += (model_->output().rows + 127) / 128;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr

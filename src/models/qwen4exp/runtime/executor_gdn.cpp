@@ -111,7 +111,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const auto& ab = l.ssm_alpha_beta;
   const bool ab_in_gdn =
       !projections_ready && !side_alpha_beta && ab.exl3 == nullptr &&
-      model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
+      format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
       ab.rows == 2 * c.ssm_num_v_heads &&
       (ab.type == GgmlType::kF32 || ab.type == GgmlType::kF16 ||
        ab.type == GgmlType::kBF16);
@@ -192,8 +192,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
           c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
           c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
           c.rms_eps, stream_, out_half, checkpoint, half_stride,
-          out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
-          model_->output().exl3 != nullptr,
+          out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready, format_.stable_conv,
           out_slabs.count != 0 ? &out_slabs : nullptr, options_.recurrent_state,
           // One counter block: the fused launch runs on the main
           // stream only.

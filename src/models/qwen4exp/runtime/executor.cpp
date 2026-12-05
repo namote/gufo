@@ -147,9 +147,8 @@ void Session::EnsureKvRows(std::uint32_t rows) {
            : 0;
   if (need <= kv_blocks_.size())
     return;
+  // All or nothing: Allocate throws when the pool cannot supply them.
   auto fresh = kv_pool_->Allocate(need - kv_blocks_.size(), &kv_reservation_);
-  if (fresh.size() != need - kv_blocks_.size())
-    throw std::length_error("Flash-Next shared KV pool exhausted");
   const auto first = kv_blocks_.size();
   kv_blocks_.insert(kv_blocks_.end(), fresh.begin(), fresh.end());
   std::copy(fresh.begin(), fresh.end(), kv_table_host_ + first);
@@ -975,6 +974,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
+  e->format_ = FormatPolicy::For(model);
   e->ngram_ = ngram;
   e->options_ = options;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
@@ -1024,7 +1024,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(model.output().exl3 != nullptr),
+  if (!Check(LoadCodeObjects(e->format_.exl3_weights),
              "kernel code object load", error_msg))
     return nullptr;
   if (!Check(PrepareHcDecodeKernels(), "HC decode kernel preparation",
@@ -1100,7 +1100,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   auto& a = e->allocations_;
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
-  if (model.output().exl3 != nullptr) {
+  if (e->format_.exl3_weights) {
     auto& ex = e->exl3_;
     auto& projection = ex.projection;
     const auto width = std::max(
@@ -1171,14 +1171,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // F32 plain weights do not contribute to max_half_cols during upload.
   // EXL3 prefill nevertheless narrows their inputs, including F32 HC/PLE.
   e->half_input_cols_ =
-      model.output().exl3 != nullptr
+      e->format_.exl3_weights
           ? std::max(
                 {model.max_half_cols(), hc_dim, hidden,
                  std::size_t{c.PleEmbeddingDim()}, std::size_t{c.SsmValueDim()},
                  std::size_t{c.AttentionQDim()}, std::size_t{c.hc_low_rank},
                  std::size_t{c.expert_ff}, std::size_t{c.shared_expert_ff}})
           : model.max_half_cols();
-  if (model.output().exl3 != nullptr) {
+  if (e->format_.exl3_weights) {
     e->hc_down_q8_ = !model.layers().empty();
     for (const auto& layer : model.layers())
       e->hc_down_q8_ = e->hc_down_q8_ && !layer.hc_attn.down_q8.empty() &&
@@ -1417,7 +1417,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
     return static_cast<std::uint16_t*>(bytes(n * sizeof(std::uint16_t)));
   };
   extras = {};
-  if (model.output().exl3 != nullptr) {
+  if (format_.exl3_weights) {
     const auto width = std::max(
         {c.hidden_size, c.SsmValueDim(), c.AttentionQDim(), c.expert_ff});
     extras.exl3_rotated_elements = std::max(T, std::size_t{64}) * width;
@@ -2385,16 +2385,8 @@ std::size_t Executor::EstimateExl3PrefillScratchBytes(const Config& config,
   return PlanExl3Prefill(config, rows, &layout, error_msg) ? layout.bytes : 0;
 }
 
-std::uint32_t Executor::PrefillChunkRows(
-    std::uint32_t requested, std::uint32_t until_checkpoint) const noexcept {
-  auto limit = options_.max_batch;
-  if (model_->output().exl3 != nullptr && options_.exl3_prefill_chunk_rows != 0)
-    limit = std::min(limit, options_.exl3_prefill_chunk_rows);
-  return std::min({requested, until_checkpoint, limit});
-}
-
 bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) const {
-  if (diagnostics_active_ || model_->output().exl3 == nullptr) {
+  if (diagnostics_active_ || !format_.exl3_weights) {
     AssignError(error_msg, "MTP cycle diagnostics require idle EXL3 executor");
     return false;
   }
