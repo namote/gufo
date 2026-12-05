@@ -1926,6 +1926,33 @@ bool FingerprintArtifactFile(std::string_view label,
   return FingerprintArtifact(label, *reader, fingerprint, error);
 }
 
+/// A drafter GGUF as FingerprintArtifactFile; a DFlash-2 Hugging Face
+/// checkpoint by the bytes of its model.safetensors and config.json.
+bool FingerprintDraftArtifact(std::string_view label,
+                              const std::filesystem::path& path,
+                              std::string* fingerprint, std::string* error) {
+  if (!gufo::speculative::QwenDFlashWeights::IsSafetensors(path))
+    return FingerprintArtifactFile(label, path, fingerprint, error);
+  std::error_code ec;
+  const bool directory = std::filesystem::is_directory(path, ec);
+  const auto root = directory ? path : path.parent_path();
+  try {
+    const std::string parts =
+        "dflash2-safetensors-v1\n" +
+        crypto::Sha256FileHex(directory ? path / "model.safetensors" : path) +
+        "\n" + crypto::Sha256FileHex(root / "config.json");
+    *fingerprint = crypto::Sha256Hex(std::span(
+        reinterpret_cast<const std::uint8_t*>(parts.data()), parts.size()));
+  } catch (const std::exception& e) {
+    SetError(error, std::string("Failed to fingerprint ") + std::string(label) +
+                        " checkpoint: " + e.what());
+    return false;
+  }
+  Logger::Info("engine", "Fingerprinted " + std::string(label) +
+                             " checkpoint (safetensors)");
+  return true;
+}
+
 #endif
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -3324,24 +3351,28 @@ bool InferenceBackend::load(
                         inkling_dense_precision.value_or(
                             models::inkling2::DensePrecision::kAsStored));
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
+    const bool mtp = speculative_config.backend == TextSpeculativeBackend::kMtp;
+    const bool dflash =
+        speculative_config.backend == TextSpeculativeBackend::kDFlash;
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp) {
+        !mtp && !dflash) {
       SetError(error,
-               "Qwen3.8-Flash-Next HTTP models support only MTP speculative "
-               "decoding (--speculative mtp --mtp-model)");
+               "Qwen3.8-Flash-Next HTTP models support MTP (--speculative mtp "
+               "--mtp-model) or DFlash2 (--speculative dflash2 "
+               "--dflash-model) speculative decoding");
       return false;
     }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-        speculative_config.draft_model_path.empty()) {
-      SetError(error,
-               "Qwen3.8-Flash-Next MTP HTTP decoding requires --mtp-model");
+    if ((mtp || dflash) && speculative_config.draft_model_path.empty()) {
+      SetError(error, mtp ? "Qwen3.8-Flash-Next MTP HTTP decoding requires "
+                            "--mtp-model"
+                          : "Qwen4 DFlash2 HTTP decoding requires "
+                            "--dflash-model");
       return false;
     }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-        (speculative_config.max_draft_tokens == 0 ||
-         speculative_config.min_draft_tokens != 1)) {
+    if ((mtp || dflash) && (speculative_config.max_draft_tokens == 0 ||
+                            speculative_config.min_draft_tokens != 1)) {
       SetError(error,
-               "Flash-Next MTP requires a positive draft limit and "
+               "Flash-Next MTP and DFlash2 require a positive draft limit and "
                "--min-draft-tokens 1");
       return false;
     }
@@ -3378,6 +3409,11 @@ bool InferenceBackend::load(
                 speculative_config.backend == TextSpeculativeBackend::kMtp
                     ? speculative_config.draft_model_path
                     : std::string{},
+            .dflash_model_path =
+                speculative_config.backend == TextSpeculativeBackend::kDFlash
+                    ? speculative_config.draft_model_path
+                    : std::string{},
+            .dflash_policy = speculative_config.dflash_policy,
             .max_draft_tokens = speculative_config.max_draft_tokens,
             .vision_model_path = vision_model_path,
             .decode_concurrency = static_cast<std::uint32_t>(
@@ -3500,10 +3536,14 @@ bool InferenceBackend::load(
       return false;
     }
     if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        speculative_config.backend == TextSpeculativeBackend::kMtp &&
+        (speculative_config.backend == TextSpeculativeBackend::kMtp ||
+         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
         resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-        !FingerprintArtifactFile(
-            "Qwen3.8-Flash-Next MTP", speculative_config.draft_model_path,
+        !FingerprintDraftArtifact(
+            speculative_config.backend == TextSpeculativeBackend::kMtp
+                ? "Qwen3.8-Flash-Next MTP"
+                : "Qwen3.8-Flash-Next DFlash-2",
+            speculative_config.draft_model_path,
             &resolved_disk_cache_config.draft_model_artifact_fingerprint,
             error)) {
       return false;
@@ -3757,24 +3797,28 @@ bool InferenceBackend::load(std::shared_ptr<models::qwen4exp::Model> model,
         "HTTP context exceeds the loaded Qwen3.8-Flash-Next model context");
     return false;
   }
-  if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-      (speculative_config.backend != TextSpeculativeBackend::kMtp ||
-       !model->HasMtp())) {
+  const bool speculative =
+      speculative_config.backend != TextSpeculativeBackend::kDisabled;
+  if (speculative &&
+      !(speculative_config.backend == TextSpeculativeBackend::kMtp &&
+        model->HasMtp()) &&
+      !(speculative_config.backend == TextSpeculativeBackend::kDFlash &&
+        model->HasDFlash())) {
     SetError(error,
-             "Flash-Next MTP requires a model loaded with its draft sidecar");
+             "Flash-Next MTP or DFlash-2 requires a model loaded with its "
+             "drafter");
     return false;
   }
-  if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-      (speculative_config.max_draft_tokens == 0 ||
-       speculative_config.min_draft_tokens != 1)) {
+  if (speculative && (speculative_config.max_draft_tokens == 0 ||
+                      speculative_config.min_draft_tokens != 1)) {
     SetError(error,
-             "Qwen3.8-Flash-Next MTP drafts a fixed chain; custom draft "
-             "floors are unsupported");
+             "Qwen3.8-Flash-Next MTP and DFlash2 draft a fixed chain; custom "
+             "draft floors are unsupported");
     return false;
   }
   if (DiskCacheEnabled(disk_cache_config) &&
       (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
-       (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+       (speculative &&
         !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
        disk_cache_config.capacity_bytes == 0)) {
     SetError(error,
@@ -3795,8 +3839,7 @@ bool InferenceBackend::load(std::shared_ptr<models::qwen4exp::Model> model,
         speculative_config.backend == TextSpeculativeBackend::kMtp;
     new_state->hc_mode = models::qwen4exp::HcModeName(model->hc_mode());
     auto runner = std::make_shared<QwenFlashNextTextRunner>(
-        std::move(model), max_context,
-        speculative_config.backend == TextSpeculativeBackend::kMtp,
+        std::move(model), max_context, speculative,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint,

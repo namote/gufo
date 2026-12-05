@@ -17,6 +17,7 @@
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
+#include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
@@ -33,7 +34,9 @@
 
 namespace gufo::hip {
 class KvBlockPool;
-}
+class QwenDFlashGpuModel;
+class QwenDFlashGpuExecutor;
+}  // namespace gufo::hip
 
 namespace gufo::core {
 class GgufReader;
@@ -66,6 +69,13 @@ struct ModelOptions {
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
   /// speculative decoding off.
   std::string mtp_model_path;
+  /// Optional DFlash-2 block drafter (`--speculative dflash2
+  /// --dflash-model PATH`): its Q8_0 GGUF or Hugging Face checkpoint
+  /// (directory or model.safetensors). Exclusive with mtp_model_path.
+  std::string dflash_model_path;
+  /// DFlash-2 block length policy (`--draft-policy`).
+  speculative::DFlashDraftPolicy dflash_policy =
+      speculative::DFlashDraftPolicy::kAdaptive;
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -209,6 +219,9 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  /// A DFlash-2 drafter is loaded (ModelOptions::dflash_model_path):
+  /// speculative sessions draft with it.
+  [[nodiscard]] bool HasDFlash() const noexcept { return dflash_ != nullptr; }
   /// The loaded profiles now, in load (file name) order.
   [[nodiscard]] AbliterationProfileSet AbliterationProfiles() const;
   /// The loaded profiles now, as a request snapshots them: a later
@@ -320,6 +333,8 @@ private:
   // head copy, so ReleaseDraftHeadCopy refuses.
   std::atomic<bool> sessions_created_{false};
   std::unique_ptr<rocm::Executor> executor_;
+  /// The DFlash-2 drafter (HasDFlash), bound to device_'s embedding and head.
+  std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
   /// Set by Load from the profile's MTP cost table.
   std::optional<MtpBatchController> batch_policy_;
@@ -333,6 +348,8 @@ private:
   mutable WideStatus wide_status_;
   /// Prefix and special tokens: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
+  /// Loads dflash_ from `path`, bound to device_'s embedding and head.
+  bool LoadDFlash(const std::string& path, std::string* error_msg);
 
   friend class Session;
   friend class ContinuationAdapter;
@@ -681,6 +698,20 @@ private:
                     std::size_t minimum = 1, bool require_resume = false);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
+  /// PrepareDecode's DFlash-2 cycle after the anchor: one block proposes up
+  /// to cap - 1 drafts (`batch_drafts` when planned with peers).
+  bool PrepareDFlash(const DecodeRequest& request, PendingDecode* pending,
+                     std::int32_t anchor, std::size_t cap,
+                     std::optional<std::uint32_t> batch_drafts,
+                     std::string* error_msg);
+  /// Hands the drafter the taps of `rows` committed rows at `position`,
+  /// which the last pass computed at its row `pass_row` (Executor::
+  /// DFlashTaps). Rows the pass did not capture leave a gap the drafter
+  /// attends past.
+  bool InjectDFlash(std::uint32_t position, std::uint32_t pass_row,
+                    std::uint32_t rows, std::string* error_msg);
+  /// The drafter's cache no longer matches tokens_ (reset, restore).
+  void ForgetDFlash() noexcept;
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
@@ -690,6 +721,10 @@ private:
   std::vector<float> verify_logits_;
   std::uint32_t hidden_base_{0};  ///< first position whose hidden row is kept
   MtpLengthController draft_length_;
+  /// DFlash-2 drafting state of a speculative session of a model with a
+  /// drafter: its cache executor (on the target's stream) and block policy.
+  std::unique_ptr<hip::QwenDFlashGpuExecutor> dflash_;
+  std::optional<speculative::DFlashLengthController> dflash_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
   /// Verification rows (anchor included) the next copy-only cycle of a

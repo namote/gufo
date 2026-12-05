@@ -1158,6 +1158,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
+  dflash_tap_rows_ = 0;
   DropReadyQ8();
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions ||
@@ -1455,6 +1456,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     }
     const auto& layers = model_->layers();
     bool normed = false;
+    // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
+    // tap buffer; sessions find theirs at their batch offset.
+    const bool taps =
+        dflash_taps_ != nullptr && rows <= options_.dflash_rows &&
+        std::any_of(items.begin(), items.end(), [](const auto& item) {
+          return item.session->dflash_taps_;
+        });
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (!AnyActive(items))
         return true;
@@ -1746,6 +1754,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
       if (detect)
         ScoreDetectors(il, base.res, 0, rows);
+      // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
+      // tap buffer; sessions find theirs at their batch offset.
+      if (taps) {
+        ApplyPendingResidual();
+        CaptureDFlashTaps(il, base.res, 0, rows);
+      }
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
@@ -1801,6 +1815,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   }
   batch_rows_ = rows;
   wide_rows_ = wide ? rows : 0;
+  if (dflash_taps_ != nullptr && rows <= options_.dflash_rows &&
+      std::any_of(items.begin(), items.end(), [](const auto& item) {
+        return item.session->dflash_taps_;
+      })) {
+    dflash_tap_first_ = 0;
+    dflash_tap_rows_ = rows;
+  }
   return true;
 }
 
