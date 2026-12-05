@@ -5,9 +5,16 @@
 //   2. greedy DFlash decoding equal to greedy AR decoding (a prefilled
 //      continuation and a restored snapshot included);
 //   3. a mixed batch (DFlash greedy and sampled, AR greedy) whose greedy rows
-//      equal their AR decodes.
+//      equal their AR decodes;
+//   4. a speculative continuation slot plans and takes an in-pass prefill
+//      checkpoint (a DFlash-2 slot has no draft frontier);
+//   5. with --lora ADAPTER (an output-head LoRA): the drafter's block logits
+//      take the session's head delta (F32 CPU reference), and greedy DFlash
+//      with the adapter equals greedy AR with it.
 // Usage: qwen4exp_dflash_test --model TARGET.gguf --dflash-model DRAFTER
-// (DRAFTER: the Q8_0 GGUF, or the Hugging Face directory / model.safetensors).
+//        [--lora ADAPTER]
+// (DRAFTER: the Q8_0 GGUF, or the Hugging Face directory / model.safetensors;
+// ADAPTER: a llama.cpp GGUF LoRA or a PEFT directory).
 
 #include "src/models/qwen/hip/dflash.hpp"
 
@@ -22,8 +29,10 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/adapt/lora_reference.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
+#include "src/models/qwen4exp/continuation_adapter.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "tests/models/qwen4exp/dflash_reference.hpp"
 
@@ -37,6 +46,10 @@ struct ExecutorTestAccess {
   }
   static const hip::QwenDFlashGpuExecutor* Drafter(
       const qwen4exp::Session& session) {
+    return session.dflash_.get();
+  }
+  static hip::QwenDFlashGpuExecutor* MutableDrafter(
+      qwen4exp::Session& session) {
     return session.dflash_.get();
   }
 };
@@ -165,7 +178,21 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
   reference.Inject(first, 0, 37);
   check_block(37, 1000, "contiguous");
   const auto later = Features(8, width, 2);
-  Expect(executor->InjectTargetContext(later, 50, 8), "inject 50..57");
+  // A gap enters through the device path (InjectTargetContextDevice), as a
+  // target pass after skipped rows does; the host path requires contiguity.
+  float* device_later = nullptr;
+  Expect(hipMalloc(&device_later, later.size() * sizeof(float)) == hipSuccess &&
+             hipMemcpy(device_later, later.data(), later.size() * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess,
+         "upload 50..57");
+  Expect(!executor->InjectTargetContext(later, 50, 8),
+         "the host path refuses a gap");
+  Expect(executor->InjectTargetContextDevice(device_later, 50, 8),
+         "inject 50..57");
+  Expect(hipDeviceSynchronize() == hipSuccess, "inject 50..57 completes");
+  (void)hipFree(device_later);
+  Expect(executor->GetHistoryFloor() == 50,
+         "the drafter floor follows the gap");
   reference.Inject(later, 50, 8);
   Expect(reference.Floor() == 50, "the reference floor follows the gap");
   check_block(58, 2024, "after a gap");
@@ -338,20 +365,141 @@ void TestMixedBatch(qfn::Model& model,
          "DFlash rows draft in the batch; the AR row does not");
 }
 
+/// Test 4.
+void TestInPassCheckpoint(const std::shared_ptr<qfn::Model>& model) {
+  struct NoGuard final : gufo::cache::MutationGuard {
+    void BeforeOverwrite(gufo::cache::ComponentId, gufo::cache::Rows,
+                         gufo::cache::Rows) override {}
+    void BeforeRelease(gufo::cache::ComponentId, gufo::cache::Rows,
+                       gufo::cache::Rows) noexcept override {}
+  } guard;
+  try {
+    qfn::ContinuationAdapter adapter(model,
+                                     gufo::core::SessionMode::kSpeculative,
+                                     4096, {'d', 'f', 'l', 'a', 's', 'h'});
+    auto slot = adapter.CreateSlot(guard);
+    std::vector<std::int32_t> prompt;
+    for (std::int32_t i = 0; i < 2052; ++i)
+      prompt.push_back(1000 + (i * 37) % 5000);
+    constexpr std::uint32_t kBoundary = 2047;
+    const auto predicted = adapter.PrefillCheckpointPositions(*slot, kBoundary);
+    bool called = false;
+    adapter.PrefillThrough(*slot, prompt, kBoundary, [&] {
+      called = true;
+      Expect(adapter.Positions(*slot) == predicted,
+             "in-pass positions equal the admission prediction");
+    });
+    Expect(called, "the in-pass checkpoint callback runs");
+  } catch (const std::exception& e) {
+    Expect(false, std::string("DFlash in-pass checkpoint: ") + e.what());
+  }
+}
+
+/// Test 5.
+void TestLora(qfn::Model& model, std::span<const std::int32_t> prompt) {
+  const auto registry = model.Loras();
+  Expect(registry && registry->adapters().size() == 1 &&
+             registry->adapters()[0].targets.size() == 1,
+         "one output-head adapter is loaded");
+  if (!registry || registry->adapters().size() != 1 ||
+      registry->adapters()[0].targets.size() != 1)
+    return;
+  const auto& loaded = registry->adapters()[0];
+  const auto& target = *loaded.targets[0].target;
+  std::string error;
+  auto with =
+      model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
+  auto plain =
+      model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
+  Expect(with && plain, "LoRA sessions: " + error);
+  if (!with || !plain)
+    return;
+  with->ConfigureLora(model.AllLoras());
+  Expect(with->Sync(prompt, &error) && plain->Sync(prompt, &error),
+         "LoRA sync: " + error);
+  // One block from the same drafter state, with and without the delta.
+  const auto block = [&](qfn::Session& session) {
+    std::map<std::string, std::vector<float>, std::less<>> trace;
+    auto* drafter = Access::MutableDrafter(session);
+    const auto& dcfg = drafter->GetModel().GetDFlashConfig();
+    (void)drafter->ForwardBlock(
+        1000, drafter->GetInjectedContextLength(), dcfg.block_size - 1, 0.0F,
+        {}, nullptr, nullptr, nullptr,
+        [&](std::string_view name, std::span<const float> v) {
+          trace[std::string(name)].assign(v.begin(), v.end());
+        });
+    return trace;
+  };
+  auto adapted = block(*with);
+  auto base = block(*plain);
+  const std::size_t vocab = model.VocabSize();
+  const std::size_t hidden = target.in;
+  const auto rows =
+      static_cast<std::uint32_t>(adapted["logits"].size() / vocab);
+  Expect(rows > 0 && base["logits"].size() == adapted["logits"].size() &&
+             adapted["normalized"] == base["normalized"] &&
+             adapted["normalized"].size() == (rows + 1) * hidden,
+         "the same drafter state on both sessions");
+  if (rows == 0 || base["logits"].size() != adapted["logits"].size() ||
+      adapted["normalized"].size() != (rows + 1) * hidden)
+    return;
+  // The head input is every normalized row after the anchor.
+  const std::span<const float> x =
+      std::span<const float>(adapted["normalized"]).subspan(hidden);
+  std::vector<float> expected(std::size_t{rows} * vocab, 0.0F);
+  gufo::adapt::LoraDeltaRows(target, loaded.default_scale, x, expected, rows);
+  std::vector<float> actual(expected.size());
+  for (std::size_t i = 0; i < actual.size(); ++i)
+    actual[i] = adapted["logits"][i] - base["logits"][i];
+  const auto delta = Compare(expected, actual);
+  std::cout << "  draft head delta: rel=" << delta.relative
+            << " cos=" << delta.cosine << " (" << rows << " rows)\n";
+  Expect(delta.relative < 2e-2 && delta.cosine > 0.9998,
+         "the drafter's block logits take the session's LoRA head delta");
+
+  // Greedy DFlash with the adapter equals greedy AR with it.
+  constexpr std::size_t kTokens = 128;
+  auto ar = model.CreateSession(gufo::core::SessionMode::kAutoregressive, 4096,
+                                &error);
+  auto spec =
+      model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
+  Expect(ar && spec, "LoRA decode sessions: " + error);
+  if (!ar || !spec)
+    return;
+  ar->ConfigureLora(model.AllLoras());
+  spec->ConfigureLora(model.AllLoras());
+  Expect(ar->Sync(prompt, &error) && spec->Sync(prompt, &error),
+         "LoRA decode sync: " + error);
+  gufo::sampling::SamplerState ar_greedy;
+  gufo::sampling::SamplerState spec_greedy;
+  const auto ar_tokens = Decode(*ar, kTokens, ar_greedy);
+  const auto spec_tokens = Decode(*spec, kTokens, spec_greedy);
+  const auto& stats = spec->Statistics();
+  std::cout << "  LoRA greedy: " << spec_tokens.size()
+            << " tokens, cycles=" << stats.cycles
+            << " drafted=" << stats.drafted << " accepted=" << stats.accepted
+            << '\n';
+  Expect(spec_tokens == ar_tokens,
+         "greedy DFlash with the adapter equals greedy AR with it");
+  Expect(stats.drafted > 0 && stats.accepted > 0,
+         "DFlash drafts and the target accepts with the adapter");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5 || std::string_view(argv[1]) != "--model" ||
-      std::string_view(argv[3]) != "--dflash-model") {
+  if ((argc != 5 && argc != 7) || std::string_view(argv[1]) != "--model" ||
+      std::string_view(argv[3]) != "--dflash-model" ||
+      (argc == 7 && std::string_view(argv[5]) != "--lora")) {
     std::cerr << "Usage: qwen4exp_dflash_test --model TARGET.gguf "
-                 "--dflash-model DRAFTER\n";
+                 "--dflash-model DRAFTER [--lora ADAPTER]\n";
     return 77;
   }
   std::string error;
-  auto model = qfn::Model::Load(
-      argv[2],
-      qfn::ModelOptions{.max_context = 4096, .dflash_model_path = argv[4]},
-      &error);
+  qfn::ModelOptions options{.max_context = 4096, .dflash_model_path = argv[4]};
+  if (argc == 7)
+    options.lora.push_back({.name = "test", .path = argv[6], .scale = 1.0F});
+  auto model = qfn::Model::Load(argv[2], options, &error);
   if (!model) {
     std::cerr << "load: " << error << '\n';
     return 1;
@@ -372,6 +520,15 @@ int main(int argc, char** argv) {
   TestGreedyEquality(*model, prompts[0]);
   std::cout << "mixed batch\n";
   TestMixedBatch(*model, prompts);
+  std::cout << "in-pass prefill checkpoint\n";
+  TestInPassCheckpoint(model);
+  if (argc == 7) {
+    std::cout << "LoRA on the drafter head\n";
+    TestLora(*model,
+             model->Tokenize("<|im_start|>user\n서울의 역사를 세 문장으로 "
+                             "설명해 주세요.<|im_end|>\n<|im_start|>"
+                             "assistant\n<think>\n\n</think>\n\n"));
+  }
   if (failures != 0) {
     std::cerr << failures << " failure(s)\n";
     return 1;

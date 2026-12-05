@@ -32,6 +32,8 @@
 //                       [--decode-ids ids.bin] (prefill P, then feed C's
 //                       tokens one at a time; row i predicts the token
 //                       after ids[i], so score row i against ids[i + 1])
+// LoRA: --lora NAME=PATH[:SCALE] (repeatable) stacks the adapters on the
+//       prefill session, as a request selecting all of them would.
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -48,9 +50,11 @@
 #include <thread>
 #include <vector>
 
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/native_metadata.hpp"
@@ -142,6 +146,7 @@ int main(int argc, char** argv) {
   std::uint32_t state_compare = 0;  ///< --state-compare: greedy steps
   std::uint32_t prompt_tokens = 0;  ///< --tokens: prompt prefix (0: all)
   std::string json_path;
+  std::vector<gufo::adapt::LoraSpec> loras;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     auto next = [&]() -> std::string {
@@ -302,6 +307,14 @@ int main(int argc, char** argv) {
       (arg == "--tokens" ? prompt_tokens : state_compare) = count;
     } else if (arg == "--json") {
       json_path = next();
+    } else if (arg == "--lora") {
+      std::string lora_error;
+      auto spec = gufo::adapt::ParseLoraSpec(next(), &lora_error);
+      if (!spec) {
+        std::fprintf(stderr, "--lora: %s\n", lora_error.c_str());
+        return 2;
+      }
+      loras.push_back(std::move(*spec));
     } else {
       std::fprintf(stderr, "unknown argument %s\n", arg.c_str());
       return 2;
@@ -624,11 +637,33 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  std::shared_ptr<const gufo::adapt::LoraRegistry> lora_registry;
+  if (!loras.empty()) {
+    try {
+      lora_registry = std::make_shared<const gufo::adapt::LoraRegistry>(
+          loras, q::AdaptationSchemaFor(c, exl3));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "--lora: %s\n", e.what());
+      return 1;
+    }
+    if (!executor->UploadLoras(lora_registry, &error)) {
+      std::fprintf(stderr, "LoRA upload failed: %s\n", error.c_str());
+      return 1;
+    }
+  }
   auto session = executor->CreateSession(
       gufo::core::SessionMode::kAutoregressive, context, &error);
   if (!session) {
     std::fprintf(stderr, "session failed: %s\n", error.c_str());
     return 1;
+  }
+  if (lora_registry) {
+    std::vector<gufo::adapt::LoraChoice> all;
+    for (const auto& adapter : lora_registry->adapters())
+      all.push_back({adapter.name, std::nullopt});
+    session->ConfigureLora(std::make_shared<const gufo::adapt::SessionLoras>(
+        lora_registry->Select(all)));
+    std::printf("LoRA: %zu adapter(s) on the session\n", all.size());
   }
 
   std::vector<std::int32_t> tokens;

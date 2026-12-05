@@ -4,9 +4,12 @@
 //
 //   reference_probe --model FIRST_SHARD.gguf [--prompt TEXT | --tokens 1,2,3]
 //                   [--generate N] [--dump logits.bin] [--top 5]
+//                   [--head-dump head_in.bin]
 //
 // --dump writes float32 logits for every prompt position (and generated
 // position) back to back; the row width is the vocabulary size.
+// --head-dump writes each position's output-head input row (hidden floats),
+// so a LoRA oracle can add scale * B (A x) to the --dump logits.
 
 #include <algorithm>
 #include <chrono>
@@ -81,6 +84,7 @@ int main(int argc, char** argv) {
   std::string prompt;
   std::string tokens_arg;
   std::string dump_path;
+  std::string head_dump_path;
   int generate = 0;
   std::uint32_t top = 5;
   bool tokenize_only = false;
@@ -97,6 +101,8 @@ int main(int argc, char** argv) {
       tokens_arg = next();
     } else if (arg == "--dump") {
       dump_path = next();
+    } else if (arg == "--head-dump") {
+      head_dump_path = next();
     } else if (arg == "--generate") {
       generate = std::atoi(next().c_str());
     } else if (arg == "--top") {
@@ -169,6 +175,11 @@ int main(int argc, char** argv) {
   if (!dump_path.empty()) {
     dump.open(dump_path, std::ios::binary);
   }
+  std::ofstream head_dump;
+  if (!head_dump_path.empty()) {
+    head_dump.open(head_dump_path, std::ios::binary);
+  }
+  std::vector<float> head_in(head_dump.is_open() ? c.hidden_size : 0);
 
   q::ReferenceModel model(*weights, ngram.get(),
                           static_cast<std::uint32_t>(tokens.size()) + generate);
@@ -186,7 +197,7 @@ int main(int argc, char** argv) {
       tokens.push_back(token);
     }
     const auto start = std::chrono::steady_clock::now();
-    if (!model.Step(token, logits, {}, &error)) {
+    if (!model.Step(token, logits, {}, &error, head_in)) {
       std::fprintf(stderr, "step %zu failed: %s\n", i, error.c_str());
       return 1;
     }
@@ -200,6 +211,11 @@ int main(int argc, char** argv) {
     if (dump.is_open()) {
       dump.write(reinterpret_cast<const char*>(logits.data()),
                  static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    }
+    if (head_dump.is_open()) {
+      head_dump.write(
+          reinterpret_cast<const char*>(head_in.data()),
+          static_cast<std::streamsize>(head_in.size() * sizeof(float)));
     }
   }
   if (generate > 0) {

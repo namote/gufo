@@ -30,10 +30,13 @@ public:
 
   /// Runs one token at the next position; `logits` (vocab floats) receives
   /// the output distribution when non-empty. `hc_out` (hc_dim floats) receives
-  /// the final wide residual, the MTP block's hidden input.
+  /// the final wide residual, the MTP block's hidden input. `head_in`
+  /// (hidden floats) receives the output head's input row (a LoRA oracle's
+  /// x in W x + scale B A x).
   [[nodiscard]] bool Step(std::int32_t token, std::span<float> logits,
                           std::span<float> hc_out = {},
-                          std::string* error_msg = nullptr);
+                          std::string* error_msg = nullptr,
+                          std::span<float> head_in = {});
 
   /// Independent scalar predictor. An empty hidden input uses the previous
   /// predictor residual; otherwise use the supplied pre-head trunk stream.
