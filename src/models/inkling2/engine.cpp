@@ -1603,6 +1603,8 @@ struct Engine::Impl {
                           p_apl, U * K, pf_terms, mws, max_items, tile, ye);
       return true;
     }
+    if (side)
+      side();
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
     kk::MoeGemm(s, static_cast<int>(L.ffn_gate_up_exps.type),
                 D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E,
