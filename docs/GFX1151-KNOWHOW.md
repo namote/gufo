@@ -9,6 +9,66 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Combined pass after the 2026-12-05 cleanups, December 5, 2026 (no deployment change)
+
+Brief `plan/shared/COMBINED-PASS-BRIEF.md`. Candidate: `ai-tools/port-u4f` at `9c6a3e8b9` (qwen4exp tracks P/X/K, serving SA/SB, stage G1), built in the pinned ROCm 10.1 container (`build/merge`, RelWithDebInfo with `-DNDEBUG`, as the baseline). Baseline: `gufo-base` at `8d68d88b6` (track X worktree `build/trackx/bins`). Production was stopped for the pass. Raw evidence and scripts: `build/combined-20261205/` (`s1` correctness, `s2` GPU tests, `s3` serving, `s4` timing, `scripts/`). These numbers are the "before" values for stage G4 (`plan/shared/PROGRAM.md`).
+
+**Device code.** `tools/prof/kerncmp.py gufo-base gufo`: 0 symbols differ; 58 symbols exist only in the baseline and 56 only in the candidate (renamed instances: `dense_gemm`, `routed_down`, `wmma_attention` namespaces and the shared `text_bf16` ASR/TTS kernels). A name-free comparison of those bodies (`scripts/kerncmp_anon.py`) matches every renamed body to an identical baseline body. The one unmatched baseline body is the removed `qwen4exp MoveRows<false>`. Every candidate kernel is therefore byte-identical to a baseline kernel, including the Qwen3 ASR/TTS text-decoder kernels, which have no local weights for a GPU test.
+
+**Correctness, candidate against baseline** (greedy chat, `temperature 0`, `cache_prompt false`, 300 tokens; Korean, English, code, tool call, about 7.7K-token document summary; each with thinking on (xhigh) and off; served with the production flags):
+
+| check | result |
+| --- | --- |
+| Flash-Next c03 EXL3 (MTP 7, kvarn-k8v8, 8 x 262144, 25 GiB pool, q8-calibrated HC, han 0.1, abliteration profiles loaded) | 10/10 byte-identical, same draft counts; both tool prompts call the tool |
+| Flash-Next GGUF UD-Q4_K_XL + shared Q8_0 MTP (MTP 7, kvarn-k8v8, same pool) | 10/10 byte-identical |
+| Qwen4 UD-Q4_K_XL logits, 5/10-token prompts at batch 1/5/16 | byte-identical to the w6 dumps; KL(ref, gpu) max 0.0061 (5-token), 0.0117 / 0.0117 / 0.0124 (10-token), top-1 5/5 and 10/10, top-5 5/5 and 9/10: unchanged |
+| Qwen4 long-text NLL (3,635 positions) batch 2048 / 1025 | 1.922429 / 1.921750 (unchanged) |
+| Qwen4 MTP greedy (own block and Q8_0 sidecar, 160 tokens) | equal to AR |
+| Qwen 27B UD-Q4_K_XL + DFlash2, abliteration OFF | 10/10 byte-identical to the baseline |
+| 27B ON at strength 0 (attention/mlp/residual 0) | candidate: 10/10 equal to OFF. Baseline: 9/10, the 7.7K prompt differs, because the baseline sent ON prompts of 1024+ rows through the FP32 path (`f39aced25` fixed exactly this) |
+| 27B ON (attention 1, mlp 1, residual 0.5; rank-1 profile fitted from 64 prompts, layer 38) | short prompts identical; both long prompts differ in text after 100+ tokens. Top-20 logprob KL(baseline FP32 path, candidate FP16 path) over 5 prompts of 2.1K-3.3K tokens x 8 positions: max 0.0035, mean 0.0005, greedy tokens equal 40/40. The intervention itself moves the same positions by up to 0.27 KL (mean 0.026) |
+
+**GPU tests** (`ctest -L gpu` for qwen4exp, qwen27b, qwen_*, qwen3_asr/tts, cache backing, inference_backend_gpu, hipblaslt; 87 selected): 74 passed, 12 skipped, 1 failed. Skips: 8 Qwen3 ASR/TTS tests (no weights on this host; device code is identical, above), `qwen27b.cli` and `qwen_mtp_gpu_test` (no 27B MTP file), and the two vision tests. `qwen4exp_session_test --pool-only` passed, as did `qwen4exp_snapshot_test --kvarn-k4/k6/k8` (exact round trips). `cache_disk_faults_test` passed with the preload library built. `launcher_checks_ops`, `glue_ops` and `hc_mix_ops` passed. `qwen27b_kvarn_decode_test` passed in 851 s.
+
+- **Open, pre-existing: `inference_backend_gpu_test` "concurrent fork re-prefilled generated tokens"** (`speculative=0 cached=0 required=37 tokens_equal=1`). It fails the same way on a baseline build of the test (`8d68d88b6` source) and with `39cb172c2` reverted. Output tokens are equal; the cost is reuse. Debug log (`s2/ibgt-dbg.log`): three of the four concurrent forks park on the leader's shared checkpoint at 58 (`shared_prefix_wait tokens=58 cached=0`). They are released (`shared_prefix_ready`) as soon as the leader's prefill passes 58, which it does in one pass from its live frontier at 38. At that point nothing is retained at 58: the leader's prompt capture is published only later. So the forks acquire `reuse=none` and prefill all 59 tokens. `SharedPrefixSettled` treats "leader passed the position" as settled without checking that a checkpoint was retained there. Not fixed in this pass.
+
+**Serving functional** (candidate on a non-production port, c03 production flags; `tests/functional/run.py`, `--record-baseline`):
+
+| check | candidate | baseline, same history |
+| --- | --- | --- |
+| long-context, tool-reasoning, logprobs | pass | pass |
+| cache-concurrency | pass (2 of 2 runs) | **fail** (`long_tasks_1: prefilled 6919 tokens, expected at most 1593`): fixed by the cleanups |
+| cache (text-cancel, legacy-tool-cancel, disk-spacing, cache-persist and their disk variants) | pass | pass |
+| cache: thinking-tool-cancel, run alone after a restart | pass | pass |
+| cache: thinking-tool-cancel after long-context/tool/cache-concurrency/logprobs | fail (2 of 2) | fail (1 of 1): pre-existing |
+| tool-streaming | fail | fail, same request: pre-existing |
+| 27B image-inputs (with mmproj; refusals stay 400) | pass | not run |
+| `memory_admission.py`, 16K context, 4 sessions, 130-block (2-context) pool | PASS: unlimited C4, MTP repeat at t=0/1, 9.6K cache continuation, vision, medium, KV wait/resume | not run |
+| 8 streams, `top_logprobs` 20, one consumer silent for 45 s (4 KiB receive buffer) | 7 healthy streams finish (400 tokens, no error), slow one completes | same |
+| non-streaming body + trailing CRLF, client closes after 2 s | cancelled at 2004 ms, 499 `outcome=disconnected` | cancelled at 2005 ms, but reported 200 |
+
+- thinking-tool-cancel: the seeded third-turn repeat (temperature 1) restores the disk checkpoint at 708 tokens and prefills 37, while the first call reused the live frontier at 720 and prefilled 25. The sampled output then differs. The prefill split changes the logits slightly, and the check requires identical seeded output across the two restore paths.
+- tool-streaming: in the thinking `chat` case (effort low, `max_completion_tokens` 1024, temperature 0), c03 reasons through all 1024 tokens transcribing the schema constant and never calls the tool (`finish=length`). The same happens on the baseline; it is model behaviour against the test's token cap.
+
+**Matched timing** (`tools/bench/host_preflight.sh` OK before each of the 12 processes, no builds running, baseline and candidate alternated in two rounds, `bench -p 2048 -n 128 -d 0,8192 -r 2 --temperature 0 --seed 42`; c03 with `--speculative mtp --draft-tokens 7 --hc-mode q8-calibrated --kv-cache-type kvarn-k8v8`; Qwen4 UD-Q4_K_XL AR and MTP with its own block, FP16 KV). tok/s, round 1 / round 2:
+
+| config | test | baseline | candidate | change |
+| --- | --- | --- | --- | ---: |
+| c03 MTP | pp2048 | 1463.83 / 1456.92 | 1459.94 / 1454.38 | -0.22 % |
+| c03 MTP | tg128 | 75.28 / 75.27 | 75.32 / 75.31 | +0.05 % |
+| c03 MTP | pp2048 @ d8192 | 1363.72 / 1361.80 | 1365.12 / 1362.56 | +0.08 % |
+| c03 MTP | tg128 @ d8192 | 63.91 / 63.83 | 63.88 / 63.84 | -0.02 % |
+| Qwen4 AR | pp2048 | 3544.33 / 3537.87 | 3540.51 / 3541.48 | 0.00 % |
+| Qwen4 AR | tg128 | 58.43 / 58.47 | 58.35 / 58.39 | -0.14 % |
+| Qwen4 AR | pp2048 @ d8192 | 3396.04 / 3394.92 | 3397.39 / 3399.31 | +0.08 % |
+| Qwen4 AR | tg128 @ d8192 | 56.13 / 55.70 | 56.10 / 56.07 | +0.30 % |
+| Qwen4 MTP | pp2048 | 3343.25 / 3340.48 | 3340.78 / 3344.54 | +0.02 % |
+| Qwen4 MTP | tg128 | 80.85 / 80.95 | 80.92 / 80.88 | 0.00 % |
+| Qwen4 MTP | pp2048 @ d8192 | 3188.05 / 3187.57 | 3181.76 / 3187.37 | -0.10 % |
+| Qwen4 MTP | tg128 @ d8192 | 210.00 / 211.23 | 210.74 / 211.05 | +0.13 % |
+
+Every metric is within 0.3 %, inside the run-to-run spread: no loss. The c03 depth-0 rows are close to the w6 control (`build/q4perf/w6-20261205T063509/bench-fn-control.log`: pp2048 1465.50, tg128 75.40). The Qwen4 MTP d8192 tg row is inflated by the repetitive bench filler, as recorded earlier.
+
 ## Executor shape rules into route_policy.hpp, December 5, 2026 (no measurement)
 
 Cleanup brief `plan/qwen4/CLEANUP-BRIEF.md` track X item 4. Nothing was measured; the rules moved verbatim, so every route stays as it was (kerncmp identical, `route_policy_test` checks each rule against its old literal test). The executor's HC four-lane combine legality (`HcFourLaneCombine`: 4 streams, hidden % 128 == 0, hidden <= 2560), the vec4 HC epilogue (`HcVec4Epilogue`), the wide-mixer geometry (`HcWideMixerGeometry`) and the dense F16 WMMA thresholds (`DenseF16Shape`: rows >= 2048, K <= 2560) now live in the "Executor shape rules" section at the end of `route_policy.hpp`.
