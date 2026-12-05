@@ -318,10 +318,35 @@ bool SameBits(const Rows& x, const Rows& y) {
   return true;
 }
 
-// The GPU's change (adapted - base) against the reference's (merged - base)
-// on every row: cosine and relative error of the change.
+// KL(p || q) of two logit rows' softmaxes.
+double SoftmaxKl(std::span<const float> p, std::span<const float> q) {
+  const double mp = *std::ranges::max_element(p);
+  const double mq = *std::ranges::max_element(q);
+  double zp = 0, zq = 0;
+  for (std::size_t v = 0; v < p.size(); ++v) {
+    zp += std::exp(double{p[v]} - mp);
+    zq += std::exp(double{q[v]} - mq);
+  }
+  double sum = 0;
+  for (std::size_t v = 0; v < p.size(); ++v) {
+    const double lp = double{p[v]} - mp - std::log(zp);
+    const double lq = double{q[v]} - mq - std::log(zq);
+    sum += std::exp(lp) * (lp - lq);
+  }
+  return sum;
+}
+
+// The GPU's change (adapted - base) against the reference's (merged - base).
+// Judged on the prompt row: there the GPU base agrees with the scalar
+// reference to KL ~3e-5, while the decode rows of this short repetitive
+// prompt carry 256-expert routing near-ties (GPU decode against GPU prefill
+// of the same tokens differs by KL up to ~0.2, as KNOWHOW's decode-vs-prefill
+// table records), so they are printed only. The adapted GPU must be as close
+// to the adapted reference as the bases are, within 30 % of the adapter's own
+// effect (a wrong sign or a doubled scale costs about 4x or 1x the effect).
 bool DeltaMatches(const std::string& what, const Rows& gpu_base,
-                  const Rows& gpu, const Rows& ref_base, const Rows& ref) {
+                  const Rows& gpu, const Rows& ref_base, const Rows& ref,
+                  bool may_be_unjudged = false) {
   bool ok = true;
   for (std::size_t row = 0; row < gpu.size(); ++row) {
     double dot = 0, gg = 0, rr = 0, err = 0, base = 0;
@@ -337,14 +362,43 @@ bool DeltaMatches(const std::string& what, const Rows& gpu_base,
     const double cosine = dot / std::sqrt(std::max(gg * rr, 1e-300));
     const double relative = std::sqrt(err / std::max(rr, 1e-300));
     const double effect = std::sqrt(rr / std::max(base, 1e-300));
-    std::printf("     %s row %zu: effect %.4f cos %.4f rel %.4f\n",
-                what.c_str(), row, effect, cosine, relative);
-    if (effect < 1e-4) {
-      std::printf("     %s row %zu: the adapter's effect is too small\n",
-                  what.c_str(), row);
-      ok = false;
+    // KL(p || q) of the softmaxes: the adapted GPU against the adapted
+    // reference, the bases against each other, and the adapter's own effect.
+    const auto kl = SoftmaxKl;
+    std::printf(
+        "     %s row %zu: effect %.4f cos %.4f rel %.4f | KL adapted "
+        "%.5f base %.5f effect %.5f gpu-effect %.5f\n",
+        what.c_str(), row, effect, cosine, relative, kl(ref[row], gpu[row]),
+        kl(ref_base[row], gpu_base[row]), kl(ref[row], ref_base[row]),
+        kl(gpu[row], gpu_base[row]));
+    (void)effect;
+    (void)relative;
+    if (row != 0)
+      continue;
+    const double kl_adapted = kl(ref[row], gpu[row]);
+    const double kl_base = kl(ref_base[row], gpu_base[row]);
+    const double kl_effect = kl(ref[row], ref_base[row]);
+    const double kl_gpu_effect = kl(gpu[row], gpu_base[row]);
+    if (kl_effect < 1e-5) {
+      // Below the bases' own disagreement: nothing to judge. Only the
+      // kinds the caller lists may end here (the indexer below its top-k
+      // budget selects every key whatever its projections).
+      std::printf(
+          "     %s: the adapter's effect (KL %.1e) is below the "
+          "judging floor; not judged\n",
+          what.c_str(), kl_effect);
+      ok = ok && may_be_unjudged;
+      continue;
     }
-    ok = ok && cosine >= 0.95 && relative <= 0.35;
+    // The GPU's own change must exist and be of the reference's size: a
+    // dropped adapter gives 0, a doubled scale about 4x. Small effects are
+    // noisy (the bases differ by KL ~3e-5), so the band is wide below
+    // 4 x (base + 2e-5).
+    const bool strong = kl_effect >= 4 * (kl_base + 2e-5);
+    const double lo = strong ? 0.5 : 0.2, hi = strong ? 2.0 : 5.0;
+    ok = ok && kl_adapted <= kl_base + 0.3 * kl_effect + 2e-5 &&
+         kl_gpu_effect >= lo * kl_effect && kl_gpu_effect <= hi * kl_effect &&
+         (kl_effect < 1e-3 || cosine >= 0.9);
   }
   return ok;
 }
@@ -355,6 +409,9 @@ struct Args {
   std::string draft_path;
   std::uint32_t prompt_tokens = 40;
   bool exl3_experts = false;
+  /// Multiplies every adapter's aimed ratio. At 1 most single-matrix
+  /// effects on the last layers stay below the bases' disagreement.
+  float ratio_scale = 10.0F;
 };
 
 Args Parse(int argc, char** argv) {
@@ -371,6 +428,8 @@ Args Parse(int argc, char** argv) {
     } else if (arg == "--prompt-tokens" && i + 1 < argc) {
       const std::string_view v = argv[++i];
       std::from_chars(v.data(), v.data() + v.size(), args.prompt_tokens);
+    } else if (arg == "--ratio-scale" && i + 1 < argc) {
+      args.ratio_scale = std::stof(argv[++i]);
     } else {
       args.model.clear();
       break;
@@ -407,10 +466,18 @@ int main(int argc, char** argv) {
       Require(ngram != nullptr, error);
     }
 
-    // The first linear and the first attention layer carry the targets.
-    std::optional<std::uint32_t> linear, attention;
+    // The last linear and the last attention layer carry the targets of the
+    // merged-weight checks: a change in an early layer passes through every
+    // later MoE router, whose top-k picks flip under perturbations far below
+    // the GPU's own rounding differences from the scalar reference, so its
+    // logit change is not a function of the adapter alone (KNOWHOW "Combined
+    // pass 3"). The GPU-only checks (mixed batches, speculative decoding)
+    // also run adapters on the first linear and attention layers.
+    std::optional<std::uint32_t> linear, attention, first_linear,
+        first_attention;
     for (std::uint32_t l = 0; l < c.num_layers; ++l) {
-      auto& first = c.IsLinearLayer(l) ? linear : attention;
+      (c.IsLinearLayer(l) ? linear : attention) = l;
+      auto& first = c.IsLinearLayer(l) ? first_linear : first_attention;
       if (!first)
         first = l;
     }
@@ -449,45 +516,64 @@ int main(int argc, char** argv) {
     std::vector<Target> targets;
     if (!exl3 || weights->output.exl3.empty() ||
         weights->output.rows * weights->output.cols <= kMaxExl3Probe) {
-      Target head{"head", nullptr, 0, "output.weight", 0.05F, {}};
+      Target head{"head", nullptr, 0, "output.weight", 0.05F * args.ratio_scale,
+                  {}};
       head.pair = RandomPair(weights->output, head.tensor, head.ratio, rng);
       targets.push_back(std::move(head));
     } else {
       std::cout << "skip head merged reference (EXL3 head too large to "
                    "probe); the mixed and no-adapter checks still cover it\n";
     }
-    for (const auto& spec : specs) {
-      if (spec.linear_layer && !linear)
-        continue;
-      const auto layer = spec.linear_layer ? *linear : *attention;
-      const auto& t = weights->layers[layer].*(spec.field);
-      if (t.empty())
-        continue;
-      if (!t.exl3.empty() && t.rows * t.cols > kMaxExl3Probe) {
-        std::cout << "skip " << spec.gguf << " (EXL3, too large to probe)\n";
-        continue;
+    // Targets of every kind on the given layers, named prefix + kind.
+    const auto add_targets = [&](std::vector<Target>& out,
+                                 const std::string& prefix,
+                                 std::optional<std::uint32_t> lin,
+                                 std::optional<std::uint32_t> att,
+                                 float scale) {
+      for (const auto& spec : specs) {
+        if (spec.linear_layer && !lin)
+          continue;
+        const auto layer = spec.linear_layer ? *lin : *att;
+        const auto& t = weights->layers[layer].*(spec.field);
+        if (t.empty())
+          continue;
+        if (!t.exl3.empty() && t.rows * t.cols > kMaxExl3Probe) {
+          std::cout << "skip " << spec.gguf << " (EXL3, too large to probe)\n";
+          continue;
+        }
+        Target target{
+            prefix + spec.gguf,
+            spec.field,
+            layer,
+            "blk." + std::to_string(layer) + "." + spec.gguf + ".weight",
+            spec.ratio * scale,
+            {}};
+        target.pair = RandomPair(t, target.tensor, target.ratio, rng);
+        out.push_back(std::move(target));
       }
-      Target target{
-          spec.gguf,
-          spec.field,
-          layer,
-          "blk." + std::to_string(layer) + "." + spec.gguf + ".weight",
-          spec.ratio,
-          {}};
-      target.pair = RandomPair(t, target.tensor, target.ratio, rng);
-      targets.push_back(std::move(target));
-    }
+    };
+    add_targets(targets, "", linear, attention, args.ratio_scale);
+    // The head is global: the early set shares it (at the scaled ratio).
+    std::vector<Target> early;
+    if (!targets.empty() && targets.front().field == nullptr)
+      early.push_back(targets.front());
+    // Unscaled: on the first layers the base ratios already move every
+    // later layer.
+    add_targets(early, "early.", first_linear, first_attention, 1.0F);
 
     const auto dir = std::filesystem::temp_directory_path() /
                      ("gufo-lora-model-" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
     qfn::ModelOptions options;
     options.max_context = 4096;
-    for (const auto& t : targets) {
-      const auto path = dir / (t.name + ".gguf");
-      WriteAdapter(path, {t.pair});
-      options.lora.push_back({t.name, path.string(), 1.0F});
-    }
+    for (const auto* set : {&targets, &early})
+      for (const auto& t : *set) {
+        if (set == &early && t.field == nullptr)
+          continue;  // the head, already written
+        const auto path = dir / (t.name + ".gguf");
+        WriteAdapter(path, {t.pair});
+        options.lora.push_back({t.name, path.string(), 1.0F});
+      }
     // The MTP block's attention value projection (the draft sidecar's
     // blk.{num_layers}): exercised by the speculative check only.
     std::optional<Pair> mtp_pair;
@@ -538,6 +624,37 @@ int main(int argc, char** argv) {
     const auto gpu_base = GpuRows(*session, prompt, forced);
     std::cout << "reference base pass (" << prompt.size() << " tokens)\n";
     const auto ref_base = ReferenceRows(*weights, ngram.get(), prompt, forced);
+    for (std::size_t row = 0; row < ref_base.size(); ++row) {
+      double err = 0, norm = 0;
+      for (std::size_t v = 0; v < ref_base[row].size(); ++v) {
+        const double d = double{gpu_base[row][v]} - ref_base[row][v];
+        err += d * d;
+        norm += double{ref_base[row][v]} * ref_base[row][v];
+      }
+      std::printf("     base row %zu: |gpu - reference| / |reference| %.4f\n",
+                  row, std::sqrt(err / std::max(norm, 1e-300)));
+    }
+    // Every merged-weight criterion is relative to this agreement.
+    Expect(SoftmaxKl(ref_base[0], gpu_base[0]) < 1e-3,
+           "base prompt row: the GPU agrees with the reference (KL < 1e-3)");
+    // The decode rows against a prefill of the same tokens (GPU only).
+    for (std::size_t k = 1; k <= forced.size(); ++k) {
+      std::vector<std::int32_t> longer(prompt.begin(), prompt.end());
+      longer.insert(longer.end(), forced.begin(), forced.begin() + k);
+      session->Reset();
+      Require(session->Sync(longer, &error), error);
+      double err = 0, norm = 0;
+      for (std::size_t v = 0; v < gpu_base[k].size(); ++v) {
+        const double d = double{session->Logits()[v]} - gpu_base[k][v];
+        err += d * d;
+        norm += double{gpu_base[k][v]} * gpu_base[k][v];
+      }
+      std::printf(
+          "     base row %zu: |gpu prefill - gpu decode| / |decode| "
+          "%.4f, argmax %zu / %zu\n",
+          k, std::sqrt(err / std::max(norm, 1e-300)), ArgMax(session->Logits()),
+          ArgMax(gpu_base[k]));
+    }
 
     // One adapter per target kind against its merged weight.
     for (const auto& t : targets) {
@@ -547,7 +664,11 @@ int main(int argc, char** argv) {
       auto merged = *weights;
       Field(merged, t) = Merge(Field(*weights, t), t.pair, 1.0F, storage);
       const auto ref = ReferenceRows(merged, ngram.get(), prompt, forced);
-      Expect(DeltaMatches(t.name, gpu_base, gpu, ref_base, ref),
+      // Known below the judging floor at this prompt length: the indexer
+      // (every key fits its budget) and ssm_alpha (the decay gate saturates).
+      const bool unjudged_ok =
+          t.name.starts_with("indexer.") || t.name == "ssm_alpha";
+      Expect(DeltaMatches(t.name, gpu_base, gpu, ref_base, ref, unjudged_ok),
              "merged-weight match: " + t.name + " (" + t.tensor + ")");
     }
 
@@ -574,8 +695,8 @@ int main(int argc, char** argv) {
     // Mixed batches: an unadapted session next to an adapted one keeps the
     // bits it has next to an unadapted peer.
     std::vector<std::string> all_names;
-    for (std::size_t i = 0; i < targets.size() && all_names.size() < 4; ++i)
-      all_names.push_back(targets[(i * 5) % targets.size()].name);
+    for (std::size_t i = 0; i < early.size() && all_names.size() < 4; ++i)
+      all_names.push_back(early[(i * 5) % early.size()].name);
     std::ranges::sort(all_names);
     all_names.erase(std::ranges::unique(all_names).begin(), all_names.end());
     std::vector<gufo::adapt::LoraChoice> stacked_choices;
@@ -619,9 +740,64 @@ int main(int argc, char** argv) {
         err += d * d;
         norm += delta * delta;
       }
+      // Control: the same comparison without adapters (s[1] decoded in a
+      // batch against an unadapted session decoded alone).
+      auto plain = model->CreateSession(mode, 1024, &error);
+      Require(plain != nullptr, error);
+      Require(plain->Sync(prompt, &error) && plain->Evaluate(forced[0], &error),
+              error);
+      double control = 0;
+      for (std::size_t v = 0; v < plain->Logits().size(); ++v) {
+        const double d = double{s[1]->Logits()[v]} - plain->Logits()[v];
+        control += d * d;
+      }
+      std::printf(
+          "     decode batch vs alone: adapted err %.3e, unadapted "
+          "err %.3e, adapter delta %.3e\n",
+          err, control, norm);
+      // The per-kind checks below rely on a 2-row batch decoding like one
+      // row, bit for bit.
+      Expect(control == 0,
+             "decode batch: an unadapted session equals it decoded alone");
       Expect(err <= 1e-4 * norm + 1e-6,
              "decode batch: the adapted session matches it decoded alone");
     }
+    // Each kind alone (both layer sets): an adapted session decoded beside
+    // an unadapted one equals it decoded alone, bit for bit (as the
+    // unadapted sessions above).
+    for (const auto* set : {&early, &targets})
+      for (const auto& t : *set) {
+        if (set == &targets && t.field == nullptr)
+          continue;  // the head ran in the early set
+        const auto one = select({t.name});
+        auto a = model->CreateSession(mode, 1024, &error);
+        auto b = model->CreateSession(mode, 1024, &error);
+        auto alone = model->CreateSession(mode, 1024, &error);
+        Require(a && b && alone, error);
+        a->ConfigureLora(one);
+        alone->ConfigureLora(one);
+        Require(a->Sync(prompt, &error) && b->Sync(prompt, &error) &&
+                    alone->Sync(prompt, &error) &&
+                    alone->Evaluate(forced[0], &error),
+                error);
+        pair_step(*a, *b);
+        if (!SameBits(a->Logits(), alone->Logits())) {
+          double err = 0, delta = 0;
+          for (std::size_t v = 0; v < alone->Logits().size(); ++v) {
+            const double d = double{a->Logits()[v]} - alone->Logits()[v];
+            const double e = double{alone->Logits()[v]} - b->Logits()[v];
+            err += d * d;
+            delta += e * e;
+          }
+          std::printf(
+              "     %s: |batch - alone| %.3e against the adapter's "
+              "change %.3e\n",
+              t.name.c_str(), std::sqrt(err), std::sqrt(delta));
+        }
+        Expect(SameBits(a->Logits(), alone->Logits()),
+               "decode batch: " + t.name + " (" + t.tensor +
+                   ") beside an unadapted session equals it alone");
+      }
     if (qfn::Session::ScorePackRows(*model) > 0) {
       const auto answer = model->Tokenize(" Water moves faster outside.");
       std::array<std::vector<sampling::TokenLogprobs>, 4> scored;

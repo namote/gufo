@@ -383,6 +383,26 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       }
       return true;
     }
+    // A shared down projection GatedDense left unstaged (an adapted one) on
+    // the F16 route stages its rows in the private s_.shexp_half, not
+    // through Dense's s_.x_half: overlapped,
+    // this branch runs on the side stream while the routed experts on the
+    // main stream narrow their token rows into s_.x_half and read them
+    // (a race that changed adapted prompts run by run). Same bits as
+    // Dense's route: one F16 narrowing of the F32 SwiGLU rows.
+    if (DenseF16Route(l.shexp_down, n_tokens) && n_tokens <= scratch_rows_) {
+      const LoraNest nest(*this);
+      NarrowActivations(s_.shexp_up, s_.shexp_half, false,
+                        std::size_t{n_tokens} * l.shexp_down.cols, stream_);
+      if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
+                        n_tokens, l.shexp_down.rows, l.shexp_down.cols,
+                        stream_)) {
+        AssignError(error_msg, "shared expert F16 GEMM failed");
+        return false;
+      }
+      return LoraAfter(nest, l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
+                       error_msg);
+    }
     return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
   };
   const bool shared_ok = exl3_overlap || shared_expert();
