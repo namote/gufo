@@ -826,6 +826,23 @@ void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
   history_floor_ = 0;
 }
 
+void QwenDFlashGpuExecutor::SetHeadDelta(HeadDelta delta) {
+  // The delta reads the head's input rows, which a rotated head overwrites.
+  if (delta && model_->GetWeights().output_rotation != nullptr)
+    throw std::invalid_argument(
+        "DFlash2: a rotated (EXL3) target head cannot take a head delta");
+  head_delta_ = std::move(delta);
+}
+
+void QwenDFlashGpuExecutor::ApplyHeadDelta(const float* x, float* logits,
+                                           std::uint32_t rows) {
+  if (!head_delta_ || rows == 0)
+    return;
+  std::string error;
+  if (!head_delta_(x, logits, rows, &error))
+    throw std::runtime_error("DFlash2 draft head delta failed: " + error);
+}
+
 void QwenDFlashGpuExecutor::Reset() noexcept {
   try {
     CheckContinuation();
@@ -1265,6 +1282,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
   }
   RunBlockGemm(weights.output, d_block_normed_ + hidden_size, d_logits_,
                draft_count, vocab_size, hidden_size);
+  ApplyHeadDelta(d_block_normed_ + hidden_size, d_logits_,
+                 static_cast<std::uint32_t>(draft_count));
   TraceTensor(trace, "logits", d_logits_, draft_count * vocab_size, stream_);
 
   if (temperature > 0.0F) {

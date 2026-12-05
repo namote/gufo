@@ -570,6 +570,14 @@ public:
                                          options_.dflash_layers.size() *
                                          config().hidden_size * sizeof(float);
   }
+  /// A DFlash-2 drafter's block logits ([rows][vocab], from the shared
+  /// output head and its head input rows `x`) take `session`'s LoRA head
+  /// delta, as the target's own head rows do (HeadLora). Nothing is
+  /// launched when the session selects no adapter.
+  bool DFlashHeadLora(const Session& session, const float* x, float* logits,
+                      std::uint32_t rows, std::string* error) const {
+    return HeadLora(session, x, logits, rows, error);
+  }
   /// Allocates the device direction table: `profile_rows` rows for profile
   /// directions, then kAbliterationUnionRows union rows when `unions`, and
   /// the detector buffers when `detectors`. Call once, before any session

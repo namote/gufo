@@ -416,6 +416,17 @@ std::unique_ptr<Session> Model::CreateSession(
                                                 executor_->stream());
     if (!dflash)
       return nullptr;
+    // Its proposals rank with the head the target verifies with: the
+    // session's LoRA head delta (none without a selection).
+    if (loras_) {
+      const rocm::Executor* exec = executor_.get();
+      const rocm::Session* target = native.get();
+      dflash->SetHeadDelta([exec, target](const float* x, float* logits,
+                                          std::uint32_t rows,
+                                          std::string* error) {
+        return exec->DFlashHeadLora(*target, x, logits, rows, error);
+      });
+    }
   }
   if (vision_) {
     // Image-capable slots can first serve text. Prepare the stable RoPE

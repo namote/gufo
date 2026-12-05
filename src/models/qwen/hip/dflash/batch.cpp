@@ -506,6 +506,14 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   ProjectBlock(weights.output, scratch.hidden, scratch.logits, proposal_rows,
                config.vocab_size, hidden_size, stream,
                &coordinator.exl3_scratch_);
+  // Each request's rows take its own head delta (a session LoRA).
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    const auto row = offsets[index] - index;
+    requests[index].executor->ApplyHeadDelta(
+        scratch.hidden + row * hidden_size,
+        scratch.logits + row * config.vocab_size,
+        static_cast<std::uint32_t>(counts[index]));
+  }
   emit("logits", scratch.logits, config.vocab_size, true);
   std::array<kernels::DFlashSelectorSequence, 8> sequences{};
   for (std::size_t index = 0; index < requests.size(); ++index)

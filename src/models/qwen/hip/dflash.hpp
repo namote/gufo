@@ -252,6 +252,17 @@ public:
     return *model_;
   }
 
+  /// A target's per-session delta on the shared output head (a session's
+  /// LoRA): adds to `rows` logit rows (vocab floats each) the delta of their
+  /// head-input rows `x` (hidden floats each, unrotated), ordered on this
+  /// executor's stream. False with `error` set on failure.
+  using HeadDelta = std::function<bool(const float* x, float* logits,
+                                       std::uint32_t rows, std::string* error)>;
+  /// Every block's draft logits take `delta` after the head projection, so
+  /// proposals rank with the head the target verifies with. Empty: the
+  /// plain shared head. A rotated (EXL3) head cannot take one.
+  void SetHeadDelta(HeadDelta delta);
+
 private:
   [[nodiscard]] kernels::DFlashSampling PrepareDraftSampling(
       const sampling::SamplerState* sampler, hipStream_t stream);
@@ -263,6 +274,9 @@ private:
       continuation_hooks_->BeforeExecution();
   }
   models::qwen::ContinuationHooks* continuation_hooks_{};
+  HeadDelta head_delta_;
+  /// Adds head_delta_ to `rows` logit rows from their head-input rows.
+  void ApplyHeadDelta(const float* x, float* logits, std::uint32_t rows);
 
   bool InjectTargetContextChunk(std::span<const float> target_features,
                                 std::uint32_t position,
