@@ -330,7 +330,8 @@ void TestReasoningBudgetFollowsGrammarEnd() {
                            const std::vector<std::string>& pieces,
                            std::size_t tokens,
                            const std::vector<TokenId>& reasoning,
-                           const std::vector<TokenId>& preferred) {
+                           const std::vector<TokenId>& preferred,
+                           std::vector<TokenId> ends = {1}) {
     auto binding = std::make_shared<TokenConstraint>();
     binding->grammar = std::move(grammar);
     binding->vocabulary = std::make_shared<ConstraintVocabulary>(
@@ -342,7 +343,7 @@ void TestReasoningBudgetFollowsGrammarEnd() {
     auto budget = std::make_shared<ReasoningBudget>();
     budget->tokens = tokens;
     budget->forced = {1};
-    budget->ends = {1};
+    budget->ends = std::move(ends);
     config.reasoning_budget = budget;
     SamplerState sampler(config);
     std::string text;
@@ -388,6 +389,22 @@ void TestReasoningBudgetFollowsGrammarEnd() {
   const auto called = generate(tools, native, 2, {0, 2}, {3, 4});
   Expect(called == native[0] + native[2] + native[3],
          "a native call header ends the budget too, got " + called);
+
+  // Qwen's <tool_call> is also a budget end token, but written as data (a
+  // schema constant transcribed while reasoning) it starts no call header:
+  // the grammar keeps reasoning, so the budget still counts and forces.
+  const std::vector<std::string> data{
+      "thinking",
+      "</think>",
+      "<tool_call>",
+      ", data.",
+      "<tool_call>\n<function=record>\n<parameter=value>\n42\n</parameter>\n"
+      "</function>\n</tool_call>",
+      ""};
+  const auto quoted = generate(tools, data, 3, {0, 2, 3}, {0, 4, 5}, {1, 2});
+  Expect(
+      quoted == "thinking<tool_call>, data.</think>" + data[4],
+      "a call opener written as data does not end the budget, got " + quoted);
 }
 
 // Bitwise equality of two distributions: same tokens, same FP64 values.

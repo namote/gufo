@@ -386,7 +386,10 @@ private:
                       bool has_full_softmax_sum = false);
   [[nodiscard]] SamplingDistribution SelectedDistribution();
   void StartReasoning();
-  void AdvanceReasoning(TokenId token);
+  /// Whether `token` is a budget end that ends reasoning; with `grammar` (a
+  /// constraint tracking the phase), only one the forced close contains.
+  [[nodiscard]] bool EndsReasoning(TokenId token, bool grammar) const;
+  void AdvanceReasoning(TokenId token, bool grammar = false);
 
   SamplingConfig config_;
   double han_bias_{0};  ///< config_.han_bias(), fixed with config_

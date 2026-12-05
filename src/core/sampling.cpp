@@ -618,7 +618,13 @@ SamplerState SamplerState::WithoutConstraint() const {
   copy.constraint_mask_.reset();
   // A scoped Han offset or logit bias changes where reasoning ends, which
   // a grammar may decide. Keep its state to follow that end; drop it otherwise.
-  if (phase_scoped() && InReasoning() && config_.constraint)
+  // So does a finite reasoning budget: the grammar decides which call
+  // openers end it (EndsReasoning), and a draft copy must force where the
+  // target does.
+  const bool forces =
+      config_.reasoning_budget &&
+      config_.reasoning_budget->tokens != ReasoningBudget::kUnlimited;
+  if ((phase_scoped() || forces) && InReasoning() && config_.constraint)
     copy.reasoning_grammar_ = config_.constraint;
   if (!copy.reasoning_grammar_)
     copy.constraint_state_.clear();
@@ -737,10 +743,13 @@ void SamplerState::StartReasoning() {
   reasoning_forced_ = 0;
   reasoning_phase_ = budget->tokens == 0 ? ReasoningPhase::kForcing
                                          : ReasoningPhase::kCounting;
+  // A continued reply's grammar has read the prompt's reasoning (its seeded
+  // state), so it decides which call openers there end reasoning.
+  const bool grammar = config_.constraint_initial_state && config_.constraint;
   for (const auto token : budget->prompt) {
     if (budget->prompt_is_continuation &&
         reasoning_phase_ == ReasoningPhase::kForcing) {
-      if (std::ranges::find(budget->ends, token) != budget->ends.end()) {
+      if (EndsReasoning(token, grammar)) {
         reasoning_phase_ = ReasoningPhase::kOff;
         continue;
       }
@@ -751,7 +760,7 @@ void SamplerState::StartReasoning() {
         continue;
       }
     }
-    AdvanceReasoning(token);
+    AdvanceReasoning(token, grammar);
   }
   // A prefilled native tool header (or a textual reasoning close) may have
   // already ended the grammar's reasoning phase without a control-token ID.
@@ -775,7 +784,19 @@ bool SamplerState::ForceReasoningEnd(std::optional<TokenId> last) {
 // Mirrors llama.cpp common_reasoning_budget_accept: the forcing phase advances
 // one forced token per accepted token, and a spent budget waits for a token
 // that completes its UTF-8 character.
-void SamplerState::AdvanceReasoning(TokenId token) {
+bool SamplerState::EndsReasoning(TokenId token, bool grammar) const {
+  const auto& budget = *config_.reasoning_budget;
+  if (std::ranges::find(budget.ends, token) == budget.ends.end())
+    return false;
+  // A grammar tracking the phase ends it on a complete native call header
+  // outside quotes (Accept): a call opener the model writes as data, such as
+  // Qwen's <tool_call> while transcribing a schema, ends neither it nor the
+  // budget. An end the forced close contains (</think>) still ends both.
+  return !grammar ||
+         std::ranges::find(budget.forced, token) != budget.forced.end();
+}
+
+void SamplerState::AdvanceReasoning(TokenId token, bool grammar) {
   const auto& budget = *config_.reasoning_budget;
   switch (reasoning_phase_) {
     case ReasoningPhase::kOff:
@@ -788,7 +809,7 @@ void SamplerState::AdvanceReasoning(TokenId token) {
     case ReasoningPhase::kWaitingUtf8:
       break;
   }
-  if (std::ranges::find(budget.ends, token) != budget.ends.end()) {
+  if (EndsReasoning(token, grammar)) {
     reasoning_phase_ = ReasoningPhase::kOff;
     return;
   }
@@ -827,11 +848,11 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
         rejected = true;
       }
     }
-    AdvanceReasoning(token);
     // A grammar also ends reasoning on a close spelled as text or a call
     // header; the budget must not force its end into the answer after that.
     const auto* grammar = config_.constraint ? config_.constraint.get()
                                              : reasoning_grammar_.get();
+    AdvanceReasoning(token, grammar != nullptr);
     if (rejected || (grammar && !grammar->grammar->InReasoning(next)))
       reasoning_phase_ = ReasoningPhase::kOff;
   }
