@@ -880,8 +880,13 @@ __device__ __forceinline__ void GdnLdsBarrier() {
 /// Prefill Gated DeltaNet of one value head per block over convolved rows
 /// (upstream #895): the q/k norms and gates, the row-split recurrence and the
 /// epilogue in one launch, so the recurrent state and every row still depend
-/// only on the rows before them (any split of a prompt into passes gives the
-/// same bytes).
+/// only on the rows before them: any split of a prompt into prefill passes
+/// gives the same bytes. Decode (GdnPrepRow) does not: it adds the norm eps
+/// to a partial sum of squares (before the last butterfly step) and sums in
+/// another order, where these passes (GdnTokenScales, the
+/// reference's L2Norm) add it after the full sum, so a token decoded one at
+/// a time can differ in the last bits from the same token in a prefill pass.
+/// Upstream gufo has the same split.
 ///
 /// Recurrence: four lanes own the 32-key slices of a row, eight row groups
 /// share a wave and each lane carries kGdnRows state rows; eight waves cover

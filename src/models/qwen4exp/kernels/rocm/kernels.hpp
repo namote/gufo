@@ -125,7 +125,7 @@ void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
 /// rows indexed by position.
 inline constexpr std::uint32_t kKvPooledRatio = 4;
 
-/// Flash-Next's KVarN FP16 plane (kvarn_plane.hpp).
+/// The KVarN FP16 plane (kvarn_plane.hpp).
 using qwen4exp::kKvarnCellTokens;
 using qwen4exp::kKvarnPlaneTokens;
 using qwen4exp::kKvarnRingTokens;
