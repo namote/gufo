@@ -7,6 +7,8 @@
 #include <thread>
 #include <vector>
 
+#include "src/core/quant/host_convert.hpp"
+
 namespace gufo::models::inkling2 {
 namespace {
 
@@ -67,57 +69,13 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
       why);
 }
 
-namespace {
-
-/// IEEE binary16 bits of a finite F32, round to nearest even (as F16C's
-/// _cvtss_sh(x, 0), which ggml's FP32_TO_FP16 uses), overflow to infinity.
-std::uint16_t F32ToF16Rne(float f) {
-  std::uint32_t x = 0;
-  std::memcpy(&x, &f, 4);
-  const std::uint32_t sign = (x >> 16) & 0x8000u;
-  const std::uint32_t mag = x & 0x7FFFFFFFu;
-  if (mag >= 0x47800000u)  // >= 65536 (or inf / NaN): not reached here
-    return static_cast<std::uint16_t>(sign |
-                                      (mag > 0x7F800000u ? 0x7E00u : 0x7C00u));
-  if (mag < 0x38800000u) {  // below 2^-14: a subnormal half (or zero)
-    if (mag < 0x33000000u)  // below 2^-25: rounds to zero
-      return static_cast<std::uint16_t>(sign);
-    const std::uint32_t m = (mag & 0x7FFFFFu) | 0x800000u;
-    const int shift = 126 - static_cast<int>(mag >> 23);  // 14..24
-    const std::uint32_t q = m >> shift, rem = m & ((1u << shift) - 1),
-                        half = 1u << (shift - 1);
-    const std::uint32_t r = q + (rem > half || (rem == half && (q & 1u)));
-    return static_cast<std::uint16_t>(sign | r);
-  }
-  // normal: rebias and round the 13 dropped bits (a carry into the exponent
-  // is right, up to infinity)
-  const std::uint32_t r =
-      ((mag - 0x38000000u) + 0xFFFu + ((mag >> 13) & 1u)) >> 13;
-  return static_cast<std::uint16_t>(sign | r);
-}
-
-}  // namespace
-
 void QuantizeBf16ToQ8_0(const std::uint16_t* src, std::uint64_t n,
                         std::uint8_t* dst) {
   for (std::uint64_t b = 0; b < n / 32; ++b) {
     float x[32];
-    float amax = 0.f;
-    for (int j = 0; j < 32; ++j) {
-      const std::uint32_t u = static_cast<std::uint32_t>(src[b * 32 + j]) << 16;
-      std::memcpy(&x[j], &u, 4);
-      amax = std::max(amax, std::fabs(x[j]));
-    }
-    const float d = amax / ((1 << 7) - 1);
-    const float id = d != 0.f ? 1.0f / d : 0.0f;
-    std::uint8_t* blk = dst + b * 34;
-    const std::uint16_t dh = F32ToF16Rne(d);
-    std::memcpy(blk, &dh, 2);
-    for (int j = 0; j < 32; ++j) {
-      const float x0 = x[j] * id;
-      blk[2 + j] =
-          static_cast<std::uint8_t>(static_cast<std::int8_t>(std::roundf(x0)));
-    }
+    for (int j = 0; j < 32; ++j)
+      x[j] = quant::Bf16ToFloat(src[b * 32 + j]);
+    quant::EncodeQ8_0BlockRef(x, dst + b * 34);
   }
 }
 

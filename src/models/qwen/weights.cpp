@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/quant/host_convert.hpp"
 #include "src/core/quant/rotation.hpp"
 #include "src/models/qwen/gguf_vocab.hpp"
 #include "src/models/qwen/state.hpp"
@@ -240,35 +241,6 @@ gufo::quant::rotation::GroupTable BuildRotationGroups(
   return table;
 }
 
-// float -> IEEE binary16 bits, round to nearest even.
-std::uint16_t FloatToHalf(float value) noexcept {
-  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-  const std::uint32_t sign = (bits >> 16) & 0x8000U;
-  const std::uint32_t magnitude = bits & 0x7FFFFFFFU;
-  if (magnitude >= 0x7F800000U) {
-    return static_cast<std::uint16_t>(sign | 0x7C00U |
-                                      (magnitude > 0x7F800000U ? 0x200U : 0U));
-  }
-  if (magnitude >= 0x477FF000U) {  // rounds to beyond the largest half
-    return static_cast<std::uint16_t>(sign | 0x7C00U);
-  }
-  if (magnitude < 0x38800000U) {  // subnormal half (or zero)
-    const float scaled = std::bit_cast<float>(magnitude) * 16777216.0F;
-    return static_cast<std::uint16_t>(
-        sign | static_cast<std::uint32_t>(std::nearbyint(scaled)));
-  }
-  const std::uint32_t rounded =
-      magnitude + 0xFFFU + ((magnitude >> 13) & 1U) - (112U << 23);
-  return static_cast<std::uint16_t>(sign | (rounded >> 13));
-}
-
-// float -> BF16 bits, round to nearest even (finite input).
-std::uint16_t FloatToBf16(float value) noexcept {
-  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-  return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >>
-                                    16);
-}
-
 // One row of `tensor` (K elements) as FP32.
 void DecodeRow(const QwenTensorRef& tensor, std::size_t row, std::size_t k,
                std::span<float> out) {
@@ -282,7 +254,7 @@ void DecodeRow(const QwenTensorRef& tensor, std::size_t row, std::size_t k,
       for (std::size_t i = 0; i < k; ++i) {
         std::uint16_t half = 0;
         std::memcpy(&half, base + (row * k + i) * sizeof(half), sizeof(half));
-        out[i] = std::bit_cast<float>(static_cast<std::uint32_t>(half) << 16);
+        out[i] = gufo::quant::Bf16ToFloat(half);
       }
       return;
     case core::GgmlType::kQ8_0:
@@ -305,29 +277,19 @@ void EncodeRow(core::GgmlType type, std::span<const float> row,
       return;
     case core::GgmlType::kBF16:
       for (std::size_t i = 0; i < row.size(); ++i) {
-        const std::uint16_t half = FloatToBf16(row[i]);
+        const std::uint16_t half = gufo::quant::FloatToBf16Rne(row[i]);
         std::memcpy(out + i * sizeof(half), &half, sizeof(half));
       }
       return;
-    case core::GgmlType::kQ8_0: {
-      constexpr std::size_t kBlock = 32;
-      for (std::size_t b = 0; b < row.size() / kBlock; ++b) {
-        float amax = 0.0F;
-        for (std::size_t j = 0; j < kBlock; ++j) {
-          amax = std::max(amax, std::abs(row[b * kBlock + j]));
-        }
-        const float d = amax / 127.0F;
-        const float id = d != 0.0F ? 1.0F / d : 0.0F;
-        gufo::quant::block_q8_0 block{};
-        block.d = FloatToHalf(d);
-        for (std::size_t j = 0; j < kBlock; ++j) {
-          block.qs[j] =
-              static_cast<std::int8_t>(std::round(row[b * kBlock + j] * id));
-        }
-        std::memcpy(out + b * sizeof(block), &block, sizeof(block));
+    case core::GgmlType::kQ8_0:
+      static_assert(sizeof(gufo::quant::block_q8_0) == gufo::quant::kQ8_0RefBlockBytes);
+      for (std::size_t b = 0; b < row.size() / gufo::quant::kQ8_0RefBlockElements;
+           ++b) {
+        gufo::quant::EncodeQ8_0BlockRef(
+            row.data() + b * gufo::quant::kQ8_0RefBlockElements,
+            out + b * gufo::quant::kQ8_0RefBlockBytes);
       }
       return;
-    }
     default:
       return;
   }
