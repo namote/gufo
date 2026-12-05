@@ -37,12 +37,16 @@ what differs for the dense Qwen3.8-27B (`qwen35`, GGUF or native EXL3 pack).
 
   Committing verified rows replays recorded recurrent inputs or reruns
   `ForwardToken`, so both stay within the selected mode.
-- The FP16 prompt path fuses both residual adds into its GEMMs. ON prompt
-  chunks take the FP32 path instead (so the residual projection always reads
-  the FP32 residual after the separate MLP add, and the next layer's fused
-  norm-quantize reads the projected rows), which can lose that speedup for Q8/K-quant
-  GGUFs at 1024+ rows (OFF collection of such prompts still reads the FP16
-  path's residuals). Actual end-to-end overhead remains unmeasured.
+- The FP16 prompt path (Q8/K-quant GGUFs at 1024+ rows) fuses both residual
+  adds into its writer GEMMs (`attn_output`, `ssm_out`, `ffn_down`). ON prompt
+  chunks keep the FP16 path and split only those adds off: the writer GEMM
+  stores its rows, the projection runs on them, a separate add follows, and
+  the residual projection reads the residual after that add (on the final
+  layer's output tile only, as the rows it skips are never read). The split
+  add is the same FP32 add the fused epilogue does, so ON at strength zero
+  should match OFF on this path. ON prompt output now follows the FP16 prefill,
+  not the FP32 path ON prompts took before; that difference and the cost of
+  the split adds are still to be measured.
 - With no profile or every session OFF, nothing launches. An ON session
   launches at every writer, also at strength zero (the kernel returns at
   once). The residual projection launches only for a session with a nonzero

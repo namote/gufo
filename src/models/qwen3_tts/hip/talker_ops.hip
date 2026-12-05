@@ -10,41 +10,29 @@
 #include <limits>
 #include <stdexcept>
 
+#include "src/kernels/rocm/text_bf16/text_bf16.hpp"
 #include "src/models/qwen3_tts/hip/talker_ops.hpp"
 
 namespace gufo::models::qwen3_tts::hip {
 namespace {
 
-// Preserve the descending shared-memory sum tree. Once only the first wave
-// remains, register shuffles replace five workgroup barriers and LDS rounds.
-__device__ __forceinline__ void FinishNormSum(float* sums) {
-  const auto thread = threadIdx.x;
-  for (unsigned int stride = blockDim.x / 2; stride >= 32; stride /= 2) {
-    if (thread < stride)
-      sums[thread] += sums[thread + stride];
-    __syncthreads();
-  }
-  if (thread < 32) {
-    float sum = sums[thread];
-    for (int offset = 16; offset != 0; offset /= 2)
-      sum += __shfl_down(sum, offset, 32);
-    if (thread == 0)
-      sums[0] = sum;
-  }
-  __syncthreads();
-}
+namespace text_bf16 = ::gufo::kernels::rocm::text_bf16;
+using text_bf16::FinishNormSum;
+using text_bf16::RotateBfloat16;
 
-__device__ __forceinline__ float2 RotateBfloat16(float first, float second,
-                                                 float angle) {
-  const float cosine = static_cast<float>(hip_bfloat16(cosf(angle)));
-  const float sine = static_cast<float>(hip_bfloat16(sinf(angle)));
-  const float first_cos = static_cast<float>(hip_bfloat16(first * cosine));
-  const float second_sin = static_cast<float>(hip_bfloat16(second * sine));
-  const float second_cos = static_cast<float>(hip_bfloat16(second * cosine));
-  const float first_sin = static_cast<float>(hip_bfloat16(first * sine));
-  return make_float2(static_cast<float>(hip_bfloat16(first_cos - second_sin)),
-                     static_cast<float>(hip_bfloat16(second_cos + first_sin)));
-}
+// The talker's per-head norms may run without a weight and its final norm
+// without a residual update.
+struct TalkerOps {
+  static constexpr bool kOptionalOperands = true;
+  static constexpr bool kWeightFirst = true;
+  static __device__ void Rotate(const float* first, const float* second,
+                                float angle, float* first_out,
+                                float* second_out) {
+    const float2 rotated = RotateBfloat16(*first, *second, angle);
+    *first_out = rotated.x;
+    *second_out = rotated.y;
+  }
+};
 
 __global__ void Bfloat16CacheWriteKernel(
     const float* key, const float* value, float* key_cache, float* value_cache,
@@ -237,158 +225,6 @@ __launch_bounds__(256, 4) __global__ void Bfloat16RoPEAndRoundVKernel(
   if (index < value_elements) {
     float* batch_values = value + (batch * value_elements);
     batch_values[index] = static_cast<float>(hip_bfloat16(batch_values[index]));
-  }
-}
-
-/// Normalizes one attention head and rotates it without a round trip through
-/// memory between the two steps. Reproduces the standalone per-head RMSNorm and
-/// RoPE kernels exactly, including every intermediate BF16 rounding.
-__device__ void NormalizeAndRotateHead(float* head_values, const float* weight,
-                                       std::uint32_t head_dim, float epsilon,
-                                       std::uint32_t position, float rope_theta,
-                                       float* shared_sum, float* normalized) {
-  const std::uint32_t thread = threadIdx.x;
-  float sum_squared = 0.0F;
-  for (std::uint32_t index = thread; index < head_dim; index += blockDim.x) {
-    const float value = static_cast<float>(hip_bfloat16(head_values[index]));
-    sum_squared += value * value;
-  }
-  shared_sum[thread] = sum_squared;
-  __syncthreads();
-  FinishNormSum(shared_sum);
-  const float mean_squared = shared_sum[0] / static_cast<float>(head_dim);
-  const float inverse_rms = rsqrtf(mean_squared + epsilon);
-  for (std::uint32_t index = thread; index < head_dim; index += blockDim.x) {
-    const float value = static_cast<float>(hip_bfloat16(head_values[index]));
-    const float scale = weight != nullptr ? weight[index] : 1.0F;
-    const float unit = static_cast<float>(hip_bfloat16(value * inverse_rms));
-    normalized[index] = static_cast<float>(hip_bfloat16(unit * scale));
-  }
-  __syncthreads();
-
-  const std::uint32_t half_rotary = head_dim / 2;
-  for (std::uint32_t dimension = thread; dimension < half_rotary;
-       dimension += blockDim.x) {
-    const float frequency =
-        1.0F / powf(rope_theta, static_cast<float>(2 * dimension) /
-                                    static_cast<float>(head_dim));
-    const float angle = static_cast<float>(position) * frequency;
-    const float first = normalized[dimension];
-    const float second = normalized[dimension + half_rotary];
-    const float2 rotated = RotateBfloat16(first, second, angle);
-    head_values[dimension] = rotated.x;
-    head_values[dimension + half_rotary] = rotated.y;
-  }
-  __syncthreads();
-}
-
-template<std::uint32_t ThreadsPerBlock>
-__launch_bounds__(ThreadsPerBlock) __global__ void Bfloat16QkNormRoPEKernel(
-    float* query, float* key, float* value, const float* query_weight,
-    const float* key_weight, std::size_t batch_size, std::uint32_t num_heads,
-    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
-    std::uint32_t start_position, float rope_theta, float epsilon,
-    float* key_cache, float* value_cache, std::uint32_t layer_index,
-    std::uint32_t max_context) {
-  const std::size_t batch = blockIdx.y;
-  const std::uint32_t head = blockIdx.x;
-  if (batch >= batch_size) {
-    return;
-  }
-  __shared__ float shared_sum[ThreadsPerBlock];
-  __shared__ float normalized[ThreadsPerBlock];
-  const std::uint32_t position =
-      start_position + static_cast<std::uint32_t>(batch);
-
-  // Both branches are uniform across the workgroup, so the barriers inside the
-  // helper stay collective.
-  if (head < num_heads) {
-    const std::size_t stride = static_cast<std::size_t>(num_heads) * head_dim;
-    NormalizeAndRotateHead(
-        query + (batch * stride) + (static_cast<std::size_t>(head) * head_dim),
-        query_weight, head_dim, epsilon, position, rope_theta, shared_sum,
-        normalized);
-  }
-  if (head < num_key_value_heads) {
-    const std::size_t stride =
-        static_cast<std::size_t>(num_key_value_heads) * head_dim;
-    const std::size_t offset =
-        (batch * stride) + (static_cast<std::size_t>(head) * head_dim);
-    NormalizeAndRotateHead(key + offset, key_weight, head_dim, epsilon,
-                           position, rope_theta, shared_sum, normalized);
-    const std::size_t cache_offset =
-        ((((static_cast<std::size_t>(layer_index) * num_key_value_heads) +
-           head) *
-              max_context +
-          position) *
-         head_dim);
-    for (std::uint32_t index = threadIdx.x; index < head_dim;
-         index += blockDim.x) {
-      const float rounded =
-          static_cast<float>(hip_bfloat16(value[offset + index]));
-      value[offset + index] = rounded;
-      if (key_cache != nullptr) {
-        key_cache[cache_offset + index] = key[offset + index];
-        value_cache[cache_offset + index] = rounded;
-      }
-    }
-  }
-}
-
-/// Fuses residual addition and RMSNorm while retaining the upstream BF16
-/// boundaries at the addition, normalized value and weighted output.
-__launch_bounds__(256) __global__ void Bfloat16ResidualAddRMSNormKernel(
-    float* __restrict__ hidden, const float* __restrict__ update,
-    const float* __restrict__ weight, hip_bfloat16* __restrict__ output,
-    std::size_t batch_size, std::size_t dimension, float epsilon) {
-  const std::size_t batch = blockIdx.x;
-  if (batch >= batch_size) {
-    return;
-  }
-  const std::size_t thread = threadIdx.x;
-  float* row = hidden + (batch * dimension);
-  const float* update_row =
-      update == nullptr ? nullptr : update + (batch * dimension);
-  hip_bfloat16* output_row = output + (batch * dimension);
-
-  float sum_squared = 0.0F;
-  for (std::size_t index = thread; index < dimension; index += blockDim.x) {
-    const float left = static_cast<float>(hip_bfloat16(row[index]));
-    const float sum =
-        update_row == nullptr
-            ? left
-            : static_cast<float>(hip_bfloat16(
-                  left + static_cast<float>(hip_bfloat16(update_row[index]))));
-    row[index] = sum;
-    sum_squared += sum * sum;
-  }
-
-  __shared__ float shared_sum[256];
-  shared_sum[thread] = sum_squared;
-  __syncthreads();
-  FinishNormSum(shared_sum);
-  const float mean_squared = shared_sum[0] / static_cast<float>(dimension);
-  const float inverse_rms = rsqrtf(mean_squared + epsilon);
-  for (std::size_t index = thread; index < dimension; index += blockDim.x) {
-    const float scale = weight != nullptr ? weight[index] : 1.0F;
-    const float unit =
-        static_cast<float>(hip_bfloat16(row[index] * inverse_rms));
-    output_row[index] = hip_bfloat16(unit * scale);
-  }
-}
-
-__global__ void RoundBfloat16InPlaceKernel(float* values, std::size_t count) {
-  const std::size_t index = (blockIdx.x * blockDim.x) + threadIdx.x;
-  if (index < count) {
-    values[index] = static_cast<float>(hip_bfloat16(values[index]));
-  }
-}
-
-__global__ void Bfloat16ToFloatKernel(const hip_bfloat16* input, float* output,
-                                      std::size_t count) {
-  const std::size_t index = (blockIdx.x * blockDim.x) + threadIdx.x;
-  if (index < count) {
-    output[index] = static_cast<float>(input[index]);
   }
 }
 
@@ -727,10 +563,11 @@ bool LaunchBfloat16QkNormRoPE(
   }
   const dim3 grid(std::max(num_heads, num_key_value_heads),
                   static_cast<unsigned int>(batch_size));
-  Bfloat16QkNormRoPEKernel<kThreads><<<grid, kThreads, 0, stream>>>(
-      query, key, value, query_weight, key_weight, batch_size, num_heads,
-      num_key_value_heads, head_dim, start_position, rope_theta, epsilon,
-      key_cache, value_cache, layer_index, max_context);
+  text_bf16::QkNormRoPEKernel<kThreads, TalkerOps>
+      <<<grid, kThreads, 0, stream>>>(
+          query, key, value, query_weight, key_weight, batch_size, num_heads,
+          num_key_value_heads, head_dim, start_position, rope_theta, epsilon,
+          key_cache, value_cache, layer_index, max_context);
   return true;
 }
 
@@ -743,10 +580,10 @@ void LaunchBfloat16ResidualAddRMSNorm(float* hidden, const float* update,
   if (batch_size == 0 || dimension == 0) {
     return;
   }
-  Bfloat16ResidualAddRMSNormKernel<<<static_cast<unsigned int>(batch_size), 256,
-                                     0, stream>>>(
-      hidden, update, weight, static_cast<hip_bfloat16*>(output_bfloat16),
-      batch_size, dimension, epsilon);
+  text_bf16::ResidualAddRMSNormKernel<TalkerOps>
+      <<<static_cast<unsigned int>(batch_size), 256, 0, stream>>>(
+          hidden, update, weight, static_cast<hip_bfloat16*>(output_bfloat16),
+          batch_size, dimension, epsilon);
 }
 
 void LaunchRoundBfloat16InPlace(float* values, std::size_t count,
@@ -754,7 +591,8 @@ void LaunchRoundBfloat16InPlace(float* values, std::size_t count,
   if (count == 0) {
     return;
   }
-  RoundBfloat16InPlaceKernel<<<Grid(count), 256, 0, stream>>>(values, count);
+  text_bf16::RoundBfloat16Kernel<TalkerOps>
+      <<<Grid(count), 256, 0, stream>>>(values, count);
 }
 
 void LaunchBfloat16ToFloat(const void* input_bfloat16, float* output,
@@ -762,7 +600,7 @@ void LaunchBfloat16ToFloat(const void* input_bfloat16, float* output,
   if (count == 0) {
     return;
   }
-  Bfloat16ToFloatKernel<<<Grid(count), 256, 0, stream>>>(
+  text_bf16::Bfloat16ToFloatKernel<TalkerOps><<<Grid(count), 256, 0, stream>>>(
       static_cast<const hip_bfloat16*>(input_bfloat16), output, count);
 }
 

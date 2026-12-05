@@ -252,7 +252,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     std::span<const QwenGpuBatchItem> items) {
   for (const auto& item : items)
     if (item.executor)
-      item.executor->CheckReset();
+      item.executor->CheckBatchLane(item.position);
   if (items.size() < 2 || items.size() > kMaxDecodeBatch) {
     throw std::invalid_argument(
         "Qwen GPU decode batch requires two to eight sessions");
@@ -271,10 +271,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
         executor->policy_.Fingerprint() != shared_policy) {
       throw std::invalid_argument(
           "Qwen GPU decode batch sessions are not execution-compatible");
-    }
-    if (items[index].position >= executor->arena_.GetMaxContext()) {
-      throw std::length_error(
-          "token position exceeds a batched Qwen session context");
     }
     for (std::size_t previous = 0; previous < index; ++previous) {
       if (items[previous].executor == executor) {

@@ -122,7 +122,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                        hidden_size, 1, arena_.stream);
 
   // ON projects the attention/GDN and MLP writer outputs before their residual
-  // add, which the FP16 prefill fuses into its GEMMs; it takes the FP32 path.
+  // add. The FP16 prefill fuses that add into its writer GEMMs; ON keeps the
+  // FP16 GEMMs and splits only the add off (see half_writer below).
   const float* abliteration = AbliterationDeviceSettings();
   // Nonzero residual strengths also project the post-layer residual.
   const float* abliteration_residual = AbliterationResidualDeviceSettings();
@@ -133,8 +134,29 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           config.num_layers, static_cast<std::uint32_t>(batch_size),
           static_cast<std::uint32_t>(hidden_size), arena_.stream);
   };
-  const bool half_prefill =
-      abliteration == nullptr && UseQwen27bFp16Prefill(weights_, batch_size);
+  const bool half_prefill = UseQwen27bFp16Prefill(weights_, batch_size);
+  // An FP16 writer GEMM (attn_output, ssm_out, ffn_down) over `rows` rows of
+  // `hidden_rows`. OFF adds it to the residual in the GEMM epilogue. ON
+  // stores the writer rows, projects them, then adds them.
+  const auto half_writer = [&](const models::QwenTensorRef& w,
+                               const void* input, float* hidden_rows,
+                               std::size_t rows, std::size_t k,
+                               std::uint32_t layer, bool mlp) {
+    if (abliteration == nullptr) {
+      LaunchBatchedQuantGEMMResidualFp16(w.type, w.data, input, hidden_rows,
+                                         rows, hidden_size, k, arena_.stream);
+      return;
+    }
+    float* const writer = mlp ? arena_.d_ffn_out : arena_.d_attn_out;
+    LaunchBatchedQuantGEMMFp16(w.type, w.data, input, writer, rows, hidden_size,
+                               k, arena_.stream);
+    LaunchQwenAbliterateRows(
+        writer, model_->AbliterationDirections(), abliteration, layer, mlp,
+        config.num_layers, static_cast<std::uint32_t>(rows),
+        static_cast<std::uint32_t>(hidden_size), arena_.stream);
+    LaunchBatchedResidualAdd(hidden_rows, writer, hidden_rows, rows,
+                             hidden_size, arena_.stream);
+  };
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
                                const void* bf16_input, const float* fp32_input,
                                float* output, std::size_t m, std::size_t k,
@@ -506,10 +528,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                      attention_size, arena_.stream);
       }
       if (half_prefill) {
-        LaunchBatchedQuantGEMMResidualFp16(
-            layer.attn_output.type, layer.attn_output.data,
-            arena_.d_scratch_bf16, output_hidden, output_rows, hidden_size,
-            attention_size, arena_.stream);
+        half_writer(layer.attn_output, arena_.d_scratch_bf16, output_hidden,
+                    output_rows, attention_size, l, false);
       } else {
         gemm_weight(layer.attn_output, arena_.d_scratch_bf16, arena_.d_ssm_out,
                     arena_.d_attn_out, hidden_size, attention_size,
@@ -602,18 +622,18 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                      ssm_inner_size, arena_.stream);
       }
       if (half_prefill) {
-        LaunchBatchedQuantGEMMResidualFp16(
-            layer.ssm_out.type, layer.ssm_out.data, arena_.d_scratch_bf16,
-            arena_.d_hidden, batch_size, hidden_size, ssm_inner_size,
-            arena_.stream);
+        half_writer(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_hidden,
+                    batch_size, ssm_inner_size, l, false);
       } else {
         gemm_weight(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_ssm_out,
                     arena_.d_attn_out, hidden_size, ssm_inner_size,
                     arena_.d_scratch_q8_act);
       }
     }
-    // Every branch below adds d_attn_out to the residual (never FP16 when ON).
-    project(arena_.d_attn_out, l, false);
+    // Every FP32 branch below adds d_attn_out to the residual; the FP16
+    // writer above already projected and added it.
+    if (!half_prefill)
+      project(arena_.d_attn_out, l, false);
 
     if (half_prefill) {
       if (rotation.ffn_in != nullptr) {
@@ -788,10 +808,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     }
 
     if (half_prefill) {
-      LaunchBatchedQuantGEMMResidualFp16(
-          layer.ffn_down.type, layer.ffn_down.data, ffn_down_input,
-          output_hidden, output_rows, hidden_size, intermediate_size,
-          arena_.stream);
+      half_writer(layer.ffn_down, ffn_down_input, output_hidden, output_rows,
+                  intermediate_size, l, true);
+      if (abliteration_residual != nullptr)
+        LaunchQwenAbliterateResidualRows(
+            output_hidden, model_->AbliterationDirections(),
+            abliteration_residual, l, config.num_layers,
+            static_cast<std::uint32_t>(output_rows),
+            static_cast<std::uint32_t>(hidden_size), arena_.stream);
     } else {
       gemm_weight(layer.ffn_down, ffn_down_input, arena_.d_ffn_act,
                   arena_.d_ffn_out, hidden_size, intermediate_size,
@@ -800,8 +824,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
                                arena_.d_hidden, batch_size, hidden_size,
                                arena_.stream);
-      // The post-layer residual (FP32, never the FP16 path while ON), before
-      // the observer, the feature tap and the next layer's norm read it.
+      // The post-layer residual, before the observer, the feature tap and
+      // the next layer's norm read it.
       if (abliteration_residual != nullptr)
         LaunchQwenAbliterateResidualRows(
             arena_.d_hidden, model_->AbliterationDirections(),

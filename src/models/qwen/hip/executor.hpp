@@ -814,6 +814,16 @@ public:
   /// every row still addresses its own KV cache and recurrent state.
   [[nodiscard]] static std::vector<tokenization::TokenId> ForwardTokenBatch(
       std::span<const QwenGpuBatchItem> items);
+  /// Throws what ForwardTokenBatch would throw for this session's own row
+  /// at `position` (reset failure, slot not ready, context exceeded), before
+  /// any state changes. Callers use it to keep a bad lane out of a batch.
+  void CheckBatchLane(std::uint32_t position) const {
+    CheckReset();
+    if (position >= arena_.GetMaxContext()) {
+      throw std::length_error(
+          "token position exceeds a batched Qwen session context");
+    }
+  }
 
   /// Runs batched prompt prefill on GPU, returning the first predicted token
   /// ID.

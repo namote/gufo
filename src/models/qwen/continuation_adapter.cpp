@@ -1091,11 +1091,17 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
     if (retained_.size() != kv_pool_->blocks())
       retained_.resize(kv_pool_->blocks());
     retained = retained_[block].lock();
+  }
+  if (!retained) {
+    // Queued passes may still write the block. Once retained, a write
+    // copies it first, so an already retained block is complete. Each
+    // session owns its stream; wait for it outside the lock, so retaining
+    // another session's block never waits on this session's work.
+    if (hipStreamQuery(arena.stream) != hipSuccess)
+      Check(hipStreamSynchronize(arena.stream));
+    const std::lock_guard lock(retained_mutex_);
+    retained = retained_[block].lock();
     if (!retained) {
-      // Queued passes may still write the block. Once retained, a write
-      // copies it first, so an already retained block is complete.
-      if (hipStreamQuery(arena.stream) != hipSuccess)
-        Check(hipStreamSynchronize(arena.stream));
       // The slot holds the block, so it cannot be free here.
       kv_pool_->Retain(std::span(&block, 1));
       try {
