@@ -770,7 +770,8 @@ void CheckProfileTable() {
   Require(t.cycle_ms[0][0][0] == 35.2F && t.cycle_ms[0][4][7] == 338.7F &&
               t.cycle_ms[2][0][0] == 36.2F && t.cycle_ms[2][4][7] == 377.8F &&
               t.sampled_subset_ms[0][0] == 35.3F &&
-              t.sampled_subset_ms[2][7] == 85.1F,
+              t.sampled_subset_ms[2][7] == 85.1F &&
+              t.extrapolation_limit == 262144U,
           "Flash-Next MTP cost table values");
 }
 

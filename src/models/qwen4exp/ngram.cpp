@@ -14,6 +14,7 @@
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/qwen4exp/host_reencode.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -261,12 +262,7 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
   } else if (type_ == core::GgmlType::kQ8_0) {
     gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
   } else {
-    for (std::uint32_t i = 0; i < row_dim_; ++i) {
-      std::uint16_t bits = 0;
-      std::memcpy(&bits, src + 2 * i, 2);
-      const std::uint32_t f = static_cast<std::uint32_t>(bits) << 16;
-      std::memcpy(dst + i, &f, sizeof(float));
-    }
+    DecodeRowsF32(core::GgmlType::kBF16, src, row_bytes_, 1, row_dim_, dst);
   }
 }
 

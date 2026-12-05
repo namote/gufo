@@ -47,7 +47,7 @@
 //     W8A8Wave64OutProjection            w8a8.hip.cpp W8A8Gemm
 //     SmallGemmTailVector                small_gemm.hip.cpp
 //     RoutedWmmaDown                     executor_moe.cpp (WMMA experts)
-//     BlasLtOwnsHiddenK                  blaslt.cpp
+//     BlasLtOwnsHiddenK, BlasLtOwnsBf16  blaslt.cpp
 //   route_policy_test.cpp evaluates each on the tensors the loader binds.
 //   The vendored mmq kernels (C++17, outside this header) test their own
 //   conditions: M == 320 && K == 10240 (kHcDownDecodeShapes) and
@@ -526,6 +526,24 @@ enum class SsmOutF16 : std::uint8_t { kNone, kRowGroup5, kRowGroup4 };
 [[nodiscard]] constexpr bool BlasLtOwnsHiddenK(std::uint32_t k,
                                                std::uint32_t hidden) noexcept {
   return hidden != 0 && k == hidden;
+}
+
+/// Output rows of the BF16 hidden-row projections that bypass hipBLASLt
+/// (blaslt.cpp OwnBf16, DenseBf16Gemm): the indexer query (4 heads x 128)
+/// and key (128) projections of both profiles, and a TP2 rank's halves.
+/// The library's BF16 tiles made an indexer score depend on the token's
+/// position in the chunk; these are the shapes qualified on the own kernel.
+inline constexpr std::array<std::uint32_t, 4> kBlasLtOwnBf16Rows = {512, 256,
+                                                                    128, 64};
+
+[[nodiscard]] constexpr bool BlasLtOwnsBf16(std::uint32_t m, std::uint32_t k,
+                                            std::uint32_t hidden) noexcept {
+  if (!BlasLtOwnsHiddenK(k, hidden))
+    return false;
+  for (const std::uint32_t rows : kBlasLtOwnBf16Rows)
+    if (m == rows)
+      return true;
+  return false;
 }
 
 /// Expert FF widths (the routed down projection's K) where that projection

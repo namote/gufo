@@ -45,7 +45,7 @@ int main() {
   try {
     using gufo::models::qwen4exp::rocm::BlasLt;
     std::string error;
-    auto warmed = BlasLt::Create(nullptr, &error);
+    auto warmed = BlasLt::Create(nullptr, &error, 2560);
     Require(warmed != nullptr, error);
     constexpr int max_n = 4096;
     for (const auto [type, m, k] :
@@ -121,7 +121,7 @@ int main() {
       }
       // Vary shape order and use ragged sizes between the calibrated widths.
       for (int n : {4096, 2048, 9, 1024, 512, 129, 128, 513, 256}) {
-        auto fresh = BlasLt::Create(nullptr, &error);
+        auto fresh = BlasLt::Create(nullptr, &error, 2560);
         Require(fresh != nullptr, error);
         std::vector<float> reference(static_cast<std::size_t>(m) * n);
         std::vector<float> actual(reference.size());

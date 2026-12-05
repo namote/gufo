@@ -24,10 +24,9 @@ bool OwnF16(hipDataType type, int k, std::uint32_t hidden) {
 }
 
 bool OwnBf16(hipDataType type, int m, int k, std::uint32_t hidden) {
-  // The indexer query and key projections, and a TP2 rank's halves.
   return type == HIP_R_16BF &&
-         route::BlasLtOwnsHiddenK(static_cast<std::uint32_t>(k), hidden) &&
-         (m == 512 || m == 256 || m == 128 || m == 64);
+         route::BlasLtOwnsBf16(static_cast<std::uint32_t>(m),
+                               static_cast<std::uint32_t>(k), hidden);
 }
 
 }  // namespace

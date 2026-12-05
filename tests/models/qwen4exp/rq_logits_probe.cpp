@@ -479,7 +479,7 @@ int main(int argc, char** argv) {
                           std::to_string(HIP_VERSION_MINOR) + "." +
                           std::to_string(HIP_VERSION_PATCH);
     meta["path"] = path_name;
-    meta["kv_cache"] = std::string(q::FlashNextKvName(kvarn, kvarn_bits));
+    meta["kv_cache"] = std::string(q::KvCacheTypeName(kvarn, kvarn_bits));
     meta["vocab_size"] = std::size_t{c.vocab_size};
     meta["top_k"] = top_k;
     meta["prefix"] = path_name == "prefill" ? 0 : prefix;

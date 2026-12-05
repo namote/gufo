@@ -68,10 +68,16 @@ struct MtpCostTable {
   const float (&cycle_ms)[3][5][8];
   /// The C1 sampled-prefix head: [context][draft width 1..8].
   const float (&sampled_subset_ms)[3][8];
+  /// Contexts beyond 32768 extrapolate the measured slope up to this length
+  /// (the native context of the profile the table was measured on) and
+  /// price longer contexts as this one.
+  std::uint32_t extrapolation_limit;
 };
 
+/// Measured on Flash-Next, whose native context is 262144 tokens.
 inline constexpr MtpCostTable kFlashNextMtpCosts{
-    kFlashNextMtpCycleMilliseconds, kFlashNextMtpSampledSubsetMilliseconds};
+    kFlashNextMtpCycleMilliseconds, kFlashNextMtpSampledSubsetMilliseconds,
+    262144U};
 
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,
@@ -89,9 +95,10 @@ inline constexpr MtpCostTable kFlashNextMtpCosts{
                                          : 4;
   const auto interval = context <= 4096 ? 0 : 1;
   const float fraction =
-      interval == 0
-          ? static_cast<float>(context) / 4096.0F
-          : static_cast<float>(std::min(context, 262144U) - 4096) / 28672.0F;
+      interval == 0 ? static_cast<float>(context) / 4096.0F
+                    : static_cast<float>(
+                          std::min(context, table.extrapolation_limit) - 4096) /
+                          28672.0F;
   const auto* low_row = sampled_subset && cohort == 0
                             ? table.sampled_subset_ms[interval]
                             : table.cycle_ms[interval][cohort];

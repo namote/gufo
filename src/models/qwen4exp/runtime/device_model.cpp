@@ -118,6 +118,27 @@ struct Uploader {
     return weights->Allocate(pointer, size);
   }
 
+  /// Reads `length` bytes at `offset` of `t`'s shard file into `dst`,
+  /// retrying EINTR as the stager's ReadFully does. False after a Fail.
+  bool ReadShard(platform::PlatformFile file, const TensorRef& t,
+                 std::uint64_t offset, std::uint8_t* dst, std::size_t length) {
+    std::size_t done = 0;
+    while (done < length) {
+      std::error_code ec;
+      const std::size_t got =
+          platform::ReadAt(file, offset + done, dst + done, length - done, ec);
+      if (got == 0 && ec == std::errc::interrupted)
+        continue;
+      if (got == 0) {
+        Fail("read failed for " + std::string(t.name) +
+             (ec ? ": " + ec.message() : std::string(": end of file")));
+        return false;
+      }
+      done += got;
+    }
+    return true;
+  }
+
   DeviceTensor CopyExl3(const TensorRef& t) {
     const auto found = linear_cache.find(t.exl3.data());
     if (found != linear_cache.end()) {
@@ -320,21 +341,8 @@ struct Uploader {
       const std::uint8_t* src =
           static_cast<const std::uint8_t*>(t.data) + first * src_row_bytes;
       if (from_file) {
-        std::size_t done = 0;
-        while (done < length) {
-          std::error_code ec;
-          const std::size_t got = platform::ReadAt(
-              file, offset + done, reencode_source.data() + done, length - done,
-              ec);
-          if (got == 0 && ec == std::errc::interrupted)
-            continue;  // EINTR: retry, as the stager's ReadFully does
-          if (got == 0) {
-            Fail("read failed for " + std::string(t.name) +
-                 (ec ? ": " + ec.message() : std::string(": end of file")));
-            return d;
-          }
-          done += got;
-        }
+        if (!ReadShard(file, t, offset, reencode_source.data(), length))
+          return d;
         src = reencode_source.data();
       }
       EncodeRowsQ8_0Parallel(t.type, src, src_row_bytes, count, t.cols,
@@ -385,21 +393,8 @@ struct Uploader {
     std::vector<std::uint8_t> source;
     if (file != platform::kInvalidFile) {
       source.resize(length);
-      std::size_t done = 0;
-      while (done < length) {
-        std::error_code ec;
-        const std::size_t got =
-            platform::ReadAt(file, t.file_offset + done, source.data() + done,
-                             length - done, ec);
-        if (got == 0 && ec == std::errc::interrupted)
-          continue;  // EINTR: retry, as the stager's ReadFully does
-        if (got == 0) {
-          Fail("read failed for " + std::string(t.name) +
-               (ec ? ": " + ec.message() : std::string(": end of file")));
-          return {};
-        }
-        done += got;
-      }
+      if (!ReadShard(file, t, t.file_offset, source.data(), length))
+        return {};
       src = source.data();
     }
     std::vector<float> values(std::size_t{t.rows} * t.cols);
@@ -1121,11 +1116,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
-  // The row stride of the head as uploaded (re-encoded to Q8_0, or BF16
-  // converted to F16 in place); an EXL3 head keeps the file's size.
+  // The head's bytes as uploaded (re-encoded to Q8_0, or BF16 converted to
+  // F16 in place). An EXL3 head is not row-addressable: 0, and every reader
+  // of output_row_bytes() checks output().exl3 first.
   m->output_bytes_ =
       uploaded.output.exl3 != nullptr
-          ? w.output.SizeBytes()
+          ? 0
           : std::size_t{uploaded.output.rows} *
                 UploadedRowBytes(uploaded.output.type, uploaded.output.cols);
   m->hc_head_ = uploaded.hc_head;

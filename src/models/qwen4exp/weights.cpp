@@ -12,43 +12,13 @@
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/gguf_vocab.hpp"
+#include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
 
 using core::GgmlType;
-
-struct Format {
-  std::uint32_t block;
-  std::uint32_t bytes;
-};
-
-/// Storage geometry of the formats this runtime decodes. Unknown types get a
-/// zero block, which every validation below rejects.
-[[nodiscard]] Format FormatOf(GgmlType type) noexcept {
-  switch (type) {
-    case GgmlType::kF32:
-      return {1, 4};
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-      return {1, 2};
-    case GgmlType::kQ8_0:
-      return {32, 34};
-    case GgmlType::kQ5_1:
-      return {32, 24};
-    case GgmlType::kIQ4_NL:
-      return {32, 18};
-    case GgmlType::kQ4_K:
-      return {256, 144};
-    case GgmlType::kQ5_K:
-      return {256, 176};
-    case GgmlType::kQ6_K:
-      return {256, 210};
-    default:
-      return {0, 0};
-  }
-}
 
 struct Binder {
   const core::GgufReader& reader;
@@ -119,8 +89,7 @@ struct Binder {
            std::to_string(rows) + ", " + std::to_string(experts) + "]");
       return t;
     }
-    const Format format = FormatOf(info->type);
-    if (!accepts(info->type) || format.block == 0 || cols % format.block != 0) {
+    if (!accepts(info->type) || UploadedRowBytes(info->type, cols) == 0) {
       Fail("tensor " + name + " has unsupported format " +
            std::string(core::ToString(info->type)));
       return t;
@@ -205,17 +174,8 @@ struct Binder {
       return t;
     }
     std::vector<float> values(cols * rows);
-    const auto* src = static_cast<const std::uint8_t*>(t.data);
-    for (std::size_t i = 0; i < values.size(); ++i) {
-      std::uint16_t bits = 0;
-      std::memcpy(&bits, src + 2 * i, 2);
-      if (t.type == GgmlType::kF16) {
-        values[i] = quant::Fp16ToFloat(bits);
-      } else {
-        const std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16;
-        std::memcpy(&values[i], &wide, sizeof(float));
-      }
-    }
+    DecodeRowsF32(t.type, static_cast<const std::uint8_t*>(t.data),
+                  t.RowBytes(), rows, cols, values.data());
     converted->push_back(std::move(values));
     t.data = converted->back().data();
     t.type = GgmlType::kF32;
@@ -395,11 +355,7 @@ LayerWeights BindLayer(
 std::size_t TensorRef::RowBytes() const noexcept {
   if (!exl3.empty())
     return 0;
-  const Format f = FormatOf(type);
-  if (f.block == 0 || cols % f.block != 0) {
-    return 0;
-  }
-  return static_cast<std::size_t>(cols / f.block) * f.bytes;
+  return UploadedRowBytes(type, cols);
 }
 
 std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,

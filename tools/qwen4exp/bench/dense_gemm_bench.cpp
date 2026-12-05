@@ -312,10 +312,10 @@ int main(int argc, char** argv) try {
   // token sits in the batch.
   {
     std::string error;
-    auto blas = q::BlasLt::Create(nullptr, &error);
+    constexpr int k = 2560;
+    auto blas = q::BlasLt::Create(nullptr, &error, k);
     if (!blas)
       throw std::runtime_error(error);
-    constexpr int k = 2560;
     const auto bf16 = [](std::size_t count, std::uint32_t seed, float scale) {
       std::vector<std::uint16_t> v(count);
       for (auto& e : v) {
@@ -359,7 +359,7 @@ int main(int argc, char** argv) try {
       std::printf("%s-own", name);
       report("", MedianMs([&] { own(t); }, reps), 2.0 * tokens * m * k,
              Hash(y_own, bytes));
-      if (!q::BlasLt::UsesOwnKernel(HIP_R_16BF, m, k))
+      if (!q::BlasLt::UsesOwnKernel(HIP_R_16BF, m, k, k))
         throw std::runtime_error(std::string(name) + " runs the library");
       lib(t);
       own(t);
