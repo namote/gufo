@@ -438,8 +438,12 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
     throw std::invalid_argument("unsupported qwen4exp in-pass boundary");
   const auto& native = *state.session->session_;
   const auto& config = model_->config();
+  // Only an MTP predictor has a draft frontier (the layout's draft planes);
+  // a DFlash-2 speculative slot has none.
   const auto draft =
-      mode_ == core::SessionMode::kSpeculative ? boundary - 1 : 0;
+      mode_ == core::SessionMode::kSpeculative && model_->HasMtp()
+          ? boundary - 1
+          : 0;
   return layout_.Positions(
       boundary, draft,
       rocm::PooledBlocksAt(config, boundary, native.blocks_).after,
