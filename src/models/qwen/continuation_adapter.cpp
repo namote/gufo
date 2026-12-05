@@ -1055,15 +1055,6 @@ std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
               runs.front().pool_row * row,
           (end - first) * row};
 }
-struct ContinuationAdapter::RetainedBlock {
-  RetainedBlock(std::shared_ptr<hip::KvBlockPool> pool, std::uint32_t block)
-      : pool(std::move(pool)), block(block) {}
-  ~RetainedBlock() { pool->Release(std::span(&block, 1)); }
-  RetainedBlock(const RetainedBlock&) = delete;
-  RetainedBlock& operator=(const RetainedBlock&) = delete;
-  std::shared_ptr<hip::KvBlockPool> pool;
-  std::uint32_t block;
-};
 bool ContinuationAdapter::RetainsRows(cache::ComponentId id) const {
   const auto& component = Component(id);
   const auto part = component.part;
@@ -1085,34 +1076,14 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
   const auto& component = Component(id);
   const auto& arena = state.executor->arena_;
   const auto block = arena.GetKvBlocks()[first >> hip::kKvBlockShift];
-  std::shared_ptr<RetainedBlock> retained;
-  {
-    const std::lock_guard lock(retained_mutex_);
-    if (retained_.size() != kv_pool_->blocks())
-      retained_.resize(kv_pool_->blocks());
-    retained = retained_[block].lock();
-  }
-  if (!retained) {
-    // Queued passes may still write the block. Once retained, a write
-    // copies it first, so an already retained block is complete. Each
-    // session owns its stream; wait for it outside the lock, so retaining
-    // another session's block never waits on this session's work.
+  // Queued passes may still write the block. Once retained, a write
+  // copies it first, so an already retained block is complete. Each
+  // session owns its stream; wait for it outside the lock, so retaining
+  // another session's block never waits on this session's work.
+  auto retained = retention_.Retain(kv_pool_, block, [&] {
     if (hipStreamQuery(arena.stream) != hipSuccess)
       Check(hipStreamSynchronize(arena.stream));
-    const std::lock_guard lock(retained_mutex_);
-    retained = retained_[block].lock();
-    if (!retained) {
-      // The slot holds the block, so it cannot be free here.
-      kv_pool_->Retain(std::span(&block, 1));
-      try {
-        retained = std::make_shared<RetainedBlock>(kv_pool_, block);
-      } catch (...) {
-        kv_pool_->Release(std::span(&block, 1));
-        throw;
-      }
-      retained_[block] = retained;
-    }
-  }
+  });
   const auto row = component.descriptor.row_bytes;
   const auto* address = KvLayerBase(arena, component, model_->GetConfig()) +
                         (std::size_t{block} << hip::kKvBlockShift) * row;
@@ -1120,22 +1091,7 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
           std::size_t{hip::kKvBlockTokens} * row};
 }
 bool ContinuationAdapter::OnlyRetained(const void* rows) const {
-  if (!kv_pool_)
-    return false;
-  const auto& geometry = kv_pool_->geometry();
-  const auto* data = static_cast<const std::byte*>(kv_pool_->data());
-  const auto* address = static_cast<const std::byte*>(rows);
-  if (address < data || address >= data + geometry.bytes())
-    return false;
-  auto offset = static_cast<std::size_t>(address - data);
-  std::size_t plane = geometry.planes().size() - 1;
-  while (plane > 0 && offset < geometry.plane_offset(plane))
-    --plane;
-  offset =
-      (offset - geometry.plane_offset(plane)) % geometry.layer_pitch(plane);
-  const auto block =
-      static_cast<std::uint32_t>(offset / geometry.block_bytes(plane));
-  return kv_pool_->references(block) == 1;
+  return hip::KvBlockRetention::OnlyRetained(kv_pool_.get(), rows);
 }
 cache::Completion ContinuationAdapter::TransferRows(
     State& state, const ContinuationComponent& component, bool load, Rows first,
