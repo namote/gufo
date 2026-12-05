@@ -1365,9 +1365,20 @@ public:
   [[nodiscard]] RowBlockPool RowBlocks() const override {
     if (kv_pool_ == nullptr)
       return {};
+    // A slot maps exactly the blocks of its written rows (EnsureKvRows), so
+    // no guard rows. Checkpoints retain pool blocks (RetainRows), and only
+    // complete blocks below the slot's frontier (for KVarN records, below
+    // its quantized groups, the capture's valid rows), which later writes
+    // start past: growth needs only new blocks. A write that still starts
+    // inside a shared block copies it from the slot's reservation
+    // (ReserveKvRows), and a reservation that cannot grow keeps what it
+    // held, so the request waits.
     return {.total_blocks = kv_pool_->blocks(),
             .free_blocks = kv_pool_->free_blocks(),
-            .block_rows = hip::kKvBlockTokens};
+            .block_rows = hip::kKvBlockTokens,
+            .row_guard_rows = 0,
+            .checkpoint_blocks_retained = true,
+            .progressive_row_admission = true};
   }
   void ReserveRowBlocks(TextRunnerState& state,
                         std::size_t rows) const override {
