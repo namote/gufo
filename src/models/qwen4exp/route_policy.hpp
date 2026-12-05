@@ -732,6 +732,11 @@ struct RoutePolicy {
   /// The vendored mmq by-expert routed down route (RoutedDownByExpert at the
   /// expert FF width).
   bool routed_down_by_expert{false};
+  /// Kernels whose code object only these routes use (code_object_routes.hpp
+  /// preloads by them).
+  QkvEpilogue attention_qkv_epilogue{QkvEpilogue::kNone};
+  SsmConv ssm_fused_conv{SsmConv::kNone};
+  SsmOutF16 ssm_out_half{SsmOutF16::kNone};
 };
 
 [[nodiscard]] inline RoutePolicy RoutePolicyFor(const Config& c) noexcept {
@@ -746,6 +751,12 @@ struct RoutePolicy {
   p.wmma_context_limit = WmmaPrefillContextLimit(c.num_heads, c.num_kv_heads,
                                                  c.head_dim, c.compress_ratio);
   p.routed_down_by_expert = RoutedDownByExpert(c.expert_ff);
+  p.attention_qkv_epilogue = AttentionQkvEpilogueKernel(
+      2 * c.AttentionQDim() + 2 * c.AttentionKvDim(), c.hidden_size,
+      c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim);
+  p.ssm_fused_conv = SsmFusedConvKernel(c.SsmConvChannels() + c.SsmValueDim(),
+                                        c.hidden_size, c.SsmConvChannels());
+  p.ssm_out_half = SsmOutF16Kernel(c.hidden_size, c.SsmValueDim());
   return p;
 }
 
