@@ -9,6 +9,63 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Qwen4-35B-A3B at 1M context: capacity, KV formats and needle prompts, December 5, 2026 (not deployed)
+
+Brief `plan/qwen4/LONG-CONTEXT-BRIEF.md`, HEAD `e2751190`. UD-Q4_K_XL with its own MTP block (`--speculative mtp --mtp-model` = the same file), `gufo serve -c 1048576` in the pinned container. The GGUF's native context is 1,048,576, so YaRN is not involved. Evidence is in the session scratchpad `impH/` (`cap/`, `acc/`, `long/`).
+
+**KV bytes per token** (the `kv_pool_created` block bytes / 256, equal to `SessionKvPlanes`):
+
+| | FP16 | kvarn-k8v8 |
+| --- | ---: | ---: |
+| trunk K/V, 10 attention layers | 20,480 (2 x 2 heads x 256 x 2 B) | 10,600 (67,840 B record per 128 tokens per head) |
+| MTP block K/V (always FP16) | 2,048 | 2,048 |
+| pooled indexer keys, 11 layers (128 x 2 B / 4 tokens) | 704 | 704 |
+| **total B/token** | **23,232** | **13,352** |
+| KV for one 1M session (4,097 blocks) | 24.37 GB (22.69 GiB) | 14.00 GB (13.04 GiB) |
+| session device total, `--sessions 1` (server memory report) | 24.55 GB | 14.23 GB |
+
+The brief's estimate (about 25 / 14 GB) was right. k4v4 and k6v6 records are 35,072 and 51,456 B per 128 tokens per head (8,232 and 10,792 B/token in total).
+
+**Capacity** (`--kv-pool-bytes 0`, so each session allocates its full context at startup; device total 114,688 MiB):
+
+- Weights resident: 28.12 GB. Device used after load with one 1M session: FP16 53,942 MiB, k8v8 44,124 MiB.
+- Before allocating sessions, the server checks the state claim against free device memory (83.2 GiB after weights and scratch). It refused 4 FP16 and 7 k8v8 sessions with `at most 3 sessions fit` / `at most 6 sessions fit` and exited cleanly.
+- **FP16: 3 full 1M sessions** (device used 100,240 MiB, host available 15.6 GB).
+- **k8v8: 6 full 1M sessions** (device used 105,338 MiB, host available only 4.7 GB). With 6 sessions a 1M prompt still ran correctly, but the 6,144-row wide pass was refused (`reason=host_memory`). The prompt fell back to narrow passes and prefill was 3 % slower (below). Five k8v8 sessions keep about 18 GB of host headroom and the wide pass.
+- The brief estimated 3 / 5. k8v8 fits 6 because the weights are 28 GB, not 34 GiB.
+- A shared pool like production Flash-Next's (8 x 262,144, 25 GiB k8v8 pool) also works at 1M: `--sessions 8 --kv-pool-bytes 75161927680` (70 GiB) loads with 21,989 k8v8 blocks (5.63M tokens, 5.37 full contexts shared by 8 sessions) or 12,637 FP16 blocks (3.08 contexts). Device used is about 103,000 MiB.
+
+**KV format accuracy** (`qwen4exp_gpu_probe --kv-cache-type`, which now takes k6v6 and k8v8; F32 references `build/q4perf/w2-20261204T234802/ref{5,10}.bin`; NLL over 3,635 positions of docs/SERVER.md):
+
+| KV | 5-token b1 max KL / top-1 | 10-token b1 / b16 max KL, top-1 | NLL b2048 / b1025 / b256 | MTP greedy (128 tok, 3.6k prompt) |
+| --- | --- | --- | --- | --- |
+| fp16 | 0.0061, 5/5 | 0.0117 / 0.0124, 10/10 | 1.922429 / 1.921750 / 1.922429 | equal to AR |
+| kvarn-k8v8 | 0.0061, 5/5 | 0.0223 / 0.0227, 10/10 | 1.923126 / 1.921201 / 1.923126 | equal to AR |
+| kvarn-k6v6 | 0.0061, 5/5 | 0.0223 / 0.0227, 10/10 | 1.920476 / 1.920514 / 1.920476 | equal to AR |
+| kvarn-k4v4 | 0.0061, 5/5 | 0.0223 / 0.0227, 10/10 | 1.923668 / 1.923600 / 1.923668 | equal to AR |
+
+- Short prompts sit entirely in the 128-token FP16 sink, so the three KVarN widths give identical logits. They differ from FP16 only through the KVarN path's rotated Q and K/V rows (`RotateKvRows`): KL 0.0223 vs 0.0117 at the last position, top-1 unchanged.
+- The NLL differences (within ±0.002 of FP16) are noise-sized at 3.6k tokens.
+- Batch 256 reproduces batch 2048 exactly for every format: the pass boundaries align with the 128-token groups and the 4-token pooling.
+
+**Needle in a haystack through the server** (kvarn-k8v8, `--sessions 1`, MTP own block, `--think off`):
+- Haystack: repository docs and C++ sources. One unique passphrase is placed at 10/50/90 % depth.
+- Each request is a chat completion with `temperature 0`, `cache_prompt: false` and `max_tokens 160`. It asks for the passphrase and then for the numbers 1-40, which gives a decode measurement.
+- Times are the server's TTFT and `prefill_tps` / `decode_tps`. Peak is the sampled GTT used.
+
+| prompt tokens | depth | answer | prefill s | prefill tok/s | decode tok/s (MTP) |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 126,731 | 10 / 50 / 90 % | correct x3 | 48.6 / 48.6 / 48.6 | 2610 / 2609 / 2612 | 104.8 / 101.0 / 101.9 |
+| 523,870 | 10 / 50 / 90 % | correct x3 | 294.7 / 296.7 / 296.7 | 1779 / 1767 / 1767 | 97.6 / 98.0 / 99.0 |
+| 1,041,606 | 10 / 50 / 90 % | correct x3 | 786.4 / 791.3 / 791.4 | 1325 / 1317 / 1317 | 90.6 / 90.4 / 91.3 |
+| 1,041,605 (`--sessions 6`, wide pass refused) | 50 % | correct | 815.2 | 1278 | 83.6 |
+| 1,041,605 (FP16 KV, `--sessions 1`) | 50 % | correct | 692.3 | 1505 | 95.4 |
+
+- Peak device memory (GTT): k8v8, one session: 46.46 GB after load, 50.44 GB peak (the 14,336-row wide pass maps 3.87 GB). FP16: 56.76 GB after load, 60.74 GB peak. k8v8 with 6 sessions: 102.88 GB after load, 102.92 GB peak (no wide pass).
+- No crash, OOM or wrong answer.
+- At 1M, k8v8 prefill is 12 % slower than FP16 (1317 vs 1505 tok/s) and decode 5 % slower (90.4 vs 95.4), in exchange for 42 % less KV.
+- The long prompts are single unpreflighted runs: direction only.
+
 ## Route gates as kernel requirements instead of model dimensions, December 5, 2026 (not deployed)
 
 `src/models/qwen4exp/route_policy.hpp` used to gate the fast routes on Flash-Next's exact dimensions (`kHiddenFlash`, `kRankFlash`, `== 2560`/`== 320`/`== 10240`...), and gave Qwen4 its own exact-dimension branches. Each gate is now one of three kinds, decided once in the header:

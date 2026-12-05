@@ -11,8 +11,8 @@
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
-//                      [--kv-cache-type fp16|kvarn-k4v4] (default fp16;
-//                      kvarn-k4v4 prices the serving K4V4 trunk cache)
+//                      [--kv-cache-type fp16|kvarn-k4v4|kvarn-k6v6|kvarn-k8v8]
+//                      (default fp16; a KVarN type prices that trunk cache)
 //                      [--batch T] (default 2048; serving uses 4224)
 // Greedy MTP chain trace: --mtp-model MTP.gguf --mtp-trace SUITE.json
 //                         --out TRACE.jsonl [--context N] [--max-tokens N]
@@ -21,7 +21,7 @@
 //                         (mtp_trace.cpp; uses the production Session)
 // Recurrent-state quality (plan/upstream-sync2/V3-4-BRIEF.md):
 //   --prompt-file P --tokens N --state-compare G [--batch B] [--context C]
-//   [--kv-cache-type fp16|kvarn-k4v4] [--json OUT]
+//   [--kv-cache-type fp16|kvarn-k4v4|kvarn-k6v6|kvarn-k8v8] [--json OUT]
 //   runs the first N prompt tokens in B-token prefill passes and G greedy
 //   decode steps on FP32 recurrent state, then teacher-forces the same
 //   tokens on FP16 state, and prints full-vocabulary logit RMSE, KL and top-1
@@ -137,6 +137,7 @@ int main(int argc, char** argv) {
   std::uint32_t trace_prefill_step = 2048;
   float yarn_factor = 1.0F;
   bool kvarn = false;
+  int kvarn_bits = 4;
   auto recurrent_state = q::rocm::GdnStateFormat::kFp32;
   std::uint32_t state_compare = 0;  ///< --state-compare: greedy steps
   std::uint32_t prompt_tokens = 0;  ///< --tokens: prompt prefix (0: all)
@@ -251,11 +252,20 @@ int main(int argc, char** argv) {
       }
     } else if (arg == "--kv-cache-type") {
       const auto value = next();
-      if (value != "fp16" && value != "kvarn-k4v4") {
-        std::fprintf(stderr, "--kv-cache-type requires fp16 or kvarn-k4v4\n");
+      // Every probe (logits, NLL, cost audit, state compare) runs on the
+      // chosen trunk KV storage, as `gufo serve --kv-cache-type` does.
+      if (value == "kvarn-k4v4" || value == "kvarn-k6v6" ||
+          value == "kvarn-k8v8") {
+        kvarn = true;
+        kvarn_bits = value[7] - '0';
+      } else if (value == "fp16") {
+        kvarn = false;
+      } else {
+        std::fprintf(stderr,
+                     "--kv-cache-type requires fp16, kvarn-k4v4, kvarn-k6v6 "
+                     "or kvarn-k8v8\n");
         return 2;
       }
-      kvarn = value == "kvarn-k4v4";
     } else if (arg == "--dump") {
       dump_path = next();
     } else if (arg == "--logit-rows") {
@@ -460,6 +470,7 @@ int main(int argc, char** argv) {
   options.max_batch = batch;
   options.max_context = context;
   options.kvarn = kvarn;
+  options.kvarn_bits = kvarn_bits;
   options.recurrent_state = recurrent_state;
   options.max_logit_rows =
       !nll_path.empty()
