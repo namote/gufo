@@ -3656,12 +3656,15 @@ HttpResponse NonStreamingResponse(
 }
 
 HttpResponse StreamingResponse(
-    const ParsedChatRequest& request, TextGenerationBackend& backend,
+    ParsedChatRequest parsed, TextGenerationBackend& backend,
     std::shared_ptr<TextGenerationBackend::GenerationRequest> generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
   const std::string id = RandomId("chatcmpl-");
   const long long created = Now();
-  const std::string model = request.model;
+  const std::string model = parsed.model;
+  // The stream body owns the request without copying its message history.
+  const auto shared_request =
+      std::make_shared<const ParsedChatRequest>(std::move(parsed));
   const auto format = generation->ToolFormat();
   const auto markers = ToolMarkers(format);
   const auto closers = ToolClosers(format);
@@ -3677,9 +3680,10 @@ HttpResponse StreamingResponse(
               {"X-Accel-Buffering", "no"},
           },
       .streaming_body =
-          [request, generation = std::move(generation), id, created, model,
-           initial_output_state, markers, closers,
+          [shared_request, generation = std::move(generation), id, created,
+           model, initial_output_state, markers, closers,
            stream_log](const HttpResponse::BodyWriter& writer) {
+            const ParsedChatRequest& request = *shared_request;
             bool connected = true;
             bool started = false;
             const auto begin = [&] {
@@ -3860,7 +3864,7 @@ HttpResponse StreamingResponse(
             }
           },
       .stream_log = std::move(stream_log),
-      .defer_stream_headers = !request.chat.return_progress,
+      .defer_stream_headers = !shared_request->chat.return_progress,
   };
 }
 
@@ -4742,12 +4746,15 @@ HttpResponse CreateCompatibilityResponse(
   const auto closers = ToolClosers(format);
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
-  const auto run = [generation, initial, chat, markers, closers,
+  // One copy of the request, shared by the stream body's copies of `run`.
+  const auto shared_chat = std::make_shared<const ChatRequest>(chat);
+  const auto run = [generation, initial, shared_chat, markers, closers,
                     model = requested_model.empty()
                                 ? backend.model_id()
                                 : std::string(requested_model),
                     stream_log, observe, count = sampling.logprobs,
                     timing](const HttpResponse::BodyWriter& writer) {
+    const ChatRequest& chat = *shared_chat;
     Output output(model, writer, chat);
     std::optional<ResponsesLogprobs> probabilities;
     if (observe)
@@ -5082,8 +5089,8 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
     if (parsed.chat.score_assistant)
       return ScoringResponse(parsed, generation);
     if (parsed.stream) {
-      return StreamingResponse(parsed, backend, std::move(generation),
-                               initial_output_state);
+      return StreamingResponse(std::move(parsed), backend,
+                               std::move(generation), initial_output_state);
     }
     return NonStreamingResponse(parsed, backend, generation,
                                 initial_output_state);
