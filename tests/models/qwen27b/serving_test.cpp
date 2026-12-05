@@ -269,8 +269,8 @@ void RunPromptReuseSmoke(
   std::cout << "Prefix-reuse prompt tokens: " << prompt.size() << '\n';
   const auto root = backend.chat(cache_request(messages), 1, {});
   Expect(
-      !root.tokens.empty() && !root.cache_hit && root.cache_snapshot_bytes > 0,
-      "cold prefix-reuse chat must publish one prompt snapshot");
+      !root.tokens.empty() && !root.cache_hit && root.cache_snapshot_ms > 0.0,
+      "cold prefix-reuse chat must capture its prompt end");
 
   const auto repeated = backend.chat(cache_request(messages), 1, {});
   Expect(repeated.cache_hit && repeated.cached_prompt_tokens == prompt.size() &&
@@ -278,7 +278,9 @@ void RunPromptReuseSmoke(
          "repeated chat must restore the complete prompt boundary");
   Expect(repeated.tokens == root.tokens,
          "repeated chat differs from the cold request");
-  Expect(repeated.cache_snapshot_bytes == 0,
+  // The component cache retains no RAM copy (cache_snapshot_bytes is 0):
+  // the capture time shows whether one was taken.
+  Expect(repeated.cache_snapshot_ms == 0.0,
          "exact prompt reuse must avoid another full snapshot copy");
 
   auto continued_messages = messages;
@@ -306,9 +308,16 @@ void RunPromptReuseSmoke(
 }
 
 void CheckSystemBoundaryReuse(
-    const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
-    gufo::server::InferenceBackend& backend) {
+    const std::shared_ptr<const gufo::hip::QwenGpuModel>& model) {
   using Role = gufo::tokenization::ChatRole;
+  // A shared system boundary is kept as a disk checkpoint (no RAM tier).
+  TemporaryDirectory directory("gufo-qwen-system-cache");
+  gufo::server::InferenceBackend backend;
+  std::string error;
+  Expect(backend.load(model, &error, 256, 2, {}, {}, {},
+                      {.directory = directory.path(),
+                       .model_artifact_fingerprint = std::string(64, 'a')}),
+         error);
   std::string system;
   for (int i = 0; i < 24; ++i)
     system += "Be concise and use accurate terms. ";
@@ -799,6 +808,9 @@ int main(int argc, const char* const* argv) {
     Expect(http_raw.ttft_ms > 0.0, "raw HTTP TTFT must be reported");
 
     if (draft_model_path != nullptr) {
+      // Retained checkpoints live on the disk tier: the component cache
+      // keeps no RAM checkpoints (docs/SERVER.md).
+      TemporaryDirectory speculative_directory("gufo-qwen-dflash-cache");
       gufo::server::InferenceBackend speculative_backend;
       Expect(
           speculative_backend.load(
@@ -811,7 +823,10 @@ int main(int argc, const char* const* argv) {
                   .min_draft_tokens = 1,
                   .dflash_policy =
                       gufo::speculative::DFlashDraftPolicy::kAdaptive,
-              }),
+              },
+              {.directory = speculative_directory.path(),
+               .model_artifact_fingerprint = std::string(64, 'a'),
+               .draft_model_artifact_fingerprint = std::string(64, 'b')}),
           error);
       const auto direct_spec = GenerateDirect(*direct, raw_prompt_tokens, 8);
       const auto http_spec = speculative_backend.complete(raw_prompt, 8, 0.0F);
@@ -921,8 +936,8 @@ int main(int argc, const char* const* argv) {
              "DFlash must reach EOS with the same published tokens as AR");
       Expect(!first_spec_chat.cache_hit,
              "first DFlash chat request must be a cache miss");
-      Expect(first_spec_chat.cache_snapshot_bytes > 0,
-             "DFlash root must retain target and draft snapshots");
+      Expect(first_spec_chat.cache_disk_queued_bytes > 0,
+             "DFlash root must queue target and draft checkpoints");
 
       auto continued_spec_messages = spec_messages;
       continued_spec_messages.emplace_back(
@@ -975,10 +990,11 @@ int main(int argc, const char* const* argv) {
                    result->cached_prompt_tokens < result->prompt_tokens,
                "DFlash branch reports its reused prefix and cold suffix");
         Expect(
-            result->cache_snapshot_bytes > 0 &&
+            result->cache_disk_queued_bytes > 0 &&
                 (result->cache_restore_bytes > 0 ||
                  result->cached_prompt_tokens >= first_spec_chat.prompt_tokens),
-            "DFlash branch retains a snapshot or the completed live frontier");
+            "DFlash branch queues a checkpoint and restores one or continues "
+            "the completed live frontier");
       }
       Expect(cached_spec_continuation.cache_restore_bytes > 0 ||
                  cached_spec_fork.cache_restore_bytes > 0,
@@ -1010,8 +1026,9 @@ int main(int argc, const char* const* argv) {
     Expect(rendered_chat.has_value() && !rendered_chat->empty(),
            "CLI chat prompt rendering");
     const auto chat_prompt = model->GetTokenizer().Encode(*rendered_chat);
-    // Disk spacing keeps the stable message boundary, not the adjacent
-    // assistant opening. Keep this framing oracle independent of the renderer.
+    // A disk writer publishes its prompt end, past the stable message
+    // boundary (the assistant opening follows it). Keep this framing oracle
+    // independent of the renderer.
     const auto stable_chat_prompt = model->GetTokenizer().Encode(
         "<|im_start|>system\nAnswer with one short sentence.<|im_end|>\n"
         "<|im_start|>user\nName one primary color.<|im_end|>\n");
@@ -1031,7 +1048,7 @@ int main(int argc, const char* const* argv) {
            "repeated Qwen chat restores the complete prompt boundary");
     Expect(repeated_chat.tokens == direct_chat,
            "repeated Qwen chat differs from cold target execution");
-    Expect(repeated_chat.cache_snapshot_bytes == 0,
+    Expect(repeated_chat.cache_snapshot_ms == 0.0,
            "exact Qwen reuse avoids another full snapshot copy");
 
     auto continued_messages = messages;
@@ -1141,11 +1158,11 @@ int main(int argc, const char* const* argv) {
         Expect(restored_continuation.cache_hit &&
                    restored_continuation.cache_disk_hit,
                "fresh Qwen backend did not restore its disk prefix");
-        Expect(restored_continuation.cached_prompt_tokens ==
-                       stable_chat_prompt.size() &&
-                   restored_continuation.cached_prompt_tokens <
-                       restored_continuation.prompt_tokens,
-               "Qwen disk restore did not report its exact reusable prefix");
+        Expect(
+            restored_continuation.cached_prompt_tokens == chat_prompt.size() &&
+                restored_continuation.cached_prompt_tokens <
+                    restored_continuation.prompt_tokens,
+            "Qwen disk restore did not report its exact reusable prefix");
         Expect(restored_continuation.cache_restore_bytes > 0,
                "Qwen disk restore did not report restored bytes");
         Expect(restored_continuation.tokens == direct_continuation,
@@ -1221,7 +1238,7 @@ int main(int argc, const char* const* argv) {
                      restored_dflash_continuation.cache_disk_hit,
                  "fresh DFlash backend did not restore its disk prefix");
           Expect(restored_dflash_continuation.cached_prompt_tokens ==
-                         stable_chat_prompt.size() &&
+                         chat_prompt.size() &&
                      warm_dflash_continuation.cached_prompt_tokens >=
                          restored_dflash_continuation.cached_prompt_tokens &&
                      restored_dflash_continuation.cached_prompt_tokens <
@@ -1257,7 +1274,13 @@ int main(int argc, const char* const* argv) {
 
     // Prime exactly one live frontier. Earlier repeated requests can leave
     // two equivalent live sessions, legitimately avoiding both restore copies.
-    Expect(backend.load(model, &error, context, 2), error);
+    // The branch that does not continue the live frontier restores the
+    // root's queued or written disk checkpoint.
+    TemporaryDirectory branch_directory("gufo-qwen-branch-cache");
+    Expect(backend.load(model, &error, context, 2, {}, {}, {},
+                        {.directory = branch_directory.path(),
+                         .model_artifact_fingerprint = std::string(64, 'a')}),
+           error);
     Expect(backend.chat(cache_request(messages), 2, {}).tokens == direct_chat,
            "fork fixture must start at the qualified root");
     auto continuation_request = cache_request(continued_messages);
@@ -1280,8 +1303,8 @@ int main(int argc, const char* const* argv) {
              "Qwen branches retain at least the shared prompt frontier");
       Expect(result->cached_prompt_tokens < result->prompt_tokens,
              "Qwen branches prefill only their suffix");
-      Expect(result->cache_snapshot_bytes > 0,
-             "Qwen branches account their new snapshot bytes");
+      Expect(result->cache_disk_queued_bytes > 0,
+             "Qwen branches account their new checkpoint bytes");
       Expect((result->cache_restore_bytes == 0 ||
               result->cache_restore_ms > 0.0) &&
                  result->cache_snapshot_ms > 0.0,
@@ -1369,7 +1392,7 @@ int main(int argc, const char* const* argv) {
                concurrent_result_b.execution_plan == "batched-w2",
            "concurrent Qwen requests did not report the W=2 plan");
 
-    CheckSystemBoundaryReuse(model, backend);
+    CheckSystemBoundaryReuse(model);
 
     // Retaining this new prompt legitimately allocates a full checkpoint.
     // Establish that retention before measuring cancellation/error cleanup.
