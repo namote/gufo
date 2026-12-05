@@ -2826,7 +2826,8 @@ void TestFullOutputTotalSparesKeptUpStream() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   Expect(scheduler->buffered_output_bytes() == 12,
          "the lagging stream's unread output fills the total");
-  control->slow_advance_time = std::chrono::milliseconds(20);
+  // Slow enough that the consumer always keeps within its fair share.
+  control->slow_advance_time = std::chrono::milliseconds(50);
   auto kept_up = scheduler->Submit({2}, 6, 0.0F, {}, true);
   std::string output;
   try {

@@ -776,7 +776,8 @@ void PrintServeHelp(std::string_view program_name,
                      "Scheduling", &max_buffered_output_bytes);
     parser.AddOption(
         "", "--max-buffered-output-total", "N",
-        "Maximum queued stream bytes across requests (default: 262144)",
+        "Queued stream bytes across requests before lagging streams fail "
+        "(default: 262144)",
         "Scheduling", &max_buffered_output_bytes_total);
     parser.AddOption(
         "", "--kv-pool-bytes", "N",
@@ -1451,7 +1452,8 @@ int RunServe(std::span<const char* const> args) {
         "Scheduling", &max_buffered_output_bytes);
     llm_parser.AddOption(
         "", "--max-buffered-output-total", "N",
-        "Maximum queued stream bytes across requests (default: 262144)",
+        "Queued stream bytes across requests before lagging streams fail "
+        "(default: 262144)",
         "Scheduling", &max_buffered_output_bytes_total);
     llm_parser.AddOption(
         "", "--kv-pool-bytes", "N",

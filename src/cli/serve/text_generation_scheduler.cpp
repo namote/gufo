@@ -46,11 +46,19 @@ constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 /// by every streaming request, but a full total charges only the lagging
 /// streams: a request whose own backlog stays within its fair share (the
 /// total over the sessions) is never refused because others lag. Its piece
-/// is then reserved beyond the total, which therefore overshoots by at most
-/// one fair share per streaming request.
+/// is then reserved beyond the total, up to one fair share per session over
+/// it (`hard_limit`, twice the total): memory stays bounded however many
+/// unread streams a client leaves open.
 struct OutputBudget {
   explicit OutputBudget(std::size_t byte_limit)
-      : limit(byte_limit), fair_share(byte_limit) {}
+      : limit(byte_limit), fair_share(byte_limit), hard_limit(byte_limit) {}
+
+  /// Sets the fair share for `sessions`; before any request is submitted.
+  void SetSessions(std::size_t sessions) noexcept {
+    sessions = std::max<std::size_t>(1, sessions);
+    fair_share = std::max<std::size_t>(1, limit / sessions);
+    hard_limit = limit + std::min(limit, fair_share * sessions);
+  }
 
   [[nodiscard]] bool TryReserve(std::size_t bytes) noexcept {
     std::size_t current = buffered_bytes.load(std::memory_order_relaxed);
@@ -72,9 +80,17 @@ struct OutputBudget {
                                          std::size_t bytes) noexcept {
     if (own > fair_share || bytes > fair_share - own)
       return false;
-    RecordHighWater(buffered_bytes.fetch_add(bytes, std::memory_order_acq_rel) +
-                    bytes);
-    return true;
+    std::size_t current = buffered_bytes.load(std::memory_order_relaxed);
+    while (current <= hard_limit && bytes <= hard_limit - current) {
+      const std::size_t updated = current + bytes;
+      if (buffered_bytes.compare_exchange_weak(current, updated,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+        RecordHighWater(updated);
+        return true;
+      }
+    }
+    return false;
   }
 
   void Release(std::size_t bytes) noexcept {
@@ -93,8 +109,10 @@ struct OutputBudget {
   }
 
   const std::size_t limit;
-  /// The total over the sessions; set once before any request is submitted.
+  /// The total over the sessions, and the most the total may reach through
+  /// fair shares; set once before any request is submitted.
   std::size_t fair_share;
+  std::size_t hard_limit;
   std::atomic<std::size_t> buffered_bytes{0};
   std::atomic<std::size_t> max_buffered_bytes{0};
 };
@@ -644,9 +662,7 @@ struct TextGenerationScheduler::Impl {
           "text generation scheduler runner pool must not be null");
     }
     sessions = std::make_shared<SessionTable>(runner_pool->capacity());
-    output_budget->fair_share = std::max<std::size_t>(
-        1, output_budget->limit /
-               std::max<std::size_t>(1, runner_pool->capacity()));
+    output_budget->SetSessions(runner_pool->capacity());
     if (prefill_policy.decode_active_tokens == 0) {
       throw std::invalid_argument(
           "active-decode prefill budget must be at least one token");
@@ -1043,9 +1059,9 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
-  // A request its client cancelled or whose deadline passed is about to be
-  // completed as such: its failure (a runner reports a cancellation as one)
-  // says nothing about the device, so it is not probed for it.
+  // The failure of a request its client cancelled or whose deadline passed
+  // (a runner reports a cancellation as one) is not taken as a sign of a
+  // lost device: no probe for it. A real loss shows at the next failure.
   [[nodiscard]] std::exception_ptr ClassifyFailure(
       const std::shared_ptr<ScheduledRequest>& request,
       std::exception_ptr failure) noexcept {
@@ -3631,17 +3647,17 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
         metadata.chat_template);
   const auto context = impl_->runner_pool->runner().Descriptor().max_context;
   if (prompt.size() >= context) {
-    throw std::length_error("prompt has " + std::to_string(prompt.size()) +
-                            " tokens but the context is " +
-                            std::to_string(context) +
-                            "; increase --context or shorten the conversation");
+    throw PromptExceedsContext(
+        "prompt has " + std::to_string(prompt.size()) +
+        " tokens but the context is " + std::to_string(context) +
+        "; increase --context or shorten the conversation");
   }
   const std::size_t available = context - prompt.size();
   const bool scoring = !metadata.score_tokens.empty();
   if (scoring) {
     // The last scored token is not written.
     if (metadata.score_tokens.size() - 1 > available)
-      throw std::length_error(
+      throw PromptExceedsContext(
           "prompt and scored tokens exceed the context of " +
           std::to_string(context) + " tokens");
     if (publish_token_pieces || !metadata.stop_sequences.empty() ||
