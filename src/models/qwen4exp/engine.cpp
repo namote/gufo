@@ -219,11 +219,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   const bool exl3 =
       m->reader_->FindMetadata(quant::exl3::kCheckpointKey) != nullptr;
-  // The calibrated sidecar exists only beside a native EXL3 pack.
-  if (!exl3 && options.hc_mode == HcMode::kQ8Calibrated) {
-    AssignError(error_msg,
-                "--hc-mode q8-calibrated requires a native EXL3 pack with its "
-                "calibrated hc_q8/ sidecar");
+  if (const auto unavailable = HcModeUnavailable(options.hc_mode, exl3);
+      !unavailable.empty()) {
+    AssignError(error_msg, std::string(unavailable));
     return nullptr;
   }
   auto weights =

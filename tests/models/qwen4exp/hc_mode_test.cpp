@@ -59,12 +59,28 @@ void PlansMixerUploads() {
   Require(!q::PlanHcMixer(q::HcMode::kQ8, true, true, true, true).valid,
           "q8 accepted calibrated weights");
 }
+
+void RefusesQ8ModesOnGguf() {
+  // Only a native EXL3 pack takes the Q8 modes; on a GGUF they would load
+  // fp16 numerics under another mode's (cache identity) name.
+  for (const auto mode :
+       {q::HcMode::kFp16, q::HcMode::kQ8, q::HcMode::kQ8Calibrated})
+    Require(q::HcModeUnavailable(mode, true).empty(),
+            "an EXL3 pack refused a mode");
+  Require(q::HcModeUnavailable(q::HcMode::kFp16, false).empty(),
+          "a GGUF refused fp16");
+  Require(!q::HcModeUnavailable(q::HcMode::kQ8, false).empty(),
+          "a GGUF accepted q8");
+  Require(!q::HcModeUnavailable(q::HcMode::kQ8Calibrated, false).empty(),
+          "a GGUF accepted q8-calibrated");
+}
 }  // namespace
 
 int main() {
   try {
     ParsesCanonicalNames();
     PlansMixerUploads();
+    RefusesQ8ModesOnGguf();
     std::cout << "Flash-Next HC mode parsing and mixer plans passed\n";
     return 0;
   } catch (const std::exception& error) {

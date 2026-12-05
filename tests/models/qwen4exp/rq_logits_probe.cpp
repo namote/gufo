@@ -372,10 +372,10 @@ int main(int argc, char** argv) {
     Require(bool(reader), error);
     const bool exl3 =
         reader->FindMetadata(gufo::quant::exl3::kCheckpointKey) != nullptr;
-    // As the engine loads it (serve's --hc-mode): q8-calibrated needs a
-    // native EXL3 pack with its sidecar.
-    Require(exl3 || hc_mode != q::HcMode::kQ8Calibrated,
-            "--hc-mode q8-calibrated requires a native EXL3 pack");
+    // As the engine loads it (serve's --hc-mode): both Q8 modes need a
+    // native EXL3 pack.
+    const auto unavailable = q::HcModeUnavailable(hc_mode, exl3);
+    Require(unavailable.empty(), std::string(unavailable));
     auto weights = exl3 ? q::LoadExl3Model(model_path, *reader, hc_mode, &error)
                         : q::ModelWeights::Bind(*reader, &error);
     Require(bool(weights), error);

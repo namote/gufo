@@ -41,7 +41,10 @@ void PrepareExl3HcQ8(Exl3Storage& storage, const Config& config,
           crypto::Sha256FileHex(model / "model.safetensors.index.json"))
     Fail("manifest schema/model identity mismatch");
   const auto* entries = manifest.find("tensors");
-  const std::size_t count = 2 * (2 * config.num_layers + 4);
+  // Down and up of each trunk layer's two mixers and the output mixer, plus
+  // the MTP block's three mixers when the pack has one (nextn_layers 0 or 1).
+  const bool mtp = config.nextn_layers != 0;
+  const std::size_t count = 2 * (2 * config.num_layers + 1 + (mtp ? 3 : 0));
   if (!entries || !entries->is_object() || entries->members().size() != count)
     Fail("incomplete tensor manifest");
   auto packed = std::make_shared<quant::exl3::Checkpoint>(
@@ -89,9 +92,11 @@ void PrepareExl3HcQ8(Exl3Storage& storage, const Config& config,
     check(prefix + ".mlp_hyper_connection");
   }
   check("model.language_model.hyper_connection_mixer");
-  check("mtp.layers.0.attn_hyper_connection");
-  check("mtp.layers.0.mlp_hyper_connection");
-  check("mtp.hyper_connection_mixer");
+  if (mtp) {
+    check("mtp.layers.0.attn_hyper_connection");
+    check("mtp.layers.0.mlp_hyper_connection");
+    check("mtp.hyper_connection_mixer");
+  }
   storage.hc_q8 = std::move(packed);
 }
 }  // namespace gufo::models::qwen4exp
