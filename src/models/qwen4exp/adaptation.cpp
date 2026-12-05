@@ -108,7 +108,9 @@ bool LoraHooked(adapt::MatrixRole role, [[maybe_unused]] bool exl3) noexcept {
     // hidden rows): A splits into its column halves over one B.
     case MatrixRole::kMtpProj:
       return true;
-    // Dense FFN and embedding rows do not exist here.
+    // Dense FFN, embedding rows and fused expert gate|up rows do not exist
+    // here.
+    case MatrixRole::kExpertGateUp:
     case MatrixRole::kEmbedding:
     case MatrixRole::kFfnGate:
     case MatrixRole::kFfnUp:

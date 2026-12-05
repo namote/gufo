@@ -22,12 +22,14 @@
 
 #include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
+#include "src/models/inkling2/adaptation.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 #include "src/models/inkling2/hip/kvarn.hpp"
+#include "src/models/inkling2/hip/lora.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
 
 namespace gufo::models::inkling2 {
@@ -373,6 +375,246 @@ struct Engine::Impl {
   // the F32 originals.
   bool ctl_half = true;
   float* d_moe_part = nullptr;
+
+  // ---- per-session LoRA (hip/lora.hpp; Engine::ConfigureLora) ----
+  // Sessions take their deltas on the rows they own: attention projections
+  // and the head after their (unchanged) launches; adapted experts and an
+  // adapted head again through the unfused generic kernels, whose rows then
+  // replace the fast route's for those sessions only. Prefill of an adapted
+  // layer leaves the fused input norms and the F16-only output projection
+  // input, which hide the rows the hooks read.
+  std::unique_ptr<const LoraDevice> lora;
+  float* lt_s = nullptr;   // delta scratch [kLoraChunkRows][kTRowFloats], s
+  float* lt_ds = nullptr;  // the same for ds
+  /// Adapted experts: tokens of one chunk, and its buffers.
+  static constexpr int kLoraExpertRows = 64;
+  float* lgu = nullptr;    // [rows * 8][2 ff]
+  float* lact = nullptr;   // [rows * 8][ff]
+  float* lye = nullptr;    // [rows * 8][2304]
+  float* lmoe = nullptr;   // prefill: [U][2304] combined rows
+  int* loff = nullptr;     // [129]
+  int* lsorted = nullptr;  // [rows * 8]
+  fs::MoeGroups lgroups{};
+  /// A pass's sessions: rows [previous end_row, end_row) belong to
+  /// `session` (end_row may exceed the pass's rows).
+  struct LoraPassRows {
+    std::uint32_t end_row = 0;
+    const Session* session = nullptr;
+  };
+  using LoraPass = std::span<const LoraPassRows>;
+  /// The decode or verification step's sessions; empty when none adapts.
+  std::array<LoraPassRows, kernels::rocm::adapt::kMaxSpans> dpass{};
+  std::size_t dpass_n = 0;
+  [[nodiscard]] LoraPass DPass() const { return {dpass.data(), dpass_n}; }
+  /// The sessions of the running proposal batch (Engine::ProposeBatch).
+  std::array<const Session*, Drafter::kMaxSessions> draft_sessions{};
+
+  [[nodiscard]] int LoraM(adapt::MatrixRole role, int ip) const {
+    if (!lora)
+      return -1;
+    return lora->Matrix(
+        role, ip < 0 ? adapt::kGlobalLayer : static_cast<std::uint32_t>(ip));
+  }
+  /// `ss`'s words for adapted matrix `m`, or null when it does not adapt it.
+  static const LoraWord* LoraWords(const Session* ss, int m) {
+    if (ss == nullptr || m < 0 || !ss->lora_words_ ||
+        static_cast<std::size_t>(m) >= ss->lora_mask_.size() ||
+        !ss->lora_mask_[static_cast<std::size_t>(m)])
+      return nullptr;
+    return static_cast<const LoraWord*>(ss->lora_words_.get()) +
+           static_cast<std::size_t>(m) * adapt::kMaxSessionLoras;
+  }
+  [[nodiscard]] bool LoraAdapts(LoraPass pass, adapt::MatrixRole role,
+                                int ip) const {
+    const int m = LoraM(role, ip);
+    return std::ranges::any_of(pass, [&](const LoraPassRows& r) {
+      return LoraWords(r.session, m) != nullptr;
+    });
+  }
+  /// y rows [rows][ldy] += the deltas of (role, ip) (ip -1: the head) of
+  /// the pass's sessions, x rows [rows][ldx] the matrix input; columns
+  /// [0, cols) (0: the matrix's rows).
+  void LoraAfter(hipStream_t st, float* t, LoraPass pass,
+                 adapt::MatrixRole role, int ip, const float* x, int ldx,
+                 float* y, int ldy, int rows, int cols = 0) {
+    const int m = LoraM(role, ip);
+    if (m < 0 || rows <= 0)
+      return;
+    std::array<LoraSpan, kernels::rocm::adapt::kMaxSpans> spans{};
+    bool any = false;
+    for (std::size_t i = 0; i < pass.size(); ++i) {
+      spans[i] = {pass[i].end_row, LoraWords(pass[i].session, m)};
+      any = any || spans[i].words != nullptr;
+    }
+    if (!any)
+      return;
+    LoraRun(st, lora->slots(), t, std::span(spans.data(), pass.size()), x,
+            static_cast<std::size_t>(ldx), y, static_cast<std::size_t>(ldy),
+            cols > 0 ? static_cast<std::uint32_t>(cols) : lora->Out(m),
+            static_cast<std::uint32_t>(rows));
+  }
+  /// One session's `n` tokens of an adapted expert layer through the
+  /// unfused kernels (BF16 / MXFP8: the grouped BF16 GEMV; other formats:
+  /// MoeGemm), the deltas on the per-pair gate|up and down rows (words null:
+  /// that matrix unadapted), combined with the routing weights into out
+  /// [n][2304]. x [n][2304], ids and wts [n][8].
+  void LoraExperts(hipStream_t st, float* t, const LayerWeights& L,
+                   const LayerFast& F, const float* x, const int* ids,
+                   const float* wts, int n, float* out, const LoraWord* wgu,
+                   const LoraWord* wd) {
+    const int E = static_cast<int>(cfg->n_expert);
+    const int K = static_cast<int>(cfg->n_expert_used);
+    const int nff = static_cast<int>(cfg->n_ff_expert);
+    if (K > 8)
+      throw std::runtime_error("inkling2: LoRA experts need <= 8 per token");
+    const float* gscale =
+        L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr;
+    const float* dscale = L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr;
+    for (int c0 = 0; c0 < n; c0 += kLoraExpertRows) {
+      const int cn = std::min(kLoraExpertRows, n - c0);
+      const int P = cn * K;
+      const float* xs = x + static_cast<std::size_t>(c0) * kEmbd;
+      const int* is = ids + static_cast<std::size_t>(c0) * K;
+      const float* ws = wts + static_cast<std::size_t>(c0) * K;
+      const fs::Bf16MoeGroups bg{lgroups.sorted, lgroups.ue, lgroups.ub,
+                                 lgroups.un, lgroups.nd};
+      const int slots = std::min(E, P);
+      if (F.bmoe) {
+        fs::MoeRouteGroup(st, is, P, lgroups);
+        fs::MoeGemvBf16(st, D(L.ffn_gate_up_exps), 2 * nff, kEmbd, gscale, xs,
+                        kEmbd, K, bg, slots, lgu, 2 * nff,
+                        F.bmx ? D(L.ffn_gate_up_mx) : nullptr);
+      } else {
+        fs::RouteBuild(st, is, P, E, loff, lsorted);
+        kk::MoeGemm(st, static_cast<int>(L.ffn_gate_up_exps.type),
+                    D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E, gscale, xs, kEmbd,
+                    K, lsorted, loff, lgu, 2 * nff, P);
+      }
+      if (wgu != nullptr) {
+        const LoraSpan span{static_cast<std::uint32_t>(P), wgu};
+        LoraRun(st, lora->slots(), t, std::span(&span, 1), xs, kEmbd, lgu,
+                2 * nff, static_cast<std::uint32_t>(2 * nff),
+                static_cast<std::uint32_t>(P),
+                LoraRows{is, static_cast<std::uint32_t>(K)});
+      }
+      kk::Situ(st, lgu, lact, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
+      if (F.bmoe)
+        fs::MoeGemvBf16(st, D(L.ffn_down_exps), kEmbd, nff, dscale, lact, nff,
+                        0, bg, slots, lye, kEmbd,
+                        F.bmx ? D(L.ffn_down_mx) : nullptr);
+      else
+        kk::MoeGemm(st, static_cast<int>(L.ffn_down_exps.type),
+                    D(L.ffn_down_exps), kEmbd, nff, E, dscale, lact, nff, 0,
+                    lsorted, loff, lye, kEmbd, P);
+      if (wd != nullptr) {
+        const LoraSpan span{static_cast<std::uint32_t>(P), wd};
+        LoraRun(st, lora->slots(), t, std::span(&span, 1), lact, nff, lye,
+                kEmbd, kEmbd, static_cast<std::uint32_t>(P), LoraRows{is, 1});
+      }
+      kk::MoeCombine(st, lye, ws, out + static_cast<std::size_t>(c0) * kEmbd,
+                     kEmbd, cn, K);
+    }
+  }
+  /// The decode step's adapted expert rows (DLayer, after the step's own
+  /// experts): each adapted session's rows again through LoraExperts into
+  /// d_moe, and into d_moe_part's first partial (the rest zero) where the
+  /// fast route sums partials.
+  void LoraDecodeExperts(const LayerWeights& L, const LayerFast& F, int ip) {
+    const int mgu = LoraM(adapt::MatrixRole::kExpertGateUp, ip);
+    const int md = LoraM(adapt::MatrixRole::kExpertDown, ip);
+    if (mgu < 0 && md < 0)
+      return;
+    std::uint32_t r0 = 0;
+    for (std::size_t g = 0; g < dpass_n; r0 = dpass[g].end_row, ++g) {
+      const LoraWord* wgu = LoraWords(dpass[g].session, mgu);
+      const LoraWord* wd = LoraWords(dpass[g].session, md);
+      const int n = static_cast<int>(dpass[g].end_row - r0);
+      if ((wgu == nullptr && wd == nullptr) || n <= 0)
+        continue;
+      float* rows = d_moe + static_cast<std::size_t>(r0) * kEmbd;
+      LoraExperts(ds, lt_ds, L, F, d_h + static_cast<std::size_t>(r0) * kEmbd,
+                  d_ids8 + static_cast<std::size_t>(r0) * 8,
+                  d_wts8 + static_cast<std::size_t>(r0) * 8, n, rows, wgu, wd);
+      if (F.moe >= 0) {
+        float* part = d_moe_part + static_cast<std::size_t>(r0) * 8 * kEmbd;
+        Check(hipMemsetAsync(part, 0,
+                             static_cast<std::size_t>(n) * 8 * kEmbd * 4, ds),
+              "lora experts");
+        Check(hipMemcpy2DAsync(part, 8 * kEmbd * 4, rows, kEmbd * 4, kEmbd * 4,
+                               static_cast<std::size_t>(n),
+                               hipMemcpyDeviceToDevice, ds),
+              "lora experts");
+      }
+    }
+  }
+  /// The decode step's adapted head rows: each adapted session's logits
+  /// again through the unfused head (GEMM, delta, softcap).
+  void LoraDecodeHead() {
+    const int m = LoraM(adapt::MatrixRole::kOutputHead, -1);
+    if (m < 0)
+      return;
+    const int V = static_cast<int>(cfg->n_vocab_text);
+    std::uint32_t r0 = 0;
+    for (std::size_t g = 0; g < dpass_n; r0 = dpass[g].end_row, ++g) {
+      const LoraWord* words = LoraWords(dpass[g].session, m);
+      const int n = static_cast<int>(dpass[g].end_row - r0);
+      if (words == nullptr || n <= 0)
+        continue;
+      const float* x = d_hn + static_cast<std::size_t>(r0) * kEmbd;
+      float* y = logits_d + static_cast<std::size_t>(r0) * V;
+      Gemm(ds, w->output, x, kEmbd, y, V, n, V);
+      const LoraSpan span{static_cast<std::uint32_t>(n), words};
+      LoraRun(ds, lora->slots(), lt_ds, std::span(&span, 1), x, kEmbd, y, V,
+              static_cast<std::uint32_t>(V), static_cast<std::uint32_t>(n));
+      kk::Softcap(ds, y, static_cast<std::int64_t>(n) * V, cfg->logit_softcap);
+    }
+  }
+  /// Allocates the delta scratches and, when some adapter adapts experts,
+  /// the adapted-expert buffers.
+  void InitLora() {
+    using kernels::rocm::adapt::kTRowFloats;
+    lt_s = NewBuf(std::size_t{kLoraChunkRows} * kTRowFloats);
+    lt_ds = NewBuf(std::size_t{kLoraChunkRows} * kTRowFloats);
+    bool experts = false;
+    for (std::uint32_t il = 0; il < cfg->n_phys; ++il)
+      experts = experts ||
+                lora->Matrix(adapt::MatrixRole::kExpertGateUp, il) >= 0 ||
+                lora->Matrix(adapt::MatrixRole::kExpertDown, il) >= 0;
+    if (!experts)
+      return;
+    const auto pairs = static_cast<std::size_t>(kLoraExpertRows) * 8;
+    const auto ff = static_cast<std::size_t>(cfg->n_ff_expert);
+    lgu = NewBuf(pairs * 2 * ff);
+    lact = NewBuf(pairs * ff);
+    lye = NewBuf(pairs * kEmbd);
+    lmoe = NewBuf(static_cast<std::size_t>(U) * kEmbd);
+    loff = NewInts(129);
+    lsorted = NewInts(pairs);
+    lgroups.sorted = NewInts(pairs);
+    lgroups.ue = NewInts(128);
+    lgroups.ub = NewInts(128);
+    lgroups.un = NewInts(128);
+    lgroups.nd = NewInts(1);
+    lgroups.qx = NewRaw(pairs * fs::kMoeQuantBytes);
+  }
+  /// The DSpark proposal head reads the target head's rows: each proposing
+  /// session's head delta applies to them (Drafter::SetHeadDelta).
+  void ShareDraftHeadLora() {
+    if (!dsp || !lora || LoraM(adapt::MatrixRole::kOutputHead, -1) < 0)
+      return;
+    dsp->SetHeadDelta([this](hipStream_t st, std::size_t g, const float* x,
+                             float* y, int rows, int cols,
+                             const std::int32_t* map) {
+      const LoraWord* words = LoraWords(
+          draft_sessions[g], LoraM(adapt::MatrixRole::kOutputHead, -1));
+      if (words == nullptr)
+        return;
+      const LoraSpan span{static_cast<std::uint32_t>(rows), words};
+      LoraRun(st, lora->slots(), lt_ds, std::span(&span, 1), x, kEmbd, y,
+              static_cast<std::size_t>(cols), static_cast<std::uint32_t>(cols),
+              static_cast<std::uint32_t>(rows), LoraRows{}, map);
+    });
+  }
   std::map<const void*, void*> half_of;
   const void* HW(const TensorRef& t) const {
     if (!ctl_half)
@@ -1119,6 +1361,15 @@ struct Engine::Impl {
     const LayerFast& F = lf[ip];
     const bool is_swa = !L.is_global;
     Session::Slot& slot = ss.slots_[slot_idx];
+    // The session's LoRA: its adapted k/v need the F32 window inputs and an
+    // adapted output projection the F32 attention output, which the fused
+    // routes leave in F16 only.
+    const LoraPassRows lora_rows[1] = {{~0U, &ss}};
+    const LoraPass lp(lora_rows);
+    using R = adapt::MatrixRole;
+    const bool lora_kv = is_swa && (LoraAdapts(lp, R::kAttnK, ip) ||
+                                    LoraAdapts(lp, R::kAttnV, ip));
+    const bool lora_o = LoraAdapts(lp, R::kAttnOut, ip);
     if (dsp && FeatureIndex(slot_idx) >= 0)
       CaptureFeature(s, cur, T, FeatureIndex(slot_idx), p_feat);
     // The producers of the projection inputs also write their F16 copies.
@@ -1179,7 +1430,7 @@ struct Engine::Impl {
             ctl_half ? 1 : 0};
       }
       // The input norms run inside the controllers' apply (same values).
-      if (ctl_half && F.proj && T >= kFusedCtlNormTokens) {
+      if (ctl_half && F.proj && T >= kFusedCtlNormTokens && !lora_kv) {
         for (int j = 0; j < 3; ++j) {
           cj.j[j].nw = DF(is_swa   ? L.attn_norm
                           : j == 0 ? L.attn_q_inp_norm
@@ -1215,9 +1466,9 @@ struct Engine::Impl {
       if (msg) {
         // Only the sink projection reads an F32 window-layer input (q's).
         for (int j = 0; j < 3; ++j)
-          kk::RmsNorm(s, inp[j].p, inp[j].ld, nw, F.proj && j ? nullptr : in[j],
-                      kEmbd, kEmbd, T, cfg->rms_eps,
-                      F.proj ? in16[j] : nullptr);
+          kk::RmsNorm(s, inp[j].p, inp[j].ld, nw,
+                      F.proj && j && !lora_kv ? nullptr : in[j], kEmbd, kEmbd,
+                      T, cfg->rms_eps, F.proj ? in16[j] : nullptr);
         have16 = F.proj;
         iq = in[0];
         ik = in[1];
@@ -1300,6 +1551,10 @@ struct Engine::Impl {
       G(L.attn_rel, iq, kEmbd, Rb, kRel, T);
       G(L.attn_gate, iq, kEmbd, Gb, kQ, T);
     }
+    LoraAfter(s, lt_s, lp, R::kAttnQ, ip, iq, kEmbd, Qb, kQ, T);
+    LoraAfter(s, lt_s, lp, R::kAttnGate, ip, iq, kEmbd, Gb, kQ, T);
+    LoraAfter(s, lt_s, lp, R::kAttnK, ip, ik, kEmbd, Kb, kKV, T);
+    LoraAfter(s, lt_s, lp, R::kAttnV, ip, iv, kEmbd, Vb, kKV, T);
     const float* dk = is_swa ? nullptr : dynK;
     const float* dv = is_swa ? nullptr : dynV;
     if (F.tiny_pad) {
@@ -1348,7 +1603,7 @@ struct Engine::Impl {
       pa.sink = Sb;
       pa.gate = Gb;
       pa.out = Ob;
-      pa.out16 = F.oproj ? p_ob16 : nullptr;
+      pa.out16 = F.oproj && !lora_o ? p_ob16 : nullptr;
       pa.qk_thr = cfg->qk_clip;
       pa.r_thr = cfg->rel_clip;
       pa.eps = cfg->rms_eps;
@@ -1395,7 +1650,7 @@ struct Engine::Impl {
       kk::ConvStateUpdate(s, Kb, cs + kConvOffK * 3, T, kKV);
       kk::ConvStateUpdate(s, Vb, cs + kConvOffV * 3, T, kKV);
     }
-    if (F.oproj) {
+    if (F.oproj && !lora_o) {
       fs::GemmDense(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, DenseItems());
     } else if (F.boproj) {
       fs::SplitBf16(s, Ob, kQ, T, kQ, pf_terms, p_bpl);
@@ -1404,6 +1659,7 @@ struct Engine::Impl {
     } else {
       G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
     }
+    LoraAfter(s, lt_s, lp, R::kAttnOut, ip, Ob, kQ, AOp, kEmbd, T);
     // E. residual / block bookkeeping
     if (ubatch_cps != nullptr) {
       for (const auto& cp : *ubatch_cps) {
@@ -1483,7 +1739,8 @@ struct Engine::Impl {
                   cfg->rms_eps, F.moe >= 0 ? p_h16 : nullptr);
 
     // G. MoE
-    if (Moe(L, lf[ip], side)) {
+    const float* moe_rows = moe;
+    if (Moe(L, lf[ip], side, lp, ip, &moe_rows)) {
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
           if (cp.conv == nullptr)
@@ -1503,13 +1760,13 @@ struct Engine::Impl {
             continue;
           float* dst =
               cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
-          kk::ConvStateCapture(s, moe, cs + kConvOffFfn * 3,
+          kk::ConvStateCapture(s, moe_rows, cs + kConvOffFfn * 3,
                                dst + kConvOffFfn * 3, cp.local_t, kEmbd);
         }
       }
-      kk::Conv(s, moe, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), nullptr, AO,
-               T, kEmbd, 128, 1.0f / std::sqrt(5.0f));
-      kk::ConvStateUpdate(s, moe, cs + kConvOffFfn * 3, T, kEmbd);
+      kk::Conv(s, moe_rows, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), nullptr,
+               AO, T, kEmbd, 128, 1.0f / std::sqrt(5.0f));
+      kk::ConvStateUpdate(s, moe_rows, cs + kConvOffFfn * 3, T, kEmbd);
       kk::Add(s, cur, AO, cur, T * kEmbd);
     }
   }
@@ -1550,8 +1807,12 @@ struct Engine::Impl {
   /// The routed experts of the ubatch. True: the fast kernels left the per-slot
   /// rows in `ye` (the caller fuses their sum into the tail, MoeTail); false:
   /// the sum is in `moe`.
+  /// The ubatch's experts: true with the per-pair rows in `ye` (MoeTail),
+  /// false with the combined rows in *rows (`moe`; lmoe for an adapted
+  /// session, LoraExperts).
   bool Moe(const LayerWeights& L, const LayerFast& F,
-           const std::function<void()>& side) {
+           const std::function<void()>& side, LoraPass lp, int ip,
+           const float** rows) {
     const int E = static_cast<int>(cfg->n_expert),
               K = static_cast<int>(cfg->n_expert_used);
     const int nff = static_cast<int>(cfg->n_ff_expert);
@@ -1563,6 +1824,19 @@ struct Engine::Impl {
       kk::RouterTopK(s, rlog, DF(L.exp_probs_b), ids_d, wts, T, E, K,
                      cfg->expert_weights_scale);
     const int P = T * K;
+    {
+      const int mgu = LoraM(adapt::MatrixRole::kExpertGateUp, ip);
+      const int md = LoraM(adapt::MatrixRole::kExpertDown, ip);
+      const LoraWord* wgu = LoraWords(lp.front().session, mgu);
+      const LoraWord* wd = LoraWords(lp.front().session, md);
+      if (wgu != nullptr || wd != nullptr) {
+        if (side)
+          side();
+        LoraExperts(s, lt_s, L, F, h, ids_d, wts, T, lmoe, wgu, wd);
+        *rows = lmoe;
+        return false;
+      }
+    }
     if (F.moe >= 0) {
       const int tile = T >= 512 ? 128 : 32;
       const int max_items = (P + tile - 1) / tile + E;
@@ -1603,6 +1877,7 @@ struct Engine::Impl {
                           p_apl, U * K, pf_terms, mws, max_items, tile, ye);
       return true;
     }
+    // The side work (the next layer's messages) runs on every route.
     if (side)
       side();
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
@@ -1865,6 +2140,13 @@ struct Engine::Impl {
       GenericG(L.attn_k, ik, Kb);
       GenericG(L.attn_v, iv, Vb);
     }
+    if (dpass_n != 0) {
+      using R = adapt::MatrixRole;
+      LoraAfter(ds, lt_ds, DPass(), R::kAttnQ, ip, iq, kSIn, Qb, kSProj, nb);
+      LoraAfter(ds, lt_ds, DPass(), R::kAttnGate, ip, iq, kSIn, Gb, kSProj, nb);
+      LoraAfter(ds, lt_ds, DPass(), R::kAttnK, ip, ik, kSIn, Kb, kSProj, nb);
+      LoraAfter(ds, lt_ds, DPass(), R::kAttnV, ip, iv, kSIn, Vb, kSProj, nb);
+    }
     float* dynK = d_dyn;
     float* dynV = d_dyn + 32;
     if (fuse_tiny) {
@@ -2030,6 +2312,9 @@ struct Engine::Impl {
       fs::GemvBf16(ds, g);
     } else
       GenericG(L.attn_output, d_ob, d_ao);
+    if (dpass_n != 0)
+      LoraAfter(ds, lt_ds, DPass(), adapt::MatrixRole::kAttnOut, ip, d_ob, kQ,
+                d_ao, kEmbd, nb);
     {
       fs::ConvResidArgs ca{};
       ca.x = d_ao;
@@ -2171,6 +2456,8 @@ struct Engine::Impl {
                   0, sorted_d, off_d, ye, kEmbd, 8);
       kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, 1, 8);
     }
+    if (dpass_n != 0)
+      LoraDecodeExperts(L, F, ip);
     {
       fs::ConvResidArgs ca{};
       ca.x = F.moe >= 0 ? d_moe_part : d_moe;
@@ -2300,6 +2587,8 @@ struct Engine::Impl {
                d_hn, kEmbd, logits_d, V, 1);
       kk::Softcap(ds, logits_d, V, cfg->logit_softcap);
     }
+    if (dpass_n != 0)
+      LoraDecodeHead();
   }
 
   static int BucketCtx(int pos) {
@@ -2402,6 +2691,38 @@ struct Engine::Impl {
           "ls out");
   }
 
+  /// The decode or verification step's sessions for the LoRA hooks
+  /// (dpass), for the step's lifetime: rows of session g are counts[g]
+  /// (null: one each). Left empty when no session adapts anything, so the
+  /// step keeps its graph. A step with an adapted session runs eagerly
+  /// (temporary: a graph keyed on the sessions' adapted matrices and row
+  /// split would keep it; measure before adding one).
+  struct LoraStep {
+    Impl& impl;
+    LoraStep(Impl& i, Session* const* sess, const int* counts, int ng)
+        : impl(i) {
+      impl.dpass_n = 0;
+      if (!impl.lora)
+        return;
+      bool any = false;
+      std::uint32_t end = 0;
+      for (int g = 0; g < ng; ++g)
+        any = any || sess[g]->lora_words_ != nullptr;
+      if (!any)
+        return;
+      if (ng > static_cast<int>(impl.dpass.size()))
+        throw std::runtime_error("inkling2: LoRA step exceeds eight sessions");
+      for (int g = 0; g < ng; ++g) {
+        end += counts != nullptr ? static_cast<std::uint32_t>(counts[g]) : 1U;
+        impl.dpass[static_cast<std::size_t>(g)] = {end, sess[g]};
+      }
+      impl.dpass_n = static_cast<std::size_t>(ng);
+    }
+    ~LoraStep() { impl.dpass_n = 0; }
+    LoraStep(const LoraStep&) = delete;
+    LoraStep& operator=(const LoraStep&) = delete;
+  };
+
   /// One decode step of `n` (<= kMaxB) distinct sessions, one token each, as
   /// one graph launch: the weights are read once for all tokens.
   void DecodeN(Session* const* sess, const std::int32_t* tokens,
@@ -2430,10 +2751,14 @@ struct Engine::Impl {
                            48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice,
                            ds),
             "slot table");
+    const LoraStep lora_step(*this, sess, nullptr, n);
     const int key = ctx * 128 + n + (decode_prefetch ? (1 << 29) : 0);
-    auto it = graphs.find(key);
-    if (it == graphs.end() && failed_graphs.count(key) == 0)
-      it = CaptureGraph(ctx, key);
+    auto it = graphs.end();
+    if (dpass_n == 0) {
+      it = graphs.find(key);
+      if (it == graphs.end() && failed_graphs.count(key) == 0)
+        it = CaptureGraph(ctx, key);
+    }
     if (it != graphs.end()) {
       Check(hipGraphLaunch(it->second, ds), "graph launch");
     } else {
@@ -2537,11 +2862,15 @@ struct Engine::Impl {
     const int key = ctx * 128 + n + (ng > 1 ? (1 << 28) : 0) +
                     (decode_prefetch ? (1 << 29) : 0);
     const int fkey = -key;  // failed verification captures
-    auto it = vgraphs.find(key);
-    if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
-      it = CaptureGraph(ctx, key);
-      if (it == vgraphs.end())
-        failed_graphs.insert(fkey);
+    const LoraStep lora_step(*this, sess, counts, ng);
+    auto it = vgraphs.end();
+    if (dpass_n == 0) {
+      it = vgraphs.find(key);
+      if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
+        it = CaptureGraph(ctx, key);
+        if (it == vgraphs.end())
+          failed_graphs.insert(fkey);
+      }
     }
     if (it != vgraphs.end())
       Check(hipGraphLaunch(it->second, ds), "graph launch");
@@ -2748,8 +3077,11 @@ struct Engine::Impl {
         return;
     }
     const int V = static_cast<int>(cfg->n_vocab_text);
+    const LoraPassRows lora_rows[1] = {{~0U, &ss}};
     auto chunk = [&](const float* src_hn, int n, std::vector<float>* host) {
       G(w->output, src_hn, kEmbd, logits_d, V, n, V);
+      LoraAfter(s, lt_s, LoraPass(lora_rows), adapt::MatrixRole::kOutputHead,
+                -1, src_hn, kEmbd, logits_d, V, n, V);
       kk::Softcap(s, logits_d, static_cast<std::int64_t>(n) * V,
                   cfg->logit_softcap);
       host->resize(static_cast<std::size_t>(n) * V);
@@ -3371,7 +3703,85 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   I.DropGraphs();
   I.dsp = std::move(d);
   weight_bytes_ += I.dsp->weight_bytes();
+  I.ShareDraftHeadLora();
   return true;
+}
+
+bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
+                         std::string* error) {
+  const std::lock_guard lock(mutex_);
+  Impl& I = *impl_;
+  if (specs.empty())
+    return true;
+  if (I.lora) {
+    if (error)
+      *error = "inkling2: LoRA adapters are already loaded";
+    return false;
+  }
+  try {
+    auto registry = std::make_shared<const adapt::LoraRegistry>(
+        specs, AdaptationSchemaFor(weights_.config));
+    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+    std::string why;
+    auto device = LoraDevice::Upload(registry, weights_.config.n_phys, &why);
+    if (!device) {
+      if (error)
+        *error = "inkling2: " + why;
+      return false;
+    }
+    I.lora = std::move(device);
+    I.InitLora();
+    I.ShareDraftHeadLora();
+    return true;
+  } catch (const std::exception& e) {
+    if (error)
+      *error = std::string("inkling2: ") + e.what();
+    return false;
+  }
+}
+
+std::shared_ptr<const adapt::LoraRegistry> Engine::loras() const {
+  return impl_->lora ? impl_->lora->registry() : nullptr;
+}
+
+void Engine::ConfigureLora(Session& s,
+                           std::shared_ptr<const adapt::SessionLoras> loras) {
+  const std::lock_guard lock(mutex_);
+  Impl& I = *impl_;
+  if (!loras || loras->empty()) {
+    if (s.lora_words_) {
+      // Queued passes may still read the words.
+      const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+      Check(hipStreamSynchronize(I.s), "lora words");
+      Check(hipStreamSynchronize(I.ds), "lora words");
+    }
+    s.lora_.reset();
+    s.lora_mask_.clear();
+    s.lora_words_.reset();
+    return;
+  }
+  if (!I.lora)
+    throw std::invalid_argument("no LoRA adapter is loaded (--lora)");
+  if (s.lora_ && s.lora_words_ && s.lora_->identity == loras->identity)
+    return;
+  std::vector<bool> mask;
+  const auto words = I.lora->Words(*loras, &mask);
+  const std::size_t bytes = words.size() * sizeof(LoraWord);
+  const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+  // Earlier passes may still read the old words.
+  Check(hipStreamSynchronize(I.s), "lora words");
+  Check(hipStreamSynchronize(I.ds), "lora words");
+  if (!s.lora_words_) {
+    void* p = nullptr;
+    Check(hipMalloc(&p, std::max<std::size_t>(bytes, sizeof(LoraWord))),
+          "lora words");
+    s.lora_words_ = std::shared_ptr<void>(p, [](void* q) { (void)hipFree(q); });
+  }
+  Check(hipMemcpy(s.lora_words_.get(), words.data(), bytes,
+                  hipMemcpyHostToDevice),
+        "lora words");
+  s.lora_mask_ = std::move(mask);
+  s.lora_ = std::move(loras);
 }
 
 bool Engine::has_drafter() const {
@@ -3392,6 +3802,7 @@ int Engine::Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
       static_cast<std::uint32_t>(anchor) >= weights_.config.n_vocab_text)
     throw std::runtime_error("inkling2: token id out of range");
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+  impl_->draft_sessions[0] = &s;
   return impl_->dsp->Propose(impl_->ds, s.draft_, anchor, s.pos_, n, out,
                              confidence, more, coupled);
 }
@@ -3411,6 +3822,7 @@ void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
     for (std::size_t h = 0; h < g; ++h)
       if (requests[h].session == q.session)
         throw std::runtime_error("inkling2: duplicate session in proposals");
+    impl_->draft_sessions[g] = q.session;
     r[g] = {.st = &q.session->draft_,
             .anchor = q.anchor,
             .pos = q.session->pos_,

@@ -87,6 +87,7 @@ bool LoraHooked(adapt::MatrixRole role) noexcept {
     case MatrixRole::kSharedUp:
     case MatrixRole::kSharedDown:
     case MatrixRole::kMtpProj:
+    case MatrixRole::kExpertGateUp:
     case MatrixRole::kCount:
       return false;
   }

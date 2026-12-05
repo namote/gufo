@@ -17,6 +17,7 @@ target_link_libraries(gufo_inkling2_dialect PUBLIC gufo_core)
 # and the text front-end (tokenizer, chat template, tool dialect). No HIP, so
 # probes, the text tests and the cache tests run on machines without a GPU.
 add_library(gufo_inkling2 STATIC
+  adaptation.cpp
   config.cpp
   dspark_layout.cpp
   session_rows.cpp
@@ -54,6 +55,7 @@ if (ENGINE_ENABLE_HIP)
     hip/prefill_bf16.hip
     hip/dspark.hip
     hip/kvarn.hip
+    hip/lora.hip
     vision/vision_encoder.hip
     ${PROJECT_SOURCE_DIR}/src/ext/session_state_hip.cpp)
   target_compile_options(gufo_inkling2_hip PRIVATE
@@ -105,6 +107,11 @@ if (BUILD_TESTING)
   target_link_libraries(inkling2_kvarn_test PRIVATE gufo_inkling2
     gufo_kv_cache_type)
   target_include_directories(inkling2_kvarn_test PRIVATE ${PROJECT_SOURCE_DIR})
+
+  # The LoRA AdaptationSchema: names, geometry, hooks, PEFT paths.
+  add_executable(inkling2_lora_schema_test tests/lora_schema_test.cpp)
+  target_link_libraries(inkling2_lora_schema_test PRIVATE gufo_inkling2)
+  add_test(NAME inkling2.lora_schema COMMAND inkling2_lora_schema_test)
 
   add_executable(inkling2_framing_test tests/framing_test.cpp)
   target_link_libraries(inkling2_framing_test PRIVATE gufo_inkling2)
@@ -165,7 +172,8 @@ if (BUILD_TESTING)
   add_test(NAME inkling2.weights COMMAND inkling2_weights_test)
   set_tests_properties(inkling2.probe inkling2.plan inkling2.policy inkling2.text
     inkling2.weights inkling2.framing inkling2.descriptor inkling2.cache_tree
-    inkling2.state_memory inkling2.kvarn inkling2.typical PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
+    inkling2.state_memory inkling2.kvarn inkling2.typical inkling2.lora_schema
+    PROPERTIES LABELS "inkling2;cpu" SKIP_RETURN_CODE 77)
 
   if (ENGINE_ENABLE_HIP)
     # GPU tools: they need the model files and a device, so they are built
@@ -180,6 +188,10 @@ if (BUILD_TESTING)
     target_link_libraries(inkling2_sampling_test PRIVATE gufo_inkling2_hip)
     add_executable(inkling2_spec_test tests/spec/spec_test.cpp)
     target_link_libraries(inkling2_spec_test PRIVATE gufo_inkling2_hip)
+    # Per-session LoRA against merged-weight engines, mixed batches,
+    # stacking and the DSpark head delta (a model and --scratch space).
+    add_executable(inkling2_lora_model_test tests/lora/lora_model_test.cpp)
+    target_link_libraries(inkling2_lora_model_test PRIVATE gufo_inkling2_hip)
     add_executable(inkling2_cache_test tests/cache/cache_test.cpp)
     target_link_libraries(inkling2_cache_test PRIVATE gufo_inkling2_hip)
     # The BF16 kernels against the generic ones, byte for byte (random data,

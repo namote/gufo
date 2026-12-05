@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "src/cli/serve/logging.hpp"
+#include "src/core/adapt/abliteration.hpp"
 #include "src/ext/session_state.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
@@ -357,6 +358,8 @@ struct Inkling2PromptContext final : g::TextPromptContext {
   /// Any text after a header may head a call (see Inkling2State).
   bool header_names{false};
   std::vector<std::unique_ptr<ImageEntry>> images;
+  /// The request's stacked LoRA adapters; null without a `lora` member.
+  std::shared_ptr<const adapt::SessionLoras> lora;
   /// The prompt's tokens, for copy drafts (a request whose whole prompt is
   /// restored from the cache never prefills).
   std::vector<std::int32_t> tokens;
@@ -410,6 +413,11 @@ public:
            .thinking = t_thinking_,
            .end_message = t_end_message_,
            .invoke = t_invoke_};
+  }
+
+  /// The loaded `--lora` adapters (Inkling2Loras); null without any.
+  [[nodiscard]] std::shared_ptr<const adapt::LoraRegistry> Loras() const {
+    return engine_->loras();
   }
 
   // ---- descriptor, claim, plans ----
@@ -753,11 +761,30 @@ public:
       context->cache_identity.assign(full.begin(), full.end());
       context->images = std::move(images);
     }
-    // A text-only request without drafts or tools needs no context: the
-    // cache then treats it as plain tokens. An image-free context still
-    // allows live-frontier alignment (TokenizationIndependent()).
+    // `lora`: the text and every image-prefix cache identity are salted
+    // with the selection's identity (domain gufo-session-adapt-v1), as the
+    // Qwen runtimes salt theirs, so no state is shared across adapter
+    // choices. Without it nothing changes.
+    if (!request.lora.empty()) {
+      const auto registry = engine_->loras();
+      if (!registry)
+        throw std::invalid_argument("no LoRA adapter is loaded (--lora)");
+      auto loras = std::make_shared<const adapt::SessionLoras>(
+          registry->Select(request.lora));
+      context->cache_identity = adapt::AbliterationInputIdentity(
+          context->cache_identity, loras->identity);
+      for (auto& prefix : context->cache_prefixes)
+        prefix.identity =
+            adapt::AbliterationInputIdentity(prefix.identity, loras->identity);
+      context->lora = std::move(loras);
+    }
+    // A text-only request without drafts, tools or adapters needs no
+    // context: the cache then treats it as plain tokens. An image-free
+    // context still allows live-frontier alignment
+    // (TokenizationIndependent()).
     const bool plain = context->images.empty() && context->tokens.empty() &&
-                       !context->call_required && context->call_names.empty();
+                       !context->call_required && context->call_names.empty() &&
+                       !context->lora;
     return g::TextPreparedPrompt{
         .tokens = std::move(*tokens),
         .context = plain ? nullptr : std::move(context),
@@ -778,6 +805,9 @@ public:
       std::shared_ptr<const g::TextPromptContext> context) const override {
     const auto* c = dynamic_cast<const Inkling2PromptContext*>(context.get());
     auto& st = Require(state);
+    // The request's adapters (its cache identity carries them, so a
+    // restored or live state was computed with the same ones).
+    engine_->ConfigureLora(st.session(), c != nullptr ? c->lora : nullptr);
     st.prompt =
         c != nullptr && !c->images.empty()
             ? std::static_pointer_cast<const Inkling2PromptContext>(context)
@@ -2549,6 +2579,11 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     // --draft-tokens (the drafter's whole block by default)
     const int max_draft =
         dspark ? static_cast<int>(options.max_draft_tokens) : 0;
+    if (!engine->AttachLoras(options.lora, &why)) {
+      if (error)
+        *error = why;
+      return nullptr;
+    }
     return std::make_shared<Inkling2Runner>(
         std::shared_ptr<Engine>(std::move(engine)), std::move(tok), max_context,
         identity, durable, options.make_cache_resources, std::move(vision),
@@ -2558,6 +2593,12 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
       *error = std::string("inkling2: ") + e.what();
     return nullptr;
   }
+}
+
+std::shared_ptr<const adapt::LoraRegistry> Inkling2Loras(
+    const server::TextModelRunner& runner) {
+  const auto* inkling = dynamic_cast<const Inkling2Runner*>(&runner);
+  return inkling != nullptr ? inkling->Loras() : nullptr;
 }
 
 }  // namespace gufo::models::inkling2

@@ -247,7 +247,8 @@ private:
                     const std::string& vision_model_path,
                     TextRunnerCacheOptions cache_config,
                     std::optional<cli::KvCacheType> kv_cache_type,
-                    models::inkling2::DensePrecision dense_precision);
+                    models::inkling2::DensePrecision dense_precision,
+                    const std::vector<adapt::LoraSpec>& lora);
   /// Publishes `profiles` on the Flash-Next model between scheduler steps,
   /// then the /props summaries. Throws ProfileUpdateError.
   void ApplyAbliterationProfiles(

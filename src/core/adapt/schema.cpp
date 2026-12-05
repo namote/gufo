@@ -55,6 +55,8 @@ std::string_view RoleName(MatrixRole role) noexcept {
       return "shared_down";
     case MatrixRole::kMtpProj:
       return "mtp_proj";
+    case MatrixRole::kExpertGateUp:
+      return "expert_gate_up";
     case MatrixRole::kCount:
       break;
   }

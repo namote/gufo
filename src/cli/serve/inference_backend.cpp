@@ -3380,9 +3380,11 @@ bool InferenceBackend::load(
     SetError(error, "--enable-yarn applies only to Qwen3.8-Flash-Next");
     return false;
   }
-  if (!lora.empty() && architecture != "qwen4exp" && architecture != "qwen35") {
+  if (!lora.empty() && architecture != "qwen4exp" && architecture != "qwen35" &&
+      architecture != "inkling2_loop") {
     SetError(error,
-             "--lora applies only to Qwen3.8-Flash-Next and Qwen3.8-27B");
+             "--lora applies only to Qwen3.8-Flash-Next, Qwen3.8-27B and "
+             "Inkling 2 Mini");
     return false;
   }
   std::optional<cli::KvCacheType> resolved_kv_cache_type;
@@ -3433,7 +3435,8 @@ bool InferenceBackend::load(
                         std::move(resolved_disk_cache_config),
                         vision_model_path, cache_config, resolved_kv_cache_type,
                         inkling_dense_precision.value_or(
-                            models::inkling2::DensePrecision::kAsStored));
+                            models::inkling2::DensePrecision::kAsStored),
+                        lora);
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
     const bool mtp = speculative_config.backend == TextSpeculativeBackend::kMtp;
     const bool dflash =
@@ -3970,7 +3973,8 @@ bool InferenceBackend::LoadInkling2(
     TextDiskCacheConfig disk_cache_config, const std::string& vision_model_path,
     TextRunnerCacheOptions cache_config,
     std::optional<cli::KvCacheType> kv_cache_type,
-    models::inkling2::DensePrecision dense_precision) {
+    models::inkling2::DensePrecision dense_precision,
+    const std::vector<adapt::LoraSpec>& lora) {
   // --kv-cache-type was resolved for inkling2_loop (kvarn-k6v6 by default;
   // KVarN compresses the global visits, plan/inkling2/I5-DESIGN.md).
   const auto kv = models::inkling2::ParseKvType(cli::KvCacheTypeName(
@@ -4085,6 +4089,7 @@ bool InferenceBackend::LoadInkling2(
                                      : std::string{},
             .max_draft_tokens = speculative_config.max_draft_tokens,
             .vision_model_path = vision_model_path,
+            .lora = lora,
             .model_artifact_fingerprint =
                 DiskCacheEnabled(disk_cache_config)
                     ? disk_cache_config.model_artifact_fingerprint
@@ -4116,6 +4121,7 @@ bool InferenceBackend::LoadInkling2(
         use_dspark && runner->Descriptor().capabilities.multi_token_decode;
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = runner->Descriptor().max_context;
+    new_state->loras = models::inkling2::Inkling2Loras(*runner);
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
       runner_disk_cache = TextRunnerDiskCacheOptions{
