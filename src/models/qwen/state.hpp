@@ -14,9 +14,9 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/core/model_config.hpp"
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/qwen/model_config.hpp"
 
 namespace gufo::models {
 
@@ -202,7 +202,7 @@ struct QwenLayerWeights {
 
 /// Full model tensor references mapped directly from GGUF storage.
 struct QwenModelWeights {
-  core::ModelConfig config;
+  models::qwen::ModelConfig config;
   QwenTensorRef token_embd;
   std::vector<QwenLayerWeights> layers;
   QwenTensorRef output_norm;
@@ -273,7 +273,7 @@ private:
 /// Preallocated activation scratch arena for zero-heap-allocation decode
 /// passes.
 struct QwenScratchArena {
-  explicit QwenScratchArena(const core::ModelConfig& config);
+  explicit QwenScratchArena(const models::qwen::ModelConfig& config);
 
   std::vector<float> buffer;
   std::span<float> hidden;

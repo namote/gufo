@@ -6,7 +6,7 @@
 #include <vector>
 
 void TestQwenSsmConvRecurrence() {
-  gufo::core::ModelConfig config;
+  gufo::models::qwen::ModelConfig config;
   config.num_layers = 64;
   config.hidden_size = 5120;
   config.intermediate_size = 17408;

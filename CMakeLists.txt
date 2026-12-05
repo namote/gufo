@@ -376,7 +376,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/quant/exl3/gemv.hip
     src/core/quant/exl3/reference.hip
     src/core/hip/weight_upload.cpp
-    src/core/speculative/speculative_verifier.cpp
+    src/models/qwen/speculative/speculative_verifier.cpp
   )
   target_compile_definitions(gufo_core PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(gufo_core SYSTEM PRIVATE
@@ -388,7 +388,8 @@ endif()
 
 # `--kv-cache-type` parsing and per-model defaults, shared by every text
 # command and the server backend.
-add_library(gufo_kv_cache_type STATIC src/cli/kv_cache_type.cpp)
+add_library(gufo_kv_cache_type STATIC src/cli/kv_cache_type.cpp
+  src/cli/qwen_execution_policy_for.cpp)
 target_include_directories(gufo_kv_cache_type PUBLIC ${CMAKE_SOURCE_DIR})
 
 # Text model artifacts (GGUF files and native EXL3 pack directories).

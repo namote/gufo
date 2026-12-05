@@ -8,9 +8,9 @@
 #include <string>
 #include <vector>
 
-#include "src/core/speculative/draft_backend.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/mtp_reference.hpp"
+#include "src/models/qwen/speculative/draft_backend.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -38,7 +38,7 @@ public:
   [[nodiscard]] const speculative::QwenMtpWeights& GetWeights() const noexcept {
     return weights_;
   }
-  [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
+  [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
   [[nodiscard]] std::size_t GetPackedWeightBytes() const noexcept {

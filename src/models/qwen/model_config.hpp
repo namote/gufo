@@ -1,14 +1,19 @@
-#ifndef GUFO_CORE_MODEL_CONFIG_HPP_
-#define GUFO_CORE_MODEL_CONFIG_HPP_
+#ifndef GUFO_MODELS_QWEN_MODEL_CONFIG_HPP_
+#define GUFO_MODELS_QWEN_MODEL_CONFIG_HPP_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace gufo::core {
+class GgufReader;
+}  // namespace gufo::core
 
-/// Unified architectural configuration parsed dynamically from GGUF metadata or
-/// JSON.
+namespace gufo::models::qwen {
+
+/// Qwen3.5/3.8 dense (GDN + attention) configuration parsed from GGUF
+/// metadata.
 struct ModelConfig {
   std::string architecture{"qwen35"};
   std::string model_name{"qwen3.5-4b-text"};
@@ -85,6 +90,18 @@ struct ModelConfig {
   }
 };
 
-}  // namespace gufo::core
+/// True when the GGUF names MTP (or NextN) speculative-layer tensors.
+[[nodiscard]] bool HasMtpTensors(const core::GgufReader& reader) noexcept;
 
-#endif  // GUFO_CORE_MODEL_CONFIG_HPP_
+/// True when the GGUF carries Qwen vision-encoder tensors.
+[[nodiscard]] bool HasVisionTensors(const core::GgufReader& reader) noexcept;
+
+/// Reads the Qwen3.5/3.8 configuration from GGUF metadata and validates it
+/// against the repeating block structure (IsValidQwen). Vision tensors and an
+/// MTP layer count above the block count are refused.
+[[nodiscard]] std::optional<ModelConfig> ExtractModelConfig(
+    const core::GgufReader& reader, std::string* error_msg = nullptr);
+
+}  // namespace gufo::models::qwen
+
+#endif  // GUFO_MODELS_QWEN_MODEL_CONFIG_HPP_

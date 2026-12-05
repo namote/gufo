@@ -46,7 +46,7 @@ std::vector<KvRun> KvRuns(const hip::QwenGpuArena& arena, cache::Rows first,
 // First FP16 row of `component`'s layer and plane in the pool.
 std::byte* KvLayerBase(const hip::QwenGpuArena& arena,
                        const ContinuationComponent& component,
-                       const core::ModelConfig& c) {
+                       const models::qwen::ModelConfig& c) {
   const auto plane = component.part == ContinuationPart::kValue ? 1U : 0U;
   const std::size_t layer = component.layer / c.full_attention_interval;
   return reinterpret_cast<std::byte*>(arena.KvPlaneBase(plane)) +
@@ -346,8 +346,8 @@ ContinuationAdapter::ContinuationAdapter(
       ledger_(ledger),
       policy_(policy),
       context_(context),
-      layout_(model_ ? model_->GetConfig() : core::ModelConfig{}, policy,
-              context),
+      layout_(model_ ? model_->GetConfig() : models::qwen::ModelConfig{},
+              policy, context),
       identity_(std::move(identity)) {
   if (!model_ || identity_.empty())
     throw std::invalid_argument("invalid Qwen adapter configuration");

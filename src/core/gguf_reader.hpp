@@ -15,7 +15,6 @@
 #include <variant>
 #include <vector>
 
-#include "src/core/model_config.hpp"
 #include "src/core/platform/mapped_file.hpp"
 
 namespace gufo::core {
@@ -242,23 +241,12 @@ public:
     return nullptr;
   }
 
-  /// Extracts and validates model configuration from embedded config or
-  /// standard keys.
-  [[nodiscard]] std::optional<ModelConfig> ExtractModelConfig(
-      std::string* error_msg = nullptr) const;
-
   /// Names the weight format this file was produced in, for benchmark and
   /// diagnostic output. Prefers the `general.file_type` the quantizer recorded
   /// (llama.cpp's ftype, so the label matches `llama-bench` on the same
   /// artifact) and otherwise falls back to whichever tensor type holds the most
   /// bytes. Never empty.
   [[nodiscard]] std::string GetQuantizationLabel() const;
-
-  /// Inspects presence of MTP speculative tensors
-  [[nodiscard]] bool HasMtpTensors() const noexcept;
-
-  /// Inspects presence of vision encoder tensors
-  [[nodiscard]] bool HasVisionTensors() const noexcept;
 
 private:
   GgufReader() = default;

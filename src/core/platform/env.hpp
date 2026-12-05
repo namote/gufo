@@ -1,9 +1,15 @@
 #ifndef GUFO_CORE_PLATFORM_ENV_HPP_
 #define GUFO_CORE_PLATFORM_ENV_HPP_
 
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace gufo::platform {
+
+/// The value of an environment variable in this process, or nullopt when it
+/// is unset. An empty value is returned as an empty string.
+std::optional<std::string> GetEnv(std::string_view name);
 
 /// Sets an environment variable in this process, overwriting any previous
 /// value. Returns false when the OS rejects the name or value. An empty

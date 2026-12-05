@@ -266,9 +266,10 @@ void ForwardFFN(std::span<const float> x, const QwenTensorRef& gate_weight,
 }
 
 void ForwardLayer(std::span<float> hidden, const QwenLayerWeights& layer,
-                  const core::ModelConfig& config, QwenKvCache& kv_cache,
-                  QwenSsmCache& ssm_cache, std::uint32_t layer_idx,
-                  std::uint32_t pos, QwenScratchArena& arena) noexcept {
+                  const models::qwen::ModelConfig& config,
+                  QwenKvCache& kv_cache, QwenSsmCache& ssm_cache,
+                  std::uint32_t layer_idx, std::uint32_t pos,
+                  QwenScratchArena& arena) noexcept {
   const std::size_t hidden_size = config.hidden_size;
 
   // 1. Pre-RMSNorm

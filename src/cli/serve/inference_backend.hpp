@@ -16,6 +16,7 @@
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
+#include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/hc_mode.hpp"
 
@@ -92,21 +93,21 @@ public:
   /// `recurrent_state` is `--recurrent-state` (empty: fp32).
   /// `inkling_dense_precision` is Inkling 2 Mini's
   /// `--inkling-dense-precision` (empty: stored); other models reject it.
-  bool load(const std::string& model_path, std::string* error,
-            std::uint32_t max_context = 0, std::size_t session_count = 1,
-            TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {},
-            const TextSpeculativeConfig& speculative_config = {},
-            const TextDiskCacheConfig& disk_cache_config = {},
-            const std::string& vision_model_path = {},
-            TextRunnerCacheOptions cache_config = {}, bool enable_yarn = false,
-            std::optional<cli::KvCacheType> kv_cache_type = std::nullopt,
-            const std::string& abliteration_profiles = {},
-            std::optional<models::qwen4exp::HcMode> hc_mode = std::nullopt,
-            std::optional<hip::QwenRecurrentStateStorage> recurrent_state =
-                std::nullopt,
-            std::optional<models::inkling2::DensePrecision>
-                inkling_dense_precision = std::nullopt);
+  bool load(
+      const std::string& model_path, std::string* error,
+      std::uint32_t max_context = 0, std::size_t session_count = 1,
+      TextPrefillPolicy prefill_policy = {},
+      TextSchedulerPolicy scheduler_policy = {},
+      const TextSpeculativeConfig& speculative_config = {},
+      const TextDiskCacheConfig& disk_cache_config = {},
+      const std::string& vision_model_path = {},
+      TextRunnerCacheOptions cache_config = {}, bool enable_yarn = false,
+      std::optional<cli::KvCacheType> kv_cache_type = std::nullopt,
+      const std::string& abliteration_profiles = {},
+      std::optional<models::qwen4exp::HcMode> hc_mode = std::nullopt,
+      std::optional<cli::RecurrentStateType> recurrent_state = std::nullopt,
+      std::optional<models::inkling2::DensePrecision> inkling_dense_precision =
+          std::nullopt);
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.

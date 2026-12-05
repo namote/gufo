@@ -10,6 +10,8 @@
 #include <string_view>
 #include <utility>
 
+#include "src/cli/qwen_execution_policy_for.hpp"
+
 namespace {
 
 using gufo::cli::KvCacheType;
@@ -34,6 +36,12 @@ void TestParse() {
           gufo::cli::KvCacheTypeName(KvCacheType::kKvarnK4V2) == "kvarn-k4v2" &&
           gufo::cli::KvCacheTypeName(KvCacheType::kKvarnK4V4) == "kvarn-k4v4",
       "canonical spellings");
+  for (const auto type :
+       {KvCacheType::kFp16, KvCacheType::kKvarnK4V2, KvCacheType::kKvarnK4V4})
+    Expect(gufo::cli::KvCacheTypeName(type) ==
+               gufo::hip::QwenKvCacheStorageName(
+                   gufo::cli::QwenKvCacheStorageFor(type)),
+           "KV names match the Qwen storage names");
   // One spelling per behavior: no case variants, aliases or reference fp32.
   for (const std::string_view alias :
        {"FP16", "f16", "half", "fp32", "kvarn", "k4v2", "kvarn_k4v2",
@@ -118,7 +126,7 @@ void TestRefusals() {
        {Case{"deepseek4",
              "DeepSeek V4 Flash does not take --kv-cache-type (its KV cache "
              "is FP8)"},
-        Case{"gemma4", "Gemma 4 does not take --kv-cache-type"},
+        Case{"gemma4", "architecture 'gemma4' does not take --kv-cache-type"},
         Case{"llama", "architecture 'llama' does not take --kv-cache-type"}}) {
     for (const auto type : {KvCacheType::kFp16, KvCacheType::kKvarnK4V2,
                             KvCacheType::kKvarnK4V4}) {
@@ -134,18 +142,39 @@ void TestRefusals() {
     bool accepted = true;
     std::string error;
     (void)Resolve("qwen4exp", KvCacheType::kKvarnK4V2, &accepted, &error);
-    Expect(!accepted &&
-               error ==
-                   "--kv-cache-type kvarn-k4v2 is not supported by "
-                   "Qwen3.8-Flash-Next; its KV cache is FP16, so it "
-                   "accepts fp16 and kvarn-k4v4 and kvarn-k6v6 and kvarn-k8v8",
-           "Flash-Next refuses kvarn-k4v2 by name");
+    Expect(
+        !accepted && error ==
+                         "--kv-cache-type kvarn-k4v2 is not supported by "
+                         "Qwen3.8-Flash-Next; its KV cache is FP16, so it "
+                         "accepts fp16, kvarn-k4v4, kvarn-k6v6 and kvarn-k8v8",
+        "Flash-Next refuses kvarn-k4v2 by name");
     accepted = false;
     error.clear();
     Expect(Resolve("qwen4exp", KvCacheType::kKvarnK4V4, &accepted, &error) ==
                    KvCacheType::kKvarnK4V4 &&
                accepted,
            "Flash-Next accepts kvarn-k4v4");
+  }
+  {
+    // The accepted list comes from the table: Qwen3.8-27B and Inkling 2.
+    bool accepted = true;
+    std::string error;
+    (void)Resolve("qwen35", KvCacheType::kKvarnK6V6, &accepted, &error);
+    Expect(!accepted &&
+               error ==
+                   "--kv-cache-type kvarn-k6v6 is not supported by "
+                   "Qwen3.8-27B; its KV cache is FP16, so it accepts fp16, "
+                   "kvarn-k4v2 and kvarn-k4v4",
+           "Qwen3.8-27B lists exactly its types");
+    accepted = true;
+    error.clear();
+    (void)Resolve("inkling2_loop", KvCacheType::kKvarnK8V8, &accepted, &error);
+    Expect(
+        !accepted && error ==
+                         "--kv-cache-type kvarn-k8v8 is not supported by "
+                         "Inkling 2 Mini; its KV cache is FP16, so it accepts "
+                         "fp16, kvarn-k4v2, kvarn-k4v4 and kvarn-k6v6",
+        "Inkling 2 Mini lists exactly its types");
   }
   for (const auto type : {KvCacheType::kKvarnK4V2, KvCacheType::kKvarnK4V4}) {
     bool accepted = false;
@@ -233,11 +262,17 @@ void TestInkling2() {
 // `--recurrent-state`: one spelling per storage, fp32 when absent, and only
 // the models with recurrent state take a value.
 void TestRecurrentState() {
-  using Storage = gufo::hip::QwenRecurrentStateStorage;
-  for (const auto storage : {Storage::kFp32, Storage::kFp16, Storage::kBf16})
+  using Storage = gufo::cli::RecurrentStateType;
+  for (const auto storage : {Storage::kFp32, Storage::kFp16, Storage::kBf16}) {
     Expect(gufo::cli::ParseRecurrentState(
-               gufo::hip::QwenRecurrentStateStorageName(storage)) == storage,
+               gufo::cli::RecurrentStateTypeName(storage)) == storage,
            "recurrent state names round-trip");
+    // The CLI spelling is the executor's storage name.
+    Expect(gufo::cli::RecurrentStateTypeName(storage) ==
+               gufo::hip::QwenRecurrentStateStorageName(
+                   gufo::cli::QwenRecurrentStateStorageFor(storage)),
+           "recurrent state names match the Qwen storage names");
+  }
   for (const std::string_view alias : {"FP16", "half", "f16", "float", ""})
     Expect(!gufo::cli::ParseRecurrentState(alias),
            "recurrent state aliases are rejected");
@@ -279,8 +314,15 @@ void TestRecurrentState() {
         resolve("qwen4exp", storage, &resolved, &error) && resolved == storage,
         "Flash-Next takes fp32 and fp16");
   Expect(!resolve("qwen4exp", Storage::kBf16, &resolved, &error) &&
-             error.find("Qwen3.8-Flash-Next") != std::string::npos,
+             error ==
+                 "--recurrent-state bf16 is not supported by "
+                 "Qwen3.8-Flash-Next; it accepts fp32 and fp16",
          "Flash-Next refuses bf16 by name");
+  for (const std::string_view architecture : {"inkling2_loop", "llama"})
+    Expect(
+        !resolve(architecture, Storage::kFp32, &resolved, &error) &&
+            error.find("does not take --recurrent-state") != std::string::npos,
+        "models without recurrent state refuse even fp32");
   Expect(!resolve("deepseek4", Storage::kFp32, &resolved, &error) &&
              error ==
                  "DeepSeek V4 Flash does not take --recurrent-state (it has "

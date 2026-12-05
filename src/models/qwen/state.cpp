@@ -62,7 +62,7 @@ std::span<const float> QwenKvCache::GetValueSlice(
   return {&v_data_[offset], head_dim_};
 }
 
-QwenScratchArena::QwenScratchArena(const core::ModelConfig& config) {
+QwenScratchArena::QwenScratchArena(const models::qwen::ModelConfig& config) {
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t q_size = config.AttentionSize();
   const std::size_t kv_size =

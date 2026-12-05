@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto geometry = qe::GeometryFromGguf(*metadata, &error);
-  const auto config = metadata->ExtractModelConfig(&error);
+  const auto config = gufo::models::qwen::ExtractModelConfig(*metadata, &error);
   const auto checkpoint = gufo::quant::exl3::Checkpoint::Open(argv[1]);
   const qe::Source source(checkpoint, *geometry);
   const unsigned layers = config->num_layers;

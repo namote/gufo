@@ -339,8 +339,9 @@ void ForwardSSM(std::span<const float> x_normed,
 }
 
 void ForwardSSM(std::span<const float> x_normed, const QwenLayerWeights& layer,
-                const core::ModelConfig& config, QwenSsmCache& ssm_cache,
-                std::uint32_t layer_idx, std::span<float> ssm_qkv_scratch,
+                const models::qwen::ModelConfig& config,
+                QwenSsmCache& ssm_cache, std::uint32_t layer_idx,
+                std::span<float> ssm_qkv_scratch,
                 std::span<float> ssm_gate_scratch,
                 std::span<float> ssm_out_scratch,
                 std::span<float> out) noexcept {

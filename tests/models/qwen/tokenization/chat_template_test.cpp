@@ -17,6 +17,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/control_tokens.hpp"
+#include "src/models/qwen/sampling_preset.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "tests/models/chat_template_golden_helpers.hpp"
@@ -281,6 +282,27 @@ void TestGgufTemplateExtraction() {
   Expect(tpl->GetTemplateSha256() ==
              gufo::tokenization::QwenChatTemplate::OfficialTemplateSha256(),
          "Pinned upstream template hash is recognized exactly");
+  // The model declares its sampling preset through this profile.
+  Expect(gufo::models::qwen::SamplingPresetOf(*reader) ==
+             gufo::sampling::TextModelPreset::kQwen38,
+         "A pinned Qwen3.8 template declares the Qwen3.8 sampling preset");
+  using Profile = gufo::tokenization::QwenChatTemplate::Profile;
+  Expect(gufo::models::qwen::SamplingPresetFor(Profile::kLegacyChatMl) ==
+                 gufo::sampling::TextModelPreset::kUnspecified &&
+             gufo::models::qwen::SamplingPresetFor(Profile::kQwen4Reasoning) ==
+                 gufo::sampling::TextModelPreset::kQwen38,
+         "Legacy ChatML keeps the caller's sampling");
+  {
+    GgufTemplateBuilder bare;
+    bare.AddMetadataString("general.name", "Qwen3.5-4B");
+    const auto bare_binary = bare.Build();
+    const auto bare_reader = gufo::core::GgufReader::OpenMemory(
+        bare_binary.data(), bare_binary.size(), &err);
+    Expect(bare_reader != nullptr &&
+               gufo::models::qwen::SamplingPresetOf(*bare_reader) ==
+                   gufo::sampling::TextModelPreset::kUnspecified,
+           "An artifact without a template declares no preset");
+  }
 
   GgufTemplateBuilder lookalike_builder;
   lookalike_builder.AddMetadataString("general.name", "Qwen3.8-27B");

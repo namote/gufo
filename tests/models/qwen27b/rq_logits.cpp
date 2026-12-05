@@ -263,7 +263,7 @@ private:
 // widest projection input is the FFN width: an 8-row FP16 rotated input, one
 // zeroed arrival counter per 128 outputs of the widest output (the head) and
 // the fused MLP's 8-row down input.
-void AllocateFastSlabs(const gufo::core::ModelConfig& config,
+void AllocateFastSlabs(const gufo::models::qwen::ModelConfig& config,
                        gufo::quant::exl3::ReferenceScratch& scratch) {
   const std::size_t width = gufo::hip::MaxExl3InputWidth(config);
   scratch.fast_input_elements = 8 * width;

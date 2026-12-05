@@ -26,7 +26,6 @@
 
 namespace {
 
-using gufo::core::ModelConfig;
 using gufo::models::QwenLayerWeights;
 using gufo::models::qwen::build_synthetic_qwen_weights;
 using gufo::models::qwen::CpuModuleContext;
@@ -34,6 +33,7 @@ using gufo::models::qwen::FfnForward;
 using gufo::models::qwen::FfnLayerView;
 using gufo::models::qwen::make_small_qwen_config;
 using gufo::models::qwen::MakeFfnView;
+using gufo::models::qwen::ModelConfig;
 using gufo::models::qwen::ReferenceGEMV;
 using gufo::models::qwen::ReferenceSwiGLU;
 

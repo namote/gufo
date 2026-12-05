@@ -75,7 +75,7 @@ struct RawKv {
 /// The tensor names the 27B target forward binds (no MTP block), in GGUF
 /// naming.
 [[nodiscard]] std::vector<std::string> TargetTensorNames(
-    const core::ModelConfig& config);
+    const models::qwen::ModelConfig& config);
 
 class Source {
 public:

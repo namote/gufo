@@ -24,7 +24,7 @@ inline constexpr std::string_view kMtpRotatedHeadError =
     "head (head_in); use --speculative dflash2 or off";
 
 struct QwenMtpWeights {
-  core::ModelConfig config;
+  models::qwen::ModelConfig config;
   models::QwenTensorRef token_embedding;
   models::QwenTensorRef output;
   models::QwenTensorRef embedding_norm;

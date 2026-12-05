@@ -10,9 +10,9 @@
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
-#include "src/core/model_config.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/model_config.hpp"
 
 namespace {
 
@@ -63,7 +63,7 @@ std::vector<T> CopyToHost(const T* source, std::size_t elements) {
 }
 
 void TestArenaRestoresOnlyMutableRecurrentState() {
-  gufo::core::ModelConfig config;
+  gufo::models::qwen::ModelConfig config;
   config.num_layers = 4;
   config.hidden_size = 64;
   config.intermediate_size = 64;

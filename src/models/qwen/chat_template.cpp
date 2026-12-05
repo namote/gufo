@@ -19,6 +19,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/chat_template_qwen4.hpp"
 #include "src/models/qwen/control_tokens.hpp"
+#include "src/models/qwen/model_config.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 namespace gufo::tokenization {
@@ -129,7 +130,7 @@ bool IsQwen38Artifact(const core::GgufReader& reader) {
   if (name.has_value() && name->find("Qwen3.8") != std::string_view::npos) {
     return true;
   }
-  const auto config = reader.ExtractModelConfig();
+  const auto config = models::qwen::ExtractModelConfig(reader);
   return config.has_value() && config->num_layers == 64 &&
          config->hidden_size == 5120 && config->vocab_size == 248320;
 }

@@ -6,7 +6,7 @@
 #include <span>
 #include <vector>
 
-#include "src/core/model_config.hpp"
+#include "src/models/qwen/model_config.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace gufo::models {
@@ -73,7 +73,8 @@ struct QwenSsmParameters {
 };
 
 [[nodiscard]] inline QwenSsmParameters MakeQwenSsmParameters(
-    const QwenLayerWeights& layer, const core::ModelConfig& config) noexcept {
+    const QwenLayerWeights& layer,
+    const models::qwen::ModelConfig& config) noexcept {
   return {
       .qkv = layer.attn_qkv,
       .gate = layer.attn_gate,
@@ -104,8 +105,9 @@ void ForwardSSM(std::span<const float> x_normed,
 /// Compatibility entry point for whole-layer production callers. It constructs
 /// QwenSsmParameters and delegates to the slice overload above.
 void ForwardSSM(std::span<const float> x_normed, const QwenLayerWeights& layer,
-                const core::ModelConfig& config, QwenSsmCache& ssm_cache,
-                std::uint32_t layer_idx, std::span<float> ssm_qkv_scratch,
+                const models::qwen::ModelConfig& config,
+                QwenSsmCache& ssm_cache, std::uint32_t layer_idx,
+                std::span<float> ssm_qkv_scratch,
                 std::span<float> ssm_gate_scratch,
                 std::span<float> ssm_out_scratch,
                 std::span<float> out) noexcept;

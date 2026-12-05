@@ -9,9 +9,9 @@
 
 #include "src/cache/types.hpp"
 #include "src/core/hip/kvarn_checkpoint.hpp"
-#include "src/core/model_config.hpp"
 #include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
+#include "src/models/qwen/model_config.hpp"
 
 namespace gufo::models::qwen {
 
@@ -105,7 +105,7 @@ struct ContinuationBackingClass {
 // FP16. The recurrent storage policy also has its own layout version.
 class ContinuationLayout {
 public:
-  ContinuationLayout(const core::ModelConfig&, hip::QwenExecutionPolicy,
+  ContinuationLayout(const models::qwen::ModelConfig&, hip::QwenExecutionPolicy,
                      std::uint32_t context);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;

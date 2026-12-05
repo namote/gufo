@@ -34,7 +34,6 @@
 
 namespace {
 
-using gufo::core::ModelConfig;
 using gufo::models::ForwardSSM;
 using gufo::models::QwenLayerWeights;
 using gufo::models::QwenScratchArena;
@@ -44,6 +43,7 @@ using gufo::models::qwen::build_synthetic_qwen_weights;
 using gufo::models::qwen::CpuLayerContext;
 using gufo::models::qwen::make_small_qwen_config;
 using gufo::models::qwen::MakeSsmView;
+using gufo::models::qwen::ModelConfig;
 using gufo::models::qwen::SsmForward;
 using gufo::models::qwen::SsmLayerView;
 

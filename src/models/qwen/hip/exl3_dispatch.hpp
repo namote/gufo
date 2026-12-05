@@ -289,7 +289,7 @@ inline void LaunchExl3AttentionInputs(
 
 /// The largest input width of the model's projections (workspace sizing).
 [[nodiscard]] inline std::size_t MaxExl3InputWidth(
-    const core::ModelConfig& config) noexcept {
+    const models::qwen::ModelConfig& config) noexcept {
   std::size_t width = config.hidden_size;
   width = std::max<std::size_t>(width, config.intermediate_size);
   width = std::max<std::size_t>(width, config.ssm_inner_size);

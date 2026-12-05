@@ -12,7 +12,7 @@
 using gufo::tokenization::kImEnd;
 
 void TestSyntheticGeneration() {
-  gufo::core::ModelConfig config;
+  gufo::models::qwen::ModelConfig config;
   config.architecture = "qwen35";
   config.num_layers = 1;
   config.hidden_size = 4;

@@ -3,21 +3,29 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
+#include <string>
 #include <string_view>
+
+#include "src/core/platform/env.hpp"
 
 namespace gufo::hip::detail {
 
 [[nodiscard]] inline bool DispatchTelemetryEnabled() noexcept {
   static const bool enabled = [] {
-    const char* value = std::getenv("GUFO_DISPATCH_TELEMETRY");
-    if (value == nullptr) {
+    std::optional<std::string> value;
+    try {
+      value = platform::GetEnv("GUFO_DISPATCH_TELEMETRY");
+    } catch (...) {
+      return false;  // Telemetry is optional; never terminate for it.
+    }
+    if (!value) {
       return false;
     }
-    const std::string_view text{value};
+    const std::string_view text{*value};
     return text != "0" && text != "false" && text != "OFF" && text != "off";
   }();
   return enabled;
@@ -102,37 +110,6 @@ inline void EmitGraphDispatch(std::string_view cache_status,
            << ",\"storedExecutionIdentity\":" << stored_execution_identity
            << ",\"storedWorkloadIdentity\":" << stored_workload_identity;
   });
-}
-
-inline void EmitQwenExecutionPolicy(std::uint64_t fingerprint) {
-  EmitDispatchTelemetry("qwen_policy", [&](std::ostringstream& output) {
-    output << ",\"fingerprint\":" << fingerprint;
-  });
-}
-
-inline void EmitQwenRouteResolution(std::string_view mode,
-                                    std::uint32_t layer_index,
-                                    std::string_view layer_kind,
-                                    std::uint64_t route_fingerprint,
-                                    std::uint32_t rejection_mask) {
-  EmitDispatchTelemetry("qwen_route", [&](std::ostringstream& output) {
-    WriteTelemetryField(output, "mode", mode);
-    output << ",\"layerIndex\":" << layer_index;
-    WriteTelemetryField(output, "layerKind", layer_kind);
-    output << ",\"routeFingerprint\":" << route_fingerprint
-           << ",\"rejectionMask\":" << rejection_mask;
-  });
-}
-
-inline void EmitQwenGraphEligibility(std::uint64_t policy_fingerprint,
-                                     std::uint64_t workload_identity,
-                                     std::uint32_t rejection_mask) {
-  EmitDispatchTelemetry(
-      "qwen_graph_eligibility", [&](std::ostringstream& output) {
-        output << ",\"policyFingerprint\":" << policy_fingerprint
-               << ",\"workloadIdentity\":" << workload_identity
-               << ",\"rejectionMask\":" << rejection_mask;
-      });
 }
 
 }  // namespace gufo::hip::detail

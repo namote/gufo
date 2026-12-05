@@ -1,4 +1,4 @@
-#include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/qwen/speculative/speculative_verifier.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>

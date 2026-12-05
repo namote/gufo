@@ -135,7 +135,7 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     return std::nullopt;
   }
 
-  core::ModelConfig config;
+  models::qwen::ModelConfig config;
   config.architecture = "dflash";
   const std::string prefix = "dflash.";
 

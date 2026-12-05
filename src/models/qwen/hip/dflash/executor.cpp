@@ -81,7 +81,7 @@ constexpr std::size_t kDFlashMaxSharedBatch = 8;
 
 void NormalizeAndRotateQK(float* query, float* key, const float* query_weight,
                           const float* key_weight,
-                          const core::ModelConfig& config,
+                          const models::qwen::ModelConfig& config,
                           std::uint32_t query_heads, std::size_t rows,
                           std::uint32_t position, hipStream_t stream) {
   // The target's fused kernel has the same reduction and RoPE arithmetic.

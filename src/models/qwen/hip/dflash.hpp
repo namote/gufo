@@ -13,11 +13,11 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/reference.hpp"
-#include "src/core/speculative/draft_backend.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/speculative/draft_backend.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -108,7 +108,7 @@ public:
       const noexcept {
     return weights_;
   }
-  [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
+  [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
   [[nodiscard]] const speculative::QwenDFlashConfig& GetDFlashConfig()

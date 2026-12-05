@@ -20,6 +20,7 @@
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/hc_mode_option.hpp"
 #include "src/cli/model_artifact.hpp"
+#include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
@@ -34,10 +35,10 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
-#include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
+#include "src/models/qwen/speculative/speculative_verifier.hpp"
 #endif
 
 namespace gufo::cli {
@@ -959,7 +960,7 @@ int RunQwen38FlashNextBenchmark(
           .kvarn = kv_bits != 0,
           .kvarn_bits = kv_bits ? kv_bits : 4,
           .recurrent_state =
-              options.recurrent_state == hip::QwenRecurrentStateStorage::kFp16
+              options.recurrent_state == RecurrentStateType::kFp16
                   ? qfn::rocm::GdnStateFormat::kFp16
                   : qfn::rocm::GdnStateFormat::kFp32,
           .hc_mode = options.hc_mode.value_or(qfn::kDefaultHcMode),
@@ -1332,7 +1333,7 @@ int RunBench(std::span<const char* const> args) {
   const std::shared_ptr<const gufo::core::GgufReader> reader(
       std::move(reader_owner));
   std::optional<KvCacheType> kv_cache_type;
-  auto recurrent_state = hip::QwenRecurrentStateStorage::kFp32;
+  auto recurrent_state = RecurrentStateType::kFp32;
   const auto architecture =
       reader->GetMetadataString("general.architecture").value_or("");
   if (!ResolveKvCacheType(architecture, opt.kv_cache_type, &kv_cache_type,
@@ -1418,8 +1419,8 @@ int RunBench(std::span<const char* const> args) {
   // The attention KV storage in effect: the model default or the option.
   if (kv_cache_type)
     std::cout << "KV cache: " << KvCacheTypeName(*kv_cache_type) << '\n';
-  std::cout << "Recurrent state: "
-            << hip::QwenRecurrentStateStorageName(recurrent_state) << '\n';
+  std::cout << "Recurrent state: " << RecurrentStateTypeName(recurrent_state)
+            << '\n';
 
   const auto& config = gpu_exec->GetConfig();
   std::shared_ptr<const hip::QwenMtpGpuModel> mtp_gpu_model;

@@ -552,7 +552,7 @@ void TestRecurrentForkPingPong() {
 }
 
 void TestBf16RecurrentMemoryAndSnapshot() {
-  gufo::core::ModelConfig production;
+  gufo::models::qwen::ModelConfig production;
   production.model_name = "qwen3.8-27b";
   production.num_layers = 64;
   production.hidden_size = 5120;
