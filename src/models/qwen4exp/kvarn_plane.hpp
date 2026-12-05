@@ -12,7 +12,8 @@ namespace gufo::models::qwen4exp {
   return bits == 4 || bits == 6 || bits == 8;
 }
 
-[[nodiscard]] constexpr std::string_view FlashNextKvName(bool kvarn, int bits) {
+/// The `--kv-cache-type` spelling of a session's trunk KV storage.
+[[nodiscard]] constexpr std::string_view KvCacheTypeName(bool kvarn, int bits) {
   if (!kvarn)
     return "fp16";
   switch (bits) {
@@ -27,7 +28,7 @@ namespace gufo::models::qwen4exp {
   }
 }
 
-/// Flash-Next's KVarN FP16 plane: the shared layout's sink (group 0) and a
+/// The KVarN FP16 plane: the shared layout's sink (group 0) and a
 /// tail ring longer than its kKvarnTailRingTokens. A prompt row reads the
 /// records of the groups that ended before its 2048-token cell and FP16 rows
 /// from the cell start on (KvarnSource), so its values do not depend on where

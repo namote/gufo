@@ -43,6 +43,28 @@ inline constexpr HcMode kDefaultHcMode = HcMode::kFp16;
   return std::nullopt;
 }
 
+/// Why `mode` cannot load an artifact (empty: it can). Both Q8 modes act
+/// only on a native EXL3 pack: q8 converts its F16 HC weights at load (no
+/// GGUF reader takes a Q8_0 copy) and q8-calibrated reads the sidecar beside
+/// it. On a GGUF either would load fp16 numerics under another mode's name,
+/// which keys cache identity, so they are refused rather than recorded.
+[[nodiscard]] constexpr std::string_view HcModeUnavailable(HcMode mode,
+                                                           bool exl3) noexcept {
+  if (exl3)
+    return {};
+  switch (mode) {
+    case HcMode::kQ8:
+      return "--hc-mode q8 requires a native EXL3 pack (it converts the "
+             "pack's F16 HC weights)";
+    case HcMode::kQ8Calibrated:
+      return "--hc-mode q8-calibrated requires a native EXL3 pack with its "
+             "calibrated hc_q8/ sidecar";
+    case HcMode::kFp16:
+      break;
+  }
+  return {};
+}
+
 /// Device placement of one mixer's down/up weights under a mode.
 struct HcMixerPlan {
   bool valid{true};          ///< False: the sidecar presence contradicts mode.

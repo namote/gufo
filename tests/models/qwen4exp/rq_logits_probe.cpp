@@ -372,10 +372,10 @@ int main(int argc, char** argv) {
     Require(bool(reader), error);
     const bool exl3 =
         reader->FindMetadata(gufo::quant::exl3::kCheckpointKey) != nullptr;
-    // As the engine loads it (serve's --hc-mode): q8-calibrated needs a
-    // native EXL3 pack with its sidecar.
-    Require(exl3 || hc_mode != q::HcMode::kQ8Calibrated,
-            "--hc-mode q8-calibrated requires a native EXL3 pack");
+    // As the engine loads it (serve's --hc-mode): both Q8 modes need a
+    // native EXL3 pack.
+    const auto unavailable = q::HcModeUnavailable(hc_mode, exl3);
+    Require(unavailable.empty(), std::string(unavailable));
     auto weights = exl3 ? q::LoadExl3Model(model_path, *reader, hc_mode, &error)
                         : q::ModelWeights::Bind(*reader, &error);
     Require(bool(weights), error);
@@ -479,7 +479,7 @@ int main(int argc, char** argv) {
                           std::to_string(HIP_VERSION_MINOR) + "." +
                           std::to_string(HIP_VERSION_PATCH);
     meta["path"] = path_name;
-    meta["kv_cache"] = std::string(q::FlashNextKvName(kvarn, kvarn_bits));
+    meta["kv_cache"] = std::string(q::KvCacheTypeName(kvarn, kvarn_bits));
     meta["vocab_size"] = std::size_t{c.vocab_size};
     meta["top_k"] = top_k;
     meta["prefix"] = path_name == "prefill" ? 0 : prefix;

@@ -119,7 +119,11 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
       out.bits = Decimal(*meta, "K");
       out.dim = Decimal(*meta, "row_dim");
       out.rows = Decimal(*meta, "rows");
-      if (out.bits < 1 || out.bits > 8 || out.dim != 160 || out.rows == 0)
+      // The codec packs dim * K bits into whole 16-bit words, which any
+      // dim in 16-column steps does; Validate matches dim to the profile's
+      // PLE head dimension.
+      if (out.bits < 1 || out.bits > 8 || out.dim == 0 || out.dim % 16 != 0 ||
+          out.rows == 0)
         Fail("unsupported ring geometry");
       row_bytes = 2 * (1 + out.dim * out.bits / 16);
     } else if (this_codec != codec) {

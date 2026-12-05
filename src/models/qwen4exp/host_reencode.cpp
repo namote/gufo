@@ -7,38 +7,14 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/qwen4exp/draft_head_q4k.hpp"
 
 namespace gufo::models::qwen4exp {
 
 std::uint16_t FloatToFp16Bits(float value) noexcept {
-  std::uint32_t bits = 0;
-  std::memcpy(&bits, &value, sizeof(bits));
-  const std::uint32_t sign = (bits >> 16) & 0x8000U;
-  const std::uint32_t magnitude = bits & 0x7FFFFFFFU;
-  if (magnitude >= 0x7F800000U)  // inf, NaN
-    return static_cast<std::uint16_t>(sign | 0x7C00U |
-                                      (magnitude > 0x7F800000U ? 0x200U : 0U));
-  if (magnitude >= 0x477FF000U)  // rounds to or above 65520: infinity
-    return static_cast<std::uint16_t>(sign | 0x7C00U);
-  if (magnitude < 0x33000001U)  // at most half the smallest subnormal
-    return static_cast<std::uint16_t>(sign);
-  std::uint32_t exponent = magnitude >> 23;
-  std::uint32_t mantissa = (magnitude & 0x7FFFFFU) | 0x800000U;
-  std::uint32_t half;
-  if (exponent < 113) {                          // subnormal half
-    const std::uint32_t shift = 126 - exponent;  // 14..24
-    half = mantissa >> shift;
-    const std::uint32_t rest = mantissa & ((1U << shift) - 1);
-    const std::uint32_t mid = 1U << (shift - 1);
-    if (rest > mid || (rest == mid && (half & 1U)))
-      ++half;
-  } else {
-    half = ((exponent - 112) << 10) | ((mantissa >> 13) & 0x3FFU);
-    const std::uint32_t rest = mantissa & 0x1FFFU;
-    if (rest > 0x1000U || (rest == 0x1000U && (half & 1U)))
-      ++half;  // may carry into the exponent, which is the right rounding
-  }
-  return static_cast<std::uint16_t>(sign | half);
+  // The same IEEE round-to-nearest-even conversion as the draft head's
+  // (host and device); one definition.
+  return q4k::HalfBits(value);
 }
 
 namespace {

@@ -77,10 +77,6 @@ struct Uploader {
   /// EXL3 pack: under HcMode::kQ8 its F16 HC up weights are replaced by
   /// Q8_0 copies.
   bool exl3_model{false};
-  /// Keep the router's F32 weights (Flash-Next narrows them to F16): a
-  /// 256-expert router is sensitive to F16 rounding, which flips near-tied
-  /// top-k choices against the F32 reference.
-  bool f32_router{false};
   /// Dense BF16 projections (Qwen4) upload as F16: the wide route then
   /// rounds activations to F16 (11 mantissa bits) instead of BF16 (8).
   bool bf16_as_f16{false};
@@ -120,6 +116,27 @@ struct Uploader {
       return hipSuccess;
     }
     return weights->Allocate(pointer, size);
+  }
+
+  /// Reads `length` bytes at `offset` of `t`'s shard file into `dst`,
+  /// retrying EINTR as the stager's ReadFully does. False after a Fail.
+  bool ReadShard(platform::PlatformFile file, const TensorRef& t,
+                 std::uint64_t offset, std::uint8_t* dst, std::size_t length) {
+    std::size_t done = 0;
+    while (done < length) {
+      std::error_code ec;
+      const std::size_t got =
+          platform::ReadAt(file, offset + done, dst + done, length - done, ec);
+      if (got == 0 && ec == std::errc::interrupted)
+        continue;
+      if (got == 0) {
+        Fail("read failed for " + std::string(t.name) +
+             (ec ? ": " + ec.message() : std::string(": end of file")));
+        return false;
+      }
+      done += got;
+    }
+    return true;
   }
 
   DeviceTensor CopyExl3(const TensorRef& t) {
@@ -324,21 +341,8 @@ struct Uploader {
       const std::uint8_t* src =
           static_cast<const std::uint8_t*>(t.data) + first * src_row_bytes;
       if (from_file) {
-        std::size_t done = 0;
-        while (done < length) {
-          std::error_code ec;
-          const std::size_t got = platform::ReadAt(
-              file, offset + done, reencode_source.data() + done, length - done,
-              ec);
-          if (got == 0 && ec == std::errc::interrupted)
-            continue;  // EINTR: retry, as the stager's ReadFully does
-          if (got == 0) {
-            Fail("read failed for " + std::string(t.name) +
-                 (ec ? ": " + ec.message() : std::string(": end of file")));
-            return d;
-          }
-          done += got;
-        }
+        if (!ReadShard(file, t, offset, reencode_source.data(), length))
+          return d;
         src = reencode_source.data();
       }
       EncodeRowsQ8_0Parallel(t.type, src, src_row_bytes, count, t.cols,
@@ -389,21 +393,8 @@ struct Uploader {
     std::vector<std::uint8_t> source;
     if (file != platform::kInvalidFile) {
       source.resize(length);
-      std::size_t done = 0;
-      while (done < length) {
-        std::error_code ec;
-        const std::size_t got =
-            platform::ReadAt(file, t.file_offset + done, source.data() + done,
-                             length - done, ec);
-        if (got == 0 && ec == std::errc::interrupted)
-          continue;  // EINTR: retry, as the stager's ReadFully does
-        if (got == 0) {
-          Fail("read failed for " + std::string(t.name) +
-               (ec ? ": " + ec.message() : std::string(": end of file")));
-          return {};
-        }
-        done += got;
-      }
+      if (!ReadShard(file, t, t.file_offset, source.data(), length))
+        return {};
       src = source.data();
     }
     std::vector<float> values(std::size_t{t.rows} * t.cols);
@@ -548,15 +539,10 @@ struct Uploader {
     /// Q8_0 and F16 as stored (a Q8_0 stack merges projections of one input
     /// into a single decode GEMV).
     kNative,
-    /// F32 kept (the router under PrecisionPolicy::router_f32: near-tied
-    /// top-k choices flip at F16); otherwise kNative.
-    kKeepF32,
-    /// F16 whatever the stored format: a Q8_0 stack is decoded to F32 on the
-    /// host first, then narrowed like an F32 one. The DeltaNet alpha/beta
-    /// rows: the fused GGUF decode launch projects them only from F32, F16 or
-    /// BF16 rows, and the wide prefill shares the F16 input of the stacked
-    /// SSM in-projection only with an F16 alpha/beta (upstream gufo
-    /// `device_model.cpp@816c2f8a` stacks them the same way, `expand_q8`).
+    /// F16 whatever the stored format, as route::UploadRole::kSsmGate
+    /// decides: F32 and F16 as kNative; any other format is decoded to F32
+    /// on the host first, then narrowed like an F32 one (the DeltaNet
+    /// alpha/beta rows).
     kHalf
   };
 
@@ -572,19 +558,22 @@ struct Uploader {
     std::size_t rows = 0;
     std::size_t size = 0;
     const core::GgmlType type = (*parts.begin())->type;
-    const bool decode_q8 =
-        storage == StackStorage::kHalf && type == core::GgmlType::kQ8_0;
+    const bool decode_host =
+        storage == StackStorage::kHalf &&
+        route::UploadEncodingFor(route::UploadRole::kSsmGate, type) ==
+            route::UploadEncoding::kF32;
     for (const TensorRef* t : parts) {
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
-          (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           type != core::GgmlType::kF16) ||
-          (decode_q8 && !HostDecodable(*t))) {
-        Fail("stacked upload needs F32, F16 or Q8_0 tensors of one shape");
+          (!decode_host && type != core::GgmlType::kF32 &&
+           type != core::GgmlType::kQ8_0 && type != core::GgmlType::kF16) ||
+          (decode_host && !HostDecodable(*t))) {
+        Fail("stacked upload of " + std::string(t->name) +
+             " needs tensors of one shape and a stackable format");
         return d;
       }
       rows += t->rows;
-      size += decode_q8 ? std::size_t{t->rows} * t->cols * sizeof(float)
-                        : t->SizeBytes();
+      size += decode_host ? std::size_t{t->rows} * t->cols * sizeof(float)
+                          : t->SizeBytes();
     }
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
@@ -596,7 +585,7 @@ struct Uploader {
       bytes += size + kTailMargin;
       std::size_t offset = 0;
       for (const TensorRef* t : parts) {
-        if (decode_q8) {
+        if (decode_host) {
           const std::vector<float> values = DecodeF32(*t);
           if (!ok)
             return d;
@@ -625,9 +614,8 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    if ((type == core::GgmlType::kQ8_0 && !decode_q8) ||
-        type == core::GgmlType::kF16 ||
-        (type == core::GgmlType::kF32 && storage == StackStorage::kKeepF32)) {
+    if ((type == core::GgmlType::kQ8_0 && !decode_host) ||
+        type == core::GgmlType::kF16) {
       if (Measuring()) {
         return d;
       }
@@ -797,9 +785,7 @@ struct Uploader {
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
     d.ple_conv1d = Copy(l.ple_conv1d);
-    d.router =
-        Stack({&l.router, &l.shexp_gate_inp},
-              f32_router ? StackStorage::kKeepF32 : StackStorage::kNative);
+    d.router = Stack({&l.router, &l.shexp_gate_inp});
     d.ffn_gate_exps =
         Projection(l.ffn_gate_exps, route::UploadRole::kRoutedExperts);
     d.ffn_up_exps =
@@ -1101,7 +1087,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     measure.mtp_checkpoint_base = mtp_checkpoint_base;
     measure.exl3_model = w.exl3_storage != nullptr;
     measure.hc_mode = w.hc_mode;
-    measure.f32_router = precision.router_f32;
     measure.regions = shards;
     measure.draft_head = mtp != nullptr;
     measure.bf16_as_f16 = precision.bf16_matrices_as_f16;
@@ -1120,7 +1105,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   up.mtp_checkpoint_base = mtp_checkpoint_base;
   up.exl3_model = w.exl3_storage != nullptr;
   up.hc_mode = w.hc_mode;
-  up.f32_router = precision.router_f32;
   up.regions = shards;
   up.draft_head = mtp != nullptr;
   up.bf16_as_f16 = precision.bf16_matrices_as_f16;
@@ -1132,11 +1116,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
-  // The row stride of the head as uploaded (re-encoded to Q8_0, or BF16
-  // converted to F16 in place); an EXL3 head keeps the file's size.
+  // The head's bytes as uploaded (re-encoded to Q8_0, or BF16 converted to
+  // F16 in place). An EXL3 head is not row-addressable: 0, and every reader
+  // of output_row_bytes() checks output().exl3 first.
   m->output_bytes_ =
       uploaded.output.exl3 != nullptr
-          ? w.output.SizeBytes()
+          ? 0
           : std::size_t{uploaded.output.rows} *
                 UploadedRowBytes(uploaded.output.type, uploaded.output.cols);
   m->hc_head_ = uploaded.hc_head;

@@ -248,6 +248,7 @@ void CalibratedHc() {
   c.hidden_size = 8;
   c.hc_count = 4;
   c.hc_low_rank = 32;
+  c.nextn_layers = 1;
   std::vector<std::string> names{
       "model.language_model.layers.0.attn_hyper_connection",
       "model.language_model.layers.0.mlp_hyper_connection",
@@ -298,6 +299,34 @@ void CalibratedHc() {
   Require(storage.hc_q8 && storage.hc_q8->tensors().size() == 12,
           "complete sidecar not retained");
   storage.hc_q8.reset();
+  // The sidecar holds the MTP block's mixers only for a pack with one.
+  c.nextn_layers = 0;
+  Reject([&] { q::PrepareExl3HcQ8(storage, c, directory.path); },
+         "incomplete tensor manifest");
+  {
+    Fixture trunk_only;
+    auto trunk_entries = json::Value::object();
+    for (std::size_t i = 0; i < 3; ++i)
+      for (const auto* projection : {"down", "up"}) {
+        const auto name =
+            names[i] + ".input_mix_weight_" + projection + ".weight";
+        trunk_only.Tensor(name, "U8", {32, 1, 34}, 32 * 34);
+        trunk_entries[name] = entries[name];
+      }
+    trunk_only.Write(sidecar / "model.safetensors");
+    auto trunk_manifest = manifest;
+    trunk_manifest["tensors"] = trunk_entries;
+    std::ofstream(directory.path / "hc_q8.json") << trunk_manifest.dump();
+    q::PrepareExl3HcQ8(storage, c, directory.path);
+    Require(storage.hc_q8 && storage.hc_q8->tensors().size() == 6,
+            "a pack without MTP did not load its trunk-only sidecar");
+    storage.hc_q8.reset();
+    c.nextn_layers = 1;
+    Reject([&] { q::PrepareExl3HcQ8(storage, c, directory.path); },
+           "incomplete tensor manifest");
+  }
+  packed.Write(sidecar / "model.safetensors");
+  refresh();
   // --hc-mode: only q8-calibrated reads the sidecar; fp16 and q8 ignore a
   // valid one.
   for (const auto mode : {q::HcMode::kFp16, q::HcMode::kQ8}) {
@@ -344,7 +373,7 @@ void CalibratedHc() {
         q::ApplyExl3HcMode(storage, c, directory.path,
                            q::HcMode::kQ8Calibrated);
       },
-      "--hc-mode q8-calibrated: Flash-Next HC Q8: manifest schema/model "
+      "--hc-mode q8-calibrated: qwen4exp HC Q8: manifest schema/model "
       "identity");
   // The message carries one prefix.
   try {

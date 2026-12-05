@@ -7,7 +7,7 @@
 #include "src/core/gguf_reader.hpp"
 namespace gufo::models::qwen4exp {
 // File inputs keep their existing reader, except EXL3 metadata sidecars,
-// which are rejected. Directory inputs must be a native Flash-Next EXL3 pack;
+// which are rejected. Directory inputs must be a native qwen4exp EXL3 pack;
 // failures never select a different weight source. Source identity:
 // qwen::ValidateNativeSources and qwen::NativeArtifactIdentity.
 std::unique_ptr<core::GgufReader> OpenArtifactMetadata(

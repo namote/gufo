@@ -252,7 +252,7 @@ public:
   [[nodiscard]] bool Kvarn() const noexcept { return options_.kvarn; }
   [[nodiscard]] int KvarnBits() const noexcept { return options_.kvarn_bits; }
   [[nodiscard]] std::string_view KvCacheName() const noexcept {
-    return FlashNextKvName(Kvarn(), KvarnBits());
+    return KvCacheTypeName(Kvarn(), KvarnBits());
   }
   /// Recurrent state storage (ModelOptions::recurrent_state).
   [[nodiscard]] rocm::GdnStateFormat RecurrentState() const noexcept {

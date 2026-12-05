@@ -73,21 +73,20 @@ struct Reader {
   }
 };
 
-/// The profile whose dimensions (ProfileTraits::dims) equal `c`'s. The PLE
-/// head dimension only counts when the artifact carries a PLE layer.
+/// The profile whose dimensions (ProfileTraits::dims) equal `c`'s.
 std::optional<Profile> MatchProfile(const Config& c) {
-  for (const Profile profile : kProfiles) {
-    const ProfileDims d = Traits(profile).dims;
-    if (c.num_layers == d.layers && c.hidden_size == d.hidden &&
-        c.hc_low_rank == d.hc_low_rank && c.num_heads == d.heads &&
-        c.ssm_num_v_heads == d.ssm_v_heads && c.num_experts == d.experts &&
-        c.num_experts_used == d.experts_used && c.expert_ff == d.expert_ff &&
-        c.shared_expert_ff == d.shared_expert_ff &&
-        (c.ple_layer < 0 || c.ple_head_dim == d.ple_head_dim)) {
-      return profile;
-    }
-  }
-  return std::nullopt;
+  return qwen4exp::MatchProfile(
+      ProfileDims{.layers = c.num_layers,
+                  .hidden = c.hidden_size,
+                  .hc_low_rank = c.hc_low_rank,
+                  .heads = c.num_heads,
+                  .ssm_v_heads = c.ssm_num_v_heads,
+                  .experts = c.num_experts,
+                  .experts_used = c.num_experts_used,
+                  .expert_ff = c.expert_ff,
+                  .shared_expert_ff = c.shared_expert_ff,
+                  .ple_head_dim = c.ple_head_dim},
+      c.ple_layer >= 0);
 }
 
 }  // namespace
