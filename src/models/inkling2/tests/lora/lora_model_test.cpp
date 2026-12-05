@@ -1,7 +1,7 @@
 // Per-session LoRA on a real Inkling 2 Mini GGUF (GPU), with synthetic random
 // adapters written as llama.cpp LoRA GGUFs:
 //   - one adapter per hooked target kind (head; attention q, k, v, gate and
-//     output on window, global and core layers; the routed experts' fused
+//     output on the coda's window and global layers; the routed experts' fused
 //     gate|up and down): the logit change of an adapted session (prompt pass,
 //     two decode steps and a two-row verification) against the change a
 //     merged-weight engine gives (W + s B A written into a copy of the model
@@ -409,16 +409,21 @@ int Run(const Options& opt) {
     std::string name;
     std::string tensor;
   };
-  // Window (0, 2), global (5), core (7, 8, 11: three visits) and end (20)
-  // layers.
+  // The coda (layers 18-23, visited once, after the loop): window layers
+  // 21 and 22 (the F32 window-input route of an adapted k/v) and the global
+  // layer 23. Earlier targets feed the 24 routed visits that follow them,
+  // whose top-8 near-ties turn the merged copy's rounding of W + BA into
+  // whole-expert flips (a 1 % nudge of an adapter on layer 0 or 2 already
+  // turns its change by cos -0.9); the hooks are the same code on every
+  // layer of a kind.
   const std::vector<Kind> all = {
       {"head", "output.weight"},
-      {"attn_q", "blk.5.attn_q.weight"},
-      {"attn_k", "blk.0.attn_k.weight"},
-      {"attn_v", "blk.7.attn_v.weight"},
-      {"attn_gate", "blk.11.attn_gate.weight"},
-      {"attn_o", "blk.2.attn_output.weight"},
-      {"exp_gate_up", "blk.8.ffn_gate_up_exps.weight"},
+      {"attn_q", "blk.23.attn_q.weight"},
+      {"attn_k", "blk.22.attn_k.weight"},
+      {"attn_v", "blk.23.attn_v.weight"},
+      {"attn_gate", "blk.22.attn_gate.weight"},
+      {"attn_o", "blk.21.attn_output.weight"},
+      {"exp_gate_up", "blk.21.ffn_gate_up_exps.weight"},
       {"exp_down", "blk.20.ffn_down_exps.weight"},
   };
   std::vector<Kind> kinds;
