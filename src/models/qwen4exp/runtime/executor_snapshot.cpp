@@ -365,7 +365,7 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     source.snapshot_lineage_ = std::make_shared<SnapshotLineage>();
   view.snapshots_ = source.snapshots_;
   view.snapshot_lineage_ = source.snapshot_lineage_;
-  const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const auto conv = c.ConvHistoryElements();
   // Recurrent states first: their FP16 rows keep every float region after
   // them 4-byte aligned.
   const auto recurrent = GdnStateBytes();

@@ -174,11 +174,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     auto& session = *items[i].session;
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
     const float* const residual_settings = ResidualAbliteration(session);
-    const float* next_norm =
-        il + 1 < c.num_layers && residual_settings == nullptr
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
-            : nullptr;
+    const float* next_norm = NextMixerNorm(il, residual_settings != nullptr);
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     Combine(s_.res, next_norm, n, next_inject, false,
@@ -196,17 +192,8 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     const DeviceLayer& l = layers[il];
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, false, error_msg, true))
       return false;
-    const bool half_only = WidePrefill(n) && l.linear &&
-                           DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
-    const std::array<const DeviceTensor*, 3> mixer_rotate =
-        l.linear ? std::array<const DeviceTensor*, 3>{&l.ssm_qkv, &l.ssm_gate}
-                 : std::array<const DeviceTensor*, 3>{&l.attn_q, &l.attn_k,
-                                                      &l.attn_v};
-    const std::size_t mixer_count = l.linear ? (l.ssm_in.empty() ? 2 : 0) : 3;
     if (!HcMix(l.hc_attn, s_.res, normed[i], s_.mixed, s_.inject, n, error_msg,
-               half_only, false, std::span(mixer_rotate.data(), mixer_count)))
+               HalfOnlyMixer(l, n), false, MixerRotateOf(l).span()))
       return false;
     if (l.linear) {
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,

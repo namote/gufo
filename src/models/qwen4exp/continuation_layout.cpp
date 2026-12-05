@@ -45,9 +45,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
     if (c.IsLinearLayer(layer)) {
       add(ContinuationPart::kConvolution, 0,
-          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() *
-              sizeof(float),
-          layer);
+          c.ConvHistoryElements() * sizeof(float), layer);
       add(ContinuationPart::kRecurrent, 0,
           std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim *
               rocm::GdnStateElementBytes(recurrent_state),

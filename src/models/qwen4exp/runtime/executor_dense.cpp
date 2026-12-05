@@ -199,6 +199,28 @@ void Executor::PrepareHalfInput(const float* x, std::uint32_t rows,
   staging_.half_bf16 = false;
 }
 
+bool Executor::HalfOnlyMixer(const DeviceLayer& l,
+                             std::uint32_t n_tokens) const {
+  return WidePrefill(n_tokens) && l.linear &&
+         DenseF16Route(l.ssm_in, n_tokens) &&
+         l.ssm_alpha_beta.type == GgmlType::kF16 &&
+         l.ssm_alpha_beta.cols == l.ssm_in.cols;
+}
+
+Executor::MixerRotate Executor::MixerRotateOf(const DeviceLayer& l) {
+  if (l.linear)
+    return {{&l.ssm_qkv, &l.ssm_gate}, l.ssm_in.empty() ? 2U : 0U};
+  return {{&l.attn_q, &l.attn_k, &l.attn_v}, 3};
+}
+
+const float* Executor::NextMixerNorm(std::uint32_t il,
+                                     bool residual_projected) const {
+  const Config& c = config();
+  if (il + 1 >= c.num_layers || residual_projected || c.IsPleLayer(il + 1))
+    return nullptr;
+  return model_->layers()[il + 1].hc_attn.norm.f32();
+}
+
 bool Executor::DenseF16Route(const DeviceTensor& w,
                              std::uint32_t n_tokens) const {
   return w.type == GgmlType::kQ8_0 && MatrixRows(n_tokens) &&

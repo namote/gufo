@@ -594,22 +594,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = WidePrefill(n) && n <= scratch_rows_ && l.linear &&
-                           DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool half_only = n <= scratch_rows_ && HalfOnlyMixer(l, n);
     // The mixer's EXL3 decode projections of `mixed`.
-    const std::array<const DeviceTensor*, 3> mixer_rotate =
-        l.linear ? std::array<const DeviceTensor*, 3>{&l.ssm_qkv, &l.ssm_gate}
-                 : std::array<const DeviceTensor*, 3>{&l.attn_q, &l.attn_k,
-                                                      &l.attn_v};
-    const std::size_t mixer_count = l.linear ? (l.ssm_in.empty() ? 2 : 0) : 3;
+    const auto mixer_rotate = MixerRotateOf(l);
     // The fused decode mixer warms the first projection that reads `mixed`.
     mix_next_ = l.linear ? (l.ssm_in.empty() ? &l.ssm_qkv : &l.ssm_in)
                          : (l.attn_qkv.empty() ? &l.attn_q : &l.attn_qkv);
     const bool mixed_ok =
         HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-              half_only, false, std::span(mixer_rotate.data(), mixer_count));
+              half_only, false, mixer_rotate.span());
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
@@ -645,11 +638,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // the next mixer, as before a PLE layer: the next mixer normalizes the
     // projected residual itself.
     const float* const residual_settings = ResidualAbliteration(session);
-    const float* next_norm =
-        il + 1 < c.num_layers && residual_settings == nullptr
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
-            : nullptr;
+    const float* next_norm = NextMixerNorm(il, residual_settings != nullptr);
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     // The next layer's attention mixer, when it follows this layer's last
@@ -905,19 +894,12 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   if (chained) {
     if (keep < n) {
       GdnRestoreLayers histories;
-      bool fits = true;
-      for (auto& l : session.linear_) {
-        if (l.state == nullptr)
-          continue;
-        if (histories.count == GdnRestoreLayers::kMax) {
-          fits = false;
-          break;
-        }
-        histories.conv[histories.count] = l.conv_state;
-        histories.conv_src[histories.count++] = l.conv_snapshots.rows[keep - 1];
-      }
-      const std::size_t conv_elems =
-          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+      const bool fits = GatherGdnLayers(
+          session.linear_, histories, [&](int i, std::size_t, auto& l) {
+            histories.conv[i] = l.conv_state;
+            histories.conv_src[i] = l.conv_snapshots.rows[keep - 1];
+          });
+      const std::size_t conv_elems = c.ConvHistoryElements();
       conv_restored =
           fits && conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
           CopyGdnHistories(histories, static_cast<std::uint32_t>(conv_elems),
@@ -945,8 +927,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
            Check(hipStreamSynchronize(stream_), "rollback commit", error_msg);
   }
   if (keep < n) {
-    const std::size_t conv_elems =
-        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+    const std::size_t conv_elems = c.ConvHistoryElements();
     const std::size_t slot = keep - 1;
     // A wide batch's convolution and PLE histories were cut back with its
     // recurrent states (RollbackWide); the batched commit may have copied

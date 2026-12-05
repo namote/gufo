@@ -1387,23 +1387,17 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       // failed or cancelled pass (UndoWidePass): one launch (a state copy
       // and its history copy per layer), plus the PLE history.
       const auto& session = *items[0].session;
-      const std::size_t conv_elems =
-          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+      const std::size_t conv_elems = c.ConvHistoryElements();
       GdnRestoreLayers bases;
-      bool fits = conv_elems <= std::numeric_limits<std::uint32_t>::max();
-      for (std::size_t il = 0; fits && il < session.linear_.size(); ++il) {
-        const auto& l = session.linear_[il];
-        if (l.state == nullptr)
-          continue;
-        if (bases.count == GdnRestoreLayers::kMax) {
-          fits = false;
-          break;
-        }
-        bases.state[bases.count] = wide_base_[il];
-        bases.src[bases.count] = l.state;
-        bases.conv[bases.count] = wide_conv_base_[il];
-        bases.conv_src[bases.count++] = l.conv_state;
-      }
+      const bool fits =
+          conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
+          GatherGdnLayers(session.linear_, bases,
+                          [&](int i, std::size_t il, const auto& l) {
+                            bases.state[i] = wide_base_[il];
+                            bases.src[i] = l.state;
+                            bases.conv[i] = wide_conv_base_[il];
+                            bases.conv_src[i] = l.conv_state;
+                          });
       if (!fits ||
           !RestoreGdnLayers(bases, options_.recurrent_state, 0, 1,
                             c.ssm_num_k_heads, c.ssm_num_v_heads,
@@ -1560,8 +1554,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         }
         if (l.linear && wide) {
           const auto [segs, count] = segments_of(i);
-          const std::size_t conv_bytes = std::size_t{c.ssm_conv_kernel - 1} *
-                                         c.SsmConvChannels() * sizeof(float);
+          const std::size_t conv_bytes =
+              c.ConvHistoryElements() * sizeof(float);
           const auto& live = session.linear_[il];
           // Segment 0 reads the live state and stores its end to
           // wide_state_; middle segments run on wide_state_ in place; the

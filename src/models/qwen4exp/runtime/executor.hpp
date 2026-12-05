@@ -55,6 +55,23 @@ struct PrefillCheckpoint;
 struct SnapshotBlock;
 struct SnapshotChunk;
 
+/// Fills `batch` with one entry per linear layer in `linear` that holds a
+/// state, in layer order: `entry(slot, il, layer)` sets that entry's
+/// fields. False when the layers exceed GdnRestoreLayers::kMax (the caller
+/// then takes its per-layer route).
+template<class Layers, class Entry>
+bool GatherGdnLayers(Layers& linear, GdnRestoreLayers& batch, Entry entry) {
+  for (std::size_t il = 0; il < linear.size(); ++il) {
+    auto& l = linear[il];
+    if (l.state == nullptr)
+      continue;
+    if (batch.count == GdnRestoreLayers::kMax)
+      return false;
+    entry(batch.count++, il, l);
+  }
+  return true;
+}
+
 /// Sessions one batched pass packs (ForwardBatch, MtpForwardBatch, a
 /// decode cohort; ModelOptions::decode_concurrency's limit).
 inline constexpr std::uint32_t kBatchSessions = 8;
@@ -1222,6 +1239,24 @@ private:
                         std::uint32_t cols) const;
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
+  /// Whether both stacked SSM projections of a linear layer read only the
+  /// wide mixer's F16 input, so the mixer writes no F32/Q8 copies of mixed.
+  bool HalfOnlyMixer(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  /// A layer's projections of `mixed` the HC mixer's EXL3 decode epilogue
+  /// rotates: Q, K and V, or the split q|k|v and gate (none when the SSM
+  /// input is stacked).
+  struct MixerRotate {
+    std::array<const DeviceTensor*, 3> tensors{};
+    std::size_t count{0};
+    [[nodiscard]] std::span<const DeviceTensor* const> span() const {
+      return {tensors.data(), count};
+    }
+  };
+  static MixerRotate MixerRotateOf(const DeviceLayer& l);
+  /// The next mixer's norm the FFN combine of layer `il` forms: none after
+  /// the last layer, before a PLE layer, or when the session projects its
+  /// post-layer residual (`residual_projected`).
+  const float* NextMixerNorm(std::uint32_t il, bool residual_projected) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).

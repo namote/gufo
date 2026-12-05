@@ -114,6 +114,14 @@ struct Config {
     return (ple_conv_kernel - 1) * ple_ngram_size;
   }
 
+  /// Linear (GatedDeltaNet) layers: all but every full_attention_interval-th.
+  [[nodiscard]] std::uint32_t LinearLayerCount() const noexcept {
+    return num_layers - num_layers / full_attention_interval;
+  }
+  /// Elements of one linear layer's convolution history.
+  [[nodiscard]] std::size_t ConvHistoryElements() const noexcept {
+    return std::size_t{ssm_conv_kernel - 1} * SsmConvChannels();
+  }
   [[nodiscard]] bool IsLinearLayer(std::uint32_t layer) const noexcept {
     return layer < num_layers && ((layer + 1) % full_attention_interval) != 0;
   }

@@ -899,8 +899,7 @@ void Session::Reset(bool reuse_mtp) {
   };
   for (auto& l : linear_) {
     if (l.state != nullptr) {
-      zero(l.conv_state, static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
-                             c.SsmConvChannels() * sizeof(float));
+      zero(l.conv_state, c.ConvHistoryElements() * sizeof(float));
       zero(l.state, static_cast<std::size_t>(c.ssm_num_v_heads) *
                         c.ssm_head_dim * c.ssm_head_dim *
                         GdnStateElementBytes(state_format_));
@@ -1766,8 +1765,7 @@ std::unique_ptr<Session> Executor::CreateSession(
     s->kvarn_records_pitch_ = kv.layer_pitch(layout.records);
   }
   std::uint32_t kv_slot = 0;
-  const std::size_t conv_elems =
-      static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+  const std::size_t conv_elems = c.ConvHistoryElements();
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.IsLinearLayer(il)) {
       auto& l = s->linear_[il];
@@ -1956,10 +1954,8 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     return false;
   }
   const auto& c = config();
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::size_t conv = c.ConvHistoryElements();
+  const std::size_t linear = c.LinearLayerCount();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
@@ -1997,8 +1993,7 @@ std::size_t Executor::SessionBytes(
   const auto& c = config();
   const std::size_t attention = c.num_layers / c.full_attention_interval;
   const std::size_t linear = c.num_layers - attention;
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t conv = c.ConvHistoryElements();
   const std::size_t state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
@@ -2055,8 +2050,8 @@ std::size_t Executor::DeferredScratchBytes() const {
                                 std::min(kDecodeRows, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
-  const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
-  const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const auto linear = c.LinearLayerCount();
+  const auto conv = c.ConvHistoryElements();
   const auto state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const auto ple =
@@ -2091,11 +2086,9 @@ std::size_t Executor::GdnStateBytes() const noexcept {
 
 std::size_t Executor::WideStateBytes() const {
   const auto& c = config();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::size_t linear = c.LinearLayerCount();
   // wide_state_ and wide_base_, then wide_conv_base_ and wide_ple_base_.
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() * sizeof(float);
+  const std::size_t conv = c.ConvHistoryElements() * sizeof(float);
   const std::size_t ple = c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} *
                                                  c.HcDim() * sizeof(float)
                                            : 0;
@@ -2104,8 +2097,7 @@ std::size_t Executor::WideStateBytes() const {
 
 std::size_t Executor::WideSegmentFloats() const {
   const auto& c = config();
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t conv = c.ConvHistoryElements();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
@@ -2150,8 +2142,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
       wide_base_[il] = next;
       next += GdnStateBytes();
     }
-    const std::size_t conv_bytes = std::size_t{c.ssm_conv_kernel - 1} *
-                                   c.SsmConvChannels() * sizeof(float);
+    const std::size_t conv_bytes = c.ConvHistoryElements() * sizeof(float);
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (!c.IsLinearLayer(il))
         continue;
@@ -2161,8 +2152,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
     wide_ple_base_ =
         c.ple_layer >= 0 ? reinterpret_cast<float*>(next) : nullptr;
   }
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t conv = c.ConvHistoryElements();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
