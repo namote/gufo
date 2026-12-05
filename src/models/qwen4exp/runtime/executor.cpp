@@ -1024,11 +1024,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  const bool routed_down_q5k = std::any_of(
-      model.layers().begin(), model.layers().end(), [](const auto& layer) {
-        return route::RoutedWmmaDown(layer.ffn_down_exps.type) ==
-               route::RoutedDown::kQ5K;
-      });
+  const auto q5k_down = [](const auto& layer) {
+    return route::RoutedWmmaDown(layer.ffn_down_exps.type) ==
+           route::RoutedDown::kQ5K;
+  };
+  const bool routed_down_q5k =
+      std::any_of(model.layers().begin(), model.layers().end(), q5k_down) ||
+      (model.has_mtp() && q5k_down(model.mtp()));
   if (!Check(LoadCodeObjects(CodeObjectNeedsFor(
                  e->routes_, model.output().exl3 != nullptr, routed_down_q5k)),
              "kernel code object load", error_msg))

@@ -828,8 +828,6 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   }
 }
 
-}  // namespace
-
 /// The WmmaCausalAttention contract (kernels.hpp) for the instance of
 /// `kQueryHeads` heads, which route::WmmaPrefill names `kRoute`.
 template<std::uint32_t kQueryHeads, route::WmmaPrefill kRoute>
@@ -907,6 +905,8 @@ bool LaunchWmmaCausalAttention(
     launch.template operator()<0>();
   return true;
 }
+
+}  // namespace
 
 }  // namespace gufo::models::qwen4exp::rocm::wmma_attention
 
