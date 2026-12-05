@@ -30,7 +30,8 @@ def spaced_admission(size):
     """Admit a cohort of `size` requests in index order, ADMISSION_SPACING apart.
 
     Request i waits until request i-1 was admitted, however late its thread
-    woke, so a loaded host delays the cohort but never reorders it."""
+    woke, so a loaded host delays the cohort but never reorders its admissions.
+    Arrival at the server is still subject to scheduling after admission."""
     admitted = [threading.Event() for _ in range(size)]
 
     def admit(index):

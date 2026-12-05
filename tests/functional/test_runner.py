@@ -1063,12 +1063,16 @@ class FunctionalRunnerTest(unittest.TestCase):
             thread.join(timeout=.1)
         self.assertTrue(all(thread.is_alive() for thread in late))
         self.assertEqual(released, {})
+        # Each admission sleeps the spacing after its predecessor's, so request i
+        # returns no earlier than i spacings after request 0 was entered. A
+        # bound from that start holds however late any thread stamps its time.
+        start = time.monotonic()
         enter(0)
         for thread in late:
             thread.join(timeout=60)
             self.assertFalse(thread.is_alive())
         for index in range(1, 4):
-            self.assertGreaterEqual(released[index] - released[index - 1], ADMISSION_SPACING)
+            self.assertGreaterEqual(released[index] - start, index * ADMISSION_SPACING)
 
     def test_cache_concurrency_sends_groups_and_cold_controls(self):
         requests, checks = self.run_cache_concurrency()
