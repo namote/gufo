@@ -2,7 +2,8 @@
 
 **Milestone:** Adapters · **Depends on:** 02, 06, 08 (after 16 per D2) ·
 **Size:** L · **Affects:** nothing served until card 19 ·
-**Status:** proposed
+**Status:** withdrawn: DeepSeek V4 Flash was removed from Gufo on 2026-12-05;
+its code remains in Git history before that removal.
 
 ## Goal
 

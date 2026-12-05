@@ -39,22 +39,7 @@ def make_args(backend):
     )
 
 
-dspark_command = speculative_corpus.build_prompt_command(
-    make_args("dspark"), "Explain speculative decoding.", speculative=True
-)
-check("--raw" not in dspark_command, "DSpark auto mode must use chat framing")
-system_index = dspark_command.index("--system")
-check(
-    dspark_command[system_index + 1]
-    == speculative_corpus.DSPARK_REFERENCE_SYSTEM_PROMPT,
-    "DSpark auto mode must use the reference system prompt",
-)
-check("--dspark-model" in dspark_command, "DSpark model argument")
-check(dspark_command[dspark_command.index("--draft-tokens") + 1] == "7",
-      "DSpark benchmark retains the requested draft budget")
-check("--draft-policy" not in dspark_command, "removed policy is never emitted")
-
-custom_args = make_args("dspark")
+custom_args = make_args("dflash2")
 custom_args.system_prompt = "Custom system prompt"
 custom_command = speculative_corpus.build_prompt_command(
     custom_args, "Explain speculative decoding.", speculative=True
@@ -62,8 +47,10 @@ custom_command = speculative_corpus.build_prompt_command(
 custom_system_index = custom_command.index("--system")
 check(
     custom_command[custom_system_index + 1] == "Custom system prompt",
-    "explicit DSpark system prompt override",
+    "explicit system prompt override",
 )
+check(custom_command[custom_command.index("--draft-tokens") + 1] == "7",
+      "benchmark retains the requested draft budget")
 
 dflash_command = speculative_corpus.build_prompt_command(
     make_args("dflash2"), "Continue this text.", speculative=True
@@ -82,23 +69,23 @@ check("--draft-policy" not in speculative_corpus.build_prompt_command(
     controller_args, "Continue this text.", speculative=False
 ), "controller choice never changes the autoregressive reference command")
 
-dspark_stats = speculative_corpus.parse_speculative_stats(
+block_stats = speculative_corpus.parse_speculative_stats(
     "[Speculative]: acceptance=0.511111 drafted=45 accepted=23 "
     "verification_steps=9 skipped=63 positional_acceptance=0.777778 "
     "positional_accepted=35 full_block_rate=0.222222 full_blocks=2 "
     "anchors=9 verifier_rows=54"
 )
-check(dspark_stats["drafted"] == 45, "support drafted rows")
-check(dspark_stats["accepted"] == 23, "support accepted rows")
-check(dspark_stats["steps"] == 9, "attempted blocks")
-check(dspark_stats["verifier_rows"] == 54, "all verifier rows")
-check(dspark_stats["anchors"] == 9, "known target anchors")
+check(block_stats["drafted"] == 45, "support drafted rows")
+check(block_stats["accepted"] == 23, "support accepted rows")
+check(block_stats["steps"] == 9, "attempted blocks")
+check(block_stats["verifier_rows"] == 54, "all verifier rows")
+check(block_stats["anchors"] == 9, "known target anchors")
 check(
-    abs(dspark_stats["positional_acceptance"] - 0.777778) < 1.0e-9,
+    abs(block_stats["positional_acceptance"] - 0.777778) < 1.0e-9,
     "independent positional acceptance",
 )
 check(
-    abs(dspark_stats["full_block_rate"] - 0.222222) < 1.0e-9,
+    abs(block_stats["full_block_rate"] - 0.222222) < 1.0e-9,
     "full block rate",
 )
 

@@ -36,7 +36,6 @@ set(gufo_pr_targets
   qwen4exp_activation_collection_test
   qwen4exp_weights_test qwen4exp_route_policy_test
   qwen4exp_host_reencode_test
-  ds4_sampling_test ds4_chat_template_test ds4_cli_test
   qwen3_asr_config_test qwen3_asr_audio_api_test
   embedding_gemma2_config_test embedding_gemma2_embeddings_api_test
   embedding_gemma2_image_processor_test
@@ -51,8 +50,7 @@ list(REMOVE_ITEM gufo_pr_tests
   qwen4exp_continuation_layout_test
   qwen4exp_activation_collection_test
   qwen4exp_weights_test qwen4exp_route_policy_test
-  qwen4exp_host_reencode_test
-  ds4_sampling_test ds4_chat_template_test ds4_cli_test)
+  qwen4exp_host_reencode_test)
 list(APPEND gufo_pr_tests
   "qwen4exp\\.config" "qwen4exp\\.mtp_sampling"
   "qwen4exp\\.rope_scaling" "qwen4exp\\.hc_mode"
@@ -60,7 +58,6 @@ list(APPEND gufo_pr_tests
   "qwen4exp\\.activation_collection"
   "qwen4exp\\.weights" "qwen4exp\\.route_policy"
   "qwen4exp\\.host_reencode"
-  "ds4\\.sampling" "ds4\\.template" "ds4\\.cli"
   gufo_version gufo_help serve_cli_test eval_http_test functional_runner_test
   cache_workloads_test cache_disk_faults_test
   cache_boundary_test

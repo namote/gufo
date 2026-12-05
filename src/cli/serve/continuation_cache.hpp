@@ -115,7 +115,7 @@ struct ContinuationLookup {
 /// Bounded exact-prefix cache over opaque model continuation states.
 ///
 /// The first deployment uses one entry. Supporting a bounded entry count here
-/// keeps cache policy independent from Qwen, DeepSeek, and future providers.
+/// keeps cache policy independent from the model providers.
 class ContinuationCache {
 public:
   using StateFactory = std::function<std::unique_ptr<ContinuationState>()>;

@@ -271,7 +271,7 @@ def main():
                         help="New report directory; existing results are never overwritten")
     parser.add_argument("--thinking-off-reasons", action="store_true",
                         help="The model still thinks with thinking off (tests/functional/thinking.py)")
-    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek4", "provider"), required=True,
+    parser.add_argument("--sampling-preset", choices=("qwen38", "provider"), required=True,
                         help="Expected text defaults; provider reads the served model's own from /props")
     parser.add_argument("--suite", action="append", choices=("all", *SUITES), required=True,
                         help="Repeat to select affected suites; use all for an explicit full run")
@@ -304,8 +304,7 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if len(command) < 3 or command[1] != "serve" or "llm" not in command:
         parser.error("pass a gufo serve llm command after --")
-    for reserved in ("--host", "--port", "--cache-disk", "--cache-disk-bytes",
-                     "--cache-disk-staging-bytes"):
+    for reserved in ("--host", "--port", "--cache-disk", "--cache-disk-bytes"):
         if option(command, reserved) is not None:
             parser.error(f"the test runner owns {reserved}; omit it from the server command")
     if option(command, "--api-key") is not None:
@@ -356,10 +355,6 @@ def main():
     # Keep the cache configuration identical across suite selections.
     command += ["--cache-disk", str(output / "disk"),
                 "--cache-disk-bytes", str(8 * 1024**3)]
-    # Flash-Next and Qwen27B reject the staging option; only the legacy
-    # continuation disk store (DeepSeek) takes it.
-    if args.sampling_preset == "deepseek4":
-        command += ["--cache-disk-staging-bytes", str(1024**3)]
     model = option(command, "--served-model-name")
     vision = option(command, "--mmproj") is not None
     speculative = option(command, "--speculative",

@@ -54,8 +54,7 @@
   preserveThinking ? null, # "on", "off", "auto"
   cacheDisk ? null,
   cacheDiskBytes ? null,
-  cacheDiskStagingBytes ? null, # DeepSeek only; Qwen27B and Flash-Next reject it
-  speculative ? null, # "dspark", "dflash2", "mtp", "off"
+  speculative ? null, # "dspark" (Inkling 2 Mini), "dflash2", "mtp", "off"
   dflashModel ? null,
   dsparkModel ? null,
   mtpModel ? null,
@@ -211,10 +210,6 @@ let
       ++ lib.optionals (cacheDiskBytes != null) [
         "--cache-disk-bytes"
         (toString cacheDiskBytes)
-      ]
-      ++ lib.optionals (cacheDiskStagingBytes != null) [
-        "--cache-disk-staging-bytes"
-        (toString cacheDiskStagingBytes)
       ]
       ++ lib.optionals (speculative != null) [
         "--speculative"

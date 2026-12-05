@@ -42,8 +42,6 @@ def main():
                  "--cache-disk-bytes"):
         if option(command, flag) is not None:
             parser.error(f"the runner owns {flag}; omit it")
-    if option(command, "--cache-disk-staging-bytes") is not None:
-        parser.error(f"{args.model_kind} rejects --cache-disk-staging-bytes; omit it")
     mode = option(command, "--speculative", "off")
     modes = ("off", "mtp") if args.model_kind == "flash-next" else ("off", "dflash2")
     if mode not in modes:

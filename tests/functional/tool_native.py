@@ -148,13 +148,12 @@ def cached(usage):
 def assert_native(result, label):
     text = result["text"]
     leaked = [tag for tag in ("<tool_call>", "</tool_call>", "<function=", "<parameter",
-                              "<invoke", '{"name"', "<｜DSML｜") if tag in text]
+                              "<invoke", '{"name"') if tag in text]
     assert not leaked, (label, "framing leaked into content", leaked, result)
 
 
 def check_native_tool_schemas(client, model, checks, chat_result, sampling_preset="qwen38",
                               image=None):
-    deepseek = sampling_preset == "deepseek4"
     command = "echo native-schemas"
     prompt = (f"Use the bash tool to run exactly this command: {command}\n"
               "Set its timeout parameter to 5000. Do not call any other tool.")
@@ -246,8 +245,7 @@ def check_native_tool_schemas(client, model, checks, chat_result, sampling_prese
             assert json.loads(function["arguments"]) == expected, (label, result)
             assert_native(result, label)
 
-    # An open object generates its declared key; only DeepSeek's string flag
-    # can also carry an undeclared one.
+    # An open object generates its declared key.
     request = {**common, "tool_choice": "required",
                "tools": [*opencode_tools(), neighbor("open_object")],
                "messages": [{"role": "user", "content":
@@ -276,7 +274,7 @@ def check_native_tool_schemas(client, model, checks, chat_result, sampling_prese
             label, "the generated call was not reused on the next turn",
             first["usage"], done["usage"])
 
-    check_llama_cpp_parity(client, model, checks, chat_result, common, deepseek)
+    check_llama_cpp_parity(client, model, checks, chat_result, common)
     check_finite_argument_types(client, model, checks, chat_result, image)
 
     # A strict union stays native too; llama.cpp has no strict mode. (Strict
@@ -301,7 +299,7 @@ def check_native_tool_schemas(client, model, checks, chat_result, sampling_prese
     result = record("native_responses", response_result(client, responses, True))
     assert result["tools"] and result["tools"][0]["function"]["name"] == "bash", result
     assert_native(result, "native_responses")
-    print(f"CHECK native_schemas_complete deepseek={deepseek}", file=sys.stderr, flush=True)
+    print("CHECK native_schemas_complete", file=sys.stderr, flush=True)
 
 
 # (responses, stream) pairs; the pr tier rotates one per finite type.
@@ -561,8 +559,8 @@ def streamed_call_order(client, request):
     return before, after, calls, finish
 
 
-def check_llama_cpp_parity(client, model, checks, chat_result, common, deepseek):
-    """Behaviors llama.cpp's Qwen3-Coder/DeepSeek grammars define (#438)."""
+def check_llama_cpp_parity(client, model, checks, chat_result, common):
+    """Behaviors llama.cpp's Qwen3-Coder grammar defines (#438)."""
     def record(label, result):
         checks[label] = result
         print(f"CHECK {label}", file=sys.stderr, flush=True)
@@ -581,7 +579,7 @@ def check_llama_cpp_parity(client, model, checks, chat_result, common, deepseek)
         assert calls and finish == "tool_calls", (label, before, after, calls, finish)
         assert not after.strip(), (label, "text followed the call", after)
         assert not any(tag in before for tag in ("<tool_call>", "<function=", "<parameter",
-                                                 "<invoke", "<\uff5cDSML\uff5c")), (label, before)
+                                                 "<invoke")), (label, before)
 
     # A root that is not a plain object declares no parameters in llama.cpp:
     # the call is native, takes none and leaks nothing.
@@ -596,10 +594,7 @@ def check_llama_cpp_parity(client, model, checks, chat_result, common, deepseek)
         function = result["tools"][0]["function"]
         arguments = json.loads(function["arguments"])
         assert function["name"] == "mcp_lookup", (label, result)
-        # DeepSeek's typed string flag lets gufo's open-tool route carry named
-        # arguments where llama.cpp declares none (tests/fixtures records it).
-        assert arguments == {} or (deepseek and name != "root_const"
-                                   and arguments == {"key": "alpha"}), (label, result)
+        assert arguments == {}, (label, result)
         assert_native(result, label)
 
     # Keep the exact schema key. llama.cpp's PEG matches these spaces but its

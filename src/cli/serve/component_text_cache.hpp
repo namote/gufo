@@ -20,12 +20,13 @@ class TextRunnerSnapshot;
 struct TextRunnerDiskCacheOptions;
 struct TextPromptContext;
 
-// Component-cache runners (Qwen27B, Flash-Next) stream every disk transfer
-// through a fixed internal buffer, so they refuse the legacy staging option.
+// Component-cache runners stream every disk transfer through a fixed internal
+// buffer, so they refuse the legacy continuation store's staging budget
+// (TextRunnerDiskCacheOptions::staging_capacity_bytes).
 inline constexpr std::string_view kComponentCacheRejectsDiskStaging =
-    "--cache-disk-staging-bytes applies only to DeepSeek's disk cache; "
-    "Qwen27B and Flash-Next stream checkpoints of any size through an "
-    "internal 1 MiB buffer, so omit the option";
+    "a disk staging budget applies only to the legacy continuation disk "
+    "store; component-cache runners stream checkpoints of any size through "
+    "an internal 1 MiB buffer";
 
 // Default room for reassignment snapshots (ComponentCacheResources): one
 // 325K-token Flash-Next state (3.2 GB) with margin. A second deep state

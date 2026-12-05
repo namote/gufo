@@ -16,7 +16,11 @@ upstream runtime aliases, NVIDIA capability dispatch and PTX branches have
 been removed; retained matrix fragments use AMD WMMA/MFMA. Headers use the
 `.hpp` suffix. Each translation unit registers one kernel with
 `../code_objects.hpp`, so the executor loads its code object at creation.
-`src/models/deepseek_v4_flash/kernels/rocm/mmq/` holds a separate copy of the same commit, adapted for that model.
+Comments tagged `ds4:` mark changes carried over from Gufo's former DeepSeek
+V4 Flash copy of this tier (removed on 2026-12-05), which adapted code from
+`antirez/ds4` and `xangel82/DS4-GB10-GX10-DSpark-CUDA` (MIT; see
+[licenses/ds4.txt](../../../../../../licenses/ds4.txt) and
+[licenses/DS4-GB10.txt](../../../../../../licenses/DS4-GB10.txt)).
 
 When importing an upstream fix, preserve the Gufo namespace, adapter and
 HIP-only dispatch, update the pin, and run the Flash-Next operator tests

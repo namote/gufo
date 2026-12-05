@@ -310,15 +310,6 @@ def _serving_rate(report: dict[str, Any] | None, users: int) -> float | None:
         return None
     if sum(round_.get("sampleCount", 0) for round_ in rounds) != len(samples):
         return None
-    logged = result.get("loggedDecodeTimers")
-    if logged:
-        durations = logged.get("durations_ms", [])
-        tokens = logged.get("tokens_per_request", 0)
-        if (logged.get("source") != "antirez-server-log" or len(durations) != len(samples)
-                or tokens <= 0 or any(sample["completion_tokens"] != tokens for sample in samples)
-                or any(not math.isfinite(ms) or ms <= 0 for ms in durations)):
-            return None
-        return math.fsum(tokens * 1000 / ms for ms in durations) / len(rounds)
     rates = [sample.get("decode_tokens_per_second") for sample in samples]
     if any(rate is None or not math.isfinite(rate) or rate < 0 for rate in rates):
         return None

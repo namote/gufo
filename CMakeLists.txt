@@ -157,10 +157,6 @@ function(gufo_stage_hip_runtime target)
   endif()
 endfunction()
 
-if (ENGINE_ENABLE_HIP)
-  add_subdirectory(src/models/deepseek_v4_flash)
-endif()
-
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
 add_subdirectory(src/models/qwen4exp)
 
@@ -350,9 +346,6 @@ add_subdirectory(src/models/qwen)
 add_subdirectory(src/models/qwen_image_21)
 
 target_link_libraries(gufo_qwen3_tts PUBLIC gufo_core)
-if (ENGINE_ENABLE_HIP)
-  target_link_libraries(gufo_deepseek_v4_flash PUBLIC gufo_core)
-endif()
 
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)
@@ -402,9 +395,6 @@ add_library(gufo_llm_cli STATIC
   src/cli/prompt/prompt.cpp)
 target_link_libraries(gufo_llm_cli PUBLIC gufo_core gufo_kv_cache_type
   gufo_model_artifact gufo_qwen4exp)
-if(ENGINE_ENABLE_HIP)
-  target_link_libraries(gufo_llm_cli PUBLIC gufo_deepseek_v4_flash)
-endif()
 
 # Also the serve loop detector (src/cli/serve/loop_detector.cpp): every
 # scheduler user links gufo_logging.
@@ -413,13 +403,6 @@ add_library(gufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cp
 target_include_directories(gufo_logging PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(gufo_logging PUBLIC cxx_std_20)
 target_link_libraries(gufo_logging PUBLIC gufo_platform)
-
-# The imported DeepSeek V4 Flash runtime routes its informational messages
-# through the shared logger instead of writing to stderr directly, so it needs
-# the threshold that `--log-level` arms.
-if (ENGINE_ENABLE_HIP)
-  target_link_libraries(gufo_deepseek_v4_flash PUBLIC gufo_logging)
-endif()
 
 add_library(gufo_http STATIC
   src/cli/serve/image_api.cpp
@@ -437,9 +420,6 @@ add_library(gufo_http STATIC
   src/cli/serve/asr_websocket.cpp
   src/cli/serve/tts_websocket.cpp
   src/cli/serve/openai_chat.cpp
-  # The DeepSeek tool-call scanner lives with its model; its renderer stays in
-  # the engine library, so no translation unit is linked twice.
-  src/models/deepseek_v4_flash/tool_calls.cpp
 )
 target_link_libraries(gufo_http PUBLIC gufo_logging gufo_core gufo_qwen3_tts gufo_qwen3_asr gufo_qwen_image_21 gufo_embedding_gemma2
   gufo_qwen4exp
@@ -470,14 +450,13 @@ gufo_stage_hip_runtime(gufo)
 target_compile_definitions(gufo PRIVATE
   GUFO_RELEASE_VERSION="${GUFO_RELEASE_VERSION}"
   GUFO_REVISION="${GUFO_REVISION}"
-  GUFO_EVAL_SOURCE_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json"
+  GUFO_EVAL_SOURCE_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/eval/antirez-ds4.json"
   GUFO_EVAL_INSTALLED_DATA="${CMAKE_INSTALL_PREFIX}/share/gufo/eval/antirez-ds4.json"
   GUFO_H3_SOURCE_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json"
   GUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/gufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
-  target_link_libraries(gufo PRIVATE gufo_cache_hip gufo_deepseek_v4_flash
-    gufo_inkling2_runner)
+  target_link_libraries(gufo PRIVATE gufo_cache_hip gufo_inkling2_runner)
 endif()
 target_link_libraries(gufo PRIVATE gufo_qwen3_tts gufo_qwen3_asr gufo_embedding_gemma2)
 
@@ -526,11 +505,10 @@ install(FILES
   src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json
   DESTINATION share/gufo/models/minimax_h3)
 install(FILES
-  tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json
+  tests/fixtures/eval/antirez-ds4.json
   DESTINATION share/gufo/eval)
 install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md DESTINATION share/licenses/gufo)
 install(DIRECTORY licenses/ DESTINATION share/licenses/gufo/third-party)
-install(FILES src/models/deepseek_v4_flash/LICENSE.ds4 DESTINATION share/licenses/gufo/third-party)
 if (NOT WIN32)
 install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink gufo \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/gufo-server\")")
 else()
@@ -721,8 +699,6 @@ if (BUILD_TESTING)
   add_executable(openai_chat_test
     tests/cli/openai_chat_test.cpp
     src/cli/serve/openai_chat.cpp
-    src/models/deepseek_v4_flash/chat_template.cpp
-    src/models/deepseek_v4_flash/tool_calls.cpp
   )
   target_link_libraries(openai_chat_test PRIVATE gufo_core gufo_inkling2_dialect)
   add_test(NAME openai_chat_test COMMAND openai_chat_test)
@@ -856,7 +832,6 @@ if (BUILD_TESTING)
       LABELS "cpu;kernels" TIMEOUT 120)
   endif()
 
-  add_subdirectory(tests/models/deepseek_v4_flash)
   add_subdirectory(tests/models/qwen4exp)
 
   if(ENGINE_ENABLE_HIP)
@@ -1073,7 +1048,7 @@ if (BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/speculative_corpus_test.py)
   set_tests_properties(speculative_corpus_test PROPERTIES
-    LABELS "cpu;tools;benchmarks;speculative;ds4;qwen")
+    LABELS "cpu;tools;benchmarks;speculative;qwen")
 
   add_test(NAME prof_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1273,11 +1248,26 @@ if (BUILD_TESTING)
   add_test(NAME eval_regrade_test COMMAND eval_regrade_test)
   set_tests_properties(eval_regrade_test PROPERTIES LABELS "cpu;quality;eval")
 
+  # The pinned capability cases `gufo eval` ships, imported from antirez/ds4.
+  add_executable(eval_dataset_test tests/quality/eval_dataset_test.cpp)
+  target_compile_definitions(eval_dataset_test PRIVATE
+    GUFO_EVAL_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/eval/antirez-ds4.json")
+  target_link_libraries(eval_dataset_test PRIVATE gufo_core)
+  add_test(NAME eval_dataset_test COMMAND eval_dataset_test)
+  set_tests_properties(eval_dataset_test PROPERTIES
+    LABELS "cpu;quality;eval;dataset;extractor")
+
+  add_test(NAME eval_dataset_provenance_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality/eval_dataset_test.py)
+  set_tests_properties(eval_dataset_provenance_test PROPERTIES
+    LABELS "cpu;quality;eval;dataset;provenance;license")
+
   add_test(NAME eval_http_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_eval_http.py
       --gufo $<TARGET_FILE:gufo>
-      --data ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json)
+      --data ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/eval/antirez-ds4.json)
   set_tests_properties(eval_http_test PROPERTIES
     LABELS "cpu;quality;eval;http;cli;server")
 

@@ -2,8 +2,8 @@
 
 Qwen3.8's template accepts one leading system turn, so Qwen hoists later
 system/developer messages into it and the injection turn is prefilled again;
-DeepSeek renders them in place. Injection-turn reuse is therefore recorded, not
-required. The message then stays put, so the following turn must reuse it all.
+other templates may render them in place. Injection-turn reuse is therefore
+recorded, not required. The message then stays put, so the following turn must reuse it all.
 """
 
 from copy import deepcopy

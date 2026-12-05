@@ -90,7 +90,7 @@ struct ChatMessage {
   /// #1427): a text part ends at `end` bytes of `content`, a thought part at
   /// `end` bytes of `thought`. Request parsers record one per content-array
   /// part; `content` and `thought` still hold the parts joined, so renderers
-  /// that know one thought before the text (Qwen, DeepSeek) ignore this.
+  /// that know one thought before the text (Qwen) ignore this.
   /// OrderedParts() says whether the order says more than that legacy shape.
   struct Part {
     bool thought{false};

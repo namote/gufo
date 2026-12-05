@@ -48,9 +48,9 @@ public:
                   std::string_view message);
 
   /// Logs a printf-formatted message through `Log()`, dropping it before any
-  /// formatting when the threshold filters the level. The imported C-style
-  /// runtimes (DeepSeek V4 Flash) use this instead of writing to stderr
-  /// directly, so their informational lines obey the same process-wide level.
+  /// formatting when the threshold filters the level, so printf-style debug
+  /// lines (the cache and vision traces) cost nothing when filtered and obey
+  /// the same process-wide level.
   static void LogFormatted(LogLevel level, std::string_view component,
                            const char* format, ...)
 #if defined(__GNUC__) || defined(__clang__)

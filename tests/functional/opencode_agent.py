@@ -29,7 +29,7 @@ from tool_native import NEIGHBORS
 # Tags that are only framing. A turn that leaks one also stores it in the
 # client's history, where later turns copy it (#383, #438).
 FRAMING = ("<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter",
-           "</parameter>", "<invoke", "</invoke>", '{"name":', "<｜DSML｜")
+           "</parameter>", "<invoke", "</invoke>", '{"name":')
 
 MCP_TOOLS = [
     {"name": "lookup_record", "description": "Look up a catalog record by id.",

@@ -81,7 +81,7 @@ buffer is allocated before readiness and counted in the per-session memory
 claim. Cancellation occurs before the target vocabulary head and draft
 catch-up, leaving their previous frontier intact. Qwen's legacy server snapshot
 hooks are removed; standalone native
-snapshots remain available and DeepSeek keeps its legacy serving path.
+snapshots remain available.
 
 Qwen restores use the destination executor's stream to avoid the pooled-stream
 wait observed behind another session's cancelled prefill. Cold reassignment

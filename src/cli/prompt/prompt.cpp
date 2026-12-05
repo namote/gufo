@@ -21,8 +21,6 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
-#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
-#include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/sampling_preset.hpp"
@@ -87,7 +85,6 @@ static void AttachImages(const PromptOptions& opt,
 }
 
 static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
-                                bool& speculative_explicit,
                                 std::string_view command) {
   // Model
   parser.AddOption("-m", "--model", "PATH", "Path to GGUF model file", "Model",
@@ -132,13 +129,12 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
                    &opt.preserve_thinking);
 
   // Speculative & Hardware
-  const auto parse_speculative_backend =
-      [&opt, &speculative_explicit](std::string_view, std::string_view value,
-                                    std::string* error) -> bool {
-    speculative_explicit = true;
+  const auto parse_speculative_backend = [&opt](std::string_view,
+                                                std::string_view value,
+                                                std::string* error) -> bool {
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dflash2" || value == "mtp") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -147,10 +143,9 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
     }
     return true;
   };
-  parser.AddCustomOption(
-      "", "--speculative", "MODE",
-      "Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off",
-      "Speculative", parse_speculative_backend);
+  parser.AddCustomOption("", "--speculative", "MODE",
+                         "Draft backend: dflash2, mtp, or off", "Speculative",
+                         parse_speculative_backend);
   parser.AddOption("", "--dflash-model", "PATH",
                    "Path to Qwen DFlash2 GGUF file", "Speculative",
                    &opt.dflash_model_path);
@@ -158,9 +153,6 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
       "", "--draft-policy", "POLICY",
       "DFlash2 block length: fixed or adaptive (default: adaptive)",
       "Speculative", &opt.draft_policy);
-  parser.AddOption("", "--dspark-model", "PATH",
-                   "Path to the DeepSeek V4 Flash DSpark support GGUF file",
-                   "Speculative", &opt.dspark_model_path);
   parser.AddOption("", "--mtp-model", "PATH",
                    "Path to quantized Qwen MTP draft head GGUF file",
                    "Speculative", &opt.mtp_model_path);
@@ -221,11 +213,10 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
 static void PrintTextHelp(std::string_view program_name,
                           std::string_view command) {
   PromptOptions opt;
-  bool speculative_explicit = false;
   ArgParser parser(std::string(program_name) + " " + std::string(command),
                    command == "chat" ? "Interactive conversation."
                                      : "Execute one prompt request and exit.");
-  RegisterTextOptions(parser, opt, speculative_explicit, command);
+  RegisterTextOptions(parser, opt, command);
   parser.PrintHelp();
 }
 
@@ -250,10 +241,6 @@ void PrintModelLoadTime(std::chrono::steady_clock::time_point start,
     output << " (failed)";
   }
   output << '\n';
-}
-
-bool IsDeepSeekV4Flash(const core::GgufReader& reader) {
-  return reader.GetMetadataString("general.architecture") == "deepseek4";
 }
 
 std::optional<ReasoningEffort> ParseReasoningEffort(std::string_view value) {
@@ -302,9 +289,7 @@ void ResolvePromptSampling(const core::GgufReader& reader, PromptOptions* opt) {
   // runtime declares it through its chat template.
   const auto artifact_architecture =
       reader.GetMetadataString("general.architecture");
-  const auto preset = artifact_architecture == "deepseek4"
-                          ? sampling::TextModelPreset::kDeepSeekV4Flash
-                      : artifact_architecture == "qwen4exp"
+  const auto preset = artifact_architecture == "qwen4exp"
                           ? sampling::TextModelPreset::kQwen38
                       : artifact_architecture == "inkling2_loop"
                           ? sampling::TextModelPreset::kInkling2
@@ -350,313 +335,6 @@ bool RequireCpuKvCacheType(const PromptOptions& opt) {
 
 #if defined(ENGINE_ENABLE_HIP)
 constexpr std::uint32_t kDefaultContext = 4096;
-
-std::shared_ptr<models::deepseek_v4_flash::Model> LoadDeepSeekModel(
-    const PromptOptions& opt, const core::GgufReader& reader,
-    std::chrono::steady_clock::time_point load_start) {
-  if (opt.force_cpu) {
-    std::cerr << "DeepSeek V4 Flash is supported only by the ROCm backend\n";
-    PrintModelLoadTime(load_start, false);
-    return nullptr;
-  }
-  std::string template_error;
-  if (!models::deepseek_v4_flash::ValidateGgufTemplate(reader,
-                                                       &template_error)) {
-    std::cerr << "Unsupported DeepSeek chat template: " << template_error
-              << '\n';
-    PrintModelLoadTime(load_start, false);
-    return nullptr;
-  }
-  const bool dspark_requested = opt.speculative_backend == "dspark";
-  if (!opt.speculative_backend.empty() && !dspark_requested) {
-    std::cerr << "DeepSeek V4 Flash supports only --speculative dspark\n";
-    PrintModelLoadTime(load_start, false);
-    return nullptr;
-  }
-  if (opt.speculative_backend == "dspark" && opt.dspark_model_path.empty()) {
-    std::cerr << "--speculative dspark requires --dspark-model\n";
-    PrintModelLoadTime(load_start, false);
-    return nullptr;
-  }
-  if (dspark_requested && opt.min_draft_tokens != 1) {
-    std::cerr << "DSpark uses model-owned adaptive drafting; "
-                 "--min-draft-tokens is unsupported\n";
-    return nullptr;
-  }
-
-  std::string error;
-  auto model = models::deepseek_v4_flash::Model::Load(
-      opt.model_path,
-      models::deepseek_v4_flash::ModelOptions{
-          .max_context = kDefaultContext,
-          .dspark_model_path = dspark_requested ? opt.dspark_model_path : "",
-      },
-      &error);
-  if (model == nullptr) {
-    std::cerr << "Error creating DeepSeek V4 Flash model: " << error << '\n';
-    PrintModelLoadTime(load_start, false);
-    return nullptr;
-  }
-  PrintModelLoadTime(load_start);
-
-  return model;
-}
-
-int GenerateDeepSeekResponse(
-    const PromptOptions& opt,
-    const std::shared_ptr<models::deepseek_v4_flash::Model>& model,
-    models::deepseek_v4_flash::Session& session,
-    std::span<const int> prompt_tokens, std::string* reply = nullptr) {
-  std::string error;
-  const bool dspark_requested = model->HasDspark();
-  const auto emit = [&](int token) {
-    const auto piece = model->DecodeToken(token);
-    if (reply != nullptr)
-      reply->append(piece);
-    std::cout << piece << std::flush;
-  };
-  if (prompt_tokens.empty()) {
-    std::cerr << "DeepSeek V4 Flash prompt produced no tokens\n";
-    return 1;
-  }
-  if (prompt_tokens.size() >= kDefaultContext ||
-      opt.max_tokens >= kDefaultContext - prompt_tokens.size()) {
-    std::cerr << "DeepSeek V4 Flash prompt and output exceed the 4096-token "
-                 "CLI context\n";
-    return 1;
-  }
-
-  if (!session.Sync(prompt_tokens, &error)) {
-    std::cerr << "DeepSeek V4 Flash prefill failed: " << error << '\n';
-    return 1;
-  }
-  // Chat can extend an existing prefix. A new turn keeps its support KV but
-  // must discard the previous turn's deferred draw and controller history.
-  session.BeginRequest();
-
-  if (opt.verbose) {
-    std::cout << "[Engine]: DeepSeek V4 Flash ROCm (gfx1151)\n"
-              << "Model: " << model->ModelName() << '\n'
-              << "Prompt tokens: " << prompt_tokens.size() << '\n'
-              << "Max tokens: " << opt.max_tokens << '\n'
-              << "--- Generation Output ---\n";
-  }
-
-  std::vector<sampling::TokenId> sampling_history;
-  sampling_history.reserve(prompt_tokens.size());
-  for (const int token : prompt_tokens) {
-    if (token < 0) {
-      std::cerr << "DeepSeek V4 Flash produced an invalid prompt token\n";
-      return 1;
-    }
-    sampling_history.push_back(static_cast<sampling::TokenId>(token));
-  }
-  sampling::SamplerState sampler(opt.sampling, sampling_history);
-
-  const bool use_dspark = session.DsparkEnabled();
-
-  const auto generation_start = std::chrono::steady_clock::now();
-  std::size_t generated = 0;
-  std::vector<tokenization::TokenId> generated_ids;
-  if (use_dspark) {
-    std::vector<int> emitted;
-    bool stop = false;
-    while (generated < opt.max_tokens && !stop) {
-      std::optional<models::deepseek_v4_flash::DsparkSamplerBridge> bridge;
-      if (!opt.sampling.can_use_unmodified_argmax())
-        bridge.emplace(sampler);
-      if (!session.DsparkStep(opt.max_tokens - generated, opt.draft_tokens,
-                              &emitted, &error,
-                              bridge ? bridge->hook() : nullptr, true)) {
-        std::cerr << "\nDeepSeek V4 Flash speculative decode failed: " << error
-                  << '\n';
-        return 1;
-      }
-      if (emitted.empty())
-        break;
-      if (bridge)
-        sampler.SetRngState(bridge->rng_state());
-      for (const int token : emitted) {
-        if (model->IsStopToken(token) || generated >= opt.max_tokens) {
-          stop = true;
-          break;
-        }
-        sampler.Accept(static_cast<sampling::TokenId>(token));
-        emit(token);
-        if (opt.verbose)
-          generated_ids.push_back(token);
-        ++generated;
-      }
-    }
-  } else {
-    for (; generated < opt.max_tokens; ++generated) {
-      const auto logits = session.CopyLogits(&error);
-      if (logits.empty()) {
-        std::cerr << "\nDeepSeek V4 Flash token selection failed: " << error
-                  << '\n';
-        return 1;
-      }
-      const int token = static_cast<int>(sampler.Sample(logits));
-      if (model->IsStopToken(token)) {
-        break;
-      }
-      sampler.Accept(static_cast<sampling::TokenId>(token));
-      emit(token);
-      if (opt.verbose)
-        generated_ids.push_back(token);
-      // A reusable chat session must own the complete emitted prefix, like
-      // the server and DSpark. Leaving its last token to the next bulk
-      // prefill changes that call's boundary and numerical trajectory.
-      if ((reply != nullptr || generated + 1 < opt.max_tokens) &&
-          !session.Evaluate(token, &error)) {
-        std::cerr << "\nDeepSeek V4 Flash decode failed: " << error << '\n';
-        return 1;
-      }
-    }
-  }
-  std::cout << '\n';
-
-  if (use_dspark) {
-    const auto stats = session.DsparkStatistics();
-    const double support_acceptance =
-        stats.support_drafted != 0
-            ? static_cast<double>(stats.support_accepted) /
-                  static_cast<double>(stats.support_drafted)
-            : 0.0;
-    const double positional_acceptance =
-        stats.support_drafted != 0
-            ? static_cast<double>(stats.positional_accepted) /
-                  static_cast<double>(stats.support_drafted)
-            : 0.0;
-    const double full_block_rate =
-        stats.steps != 0 ? static_cast<double>(stats.full_blocks) /
-                               static_cast<double>(stats.steps)
-                         : 0.0;
-    std::cerr << "[Speculative]: acceptance=" << support_acceptance
-              << " drafted=" << stats.support_drafted
-              << " accepted=" << stats.support_accepted
-              << " verification_steps=" << stats.steps
-              << " skipped=" << stats.skipped
-              << " positional_acceptance=" << positional_acceptance
-              << " positional_accepted=" << stats.positional_accepted
-              << " full_block_rate=" << full_block_rate
-              << " full_blocks=" << stats.full_blocks
-              << " anchors=" << stats.anchors
-              << " verifier_rows=" << stats.verifier_rows << '\n';
-  }
-
-  if (opt.verbose && generated > 0) {
-    const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                      generation_start)
-            .count();
-    std::cout << "Generated " << generated << " tokens on ROCm in " << seconds
-              << "s (" << static_cast<double>(generated) / seconds
-              << " tok/s)\n";
-    PrintTokenTrace(generated_ids);
-  }
-  return 0;
-}
-int RunDeepSeekPrompt(const PromptOptions& opt, const core::GgufReader& reader,
-                      std::chrono::steady_clock::time_point load_start) {
-  auto model = LoadDeepSeekModel(opt, reader, load_start);
-  if (!model)
-    return 1;
-  std::string error;
-  auto session = model->CreateSession(
-      opt.speculative_backend.empty() ? gufo::core::SessionMode::kAutoregressive
-                                      : gufo::core::SessionMode::kSpeculative,
-      kDefaultContext, &error);
-  if (!session) {
-    std::cerr << "DeepSeek session creation failed: " << error << '\n';
-    return 1;
-  }
-  std::vector<int> prompt_tokens;
-  if (opt.use_chat_template) {
-    const auto reasoning = PromptReasoningOptions(opt);
-    std::vector<models::deepseek_v4_flash::ChatMessage> messages;
-    if (!opt.system_prompt.empty()) {
-      messages.push_back({.role = "system",
-                          .content = opt.system_prompt,
-                          .reasoning_content = {},
-                          .tool_calls = {}});
-    }
-    messages.push_back({.role = "user",
-                        .content = opt.prompt_text,
-                        .reasoning_content = {},
-                        .tool_calls = {}});
-    prompt_tokens = model->EncodeChat(
-        messages,
-        models::deepseek_v4_flash::ResolveDeepSeekChatOptions(reasoning));
-  } else {
-    prompt_tokens = model->Tokenize(opt.prompt_text);
-  }
-  return GenerateDeepSeekResponse(opt, model, *session, prompt_tokens);
-}
-
-int RunDeepSeekChat(const PromptOptions& opt, const core::GgufReader& reader,
-                    std::chrono::steady_clock::time_point load_start) {
-  if (!opt.use_chat_template) {
-    std::cerr << "DeepSeek interactive chat requires chat framing; use prompt "
-                 "--raw for raw text\n";
-    return 1;
-  }
-  auto model = LoadDeepSeekModel(opt, reader, load_start);
-  if (!model)
-    return 1;
-  std::string error;
-  auto session = model->CreateSession(
-      opt.speculative_backend.empty() ? gufo::core::SessionMode::kAutoregressive
-                                      : gufo::core::SessionMode::kSpeculative,
-      kDefaultContext, &error);
-  if (!session) {
-    std::cerr << "DeepSeek session creation failed: " << error << '\n';
-    return 1;
-  }
-  std::vector<models::deepseek_v4_flash::ChatMessage> history;
-  if (!opt.system_prompt.empty()) {
-    history.push_back({.role = "system",
-                       .content = opt.system_prompt,
-                       .reasoning_content = {},
-                       .tool_calls = {}});
-  }
-  const auto reasoning = PromptReasoningOptions(opt);
-  const auto chat_options =
-      models::deepseek_v4_flash::ResolveDeepSeekChatOptions(reasoning);
-  std::cout << "=== Gufo Interactive Chat (DeepSeek V4 Flash) ===\n"
-            << "Type 'exit' or Ctrl+D to quit.\n\n";
-  for (std::string input;;) {
-    std::cout << ">>> User: " << std::flush;
-    if (!std::getline(std::cin, input) || input == "exit" || input == "quit")
-      break;
-    if (input.empty())
-      continue;
-    history.push_back({.role = "user",
-                       .content = input,
-                       .reasoning_content = {},
-                       .tool_calls = {}});
-    const auto tokens = model->EncodeChat(history, chat_options);
-    std::cout << "<<< Assistant: ";
-    std::string reply;
-    if (GenerateDeepSeekResponse(opt, model, *session, tokens, &reply) != 0)
-      return 1;
-    models::deepseek_v4_flash::ChatMessage response{};
-    response.role = "assistant";
-    if (chat_options.enable_thinking) {
-      constexpr std::string_view end = "</think>";
-      const auto boundary = reply.find(end);
-      response.reasoning_content = reply.substr(0, boundary);
-      if (boundary != std::string::npos) {
-        response.content = reply.substr(boundary + end.size());
-      }
-    } else {
-      response.content = std::move(reply);
-    }
-    history.push_back(std::move(response));
-    std::cout << '\n';
-  }
-  return 0;
-}
 
 std::shared_ptr<models::qwen::vision::Encoder> LoadQwenVision(
     const PromptOptions& opt, const core::GgufReader& reader) {
@@ -893,8 +571,7 @@ static std::optional<PromptOptions> ParseTextOptions(
   PromptOptions opt;
   gufo::cli::ArgParser parser("gufo prompt",
                               "Execute one prompt request and exit.");
-  bool speculative_explicit = false;
-  RegisterTextOptions(parser, opt, speculative_explicit, command);
+  RegisterTextOptions(parser, opt, command);
 
   if (!parser.Parse(args, error_msg)) {
     return std::nullopt;
@@ -916,9 +593,6 @@ static std::optional<PromptOptions> ParseTextOptions(
     if (error_msg)
       *error_msg = "image input requires ROCm and chat framing";
     return std::nullopt;
-  }
-  if (!speculative_explicit && !opt.dspark_model_path.empty()) {
-    opt.speculative_backend = "dspark";
   }
   if (opt.force_cpu && !opt.speculative_backend.empty()) {
     if (error_msg != nullptr) {
@@ -1062,22 +736,6 @@ int RunPrompt(std::span<const char* const> args) {
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
-
-#if defined(ENGINE_ENABLE_HIP)
-  if (IsDeepSeekV4Flash(*reader)) {
-    if (!opt.image_paths.empty() || !opt.vision_model_path.empty()) {
-      std::cerr << "DeepSeek does not support image input\n";
-      return 2;
-    }
-    return RunDeepSeekPrompt(opt, *reader, model_load_start);
-  }
-#else
-  if (IsDeepSeekV4Flash(*reader)) {
-    std::cerr << "DeepSeek V4 Flash requires ENGINE_ENABLE_HIP=ON\n";
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-#endif
 
   std::string rendered_prompt = opt.prompt_text;
   std::vector<tokenization::ContentSpan> content_spans;
@@ -1299,21 +957,6 @@ int RunChat(std::span<const char* const> args) {
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
-
-#if defined(ENGINE_ENABLE_HIP)
-  if (IsDeepSeekV4Flash(*reader)) {
-    if (!opt.image_paths.empty() || !opt.vision_model_path.empty()) {
-      std::cerr << "DeepSeek does not support image input\n";
-      return 2;
-    }
-    return RunDeepSeekChat(opt, *reader, model_load_start);
-  }
-#else
-  if (IsDeepSeekV4Flash(*reader)) {
-    std::cerr << "DeepSeek V4 Flash requires ENGINE_ENABLE_HIP=ON\n";
-    return 1;
-  }
-#endif
 
   const tokenization::QwenTokenizer* tokenizer = nullptr;
   std::string architecture;

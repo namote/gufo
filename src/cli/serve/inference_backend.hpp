@@ -24,10 +24,6 @@ namespace gufo::hip {
 class QwenGpuModel;
 }
 
-namespace gufo::models::deepseek_v4_flash {
-class Model;
-}
-
 namespace gufo::models::qwen4exp {
 class Model;
 }
@@ -47,8 +43,8 @@ class CollectionRunner;
 enum class TextSpeculativeBackend : std::uint8_t {
   kDisabled,
   kDFlash,
-  kDSpark,
-  kMtp,  ///< Qwen MTP draft block
+  kDSpark,  ///< Inkling 2 Mini DSpark drafter
+  kMtp,     ///< Qwen MTP draft block
 };
 
 struct TextSpeculativeConfig {
@@ -63,8 +59,6 @@ struct TextSpeculativeConfig {
 struct TextDiskCacheConfig {
   std::filesystem::path directory;
   std::size_t capacity_bytes{TextRunnerDiskCacheOptions::kDefaultCapacityBytes};
-  /// Zero selects the automatic host RAM budget after session allocation.
-  std::size_t staging_capacity_bytes{0};
   std::string model_artifact_fingerprint;
   std::string draft_model_artifact_fingerprint;
 };
@@ -120,16 +114,6 @@ public:
             TextRunnerCacheOptions cache_config = {},
             hip::QwenExecutionPolicy execution_policy =
                 hip::QwenExecutionPolicy::Production());
-
-  /// Installs a previously loaded DeepSeek model with request-owned sessions.
-  bool load(std::shared_ptr<models::deepseek_v4_flash::Model> model,
-            std::string* error, std::uint32_t max_context = 0,
-            std::size_t session_count = 1,
-            TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {},
-            TextSpeculativeConfig speculative_config = {},
-            TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerCacheOptions cache_config = {});
 
   /// Installs a previously loaded Qwen3.8-Flash-Next model with
   /// request-owned sessions, the model's tokenizer, and host-memory

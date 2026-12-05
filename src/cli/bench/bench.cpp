@@ -25,8 +25,6 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
-#include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
@@ -88,8 +86,7 @@ std::optional<std::vector<std::size_t>> ParseCommaSeparatedSizes(
 }
 
 void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
-                          bool& explicit_p, bool& explicit_n,
-                          bool& speculative_explicit) {
+                          bool& explicit_p, bool& explicit_n) {
   parser.AddOption("-m", "--model", "PATH",
                    "Path to GGUF model file (required)", "Model",
                    &opt.model_path);
@@ -143,25 +140,6 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
         return true;
       });
 
-  parser.AddCustomOption(
-      "-c", "--concurrency", "n,n,...",
-      "DS4 simultaneous requests, 1..8 (default: 1); pp is aggregate, tg per "
-      "user",
-      "Workload",
-      [&opt](std::string_view, std::string_view value, std::string* error) {
-        auto sizes = ParseCommaSeparatedSizes(value, true);
-        if (!sizes || sizes->empty() ||
-            std::any_of(sizes->begin(), sizes->end(),
-                        [](auto size) { return size < 1 || size > 8; })) {
-          if (error)
-            *error =
-                "--concurrency requires DS4 request counts between 1 and 8";
-          return false;
-        }
-        opt.concurrency = std::move(*sizes);
-        return true;
-      });
-
   parser.AddOption(
       "-r", "--repetitions", "N",
       "Repetitions per test point for variance reduction (default: 1)",
@@ -185,13 +163,12 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
         return true;
       });
 
-  const auto parse_speculative_backend =
-      [&opt, &speculative_explicit](std::string_view, std::string_view value,
-                                    std::string* error) -> bool {
-    speculative_explicit = true;
+  const auto parse_speculative_backend = [&opt](std::string_view,
+                                                std::string_view value,
+                                                std::string* error) -> bool {
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dflash2" || value == "mtp") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -201,8 +178,8 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
     return true;
   };
   parser.AddCustomOption("", "--speculative", "MODE",
-                         "Draft backend: dflash2, mtp, dspark, or off",
-                         "Speculative", parse_speculative_backend);
+                         "Draft backend: dflash2, mtp, or off", "Speculative",
+                         parse_speculative_backend);
   parser.AddOption("", "--dflash-model", "PATH",
                    "Path to Qwen DFlash2 GGUF file", "Speculative",
                    &opt.dflash_model_path);
@@ -210,9 +187,6 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
       "", "--draft-policy", "POLICY",
       "DFlash2 block length: fixed or adaptive (default: adaptive)",
       "Speculative", &opt.draft_policy);
-  parser.AddOption("", "--dspark-model", "PATH",
-                   "DeepSeek V4 Flash DSpark support GGUF", "Speculative",
-                   &opt.dspark_model_path);
   parser.AddOption("", "--mtp-model", "PATH",
                    "Path to quantized Qwen MTP draft head GGUF file",
                    "Speculative", &opt.mtp_model_path);
@@ -357,534 +331,6 @@ bool ValidatePrefill(hip::QwenGpuExecutor& executor,
          sequential_token == batched_token;
 }
 
-bool IsDeepSeekV4Flash(const core::GgufReader& reader) {
-  return reader.GetMetadataString("general.architecture") == "deepseek4";
-}
-
-std::vector<int> MakeDeepSeekBenchmarkTokens(
-    const models::deepseek_v4_flash::Model& model, std::size_t count) {
-  const auto pattern = model.Tokenize(
-      "The quick brown fox jumps over the lazy dog. "
-      "Strix Halo executes this deterministic benchmark sequence. ");
-  if (pattern.empty()) {
-    throw std::runtime_error("DeepSeek benchmark token pattern is empty");
-  }
-  std::vector<int> tokens(count);
-  for (std::size_t index = 0; index < count; ++index) {
-    tokens[index] = pattern[index % pattern.size()];
-  }
-  return tokens;
-}
-
-int RunDeepSeekBenchmark(
-    const BenchOptions& options,
-    const std::shared_ptr<const core::GgufReader>& reader,
-    std::chrono::steady_clock::time_point model_load_start) {
-  int device_count = 0;
-  if (hipGetDeviceCount(&device_count) != hipSuccess || device_count == 0) {
-    std::cerr << "Error: no HIP GPU is available for DeepSeek V4 Flash\n";
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-
-  const auto max_or_zero = [](const std::vector<std::size_t>& values) {
-    return values.empty() ? std::size_t{0}
-                          : *std::max_element(values.begin(), values.end());
-  };
-  const std::size_t max_depth = max_or_zero(options.n_depths);
-  const std::size_t max_prompt = max_or_zero(options.n_prompts);
-  const std::size_t max_generation = max_or_zero(options.n_gens);
-  constexpr std::size_t context_limit = std::numeric_limits<int>::max() - 1;
-  if (max_depth > context_limit || max_prompt > context_limit - max_depth ||
-      max_generation > context_limit - std::max<std::size_t>(max_depth, 16) ||
-      options.validate_prefill_tokens > context_limit) {
-    std::cerr << "Error: requested DeepSeek benchmark context is too large\n";
-    return 1;
-  }
-  const std::size_t required_context =
-      std::max({std::size_t{4096}, max_depth + max_prompt + 1,
-                std::max<std::size_t>(max_depth, 16) + max_generation + 1,
-                options.validate_prefill_tokens + 1});
-  const bool dspark = options.speculative_backend == "dspark";
-  if (!options.speculative_backend.empty() && !dspark) {
-    std::cerr << "Error: DeepSeek supports only --speculative dspark or off\n";
-    return 1;
-  }
-  if (dspark && options.dspark_model_path.empty()) {
-    std::cerr << "Error: --speculative dspark requires --dspark-model\n";
-    return 1;
-  }
-  if (dspark && options.min_draft_tokens != 1) {
-    std::cerr << "Error: DSpark uses model-owned adaptive drafting; custom "
-                 "draft floors are unsupported\n";
-    return 1;
-  }
-
-  // Both paths use the server's target distribution. Stochastic DSpark
-  // preserves that distribution, with its own reproducible RNG trace.
-  const bool sampled = !options.sampling.can_use_unmodified_argmax();
-  const auto sampling_config = options.sampling;
-  const auto sample_next = [&](models::deepseek_v4_flash::Session& session,
-                               sampling::SamplerState& sampler,
-                               std::string* error_msg) -> int {
-    int token = session.TakePendingDsparkToken();
-    if (token < 0) {
-      const auto logits = session.CopyLogits(error_msg);
-      if (logits.empty())
-        return -1;
-      token = static_cast<int>(sampler.Sample(logits));
-    }
-    sampler.Accept(static_cast<sampling::TokenId>(token));
-    return token;
-  };
-
-  std::string error;
-  auto model = models::deepseek_v4_flash::Model::Load(
-      options.model_path,
-      models::deepseek_v4_flash::ModelOptions{
-          .max_context = static_cast<std::uint32_t>(required_context),
-          .dspark_model_path = dspark ? options.dspark_model_path : "",
-      },
-      &error);
-  if (model == nullptr) {
-    std::cerr << "Error creating DeepSeek V4 Flash model: " << error << '\n';
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-  PrintModelLoadTime(model_load_start);
-
-  const auto tokens = MakeDeepSeekBenchmarkTokens(*model, required_context);
-  if (options.validate_prefill_tokens != 0) {
-    auto sequential =
-        model->CreateSession(options.speculative_backend.empty()
-                                 ? gufo::core::SessionMode::kAutoregressive
-                                 : gufo::core::SessionMode::kSpeculative,
-                             required_context, &error);
-    auto batched =
-        model->CreateSession(options.speculative_backend.empty()
-                                 ? gufo::core::SessionMode::kAutoregressive
-                                 : gufo::core::SessionMode::kSpeculative,
-                             required_context, &error);
-    const auto prefix =
-        std::span(tokens).first(options.validate_prefill_tokens);
-    if (!sequential || !batched || !sequential->Sync(prefix.first(1), &error) ||
-        !batched->Sync(prefix, &error)) {
-      std::cerr << "DeepSeek prefill validation failed: " << error << '\n';
-      return 1;
-    }
-    for (const int token : prefix.subspan(1)) {
-      if (!sequential->Evaluate(token, &error)) {
-        std::cerr << "DeepSeek scalar reference failed: " << error << '\n';
-        return 1;
-      }
-    }
-    const auto reference = sequential->CopyLogits(&error);
-    const auto candidate = batched->CopyLogits(&error);
-    if (reference.empty() || reference.size() != candidate.size()) {
-      std::cerr << "DeepSeek validation logit readback failed: " << error
-                << '\n';
-      return 1;
-    }
-    const auto comparison = testing::CompareLogits(reference, candidate);
-    const std::size_t rank =
-        1 + std::count_if(candidate.begin(), candidate.end(), [&](float value) {
-          return value > candidate[comparison.reference_argmax];
-        });
-    std::cout << "[Prefill Validation] tokens=" << prefix.size()
-              << " finite=" << comparison.finite
-              << " scalar_winner_rank=" << rank
-              << " rmse=" << comparison.root_mean_square_error
-              << " cosine=" << comparison.cosine_similarity
-              << " max_error=" << comparison.max_abs_diff << '\n';
-    if (!comparison.finite || rank > 3 ||
-        comparison.root_mean_square_error > 1.12F ||
-        comparison.cosine_similarity < 0.979F ||
-        comparison.max_abs_diff > 5.0F) {
-      return 1;
-    }
-  }
-  const double size_gib = ArtifactSizeGiB(*reader);
-  const auto model_name = model->ModelName();
-
-  std::cout << "| " << std::left << std::setw(32) << "model"
-            << " | " << std::right << std::setw(10) << "size"
-            << " | " << std::left << std::setw(10) << "backend"
-            << " | " << std::right << std::setw(18) << "test"
-            << " | " << std::right << std::setw(21) << "t/s"
-            << " |\n"
-            << "| " << std::string(32, '-') << " | " << std::string(10, '-')
-            << " | " << std::string(10, '-') << " | " << std::string(18, '-')
-            << " | " << std::string(21, '-') << " |\n";
-
-  std::ostringstream size_text;
-  size_text << std::fixed << std::setprecision(2) << size_gib << " GiB";
-  const auto print_result = [&](std::string_view test_name,
-                                const BenchStats& stats) {
-    std::ostringstream throughput;
-    throughput << std::fixed << std::setprecision(2) << stats.mean << " ± "
-               << stats.stddev;
-    std::cout << "| " << std::left << std::setw(32) << model_name << " | "
-              << std::right << std::setw(10) << size_text.str() << " | "
-              << std::left << std::setw(10) << "ROCm (HIP)"
-              << " | " << std::right << std::setw(18) << test_name << " | "
-              << std::right << std::setw(21) << throughput.str() << " |\n"
-              << std::flush;
-  };
-
-  for (const std::size_t concurrency : options.concurrency) {
-    if (concurrency > 1) {
-      using models::deepseek_v4_flash::Session;
-      for (const std::size_t depth : options.n_depths) {
-        auto base = model->CreateSession(
-            options.speculative_backend.empty()
-                ? gufo::core::SessionMode::kAutoregressive
-                : gufo::core::SessionMode::kSpeculative,
-            static_cast<uint32_t>(required_context), &error);
-        const std::size_t prefix = depth > 0 ? depth : 16;
-        if (!base || !base->Sync(std::span(tokens).first(prefix), &error)) {
-          std::cerr << "Error preparing concurrent depth: " << error << '\n';
-          return 1;
-        }
-        auto snapshot = base->SaveSnapshot(&error);
-        if (!snapshot) {
-          std::cerr << "Error preparing concurrent snapshot: " << error << '\n';
-          return 1;
-        }
-        base.reset();
-        for (const bool generate : {false, true}) {
-          for (const std::size_t count :
-               generate ? options.n_gens : options.n_prompts) {
-            std::vector<double> runs;
-            for (std::size_t repeat = 0; repeat < options.repetitions;
-                 ++repeat) {
-              std::vector<std::unique_ptr<Session>> sessions;
-              std::vector<std::vector<int>> generated(concurrency);
-              const std::vector<sampling::TokenId> history(
-                  tokens.begin(), tokens.begin() + prefix);
-              std::vector<sampling::SamplerState> samplers(
-                  concurrency,
-                  sampling::SamplerState(sampling_config, history));
-              for (std::size_t i = 0; i < concurrency; ++i) {
-                auto session = model->CreateSession(
-                    options.speculative_backend.empty()
-                        ? gufo::core::SessionMode::kAutoregressive
-                        : gufo::core::SessionMode::kSpeculative,
-                    static_cast<uint32_t>(required_context), &error);
-                if (!session ||
-                    ((generate || depth > 0) &&
-                     !session->RestoreSnapshot(*snapshot, &error))) {
-                  std::cerr << "Error restoring concurrent depth: " << error
-                            << '\n';
-                  return 1;
-                }
-                sessions.push_back(std::move(session));
-                generated[i].reserve(count);
-              }
-              const auto start = std::chrono::steady_clock::now();
-              if (!generate) {
-                for (auto& session : sessions) {
-                  if (!session->Sync(std::span(tokens).first(depth + count),
-                                     &error)) {
-                    std::cerr << "Error in concurrent prefill: " << error
-                              << '\n';
-                    return 1;
-                  }
-                }
-              } else if (dspark) {
-                std::vector<std::vector<int>> emitted(concurrency);
-                while (true) {
-                  std::vector<models::deepseek_v4_flash::SessionDsparkBatchItem>
-                      items;
-                  std::vector<std::size_t> active;
-                  std::vector<std::unique_ptr<
-                      models::deepseek_v4_flash::DsparkSamplerBridge>>
-                      bridges;
-                  for (std::size_t i = 0; i < concurrency; ++i) {
-                    if (generated[i].size() == count)
-                      continue;
-                    active.push_back(i);
-                    const ds4_dspark_sampler* hook = nullptr;
-                    if (sampled) {
-                      bridges.push_back(
-                          std::make_unique<
-                              models::deepseek_v4_flash::DsparkSamplerBridge>(
-                              samplers[i]));
-                      hook = bridges.back()->hook();
-                    }
-                    items.push_back({.session = sessions[i].get(),
-                                     .max_tokens = count - generated[i].size(),
-                                     .max_draft_tokens = options.draft_tokens,
-                                     .emitted = &emitted[i],
-                                     .sampler = hook});
-                  }
-                  if (items.empty())
-                    break;
-                  if (!model->DsparkStepBatch(items, &error)) {
-                    std::cerr << "Error in concurrent DSpark: " << error
-                              << '\n';
-                    return 1;
-                  }
-                  for (std::size_t slot = 0; slot < active.size(); ++slot) {
-                    const auto i = active[slot];
-                    if (emitted[i].empty() ||
-                        emitted[i].size() > count - generated[i].size()) {
-                      std::cerr << "Error: DSpark returned an invalid "
-                                   "benchmark token count\n";
-                      return 1;
-                    }
-                    if (sampled) {
-                      samplers[i].SetRngState(bridges[slot]->rng_state());
-                      for (const int token : emitted[i]) {
-                        samplers[i].Accept(
-                            static_cast<sampling::TokenId>(token));
-                      }
-                    }
-                    generated[i].insert(generated[i].end(), emitted[i].begin(),
-                                        emitted[i].end());
-                  }
-                }
-              } else {
-                for (std::size_t step = 0; step < count; ++step) {
-                  std::vector<models::deepseek_v4_flash::SessionBatchItem>
-                      items;
-                  for (std::size_t i = 0; i < concurrency; ++i) {
-                    const int token =
-                        sampled ? sample_next(*sessions[i], samplers[i], &error)
-                                : sessions[i]->SelectNext(0.0F, nullptr);
-                    if (token < 0) {
-                      std::cerr << "Error in concurrent sampling: " << error
-                                << '\n';
-                      return 1;
-                    }
-                    generated[i].push_back(token);
-                    items.push_back(
-                        {.session = sessions[i].get(), .token = token});
-                  }
-                  if (!model->EvaluateBatch(items, &error)) {
-                    std::cerr << "Error in concurrent target decode: " << error
-                              << '\n';
-                    return 1;
-                  }
-                }
-              }
-              const double seconds =
-                  std::chrono::duration<double>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-              runs.push_back(
-                  static_cast<double>(count) *
-                  (generate ? 1.0 : static_cast<double>(concurrency)) /
-                  seconds);
-              if (options.verbose && generate) {
-                for (std::size_t i = 0; i < concurrency; ++i) {
-                  const auto stats = sessions[i]->DsparkStatistics();
-                  const auto* bytes =
-                      reinterpret_cast<const uint8_t*>(generated[i].data());
-                  std::cerr << "DeepSeek tg C=" << concurrency
-                            << " depth=" << depth << " request=" << i
-                            << " accepted=" << stats.support_accepted
-                            << " drafted=" << stats.support_drafted
-                            << " steps=" << stats.steps
-                            << " skipped=" << stats.skipped << " output_sha256="
-                            << crypto::Sha256Hex(std::span(
-                                   bytes, generated[i].size() * sizeof(int)))
-                            << '\n';
-                }
-              }
-            }
-            print_result(MakeTestName(generate ? "tg" : "pp", count, depth) +
-                             " C" + std::to_string(concurrency),
-                         ComputeStats(runs));
-          }
-        }
-      }
-      continue;
-    }
-    std::unique_ptr<models::deepseek_v4_flash::Session> prepared_session;
-    std::size_t prepared_depth = 0;
-    for (const std::size_t depth : options.n_depths) {
-      std::unique_ptr<models::deepseek_v4_flash::SessionSnapshot> snapshot;
-      if (depth > 0) {
-        if (prepared_session == nullptr || depth < prepared_depth) {
-          prepared_session = model->CreateSession(
-              options.speculative_backend.empty()
-                  ? gufo::core::SessionMode::kAutoregressive
-                  : gufo::core::SessionMode::kSpeculative,
-              static_cast<std::uint32_t>(required_context), &error);
-          prepared_depth = 0;
-        }
-        if (prepared_session == nullptr ||
-            !prepared_session->Sync(std::span(tokens.data(), depth), &error)) {
-          std::cerr << "Error preparing DeepSeek depth " << depth << ": "
-                    << error << '\n';
-          return 1;
-        }
-        prepared_depth = depth;
-        snapshot = prepared_session->SaveSnapshot(&error);
-        if (snapshot == nullptr) {
-          std::cerr << "Error snapshotting DeepSeek depth " << depth << ": "
-                    << error << '\n';
-          return 1;
-        }
-        if (options.verbose) {
-          std::cerr << "Prepared DeepSeek depth " << depth
-                    << " snapshot_bytes=" << snapshot->SizeBytes() << '\n';
-        }
-      }
-
-      for (const std::size_t prompt_length : options.n_prompts) {
-        if (depth + prompt_length >= required_context) {
-          std::cerr << "Error: DeepSeek prompt benchmark exceeds context\n";
-          return 1;
-        }
-        std::vector<double> runs;
-        runs.reserve(options.repetitions);
-        for (std::size_t repetition = 0; repetition < options.repetitions;
-             ++repetition) {
-          std::unique_ptr<models::deepseek_v4_flash::Session> local_session;
-          models::deepseek_v4_flash::Session* session = prepared_session.get();
-          if (snapshot == nullptr) {
-            local_session = model->CreateSession(
-                options.speculative_backend.empty()
-                    ? gufo::core::SessionMode::kAutoregressive
-                    : gufo::core::SessionMode::kSpeculative,
-                static_cast<std::uint32_t>(required_context), &error);
-            session = local_session.get();
-            if (session != nullptr && depth > 0 &&
-                !session->Sync(std::span(tokens).first(depth), &error)) {
-              session = nullptr;
-            }
-          } else if (!prepared_session->RestoreSnapshot(*snapshot, &error)) {
-            std::cerr << "Error restoring DeepSeek depth: " << error << '\n';
-            return 1;
-          }
-          if (session == nullptr) {
-            std::cerr << "Error creating DeepSeek session: " << error << '\n';
-            return 1;
-          }
-          const auto start = std::chrono::steady_clock::now();
-          if (!session->Sync(std::span(tokens.data(), depth + prompt_length),
-                             &error)) {
-            std::cerr << "Error running DeepSeek prefill: " << error << '\n';
-            return 1;
-          }
-          const double seconds = std::chrono::duration<double>(
-                                     std::chrono::steady_clock::now() - start)
-                                     .count();
-          runs.push_back(static_cast<double>(prompt_length) / seconds);
-          if (options.verbose) {
-            std::cerr << "DeepSeek pp depth=" << depth
-                      << " payload_bytes=" << session->PayloadBytes() << '\n';
-          }
-        }
-        print_result(MakeTestName("pp", prompt_length, depth),
-                     ComputeStats(runs));
-      }
-
-      for (const std::size_t generation_length : options.n_gens) {
-        const std::size_t prefix_length = depth > 0 ? depth : 16;
-        if (prefix_length + generation_length >= required_context) {
-          std::cerr << "Error: DeepSeek generation benchmark exceeds context\n";
-          return 1;
-        }
-        std::vector<double> runs;
-        runs.reserve(options.repetitions);
-        for (std::size_t repetition = 0; repetition < options.repetitions;
-             ++repetition) {
-          std::unique_ptr<models::deepseek_v4_flash::Session> local_session;
-          models::deepseek_v4_flash::Session* session = prepared_session.get();
-          if (snapshot == nullptr) {
-            local_session = model->CreateSession(
-                options.speculative_backend.empty()
-                    ? gufo::core::SessionMode::kAutoregressive
-                    : gufo::core::SessionMode::kSpeculative,
-                static_cast<std::uint32_t>(required_context), &error);
-            session = local_session.get();
-            if (session != nullptr &&
-                !session->Sync(std::span(tokens.data(), prefix_length),
-                               &error)) {
-              session = nullptr;
-            }
-          } else if (!prepared_session->RestoreSnapshot(*snapshot, &error)) {
-            session = nullptr;
-          }
-          if (session == nullptr) {
-            std::cerr << "Error preparing DeepSeek generation: " << error
-                      << '\n';
-            return 1;
-          }
-
-          std::vector<int> generated;
-          generated.reserve(generation_length);
-          const std::vector<sampling::TokenId> history(
-              tokens.begin(), tokens.begin() + prefix_length);
-          sampling::SamplerState sampler(sampling_config, history);
-          const auto start = std::chrono::steady_clock::now();
-          for (std::size_t step = 0; step < generation_length;) {
-            if (dspark) {
-              std::vector<int> emitted;
-              std::optional<models::deepseek_v4_flash::DsparkSamplerBridge>
-                  bridge;
-              if (sampled)
-                bridge.emplace(sampler);
-              if (!session->DsparkStep(generation_length - step,
-                                       options.draft_tokens, &emitted, &error,
-                                       bridge ? bridge->hook() : nullptr) ||
-                  emitted.empty()) {
-                std::cerr << "Error running DSpark decode: " << error << '\n';
-                return 1;
-              }
-              if (bridge) {
-                sampler.SetRngState(bridge->rng_state());
-                for (const int token : emitted) {
-                  sampler.Accept(static_cast<sampling::TokenId>(token));
-                }
-              }
-              generated.insert(generated.end(), emitted.begin(), emitted.end());
-              step += emitted.size();
-            } else {
-              const int token = sampled ? sample_next(*session, sampler, &error)
-                                        : session->SelectNext(0.0F, nullptr);
-              if (token < 0 || !session->Evaluate(token, &error)) {
-                std::cerr << "Error running DeepSeek decode: " << error << '\n';
-                return 1;
-              }
-              generated.push_back(token);
-              ++step;
-            }
-          }
-          const double seconds = std::chrono::duration<double>(
-                                     std::chrono::steady_clock::now() - start)
-                                     .count();
-          runs.push_back(static_cast<double>(generation_length) / seconds);
-          if (options.verbose) {
-            const auto stats = session->DsparkStatistics();
-            const auto* bytes =
-                reinterpret_cast<const uint8_t*>(generated.data());
-            std::cerr << "DeepSeek tg C=1 depth=" << depth
-                      << " request=0 accepted=" << stats.support_accepted
-                      << " drafted=" << stats.support_drafted
-                      << " steps=" << stats.steps
-                      << " skipped=" << stats.skipped << " output_sha256="
-                      << crypto::Sha256Hex(
-                             std::span(bytes, generated.size() * sizeof(int)))
-                      << '\n';
-          }
-        }
-        print_result(MakeTestName("tg", generation_length, depth),
-                     ComputeStats(runs));
-      }
-
-      if (snapshot && !prepared_session->RestoreSnapshot(*snapshot, &error)) {
-        std::cerr << "Error restoring final DeepSeek depth: " << error << '\n';
-        return 1;
-      }
-    }
-  }
-  std::cout << '\n';
-  return 0;
-}
-
 bool IsQwen38FlashNext(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "qwen4exp";
 }
@@ -919,11 +365,6 @@ int RunQwen38FlashNextBenchmark(
   }
   if (mtp && options.mtp_model_path.empty()) {
     std::cerr << "Error: --speculative mtp requires --mtp-model\n";
-    return 1;
-  }
-  if (options.concurrency != std::vector<std::size_t>{1}) {
-    std::cerr << "Error: Flash-Next bench supports C1; use the serving "
-                 "benchmark for concurrent requests\n";
     return 1;
   }
   if (mtp && options.min_draft_tokens != 1) {
@@ -1219,12 +660,10 @@ void PrintBenchHelp(std::string_view program_name) {
   BenchOptions opt;
   bool explicit_p = false;
   bool explicit_n = false;
-  bool speculative_explicit = false;
   ArgParser parser(
       std::string(program_name) + " bench",
       "Benchmark prompt processing (pp) and token generation (tg) throughput.");
-  RegisterBenchOptions(parser, opt, explicit_p, explicit_n,
-                       speculative_explicit);
+  RegisterBenchOptions(parser, opt, explicit_p, explicit_n);
   parser.PrintHelp();
 }
 
@@ -1238,9 +677,7 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
       "gufo bench",
       "Benchmark prompt processing (pp) and token generation (tg) "
       "throughput.");
-  bool speculative_explicit = false;
-  RegisterBenchOptions(parser, opt, explicit_p, explicit_n,
-                       speculative_explicit);
+  RegisterBenchOptions(parser, opt, explicit_p, explicit_n);
 
   if (!parser.Parse(args, error_msg)) {
     return std::nullopt;
@@ -1261,10 +698,6 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
       *error_msg =
           "Benchmark needs positive repetitions and at least one workload";
     return std::nullopt;
-  }
-
-  if (!speculative_explicit && !opt.dspark_model_path.empty()) {
-    opt.speculative_backend = "dspark";
   }
 
   if (opt.draft_tokens == 0 || opt.min_draft_tokens == 0 ||
@@ -1354,20 +787,12 @@ int RunBench(std::span<const char* const> args) {
     std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
     return 1;
   }
-  if (IsDeepSeekV4Flash(*reader)) {
-    return RunDeepSeekBenchmark(opt, reader, model_load_start);
-  }
   if (IsQwen38FlashNext(*reader)) {
     return RunQwen38FlashNextBenchmark(opt, reader, model_load_start);
   }
 
-  if (opt.concurrency != std::vector<std::size_t>{1}) {
-    std::cerr << "Error: concurrent model benchmarks currently support DS4 "
-                 "only; use the serving benchmark for Qwen\n";
-    return 1;
-  }
   if (!opt.sampling.can_use_unmodified_argmax()) {
-    std::cerr << "Error: sampled model benchmarks support DS4 and Flash-Next; "
+    std::cerr << "Error: sampled model benchmarks support Flash-Next; "
                  "use the serving benchmark for Qwen\n";
     return 1;
   }

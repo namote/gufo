@@ -82,7 +82,7 @@ void TestPooledRows() {
          "Flash-Next block bytes");
 }
 
-// DeepSeek-like compressed planes: 1/4 and 1/128 rows, different layer
+// Compressed attention planes: 1/4 and 1/128 rows, different layer
 // counts, four planes.
 void TestCompressedRows() {
   const KvBlockGeometry g(

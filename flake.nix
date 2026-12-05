@@ -168,9 +168,6 @@
               };
           # Optional benchmark packages: excluded from Gufo, the default
           # development shell and hosted checks.
-          ds4-reference = pkgs.${system}.callPackage ./.devops/nix/ds4-reference.nix {
-            rocmPackages = pkgs.${system}.rocmPackages.gfx1151;
-          };
           llama-cpp-reference = llamaReferences.${system}.release;
           llama-cpp-mtp-reference = llamaReferences.${system}.mtp;
         }
@@ -576,12 +573,10 @@
                 cacheDiskBytes = 1024;
               };
               dsparkCmd = mkServe {
-                model = "/var/models/ds4.gguf";
+                model = "/var/models/inkling2.gguf";
                 speculative = "dspark";
                 dsparkModel = "/var/models/dspark.gguf";
                 draftTokens = 3;
-                # Only DeepSeek's legacy disk store takes a staging budget.
-                cacheDiskStagingBytes = 512;
               };
               mtpCmd = mkServe {
                 model = "/var/models/qwen-flash.gguf";
@@ -644,7 +639,6 @@
               echo "$dspark_cmd" | grep -F -- "--speculative dspark"
               echo "$dspark_cmd" | grep -F -- "--dspark-model /var/models/dspark.gguf"
               echo "$dspark_cmd" | grep -F -- "--draft-tokens 3"
-              echo "$dspark_cmd" | grep -F -- "--cache-disk-staging-bytes 512"
               if echo "$dspark_cmd" | grep -E -- '--mtp-model|--draft-policy'; then
                 exit 1
               fi

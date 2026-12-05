@@ -105,7 +105,7 @@ void TestDefaults() {
                accepted,
            "explicit fp16 is accepted where KV is FP16");
   }
-  for (const std::string_view architecture : {"deepseek4", "gemma4", "llama"}) {
+  for (const std::string_view architecture : {"gemma4", "llama"}) {
     Expect(!gufo::cli::DefaultKvCacheType(architecture),
            "models without FP16 KV have no type default");
     bool accepted = false;
@@ -123,10 +123,7 @@ void TestRefusals() {
   };
   // Models whose KV is not FP16 refuse every explicit value.
   for (const auto& [architecture, message] :
-       {Case{"deepseek4",
-             "DeepSeek V4 Flash does not take --kv-cache-type (its KV cache "
-             "is FP8)"},
-        Case{"gemma4", "architecture 'gemma4' does not take --kv-cache-type"},
+       {Case{"gemma4", "architecture 'gemma4' does not take --kv-cache-type"},
         Case{"llama", "architecture 'llama' does not take --kv-cache-type"}}) {
     for (const auto type : {KvCacheType::kFp16, KvCacheType::kKvarnK4V2,
                             KvCacheType::kKvarnK4V4}) {
@@ -301,8 +298,7 @@ void TestRecurrentState() {
                                             message);
   };
   Storage resolved{};
-  for (const std::string_view architecture :
-       {"qwen35", "qwen4exp", "deepseek4", "gemma4"})
+  for (const std::string_view architecture : {"qwen35", "qwen4exp", "gemma4"})
     Expect(resolve(architecture, std::nullopt, &resolved, &error) &&
                resolved == Storage::kFp32 && error.empty(),
            "an absent option stores fp32");
@@ -323,9 +319,9 @@ void TestRecurrentState() {
         !resolve(architecture, Storage::kFp32, &resolved, &error) &&
             error.find("does not take --recurrent-state") != std::string::npos,
         "models without recurrent state refuse even fp32");
-  Expect(!resolve("deepseek4", Storage::kFp32, &resolved, &error) &&
+  Expect(!resolve("inkling2_loop", Storage::kFp32, &resolved, &error) &&
              error ==
-                 "DeepSeek V4 Flash does not take --recurrent-state (it has "
+                 "Inkling 2 Mini does not take --recurrent-state (it has "
                  "no recurrent state)",
          "models without recurrent state refuse every value");
 

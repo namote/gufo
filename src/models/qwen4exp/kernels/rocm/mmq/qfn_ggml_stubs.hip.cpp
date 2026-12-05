@@ -245,7 +245,7 @@ ggml_backend_hip_context::~ggml_backend_hip_context() {
     }
     // streams[][], hipblas_handles[], and pools[][] are owned-by-value
     // (hipStream_t and hipblasHandle_t are opaque handles - destroying the
-    // context "should" tear them down, but in our shim ds4 manages streams
+    // context "should" tear them down, but in our shim the executor manages streams
     // externally and we leave them alone. The pools auto-destruct via
     // unique_ptr.).
 }

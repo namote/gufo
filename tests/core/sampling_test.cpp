@@ -374,20 +374,17 @@ void TestReasoningBudgetFollowsGrammarEnd() {
          "a partial close still reasons and the budget forces the end, got " +
              spent);
 
-  const auto arguments = JsonConstraint::ToolParameters(
-      gufo::json::parse(R"({"type":"object",
+  const auto arguments =
+      JsonConstraint::ToolParameters(gufo::json::parse(R"({"type":"object",
         "properties":{"value":{"type":"string","const":"42"}},
         "required":["value"],"additionalProperties":false})"),
-      true, JsonConstraint::ToolFormat::kDeepSeek);
+                                     true, JsonConstraint::ToolFormat::kQwen);
   const auto tools = JsonConstraint::WithReasoning(
       JsonConstraint::WithTools(nullptr, {{"record", arguments}}, true, false,
-                                JsonConstraint::ToolFormat::kDeepSeek));
+                                JsonConstraint::ToolFormat::kQwen));
   const std::vector<std::string> native{
-      "thinking", "</think>",
-      "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n",
-      "<｜DSML｜parameter name=\"value\" string=\"true\">42"
-      "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
-      ""};
+      "thinking", "</think>", "<tool_call>\n<function=record>\n",
+      "<parameter=value>\n42\n</parameter>\n</function>\n</tool_call>", ""};
   const auto called = generate(tools, native, 2, {0, 2}, {3, 4});
   Expect(called == native[0] + native[2] + native[3],
          "a native call header ends the budget too, got " + called);

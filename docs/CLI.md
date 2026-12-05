@@ -39,13 +39,11 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
   keys and values are stored, for `serve llm`, `prompt`, `chat` and `bench`.
   A model takes an explicit value only when it stores KV that way. Unset,
   each model keeps its default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on
-  Flash-Next, FP8 on DeepSeek V4 Flash; pass `fp16` to compare with FP16
-  outputs. `kvarn-k4v2` and `kvarn-k4v4` (KVarN: 4-bit keys with
+  Flash-Next; pass `fp16` to compare with FP16 outputs. `kvarn-k4v2` and `kvarn-k4v4` (KVarN: 4-bit keys with
   2- or 4-bit values) run on Qwen3.8-27B in `serve llm`, `prompt`, `chat`
   and `bench`; the prefix cache keeps KVarN group records and the FP16 sink
-  and tail as their own component formats. Flash-Next accepts only `fp16`; DeepSeek V4
-  Flash and Qwen's `--cpu` route (FP32 KV) refuse any value, naming the
-  model. Nothing falls back to another type silently.
+  and tail as their own component formats. Flash-Next accepts only `fp16`;
+  Qwen's `--cpu` route (FP32 KV) refuses any value, naming the model. Nothing falls back to another type silently.
 - `prefillChunk` — prompt tokens processed between active decode steps in
   HTTP serving. Model runtimes choose their own internal prefill batch sizes.
 - `maxTokens` — maximum number of tokens a request may generate. In practice:
@@ -82,11 +80,10 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
 
 - `think` (`"on"` / `"off"` / `"auto"`) — whether the model produces its
   visible thinking before answering. In practice: off for quick chats, on
-  for hard problems. Auto uses the model default: enabled for Qwen3.8 and
-  DeepSeek V4 Flash.
+  for hard problems. Auto uses the model default: enabled for Qwen3.8.
 - `reasoningEffort` (`"auto"`, `"minimal"`, `"low"`, `"medium"`, `"high"`,
   `"xhigh"`, `"max"`) — model instructions controlling reasoning depth,
-  not a token limit. Auto selects Qwen `xhigh` or DeepSeek `high`; more effort
+  not a token limit. Auto selects Qwen `xhigh`; more effort
   can increase response time and generated tokens.
 - `preserveThinking` (`"on"` / `"off"` / `"auto"`) — whether earlier turns'
   thinking is kept in the conversation history. In practice: keeping it can
@@ -103,10 +100,6 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
 - `cacheDiskBytes` — the maximum size of that cache on disk. Qwen27B and Flash-Next also
   count unfinished writes, and lowering it removes its oldest checkpoints
   (by creation) at the next start.
-- `cacheDiskStagingBytes` — RAM used to move cache entries to and from disk.
-  Qwen27B and Flash-Next stream entries of any size through a 1 MiB buffer by default;
-  other models need it to hold a whole entry. See
-  [the server guide](SERVER.md) for the defaults.
 
 **Speculative decoding**
 
@@ -115,11 +108,11 @@ must reproduce the target's tokens; sampled decoding must preserve the target's
 distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
-- `speculative` — `dflash2` for Qwen3.8-27B, `dspark` for DeepSeek V4 Flash,
-  `mtp` for models with a supported MTP head, or `off`. HTTP serving
-  supports `dflash2`, `dspark`, and Flash-Next `mtp`.
+- `speculative` — `dflash2` for Qwen3.8-27B, `dspark` for Inkling 2 Mini
+  (HTTP serving only), `mtp` for models with a supported MTP head, or `off`.
+  HTTP serving supports `dflash2`, `dspark`, and Flash-Next `mtp`.
 - `dflashModel` — path to the DFlash2 companion draft.
-- `dsparkModel` — path to the DSpark support GGUF.
+- `dsparkModel` — path to the Inkling 2 Mini DSpark drafter GGUF.
 - `mtpModel` — path to the MTP draft model.
 - `draftTokens` — maximum tokens drafted per step. Wider drafts go faster
   when the guesses are accepted and waste work when they are rejected.
@@ -260,7 +253,8 @@ gufo diagnose
 
 `serve` starts the OpenAI-compatible server. `chat` maintains an interactive
 conversation. `prompt` executes one request and exits. `eval` grades the pinned
-DS4 capability questions through an already running OpenAI-compatible server.
+antirez/ds4 capability questions through an already running OpenAI-compatible
+server.
 `bench` measures model execution, `video` runs MiniMax H3 generation,
 `transcribe` runs native Qwen3-ASR-1.7B speech recognition, and `diagnose` runs
 non-interactive system and hardware diagnostics.

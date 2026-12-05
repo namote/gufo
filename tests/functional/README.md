@@ -289,16 +289,12 @@ Selections from separate paths are combined:
 | --- | --- |
 | Shared LLM behavior, cache, sampling or Qwen framing/vision | Flash-Next Q4/MTP |
 | Private Qwen27 implementation | Qwen27 Q4/DFlash2 |
-| Private DeepSeek implementation | DeepSeek V4/DSpark (disabled, see below) |
-| Shared LLM and private DeepSeek code | Flash-Next and DeepSeek (disabled, see below) |
 | Embedding, ASR or TTS code | That category's representative |
 | Shared infrastructure or unmapped paths | One representative per supported category |
 | Documentation, image generation or H3-only paths | No GPU job in this workflow |
 
 Models listed under `disabled` in `devlab.json`, with a reason, are left out of
-the plan and named in the report. DeepSeek V4 is disabled for now: its 81 GiB
-of weights and its suite set make the run too long to finish within a PR.
-Remove its entry to restore it.
+the plan and named in the report. Remove an entry to restore its model.
 
 The embedding and ASR representatives are EmbeddingGemma 2 and Qwen3-ASR. TTS
 uses Base cloning in the PR tier; the full tier exercises Base, CustomVoice and
@@ -446,8 +442,7 @@ only affected suites. Reuse matching baseline evidence; do not repeat the whole
 correctness matrix on main. A baseline must match the revision, harness,
 toolchain, weights, settings and preceding cache history.
 
-Use `deepseek4` for DeepSeek. For another model, such as Inkling 2 Mini, use
-`provider`: `sampling-defaults` then expects the defaults the server reports
+For a model other than Qwen3.8, such as Inkling 2 Mini, use `provider`: `sampling-defaults` then expects the defaults the server reports
 in `/props`, in both thinking modes, and writes the thinking mode instead of a
 preset's default effort. Pass the model's normal speculative options for
 DFlash2, MTP or DSpark. Server sampling arguments become the expected defaults;
@@ -468,7 +463,6 @@ or timing margins; retain the original timeout failure when investigating it.
 | Qwen27B Q4_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Qwen27B Q8_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Flash-Next Q4_K_XL | `off`, `mtp` | `--mtp-model` |
-| DeepSeek Flash 0731 | `off`, `dspark` | `--dspark-model` |
 | Inkling 2 Mini | `off`, `dspark` | `--dspark-model` |
 
 Inkling 2 Mini always thinks (its lowest effort still writes a thought), so
@@ -513,7 +507,7 @@ RAM, disk and restart settings once their contracts pass.
 | `image-detail` | `detail` `auto` and `low` on a 1536 × 1024 image, where `low` resizes it to 512 × 320, uses fewer prompt tokens, and reuses no image tokens from `auto` |
 | `tools` | Required/named/auto, schemas, literal arguments and tool history |
 | `auto-tools` | Focused subset for optional tool calls |
-| `tool-edges` | Referenced argument types, literal CR, unusual keys, named Responses metadata, foreign tool markers in prose and parallel calls (no DeepSeek text after the call block) |
+| `tool-edges` | Referenced argument types, literal CR, unusual keys, named Responses metadata, foreign tool markers in prose and parallel calls |
 | `tool-reasoning` | Quoted tags, exact literal arguments, early stops, disabled tools, envelope framing, completed tool-result continuations and warm replay of contaminated history; Chat/Responses |
 | `tool-streaming` | Incremental argument arrival and exact assembly in Chat/Responses/Messages; stable IDs, literal framing, thinking, stopped/limited calls and successful retries |
 | `reasoning-separator` | No leading separator newlines after reasoning in Chat/Responses, plain/tools/JSON; exact streamed/buffered text, warm retry, continuation and thinking-off paragraph breaks |
@@ -584,10 +578,8 @@ contexts, use server `--context 32768`; actual prompt depth is recorded. Every r
 uses its own 8 GiB disk budget inside the output directory, regardless of suite
 selection, matching production persistence (component caches have no RAM tier).
 The runner removes
-that disk cache when the run ends, keeping reports and logs. With
-`--sampling-preset deepseek4` it also passes a 1 GiB
-`--cache-disk-staging-bytes`. Flash-Next and Qwen27B reject that option and
-stream through their internal 1 MiB buffer, so qwen38 runs omit it.
+that disk cache when the run ends, keeping reports and logs. Checkpoints
+stream through the component cache's internal 1 MiB buffer.
 A model that can't switch thinking off (Inkling 2 Mini: its lowest effort still
 thinks) runs with `--thinking-off-reasons`. Suites then bound a thinking-off
 request's thought with a reasoning budget, give replies that must finish room
@@ -825,12 +817,8 @@ not evidence. `--publication-timeout 300` allows the large checkpoint to finish
 before the deliberate crash without changing request timing gates. The
 oversized case waits for the deep publication before graceful shutdown and
 still uses 1 MiB staging.
-`--model-kind` (default `flash-next`; also `qwen27b`, `deepseek`) selects the
-staging rule. Flash-Next and Qwen27B reject `--cache-disk-staging-bytes`, so the
-runner omits it and every case uses their internal 1 MiB transfer buffer.
-For `deepseek`, use `--staging-bytes` to match the staging budget of a reported
-restart, tiered or crash workload (default: 2 GiB). This value is recorded in
-the report; the oversized case always keeps its 1 MiB staging allocation.
+Every case uses the component cache's internal 1 MiB transfer buffer, which
+the report records.
 `--require-over-ram` with `--case oversized` or `--case side-traffic` requires
 the published payload to exceed the server's RAM checkpoint capacity, which is
 zero on Qwen27B and Flash-Next (no RAM tier); a queued job alone does not

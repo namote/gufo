@@ -173,8 +173,7 @@ def check_reasoning_budget(client, model, checks, chat_result):
         assert sampled["reasoning_tokens"] == 16 and sampled["text"].strip(), sampled
 
     # A Messages client replays the capped thinking block unchanged; the next
-    # turn must reuse the first turn as completely as an uncapped one. Qwen
-    # reuses all of it; DeepSeek's template drops replayed thinking.
+    # turn must reuse the first turn as completely as an uncapped one.
     reuse = {}
     for label, thinking in (("uncapped", {"type": "enabled"}),
                             ("capped", {"type": "enabled", "budget_tokens": 16})):

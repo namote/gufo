@@ -312,11 +312,11 @@ void TestLogLevelFilter() {
   Logger::Info("probe", "hidden-info");
   Logger::Warn("probe", "hidden-warn");
   Logger::Error("probe", "visible-error");
-  // The printf-style entry point the imported DeepSeek runtime uses has to
-  // filter before it formats: an INFO loader line stays silent at an absolute
-  // threshold while an ERROR line survives.
-  Logger::LogFormatted(LogLevel::kInfo, "ds4", "hidden-ds4-info %d", 1);
-  Logger::LogFormatted(LogLevel::kError, "ds4", "visible-ds4-error %d", 2);
+  // The printf-style entry point has to filter before it formats: an INFO
+  // loader line stays silent at an absolute threshold while an ERROR line
+  // survives.
+  Logger::LogFormatted(LogLevel::kInfo, "fmt", "hidden-fmt-info %d", 1);
+  Logger::LogFormatted(LogLevel::kError, "fmt", "visible-fmt-error %d", 2);
   Logger::LogRequest("r-quiet", "GET", "/health", 200, 1.0, "", "completed",
                      LogLevel::kDebug);
   Logger::LogRequest("r-404", "GET", "/missing", 404, 1.0);
@@ -324,8 +324,8 @@ void TestLogLevelFilter() {
   Logger::SetLevel(LogLevel::kWarn);
   Logger::Debug("probe", "still-hidden-debug");
   Logger::Warn("probe", "visible-at-warn");
-  Logger::LogFormatted(LogLevel::kInfo, "ds4", "still-hidden-ds4-info");
-  Logger::LogFormatted(LogLevel::kWarn, "ds4", "visible-ds4-warn");
+  Logger::LogFormatted(LogLevel::kInfo, "fmt", "still-hidden-fmt-info");
+  Logger::LogFormatted(LogLevel::kWarn, "fmt", "visible-fmt-warn");
   Logger::LogRequest("r-404b", "GET", "/missing", 404, 1.0);
   std::clog.rdbuf(previous_sink);
   Logger::SetLevel(previous);
@@ -335,12 +335,12 @@ void TestLogLevelFilter() {
   assert(log.find("hidden-info") == std::string::npos);
   assert(log.find("hidden-warn") == std::string::npos);
   assert(log.find("still-hidden-debug") == std::string::npos);
-  assert(log.find("hidden-ds4-info") == std::string::npos);
-  assert(log.find("still-hidden-ds4-info") == std::string::npos);
+  assert(log.find("hidden-fmt-info") == std::string::npos);
+  assert(log.find("still-hidden-fmt-info") == std::string::npos);
   assert(log.find("visible-error") != std::string::npos);
   assert(log.find("visible-at-warn") != std::string::npos);
-  assert(log.find("visible-ds4-error 2") != std::string::npos);
-  assert(log.find("visible-ds4-warn") != std::string::npos);
+  assert(log.find("visible-fmt-error 2") != std::string::npos);
+  assert(log.find("visible-fmt-warn") != std::string::npos);
   assert(log.find("[DEBUG]") == std::string::npos);
   // A poll that is quiet by default stays filtered, while an escalation keeps
   // its own tier: `--log-level error` means errors only, not "hide failures".
@@ -3163,7 +3163,7 @@ void TestResponseSamplingDefaults() {
   RunningServer server;
   using gufo::sampling::TextModelPreset;
   for (const auto model :
-       {TextModelPreset::kQwen38, TextModelPreset::kDeepSeekV4Flash}) {
+       {TextModelPreset::kQwen38, TextModelPreset::kInkling2}) {
     server.backend->defaults.model = model;
     for (const bool server_thinking : {false, true}) {
       server.backend->reasoning.enabled = server_thinking;
@@ -3183,7 +3183,10 @@ void TestResponseSamplingDefaults() {
         assert(call.chat.reasoning.enabled == thinking);
         assert(call.chat.response_format);
         assert(call.sampling.temperature == (qwen_off ? 0.7F : 1.0F));
-        assert(call.sampling.top_p == (qwen_off ? 0.8F : 0.95F));
+        assert(call.sampling.top_p == (qwen_off ? 0.8F
+                                       : model == TextModelPreset::kInkling2
+                                           ? 1.0F
+                                           : 0.95F));
         assert(call.sampling.presence_penalty == (qwen_off ? 1.5F : 0.0F));
         assert(call.sampling.top_k ==
                (model == TextModelPreset::kQwen38 ? 20 : 0));
@@ -3195,7 +3198,10 @@ void TestResponseSamplingDefaults() {
         ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
         call = server.backend->LastCall();
         assert(call.sampling.temperature == 0.25F && call.sampling.top_k == 0);
-        assert(call.sampling.top_p == (qwen_off ? 0.8F : 0.95F));
+        assert(call.sampling.top_p == (qwen_off ? 0.8F
+                                       : model == TextModelPreset::kInkling2
+                                           ? 1.0F
+                                           : 0.95F));
         // Per-request zero overrides both CLI and model values, also streamed.
         body["temperature"] = 0;
         body["presence_penalty"] = 0;

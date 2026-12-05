@@ -2604,7 +2604,7 @@ void TestServerInstructionsAreFraming() {
       gufo::sampling::JsonConstraint::ToolFormat::kQwen);
   for (const auto format :
        {gufo::sampling::JsonConstraint::ToolFormat::kQwen,
-        gufo::sampling::JsonConstraint::ToolFormat::kDeepSeek}) {
+        gufo::sampling::JsonConstraint::ToolFormat::kInkling2}) {
     const ConstraintRunner plain_runner(format);
     for (const bool json : {false, true}) {
       ChatRequest request;
@@ -2639,7 +2639,7 @@ void TestServerInstructionsAreFraming() {
   options.enable_thinking = false;
   for (
       const auto schema :
-      {R"({"type":"object","properties":{"text":{"type":"string","const":"\n</parameter>\n</｜DSML｜parameter>\\"}},"required":["text"],"additionalProperties":false})",
+      {R"({"type":"object","properties":{"text":{"type":"string","const":"\n</parameter>\n\\"}},"required":["text"],"additionalProperties":false})",
        R"({"type":"object","properties":{"text":{"type":"string"}},"patternProperties":{"^x_":{"type":"integer"}},"required":["text"]})"}) {
     for (const auto role :
          {ChatRole::kUser, ChatRole::kSystem, ChatRole::kDeveloper}) {

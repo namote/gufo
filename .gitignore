@@ -95,11 +95,8 @@ __pycache__/
 *.pyc
 
 # Sources
-# Temporary DS4 source trees and downloads
-/ds4*
+# Temporary upstream source trees and downloads
 /llama.cpp*
-!src/models/deepseek_v4_flash/
-!src/models/deepseek_v4_flash/**
 
 # Keep intentional test fixtures trackable regardless of generated-file suffixes
 !fixtures/

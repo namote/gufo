@@ -1,8 +1,8 @@
 // Every system header the vendored tier includes, pulled in at global scope
 // before the tier is wrapped in namespace qfn_mmq. The tier's own includes
 // then hit include guards, so its definitions land in the namespace while
-// the runtime headers stay global. The wrap keeps this copy from clashing
-// with the identical tier linked for DeepSeek V4 Flash.
+// the runtime headers stay global. The wrap keeps this copy's ggml-named
+// symbols private to Flash-Next.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
