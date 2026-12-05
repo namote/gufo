@@ -823,12 +823,6 @@ int RunBench(std::span<const char* const> args) {
                  "Qwen3.8 dense models\n";
     return 1;
   }
-  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader) &&
-      opt.speculative_backend == "mtp") {
-    std::cerr << "Error: --lora does not apply to the Qwen3.8 dense MTP "
-                 "draft; use --speculative dflash2\n";
-    return 1;
-  }
   if (IsQwen38FlashNext(*reader)) {
     return RunQwen38FlashNextBenchmark(opt, reader, model_load_start);
   }
@@ -1151,11 +1145,13 @@ int RunBench(std::span<const char* const> args) {
               .max_context = static_cast<std::uint32_t>(required_context),
               .max_draft_tokens = opt.draft_tokens,
           };
-          draft_backend =
+          auto mtp =
               hip::QwenMtpGpuDraftBackend::Create(mtp_gpu_model, cfg, &err);
-          if (draft_backend == nullptr) {
+          if (mtp == nullptr) {
             throw std::runtime_error("MTP initialization failed: " + err);
           }
+          mtp->ShareTargetHeadLora(*gpu_exec);
+          draft_backend = std::move(mtp);
         }
 
         std::unique_ptr<speculative::SpeculativeVerifier> owned_spec_verifier;

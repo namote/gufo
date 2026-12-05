@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -80,6 +81,17 @@ public:
   void SetVisionInput(models::qwen::vision::DeviceInput* input) noexcept {
     vision_input_ = input;
   }
+  /// Adds a head delta to the logits of every computed row before the
+  /// argmax: delta(x, logits, rows, stream) with x the plain normed head
+  /// rows ([rows][hidden]) and logits [rows][vocab], while active() holds.
+  /// The target session's head LoRA (QwenGpuExecutor::AddDraftHeadLora):
+  /// the MTP head is the target's head, so its drafts take the same delta.
+  using HeadDelta =
+      std::function<void(const float*, float*, std::uint32_t, hipStream_t)>;
+  void SetHeadDelta(HeadDelta delta, std::function<bool()> active) {
+    head_delta_ = std::move(delta);
+    head_active_ = std::move(active);
+  }
   void Reset() noexcept;
   void Rewind(std::uint32_t position);
   /// Waits for queued work, including host-to-device copies whose source
@@ -146,6 +158,8 @@ private:
 
   models::qwen::vision::DeviceInput* vision_input_{
       nullptr};  // owned by the target session
+  HeadDelta head_delta_;
+  std::function<bool()> head_active_;
   std::vector<float> h_last_hidden_;
   std::vector<float> h_logits_;
 };
@@ -170,6 +184,21 @@ public:
 
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "QwenMtpGpuDraftBackend";
+  }
+
+  /// The MTP head is `target`'s head: the target session's head LoRA
+  /// (QwenGpuExecutor::AddDraftHeadLora) applies to the drafts too, so
+  /// verification keeps accepting them. Nothing without loaded adapters.
+  /// `target` must outlive this backend's proposals.
+  void ShareTargetHeadLora(const QwenGpuExecutor& target) {
+    if (!target.GetModel().Loras())
+      return;
+    executor_->SetHeadDelta(
+        [&target](const float* x, float* logits, std::uint32_t rows,
+                  hipStream_t stream) {
+          target.AddDraftHeadLora(x, logits, rows, stream);
+        },
+        [&target] { return target.AdaptsHead(); });
   }
 
   [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {

@@ -316,7 +316,7 @@ bool ResolvePromptKvCacheType(const core::GgufReader& reader,
 }
 
 // --hc-mode applies only to Flash-Next; --lora to Flash-Next and the GPU
-// Qwen3.5/3.8 dense executor without an MTP draft (whose head shares no
+// Qwen3.5/3.8 dense executor (its DFlash and MTP drafts share the head
 // delta). False: refused, reason printed.
 bool CheckPromptHcMode(const core::GgufReader& reader,
                        const PromptOptions& opt) {
@@ -331,11 +331,6 @@ bool CheckPromptHcMode(const core::GgufReader& reader,
   if (architecture != "qwen35" || opt.force_cpu) {
     std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next and the "
                  "GPU Qwen3.8 dense models\n";
-    return false;
-  }
-  if (opt.speculative_backend == "mtp") {
-    std::cerr << "Error: --lora does not apply to the Qwen3.8 dense MTP "
-                 "draft; use --speculative dflash2\n";
     return false;
   }
   return true;
@@ -521,11 +516,13 @@ std::unique_ptr<speculative::SpeculativeVerifier> CreateQwenVerifier(
         .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
         .vision_input = &executor.VisionInput(),
     };
-    draft_backend = hip::QwenMtpGpuDraftBackend::CreateFromGguf(
+    auto mtp = hip::QwenMtpGpuDraftBackend::CreateFromGguf(
         mtp_path, executor.GetSharedModel(), cfg, &err);
-    if (draft_backend == nullptr) {
+    if (mtp == nullptr) {
       throw std::runtime_error("Failed to initialize MTP backend: " + err);
     }
+    mtp->ShareTargetHeadLora(executor);
+    draft_backend = std::move(mtp);
   } else {
     throw std::invalid_argument("Unknown speculative backend: " +
                                 opt.speculative_backend);

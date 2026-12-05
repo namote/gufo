@@ -13,13 +13,18 @@
 //     share the pass) bit-identical to the same session batched with an
 //     unadapted peer;
 //   - the no-adapter path: a session after ConfigureLora(nullptr)
-//     bit-identical to one never configured.
+//     bit-identical to one never configured;
+//   - with --mtp MTP_GGUF (unrotated heads; a rotated one skips): the MTP
+//     draft head (the target's head) takes the
+//     session's head delta: its logit change on one draft step equals
+//     s B (A x) of its own plain head row x (CPU, FP64).
 // The reference is the CPU Qwen forward (src/models/qwen/forward.cpp) on an
 // unrotated GGUF: --model itself when it is one, else --reference (an EXL3
 // model needs the GGUF qwen27b_exl3_to_gguf writes from its checkpoint).
 // Build: cmake --build --preset gpu-test --target qwen27b_lora_model_test
 // Run:   build/gpu-test/tests/models/qwen27b/qwen27b_lora_model_test
 //          --model MODEL [--reference GGUF] [--prompt-tokens N]
+//          [--mtp MTP_GGUF]
 // The CPU reference is slow: expect minutes per target kind.
 
 #include <unistd.h>
@@ -51,6 +56,7 @@
 #include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/ssm.hpp"
 #include "src/models/qwen/state.hpp"
 
@@ -318,6 +324,7 @@ bool CompareChange(const std::string& what,
 struct Options {
   std::string model;
   std::string reference;
+  std::string mtp;
   std::size_t prompt_tokens = 6;
 };
 
@@ -333,6 +340,8 @@ Options Parse(int argc, char** argv) {
       o.model = value();
     else if (arg == "--reference")
       o.reference = value();
+    else if (arg == "--mtp")
+      o.mtp = value();
     else if (arg == "--prompt-tokens")
       o.prompt_tokens = std::stoul(value());
     else
@@ -545,6 +554,62 @@ int Run(const Options& opt) {
              std::string("verification batch with a ") + adapter +
                  " peer leaves the unadapted row bit-identical");
     }
+  }
+
+  // The MTP draft head takes the target session's head delta.
+  // (The MTP head refuses a rotated target head: nothing to check there.)
+  if (!opt.mtp.empty() && model->GetWeights().head_in_rotation != nullptr)
+    std::cout << "SKIP --mtp: the model's head is rotated; MTP refuses it\n";
+  else if (!opt.mtp.empty()) {
+    auto mtp_reader = gufo::cli::OpenModelArtifact(opt.mtp, &error);
+    Require(mtp_reader != nullptr, "cannot open the MTP head: " + error);
+    auto mtp_model = gufo::hip::QwenMtpGpuModel::Create(
+        std::shared_ptr<const gufo::core::GgufReader>(std::move(mtp_reader)),
+        model, &error);
+    Require(mtp_model != nullptr, "MTP model: " + error);
+    auto mtp = gufo::hip::QwenMtpGpuExecutor::Create(mtp_model, 16, &error);
+    Require(mtp != nullptr, "MTP executor: " + error);
+    std::vector<float> hidden(c.hidden_size);
+    for (std::size_t i = 0; i < hidden.size(); ++i)
+      hidden[i] = 0.05F * std::sin(0.37F * static_cast<float>(i));
+    const auto step = [&] {
+      mtp->Reset();
+      (void)mtp->ForwardTargetHidden(tokens[0], hidden, 0);
+      const auto l = mtp->CopyLastLogits();
+      const auto h = mtp->CopyLastHidden();
+      return std::make_pair(std::vector<float>(l.begin(), l.end()),
+                            std::vector<float>(h.begin(), h.end()));
+    };
+    session->ConfigureLora(select({{"head", std::nullopt}}));
+    const auto [base_logits, x] = step();
+    mtp->SetHeadDelta(
+        [&](const float* rows, float* logits, std::uint32_t n,
+            hipStream_t stream) {
+          session->AddDraftHeadLora(rows, logits, n, stream);
+        },
+        [&] { return session->AdaptsHead(); });
+    const auto adapted = step().first;
+    const Pair& head = pairs[0];
+    std::vector<double> ax(head.rank);
+    for (std::uint32_t r = 0; r < head.rank; ++r)
+      for (std::uint32_t i = 0; i < head.in; ++i)
+        ax[r] += double{head.a[std::size_t{r} * head.in + i]} * x[i];
+    double err = 0, norm = 0;
+    for (std::uint32_t o = 0; o < head.out; ++o) {
+      double want = 0;
+      for (std::uint32_t r = 0; r < head.rank; ++r)
+        want += double{head.b[std::size_t{o} * head.rank + r]} * ax[r];
+      const double got = double{adapted[o]} - base_logits[o];
+      err += (got - want) * (got - want);
+      norm += want * want;
+    }
+    std::printf("     mtp head delta: rel %.5f\n",
+                std::sqrt(err / std::max(norm, 1e-300)));
+    Expect(norm > 0 && err <= 1e-4 * norm,
+           "the MTP draft head takes the session's head delta");
+    session->ConfigureLora(nullptr);
+    Expect(step().first == base_logits,
+           "the MTP draft head without a head adapter keeps its logits");
   }
 
   std::error_code ignored;
