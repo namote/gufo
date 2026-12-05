@@ -880,8 +880,13 @@ __device__ __forceinline__ void GdnLdsBarrier() {
 /// Prefill Gated DeltaNet of one value head per block over convolved rows
 /// (upstream #895): the q/k norms and gates, the row-split recurrence and the
 /// epilogue in one launch, so the recurrent state and every row still depend
-/// only on the rows before them (any split of a prompt into passes gives the
-/// same bytes).
+/// only on the rows before them: any split of a prompt into prefill passes
+/// gives the same bytes. Decode (GdnPrepRow) does not: it adds the norm eps
+/// to a partial sum of squares (before the last butterfly step) and sums in
+/// another order, where these passes (GdnTokenScales, the
+/// reference's L2Norm) add it after the full sum, so a token decoded one at
+/// a time can differ in the last bits from the same token in a prefill pass.
+/// Upstream gufo has the same split.
 ///
 /// Recurrence: four lanes own the 32-key slices of a row, eight row groups
 /// share a wave and each lane carries kGdnRows state rows; eight waves cover
@@ -2018,16 +2023,18 @@ bool GatedDeltaNet(
     GdnAlphaBeta projection, bool* fused_route, GdnChain chain) {
   if (fused_route != nullptr)
     *fused_route = false;
+  // Every kernel below is written for 128-wide heads.
+  if (d != kGdnDim)
+    return false;
   static_assert(kSsmConvTokensPerThread <= kGdnChainSlots - kGdnChainRows);
   // A chained state exists only for decode passes of the single-tile
   // routes (fused or GdnKernel<false>); refuse anything else before the
   // first launch.
   const bool chained = chain.words != nullptr && chain.ring != nullptr;
-  if (chained &&
-      (d != kGdnDim || convolved || row_split || kernel != kSsmConvTaps ||
-       n_tokens > kSsmConvTokensPerThread ||
-       state_snapshots.rows[0] != nullptr || checkpoint.state != nullptr ||
-       checkpoint.history != nullptr))
+  if (chained && (convolved || row_split || kernel != kSsmConvTaps ||
+                  n_tokens > kSsmConvTokensPerThread ||
+                  state_snapshots.rows[0] != nullptr ||
+                  checkpoint.state != nullptr || checkpoint.history != nullptr))
     return false;
   // An unchained pass keeps only the store request of a wide segment.
   if (!chained)
@@ -2044,15 +2051,13 @@ bool GatedDeltaNet(
     HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history,
                   checkpoint.tokens, channels, kernel - 1, stream);
   void* const out_q8_1_rows =
-      out_q8 == nullptr && out_half == nullptr && d == kGdnDim ? out_q8_1
-                                                               : nullptr;
+      out_q8 == nullptr && out_half == nullptr ? out_q8_1 : nullptr;
   // Prefill (row split, 128-wide heads, no rollback rows): norms, gates,
   // recurrence and epilogue in one launch. The fused prefill kernels do not
   // rotate EXL3 slabs: when one of them runs, a slab request (the EXL3
   // prefill producer rotation of the GDN output) is declined below
   // (count = 0) and the caller rotates the stored rows itself.
-  const bool prefill_route =
-      row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr;
+  const bool prefill_route = row_split && state_snapshots.rows[0] == nullptr;
   const auto aligned = [](const float* p, std::uint32_t stride,
                           std::uint32_t floats) {
     return stride % floats == 0 &&
@@ -2074,8 +2079,7 @@ bool GatedDeltaNet(
   // Only the decode kernels' epilogue rotates into EXL3 slabs.
   const bool rotate = out_slabs != nullptr && out_slabs->count == 1 &&
                       !fused_conv && !fused_prefill && out_q8 == nullptr &&
-                      out_half == nullptr && d == kGdnDim &&
-                      out_slabs->k == v_heads * d &&
+                      out_half == nullptr && out_slabs->k == v_heads * d &&
                       n_tokens <= out_slabs->pass_rows;
   if (out_slabs != nullptr && !rotate)
     out_slabs->count = 0;
@@ -2091,9 +2095,9 @@ bool GatedDeltaNet(
   // EXL3 slabs or stable convolution.
   const bool fused_decode =
       fused_state != nullptr && saved_history && !stable_conv &&
-      !prefill_route && d == kGdnDim && channels % kThreads == 0 &&
-      out_q8 == nullptr && out_half == nullptr && !rotate &&
-      checkpoint.state == nullptr && checkpoint.history == nullptr;
+      !prefill_route && channels % kThreads == 0 && out_q8 == nullptr &&
+      out_half == nullptr && !rotate && checkpoint.state == nullptr &&
+      checkpoint.history == nullptr;
   // The fused launch projects alpha/beta too, for the shapes LaunchSmallGemm
   // gives its whole-pass rows. Its recurrence reads them from `alpha_beta`.
   assert(projection.w == nullptr || projection.out == alpha_beta);

@@ -1,4 +1,4 @@
-// Flash-Next KVarN group and pass-boundary writers.
+// KVarN group and pass-boundary writers.
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 

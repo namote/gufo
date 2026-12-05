@@ -1600,11 +1600,28 @@ std::uint32_t HcInjectPartsVec4(std::uint32_t hidden) {
   return Blocks((hidden + 3) / 4);
 }
 
+namespace {
+/// A combine that writes the next layer's inject partials over the ones it
+/// reads (inject_out == inject) is race-free only when both use the same
+/// stride: block t would otherwise write into token t - 1's read region.
+void CheckInPlaceInject(const float* inject, std::uint32_t inject_parts,
+                        const float* inject_out, const float* inject_w,
+                        std::uint32_t hidden) {
+  if (inject_w != nullptr && inject_out == inject &&
+      inject_parts != HcInjectPartsVec4(hidden))
+    throw std::invalid_argument(
+        "in-place HC inject needs the vec4 partial stride");
+}
+}  // namespace
+
 bool HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
                    float* mixed, float* inject, std::uint32_t n_tokens,
                    std::uint32_t hidden, std::uint32_t streams,
                    hipStream_t stream, void* mixed_q8,
                    const Exl3InputSlabs& slabs) {
+  // HcMixEpilogueKernel<0> holds at most eight streams per token.
+  if (streams == 0 || streams > 8)
+    throw std::invalid_argument("HcMixEpilogue takes 1 to 8 streams");
   if (hidden % 32 != 0) {
     mixed_q8 = nullptr;
   }
@@ -1825,6 +1842,7 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      std::uint32_t streams, float eps, hipStream_t stream,
                      const float* prior_out, const float* prior_w,
                      float* inject_out, const float* inject_w) {
+  CheckInPlaceInject(inject, inject_parts, inject_out, inject_w, hidden);
   if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
       (gamma != nullptr && xn_q8 == nullptr) ||
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
@@ -1876,6 +1894,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w, float* inject_out, const float* inject_w) {
+  CheckInPlaceInject(inject, inject_parts, inject_out, inject_w, hidden);
   // F16 prefill keeps the same reduction even for a one-token tail.
   if (streams == 4 && hidden % 128 == 0 && hidden <= 2560) {
     if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr) {

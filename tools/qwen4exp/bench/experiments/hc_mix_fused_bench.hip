@@ -580,7 +580,6 @@ bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
   return true;
 }
 
-
 }  // namespace gufo::models::qwen4exp::rocm::candidate
 
 namespace {
@@ -725,8 +724,8 @@ int main(int argc, char** argv) {
         static_cast<std::uint32_t>(qfn_mmq_q8_1_bytes(1, kRank) / 36 * 32);
     const auto res0 = Host(std::size_t{kMaxTokens} * kDim, 1, 1.0F);
     const auto block0 = Host(std::size_t{kMaxTokens} * kHidden, 2, 0.01F);
-    const auto inject0 = Host(std::size_t{kMaxTokens} * kStreams * parts, 3,
-                              0.05F);
+    const auto inject0 =
+        Host(std::size_t{kMaxTokens} * kStreams * parts, 3, 0.05F);
     float* gamma = Upload(Host(kDim, 4, 0.25F, 1.0F));
     float* inject_w = Upload(Host(std::size_t{kStreams} * kDim, 5, 0.02F));
     const auto make = [&] {
@@ -755,28 +754,27 @@ int main(int argc, char** argv) {
     void* state = Device(cand::HcMixQ8FusedStateBytes());
     // Production's decode mixer (executor_hc.cpp, Q8_0 HC sidecar route).
     const auto production = [&](std::uint32_t n, int c) {
-      if (!q::HcCombineQ8_1(prod.res, prod.block_out, prod.inject, parts,
-                            gamma, prod.xn, prod.xn_q8, n, kHidden, kStreams,
-                            1e-6F, stream) ||
+      if (!q::HcCombineQ8_1(prod.res, prod.block_out, prod.inject, parts, gamma,
+                            prod.xn, prod.xn_q8, n, kHidden, kStreams, 1e-6F,
+                            stream) ||
           !q::HcDownSiluQ8_1(down[c], prod.xn_q8, prod.lo, 1.0F / kStreams, n,
-                             lo_cols, prod.lo_q8, stream) ||
+                             lo_cols, prod.lo_q8, stream, kDim) ||
           qfn_mmq_q8_0_dense_vec_preq(up[c], nullptr, prod.lo_q8, prod.gate,
                                       kDim, static_cast<int>(n), kRank,
                                       stream) != 0)
         throw std::runtime_error("production mixer rejected");
       // HcMixEpilogue always launches; its result only reports whether it
       // also rotated `mixed` into EXL3 input slabs, which this bench omits.
-      q::HcMixEpilogue(prod.xn, prod.gate, inject_w, prod.mixed, prod.inject,
-                       n, kHidden, kStreams, stream, prod.mixed_q8);
+      q::HcMixEpilogue(prod.xn, prod.gate, inject_w, prod.mixed, prod.inject, n,
+                       kHidden, kStreams, stream, prod.mixed_q8);
       CheckHip(hipGetLastError(), "production epilogue");
     };
     const auto candidate = [&](std::uint32_t n, int c) {
       const cand::HcFusedMix mix{
-          down[c],     up[c],         fused.res, fused.block_out,
-          fused.inject, parts,        gamma,     fused.xn,
-          fused.xn_q8, fused.lo,      fused.lo_q8, lo_cols,
-          inject_w,    fused.mixed,   fused.mixed_q8, fused.inject,
-          kHidden,     kStreams,      kRank,     1e-6F,
+          down[c],        up[c],   fused.res, fused.block_out, fused.inject,
+          parts,          gamma,   fused.xn,  fused.xn_q8,     fused.lo,
+          fused.lo_q8,    lo_cols, inject_w,  fused.mixed,     fused.mixed_q8,
+          fused.inject,   kHidden, kStreams,  kRank,           1e-6F,
           1.0F / kStreams};
       if (!cand::HcMixQ8Fused(state, mix, n, stream))
         throw std::runtime_error("fused mixer rejected");
@@ -816,8 +814,7 @@ int main(int argc, char** argv) {
           same(prod.lo, fused.lo, sizeof(float) * n * kRank) &&
           same(prod.mixed, fused.mixed, sizeof(float) * n * kHidden) &&
           same(prod.mixed_q8, fused.mixed_q8, qfn_mmq_q8_1_bytes(n, kHidden)) &&
-          same(prod.inject, fused.inject,
-               sizeof(float) * n * kStreams * parts);
+          same(prod.inject, fused.inject, sizeof(float) * n * kStreams * parts);
       // The eager pair's differences, before the graph chains move the
       // buffers on.
       const double diff_lo =

@@ -6,7 +6,7 @@
 #include <bit>
 #include <iterator>
 
-#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_object_routes.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor_snapshot.hpp"
 
@@ -1023,7 +1023,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(e->format_.exl3_weights),
+  const auto q5k_down = [](const auto& layer) {
+    return route::RoutedWmmaDown(layer.ffn_down_exps.type) ==
+           route::RoutedDown::kQ5K;
+  };
+  const bool routed_down_q5k =
+      std::any_of(model.layers().begin(), model.layers().end(), q5k_down) ||
+      (model.has_mtp() && q5k_down(model.mtp()));
+  if (!Check(LoadCodeObjects(CodeObjectNeedsFor(
+                 e->routes_, e->format_.exl3_weights, routed_down_q5k)),
              "kernel code object load", error_msg))
     return nullptr;
   if (!Check(PrepareHcDecodeKernels(), "HC decode kernel preparation",

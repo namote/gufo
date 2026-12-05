@@ -401,7 +401,7 @@ void CheckDecodeHcSplitInvariance(bool with_inject, std::uint32_t slab_count) {
         d_xn.get(), gate.get(), inject_w_ptr, mixed.get(), inject.get(), rows,
         kHidden, kStreams, nullptr, mixed_q8.get(), s);
     if (!q::HcDownSiluQ8_1(d_down, d_xq, fused_lo.get(), scale, rows, lo_cols,
-                           fused_lo_q8.get(), nullptr))
+                           fused_lo_q8.get(), nullptr, kHcDim))
       throw std::runtime_error("fused HC down rejected");
     CheckHip(hipGetLastError(), "decode HC launch");
     CheckHip(hipDeviceSynchronize(), "decode HC");

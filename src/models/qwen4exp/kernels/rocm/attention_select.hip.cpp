@@ -679,9 +679,8 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
                   std::uint32_t live_blocks, const std::uint32_t* kv_blocks) {
-  if (heads != kSelectHeads || dim != kSelectDim) {
-    return;
-  }
+  if (heads != kSelectHeads || dim != kSelectDim)
+    throw std::invalid_argument("SelectBlocks requires 4 indexer heads of 128");
   // Graph grids are sized by max_blocks so a captured decode graph replays
   // at any position; blocks past the live range return at once. An eager
   // launch passes its live range, sparing the empty workgroups.

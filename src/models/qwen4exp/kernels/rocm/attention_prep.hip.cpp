@@ -343,7 +343,10 @@ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
 void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
                   std::uint32_t kv_heads, const std::uint32_t* start_pos,
                   hipStream_t stream, std::uint32_t staging_first) {
-  if (n_tokens == 0 || kv_heads == 0 || kv_heads > 4)
+  // One 64-thread group per KV head; the block holds at most four.
+  if (kv_heads > 4)
+    throw std::invalid_argument("RotateKvRows supports at most 4 KV heads");
+  if (n_tokens == 0 || kv_heads == 0)
     return;
   hipLaunchKernelGGL(RotateKvRowsKernel, dim3(n_tokens), dim3(64 * kv_heads), 0,
                      stream, k_rows, v_rows, kv_heads, start_pos,

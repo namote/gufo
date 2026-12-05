@@ -439,8 +439,8 @@ inline constexpr std::array<WmmaPrefillInstance, 2> kWmmaPrefills = {{
 }
 
 /// Token limit of the WMMA prefill attention (both kernels' union mask spans
-/// at most kWmmaMaskTokens visible tokens; attention.hip.cpp
-/// WmmaCausalAttentionContextLimit for 24 heads), 0 when no kernel applies.
+/// at most kWmmaMaskTokens visible tokens; the launcher in
+/// kernels/rocm/wmma_attention.hpp checks it), 0 when no kernel applies.
 /// Fallback beyond the limit: Attention.
 [[nodiscard]] constexpr std::uint32_t WmmaPrefillContextLimit(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,

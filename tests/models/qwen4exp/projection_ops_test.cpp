@@ -294,7 +294,8 @@ void CheckAttentionProjection(
                            static_cast<float*>(actual[1]) + 8,
                            static_cast<__half*>(actual[2]) + 8,
                            static_cast<__half*>(actual[3]) + 8, batch, position,
-                           1e7F, 1e-6F, stream, vision.rope(), yarn))
+                           1e7F, 1e-6F, stream, vision.rope(), yarn, nullptr,
+                           24, 2, 2560))
     throw std::runtime_error("attention fusion rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "attention capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
@@ -326,7 +327,8 @@ void CheckAttentionProjection(
                           static_cast<float*>(actual[1]) + 8,
                           static_cast<__half*>(actual[2]) + 8,
                           static_cast<__half*>(actual[3]) + 8, 0, position,
-                          1e7F, 1e-6F, nullptr, nullptr, yarn))
+                          1e7F, 1e-6F, nullptr, nullptr, yarn, nullptr, 24, 2,
+                          2560))
     throw std::runtime_error("attention fusion accepted an empty batch");
   CheckHip(hipGraphExecDestroy(replay), "attention graph free");
   CheckHip(hipGraphDestroy(graph), "attention graph definition free");
@@ -362,7 +364,7 @@ void CheckHcDownProjection(const void* w, const void* tiled,
   CheckHip(hipStreamCreate(&stream), "HC stream");
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
            "HC capture");
-  if (!q::HcDownF16Gemm(w, tiled, output + 8, batch, stream))
+  if (!q::HcDownF16Gemm(w, tiled, output + 8, batch, stream, 320, 10240))
     throw std::runtime_error("fused HC down rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "HC capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
@@ -382,7 +384,7 @@ void CheckHcDownProjection(const void* w, const void* tiled,
       throw std::runtime_error(
           "fused HC down changed rounding, guards or replay");
   }
-  if (q::HcDownF16Gemm(w, tiled, output + 8, 95, nullptr))
+  if (q::HcDownF16Gemm(w, tiled, output + 8, 95, nullptr, 320, 10240))
     throw std::runtime_error("fused HC down accepted a short batch");
   CheckHip(hipGraphExecDestroy(replay), "HC graph free");
   CheckHip(hipGraphDestroy(graph), "HC graph definition free");
@@ -443,8 +445,8 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
     __half* h_short = nullptr;
     CheckHip(hipMalloc(&h_long, kLong * m * 2), "HC tail long");
     CheckHip(hipMalloc(&h_short, kLong * m * 2), "HC tail short");
-    if (!q::HcDownF16Gemm(d_w, d_tiled, h_long, kLong, nullptr) ||
-        !q::HcDownF16Gemm(d_w, d_tiled, h_short, kShort, nullptr))
+    if (!q::HcDownF16Gemm(d_w, d_tiled, h_long, kLong, nullptr, m, k) ||
+        !q::HcDownF16Gemm(d_w, d_tiled, h_short, kShort, nullptr, m, k))
       throw std::runtime_error("HC down tail shapes rejected");
     std::vector<__half> ha(kShort * m);
     std::vector<__half> hb(kShort * m);
@@ -1325,7 +1327,7 @@ void CheckHcDownSilu() {
                "HC stream");
       CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
                "HC capture");
-      q::HcDownSiluF16(dw, dx, fused, rows, stream);
+      q::HcDownSiluF16(dw, dx, fused, rows, stream, m, k);
       CheckHip(hipStreamEndCapture(stream, &graph), "HC capture end");
       CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
                "HC instantiate");
@@ -1357,7 +1359,7 @@ void CheckHcDownSilu() {
                "HC chunk poison");
       for (unsigned first = 0; first < total_rows; first += chunk)
         q::HcDownSiluF16(dw, all_x + first * k, all_y + first * m,
-                         std::min(chunk, total_rows - first), nullptr);
+                         std::min(chunk, total_rows - first), nullptr, m, k);
       std::vector<float> actual(scalar.size());
       CheckHip(hipMemcpy(actual.data(), all_y, actual.size() * sizeof(float),
                          hipMemcpyDeviceToHost),
@@ -1635,7 +1637,12 @@ int main(int argc, char** argv) {
       CheckHcDownSilu();
       return 0;
     }
-    CheckHip(q::LoadCodeObjects(true), "load the kernel code objects");
+    CheckHip(q::LoadCodeObjects({.exl3_weights = true,
+                                 .wmma_prefill_heads16 = true,
+                                 .dense_gemm_qwen4 = true,
+                                 .routed_down_q5k = true,
+                                 .hc_mixer_hidden2048 = true}),
+             "load the kernel code objects");
     if (qfn_mmq_init(0) != 0)
       throw std::runtime_error("prepare quantized decode projections");
     CheckRoutedQ8Placement();

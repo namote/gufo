@@ -541,6 +541,9 @@ std::size_t Q8TiledBytes(std::size_t batch, std::size_t k) {
 
 void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
                      std::size_t k, hipStream_t stream) {
+  // Each 32-lane group quantizes one whole Q8 block of a row.
+  if (k % 32 != 0)
+    throw std::invalid_argument("QuantizeQ8Tiled needs k % 32 == 0");
   const std::size_t blocks = batch * (k / 32);
   if (batch * k >= 4096) {
     const std::size_t per_block = kThreads / 8;
