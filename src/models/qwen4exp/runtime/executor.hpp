@@ -137,7 +137,7 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
-  /// Trunk attention K/V are KVarN k4v4 records (Executor::Options::kvarn).
+  /// Trunk attention K/V are KVarN records of width `kvarn_bits()`.
   [[nodiscard]] bool kvarn() const noexcept { return kvarn_; }
   [[nodiscard]] int kvarn_bits() const noexcept { return kvarn_bits_; }
   /// Storage of every linear layer's recurrent state
@@ -903,7 +903,7 @@ public:
     return options_.max_speculative;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
-  /// Whether trunk K/V are KVarN k4v4 (Options::kvarn).
+  /// Whether trunk K/V are KVarN records (width Options::kvarn_bits).
   [[nodiscard]] bool kvarn() const noexcept { return options_.kvarn; }
   [[nodiscard]] GdnStateFormat state_format() const noexcept {
     return options_.recurrent_state;
