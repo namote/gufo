@@ -15,6 +15,7 @@
 
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/hc_mode_option.hpp"
+#include "src/cli/lora_option.hpp"
 #include "src/cli/model_artifact.hpp"
 #include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/sampling_options.hpp"
@@ -198,6 +199,7 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
 
   RegisterKvCacheTypeOption(parser, &opt.kv_cache_type, "Model");
   RegisterHcModeOption(parser, &opt.hc_mode, "Model");
+  RegisterLoraOption(parser, &opt.lora, "Model");
   parser.AddFlag("", "--cpu",
                  "Force CPU OpenMP execution fallback instead of GPU ROCm",
                  "Hardware", &opt.force_cpu);
@@ -313,14 +315,16 @@ bool ResolvePromptKvCacheType(const core::GgufReader& reader,
   return false;
 }
 
-// --hc-mode applies only to Flash-Next. False: refused, reason printed.
+// --hc-mode and --lora apply only to Flash-Next. False: refused, reason
+// printed.
 bool CheckPromptHcMode(const core::GgufReader& reader,
                        const PromptOptions& opt) {
-  if (!opt.hc_mode ||
+  if ((!opt.hc_mode && opt.lora.empty()) ||
       reader.GetMetadataString("general.architecture").value_or("") ==
           "qwen4exp")
     return true;
-  std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
+  std::cerr << "Error: " << (opt.hc_mode ? "--hc-mode" : "--lora")
+            << " applies only to Qwen3.8-Flash-Next\n";
   return false;
 }
 
@@ -395,6 +399,7 @@ std::shared_ptr<models::qwen4exp::Model> LoadFlashNextModel(
        // ResolvePromptKvCacheType accepted the request before the load.
        .kvarn = kv_bits != 0,
        .kvarn_bits = kv_bits ? kv_bits : 4,
+       .lora = opt.lora,
        .hc_mode = opt.hc_mode.value_or(models::qwen4exp::kDefaultHcMode)},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
@@ -782,6 +787,7 @@ int RunPrompt(std::span<const char* const> args) {
       return 1;
     }
     try {
+      session->ConfigureLora(model->AllLoras());
       if (!opt.image_paths.empty()) {
         AttachImages(opt, messages.back());
         auto vision = PrepareVision(opt, model->tokenizer(), messages,
@@ -978,6 +984,12 @@ int RunChat(std::span<const char* const> args) {
         kDefaultContext, &err);
     if (!flash_session) {
       std::cerr << "Flash-Next session failed: " << err << '\n';
+      return 1;
+    }
+    try {
+      flash_session->ConfigureLora(flash_model->AllLoras());
+    } catch (const std::exception& e) {
+      std::cerr << "Flash-Next LoRA: " << e.what() << '\n';
       return 1;
     }
     tokenizer = &flash_model->tokenizer();

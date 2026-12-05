@@ -14,6 +14,7 @@
 #include "src/cli/kv_cache_type.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/core/adapt/session_adaptation.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
@@ -101,7 +102,8 @@ public:
       std::optional<models::qwen4exp::HcMode> hc_mode = std::nullopt,
       std::optional<cli::RecurrentStateType> recurrent_state = std::nullopt,
       std::optional<models::inkling2::DensePrecision> inkling_dense_precision =
-          std::nullopt);
+          std::nullopt,
+      const std::vector<adapt::LoraSpec>& lora = {});
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.
@@ -136,6 +138,7 @@ public:
   [[nodiscard]] bool replays_turn_blocks() const override;
   [[nodiscard]] std::vector<AbliterationInfo> abliteration_profiles()
       const override;
+  [[nodiscard]] std::vector<std::string> lora_adapters() const override;
   [[nodiscard]] bool supports_han_scale() const override;
   [[nodiscard]] bool supports_typical_acceptance() const override;
   [[nodiscard]] std::shared_ptr<const sampling::LogitBiasCatalog>

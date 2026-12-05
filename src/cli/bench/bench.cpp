@@ -19,6 +19,7 @@
 
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/hc_mode_option.hpp"
+#include "src/cli/lora_option.hpp"
 #include "src/cli/model_artifact.hpp"
 #include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/sampling_options.hpp"
@@ -236,6 +237,7 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
   RegisterKvCacheTypeOption(parser, &opt.kv_cache_type, "Model");
   RegisterRecurrentStateOption(parser, &opt.recurrent_state, "Model");
   RegisterHcModeOption(parser, &opt.hc_mode, "Model");
+  RegisterLoraOption(parser, &opt.lora, "Model");
   parser.AddFlag("-v", "--verbose",
                  "Print detailed timing, latency breakdown, and tok/s metrics",
                  "General", &opt.verbose);
@@ -404,6 +406,7 @@ int RunQwen38FlashNextBenchmark(
               options.recurrent_state == RecurrentStateType::kFp16
                   ? qfn::rocm::GdnStateFormat::kFp16
                   : qfn::rocm::GdnStateFormat::kFp32,
+          .lora = options.lora,
           .hc_mode = options.hc_mode.value_or(qfn::kDefaultHcMode),
       },
       &error);
@@ -413,6 +416,23 @@ int RunQwen38FlashNextBenchmark(
     return 1;
   }
   PrintModelLoadTime(model_load_start);
+  // `--lora`: every adapter stacks on every benchmark session.
+  std::shared_ptr<const adapt::SessionLoras> loras;
+  try {
+    loras = model->AllLoras();
+  } catch (const std::exception& e) {
+    std::cerr << "Error: --lora: " << e.what() << '\n';
+    return 1;
+  }
+  const auto create_session = [&](core::SessionMode mode, std::uint32_t context,
+                                  std::string* err) {
+    auto session = model->CreateSession(mode, context, err);
+    if (session)
+      session->ConfigureLora(loras);
+    return session;
+  };
+  if (loras)
+    std::cout << "LoRA: " << loras->entries.size() << " adapter(s)\n";
   std::cout << "KV cache: " << model->KvCacheName() << '\n';
   std::cout << "HC mode: " << qfn::HcModeName(model->hc_mode()) << '\n';
   if (rope_scaling) {
@@ -441,16 +461,16 @@ int RunQwen38FlashNextBenchmark(
   if (options.validate_prefill_tokens != 0) {
     // Batched prefill against one-token-at-a-time evaluation of the same
     // prefix; both run on the GPU, so this checks the batched kernels.
-    auto sequential = model->CreateSession(
-        options.speculative_backend.empty()
-            ? gufo::core::SessionMode::kAutoregressive
-            : gufo::core::SessionMode::kSpeculative,
-        static_cast<std::uint32_t>(required_context), &error);
-    auto batched = model->CreateSession(
-        options.speculative_backend.empty()
-            ? gufo::core::SessionMode::kAutoregressive
-            : gufo::core::SessionMode::kSpeculative,
-        static_cast<std::uint32_t>(required_context), &error);
+    auto sequential =
+        create_session(options.speculative_backend.empty()
+                           ? gufo::core::SessionMode::kAutoregressive
+                           : gufo::core::SessionMode::kSpeculative,
+                       static_cast<std::uint32_t>(required_context), &error);
+    auto batched =
+        create_session(options.speculative_backend.empty()
+                           ? gufo::core::SessionMode::kAutoregressive
+                           : gufo::core::SessionMode::kSpeculative,
+                       static_cast<std::uint32_t>(required_context), &error);
     const auto prefix =
         std::span(tokens).first(options.validate_prefill_tokens);
     if (!sequential || !batched || !sequential->Sync(prefix.first(1), &error) ||
@@ -531,7 +551,7 @@ int RunQwen38FlashNextBenchmark(
                                prompt_length % chunk == 0;
       for (std::size_t repetition = warm_prefix ? 1 : 0;
            repetition <= options.repetitions; ++repetition) {
-        auto session = model->CreateSession(
+        auto session = create_session(
             options.speculative_backend.empty()
                 ? gufo::core::SessionMode::kAutoregressive
                 : gufo::core::SessionMode::kSpeculative,
@@ -568,7 +588,7 @@ int RunQwen38FlashNextBenchmark(
       std::vector<double> runs;
       for (std::size_t repetition = 0; repetition < options.repetitions;
            ++repetition) {
-        auto session = model->CreateSession(
+        auto session = create_session(
             options.speculative_backend.empty()
                 ? gufo::core::SessionMode::kAutoregressive
                 : gufo::core::SessionMode::kSpeculative,
@@ -785,6 +805,10 @@ int RunBench(std::span<const char* const> args) {
   }
   if (opt.hc_mode && !IsQwen38FlashNext(*reader)) {
     std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
+    return 1;
+  }
+  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader)) {
+    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next\n";
     return 1;
   }
   if (IsQwen38FlashNext(*reader)) {

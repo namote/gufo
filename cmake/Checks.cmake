@@ -14,6 +14,7 @@ set(gufo_pr_targets
   cache_tiered_test
   cache_retention_test
   arg_parser_test json_test json_constraint_test gguf_reader_test gguf_identity_test
+  lora_adapter_test session_adaptation_test
   kv_block_layout_test
   scratch_arena_test
   heap_placement_test
@@ -70,7 +71,7 @@ if (WIN32)
   # per-file fsync stress in component_text_cache_test, and the Flash-Next
   # serving supervisor (fcntl, /sys paths).
   set(gufo_pr_linux_only
-    gguf_reader_test gguf_identity_test platform_publish_test
+    gguf_reader_test gguf_identity_test lora_adapter_test platform_publish_test
     platform_prefault_test trace_test http_server_signals_test
     http_server_test audio_websocket_test continuation_disk_store_test
     component_text_cache_test eval_http_client_test cache_disk_faults_test

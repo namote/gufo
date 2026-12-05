@@ -100,6 +100,9 @@ TextModelRunner::ReasoningTags QwenReasoningTags() {
 
 struct QwenImageContext : TextPromptContext {
   std::shared_ptr<const models::qwen::vision::Prompt> prompt;
+  /// Flash-Next: the request's stacked LoRA adapters (SelectLora); null
+  /// without a `lora` member.
+  std::shared_ptr<const adapt::SessionLoras> lora;
 };
 
 /// A request with runtime abliteration ON (Flash-Next, Qwen3.8-27B): its
@@ -438,6 +441,56 @@ TextScoringPrompt PrepareQwenScoring(
   return {SelectAbliteration(std::move(prompt), split.prompt, profiles, false,
                              table),
           {answer.begin(), answer.end()}};
+}
+
+/// A copy of a Qwen prompt context of its own type; an empty
+/// QwenImageContext for none.
+std::shared_ptr<QwenImageContext> CopyQwenContext(
+    const std::shared_ptr<const TextPromptContext>& context) {
+  if (!context)
+    return std::make_shared<QwenImageContext>();
+  if (const auto* on =
+          dynamic_cast<const AbliterationPromptContext*>(context.get()))
+    return std::make_shared<AbliterationPromptContext>(*on);
+  if (const auto* dynamic =
+          dynamic_cast<const DynamicAbliterationContext*>(context.get()))
+    return std::make_shared<DynamicAbliterationContext>(*dynamic);
+  if (const auto* image = dynamic_cast<const QwenImageContext*>(context.get()))
+    return std::make_shared<QwenImageContext>(*image);
+  throw std::invalid_argument("invalid Qwen prompt context");
+}
+
+/// Flash-Next: the request's `lora` adapters (adapt::LoraRegistry::Select).
+/// Without `lora` the result is unchanged: no context, identity or bytes.
+/// With it the context carries the selection, and the text and every
+/// image-prefix cache identity are salted with the selection's identity
+/// (domain gufo-session-adapt-v1: adapters, order and scales), after any
+/// abliteration salt, so no cached state is shared across adapter choices.
+TextPreparedPrompt SelectLora(
+    TextPreparedPrompt result, const ChatRequest& request,
+    const std::shared_ptr<const adapt::LoraRegistry>& registry) {
+  if (request.lora.empty())
+    return result;
+  if (!registry)
+    throw std::invalid_argument("no LoRA adapter is loaded (--lora)");
+  auto loras = std::make_shared<const adapt::SessionLoras>(
+      registry->Select(request.lora));
+  auto context = CopyQwenContext(result.context);
+  context->cache_identity = models::qwen::AbliterationInputIdentity(
+      context->cache_identity, loras->identity);
+  for (auto& prefix : context->cache_prefixes)
+    prefix.identity = models::qwen::AbliterationInputIdentity(prefix.identity,
+                                                              loras->identity);
+  context->lora = std::move(loras);
+  result.context = std::move(context);
+  return result;
+}
+
+/// The LoRA selection a request's prompt context carries; null for none.
+std::shared_ptr<const adapt::SessionLoras> LoraSelected(
+    const std::shared_ptr<const TextPromptContext>& context) {
+  const auto* image = dynamic_cast<const QwenImageContext*>(context.get());
+  return image ? image->lora : nullptr;
 }
 
 /// The settings a request's prompt context selects; null for OFF.
@@ -2363,10 +2416,15 @@ public:
     // The request keeps this table: a profile update after this point never
     // changes what it runs.
     const auto table = model_->Abliteration();
-    auto prepared = SelectAbliteration(
-        PrepareQwenPrompt(request, model_->tokenizer(), model_->VisionEncoder(),
-                          max_context_, image_cache_, ChatFamily()),
-        request, TableProfiles(table), true, table);
+    // A request with LoRA adapters runs no dynamic detection: its
+    // readmission would not carry them.
+    auto prepared = SelectLora(
+        SelectAbliteration(
+            PrepareQwenPrompt(request, model_->tokenizer(),
+                              model_->VisionEncoder(), max_context_,
+                              image_cache_, ChatFamily()),
+            request, TableProfiles(table), request.lora.empty(), table),
+        request, model_->Loras());
     // An unworkable combination is a 400 here, not a failure at admission.
     ValidateCombination(prepared.context.get());
     return prepared;
@@ -2391,9 +2449,12 @@ public:
   [[nodiscard]] TextScoringPrompt PrepareScoring(
       const ChatRequest& request) const override {
     const auto table = model_->Abliteration();
-    return PrepareQwenScoring(
+    auto scoring = PrepareQwenScoring(
         request, model_->tokenizer(), model_->VisionEncoder(), max_context_,
         image_cache_, TableProfiles(table), table, ChatFamily());
+    scoring.prompt =
+        SelectLora(std::move(scoring.prompt), request, model_->Loras());
+    return scoring;
   }
 
   [[nodiscard]] std::vector<sampling::TokenLogprobs> ScoreTokens(
@@ -2471,6 +2532,7 @@ public:
     // The request's own snapshot of the profiles, never the current one.
     auto table = ContextAbliterationTable(context.get());
     session.ConfigureAbliteration(AbliterationSelected(context), table);
+    session.ConfigureLora(LoraSelected(context));
     session.ConfigureVision(QwenPrompt(context));
     // Detection only for a request that left `abliteration` out; an
     // explicit ON or OFF and scoring requests run none.
@@ -3213,7 +3275,8 @@ bool InferenceBackend::load(
     const std::string& abliteration_profiles,
     std::optional<models::qwen4exp::HcMode> hc_mode,
     std::optional<cli::RecurrentStateType> recurrent_state,
-    std::optional<models::inkling2::DensePrecision> inkling_dense_precision) {
+    std::optional<models::inkling2::DensePrecision> inkling_dense_precision,
+    const std::vector<adapt::LoraSpec>& lora) {
 #if defined(ENGINE_ENABLE_HIP)
   // --context as given (zero: the model's default), before the native
   // context fills it in below.
@@ -3272,6 +3335,10 @@ bool InferenceBackend::load(
   }
   if (enable_yarn && architecture != "qwen4exp") {
     SetError(error, "--enable-yarn applies only to Qwen3.8-Flash-Next");
+    return false;
+  }
+  if (!lora.empty() && architecture != "qwen4exp") {
+    SetError(error, "--lora applies only to Qwen3.8-Flash-Next");
     return false;
   }
   std::optional<cli::KvCacheType> resolved_kv_cache_type;
@@ -3391,6 +3458,7 @@ bool InferenceBackend::load(
                     : models::qwen4exp::rocm::GdnStateFormat::kFp32,
             .abliteration_profiles = profile_files,
             .abliteration_updates = impl_->profile_updates,
+            .lora = lora,
             .hc_mode = hc_mode.value_or(models::qwen4exp::kDefaultHcMode),
             // A session alone on the server takes 14K-row passes and plans
             // its captures around them. With several sessions a prompt step
@@ -4046,6 +4114,19 @@ bool InferenceBackend::device_lost() const {
   return state != nullptr && state->scheduler->device_lost();
 #else
   return false;
+#endif
+}
+
+std::vector<std::string> InferenceBackend::lora_adapters() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  std::vector<std::string> names;
+  if (state && state->flash_next && state->flash_next->Loras())
+    for (const auto& adapter : state->flash_next->Loras()->adapters())
+      names.push_back(adapter.name);
+  return names;
+#else
+  return {};
 #endif
 }
 

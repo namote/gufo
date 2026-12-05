@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/kv_block_layout.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
@@ -97,6 +98,11 @@ struct ModelOptions {
   /// profile can be replaced while requests still use the old one, plus the
   /// union rows and every detector column (kDetectorColumns).
   bool abliteration_updates = false;
+  /// LoRA adapters (`--lora name=path[:scale]`, repeatable): llama.cpp GGUF
+  /// or PEFT safetensors, resolved on AdaptationSchemaFor and uploaded at
+  /// load. Requests stack them by name (Session::ConfigureLora); loading
+  /// turns none on.
+  std::vector<adapt::LoraSpec> lora;
   /// `--hc-mode`: the hyper-connection mixers' weights. q8-calibrated needs a
   /// native EXL3 pack with a valid sidecar; loading fails otherwise.
   HcMode hc_mode = kDefaultHcMode;
@@ -243,6 +249,15 @@ public:
   /// are held by older tables and std::runtime_error when an upload fails.
   void ReplaceAbliteration(const AbliterationProfileSet& profiles);
   [[nodiscard]] std::string ArtifactIdentity() const;
+  /// The loaded LoRA adapters (ModelOptions::lora); null without any.
+  [[nodiscard]] std::shared_ptr<const adapt::LoraRegistry> Loras()
+      const noexcept {
+    return loras_;
+  }
+  /// Every loaded adapter stacked in load order at its `--lora` scale (the
+  /// CLI's prompt and bench); null without any. Throws
+  /// std::invalid_argument for more than adapt::kMaxSessionLoras.
+  [[nodiscard]] std::shared_ptr<const adapt::SessionLoras> AllLoras() const;
   /// Test statistic: batched MTP catch-ups whose cohort mixed two or more
   /// KV-only sessions with proposing ones (counted when received; models
   /// with a KV-only route then run them as their own sub-batch).
@@ -320,6 +335,7 @@ private:
   // head copy, so ReleaseDraftHeadCopy refuses.
   std::atomic<bool> sessions_created_{false};
   std::unique_ptr<rocm::Executor> executor_;
+  std::shared_ptr<const adapt::LoraRegistry> loras_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
   /// Set by Load from the profile's MTP cost table.
   std::optional<MtpBatchController> batch_policy_;
@@ -486,6 +502,12 @@ public:
       std::shared_ptr<const AbliterationTable> table = nullptr);
   /// The session's effective settings while abliteration is ON, else null.
   [[nodiscard]] const AbliterationSettings* ActiveAbliteration() const;
+  /// Stacked LoRA adapters (Model::Loras()->Select) for the request that
+  /// follows; null or empty turns them OFF. Adapters change the computed
+  /// state: a change resets a non-empty session.
+  void ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras);
+  /// The session's stacked adapters while ON, else null.
+  [[nodiscard]] const adapt::SessionLoras* ActiveLora() const;
   /// Dynamic abliteration (R2 A1) for the request that follows; null turns
   /// detection off. The session must be OFF. Its trunk passes then score the
   /// loaded detectors; before each decode pass (Evaluate, DecodeStep and the

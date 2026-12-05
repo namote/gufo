@@ -83,6 +83,13 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
 bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, std::string* error_msg,
                            bool q4k_prefix, bool sketch) const {
+  return DraftLogitsBase(session, x, logits, error_msg, q4k_prefix, sketch) &&
+         DraftHeadLora(session, x, logits, error_msg);
+}
+
+bool Executor::DraftLogitsBase(const Session& session, const float* x,
+                               float* logits, std::string* error_msg,
+                               bool q4k_prefix, bool sketch) const {
   const auto& prefix = model_->draft_output();
   const bool exl3 = format_.exl3_weights;
   const auto& sk = model_->draft_sketch();
@@ -205,9 +212,10 @@ bool Executor::StoreMtpKv(const DeviceLayer& l, const Session& session,
   return false;
 }
 
-bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
-                       bool candidates, const Session* draft,
-                       std::string* error_msg, bool sketch) const {
+bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
+                       const float* res, bool token, bool candidates,
+                       const Session* draft, std::string* error_msg,
+                       bool sketch) const {
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
                                               : config().GenerationVocabSize();
@@ -219,7 +227,8 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
             // sampled ones; sketched greedy drafts through its sketch.
             ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg, !token,
                           sketch && token)
-            : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))) {
+            : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) &&
+                  HeadLora(session, s_.mixed, s_.logits, 1, error_msg))) {
     return false;
   }
   const auto count = std::min<std::uint32_t>(rows, kMtpCandidates);
@@ -829,7 +838,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   return (!token && !candidates) ||
-         MtpHead(l.nextn_head, last, token, candidates,
+         MtpHead(session, l.nextn_head, last, token, candidates,
                  draft_subset ? &session : nullptr, error_msg, sketch);
 }
 

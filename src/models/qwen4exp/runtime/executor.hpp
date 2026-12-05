@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_pool.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
@@ -36,6 +37,7 @@
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/kernels/rocm/lora.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -208,6 +210,16 @@ public:
       std::shared_ptr<const AbliterationTable> table);
   [[nodiscard]] bool AbliterationEnabled() const {
     return abliteration_ != nullptr;
+  }
+  /// Stacked LoRA adapters (Executor::UploadLoras) for the passes that
+  /// follow; null or empty turns them OFF. Indices and scales are written in
+  /// place to this session's device words, which captured graphs read at run
+  /// time; a change of the set of adapted matrices drops recorded graphs.
+  /// Throws std::invalid_argument for an adapter the executor did not upload.
+  void ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras);
+  /// The session's stacked adapters while ON, else null.
+  [[nodiscard]] const adapt::SessionLoras* Lora() const noexcept {
+    return lora_.get();
   }
   /// The session's effective settings while ON, else null.
   [[nodiscard]] const qwen::AbliterationSettings* Abliteration() const {
@@ -395,6 +407,13 @@ private:
   /// site's suppression block.
   std::vector<std::uint8_t> abliteration_add_sites_;
   std::uint32_t abliteration_add_first_{0};
+  /// ConfigureLora: the stacked adapters while ON, their device words
+  /// ([adapted matrices][kMaxSessionLoras] LoraWord, allocated when first
+  /// turned ON and kept: graph arguments point at it; shared with checkpoint
+  /// views) and which adapted matrices any of them adapts.
+  std::shared_ptr<const adapt::SessionLoras> lora_;
+  std::shared_ptr<LoraWord> lora_words_;
+  std::vector<bool> lora_matrices_;
   /// SetDetection and the last scored pass (DetectorPass).
   bool detect_{false};
   std::vector<float> detect_scores_;
@@ -568,6 +587,13 @@ public:
   [[nodiscard]] bool HasDetectors() const noexcept {
     return !scored_detectors_.empty();
   }
+  /// Uploads every adapter of `registry` (adapt::LoraRegistry, resolved on
+  /// AdaptationSchemaFor) as F16 halves, one device slot per (adapter,
+  /// matrix), and the delta scratch. Call once, before any session exists.
+  bool UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
+                   std::string* error);
+  /// The uploaded adapters; null without any.
+  [[nodiscard]] const adapt::LoraRegistry* Loras() const noexcept;
   Executor(const Executor&) = delete;
   Executor& operator=(const Executor&) = delete;
 
@@ -676,7 +702,8 @@ public:
   /// Quality-probe replay of the last Forward's output head, with the same
   /// batch width and requested tail. Call immediately after an AR Forward,
   /// before any other executor operation reuses scratch. Does not advance
-  /// session state. `logits` must have n_logits * vocab elements.
+  /// session state. `logits` must have n_logits * vocab elements. The base
+  /// head only: no session's LoRA delta is added.
   [[nodiscard]] bool ReplayOutputHead(std::uint32_t batch_rows,
                                       std::span<float> logits,
                                       std::string* error_msg) const;
@@ -1053,6 +1080,50 @@ private:
   void KeepDetectorScores(Session& session, std::uint32_t first_row,
                           std::uint32_t rows, std::uint32_t first_position,
                           bool prefill) const;
+  /// The uploaded LoRA adapters (UploadLoras); null without any.
+  struct LoraDevice;
+  std::shared_ptr<LoraDevice> lora_;
+  /// Index of `id` among the adapted matrices, or -1.
+  [[nodiscard]] int LoraMatrix(adapt::MatrixId id) const noexcept;
+  /// `session`'s words for adapted matrix `matrix` (LoraMatrix), or null
+  /// when the session does not adapt it.
+  [[nodiscard]] const LoraWord* LoraWords(const Session& session,
+                                          int matrix) const noexcept;
+  /// One destination of a matrix's LoRA delta: y[row][c] += delta of B row
+  /// map[c] (negative skips) or col_base + c, for c in [0, cols).
+  struct LoraColumns {
+    float* y;
+    std::uint32_t ldy;
+    std::uint32_t cols;
+    const std::int32_t* map;
+    std::uint32_t col_base;
+  };
+  /// adapt::AfterMatrix: adds adapted matrix `matrix`'s stacked deltas of the
+  /// input rows x ([rows][ldx], plain basis) to every destination, rows
+  /// grouped by `spans` (end rows count from x's first row; null words leave
+  /// rows unchanged). One shrink and one expand per destination for every
+  /// kLoraChunkRows rows; nothing is launched when no span carries words.
+  bool AfterMatrix(int matrix, std::span<const LoraSpan> spans, const float* x,
+                   std::uint32_t ldx, std::uint32_t rows,
+                   std::span<const LoraColumns> columns,
+                   std::string* error) const;
+  /// The output head's delta on `rows` full-vocabulary logit rows
+  /// ([rows][vocab]) of `session` from its head input rows `x`.
+  bool HeadLora(const Session& session, const float* x, float* logits,
+                std::uint32_t rows, std::string* error) const;
+  /// The same over head rows [first_row, first_row + rows) of a pass of
+  /// several sessions: `spans` holds each session's end row counted from
+  /// the pass's row 0 (any number of sessions); x and logits point at
+  /// first_row.
+  bool HeadLoraRows(
+      std::span<const std::pair<std::uint32_t, const Session*>> spans,
+      std::uint32_t first_row, const float* x, float* logits,
+      std::uint32_t rows, std::string* error) const;
+  /// A small-head draft row ([prefix][kMtpDraftExtraRows], DraftLogits):
+  /// the prefix columns read B rows 0.., the table columns the session's
+  /// draft IDs (empty slots skipped).
+  bool DraftHeadLora(const Session& session, const float* x, float* logits,
+                     std::string* error) const;
   /// Every profile direction, [rows][hidden], uploaded once at load.
   float* abliteration_directions_{nullptr};
   /// One writer's projection site: the session's device settings (null OFF).
@@ -1154,6 +1225,8 @@ private:
       float* output, std::uint32_t layer, std::uint32_t site,
       std::uint32_t rows, bool residual) const;
   friend struct ExecutorTestAccess;
+  // Session::ConfigureLora reads the adapters' device slots.
+  friend class Session;
 
   enum class DiagnosticStage { kTarget, kDraft, kHead, kCatchUp };
   struct DiagnosticPhase {
@@ -1437,9 +1510,14 @@ private:
   /// the EXL3 head. `sketch` (a greedy draft under MtpConfidenceRule) reads
   /// the copy's two-bit sketch: the prefix rows near its argmax get the
   /// copy's exact logits, the other prefix rows -infinity.
+  /// Each row then takes the session's LoRA head delta (DraftHeadLora).
   bool DraftLogits(const Session& session, const float* x, float* logits,
                    std::string* error_msg, bool q4k_prefix,
                    bool sketch = false) const;
+  /// DraftLogits without the LoRA delta.
+  bool DraftLogitsBase(const Session& session, const float* x, float* logits,
+                       std::string* error_msg, bool q4k_prefix,
+                       bool sketch = false) const;
   /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
   /// for `rows` (1..Scratch::kDraftHeadRows) rows `x`, [rows][prefix]. Each
   /// row's logits are the same at any `rows`.
@@ -1448,8 +1526,10 @@ private:
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
   /// returned IDs are remapped to token IDs. `sketch`: see DraftLogits.
-  bool MtpHead(const DeviceMixer& head, const float* res, bool token,
-               bool candidates, const Session* draft, std::string* error_msg,
+  /// `session`'s LoRA adapters add their head delta.
+  bool MtpHead(const Session& session, const DeviceMixer& head,
+               const float* res, bool token, bool candidates,
+               const Session* draft, std::string* error_msg,
                bool sketch = false) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,

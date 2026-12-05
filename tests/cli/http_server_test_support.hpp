@@ -108,6 +108,8 @@ public:
   }
   std::optional<AbliterationInfo> abliteration;
   std::vector<AbliterationInfo> more_abliteration;
+  std::vector<std::string> lora_adapters() const override { return loras; }
+  std::vector<std::string> loras;
   // Runtime profile updates: a body of "invalid" fails validation; any
   // other body becomes the profile's identity.
   AbliterationInfo put_abliteration_profile(std::string_view name,

@@ -282,12 +282,21 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                               hipMemcpyHostToDevice, stream_),
                "scoring target upload", error_msg))
       return false;
+    // Each session's head rows take its LoRA delta (HeadLoraRows).
+    std::array<std::pair<std::uint32_t, const Session*>, kScorePackSessions>
+        lora_rows{};
+    for (std::size_t i = 0; i < items.size(); ++i)
+      lora_rows[i] = {logit_offsets[i] +
+                          static_cast<std::uint32_t>(items[i].targets.size()),
+                      items[i].session};
     for (std::uint32_t first = 0; first < logit_rows;) {
       const auto count = std::min(max_score_rows(), logit_rows - first);
       UseScratch(base);
-      if (!Dense(model_->output(),
-                 base.mixed + std::size_t{first} * c.hidden_size, score_logits_,
-                 count, error_msg) ||
+      const float* head_rows = base.mixed + std::size_t{first} * c.hidden_size;
+      if (!Dense(model_->output(), head_rows, score_logits_, count,
+                 error_msg) ||
+          !HeadLoraRows(std::span(lora_rows.data(), items.size()), first,
+                        head_rows, score_logits_, count, error_msg) ||
           !ScoreHeadRows(first, count, error_msg))
         return false;
       first += count;

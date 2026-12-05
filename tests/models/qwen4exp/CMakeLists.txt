@@ -55,6 +55,11 @@ if (ENGINE_ENABLE_HIP)
   # must compile like the library) while keeping CPU oracles strict.
   set_source_files_properties(abliteration_ops_test.cpp PROPERTIES LANGUAGE HIP
     COMPILE_OPTIONS "-O3;-Xarch_device;-ffast-math;-fno-finite-math-only")
+  # Multi-LoRA shrink/expand against merged weights, mixed and stacked
+  # adapters, the draft column map, and the masked additive launch.
+  add_qwen4exp_test(lora_ops gufo_qwen4exp "hip;gpu")
+  set_source_files_properties(lora_ops_test.cpp PROPERTIES LANGUAGE HIP
+    COMPILE_OPTIONS "-O3;-Xarch_device;-ffast-math;-fno-finite-math-only")
   add_executable(qwen4exp_rq_logits_probe EXCLUDE_FROM_ALL rq_logits_probe.cpp)
   target_link_libraries(qwen4exp_rq_logits_probe PRIVATE
     gufo_qwen4exp hip::host)
