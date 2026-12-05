@@ -39,6 +39,8 @@ add_qwen4exp_test(rope_scaling_oracle
   gufo_qwen4exp_reference "cpu")
 add_qwen4exp_test(draft_vocab gufo_core "cpu")
 add_qwen4exp_test(draft_head_q4k gufo_core "cpu")
+# DFlash-2 Hugging Face loading and the scalar draft forward (tiny drafter).
+add_qwen4exp_test(dflash_reference gufo_core "cpu;dflash2")
 
 add_executable(qwen4exp_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen4exp_reference_probe PRIVATE
@@ -233,9 +235,14 @@ if (ENGINE_ENABLE_HIP)
   add_executable(qwen4exp_kvarn_k0_probe EXCLUDE_FROM_ALL kvarn_k0_probe.cpp)
   target_link_libraries(qwen4exp_kvarn_k0_probe PRIVATE
     gufo_qwen4exp_reference)
+  # DFlash-2 on the Qwen4 target: draft forward against the scalar reference,
+  # greedy DFlash equal to greedy AR, a mixed batch (session_test's way:
+  # --model TARGET.gguf --dflash-model DRAFTER).
+  add_executable(qwen4exp_dflash_test EXCLUDE_FROM_ALL dflash_test.cpp)
+  target_link_libraries(qwen4exp_dflash_test PRIVATE gufo_qwen4exp hip::host)
   add_custom_target(qwen4exp_model_tests
     DEPENDS qwen4exp_session_test qwen4exp_snapshot_test
-      qwen4exp_continuation_adapter_test)
+      qwen4exp_continuation_adapter_test qwen4exp_dflash_test)
 
   add_executable(qwen4exp_dense_gemm_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/dense_gemm_bench.cpp)

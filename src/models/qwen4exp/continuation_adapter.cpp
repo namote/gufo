@@ -278,16 +278,20 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       kv_pool_(std::move(pool)),
       mode_(mode),
       context_(context),
-      layout_(model_ ? model_->config() : Config{},
-              mode == core::SessionMode::kSpeculative, context,
-              model_ ? model_->executor_->max_speculative() : 0,
-              model_ && model_->Kvarn(), model_ ? model_->KvarnBits() : 4,
-              model_ ? model_->RecurrentState() : rocm::GdnStateFormat::kFp32),
+      // Only an MTP predictor keeps draft planes; a DFlash-2 drafter's cache
+      // is not part of the continuation (it restarts after a restore).
+      layout_(
+          model_ ? model_->config() : Config{},
+          mode == core::SessionMode::kSpeculative && model_ && model_->HasMtp(),
+          context, model_ ? model_->executor_->max_speculative() : 0,
+          model_ && model_->Kvarn(), model_ ? model_->KvarnBits() : 4,
+          model_ ? model_->RecurrentState() : rocm::GdnStateFormat::kFp32),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
       identity_.empty() || context > model_->MaxContext() ||
-      (mode == core::SessionMode::kSpeculative && !model_->HasMtp()))
+      (mode == core::SessionMode::kSpeculative && !model_->HasMtp() &&
+       !model_->HasDFlash()))
     throw std::invalid_argument("invalid qwen4exp adapter configuration");
   const auto put = [&](std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i)
@@ -581,6 +585,7 @@ void ContinuationAdapter::BeginRestore(
   state.session->lookup_.Clear();
   state.session->tokens_.resize(target);
   state.session->ForgetDraftVocab();
+  state.session->ForgetDFlash();
   state.session->logits_.resize(model_->VocabSize());
 }
 

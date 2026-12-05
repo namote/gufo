@@ -920,6 +920,7 @@ Executor::~Executor() {
   }
   (void)hipFree(batch_logits_);
   (void)hipFree(score_logits_);
+  (void)hipFree(dflash_taps_);
   (void)hipFree(score_targets_);
   (void)hipFree(score_results_);
   (void)hipFree(score_moe_out_);
@@ -1039,8 +1040,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
   // module on the decode path. Preparation launches no trial kernels.
-  if (e->has_mtp() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
-                             "MTP argmax preparation", error_msg))
+  if (e->verifies_drafts() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
+                                     "MTP argmax preparation", error_msg))
     return nullptr;
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
@@ -1075,6 +1076,22 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   }
   e->context_capacity_ = std::max(c.context_length, options.max_context);
+  if (!options.dflash_layers.empty()) {
+    if (options.dflash_rows == 0 ||
+        !std::is_sorted(options.dflash_layers.begin(),
+                        options.dflash_layers.end()) ||
+        options.dflash_layers.back() + 1 >= c.num_layers) {
+      // The last layer's rows may be skipped (ForwardBody `skipped`).
+      AssignError(error_msg, "invalid DFlash-2 tap layers");
+      return nullptr;
+    }
+    const std::size_t bytes = std::size_t{options.dflash_rows} *
+                              options.dflash_layers.size() * c.hidden_size *
+                              sizeof(float);
+    if (!Check(hip::AllocateDevice(&e->dflash_taps_, bytes), "DFlash taps",
+               error_msg))
+      return nullptr;
+  }
   e->yarn_ = MakeYarnRope(c.rope_scaling, c.rotary_dim, c.rope_theta);
   // Pinned host staging serves both scratch sets: Tw is the widest pass.
   const std::size_t T = e->options_.max_batch;
@@ -1314,7 +1331,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = route::HcWideMixerGeometry(c.hc_count, c.hidden_size) &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
-  if (model.has_mtp()) {
+  // Draft selection and verification scratch: the MTP head's and every
+  // drafter's verification (GreedyMtpPredictions, SampledMtpCandidates).
+  if (e->verifies_drafts()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     s.mtp_token = Alloc<std::int32_t>(a, 1, error_msg);
     s.draft_head_ids =
@@ -1671,9 +1690,32 @@ std::size_t Executor::ReleaseWidePasses() const {
 
 hip::KvBlockGeometry Executor::KvGeometry(core::SessionMode mode,
                                           std::uint32_t context) const {
-  return SessionKvPlanes(config(), mode == core::SessionMode::kSpeculative,
+  return SessionKvPlanes(config(),
+                         mode == core::SessionMode::kSpeculative && has_mtp(),
                          options_.kvarn, context, options_.kvarn_bits)
       .geometry;
+}
+
+std::optional<std::uint32_t> Executor::DFlashTapSlot(
+    std::uint32_t il) const noexcept {
+  const auto& layers = options_.dflash_layers;
+  const auto it = std::lower_bound(layers.begin(), layers.end(), il);
+  if (it == layers.end() || *it != il)
+    return std::nullopt;
+  return static_cast<std::uint32_t>(it - layers.begin());
+}
+
+void Executor::CaptureDFlashTaps(std::uint32_t il, const float* res,
+                                 std::uint32_t first,
+                                 std::uint32_t rows) const {
+  const auto slot = DFlashTapSlot(il);
+  if (!slot || rows == 0)
+    return;
+  const Config& c = config();
+  const std::size_t width = options_.dflash_layers.size() * c.hidden_size;
+  HcStreamMean(res + std::size_t{first} * c.HcDim(),
+               dflash_taps_ + std::size_t{*slot} * c.hidden_size, rows,
+               c.hidden_size, c.hc_count, width, stream_);
 }
 
 std::unique_ptr<Session> Executor::CreateSession(
@@ -1681,9 +1723,14 @@ std::unique_ptr<Session> Executor::CreateSession(
     std::shared_ptr<hip::KvBlockPool> pool) const {
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
-  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative;
-  if (s->mtp_enabled_ && !has_mtp()) {
-    AssignError(error_msg, "MTP session requires a loaded predictor");
+  // A speculative session drafts with the MTP predictor, or with a DFlash-2
+  // drafter outside the executor (its passes capture the taps).
+  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();
+  s->dflash_taps_ = mode == core::SessionMode::kSpeculative &&
+                    !options_.dflash_layers.empty();
+  if (mode == core::SessionMode::kSpeculative && !s->mtp_enabled_ &&
+      !s->dflash_taps_) {
+    AssignError(error_msg, "speculative session requires a loaded drafter");
     return nullptr;
   }
   const Config& c = config();
@@ -2009,7 +2056,7 @@ std::size_t Executor::SessionBytes(
   // K/V/pooled rows and the block table (CreateSession); the raw indexer
   // rings stay per layer.
   const auto kv_layout =
-      SessionKvPlanes(c, mode == core::SessionMode::kSpeculative,
+      SessionKvPlanes(c, mode == core::SessionMode::kSpeculative && has_mtp(),
                       options_.kvarn, max_context, options_.kvarn_bits);
   const std::size_t kv_blocks =
       kv_layout.geometry.bytes() +
@@ -2040,7 +2087,8 @@ std::size_t Executor::SessionBytes(
              sizeof(float) +
          linear * state * GdnStateElementBytes(options_.recurrent_state) +
          kv_blocks + attention * index + sizeof(Session::Control) +
-         (mode == core::SessionMode::kSpeculative
+         // The MTP predictor's state (CreateSession: mtp_enabled_ only).
+         (mode == core::SessionMode::kSpeculative && has_mtp()
               ? index + hidden_rows * c.HcDim() * sizeof(float) +
                     (model_->draft_output().empty()
                          ? 0

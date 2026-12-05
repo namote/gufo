@@ -181,8 +181,8 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
                          "Draft backend: dflash2, mtp, or off", "Speculative",
                          parse_speculative_backend);
   parser.AddOption("", "--dflash-model", "PATH",
-                   "Path to Qwen DFlash2 GGUF file", "Speculative",
-                   &opt.dflash_model_path);
+                   "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)",
+                   "Speculative", &opt.dflash_model_path);
   parser.AddOption(
       "", "--draft-policy", "POLICY",
       "DFlash2 block length: fixed or adaptive (default: adaptive)",
@@ -358,17 +358,23 @@ int RunQwen38FlashNextBenchmark(
   }
   const std::size_t required_context = FlashNextBenchContext(options);
   const bool mtp = options.speculative_backend == "mtp";
-  if (!options.speculative_backend.empty() && !mtp) {
-    std::cerr << "Error: Qwen3.8-Flash-Next supports only --speculative mtp "
-                 "or off\n";
+  const bool dflash = options.speculative_backend == "dflash2";
+  if (!options.speculative_backend.empty() && !mtp && !dflash) {
+    std::cerr << "Error: Qwen3.8-Flash-Next supports only --speculative mtp, "
+                 "dflash2 or off\n";
     return 1;
   }
   if (mtp && options.mtp_model_path.empty()) {
     std::cerr << "Error: --speculative mtp requires --mtp-model\n";
     return 1;
   }
-  if (mtp && options.min_draft_tokens != 1) {
-    std::cerr << "Error: Flash-Next MTP requires --min-draft-tokens 1\n";
+  if (dflash && options.dflash_model_path.empty()) {
+    std::cerr << "Error: --speculative dflash2 requires --dflash-model\n";
+    return 1;
+  }
+  if ((mtp || dflash) && options.min_draft_tokens != 1) {
+    std::cerr << "Error: Flash-Next MTP and DFlash2 require "
+                 "--min-draft-tokens 1\n";
     return 1;
   }
   if (required_context > std::numeric_limits<std::uint32_t>::max()) {
@@ -395,6 +401,9 @@ int RunQwen38FlashNextBenchmark(
       qfn::ModelOptions{
           .max_context = static_cast<std::uint32_t>(required_context),
           .mtp_model_path = mtp ? options.mtp_model_path : "",
+          .dflash_model_path = dflash ? options.dflash_model_path : "",
+          .dflash_policy =
+              speculative::ParseDFlashDraftPolicy(options.draft_policy),
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
           // ResolveKvCacheType accepted the request before the load.

@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,6 +90,24 @@ private:
   friend class QwenDFlashGpuExecutor;
 };
 
+/// What a DFlash-2 drafter reads from its target, independent of the target
+/// model: the drafter has no embedding or LM head of its own. It embeds its
+/// block through the target's token table and scores proposals with the
+/// target's head (device tensors the target keeps alive), and the target
+/// supplies the hidden states of its `target_layer_ids` (InjectTargetContext*).
+struct DFlashTargetBinding {
+  models::QwenTensorRef token_embedding;  ///< device [vocab][hidden]
+  models::QwenTensorRef output;           ///< device head [vocab][hidden]
+  /// Rotation signs a rotated head reads its input through, else null.
+  const std::uint32_t* output_rotation = nullptr;
+  std::uint32_t hidden_size{0};
+  std::uint32_t vocab_size{0};
+  std::uint32_t generation_vocab_size{0};
+  std::uint32_t num_layers{0};
+  /// Keeps the target's device tensors alive while the drafter exists.
+  std::shared_ptr<const void> owner;
+};
+
 /// Immutable GPU-visible DFlash / DFlash-2 model weights and topology.
 class QwenDFlashGpuModel final {
 public:
@@ -104,6 +123,12 @@ public:
       std::shared_ptr<const QwenGpuModel> target_model,
       std::string* error_msg = nullptr);
 
+  /// A drafter of any target: `path` is a DFlash-2 GGUF file or a Hugging
+  /// Face checkpoint (QwenDFlashWeights::IsSafetensors).
+  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Create(
+      const std::string& path, DFlashTargetBinding target,
+      std::string* error_msg = nullptr);
+
   [[nodiscard]] const speculative::QwenDFlashWeights& GetWeights()
       const noexcept {
     return weights_;
@@ -115,8 +140,11 @@ public:
       const noexcept {
     return weights_.dflash_config;
   }
-  [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer()
-      const noexcept {
+  /// The Qwen target's tokenizer; only a drafter bound to a QwenGpuModel
+  /// (the IDraftBackend path) has one.
+  [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer() const {
+    if (target_model_ == nullptr)
+      throw std::logic_error("DFlash drafter has no Qwen target tokenizer");
     return target_model_->GetTokenizer();
   }
   [[nodiscard]] std::size_t GetPackedWeightBytes() const noexcept {
@@ -129,9 +157,15 @@ private:
                      speculative::QwenDFlashWeights weights,
                      std::vector<void*> allocations,
                      std::size_t packed_weight_bytes);
+  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Build(
+      std::shared_ptr<const core::GgufReader> dflash_reader,
+      std::shared_ptr<const QwenGpuModel> target_model,
+      speculative::QwenDFlashWeights raw_weights,
+      const DFlashTargetBinding& target, std::string* error_msg);
 
   std::shared_ptr<const core::GgufReader> dflash_reader_;
   std::shared_ptr<const QwenGpuModel> target_model_;
+  std::shared_ptr<const void> target_owner_;
   speculative::QwenDFlashWeights weights_;
   std::vector<void*> allocations_;
   std::size_t packed_weight_bytes_{0};
@@ -147,9 +181,12 @@ public:
   QwenDFlashGpuExecutor(QwenDFlashGpuExecutor&&) = delete;
   QwenDFlashGpuExecutor& operator=(QwenDFlashGpuExecutor&&) = delete;
 
+  /// `stream`: run on the caller's stream (a target that orders the drafter
+  /// with its own passes) instead of a private one.
   [[nodiscard]] static std::unique_ptr<QwenDFlashGpuExecutor> Create(
       std::shared_ptr<const QwenDFlashGpuModel> model,
-      std::uint32_t max_context = 4096, std::string* error_msg = nullptr);
+      std::uint32_t max_context = 4096, std::string* error_msg = nullptr,
+      hipStream_t stream = nullptr);
 
   void Reset() noexcept;
 
@@ -158,6 +195,14 @@ public:
   bool InjectTargetContext(std::span<const float> target_features,
                            std::uint32_t position, std::uint32_t num_tokens,
                            const DFlashTrace& trace = {});
+
+  /// Injects `num_tokens` feature rows already on the device (ordered on
+  /// this executor's stream) at `position`. Only the rows a later block can
+  /// attend (the final window) are projected. A position other than the
+  /// injected length (rows skipped or rewound) starts the attended history
+  /// at `position`: older cache rows may belong to another sequence.
+  bool InjectTargetContextDevice(const float* features, std::uint32_t position,
+                                 std::uint32_t num_tokens);
 
   /// Projects committed features together and writes each private cache at
   /// its original absolute positions. Reuses the coordinator's scalar scratch.
@@ -199,6 +244,10 @@ public:
   [[nodiscard]] std::uint32_t GetInjectedContextLength() const noexcept {
     return injected_context_len_;
   }
+  /// First injected position blocks attend (InjectTargetContextDevice).
+  [[nodiscard]] std::uint32_t GetHistoryFloor() const noexcept {
+    return history_floor_;
+  }
   [[nodiscard]] const QwenDFlashGpuModel& GetModel() const noexcept {
     return *model_;
   }
@@ -207,7 +256,7 @@ private:
   [[nodiscard]] kernels::DFlashSampling PrepareDraftSampling(
       const sampling::SamplerState* sampler, hipStream_t stream);
   QwenDFlashGpuExecutor(std::shared_ptr<const QwenDFlashGpuModel> model,
-                        std::uint32_t max_context);
+                        std::uint32_t max_context, hipStream_t stream);
   friend class models::qwen::ContinuationAdapter;
   void CheckContinuation() const {
     if (continuation_hooks_)
@@ -219,6 +268,9 @@ private:
                                 std::uint32_t position,
                                 std::uint32_t num_tokens,
                                 const DFlashTrace& trace);
+  /// The chunk above once its rows are in d_target_features_ or `features`.
+  void ProjectTargetContext(const float* features, std::uint32_t position,
+                            std::uint32_t num_tokens, const DFlashTrace& trace);
   void Allocate();
   void Free() noexcept;
   [[nodiscard]] static std::size_t BatchScratchBytes(
@@ -234,9 +286,11 @@ private:
   std::shared_ptr<const QwenDFlashGpuModel> model_;
   std::uint32_t max_context_{4096};
   std::uint32_t injected_context_len_{0};
+  std::uint32_t history_floor_{0};
   std::uint32_t history_capacity_{0};
   std::uint32_t injection_capacity_{0};
   hipStream_t stream_{nullptr};
+  bool owns_stream_{true};
   hipblasHandle_t hipblas_handle_{nullptr};
   std::unique_ptr<HipblasLtGemm> hipblaslt_gemm_;
 

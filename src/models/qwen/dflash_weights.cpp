@@ -243,13 +243,14 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   df_cfg.sliding_window = *sliding_window;
   df_cfg.mask_token_id = *mask_token_id;
   df_cfg.num_layers = config.num_layers;
+  df_cfg.causal = *is_causal;
 
   if (df_cfg.block_size < 2 || df_cfg.conv_kernel_size == 0 ||
       df_cfg.conv_group_size == 0 ||
       config.hidden_size % df_cfg.conv_group_size != 0 ||
       df_cfg.selector_rank == 0 || df_cfg.selector_top_k == 0 ||
       df_cfg.selector_top_k > 16U ||
-      df_cfg.sliding_window < df_cfg.block_size || *is_causal) {
+      df_cfg.sliding_window < df_cfg.block_size) {
     SetError(error_msg, "DFlash-2 GGUF has an invalid diffusion topology");
     return std::nullopt;
   }

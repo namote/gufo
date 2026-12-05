@@ -30,7 +30,8 @@ target_sources(gufo_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/unembed.cpp
    ${PROJECT_SOURCE_DIR}/src/models/qwen/generator.cpp
    ${PROJECT_SOURCE_DIR}/src/models/qwen/mtp_reference.cpp
-   ${PROJECT_SOURCE_DIR}/src/models/qwen/dflash_weights.cpp)
+   ${PROJECT_SOURCE_DIR}/src/models/qwen/dflash_weights.cpp
+   ${PROJECT_SOURCE_DIR}/src/models/qwen/dflash_safetensors.cpp)
 
 if (ENGINE_ENABLE_HIP)
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)

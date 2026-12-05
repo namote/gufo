@@ -147,8 +147,8 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
                          "Draft backend: dflash2, mtp, or off", "Speculative",
                          parse_speculative_backend);
   parser.AddOption("", "--dflash-model", "PATH",
-                   "Path to Qwen DFlash2 GGUF file", "Speculative",
-                   &opt.dflash_model_path);
+                   "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)",
+                   "Speculative", &opt.dflash_model_path);
   parser.AddOption(
       "", "--draft-policy", "POLICY",
       "DFlash2 block length: fixed or adaptive (default: adaptive)",
@@ -373,9 +373,10 @@ std::shared_ptr<models::qwen4exp::Model> LoadFlashNextModel(
     std::chrono::steady_clock::time_point load_start) {
   std::string error;
   if (opt.force_cpu ||
-      (!opt.speculative_backend.empty() && opt.speculative_backend != "mtp") ||
-      (opt.speculative_backend == "mtp" && opt.min_draft_tokens != 1)) {
-    std::cerr << "Flash-Next requires ROCm and supports MTP with "
+      (!opt.speculative_backend.empty() && opt.speculative_backend != "mtp" &&
+       opt.speculative_backend != "dflash2") ||
+      (!opt.speculative_backend.empty() && opt.min_draft_tokens != 1)) {
+    std::cerr << "Flash-Next requires ROCm and supports MTP or DFlash2 with "
                  "--min-draft-tokens 1\n";
     return nullptr;
   }
@@ -390,6 +391,9 @@ std::shared_ptr<models::qwen4exp::Model> LoadFlashNextModel(
       {.max_context = kDefaultContext,
        .mtp_model_path =
            opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
+       .dflash_model_path =
+           opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
+       .dflash_policy = speculative::ParseDFlashDraftPolicy(opt.draft_policy),
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
        // ResolvePromptKvCacheType accepted the request before the load.

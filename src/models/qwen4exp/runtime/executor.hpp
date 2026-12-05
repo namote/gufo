@@ -182,6 +182,10 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  /// Whether this session's passes capture the DFlash-2 taps
+  /// (Executor::Options::dflash_layers): every speculative session of a
+  /// model with a drafter, fixed at creation (its graphs record the taps).
+  [[nodiscard]] bool dflash_taps() const noexcept { return dflash_taps_; }
   /// Trunk attention K/V are KVarN records of width `kvarn_bits()`.
   [[nodiscard]] bool kvarn() const noexcept { return kvarn_; }
   [[nodiscard]] int kvarn_bits() const noexcept { return kvarn_bits_; }
@@ -371,6 +375,7 @@ private:
   qwen::vision::DeviceInput vision_input_;
   std::uint32_t max_context_{0};
   bool mtp_enabled_{false};
+  bool dflash_taps_{false};
   std::shared_ptr<const qwen::AbliterationSettings> abliteration_;
   /// The profile table abliteration_ resolved against, held while ON.
   std::shared_ptr<const AbliterationTable> abliteration_table_;
@@ -515,10 +520,37 @@ public:
     /// once per pass (kernels.hpp GdnStateFormat). Snapshots, rewind points
     /// and continuation payloads carry the same format.
     GdnStateFormat recurrent_state{GdnStateFormat::kFp32};
+    /// Layers whose output a DFlash-2 drafter reads (target_layer_ids,
+    /// ascending); empty without a drafter. Passes of speculative sessions
+    /// capture them (DFlashTaps()).
+    std::vector<std::uint32_t> dflash_layers;
+    /// Rows of the tap buffer: a pass keeps its last dflash_rows rows (a
+    /// drafter attends one window), a batch all of its rows.
+    std::uint32_t dflash_rows{0};
   };
 
   ~Executor();
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+  /// The DFlash-2 taps of the last pass that captured them, on the device:
+  /// buffer row r holds pass row DFlashTapFirstRow() + r as
+  /// [dflash_layers][hidden] floats (HcStreamMean of the layer output).
+  /// Valid until the next pass; DFlashTapRows() rows, zero when none.
+  [[nodiscard]] const float* DFlashTaps() const noexcept {
+    return dflash_taps_;
+  }
+  [[nodiscard]] std::uint32_t DFlashTapFirstRow() const noexcept {
+    return dflash_tap_first_;
+  }
+  [[nodiscard]] std::uint32_t DFlashTapRows() const noexcept {
+    return dflash_tap_rows_;
+  }
+  /// Bytes of the tap buffer (zero without a drafter).
+  [[nodiscard]] std::size_t DFlashTapBytes() const noexcept {
+    return dflash_taps_ == nullptr ? 0
+                                   : std::size_t{options_.dflash_rows} *
+                                         options_.dflash_layers.size() *
+                                         config().hidden_size * sizeof(float);
+  }
   /// Allocates the device direction table: `profile_rows` rows for profile
   /// directions, then kAbliterationUnionRows union rows when `unions`, and
   /// the detector buffers when `detectors`. Call once, before any session
@@ -949,6 +981,11 @@ public:
     return options_.max_speculative;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
+  /// Speculative chains verify here: an MTP predictor or a DFlash-2 drafter
+  /// (Options::dflash_layers) proposes them.
+  [[nodiscard]] bool verifies_drafts() const noexcept {
+    return has_mtp() || !options_.dflash_layers.empty();
+  }
   /// Whether trunk K/V are KVarN records (width Options::kvarn_bits).
   [[nodiscard]] bool kvarn() const noexcept { return options_.kvarn; }
   [[nodiscard]] GdnStateFormat state_format() const noexcept {
@@ -1968,6 +2005,20 @@ private:
   /// allocated on first use (EnsureScoreBuffers). score_pass_ routes the head
   /// of the running Forward into score_logits_.
   mutable float* score_logits_{nullptr};
+  /// DFlash-2 taps (Options::dflash_layers): dflash_rows rows of
+  /// [layers][hidden]; null without a drafter.
+  float* dflash_taps_{nullptr};
+  mutable std::uint32_t dflash_tap_first_{0};
+  mutable std::uint32_t dflash_tap_rows_{0};
+  /// Whether layer `il` is a tap layer, and its slot in a tap row.
+  [[nodiscard]] std::optional<std::uint32_t> DFlashTapSlot(
+      std::uint32_t il) const noexcept;
+  /// Writes the taps of tap layer `il` for pass rows [first, first + rows)
+  /// of `res` (the materialized post-layer residual of every row) to buffer
+  /// rows [0, rows). Device work only: graph replays repeat it, so the pass
+  /// entry points (Forward, ForwardBatchImpl) record dflash_tap_*_.
+  void CaptureDFlashTaps(std::uint32_t il, const float* res,
+                         std::uint32_t first, std::uint32_t rows) const;
   mutable std::int32_t* score_targets_{nullptr};
   mutable std::int32_t* score_targets_host_{nullptr};
   mutable ScoredLogprob* score_results_{nullptr};

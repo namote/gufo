@@ -390,8 +390,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
+  dflash_tap_rows_ = 0;
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
+  }
+  if (session.dflash_taps_ && dflash_taps_ != nullptr) {
+    // ForwardBody captured the pass's last rows (also on graph replay).
+    dflash_tap_rows_ = std::min(n, options_.dflash_rows);
+    dflash_tap_first_ = n - dflash_tap_rows_;
   }
   if (chain) {
     // The rows now follow the chain (after the flushed state's, if any);
@@ -644,9 +650,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // The next layer's attention mixer, when it follows this layer's last
     // combine in this pass with nothing reading the residual in between:
     // a decode combine (and MoE epilogue) then joins its fused launch.
+    // A DFlash-2 tap reads the residual after this layer too.
+    const bool tap = session.dflash_taps_ && DFlashTapSlot(il).has_value();
     const DeviceMixer* const next_mixer =
         next_norm != nullptr && il + 1 < end_layer &&
-                !session.activation_observer_ && !detect
+                !session.activation_observer_ && !detect && !tap
             ? &layers[il + 1].hc_attn
             : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
@@ -749,6 +757,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                  error_msg))
         return false;
       session.activation_observer_(il, row);
+    }
+    if (tap) {
+      // A drafter attends one window: keep the pass's last rows.
+      ApplyPendingResidual();
+      const auto rows = std::min(n, options_.dflash_rows);
+      CaptureDFlashTaps(il, s_.res, n - rows, rows);
     }
     if (detect)
       ScoreDetectors(il, s_.res + std::size_t{n - detect_rows} * c.HcDim(), 0,

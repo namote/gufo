@@ -724,8 +724,8 @@ void PrintServeHelp(std::string_view program_name,
                      "HTTP draft backend: dspark, dflash2, mtp, or off",
                      "Speculative", &speculative_backend);
     parser.AddOption("", "--dflash-model", "PATH",
-                     "Path to Qwen DFlash2 GGUF file", "Speculative",
-                     &dflash_model_path);
+                     "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)",
+                     "Speculative", &dflash_model_path);
     parser.AddOption(
         "", "--draft-policy", "POLICY",
         "DFlash2 block length: fixed or adaptive (default: adaptive)",
@@ -1388,9 +1388,10 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption("", "--speculative", "MODE",
                          "HTTP draft backend: dspark, dflash2, mtp, or off",
                          "Speculative", &speculative_backend);
-    llm_parser.AddOption("", "--dflash-model", "PATH",
-                         "Path to Qwen DFlash2 GGUF file", "Speculative",
-                         &dflash_model_path);
+    llm_parser.AddOption(
+        "", "--dflash-model", "PATH",
+        "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)", "Speculative",
+        &dflash_model_path);
     llm_parser.AddOption(
         "", "--draft-policy", "POLICY",
         "DFlash2 block length: fixed or adaptive (default: adaptive)",

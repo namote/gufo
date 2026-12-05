@@ -1921,6 +1921,38 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
   return false;
 }
 
+namespace {
+
+/// One thread per (row, element): the mean of the element over the streams.
+__global__ void HcStreamMeanKernel(const float* res, float* out,
+                                   std::uint32_t rows, std::uint32_t hidden,
+                                   std::uint32_t streams,
+                                   std::size_t out_stride) {
+  const std::size_t index = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (index >= std::size_t{rows} * hidden)
+    return;
+  const auto row = index / hidden;
+  const auto element = index % hidden;
+  const float* source = res + row * streams * hidden + element;
+  float sum = 0.0F;
+  for (std::uint32_t s = 0; s < streams; ++s)
+    sum += source[std::size_t{s} * hidden];
+  out[row * out_stride + element] = sum / static_cast<float>(streams);
+}
+
+}  // namespace
+
+void HcStreamMean(const float* res, float* out, std::uint32_t rows,
+                  std::uint32_t hidden, std::uint32_t streams,
+                  std::size_t out_stride, hipStream_t stream) {
+  if (rows == 0)
+    return;
+  const std::size_t total = std::size_t{rows} * hidden;
+  hipLaunchKernelGGL(
+      HcStreamMeanKernel, dim3(static_cast<unsigned>((total + 255) / 256)),
+      dim3(256), 0, stream, res, out, rows, hidden, streams, out_stride);
+}
+
 // Loaded at executor creation (code_objects.hpp).
 const CodeObjectAnchor kCodeObject{HcCombineKernel<float>};
 
