@@ -3607,13 +3607,17 @@ bool InferenceBackend::load(
         (speculative_config.backend == TextSpeculativeBackend::kMtp ||
          speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
         resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-        !FingerprintDraftArtifact(
-            speculative_config.backend == TextSpeculativeBackend::kMtp
-                ? "Qwen3.8-Flash-Next MTP"
-                : "Qwen3.8-Flash-Next DFlash-2",
-            speculative_config.draft_model_path,
-            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
-            error)) {
+        !(speculative_config.backend == TextSpeculativeBackend::kMtp
+              ? FingerprintArtifactFile("Qwen3.8-Flash-Next MTP",
+                                        speculative_config.draft_model_path,
+                                        &resolved_disk_cache_config
+                                             .draft_model_artifact_fingerprint,
+                                        error)
+              : FingerprintDraftArtifact("Qwen3.8-Flash-Next DFlash-2",
+                                         speculative_config.draft_model_path,
+                                         &resolved_disk_cache_config
+                                              .draft_model_artifact_fingerprint,
+                                         error))) {
       return false;
     }
     return load(std::move(model), error, max_context, session_count,
