@@ -266,8 +266,8 @@ struct ExecutorTestAccess {
   static std::vector<float> FullLogits(const Executor& exec,
                                        const Session& session) {
     std::string error;
-    if (!exec.MtpHead(exec.model_->mtp().nextn_head, session.mtp_.h, false,
-                      false, nullptr, &error))
+    if (!exec.MtpHead(session, exec.model_->mtp().nextn_head, session.mtp_.h,
+                      false, false, nullptr, &error))
       throw std::runtime_error(error);
     Hip(hipStreamSynchronize(exec.stream()));
     return Read<float>(exec.s_.logits, exec.config().vocab_size);
