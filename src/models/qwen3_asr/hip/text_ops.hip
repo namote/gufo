@@ -9,29 +9,26 @@
 #include <cstdint>
 #include <limits>
 
+#include "src/kernels/rocm/text_bf16/text_bf16.hpp"
 #include "src/models/qwen3_asr/hip/text_ops.hpp"
 
 namespace gufo::models::qwen3_asr::hip {
 namespace {
 
-// Preserve the descending shared-memory sum tree. Once only the first wave
-// remains, register shuffles replace five workgroup barriers and LDS rounds.
-__device__ __forceinline__ void FinishNormSum(float* sums) {
-  const auto thread = threadIdx.x;
-  for (unsigned int stride = blockDim.x / 2; stride >= 32; stride /= 2) {
-    if (thread < stride)
-      sums[thread] += sums[thread + stride];
-    __syncthreads();
+namespace text_bf16 = ::gufo::kernels::rocm::text_bf16;
+using text_bf16::FinishNormSum;
+
+// The text decoder always has its norm weights and residual updates.
+struct TextDecoderOps {
+  static constexpr bool kOptionalOperands = false;
+  static constexpr bool kWeightFirst = false;
+  static __device__ void Rotate(const float* first, const float* second,
+                                float angle, float* first_out,
+                                float* second_out) {
+    text_bf16::RotateBfloat16Negated(first, second, angle, first_out,
+                                     second_out);
   }
-  if (thread < 32) {
-    float sum = sums[thread];
-    for (int offset = 16; offset != 0; offset /= 2)
-      sum += __shfl_down(sum, offset, 32);
-    if (thread == 0)
-      sums[0] = sum;
-  }
-  __syncthreads();
-}
+};
 
 // Sixteen-byte load granule. A native vector type is used rather than HIP's
 // uint4 so the compiler emits a single global_load_dwordx4 and so the same type
@@ -331,106 +328,6 @@ __launch_bounds__(256) __global__ void TextBatchedAttentionKernel(
   }
 }
 
-__device__ void NormalizeAndRotateHead(float* values, const float* weight,
-                                       std::uint32_t head_dim, float epsilon,
-                                       std::uint32_t position, float rope_theta,
-                                       float* shared_sum, float* normalized) {
-  const std::uint32_t thread = threadIdx.x;
-  float sum_squared = 0.0F;
-  for (std::uint32_t index = thread; index < head_dim; index += blockDim.x) {
-    const float value = static_cast<float>(hip_bfloat16(values[index]));
-    sum_squared += value * value;
-  }
-  shared_sum[thread] = sum_squared;
-  __syncthreads();
-  FinishNormSum(shared_sum);
-  const float inverse_rms =
-      rsqrtf((shared_sum[0] / static_cast<float>(head_dim)) + epsilon);
-  for (std::uint32_t index = thread; index < head_dim; index += blockDim.x) {
-    const float value = static_cast<float>(hip_bfloat16(values[index]));
-    const float normalized_value =
-        static_cast<float>(hip_bfloat16(value * inverse_rms));
-    normalized[index] =
-        static_cast<float>(hip_bfloat16(normalized_value * weight[index]));
-  }
-  __syncthreads();
-
-  const std::uint32_t half = head_dim / 2U;
-  for (std::uint32_t dimension = thread; dimension < half;
-       dimension += blockDim.x) {
-    const float frequency =
-        1.0F / powf(rope_theta, static_cast<float>(2U * dimension) /
-                                    static_cast<float>(head_dim));
-    const float angle = static_cast<float>(position) * frequency;
-    const float cosine = static_cast<float>(hip_bfloat16(cosf(angle)));
-    const float sine = static_cast<float>(hip_bfloat16(sinf(angle)));
-    const float first = normalized[dimension];
-    const float second = normalized[dimension + half];
-    const float first_cosine = static_cast<float>(hip_bfloat16(first * cosine));
-    const float negative_second_sine =
-        static_cast<float>(hip_bfloat16(-second * sine));
-    const float second_cosine =
-        static_cast<float>(hip_bfloat16(second * cosine));
-    const float first_sine = static_cast<float>(hip_bfloat16(first * sine));
-    values[dimension] =
-        static_cast<float>(hip_bfloat16(first_cosine + negative_second_sine));
-    values[dimension + half] =
-        static_cast<float>(hip_bfloat16(second_cosine + first_sine));
-  }
-  __syncthreads();
-}
-
-template<std::uint32_t Threads>
-__launch_bounds__(Threads) __global__ void TextQkNormRoPEKernel(
-    float* query, float* key, float* value, const float* query_weight,
-    const float* key_weight, std::size_t batch_size, std::uint32_t num_heads,
-    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
-    std::uint32_t start_position, float rope_theta, float epsilon,
-    float* key_cache, float* value_cache, std::uint32_t layer_index,
-    std::uint32_t max_context) {
-  const std::size_t batch = blockIdx.y;
-  const std::uint32_t head = blockIdx.x;
-  if (batch >= batch_size) {
-    return;
-  }
-  __shared__ float shared_sum[Threads];
-  __shared__ float normalized[Threads];
-  const std::uint32_t position =
-      start_position + static_cast<std::uint32_t>(batch);
-
-  if (head < num_heads) {
-    const std::size_t stride = static_cast<std::size_t>(num_heads) * head_dim;
-    NormalizeAndRotateHead(
-        query + (batch * stride) + (static_cast<std::size_t>(head) * head_dim),
-        query_weight, head_dim, epsilon, position, rope_theta, shared_sum,
-        normalized);
-  }
-  if (head < num_key_value_heads) {
-    const std::size_t stride =
-        static_cast<std::size_t>(num_key_value_heads) * head_dim;
-    const std::size_t offset =
-        (batch * stride) + (static_cast<std::size_t>(head) * head_dim);
-    NormalizeAndRotateHead(key + offset, key_weight, head_dim, epsilon,
-                           position, rope_theta, shared_sum, normalized);
-    const std::size_t cache_offset =
-        ((((static_cast<std::size_t>(layer_index) * num_key_value_heads) +
-           head) *
-              max_context +
-          position) *
-         head_dim);
-    for (std::uint32_t index = threadIdx.x; index < head_dim;
-         index += blockDim.x) {
-      const float rounded =
-          static_cast<float>(hip_bfloat16(value[offset + index]));
-      value[offset + index] = rounded;
-      if (key_cache != nullptr) {
-        key_cache[cache_offset + index] = key[offset + index];
-        value_cache[cache_offset + index] = rounded;
-      }
-    }
-  }
-}
-
 // Batch-one decode attention.
 //
 // The shared batched kernel launches one block per head -- sixteen blocks on a
@@ -634,39 +531,6 @@ __launch_bounds__(256) __global__
   }
 }
 
-__launch_bounds__(256) __global__ void TextResidualAddRMSNormKernel(
-    float* __restrict__ hidden, const float* __restrict__ update,
-    const float* __restrict__ weight, hip_bfloat16* __restrict__ output,
-    std::size_t batch_size, std::size_t dimension, float epsilon) {
-  const std::size_t batch = blockIdx.x;
-  if (batch >= batch_size) {
-    return;
-  }
-  const std::size_t thread = threadIdx.x;
-  float* row = hidden + (batch * dimension);
-  const float* update_row = update + (batch * dimension);
-  hip_bfloat16* output_row = output + (batch * dimension);
-  float sum_squared = 0.0F;
-  for (std::size_t index = thread; index < dimension; index += blockDim.x) {
-    const float left = static_cast<float>(hip_bfloat16(row[index]));
-    const float right = static_cast<float>(hip_bfloat16(update_row[index]));
-    const float sum = static_cast<float>(hip_bfloat16(left + right));
-    row[index] = sum;
-    sum_squared += sum * sum;
-  }
-  __shared__ float shared_sum[256];
-  shared_sum[thread] = sum_squared;
-  __syncthreads();
-  FinishNormSum(shared_sum);
-  const float inverse_rms =
-      rsqrtf((shared_sum[0] / static_cast<float>(dimension)) + epsilon);
-  for (std::size_t index = thread; index < dimension; index += blockDim.x) {
-    const float normalized =
-        static_cast<float>(hip_bfloat16(row[index] * inverse_rms));
-    output_row[index] = hip_bfloat16(normalized * weight[index]);
-  }
-}
-
 __global__ void TextSwiGLUKernel(const float* gate, const float* up,
                                  hip_bfloat16* output, std::size_t count) {
   const std::size_t index = (blockIdx.x * blockDim.x) + threadIdx.x;
@@ -678,21 +542,6 @@ __global__ void TextSwiGLUKernel(const float* gate, const float* up,
   const float activated = static_cast<float>(
       hip_bfloat16(gate_bfloat16 / (1.0F + expf(-gate_bfloat16))));
   output[index] = hip_bfloat16(activated * up_bfloat16);
-}
-
-__global__ void RoundBfloat16Kernel(float* values, std::size_t count) {
-  const std::size_t index = (blockIdx.x * blockDim.x) + threadIdx.x;
-  if (index < count) {
-    values[index] = static_cast<float>(hip_bfloat16(values[index]));
-  }
-}
-
-__global__ void Bfloat16ToFloatKernel(const hip_bfloat16* input, float* output,
-                                      std::size_t count) {
-  const std::size_t index = (blockIdx.x * blockDim.x) + threadIdx.x;
-  if (index < count) {
-    output[index] = static_cast<float>(input[index]);
-  }
 }
 
 constexpr std::uint32_t kArgmaxBlocks = 1024;
@@ -768,10 +617,11 @@ bool LaunchTextQkNormRoPE(float* query, float* key, float* value,
     return false;
   }
   const dim3 grid(num_heads, static_cast<unsigned int>(batch_size));
-  TextQkNormRoPEKernel<kThreads><<<grid, kThreads, 0, stream>>>(
-      query, key, value, query_weight, key_weight, batch_size, num_heads,
-      num_key_value_heads, head_dim, start_position, rope_theta, epsilon,
-      key_cache, value_cache, layer_index, max_context);
+  text_bf16::QkNormRoPEKernel<kThreads, TextDecoderOps>
+      <<<grid, kThreads, 0, stream>>>(
+          query, key, value, query_weight, key_weight, batch_size, num_heads,
+          num_key_value_heads, head_dim, start_position, rope_theta, epsilon,
+          key_cache, value_cache, layer_index, max_context);
   return true;
 }
 
@@ -794,10 +644,10 @@ void LaunchTextResidualAddRMSNorm(float* hidden, const float* update,
   if (batch_size == 0U || dimension == 0U) {
     return;
   }
-  TextResidualAddRMSNormKernel<<<static_cast<unsigned int>(batch_size), 256, 0,
-                                 stream>>>(
-      hidden, update, weight, static_cast<hip_bfloat16*>(output_bfloat16),
-      batch_size, dimension, epsilon);
+  text_bf16::ResidualAddRMSNormKernel<TextDecoderOps>
+      <<<static_cast<unsigned int>(batch_size), 256, 0, stream>>>(
+          hidden, update, weight, static_cast<hip_bfloat16*>(output_bfloat16),
+          batch_size, dimension, epsilon);
 }
 
 void LaunchTextSwiGLU(const float* gate, const float* up, void* output_bfloat16,
@@ -812,15 +662,17 @@ void LaunchTextSwiGLU(const float* gate, const float* up, void* output_bfloat16,
 void LaunchTextRoundBfloat16(float* values, std::size_t count,
                              hipStream_t stream) {
   if (count != 0U) {
-    RoundBfloat16Kernel<<<Grid(count), 256, 0, stream>>>(values, count);
+    text_bf16::RoundBfloat16Kernel<TextDecoderOps>
+        <<<Grid(count), 256, 0, stream>>>(values, count);
   }
 }
 
 void LaunchTextBfloat16ToFloat(const void* input_bfloat16, float* output,
                                std::size_t count, hipStream_t stream) {
   if (count != 0U) {
-    Bfloat16ToFloatKernel<<<Grid(count), 256, 0, stream>>>(
-        static_cast<const hip_bfloat16*>(input_bfloat16), output, count);
+    text_bf16::Bfloat16ToFloatKernel<TextDecoderOps>
+        <<<Grid(count), 256, 0, stream>>>(
+            static_cast<const hip_bfloat16*>(input_bfloat16), output, count);
   }
 }
 
