@@ -22,6 +22,11 @@
 #include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
+namespace gufo::models::qwen {
+// src/models/qwen/abliteration.hpp
+enum class AbliterationPoint : std::uint32_t;
+}  // namespace gufo::models::qwen
+
 namespace gufo::models::qwen4exp::rocm {
 /// Rows [previous span's end_row, end_row) use one session's device
 /// settings (qwen::AbliterationSettings::DeviceWords); null leaves them
@@ -59,6 +64,31 @@ void AbliterateResidualBatchRows(float* res, const float* directions,
                                  std::uint32_t layer, std::uint32_t layers,
                                  std::uint32_t tokens, std::uint32_t hidden,
                                  std::uint32_t streams, hipStream_t stream);
+
+/// Rows [previous span's end_row, end_row) add their session's additive
+/// blocks (qwen::kAbliterationAddBit): the blocks named by `mask`, at most
+/// kMaxAdditiveBlocks consecutive ones from `adds`
+/// (qwen::AbliterationWeightedWords floats apart). Null or an empty mask
+/// leaves the rows unchanged.
+inline constexpr unsigned kMaxAdditiveBlocks = 8;
+struct AbliterationAddSpan {
+  std::uint32_t end_row;
+  const float* adds;
+  std::uint32_t mask;
+};
+/// One launch per site for every session's additive profiles (R5): each row
+/// of an ON span (`streams` rows per token, as AbliterateResidualBatchRows)
+/// gains w_a * d_a(layer) for every masked block a in ascending order, w_a
+/// the block's strength at `point` of `layer`; the same values as one
+/// AbliterateBatchRows launch per block. Launches nothing when no span
+/// carries a mask.
+void AbliterationAddBatchRows(float* output, const float* directions,
+                              std::span<const AbliterationAddSpan> spans,
+                              std::uint32_t layer,
+                              qwen::AbliterationPoint point,
+                              std::uint32_t layers, std::uint32_t tokens,
+                              std::uint32_t hidden, std::uint32_t streams,
+                              hipStream_t stream);
 
 /// Dynamic-abliteration detector scores (R2): for each of `rows` token rows
 /// of the post-layer residual `res` ([tokens][streams][hidden]) and each

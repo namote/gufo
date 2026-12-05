@@ -19,6 +19,7 @@
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/native_pack.hpp"
+#include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
@@ -377,6 +378,12 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                              triggers, error_msg))
         return nullptr;
       m->ReplaceAbliteration(profiles);
+    }
+    if (!options.lora.empty()) {
+      m->loras_ = std::make_shared<const adapt::LoraRegistry>(
+          options.lora, AdaptationSchemaFor(c, exl3));
+      if (!m->executor_->UploadLoras(m->loras_, error_msg))
+        return nullptr;
     }
     qwen::ValidateNativeSources(*m->reader_);
     if (m->mtp_reader_)
@@ -989,6 +996,31 @@ std::span<const std::uint8_t> Session::ImageIdentity(
 
 const AbliterationSettings* Session::ActiveAbliteration() const {
   return session_->Abliteration();
+}
+
+void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
+  const ExecutionScope execution(continuation_hooks_);
+  if (loras && loras->empty())
+    loras = nullptr;
+  const auto* active = session_->Lora();
+  if (loras ? active && active->identity == loras->identity : !active)
+    return;
+  if (!tokens_.empty())
+    Reset();
+  session_->ConfigureLora(std::move(loras));
+}
+
+std::shared_ptr<const adapt::SessionLoras> Model::AllLoras() const {
+  if (!loras_)
+    return nullptr;
+  std::vector<adapt::LoraChoice> all;
+  for (const auto& adapter : loras_->adapters())
+    all.push_back({adapter.name, std::nullopt});
+  return std::make_shared<const adapt::SessionLoras>(loras_->Select(all));
+}
+
+const adapt::SessionLoras* Session::ActiveLora() const {
+  return session_->Lora();
 }
 
 void Session::ConfigureDynamicAbliteration(

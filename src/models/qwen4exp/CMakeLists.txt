@@ -2,6 +2,7 @@
 # only by explicit validation targets, not by production or routine checks.
 add_library(gufo_qwen4exp STATIC
   abliteration.cpp
+  adaptation.cpp
   activation_collection.cpp
   dynamic_abliteration.cpp
   exl3_hc_q8.cpp
@@ -63,6 +64,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/hc.hip.cpp
     ${QFN_ROCM_DIR}/activation.hip.cpp
     ${QFN_ROCM_DIR}/abliteration.hip.cpp
+    ${QFN_ROCM_DIR}/lora.hip.cpp
     ${QFN_ROCM_DIR}/small_gemm.hip.cpp
     ${QFN_ROCM_DIR}/w8a8.hip.cpp
     ${QFN_ROCM_DIR}/routed_f16.hip.cpp
@@ -88,6 +90,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_RUNTIME_DIR}/executor_snapshot.cpp
     ${QFN_RUNTIME_DIR}/executor_dense.cpp
     ${QFN_RUNTIME_DIR}/executor_hc.cpp
+    ${QFN_RUNTIME_DIR}/executor_lora.cpp
     ${QFN_RUNTIME_DIR}/executor_ple.cpp
     ${QFN_RUNTIME_DIR}/executor_gdn.cpp
     ${QFN_RUNTIME_DIR}/executor_attention.cpp

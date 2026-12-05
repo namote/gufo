@@ -18,6 +18,7 @@
 #include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/logprobs.hpp"
 #include "src/cli/serve/request_too_large.hpp"
+#include "src/core/adapt/session_adaptation.hpp"
 #include "src/core/logit_bias.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
@@ -248,6 +249,9 @@ struct ChatRequest {
   /// entry per named profile with its own settings; empty for one profile,
   /// whose settings are `abliteration_overrides`.
   std::vector<models::qwen::AbliterationOverrides> abliteration_profiles;
+  /// Stacked LoRA adapters (`lora`: loaded names with optional scales, in
+  /// order); empty runs none. Their identity salts the cache keys.
+  std::vector<adapt::LoraChoice> lora;
   /// Bypass prompt reuse for this request; its completed state may be retained.
   bool cache_prompt{true};
   /// False keeps this request's checkpoints out of the disk cache; it may
@@ -474,6 +478,11 @@ public:
   /// parsing then joins a Responses reasoning item after an answer to that
   /// turn instead of starting a new one.
   [[nodiscard]] virtual bool replays_turn_blocks() const { return false; }
+  /// The loaded LoRA adapters (`--lora`), in load order; empty without one
+  /// or on a backend that cannot apply them.
+  [[nodiscard]] virtual std::vector<std::string> lora_adapters() const {
+    return {};
+  }
   /// The loaded abliteration profiles (`--abliteration-profiles`), in file
   /// name order; empty without one or on a backend that cannot apply them.
   [[nodiscard]] virtual std::vector<AbliterationInfo> abliteration_profiles()

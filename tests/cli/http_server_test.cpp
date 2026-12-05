@@ -1057,6 +1057,62 @@ void TestLlamaSlotsAndMetrics() {
 // A model that writes its turn as blocks (Inkling 2) replays a Responses turn
 // as reasoning, message, reasoning, message items: one assistant message with
 // ordered parts. Other models keep the earlier split (#1427).
+// The request's `lora` member on every chat dialect: loaded names with
+// optional scales reach the backend in order; an unknown name, a bad scale
+// or a backend without adapters is a 400 before generation. /props lists
+// the adapters.
+void TestLoraRequests() {
+  RunningServer server;
+  server.backend->SetOutput("ok");
+  const std::string messages = R"("messages":[{"role":"user","content":"hi"}])";
+  ExpectStatus(
+      server.Post("/v1/chat/completions",
+                  R"({"model":"test",)" + messages + R"(,"lora":"fix"})"),
+      400);
+  server.backend->loras = {"fix", "style"};
+  {
+    const auto response = server.Send("GET /props HTTP/1.1\r\n\r\n");
+    ExpectStatus(response, 200);
+    const auto props =
+        gufo::json::parse(response.substr(response.find("\r\n\r\n") + 4));
+    const auto* list = props.find("lora");
+    assert(list != nullptr && list->size() == 2 &&
+           list->items()[0].str() == "fix");
+  }
+  ExpectStatus(
+      server.Post("/v1/chat/completions",
+                  R"({"model":"test",)" + messages +
+                      R"(,"lora":["style",{"name":"fix","scale":0.5}]})"),
+      200);
+  {
+    const auto& lora = server.backend->LastCall().chat.lora;
+    assert(lora.size() == 2 && lora[0].name == "style" && !lora[0].scale &&
+           lora[1].name == "fix" && lora[1].scale == 0.5f);
+  }
+  ExpectStatus(
+      server.Post("/v1/messages", R"({"model":"test","max_tokens":4,)" +
+                                      messages + R"(,"lora":"fix"})"),
+      200);
+  assert(server.backend->LastCall().chat.lora.size() == 1);
+  ExpectStatus(server.Post("/v1/responses",
+                           R"({"model":"test","input":"hi","lora":"style"})"),
+               200);
+  assert(server.backend->LastCall().chat.lora.front().name == "style");
+  ExpectStatus(
+      server.Post("/v1/chat/completions",
+                  R"({"model":"test",)" + messages + R"(,"lora":null})"),
+      200);
+  assert(server.backend->LastCall().chat.lora.empty());
+  for (const std::string bad : {R"("missing")", R"({"name":"fix","scale":99})",
+                                R"(["fix","fix"])", R"(7)"}) {
+    const auto response =
+        server.Post("/v1/chat/completions", R"({"model":"test",)" + messages +
+                                                R"(,"lora":)" + bad + "}");
+    ExpectStatus(response, 400);
+    assert(response.find("invalid_lora") != std::string::npos);
+  }
+}
+
 void TestResponsesTurnBlocks() {
   RunningServer server;
   using gufo::json::parse;
@@ -4151,6 +4207,7 @@ int main() {
   TestResponsesToolImages();
   TestResponsesTurnBlocks();
   TestMessagesTurnBlocks();
+  TestLoraRequests();
   TestModelInputModalities();
   TestServedModelNames();
   TestRawCompletionStreaming();

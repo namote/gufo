@@ -1018,6 +1018,8 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   }
   if (auto error = ParseAbliterationControl(body, backend, &output->chat))
     return error;
+  if (auto error = ParseLoraControl(body, backend, &output->chat))
+    return error;
   output->chat.client_id = request.client_id;
   // As in llama-server, null keeps the default.
   if (const auto* cache_prompt = body.find("cache_prompt");
@@ -3910,6 +3912,33 @@ bool IsAbliterationSetting(std::string_view key) {
          key == "preserve_norm";
 }
 }  // namespace
+
+std::optional<HttpResponse> ParseLoraControl(
+    const json::Value& body, const TextGenerationBackend& backend,
+    ChatRequest* chat) {
+  const auto* value = body.find("lora");
+  if (!value || value->is_null())
+    return {};
+  const auto invalid = [](const std::string& reason) {
+    return Error(400, "Bad Request", reason, "invalid_lora");
+  };
+  std::string error;
+  auto choices = adapt::ParseLoraChoices(*value, &error);
+  if (!choices)
+    return invalid(error);
+  const auto loaded = backend.lora_adapters();
+  for (const auto& choice : *choices)
+    if (std::ranges::find(loaded, choice.name) == loaded.end()) {
+      std::string names;
+      for (const auto& name : loaded)
+        names += (names.empty() ? "'" : ", '") + name + "'";
+      return invalid("unknown lora adapter '" + choice.name + "'" +
+                     (names.empty() ? std::string("; none is loaded (--lora)")
+                                    : "; loaded: " + names));
+    }
+  chat->lora = std::move(*choices);
+  return {};
+}
 
 std::optional<HttpResponse> ParseAbliterationControl(
     const json::Value& body, const TextGenerationBackend& backend,

@@ -822,14 +822,14 @@ void Executor::ProjectAbliteration(float* output, std::uint32_t rows,
     AbliterateRows(output, abliteration_directions_, site.settings, site.layer,
                    site.mlp, config().num_layers, rows, config().hidden_size,
                    stream_);
-  // A combination's additive profiles add after the suppression.
-  for (std::uint32_t a = 0; site.add_mask >> a; ++a)
-    if (site.add_mask >> a & 1U)
-      AbliterateRows(
-          output, abliteration_directions_,
-          site.adds + a * qwen::AbliterationWeightedWords(config().num_layers),
-          site.layer, site.mlp, config().num_layers, rows, config().hidden_size,
-          stream_);
+  // A combination's additive profiles add after the suppression, in one
+  // masked launch.
+  const AbliterationAddSpan add{rows, site.adds, site.add_mask};
+  AbliterationAddBatchRows(
+      output, abliteration_directions_, std::span(&add, 1), site.layer,
+      site.mlp ? qwen::AbliterationPoint::kMlp
+               : qwen::AbliterationPoint::kAttention,
+      config().num_layers, rows, config().hidden_size, 1, stream_);
 }
 
 void Executor::ProjectResidual(float* res, const Session& session,
@@ -842,14 +842,11 @@ void Executor::ProjectResidual(float* res, const Session& session,
   if (!ResidualAbliteration(session))
     return;
   const auto [adds, mask] = SiteAdds(session, 2 * c.num_layers + layer);
-  for (std::uint32_t a = 0; mask >> a; ++a)
-    if (mask >> a & 1U) {
-      const AbliterationSpan add{
-          rows, adds + a * qwen::AbliterationWeightedWords(c.num_layers)};
-      AbliterateResidualBatchRows(res, abliteration_directions_,
-                                  std::span(&add, 1), layer, c.num_layers, rows,
-                                  c.hidden_size, c.hc_count, stream_);
-    }
+  const AbliterationAddSpan add{rows, adds, mask};
+  AbliterationAddBatchRows(res, abliteration_directions_, std::span(&add, 1),
+                           layer, qwen::AbliterationPoint::kResidual,
+                           c.num_layers, rows, c.hidden_size, c.hc_count,
+                           stream_);
 }
 
 void Session::DropGdnChain() const noexcept {

@@ -297,6 +297,11 @@ endif()
 add_subdirectory(src/core/platform)
 
 add_library(gufo_core STATIC
+  src/core/adapt/lora_adapter.cpp
+  src/core/adapt/lora_reference.cpp
+  src/core/adapt/lora_registry.cpp
+  src/core/adapt/schema.cpp
+  src/core/adapt/session_adaptation.cpp
   src/core/image.cpp
   src/core/crypto/sha256.cpp
   src/core/device_code_identity.cpp
@@ -1086,6 +1091,21 @@ if (BUILD_TESTING)
   add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
   set_tests_properties(gguf_reader_test PROPERTIES LABELS "cpu;core;gguf;model_config")
   endif()
+
+  # mkdtemp fixtures
+  if (NOT WIN32)
+  add_executable(lora_adapter_test tests/core/adapt/lora_adapter_test.cpp)
+  target_link_libraries(lora_adapter_test PRIVATE gufo_core)
+  add_test(NAME lora_adapter_test COMMAND lora_adapter_test)
+  set_tests_properties(lora_adapter_test PROPERTIES LABELS "cpu;core;adapt")
+  endif()
+
+  add_executable(session_adaptation_test
+    tests/core/adapt/session_adaptation_test.cpp)
+  target_link_libraries(session_adaptation_test PRIVATE gufo_core)
+  add_test(NAME session_adaptation_test COMMAND session_adaptation_test)
+  set_tests_properties(session_adaptation_test PROPERTIES
+    LABELS "cpu;core;adapt")
 
   # the digest-cache case restores mtimes with utimensat
   if (NOT WIN32)

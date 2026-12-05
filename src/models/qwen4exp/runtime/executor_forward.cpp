@@ -792,6 +792,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(), false,
                s_.mixed, nullptr, 1, error_msg) ||
         !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) ||
+        !HeadLora(session, s_.mixed, s_.logits, 1, error_msg) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
@@ -820,7 +821,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
                n_logits, error_msg) ||
         !Dense(model_->output(), s_.mixed,
-               score_pass_ ? score_logits_ : s_.logits, n_logits, error_msg)) {
+               score_pass_ ? score_logits_ : s_.logits, n_logits, error_msg) ||
+        !HeadLora(session, s_.mixed, score_pass_ ? score_logits_ : s_.logits,
+                  n_logits, error_msg)) {
       return false;
     }
     if (download_logits &&

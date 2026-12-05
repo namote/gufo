@@ -665,7 +665,8 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     for (const auto& item : items) {
       if (!item.session->CheckCancellation(nullptr))
         continue;
-      if (!MtpHead(head, item.session->mtp_.h, item.output.token != nullptr,
+      if (!MtpHead(*item.session, head, item.session->mtp_.h,
+                   item.output.token != nullptr,
                    item.output.candidates != nullptr,
                    UseDraftSubset(*item.session, item.output.draft_subset)
                        ? item.session
@@ -811,6 +812,19 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     if (subset_rows == 0 &&
         !DenseBatch(full_head, base.mixed, batch_logits_, n, error))
       return false;
+    // Each row's LoRA head delta on its final layout (a small-head row:
+    // prefix then table columns). DraftLogits already added it to the
+    // EXL3 small-head rows.
+    const bool head_lora_done =
+        !mixed && subset_rows != 0 && full_head.exl3 != nullptr;
+    for (std::uint32_t i = 0; !head_lora_done && i < n; ++i) {
+      const Session& session = *items[i].session;
+      const float* x = base.mixed + std::size_t{slot[i]} * config().hidden_size;
+      if (!(slot[i] < subset_rows
+                ? DraftHeadLora(session, x, logits_of(i), error)
+                : HeadLora(session, x, logits_of(i), 1, error)))
+        return false;
+    }
     for (std::uint32_t i = 0; i < n; ++i) {
       if (!items[i].session->CheckCancellation(nullptr))
         continue;
@@ -1068,33 +1082,22 @@ std::array<bool, kBatchSessions> Executor::AddBatchSites(
     bool residual) const {
   const Config& c = config();
   std::array<bool, kBatchSessions> added{};
-  // One launch per additive slot any session uses at this site.
-  for (std::uint32_t a = 0; a < kMaxAdditiveProfiles; ++a) {
-    std::array<AbliterationSpan, kBatchSessions> spans{};
-    bool used = false;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      const auto [adds, mask] = SiteAdds(*items[i].session, site);
-      const bool on = mask >> a & 1U;
-      spans[i] = {
-          offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-          on ? adds + a * qwen::AbliterationWeightedWords(c.num_layers)
-             : nullptr};
-      used = used || on;
-      added[i] = added[i] || on;
-    }
-    if (!used)
-      continue;
-    if (residual)
-      AbliterateResidualBatchRows(output, abliteration_directions_,
-                                  std::span(spans.data(), items.size()), layer,
-                                  c.num_layers, rows, c.hidden_size, c.hc_count,
-                                  stream_);
-    else
-      AbliterateBatchRows(output, abliteration_directions_,
-                          std::span(spans.data(), items.size()), layer,
-                          site >= c.num_layers, c.num_layers, rows,
-                          c.hidden_size, stream_);
+  // One masked launch for every session's additive blocks at this site.
+  static_assert(kMaxAdditiveProfiles <= kMaxAdditiveBlocks);
+  std::array<AbliterationAddSpan, kBatchSessions> spans{};
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto [adds, mask] = SiteAdds(*items[i].session, site);
+    spans[i] = {offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+                mask != 0 ? adds : nullptr, mask};
+    added[i] = mask != 0;
   }
+  AbliterationAddBatchRows(
+      output, abliteration_directions_, std::span(spans.data(), items.size()),
+      layer,
+      residual               ? qwen::AbliterationPoint::kResidual
+      : site >= c.num_layers ? qwen::AbliterationPoint::kMlp
+                             : qwen::AbliterationPoint::kAttention,
+      c.num_layers, rows, c.hidden_size, residual ? c.hc_count : 1, stream_);
   return added;
 }
 
@@ -1778,10 +1781,18 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
     UseScratch(base);
+    std::array<std::pair<std::uint32_t, const Session*>, kBatchSessions>
+        lora_rows{};
+    for (std::size_t i = 0; i < items.size(); ++i)
+      lora_rows[i] = {
+          offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+          items[i].session};
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows,
                       error) &&
+           HeadLoraRows(std::span(lora_rows.data(), items.size()), 0,
+                        base.mixed, batch_logits_, rows, error) &&
            (!detect || DownloadDetectorScores(rows, error));
   };
   bool ok = false;

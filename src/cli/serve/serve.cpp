@@ -28,6 +28,7 @@
 #include "src/cli/hc_mode_option.hpp"
 #include "src/cli/inkling_dense_precision_option.hpp"
 #include "src/cli/kv_cache_type.hpp"
+#include "src/cli/lora_option.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/cli/serve/asr_service.hpp"
 #include "src/cli/serve/collection_jobs.hpp"
@@ -625,6 +626,7 @@ void PrintServeHelp(std::string_view program_name,
     bool log_progress = false;
     bool enable_yarn = false;
     std::string abliteration_profiles;
+    std::vector<adapt::LoraSpec> lora;
     std::string logit_bias_profiles;
     std::string han_scale_extra_token;
     std::optional<KvCacheType> kv_cache_type;
@@ -663,6 +665,7 @@ void PrintServeHelp(std::string_view program_name,
     RegisterKvCacheTypeOption(parser, &kv_cache_type, "Model");
     RegisterRecurrentStateOption(parser, &recurrent_state, "Model");
     RegisterHcModeOption(parser, &hc_mode, "Model");
+    RegisterLoraOption(parser, &lora, "Model");
     RegisterInklingDensePrecisionOption(parser, &inkling_dense_precision,
                                         "Model");
 
@@ -1286,6 +1289,7 @@ int RunServe(std::span<const char* const> args) {
     bool log_progress = false;
     bool enable_yarn = false;
     std::string abliteration_profiles;
+    std::vector<adapt::LoraSpec> lora;
     std::string logit_bias_profiles;
     std::string han_scale_extra_token;
     std::optional<KvCacheType> kv_cache_type;
@@ -1336,6 +1340,7 @@ int RunServe(std::span<const char* const> args) {
     RegisterKvCacheTypeOption(llm_parser, &kv_cache_type, "Model");
     RegisterRecurrentStateOption(llm_parser, &recurrent_state, "Model");
     RegisterHcModeOption(llm_parser, &hc_mode, "Model");
+    RegisterLoraOption(llm_parser, &lora, "Model");
     RegisterInklingDensePrecisionOption(llm_parser, &inkling_dense_precision,
                                         "Model");
     llm_parser.AddOption(
@@ -1633,7 +1638,7 @@ int RunServe(std::span<const char* const> args) {
         vision_model_path,
         server::TextRunnerCacheOptions{.kv_pool_bytes = kv_pool_bytes},
         enable_yarn, kv_cache_type, abliteration_profiles, hc_mode,
-        recurrent_state, inkling_dense_precision);
+        recurrent_state, inkling_dense_precision, lora);
     loading.stop();
     if (!load_ok) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";

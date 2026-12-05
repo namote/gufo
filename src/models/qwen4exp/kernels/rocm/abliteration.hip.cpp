@@ -182,6 +182,79 @@ void AbliterateRows(float* output, const float* directions,
                       layers, rows, hidden, stream);
 }
 namespace {
+struct AddSettings {
+  std::array<AbliterationAddSpan, 8> spans;
+  unsigned count;
+};
+// Additive profiles (R5) of one site, one launch for every session: each row
+// adds, for every block of its session's mask in ascending order,
+// w * d_layer (the block's strength at this site and its layer's direction
+// row), exactly the arithmetic of one Project launch per block.
+__global__ void AddMasked(float* output, const float* directions,
+                          AddSettings rows, std::uint32_t weight_index,
+                          std::uint32_t layer, std::uint32_t hidden,
+                          std::uint32_t streams, std::uint32_t block_words) {
+  const unsigned token = blockIdx.x / streams;
+  const float* adds = nullptr;
+  std::uint32_t mask = 0;
+  for (unsigned i = 0; i < rows.count; ++i)
+    if (token < rows.spans[i].end_row) {
+      adds = rows.spans[i].adds;
+      mask = rows.spans[i].mask;
+      break;
+    }
+  if (adds == nullptr)
+    return;
+  float* row = output + std::size_t{blockIdx.x} * hidden;
+  for (unsigned a = 0; a < kMaxAdditiveBlocks; ++a) {
+    if (!(mask >> a & 1U))
+      continue;
+    const float* settings = adds + std::size_t{a} * block_words;
+    const std::uint32_t word = __float_as_uint(settings[0]);
+    const float weight = settings[weight_index];
+    if (weight == 0)
+      continue;
+    const std::uint32_t stride =
+        ((word >> qwen::kAbliterationCountShift) & 7U) + 1;
+    const float* direction =
+        directions +
+        std::size_t{(word & qwen::kAbliterationRowMask) + layer * stride} *
+            hidden;
+    for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x)
+      row[i] += weight * direction[i];
+  }
+}
+}  // namespace
+
+void AbliterationAddBatchRows(float* output, const float* directions,
+                              std::span<const AbliterationAddSpan> spans,
+                              std::uint32_t layer,
+                              qwen::AbliterationPoint point,
+                              std::uint32_t layers, std::uint32_t tokens,
+                              std::uint32_t hidden, std::uint32_t streams,
+                              hipStream_t stream) {
+  if (spans.size() > 8)
+    throw std::invalid_argument("abliteration batch exceeds eight sessions");
+  if (layer >= layers)
+    throw std::invalid_argument("abliteration layer out of range");
+  if (streams == 0)
+    throw std::invalid_argument("abliteration needs at least one stream");
+  if (!tokens || std::ranges::none_of(spans, [](const auto& s) {
+        return s.adds != nullptr && s.mask != 0;
+      }))
+    return;
+  AddSettings settings{};
+  settings.count = spans.size();
+  std::copy(spans.begin(), spans.end(), settings.spans.begin());
+  hipLaunchKernelGGL(
+      AddMasked, dim3(tokens * streams),
+      dim3(qwen::hip_detail::kAbliterationRowThreads), 0, stream, output,
+      directions, settings, qwen::AbliterationWeightIndex(layers, layer, point),
+      layer, hidden, streams,
+      static_cast<std::uint32_t>(qwen::AbliterationWeightedWords(layers)));
+}
+
+namespace {
 struct DetectorList {
   std::array<std::uint32_t, qwen::kAbliterationMaxProfiles> detector;
   std::array<std::uint32_t, qwen::kAbliterationMaxProfiles> column;

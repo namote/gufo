@@ -1196,6 +1196,8 @@ std::optional<HttpResponse> ReadOpenAiResponseChat(
     std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
   if (auto error = ParseAbliterationControl(body, b, chat))
     return error;
+  if (auto error = ParseLoraControl(body, b, chat))
+    return error;
   chat->reasoning = b.reasoning_defaults();
   if (auto error = ParseOpenAiResponseControls(body, chat))
     return error;
@@ -1361,6 +1363,8 @@ std::optional<HttpResponse> ReadAnthropicChat(
     const json::Value& body, TextGenerationBackend& b, ChatRequest* chat,
     std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
   if (auto error = ParseAbliterationControl(body, b, chat))
+    return error;
+  if (auto error = ParseLoraControl(body, b, chat))
     return error;
   chat->reasoning = b.reasoning_defaults();
   if (body.is_object()) {
@@ -1849,6 +1853,13 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
     }
     abliteration["profiles"] = std::move(list);
     resp["abliteration"] = std::move(abliteration);
+  }
+  // Gufo extension: the LoRA adapters a request's 'lora' may stack.
+  if (const auto adapters = b.lora_adapters(); !adapters.empty()) {
+    json::Value list = json::Value::array();
+    for (const auto& name : adapters)
+      list.push_back(name);
+    resp["lora"] = std::move(list);
   }
   return Ok(resp);
 }

@@ -39,6 +39,12 @@ bool ParseOpenAiResponseMessage(const json::Value& item,
                                 tokenization::ChatMessage* message,
                                 core::ImageReadBudget& budget,
                                 std::string* error);
+/// The request's `lora` member (adapt::ParseLoraChoices): each name must
+/// be a loaded adapter (TextGenerationBackend::lora_adapters); 400
+/// `invalid_lora` otherwise.
+std::optional<HttpResponse> ParseLoraControl(
+    const json::Value& body, const TextGenerationBackend& backend,
+    ChatRequest* chat);
 /// Gufo request-local target transform, shared across chat dialects.
 std::optional<HttpResponse> ParseAbliterationControl(
     const json::Value& body, const TextGenerationBackend& backend,
