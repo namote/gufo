@@ -1510,24 +1510,60 @@ struct TextGenerationScheduler::Impl {
         }
 
         const std::weak_ptr<ScheduledRequest> weak_request = request;
-        request->runner_request = runner_pool->Acquire(
-            std::move(request->prompt), request->sampling,
-            [weak_request, stop_token] {
-              const auto request = weak_request.lock();
-              return stop_token.stop_requested() || request == nullptr ||
-                     CancellationRequested(request) ||
-                     DeadlineExceeded(request);
-            },
-            std::move(request->prompt_context), request->cache_prompt,
-            request->cache_prefix_tokens, request->stop_at_eos,
-            request->system_prefix_tokens, request->cache_persist);
+        // A request claiming memory keeps its prompt until the claim is
+        // reserved: live headroom read again there may have moved since the
+        // check (a disk write started pinning host memory), and the request
+        // then waits as a check that said kWait would have it.
+        const bool claims_memory =
+            request->memory_claim && (request->memory_claim->persistent_bytes ||
+                                      request->memory_claim->scratch_bytes);
+        try {
+          request->runner_request = runner_pool->Acquire(
+              claims_memory ? request->prompt : std::move(request->prompt),
+              request->sampling,
+              [weak_request, stop_token] {
+                const auto request = weak_request.lock();
+                return stop_token.stop_requested() || request == nullptr ||
+                       CancellationRequested(request) ||
+                       DeadlineExceeded(request);
+              },
+              claims_memory ? request->prompt_context
+                            : std::move(request->prompt_context),
+              request->cache_prompt, request->cache_prefix_tokens,
+              request->stop_at_eos, request->system_prefix_tokens,
+              request->cache_persist);
+        } catch (const RequestMemoryRefused&) {
+          if (!claims_memory)
+            throw;
+          const auto now = Clock::now();
+          if (request->memory_wait_start &&
+              now - *request->memory_wait_start >= kMemoryWaitLimit)
+            throw;
+          if (!request->memory_wait_start)
+            request->memory_wait_start = now;
+          request->memory_checked = now;
+          slot_deferred.requests.push_back(std::move(request));
+          continue;
+        }
         // Each admission may restore or capture a checkpoint of its own.
         progress.fetch_add(1, std::memory_order_relaxed);
         if (!request->runner_request) {
           CompleteCancelled(request);
           continue;
         }
-        request->runner_request.ReserveRows(row_limit);
+        try {
+          request->runner_request.ReserveRows(row_limit);
+        } catch (const std::length_error&) {
+          // AdmissionReady counts the blocks the request maps, not the copy
+          // of a shared block its restored frontier splits. With residents
+          // that will return rows, wait for them as row growth does
+          // (TryGrowRows); alone, the pool cannot hold the request.
+          if (decoding.empty() && prefilling.empty() && capturing.empty())
+            throw;
+          ReturnToQueue(request);
+          waiting.push_front(std::move(request));
+          return;
+        }
         if (ProgressiveRows() && full_rows)
           kv_guarantor = request;
 
@@ -1925,6 +1961,18 @@ struct TextGenerationScheduler::Impl {
                  : request->readmitted_abliteration->triggered[0]) +
             " estimated_reprefill_tokens=" + std::to_string(remaining));
     return true;
+  }
+
+  /// Releases an admitted request's lease before any of its work ran, so it
+  /// can be admitted again: its prompt and context return to the request.
+  void ReturnToQueue(const std::shared_ptr<ScheduledRequest>& request) {
+    const auto prompt = request->runner_request.prompt();
+    std::vector<TextRunnerToken> tokens(prompt.begin(), prompt.end());
+    auto context = request->runner_request.context();
+    (void)request->runner_request.Cancel();
+    request->runner_request = {};
+    request->prompt = std::move(tokens);
+    request->prompt_context = std::move(context);
   }
 
   // A capture the last step started copies device state on a transfer stream
@@ -3647,19 +3695,18 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
         metadata.chat_template);
   const auto context = impl_->runner_pool->runner().Descriptor().max_context;
   if (prompt.size() >= context) {
-    throw PromptExceedsContext(
-        "prompt has " + std::to_string(prompt.size()) +
-        " tokens but the context is " + std::to_string(context) +
-        "; increase --context or shorten the conversation");
+    throw RequestTooLarge("prompt has " + std::to_string(prompt.size()) +
+                          " tokens but the context is " +
+                          std::to_string(context) +
+                          "; increase --context or shorten the conversation");
   }
   const std::size_t available = context - prompt.size();
   const bool scoring = !metadata.score_tokens.empty();
   if (scoring) {
     // The last scored token is not written.
     if (metadata.score_tokens.size() - 1 > available)
-      throw PromptExceedsContext(
-          "prompt and scored tokens exceed the context of " +
-          std::to_string(context) + " tokens");
+      throw RequestTooLarge("prompt and scored tokens exceed the context of " +
+                            std::to_string(context) + " tokens");
     if (publish_token_pieces || !metadata.stop_sequences.empty() ||
         metadata.return_progress)
       throw std::invalid_argument(

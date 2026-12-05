@@ -260,6 +260,10 @@ struct FakeControl {
   /// DecodeBatch returns a step the pool cannot commit (no token, no stop)
   /// for this label's lane after its state advanced.
   std::optional<TextRunnerToken> malformed_decode_label;
+  /// The next reservations fail as a copy admission did not count would.
+  std::atomic<std::size_t> refused_reservations{0};
+  /// The next request-memory reservations fail although the check passed.
+  std::atomic<std::size_t> refused_memory_reservations{0};
   /// DecodeBatch throws for the whole batch.
   bool throw_decode_batch{false};
   /// Advance of this label runs `on_cancelled_advance` (which cancels the
@@ -438,6 +442,10 @@ public:
                         std::size_t rows) const override {
     if (!control_->row_pool)
       return;
+    if (control_->refused_reservations > 0) {
+      --control_->refused_reservations;
+      throw std::length_error("fake shared-block copy does not fit");
+    }
     auto& fake = RequireFakeState(state);
     const auto target = RowBlocks().AdmissionBlocks(rows, control_->max_context,
                                                     kRowBlockMargin);
@@ -550,6 +558,14 @@ public:
     if (!context)
       return {};
     return {.persistent_bytes = 1, .scratch_bytes = 1};
+  }
+  [[nodiscard]] std::shared_ptr<void> ReserveRequestMemory(
+      const gufo::server::TextPromptContext*) const override {
+    if (control_->refused_memory_reservations > 0) {
+      --control_->refused_memory_reservations;
+      throw gufo::server::RequestMemoryRefused("headroom moved");
+    }
+    return {};
   }
   [[nodiscard]] gufo::server::MemoryCheck CheckRequestMemory(
       gufo::server::RequestMemoryClaim claim, bool) const override {
@@ -2852,6 +2868,32 @@ void TestFullOutputTotalSparesKeptUpStream() {
          "consumed output leaves no reserved capacity");
 }
 
+// A row reservation that fails at admission although the admission check
+// passed (a shared-block copy it does not count) waits for the residents
+// instead of failing the request.
+void TestAdmissionReservationWaitsForResidents() {
+  auto control = std::make_shared<FakeControl>();
+  control->row_pool = std::make_shared<gufo::hip::KvBlockAllocator>(64);
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  auto resident = scheduler->Submit({1}, 6, 0.0F);
+  control->WaitForPrefill(1);
+  control->refused_reservations = 1;
+  auto admitted = scheduler->Submit({2}, 6, 0.0F);
+  control->ReleasePrefill();
+  Expect(resident.Wait().tokens == ExpectedTokens(1, 6),
+         "the resident completes");
+  try {
+    Expect(admitted.Wait().tokens == ExpectedTokens(2, 6),
+           "the refused admission completes after waiting");
+  } catch (const std::exception& error) {
+    Expect(false, std::string("a refused admission reservation failed: ") +
+                      error.what());
+  }
+  Expect(control->refused_reservations == 0,
+         "the admission reservation was refused once");
+}
+
 void TestGeneratedOutputLimitAppliesWithoutStreaming() {
   auto control = std::make_shared<FakeControl>();
   control->device_usable = false;
@@ -3186,6 +3228,19 @@ void TestImageMemoryWaitAndRefusal() {
   control->memory_fit = MemoryFit::kFits;
   Expect(waiting.Wait().tokens == ExpectedTokens(6, 1),
          "the waiting image proceeds once its memory fits");
+  // The check passed but the reservation finds less headroom: the image
+  // waits and proceeds instead of failing.
+  control->refused_memory_reservations = 1;
+  try {
+    Expect(scheduler->Submit({8}, 1, 0.0F, {}, false, image()).Wait().tokens ==
+               ExpectedTokens(8, 1),
+           "a refused reservation after a passing check waits");
+  } catch (const std::exception& error) {
+    Expect(false, std::string("a refused reservation failed the image: ") +
+                      error.what());
+  }
+  Expect(control->refused_memory_reservations == 0,
+         "the reservation was refused once");
 }
 
 void TestSessionStatesFollowAdmittedRequests() {
@@ -5113,6 +5168,7 @@ int main() {
   TestCompletedStreamOutlivesScheduler();
   TestGeneratedOutputLimitAppliesWithoutStreaming();
   TestFullOutputTotalSparesKeptUpStream();
+  TestAdmissionReservationWaitsForResidents();
   TestMidGenerationAdmissionAndIsolatedTrajectories();
   TestMidGenerationRequestJoinsNextDecodeBatch();
   TestFifoReplacementAdmissionWithOneSlot();

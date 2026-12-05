@@ -17,6 +17,7 @@
 
 #include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/logprobs.hpp"
+#include "src/cli/serve/request_too_large.hpp"
 #include "src/core/logit_bias.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
@@ -184,22 +185,13 @@ private:
   TextGenerationErrorCode code_;
 };
 
-/// The client's prompt does not fit the model's context: the one context
-/// overflow a reply reports as the client's (400 context_length_exceeded)
-/// when it surfaces from a generation's Wait. A plain std::length_error from
-/// Wait comes from the engine after admission and is an internal error.
-class PromptExceedsContext final : public std::length_error {
-public:
-  using std::length_error::length_error;
-};
-
 /// Inside a catch block of a reply that is not streamed, for a failure after
 /// admission: rethrows it, except that an engine std::length_error becomes an
 /// internal error, as the streaming path reports it.
 [[noreturn]] inline void RethrowAdmittedFailure() {
   try {
     throw;
-  } catch (const PromptExceedsContext&) {
+  } catch (const RequestTooLarge&) {
     throw;
   } catch (const std::length_error& error) {
     throw std::runtime_error(error.what());

@@ -1597,6 +1597,11 @@ bool TextRunnerPool::Request::prefill_complete() const noexcept {
   return impl_ != nullptr && impl_->decode_ready;
 }
 
+std::shared_ptr<const TextPromptContext> TextRunnerPool::Request::context()
+    const noexcept {
+  return impl_ ? impl_->context : nullptr;
+}
+
 std::span<const TextRunnerToken> TextRunnerPool::Request::prompt()
     const noexcept {
   return impl_ != nullptr ? std::span<const TextRunnerToken>(impl_->prompt)

@@ -820,9 +820,6 @@ public:
   [[nodiscard]] virtual std::string MemoryReport(const TextRunnerState&) const {
     return {};
   }
-  /// Request-specific lazy storage, reserved before any cache restore/input
-  /// allocation. Null means no additional storage. Current physical free
-  /// memory must include retained idle slots, independently of this token.
   /// The request-specific storage ReserveRequestMemory would claim; empty
   /// when none. Fixed for a context, so callers may keep it while waiting.
   [[nodiscard]] virtual RequestMemoryClaim RequestMemoryClaimFor(
@@ -838,6 +835,10 @@ public:
     check.claim = claim;
     return check;
   }
+  /// Request-specific lazy storage, reserved before any cache restore/input
+  /// allocation. Null means no additional storage. Current physical free
+  /// memory must include retained idle slots, independently of this token.
+  /// Throws RequestMemoryRefused when the claim no longer fits.
   [[nodiscard]] virtual std::shared_ptr<void> ReserveRequestMemory(
       const TextPromptContext*) const {
     return {};
@@ -899,6 +900,9 @@ public:
     [[nodiscard]] std::size_t prompt_tokens() const noexcept;
     [[nodiscard]] bool prefill_complete() const noexcept;
     [[nodiscard]] std::span<const TextRunnerToken> prompt() const noexcept;
+    /// The prompt context the request was acquired with; null for none.
+    [[nodiscard]] std::shared_ptr<const TextPromptContext> context()
+        const noexcept;
     /// Prompt tokens already in model state, restored or prefilled.
     [[nodiscard]] std::size_t prefill_position() const noexcept;
     [[nodiscard]] std::span<const std::uint8_t> input_identity(

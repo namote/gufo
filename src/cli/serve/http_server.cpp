@@ -1556,7 +1556,7 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
   }
 
   // Submission and the wait in one call: the scheduler reports the client's
-  // prompt as PromptExceedsContext; any other length_error is the engine's.
+  // prompt as RequestTooLarge; any other length_error is the engine's.
   TextGenerationBackend::Result res;
   try {
     res =
@@ -3063,7 +3063,7 @@ void HttpServer::handle_connection(int client_fd,
     if (!response_started)
       (void)SendAll(client_fd, BuildResponse(resp));
     response_sent.store(true, std::memory_order_release);
-  } catch (const PromptExceedsContext& exception) {
+  } catch (const RequestTooLarge& exception) {
     // A deferred backend checks the prompt only when a stream body waits for
     // it: the same 400 as a reply that is not streamed.
     HttpResponse resp = Err(400, "Bad Request", exception.what(),

@@ -277,7 +277,7 @@ public:
     last_cache_prompt = cache_prompt;
     last_cache_persist = cache_persist;
     if (failure == 1)
-      throw gufo::server::PromptExceedsContext("context exceeded");
+      throw gufo::server::RequestTooLarge("context exceeded");
     if (failure == 2)
       throw std::invalid_argument("invalid prompt");
     // A failed probe: the scheduler reports device loss from then on.
