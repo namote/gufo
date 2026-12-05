@@ -37,7 +37,7 @@ bool ContinuationMetadata::ImageMatches(
                                          identity, active);
 }
 
-ContinuationLayout::ContinuationLayout(const core::ModelConfig& c,
+ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
                                        hip::QwenExecutionPolicy policy,
                                        std::uint32_t context)
     : context_(context) {

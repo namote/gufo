@@ -16,7 +16,7 @@ void AttnForward(const CpuLayerContext& ctx, const AttnLayerView& view,
   // (see ForwardLayer's `if (layer.is_full_attention)` block). Weights come
   // from the view; scratch and dimensions come from the typed context. `pos`
   // is the caller's token index (matches the original ForwardLayer argument).
-  const core::ModelConfig& config = ctx.Config();
+  const models::qwen::ModelConfig& config = ctx.Config();
   const QwenScratchArena& arena = ctx.Scratch();
   const std::size_t hidden_size = config.hidden_size;
   const std::uint32_t head_dim = config.head_dim;

@@ -113,6 +113,9 @@ if (BUILD_TESTING)
   add_executable(inkling2_descriptor_test
     tests/descriptor_test.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
@@ -131,6 +134,9 @@ if (BUILD_TESTING)
     tests/cache/memfd_pages.cpp
     cache_adapter.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)

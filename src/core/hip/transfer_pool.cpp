@@ -24,6 +24,10 @@ struct TransferPoolState {
   };
   std::mutex mutex;
   std::vector<Slot> slots;
+  // Pairs quarantined after a failed query, record or drain; never more than
+  // slots.size(). Written under `mutex`, read without it.
+  std::atomic<std::size_t> retired{0};
+  TransferPool::RetireObserver on_retire;
   ~TransferPoolState() {
     for (auto& slot : slots) {
       if (slot.stream) {
@@ -62,9 +66,23 @@ struct TransferLease {
     if (!claimed)
       return;
     (void)Drain();
-    const std::lock_guard lock(state->mutex);
-    Slot().failed = failed;
-    Slot().busy = false;
+    std::size_t retired = 0;
+    {
+      const std::lock_guard lock(state->mutex);
+      // A leased pair was not failed; a failure retires it once.
+      if (failed && !Slot().failed) {
+        Slot().failed = true;
+        retired = state->retired.fetch_add(1, std::memory_order_relaxed) + 1;
+      }
+      Slot().busy = false;
+    }
+    if (retired != 0 && state->on_retire) {
+      try {
+        state->on_retire(retired, state->slots.size());
+      } catch (...) {
+        // Reporting must not escape a destructor; the counter still holds.
+      }
+    }
   }
 };
 }  // namespace detail
@@ -159,10 +177,11 @@ cache::Completion TransferStream::Copy(void* destination, const void* source,
     throw;
   }
 }
-TransferPool::TransferPool(std::size_t capacity) {
+TransferPool::TransferPool(std::size_t capacity, RetireObserver on_retire) {
   if (!capacity)
     throw std::invalid_argument("transfer pool requires a nonzero capacity");
   auto state = std::make_shared<detail::TransferPoolState>();
+  state->on_retire = std::move(on_retire);
   state->slots.resize(capacity);
   for (auto& slot : state->slots) {
     Check(hipStreamCreateWithFlags(&slot.stream, hipStreamNonBlocking));
@@ -190,6 +209,12 @@ std::unique_ptr<TransferStream> TransferPool::TryAcquire(
     return stream;
   }
   return nullptr;
+}
+std::size_t TransferPool::RetiredSlots() const noexcept {
+  return state_->retired.load(std::memory_order_relaxed);
+}
+std::size_t TransferPool::Capacity() const noexcept {
+  return state_->slots.size();
 }
 
 }  // namespace gufo::hip

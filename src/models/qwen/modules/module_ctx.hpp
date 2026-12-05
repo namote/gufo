@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-#include "src/core/model_config.hpp"
+#include "src/models/qwen/model_config.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace gufo::models::qwen {
@@ -16,15 +16,15 @@ struct CpuModuleContext final {};
 /// are non-null.
 class CpuLayerContext final {
 public:
-  CpuLayerContext(const core::ModelConfig& config, QwenScratchArena& scratch,
-                  std::uint32_t layer_idx = 0,
+  CpuLayerContext(const models::qwen::ModelConfig& config,
+                  QwenScratchArena& scratch, std::uint32_t layer_idx = 0,
                   std::uint32_t position = 0) noexcept
       : config_(&config),
         scratch_(&scratch),
         layer_idx_(layer_idx),
         position_(position) {}
 
-  [[nodiscard]] const core::ModelConfig& Config() const noexcept {
+  [[nodiscard]] const models::qwen::ModelConfig& Config() const noexcept {
     return *config_;
   }
   [[nodiscard]] QwenScratchArena& Scratch() const noexcept { return *scratch_; }
@@ -32,7 +32,7 @@ public:
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
 
 private:
-  const core::ModelConfig* config_;
+  const models::qwen::ModelConfig* config_;
   QwenScratchArena* scratch_;
   std::uint32_t layer_idx_;
   std::uint32_t position_;

@@ -376,7 +376,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/quant/exl3/gemv.hip
     src/core/quant/exl3/reference.hip
     src/core/hip/weight_upload.cpp
-    src/core/speculative/speculative_verifier.cpp
+    src/models/qwen/speculative/speculative_verifier.cpp
   )
   target_compile_definitions(gufo_core PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(gufo_core SYSTEM PRIVATE
@@ -388,7 +388,8 @@ endif()
 
 # `--kv-cache-type` parsing and per-model defaults, shared by every text
 # command and the server backend.
-add_library(gufo_kv_cache_type STATIC src/cli/kv_cache_type.cpp)
+add_library(gufo_kv_cache_type STATIC src/cli/kv_cache_type.cpp
+  src/cli/qwen_execution_policy_for.cpp)
 target_include_directories(gufo_kv_cache_type PUBLIC ${CMAKE_SOURCE_DIR})
 
 # Text model artifacts (GGUF files and native EXL3 pack directories).
@@ -455,6 +456,9 @@ add_executable(gufo
   src/cli/serve/continuation_cache.cpp
   src/cli/serve/continuation_disk_store.cpp
   src/cli/serve/component_text_cache.cpp
+  src/cli/serve/component_text_cache_capture.cpp
+  src/cli/serve/component_text_cache_frontier.cpp
+  src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
@@ -879,6 +883,9 @@ if (BUILD_TESTING)
   add_executable(component_text_cache_test
     tests/cli/component_text_cache_test.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/text_model_runner.cpp
@@ -904,6 +911,9 @@ if (BUILD_TESTING)
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp)
   target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_core gufo_cache)
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
@@ -916,6 +926,9 @@ if (BUILD_TESTING)
     tests/cli/continuation_disk_store_test.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/continuation_cache.cpp)
   target_link_libraries(continuation_disk_store_test PRIVATE gufo_logging gufo_core gufo_cache)
@@ -936,6 +949,9 @@ if (BUILD_TESTING)
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
   target_link_libraries(text_generation_scheduler_test PRIVATE gufo_logging gufo_core gufo_cache)

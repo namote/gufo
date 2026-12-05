@@ -2,7 +2,7 @@
 #include <chrono>
 #include <iostream>
 
-#include "src/core/model_config.hpp"
+#include "src/models/qwen/model_config.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -11,7 +11,7 @@
 #endif
 
 void TestHardwareAcceptanceAccounting() {
-  gufo::core::ModelConfig config;
+  gufo::models::qwen::ModelConfig config;
   config.architecture = "qwen35";
   config.num_layers = 32;
   config.hidden_size = 2560;

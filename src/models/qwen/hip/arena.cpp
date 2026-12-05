@@ -445,7 +445,7 @@ struct PassScratchWidths {
       recurrent, bf16_width, weight_elements;
 };
 
-PassScratchWidths ScratchWidths(const core::ModelConfig& config) {
+PassScratchWidths ScratchWidths(const models::qwen::ModelConfig& config) {
   const std::size_t attention = config.AttentionSize();
   const std::size_t kv =
       static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
@@ -487,7 +487,7 @@ std::size_t Q8ActivationBytes(std::size_t rows, std::size_t row_elements) {
 
 }  // namespace
 
-std::size_t QwenPassScratchSet::Bytes(const core::ModelConfig& config,
+std::size_t QwenPassScratchSet::Bytes(const models::qwen::ModelConfig& config,
                                       std::size_t rows, bool weights) {
   const auto w = ScratchWidths(config);
   std::size_t bytes = 0;
@@ -504,9 +504,8 @@ std::size_t QwenPassScratchSet::Bytes(const core::ModelConfig& config,
   return bytes;
 }
 
-QwenPassScratchSet QwenPassScratchSet::Allocate(const core::ModelConfig& config,
-                                                std::size_t rows,
-                                                bool weights) {
+QwenPassScratchSet QwenPassScratchSet::Allocate(
+    const models::qwen::ModelConfig& config, std::size_t rows, bool weights) {
   const auto w = ScratchWidths(config);
   QwenPassScratchSet set;
   set.rows = rows;
@@ -563,8 +562,8 @@ void QwenPassScratchSet::Free() noexcept {
   rows = 0;
 }
 
-QwenSharedPassScratch::QwenSharedPassScratch(const core::ModelConfig& config,
-                                             std::uint32_t max_context)
+QwenSharedPassScratch::QwenSharedPassScratch(
+    const models::qwen::ModelConfig& config, std::uint32_t max_context)
     : set_(QwenPassScratchSet::Allocate(
           config,
           std::min<std::size_t>(std::max(max_context, 1U), kMaxPromptBatch),
@@ -668,7 +667,7 @@ void QwenGpuArena::EndPassScratch() noexcept {
 }
 
 QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
-    const core::ModelConfig& config, std::uint32_t max_context,
+    const models::qwen::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv) {
   const std::size_t context = std::max(max_context, 1U);
   const std::size_t batch = std::min<std::size_t>(context, kMaxPromptBatch);
@@ -745,8 +744,8 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   return usage;
 }
 
-std::size_t QwenGpuArena::RecurrentStateBytes(const core::ModelConfig& config,
-                                              QwenExecutionPolicy policy) {
+std::size_t QwenGpuArena::RecurrentStateBytes(
+    const models::qwen::ModelConfig& config, QwenExecutionPolicy policy) {
   std::size_t state = 0;
   const std::size_t total_conv = CheckedMultiply(
       CheckedMultiply(config.SsmLayerCount(), config.SsmQkvSize()),
@@ -1115,7 +1114,7 @@ void QwenGpuArena::RestoreCompactSnapshot(
 }
 
 QwenGpuArena::QwenGpuArena(
-    const core::ModelConfig& config, std::uint32_t max_context,
+    const models::qwen::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy,
     std::shared_ptr<QwenSharedPassScratch> shared_scratch,
     std::shared_ptr<KvBlockPool> kv_pool)

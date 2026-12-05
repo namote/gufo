@@ -19,17 +19,18 @@
 #include <random>
 #include <vector>
 
-#include "src/core/model_config.hpp"
+#include "src/models/qwen/model_config.hpp"
 #include "src/models/qwen/state.hpp"
 #include "tests/testing/test_common.hpp"
 
 namespace gufo::models::qwen {
 
-/// A small ModelConfig satisfying core::ModelConfig::IsValidQwen() (the full/
-/// SSM repeating-block structure with a 4-block interval, 128-wide SSM value
-/// space, etc.). Sized for a sub-second synthetic model: hidden 128, 4 layers.
-inline core::ModelConfig make_small_qwen_config() {
-  core::ModelConfig c;
+/// A small ModelConfig satisfying models::qwen::ModelConfig::IsValidQwen() (the
+/// full/ SSM repeating-block structure with a 4-block interval, 128-wide SSM
+/// value space, etc.). Sized for a sub-second synthetic model: hidden 128, 4
+/// layers.
+inline models::qwen::ModelConfig make_small_qwen_config() {
+  models::qwen::ModelConfig c;
   c.architecture = "qwen35";
   c.model_name = "synthetic-small";
   c.num_layers = 4;
@@ -59,7 +60,7 @@ inline core::ModelConfig make_small_qwen_config() {
 /// `weights`. Non-copyable (refs bind to pool); movable (pool heap pointer is
 /// stable across a vector move).
 struct SyntheticQwenWeights {
-  core::ModelConfig config;
+  models::qwen::ModelConfig config;
   std::vector<float> pool;
   QwenModelWeights weights;
 
@@ -75,7 +76,7 @@ struct SyntheticQwenWeights {
 /// rule as QwenModelWeights::LoadFromGguf (`((i+1) % interval) == 0`). The LM
 /// head is tied to the token embeddings (matches the LoadFromGguf fallback).
 inline SyntheticQwenWeights build_synthetic_qwen_weights(
-    const core::ModelConfig& config, std::uint32_t seed = 0xC0FFEEu) {
+    const models::qwen::ModelConfig& config, std::uint32_t seed = 0xC0FFEEu) {
   SyntheticQwenWeights out;
   out.config = config;
   out.weights.config = config;

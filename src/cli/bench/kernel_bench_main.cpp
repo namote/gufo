@@ -24,10 +24,10 @@
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/diagnostics/system_inventory.h"
 #include "src/core/hip/hip_utils.hpp"
-#include "src/core/model_config.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/model_config.hpp"
 
 #ifndef GUFO_REVISION
 #define GUFO_REVISION "unknown"
@@ -787,7 +787,7 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
 gufo::bench::KernelBenchResult BenchmarkDeltaNet(
     std::size_t batch_size, const CommandLineOptions& options,
     hipStream_t stream) {
-  const gufo::core::ModelConfig config;
+  const gufo::models::qwen::ModelConfig config;
   const std::uint32_t num_key_heads = config.ssm_group_count;
   const std::uint32_t num_heads = config.ssm_time_step_rank;
   const std::uint32_t key_dim = config.ssm_state_size;

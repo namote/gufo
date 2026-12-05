@@ -1,5 +1,5 @@
-#ifndef GUFO_CORE_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
-#define GUFO_CORE_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
+#ifndef GUFO_MODELS_QWEN_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
+#define GUFO_MODELS_QWEN_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
 
 #include <cstdint>
 #include <deque>
@@ -11,9 +11,9 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/speculative/draft_backend.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/speculative/draft_backend.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -418,4 +418,4 @@ private:
 
 }  // namespace gufo::speculative
 
-#endif  // GUFO_CORE_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
+#endif  // GUFO_MODELS_QWEN_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_

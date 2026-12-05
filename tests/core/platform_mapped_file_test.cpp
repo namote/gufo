@@ -121,14 +121,16 @@ int main() {
     CHECK(platform::FileValid(handle));
     CHECK(platform::FileSizeBytes(handle) == bytes.size());
     std::vector<std::uint8_t> out(64);
-    CHECK(platform::ReadFileAt(handle, out.data(), out.size(), page + 3) ==
+    std::error_code ec;
+    CHECK(platform::ReadAt(handle, page + 3, out.data(), out.size(), ec) ==
           out.size());
     CHECK(std::equal(out.begin(), out.end(), bytes.begin() + page + 3));
     // Short read at the tail, 0 at and past EOF.
-    CHECK(platform::ReadFileAt(handle, out.data(), out.size(),
-                               bytes.size() - 10) == 10);
-    CHECK(platform::ReadFileAt(handle, out.data(), out.size(), bytes.size()) ==
-          0);
+    CHECK(platform::ReadAt(handle, bytes.size() - 10, out.data(), out.size(),
+                           ec) == 10);
+    CHECK(platform::ReadAt(handle, bytes.size(), out.data(), out.size(), ec) ==
+              0 &&
+          !ec);
     const auto reopened = platform::ReopenUnbuffered(handle);
     if (platform::FileValid(reopened)) {
       fs::resize_file(file, bytes.size());
@@ -136,9 +138,10 @@ int main() {
     }
     platform::CloseFile(handle);
     CHECK(!platform::FileValid(platform::OpenReadFile(dir / "missing.bin")));
-    // A failing read reports 0, never a wrapped negative count.
-    CHECK(platform::ReadFileAt(platform::kInvalidFile, out.data(), out.size(),
-                               0) == 0);
+    // A failing read reports 0 with an error, never a wrapped negative count.
+    CHECK(platform::ReadAt(platform::kInvalidFile, 0, out.data(), out.size(),
+                           ec) == 0 &&
+          ec);
   }
 
   {
@@ -167,9 +170,6 @@ int main() {
         for (std::size_t i = 0; i < 64; ++i) {
           const auto offset =
               ((worker * 37 + i * 19) % (2 * page / stride)) * stride;
-          if (platform::ReadFileAt(handle, buffer, page, offset) != page ||
-              std::memcmp(buffer, bytes.data() + offset, page) != 0)
-            correct = false;
           std::error_code ec;
           if (platform::ReadAt(handle, offset, buffer, page, ec) != page ||
               ec || std::memcmp(buffer, bytes.data() + offset, page) != 0)

@@ -55,11 +55,11 @@ void TestGpuErrorsThrow() {
 }
 
 using gufo::core::GgmlType;
-using gufo::core::ModelConfig;
 using gufo::models::QwenTensorRef;
 using gufo::models::qwen::build_synthetic_qwen_weights;
 using gufo::models::qwen::HipModuleContext;
 using gufo::models::qwen::make_small_qwen_config;
+using gufo::models::qwen::ModelConfig;
 using gufo::models::qwen::NormForward;
 using gufo::models::qwen::NormLayerView;
 using gufo::models::qwen::QuantGemm;

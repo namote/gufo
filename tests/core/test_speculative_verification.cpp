@@ -14,8 +14,8 @@
 
 #include "src/core/json_constraint.hpp"
 #include "src/core/sampling.hpp"
-#include "src/core/speculative/draft_backend.hpp"
-#include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/qwen/speculative/draft_backend.hpp"
+#include "src/models/qwen/speculative/speculative_verifier.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 

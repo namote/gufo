@@ -465,7 +465,7 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
   struct Reset {
     ~Reset() { g_projections = nullptr; }
   } reset;
-  const auto config_opt = reader.ExtractModelConfig(error_msg);
+  const auto config_opt = models::qwen::ExtractModelConfig(reader, error_msg);
   if (!config_opt.has_value()) {
     return std::nullopt;
   }

@@ -50,9 +50,10 @@ void ForwardFFN(std::span<const float> x, const QwenTensorRef& gate_weight,
 
 /// Computes one forward transformer layer block.
 void ForwardLayer(std::span<float> hidden, const QwenLayerWeights& layer,
-                  const core::ModelConfig& config, QwenKvCache& kv_cache,
-                  QwenSsmCache& ssm_cache, std::uint32_t layer_idx,
-                  std::uint32_t pos, QwenScratchArena& arena) noexcept;
+                  const models::qwen::ModelConfig& config,
+                  QwenKvCache& kv_cache, QwenSsmCache& ssm_cache,
+                  std::uint32_t layer_idx, std::uint32_t pos,
+                  QwenScratchArena& arena) noexcept;
 
 /// Computes a full model forward pass on a single token, producing output
 /// logits.

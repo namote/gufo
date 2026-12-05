@@ -16,6 +16,7 @@
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/hc_mode_option.hpp"
 #include "src/cli/model_artifact.hpp"
+#include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
@@ -24,15 +25,16 @@
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/sampling_preset.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
-#include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
+#include "src/models/qwen/speculative/speculative_verifier.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #endif
 
@@ -296,16 +298,17 @@ ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
 }
 
 void ResolvePromptSampling(const core::GgufReader& reader, PromptOptions* opt) {
-  sampling::TextModelPreset preset = sampling::TextModelPreset::kUnspecified;
+  // Each runtime declares its preset, as the server does; the Qwen dense
+  // runtime declares it through its chat template.
   const auto artifact_architecture =
       reader.GetMetadataString("general.architecture");
-  if (artifact_architecture == "deepseek4") {
-    preset = sampling::TextModelPreset::kDeepSeekV4Flash;
-  } else if (artifact_architecture == "qwen4exp") {
-    preset = sampling::TextModelPreset::kQwen38;
-  } else if (const auto config = reader.ExtractModelConfig()) {
-    preset = sampling::TextPreset(*config);
-  }
+  const auto preset = artifact_architecture == "deepseek4"
+                          ? sampling::TextModelPreset::kDeepSeekV4Flash
+                      : artifact_architecture == "qwen4exp"
+                          ? sampling::TextModelPreset::kQwen38
+                      : artifact_architecture == "inkling2_loop"
+                          ? sampling::TextModelPreset::kInkling2
+                          : models::qwen::SamplingPresetOf(reader);
   opt->sampling = sampling::ResolveTextSampling(
       preset, PromptReasoningOptions(*opt).enabled, opt->sampling,
       opt->sampling_supplied);

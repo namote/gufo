@@ -27,7 +27,7 @@ void Reject(F&& fn) {
   Require(rejected, "invalid geometry/frontier was accepted");
 }
 void CheckPaddedFrontier() {
-  gufo::core::ModelConfig config;
+  gufo::models::qwen::ModelConfig config;
   config.vocab_size = 8;
   config.generation_vocab_size = 5;
   qwen::ContinuationMetadata metadata;
@@ -56,7 +56,7 @@ void CheckPaddedFrontier() {
 }
 
 void Check(bool fp16, hip::QwenRecurrentStateStorage recurrent) {
-  gufo::core::ModelConfig c;
+  gufo::models::qwen::ModelConfig c;
   c.num_layers = 64;
   c.hidden_size = 5120;
   c.num_attention_heads = 24;
@@ -117,7 +117,7 @@ void Check(bool fp16, hip::QwenRecurrentStateStorage recurrent) {
 // FP16 tail ring, layout version 5 for k4v2 and 6 for k4v4; FP16's
 // components keep their versions and bytes.
 void CheckKvarn() {
-  gufo::core::ModelConfig c;
+  gufo::models::qwen::ModelConfig c;
   c.num_layers = 64;
   c.hidden_size = 5120;
   c.num_attention_heads = 24;

@@ -34,7 +34,7 @@ struct BatchCompletion {
 // this workspace is committed request state.
 struct BlockWorkspace {
   BlockWorkspace(float* storage, std::size_t rows,
-                 const core::ModelConfig& config,
+                 const models::qwen::ModelConfig& config,
                  const speculative::QwenDFlashConfig& draft) {
     const auto take = [&](std::size_t elements) {
       elements_ = (elements_ + 63U) & ~std::size_t{63U};

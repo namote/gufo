@@ -592,7 +592,8 @@ std::vector<RawKv> SerializeMetadata(const core::GgufReader& reader) {
   return out;
 }
 
-std::vector<std::string> TargetTensorNames(const core::ModelConfig& config) {
+std::vector<std::string> TargetTensorNames(
+    const models::qwen::ModelConfig& config) {
   std::vector<std::string> names = {"token_embd.weight", "output_norm.weight",
                                     "output.weight"};
   for (std::uint32_t i = 0; i < config.num_layers; ++i) {
@@ -733,7 +734,7 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
     const auto geometry = GeometryFromGguf(metadata, &why);
     if (!geometry)
       return fail(why);
-    const auto config = metadata.ExtractModelConfig(&why);
+    const auto config = models::qwen::ExtractModelConfig(metadata, &why);
     if (!config)
       return fail(why);
     const auto checkpoint =

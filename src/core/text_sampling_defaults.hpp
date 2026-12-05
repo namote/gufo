@@ -3,11 +3,12 @@
 
 #include <optional>
 
-#include "src/core/model_config.hpp"
 #include "src/core/sampling.hpp"
 
 namespace gufo::sampling {
 
+/// The sampling defaults a model declares; each runtime picks its own
+/// (models::qwen::SamplingPresetOf for the Qwen dense runtime).
 enum class TextModelPreset {
   kUnspecified,
   kQwen38,
@@ -34,18 +35,6 @@ struct SamplingOverrides {
     return {true, true, true, true, true, true, true, true, true, true};
   }
 };
-
-inline TextModelPreset TextPreset(const core::ModelConfig& config) {
-  if (config.architecture == "deepseek4")
-    return TextModelPreset::kDeepSeekV4Flash;
-  if (config.architecture == "inkling2_loop")
-    return TextModelPreset::kInkling2;
-  if (config.architecture == "qwen4exp" ||
-      (config.num_layers == 64 && config.hidden_size == 5120 &&
-       config.vocab_size == 248320))
-    return TextModelPreset::kQwen38;
-  return TextModelPreset::kUnspecified;
-}
 
 inline SamplingConfig ResolveTextSampling(TextModelPreset model,
                                           std::optional<bool> thinking,

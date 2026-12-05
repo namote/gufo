@@ -275,6 +275,9 @@ public:
   [[nodiscard]] DiskRetireResult TryRetire(CheckpointId, std::uint64_t epoch);
   // Explicitly schedule a worker after complete startup discovery. Errors are
   // delivered by WaitForReclamation(); destruction joins the worker.
+  // After a publication or retirement of this process fails, the next
+  // publication or retirement runs the same reclamation first; a failed
+  // reclamation refuses them for 30 s before the next attempt.
   void ReclaimOrphans();
   void WaitForReclamation();
 #ifdef GUFO_CACHE_TESTING

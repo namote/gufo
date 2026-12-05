@@ -16,8 +16,9 @@ struct FrontierMetadata {
   std::array<std::uint32_t, 2> reserved{};
   std::array<std::uint32_t, kContinuationPendingTokens> tokens{};
 
-  [[nodiscard]] bool Valid(const ContinuationMetadata& metadata,
-                           const core::ModelConfig& config) const noexcept {
+  [[nodiscard]] bool Valid(
+      const ContinuationMetadata& metadata,
+      const models::qwen::ModelConfig& config) const noexcept {
     const auto vocab = config.GenerationVocabSize();
     return version == 1 && has_token <= 1 && published <= 1 &&
            pending <= tokens.size() &&

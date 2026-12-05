@@ -55,7 +55,7 @@ struct QwenDFlashLayerWeights {
 
 /// Immutable weights for DFlash-2 models.
 struct QwenDFlashWeights {
-  core::ModelConfig config;
+  models::qwen::ModelConfig config;
   QwenDFlashConfig dflash_config;
 
   // Feature fusion encoder: compresses multi-layer target hidden states

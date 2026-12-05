@@ -75,20 +75,20 @@ struct QuantGemmLayerView {
 // ---------------------------------------------------------------------------
 
 inline NormLayerView MakeAttnNormView(const QwenLayerWeights& w,
-                                      const core::ModelConfig&) {
+                                      const models::qwen::ModelConfig&) {
   return NormLayerView{/*weight=*/w.attn_norm, kNormEps};
 }
 inline NormLayerView MakeFfnNormView(const QwenLayerWeights& w,
-                                     const core::ModelConfig&) {
+                                     const models::qwen::ModelConfig&) {
   return NormLayerView{/*weight=*/w.ffn_norm, kNormEps};
 }
 inline RopeLayerView MakeRopeView(const QwenLayerWeights&,
-                                  const core::ModelConfig& c) {
+                                  const models::qwen::ModelConfig& c) {
   return RopeLayerView{c.num_attention_heads, c.num_key_value_heads, c.head_dim,
                        c.rotary_dim, c.rope_theta};
 }
 inline AttnLayerView MakeAttnView(const QwenLayerWeights& w,
-                                  const core::ModelConfig& c) {
+                                  const models::qwen::ModelConfig& c) {
   return AttnLayerView{w.attn_q,
                        w.attn_k,
                        w.attn_v,
@@ -100,11 +100,11 @@ inline AttnLayerView MakeAttnView(const QwenLayerWeights& w,
                        c.head_dim};
 }
 inline SsmLayerView MakeSsmView(const QwenLayerWeights& w,
-                                const core::ModelConfig& c) {
+                                const models::qwen::ModelConfig& c) {
   return MakeQwenSsmParameters(w, c);
 }
 inline FfnLayerView MakeFfnView(const QwenLayerWeights& w,
-                                const core::ModelConfig& c) {
+                                const models::qwen::ModelConfig& c) {
   return FfnLayerView{w.ffn_gate, w.ffn_up, w.ffn_down, c.hidden_size,
                       c.intermediate_size};
 }

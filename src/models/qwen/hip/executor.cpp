@@ -7,8 +7,8 @@
 #include <string>
 #include <utility>
 
-#include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
 
 namespace gufo::hip {
@@ -117,7 +117,7 @@ void QwenGpuExecutor::EnsureVerificationLogits(std::size_t batch_size) {
 }
 
 QwenGpuMemoryUsage QwenGpuExecutor::EstimateMemoryUsage(
-    const core::ModelConfig& config, std::uint32_t max_context,
+    const models::qwen::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv) {
   auto usage = QwenGpuArena::EstimateMemoryUsage(config, max_context, policy,
                                                  shared_scratch, shared_kv);

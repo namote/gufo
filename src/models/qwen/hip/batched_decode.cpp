@@ -151,7 +151,7 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
 // q, k, v (full attention) or qkv, z (linear attention). EXL3 runs them as
 // one group; other formats project one weight at a time.
 void LaunchAttentionInputs(const models::QwenLayerWeights& layer,
-                           const core::ModelConfig& config,
+                           const models::qwen::ModelConfig& config,
                            const QwenGpuScratchView& scratch,
                            std::size_t batch_size, hipStream_t stream,
                            const quant::exl3::ReferenceScratch* exl3) {
@@ -184,7 +184,7 @@ void LaunchAttentionInputs(const models::QwenLayerWeights& layer,
 
 // The SwiGLU FFN of `batch_size` normed rows into scratch.ffn.out.
 void LaunchFfn(const models::QwenLayerWeights& layer,
-               const core::ModelConfig& config,
+               const models::qwen::ModelConfig& config,
                const QwenGpuScratchView& scratch, std::size_t batch_size,
                hipStream_t stream, const quant::exl3::ReferenceScratch* exl3) {
   if (IsExl3(layer.ffn_gate)) {

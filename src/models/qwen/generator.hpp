@@ -52,7 +52,7 @@ public:
       const noexcept {
     return *tokenizer_;
   }
-  [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
+  [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
 

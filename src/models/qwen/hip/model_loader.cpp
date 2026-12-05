@@ -22,6 +22,7 @@
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/native_pack.hpp"
+#include "src/models/qwen/sampling_preset.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -422,7 +423,7 @@ QwenGpuModel::QwenGpuModel(
     std::shared_ptr<models::qwen::vision::Encoder> vision, void* rotation_signs,
     std::size_t exl3_bytes,
     std::shared_ptr<const models::qwen::AbliterationProfile> abliteration,
-    float* abliteration_directions)
+    float* abliteration_directions, sampling::TextModelPreset sampling_preset)
     : reader_(std::move(reader)),
       weights_(std::move(weights)),
       tokenizer_(std::move(tokenizer)),
@@ -431,7 +432,8 @@ QwenGpuModel::QwenGpuModel(
       rotation_signs_(rotation_signs),
       exl3_bytes_(exl3_bytes),
       abliteration_(std::move(abliteration)),
-      abliteration_directions_(abliteration_directions) {}
+      abliteration_directions_(abliteration_directions),
+      sampling_preset_(sampling_preset) {}
 
 QwenGpuModel::~QwenGpuModel() {
   if (rotation_signs_ != nullptr) {
@@ -598,7 +600,8 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   return std::make_shared<const QwenGpuModel>(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
       std::move(weight_regions), std::move(vision), rotation_signs, exl3_bytes,
-      std::move(abliteration), abliteration_directions);
+      std::move(abliteration), abliteration_directions,
+      models::qwen::SamplingPresetOf(*artifact));
 }
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(

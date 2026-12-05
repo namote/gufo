@@ -14,10 +14,12 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/models/minimax_h3/attention.hip.hpp"
 #include "src/models/minimax_h3/dense.hip.hpp"
@@ -288,9 +290,13 @@ bool LoadWeight(const ModelInventory& inventory,
     const std::size_t chunk = std::min(staging_bytes, bytes - copied);
     std::size_t read_bytes = 0;
     while (read_bytes < chunk) {
-      const std::size_t result = platform::ReadFileAt(
-          file, static_cast<std::byte*>(staging) + read_bytes,
-          chunk - read_bytes, descriptor.file_offset + copied + read_bytes);
+      std::error_code read_error;
+      const std::size_t result =
+          platform::ReadAt(file, descriptor.file_offset + copied + read_bytes,
+                           static_cast<std::byte*>(staging) + read_bytes,
+                           chunk - read_bytes, read_error);
+      if (read_error == std::errc::interrupted)
+        continue;
       if (result == 0) {
         SetError(error,
                  "short read loading MiniMax H3 DiT tensor " + descriptor.name);

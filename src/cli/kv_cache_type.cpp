@@ -1,6 +1,8 @@
 #include "src/cli/kv_cache_type.hpp"
 
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace gufo::cli {
 namespace {
@@ -18,6 +20,12 @@ struct TextModelKv {
   bool k8v8;
   // the type without --kv-cache-type (FP16-KV models; others keep their own)
   KvCacheType default_type;
+  // --recurrent-state: fp32 for every model with recurrent state, fp16 and
+  // bf16 where the runtime stores them; a model without recurrent state
+  // takes no value.
+  bool recurrent;
+  bool recurrent_fp16;
+  bool recurrent_bf16;
 };
 
 // Qwen3.8-27B: KVarN k4v2 by default (DefaultKvCacheType); fp16 stays the
@@ -27,21 +35,20 @@ struct TextModelKv {
 // plan/exl3/archive/F1-KVARN-DESIGN.md). DeepSeek V4 Flash: E4M3 FP8 KV
 // (ds4_rocm_fp8_kv.hip.hpp).
 constexpr TextModelKv kTextModels[] = {
+    // Qwen3.8-27B also takes the rejected bf16 recurrent route.
     {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false, false,
-     KvCacheType::kKvarnK4V2},
+     KvCacheType::kKvarnK4V2, true, true, true},
     {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true, true, true,
-     KvCacheType::kFp16},
+     KvCacheType::kFp16, true, true, false},
     {"deepseek4", "DeepSeek V4 Flash", "FP8", false, false, false, false, false,
-     KvCacheType::kFp16},
-    {"gemma4", "Gemma 4", "", false, false, false, false, false,
-     KvCacheType::kFp16},
+     KvCacheType::kFp16, false, false, false},
     // Inkling 2 Mini: KVarN k6v6 for the global visits by default (I8: +0.000
     // KL on decode, +0.004 on prefill at 9k against fp16, the same speed, 2.5x
     // smaller checkpoints; plan/inkling2/I8-RESULTS.md D-I5-1); fp16, k4v2 and
     // k4v4 on request (src/models/inkling2/kvarn_layout.hpp,
     // plan/inkling2/I5-DESIGN.md).
     {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true, false,
-     KvCacheType::kKvarnK6V6},
+     KvCacheType::kKvarnK6V6, false, false, false},
 };
 
 TextModelKv FindTextModel(std::string_view architecture) {
@@ -49,14 +56,27 @@ TextModelKv FindTextModel(std::string_view architecture) {
     if (model.architecture == architecture)
       return model;
   }
-  return {architecture,      {}, {}, false, false, false, false, false,
-          KvCacheType::kFp16};
+  TextModelKv unknown{};
+  unknown.architecture = architecture;
+  unknown.default_type = KvCacheType::kFp16;
+  return unknown;
 }
 
 std::string TextModelName(const TextModelKv& model) {
   return model.name.empty()
              ? "architecture '" + std::string(model.architecture) + "'"
              : std::string(model.name);
+}
+
+// "a", "a and b", "a, b and c".
+std::string JoinAlternatives(const std::vector<std::string_view>& values) {
+  std::string joined;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i != 0)
+      joined += i + 1 == values.size() ? " and " : ", ";
+    joined += values[i];
+  }
+  return joined;
 }
 
 }  // namespace
@@ -72,11 +92,19 @@ std::optional<KvCacheType> ParseKvCacheType(std::string_view value) noexcept {
 }
 
 std::string_view KvCacheTypeName(KvCacheType type) noexcept {
-  if (type == KvCacheType::kKvarnK8V8)
-    return "kvarn-k8v8";
-  if (type == KvCacheType::kKvarnK6V6)
-    return "kvarn-k6v6";
-  return hip::QwenKvCacheStorageName(QwenKvCacheStorageFor(type));
+  switch (type) {
+    case KvCacheType::kFp16:
+      return "fp16";
+    case KvCacheType::kKvarnK4V2:
+      return "kvarn-k4v2";
+    case KvCacheType::kKvarnK4V4:
+      return "kvarn-k4v4";
+    case KvCacheType::kKvarnK6V6:
+      return "kvarn-k6v6";
+    case KvCacheType::kKvarnK8V8:
+      return "kvarn-k8v8";
+  }
+  return "invalid";
 }
 
 void RegisterKvCacheTypeOption(ArgParser& parser,
@@ -140,21 +168,21 @@ bool ResolveKvCacheType(std::string_view architecture,
       if (!model.kv_storage.empty())
         *error += " (its KV cache is " + std::string(model.kv_storage) + ")";
     } else {
-      std::string accepts = "fp16";
-      if (model.k4v2)
-        accepts +=
-            model.k4v4 ? ", kvarn-k4v2 and kvarn-k4v4" : " and kvarn-k4v2";
-      else if (model.k4v4)
-        accepts += " and kvarn-k4v4";
-      if (model.k6v6)
-        accepts += " and kvarn-k6v6";
-      if (model.k8v8)
-        accepts += " and kvarn-k8v8";
+      std::vector<std::string_view> accepts;
+      for (const auto& [type, takes] :
+           {std::pair{KvCacheType::kFp16, model.fp16},
+            std::pair{KvCacheType::kKvarnK4V2, model.k4v2},
+            std::pair{KvCacheType::kKvarnK4V4, model.k4v4},
+            std::pair{KvCacheType::kKvarnK6V6, model.k6v6},
+            std::pair{KvCacheType::kKvarnK8V8, model.k8v8}}) {
+        if (takes)
+          accepts.push_back(KvCacheTypeName(type));
+      }
       *error = "--kv-cache-type " + std::string(KvCacheTypeName(*requested)) +
                " is not supported by " + TextModelName(model) + "; its KV " +
-               "cache is " + std::string(model.kv_storage) +
-               ", so it accepts " +
-               (model.k4v2 || model.k4v4 ? accepts : "only fp16");
+               "cache is " + std::string(model.kv_storage) + ", so it " +
+               "accepts " + (accepts.size() == 1 ? "only " : "") +
+               JoinAlternatives(accepts);
     }
   }
   return false;
@@ -175,34 +203,31 @@ int FlashNextKvBits(std::optional<KvCacheType> type) {
   }
 }
 
-hip::QwenKvCacheStorage QwenKvCacheStorageFor(KvCacheType type) {
+std::string_view RecurrentStateTypeName(RecurrentStateType type) noexcept {
   switch (type) {
-    case KvCacheType::kFp16:
-      return hip::QwenKvCacheStorage::kFp16;
-    case KvCacheType::kKvarnK4V2:
-      return hip::QwenKvCacheStorage::kKvarnK4V2;
-    case KvCacheType::kKvarnK4V4:
-      return hip::QwenKvCacheStorage::kKvarnK4V4;
-    case KvCacheType::kKvarnK6V6:
-    case KvCacheType::kKvarnK8V8:
-      throw std::invalid_argument("unsupported Qwen3.8-27B KV format");
+    case RecurrentStateType::kFp32:
+      return "fp32";
+    case RecurrentStateType::kFp16:
+      return "fp16";
+    case RecurrentStateType::kBf16:
+      return "bf16";
   }
-  return hip::QwenKvCacheStorage::kFp16;
+  return "invalid";
 }
 
-std::optional<hip::QwenRecurrentStateStorage> ParseRecurrentState(
+std::optional<RecurrentStateType> ParseRecurrentState(
     std::string_view value) noexcept {
-  using Storage = hip::QwenRecurrentStateStorage;
-  for (const auto storage : {Storage::kFp32, Storage::kFp16, Storage::kBf16}) {
-    if (value == hip::QwenRecurrentStateStorageName(storage))
-      return storage;
+  for (const auto type : {RecurrentStateType::kFp32, RecurrentStateType::kFp16,
+                          RecurrentStateType::kBf16}) {
+    if (value == RecurrentStateTypeName(type))
+      return type;
   }
   return std::nullopt;
 }
 
-void RegisterRecurrentStateOption(
-    ArgParser& parser, std::optional<hip::QwenRecurrentStateStorage>* target,
-    std::string_view group) {
+void RegisterRecurrentStateOption(ArgParser& parser,
+                                  std::optional<RecurrentStateType>* target,
+                                  std::string_view group) {
   parser.AddCustomOption(
       "", "--recurrent-state", "TYPE",
       "GDN/DeltaNet recurrent state storage (Qwen3.8-27B, Flash-Next): fp32, "
@@ -210,54 +235,57 @@ void RegisterRecurrentStateOption(
       "Qwen3.8-27B also takes the rejected bf16 route (default: fp32)",
       group,
       [target](std::string_view, std::string_view value, std::string* error) {
-        const auto storage = ParseRecurrentState(value);
-        if (!storage) {
+        const auto type = ParseRecurrentState(value);
+        if (!type) {
           if (error != nullptr)
             *error = "--recurrent-state must be fp32, fp16 or bf16";
           return false;
         }
-        *target = storage;
+        *target = type;
         return true;
       });
 }
 
-bool ResolveRecurrentState(
-    std::string_view architecture,
-    std::optional<hip::QwenRecurrentStateStorage> requested,
-    hip::QwenRecurrentStateStorage* resolved, std::string* error) {
-  using Storage = hip::QwenRecurrentStateStorage;
-  *resolved = Storage::kFp32;
+bool ResolveRecurrentState(std::string_view architecture,
+                           std::optional<RecurrentStateType> requested,
+                           RecurrentStateType* resolved, std::string* error) {
+  *resolved = RecurrentStateType::kFp32;
   if (!requested)
     return true;
   const auto model = FindTextModel(architecture);
-  const bool accepted =
-      architecture == "qwen35" ||
-      (architecture == "qwen4exp" && *requested != Storage::kBf16);
+  bool accepted = false;
+  switch (*requested) {
+    case RecurrentStateType::kFp32:
+      accepted = model.recurrent;
+      break;
+    case RecurrentStateType::kFp16:
+      accepted = model.recurrent_fp16;
+      break;
+    case RecurrentStateType::kBf16:
+      accepted = model.recurrent_bf16;
+      break;
+  }
   if (accepted) {
     *resolved = *requested;
     return true;
   }
   if (error != nullptr) {
-    *error =
-        architecture == "qwen4exp"
-            ? "--recurrent-state " +
-                  std::string(hip::QwenRecurrentStateStorageName(*requested)) +
-                  " is not supported by Qwen3.8-Flash-Next; it accepts "
-                  "fp32 and fp16"
-            : TextModelName(model) +
-                  " does not take --recurrent-state (it has no "
-                  "recurrent state)";
+    if (!model.recurrent) {
+      *error = TextModelName(model) +
+               " does not take --recurrent-state (it has no recurrent state)";
+    } else {
+      std::vector<std::string_view> accepts{"fp32"};
+      if (model.recurrent_fp16)
+        accepts.push_back("fp16");
+      if (model.recurrent_bf16)
+        accepts.push_back("bf16");
+      *error = "--recurrent-state " +
+               std::string(RecurrentStateTypeName(*requested)) +
+               " is not supported by " + TextModelName(model) +
+               "; it accepts " + JoinAlternatives(accepts);
+    }
   }
   return false;
-}
-
-hip::QwenExecutionPolicy QwenExecutionPolicyFor(
-    std::optional<KvCacheType> type, hip::QwenRecurrentStateStorage recurrent) {
-  auto policy = hip::QwenExecutionPolicy::Production();
-  if (type)
-    policy.kv_cache_storage = QwenKvCacheStorageFor(*type);
-  policy.recurrent_state_storage = recurrent;
-  return policy;
 }
 
 }  // namespace gufo::cli

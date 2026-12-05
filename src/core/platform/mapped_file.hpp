@@ -107,9 +107,7 @@ PlatformFile OpenReadFile(const std::filesystem::path& path,
                           std::string* error = nullptr) noexcept;
 bool FileValid(PlatformFile file) noexcept;
 void CloseFile(PlatformFile file) noexcept;
-/// Reads up to `bytes` at `offset`; returns bytes read, 0 on failure/EOF.
-std::size_t ReadFileAt(PlatformFile file, void* output, std::size_t bytes,
-                       std::uint64_t offset) noexcept;
+/// Positional reads of these handles go through platform::ReadAt (fs.hpp).
 /// Total file size, or nullopt when it cannot be determined.
 std::optional<std::uint64_t> FileSizeBytes(PlatformFile file) noexcept;
 

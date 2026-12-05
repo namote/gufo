@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "src/cli/model_artifact.hpp"
+#include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/serve/collection_jobs.hpp"
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/logging.hpp"
@@ -51,7 +52,6 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/quant/exl3/layout.hpp"
-#include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/inkling2/probe.hpp"
@@ -61,6 +61,7 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/native_pack.hpp"
+#include "src/models/qwen/speculative/speculative_verifier.hpp"
 #include "src/models/qwen4exp/activation_collection.hpp"
 #include "src/models/qwen4exp/continuation_adapter.hpp"
 #include "src/models/qwen4exp/engine.hpp"
@@ -1171,7 +1172,15 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
     // HIP streams share the capped hardware queues (GPU_MAX_HW_QUEUES); the
     // pool size adds none. 96 lets a disk write keep its 48 read-ahead copies
     // in flight while kReservedTransferStreams stay free for foreground use.
-    hip::TransferPool streams{96};
+    hip::TransferPool streams{
+        96, [](std::size_t retired, std::size_t capacity) {
+          // A HIP error quarantines the pair for the rest of the process;
+          // once all but the reserved pairs are gone, every cache transfer
+          // is declined.
+          Logger::Warn("cache", "transfer stream retired after a HIP error (" +
+                                    std::to_string(retired) + " of " +
+                                    std::to_string(capacity) + " retired)");
+        }};
   };
   auto result = std::make_unique<ComponentCacheResources>();
   result->adapter = std::move(adapter);
@@ -3961,7 +3970,7 @@ bool InferenceBackend::load(
     bool enable_yarn, std::optional<cli::KvCacheType> kv_cache_type,
     const std::string& abliteration_profiles,
     std::optional<models::qwen4exp::HcMode> hc_mode,
-    std::optional<hip::QwenRecurrentStateStorage> recurrent_state,
+    std::optional<cli::RecurrentStateType> recurrent_state,
     std::optional<models::inkling2::DensePrecision> inkling_dense_precision) {
 #if defined(ENGINE_ENABLE_HIP)
   // --context as given (zero: the model's default), before the native
@@ -4036,7 +4045,7 @@ bool InferenceBackend::load(
     SetError(error, load_error);
     return false;
   }
-  auto resolved_recurrent_state = hip::QwenRecurrentStateStorage::kFp32;
+  auto resolved_recurrent_state = cli::RecurrentStateType::kFp32;
   if (!cli::ResolveRecurrentState(architecture, recurrent_state,
                                   &resolved_recurrent_state, &load_error)) {
     SetError(error, load_error);
@@ -4197,8 +4206,7 @@ bool InferenceBackend::load(
             .kvarn = kv_bits != 0,
             .kvarn_bits = kv_bits ? kv_bits : 4,
             .recurrent_state =
-                resolved_recurrent_state ==
-                        hip::QwenRecurrentStateStorage::kFp16
+                resolved_recurrent_state == cli::RecurrentStateType::kFp16
                     ? models::qwen4exp::rocm::GdnStateFormat::kFp16
                     : models::qwen4exp::rocm::GdnStateFormat::kFp32,
             .abliteration_profiles = profile_files,
@@ -4504,8 +4512,7 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
 
     PrepareVision(model->VisionEncoder());
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model =
-        sampling::TextPreset(model->GetConfig());
+    new_state->sampling_defaults.model = model->SamplingPreset();
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = model->VisionEncoder() != nullptr;
     new_state->abliteration =

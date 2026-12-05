@@ -391,6 +391,7 @@
         "src/cache/**",
         "src/core/sampling*",
         "src/core/speculative/**",
+        "src/models/qwen/speculative/**",
         "src/core/json_constraint*",
         "src/core/json_schema*",
         "src/core/text_sampling*",

@@ -629,7 +629,7 @@ void PrintServeHelp(std::string_view program_name,
     std::string logit_bias_profiles;
     std::string han_scale_extra_token;
     std::optional<KvCacheType> kv_cache_type;
-    std::optional<hip::QwenRecurrentStateStorage> recurrent_state;
+    std::optional<RecurrentStateType> recurrent_state;
     std::optional<models::qwen4exp::HcMode> hc_mode;
     std::optional<models::inkling2::DensePrecision> inkling_dense_precision;
     std::string trace_path;
@@ -1298,7 +1298,7 @@ int RunServe(std::span<const char* const> args) {
     std::string logit_bias_profiles;
     std::string han_scale_extra_token;
     std::optional<KvCacheType> kv_cache_type;
-    std::optional<hip::QwenRecurrentStateStorage> recurrent_state;
+    std::optional<RecurrentStateType> recurrent_state;
     std::optional<models::qwen4exp::HcMode> hc_mode;
     std::optional<models::inkling2::DensePrecision> inkling_dense_precision;
     std::string trace_path;

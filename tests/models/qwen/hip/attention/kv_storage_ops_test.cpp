@@ -42,8 +42,8 @@ QwenExecutionPolicy Fp32Policy() {
   return policy;
 }
 
-gufo::core::ModelConfig ProductionQwen27BConfig() {
-  gufo::core::ModelConfig config;
+gufo::models::qwen::ModelConfig ProductionQwen27BConfig() {
+  gufo::models::qwen::ModelConfig config;
   config.model_name = "qwen3.8-27b";
   config.num_layers = 64;
   config.hidden_size = 5120;

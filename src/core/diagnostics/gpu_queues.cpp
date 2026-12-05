@@ -142,7 +142,7 @@ void ApplyQueuePlan(const QueuePlan& plan) {
     return;
   }
   // Never clobbers an existing value; the operator case returns a zero cap.
-  if (std::getenv(kQueueCapEnvironment) == nullptr) {
+  if (!platform::GetEnv(kQueueCapEnvironment)) {
     (void)platform::SetEnv(kQueueCapEnvironment, std::to_string(plan.cap));
   }
 }

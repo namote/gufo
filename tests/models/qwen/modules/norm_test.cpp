@@ -26,13 +26,13 @@
 
 namespace {
 
-using gufo::core::ModelConfig;
 using gufo::models::QwenLayerWeights;
 using gufo::models::qwen::build_synthetic_qwen_weights;
 using gufo::models::qwen::CpuModuleContext;
 using gufo::models::qwen::make_small_qwen_config;
 using gufo::models::qwen::MakeAttnNormView;
 using gufo::models::qwen::MakeFfnNormView;
+using gufo::models::qwen::ModelConfig;
 using gufo::models::qwen::NormForward;
 using gufo::models::qwen::NormLayerView;
 

@@ -15,12 +15,13 @@
 #include <type_traits>
 #include <vector>
 
-#include "src/core/model_config.hpp"
 #include "src/core/quant/exl3/reference.hpp"
+#include "src/core/text_sampling_defaults.hpp"
 #include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen/continuation_hooks.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/model_config.hpp"
 #include "src/models/qwen/state.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -101,7 +102,9 @@ public:
                void* rotation_signs = nullptr, std::size_t exl3_bytes = 0,
                std::shared_ptr<const models::qwen::AbliterationProfile>
                    abliteration = {},
-               float* abliteration_directions = nullptr);
+               float* abliteration_directions = nullptr,
+               sampling::TextModelPreset sampling_preset =
+                   sampling::TextModelPreset::kUnspecified);
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -141,8 +144,13 @@ public:
       const noexcept {
     return *tokenizer_;
   }
-  [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
+  [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
+  }
+  /// The sampling preset the artifact declares through its chat template
+  /// (models::qwen::SamplingPresetOf).
+  [[nodiscard]] sampling::TextModelPreset SamplingPreset() const noexcept {
+    return sampling_preset_;
   }
   [[nodiscard]] std::size_t GetWeightRegionCount() const noexcept {
     return weight_regions_.size();
@@ -163,6 +171,8 @@ private:
   std::size_t exl3_bytes_{0};
   std::shared_ptr<const models::qwen::AbliterationProfile> abliteration_;
   float* abliteration_directions_{nullptr};
+  sampling::TextModelPreset sampling_preset_{
+      sampling::TextModelPreset::kUnspecified};
 };
 
 class QwenGpuSnapshot final {
@@ -320,9 +330,9 @@ struct QwenPassScratchSet {
   hip_bfloat16* weights_bf16{nullptr};
 
   [[nodiscard]] static QwenPassScratchSet Allocate(
-      const core::ModelConfig& config, std::size_t rows, bool weights);
-  [[nodiscard]] static std::size_t Bytes(const core::ModelConfig& config,
-                                         std::size_t rows, bool weights);
+      const models::qwen::ModelConfig& config, std::size_t rows, bool weights);
+  [[nodiscard]] static std::size_t Bytes(
+      const models::qwen::ModelConfig& config, std::size_t rows, bool weights);
   void Free() noexcept;
 };
 
@@ -332,7 +342,7 @@ struct QwenPassScratchSet {
 /// and throws.
 class QwenSharedPassScratch {
 public:
-  QwenSharedPassScratch(const core::ModelConfig& config,
+  QwenSharedPassScratch(const models::qwen::ModelConfig& config,
                         std::uint32_t max_context);
   ~QwenSharedPassScratch();
   QwenSharedPassScratch(const QwenSharedPassScratch&) = delete;
@@ -356,7 +366,7 @@ public:
   /// pool shared by other arenas it starts empty and maps blocks as passes
   /// write (EnsureKvRows), returning them on Reset.
   explicit QwenGpuArena(
-      const core::ModelConfig& config, std::uint32_t max_context = 4096,
+      const models::qwen::ModelConfig& config, std::uint32_t max_context = 4096,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
       std::shared_ptr<QwenSharedPassScratch> shared_scratch = nullptr,
       std::shared_ptr<KvBlockPool> kv_pool = nullptr);
@@ -584,11 +594,11 @@ public:
   /// (kSessionScratchRows); the shared set is the runner's. `shared_kv`: no
   /// FP16 KV rows; a shared pool holds them.
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
-      const core::ModelConfig& config, std::uint32_t max_context,
+      const models::qwen::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
       bool shared_scratch = false, bool shared_kv = false);
   [[nodiscard]] static std::size_t RecurrentStateBytes(
-      const core::ModelConfig& config, QwenExecutionPolicy policy);
+      const models::qwen::ModelConfig& config, QwenExecutionPolicy policy);
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
@@ -627,7 +637,7 @@ private:
   [[nodiscard]] bool AllocateSsmReplayLog();
   void PointPassScratch(const QwenPassScratchSet& set) noexcept;
 
-  core::ModelConfig config_;
+  models::qwen::ModelConfig config_;
   std::uint32_t max_context_;
   std::uint32_t max_batch_;
   QwenExecutionPolicy policy_;
@@ -729,7 +739,7 @@ public:
       const std::function<bool(tokenization::TokenId, std::string_view)>&
           on_token = nullptr);
 
-  [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
+  [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
 
@@ -892,7 +902,7 @@ public:
     return arena_.GetMaxContext();
   }
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
-      const core::ModelConfig& config, std::uint32_t max_context,
+      const models::qwen::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
       bool shared_scratch = false, bool shared_kv = false);
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
