@@ -137,8 +137,7 @@ into the model's EXPERIMENTS.md or KNOWHOW entry.
    ragged shapes against an independent oracle; byte-identity where the
    contract allows it, otherwise a bound fixed before measuring. Device-code
    identity of untouched kernels: per-kernel code-object comparison
-   (`build/b1/cmp/kerncmp.py`, outside the tree: strip-debug `.text` and
-   masked `.kd`).
+   (`tools/prof/kerncmp.py`: strip-debug `.text` and masked `.kd`).
 5. **Review** by a second agent, fix, re-review (AGENTS.md iteration loop).
 6. **Combined pass, once per batch of items.** Preflighted host, production
    binaries (not assertion builds), unprofiled baseline and candidate

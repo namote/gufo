@@ -47,7 +47,7 @@ neutral, not a requirement for every change.
 
 ## Bit identity and device-code identity
 
-- **kerncmp.py** (`build/b1/cmp/kerncmp.py`, not in the tree): per-kernel comparison of every gfx1151 code object (strip
+- **kerncmp.py** (`tools/prof/kerncmp.py`): per-kernel comparison of every gfx1151 code object (strip
   debug, `.text` and masked `.kd`). Use it to show that a host-only or
   profile-only change leaves other models' device code identical (11,273 of
   11,273 existing symbols identical after the Qwen4 import) and to defer GPU
