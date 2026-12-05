@@ -277,7 +277,7 @@ public:
     last_cache_prompt = cache_prompt;
     last_cache_persist = cache_persist;
     if (failure == 1)
-      throw std::length_error("context exceeded");
+      throw gufo::server::PromptExceedsContext("context exceeded");
     if (failure == 2)
       throw std::invalid_argument("invalid prompt");
     // A failed probe: the scheduler reports device loss from then on.
@@ -292,7 +292,15 @@ public:
       throw std::runtime_error("unspecified launch failure");
     if (failure == 5)
       throw std::runtime_error("");
+    // An engine overflow after admission: not the client's prompt.
+    if (failure == 9)
+      throw std::length_error("KV block count overflows");
     Result result;
+    // Cancelled before any reply text.
+    if (failure == 10) {
+      result.cancelled = true;
+      return result;
+    }
     if (wait_for_disconnect) {
       entered.release();
       const auto deadline =

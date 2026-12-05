@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -363,6 +364,8 @@ const char* StatusReason(int status) noexcept {
       return "Service Unavailable";
     case 502:
       return "Bad Gateway";
+    case 499:
+      return "Client Closed Request";
     default:
       return "Internal Server Error";
   }
@@ -1837,10 +1840,10 @@ struct GenerationQuotes {
   QuoteTracker reasoning;
   /// The text after reasoning (or the whole reply).
   QuoteTracker content;
-  /// Qwen call parsing: the text from its start, then after each complete
-  /// call.
+  /// Qwen call parsing: the text from its start, then after the first,
+  /// second, ... complete call.
   QuoteTracker calls;
-  QuoteTracker call_tails;
+  std::deque<QuoteTracker> call_tails;
 };
 
 void ParseQwenCalls(
@@ -1850,6 +1853,7 @@ void ParseQwenCalls(
     bool require_schema = false, bool partial = false) {
   QuoteTracker* call_quotes = &quotes.calls;
   call_quotes->Reset(text);
+  std::size_t complete_calls = 0;
   std::size_t cursor = 0;
   while ((cursor = text.find(tokenization::QwenToolSyntax::kCallOpen,
                              cursor)) != std::string_view::npos) {
@@ -1979,7 +1983,9 @@ void ParseQwenCalls(
       cursor = marker_begin + scan.end;
       // Parameter bytes belong to the call, not to prose quotation state.
       // An unmatched backtick in a file write must not quote the next call.
-      call_quotes = &quotes.call_tails;
+      if (quotes.call_tails.size() <= complete_calls)
+        quotes.call_tails.emplace_back();
+      call_quotes = &quotes.call_tails[complete_calls++];
       call_quotes->Reset(text, cursor);
       if (spans)
         spans->emplace_back(marker_begin, cursor);
@@ -3523,7 +3529,16 @@ HttpResponse NonStreamingResponse(
     const ParsedChatRequest& request, TextGenerationBackend& backend,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
-  const auto result = generation->Wait();
+  TextGenerationBackend::Result result;
+  try {
+    result = generation->Wait();
+  } catch (...) {
+    RethrowAdmittedFailure();
+  }
+  if (result.cancelled) {
+    RecordServerMetrics(result);
+    throw CancelledReply();
+  }
   const auto format = generation->ToolFormat();
   const auto markers = ToolMarkers(format);
   const auto closers = ToolClosers(format);
@@ -4816,8 +4831,11 @@ HttpResponse CreateCompatibilityResponse(
               << ", max_inter_token;dur=" << result.max_inter_token_ms;
         *timing = value.str();
       }
-      if (result.cancelled)
+      if (result.cancelled) {
+        if (!writer)
+          throw CancelledReply();
         return json::Value();
+      }
       if (!begin())
         return json::Value();
       if (!writer && !observe)
@@ -4844,7 +4862,9 @@ HttpResponse CreateCompatibilityResponse(
       }
       return output.Complete(result);
     } catch (const std::exception& error) {
-      if (!writer || !started)
+      if (!writer)
+        RethrowAdmittedFailure();
+      if (!started)
         throw;
       const auto* generation_error =
           dynamic_cast<const TextGenerationError*>(&error);
@@ -4913,7 +4933,12 @@ HttpResponse ScoringResponse(
     const ParsedChatRequest& request,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>&
         generation) {
-  const auto result = generation->Wait();
+  TextGenerationBackend::Result result;
+  try {
+    result = generation->Wait();
+  } catch (...) {
+    RethrowAdmittedFailure();
+  }
   if (result.cancelled)
     return Error(499, "Client Closed Request", "scoring was cancelled",
                  "cancelled");

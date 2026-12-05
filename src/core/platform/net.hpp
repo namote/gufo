@@ -94,6 +94,12 @@ int PollReadable(Socket socket, int timeout_ms) noexcept;
 /// Non-blocking check whether the remote peer has closed or reset the socket.
 bool IsPeerDisconnected(Socket socket) noexcept;
 
+/// IsPeerDisconnected for a connection whose further input is never read:
+/// pending bytes (a trailing CRLF, a pipelined request) are discarded so
+/// they cannot hide the peer's close behind them. Bounded per call; the
+/// next call continues. The end of the peer's input counts as a close.
+bool DiscardInputAndCheckClosed(Socket socket) noexcept;
+
 /// Last socket error code on the calling thread (errno on POSIX,
 /// WSAGetLastError() on Windows).
 int LastSocketError() noexcept;

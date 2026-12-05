@@ -36,6 +36,9 @@ enum class TextGenerationErrorCode : std::uint8_t {
   kSchedulerStopping,
   kToolChoiceUnsatisfied,
   kDeviceLost,
+  /// The request was cancelled before its reply was complete (today only
+  /// by its client going away).
+  kCancelled,
 };
 
 /// A refused runtime profile update (`--allow-profile-updates`): the HTTP
@@ -142,6 +145,8 @@ public:
         return 503;
       case TextGenerationErrorCode::kToolChoiceUnsatisfied:
         return 502;
+      case TextGenerationErrorCode::kCancelled:
+        return 499;
     }
     return 500;
   }
@@ -163,18 +168,50 @@ public:
         return "tool_choice_unsatisfied";
       case TextGenerationErrorCode::kDeviceLost:
         return "device_lost";
+      case TextGenerationErrorCode::kCancelled:
+        return "cancelled";
     }
     return "generation_error";
   }
   [[nodiscard]] bool retryable() const noexcept {
     return code_ != TextGenerationErrorCode::kOutputLimit &&
            code_ != TextGenerationErrorCode::kToolChoiceUnsatisfied &&
-           code_ != TextGenerationErrorCode::kDeviceLost;
+           code_ != TextGenerationErrorCode::kDeviceLost &&
+           code_ != TextGenerationErrorCode::kCancelled;
   }
 
 private:
   TextGenerationErrorCode code_;
 };
+
+/// The client's prompt does not fit the model's context: the one context
+/// overflow a reply reports as the client's (400 context_length_exceeded)
+/// when it surfaces from a generation's Wait. A plain std::length_error from
+/// Wait comes from the engine after admission and is an internal error.
+class PromptExceedsContext final : public std::length_error {
+public:
+  using std::length_error::length_error;
+};
+
+/// Inside a catch block of a reply that is not streamed, for a failure after
+/// admission: rethrows it, except that an engine std::length_error becomes an
+/// internal error, as the streaming path reports it.
+[[noreturn]] inline void RethrowAdmittedFailure() {
+  try {
+    throw;
+  } catch (const PromptExceedsContext&) {
+    throw;
+  } catch (const std::length_error& error) {
+    throw std::runtime_error(error.what());
+  }
+}
+
+/// A reply that is not streamed answers a cancelled request with this, never
+/// with a successful partial reply.
+inline TextGenerationError CancelledReply() {
+  return TextGenerationError(TextGenerationErrorCode::kCancelled,
+                             "text generation request was cancelled");
+}
 
 struct ChatRequest {
   enum class ToolChoice : std::uint8_t {
