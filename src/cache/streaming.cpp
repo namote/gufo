@@ -1078,19 +1078,43 @@ struct PersistenceQueue::Impl {
           auto it = std::min_element(pending.begin(), pending.end(), older);
           // A job that holds a slot (keep_) goes first: its slot stays
           // leased, and requests that need it wait, until it has read it.
-          // Each ordinary job is passed over at most once.
-          if (!((*it)->keep_ && (*it)->jump_) && !(*it)->jumped_) {
-            auto held = pending.end();
+          // Next, a learned boundary (a branch point): requests sharing a
+          // prefix wait for it, and re-prefill it once their wait ends, so
+          // it does not queue behind ordinary writes, such as frontiers
+          // written back whose reads wait behind model work. It passes no
+          // kept job. Each ordinary job is passed over at most once by
+          // each kind, so a learned pass never holds a slot back.
+          const auto oldest = [&](auto eligible) {
+            auto found = pending.end();
             for (auto j = pending.begin(); j != pending.end(); ++j)
-              if (*j && (*j)->keep_ && (*j)->jump_ &&
-                  (held == pending.end() || older(*j, *held)))
-                held = j;
-            if (held != pending.end()) {
-              for (auto& job : pending)
-                if (job && !job->keep_ && older(job, *held))
-                  job->jumped_ = true;
-              it = held;
-            }
+              if (*j && eligible(**j) &&
+                  (found == pending.end() || older(*j, *found)))
+                found = j;
+            return found;
+          };
+          const auto pass = [&](auto ahead, bool PersistenceJob::* passed) {
+            for (auto& job : pending)
+              if (job && !job->keep_ && older(job, *ahead))
+                job.get()->*passed = true;
+            it = ahead;
+          };
+          if (!((*it)->keep_ && (*it)->jump_) && !(*it)->jumped_) {
+            if (const auto held = oldest([](const PersistenceJob& job) {
+                  return job.keep_ && job.jump_;
+                });
+                held != pending.end())
+              pass(held, &PersistenceJob::jumped_);
+          }
+          if (!(*it)->keep_ && !(*it)->jumped_ && !(*it)->learned_passed_) {
+            const auto learned = oldest([](const PersistenceJob& job) {
+              return !job.keep_ &&
+                     job.manifest_.purpose == CheckpointPurpose::kLearned;
+            });
+            if (learned != pending.end() &&
+                std::ranges::none_of(pending, [&](const auto& job) {
+                  return job && job->keep_ && older(job, *learned);
+                }))
+              pass(learned, &PersistenceJob::learned_passed_);
           }
           active = std::move(*it);
         }

@@ -1800,7 +1800,8 @@ struct ComponentTextCache::Impl {
   // queued, zero when refused or failed (logged). A held prompt end within
   // the disk step is written as an off-step prompt end (`purpose`). Without
   // `keep`, the job follows the ordinary capture's queue rules (it may be
-  // replaced under pressure, supersedes pending ancestors, starts in order):
+  // replaced under pressure, supersedes pending ancestors, starts in order
+  // unless a slot hold or learned boundary passes it):
   // a held prompt end, whose slot still holds that state.
   std::size_t PersistRewind(
       Entry& entry, const std::shared_ptr<RewindPoint>& point, bool step_exempt,

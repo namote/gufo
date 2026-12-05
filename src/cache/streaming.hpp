@@ -194,7 +194,8 @@ private:
   // A source reads observed rows still in their slot (no host copy).
   [[nodiscard]] bool ReadsLiveRows() const;
   bool keep_{}, jump_{};
-  bool jumped_{};  // A slot-holding job already started before it.
+  bool jumped_{};          // A slot-holding job already started before it.
+  bool learned_passed_{};  // A learned boundary already started before it.
   ResourceCharge metadata_;
   DiskFileId file_;
   DiskManifest manifest_;
@@ -214,6 +215,9 @@ struct PersistenceQueueStats {
 // Model idle is checked between pieces, without holding metadata or
 // device-source locks. A job yields for at most yield_limit after its write
 // starts, so continuous load cannot hold its pins indefinitely.
+// Writes start in submission order, except that a slot-holding job (kept,
+// jumping) and then a learned boundary that passes no kept job go first; each
+// kind passes an ordinary job at most once.
 // Keep the first pending boundary and coalesce later pending ancestors into
 // their newest descendant. Under pressure, recent jobs
 // may replace the oldest pending non-learned job; active writes are untouched.
