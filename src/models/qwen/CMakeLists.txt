@@ -1,5 +1,4 @@
 target_sources(gufo_core PRIVATE
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/abliteration.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/adaptation.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_layout.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/exl3_weights.cpp

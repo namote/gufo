@@ -1,10 +1,10 @@
-#include "src/models/qwen4exp/dynamic_abliteration.hpp"
+#include "src/core/adapt/dynamic_abliteration.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
-namespace gufo::models::qwen4exp {
+namespace gufo::adapt {
 
 DynamicAbliteration::DynamicAbliteration(
     std::vector<DynamicAbliterationCandidate> c, AbliterationResolver resolve)
@@ -76,7 +76,7 @@ void DynamicAbliteration::Observe(const DetectorPass& pass,
   }
 }
 
-std::shared_ptr<const qwen::AbliterationSettings> DynamicAbliteration::Engage(
+std::shared_ptr<const AbliterationSettings> DynamicAbliteration::Engage(
     std::uint32_t position) {
   // A prefill detection is served by readmitting the request ON
   // (TextModelRunner::PrefillReadmission), never by switching mid-request.
@@ -84,7 +84,7 @@ std::shared_ptr<const qwen::AbliterationSettings> DynamicAbliteration::Engage(
     return nullptr;
   engaged_ = true;
   position_ = position;
-  return qwen::DynamicAbliterationSettings(*union_, position);
+  return DynamicAbliterationSettings(*union_, position);
 }
 
 DynamicAbliterationReport DynamicAbliteration::Report() const {
@@ -100,7 +100,7 @@ DynamicAbliterationReport DynamicAbliteration::Report() const {
   if (!pending_.empty()) {
     // Every profile the detection turns ON: the crossing ones and their
     // companions, in load order.
-    for (const auto* part : qwen::AbliterationParts(*union_))
+    for (const auto* part : AbliterationParts(*union_))
       report.triggered.push_back(part->profile);
     for (const auto i : pending_)
       report.crossed.push_back(candidates_[i].profile);
@@ -110,4 +110,4 @@ DynamicAbliterationReport DynamicAbliteration::Report() const {
   return report;
 }
 
-}  // namespace gufo::models::qwen4exp
+}  // namespace gufo::adapt

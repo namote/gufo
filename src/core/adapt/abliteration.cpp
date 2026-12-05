@@ -1,4 +1,4 @@
-#include "src/models/qwen/abliteration.hpp"
+#include "src/core/adapt/abliteration.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -12,7 +12,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
 
-namespace gufo::models::qwen {
+namespace gufo::adapt {
 namespace {
 [[noreturn]] void Invalid(const std::string& what) {
   throw std::invalid_argument("abliteration: invalid " + what);
@@ -798,4 +798,4 @@ bool AbliterationContinuationMatches(std::uint32_t mode,
          std::ranges::equal(AbliterationInputIdentity(image, active->identity),
                             recorded);
 }
-}  // namespace gufo::models::qwen
+}  // namespace gufo::adapt
