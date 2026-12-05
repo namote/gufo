@@ -101,6 +101,34 @@ def metrics(result):
             "proposed": usage.get("draft_tokens", 0)}
 
 
+def check_seeded_replay(name, what, first, second, sampled, call_again):
+    """Require `second`, a repeat of `first`, to replay its output.
+
+    Greedy output must match whatever boundary the repeat restores. Sampled
+    output is reproducible only from the same restored boundary: another
+    prefill split changes the logits slightly, and at temperature > 0 that
+    can change a sampled token. The cache may legitimately restore another
+    boundary, for example a shallower disk checkpoint once the live frontier
+    the first call continued has advanced past it. Then `call_again` repeats the request once more, and
+    that replay must restore the repeat's boundary and match it exactly.
+    Returns whether `second` matched `first` itself.
+    """
+    if digest(first) == digest(second):
+        return True
+    if not sampled or metrics(first)["cached"] == metrics(second)["cached"]:
+        raise RuntimeError(f"{name}: {what} changed seeded output")
+    again = call_again()
+    if (metrics(again)["cached"] != metrics(second)["cached"]
+            or digest(again) != digest(second)):
+        raise RuntimeError(
+            f"{name}: {what} changed seeded output from the same boundary: "
+            f"{metrics(second)} then {metrics(again)}")
+    print(json.dumps({"case": name, "check": what, "boundaries_differ": True,
+                      "first": metrics(first), "repeat": metrics(second)}),
+          flush=True)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:5815")
@@ -262,8 +290,8 @@ def main():
                 if args.discard_assistant and measured["prefill"] > max_suffix:
                     raise RuntimeError(f"{name}: discarded assistant caused re-prefill: {measured}")
                 repeated = call(args.url, body)
-                if digest(resumed) != digest(repeated):
-                    raise RuntimeError(f"{name}: prompt snapshot changed seeded output")
+                exact = check_seeded_replay(name, "prompt snapshot", resumed, repeated,
+                                            sampled, lambda: call(args.url, body))
                 # Recreate the same interrupted history. A one-shot full
                 # prefill control must use another server: cache_prompt=false
                 # bypasses reads but retains its differently shaped checkpoint.
@@ -275,8 +303,8 @@ def main():
                 if replayed_assistant != assistant:
                     raise RuntimeError(f"{name}: cold interrupted stream did not replay")
                 replayed = call(args.url, body)
-                if digest(resumed) != digest(replayed):
-                    raise RuntimeError(f"{name}: cold conversation replay changed output")
+                exact &= check_seeded_replay(name, "cold conversation replay", resumed,
+                                             replayed, sampled, lambda: call(args.url, body))
                 if measured["accepted"] > measured["proposed"]:
                     raise RuntimeError(f"{name}: invalid speculative accounting")
                 followup_assistant = dict(resumed["choices"][0]["message"])
@@ -288,15 +316,16 @@ def main():
                 followup = call(args.url, followup_body)
                 if metrics(followup)["cached"] < measured["cached"]:
                     raise RuntimeError(f"{name}: third turn lost the conversation prefix")
-                if digest(followup) != digest(call(args.url, followup_body)):
-                    raise RuntimeError(f"{name}: third-turn snapshot changed seeded output")
+                exact &= check_seeded_replay(name, "third-turn snapshot", followup,
+                                             call(args.url, followup_body), sampled,
+                                             lambda: call(args.url, followup_body))
                 report = {"case": name, "request": body, "sha256": digest(resumed),
                           "discard_assistant": args.discard_assistant,
                           "drop_reasoning": args.drop_reasoning,
                           "rewritten_tool_reasoning": rewritten_tool_reasoning,
                           "append_image": args.append_image,
                           "interrupt_seconds": elapsed, **measured, "status": "passed",
-                          "exact": True, "exact_required": True,
+                          "exact": exact, "exact_required": not sampled,
                           "followup": {"request": followup_body,
                                        "sha256": digest(followup), **metrics(followup)}}
                 reports.append(report)

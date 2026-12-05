@@ -22,6 +22,11 @@ struct TextPendingPublication {
   // The write is the request's own complete prompt (an unchanged retry): a
   // shorter boundary publishing first must not cut the wait short.
   bool exact_retry{};
+  // Of available_tokens, what any number of waiting requests can restore:
+  // not an idle slot's live frontier or in-place point, which serves one.
+  std::size_t shared_tokens{};
+  // short_replay when only shared_tokens are available.
+  bool shared_short_replay{};
 
   [[nodiscard]] bool WorthWaiting() const {
     return Gain() > kMinimumGainTokens || (short_replay && Gain() != 0);
@@ -29,6 +34,15 @@ struct TextPendingPublication {
 
   [[nodiscard]] std::size_t Gain() const {
     return pending_tokens - std::min(pending_tokens, available_tokens);
+  }
+
+  // This wait as seen by a request left with only what every waiter can
+  // restore (another request takes the in-place state).
+  [[nodiscard]] TextPendingPublication ForShared() const {
+    auto shared = *this;
+    shared.available_tokens = shared_tokens;
+    shared.short_replay = shared_short_replay;
+    return shared;
   }
 };
 

@@ -219,6 +219,9 @@ struct ScheduledRequest {
   std::optional<TextGenerationScheduler::Clock::time_point>
       publication_wait_start;
   bool publication_waiting{false};
+  // Released from that wait by state only one request can continue in place
+  // (TextPendingPublication::shared_tokens); see UpdateWaiting.
+  bool released_in_place{false};
   // Request-specific memory (image input): the claim, computed once, and a
   // bounded wait while memory others hold may be released.
   std::optional<RequestMemoryClaim> memory_claim;
@@ -268,6 +271,7 @@ void LogPublicationWait(const std::shared_ptr<ScheduledRequest>& request,
                 .count();
   if (!release.empty())
     line << " release=" << release;
+  line << " shared_tokens=" << request->publication.shared_tokens;
   Logger::Info("cache", line.str());
 }
 
@@ -1341,6 +1345,16 @@ struct TextGenerationScheduler::Impl {
   /// Drops stopped parked requests and releases settled ones in arrival
   /// order. Released requests are admitted before newer queued ones.
   void UpdateWaiting(std::deque<std::shared_ptr<ScheduledRequest>>& waiting) {
+    // What makes a write no longer worth waiting for may serve one request
+    // only: an idle slot's live frontier, rewind point or held prompt end is
+    // continued in place. While a request released for one is not admitted
+    // yet, no other is released for one; they look again once it holds the
+    // slot, and keep waiting for the write when nothing else serves them.
+    bool in_place_pending =
+        std::ranges::any_of(waiting, [](const auto& request) {
+          return request->released_in_place && !request->publication_waiting &&
+                 !request->prefix_leader;
+        });
     for (auto it = waiting.begin(); it != waiting.end();) {
       const auto& request = *it;
       if (CompleteIfStopped(request)) {
@@ -1372,17 +1386,38 @@ struct TextGenerationScheduler::Impl {
           EndPublicationWait(request, "not_pending");
         } else {
           request->publication = *pending;
+          // Held back by another in-place release: it still waits for the
+          // write, bounded as if only the shared state were available.
+          // Without a timing estimate (a server that has seen only short
+          // prompts) it waits up to the short-replay cap rather than leaving
+          // at once for the state another request takes.
+          auto waited = *pending;
+          bool held_back = false;
           if (!pending->WorthWaiting()) {
-            EndPublicationWait(request, "available");
-          } else if (const auto limit = PublicationLimit(*pending)) {
+            const auto shared = pending->ForShared();
+            const bool in_place = shared.WorthWaiting();
+            if (!in_place || !std::exchange(in_place_pending, true)) {
+              request->released_in_place = in_place;
+              EndPublicationWait(request, "available");
+            } else {
+              waited = shared;
+              held_back = true;
+            }
+          }
+          auto limit = request->publication_waiting ? PublicationLimit(waited)
+                                                    : std::nullopt;
+          if (!limit && held_back)
+            limit = detail::PublicationWaitEstimate::Milliseconds(
+                detail::PublicationWaitEstimate::kShortReplayMaximumWait);
+          if (limit) {
             // Neither slower samples nor a new disk job may extend the
             // deadline or restart this request's one publication wait.
             request->publication_wait_limit = detail::UpdatedWaitLimit(
-                request->publication_wait_limit, *pending, *limit);
+                request->publication_wait_limit, waited, *limit);
             if (Clock::now() - *request->publication_wait_start >=
                 request->publication_wait_limit) {
               const auto cap =
-                  pending->short_replay || pending->exact_retry
+                  waited.short_replay || waited.exact_retry
                       ? detail::PublicationWaitEstimate::kShortReplayMaximumWait
                       : detail::PublicationWaitEstimate::kMaximumWait;
               EndPublicationWait(request, request->publication_wait_limit == cap
@@ -1390,6 +1425,7 @@ struct TextGenerationScheduler::Impl {
                                               : "cost_bound");
             }
           } else {
+            // Ends a wait still running; a released request is unchanged.
             EndPublicationWait(request, "no_estimate");
           }
         }

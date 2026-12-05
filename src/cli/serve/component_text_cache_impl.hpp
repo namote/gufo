@@ -175,6 +175,13 @@ struct DurableCapture {
     restorable = false;
     restore_owners.clear();
   }
+  // Whether no piece is rows a slot lent. Lent rows go once their slot moves
+  // on, for instance when a request continues the slot's point in place, so
+  // they may serve that one request only.
+  [[nodiscard]] bool OwnsItsPieces() const {
+    return std::ranges::all_of(restore_pieces,
+                               [](const auto& piece) { return piece.data; });
+  }
   // Under the cache mutex: whether it can be restored now (HoldRestorePieces
   // held its host owners, and its lent rows are still there).
   [[nodiscard]] bool RestorableNow() const {

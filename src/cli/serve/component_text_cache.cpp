@@ -1156,6 +1156,20 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
   if (queued && impl_->Reached(found, prompt.size(), whole) <
                     queued->manifest.tokens.size())
     best = std::max(best, queued->manifest.tokens.size());
+  // What any number of waiting requests can restore: not an idle slot's live
+  // frontier or in-place point, which serves the first of them only, nor a
+  // queued write reading rows that slot lent it.
+  std::size_t shared = held ? held->tokens.size() : 0;
+  for (const auto& candidate : found.candidates)
+    if (!candidate.live && (whole || candidate.boundary < prompt.size()) &&
+        (candidate.boundary % alignment == 0 ||
+         candidate.boundary >= prompt.size() || AnyPosition(candidate)))
+      shared = std::max<std::size_t>(shared, candidate.boundary);
+  if (const auto point =
+          queued ? queued : impl_->QueuedPoint(prompt, input, whole);
+      point && point->OwnsItsPieces())
+    shared = std::max(shared, point->manifest.tokens.size());
+  shared = std::min(shared, best);
   std::optional<TextPendingPublication> selected;
   for (const auto& capture : impl_->pending_durable) {
     if (!capture)
@@ -1187,8 +1201,16 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
         exact_retry ||
         (best == 0 &&
          prompt.size() <= TextPendingPublication::kMinimumGainTokens);
-    TextPendingPublication candidate{id, best, tokens.size(), short_replay,
-                                     exact_retry};
+    // The same, when only what every waiter can restore (`shared`) is left.
+    const bool shared_short_replay =
+        (whole && tokens.size() == prompt.size() &&
+         prompt.size() - std::min(prompt.size(), shared) <=
+             TextPendingPublication::kMinimumGainTokens) ||
+        (shared == 0 &&
+         prompt.size() <= TextPendingPublication::kMinimumGainTokens);
+    TextPendingPublication candidate{
+        id,          best,   tokens.size(),      short_replay,
+        exact_retry, shared, shared_short_replay};
     if (!checkpoint_id && !candidate.WorthWaiting())
       continue;
     if (!selected || candidate.pending_tokens > selected->pending_tokens ||

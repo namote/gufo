@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <semaphore>
 #include <sstream>
 #include <stdexcept>
@@ -4600,6 +4601,79 @@ void QueuedPromptEndServesARegenerate() {
   const auto at = log.find("event=rewind_persisted reason=prompt_end");
   assert(log.find("kept=false", at) < log.find('\n', at));
 }
+void ConcurrentForksShareTheLeadersCheckpoint() {
+  // Identical continuations of a conversation's generated frontier arrive
+  // together (the C4 fork shape). The first continues the live frontier;
+  // the others park on its checkpoint before the prompt end. With a disk
+  // that checkpoint goes to the disk queue and the others restore it,
+  // instead of prefilling the generated tokens again. Without a disk no
+  // state between prefill passes is kept for another slot, so nobody parks
+  // for it and the leader's prefill is not split there.
+  // Retained device rows (a shared KV pool) leave the queued capture to its
+  // slot: the others then wait for its publication instead.
+  for (const auto [with_disk, retain] :
+       {std::pair{true, false}, std::pair{true, true},
+        std::pair{false, false}}) {
+    const TemporaryDirectory temp("gufo-component-concurrent-forks");
+    std::optional<TextRunnerDiskCacheOptions> disk;
+    if (with_disk)
+      disk = TextRunnerDiskCacheOptions{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24};
+    auto runner = std::make_shared<Runner>();
+    runner->retain_rows = retain;
+    auto pool = std::make_shared<TextRunnerPool>(runner, 4, disk);
+    TextGenerationScheduler scheduler(pool);
+    std::vector<TextRunnerToken> root(30);
+    std::iota(root.begin(), root.end(), 10);
+    const auto first = scheduler.Submit(root, 8, 0.0F).Wait();
+    assert(first.tokens.size() == 8);
+    auto continuation = root;
+    continuation.insert(continuation.end(), first.tokens.begin(),
+                        first.tokens.end());
+    for (TextRunnerToken token = 50000; token < 50021; ++token)
+      continuation.push_back(token);
+    // Hold the scheduler between steps so all four are admitted together.
+    std::binary_semaphore entered(0), release(0);
+    auto held = std::async(std::launch::async, [&] {
+      scheduler.RunBetweenSteps([&] {
+        entered.release();
+        release.acquire();
+      });
+    });
+    assert(entered.try_acquire_for(std::chrono::seconds(5)));
+    runner->pass_ends.clear();
+    std::vector<TextGenerationScheduler::Request> forks;
+    for (int index = 0; index < 4; ++index)
+      forks.push_back(scheduler.Submit(continuation, 4, 0.0F));
+    release.release();
+    held.get();
+    std::vector<TextGenerationScheduler::Result> results;
+    for (auto& fork : forks)
+      results.push_back(fork.Wait());
+    for (const auto& result : results)
+      std::cerr << "fork disk=" << with_disk << " retain=" << retain
+                << " cached=" << result.cached_prompt_tokens
+                << " prefill=" << result.prefill_tokens
+                << " wait_ms=" << result.shared_prefix_wait_ms << '\n';
+    // The leader continues the live frontier of the generated tokens.
+    const auto frontier = root.size() + first.tokens.size() - 1;
+    assert(results.front().cached_prompt_tokens >= frontier);
+    for (const auto& result : results)
+      assert(result.tokens == results.front().tokens);
+    const auto split =
+        std::ranges::count(runner->pass_ends, continuation.size() - 1);
+    if (with_disk) {
+      // Each follower restores the shared checkpoint (or the leader's held
+      // prompt end) instead of replaying the tail after the live frontier.
+      for (std::size_t index = 1; index < results.size(); ++index)
+        assert(results[index].cached_prompt_tokens >= continuation.size() - 1);
+    } else {
+      for (std::size_t index = 1; index < results.size(); ++index)
+        assert(results[index].shared_prefix_wait_ms == 0.0);
+      assert(split == 0);
+    }
+  }
+}
 void IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot() {
   // Two identical prompts arrive together after the first preparation (the
   // multi-ar shape): one continues the slot holding the prompt end, the
@@ -5294,6 +5368,7 @@ int main(int argc, char** argv) {
       CASE(HeldPromptEndMemoryReturns()),
       CASE(QueuedPromptEndServesARegenerate()),
       CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),
+      CASE(ConcurrentForksShareTheLeadersCheckpoint()),
       CASE(EndedPromptEndWriteReturnsItsPoint()),
   };
   for (const auto& [name, test] : tests) {

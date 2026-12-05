@@ -183,6 +183,32 @@ class FunctionalRunnerTest(unittest.TestCase):
                                          settings["temperature"] == 0 or settings["prefill"] == 0)
                     http.assert_not_called()
 
+    def test_continuation_seeded_replay_needs_the_same_boundary(self):
+        import continuation
+
+        def result(text, cached):
+            return {"choices": [{"message": {"role": "assistant", "content": text}}],
+                    "usage": {"cached_tokens": cached, "gufo": {
+                        "prefill_tokens": 745 - cached, "ttft_ms": 1,
+                        "cache_disk_hit": False}}}
+
+        check = continuation.check_seeded_replay
+        first = result("a", 720)
+        never = lambda: self.fail("no extra repeat")  # noqa: E731
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(check("c", "x", first, result("a", 708), True, never))
+            # Greedy output, or sampled output from the same boundary, is exact.
+            with self.assertRaisesRegex(RuntimeError, "changed seeded output"):
+                check("c", "x", first, result("b", 708), False, never)
+            with self.assertRaisesRegex(RuntimeError, "changed seeded output"):
+                check("c", "x", first, result("b", 720), True, never)
+            # Another boundary: one more repeat must replay it exactly.
+            self.assertFalse(check("c", "x", first, result("b", 708), True,
+                                   lambda: result("b", 708)))
+            for again in (result("c", 708), result("b", 720)):
+                with self.assertRaisesRegex(RuntimeError, "from the same boundary"):
+                    check("c", "x", first, result("b", 708), True, lambda: again)
+
     def test_continuation_drop_reasoning_omits_seeded_tool_thought(self):
         import continuation
 
