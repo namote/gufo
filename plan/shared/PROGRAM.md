@@ -79,7 +79,35 @@ c03 greedy identical, Qwen4 accuracy set, new GPU tests, matched timing.
 W8A8 blocked GEMM and tiled Q8 quantizer (qwen vs qwen4exp), KVarN read
 (three copies), WMMA causal prefill attention, dense F16 GEMMs.
 
-## Held for the user (measure first)
-mmq unification (changes DeepSeek output), RMSNorm reduction trees, RoPE
-formulas, router score functions, DeltaNet recurrence (fused prefill: upstream
-137 ms vs ours 293 ms per KNOWHOW), argmax tie order, DSpark drafters.
+## Stage G4: output-changing items, decided by correctness then measured gain
+User 2026-12-05: "출력은 바뀌어도되 결정은 맞는쪽으로해 ... 더 좋아지는쪽으로".
+No approval gate: for each item take the side that matches the independent
+reference (F32 CPU reference, the model's official formula, the protocol),
+and among correct sides the one that measures better (quality first, then
+speed). Measure quality (KL/NLL/top-1, greedy, MTP == AR) and speed before and
+after, on every affected profile including c03; record both in KNOWHOW;
+report what changed. Never touch the production install.
+- DeltaNet decode q/k norm: eps after the full sum, as the reference and
+  prefill do (all qwen4exp profiles, c03 included).
+- Fused DeltaNet prefill (upstream 137 ms vs ours 293 ms per KNOWHOW): adopt
+  if quality holds.
+- `bf16_matrices_as_f16` on embedding/head: keep BF16 where F16 measures
+  worse against the reference; keep F16 where it is equal and faster.
+- Attention dense prefix across formats (GGUF vs EXL3): one rule, the one
+  closer to the reference / faster.
+- RMSNorm trees, RoPE formulas, router score functions, argmax tie order:
+  each model keeps its own official formula; unify only code that computes the
+  same math, choosing the more accurate reduction.
+- hc_mix_fused Qwen4 merge and the tiled-Q8 helper (dropped in track K for
+  byte identity): merge if quality and speed hold.
+- Wide-arena row bytes derived from the carve (dropped in track X): adopt,
+  measured at long context.
+- Serving policy (choose the correct behaviour): no disk checkpoints when the
+  device-code hash is empty; drop session count/prefill capacity from the
+  Flash-Next cache key if the state bytes do not depend on them (one-time
+  cache invalidation); remove the legacy ContinuationCache/DiskStore path if
+  no configuration uses it; reject GGUFs missing required keys; accept JPEGs
+  libjpeg only warns about; drop the `gufo-server` alias (one canonical name);
+  answer queued requests with an error when the GPU is declared lost.
+- DeepSeek V4 Flash is deleted (user, 2026-12-05), so the mmq unification
+  and the DS4 DSpark/width items are gone.
