@@ -8,6 +8,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -348,7 +349,8 @@ public:
       result.logprobs.push_back(std::move(probabilities));
     }
     if (token && failure != 8) {
-      std::this_thread::sleep_for(token_delay);
+      if (before_token)
+        before_token();
       (void)token(gufo::server::TokenPiece(
           result.text,
           result.logprobs.empty() ? nullptr : &result.logprobs.front()));
@@ -382,7 +384,9 @@ public:
   std::vector<PromptProgress> progress;
   // Report a scheduler admission before generation, as the HIP backend does.
   std::atomic<bool> admit{false};
-  std::chrono::milliseconds token_delay{0};
+  // Runs before the first token is reported: a test holds the token here
+  // until it has observed what must precede it, instead of guessing a delay.
+  std::function<void()> before_token;
   std::atomic<int> failure{0};
   std::atomic<bool> lost{false};
   std::string forced_stop_sequence;
@@ -436,13 +440,14 @@ public:
           .stream_log = log,
       };
     });
-    server.add("POST", "/sse-idle", [](const auto&, auto&) {
+    // Idles after its first event until the test releases `sse_idle`.
+    server.add("POST", "/sse-idle", [this](const auto&, auto&) {
       return gufo::server::HttpResponse{
           .headers = {{"Content-Type", "text/event-stream"}},
           .streaming_body =
-              [](const auto& write) {
+              [this](const auto& write) {
                 (void)write("data: first\n\n");
-                std::this_thread::sleep_for(std::chrono::milliseconds(90));
+                sse_idle.acquire();
                 (void)write("data: last\n\n");
                 (void)write("data: [DONE]\n\n");
               },
@@ -495,24 +500,37 @@ public:
   std::string Send(std::string_view request, bool half_close = false,
                    const std::string& peer = "127.0.0.1") {
     const net::Socket fd = Connect(peer);
-    while (!request.empty()) {
-      const auto count = net::SendNoSignal(fd, request.data(), request.size());
-      assert(count > 0);
-      request.remove_prefix(static_cast<std::size_t>(count));
-    }
+    SendRequest(fd, request);
     // A half-close allows malformed/truncated-body tests to complete without
     // timing-dependent sleeps.
     if (half_close)
       net::ShutdownSocket(fd, net::ShutdownHow::kWrite);
     std::string response;
-    char buffer[4096];
-    for (;;) {
-      const auto count = net::Receive(fd, buffer, sizeof(buffer));
-      assert(count >= 0);
-      if (count == 0) {
-        break;
+    while (ReceiveMore(fd, response)) {
+    }
+    net::CloseSocket(fd);
+    return response;
+  }
+
+  // Sends `request` and reads until the bytes received so far satisfy
+  // `ready`, then runs `release` (which lets the handler finish) and reads the
+  // rest. The handler waits for the client instead of the client hoping a
+  // fixed delay was long enough.
+  std::string SendAndRelease(
+      std::string_view request,
+      const std::function<bool(const std::string&)>& ready,
+      const std::function<void()>& release) {
+    const net::Socket fd = Connect();
+    SendRequest(fd, request);
+    std::string response;
+    while (!ready(response)) {
+      if (!ReceiveMore(fd, response)) {
+        std::cerr << response << '\n';
+        std::abort();
       }
-      response.append(buffer, static_cast<std::size_t>(count));
+    }
+    release();
+    while (ReceiveMore(fd, response)) {
     }
     net::CloseSocket(fd);
     return response;
@@ -526,7 +544,25 @@ public:
   std::shared_ptr<FakeBackend> backend;
   HttpServer server;
   std::binary_semaphore run_finished{0};
+  std::counting_semaphore<> sse_idle{0};
   std::jthread worker;
+
+private:
+  static void SendRequest(net::Socket fd, std::string_view request) {
+    while (!request.empty()) {
+      const auto count = net::SendNoSignal(fd, request.data(), request.size());
+      assert(count > 0);
+      request.remove_prefix(static_cast<std::size_t>(count));
+    }
+  }
+  // Appends the next received bytes; false at the peer's orderly close.
+  static bool ReceiveMore(net::Socket fd, std::string& response) {
+    char buffer[4096];
+    const auto count = net::Receive(fd, buffer, sizeof(buffer));
+    assert(count >= 0);
+    response.append(buffer, static_cast<std::size_t>(count));
+    return count > 0;
+  }
 };
 
 void ExpectStatus(const std::string& response, int status) {
