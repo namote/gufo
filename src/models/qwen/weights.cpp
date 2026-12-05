@@ -282,9 +282,10 @@ void EncodeRow(core::GgmlType type, std::span<const float> row,
       }
       return;
     case core::GgmlType::kQ8_0:
-      static_assert(sizeof(gufo::quant::block_q8_0) == gufo::quant::kQ8_0RefBlockBytes);
-      for (std::size_t b = 0; b < row.size() / gufo::quant::kQ8_0RefBlockElements;
-           ++b) {
+      static_assert(sizeof(gufo::quant::block_q8_0) ==
+                    gufo::quant::kQ8_0RefBlockBytes);
+      for (std::size_t b = 0;
+           b < row.size() / gufo::quant::kQ8_0RefBlockElements; ++b) {
         gufo::quant::EncodeQ8_0BlockRef(
             row.data() + b * gufo::quant::kQ8_0RefBlockElements,
             out + b * gufo::quant::kQ8_0RefBlockBytes);

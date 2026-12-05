@@ -33,5 +33,5 @@ void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
                             std::size_t row_stride = 0);
 
 }  // namespace gufo::hip
-#endif
-#endif
+#endif  // defined(ENGINE_ENABLE_HIP)
+#endif  // GUFO_KERNELS_ROCM_SAMPLING_ARGMAX_HPP_

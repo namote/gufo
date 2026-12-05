@@ -3,7 +3,9 @@
 
 // Host-side scalar conversions and the reference Q8_0 block encoder shared by
 // the model loaders. Each function names its rounding rule; callers that need
-// another rule keep their own and say why.
+// another rule keep their own and say why. IEEE arithmetic only: the division
+// and rounding below must not be compiled under the fast-math flags some HIP
+// targets use, or inline copies could differ between translation units.
 
 #include <algorithm>
 #include <bit>
@@ -11,6 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+#if defined(__FAST_MATH__)
+#error "host_convert.hpp needs IEEE arithmetic (no -ffast-math)"
+#endif
 
 namespace gufo::quant {
 
@@ -20,7 +26,7 @@ namespace gufo::quant {
 }
 
 /// FP32 to BF16 bits, round to nearest even. For finite input: a NaN may
-/// round to infinity.
+/// become infinity or wrap to zero.
 [[nodiscard]] constexpr std::uint16_t FloatToBf16Rne(float value) noexcept {
   const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
   return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >>
@@ -61,8 +67,8 @@ namespace gufo::quant {
   // Normal: rebias 127 -> 15 and round the 13 dropped bits; a carry into the
   // exponent is right, up to infinity.
   return static_cast<std::uint16_t>(
-      sign | (((magnitude - 0x38000000U) + 0xFFFU + ((magnitude >> 13) & 1U)) >>
-              13));
+      sign |
+      (((magnitude - 0x38000000U) + 0xFFFU + ((magnitude >> 13) & 1U)) >> 13));
 }
 
 inline constexpr std::size_t kQ8_0RefBlockElements = 32;

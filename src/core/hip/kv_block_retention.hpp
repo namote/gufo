@@ -59,11 +59,11 @@ public:
     if (pool == nullptr)
       return false;
     const auto& geometry = pool->geometry();
-    const auto* data = static_cast<const std::byte*>(pool->data());
-    const auto* address = static_cast<const std::byte*>(pointer);
-    if (address < data || address >= data + geometry.bytes())
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto base = reinterpret_cast<std::uintptr_t>(pool->data());
+    if (address < base || address - base >= geometry.bytes())
       return false;
-    auto offset = static_cast<std::size_t>(address - data);
+    auto offset = static_cast<std::size_t>(address - base);
     std::size_t plane = geometry.planes().size() - 1;
     while (plane > 0 && offset < geometry.plane_offset(plane))
       --plane;

@@ -7,10 +7,10 @@
 #include <utility>
 #include <vector>
 
+#include "src/kernels/rocm/rope.hpp"
 #include "src/models/qwen/continuation_hooks.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
-#include "src/kernels/rocm/rope.hpp"
 
 namespace gufo::models::qwen::vision {
 

@@ -91,5 +91,5 @@ void LaunchExl3PrefillBucketInnerHalf(
     quant::exl3::Codebook codebook, const std::int32_t* row_exponents,
     hipStream_t stream);
 }  // namespace gufo::hip
-#endif
-#endif
+#endif  // defined(ENGINE_ENABLE_HIP)
+#endif  // GUFO_KERNELS_ROCM_EXL3_PREFILL_GEMM_HPP_
