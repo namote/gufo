@@ -48,11 +48,11 @@
 //     SmallGemmTailVector                small_gemm.hip.cpp
 //     RoutedWmmaDown                     executor_moe.cpp (WMMA experts)
 //     BlasLtOwnsHiddenK                  blaslt.cpp
-//   RoutePolicy also records the value each takes on the tensors the loader
-//   binds for the Config (tests and logging). The vendored mmq kernels
-//   (C++17, outside this header) test their own conditions: M == 320 &&
-//   K == 10240 (kHcDownDecodeShapes) and K == 640 || 512
-//   (kRoutedDownByExpertK); the tables here record them.
+//   route_policy_test.cpp evaluates each on the tensors the loader binds.
+//   The vendored mmq kernels (C++17, outside this header) test their own
+//   conditions: M == 320 && K == 10240 (kHcDownDecodeShapes) and
+//   K == 640 || 512 (kRoutedDownByExpertK); the tables here record them,
+//   and RoutePolicy stores both decisions for the mmq launch glue.
 //
 // Profile-level facts (precision, MTP costs, kernels qualified) are not
 // routes: they live in profiles.hpp.
@@ -256,16 +256,23 @@ inline constexpr std::array<MatrixShape, 1> kHcDownDecodeShapes = {
   return false;
 }
 
+/// A decode HC down instance applies: the down projection of four streams
+/// onto the rank at a compiled shape (kHcDownDecodeShapes).
+[[nodiscard]] constexpr bool HcDownDecodeInstance(
+    std::uint32_t hc_count, std::uint32_t rank, std::uint32_t down_rows,
+    std::uint32_t down_cols) noexcept {
+  return hc_count == 4 && down_rows == rank &&
+         HcDownTiles(down_rows, down_cols);
+}
+
 /// F16 down + SiLU deep-step GEMV (small_gemm.hip.cpp HcDownSiluF16) and the
-/// EXL3 batch variant: the down projection of four streams onto the rank.
-/// Fallback: SmallGemmStable at the actual shape, then SiluScale (or
-/// DenseBatch).
+/// EXL3 batch variant. Fallback: SmallGemmStable at the actual shape, then
+/// SiluScale (or DenseBatch).
 [[nodiscard]] constexpr bool HcDownDeepF16(std::uint32_t hc_count,
                                            std::uint32_t rank,
                                            std::uint32_t down_rows,
                                            std::uint32_t down_cols) noexcept {
-  return hc_count == 4 && down_rows == rank &&
-         HcDownTiles(down_rows, down_cols);
+  return HcDownDecodeInstance(hc_count, rank, down_rows, down_cols);
 }
 
 /// Decode HC down + SiLU + Q8_1 in one launch (w8a8.hip.cpp
@@ -274,8 +281,7 @@ inline constexpr std::array<MatrixShape, 1> kHcDownDecodeShapes = {
                                           std::uint32_t rank,
                                           std::uint32_t down_rows,
                                           std::uint32_t down_cols) noexcept {
-  return hc_count == 4 && down_rows == rank &&
-         HcDownTiles(down_rows, down_cols);
+  return HcDownDecodeInstance(hc_count, rank, down_rows, down_cols);
 }
 
 /// mmq HC down kernels and their wide-N argument exception (qfn_mmq.hip.cpp
@@ -694,60 +700,33 @@ enum class UploadEncoding : std::uint8_t {
   return head == UploadEncoding::kNativeQ6K && draft_head_loaded;
 }
 
-/// Every decision for one Config. Executor::Create stores it; the
-/// config-level fields (see the top of this file) are what the runtime reads,
-/// the others are the values the shape-level predicates take on the tensors
-/// the loader binds for `c` (tests and logging).
+/// The config-level decisions (see the top of this file), stored once by
+/// Executor::Create. Shape-level predicates stay calls at their launch sites
+/// (route_policy_test.cpp evaluates them on every bound tensor shape).
 struct RoutePolicy {
   FusedHcMixerKernel fused_hc_mixer{FusedHcMixerKernel::kNone};
   HcProjection hc_projection{HcProjection::kNone};
-  bool hc_down_deep_f16{false};
-  bool hc_down_silu_q8{false};
+  /// The vendored mmq HC down kernel (HcDownMmqSpecial at rank x hc_dim).
   bool hc_down_mmq_special{false};
   WideBatch wide_batch{WideBatch::kTallMatrices};
-  DenseF16Tile hc_up_tile{DenseF16Tile::kGeneric};
-  QkvEpilogue attention_qkv_epilogue{QkvEpilogue::kNone};
-  SsmConv ssm_fused_conv{SsmConv::kNone};
-  SsmOutF16 ssm_out_half{SsmOutF16::kNone};
-  DenseF16Tile ssm_out_tile{DenseF16Tile::kGeneric};
-  DenseF16Tile shared_down_tile{DenseF16Tile::kGeneric};
-  bool w8a8_wave64_out_projection{false};
   WmmaPrefill wmma_prefill{WmmaPrefill::kNone};
   std::uint32_t wmma_context_limit{0};
-  bool blaslt_owns_hidden_k{false};
+  /// The vendored mmq by-expert routed down route (RoutedDownByExpert at the
+  /// expert FF width).
   bool routed_down_by_expert{false};
 };
 
 [[nodiscard]] inline RoutePolicy RoutePolicyFor(const Config& c) noexcept {
   RoutePolicy p;
-  const std::uint32_t hc_dim = c.HcDim();
-  const std::uint32_t qkv_rows = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
   p.fused_hc_mixer = FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank);
   p.hc_projection =
       HcFusedProjectionKernel(c.hc_count, c.hidden_size, c.hc_low_rank);
-  p.hc_down_deep_f16 =
-      HcDownDeepF16(c.hc_count, c.hc_low_rank, c.hc_low_rank, hc_dim);
-  p.hc_down_silu_q8 =
-      HcDownSiluQ8(c.hc_count, c.hc_low_rank, c.hc_low_rank, hc_dim);
-  p.hc_down_mmq_special = HcDownMmqSpecial(c.hc_low_rank, hc_dim);
+  p.hc_down_mmq_special = HcDownMmqSpecial(c.hc_low_rank, c.HcDim());
   p.wide_batch = WideBatchRule(c.hidden_size, c.hc_low_rank);
-  p.hc_up_tile = DenseF16WideTile(hc_dim, c.hc_low_rank, 1024);
-  p.attention_qkv_epilogue =
-      AttentionQkvEpilogueKernel(qkv_rows, c.hidden_size, c.num_heads,
-                                 c.num_kv_heads, c.head_dim, c.rotary_dim);
-  p.ssm_fused_conv = SsmFusedConvKernel(c.SsmConvChannels() + c.SsmValueDim(),
-                                        c.hidden_size, c.SsmConvChannels());
-  p.ssm_out_half = SsmOutF16Kernel(c.hidden_size, c.SsmValueDim());
-  p.ssm_out_tile = DenseF16WideTile(c.hidden_size, c.SsmValueDim(), 1024);
-  p.shared_down_tile =
-      DenseF16WideTile(c.hidden_size, c.shared_expert_ff, 1024);
-  p.w8a8_wave64_out_projection =
-      W8A8Wave64OutProjection(1024, c.hidden_size, c.SsmValueDim());
   p.wmma_prefill = WmmaPrefillKernel(c.num_heads, c.num_kv_heads, c.head_dim,
                                      c.compress_ratio);
   p.wmma_context_limit = WmmaPrefillContextLimit(c.num_heads, c.num_kv_heads,
                                                  c.head_dim, c.compress_ratio);
-  p.blaslt_owns_hidden_k = BlasLtOwnsHiddenK(c.hidden_size, c.hidden_size);
   p.routed_down_by_expert = RoutedDownByExpert(c.expert_ff);
   return p;
 }

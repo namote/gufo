@@ -77,10 +77,6 @@ struct Uploader {
   /// EXL3 pack: under HcMode::kQ8 its F16 HC up weights are replaced by
   /// Q8_0 copies.
   bool exl3_model{false};
-  /// Keep the router's F32 weights (Flash-Next narrows them to F16): a
-  /// 256-expert router is sensitive to F16 rounding, which flips near-tied
-  /// top-k choices against the F32 reference.
-  bool f32_router{false};
   /// Dense BF16 projections (Qwen4) upload as F16: the wide route then
   /// rounds activations to F16 (11 mantissa bits) instead of BF16 (8).
   bool bf16_as_f16{false};
@@ -548,9 +544,6 @@ struct Uploader {
     /// Q8_0 and F16 as stored (a Q8_0 stack merges projections of one input
     /// into a single decode GEMV).
     kNative,
-    /// F32 kept (the router under PrecisionPolicy::router_f32: near-tied
-    /// top-k choices flip at F16); otherwise kNative.
-    kKeepF32,
     /// F16 whatever the stored format, as route::UploadRole::kSsmGate
     /// decides: F32 and F16 as kNative; any other format is decoded to F32
     /// on the host first, then narrowed like an F32 one (the DeltaNet
@@ -627,8 +620,7 @@ struct Uploader {
       }
     }
     if ((type == core::GgmlType::kQ8_0 && !decode_host) ||
-        type == core::GgmlType::kF16 ||
-        (type == core::GgmlType::kF32 && storage == StackStorage::kKeepF32)) {
+        type == core::GgmlType::kF16) {
       if (Measuring()) {
         return d;
       }
@@ -798,9 +790,7 @@ struct Uploader {
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
     d.ple_conv1d = Copy(l.ple_conv1d);
-    d.router =
-        Stack({&l.router, &l.shexp_gate_inp},
-              f32_router ? StackStorage::kKeepF32 : StackStorage::kNative);
+    d.router = Stack({&l.router, &l.shexp_gate_inp});
     d.ffn_gate_exps =
         Projection(l.ffn_gate_exps, route::UploadRole::kRoutedExperts);
     d.ffn_up_exps =
@@ -1102,7 +1092,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     measure.mtp_checkpoint_base = mtp_checkpoint_base;
     measure.exl3_model = w.exl3_storage != nullptr;
     measure.hc_mode = w.hc_mode;
-    measure.f32_router = precision.router_f32;
     measure.regions = shards;
     measure.draft_head = mtp != nullptr;
     measure.bf16_as_f16 = precision.bf16_matrices_as_f16;
@@ -1121,7 +1110,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   up.mtp_checkpoint_base = mtp_checkpoint_base;
   up.exl3_model = w.exl3_storage != nullptr;
   up.hc_mode = w.hc_mode;
-  up.f32_router = precision.router_f32;
   up.regions = shards;
   up.draft_head = mtp != nullptr;
   up.bf16_as_f16 = precision.bf16_matrices_as_f16;
