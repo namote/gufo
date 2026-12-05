@@ -5,16 +5,10 @@
 #include <cstring>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/host_convert.hpp"
 
 namespace gufo::quant {
 namespace {
-
-float Bf16ToFloat(std::uint16_t h) noexcept {
-  const std::uint32_t u32 = static_cast<std::uint32_t>(h) << 16U;
-  float f = 0.0F;
-  std::memcpy(&f, &u32, sizeof(float));
-  return f;
-}
 
 bool IsQuantized(core::GgmlType type) noexcept {
   switch (type) {

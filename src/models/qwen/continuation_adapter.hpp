@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "src/cache/adapter.hpp"
+#include "src/core/hip/kv_block_retention.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "src/models/qwen/continuation_layout.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -138,11 +139,7 @@ private:
   // One prompt-pass scratch for every slot's executor; null: each owns one.
   std::shared_ptr<hip::QwenSharedPassScratch> pass_scratch_;
   std::shared_ptr<hip::KvBlockPool> kv_pool_;
-  // One pool reference per retained block, shared by every checkpoint chunk
-  // (all layers and both planes) that retains it.
-  struct RetainedBlock;
-  mutable std::mutex retained_mutex_;
-  mutable std::vector<std::weak_ptr<RetainedBlock>> retained_;
+  mutable hip::KvBlockRetention retention_;
   // Charged once for the pinned prompt capture the slots share; outlives the
   // slots.
   cache::ResourceLedger* ledger_;

@@ -1,7 +1,7 @@
-// HIP backend of session state memory. The virtual-memory calls are the ones
-// src/core/hip/scratch_arena_vmm.cpp already uses on gfx1151 (ROCm 10.1); the
-// translation flush is upstream Gufo's src/core/hip/remap_barrier_device.cpp
-// (MIT, gufo-org/gufo 71440da3).
+// HIP backend of session state memory. The virtual-memory helpers are the
+// ones src/core/hip/scratch_arena_vmm.cpp uses on gfx1151 (ROCm 10.1,
+// src/core/hip/vmm_pages.hpp); the translation flush is upstream Gufo's
+// src/core/hip/remap_barrier_device.cpp (MIT, gufo-org/gufo 71440da3).
 #include "src/ext/session_state_hip.hpp"
 
 #include <hip/hip_runtime.h>
@@ -14,22 +14,14 @@
 
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/snapshot_copy.hpp"
+#include "src/core/hip/vmm_pages.hpp"
 
 namespace gufo::mem {
 namespace {
 
-void SetError(std::string* error, const char* what, hipError_t status) {
-  if (error)
-    *error = std::string(what) + ": " + hipGetErrorString(status);
-}
+using hip::SetVmmError;
 
-// Large enough that the HIP runtime takes it from the driver: allocating or
-// freeing it flushes the process's device translations (upstream #1308,
-// measured on gfx1151: 100 of 100 remapped addresses new, quiet or beside
-// another process).
-constexpr std::size_t kFlushBlockBytes = std::size_t{4} << 20;
-std::mutex flush_mutex;
-void* held_block = nullptr;
+hip::TranslationFlush flush_translations;
 
 class Gate {
 public:
@@ -45,13 +37,7 @@ private:
 class HipPageBackend final : public PageBackend {
 public:
   HipPageBackend(int device, bool demand, std::shared_mutex* gate)
-      : demand_(demand), gate_(gate) {
-    prop_.type = hipMemAllocationTypePinned;
-    prop_.location.type = hipMemLocationTypeDevice;
-    prop_.location.id = device;
-    access_.location = prop_.location;
-    access_.flags = hipMemAccessFlagsProtReadWrite;
-  }
+      : demand_(demand), gate_(gate), pages_(device) {}
 
   bool demand() const noexcept override { return demand_; }
 
@@ -61,14 +47,14 @@ public:
     if (const auto status = hip::AllocateDevice(&p, bytes);
         status != hipSuccess || p == nullptr) {
       (void)hipGetLastError();
-      SetError(error, "session state allocation", status);
+      SetVmmError(error, "session state allocation", status);
       return nullptr;
     }
     if (const auto status = hipMemsetAsync(p, 0, bytes, nullptr);
         status != hipSuccess || hipStreamSynchronize(nullptr) != hipSuccess) {
       (void)hipGetLastError();
       (void)hipFree(p);
-      SetError(error, "session state clear", status);
+      SetVmmError(error, "session state clear", status);
       return nullptr;
     }
     return p;
@@ -82,30 +68,22 @@ public:
 
   void* Reserve(std::size_t bytes, std::string* error) override {
     const Gate gate(gate_);
-    void* base = nullptr;
-    if (const auto status =
-            hipMemAddressReserve(&base, bytes, kPageBytes, nullptr, 0);
-        status != hipSuccess) {
-      (void)hipGetLastError();
-      SetError(error, "state address reservation", status);
-      return nullptr;
-    }
-    return base;
+    return hip::ReserveVmmAddress(bytes, kPageBytes,
+                                  "state address reservation", error);
   }
 
   void Unreserve(void* base, std::size_t bytes) noexcept override {
     const Gate gate(gate_);
-    (void)hipMemAddressFree(base, bytes);
-    (void)hipGetLastError();
+    hip::FreeVmmAddress(base, bytes);
   }
 
   std::uint64_t CreatePage(std::string* error) override {
     const Gate gate(gate_);
     hipMemGenericAllocationHandle_t page{};
-    if (const auto status = hipMemCreate(&page, kPageBytes, &prop_, 0);
+    if (const auto status = hipMemCreate(&page, kPageBytes, &pages_.prop, 0);
         status != hipSuccess) {
       (void)hipGetLastError();
-      SetError(error, "state page allocation", status);
+      SetVmmError(error, "state page allocation", status);
       return 0;
     }
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(page));
@@ -125,15 +103,15 @@ public:
     if (const auto status = hipMemMap(at, kPageBytes, 0, handle, 0);
         status != hipSuccess) {
       (void)hipGetLastError();
-      SetError(error, "state page map", status);
+      SetVmmError(error, "state page map", status);
       return false;
     }
-    if (const auto status = hipMemSetAccess(at, kPageBytes, &access_, 1);
+    if (const auto status = hipMemSetAccess(at, kPageBytes, &pages_.access, 1);
         status != hipSuccess) {
       (void)hipGetLastError();
       (void)hipMemUnmap(at, kPageBytes);
       (void)hipGetLastError();
-      SetError(error, "state page access", status);
+      SetVmmError(error, "state page access", status);
       return false;
     }
     return true;
@@ -188,65 +166,23 @@ public:
 
   bool FlushTranslations() noexcept override {
     const Gate gate(gate_);
-    const std::lock_guard lock(flush_mutex);
-    bool flushed = false;
-    if (held_block != nullptr) {
-      flushed = hipFree(held_block) == hipSuccess;
-      (void)hipGetLastError();
-      // A block that could not be freed stays held: no second one.
-      if (flushed)
-        held_block = nullptr;
-    }
-    if (held_block == nullptr) {
-      // Allocating flushes as well, and gives the next flush its block.
-      if (hipMalloc(&held_block, kFlushBlockBytes) == hipSuccess)
-        flushed = true;
-      else
-        held_block = nullptr;
-      (void)hipGetLastError();
-    }
-    return flushed;
+    return flush_translations();
   }
 
 private:
   bool demand_;
   std::shared_mutex* gate_;
-  hipMemAllocationProp prop_{};
-  hipMemAccessDesc access_{};
+  hip::VmmPageProperties pages_;
 };
 
 }  // namespace
 
 bool DemandMappingSupported(int device, std::string* reason) {
-  const auto refuse = [&](std::string why) {
+  if (auto why = hip::VmmPagesRefusal(device, kPageBytes); !why.empty()) {
     if (reason)
       *reason = std::move(why);
     return false;
-  };
-  int supported = 0;
-  if (const auto status = hipDeviceGetAttribute(
-          &supported, hipDeviceAttributeVirtualMemoryManagementSupported,
-          device);
-      status != hipSuccess) {
-    (void)hipGetLastError();
-    return refuse(std::string("vmm_query_failed:") + hipGetErrorName(status));
   }
-  if (!supported)
-    return refuse("vmm_unsupported");
-  hipMemAllocationProp prop{};
-  prop.type = hipMemAllocationTypePinned;
-  prop.location.type = hipMemLocationTypeDevice;
-  prop.location.id = device;
-  std::size_t granularity = 0;
-  if (const auto status = hipMemGetAllocationGranularity(
-          &granularity, &prop, hipMemAllocationGranularityMinimum);
-      status != hipSuccess) {
-    (void)hipGetLastError();
-    return refuse(std::string("vmm_granularity_failed:") +
-                  hipGetErrorName(status));
-  }
-  if (granularity == 0 || kPageBytes % granularity != 0)
-    return refuse("vmm_granularity_" + std::to_string(granularity));
   return true;
 }
 

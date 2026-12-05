@@ -4,7 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/quant/exl3/reference.hpp"
-#include "src/models/qwen/hip/ops/exl3_prefill_bucket.hpp"
+#include "src/kernels/rocm/exl3/prefill_bucket.hpp"
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 
 namespace gufo::models::qwen4exp::rocm {

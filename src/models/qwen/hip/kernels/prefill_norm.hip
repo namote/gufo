@@ -11,7 +11,7 @@
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/models/qwen/hip/quant_ops.hpp"
+#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 

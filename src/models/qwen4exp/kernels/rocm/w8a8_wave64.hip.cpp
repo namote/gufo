@@ -1,4 +1,4 @@
-#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
+#include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 

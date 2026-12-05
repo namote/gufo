@@ -10,8 +10,8 @@
 
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
-#include "src/models/qwen/vision/rope.hpp"
+#include "src/kernels/rocm/exl3/prefill_gemm.hpp"
+#include "src/kernels/rocm/rope.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
