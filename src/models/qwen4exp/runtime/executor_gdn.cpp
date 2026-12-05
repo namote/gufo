@@ -50,6 +50,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // boundary rows remain available for the rolling history update.
     if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
         n_tokens <= scratch_rows_ && DenseF16Route(l.ssm_in, n_tokens) &&
+        LoraAllows(route::LoraFusedRoute::kSsmConvGemm, l) &&
         route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels) !=
             route::SsmConv::kNone) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
@@ -112,6 +113,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const bool ab_in_gdn =
       !projections_ready && !side_alpha_beta && ab.exl3 == nullptr &&
       format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
+      LoraAllows(route::LoraFusedRoute::kAlphaBetaInGdn, l) &&
       ab.rows == 2 * c.ssm_num_v_heads &&
       (ab.type == GgmlType::kF32 || ab.type == GgmlType::kF16 ||
        ab.type == GgmlType::kBF16);
@@ -124,7 +126,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
   // projection to Q8 for a short tail changes every subsequent layer.
-  const bool tiled = MatrixRows(n_tokens) &&
+  // An adapted ssm_out reads GatedDeltaNet's F32 rows: no staged input.
+  const bool out_staged = LoraAllows(route::LoraFusedRoute::kSsmOutStaged, l);
+  const bool tiled = out_staged && MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= scratch_rows_;
   const auto out_f16 = route::SsmOutF16Kernel(l.ssm_out.rows, l.ssm_out.cols);
@@ -137,22 +141,24 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       half_output && n_tokens >= 1024 ? l.ssm_out.cols + 32 : 0;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
   const std::uint32_t value_dim = c.SsmValueDim();
-  const bool out_q8_1 = project_output && !tiled && !MatrixRows(n_tokens) &&
-                        c.ssm_head_dim == 128 &&
+  const bool out_q8_1 = out_staged && project_output && !tiled &&
+                        !MatrixRows(n_tokens) && c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
   // EXL3 decode: the epilogue also rotates its rows for ssm_out.
   const DeviceTensor* const out_consumer[] = {&l.ssm_out};
-  auto out_slabs = project_output && !tiled ? Exl3Slabs(out_consumer, n_tokens)
-                                            : Exl3InputSlabs{};
+  auto out_slabs = out_staged && project_output && !tiled
+                       ? Exl3Slabs(out_consumer, n_tokens)
+                       : Exl3InputSlabs{};
   // EXL3 prefill: the epilogue rotates its rows into the dense prefill slab
   // the fused ssm_out projection reads (Exl3DensePrefill skips its own
   // rotation): the same FP16 rows, one pass over them fewer.
   const auto* out_linear = l.ssm_out.exl3;
-  if (exl3_producer_rotation_ && prefill_phase && project_output && !tiled &&
-      out_linear != nullptr && l.ssm_out.experts == 1 &&
-      l.ssm_out.output_begin == 0 && l.ssm_out.rows == out_linear->n &&
-      l.ssm_out.cols == out_linear->k && out_linear->k == value_dim &&
+  if (out_staged && exl3_producer_rotation_ && prefill_phase &&
+      project_output && !tiled && out_linear != nullptr &&
+      l.ssm_out.experts == 1 && l.ssm_out.output_begin == 0 &&
+      l.ssm_out.rows == out_linear->n && l.ssm_out.cols == out_linear->k &&
+      out_linear->k == value_dim &&
       gufo::hip::Exl3PrefillSupported(*out_linear)) {
     const auto [slab, capacity] = Exl3DenseRotationSlab();
     const auto piece =

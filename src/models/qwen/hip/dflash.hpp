@@ -252,7 +252,29 @@ public:
     return *model_;
   }
 
+  /// A per-session delta of the target head the drafter scores with (the
+  /// session's LoRA head delta): called after the head projection, on this
+  /// executor's stream, with the head's plain input rows x ([rows][hidden])
+  /// and the logits ([rows][vocab]) it adds to. It enqueues only and throws
+  /// on failure. A rotated head still passes the unrotated rows. Empty: none.
+  /// `active` says whether the delta currently launches anything; a block
+  /// keeps the plain rows of a rotated head only then.
+  using HeadDelta = std::function<void(const float* x, float* logits,
+                                       std::uint32_t rows, hipStream_t stream)>;
+  void SetHeadDelta(HeadDelta delta, std::function<bool()> active) {
+    head_delta_ = std::move(delta);
+    head_active_ = std::move(active);
+  }
+
 private:
+  HeadDelta head_delta_;
+  std::function<bool()> head_active_;
+  [[nodiscard]] bool HeadDeltaActive() const {
+    return head_delta_ && (!head_active_ || head_active_());
+  }
+  /// head_delta_ over `rows` head rows (see SetHeadDelta).
+  void AddHeadDelta(const float* x, float* logits, std::size_t rows,
+                    hipStream_t stream) const;
   [[nodiscard]] kernels::DFlashSampling PrepareDraftSampling(
       const sampling::SamplerState* sampler, hipStream_t stream);
   QwenDFlashGpuExecutor(std::shared_ptr<const QwenDFlashGpuModel> model,

@@ -5,6 +5,8 @@
 //   - mixed adapters in one batch (different adapters, scales and none),
 //   - stacking two adapters on one session,
 //   - the no-adapter path (no launch, bits unchanged),
+//   - many rows (several 32-row expand blocks, sessions changing inside a
+//     block) and routed experts (per-row expert pairs through LoraRows),
 //   - the draft head's column map (prefix + table rows, -1 empty),
 //   - AbliterationAddBatchRows bit-identical to one launch per block.
 // Build: cmake --build --preset gpu-test --target qwen4exp_lora_ops_test
@@ -132,7 +134,9 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
                            const std::vector<float>& x, std::uint32_t in,
                            std::vector<float> y, std::uint32_t out,
                            const std::vector<std::int32_t>* map = nullptr,
-                           std::uint32_t col_base = 0) {
+                           std::uint32_t col_base = 0,
+                           const std::vector<std::int32_t>* ids = nullptr,
+                           std::uint32_t x_div = 1) {
   const std::uint32_t rows = ends.back();
   std::vector<ka::LoraSlot> table;
   for (const auto& slot : slots)
@@ -156,9 +160,11 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
   float* d_t = nullptr;
   Check(hipMalloc(&d_t, std::size_t{rows} * ka::kTRowFloats * sizeof(float)));
   std::int32_t* d_map = map ? Upload(*map) : nullptr;
-  q::LoraShrink(d_x, in, d_slots, spans, d_t, rows, nullptr);
+  std::int32_t* d_ids = ids ? Upload(*ids) : nullptr;
+  const ka::LoraRows row_map{d_ids, x_div};
+  q::LoraShrink(d_x, in, d_slots, spans, d_t, rows, nullptr, row_map);
   q::LoraExpand(d_y, cols, cols, d_map, col_base, d_slots, spans, d_t, rows,
-                nullptr);
+                nullptr, row_map);
   Check(hipGetLastError());
   Check(hipDeviceSynchronize());
   y = Download(d_y, y.size());
@@ -170,6 +176,8 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
   Check(hipFree(d_t));
   if (d_map)
     Check(hipFree(d_map));
+  if (d_ids)
+    Check(hipFree(d_ids));
   return y;
 }
 
@@ -383,6 +391,110 @@ void MaskedAdds(std::mt19937& rng) {
   Check(hipFree(d_directions));
 }
 
+// Several 32-row expand blocks: one long uniform session (the register
+// path), then sessions that change inside a block (the per-row path),
+// including a session without adapters between them.
+void ManyRows(std::mt19937& rng) {
+  constexpr std::uint32_t in = 128;
+  constexpr std::uint32_t out = 300;
+  const auto first = MakeTarget(16, in, out, 1.0f, rng);
+  const auto second = MakeTarget(40, in, out, 0.25f, rng);
+  const std::vector<DeviceSlot> slots{UploadSlot(first), UploadSlot(second)};
+  const std::vector<std::uint32_t> ends{96, 101, 107, 140, 203};
+  const auto x = HalfValues(std::size_t{ends.back()} * in, rng, 1.0f);
+  const auto y0 = HalfValues(std::size_t{ends.back()} * out, rng, 1.0f);
+  const auto a = MakeWords({{0, 1.0f}});
+  const auto b = MakeWords({{1, -1.5f}, {0, 0.5f}});
+  const std::vector<const Words*> words{&a, &b, nullptr, &a, &b};
+  const auto got = RunPass(slots, ends, words, x, in, y0, out);
+  auto want = y0;
+  std::uint32_t begin = 0;
+  for (std::size_t s = 0; s < ends.size(); ++s) {
+    const auto n = ends[s] - begin;
+    const auto xs =
+        std::span(x).subspan(std::size_t{begin} * in, std::size_t{n} * in);
+    const auto ys =
+        std::span(want).subspan(std::size_t{begin} * out, std::size_t{n} * out);
+    if (words[s] == &a) {
+      gufo::adapt::LoraDeltaRows(first, 1.0f, xs, ys, n);
+    } else if (words[s] == &b) {
+      gufo::adapt::LoraDeltaRows(second, -1.5f, xs, ys, n);
+      gufo::adapt::LoraDeltaRows(first, 0.5f, xs, ys, n);
+    }
+    begin = ends[s];
+  }
+  Expect(Close(got, want, 2e-3f, "many rows"), "many rows across blocks");
+  bool untouched = true;
+  for (std::size_t i = std::size_t{101} * out; i < std::size_t{107} * out; ++i)
+    untouched = untouched && std::bit_cast<std::uint32_t>(got[i]) ==
+                                 std::bit_cast<std::uint32_t>(y0[i]);
+  Expect(untouched, "an unadapted session between blocks keeps its bits");
+}
+
+LoraTarget ExpertTarget(std::uint32_t rank, std::uint32_t in, std::uint32_t out,
+                        std::uint32_t experts, float scale, std::mt19937& rng) {
+  auto t = MakeTarget(rank, in, out, scale, rng);
+  t.experts = experts;
+  t.a = HalfValues(std::size_t{experts} * rank * in, rng, 0.25f);
+  t.b = HalfValues(std::size_t{experts} * out * rank, rng, 0.25f);
+  return t;
+}
+
+// Routed experts: rows are (token, slot) assignments, ids[r] the expert,
+// x row r / x_div (gate/up read the token's row with x_div = used; down
+// reads its own row). An id outside the bank skips the row. Two sessions:
+// one adapter, then two stacked.
+void Experts(std::mt19937& rng) {
+  constexpr std::uint32_t in = 64;
+  constexpr std::uint32_t out = 96;
+  constexpr std::uint32_t experts = 5;
+  const auto first = ExpertTarget(8, in, out, experts, 1.0f, rng);
+  const auto second = ExpertTarget(4, in, out, experts, 2.0f, rng);
+  const std::vector<DeviceSlot> slots{UploadSlot(first), UploadSlot(second)};
+  for (const std::uint32_t used : {1U, 4U}) {
+    constexpr std::uint32_t tokens = 19;
+    const std::uint32_t rows = tokens * used;
+    std::vector<std::int32_t> ids(rows);
+    std::uniform_int_distribution<std::int32_t> pick(0, experts - 1);
+    for (auto& id : ids)
+      id = pick(rng);
+    const std::uint32_t skipped_rows[] = {3, rows - 1};
+    ids[skipped_rows[0]] = -1;
+    ids[skipped_rows[1]] = static_cast<std::int32_t>(experts);
+    const auto x = HalfValues(std::size_t{tokens} * in, rng, 1.0f);
+    const auto y0 = HalfValues(std::size_t{rows} * out, rng, 1.0f);
+    const std::uint32_t split = 7 * used;
+    const auto s0 = MakeWords({{0, 1.0f}});
+    const auto s1 = MakeWords({{1, 0.5f}, {0, -1.0f}});
+    const auto got = RunPass(slots, {split, rows}, {&s0, &s1}, x, in, y0, out,
+                             nullptr, 0, &ids, used);
+    auto want = y0;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      if (ids[r] < 0 || ids[r] >= static_cast<std::int32_t>(experts))
+        continue;
+      const auto e = static_cast<std::uint32_t>(ids[r]);
+      const auto xs = std::span(x).subspan(std::size_t{r / used} * in, in);
+      const auto ys = std::span(want).subspan(std::size_t{r} * out, out);
+      if (r < split) {
+        gufo::adapt::LoraDeltaRows(first, 1.0f, xs, ys, 1, e);
+      } else {
+        gufo::adapt::LoraDeltaRows(second, 0.5f, xs, ys, 1, e);
+        gufo::adapt::LoraDeltaRows(first, -1.0f, xs, ys, 1, e);
+      }
+    }
+    const auto what = "routed experts, used " + std::to_string(used);
+    Expect(Close(got, want, 2e-3f, what), what);
+    bool kept = true;
+    for (const std::uint32_t r : skipped_rows)
+      for (std::uint32_t c = 0; c < out; ++c) {
+        const auto i = std::size_t{r} * out + c;
+        kept = kept && std::bit_cast<std::uint32_t>(got[i]) ==
+                           std::bit_cast<std::uint32_t>(y0[i]);
+      }
+    Expect(kept, what + ": rows outside the bank keep their bits");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -403,6 +515,8 @@ int main() {
     MergedKind("rank 128", 128, 192, 160, 2, 1.0f, rng);
     MixedAndStacked(rng);
     NoAdapter(rng);
+    ManyRows(rng);
+    Experts(rng);
     DraftMap(rng);
     MaskedAdds(rng);
   } catch (const std::exception& e) {

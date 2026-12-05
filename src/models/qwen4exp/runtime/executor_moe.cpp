@@ -124,8 +124,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
 bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                             const float* x, const std::int32_t* ids, float* out,
                             std::uint32_t n_tokens, std::uint32_t n_used,
-                            std::string* error_msg) const {
-  const bool same_shape = a.type == b.type && a.rows == b.rows &&
+                            std::string* error_msg, bool fused) const {
+  // Unfused: the paired routes below fall to Experts per projection.
+  const bool same_shape = fused && a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
@@ -168,10 +169,15 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
       AssignError(error_msg, "expert pair GEMM failed");
       return false;
     }
-  } else if (!Experts(a, x, ids, out, n_tokens, n_used, n_tokens, error_msg) ||
-             !Experts(b, x, ids, s_.up_e, n_tokens, n_used, n_tokens,
-                      error_msg)) {
-    return false;
+  } else {
+    // Gate and up materialise per (token, slot): each takes its LoRA delta
+    // before the activation.
+    const std::uint32_t slots = n_tokens * n_used;
+    if (!Experts(a, x, ids, out, n_tokens, n_used, n_tokens, error_msg) ||
+        !LoraAfterExperts(a, x, out, slots, ids, n_used, n_used, error_msg) ||
+        !Experts(b, x, ids, s_.up_e, n_tokens, n_used, n_tokens, error_msg) ||
+        !LoraAfterExperts(b, x, s_.up_e, slots, ids, n_used, n_used, error_msg))
+      return false;
   }
   Swiglu(out, s_.up_e, static_cast<std::size_t>(n_tokens) * n_used * a.rows,
          stream_);
@@ -193,11 +199,12 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     return w.exl3 != nullptr && w.experts == 1 && w.output_begin == 0 &&
            w.rows == w.exl3->n && w.cols == w.exl3->k;
   };
-  const bool exl3_overlap = prefill_phase && !last_only && n_tokens >= 512 &&
-                            exl3_shared_workspace_.input != nullptr &&
-                            n_tokens <= scratch_rows_ &&
-                            full_exl3(l.shexp_gate) && full_exl3(l.shexp_up) &&
-                            full_exl3(l.shexp_down);
+  const bool exl3_overlap =
+      prefill_phase && !last_only && n_tokens >= 512 &&
+      LoraAllows(route::LoraFusedRoute::kSharedSideStream, l) &&
+      exl3_shared_workspace_.input != nullptr && n_tokens <= scratch_rows_ &&
+      full_exl3(l.shexp_gate) && full_exl3(l.shexp_up) &&
+      full_exl3(l.shexp_down);
   if (exl3_overlap) {
     if (!Check(hipEventRecord(side_start_, stream_), "shared EXL3 fork",
                error_msg) ||
@@ -241,6 +248,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // same SmallGemm rows and top-k block); Dense would take SmallGemm here.
   const bool router_fused =
       !exl3_tiles_ready_ && l.router.exl3 == nullptr &&
+      LoraAllows(route::LoraFusedRoute::kRouterFused, l) &&
       format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
       stream_ != side_stream_ &&  // one counter block, main stream only
       l.router.rows == c.num_experts + 1 &&
@@ -351,12 +359,18 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const auto shared_expert = [&] {
     staging_.shexp_half_ready = false;
     if (l.shexp_gate.exl3 != nullptr && !prefill_phase &&
+        LoraAllows(route::LoraFusedRoute::kSharedExl3Mlp, l) &&
         Exl3SharedMlp(l, x, s_.shexp_gate, s_.shexp_up, s_.shexp_out, n_tokens,
                       exl3_, stream_,
                       TakeExl3Rotated(x, n_tokens, shared_inputs)))
       return true;
+    // An adapted shared down reads the F32 SwiGLU rows, not a staged copy.
     if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
-                    &l.shexp_down, error_msg)) {
+                    LoraAllows(route::LoraFusedRoute::kSharedDownStaged, l)
+                        ? &l.shexp_down
+                        : nullptr,
+                    error_msg,
+                    LoraAllows(route::LoraFusedRoute::kSharedGatedQ8, l))) {
       return false;
     }
     if (staging_.shexp_half_ready) {
@@ -385,6 +399,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     // tiled quantization and accumulation as the complete prompt batch.
     const auto base = s_;
     UseScratch(RowScratch(base, n_tokens - 1));
+    const LoraRowScope lora_rows(*this, n_tokens - 1);
     PrefillPhase phase(true);
     try {
       const std::size_t offset =
@@ -476,6 +491,7 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
   return ExpertMatrixRows(n_tokens) &&
+         LoraAllows(route::LoraFusedRoute::kRoutedFused, l) &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
@@ -571,12 +587,17 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     }
   } else {
     if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
-                      n_tokens, used, error_msg)) {
+                      n_tokens, used, error_msg,
+                      LoraAllows(route::LoraFusedRoute::kRoutedFused, l))) {
       return false;
     }
-    // The down projection sees one (token, slot) row per expert id.
+    // The down projection sees one (token, slot) row per expert id. Its
+    // LoRA delta joins each slot's output before the epilogue weights it
+    // (adapt::ExpertGate::kWeightAfterDown).
     if (!Experts(l.ffn_down_exps, s_.gate_e, s_.ids, s_.down_e, slots, 1,
-                 n_tokens, error_msg)) {
+                 n_tokens, error_msg) ||
+        !LoraAfterExperts(l.ffn_down_exps, s_.gate_e, s_.down_e, slots, s_.ids,
+                          1, used, error_msg)) {
       return false;
     }
   }

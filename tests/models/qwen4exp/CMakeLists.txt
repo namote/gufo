@@ -245,9 +245,16 @@ if (ENGINE_ENABLE_HIP)
   # --model TARGET.gguf --dflash-model DRAFTER).
   add_executable(qwen4exp_dflash_test EXCLUDE_FROM_ALL dflash_test.cpp)
   target_link_libraries(qwen4exp_dflash_test PRIVATE gufo_qwen4exp hip::host)
+  # Per-session LoRA on a real artifact: synthetic adapters per target kind
+  # against the scalar reference with merged weights, mixed batches, the
+  # no-adapter path (--model MODEL [--draft mtp|dflash PATH]).
+  add_executable(qwen4exp_lora_model_test EXCLUDE_FROM_ALL lora_model_test.cpp)
+  target_link_libraries(qwen4exp_lora_model_test PRIVATE
+    gufo_qwen4exp_reference hip::host)
   add_custom_target(qwen4exp_model_tests
     DEPENDS qwen4exp_session_test qwen4exp_snapshot_test
-      qwen4exp_continuation_adapter_test qwen4exp_dflash_test)
+      qwen4exp_continuation_adapter_test qwen4exp_dflash_test
+      qwen4exp_lora_model_test)
 
   add_executable(qwen4exp_dense_gemm_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/dense_gemm_bench.cpp)

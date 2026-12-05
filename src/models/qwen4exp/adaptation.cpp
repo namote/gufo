@@ -79,21 +79,55 @@ constexpr MatrixRule kMtpProj{"blk.{L}.nextn.eh_proj.weight",
 
 }  // namespace
 
-bool LoraHooked(adapt::MatrixRole role) noexcept {
+bool LoraHooked(adapt::MatrixRole role, bool exl3) noexcept {
   switch (role) {
     case MatrixRole::kOutputHead:
+    case MatrixRole::kAttnQ:
+    case MatrixRole::kAttnK:
+    case MatrixRole::kAttnV:
+    case MatrixRole::kAttnQkv:
+    case MatrixRole::kAttnGate:
+    case MatrixRole::kAttnOut:
+    case MatrixRole::kSsmBeta:
+    case MatrixRole::kSsmAlpha:
+    case MatrixRole::kSsmOut:
+    case MatrixRole::kIndexerQ:
+    case MatrixRole::kIndexerK:
+    case MatrixRole::kRouter:
+    case MatrixRole::kSharedGate:
+    case MatrixRole::kSharedUp:
+    case MatrixRole::kSharedDown:
       return true;
-    default:
+    // GGUF experts take the per-projection route (route::kRoutedFused).
+    // EXL3 experts run gate, up, activation and down in fused launches over
+    // rotated rows with no F32 route that materialises them: refused.
+    case MatrixRole::kExpertGate:
+    case MatrixRole::kExpertUp:
+    case MatrixRole::kExpertDown:
+      return !exl3;
+    // eh_proj runs as two halves (embedding rows, and each HC stream's
+    // hidden rows), which one A over [embedding | hidden] does not split
+    // into: not hooked. Dense FFN and embedding rows do not exist here.
+    case MatrixRole::kMtpProj:
+    case MatrixRole::kEmbedding:
+    case MatrixRole::kFfnGate:
+    case MatrixRole::kFfnUp:
+    case MatrixRole::kFfnDown:
+    case MatrixRole::kCount:
       return false;
   }
+  return false;
 }
 
 std::shared_ptr<const adapt::AdaptationSchema> AdaptationSchemaFor(
     const Config& c, bool exl3) {
   auto s = std::make_shared<adapt::AdaptationSchema>("qwen4exp", c.hidden_size,
                                                      c.num_layers);
-  const auto basis =
-      exl3 ? adapt::InputBasis::kHadamard : adapt::InputBasis::kPlain;
+  // Every hooked route hands the hook the plain F32 input rows, also on
+  // EXL3 (its dense projections rotate inside the kernel; the route rules
+  // keep producers from leaving only rotated or staged rows), so no adapter
+  // needs the Hadamard rotation folded into A.
+  const auto basis = adapt::InputBasis::kPlain;
   // The MTP block has no Hugging Face module path of the trunk's form.
   bool trunk = true;
   const auto add = [&](MatrixRule rule, std::uint32_t layer, std::uint32_t in,
@@ -103,12 +137,12 @@ std::shared_ptr<const adapt::AdaptationSchema> AdaptationSchemaFor(
     s->Add(rule,
            layer == adapt::kGlobalLayer ? adapt::kGlobalLayer
                                         : static_cast<std::uint16_t>(layer),
-           in, out, experts, basis, LoraHooked(rule.role));
+           in, out, experts, basis, LoraHooked(rule.role, exl3));
   };
   const std::uint32_t hidden = c.hidden_size;
   // The head reads the plain normed rows on every route (GGUF and EXL3).
   s->Add(kHead, adapt::kGlobalLayer, hidden, c.vocab_size, 0,
-         adapt::InputBasis::kPlain, LoraHooked(kHead.role));
+         adapt::InputBasis::kPlain, LoraHooked(kHead.role, exl3));
   const auto attention = [&](std::uint32_t l) {
     const std::array<std::array<std::uint32_t, 2>, kAttention.size()> dims = {{
         {hidden, 2 * c.AttentionQDim()},

@@ -416,6 +416,24 @@ std::unique_ptr<Session> Model::CreateSession(
                                                 executor_->stream());
     if (!dflash)
       return nullptr;
+    if (loras_) {
+      // The drafter scores with this model's head: a session's head LoRA
+      // applies to its proposals too (on the same stream).
+      dflash->SetHeadDelta(
+          [executor = executor_.get(), target = native.get()](
+              const float* x, float* logits, std::uint32_t rows,
+              hipStream_t stream) {
+            std::string error;
+            if (stream != executor->stream() ||
+                !executor->AddHeadLora(*target, x, logits, rows, &error))
+              throw std::runtime_error(
+                  error.empty() ? "DFlash-2 head delta on another stream"
+                                : error);
+          },
+          [executor = executor_.get(), target = native.get()] {
+            return executor->AdaptsHead(*target);
+          });
+    }
   }
   if (vision_) {
     // Image-capable slots can first serve text. Prepare the stable RoPE
@@ -1806,6 +1824,18 @@ std::size_t Session::ScorePackRows(const Model& model) noexcept {
 void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
   if (requests.empty())
     return;
+  // Sessions with LoRA adapters and sessions without never share a pack
+  // (RunLoraSeparated).
+  const auto adapted = std::ranges::count_if(
+      requests, [](const ScoreRequest& r) { return Adapted(r.session); });
+  if (adapted != 0 && adapted != std::ssize(requests)) {
+    std::vector<ScoreRequest> groups[2];
+    for (const auto& r : requests)
+      groups[Adapted(r.session) ? 1 : 0].push_back(r);
+    for (const auto& group : groups)
+      ScoreBatch(group);
+    return;
+  }
   const auto fail = [](const ScoreRequest& r, const std::string& error) {
     r.scored->clear();
     if (r.error)
@@ -2812,12 +2842,16 @@ bool Session::DecodeStep(std::size_t max_tokens,
 
 template<class Request>
 bool Session::RunIsolatedBatch(std::span<const Request> requests,
-                               std::string* error_msg) {
+                               std::string* error_msg,
+                               std::uint32_t residents) {
   constexpr auto kSessions = rocm::kBatchSessions;
   if (requests.empty() || requests.size() > kSessions) {
     AssignError(error_msg, "batch must contain 1..8 sessions");
     return false;
   }
+  // The requests the server holds: the whole cohort when it was split.
+  const auto cohort =
+      std::max(residents, static_cast<std::uint32_t>(requests.size()));
   std::array<BatchOutcome, kSessions> outcomes{};
   std::array<std::uint64_t, kSessions> epochs{};
   std::array<sampling::SamplerState::DrawState, kSessions> draws{};
@@ -2909,8 +2943,7 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
   try {
     if (!active.empty()) {
       if constexpr (std::is_same_v<Request, DecodeRequest>)
-        (void)DecodeBatchImpl(active, &shared_error,
-                              static_cast<std::uint32_t>(requests.size()));
+        (void)DecodeBatchImpl(active, &shared_error, cohort);
       else
         (void)EvaluateBatchImpl(active, &shared_error);
     }
@@ -2935,9 +2968,9 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
         }
         try {
           if constexpr (std::is_same_v<Request, DecodeRequest>)
-            outcome.completed = session.DecodeStep(
-                r.max_tokens, *r.sampler, r.result, &outcome.error,
-                r.stop_at_eos, 1, static_cast<std::uint32_t>(requests.size()));
+            outcome.completed =
+                session.DecodeStep(r.max_tokens, *r.sampler, r.result,
+                                   &outcome.error, r.stop_at_eos, 1, cohort);
           else
             outcome.completed = session.Evaluate(r.token, &outcome.error);
         } catch (const std::exception& exception) {
@@ -2965,18 +2998,58 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
   return success;
 }
 
+bool Session::Adapted(const Session* session) noexcept {
+  return session != nullptr && session->session_ != nullptr &&
+         session->session_->Lora() != nullptr;
+}
+
+template<class Request>
+bool Session::RunLoraSeparated(std::span<const Request> requests,
+                               std::string* error_msg) {
+  const auto adapted = std::ranges::count_if(
+      requests, [](const Request& r) { return Adapted(r.session); });
+  // The cohort's own checks apply before it is split.
+  if (adapted == 0 || adapted == std::ssize(requests) ||
+      requests.size() > rocm::kBatchSessions)
+    return RunIsolatedBatch(requests, error_msg);
+  const Model* model = nullptr;
+  for (const auto& r : requests) {
+    if (r.session == nullptr)
+      continue;
+    if (model != nullptr && r.session->model_.get() != model) {
+      // Rejected per request by RunIsolatedBatch, as before.
+      return RunIsolatedBatch(requests, error_msg);
+    }
+    model = r.session->model_.get();
+  }
+  std::vector<Request> groups[2];
+  for (const auto& r : requests)
+    groups[Adapted(r.session) ? 1 : 0].push_back(r);
+  bool success = true;
+  for (const auto& group : groups) {
+    std::string group_error;
+    if (!RunIsolatedBatch(std::span<const Request>(group), &group_error,
+                          static_cast<std::uint32_t>(requests.size()))) {
+      if (success)
+        AssignError(error_msg, group_error);
+      success = false;
+    }
+  }
+  return success;
+}
+
 bool Session::DecodeBatch(std::span<const DecodeRequest> requests,
                           std::string* error_msg) {
   if (!requests.empty())  // as in Evaluate
     (void)requests.front().session->model_->ReleaseWidePasses();
-  return RunIsolatedBatch(requests, error_msg);
+  return RunLoraSeparated(requests, error_msg);
 }
 
 bool Session::EvaluateBatch(std::span<const AdvanceRequest> requests,
                             std::string* error_msg) {
   if (!requests.empty())  // as in Evaluate
     (void)requests.front().session->model_->ReleaseWidePasses();
-  return RunIsolatedBatch(requests, error_msg);
+  return RunLoraSeparated(requests, error_msg);
 }
 
 bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,

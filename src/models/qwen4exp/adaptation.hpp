@@ -12,13 +12,15 @@
 
 namespace gufo::models::qwen4exp {
 
-/// Roles the executor adds a LoRA delta after (Executor::AfterMatrix): the
-/// output head (AR head, MTP draft head and its draft-vocabulary prefix).
-/// Every other matrix is listed but refused at load until its hook lands.
-[[nodiscard]] bool LoraHooked(adapt::MatrixRole role) noexcept;
+/// Roles the executor adds a LoRA delta after (Executor::LoraAfter and the
+/// head hooks) for a GGUF (`exl3` false) or EXL3 model: the output head
+/// (AR, MTP draft head, draft-vocabulary prefix), attention q/k/v/o and the
+/// indexer, the linear-attention projections, the router, the shared expert
+/// and, GGUF only, the routed experts. Other matrices are listed but
+/// refused at load.
+[[nodiscard]] bool LoraHooked(adapt::MatrixRole role, bool exl3) noexcept;
 
-/// The schema of a loaded configuration. `exl3` marks the Hadamard-rotated
-/// input basis of EXL3 linears (the head reads plain rows either way).
+/// The schema of a loaded configuration (`exl3`: an EXL3 model).
 [[nodiscard]] std::shared_ptr<const adapt::AdaptationSchema>
 AdaptationSchemaFor(const Config& config, bool exl3);
 
