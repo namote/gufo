@@ -558,8 +558,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            PrefillCheckpoint* checkpoint,
                            bool embeddings_ready) const {
   const Config& c = config();
-  exl3_res_pending_ = {};  // only a failed earlier pass can leave one
-  DropPendingDispatch();   // nor a fused-mixer combine or MoE epilogue
+  if (first_layer == 0) {
+    // A whole pass inherits nothing an earlier (possibly failed) one left.
+    ResetPassState();
+  } else {
+    // The suffix after a PLE split continues the prefix's staging and
+    // hand-offs; only a failed prefix can leave these.
+    handoff_.exl3_res_pending = {};
+    DropPendingDispatch();
+  }
   // Dynamic-abliteration detectors read the residual exactly where the
   // collector does (the observer below): after the layer's last combine and
   // any residual projection, the last row of a prefill pass, every row
@@ -673,12 +680,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // Deferring the combine's residual store pays only when nothing reads
       // the residual before the MoE combine: a mixer whose inject projection
       // is not F32 normalizes the residual again (HcMix).
-      defer_residual_ =
+      handoff_.defer_residual =
           WmmaExperts(l, rows) &&
           (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
+      const bool no_f32 = prefill_phase && handoff_.defer_residual &&
                           rows <= scratch_rows_ &&
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -699,18 +706,19 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // Only the combine below reads this MoE output: EXL3 prefill folds the
       // expert sum into it. A decode MoE epilogue runs in the next layer's
       // fused mixer when the combine below joins it.
-      exl3_moe_defer_ = prefill_phase;
+      handoff_.exl3_moe_defer = prefill_phase;
       bool moe_ok = false;
       {
         // Cleared however Moe exits.
         struct DeferScope {
           const Executor* executor;
-          ~DeferScope() { executor->moe_defer_ok_ = false; }
+          ~DeferScope() { executor->handoff_.moe_defer_ok = false; }
         } defer_scope{this};
-        moe_defer_ok_ = next_mixer != nullptr && FusedMixer(*next_mixer, rows);
+        handoff_.moe_defer_ok =
+            next_mixer != nullptr && FusedMixer(*next_mixer, rows);
         moe_ok = Moe(l, s_.mixed, s_.block_out, rows, error_msg);
       }
-      exl3_moe_defer_ = false;
+      handoff_.exl3_moe_defer = false;
       if (!moe_ok)
         return false;
       // The next layer's attention mixer follows the MoE epilogue (upstream
@@ -737,7 +745,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       } restore{this, s_};
       auto tail = RowScratch(s_, skipped);
       tail.inject =
-          s_.inject + std::size_t{skipped} * c.hc_count * inject_parts_;
+          s_.inject + std::size_t{skipped} * c.hc_count * handoff_.inject_parts;
       UseScratch(tail);
       if (!finish(n - skipped))
         return false;
@@ -1002,8 +1010,8 @@ bool Executor::ReplayOutputHead(std::uint32_t batch_rows,
     return false;
   }
   DropReadyQ8();
-  q8t_src_ = nullptr;
-  half_src_ = nullptr;
+  staging_.q8t_src = nullptr;
+  staging_.half_src = nullptr;
   PrefillPhase head_phase(false);
   return HcMix(model_->hc_head(), s_.res + (batch_rows - rows) * c.HcDim(),
                false, s_.mixed, nullptr, static_cast<std::uint32_t>(rows),

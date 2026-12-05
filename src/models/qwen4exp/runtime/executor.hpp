@@ -1219,14 +1219,14 @@ private:
   /// Residual update by the block output plus the grouped norm for the next
   /// mixer (`gamma`); wide batches write it as F16 and tiled Q8. With that
   /// mixer's F32 `inject_w`, the fused MoE combine also leaves its inject
-  /// partials in s_.inject (inject_fused_).
+  /// partials in s_.inject (handoff_.inject_fused).
   /// defer_res: the caller's next mixer and combine read res (EXL3
   /// prefill attention combine); a four-lane combine with a deferred norm
-  /// may then leave its update to them (exl3_res_pending_).
+  /// may then leave its update to them (handoff_.exl3_res_pending).
   /// `next`: a GGUF decode combine whose next mixer HcMix runs immediately
   /// after, with nothing reading res, xn or block_out in between, is left
   /// to that mixer's single HcMixQ8Fused launch (FusedMixer; see
-  /// pending_combine_).
+  /// handoff_.pending_combine).
   void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                const float* inject_w = nullptr, bool defer_res = false,
                AbliterationSite ablation = {},
@@ -1242,11 +1242,12 @@ private:
   /// MoE epilogue or deferral permission an earlier (cancelled or failed)
   /// pass left: its operands belong to that pass, never to the next one.
   void DropPendingDispatch() const {
-    pending_combine_ = {};
-    moe_vec_pending_ = false;
-    moe_defer_ok_ = false;
+    handoff_.pending_combine = {};
+    handoff_.moe_vec_pending = false;
+    handoff_.moe_defer_ok = false;
   }
-  /// Moe's deferred decode epilogue into s_.block_out (moe_vec_pending_).
+  /// Moe's deferred decode epilogue into s_.block_out
+  /// (handoff_.moe_vec_pending).
   void PendingMoeEpilogue(std::uint32_t n_tokens) const;
   struct PendingCombine;
   /// HcMix of `m` as one HcMixQ8Fused launch that also runs the pending
@@ -1263,7 +1264,6 @@ private:
     DeferredResidual update;
     std::uint32_t rows{0};
   };
-  mutable PendingResidual exl3_res_pending_;
   /// Writes a pending deferred update into its residual (HcApplyDeferred,
   /// the same FMA), for a reader that cannot add it itself.
   void ApplyPendingResidual() const;
@@ -1400,15 +1400,7 @@ private:
   /// and then recorded again must restore it first (Run), as must a pass
   /// that only measures (CalibrateDecodeOverlap).
   [[nodiscard]] auto DispatchState() const {
-    return std::tie(
-        moe_pending_, defer_residual_, res_deferred_, shexp_half_ready_,
-        q8t_src_, q8t_rows_, q8t_cols_, q8t_tiled_, xn_q8_combined_, half_src_,
-        half_rows_, half_cols_, half_bf16_, xn_half_, inject_parts_,
-        inject_fused_, q8_slot_, xn_q8_ready_, mixed_q8_ready_,
-        xn_deferred_.res, xn_deferred_.gamma, xn_deferred_.rows,
-        exl3_moe_defer_, exl3_moe_pending_.layer, exl3_moe_pending_.rows,
-        xn_q8t_norm_.res, xn_q8t_norm_.gamma, xn_q8t_norm_.rows, exl3_rotated_,
-        exl3_res_pending_, pending_combine_, moe_vec_pending_);
+    return std::tie(staging_, handoff_, q8_slot_);
   }
   /// A copy of the DispatchState values, to assign back to it.
   [[nodiscard]] auto SavedDispatch() const {
@@ -1869,8 +1861,6 @@ private:
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
-  /// Set by Moe when its epilogue is left for the combine that follows.
-  mutable bool moe_pending_{false};
   /// A GGUF decode combine left to the next mixer's one-launch HcMixQ8Fused
   /// (see Combine): HcCombineQ8_1's operands when Combine ran.
   struct PendingCombine {
@@ -1884,52 +1874,15 @@ private:
     void* xn_q8{nullptr};
     std::uint32_t n{0};
     /// block_out is the decode MoE epilogue's, still to be computed from
-    /// its slot rows (moe_vec_pending_ when Combine ran).
+    /// its slot rows (moe_vec_pending when Combine ran).
     bool moe{false};
   };
-  mutable PendingCombine pending_combine_{};
-  /// Set by a decode Moe whose MoeEpilogue was left to the Combine that
-  /// follows (moe_defer_ok_): it folds it into the next fused mixer or
-  /// launches it first.
-  mutable bool moe_vec_pending_{false};
-  /// Set by the forward around a decode Moe whose next Combine joins the
-  /// next layer's fused mixer.
-  mutable bool moe_defer_ok_{false};
   /// Set by the forward around HcMix: the first weight the mixer's consumer
   /// reads, warmed by the fused mixer's idle blocks (HcFusedMix::next).
   mutable const DeviceTensor* mix_next_{nullptr};
   /// Moe's router also built exl3_'s routed decode tiles for its IDs; the
   /// following Exl3Experts consumes (and clears) it.
   mutable bool exl3_tiles_ready_{false};
-  /// Set before an attention-side combine whose FFN combine fuses the MoE
-  /// epilogue: that combine may then leave its residual update to the next
-  /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.
-  mutable bool defer_residual_{false};
-  mutable bool res_deferred_{false};
-  /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
-  /// down projection reads.
-  mutable bool shexp_half_ready_{false};
-  // What s_.x_q8t / s_.x_half currently hold (input pointer, rows, cols,
-  // and the half type), so a projection over the same rows skips its
-  // activation pass. Cleared whenever the source buffer is rewritten.
-  mutable const float* q8t_src_{nullptr};
-  mutable std::uint32_t q8t_rows_{0};
-  mutable std::size_t q8t_cols_{0};
-  /// Layout of what q8t_src_ names in s_.x_q8t: true for the W8A8 tiles
-  /// (QuantizeQ8Tiled, SwigluQ8Tiled, the F16 HC epilogue), false for
-  /// qfn_mmq_quantize_q8_1 rows (QuantizeBatch and the batch epilogues).
-  /// A reader reuses the buffer only in its own layout.
-  mutable bool q8t_tiled_{false};
-  /// Set by CombineBatch when it published xn's Q8_1 rows (xn_q8_ready_ or
-  /// q8t_src_ == xn); HcMixBatch(normed) trusts them only then and clears
-  /// it. Anything that rewrites xn in between clears it.
-  mutable bool xn_q8_combined_{false};
-  mutable const float* half_src_{nullptr};
-  mutable std::uint32_t half_rows_{0};
-  mutable std::size_t half_cols_{0};
-  mutable bool half_bf16_{false};
-  /// Set by a combine that wrote s_.xn_half / s_.xn_q8t instead of s_.xn.
-  mutable bool xn_half_{false};
   /// An EXL3 prefill combine that wrote the F16 norm and s_.xn_scale but no
   /// F32 s_.xn: its residual, gamma and rows, for the next mixer to
   /// recompute the norm from (or materialize it into s_.xn).
@@ -1938,32 +1891,18 @@ private:
     const float* gamma{nullptr};
     std::uint32_t rows{0};
   };
-  mutable DeferredNorm xn_deferred_{};
-  /// The norm (residual, gamma, rows) whose tiled Q8 rows an EXL3 prefill
-  /// combine left in s_.xn_q8t for the next mixer's W8A8 down projection.
-  mutable DeferredNorm xn_q8t_norm_{};
   /// Every trunk mixer has a Q8_0 down copy (DeviceMixer::down_q8): EXL3
   /// prefill combines then emit tiled Q8 norms instead of F16.
   bool hc_down_q8_{false};
-  /// Set before an EXL3 prefill MoE whose output only the next combine
-  /// reads: the MoE then leaves its expert sum to that combine
-  /// (exl3_moe_pending_), which forms it per token in LDS.
-  mutable bool exl3_moe_defer_{false};
   struct PendingExl3Moe {
     const DeviceLayer* layer{nullptr};
     std::uint32_t rows{0};
   };
-  mutable PendingExl3Moe exl3_moe_pending_{};
   /// Set by Attention for KvarnAttention: the queries are already in the
   /// KVarN frame (AttentionQueryRows), and the output gate is read from the
   /// packed s_.qg rows (attn_gate_stride_) instead of s_.attn_gate.
   mutable bool attn_q_rotated_{false};
   mutable std::uint32_t attn_gate_stride_{0};
-  /// Partial sums per inject logit the last HcMix left in s_.inject.
-  mutable std::uint32_t inject_parts_{1};
-  /// Inject weights whose partials the last combine already wrote to
-  /// s_.inject, so the following HcMix skips its inject pass.
-  mutable const float* inject_fused_{nullptr};
   mutable unsigned q8_slot_{0};
   /// Producer-written Q8_1 rows (see ReadyQ8): source, rows and width.
   struct ReadyRows {
@@ -1972,8 +1911,6 @@ private:
     std::uint32_t n{0};
     std::uint32_t k{0};
   };
-  mutable ReadyRows xn_q8_ready_;
-  mutable ReadyRows mixed_q8_ready_;
   /// Replays `keep` of the deferred n-token speculative batch into every
   /// recurrent state (nothing for n <= 1). With `conv_restored` and a proper
   /// prefix of a narrow batch, the same launch may also copy every layer's
@@ -1993,9 +1930,92 @@ private:
     std::uint32_t count{0};
     const quant::exl3::DeviceLinear* consumers[gufo::hip::kExl3FastMaxGroup]{};
   };
-  mutable Exl3RotatedRows exl3_rotated_;
-  /// See Exl3PrefillRotated.
-  mutable Exl3PrefillRotated exl3_prefill_rotated_;
+  /// What the activation staging buffers hold, so a later reader of the
+  /// same rows skips its conversion pass. Each entry names its source by
+  /// address: anything that rewrites the source clears it, and a pass never
+  /// inherits one (ResetPassState). A cleared entry only costs a recompute
+  /// of identical rows.
+  struct StagingCache {
+    // What s_.x_q8t / s_.x_half currently hold (input pointer, rows, cols,
+    // and the half type).
+    const float* q8t_src{nullptr};
+    std::uint32_t q8t_rows{0};
+    std::size_t q8t_cols{0};
+    /// Layout of what q8t_src names in s_.x_q8t: true for the W8A8 tiles
+    /// (QuantizeQ8Tiled, SwigluQ8Tiled, the F16 HC epilogue), false for
+    /// qfn_mmq_quantize_q8_1 rows (QuantizeBatch and the batch epilogues).
+    /// A reader reuses the buffer only in its own layout.
+    bool q8t_tiled{false};
+    const float* half_src{nullptr};
+    std::uint32_t half_rows{0};
+    std::size_t half_cols{0};
+    bool half_bf16{false};
+    /// Producer-written Q8_1 rows of xn and mixed (ReadyQ8).
+    ReadyRows xn_q8_ready;
+    ReadyRows mixed_q8_ready;
+    /// Producer-rotated EXL3 decode rows (NoteExl3Rotated).
+    Exl3RotatedRows exl3_rotated;
+    /// See Exl3PrefillRotated.
+    Exl3PrefillRotated exl3_prefill_rotated;
+    /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
+    /// down projection reads.
+    bool shexp_half_ready{false};
+    void Reset() { *this = {}; }
+  };
+  mutable StagingCache staging_;
+  /// Work and permissions one step of a pass leaves to the next one: a
+  /// deferred combine, MoE epilogue, residual update or norm, and inject
+  /// partials. Each is consumed inside the pass that set it; a pass never
+  /// inherits one (ResetPassState).
+  struct PassHandoff {
+    /// A GGUF decode combine left to the next fused mixer (Combine).
+    PendingCombine pending_combine;
+    /// Set by Moe when its epilogue is left for the combine that follows.
+    bool moe_pending{false};
+    /// Set by a decode Moe whose MoeEpilogue was left to the Combine that
+    /// follows (moe_defer_ok): it folds it into the next fused mixer or
+    /// launches it first.
+    bool moe_vec_pending{false};
+    /// Set by the forward around a decode Moe whose next Combine joins the
+    /// next layer's fused mixer.
+    bool moe_defer_ok{false};
+    /// Set before an EXL3 prefill MoE whose output only the next combine
+    /// reads: the MoE then leaves its expert sum to that combine
+    /// (exl3_moe_pending), which forms it per token in LDS.
+    bool exl3_moe_defer{false};
+    PendingExl3Moe exl3_moe_pending{};
+    /// An EXL3 prefill combine's residual update left out of `res`.
+    PendingResidual exl3_res_pending{};
+    /// Set before an attention-side combine whose FFN combine fuses the MoE
+    /// epilogue: that combine may then leave its residual update to the next
+    /// one (res_deferred), which reads s_.block_out and s_.hc_defer_w.
+    bool defer_residual{false};
+    bool res_deferred{false};
+    /// Set by a combine that wrote s_.xn_half / s_.xn_q8t instead of s_.xn.
+    bool xn_half{false};
+    /// The F16 norm an EXL3 prefill combine left without F32 s_.xn.
+    DeferredNorm xn_deferred{};
+    /// The norm (residual, gamma, rows) whose tiled Q8 rows an EXL3 prefill
+    /// combine left in s_.xn_q8t for the next mixer's W8A8 down projection.
+    DeferredNorm xn_q8t_norm{};
+    /// Set by CombineBatch when it published xn's Q8_1 rows (xn_q8_ready or
+    /// q8t_src == xn); HcMixBatch(normed) trusts them only then and clears
+    /// it. Anything that rewrites xn in between clears it.
+    bool xn_q8_combined{false};
+    /// Partial sums per inject logit the last HcMix left in s_.inject.
+    std::uint32_t inject_parts{1};
+    /// Inject weights whose partials the last combine already wrote to
+    /// s_.inject, so the following HcMix skips its inject pass.
+    const float* inject_fused{nullptr};
+    void Reset() { *this = {}; }
+  };
+  mutable PassHandoff handoff_;
+  /// Forgets every staging entry and hand-off at the entry of a whole pass:
+  /// nothing a previous (possibly failed or cancelled) pass left applies.
+  void ResetPassState() const {
+    staging_.Reset();
+    handoff_.Reset();
+  }
   /// Whether the GDN epilogue rotates ssm_out's prefill input itself.
   /// Always on; ExecutorTestAccess turns it off to compare the separate
   /// rotation bit for bit.

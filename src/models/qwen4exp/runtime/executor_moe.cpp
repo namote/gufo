@@ -204,7 +204,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
         !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
                "shared EXL3 wait", error_msg))
       return false;
-    shexp_half_ready_ = false;
+    staging_.shexp_half_ready = false;
     const auto shared = [&] {
       if (!Exl3DensePrefill({&l.shexp_gate, &l.shexp_up},
                             {s_.shexp_up, s_.shexp_gate}, x, n_tokens,
@@ -347,7 +347,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   } shared_scope{this, main, overlap};
   const DeviceTensor* const shared_inputs[] = {&l.shexp_gate, &l.shexp_up};
   const auto shared_expert = [&] {
-    shexp_half_ready_ = false;
+    staging_.shexp_half_ready = false;
     if (l.shexp_gate.exl3 != nullptr && !prefill_phase &&
         Exl3SharedMlp(l, x, s_.shexp_gate, s_.shexp_up, s_.shexp_out, n_tokens,
                       exl3_, stream_,
@@ -357,8 +357,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                     &l.shexp_down, error_msg)) {
       return false;
     }
-    if (shexp_half_ready_) {
-      shexp_half_ready_ = false;
+    if (staging_.shexp_half_ready) {
+      staging_.shexp_half_ready = false;
       if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
                         n_tokens, l.shexp_down.rows, l.shexp_down.cols,
                         stream_)) {
@@ -441,8 +441,8 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         // invalidates the converted-input caches: clear them here too, so
         // every layer converts its input as it would.
         DropReadyQ8();
-        q8t_src_ = nullptr;
-        half_src_ = nullptr;
+        staging_.q8t_src = nullptr;
+        staging_.half_src = nullptr;
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg)) {
           decode_overlap_ = false;
           DispatchState() = dispatch;
@@ -503,15 +503,15 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   stream_);
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
-    if (!(half_src_ == x && half_rows_ == n_tokens &&
-          half_cols_ == c.hidden_size && !half_bf16_)) {
+    if (!(staging_.half_src == x && staging_.half_rows == n_tokens &&
+          staging_.half_cols == c.hidden_size && !staging_.half_bf16)) {
       NarrowActivations(x, s_.x_half, false,
                         static_cast<std::size_t>(n_tokens) * c.hidden_size,
                         stream_);
-      half_src_ = x;
-      half_rows_ = n_tokens;
-      half_cols_ = c.hidden_size;
-      half_bf16_ = false;
+      staging_.half_src = x;
+      staging_.half_rows = n_tokens;
+      staging_.half_cols = c.hidden_size;
+      staging_.half_bf16 = false;
     }
     const auto* x_half = static_cast<const __half*>(s_.x_half);
     // Prefill pairs the gate/up projections and applies SwiGLU without
@@ -584,8 +584,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   if (wmma_experts) {
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here.
-    moe_pending_ = out == s_.block_out;
-    if (!moe_pending_) {
+    handoff_.moe_pending = out == s_.block_out;
+    if (!handoff_.moe_pending) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
                          c.num_experts + 1, out, n_tokens, used, c.hidden_size,
@@ -595,11 +595,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
-  } else if (moe_defer_ok_ && out == s_.block_out &&
+  } else if (handoff_.moe_defer_ok && out == s_.block_out &&
              used <= kFusedMoeEpilogueSlots) {
     // The combine that follows computes it inside the next layer's fused
     // mixer (Combine), or launches it there.
-    moe_vec_pending_ = true;
+    handoff_.moe_vec_pending = true;
   } else {
     MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
                 c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
@@ -651,10 +651,10 @@ bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
     if (!JoinSide(error))
       return false;
     if (prefill_phase) {
-      const bool defer = exl3_moe_defer_ && out == s_.block_out;
-      exl3_moe_defer_ = false;
+      const bool defer = handoff_.exl3_moe_defer && out == s_.block_out;
+      handoff_.exl3_moe_defer = false;
       if (defer) {
-        exl3_moe_pending_ = {&l, rows};
+        handoff_.exl3_moe_pending = {&l, rows};
         return true;
       }
       if (out == s_.block_out)

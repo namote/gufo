@@ -5,7 +5,7 @@
 namespace gufo::models::qwen4exp::rocm {
 
 void Executor::ApplyPendingResidual() const {
-  const PendingResidual p = std::exchange(exl3_res_pending_, {});
+  const PendingResidual p = std::exchange(handoff_.exl3_res_pending, {});
   if (p.res != nullptr)
     HcApplyDeferred(p.res, p.update.block_out, p.update.w, p.rows,
                     config().hidden_size, stream_);
@@ -36,7 +36,7 @@ void Executor::PendingMoeEpilogue(std::uint32_t n_tokens) const {
 }
 
 void Executor::FlushPendingCombine() const {
-  const PendingCombine p = std::exchange(pending_combine_, {});
+  const PendingCombine p = std::exchange(handoff_.pending_combine, {});
   if (p.mixer == nullptr)
     return;
   const Config& c = config();
@@ -52,36 +52,39 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const DeviceMixer* next) const {
   const Config& c = config();
   FlushPendingCombine();  // only a combine without its mixer leaves one
-  inject_fused_ = nullptr;
+  handoff_.inject_fused = nullptr;
   // A GGUF decode combine whose next mixer runs immediately after joins that
   // mixer's single launch, with the MoE epilogue Moe left to it (both read
   // and write exactly what the separate kernels below would).
-  const bool moe_vec = std::exchange(moe_vec_pending_, false);
+  const bool moe_vec = std::exchange(handoff_.moe_vec_pending, false);
   const bool fuse_next =
       next != nullptr && gamma != nullptr && !ablation.on() &&
-      FusedMixer(*next, n_tokens) && exl3_moe_pending_.layer == nullptr &&
-      exl3_res_pending_.res == nullptr && !moe_pending_ && !res_deferred_ &&
+      FusedMixer(*next, n_tokens) &&
+      handoff_.exl3_moe_pending.layer == nullptr &&
+      handoff_.exl3_res_pending.res == nullptr && !handoff_.moe_pending &&
+      !handoff_.res_deferred &&
       (!moe_vec || c.num_experts_used <= kFusedMoeEpilogueSlots);
   if (moe_vec && !fuse_next)
     PendingMoeEpilogue(n_tokens);
-  xn_deferred_ = {};  // s_.xn is rewritten (or left stale) below
-  xn_q8t_norm_ = {};
+  handoff_.xn_deferred = {};  // s_.xn is rewritten (or left stale) below
+  handoff_.xn_q8t_norm = {};
   // An EXL3 prefill MoE output left to this combine: the four-lane kernel
   // below forms it; any other route gets it in s_.block_out first.
   Exl3PrefillMoeRows exl3_moe{};
   bool exl3_moe_fused = false;
-  if (exl3_moe_pending_.layer != nullptr) {
-    const PendingExl3Moe pending = exl3_moe_pending_;
-    exl3_moe_pending_ = {};
+  if (handoff_.exl3_moe_pending.layer != nullptr) {
+    const PendingExl3Moe pending = handoff_.exl3_moe_pending;
+    handoff_.exl3_moe_pending = {};
     const auto& d = pending.layer->ffn_down_exps;
     const auto scratch = Exl3PrefillView();
-    exl3_moe_fused =
-        !ablation.on() && prefill_phase && pending.rows == n_tokens &&
-        c.hc_count == 4 && c.hidden_size % 128 == 0 && c.hidden_size <= 2560 &&
-        d.rows == c.hidden_size && !moe_pending_ && !res_deferred_ &&
-        !(wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr);
-    if (!exl3_moe_fused || exl3_res_pending_.res != res ||
-        exl3_res_pending_.rows != n_tokens)
+    exl3_moe_fused = !ablation.on() && prefill_phase &&
+                     pending.rows == n_tokens && c.hc_count == 4 &&
+                     c.hidden_size % 128 == 0 && c.hidden_size <= 2560 &&
+                     d.rows == c.hidden_size && !handoff_.moe_pending &&
+                     !handoff_.res_deferred &&
+                     !(wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr);
+    if (!exl3_moe_fused || handoff_.exl3_res_pending.res != res ||
+        handoff_.exl3_res_pending.rows != n_tokens)
       ApplyPendingResidual();  // the combine below rewrites block_out
     if (exl3_moe_fused) {
       exl3_moe = {d.device_exl3,
@@ -104,35 +107,37 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // The fused EXL3 MoE combine adds a deferred attention update itself;
   // any other route gets it in res first.
   const DeferredResidual prior =
-      exl3_moe_fused ? std::exchange(exl3_res_pending_, {}).update
+      exl3_moe_fused ? std::exchange(handoff_.exl3_res_pending, {}).update
                      : DeferredResidual{};
   ApplyPendingResidual();
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
   // separate activation pass for the projection.
-  xn_half_ = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
-  xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
+  handoff_.xn_half = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
+  staging_.xn_q8_ready = {};  // s_.xn is rewritten (or left stale) below
   // The next mixer's inject pass reads only the F16 norm written here.
-  const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
-  const bool defer = defer_residual_;
-  defer_residual_ = false;
-  bool deferred = res_deferred_;
-  res_deferred_ = false;
-  if (moe_pending_) {
+  const float* fused_inject =
+      handoff_.xn_half && n_tokens >= 96 ? inject_w : nullptr;
+  const bool defer = handoff_.defer_residual;
+  handoff_.defer_residual = false;
+  bool deferred = handoff_.res_deferred;
+  handoff_.res_deferred = false;
+  if (handoff_.moe_pending) {
     // The MoE epilogue was deferred to this combine (see Moe), and with it
     // the previous combine's residual update when that was deferred too.
-    moe_pending_ = false;
+    handoff_.moe_pending = false;
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
     if (!ablation.on() && wide_mixer_ && MatrixRows(n_tokens) &&
         HcCombineMoeF16(
             res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
-            c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
-            gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-            c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
+            c.num_experts + 1, c.num_experts_used, s_.inject,
+            handoff_.inject_parts, gamma, s_.xn_half, s_.xn_q8t, n_tokens,
+            c.hidden_size, c.hc_count, c.rms_eps, stream_,
+            deferred ? s_.block_out : nullptr,
             deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)) {
-      inject_fused_ = fused_w;
+      handoff_.inject_fused = fused_w;
       return;
     }
     if (deferred) {
@@ -152,25 +157,26 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                     stream_);
   }
   ProjectAbliteration(s_.block_out, n_tokens, ablation);
-  if (xn_half_) {
+  if (handoff_.xn_half) {
     // The FFN combine that follows rereads this block output (42 MB at
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    res_deferred_ =
-        HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
+    handoff_.res_deferred =
+        HcCombineF16(res, s_.block_out, s_.inject, handoff_.inject_parts, gamma,
                      s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
                      c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
                      s_.inject, defer_now ? fused_inject : nullptr);
-    if (res_deferred_)
-      inject_fused_ = fused_inject;
+    if (handoff_.res_deferred)
+      handoff_.inject_fused = fused_inject;
     return;
   }
   if (fuse_next) {
-    pending_combine_ = {next,      res,           gamma, s_.block_out,
-                        s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
-                        n_tokens,  moe_vec};
-    xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
+    handoff_.pending_combine = {next,         res,        gamma,
+                                s_.block_out, s_.inject,  handoff_.inject_parts,
+                                s_.xn,        s_.xn_q8_1, n_tokens,
+                                moe_vec};
+    staging_.xn_q8_ready = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
   // A decode batch's next mixer quantizes xn for its down projection: the
@@ -179,10 +185,10 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // the same combine below.)
   if (!(prefill_phase && model_->output().exl3 != nullptr) &&
       !MatrixRows(n_tokens) && UnpaddedQ8(c.HcDim()) &&
-      HcCombineQ8_1(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn,
-                    s_.xn_q8_1, n_tokens, c.hidden_size, c.hc_count, c.rms_eps,
-                    stream_)) {
-    xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
+      HcCombineQ8_1(res, s_.block_out, s_.inject, handoff_.inject_parts, gamma,
+                    s_.xn, s_.xn_q8_1, n_tokens, c.hidden_size, c.hc_count,
+                    c.rms_eps, stream_)) {
+    staging_.xn_q8_ready = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
   // EXL3: prefill takes the four-lane combine at every chunk width (28 %
@@ -209,29 +215,30 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                          c.hc_count == 4 && c.hidden_size % 128 == 0 &&
                          c.hidden_size <= 2560;
   if (HcCombine(
-          res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn, n_tokens,
-          c.hidden_size, c.hc_count, c.rms_eps, stream_, exl3 && !prefill_phase,
-          exl3 && prefill_phase,
+          res, s_.block_out, s_.inject, handoff_.inject_parts, gamma, s_.xn,
+          n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
+          exl3 && !prefill_phase, exl3 && prefill_phase,
           half_norm && !q8_norm ? static_cast<__half*>(s_.x_half) : nullptr,
           xn_scale, exl3_moe_fused ? &exl3_moe : nullptr,
           q8_norm ? s_.xn_q8t : nullptr, defer_now ? s_.hc_defer_w : nullptr,
           prior)) {
     if (defer_now)
-      exl3_res_pending_ = {res, {s_.block_out, s_.hc_defer_w}, n_tokens};
+      handoff_.exl3_res_pending = {
+          res, {s_.block_out, s_.hc_defer_w}, n_tokens};
     if (q8_norm) {
-      xn_q8t_norm_ = {res, gamma, n_tokens};
-      if (half_src_ == s_.xn)
-        half_src_ = nullptr;
+      handoff_.xn_q8t_norm = {res, gamma, n_tokens};
+      if (staging_.half_src == s_.xn)
+        staging_.half_src = nullptr;
     } else {
-      half_src_ = s_.xn;
-      half_rows_ = n_tokens;
-      half_cols_ = c.HcDim();
-      half_bf16_ = false;
+      staging_.half_src = s_.xn;
+      staging_.half_rows = n_tokens;
+      staging_.half_cols = c.HcDim();
+      staging_.half_bf16 = false;
     }
     if (xn_scale != nullptr)
-      xn_deferred_ = {res, gamma, n_tokens};
-  } else if (half_src_ == s_.xn) {
-    half_src_ = nullptr;  // the F32 norm was rewritten without its copy
+      handoff_.xn_deferred = {res, gamma, n_tokens};
+  } else if (staging_.half_src == s_.xn) {
+    staging_.half_src = nullptr;  // the F32 norm was rewritten without its copy
   }
 }
 
@@ -289,11 +296,11 @@ bool Executor::FusedHcMix(const DeviceMixer& m, const PendingCombine& p,
   if (!launched)
     return false;
   *handled = true;
-  inject_fused_ = nullptr;
-  q8t_src_ = nullptr;
-  half_src_ = nullptr;
-  mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
-  inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+  handoff_.inject_fused = nullptr;
+  staging_.q8t_src = nullptr;
+  staging_.half_src = nullptr;
+  staging_.mixed_q8_ready = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+  handoff_.inject_parts = fused_inject ? HcInjectParts(c.hidden_size) : 1;
   // A quantized inject projection (the draft block's) reads the F32 norm.
   return inject == nullptr || m.inject.empty() || fused_inject ||
          Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
@@ -304,19 +311,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      std::string* error_msg, bool half_only, bool no_f32,
                      std::span<const DeviceTensor* const> rotate_for) const {
   const Config& c = config();
-  mixed_q8_ready_ = {};  // `mixed` is rewritten below
-  exl3_rotated_ = {};
-  if (pending_combine_.mixer != nullptr) {
-    const PendingCombine p = pending_combine_;
+  staging_.mixed_q8_ready = {};  // `mixed` is rewritten below
+  staging_.exl3_rotated = {};
+  if (handoff_.pending_combine.mixer != nullptr) {
+    const PendingCombine p = handoff_.pending_combine;
     if (normed && p.mixer == &m && p.res == res && p.n == n_tokens &&
         !half_only && !no_f32) {
-      pending_combine_ = {};
+      handoff_.pending_combine = {};
       bool handled = false;
       const bool ok =
           FusedHcMix(m, p, mixed, inject, n_tokens, error_msg, &handled);
       if (handled)
         return ok;
-      pending_combine_ = p;  // rejected: the separate kernels below
+      handoff_.pending_combine = p;  // rejected: the separate kernels below
     }
     // Another mixer follows after all, or the fused launch was rejected: run
     // the combine (and MoE epilogue) Combine left, then this mixer's kernels.
@@ -330,24 +337,25 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // rows the combine left out, in its own expression.
   // The combine's tiled Q8 norm of this mixer's input, for its W8A8 down.
   const bool q8_down = normed && prefill_phase && !m.down_q8.empty() &&
-                       xn_q8t_norm_.res == res &&
-                       xn_q8t_norm_.gamma == m.norm.f32() &&
-                       xn_q8t_norm_.rows == n_tokens;
-  xn_q8t_norm_ = {};
+                       handoff_.xn_q8t_norm.res == res &&
+                       handoff_.xn_q8t_norm.gamma == m.norm.f32() &&
+                       handoff_.xn_q8t_norm.rows == n_tokens;
+  handoff_.xn_q8t_norm = {};
   // A deferred update of exactly this residual is added by the norm readers
   // below; any other pending one is written out first.
-  if (exl3_res_pending_.res != nullptr &&
-      (!normed || exl3_res_pending_.res != res ||
-       exl3_res_pending_.rows != n_tokens))
+  if (handoff_.exl3_res_pending.res != nullptr &&
+      (!normed || handoff_.exl3_res_pending.res != res ||
+       handoff_.exl3_res_pending.rows != n_tokens))
     ApplyPendingResidual();
-  const DeferredResidual prior = exl3_res_pending_.update;
+  const DeferredResidual prior = handoff_.exl3_res_pending.update;
   bool norm_from_res = false;
-  if (normed && xn_deferred_.res != nullptr) {
-    const DeferredNorm d = xn_deferred_;
+  if (normed && handoff_.xn_deferred.res != nullptr) {
+    const DeferredNorm d = handoff_.xn_deferred;
     const bool other_inject = inject != nullptr && !m.inject.empty() &&
                               m.inject.type != GgmlType::kF32;
-    const bool half_down =
-        half_src_ == s_.xn && half_rows_ == n_tokens && half_cols_ == c.HcDim();
+    const bool half_down = staging_.half_src == s_.xn &&
+                           staging_.half_rows == n_tokens &&
+                           staging_.half_cols == c.HcDim();
     norm_from_res = res == d.res && m.norm.f32() == d.gamma &&
                     n_tokens == d.rows && MatrixRows(n_tokens) &&
                     c.hc_count == 4 && c.hidden_size % 4 == 0 &&
@@ -356,25 +364,25 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       HcNormFromRes(d.res, d.gamma, s_.xn_scale, s_.xn, d.rows, c.hidden_size,
                     stream_, d.res == res ? prior : DeferredResidual{});
   }
-  const DeferredNorm deferred_norm = xn_deferred_;
-  xn_deferred_ = {};
+  const DeferredNorm deferred_norm = handoff_.xn_deferred;
+  handoff_.xn_deferred = {};
   if (!normed) {
-    xn_half_ = false;
-    xn_q8_ready_ = {};
-    if (half_src_ == s_.xn)
-      half_src_ = nullptr;
+    handoff_.xn_half = false;
+    staging_.xn_q8_ready = {};
+    if (staging_.half_src == s_.xn)
+      staging_.half_src = nullptr;
     // s_.xn is rewritten below: a tiled Q8 copy of its earlier rows is stale.
     // The writer is a batched mixer (HcMixBatch) or a wide down projection
     // before a layer without `next_norm` (the PLE layer).
-    if (q8t_src_ == s_.xn)
-      q8t_src_ = nullptr;
+    if (staging_.q8t_src == s_.xn)
+      staging_.q8t_src = nullptr;
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
   const bool extras =
       n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
-      xn_half_ && n_tokens >= 96 && extras &&
+      handoff_.xn_half && n_tokens >= 96 && extras &&
       routes_.hc_projection != route::HcProjection::kNone &&
       m.down.type == GgmlType::kQ8_0 &&
       route::HcDownF16Tiles(m.down.rows, m.down.cols) &&
@@ -383,7 +391,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // EXL3 decode/verify reads the Q8_0 copy the prefill W8A8 route uses:
   // 3.4 instead of 6.6 MB per mixer and token step.
   const bool q8_decode_down = !q8_down && model_->output().exl3 != nullptr &&
-                              !xn_half_ && !MatrixRows(n_tokens) &&
+                              !handoff_.xn_half && !MatrixRows(n_tokens) &&
                               !m.down_q8.empty();
   // EXL3 decode/verify: each down block finishes its own Q8_1 group of lo
   // (SiLU, scale, quantize) for the Q8_0 up projection: one launch fewer,
@@ -396,16 +404,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.up.cols == c.hc_low_rank;
   const bool fused_down =
       !q8_down && !q8_decode_down && model_->output().exl3 != nullptr &&
-      !xn_half_ && !MatrixRows(n_tokens) && m.down.type == GgmlType::kF16 &&
-      m.up.type == GgmlType::kF16 &&
+      !handoff_.xn_half && !MatrixRows(n_tokens) &&
+      m.down.type == GgmlType::kF16 && m.up.type == GgmlType::kF16 &&
       route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
   // EXL3 prefill stores the HC gate as F16 (the Q8_0 up GEMM's F16-store
   // variant), halving its write and the vectorized epilogue's read.
   const bool half_gate =
       !fused_projection && model_->output().exl3 != nullptr && prefill_phase &&
-      !xn_half_ && extras && c.hc_count == 4 && c.hidden_size % 4 == 0 &&
-      m.up.type == GgmlType::kQ8_0 && m.up.rows % 8 == 0 &&
-      DenseF16Route(m.up, n_tokens) && m.up.cols <= half_input_cols_;
+      !handoff_.xn_half && extras && c.hc_count == 4 &&
+      c.hidden_size % 4 == 0 && m.up.type == GgmlType::kQ8_0 &&
+      m.up.rows % 8 == 0 && DenseF16Route(m.up, n_tokens) &&
+      m.up.cols <= half_input_cols_;
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
@@ -415,7 +424,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       return false;
     }
   } else {
-    if (xn_half_ || q8_down) {
+    if (handoff_.xn_half || q8_down) {
       const DeviceTensor& down = q8_down ? m.down_q8 : m.down;
       if (!W8A8Gemm(down.data, s_.xn_q8t, s_.lo, n_tokens, down.rows, down.cols,
                     stream_)) {
@@ -480,23 +489,23 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       inject != nullptr && !m.inject.empty() && m.inject.type == GgmlType::kF32;
   // The previous combine already wrote these partials from the same norm.
   const bool inject_done = fused_inject && inject == s_.inject &&
-                           inject_fused_ != nullptr &&
-                           inject_fused_ == m.inject.f32();
-  inject_fused_ = nullptr;
+                           handoff_.inject_fused != nullptr &&
+                           handoff_.inject_fused == m.inject.f32();
+  handoff_.inject_fused = nullptr;
   // A separate inject projection can overwrite the cached half input. Keep
   // the full mixed row available for the following projection in that case.
   half_only =
       half_only && (inject == nullptr || m.inject.empty() || fused_inject);
   const float* xn = s_.xn;
   const bool vectorized =
-      xn_half_ ||
+      handoff_.xn_half ||
       (MatrixRows(n_tokens) && c.hc_count == 4 && c.hidden_size % 4 == 0);
   // `mixed` is being rewritten: whatever the input caches held of it is
   // stale. The wide F16 route also emits the F16 and tiled Q8 copies the
   // projections that follow read.
-  q8t_src_ = nullptr;
-  half_src_ = nullptr;
-  if (xn_half_) {
+  staging_.q8t_src = nullptr;
+  staging_.half_src = nullptr;
+  if (handoff_.xn_half) {
     if (fused_projection) {
       // Flash-Next's eight-row-tile groups or Qwen4's 32 (route::
       // HcProjection): the same arguments, the same outputs.
@@ -520,15 +529,15 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                            c.hidden_size, stream_);
     }
     if (extras) {
-      half_src_ = mixed;
-      half_rows_ = n_tokens;
-      half_cols_ = c.hidden_size;
-      half_bf16_ = false;
+      staging_.half_src = mixed;
+      staging_.half_rows = n_tokens;
+      staging_.half_cols = c.hidden_size;
+      staging_.half_bf16 = false;
       if (!half_only || !fused_projection) {
-        q8t_src_ = mixed;
-        q8t_rows_ = n_tokens;
-        q8t_cols_ = c.hidden_size;
-        q8t_tiled_ = true;
+        staging_.q8t_src = mixed;
+        staging_.q8t_rows = n_tokens;
+        staging_.q8t_cols = c.hidden_size;
+        staging_.q8t_tiled = true;
       }
     }
   } else if (vectorized) {
@@ -552,10 +561,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           inject, n_tokens, c.hidden_size, c.hc_count, stream_, mixed_half,
           gate_half);
     if (half_written) {
-      half_src_ = mixed;
-      half_rows_ = n_tokens;
-      half_cols_ = c.hidden_size;
-      half_bf16_ = false;
+      staging_.half_src = mixed;
+      staging_.half_rows = n_tokens;
+      staging_.half_cols = c.hidden_size;
+      staging_.half_bf16 = false;
     }
   } else {
     // A decode batch's projections of `mixed` share its Q8_1 rows, which
@@ -570,27 +579,28 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                       stream_, q8 ? s_.mixed_q8_1 : nullptr, slabs))
       NoteExl3Rotated(slabs, mixed, n_tokens, rotate_for);
     if (q8) {
-      mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+      staging_.mixed_q8_ready = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
     }
   }
-  inject_parts_ = fused_inject ? (vectorized ? HcInjectPartsVec4(c.hidden_size)
-                                             : HcInjectParts(c.hidden_size))
-                               : 1;
+  handoff_.inject_parts = fused_inject
+                              ? (vectorized ? HcInjectPartsVec4(c.hidden_size)
+                                            : HcInjectParts(c.hidden_size))
+                              : 1;
   if (inject != nullptr && !m.inject.empty() && !fused_inject) {
     // A quantized inject projection (the draft block's) reads an F32 norm;
     // on the wide route the combine only produced F16, so norm again.
-    if (xn_half_) {
-      xn_q8_ready_ = {};
-      if (half_src_ == s_.xn)
-        half_src_ = nullptr;
+    if (handoff_.xn_half) {
+      staging_.xn_q8_ready = {};
+      if (staging_.half_src == s_.xn)
+        staging_.half_src = nullptr;
       ApplyPendingResidual();
       // The norm reads the residual itself: a combine's deferred update of
-      // it (res_deferred_) is owed first, and the combine that would have
-      // applied it then finds nothing deferred.
-      if (res_deferred_ && res == s_.res) {
+      // it (handoff_.res_deferred) is owed first, and the combine that would
+      // have applied it then finds nothing deferred.
+      if (handoff_.res_deferred && res == s_.res) {
         HcApplyDeferred(s_.res, s_.block_out, s_.hc_defer_w, n_tokens,
                         c.hidden_size, stream_);
-        res_deferred_ = false;
+        handoff_.res_deferred = false;
       }
       RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                   c.rms_eps, stream_);

@@ -612,10 +612,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        MtpTrace* trace, bool kv_only, bool draft_subset,
                        bool sketch) const {
   const Config& c = config();
-  // s_.mtp_res aliases s_.res: a failed trunk pass must not leave its
-  // deferred attention update for this pass's first combine.
-  exl3_res_pending_ = {};
-  DropPendingDispatch();
+  // s_.mtp_res aliases s_.res and s_.mtp_embd aliases s_.mixed: a staging
+  // entry or deferred update an earlier pass left names this pass's inputs.
+  ResetPassState();
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;
@@ -764,7 +763,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     // Keep the producer's inject stride: it may use vectorized partials or
     // a single quantized projection rather than RowScratch's scalar layout.
     tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
-                                  inject_parts_;
+                                  handoff_.inject_parts;
     UseScratch(tail);
     if (!Dense(l.attn_out, s_.ctx, s_.block_out, tail_rows, error_msg))
       return false;
@@ -790,7 +789,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   if (skipped != 0 && tail_rows == 2)
-    exl3_rotated_ = {};  // row 0 is rewritten below; its slab row is stale
+    // Row 0 is rewritten below; its slab row is stale.
+    staging_.exl3_rotated = {};
   if (skipped != 0 && tail_rows == 2 &&
       !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
                             c.hidden_size * sizeof(float),

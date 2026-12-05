@@ -180,7 +180,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                      : nullptr};
   // The tiled route writes x_q8t: no cached entry may name it after this.
   if (tiled && !half_output)
-    q8t_src_ = nullptr;
+    staging_.q8t_src = nullptr;
   if (!GatedDeltaNet(
           qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
           l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
@@ -206,9 +206,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return false;
   }
   if (out_slabs.row_major != 0) {
-    exl3_prefill_rotated_ = {};
+    staging_.exl3_prefill_rotated = {};
     if (out_slabs.count != 0)
-      exl3_prefill_rotated_ = {s_.gdn_out, n_tokens, out_linear};
+      staging_.exl3_prefill_rotated = {s_.gdn_out, n_tokens, out_linear};
   } else {
     NoteExl3Rotated(out_slabs, s_.gdn_out, n_tokens, out_consumer);
   }
@@ -233,7 +233,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return true;
   }
   if (tiled) {
-    q8t_src_ = nullptr;
+    staging_.q8t_src = nullptr;
     if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                   l.ssm_out.cols, stream_)) {
       AssignError(error_msg, "W8A8 GEMM failed");
@@ -247,7 +247,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                  error_msg);
   }
   const bool projected = Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
-  exl3_prefill_rotated_ = {};  // consumed by that call or no longer valid
+  // Consumed by that call or no longer valid.
+  staging_.exl3_prefill_rotated = {};
   return projected;
 }
 

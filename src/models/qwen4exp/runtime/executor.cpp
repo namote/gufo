@@ -1578,10 +1578,10 @@ void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
   // Producer-readiness caches match by address. The wide set keeps its
   // addresses across unmap and remap but not its contents, so a stale match
   // would skip staging: forget them when the set changes.
-  exl3_rotated_ = {};
-  xn_q8_ready_ = {};
-  mixed_q8_ready_ = {};
-  shexp_half_ready_ = false;
+  staging_.exl3_rotated = {};
+  staging_.xn_q8_ready = {};
+  staging_.mixed_q8_ready = {};
+  staging_.shexp_half_ready = false;
 }
 
 bool Executor::WidePassesMapped() const noexcept {

@@ -221,7 +221,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                      sparse[i], error_msg, false, false, true))
         return false;
     }
-    defer_residual_ = false;
+    handoff_.defer_residual = false;
     Combine(s_.res, l.hc_ffn.norm.f32(), n, InjectWeights(l.hc_ffn), false,
             AbliterationAt(session, il, false));
     ApplyPendingResidual();
@@ -241,8 +241,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                               hipMemcpyHostToDevice, stream_),
                "scoring token upload", error_msg))
       return false;
-    exl3_res_pending_ = {};
-    DropPendingDispatch();
+    ResetPassState();
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
                 base.tokens, base.res, rows, c.hidden_size, c.hc_count,
                 stream_);
@@ -263,7 +262,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
         ApplyPendingResidual();
       }
       UseScratch(base);
-      exl3_moe_defer_ = false;
+      handoff_.exl3_moe_defer = false;
       if (!Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg))
         return false;
     }
