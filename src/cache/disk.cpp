@@ -585,6 +585,17 @@ struct DiskStore::Impl {
   std::uint64_t budget_bytes;
   DiskPublicationStats publication_stats;
   bool recovery_required{};
+  // A publication or retirement of this process failed after touching the
+  // filesystem: its files are orphans still counted in managed_bytes, or
+  // recovery_required blocks writes. The next publication or retirement
+  // reclaims first, so one I/O error neither leaks budget nor stops all
+  // writes and evictions until a restart. Startup's own barrier
+  // (rejected manifests) still waits for the caller's ReclaimOrphans.
+  bool reclaim_pending{};
+  // After a failed reclamation, mutations stay refused until this time
+  // instead of rescanning the directories on every attempt.
+  std::chrono::steady_clock::time_point next_reclaim{};
+  static constexpr std::chrono::seconds kReclaimRetryInterval{30};
   std::uint64_t next_epoch{1};
   DiskRetireResult Retire(CheckpointId, std::uint64_t);
   mutable std::timed_mutex mutex;
@@ -943,6 +954,12 @@ struct DiskStore::Impl {
     }
     return false;
   }
+  // Runs before every publication and retirement, under the I/O lock.
+  void RecoverIfPending() {
+    if (reclaim_pending && std::chrono::steady_clock::now() >= next_reclaim)
+      Reclaim();
+    RequireRecovered();
+  }
   void RequireRecovered() const {
     if (recovery_required)
       throw std::runtime_error(
@@ -992,6 +1009,17 @@ struct DiskStore::Impl {
     Sync(directory);
   }
   void Reclaim() {
+    try {
+      ReclaimNamespaces();
+    } catch (...) {
+      reclaim_pending = true;
+      next_reclaim = std::chrono::steady_clock::now() + kReclaimRetryInterval;
+      throw;
+    }
+    reclaim_pending = false;
+    next_reclaim = {};
+  }
+  void ReclaimNamespaces() {
     // Any incomplete cleanup must establish deletion durability before its
     // released byte capacity can fund another publication.
     recovery_required = true;
@@ -1178,7 +1206,7 @@ struct DiskStore::Impl {
                std::span<const DiskWriteSource> sources = {},
                std::span<std::uint8_t> staging = {},
                const DiskStagingAccess* access = nullptr) {
-    RequireRecovered();
+    RecoverIfPending();
     // Admission covers vector growth, encoding, validation and dependency map
     // before allocating them. Host buffers remain caller-owned.
     std::uint64_t estimate =
@@ -1604,7 +1632,9 @@ struct DiskStore::Impl {
         recovery_required = true;
       entries.pop_back();
       // Conservatively retain every byte as an orphan, including an uncertain
-      // manifest rename. Recovery removes manifests durably before payloads.
+      // manifest rename. Recovery removes manifests durably before payloads;
+      // the next publication or retirement runs it.
+      reclaim_pending = true;
       throw;
     }
   }
@@ -1987,7 +2017,7 @@ DiskReadPin DiskStore::Pin(CheckpointId id, std::uint64_t epoch) const {
   return pin;
 }
 DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
-  RequireRecovered();
+  RecoverIfPending();
   std::unique_lock index_guard(index_mutex);
   auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
     return e.manifest_->checkpoint == id;
@@ -2048,6 +2078,7 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
     // Both checkpoint identities and freed payload capacity remain uncertain
     // until every deletion has crossed its directory durability barrier.
     recovery_required = true;
+    reclaim_pending = true;
     throw;
   }
 }

@@ -279,7 +279,11 @@ void UncertainManifestBarrier() {
     fail_sync = -1;
     assert(fs::exists(dir.path / "v2/manifests" / DiskFileName(Id(101))));
     assert(store.Entries().size() == 1);
+    // The next mutation runs recovery first. A failed recovery barrier must
+    // keep publication and retirement blocked.
+    fail_sync = 0;
     Reject([&] { (void)store.Retire({1}); });
+    fail_sync = -1;
     assert(fs::exists(dir.path / "v2/chunks" / DiskFileName(Id(1))));
     Fixture retry(2);
     retry.manifest.components[0].tail->file = Id(32);
@@ -287,7 +291,6 @@ void UncertainManifestBarrier() {
     retry.buffers[1].file = Id(32);
     retry.buffers[2].file = Id(42);
     Reject([&] { store.Publish(Id(102), retry.manifest, retry.buffers); });
-    // A failed recovery barrier must keep publication and retirement blocked.
     fail_sync = 0;
     store.ReclaimOrphans();
     Reject([&] { store.WaitForReclamation(); });
@@ -325,17 +328,14 @@ void RetirementFailure() {
     retry.buffers[0].file = Id(51);
     retry.buffers[1].file = Id(52);
     retry.buffers[2].file = Id(53);
-    Reject([&] { store.Publish(Id(101), retry.manifest, retry.buffers); });
-    fail_sync = 0;
-    store.ReclaimOrphans();
-    Reject([&] { store.WaitForReclamation(); });
-    fail_sync = -1;
-    Reject([&] { store.Publish(Id(101), retry.manifest, retry.buffers); });
-    store.ReclaimOrphans();
-    store.WaitForReclamation();
-    assert(Managed(dir.path) == 0);
+    // The next publication recovers first, in the live process.
     store.Publish(Id(101), retry.manifest, retry.buffers);
     CheckPublished(store, dir.path);
+    assert(store.Entries().size() == 1);
+    assert(store.Stats().managed_bytes == Managed(dir.path));
+    for (unsigned id : {1, 11, 21})
+      assert(!fs::exists(dir.path / "v2/chunks" / DiskFileName(Id(id))) &&
+             !fs::exists(dir.path / "v2/private" / DiskFileName(Id(id))));
   }
 }
 void RetirementUnlinkFailure() {
@@ -351,12 +351,12 @@ void RetirementUnlinkFailure() {
     Reject([&] { (void)store.Retire({1}); });
     assert(store.Entries().empty());
     assert(!store.Pin({1}));
-    Reject([&] { store.Publish(Id(101), b.manifest, b.buffers); });
-    store.ReclaimOrphans();
-    store.WaitForReclamation();
-    assert(Managed(dir.path) == 0 && store.Stats().managed_bytes == 0);
+    // The next publication reclaims A's files before admitting B.
     store.Publish(Id(101), b.manifest, b.buffers);
     CheckPublished(store, dir.path);
+    assert(store.Entries().size() == 1);
+    assert(store.Stats().managed_bytes == Managed(dir.path));
+    assert(!fs::exists(dir.path / "v2/private" / DiskFileName(Id(11))));
   }
 }
 void ReclamationSyncFailures() {
@@ -710,6 +710,50 @@ struct Done final : CompletionSignal {
   bool Ready() const noexcept override { return true; }
   TransferResult Wait() noexcept override { return TransferResult::kSucceeded; }
 };
+// A publication fails midway (ENOSPC on its second payload). Its partial
+// bytes are reclaimed by the next publication in the same process instead of
+// staying counted against the budget until a restart.
+void LiveOrphanReclamation() {
+  Directory dir;
+  Fixture a, b(2), fresh(3);
+  b.buffers.erase(b.buffers.begin());
+  fresh.buffers.erase(fresh.buffers.begin());
+  const auto a_bytes = EncodeManifest(a.manifest).size() + 28;
+  const auto fresh_bytes = EncodeManifest(fresh.manifest).size() + 20;
+  DiskStore store(ledger, dir.path, a_bytes + fresh_bytes);
+  store.Publish(Id(100), a.manifest, a.buffers);
+  fail_write = 1;
+  Reject([&] { store.Publish(Id(101), b.manifest, b.buffers); });
+  fail_write = -1;
+  // The partial tail is still counted: without reclamation the exact-fit
+  // publication below would be refused for capacity.
+  assert(store.Stats().managed_bytes == a_bytes + 4);
+  assert(store.Stats().managed_bytes == Managed(dir.path));
+  store.Publish(Id(102), fresh.manifest, fresh.buffers);
+  assert(store.Entries().size() == 2);
+  assert(store.Stats().managed_bytes == a_bytes + fresh_bytes);
+  assert(store.Stats().managed_bytes == Managed(dir.path));
+  assert(fs::is_empty(dir.path / "v2/tmp"));
+  CheckPublished(store, dir.path);
+  // A failed reclamation waits out its retry interval instead of rescanning
+  // on every attempt; an explicit reclamation still runs at once. Retiring
+  // the fresh checkpoint makes room, so the next write really starts.
+  assert(store.Retire({3}));
+  fail_write = 1;
+  Fixture c(4);
+  c.buffers.erase(c.buffers.begin());
+  Reject([&] { store.Publish(Id(103), c.manifest, c.buffers); });
+  fail_write = -1;
+  fail_sync = 0;
+  Reject([&] { (void)store.Retire({1}); });
+  fail_sync = -1;
+  Reject([&] { (void)store.Retire({1}); });
+  store.ReclaimOrphans();
+  store.WaitForReclamation();
+  assert(store.Retire({1}));
+  assert(store.Stats().managed_bytes == Managed(dir.path));
+  CheckPublished(store, dir.path);
+}
 void SyncFailureAfterSourcesRead() {
   // A payload sync fails after every source was read: the job fails once,
   // without a retry, and its device sources (a held slot) were already
@@ -777,4 +821,5 @@ int main() {
   LedgerFailures();
   IoOrderingAndShortWrites();
   SyncFailureAfterSourcesRead();
+  LiveOrphanReclamation();
 }
