@@ -1804,6 +1804,7 @@ std::unique_ptr<Session> Executor::CreateSession(
       at.index_k = Alloc<float>(
           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
           error_msg, &s->allocated_bytes_);
+      at.index_capacity = s->index_capacity_;
     }
   }
   if (c.ple_layer >= 0) {

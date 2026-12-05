@@ -502,7 +502,6 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         ++session.mutation_epoch_;
         session.mtp_.residual_valid = false;
         const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-        const auto capacity = session.index_capacity_;
         auto view = RowScratch(base, offsets[i]);
         // Packed K/V has a narrower row stride than the full Q/gate/K/V
         // scratch; separate EXL3 K/V already use RowScratch's strides.
@@ -510,35 +509,19 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         UseScratch(view);
         if (!StoreMtpKv(l, session, n, yarn_, error))
           return false;
-        StoreRows(base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
-                  session.mtp_.index_k, n, c.indexer_head_dim,
-                  &session.control_->mtp_position, capacity, stream_);
-        if (session.mtp_.position + n > c.indexer_top_k) {
-          const auto pool = (session.mtp_.position + n) / c.compress_ratio -
-                            session.mtp_.blocks;
-          PoolIndexerBlocks(session.mtp_.index_k, l.indexer_k_norm.f32(),
-                            session.mtp_.block_k, &session.control_->mtp_blocks,
-                            &session.control_->mtp_position, n, pool,
-                            c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-                            c.rope_theta, c.rms_eps, capacity, stream_,
-                            session.vision_input_.rope(), yarn_,
-                            session.mtp_.kv_blocks);
-        }
+        const auto pos = session.mtp_.position;
+        StoreMtpIndexerRows(
+            l, session, base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
+            n, pos,
+            pos + n > c.indexer_top_k
+                ? (pos + n) / c.compress_ratio - session.mtp_.blocks
+                : 0);
       }
       return true;
     }
-    if (!l.attn_qkv.empty()) {
-      if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error))
-        return false;
-    } else if (l.attn_q.exl3 != nullptr) {
-      if (!Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v},
-                     {base.qg, base.k, base.v}, base.mixed, rows, error))
-        return false;
-    } else if (!DenseBatch(l.attn_q, base.mixed, base.qg, rows, error) ||
-               !DenseBatch(l.attn_k, base.mixed, base.k, rows, error) ||
-               !DenseBatch(l.attn_v, base.mixed, base.v, rows, error)) {
+    if (!AttentionProjectionsBatch(l, base.mixed, base.qg, base.k, base.v, rows,
+                                   error))
       return false;
-    }
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
@@ -562,6 +545,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.k_cache = session.mtp_.k_cache;
       attention.v_cache = session.mtp_.v_cache;
       attention.index_k = session.mtp_.index_k;
+      attention.index_capacity = session.index_capacity_;
       attention.block_k = session.mtp_.block_k;
       attention.kv_blocks = session.mtp_.kv_blocks;
       const bool sparse = session.mtp_.position + n > c.indexer_top_k;
@@ -964,6 +948,22 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   return true;
 }
 
+bool Executor::AttentionProjectionsBatch(const DeviceLayer& l, const float* x,
+                                         float* qg, float* k, float* v,
+                                         std::uint32_t rows,
+                                         std::string* error) const {
+  if (!l.attn_qkv.empty())
+    return DenseBatch(l.attn_qkv, x, qg, rows, error);
+  if (l.attn_q.exl3 != nullptr)
+    return Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v}, {qg, k, v}, x, rows,
+                     error);
+  // Separate Q/gate has a shorter row stride than the stacked buffer; the
+  // caller's views account for it.
+  return DenseBatch(l.attn_q, x, qg, rows, error) &&
+         DenseBatch(l.attn_k, x, k, rows, error) &&
+         DenseBatch(l.attn_v, x, v, rows, error);
+}
+
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
                                const float* x, float* out, std::uint32_t rows,
                                std::string* error) const {
@@ -1049,6 +1049,22 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
       return false;
   }
   return true;
+}
+
+void Executor::AbliterateBatchOutput(std::span<const BatchItem> items,
+                                     std::span<const std::uint32_t> offsets,
+                                     float* output, std::uint32_t il, bool ffn,
+                                     std::uint32_t rows) const {
+  const Config& c = config();
+  std::array<AbliterationSpan, kBatchSessions> spans{};
+  for (std::size_t i = 0; i < items.size(); ++i)
+    spans[i] = {offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+                AbliterationAt(*items[i].session, il, ffn).settings};
+  AbliterateBatchRows(output, abliteration_directions_,
+                      std::span(spans.data(), items.size()), il, ffn,
+                      c.num_layers, rows, c.hidden_size, stream_);
+  (void)AddBatchSites(items, offsets, output, il, (ffn ? c.num_layers : 0) + il,
+                      rows, false);
 }
 
 std::array<bool, 8> Executor::AddBatchSites(
@@ -1518,22 +1534,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         error)) {
           return false;
         }
-      } else if (!l.attn_qkv.empty()) {
-        if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error)) {
-          return false;
-        }
-      } else if (l.attn_q.exl3 != nullptr) {
-        if (!Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v},
-                       {base.qg, base.k, base.v}, base.mixed, rows, error))
-          return false;
-      } else {
-        // Separate Q/gate has a shorter row stride than the stacked buffer.
-        // This model normally stacks QKV; keep the separate shape explicit.
-        if (!DenseBatch(l.attn_q, base.mixed, base.qg, rows, error) ||
-            !DenseBatch(l.attn_k, base.mixed, base.k, rows, error) ||
-            !DenseBatch(l.attn_v, base.mixed, base.v, rows, error)) {
-          return false;
-        }
+      } else if (!AttentionProjectionsBatch(l, base.mixed, base.qg, base.k,
+                                            base.v, rows, error)) {
+        return false;
       }
       std::uint32_t gdn_active = 0;
       for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1687,18 +1690,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       error)) {
         return false;
       }
-      if (abliteration_directions_ != nullptr) {
-        std::array<AbliterationSpan, kBatchSessions> spans{};
-        for (std::size_t i = 0; i < items.size(); ++i)
-          spans[i] = {
-              offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-              AbliterationAt(*items[i].session, il, false).settings};
-        AbliterateBatchRows(base.block_out, abliteration_directions_,
-                            std::span(spans.data(), items.size()), il, false,
-                            c.num_layers, rows, c.hidden_size, stream_);
-        (void)AddBatchSites(items, offsets, base.block_out, il, il, rows,
-                            false);
-      }
+      if (abliteration_directions_ != nullptr)
+        AbliterateBatchOutput(items, offsets, base.block_out, il, false, rows);
       CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
                       error))
@@ -1711,18 +1704,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                       : layers[il + 1].hc_attn.norm.f32())
               : model_->hc_head().norm.f32();
       UseScratch(base);
-      if (abliteration_directions_ != nullptr) {
-        std::array<AbliterationSpan, kBatchSessions> spans{};
-        for (std::size_t i = 0; i < items.size(); ++i)
-          spans[i] = {
-              offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-              AbliterationAt(*items[i].session, il, true).settings};
-        AbliterateBatchRows(base.block_out, abliteration_directions_,
-                            std::span(spans.data(), items.size()), il, true,
-                            c.num_layers, rows, c.hidden_size, stream_);
-        (void)AddBatchSites(items, offsets, base.block_out, il,
-                            c.num_layers + il, rows, false);
-      }
+      if (abliteration_directions_ != nullptr)
+        AbliterateBatchOutput(items, offsets, base.block_out, il, true, rows);
       CombineBatch(base.res, next_norm, rows);
       normed = next_norm != nullptr;
       if (abliteration_directions_ != nullptr) {

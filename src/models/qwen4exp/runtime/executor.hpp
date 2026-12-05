@@ -273,7 +273,9 @@ private:
     const qwen::vision::DeviceRope* rope{nullptr};
     __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]
     __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
-    float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
+    float* index_k{nullptr};   ///< [index_capacity][indexer_dim] raw ring
+    /// Rows of the index_k ring (Session::index_capacity_), its modulus.
+    std::uint32_t index_capacity{0};
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
     /// Block table of k_cache, v_cache and block_k (kernels.hpp
     /// kKvPooledRatio); null for contiguous rows.
@@ -1089,6 +1091,13 @@ private:
   /// `layer`, every HC stream: one session's whole residual site.
   void ProjectResidual(float* res, const Session& session, std::uint32_t layer,
                        std::uint32_t rows) const;
+  /// A batched block output's abliteration (the attention/mixer output
+  /// before the FFN combine, or the FFN output with `ffn`) and its additive
+  /// sites, per session's rows.
+  void AbliterateBatchOutput(std::span<const BatchItem> items,
+                             std::span<const std::uint32_t> offsets,
+                             float* output, std::uint32_t il, bool ffn,
+                             std::uint32_t rows) const;
   /// A decode batch's additive profiles (R5) at `site` (writer or residual
   /// rows of `layer`), after its projection: one launch per additive slot
   /// any session uses. Returns which sessions added.
@@ -1168,6 +1177,11 @@ private:
   bool StoreMtpKv(const DeviceLayer& layer, const Session& session,
                   std::uint32_t rows, const YarnRope& yarn,
                   std::string* error_msg) const;
+  /// A cache-only MTP pass's indexer keys: stores the `rows` raw keys `ik`
+  /// at the draft position `pos` and pools the `pool` blocks they complete.
+  void StoreMtpIndexerRows(const DeviceLayer& layer, Session& session,
+                           const float* ik, std::uint32_t rows,
+                           std::uint32_t pos, std::uint32_t pool) const;
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in
@@ -1732,6 +1746,11 @@ private:
   mutable bool wide_pass_running_{false};
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
                   std::uint32_t rows, std::string* error_msg) const;
+  /// An attention layer's batched projections of `x`: stacked Q/gate/K/V
+  /// into `qg`, an EXL3 Q/K/V group, or separate Q/gate, K and V.
+  bool AttentionProjectionsBatch(const DeviceLayer& l, const float* x,
+                                 float* qg, float* k, float* v,
+                                 std::uint32_t rows, std::string* error) const;
   bool GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
                        const float* x, float* out, std::uint32_t rows,
                        std::string* error) const;

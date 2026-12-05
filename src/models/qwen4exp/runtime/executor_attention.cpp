@@ -49,8 +49,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                                c.compress_ratio * 32));
 
   const std::uint32_t kv_row = c.AttentionKvDim();
-  const std::uint32_t index_capacity =
-      IndexerCapacity(c, max_pass_rows_, max_context);
+  const std::uint32_t index_capacity = s.index_capacity;
   bool prepared = false;
   bool query_rows = false;
   // The WMMA prefill kernel reads its output gate from the packed [q | gate]

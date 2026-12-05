@@ -605,6 +605,24 @@ bool Executor::MtpForward(Session& session,
   return true;
 }
 
+void Executor::StoreMtpIndexerRows(const DeviceLayer& l, Session& session,
+                                   const float* ik, std::uint32_t n,
+                                   std::uint32_t pos,
+                                   std::uint32_t pool) const {
+  const Config& c = config();
+  const auto capacity = session.index_capacity_;
+  StoreRows(ik, session.mtp_.index_k, n, c.indexer_head_dim,
+            &session.control_->mtp_position, capacity, stream_);
+  if (pos + n > c.indexer_top_k) {
+    PoolIndexerBlocks(
+        session.mtp_.index_k, l.indexer_k_norm.f32(), session.mtp_.block_k,
+        &session.control_->mtp_blocks, &session.control_->mtp_position, n, pool,
+        c.compress_ratio, c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+        c.rms_eps, capacity, stream_, session.vision_input_.rope(), yarn_,
+        session.mtp_.kv_blocks);
+  }
+}
+
 bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        bool token, bool candidates, std::string* error_msg,
                        std::uint32_t pool_grid, const float* hidden_source,
@@ -677,6 +695,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   attn.k_cache = session.mtp_.k_cache;
   attn.v_cache = session.mtp_.v_cache;
   attn.index_k = session.mtp_.index_k;
+  attn.index_capacity = session.index_capacity_;
   attn.block_k = session.mtp_.block_k;
   attn.kv_blocks = session.mtp_.kv_blocks;
   // The draft block's attention runs at its own position.
@@ -711,34 +730,13 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
         !StoreMtpKv(l, session, n, yarn_, error_msg)) {
       return false;
     }
-    const auto capacity =
-        IndexerCapacity(c, max_pass_rows_, session.max_context_);
     if (!DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg))
       return false;
-    StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
-              &session.control_->mtp_position, capacity, stream_);
-    if (pos + n > c.indexer_top_k) {
-      PoolIndexerBlocks(attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
-                        &session.control_->mtp_blocks,
-                        &session.control_->mtp_position, n, pool_grid,
-                        c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-                        c.rope_theta, c.rms_eps, capacity, stream_, attn.rope,
-                        yarn_, attn.kv_blocks);
-    }
+    StoreMtpIndexerRows(l, session, s_.ik, n, pos, pool_grid);
     return true;
   }
-  if (!l.attn_qkv.empty()) {
-    if (!DenseBatch(l.attn_qkv, s_.mixed, s_.qg, n, error_msg))
-      return false;
-  } else if (l.attn_q.exl3 != nullptr) {
-    if (!Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v}, {s_.qg, s_.k, s_.v},
-                   s_.mixed, n, error_msg))
-      return false;
-  } else if (!DenseBatch(l.attn_q, s_.mixed, s_.qg, n, error_msg) ||
-             !DenseBatch(l.attn_k, s_.mixed, s_.k, n, error_msg) ||
-             !DenseBatch(l.attn_v, s_.mixed, s_.v, n, error_msg)) {
+  if (!AttentionProjectionsBatch(l, s_.mixed, s_.qg, s_.k, s_.v, n, error_msg))
     return false;
-  }
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
                  pos, pool_grid, session.max_context_,
