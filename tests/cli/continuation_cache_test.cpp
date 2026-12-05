@@ -1155,31 +1155,39 @@ void TestWaitingAcquireReportsCandidateSkips() {
       cache.Acquire(std::vector<gufo::server::ContinuationToken>{1, 2, 3, 4});
   Expect(busy.cache_hit(), "the sole slot is leased to a matching prompt");
   // The lease clears the saved tokens in the live (non-snapshot) mode, so the
-  // waiter records the busy slot with zero checkpoint tokens.
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds{200};
-  const auto previous_level = gufo::server::Logger::Level();
-  gufo::server::Logger::SetLevel(gufo::server::LogLevel::kDebug);
-  std::ostringstream output;
-  auto* previous_sink = std::clog.rdbuf(output.rdbuf());
-  {
-    auto waiter = cache.Acquire(
-        std::vector<gufo::server::ContinuationToken>{9, 8, 7},
-        [&] { return std::chrono::steady_clock::now() >= deadline; });
-    Expect(!waiter, "the cancelled waiter never acquires the busy slot");
-  }
-  std::clog.rdbuf(previous_sink);
-  gufo::server::Logger::SetLevel(previous_level);
-  const std::string log = output.str();
-  Expect(log.find("event=candidate_skip index=0 tokens=0 prompt_tokens=3 "
-                  "reason=unavailable") != std::string::npos,
-         "a waiter names the guard that rejected the busy candidate");
-  std::size_t bursts = 0;
-  for (std::size_t at = log.find("event=candidate_skip");
-       at != std::string::npos; at = log.find("event=candidate_skip", at + 1)) {
-    ++bursts;
-  }
-  Expect(bursts == 1, "a long wait reports its first record set once");
+  // waiter records the busy slot with zero checkpoint tokens. The waiter is
+  // cancelled after a fixed number of scans, never by a clock: a loaded host
+  // must not change how many scans a wait performs.
+  const auto wait = [&](int scans) {
+    const auto previous_level = gufo::server::Logger::Level();
+    gufo::server::Logger::SetLevel(gufo::server::LogLevel::kDebug);
+    std::ostringstream output;
+    auto* previous_sink = std::clog.rdbuf(output.rdbuf());
+    int polls = 0;
+    {
+      auto waiter =
+          cache.Acquire(std::vector<gufo::server::ContinuationToken>{9, 8, 7},
+                        [&] { return ++polls >= scans; });
+      Expect(!waiter, "the cancelled waiter never acquires the busy slot");
+    }
+    std::clog.rdbuf(previous_sink);
+    gufo::server::Logger::SetLevel(previous_level);
+    Expect(polls == scans, "the waiter checks cancellation once per scan");
+    const std::string log = output.str();
+    Expect(log.find("event=candidate_skip index=0 tokens=0 prompt_tokens=3 "
+                    "reason=unavailable") != std::string::npos,
+           "a waiter names the guard that rejected the busy candidate");
+    std::size_t bursts = 0;
+    for (std::size_t at = log.find("event=candidate_skip");
+         at != std::string::npos;
+         at = log.find("event=candidate_skip", at + 1)) {
+      ++bursts;
+    }
+    return bursts;
+  };
+  // Cancelled at its first scan, the waiter still reports that scan.
+  Expect(wait(1) == 1, "a waiter cancelled at once reports its only scan");
+  Expect(wait(20) == 1, "a long wait reports its first record set once");
 }
 
 }  // namespace
