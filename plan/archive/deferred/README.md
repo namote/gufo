@@ -32,3 +32,9 @@ RAM checkpoint 층을 없앤 c597eed1(11-18) 뒤로는 효과가 없는 항목�
 - 수요 매핑 세션 인프라 #1251, #1258, #1275(약 7K줄).
 - Kyojin GDN HF chunk kernel: U4-2에서 기각한 그대로.
 - exllamav3 CUDA 전용 커널.
+
+## 연결하지 않은 upstream 기능 (2026-12-05)
+
+| 항목 | 내용 | 보관 위치 |
+| --- | --- | --- |
+| V2-F2 (V2-7) 빈도 순 동적 초안 어휘 | exllamav3 47d42fe의 판단 로직(`MtpDraftFrequency`, `MtpDraftSubsetSwitch`)만 들어가고 엔진에는 연결하지 않았다. 연결하려면 모은 행 버퍼, 부분 어휘 번호에서 토큰 번호로 가는 장치 재배치, 그 행들의 4비트 사본이 필요하다(`plan/upstream-sync2/PLAN.md` V2-F2). | `dynamic-draft-vocab/` (헤더와 CPU 시험. 빌드에서 뺐다. 되살릴 때 헤더를 `src/models/qwen4exp/`, 시험을 `tests/models/qwen4exp/`에 되돌리고 `add_qwen4exp_test(dynamic_draft_vocab gufo_core "cpu")`를 다시 넣는다) |

@@ -14,6 +14,7 @@
 
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/quant/host_convert.hpp"
 #include "src/models/qwen/native_pack.hpp"
 
 namespace gufo::models::qwen_exl3 {
@@ -46,10 +47,6 @@ struct Recipe {
   Reorder out_order = Reorder::kNone;  // rows (output features)
   Reorder in_order = Reorder::kNone;   // columns (input features)
 };
-
-std::uint32_t F32Bits(float f) {
-  return std::bit_cast<std::uint32_t>(f);
-}
 
 // Destination index of Hugging Face index `index` under `order` for a
 // dimension of `size` entries.
@@ -251,16 +248,11 @@ std::size_t ElementBytes(core::GgmlType type) {
 }  // namespace
 
 std::uint16_t FloatToBf16(float value) noexcept {
-  const std::uint32_t bits = F32Bits(value);
-  if ((bits & 0x7fffffffu) > 0x7f800000u) {
-    return static_cast<std::uint16_t>((bits >> 16) | 0x40u);
-  }
-  const std::uint32_t rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
-  return static_cast<std::uint16_t>(rounded >> 16);
+  return quant::FloatToBf16RneQuietNan(value);
 }
 
 float Bf16ToFloat(std::uint16_t value) noexcept {
-  return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16);
+  return quant::Bf16ToFloat(value);
 }
 
 std::optional<Geometry> GeometryFromGguf(const core::GgufReader& reader,

@@ -69,7 +69,7 @@ struct QwenGemmFormatCapabilities {
     case core::GgmlType::kF16:
       return {.dense = true, .cpu_direct = true};
     // Every quantized format below has an in-kernel decoder
-    // (src/models/qwen/hip/quant_ops.hpp DecodeQuantSub16) and is therefore
+    // (src/kernels/rocm/quant/quant_ops.hpp DecodeQuantSub16) and is therefore
     // direct on the CPU and on both GPU paths. opt-q4kxl added Q3_K, Q4_K,
     // IQ4_NL, IQ4_XS and IQ3_S to this set so the mixed low-bit UD-Q4_K_XL
     // shard runs packed instead of being pre-expanded to BF16.

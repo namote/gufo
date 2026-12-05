@@ -4,7 +4,7 @@
 #include <array>
 #include <stdexcept>
 
-#include "src/models/qwen/hip/kernels/abliteration_row.hpp"
+#include "src/kernels/rocm/session/abliteration_row.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 

@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_HIP_QUANT_OPS_HPP_
-#define GUFO_MODELS_QWEN_HIP_QUANT_OPS_HPP_
+#ifndef GUFO_KERNELS_ROCM_QUANT_QUANT_OPS_HPP_
+#define GUFO_KERNELS_ROCM_QUANT_QUANT_OPS_HPP_
 
 #include <cstddef>
 #include <cstdint>
@@ -814,4 +814,4 @@ __device__ inline float QuantWarpBlockDot(
 
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-#endif  // GUFO_MODELS_QWEN_HIP_QUANT_OPS_HPP_
+#endif  // GUFO_KERNELS_ROCM_QUANT_QUANT_OPS_HPP_

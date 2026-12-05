@@ -77,6 +77,7 @@
 - 후속:
   - (V2-F1) 생각 과정을 빼고 대화를 다시 보내는 클라이언트는 턴마다 최대 약 2K토큰을 다시 계산한다. 직전 요청의 질문 끝 지점을 남기는 방법을 찾는다(`cache-growth`의 drop/discard 경우).
   - (V2-F2) V2-7을 실제로 연결한다. 모은 행 버퍼, 장치 재배치, 부분 어휘의 4비트 사본이 필요하다.
+    - **보관 (2026-12-05).** 연결하지 않은 upstream 기능이라 판단 로직(`dynamic_draft_vocab.hpp`)과 그 시험을 [보관](../archive/deferred/README.md)의 `plan/archive/deferred/dynamic-draft-vocab/`로 옮겼다. 다시 연결할 때 거기서 꺼낸다.
 
 ## V3 큰 항목 (3묶음, 각각 따로 시험)
 

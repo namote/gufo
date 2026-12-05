@@ -39,7 +39,6 @@ add_qwen4exp_test(rope_scaling_oracle
   gufo_qwen4exp_reference "cpu")
 add_qwen4exp_test(draft_vocab gufo_core "cpu")
 add_qwen4exp_test(draft_head_q4k gufo_core "cpu")
-add_qwen4exp_test(dynamic_draft_vocab gufo_core "cpu")
 # DFlash-2 Hugging Face loading and the scalar draft forward (tiny drafter).
 add_qwen4exp_test(dflash_reference gufo_core "cpu;dflash2")
 
