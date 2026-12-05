@@ -147,7 +147,8 @@ if (ENGINE_ENABLE_HIP)
   set_source_files_properties(exl3_invariance_test.cpp PROPERTIES LANGUAGE HIP)
   foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops gdn_ops
       attention_ops attention_rows moe_epilogue_ops moe_ids_ops projection_ops routed_wmma_ops
-      select_ops verification_sampling kvarn_ops qwen4_ops launcher_checks_ops)
+      select_ops verification_sampling kvarn_ops qwen4_ops launcher_checks_ops
+      glue_ops)
     add_qwen4exp_test(${name} gufo_qwen4exp "hip;gpu;gfx1151")
   endforeach()
   foreach(width IN ITEMS 6 8)
