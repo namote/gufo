@@ -139,9 +139,9 @@ void Session::EnsureKvRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
   if (kv_unmapped_blocks_)
-    throw std::logic_error("Flash-Next KV restore has unmapped blocks");
+    throw std::logic_error("qwen4exp KV restore has unmapped blocks");
   if (rows > max_context_)
-    throw std::length_error("Flash-Next KV rows exceed context");
+    throw std::length_error("qwen4exp KV rows exceed context");
   const auto need =
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
            : 0;
@@ -185,7 +185,7 @@ void Session::PrepareKvRestoreRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
   if (rows > max_context_)
-    throw std::length_error("Flash-Next KV restore exceeds context");
+    throw std::length_error("qwen4exp KV restore exceeds context");
   const auto need =
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
            : 0;
@@ -222,7 +222,7 @@ void Session::UploadKvTable() {
   if (!kv_pool_ || kv_blocks_.empty())
     return;
   if (kv_unmapped_blocks_)
-    throw std::logic_error("Flash-Next KV restore has unmapped blocks");
+    throw std::logic_error("qwen4exp KV restore has unmapped blocks");
   const auto result = hipMemcpyAsync(kv_table_, kv_table_host_,
                                      kv_blocks_.size() * sizeof(std::uint32_t),
                                      hipMemcpyHostToDevice, owner_->stream());
@@ -244,7 +244,7 @@ void Session::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
        ++logical) {
     const auto shared = kv_blocks_[logical];
     if (shared == kUnmappedKvBlock)
-      throw std::logic_error("cannot write unmapped Flash-Next KV rows");
+      throw std::logic_error("cannot write unmapped qwen4exp KV rows");
     if (kv_pool_->references(shared) < 2)
       continue;
     // Drain graph/table users before changing the pinned table. Copy every
@@ -286,12 +286,12 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
   if (!kv_pool_)
     return 0;
   if (rows > max_context_)
-    throw std::length_error("Flash-Next KV reservation exceeds context");
+    throw std::length_error("qwen4exp KV reservation exceeds context");
   const auto target = std::min(hip::KvBlockGeometry::BlocksFor(rows) + margin,
                                hip::KvBlockGeometry::BlocksFor(
                                    std::size_t{max_context_} + kKvPooledRatio));
   if (kv_unmapped_blocks_)
-    throw std::logic_error("cannot reserve an incomplete Flash-Next restore");
+    throw std::logic_error("cannot reserve an incomplete qwen4exp restore");
   auto first = mtp_enabled_ ? std::min(position_, mtp_.position) : position_;
   if (kvarn_)
     first = std::min(first, kvarn_tail_.flushed_end);
@@ -310,7 +310,7 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
   // a request whose growth must wait does not lose its guarantee.
   if (!kv_pool_->TryResize(kv_reservation_, need))
     throw std::length_error(
-        "Flash-Next shared KV pool reservation exhausted: " +
+        "qwen4exp shared KV pool reservation exhausted: " +
         std::to_string(need) + " blocks needed, " +
         std::to_string(kv_pool_->free_blocks() + kv_reservation_.blocks()) +
         " available");
@@ -1700,7 +1700,7 @@ std::unique_ptr<Session> Executor::CreateSession(
   const auto& logical = layout.geometry;
   if (pool &&
       !std::ranges::equal(pool->geometry().planes(), logical.planes())) {
-    AssignError(error_msg, "Flash-Next KV pool has incompatible planes");
+    AssignError(error_msg, "qwen4exp KV pool has incompatible planes");
     return nullptr;
   }
   s->kv_pool_ = std::move(pool);
@@ -1711,7 +1711,7 @@ std::unique_ptr<Session> Executor::CreateSession(
           (std::uint64_t{1} << 32) ||
       std::uint64_t{kv.blocks()} * hip::kKvarnGroupsPerBlock >=
           (std::uint64_t{1} << 23)) {
-    AssignError(error_msg, "Flash-Next KV pool has too many blocks");
+    AssignError(error_msg, "qwen4exp KV pool has too many blocks");
     return nullptr;
   }
   auto* kv_rows = s->kv_pool_ ? static_cast<std::byte*>(s->kv_pool_->data())

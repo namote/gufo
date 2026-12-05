@@ -206,6 +206,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       return false;
     staging_.shexp_half_ready = false;
     const auto shared = [&] {
+      // The gate lands in s_.shexp_up and up in s_.shexp_gate: Swiglu then
+      // writes its product over the gate rows the down projection reads.
       if (!Exl3DensePrefill({&l.shexp_gate, &l.shexp_up},
                             {s_.shexp_up, s_.shexp_gate}, x, n_tokens,
                             error_msg, &exl3_shared_workspace_, side_stream_))

@@ -15,7 +15,7 @@
 
 namespace gufo::models::qwen4exp {
 
-/// The shared Qwen runtime projection profile, bound to Flash-Next's
+/// The shared Qwen runtime projection profile, bound to qwen4exp's
 /// `writer-before-hc` placement. No model weights are edited.
 struct AbliterationProfile : qwen::AbliterationProfile {
   static AbliterationProfile Load(const std::filesystem::path& path,

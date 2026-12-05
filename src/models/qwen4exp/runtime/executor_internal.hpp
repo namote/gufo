@@ -86,7 +86,7 @@ inline WeightType SmallType(GgmlType type) {
     case GgmlType::kF32:
       return WeightType::kF32;
     default:
-      throw std::logic_error("unsupported Flash-Next matrix format");
+      throw std::logic_error("unsupported qwen4exp matrix format");
   }
 }
 
@@ -230,8 +230,9 @@ inline std::uint32_t IndexerCapacity(const Config& c, std::uint32_t batch,
 /// block's, as KV block planes (kernels.hpp kKvPooledRatio). The blocks cover
 /// `max_context` tokens and max_context / ratio + 1 pooled rows, the pooled
 /// capacity the snapshot and continuation guards address.
-/// With KVarN the trunk layers' K/V are one record plane of k4v4 token-major
-/// groups (two a block) and only the draft block keeps FP16 K/V planes.
+/// With KVarN the trunk layers' K/V are one record plane of token-major
+/// groups at the session's width (two a block) and only the draft block keeps
+/// FP16 K/V planes.
 struct SessionKvLayout {
   hip::KvBlockGeometry geometry;
   std::size_t keys{0}, values{0}, pooled{0}, records{0};

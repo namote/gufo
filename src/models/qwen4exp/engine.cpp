@@ -209,8 +209,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   if (!options.mtp_model_path.empty() &&
       options.max_draft_tokens > kMaxMtpDraftTokens) {
-    AssignError(error_msg,
-                "Flash-Next MTP supports at most seven draft tokens");
+    AssignError(error_msg, "qwen4exp MTP supports at most seven draft tokens");
     return nullptr;
   }
   m->options_ = options;

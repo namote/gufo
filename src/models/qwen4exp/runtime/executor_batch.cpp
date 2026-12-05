@@ -54,7 +54,7 @@ WeightType EmbeddingType(core::GgmlType type) {
     case core::GgmlType::kF32:
       return WeightType::kF32;
     default:
-      throw std::logic_error("unsupported Flash-Next embedding format");
+      throw std::logic_error("unsupported qwen4exp embedding format");
   }
 }
 

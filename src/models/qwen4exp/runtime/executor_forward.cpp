@@ -712,9 +712,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       Combine(s_.res, next_norm, rows, next_inject, false,
               AbliterationAt(session, il, true), next_mixer);
       if (residual_settings != nullptr) {
-        // ON disables the deferring MoE combine and this combine defers
-        // nothing; settle any update still pending regardless, so the
-        // projection reads the materialized residual of every HC stream.
+        // A residual projection leaves this combine without a next norm and
+        // it is called with defer_res false, so it defers nothing; settle any
+        // update still pending regardless, so the projection reads the
+        // materialized residual of every HC stream.
         ApplyPendingResidual();
         ProjectResidual(s_.res, session, il, rows);
       }

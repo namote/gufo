@@ -113,7 +113,7 @@ public:
   }
   void BeforeExecution() override {
     if (!IsValid() || pending || checkpoint)
-      throw std::logic_error("Flash-Next slot is not ready for execution");
+      throw std::logic_error("qwen4exp slot is not ready for execution");
   }
   void AfterExecution() noexcept override {
     // Mark the end of this session's device work on the shared executor
@@ -161,7 +161,7 @@ public:
     // adapter's restore/failure status and outstanding transfers still gate
     // every native write, including graph replay and speculative rollback.
     if (restoring || failed || pending || checkpoint)
-      throw std::logic_error("Flash-Next slot is not ready for mutation");
+      throw std::logic_error("qwen4exp slot is not ready for mutation");
     MarkUnrecorded();
     CaptureDuringGuard readable(*this);
     for (const auto& component : adapter.layout_.Components()) {
@@ -194,7 +194,7 @@ public:
     if (invalidating)
       return;
     if (restoring || pending || checkpoint)
-      throw std::logic_error("cannot reset a busy Flash-Next slot");
+      throw std::logic_error("cannot reset a busy qwen4exp slot");
     GuardAll();
   }
   void AfterReset() override {
@@ -288,7 +288,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
        mode != core::SessionMode::kSpeculative) ||
       identity_.empty() || context > model_->MaxContext() ||
       (mode == core::SessionMode::kSpeculative && !model_->HasMtp()))
-    throw std::invalid_argument("invalid Flash-Next adapter configuration");
+    throw std::invalid_argument("invalid qwen4exp adapter configuration");
   const auto put = [&](std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i)
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
@@ -313,7 +313,7 @@ ContinuationAdapter::~ContinuationAdapter() = default;
 ContinuationAdapter::State& ContinuationAdapter::As(cache::Slot& slot) const {
   auto& state = dynamic_cast<State&>(slot);
   if (&state.adapter != this)
-    throw std::invalid_argument("slot belongs to another Flash-Next adapter");
+    throw std::invalid_argument("slot belongs to another qwen4exp adapter");
   return state;
 }
 const ContinuationAdapter::State& ContinuationAdapter::As(
@@ -398,7 +398,7 @@ std::vector<cache::ComponentPosition> ContinuationAdapter::Positions(
     const cache::Slot& slot) const {
   const auto& state = As(slot);
   if (!state.IsValid())
-    throw std::logic_error("cannot query an invalid Flash-Next slot");
+    throw std::logic_error("cannot query an invalid qwen4exp slot");
   const auto& native = state.CaptureState();
   return layout_.Positions(native.position_, native.mtp_.position,
                            native.blocks_, native.mtp_.blocks);
@@ -407,7 +407,7 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
                                                    Rows first, Rows end) const {
   const auto& state = As(slot);
   if (!state.IsValid() || first > end || end > context_)
-    throw std::invalid_argument("invalid Flash-Next prefill plan");
+    throw std::invalid_argument("invalid qwen4exp prefill plan");
   std::vector<Rows> result;
   while (first < end) {
     const auto remaining = end - first;
@@ -427,11 +427,11 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
   const auto& state = As(slot);
   if (!state.IsValid() || state.pending || state.checkpoint)
     throw std::logic_error(
-        "Flash-Next slot is not ready for checkpoint planning");
+        "qwen4exp slot is not ready for checkpoint planning");
   if (boundary <= state.session->Position() || boundary > context_ ||
       !state.session->PrefillCheckpointBytes(
           static_cast<std::uint32_t>(boundary)))
-    throw std::invalid_argument("unsupported Flash-Next in-pass boundary");
+    throw std::invalid_argument("unsupported qwen4exp in-pass boundary");
   const auto& native = *state.session->session_;
   const auto& config = model_->config();
   const auto draft =
@@ -444,7 +444,7 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
 const ContinuationComponent& ContinuationAdapter::Component(
     cache::ComponentId id) const {
   if (!id.value || id.value > layout_.Components().size())
-    throw std::invalid_argument("invalid Flash-Next component ID");
+    throw std::invalid_argument("invalid qwen4exp component ID");
   return layout_.Components()[id.value - 1];
 }
 void* ContinuationAdapter::RowData(
@@ -526,13 +526,13 @@ void ContinuationAdapter::BeginRestore(
   auto& state = As(slot);
   state.BeforeExecution();
   if (positions.size() != descriptors_.size())
-    throw std::invalid_argument("incomplete Flash-Next restore positions");
+    throw std::invalid_argument("incomplete qwen4exp restore positions");
   std::vector<cache::ComponentPosition> ordered;
   ordered.reserve(descriptors_.size());
   for (const auto& descriptor : descriptors_) {
     if (std::ranges::count(positions, descriptor.id,
                            &cache::ComponentPosition::id) != 1)
-      throw std::invalid_argument("missing or duplicate Flash-Next frontier");
+      throw std::invalid_argument("missing or duplicate qwen4exp frontier");
     ordered.push_back(*std::ranges::find(positions, descriptor.id,
                                          &cache::ComponentPosition::id));
   }
@@ -540,7 +540,7 @@ void ContinuationAdapter::BeginRestore(
     for (std::size_t i = 0; i < ordered.size(); ++i)
       if (layout_.Components()[i].part == part) {
         if (ordered[i].valid_rows > context_)
-          throw std::invalid_argument("Flash-Next frontier exceeds context");
+          throw std::invalid_argument("qwen4exp frontier exceeds context");
         return static_cast<std::uint32_t>(ordered[i].valid_rows);
       }
     return 0;
@@ -551,7 +551,7 @@ void ContinuationAdapter::BeginRestore(
       layout_.Positions(target, draft, frontier(ContinuationPart::kPooledKeys),
                         frontier(ContinuationPart::kDraftPooledKeys));
   if (ordered != expected)
-    throw std::invalid_argument("inconsistent Flash-Next component frontiers");
+    throw std::invalid_argument("inconsistent qwen4exp component frontiers");
   // Allocate host capacity and coverage first; any refusal leaves execution
   // valid. Guard all ranges while the original state is still readable.
   state.session->tokens_.reserve(target);
@@ -731,7 +731,7 @@ cache::Completion ContinuationAdapter::CapturePrivate(
       cache::PrivateStateBytes(
           Component(id).descriptor,
           As(const_cast<cache::Slot&>(slot)).CaptureState().position_))
-    throw std::invalid_argument("incorrect Flash-Next private buffer size");
+    throw std::invalid_argument("incorrect qwen4exp private buffer size");
   return CapturePrivatePiece(slot, id, 0, bytes, stream);
 }
 cache::Completion ContinuationAdapter::CapturePrivatePiece(
@@ -740,13 +740,13 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   auto& state = As(const_cast<cache::Slot&>(slot));
   if (!state.IsValid() || state.session->session_->spec_tokens_)
     throw std::logic_error(
-        "cannot capture an invalid or speculative Flash-Next frontier");
+        "cannot capture an invalid or speculative qwen4exp frontier");
   const auto& component = Component(id);
   const auto total = cache::PrivateStateBytes(component.descriptor,
                                               state.CaptureState().position_);
   if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || bytes.size() > total - offset)
-    throw std::invalid_argument("invalid Flash-Next private piece");
+    throw std::invalid_argument("invalid qwen4exp private piece");
   // The live recurrent states may lack a decode chain's rows (GdnChainWords):
   // store them first, on the chain stream (this may run beside a peer's
   // graph recording on the executor stream). Checkpoint views never chain.
@@ -756,7 +756,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     if (!model_->executor_->MaterializeGdn(
             *state.session->session_, &error,
             rocm::Executor::MaterializeOn::kIdle))
-      throw std::runtime_error("Flash-Next recurrent chain failed: " + error);
+      throw std::runtime_error("qwen4exp recurrent chain failed: " + error);
   }
   std::array<std::byte, kContinuationMetadataBytes> host_metadata{};
   if (component.part == ContinuationPart::kMetadata) {
@@ -833,12 +833,12 @@ cache::Completion ContinuationAdapter::LoadPrivate(
     cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
-    throw std::logic_error("Flash-Next load requires an unfailed restore");
+    throw std::logic_error("qwen4exp load requires an unfailed restore");
   try {
     if (bytes.size() !=
         cache::PrivateStateBytes(Component(id).descriptor,
                                  state.expected.at(id.value - 1).valid_rows))
-      throw std::invalid_argument("incorrect Flash-Next private buffer size");
+      throw std::invalid_argument("incorrect qwen4exp private buffer size");
     return LoadPrivatePiece(slot, id, 0, bytes, stream);
   } catch (...) {
     state.failed = true;
@@ -850,14 +850,14 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     std::span<const std::byte> bytes, cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
-    throw std::logic_error("Flash-Next load requires an unfailed restore");
+    throw std::logic_error("qwen4exp load requires an unfailed restore");
   try {
     const auto& component = Component(id);
     const auto total = cache::PrivateStateBytes(
         component.descriptor, state.expected.at(id.value - 1).valid_rows);
     if (component.descriptor.kind != cache::ComponentKind::kPrivateState ||
         offset > total || bytes.size() > total - offset)
-      throw std::invalid_argument("invalid Flash-Next private piece");
+      throw std::invalid_argument("invalid qwen4exp private piece");
     const auto region = PrivateRegion(state, component, true);
     {
       const std::lock_guard lock(state.jobs_mutex);
@@ -903,7 +903,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   auto& state = As(const_cast<cache::Slot&>(slot));
   const auto& component = Component(id);
   if (!state.IsValid())
-    throw std::logic_error("cannot read an invalid Flash-Next slot");
+    throw std::logic_error("cannot read an invalid qwen4exp slot");
   const auto& native = state.CaptureState();
   const auto rows = FrontierRows(native, component.part);
   // Private state may name rows too (cache::PrivateStateBytes): only append
@@ -911,7 +911,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   const auto row = component.descriptor.row_bytes;
   if (component.descriptor.kind != cache::ComponentKind::kAppendRows || !row ||
       first > end || end > rows || bytes.size() != (end - first) * row)
-    throw std::invalid_argument("invalid Flash-Next row capture");
+    throw std::invalid_argument("invalid qwen4exp row capture");
   const auto region = RowRegion(state, component, first, end);
   return Transfer(
       state, false, stream, [&](gufo::hip::TransferStream& transfer) {
@@ -942,13 +942,13 @@ std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
     return {};
   if (!state.IsValid() ||
       component.descriptor.kind != cache::ComponentKind::kAppendRows)
-    throw std::logic_error("cannot borrow invalid Flash-Next rows");
+    throw std::logic_error("cannot borrow invalid qwen4exp rows");
   const auto positions = Positions(slot);
   const auto position =
       std::ranges::find(positions, id, &cache::ComponentPosition::id);
   const auto row = component.descriptor.row_bytes;
   if (position == positions.end() || first >= end || end > position->valid_rows)
-    throw std::invalid_argument("invalid Flash-Next borrowed range");
+    throw std::invalid_argument("invalid qwen4exp borrowed range");
   const Rows offset = component.part == ContinuationPart::kKvarnRecords ? 1 : 0;
   return {static_cast<const std::byte*>(
               RowData(const_cast<State&>(state), component)) +
@@ -980,7 +980,7 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
   const auto& native = state.CaptureState();
   const auto frontier = FrontierRows(native, component.part);
   if (end > frontier)
-    throw std::invalid_argument("retained Flash-Next rows exceed frontier");
+    throw std::invalid_argument("retained qwen4exp rows exceed frontier");
   const auto rows = BlockRows(component);
   const auto offset = component.part == ContinuationPart::kKvarnRecords ? 1 : 0;
   if ((first + offset) / rows != (end - 1 + offset) / rows)
@@ -1025,7 +1025,7 @@ cache::Adapter::RetainedRows ContinuationAdapter::RetainRows(
   const auto region =
       RowRegion(const_cast<State&>(state), component, first, end);
   if (region.pieces.size() != 1 || region.pieces.front().host)
-    throw std::logic_error("retained Flash-Next rows are not one device span");
+    throw std::logic_error("retained qwen4exp rows are not one device span");
   const auto& piece = region.pieces.front();
   return {std::shared_ptr<const void>(std::move(retained), piece.pointer),
           piece.bytes};
@@ -1064,14 +1064,14 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
     std::span<const std::byte> bytes, cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
-    throw std::logic_error("Flash-Next load requires an unfailed restore");
+    throw std::logic_error("qwen4exp load requires an unfailed restore");
   try {
     const auto& component = Component(id);
     const auto row = component.descriptor.row_bytes;
     if (component.descriptor.kind != cache::ComponentKind::kAppendRows ||
         !row || first > end || end > state.expected[id.value - 1].valid_rows ||
         bytes.size() != (end - first) * row)
-      throw std::invalid_argument("invalid Flash-Next row restore");
+      throw std::invalid_argument("invalid qwen4exp row restore");
     Region region;
     {
       const std::lock_guard lock(state.jobs_mutex);
@@ -1139,7 +1139,7 @@ bool ContinuationAdapter::Validate(
     cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
   auto& state = As(slot);
   if (!state.restoring)
-    throw std::logic_error("Flash-Next validation requires an active restore");
+    throw std::logic_error("qwen4exp validation requires an active restore");
   const auto refuse = [&] {
     state.failed = true;
     return false;

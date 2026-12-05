@@ -155,8 +155,6 @@ private:
   std::uint64_t extra_bytes_ = 0;
 };
 
-/// Per-sequence state on the device: recurrent SSM state, KV and indexer
-/// caches, PLE conv history, plus the host-side n-gram window. A
 /// The KVarN plan of one forward over rows [start, start + rows): decode and
 /// verification passes of at most 128 rows quantize a group that ends inside
 /// the pass in each layer (hip::PlanKvarnPass); prompt chunks of any width
@@ -173,6 +171,8 @@ struct KvarnPass {
   std::uint32_t flushed_end{hip::kKvarnSinkTokens};
 };
 
+/// Per-sequence state on the device: recurrent SSM state, KV and indexer
+/// caches, PLE conv history, plus the host-side n-gram window. A
 /// speculative forward additionally keeps per-token snapshots of every
 /// recurrent buffer so the batch can be cut back to its accepted prefix.
 class Session {
@@ -316,9 +316,11 @@ private:
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
-    __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]
-    __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
-    float* index_k{nullptr};   ///< [index_capacity][indexer_dim] raw ring
+    /// K and V rows of kv_heads * d halves: block planes addressed through
+    /// kv_blocks (KvBlockGeometry), or contiguous [max_context] rows.
+    __half* k_cache{nullptr};
+    __half* v_cache{nullptr};
+    float* index_k{nullptr};  ///< [index_capacity][indexer_dim] raw ring
     /// Rows of the index_k ring (Session::index_capacity_), its modulus.
     std::uint32_t index_capacity{0};
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
@@ -504,8 +506,9 @@ public:
     /// Largest session context. Zero selects the native context; values
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
-    /// Trunk attention K/V as KVarN k4v4 records with token-major values
-    /// (plan/exl3/archive/F1-KVARN-DESIGN.md); the MTP layer stays FP16.
+    /// Trunk attention K/V as KVarN records of width kvarn_bits (4, 6 or 8)
+    /// with token-major values (plan/exl3/archive/F1-KVARN-DESIGN.md); the
+    /// MTP layer stays FP16.
     bool kvarn{false};
     int kvarn_bits{4};
     /// Recurrent state storage (`--recurrent-state`): FP32, or FP16 rounded
@@ -1860,7 +1863,7 @@ private:
   /// copied to wide_base_. So after the pass the live state holds every row
   /// (a full acceptance commits nothing), wide_state_ the last segment's
   /// start and wide_base_ the state before the pass (RollbackWide). For the
-  /// production geometry (36 linear layers) that is 45.7 MiB per segment
+  /// Flash-Next geometry (36 linear layers) that is 45.7 MiB per segment
   /// past the first plus 216 MiB of wide_state_ and wide_base_ (108 MiB for
   /// FP16 state), 536 MiB at 64 rows (WideSegmentFloats, WideStateBytes),
   /// allocated by ReserveDecodeScratch or else on first use, and until then

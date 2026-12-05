@@ -19,7 +19,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       !c.num_layers || !c.AttentionKvDim() || !c.indexer_head_dim ||
       !c.indexer_top_k || !c.ssm_conv_kernel || !c.ssm_head_dim ||
       !c.ssm_num_v_heads || !c.HcDim() || !c.vocab_size || (mtp && !kept_rows))
-    throw std::invalid_argument("invalid Flash-Next continuation geometry");
+    throw std::invalid_argument("invalid qwen4exp continuation geometry");
   raw_capacity_ = std::min(context, std::max(c.indexer_top_k, ratio_ - 1));
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0,
@@ -106,7 +106,7 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
       target - blocks * ratio_ > raw_capacity_ ||
       draft - draft_blocks * ratio_ > raw_capacity_ ||
       (!mtp_ && (draft || draft_blocks)))
-    throw std::invalid_argument("invalid Flash-Next continuation frontier");
+    throw std::invalid_argument("invalid qwen4exp continuation frontier");
   std::vector<cache::ComponentPosition> positions;
   positions.reserve(components_.size());
   for (const auto& component : components_) {
