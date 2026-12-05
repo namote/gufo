@@ -397,14 +397,178 @@ void CheckExtendedPrefillCheckpoint(const std::shared_ptr<qfn::Model>& model,
             << " boundary=" << boundary << " exact\n";
 }
 
+/// Prompt-boundary, persistent, mid-decode and deferred-residual round trips
+/// and the restore rejections.
+void CheckRoundTrips(const std::shared_ptr<qfn::Model>& model,
+                     std::span<const std::int32_t> prompt,
+                     std::uint32_t kContext) {
+  std::string error;
+  const sampling::SamplingConfig config{
+      .temperature = 0.8F, .top_k = 40, .top_p = 0.9F, .seed = 7};
+  constexpr std::size_t kTokens = 48;
+
+  auto origin = model->CreateSession(
+      model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                      : gufo::core::SessionMode::kAutoregressive,
+      kContext, &error);
+  Require(origin != nullptr, error);
+  Require(origin->Sync(prompt, &error), error);
+  const std::vector<float> prompt_logits(origin->Logits().begin(),
+                                         origin->Logits().end());
+
+  auto start = std::chrono::steady_clock::now();
+  auto at_prompt = origin->SaveSnapshot(&error);
+  Require(at_prompt != nullptr, error);
+  const double save_ms = Millis(start);
+  Require(at_prompt->SizeBytes() == origin->SnapshotBytes(),
+          "snapshot size differs from the estimate");
+  std::cout << "snapshot tokens=" << prompt.size()
+            << " bytes=" << at_prompt->SizeBytes() << " save_ms=" << save_ms
+            << "\n";
+
+  const Decoded expected = Decode(*origin, kTokens, config, 8);
+  Require(expected.stats.drafted > 0, "MTP did not draft");
+
+  // Restore into a fresh session.
+  auto restored = model->CreateSession(
+      model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                      : gufo::core::SessionMode::kAutoregressive,
+      kContext, &error);
+  Require(restored != nullptr, error);
+  start = std::chrono::steady_clock::now();
+  Require(restored->RestoreSnapshot(*at_prompt, &error), error);
+  std::cout << "restore_ms=" << Millis(start) << "\n";
+  Require(std::equal(prompt.begin(), prompt.end(), restored->Tokens().begin(),
+                     restored->Tokens().end()),
+          "restored tokens differ");
+  Require(restored->Position() == prompt.size(), "restored position");
+  Require(std::memcmp(prompt_logits.data(), restored->Logits().data(),
+                      prompt_logits.size() * sizeof(float)) == 0,
+          "restored logits differ");
+  RequireSame(expected, Decode(*restored, kTokens, config, 8),
+              "fresh session restore");
+
+  // The persistent byte form restores the same way.
+  std::vector<std::uint8_t> bytes(at_prompt->SizeBytes());
+  Require(at_prompt->CopyTo(bytes), "snapshot copy");
+  auto persisted = model->CreateSession(
+      model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                      : gufo::core::SessionMode::kAutoregressive,
+      kContext, &error);
+  Require(persisted != nullptr, error);
+  Require(persisted->RestoreSnapshot(bytes, &error), error);
+  RequireSame(expected, Decode(*persisted, kTokens, config, 8),
+              "persistent restore");
+
+  // Restoring over a session that already decoded discards its state.
+  Require(origin->RestoreSnapshot(*at_prompt, &error), error);
+  RequireSame(expected, Decode(*origin, kTokens, config, 8),
+              "restore over a used session");
+
+  // Single-token decoding from a restored session also matches.
+  Require(origin->RestoreSnapshot(*at_prompt, &error), error);
+  const Decoded single = Decode(*origin, 16, config, 1);
+  Require(restored->RestoreSnapshot(*at_prompt, &error), error);
+  Require(single.tokens == Decode(*restored, 16, config, 1).tokens,
+          "single-token decode differs after restore");
+
+  // A mid-decode snapshot carries the draft block's caught-up state and
+  // the partial batch of kept trunk rows.
+  Require(origin->RestoreSnapshot(*at_prompt, &error), error);
+  const Decoded first_half = Decode(*origin, 16, config, 8);
+  auto mid = origin->SaveSnapshot(&error);
+  Require(mid != nullptr, error);
+  const Decoded second_half = Decode(*origin, kTokens, config, 8);
+  Require(restored->RestoreSnapshot(*mid, &error), error);
+  Require(restored->Position() == prompt.size() + first_half.tokens.size(),
+          "mid-decode position");
+  // Controller state is part of a stochastic continuation's replay.
+  RequireSame(second_half, Decode(*restored, kTokens, config, 8),
+              "mid-decode restore");
+
+  // Capture a rejected proposal before its residual has been evaluated.
+  // The context snapshot and the request-owned sampler must replay together.
+  auto pending = model->CreateSession(
+      model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                      : gufo::core::SessionMode::kAutoregressive,
+      kContext, &error);
+  const auto short_prompt = std::span(prompt).first(16);
+  Require(pending && pending->Sync(short_prompt, &error), error);
+  const std::vector<sampling::TokenId> short_history(short_prompt.begin(),
+                                                     short_prompt.end());
+  sampling::SamplerState sampler({.temperature = 2.0F, .seed = 73},
+                                 short_history);
+  bool rejected = false;
+  for (unsigned attempt = 0; attempt < 32 && !rejected; ++attempt) {
+    qfn::Session::DecodeResult step;
+    Require(pending->DecodeStep(2, sampler, &step, &error, false), error);
+    rejected = step.tokens.size() == 1;
+  }
+  Require(rejected, "snapshot test did not exercise a deferred residual");
+  auto residual_snapshot = pending->SaveSnapshot(&error);
+  Require(residual_snapshot != nullptr, error);
+  auto replay_sampler = sampler;
+  const auto residual_expected = Decode(*pending, 16, sampler, 8);
+  Require(restored->RestoreSnapshot(*residual_snapshot, &error), error);
+  RequireSame(residual_expected, Decode(*restored, 16, replay_sampler, 8),
+              "deferred residual restore");
+  Require(sampler.rng_state() == replay_sampler.rng_state(),
+          "deferred residual restore changed RNG");
+
+  // Extending the restored context keeps the prefix.
+  Require(restored->RestoreSnapshot(*at_prompt, &error), error);
+  std::vector<std::int32_t> extended(prompt.begin(), prompt.end());
+  extended.insert(extended.end(), expected.tokens.begin(),
+                  expected.tokens.end());
+  Require(restored->Sync(extended, &error), error);
+  Require(origin->RestoreSnapshot(*at_prompt, &error), error);
+  Require(origin->Sync(extended, &error), error);
+  Require(std::memcmp(origin->Logits().data(), restored->Logits().data(),
+                      prompt_logits.size() * sizeof(float)) == 0,
+          "extension after restore differs");
+
+  // Cached state from older prefill arithmetic must be rebuilt.
+  auto incompatible = bytes;
+  const std::uint32_t old_version = qfn::Session::kSnapshotPayloadVersion - 1;
+  std::memcpy(incompatible.data() + 8, &old_version, sizeof(old_version));
+  Require(!restored->RestoreSnapshot(incompatible, &error),
+          "incompatible snapshot version accepted");
+  Require(restored->Position() == extended.size(),
+          "incompatible snapshot disturbed the session");
+
+  // Rejections: truncated payload, and a context too small to hold it.
+  Require(
+      !restored->RestoreSnapshot(
+          std::span<const std::uint8_t>(bytes).first(bytes.size() / 2), &error),
+      "truncated payload accepted");
+  Require(restored->Position() == extended.size(),
+          "rejected payload disturbed the session");
+  auto small = model->CreateSession(
+      model->HasMtp() ? gufo::core::SessionMode::kSpeculative
+                      : gufo::core::SessionMode::kAutoregressive,
+      2048, &error);
+  Require(small != nullptr, error);
+  Require(!small->RestoreSnapshot(*at_prompt, &error),
+          "oversized snapshot accepted");
+  std::cout << "snapshot round trips exact=1\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const bool extended = argc == 6 && std::string_view(argv[5]) == "--extended";
-  if ((argc != 5 && !extended) || std::string_view(argv[1]) != "--model" ||
+  const std::string_view option = argc == 6 ? argv[5] : "";
+  const bool extended = option == "--extended";
+  // --kvarn-k{4,6,8}: the round trips and borrowed checkpoints of a KVarN
+  // session (records, sink and tail rows in place of the trunk FP16 K/V).
+  const int kvarn_bits = option == "--kvarn-k4"   ? 4
+                         : option == "--kvarn-k6" ? 6
+                         : option == "--kvarn-k8" ? 8
+                                                  : 0;
+  if ((argc != 5 && !extended && kvarn_bits == 0) ||
+      std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: snapshot_test --model FIRST.gguf --mtp-model MTP.gguf "
-                 "[--extended]\n";
+                 "[--extended | --kvarn-k4 | --kvarn-k6 | --kvarn-k8]\n";
     return 77;
   }
   try {
@@ -415,9 +579,12 @@ int main(int argc, char** argv) {
         {.max_context = kContext,
          .mtp_model_path = argv[4],
          .max_draft_tokens = 7,
-         .rope_scaling = qfn::RopeScalingForContext(kContext, 262144)},
+         .rope_scaling = qfn::RopeScalingForContext(kContext, 262144),
+         .kvarn = kvarn_bits != 0,
+         .kvarn_bits = kvarn_bits != 0 ? kvarn_bits : 4},
         &error);
     Require(model != nullptr, error);
+    Require(model->Kvarn() == (kvarn_bits != 0), "KVarN option not applied");
     if (extended) {
       for (const auto mode : {gufo::core::SessionMode::kAutoregressive,
                               gufo::core::SessionMode::kSpeculative}) {
@@ -435,6 +602,16 @@ int main(int argc, char** argv) {
     std::vector<std::int32_t> prompt(4095);
     for (std::size_t i = 0; i < prompt.size(); ++i)
       prompt[i] = pattern[i % pattern.size()];
+    if (kvarn_bits != 0) {
+      // Borrowed and serialized captures at several positions, each with
+      // another count of records, restore exactly.
+      for (const auto mode : {gufo::core::SessionMode::kAutoregressive,
+                              gufo::core::SessionMode::kSpeculative})
+        CheckBorrowedSnapshots(model, prompt, mode);
+      CheckRoundTrips(model, prompt, kContext);
+      std::cout << "KVarN k" << kvarn_bits << " snapshots exact=1\n";
+      return 0;
+    }
     CheckPrefillCheckpoint(model, prompt,
                            gufo::core::SessionMode::kAutoregressive);
     CheckPrefillCheckpoint(model, prompt,
@@ -481,154 +658,7 @@ int main(int argc, char** argv) {
     CheckDeviceExhaustion(model, prompt,
                           gufo::core::SessionMode::kAutoregressive);
     CheckDeviceExhaustion(model, prompt, gufo::core::SessionMode::kSpeculative);
-    const sampling::SamplingConfig config{
-        .temperature = 0.8F, .top_k = 40, .top_p = 0.9F, .seed = 7};
-    constexpr std::size_t kTokens = 48;
-
-    auto origin = model->CreateSession(
-        model->HasMtp() ? gufo::core::SessionMode::kSpeculative
-                        : gufo::core::SessionMode::kAutoregressive,
-        kContext, &error);
-    Require(origin != nullptr, error);
-    Require(origin->Sync(prompt, &error), error);
-    const std::vector<float> prompt_logits(origin->Logits().begin(),
-                                           origin->Logits().end());
-
-    auto start = std::chrono::steady_clock::now();
-    auto at_prompt = origin->SaveSnapshot(&error);
-    Require(at_prompt != nullptr, error);
-    const double save_ms = Millis(start);
-    Require(at_prompt->SizeBytes() == origin->SnapshotBytes(),
-            "snapshot size differs from the estimate");
-    std::cout << "snapshot tokens=" << prompt.size()
-              << " bytes=" << at_prompt->SizeBytes() << " save_ms=" << save_ms
-              << "\n";
-
-    const Decoded expected = Decode(*origin, kTokens, config, 8);
-    Require(expected.stats.drafted > 0, "MTP did not draft");
-
-    // Restore into a fresh session.
-    auto restored = model->CreateSession(
-        model->HasMtp() ? gufo::core::SessionMode::kSpeculative
-                        : gufo::core::SessionMode::kAutoregressive,
-        kContext, &error);
-    Require(restored != nullptr, error);
-    start = std::chrono::steady_clock::now();
-    Require(restored->RestoreSnapshot(*at_prompt, &error), error);
-    std::cout << "restore_ms=" << Millis(start) << "\n";
-    Require(std::equal(prompt.begin(), prompt.end(), restored->Tokens().begin(),
-                       restored->Tokens().end()),
-            "restored tokens differ");
-    Require(restored->Position() == prompt.size(), "restored position");
-    Require(std::memcmp(prompt_logits.data(), restored->Logits().data(),
-                        prompt_logits.size() * sizeof(float)) == 0,
-            "restored logits differ");
-    RequireSame(expected, Decode(*restored, kTokens, config, 8),
-                "fresh session restore");
-
-    // The persistent byte form restores the same way.
-    std::vector<std::uint8_t> bytes(at_prompt->SizeBytes());
-    Require(at_prompt->CopyTo(bytes), "snapshot copy");
-    auto persisted = model->CreateSession(
-        model->HasMtp() ? gufo::core::SessionMode::kSpeculative
-                        : gufo::core::SessionMode::kAutoregressive,
-        kContext, &error);
-    Require(persisted != nullptr, error);
-    Require(persisted->RestoreSnapshot(bytes, &error), error);
-    RequireSame(expected, Decode(*persisted, kTokens, config, 8),
-                "persistent restore");
-
-    // Restoring over a session that already decoded discards its state.
-    Require(origin->RestoreSnapshot(*at_prompt, &error), error);
-    RequireSame(expected, Decode(*origin, kTokens, config, 8),
-                "restore over a used session");
-
-    // Single-token decoding from a restored session also matches.
-    Require(origin->RestoreSnapshot(*at_prompt, &error), error);
-    const Decoded single = Decode(*origin, 16, config, 1);
-    Require(restored->RestoreSnapshot(*at_prompt, &error), error);
-    Require(single.tokens == Decode(*restored, 16, config, 1).tokens,
-            "single-token decode differs after restore");
-
-    // A mid-decode snapshot carries the draft block's caught-up state and
-    // the partial batch of kept trunk rows.
-    Require(origin->RestoreSnapshot(*at_prompt, &error), error);
-    const Decoded first_half = Decode(*origin, 16, config, 8);
-    auto mid = origin->SaveSnapshot(&error);
-    Require(mid != nullptr, error);
-    const Decoded second_half = Decode(*origin, kTokens, config, 8);
-    Require(restored->RestoreSnapshot(*mid, &error), error);
-    Require(restored->Position() == prompt.size() + first_half.tokens.size(),
-            "mid-decode position");
-    // Controller state is part of a stochastic continuation's replay.
-    RequireSame(second_half, Decode(*restored, kTokens, config, 8),
-                "mid-decode restore");
-
-    // Capture a rejected proposal before its residual has been evaluated.
-    // The context snapshot and the request-owned sampler must replay together.
-    auto pending = model->CreateSession(
-        model->HasMtp() ? gufo::core::SessionMode::kSpeculative
-                        : gufo::core::SessionMode::kAutoregressive,
-        kContext, &error);
-    const auto short_prompt = std::span(prompt).first(16);
-    Require(pending && pending->Sync(short_prompt, &error), error);
-    const std::vector<sampling::TokenId> short_history(short_prompt.begin(),
-                                                       short_prompt.end());
-    sampling::SamplerState sampler({.temperature = 2.0F, .seed = 73},
-                                   short_history);
-    bool rejected = false;
-    for (unsigned attempt = 0; attempt < 32 && !rejected; ++attempt) {
-      qfn::Session::DecodeResult step;
-      Require(pending->DecodeStep(2, sampler, &step, &error, false), error);
-      rejected = step.tokens.size() == 1;
-    }
-    Require(rejected, "snapshot test did not exercise a deferred residual");
-    auto residual_snapshot = pending->SaveSnapshot(&error);
-    Require(residual_snapshot != nullptr, error);
-    auto replay_sampler = sampler;
-    const auto residual_expected = Decode(*pending, 16, sampler, 8);
-    Require(restored->RestoreSnapshot(*residual_snapshot, &error), error);
-    RequireSame(residual_expected, Decode(*restored, 16, replay_sampler, 8),
-                "deferred residual restore");
-    Require(sampler.rng_state() == replay_sampler.rng_state(),
-            "deferred residual restore changed RNG");
-
-    // Extending the restored context keeps the prefix.
-    Require(restored->RestoreSnapshot(*at_prompt, &error), error);
-    std::vector<std::int32_t> extended = prompt;
-    extended.insert(extended.end(), expected.tokens.begin(),
-                    expected.tokens.end());
-    Require(restored->Sync(extended, &error), error);
-    Require(origin->RestoreSnapshot(*at_prompt, &error), error);
-    Require(origin->Sync(extended, &error), error);
-    Require(std::memcmp(origin->Logits().data(), restored->Logits().data(),
-                        prompt_logits.size() * sizeof(float)) == 0,
-            "extension after restore differs");
-
-    // Cached state from older prefill arithmetic must be rebuilt.
-    auto incompatible = bytes;
-    const std::uint32_t old_version = qfn::Session::kSnapshotPayloadVersion - 1;
-    std::memcpy(incompatible.data() + 8, &old_version, sizeof(old_version));
-    Require(!restored->RestoreSnapshot(incompatible, &error),
-            "incompatible snapshot version accepted");
-    Require(restored->Position() == extended.size(),
-            "incompatible snapshot disturbed the session");
-
-    // Rejections: truncated payload, and a context too small to hold it.
-    Require(!restored->RestoreSnapshot(
-                std::span<const std::uint8_t>(bytes).first(bytes.size() / 2),
-                &error),
-            "truncated payload accepted");
-    Require(restored->Position() == extended.size(),
-            "rejected payload disturbed the session");
-    auto small = model->CreateSession(
-        model->HasMtp() ? gufo::core::SessionMode::kSpeculative
-                        : gufo::core::SessionMode::kAutoregressive,
-        2048, &error);
-    Require(small != nullptr, error);
-    Require(!small->RestoreSnapshot(*at_prompt, &error),
-            "oversized snapshot accepted");
-    std::cout << "snapshot round trips exact=1\n";
+    CheckRoundTrips(model, prompt, kContext);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << "\n";

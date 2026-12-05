@@ -543,6 +543,20 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
          h.rope_beta_slow == mine.rope_beta_slow;
 }
 
+/// End of the payload's leading state regions (WalkSnapshot's first two
+/// loops): every linear layer's convolution and recurrent state, then the
+/// PLE history. Their size does not depend on the position.
+std::uint64_t SnapshotStateEnd(const SnapshotHeader& h) {
+  std::uint64_t linear = 0;
+  for (std::uint32_t il = 0; il < h.num_layers; ++il)
+    linear += ((il + 1) % h.full_attention_interval) != 0;
+  return sizeof(SnapshotHeader) +
+         linear *
+             (std::uint64_t{h.conv_elems} * sizeof(float) +
+              std::uint64_t{h.state_elems} * SnapshotStateElementBytes(h)) +
+         std::uint64_t{h.ple_elems} * sizeof(float);
+}
+
 }  // namespace
 
 template<typename Visit>
@@ -786,15 +800,22 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     pending->lineage_ = session.snapshot_lineage_;
     pending->storage_ = std::move(storage);
     pending->payload_ = payload.data();
-    std::uint64_t mutable_prefix = sizeof(SnapshotHeader);
-    (void)WalkSnapshot(h, nullptr,
-                       [&](void*, std::uint64_t offset, std::uint64_t bytes,
-                           const char*, std::uint64_t row_bytes, bool, bool) {
-                         if (row_bytes != 0)
-                           return false;
-                         mutable_prefix = offset + bytes;
-                         return true;
-                       });
+    // The mutable block holds the position-independent state regions that
+    // lead every payload (SnapshotStateEnd), so every capture asks the
+    // allocator for the same spare size, the one DeferredScratchBytes
+    // reserves. A KVarN payload's sink, records, tail rows and indexer ring
+    // that follow are not row regions; they grow with the position and go
+    // to the extra storage like those of the later attention layers.
+    const std::uint64_t mutable_prefix = SnapshotStateEnd(h);
+    (void)WalkSnapshot(
+        h, nullptr,
+        [&](void*, std::uint64_t offset, std::uint64_t bytes, const char*,
+            std::uint64_t row_bytes, bool, bool) {
+          if (offset < mutable_prefix &&
+              (row_bytes != 0 || offset + bytes > mutable_prefix))
+            throw std::logic_error("snapshot state regions changed layout");
+          return offset < mutable_prefix;
+        });
     std::uint64_t extra_bytes = 0;
     (void)WalkSnapshot(h, nullptr,
                        [&](void*, std::uint64_t offset, std::uint64_t bytes,
@@ -984,8 +1005,6 @@ bool Executor::RestoreSnapshot(Session& session,
                 "image snapshot layout does not match its prompt attachment");
     return false;
   }
-  if (layout.images.empty())
-    session.ConfigureVision(nullptr, nullptr, stream_);
   // The session's queued work targets buffers the copies overwrite.
   if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
     return false;
@@ -1062,6 +1081,10 @@ bool Executor::RestoreSnapshot(Session& session,
     session.snapshots_->Preserve(trunk_keep, draft_keep, trunk_blocks,
                                  draft_blocks);
   }
+  // The first change to the session, after every check that can refuse the
+  // restore: a refused restore keeps the session's images.
+  if (layout.images.empty())
+    session.ConfigureVision(nullptr, nullptr, stream_);
   // Every recurrent state and history is overwritten below: a chain no
   // longer applies (and no rollback rows may be read for it).
   session.DropGdnChain();

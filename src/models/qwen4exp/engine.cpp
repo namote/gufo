@@ -2529,6 +2529,26 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
       draws[i] = r.sampler->SaveDrawState();
       lookup_states[i] = r.session->lookup_.Save();
     }
+    // Map every row a batched cycle can write before any MTP work changes a
+    // peer's mutation epoch: a peer whose epoch changed is not retried, so a
+    // shared-pool exhaustion found later (ForwardBatch) failed every MTP peer
+    // of the cohort. A batched decode writes at most PrepareDecode's cap rows
+    // (it never verifies wide), and its MTP rows lie below them. A session
+    // that cannot map them stays out of the batch, untouched, and is retried
+    // alone below, where it maps only the rows its cycle uses.
+    try {
+      std::size_t rows = 1;
+      if constexpr (std::is_same_v<Request, DecodeRequest>) {
+        const std::size_t cap = std::min<std::size_t>(
+            {r.max_tokens, r.session->ContextSize() - r.session->Position(),
+             r.session->model_->executor_->max_speculative()});
+        rows = r.session->MtpEnabled() ? cap : std::min<std::size_t>(cap, 1);
+      }
+      r.session->session_->EnsureKvRows(r.session->Position() +
+                                        static_cast<std::uint32_t>(rows));
+    } catch (const std::exception&) {
+      continue;
+    }
     auto copy = r;
     copy.outcome = &outcome;
     active.push_back(copy);

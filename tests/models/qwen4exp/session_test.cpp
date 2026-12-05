@@ -16,6 +16,7 @@
 
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/hip/kv_block_pool.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/engine.hpp"
@@ -1185,6 +1186,91 @@ void CheckBatchFailureIsolation(const std::shared_ptr<qfn::Model>& model) {
   }
   std::cout << "batch preparation and mid-execution cancellation isolate peers "
                "and sampling replay\n";
+}
+
+// A shared-pool session that cannot map its cycle's rows leaves an MTP
+// cohort before any peer's state changes: the peer completes exactly as it
+// decodes alone, the starved session fails only with its own pool error and
+// decodes once the pool has room again. The old failure (every peer failed)
+// needs the cohort to draft; run it first on a fresh model (--pool-only),
+// whose batch policy drafts on this repeating prompt.
+void CheckPoolExhaustionInMtpCohort(const std::shared_ptr<qfn::Model>& model) {
+  if (!model->HasMtp())
+    return;
+  std::string error;
+  const auto mode = gufo::core::SessionMode::kSpeculative;
+  constexpr std::uint32_t kContext = 1024;
+  const auto geometry = model->KvGeometry(mode, kContext);
+  auto pool = std::make_shared<gufo::hip::KvBlockPool>(
+      std::vector<gufo::hip::KvBlockPlane>(geometry.planes().begin(),
+                                           geometry.planes().end()),
+      geometry.blocks() * 3);
+  const auto pattern = model->Tokenize("Repeat red, blue, red, blue, red,");
+  Require(!pattern.empty(), "empty prompt pattern");
+  // The trunk maps rows + kKvPooledRatio: at 251 tokens the anchor's MTP
+  // catch-up row still fits the first 256-token block and every later row
+  // (drafts, verification) needs the second one.
+  std::vector<std::int32_t> long_prompt(gufo::hip::kKvBlockTokens -
+                                        qfn::rocm::kKvPooledRatio - 1);
+  for (std::size_t i = 0; i < long_prompt.size(); ++i)
+    long_prompt[i] = pattern[i % pattern.size()];
+  const auto short_prompt = std::span(long_prompt).first(17);
+  constexpr std::size_t kTokens = 6;
+  // Greedy tokens do not depend on the verification width, so the peer's
+  // one batched step must be a prefix of the reference's tokens.
+  std::vector<std::int32_t> expected;
+  {
+    auto reference = model->CreateSession(mode, kContext, &error, pool);
+    Require(reference && reference->Sync(short_prompt, &error), error);
+    sampling::SamplerState sampler(sampling::SamplingConfig{});
+    while (expected.size() < kTokens) {
+      qfn::Session::DecodeResult result;
+      Require(reference->DecodeStep(kTokens - expected.size(), sampler, &result,
+                                    &error, false) &&
+                  !result.tokens.empty(),
+              error);
+      expected.insert(expected.end(), result.tokens.begin(),
+                      result.tokens.end());
+    }
+  }
+  auto starved = model->CreateSession(mode, kContext, &error, pool);
+  auto peer = model->CreateSession(mode, kContext, &error, pool);
+  Require(starved && peer && starved->Sync(long_prompt, &error) &&
+              peer->Sync(short_prompt, &error),
+          error);
+  auto filler = pool->Allocate(pool->free_blocks());
+  sampling::SamplerState a(sampling::SamplingConfig{}),
+      b(sampling::SamplingConfig{});
+  qfn::Session::DecodeResult ra, rb;
+  std::array<qfn::Session::BatchOutcome, 2> outcomes;
+  const std::array requests{
+      qfn::Session::DecodeRequest{starved.get(), kTokens, &a, &ra, false,
+                                  &outcomes[0]},
+      qfn::Session::DecodeRequest{peer.get(), kTokens, &b, &rb, false,
+                                  &outcomes[1]}};
+  // The starved session is retried alone (it may complete if its own cycle
+  // fits the mapped block); a failure must be its own pool error
+  // (KvBlockAllocator::Allocate).
+  (void)qfn::Session::DecodeBatch(requests, &error);
+  Require(
+      outcomes[0].completed ||
+          outcomes[0].error.find("KV block pool") != std::string::npos,
+      "the starved session failed for another reason: " + outcomes[0].error);
+  Require(outcomes[1].completed && peer->IsValid() && !rb.tokens.empty() &&
+              std::ranges::equal(
+                  rb.tokens, std::span(expected).first(
+                                 std::min(rb.tokens.size(), expected.size()))),
+          "pool exhaustion of one session failed or changed its MTP peer: " +
+              outcomes[1].error);
+  pool->Release(filler);
+  sampling::SamplerState again(sampling::SamplingConfig{});
+  qfn::Session::DecodeResult more;
+  Require(
+      starved->Sync(long_prompt, &error) &&
+          starved->DecodeStep(kTokens, again, &more, &error, false) &&
+          !more.tokens.empty(),
+      "the starved session did not decode after the pool had room: " + error);
+  std::cout << "pool exhaustion inside an MTP cohort drops only that session\n";
 }
 
 void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
@@ -2624,16 +2710,18 @@ int main(int argc, char** argv) {
   const bool serving_sampling_only =
       argc == 6 && std::string_view(argv[5]) == "--serving-sampling-only";
   const bool eos_only = argc == 6 && std::string_view(argv[5]) == "--eos-only";
+  const bool pool_only =
+      argc == 6 && std::string_view(argv[5]) == "--pool-only";
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
        !cache_only && !eos_only && !serving_sampling_only && !execution_only &&
-       !lookup_only && !draft_vocab_only && !logprobs_only) ||
+       !lookup_only && !draft_vocab_only && !logprobs_only && !pool_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
                  "[--batch-only | --prefill-only | --sampling-only | "
                  "--cache-only | --eos-only | --serving-sampling-only | "
                  "--lookup-only | --draft-vocab-only | --logprobs-only | "
-                 "--execution-only TOKENS]\n";
+                 "--pool-only | --execution-only TOKENS]\n";
     return 77;
   }
   if (execution_only) {
@@ -2687,6 +2775,10 @@ int main(int argc, char** argv) {
     }
     if (lookup_only) {
       CheckLookupBatch(model);
+      return 0;
+    }
+    if (pool_only) {
+      CheckPoolExhaustionInMtpCohort(model);
       return 0;
     }
     if (execution_only) {
@@ -2755,6 +2847,7 @@ int main(int argc, char** argv) {
     CheckRollbackReuse(model);
     CheckImageSnapshotAttachment(model);
     CheckBatchFailureIsolation(model);
+    CheckPoolExhaustionInMtpCohort(model);
     CheckBatchedSessions(model);
     CheckLookupBatch(model);
     // The checks above batch up to eight sessions; the draft-vocabulary

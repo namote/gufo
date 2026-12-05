@@ -291,6 +291,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return false;
     }
     if (!PleFetch(session, tokens, speculative, error_msg)) {
+      // PleFetch hashed the window forward before its read failed. The
+      // session is untouched (its epoch has not moved) and may be retried.
+      session.ngram_ = ngram;
       return false;
     }
   }

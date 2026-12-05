@@ -999,8 +999,16 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                         std::uint32_t rows, std::string* error) const {
   // EXL3 retains the serial fused shared MLP (expf and its FP16 down
   // boundary). The generic batch path uses a separate __expf SwiGLU.
-  if (l.ffn_gate_exps.exl3 != nullptr || rows <= kDecodeRows)
-    return Moe(l, x, out, rows, error);
+  if (l.ffn_gate_exps.exl3 != nullptr || rows <= kDecodeRows) {
+    if (!Moe(l, x, out, rows, error))
+      return false;
+    // CombineBatch applies no deferred MoE epilogue, and UseScratch drops
+    // one. Only the single-session path defers today (its Combine consumes
+    // it); a route that defers here would silently lose block_out.
+    if (moe_pending_ || moe_vec_pending_ || exl3_moe_pending_.layer != nullptr)
+      return Fail(error, "batched MoE left a deferred epilogue");
+    return true;
+  }
   const auto& c = config();
   const Scratch base = s_;
   if (!DenseBatch(l.router, x, base.router, rows, error))
