@@ -274,17 +274,18 @@ void TestGreedyEquality(qfn::Model& model,
     }
   }
   // A prompt that already holds part of the reply prefills in one Sync; the
-  // continuation still matches.
+  // continuation matches AR from the same prefilled prompt. (Prefill and
+  // decode passes round differently, so the reference must prefill too.)
   std::vector<std::int32_t> extended(prompt.begin(), prompt.end());
   extended.insert(extended.end(), ar.begin(), ar.begin() + kTokens / 2);
+  const auto ar_prefilled = GreedyAr(model, extended, kTokens - kTokens / 2);
   auto prefilled =
       model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
   Expect(prefilled && prefilled->Sync(extended, &error),
          "extended sync: " + error);
   if (prefilled) {
     gufo::sampling::SamplerState again;
-    Expect(Decode(*prefilled, kTokens - kTokens / 2, again) ==
-               std::vector<std::int32_t>(ar.begin() + kTokens / 2, ar.end()),
+    Expect(Decode(*prefilled, kTokens - kTokens / 2, again) == ar_prefilled,
            "a prefilled continuation decodes greedily");
   }
 }
