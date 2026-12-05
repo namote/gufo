@@ -434,9 +434,19 @@ __global__ void ExpertCountsKernel(const std::int32_t* ids,
   }
 }
 
+namespace {
+/// RouterTopKBody holds at most 1024 expert probabilities and 32 choices.
+void CheckRouterTopK(std::uint32_t n_experts, std::uint32_t k) {
+  if (n_experts == 0 || n_experts > 1024 || k == 0 || k > 32 || k > n_experts)
+    throw std::invalid_argument(
+        "router top-k takes at most 1024 experts and 32 choices");
+}
+}  // namespace
+
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, hipStream_t stream) {
+  CheckRouterTopK(n_experts, k);
   if (n_experts <= 512) {
     hipLaunchKernelGGL((RouterTopKKernel<512>), dim3(n_tokens), dim3(kThreads),
                        0, stream, logits, stride, ids, weights, n_experts, k);
@@ -456,6 +466,7 @@ void RouterTopKTiles(const float* logits, std::uint32_t stride,
       std::uint64_t{n_tokens} * k > kExl3FusedTileAssignments ||
       tile_rows == 0 || tile_rows > 8 || arrivals == nullptr)
     throw std::invalid_argument("fused router tiles: unsupported call");
+  CheckRouterTopK(n_experts, k);
   const auto kernel = n_experts <= 512 ? RouterTopKTilesKernel<512>
                                        : RouterTopKTilesKernel<1024>;
   hipLaunchKernelGGL(kernel, dim3(n_tokens), dim3(kThreads), 0, stream, logits,
@@ -504,7 +515,9 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
                   std::uint32_t n_tokens, std::uint32_t n_experts,
                   std::uint32_t k, hipStream_t stream) {
-  (void)hipMemsetAsync(counts, 0, n_experts * sizeof(std::uint32_t), stream);
+  if (hipMemsetAsync(counts, 0, n_experts * sizeof(std::uint32_t), stream) !=
+      hipSuccess)
+    throw std::runtime_error("ExpertCounts: clearing the counts failed");
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
   hipLaunchKernelGGL(ExpertCountsKernel, dim3(Blocks(slots)), dim3(kThreads), 0,
                      stream, ids, counts, slots);
@@ -552,6 +565,16 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         std::uint32_t gate_stride, float* out,
                         std::uint32_t n_tokens, std::uint32_t k,
                         std::uint32_t dim, hipStream_t stream) {
+  // Each thread loads four halves (8 bytes) of every expert row and stores
+  // a float4 of shared and out.
+  const bool aligned = reinterpret_cast<std::uintptr_t>(expert_out) % 8 == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(shared) |
+                        reinterpret_cast<std::uintptr_t>(out)) %
+                               16 ==
+                           0;
+  if (dim % 4 != 0 || !aligned)
+    throw std::invalid_argument(
+        "MoeEpilogueVec4F16 needs dim % 4 == 0 and aligned rows");
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<__half>,
                      dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,

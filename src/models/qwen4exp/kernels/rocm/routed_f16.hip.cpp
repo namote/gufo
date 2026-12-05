@@ -1177,6 +1177,9 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
                    std::uint32_t n_experts, hipStream_t stream) {
+  // RoutedPadBoundsKernel scans one padded count per thread of one block.
+  if (n_experts > 1024)
+    throw std::invalid_argument("RoutedCompact takes at most 1024 experts");
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
   hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
                      counts, pad_bounds, cursors, rows_token, rows_slot,

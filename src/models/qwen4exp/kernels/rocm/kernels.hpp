@@ -147,7 +147,8 @@ inline const std::uint32_t* KvarnFp16Rows() noexcept {
 /// halves) in place by the normalized 256-point Hadamard, as the KVarN
 /// store writes them (src/core/hip/detail/kvarn_device.hpp Fwht256).
 /// With `staging_first` other than kKvarnRingRows the rows are a contiguous
-/// staging buffer whose row 0 holds that position.
+/// staging buffer whose row 0 holds that position. At most 4 KV heads
+/// (std::invalid_argument).
 inline constexpr std::uint32_t kKvarnRingRows = ~0U;
 void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
                   std::uint32_t kv_heads, const std::uint32_t* start_pos,
@@ -401,6 +402,7 @@ std::uint32_t HcInjectPartsVec4(std::uint32_t hidden);
 /// Non-empty `slabs` (four streams, hidden % 256 == 0, k == hidden) also
 /// receive mixed rotated for the next EXL3 decode projections; returns
 /// whether they were written (false launches the plain epilogue).
+/// Throws std::invalid_argument unless 1 <= streams <= 8.
 bool HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
                    float* mixed, float* inject, std::uint32_t n_tokens,
                    std::uint32_t hidden, std::uint32_t streams,
@@ -549,7 +551,9 @@ bool HcMixQ8FusedQwen4(void* state, const HcFusedMix& mix,
 /// the stream weights land in defer_w, and true is returned. The update is
 /// then owed by HcCombineMoeF16 (prior_out, prior_w) or HcApplyDeferred.
 /// A deferring combine given `inject_w` also writes the next mixer's
-/// inject partials to `inject_out` (see HcCombineMoeF16).
+/// inject partials to `inject_out` (see HcCombineMoeF16). Writing them in
+/// place (inject_out == inject) requires inject_parts ==
+/// HcInjectPartsVec4(hidden), else std::invalid_argument (both launchers).
 bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t inject_parts, const float* gamma, __half* xn,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
@@ -642,7 +646,7 @@ void ConvertBf16ToF16InPlace(void* data, std::size_t count, hipStream_t stream);
 /// 32-wide block into the tiled fragment layout (`Q8TiledBytes(batch, k)`
 /// bytes, padded to the GEMM's 128-token macro tile), then an int8 WMMA
 /// GEMM. out is [batch][m]. W8A8Gemm returns false, launching nothing, when
-/// k is not a multiple of 32.
+/// k is not a multiple of 32; QuantizeQ8Tiled throws std::invalid_argument.
 std::size_t Q8TiledBytes(std::size_t batch, std::size_t k);
 void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
                      std::size_t k, hipStream_t stream);
@@ -777,7 +781,8 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
 /// experts) entries, -1 for padding) with every bucket padded to 16 rows
-/// (`pad_bounds`, experts + 1 entries) from the per-expert `counts`.
+/// (`pad_bounds`, experts + 1 entries) from the per-expert `counts`; at most
+/// 1024 experts (std::invalid_argument).
 std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts);
 void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
@@ -930,7 +935,8 @@ std::size_t GdnFusedStateBytes();
 /// eight rows without checkpoint, prefill route or wider convolution take
 /// it; for any other pass the call returns false before launching anything.
 /// A `chain` with only `store` set keeps a speculative pass's records and
-/// also stores its end state (GdnChain::store).
+/// also stores its end state (GdnChain::store). Every kernel takes 128-wide
+/// heads: any other `d` returns false before launching anything.
 bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t z_stride, const float* alpha_beta,
                    const float* conv_w, const float* a, const float* dt,
@@ -1105,6 +1111,7 @@ bool IndexerDecodeFused(const IndexerFusedArgs& args, hipStream_t stream);
 /// device position (`mask_words` * 32 must cover max_blocks).
 /// `live_blocks`, when nonzero, bounds the complete blocks of the last
 /// query (eager launches only: a captured graph must cover max_blocks).
+/// Throws std::invalid_argument unless heads == 4 and dim == 128.
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   float* scores, std::uint32_t n_tokens,
                   const std::uint32_t* start_pos, std::uint32_t first_token,
@@ -1125,6 +1132,8 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
 /// whatever the device position; keys up to the position must exist.
 /// Nonzero dense_prefix forces queries at earlier absolute positions through
 /// the dense sweep even if this chunk also contains sparse queries (EXL3).
+/// Throws std::invalid_argument, before any launch, unless d == 256 and
+/// heads / kv_heads is a multiple of 4.
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                const std::uint32_t* mask, std::uint32_t mask_words, float* out,
                float* partials, std::uint32_t splits, std::uint32_t n_tokens,
@@ -1177,7 +1186,8 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
 /// selection, renormalized weights. ids [t][k] int32, weights [t][k] f32.
 /// A row whose softmax is NaN (any NaN or +Inf logit, or all -Inf) takes
 /// the lowest unused experts at weight 0, so every ID is below n_experts
-/// when k <= n_experts.
+/// when k <= n_experts. Throws std::invalid_argument unless
+/// 1 <= k <= min(n_experts, 32) and n_experts <= 1024 (also RouterTopKTiles).
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, hipStream_t stream);
@@ -1215,7 +1225,8 @@ void MoeEpilogueVec4(const float* expert_out, const float* weights,
                      std::uint32_t gate_stride, float* out,
                      std::uint32_t n_tokens, std::uint32_t k, std::uint32_t dim,
                      hipStream_t stream);
-/// MoeEpilogueVec4 over F16 expert rows.
+/// MoeEpilogueVec4 over F16 expert rows. Throws std::invalid_argument unless
+/// dim % 4 == 0, expert_out is 8-byte and shared/out 16-byte aligned.
 void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         const float* shared, const float* gate,
                         std::uint32_t gate_stride, float* out,

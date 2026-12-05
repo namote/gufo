@@ -1869,6 +1869,16 @@ void PrefillExperts(const DeviceLayer& layer, const float* x,
   const auto& g = layer.ffn_gate_exps;
   const auto& u = layer.ffn_up_exps;
   const auto& d = layer.ffn_down_exps;
+  // Shape checks come before the bucket build overwrites the scratch. The up
+  // rows go to scratch.out, which holds assignments x hidden floats: twice
+  // the FP16 width of the down input.
+  if (g.cols != u.cols)
+    throw std::invalid_argument("EXL3 prefill gate/up widths differ");
+  if (u.cols > d.rows * 2)
+    throw std::invalid_argument(
+        "EXL3 prefill up width exceeds the output scratch");
+  if (raw_only && used > 32)
+    throw std::invalid_argument("EXL3 raw prefill takes at most 32 experts");
   // The gate/up slab is written only by the rotation that follows: until
   // then it holds the bucket build's chunk histograms (stream order).
   Exl3BuildExpertBuckets(
@@ -1882,13 +1892,8 @@ void PrefillExperts(const DeviceLayer& layer, const float* x,
          bank.rows, BankRate(bank), BankCodebook(bank), stream);
   };
   // One gathered read of x feeds both rotations. The up rows go to
-  // scratch.out, free until the down projection writes it (it holds
-  // assignments x hidden floats, twice the FP16 slab).
-  if (g.cols != u.cols || u.cols > d.rows * 2)
-    throw std::invalid_argument("EXL3 prefill gate/up widths differ");
+  // scratch.out, free until the down projection writes it.
   auto* up_input = reinterpret_cast<std::uint16_t*>(scratch.out);
-  if (raw_only && used > 32)
-    throw std::invalid_argument("EXL3 raw prefill takes at most 32 experts");
   if (raw_only)
     Exl3RotateGateUpTokens(g.device_exl3, u.device_exl3, x, scratch.input,
                            up_input, ids, scratch.inverse, rows, g.cols, used,

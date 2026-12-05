@@ -1386,9 +1386,13 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
   if (kvarn && !SupportedKvarnBits(kvarn->bits))
     throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
 
-  if (d != 256) {
-    return;  // the kernel is written for the model's 256-wide heads
-  }
+  // The kernel is written for 256-wide heads, and its blocks take two or
+  // four query heads that share one KV head.
+  if (d != 256)
+    throw std::invalid_argument("Attention requires 256-wide heads");
+  if (kv_heads == 0 || heads % kv_heads != 0 || (heads / kv_heads) % 4 != 0)
+    throw std::invalid_argument(
+        "Attention requires a multiple of 4 query heads per KV head");
   const std::uint32_t z = partials != nullptr ? std::max(splits, 1u) : 1u;
   if (ratio != 4 || mask == nullptr || lists == nullptr || counts == nullptr ||
       list_capacity == 0) {
@@ -1406,9 +1410,6 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
   // Query heads sharing a KV head share each block's K/V loads. Two per
   // block keep enough blocks in flight for one or two rows; four suit wider
   // verification batches (measured at d32K/d128K).
-  if ((heads / kv_heads) % 4 != 0) {
-    return;
-  }
   // KVarN reads through the view; its FP16 planes stand in for the caches
   // so the kernel tells K from V.
   const KvarnReadView view = kvarn != nullptr ? *kvarn : KvarnReadView{};
