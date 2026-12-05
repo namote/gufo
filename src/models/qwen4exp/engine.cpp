@@ -552,7 +552,7 @@ bool Model::InDraftSubset(std::int32_t token) const {
 
 std::string Model::ModelName() const {
   return std::string(reader_->GetMetadataString("general.name")
-                         .value_or("Qwen3.8-Flash-Next"));
+                         .value_or(Traits(config().profile).model_name));
 }
 
 const Config& Model::config() const noexcept {

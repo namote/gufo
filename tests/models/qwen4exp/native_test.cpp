@@ -26,6 +26,8 @@ void Check(bool value, const std::string& message) {
   if (!value)
     throw std::runtime_error(message);
 }
+// The ring row width: Flash-Next's PLE head dimension 160 or Qwen4's 128.
+unsigned g_dim = 160;
 unsigned Symbol(unsigned row, unsigned col, unsigned bits) {
   return (row * 73 + col * 31 + col * col * 17) & ((1U << bits) - 1);
 }
@@ -33,7 +35,8 @@ float Reference(unsigned row, unsigned col, unsigned bits) {
   // Independent bit-at-a-time cyclic register; no production unpacker/codebook.
   unsigned state = 0;
   for (unsigned bit = 0; bit < 16; ++bit) {
-    const unsigned symbol = Symbol(row, (col + 160 - bit / bits) % 160, bits);
+    const unsigned symbol =
+        Symbol(row, (col + g_dim - bit / bits) % g_dim, bits);
     state |= ((symbol >> (bit % bits)) & 1) << bit;
   }
   const std::uint32_t product = state * 0x83DCD12DU;
@@ -49,7 +52,7 @@ float Reference(unsigned row, unsigned col, unsigned bits) {
 q::Config Geometry() {
   q::Config c;
   c.ple_layer = 1;
-  c.ple_head_dim = 160;
+  c.ple_head_dim = g_dim;
   c.ple_heads = 2;
   c.ple_ngram_size = 3;
   c.ple_rows = 6;
@@ -67,7 +70,8 @@ void Fixture(const std::filesystem::path& path, unsigned bits, bool shards,
       "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
   const std::string meta =
       "{\"__metadata__\":{\"format\":\"exl3_ngram_trellis\",\"version\":\"1\","
-      "\"codebook\":\"mul1\",\"row_dim\":\"160\",\"rows\":\"7\",\"K\":\"" +
+      "\"codebook\":\"mul1\",\"row_dim\":\"" +
+      std::to_string(g_dim) + "\",\"rows\":\"7\",\"K\":\"" +
       std::to_string(bits) + "\"}";
   struct Part {
     std::string header;
@@ -85,20 +89,21 @@ void Fixture(const std::filesystem::path& path, unsigned bits, bool shards,
               std::to_string(begin) + "," + std::to_string(payload.size()) +
               "]}";
   };
-  std::vector<std::uint16_t> bias(320, 0x3400);
-  std::fill(bias.begin() + 160, bias.end(), 0xb800);
-  add(0, ".head_bias", "F16", "[2,160]", bias);
+  std::vector<std::uint16_t> bias(2 * g_dim, 0x3400);
+  std::fill(bias.begin() + g_dim, bias.end(), 0xb800);
+  add(0, ".head_bias", "F16", "[2," + std::to_string(g_dim) + "]", bias);
   add(0, ".head_offsets", "I64", "[2]", std::vector<std::int64_t>{0, 3});
   add(0, ".head_vocab_sizes", "I64", "[2]", std::vector<std::int64_t>{3, 3});
   add(0, ".layer_multipliers", "I64", "[3]",
       std::vector<std::int64_t>{11, 13, 17});
-  const unsigned width = 1 + 10 * bits;
+  // Rounded up so a width the codec refuses still writes inside each row.
+  const unsigned width = 1 + (g_dim * bits + 15) / 16;
   const auto rows = [&](unsigned begin, unsigned end) {
     std::vector<std::uint16_t> data((end - begin) * width);
     for (unsigned row = begin; row < end; ++row) {
       auto* dst = data.data() + (row - begin) * width;
       dst[0] = row % 2 ? 0xc000 : 0x3800;
-      for (unsigned col = 0; col < 160; ++col)
+      for (unsigned col = 0; col < g_dim; ++col)
         for (unsigned bit = 0; bit < bits; ++bit) {
           const unsigned index = col * bits + bit;
           dst[1 + index / 16] |= ((Symbol(row, col, bits) >> bit) & 1)
@@ -150,11 +155,11 @@ void SplitRows() {
     auto table = q::NgramTable::OpenExl3(files, Geometry(), &error);
     Check(table != nullptr, error);
     const std::vector<std::uint32_t> ids{0, 1, 2, 3, 5, 1, 4};
-    std::vector<float> out(ids.size() * 160);
+    std::vector<float> out(ids.size() * g_dim);
     Check(table->Read(ids, out), "split gather");
     for (std::size_t i = 0; i < ids.size(); ++i)
-      for (unsigned col = 0; col < 160; ++col)
-        Check(out[i * 160 + col] == Reference(ids[i], col, bits),
+      for (unsigned col = 0; col < g_dim; ++col)
+        Check(out[i * g_dim + col] == Reference(ids[i], col, bits),
               "split row exact oracle");
   }
   const auto rejects = [&](const char* why, const char* reason) {
@@ -192,19 +197,19 @@ void Rows() {
       for (unsigned pass = 0; pass < 3; ++pass) {
         if (pass == 2)
           ids.resize(2049, 2);
-        std::vector<float> out(ids.size() * 160 + 16, -999);
-        Check(table->Read(ids, std::span(out).first(ids.size() * 160)),
+        std::vector<float> out(ids.size() * g_dim + 16, -999);
+        Check(table->Read(ids, std::span(out).first(ids.size() * g_dim)),
               "native gather");
         for (std::size_t i = 0; i < ids.size(); ++i)
-          for (unsigned col = 0; col < 160; ++col)
-            Check(out[i * 160 + col] == Reference(ids[i], col, bits),
+          for (unsigned col = 0; col < g_dim; ++col)
+            Check(out[i * g_dim + col] == Reference(ids[i], col, bits),
                   "native row exact oracle");
         Check(std::all_of(out.end() - 16, out.end(),
                           [](float x) { return x == -999; }),
               "native output guards");
       }
       std::array<std::uint32_t, 1> padded{6};
-      std::array<float, 160> output{};
+      std::vector<float> output(g_dim);
       Check(!table->Read(padded, output), "padded rows are inaccessible");
       c.ple_multipliers[0]++;
       Check(!q::NgramTable::OpenExl3(
@@ -218,6 +223,26 @@ void Rows() {
             "truncated native tensor rejected");
     }
   }
+}
+// The ring codec packs row_dim * K bits into whole 16-bit words: any row
+// width in 16-column steps (both profiles' PLE head dimensions), nothing else.
+void RingWidths() {
+  TemporaryDirectory temp("native-ngram-width");
+  const auto path = temp.path() / "ngram.safetensors";
+  for (const unsigned dim : {152U, 0U}) {
+    g_dim = dim;
+    Fixture(path, 1, false);
+    try {
+      (void)q::Exl3Ngram::Open(
+          std::span<const std::filesystem::path>(&path, 1));
+      Check(false, "ring width " + std::to_string(dim) + " accepted");
+    } catch (const std::runtime_error& e) {
+      Check(std::string_view(e.what()).find("unsupported ring geometry") !=
+                std::string_view::npos,
+            e.what());
+    }
+  }
+  g_dim = 160;
 }
 void Ownership() {
   using V = core::GgufMetadataValue;
@@ -439,7 +464,8 @@ void Pack(const std::filesystem::path& path) {
       ids.push_back(segment.first - 1);
       ids.push_back(segment.first);
     }
-  std::vector<float> values(ids.size() * 160);
+  const unsigned dim = layout.dim;
+  std::vector<float> values(ids.size() * dim);
   Check(table->Read(ids, values), "real native boundary rows");
   for (std::size_t r = 0; r < ids.size(); ++r) {
     const auto row = ids[r];
@@ -447,7 +473,7 @@ void Pack(const std::filesystem::path& path) {
         layout.segments.begin(), layout.segments.end(), row,
         [](auto id, const auto& part) { return id < part.first; }));
     std::ifstream raw_file(files[segment->file], std::ios::binary);
-    std::vector<std::uint16_t> packed(1 + 10 * layout.bits);
+    std::vector<std::uint16_t> packed(1 + dim * layout.bits / 16);
     raw_file.seekg(segment->offset +
                    (row - segment->first) * packed.size() * 2);
     raw_file.read(reinterpret_cast<char*>(packed.data()), packed.size() * 2);
@@ -455,11 +481,11 @@ void Pack(const std::filesystem::path& path) {
     const auto head =
         std::upper_bound(layout.offsets.begin(), layout.offsets.end(), row) -
         layout.offsets.begin() - 1;
-    for (unsigned col = 0; col < 160; ++col) {
+    for (unsigned col = 0; col < dim; ++col) {
       unsigned state = 0;
       for (unsigned bit = 0; bit < 16; ++bit) {
         const unsigned index =
-            ((col + 160 - bit / layout.bits) % 160) * layout.bits +
+            ((col + dim - bit / layout.bits) % dim) * layout.bits +
             bit % layout.bits;
         state |= ((packed[1 + index / 16] >> (index % 16)) & 1) << bit;
       }
@@ -471,9 +497,9 @@ void Pack(const std::filesystem::path& path) {
           sum * ex::HalfToDouble(0x1eee) + ex::HalfToDouble(0xc931)));
       const float unrounded =
           code * static_cast<float>(ex::HalfToDouble(packed[0])) +
-          layout.bias[head * 160 + col];
+          layout.bias[head * dim + col];
       const float expected = ex::HalfToDouble(ex::HalfFromDouble(unrounded));
-      Check(values[r * 160 + col] == expected,
+      Check(values[r * dim + col] == expected,
             "real native row matches bit oracle and FP16 boundary");
     }
   }
@@ -488,7 +514,12 @@ int main(int argc, char** argv) {
     std::cerr << "ownership PASS\n";
     Identity();
     std::cerr << "identity PASS\n";
-    Rows();
+    for (const unsigned dim : {160U, 128U}) {
+      g_dim = dim;
+      Rows();
+    }
+    g_dim = 160;
+    RingWidths();
     SplitRows();
     std::cerr << "split PASS\n";
     std::cerr << "rows PASS\n";

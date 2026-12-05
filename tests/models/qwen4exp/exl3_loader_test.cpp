@@ -373,7 +373,7 @@ void CalibratedHc() {
         q::ApplyExl3HcMode(storage, c, directory.path,
                            q::HcMode::kQ8Calibrated);
       },
-      "--hc-mode q8-calibrated: Flash-Next HC Q8: manifest schema/model "
+      "--hc-mode q8-calibrated: qwen4exp HC Q8: manifest schema/model "
       "identity");
   // The message carries one prefix.
   try {

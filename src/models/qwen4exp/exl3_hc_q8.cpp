@@ -11,7 +11,7 @@
 namespace gufo::models::qwen4exp {
 namespace {
 [[noreturn]] void Fail(const std::string& message) {
-  throw std::runtime_error("Flash-Next HC Q8: " + message);
+  throw std::runtime_error("qwen4exp HC Q8: " + message);
 }
 std::string ReadManifest(const std::filesystem::path& path) {
   if (!std::filesystem::is_regular_file(path) ||

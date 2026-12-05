@@ -18,7 +18,7 @@ namespace {
 namespace ex = quant::exl3;
 
 [[noreturn]] void Fail(const std::string& message) {
-  throw std::runtime_error("Flash-Next EXL3: " + message);
+  throw std::runtime_error("qwen4exp EXL3: " + message);
 }
 
 struct Binder {

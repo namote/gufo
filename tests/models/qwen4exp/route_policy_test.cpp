@@ -660,6 +660,9 @@ void CheckProfileTable() {
   Require(flash.name == "flash-next" &&
               qfn::ProfileName(qfn::Profile::kFlashNext) == "flash-next",
           "Flash-Next name");
+  // The deployed pack's general.name: changing it changes the served model
+  // id and the Qwen3.8 chat-template identification.
+  Require(flash.model_name == "Qwen3.8 Flash Next", "Flash-Next model name");
   Require(SameDims(flash.dims, {.layers = 48,
                                 .hidden = 2560,
                                 .hc_low_rank = 320,
@@ -686,6 +689,21 @@ void CheckProfileTable() {
   Require(q4.name == "qwen4-35b-a3b" &&
               qfn::ProfileName(qfn::Profile::kQwen4_35bA3b) == "qwen4-35b-a3b",
           "Qwen4 name");
+  Require(q4.model_name == "Qwen4 35B A3B" &&
+              q4.model_name.find("Qwen4") != std::string_view::npos,
+          "Qwen4 model name (identifies a Qwen4 artifact)");
+  // Matching by dimensions: each profile's own, the PLE head dimension only
+  // with a PLE layer, nothing for another geometry.
+  for (const qfn::Profile profile : qfn::kProfiles) {
+    qfn::ProfileDims d = qfn::Traits(profile).dims;
+    Require(qfn::MatchProfile(d, true) == profile, "profile matches its dims");
+    d.ple_head_dim += 16;
+    Require(
+        !qfn::MatchProfile(d, true) && qfn::MatchProfile(d, false) == profile,
+        "PLE head dimension counts only with a PLE layer");
+    d.hidden += 64;
+    Require(!qfn::MatchProfile(d, false), "another hidden size matches none");
+  }
   Require(SameDims(q4.dims, {.layers = 40,
                              .hidden = 2048,
                              .hc_low_rank = 256,

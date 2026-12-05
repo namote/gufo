@@ -7,6 +7,10 @@
 // profile by `ProfileTraits::dims` (config.cpp) and every other reader takes
 // its decision from `Traits(profile)` instead of testing the profile:
 //
+//   name               the profile's name in errors and logs
+//   model_name         the model's display name: a native EXL3 pack's
+//                      general.name (native_metadata.cpp) and the fallback
+//                      for a GGUF without one (engine.cpp ModelName)
 //   dims               which GGUF metadata is this profile (config.cpp)
 //   precision          numeric choices of the device upload (device_model.cpp)
 //   kernels_qualified  whether DeviceModel::Upload runs the profile at all
@@ -30,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 #include "src/models/qwen/chat_template.hpp"
@@ -102,13 +107,16 @@ struct PrecisionPolicy {
 
 /// Everything decided per profile. Constructed only with every field.
 struct ProfileTraits {
-  constexpr ProfileTraits(std::string_view name_value, ProfileDims dims_value,
+  constexpr ProfileTraits(std::string_view name_value,
+                          std::string_view model_name_value,
+                          ProfileDims dims_value,
                           PrecisionPolicy precision_value,
                           bool kernels_qualified_value,
                           tokenization::ChatTemplateFamily chat_family_value,
                           const MtpCostTable& mtp_costs_value,
                           bool mtp_costs_measured_value) noexcept
       : name(name_value),
+        model_name(model_name_value),
         dims(dims_value),
         precision(precision_value),
         kernels_qualified(kernels_qualified_value),
@@ -118,6 +126,9 @@ struct ProfileTraits {
 
   /// Shown in errors and logs.
   std::string_view name;
+  /// The model's display name (general.name of a native pack, the fallback
+  /// of a GGUF without one).
+  std::string_view model_name;
   ProfileDims dims;
   PrecisionPolicy precision;
   /// The HIP kernels and runtime are validated for the profile. The metadata
@@ -137,7 +148,7 @@ struct ProfileTraits {
   switch (profile) {
     case Profile::kFlashNext:
       return ProfileTraits(
-          "flash-next",
+          "flash-next", "Qwen3.8 Flash Next",
           ProfileDims{.layers = 48,
                       .hidden = 2560,
                       .hc_low_rank = 320,
@@ -156,7 +167,7 @@ struct ProfileTraits {
           kFlashNextMtpCosts, /*mtp_costs_measured=*/true);
     case Profile::kQwen4_35bA3b:
       return ProfileTraits(
-          "qwen4-35b-a3b",
+          "qwen4-35b-a3b", "Qwen4 35B A3B",
           ProfileDims{.layers = 40,
                       .hidden = 2048,
                       .hc_low_rank = 256,
@@ -189,12 +200,29 @@ struct ProfileTraits {
   return Traits(profile).name;
 }
 
+/// The profile whose dimensions equal `d`. The PLE head dimension only counts
+/// when the artifact carries a PLE layer (`has_ple`).
+[[nodiscard]] constexpr std::optional<Profile> MatchProfile(
+    const ProfileDims& d, bool has_ple) noexcept {
+  for (const Profile profile : kProfiles) {
+    const ProfileDims p = Traits(profile).dims;
+    if (d.layers == p.layers && d.hidden == p.hidden &&
+        d.hc_low_rank == p.hc_low_rank && d.heads == p.heads &&
+        d.ssm_v_heads == p.ssm_v_heads && d.experts == p.experts &&
+        d.experts_used == p.experts_used && d.expert_ff == p.expert_ff &&
+        d.shared_expert_ff == p.shared_expert_ff &&
+        (!has_ple || d.ple_head_dim == p.ple_head_dim))
+      return profile;
+  }
+  return std::nullopt;
+}
+
 namespace detail {
 [[nodiscard]] constexpr bool ProfileTableComplete() noexcept {
   for (std::size_t i = 0; i < kProfiles.size(); ++i) {
     const ProfileTraits t = Traits(kProfiles[i]);
     if (static_cast<std::size_t>(kProfiles[i]) != i || t.name.empty() ||
-        !t.dims.Complete() || t.mtp_costs == nullptr)
+        t.model_name.empty() || !t.dims.Complete() || t.mtp_costs == nullptr)
       return false;
   }
   return true;
@@ -202,7 +230,7 @@ namespace detail {
 }  // namespace detail
 
 static_assert(detail::ProfileTableComplete(),
-              "every qwen4exp profile needs a name, all dimensions and an MTP "
+              "every qwen4exp profile needs names, all dimensions and an MTP "
               "cost table; kProfiles lists them in enumerator order");
 
 }  // namespace gufo::models::qwen4exp

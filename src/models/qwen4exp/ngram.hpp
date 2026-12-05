@@ -126,6 +126,15 @@ public:
 private:
   NgramTable() = default;
 
+  /// The table with its final geometry (`row_bytes` per stored row) and its
+  /// own handle of `file`, before any reader thread runs.
+  [[nodiscard]] static std::unique_ptr<NgramTable> Prepare(
+      platform::PlatformFile file, std::uint64_t file_offset,
+      std::uint64_t rows, std::uint32_t row_dim, core::GgmlType type,
+      std::size_t row_bytes, std::string* error_msg);
+  /// Starts the resident readers (and the warmer for direct I/O).
+  void Start();
+
   struct Job {
     std::uint32_t row;
     float* dst;

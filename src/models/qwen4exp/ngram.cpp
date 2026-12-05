@@ -96,7 +96,6 @@ NgramTable::~NgramTable() {
 std::unique_ptr<NgramTable> NgramTable::Open(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
-  std::unique_ptr<NgramTable> t(new NgramTable());
   // IQ4_NL: 32 weights in 18 bytes; Q8_0: 32 weights in 34 bytes (fp16 scale
   // and 32 int8); BF16: one weight in 2 bytes.
   const bool blocked =
@@ -112,9 +111,21 @@ std::unique_ptr<NgramTable> NgramTable::Open(
     }
     return nullptr;
   }
+  auto t = Prepare(file, file_offset, rows, row_dim, type,
+                   row_dim / block * block_bytes, error_msg);
+  if (t)
+    t->Start();
+  return t;
+}
+
+std::unique_ptr<NgramTable> NgramTable::Prepare(
+    platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
+    std::uint32_t row_dim, core::GgmlType type, std::size_t row_bytes,
+    std::string* error_msg) {
+  std::unique_ptr<NgramTable> t(new NgramTable());
   t->type_ = type;
   t->row_dim_ = row_dim;
-  t->row_bytes_ = row_dim / block * block_bytes;
+  t->row_bytes_ = row_bytes;
   t->cache_count_ = std::bit_floor(kCacheBytes / t->row_bytes_);
   t->cache_entries_ = std::make_unique<CacheEntry[]>(t->cache_count_);
   t->cache_rows_.resize(t->cache_count_ * t->row_bytes_);
@@ -134,15 +145,18 @@ std::unique_ptr<NgramTable> NgramTable::Open(
     }
     return nullptr;
   }
+  return t;
+}
+
+void NgramTable::Start() {
   for (std::size_t i = 0; i < kWorkers; ++i) {
-    t->workers_.emplace_back([raw = t.get()] { raw->Worker(); });
+    workers_.emplace_back([this] { Worker(); });
   }
   // Buffered rows come from the page cache, which has no wake-up to hide.
   // (A native EXL3 table's parts share the first part's device.)
-  if (t->direct_) {
-    t->warmer_ = std::thread([raw = t.get()] { raw->KeepWarm(); });
+  if (direct_) {
+    warmer_ = std::thread([this] { KeepWarm(); });
   }
-  return t;
 }
 
 std::unique_ptr<NgramTable> NgramTable::ForModel(
@@ -168,9 +182,12 @@ std::unique_ptr<NgramTable> NgramTable::OpenExl3(
   try {
     auto native = Exl3Ngram::Open(files);
     native.Validate(config);
-    // Open owns the file descriptor before the temporary mapping is released.
-    auto table = Open(native.files.front().PlatformHandle(), 0, config.ple_rows,
-                      native.dim, core::GgmlType::kBF16, error_msg);
+    // The table owns the file descriptor before the temporary mapping is
+    // released. Its geometry is final before the readers start.
+    auto table = Prepare(native.files.front().PlatformHandle(), 0,
+                         config.ple_rows, native.dim, core::GgmlType::kBF16,
+                         2 * (1 + std::size_t{native.dim} * native.bits / 16),
+                         error_msg);
     if (!table)
       return nullptr;
     // Every part gets its own handle with the first part's I/O mode, since
@@ -194,16 +211,13 @@ std::unique_ptr<NgramTable> NgramTable::OpenExl3(
       table->segment_files_.push_back(handle);
     }
     table->ring_bits_ = native.bits;
-    table->row_bytes_ = 2 * (1 + native.dim * native.bits / 16);
-    table->cache_count_ = std::bit_floor(kCacheBytes / table->row_bytes_);
-    table->cache_entries_ = std::make_unique<CacheEntry[]>(table->cache_count_);
-    table->cache_rows_.resize(table->cache_count_ * table->row_bytes_);
     table->segments_ = std::move(native.segments);
     table->head_offsets_ = std::move(native.offsets);
     table->head_bias_ = std::move(native.bias);
     for (unsigned i = 0; i < table->codebook_.size(); ++i)
       table->codebook_[i] = quant::exl3::HalfToDouble(
           quant::exl3::DecodeState(i, quant::exl3::Codebook::kMul1));
+    table->Start();
     return table;
   } catch (const std::exception& e) {
     if (error_msg)

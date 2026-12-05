@@ -36,8 +36,26 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     const auto& c = pack.text_config();
     auto ngram = Exl3Ngram::Open(ngram_files);
     pack.Text("general.architecture", "qwen4exp");
-    pack.Text("general.name", "Qwen3.8 Flash Next");
     const auto number = [&](const char* key) { return pack.Number(key); };
+    // The display name follows the size profile of the pack's dimensions;
+    // an unmatched pack fails Config::FromGguf below, naming its dimensions.
+    const auto dim = [&](const char* key) {
+      return static_cast<std::uint32_t>(number(key));
+    };
+    const auto profile = MatchProfile(
+        ProfileDims{.layers = dim("num_hidden_layers"),
+                    .hidden = dim("hidden_size"),
+                    .hc_low_rank = dim("hc_lowrank"),
+                    .heads = dim("num_attention_heads"),
+                    .ssm_v_heads = dim("linear_num_value_heads"),
+                    .experts = dim("num_experts"),
+                    .experts_used = dim("num_experts_per_tok"),
+                    .expert_ff = dim("moe_intermediate_size"),
+                    .shared_expert_ff = dim("shared_expert_intermediate_size"),
+                    .ple_head_dim = ngram.dim},
+        !qwen::NativeMember(c, "ple_layer_ids").items().empty());
+    pack.Text("general.name",
+              std::string(profile ? Traits(*profile).model_name : "qwen4exp"));
     if (c.member_str("hidden_act") != "silu" ||
         c.member_str("output_gate_type") != "sigmoid" ||
         qwen::NativeBoolean(c, "attention_bias") ||
