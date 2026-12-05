@@ -816,8 +816,17 @@ int RunBench(std::span<const char* const> args) {
     std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
     return 1;
   }
-  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader)) {
-    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next\n";
+  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader) &&
+      reader->GetMetadataString("general.architecture").value_or("") !=
+          "qwen35") {
+    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next and the "
+                 "Qwen3.8 dense models\n";
+    return 1;
+  }
+  if (!opt.lora.empty() && !IsQwen38FlashNext(*reader) &&
+      opt.speculative_backend == "mtp") {
+    std::cerr << "Error: --lora does not apply to the Qwen3.8 dense MTP "
+                 "draft; use --speculative dflash2\n";
     return 1;
   }
   if (IsQwen38FlashNext(*reader)) {
@@ -865,9 +874,10 @@ int RunBench(std::span<const char* const> args) {
   const std::size_t required_context =
       std::max<std::size_t>(4096, max_depth + max_test_tokens);
 
+  // `--lora`: every adapter stacks on the benchmark session.
   auto gpu_exec = hip::QwenGpuExecutor::CreateFromGguf(
       reader, &err, static_cast<std::uint32_t>(required_context),
-      QwenExecutionPolicyFor(kv_cache_type, recurrent_state));
+      QwenExecutionPolicyFor(kv_cache_type, recurrent_state), opt.lora);
   if (!gpu_exec) {
     std::cerr << "Error creating Qwen GPU executor: " << err << "\n";
     PrintModelLoadTime(model_load_start, false);
@@ -922,6 +932,7 @@ int RunBench(std::span<const char* const> args) {
     if (!draft) {
       throw std::runtime_error("DFlash2 initialization failed: " + err);
     }
+    draft->ShareTargetHeadLora(*gpu_exec);
     speculative::SpeculativeOptions options;
     options.max_draft_tokens = opt.draft_tokens;
     options.min_draft_tokens = opt.min_draft_tokens;

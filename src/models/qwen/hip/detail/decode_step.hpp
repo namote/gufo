@@ -14,6 +14,7 @@ struct QwenModelWeights;
 namespace gufo::hip {
 
 class QwenGpuArena;
+class QwenLoraPass;
 struct QwenExecutionPolicy;
 
 /// Emits pure decode route decisions before entering graph capture. This must
@@ -31,7 +32,10 @@ void EmitDecodeRouteTelemetry(const models::QwenModelWeights& weights,
 /// with settings whose residual strengths are not all zero) also projects the
 /// residual after each layer's MLP add; the graph key must distinguish it as
 /// well. The kernels read the settings at run time, so their values need no
-/// graph key.
+/// graph key. `lora` (null or inactive: OFF) adds the session's LoRA deltas
+/// after every adapted matrix and takes the routes that materialise their
+/// inputs and outputs; the graph key must carry the session's adapted
+/// matrices, and `lora_plain` is the session's plain head-row scratch.
 void ExecuteDecodeStep(QwenGpuArena& arena,
                        const models::QwenModelWeights& weights,
                        const QwenExecutionPolicy& policy,
@@ -42,7 +46,9 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                        std::uint32_t kvarn_groups = 0,
                        const float* abliteration_settings = nullptr,
                        const float* abliteration_directions = nullptr,
-                       bool abliteration_residual = false);
+                       bool abliteration_residual = false,
+                       const QwenLoraPass* lora = nullptr,
+                       float* lora_plain = nullptr);
 
 }  // namespace gufo::hip
 

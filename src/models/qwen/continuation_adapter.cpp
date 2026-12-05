@@ -508,6 +508,7 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
                                                    &error);
     if (!draft)
       throw std::runtime_error("cannot create component draft: " + error);
+    draft->ShareTargetHeadLora(*executor);
     executor->SharePromptHiddenPages(prompt_pages_);
     executor->ReservePromptHiddenCapture(draft->TargetHiddenLayerIds().size(),
                                          ledger_);

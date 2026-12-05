@@ -379,6 +379,21 @@ public:
     return "QwenDFlashGpuDraftBackend";
   }
 
+  /// The drafter scores with `target`'s head: the target session's head
+  /// LoRA (QwenGpuExecutor::AddDraftHeadLora) applies to the proposals too,
+  /// so verification keeps accepting them. Nothing without loaded adapters.
+  /// `target` must outlive this backend's proposals.
+  void ShareTargetHeadLora(const QwenGpuExecutor& target) {
+    if (!target.GetModel().Loras())
+      return;
+    executor_->SetHeadDelta(
+        [&target](const float* x, float* logits, std::uint32_t rows,
+                  hipStream_t stream) {
+          target.AddDraftHeadLora(x, logits, rows, stream);
+        },
+        [&target] { return target.AdaptsHead(); });
+  }
+
   [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {
     return true;
   }

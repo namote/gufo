@@ -22,6 +22,8 @@ add_qwen27b_test(qwen27b_rotation_binding_test rotation_binding_test.cpp
   "cpu;rotation;correctness")
 add_qwen27b_test(qwen27b_abliteration_test abliteration_test.cpp
   "cpu;abliteration;correctness")
+add_qwen27b_test(qwen27b_lora_schema_test lora_schema_test.cpp
+  "cpu;adapt;correctness")
 
 add_qwen27b_test(qwen_mtp_reference_test mtp_reference_test.cpp
   "cpu;mtp;external-model")
@@ -52,6 +54,12 @@ if (ENGINE_ENABLE_HIP)
   # model and a long prompt file, so no CTest.
   add_executable(qwen27b_state_compare EXCLUDE_FROM_ALL state_compare.cpp)
   target_link_libraries(qwen27b_state_compare PRIVATE gufo_core
+    gufo_model_artifact hip::host)
+  # Model-level LoRA: every target kind against the CPU reference with
+  # merged weights, stacking, mixed batches and the no-adapter path; needs a
+  # model (--model MODEL [--reference GGUF]), so no CTest.
+  add_executable(qwen27b_lora_model_test EXCLUDE_FROM_ALL lora_model_test.cpp)
+  target_link_libraries(qwen27b_lora_model_test PRIVATE gufo_core
     gufo_model_artifact hip::host)
   add_executable(qwen27b_continuation_adapter_test EXCLUDE_FROM_ALL
     continuation_adapter_test.cpp continuation_fault.cpp)
