@@ -9,6 +9,69 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Combined pass 3: multi-LoRA on every projection (Qwen4, 27B, Inkling 2), Inkling 2 generic experts, December 6, 2026 (no deployment change)
+
+Brief `plan/shared/COMBINED-PASS3-BRIEF.md`. Candidate `ai-tools/port-u4f` (`b647e021a` plus this pass's fixes `ae58229bd` .. `8e3fb4c53`, built in the pinned ROCm 10.1 container, `build/merge`; test experiments in `build/combined3-20261206/dbg`, a copy of its objects); pass-2 binary `78570b39f` (`p2`). Raw evidence and scripts: `build/combined3-20261206/` (`s1` unchanged paths, `s2` GPU tests, `s3`/`s3ink` suites and Inkling 2, `s4`/`s5` adapter serving, `s6` timing, `dbgout` test experiments). Production stopped throughout.
+
+**Host freeze at 01:17 (cause, not a product bug).** `build_p2.sh` compiled the pass-2 binary at `--parallel 8` while the next chain step loaded Qwen4 for `q4_acc.sh`; the kernel logged "Under memory pressure" at 01:17:17 and the host hard-froze. After the reboot every build and every GPU process of the pass went through one flock (`gpu.lock`), builds at `--parallel 4`, and the p2 objects newer than 01:13 were rebuilt; `s1/fng` (cut short by the freeze, kept as `s1/fng-frozen`) was rerun. Rule: no build may overlap any GPU or model process.
+
+**Unchanged paths (no adapter), candidate vs pass 2.** c03 production flags, 10 prompts at 300 tokens: all identical. Flash-Next GGUF + Q8_0 MTP (`fng`): all identical. 27B + DFlash2 greedy, abliteration off / on at strength 0 / on: identical; 27B logprobs on the pinned texts max KL 0.0000. Qwen4 5/10-token logits at batch 1/5/16 and the NLL bins byte-identical to pass 2 (KL vs F32 max 0.0061 / 0.0117 / 0.0124; NLL 1.922429 at b2048, 1.921750 at b1025); MTP own block and sidecar == AR. c03 abliteration on (profile `fnx`), cand vs p2: 10/10 identical, 7/10 differ from off (active). No bisect needed.
+
+**Bugs found and fixed in this pass.**
+- Qwen4 prefill race with an adapted shared-expert down projection (`ae58229bd`): with the adapter, `GatedDense` leaves the SwiGLU rows unstaged, and `Dense(shexp_down)` took the F16 route through `PrepareHalfInput`, narrowing into the shared `s_.x_half` (and its host cache) on the side stream while the routed experts on the main stream narrowed their token rows into the same buffer and read it. An adapted session's prompt state changed run to run (blk.3 `ffn_down_shexp`: one-token decode batch vs alone |diff| 200 against the adapter's change 265). The adapted route now narrows into the private `s_.shexp_half` (same bits as before, unadapted paths untouched). After the fix every kind on blk.0/3 and blk.38/39 decodes beside an unadapted session bit-identical to alone, and the stacked early adapters too (err 0, was 2.8e4). Latent, not reached by current shapes: a side-stream `Dense(gate/up)` on the F16 route (shared_expert_ff >= 2048) would set the host `staging_.half_src` cache from the side stream.
+- CPU reference rows aborted on IQ types (`cfcaa3250`): `quant::Dot`/`Dequantize` had no IQ4_NL, IQ4_XS, IQ3_S cases, so `qwen27b_lora_model_test` aborted (SIGABRT, `ggml_gemm.cpp:74`) on the Qwen3.8-27B UD pack. Dispatched; `ggml_gemm_parity_test` checks the three types bit for bit against the canonical routines.
+- `inkling2_lora_model_test` read the config through a reference into the released probe engine ("adaptation schema: empty matrix output.weight"): copied first.
+- Test design, product shown correct (`b707e1f44`, `e7e30019f`, `4f9ca7f74`): the merged-weight checks compared a single random adapter's tiny logit change against the base disagreement. Qwen4 GPU vs scalar F32 reference: base KL 3e-5 on the prompt row, but 0.08 / 0.21 on the two forced decode rows (GPU decode against a GPU prefill of the same tokens differs as much: 256-expert routing near-ties on the repeated prompt, as the decode-vs-prefill table above records), and early-layer adapters move every later layer chaotically. Now: Qwen4 targets on the last linear/attention layers at 10x the ratio, judged on the prompt row by KL (adapted GPU vs adapted reference within the bases' KL + 30 % of the effect, the GPU's own change 0.5-2x the reference's, cos >= 0.9 once the effect is 4x the base KL), effects below half the base KL not judged (allowed only for the indexer below its top-k budget and ssm_alpha), base agreement asserted (KL < 1e-3); early-layer adapters kept for the GPU-only batch and speculative checks. 27B: trunk adapters at 5x (alpha/beta 20x), the same KL criterion per row. Inkling 2: the merged copy rounds W + BA to BF16/Q8_0 and 24 routed visits follow an early layer, so a 1 % nudge of the same adapter already turns blk.0 attn_k's change by cos -0.93 (official) — the attention targets moved to the coda (blk.21-23), rows whose change turns under a 1 % nudge (cos < 0.99) printed, not judged.
+
+**GPU tests.** Full `ctest -L gpu` on the candidate: 119 selected, 93 pass, 26 skip (ASR/TTS/H3/Gemma weights absent, 27B MTP file absent, vision), 0 fail, 1894 s; includes `qwen4exp.lora_ops` (0.2 s), `qwen4exp.exl3_moe_kernel` (76 s), `inference_backend_gpu_test` (199 s). `cache_disk_faults_test` passes (874 s). Model tests (after the fixes):
+- `qwen4exp_lora_model_test` GGUF Qwen4: plain, `--draft mtp`, `--draft dflash` (BF16 drafter) pass: every kind's merged-weight match, stacking, ConfigureLora(nullptr) bits, mixed decode batch and score pack bit-identical for the unadapted row, adapted batch == alone per kind, greedy MTP/DFlash with adapters == greedy AR.
+- EXL3 c03: plain and `--draft mtp` with `--no-reference` (`8e3fb4c53`) pass: ConfigureLora(nullptr) bits, decode batch and score pack bit-identical for the unadapted row, all 27 adapted kinds (blk.0/3 and blk.46/47) batch == alone, greedy MTP with adapters == greedy AR, no-`--lora` model == base bits; head, attn_q and attn_qkv (EXL3 above 2^24 elements) and the merged-weight checks not probed. The first two c03 attempts sat for 13 and 20 minutes at 100 % of one core before any GPU work: the test scaled each random pair by the weight RMS from a full dense decode, one EXL3 matrix-vector product per column (rows x cols^2); it now samples 64 columns (GGUF unchanged). The scalar F32 merged reference of c03 is still hours: `--no-reference` keeps the GPU-only checks
+- `qwen27b_lora_model_test` GGUF UD-Q4_K_XL: 24/24 ok, rc=0 (base row-0 KL 0.000362; strong kinds cos 0.98–0.999, e.g. ssm_out effect 0.205 vs GPU 0.211; ssm_alpha below the floor as designed; stacked and batch-isolation checks ok). EXL3 `--reference` not run (a 54 GB BF16 reference beside the model is a memory/freeze risk on this host); `--mtp` not run (no 27B MTP file).
+- `inkling2_lora_model_test` `--scratch --dspark`, UD-Q4_K_XL and official: both packs rc=0, no skips, change cosine 0.986–1.0 on every coda target. DSpark greedy with a head adapter == plain greedy on both (0 of 217 drafts accepted with the random head: expected).
+
+**Inkling 2 generic expert route** (after the `side()` fix). Every local pack takes a fast route, so a pack was made from UD-Q4_K_XL with blk.20-23 `ffn_down_exps` dequantized exactly from Q8_0 to F32 (gate_up/down types differ: generic MoeGemm). Against the R-A reference logits (capital, code, Korean, math, 1.5k long), prefill and `--single`: generic and fast packs agree with the reference alike (e.g. capital meanKL 4.80e-3 vs 4.78e-3, top-1 97.67 % both; long1k5 0.161 vs 0.162, top-1 88.48 vs 88.41 %), generic vs fast top-1 100 % on the short prompts, 99.93 % on 1.5k. Served greedy (10 prompts): generic pack cand == p2, UD-Q4 cand == p2, mx8 cand == p2, generic == UD-Q4 fast: all identical.
+
+**Adapter serving.**
+- Qwen4 + real multilingual head LoRA (MTP server, 4 sessions): leakage counts identical to pass 2 (leak-off 132/132, leak-on 132/132 identical responses); mixed sessions alone == 6 concurrent == pair; chat MTP+LoRA and AR+LoRA identical to pass 2.
+- 27B + DFlash2 + synthetic PEFT head+attention r16 (`gufo serve --lora syn=...`, request `lora`): mixed sessions equal alone (6 and 2 concurrent); adapter changes 2 of 3 prompts; cache identity: adapted first request restores nothing from the plain checkpoint (cached 0), repeats restore their own (1695/1695), concurrent plain + adapted each equal their own earlier text. One probe saw a plain cache_prompt request after an adapted one (both cached 0) differ by one word from an uncached plain request; a seven-request rerun of that order (`dbgout/exp12-lora.log`) gave identical texts in every pair — not reproduced, kept as an open item.
+- Inkling 2 official mx8 + DSpark + synthetic PEFT head+attention r16: mixed sessions equal alone; cache identity as above (the probe's "FAIL" line is its own criterion that the adapter changes the doc2 text, which this adapter does not).
+
+**c03 functional suites** (`s3.sh suites`): all 15 pass (long-context 168.5 s, tool-streaming, tool-reasoning, cache-concurrency, logprobs, cancel and disk variants). `publication_wait.py` passes.
+
+**Timing** (`bench -p 2048 -n 128 -d 0,8192 -r 2 --temperature 0 --seed 42`; Inkling 2 `inkling2_bench --model mx8 --ctxs 64,4096 --decode 128`; p2/cand alternated, 2 rounds, tok/s r1 / r2), 06:06-06:39 inside `build/TIMING_WINDOW`, no build or other GPU job. Host preflight passed every check except free disk (102-122 G < 150 G; the generic Inkling pack, 21.6 G, was deleted after the first run).
+
+| config | arm | pp2048 | tg128 | pp2048 @ d8192 | tg128 @ d8192 |
+|---|---|---|---|---|---|
+| c03 MTP 7, k8v8 | p2 | 1464.9 / 1448.3 | 75.12 / 74.99 | 1369.6 / 1356.6 | 63.78 / 63.79 |
+| c03 MTP 7, k8v8 | cand | 1457.6 / 1453.1 | 75.14 / 75.01 | 1362.1 / 1357.9 | 63.90 / 63.63 |
+| Qwen4 AR | p2 | 3539.6 / 3528.9 | 58.20 / 58.01 | 3399.5 / 3383.9 | 56.09 / 55.97 |
+| Qwen4 AR | cand | 3545.5 / 3524.4 | 58.48 / 58.48 | 3396.7 / 3380.1 | 55.75 / 56.10 |
+| Qwen4 MTP own block | p2 | 3339.8 / 3331.2 | 80.86 / 80.79 | 3184.0 / 3176.9 | 210.25 / 210.78 |
+| Qwen4 MTP own block | cand | 3340.1 / 3325.9 | 80.93 / 80.96 | 3184.5 / 3176.4 | 209.54 / 209.94 |
+| 27B DFlash2 | p2 | 629.9 / 626.2 | 25.89 / 25.97 | 583.9 / 579.4 | 74.68 / 74.30 |
+| 27B DFlash2 | cand | 628.7 / 630.3 | 26.02 / 25.94 | 580.4 / 581.3 | 74.62 / 74.53 |
+
+| Inkling 2 mx8 | arm | prefill ctx 64 | decode ctx 64 | prefill ctx 4096 | decode ctx 4096 |
+|---|---|---|---|---|---|
+| | p2 | 368.5 / 368.4 | 35.40 / 35.43 | 1845.2 / 1860.1 | 34.15 / 34.16 |
+| | cand | 370.7 / 368.9 | 35.43 / 35.43 | 1854.1 / 1845.3 | 34.18 / 34.14 |
+
+Every matched cell within 0.8 % (largest: Inkling 2 ctx-4096 prefill r2 -0.8 %, c03 pp2048 r1 -0.5 %, both reversed in the other round): no regression; the shared-expert fix runs only with an adapted down projection.
+
+Adapter cost (cand only, r1 / r2):
+
+| config | pp2048 | tg128 | pp2048 @ d8192 | tg128 @ d8192 |
+|---|---|---|---|---|
+| Qwen4 AR + real head LoRA (r24) | 3534.0 / 3525.7 | 57.86 / 57.84 | 3390.5 / 3385.6 | 55.52 / 55.52 |
+| Qwen4 MTP + real head LoRA | 3333.7 / 3327.9 | 78.44 / 78.50 | 3172.1 / 3171.6 | 208.52 / 207.38 |
+| Qwen4 AR + synthetic all-projection r16 (505 targets, GGUF F16) | 516.0 / 517.2 | 25.81 / 25.78 | 521.9 / 523.5 | 24.99 / 24.93 |
+| Qwen4 MTP + synthetic all-projection r16 | 499.7 / 499.7 | 59.47 / 59.49 | 504.3 / 504.4 | 104.48 / 104.31 |
+| 27B DFlash2 + synthetic head+attention r16 (65 targets, PEFT) | 463.0 / 465.0 | 27.04 / 27.09 | 438.6 / 438.4 | 64.69 / 64.77 |
+
+Head LoRA: AR decode -1.1 %, MTP decode -3.0 %, prefill within noise. All-projection: prefill -85 % (3535 -> 517), AR decode -56 %, MTP decode -27 % at d0: every adapted matrix takes the fallback route (LoraAllows) plus a shrink/expand pair per matrix, and routed experts pay per (token, slot). 27B head+attention: prefill -26 %, d8192 decode -13 %; tg128 at d0 +4 % because greedy text (and DFlash acceptance) changes with the adapter. The all-projection cost is open work (fused/batched hooks over the trunk), not a regression: no earlier pass could run such an adapter.
+
+**Open.** All-projection adapter cost (above). Latent side-stream `staging_.half_src` cache write if a shared expert ever reaches the F16 route for gate/up (shared_expert_ff >= 2048). The weak-effect band (0.2-5x) cannot catch a doubled adapter scale. 27B EXL3 `--reference` and 27B `--mtp`, and c03 head/attn_q/attn_qkv merged-weight checks, not run. The one-word 27B plain-after-adapted cache divergence, not reproduced. Preflight disk free 102-122 G against the 150 G rule (pass 2 likewise). Qwen4 GPU decode vs GPU prefill of the same tokens differs (KL 0.08-0.21 on the repeated test prompt) through 256-expert routing near-ties.
+
 ## Combined pass 2: DeepSeek removal, G2 moves, Qwen4 DFlash-2, multi-LoRA (head), December 5-6, 2026 (no deployment change)
 
 Brief `plan/shared/COMBINED-PASS2-BRIEF.md`. Candidate `ai-tools/port-u4f` (`24d9efb93` .. `7c89790ce`, built in the pinned ROCm 10.1 container, `build/merge`); base `76b660713` (pass 1 code + DeepSeek removal + G2 pure moves). Raw evidence and scripts: `build/combined2-20261205/` (`s1` correctness, `s2` GPU tests, `s3` serving, `s4` DFlash, `s5` LoRA, `s6` timing). Production stopped throughout.
