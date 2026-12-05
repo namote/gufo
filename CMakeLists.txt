@@ -455,6 +455,9 @@ add_executable(gufo
   src/cli/serve/continuation_cache.cpp
   src/cli/serve/continuation_disk_store.cpp
   src/cli/serve/component_text_cache.cpp
+  src/cli/serve/component_text_cache_capture.cpp
+  src/cli/serve/component_text_cache_frontier.cpp
+  src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
@@ -879,6 +882,9 @@ if (BUILD_TESTING)
   add_executable(component_text_cache_test
     tests/cli/component_text_cache_test.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/text_model_runner.cpp
@@ -904,6 +910,9 @@ if (BUILD_TESTING)
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp)
   target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_core gufo_cache)
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
@@ -916,6 +925,9 @@ if (BUILD_TESTING)
     tests/cli/continuation_disk_store_test.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/continuation_cache.cpp)
   target_link_libraries(continuation_disk_store_test PRIVATE gufo_logging gufo_core gufo_cache)
@@ -936,6 +948,9 @@ if (BUILD_TESTING)
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/component_text_cache_capture.cpp
+    src/cli/serve/component_text_cache_frontier.cpp
+    src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
   target_link_libraries(text_generation_scheduler_test PRIVATE gufo_logging gufo_core gufo_cache)
