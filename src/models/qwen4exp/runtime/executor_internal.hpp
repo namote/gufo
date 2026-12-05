@@ -86,7 +86,7 @@ inline WeightType SmallType(GgmlType type) {
     case GgmlType::kF32:
       return WeightType::kF32;
     default:
-      throw std::logic_error("unsupported Flash-Next matrix format");
+      throw std::logic_error("unsupported qwen4exp matrix format");
   }
 }
 
@@ -196,19 +196,9 @@ inline bool UnpaddedQ8(std::uint32_t k) {
 
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
 constexpr std::uint32_t kAttnSplits = 8;
-/// Wide dense Q8_0 projections take the F16 WMMA GEMM (F16 activation
-/// rows, weights dequantized as they are staged, no per-block scaling) when
-/// its 256-row tiles fill the device and the K sweep is short enough that
-/// the F16 rows stay cache-resident: measured per shape at 2048 tokens
-/// (W8A8 -> F16 ms): 16384x2560 5.7 -> 4.6, 13312x2560 4.3 -> 3.9,
-/// 10240x320 1.02 -> 0.79, 2560x2560 0.81 -> 0.74, 2560x640 0.24 -> 0.21;
-/// against 2560x6144 1.8 -> 2.1+, 640x2560 0.19 -> 0.23 and 320x10240
-/// 0.40 -> 1.3, which keep the int8 route.
-constexpr std::uint32_t kDenseF16MinRows = 2048;
 /// Device memory a wide pass needs beyond its scratch set: its own K/V,
 /// indexer and checkpoint pages.
 constexpr std::size_t kWidePassSpare = std::size_t{1} << 30;
-constexpr std::uint32_t kDenseF16MaxCols = 2560;
 
 /// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
 /// whose buckets pad to one or two 16-row tiles, the wide one when the
@@ -240,8 +230,9 @@ inline std::uint32_t IndexerCapacity(const Config& c, std::uint32_t batch,
 /// block's, as KV block planes (kernels.hpp kKvPooledRatio). The blocks cover
 /// `max_context` tokens and max_context / ratio + 1 pooled rows, the pooled
 /// capacity the snapshot and continuation guards address.
-/// With KVarN the trunk layers' K/V are one record plane of k4v4 token-major
-/// groups (two a block) and only the draft block keeps FP16 K/V planes.
+/// With KVarN the trunk layers' K/V are one record plane of token-major
+/// groups at the session's width (two a block) and only the draft block keeps
+/// FP16 K/V planes.
 struct SessionKvLayout {
   hip::KvBlockGeometry geometry;
   std::size_t keys{0}, values{0}, pooled{0}, records{0};

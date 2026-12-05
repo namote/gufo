@@ -6,10 +6,6 @@
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
-/// EXL3 decode passes chain their recurrent state too (GdnKernel<false>);
-/// the one switch if a measurement shows the serial replay losing there.
-constexpr bool kGdnChainExl3 = true;
-
 /// Ring slots [first, first + count) (GdnChainWords::round bits).
 std::uint32_t ChainSlots(std::uint32_t first, std::uint32_t count) {
   std::uint32_t mask = 0;
@@ -260,8 +256,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // every other pass reads the states as they are, so the chain is stored
   // first (ordered on the stream before this pass).
   const bool chain = gdn_chain_enabled_ && !prefill_phase &&
-                     checkpoint == nullptr && n <= kVecBatch && !score_pass_ &&
-                     (kGdnChainExl3 || model_->output().exl3 == nullptr);
+                     checkpoint == nullptr && n <= kVecBatch && !score_pass_;
   if (!chain && !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
     return false;
   if (chain) {
@@ -280,7 +275,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         session.position_ + static_cast<std::uint32_t>(tokens.size());
     session.continuation_hooks_->BeforeWrite(
         false, session.position_, end, session.blocks_,
-        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+        PooledBlocksAt(c, end, session.blocks_).after);
   }
   if (session.kvarn_ && !PlanKvarn(session, start_pos, n, error_msg))
     return false;
@@ -291,6 +286,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return false;
     }
     if (!PleFetch(session, tokens, speculative, error_msg)) {
+      // PleFetch hashed the window forward before its read failed. The
+      // session is untouched (its epoch has not moved) and may be retried.
+      session.ngram_ = ngram;
       return false;
     }
   }
@@ -349,11 +347,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   } chain_failure{session, chain};
   // Sparse selection only changes the result once a query can see more
   // than the token budget; every layer of this model shares one ratio.
-  const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
-  const std::uint32_t complete =
-      c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
-  const std::uint32_t pool_grid =
-      sparse && complete > session.blocks_ ? complete - session.blocks_ : 0;
+  const auto pooled = PooledBlocksAt(c, start_pos + n, session.blocks_);
+  const bool sparse = pooled.sparse;
+  const std::uint32_t complete = pooled.complete;
+  const std::uint32_t pool_grid = pooled.pool;
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
@@ -555,8 +552,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            PrefillCheckpoint* checkpoint,
                            bool embeddings_ready) const {
   const Config& c = config();
-  exl3_res_pending_ = {};  // only a failed earlier pass can leave one
-  DropPendingDispatch();   // nor a fused-mixer combine or MoE epilogue
+  if (first_layer == 0) {
+    // A whole pass inherits nothing an earlier (possibly failed) one left.
+    ResetPassState();
+  } else {
+    // The suffix after a PLE split continues the prefix's staging and
+    // hand-offs; only a failed prefix can leave these.
+    handoff_.exl3_res_pending = {};
+    DropPendingDispatch();
+  }
   // Dynamic-abliteration detectors read the residual exactly where the
   // collector does (the observer below): after the layer's last combine and
   // any residual projection, the last row of a prefill pass, every row
@@ -590,22 +594,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = WidePrefill(n) && n <= scratch_rows_ && l.linear &&
-                           DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool half_only = n <= scratch_rows_ && HalfOnlyMixer(l, n);
     // The mixer's EXL3 decode projections of `mixed`.
-    const std::array<const DeviceTensor*, 3> mixer_rotate =
-        l.linear ? std::array<const DeviceTensor*, 3>{&l.ssm_qkv, &l.ssm_gate}
-                 : std::array<const DeviceTensor*, 3>{&l.attn_q, &l.attn_k,
-                                                      &l.attn_v};
-    const std::size_t mixer_count = l.linear ? (l.ssm_in.empty() ? 2 : 0) : 3;
+    const auto mixer_rotate = MixerRotateOf(l);
     // The fused decode mixer warms the first projection that reads `mixed`.
     mix_next_ = l.linear ? (l.ssm_in.empty() ? &l.ssm_qkv : &l.ssm_in)
                          : (l.attn_qkv.empty() ? &l.attn_q : &l.attn_qkv);
     const bool mixed_ok =
         HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-              half_only, false, std::span(mixer_rotate.data(), mixer_count));
+              half_only, false, mixer_rotate.span());
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
@@ -641,11 +638,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // the next mixer, as before a PLE layer: the next mixer normalizes the
     // projected residual itself.
     const float* const residual_settings = ResidualAbliteration(session);
-    const float* next_norm =
-        il + 1 < c.num_layers && residual_settings == nullptr
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
-            : nullptr;
+    const float* next_norm = NextMixerNorm(il, residual_settings != nullptr);
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     // The next layer's attention mixer, when it follows this layer's last
@@ -670,12 +663,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // Deferring the combine's residual store pays only when nothing reads
       // the residual before the MoE combine: a mixer whose inject projection
       // is not F32 normalizes the residual again (HcMix).
-      defer_residual_ =
+      handoff_.defer_residual =
           WmmaExperts(l, rows) &&
           (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
+      const bool no_f32 = prefill_phase && handoff_.defer_residual &&
                           rows <= scratch_rows_ &&
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -696,18 +689,19 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // Only the combine below reads this MoE output: EXL3 prefill folds the
       // expert sum into it. A decode MoE epilogue runs in the next layer's
       // fused mixer when the combine below joins it.
-      exl3_moe_defer_ = prefill_phase;
+      handoff_.exl3_moe_defer = prefill_phase;
       bool moe_ok = false;
       {
         // Cleared however Moe exits.
         struct DeferScope {
           const Executor* executor;
-          ~DeferScope() { executor->moe_defer_ok_ = false; }
+          ~DeferScope() { executor->handoff_.moe_defer_ok = false; }
         } defer_scope{this};
-        moe_defer_ok_ = next_mixer != nullptr && FusedMixer(*next_mixer, rows);
+        handoff_.moe_defer_ok =
+            next_mixer != nullptr && FusedMixer(*next_mixer, rows);
         moe_ok = Moe(l, s_.mixed, s_.block_out, rows, error_msg);
       }
-      exl3_moe_defer_ = false;
+      handoff_.exl3_moe_defer = false;
       if (!moe_ok)
         return false;
       // The next layer's attention mixer follows the MoE epilogue (upstream
@@ -718,9 +712,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       Combine(s_.res, next_norm, rows, next_inject, false,
               AbliterationAt(session, il, true), next_mixer);
       if (residual_settings != nullptr) {
-        // ON disables the deferring MoE combine and this combine defers
-        // nothing; settle any update still pending regardless, so the
-        // projection reads the materialized residual of every HC stream.
+        // A residual projection leaves this combine without a next norm and
+        // it is called with defer_res false, so it defers nothing; settle any
+        // update still pending regardless, so the projection reads the
+        // materialized residual of every HC stream.
         ApplyPendingResidual();
         ProjectResidual(s_.res, session, il, rows);
       }
@@ -734,7 +729,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       } restore{this, s_};
       auto tail = RowScratch(s_, skipped);
       tail.inject =
-          s_.inject + std::size_t{skipped} * c.hc_count * inject_parts_;
+          s_.inject + std::size_t{skipped} * c.hc_count * handoff_.inject_parts;
       UseScratch(tail);
       if (!finish(n - skipped))
         return false;
@@ -900,19 +895,12 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   if (chained) {
     if (keep < n) {
       GdnRestoreLayers histories;
-      bool fits = true;
-      for (auto& l : session.linear_) {
-        if (l.state == nullptr)
-          continue;
-        if (histories.count == GdnRestoreLayers::kMax) {
-          fits = false;
-          break;
-        }
-        histories.conv[histories.count] = l.conv_state;
-        histories.conv_src[histories.count++] = l.conv_snapshots.rows[keep - 1];
-      }
-      const std::size_t conv_elems =
-          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+      const bool fits = GatherGdnLayers(
+          session.linear_, histories, [&](int i, std::size_t, auto& l) {
+            histories.conv[i] = l.conv_state;
+            histories.conv_src[i] = l.conv_snapshots.rows[keep - 1];
+          });
+      const std::size_t conv_elems = c.ConvHistoryElements();
       conv_restored =
           fits && conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
           CopyGdnHistories(histories, static_cast<std::uint32_t>(conv_elems),
@@ -940,8 +928,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
            Check(hipStreamSynchronize(stream_), "rollback commit", error_msg);
   }
   if (keep < n) {
-    const std::size_t conv_elems =
-        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+    const std::size_t conv_elems = c.ConvHistoryElements();
     const std::size_t slot = keep - 1;
     // A wide batch's convolution and PLE histories were cut back with its
     // recurrent states (RollbackWide); the batched commit may have copied
@@ -999,8 +986,8 @@ bool Executor::ReplayOutputHead(std::uint32_t batch_rows,
     return false;
   }
   DropReadyQ8();
-  q8t_src_ = nullptr;
-  half_src_ = nullptr;
+  staging_.q8t_src = nullptr;
+  staging_.half_src = nullptr;
   PrefillPhase head_phase(false);
   return HcMix(model_->hc_head(), s_.res + (batch_rows - rows) * c.HcDim(),
                false, s_.mixed, nullptr, static_cast<std::uint32_t>(rows),

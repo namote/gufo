@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "src/models/qwen4exp/mtp_policy.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -83,7 +84,7 @@ bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, std::string* error_msg,
                            bool q4k_prefix, bool sketch) const {
   const auto& prefix = model_->draft_output();
-  const bool exl3 = model_->output().exl3 != nullptr;
+  const bool exl3 = format_.exl3_weights;
   const auto& sk = model_->draft_sketch();
   const bool sketched = sketch && sk.codes != nullptr;
   if (model_->has_draft_copy() && (!exl3 || q4k_prefix || sketched)) {
@@ -157,7 +158,7 @@ bool Executor::DraftPrefixQ4K(const float* x, float* logits,
 bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
                                std::uint32_t rows,
                                std::string* error_msg) const {
-  if (l.attn_qkv.empty() && model_->output().exl3 != nullptr) {
+  if (l.attn_qkv.empty() && format_.exl3_weights) {
     // Full MTP execution projects Q/K/V as one fast group only when the
     // three share rate and codebook (Exl3Group); otherwise each alone, as
     // here (c03 stores Q at 6 bits, K and V at 8).
@@ -210,8 +211,7 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
                                               : config().GenerationVocabSize();
-  if (diagnostics_active_ && draft == nullptr &&
-      model_->output().exl3 != nullptr)
+  if (diagnostics_active_ && draft == nullptr && format_.exl3_weights)
     cycle_diagnostics_.head_segments += (model_->output().rows + 127) / 128;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr
@@ -284,7 +284,8 @@ bool Executor::SetHanRows(const sampling::SamplerState& sampler,
   try {
     if (settings.han_bias() != 0)
       rows->han_tokens = han_tokens_.Get(settings.han_tokens, vocab, stream_);
-    for (std::size_t row = 0; row < row_bias.size() && row < 7; ++row)
+    for (std::size_t row = 0; row < row_bias.size() && row < kMaxMtpDraftTokens;
+         ++row)
       rows->logit_bias[row] =
           logit_bias_.Row(settings.logit_bias, row_bias[row], vocab, stream_);
   } catch (const std::exception& exception) {
@@ -299,15 +300,17 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     std::span<const std::int32_t> drafts,
                                     std::string* error_msg) const {
   const auto rows = predictions.size();
-  if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
+  if (rows > kMaxMtpDraftTokens && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr) {
     // A wide copy verification: rows of at most seven at a time, each with
     // the penalty history of the drafts before it.
     const float* logits = selected_logits_;
     auto tentative = sampler.WithoutConstraint();
     bool ok = true;
-    for (std::size_t first = 0; ok && first < rows; first += 7) {
-      const auto count = std::min<std::size_t>(7, rows - first);
+    for (std::size_t first = 0; ok && first < rows;
+         first += kMaxMtpDraftTokens) {
+      const auto count =
+          std::min<std::size_t>(kMaxMtpDraftTokens, rows - first);
       selected_logits_ = logits + first * config().vocab_size;
       ok = GreedyMtpPredictions(predictions.subspan(first, count), tentative,
                                 drafts.subspan(first, count), error_msg);
@@ -317,8 +320,9 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     selected_logits_ = logits;
     return ok;
   }
-  if (rows == 0 || rows > options_.max_logit_rows || rows > 7 ||
-      drafts.size() != rows || s_.mtp_ids == nullptr) {
+  if (rows == 0 || rows > options_.max_logit_rows ||
+      rows > kMaxMtpDraftTokens || drafts.size() != rows ||
+      s_.mtp_ids == nullptr) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
   }
@@ -334,7 +338,7 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     // history is needed here; FinishDecode checks each winner's grammar.
     auto tentative = sampler.WithoutConstraint();
     GreedyPenaltyRows batch{};
-    std::array<const std::vector<float>*, 7> row_bias{};
+    std::array<const std::vector<float>*, kMaxMtpDraftTokens> row_bias{};
     for (std::size_t row = 0; row < rows; ++row) {
       const auto counts = tentative.penalties();
       penalties.insert(penalties.end(), counts.begin(), counts.end());
@@ -418,7 +422,7 @@ bool Executor::SampledMtpCandidates(
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
     std::string* error_msg) const {
   const auto rows = output.size();
-  if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
+  if (rows > kMaxMtpDraftTokens && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr &&
       CanCompactWideVerification(sampler, rows)) {
     // A wide copy verification: rows of at most seven at a time, each with
@@ -428,9 +432,12 @@ bool Executor::SampledMtpCandidates(
     auto tentative = sampler.WithoutConstraint();
     wide_candidates_.resize(std::max(wide_candidates_.size(), rows));
     bool ok = true;
-    for (std::size_t first = 0; ok && first < rows; first += 7) {
-      const auto count = std::min<std::size_t>(7, rows - first);
-      std::array<std::span<const sampling::LogitCandidate>, 7> piece{};
+    for (std::size_t first = 0; ok && first < rows;
+         first += kMaxMtpDraftTokens) {
+      const auto count =
+          std::min<std::size_t>(kMaxMtpDraftTokens, rows - first);
+      std::array<std::span<const sampling::LogitCandidate>, kMaxMtpDraftTokens>
+          piece{};
       selected_logits_ = logits + first * config().vocab_size;
       ok = SampledMtpCandidates(std::span(piece).first(count), tentative,
                                 drafts.subspan(first, count), error_msg);
@@ -549,8 +556,7 @@ bool Executor::MtpForward(Session& session,
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
-        pos + n > config().indexer_top_k ? (pos + n) / config().compress_ratio
-                                         : session.mtp_.blocks);
+        PooledBlocksAt(config(), pos + n, session.mtp_.blocks).after);
   session.PreserveSnapshots(session.position_, session.mtp_.position);
   ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
@@ -561,9 +567,10 @@ bool Executor::MtpForward(Session& session,
   control_host_->hidden_row = hidden_row;
   control_host_->mtp_blocks = session.mtp_.blocks;
   const auto& c = config();
-  const bool sparse = pos + n > c.indexer_top_k;
-  const auto complete = (pos + n) / c.compress_ratio;
-  const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+  const auto pooled = PooledBlocksAt(c, pos + n, session.mtp_.blocks);
+  const bool sparse = pooled.sparse;
+  const auto complete = pooled.complete;
+  const auto pool = pooled.pool;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = !diagnostics_active_ && output.trace == nullptr &&
                      hidden_source == nullptr && n <= kVecBatch &&
@@ -606,16 +613,33 @@ bool Executor::MtpForward(Session& session,
   return true;
 }
 
+void Executor::StoreMtpIndexerRows(const DeviceLayer& l, Session& session,
+                                   const float* ik, std::uint32_t n,
+                                   std::uint32_t pos,
+                                   std::uint32_t pool) const {
+  const Config& c = config();
+  const auto capacity = session.index_capacity_;
+  StoreRows(ik, session.mtp_.index_k, n, c.indexer_head_dim,
+            &session.control_->mtp_position, capacity, stream_);
+  if (pos + n > c.indexer_top_k) {
+    PoolIndexerBlocks(
+        session.mtp_.index_k, l.indexer_k_norm.f32(), session.mtp_.block_k,
+        &session.control_->mtp_blocks, &session.control_->mtp_position, n, pool,
+        c.compress_ratio, c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+        c.rms_eps, capacity, stream_, session.vision_input_.rope(), yarn_,
+        session.mtp_.kv_blocks);
+  }
+}
+
 bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        bool token, bool candidates, std::string* error_msg,
                        std::uint32_t pool_grid, const float* hidden_source,
                        MtpTrace* trace, bool kv_only, bool draft_subset,
                        bool sketch) const {
   const Config& c = config();
-  // s_.mtp_res aliases s_.res: a failed trunk pass must not leave its
-  // deferred attention update for this pass's first combine.
-  exl3_res_pending_ = {};
-  DropPendingDispatch();
+  // s_.mtp_res aliases s_.res and s_.mtp_embd aliases s_.mixed: a staging
+  // entry or deferred update an earlier pass left names this pass's inputs.
+  ResetPassState();
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;
@@ -679,6 +703,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   attn.k_cache = session.mtp_.k_cache;
   attn.v_cache = session.mtp_.v_cache;
   attn.index_k = session.mtp_.index_k;
+  attn.index_capacity = session.index_capacity_;
   attn.block_k = session.mtp_.block_k;
   attn.kv_blocks = session.mtp_.kv_blocks;
   // The draft block's attention runs at its own position.
@@ -713,34 +738,13 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
         !StoreMtpKv(l, session, n, yarn_, error_msg)) {
       return false;
     }
-    const auto capacity =
-        IndexerCapacity(c, max_pass_rows_, session.max_context_);
     if (!DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg))
       return false;
-    StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
-              &session.control_->mtp_position, capacity, stream_);
-    if (pos + n > c.indexer_top_k) {
-      PoolIndexerBlocks(attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
-                        &session.control_->mtp_blocks,
-                        &session.control_->mtp_position, n, pool_grid,
-                        c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-                        c.rope_theta, c.rms_eps, capacity, stream_, attn.rope,
-                        yarn_, attn.kv_blocks);
-    }
+    StoreMtpIndexerRows(l, session, s_.ik, n, pos, pool_grid);
     return true;
   }
-  if (!l.attn_qkv.empty()) {
-    if (!DenseBatch(l.attn_qkv, s_.mixed, s_.qg, n, error_msg))
-      return false;
-  } else if (l.attn_q.exl3 != nullptr) {
-    if (!Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v}, {s_.qg, s_.k, s_.v},
-                   s_.mixed, n, error_msg))
-      return false;
-  } else if (!DenseBatch(l.attn_q, s_.mixed, s_.qg, n, error_msg) ||
-             !DenseBatch(l.attn_k, s_.mixed, s_.k, n, error_msg) ||
-             !DenseBatch(l.attn_v, s_.mixed, s_.v, n, error_msg)) {
+  if (!AttentionProjectionsBatch(l, s_.mixed, s_.qg, s_.k, s_.v, n, error_msg))
     return false;
-  }
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
                  pos, pool_grid, session.max_context_,
@@ -764,7 +768,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     // Keep the producer's inject stride: it may use vectorized partials or
     // a single quantized projection rather than RowScratch's scalar layout.
     tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
-                                  inject_parts_;
+                                  handoff_.inject_parts;
     UseScratch(tail);
     if (!Dense(l.attn_out, s_.ctx, s_.block_out, tail_rows, error_msg))
       return false;
@@ -790,7 +794,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   if (skipped != 0 && tail_rows == 2)
-    exl3_rotated_ = {};  // row 0 is rewritten below; its slab row is stale
+    // Row 0 is rewritten below; its slab row is stale.
+    staging_.exl3_rotated = {};
   if (skipped != 0 && tail_rows == 2 &&
       !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
                             c.hidden_size * sizeof(float),

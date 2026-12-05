@@ -49,8 +49,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                                c.compress_ratio * 32));
 
   const std::uint32_t kv_row = c.AttentionKvDim();
-  const std::uint32_t index_capacity =
-      IndexerCapacity(c, max_pass_rows_, max_context);
+  const std::uint32_t index_capacity = s.index_capacity;
   bool prepared = false;
   bool query_rows = false;
   // The WMMA prefill kernel reads its output gate from the packed [q | gate]
@@ -117,7 +116,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // (Exl3Projection), whose rows the fused kernel does not reproduce.
     const bool indexed =
         sparse && s.index_k != nullptr && !shared_indexer &&
-        model_->output().exl3 == nullptr && !projections_ready &&
+        format_.fused_decode_kernels && !projections_ready &&
         !MatrixRows(n_tokens) &&
         stream_ != side_stream_ &&  // one counter block, main stream only
         small(l.indexer_k) && small(l.indexer_q) &&
@@ -346,7 +345,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                live_context <= std::uint64_t{mask_words_} *
                                                    c.compress_ratio * 32));
     query_rows =
-        prefill_phase && model_->output().exl3 != nullptr &&
+        prefill_phase && format_.fixed_width_prefill &&
         AttentionQueryRows(
             s_.qg, 2 * c.AttentionQDim(), l.attn_q_norm.f32(), s_.q,
             kvarn_rows || packed_gate ? nullptr : s_.attn_gate, n_tokens,
@@ -359,7 +358,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     if (query_rows) {
       attn_q_rotated_ = kvarn_rows;
       attn_gate_stride_ = kvarn_rows ? 2 * c.AttentionQDim() : 0;
-    } else if (!prefill_phase && model_->output().exl3 != nullptr &&
+    } else if (!prefill_phase && format_.decode_prepare_attention &&
                PrepareAttention(
                    s_.qg, 2 * c.AttentionQDim(), l.attn_q_norm.f32(),
                    l.attn_k_norm.f32(), s_.q, s_.attn_gate, write_k, write_v,
@@ -504,7 +503,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                   split ? s_.attn_counts : nullptr,
                   c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
                   s.kv_blocks, nullptr,
-                  model_->output().exl3 != nullptr ? c.indexer_top_k : 0);
+                  format_.dense_attention_prefix ? c.indexer_top_k : 0);
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // EXL3 decode: the gate also rotates the context for attn_out.
@@ -619,7 +618,7 @@ bool Executor::KvarnAttention(const DeviceLayer& l,
         split ? s_.attn_lists : nullptr, split ? s_.attn_counts : nullptr,
         c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
         s.kv_blocks, &view,
-        model_->output().exl3 != nullptr ? c.indexer_top_k : 0);
+        format_.dense_attention_prefix ? c.indexer_top_k : 0);
   }
   if (gate_stride == 0)
     RotateHeadRows(s_.ctx, n_tokens * c.num_heads, stream_);

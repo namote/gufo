@@ -8,20 +8,6 @@
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
 namespace gufo::models::qwen4exp {
-namespace {
-bool IsDraft(ContinuationPart part) {
-  return part == ContinuationPart::kDraftKey ||
-         part == ContinuationPart::kDraftValue ||
-         part == ContinuationPart::kDraftPooledKeys ||
-         part == ContinuationPart::kDraftRawKeys ||
-         part == ContinuationPart::kDraftResidual;
-}
-bool IsPool(ContinuationPart part) {
-  return part == ContinuationPart::kPooledKeys ||
-         part == ContinuationPart::kDraftPooledKeys;
-}
-}  // namespace
-
 ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::uint32_t context,
                                        std::uint32_t kept_rows, bool kvarn,
@@ -33,7 +19,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       !c.num_layers || !c.AttentionKvDim() || !c.indexer_head_dim ||
       !c.indexer_top_k || !c.ssm_conv_kernel || !c.ssm_head_dim ||
       !c.ssm_num_v_heads || !c.HcDim() || !c.vocab_size || (mtp && !kept_rows))
-    throw std::invalid_argument("invalid Flash-Next continuation geometry");
+    throw std::invalid_argument("invalid qwen4exp continuation geometry");
   raw_capacity_ = std::min(context, std::max(c.indexer_top_k, ratio_ - 1));
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0,
@@ -46,8 +32,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
               : cache::ComponentKind::kPrivateState,
           row,
           row ? (part == ContinuationPart::kKvarnRecords ? cache::Rows{1}
-                 : IsPool(part) ? cache::Rows{256} / ratio_
-                                : cache::Rows{256})
+                 : IsPoolPart(part) ? cache::Rows{256} / ratio_
+                                    : cache::Rows{256})
               : 0,
           state},
          part,
@@ -59,9 +45,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
     if (c.IsLinearLayer(layer)) {
       add(ContinuationPart::kConvolution, 0,
-          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() *
-              sizeof(float),
-          layer);
+          c.ConvHistoryElements() * sizeof(float), layer);
       add(ContinuationPart::kRecurrent, 0,
           std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim *
               rocm::GdnStateElementBytes(recurrent_state),
@@ -122,11 +106,11 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
       target - blocks * ratio_ > raw_capacity_ ||
       draft - draft_blocks * ratio_ > raw_capacity_ ||
       (!mtp_ && (draft || draft_blocks)))
-    throw std::invalid_argument("invalid Flash-Next continuation frontier");
+    throw std::invalid_argument("invalid qwen4exp continuation frontier");
   std::vector<cache::ComponentPosition> positions;
   positions.reserve(components_.size());
   for (const auto& component : components_) {
-    const bool draft_part = IsDraft(component.part);
+    const bool draft_part = IsDraftPart(component.part);
     // Private state belongs to this target checkpoint, including the lagging
     // predictor's residual and raw ring. Its execution frontier is recorded
     // by the draft row components and private metadata.
@@ -136,8 +120,8 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
              ? target
          : component.part == ContinuationPart::kKvarnRecords
              ? hip::KvarnReadGroups(target)
-         : IsPool(component.part) ? (draft_part ? draft_blocks : blocks)
-                                  : (draft_part ? draft : target)});
+         : IsPoolPart(component.part) ? (draft_part ? draft_blocks : blocks)
+                                      : (draft_part ? draft : target)});
   }
   return positions;
 }

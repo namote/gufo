@@ -23,7 +23,7 @@ int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
 
 const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
                               std::uint32_t k) const {
-  for (const ReadyRows* r : {&xn_q8_ready_, &mixed_q8_ready_}) {
+  for (const ReadyRows* r : {&staging_.xn_q8_ready, &staging_.mixed_q8_ready}) {
     if (r->src != nullptr && r->src == x && r->n == n_tokens && r->k == k) {
       return r->data;
     }
@@ -32,10 +32,10 @@ const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
 }
 
 void Executor::DropReadyQ8() const {
-  xn_q8_ready_ = {};
-  xn_q8_combined_ = false;
-  mixed_q8_ready_ = {};
-  exl3_rotated_ = {};  // also producer-rotated rows
+  staging_.xn_q8_ready = {};
+  handoff_.xn_q8_combined = false;
+  staging_.mixed_q8_ready = {};
+  staging_.exl3_rotated = {};  // also producer-rotated rows
 }
 
 bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
@@ -45,8 +45,7 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
   q->data = nullptr;
   q->n = n_tokens;
   q->k = k;
-  if ((model_->output().exl3 != nullptr && !q8_weight) ||
-      MatrixRows(n_tokens)) {
+  if ((format_.stable_projections && !q8_weight) || MatrixRows(n_tokens)) {
     return true;  // EXL3 consumes the original FP32 rows; wide Q8 stages per
                   // call
   }
@@ -168,16 +167,16 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
       // router left there, which the routed experts read next.
       SwigluHalf(out, s_.shexp_gate, s_.shexp_half,
                  static_cast<std::size_t>(n_tokens) * up.rows, stream_);
-      shexp_half_ready_ = true;
+      staging_.shexp_half_ready = true;
       return true;
     }
     if (down->type == GgmlType::kQ8_0 &&
         SwigluQ8Tiled(out, s_.shexp_gate, s_.x_q8t, n_tokens, up.rows,
                       stream_)) {
-      q8t_src_ = out;
-      q8t_rows_ = n_tokens;
-      q8t_cols_ = up.rows;
-      q8t_tiled_ = true;
+      staging_.q8t_src = out;
+      staging_.q8t_rows = n_tokens;
+      staging_.q8t_cols = up.rows;
+      staging_.q8t_tiled = true;
       return true;
     }
   }
@@ -188,22 +187,44 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
 
 void Executor::PrepareHalfInput(const float* x, std::uint32_t rows,
                                 std::uint32_t cols) const {
-  if (half_src_ == x && half_rows_ == rows && half_cols_ == cols &&
-      !half_bf16_) {
+  if (staging_.half_src == x && staging_.half_rows == rows &&
+      staging_.half_cols == cols && !staging_.half_bf16) {
     return;
   }
   NarrowActivations(x, s_.x_half, false, static_cast<std::size_t>(rows) * cols,
                     stream_);
-  half_src_ = x;
-  half_rows_ = rows;
-  half_cols_ = cols;
-  half_bf16_ = false;
+  staging_.half_src = x;
+  staging_.half_rows = rows;
+  staging_.half_cols = cols;
+  staging_.half_bf16 = false;
+}
+
+bool Executor::HalfOnlyMixer(const DeviceLayer& l,
+                             std::uint32_t n_tokens) const {
+  return WidePrefill(n_tokens) && l.linear &&
+         DenseF16Route(l.ssm_in, n_tokens) &&
+         l.ssm_alpha_beta.type == GgmlType::kF16 &&
+         l.ssm_alpha_beta.cols == l.ssm_in.cols;
+}
+
+Executor::MixerRotate Executor::MixerRotateOf(const DeviceLayer& l) {
+  if (l.linear)
+    return {{&l.ssm_qkv, &l.ssm_gate}, l.ssm_in.empty() ? 2U : 0U};
+  return {{&l.attn_q, &l.attn_k, &l.attn_v}, 3};
+}
+
+const float* Executor::NextMixerNorm(std::uint32_t il,
+                                     bool residual_projected) const {
+  const Config& c = config();
+  if (il + 1 >= c.num_layers || residual_projected || c.IsPleLayer(il + 1))
+    return nullptr;
+  return model_->layers()[il + 1].hc_attn.norm.f32();
 }
 
 bool Executor::DenseF16Route(const DeviceTensor& w,
                              std::uint32_t n_tokens) const {
   return w.type == GgmlType::kQ8_0 && MatrixRows(n_tokens) &&
-         w.rows >= kDenseF16MinRows && w.cols <= kDenseF16MaxCols &&
+         route::DenseF16Shape(w.rows, w.cols) &&
          w.cols <= model_->max_half_cols();
 }
 
@@ -227,7 +248,8 @@ bool Executor::Exl3DensePrefill(
     std::string* error, const Exl3DenseWorkspace* workspace,
     hipStream_t launch_stream) const {
   // A producer's pre-rotation applies to this call only.
-  const Exl3PrefillRotated pre = std::exchange(exl3_prefill_rotated_, {});
+  const Exl3PrefillRotated pre =
+      std::exchange(staging_.exl3_prefill_rotated, {});
   return Exl3DensePrefillFused(std::span(weights.begin(), weights.size()),
                                std::span(outputs.begin(), outputs.size()), x,
                                rows, error, workspace, launch_stream, pre);
@@ -409,27 +431,27 @@ Exl3InputSlabs Executor::Exl3Slabs(
 void Executor::NoteExl3Rotated(
     const Exl3InputSlabs& slabs, const float* x, std::uint32_t rows,
     std::span<const DeviceTensor* const> consumers) const {
-  exl3_rotated_ = {};
+  staging_.exl3_rotated = {};
   if (slabs.count == 0 || slabs.count != consumers.size())
     return;
-  exl3_rotated_.x = x;
-  exl3_rotated_.rows = rows;
-  exl3_rotated_.count = slabs.count;
+  staging_.exl3_rotated.x = x;
+  staging_.exl3_rotated.rows = rows;
+  staging_.exl3_rotated.count = slabs.count;
   for (std::size_t c = 0; c < consumers.size(); ++c)
-    exl3_rotated_.consumers[c] = consumers[c]->exl3;
+    staging_.exl3_rotated.consumers[c] = consumers[c]->exl3;
 }
 
 const std::uint16_t* Executor::TakeExl3Rotated(
     const float* x, std::uint32_t rows,
     std::span<const DeviceTensor* const> consumers) const {
-  const auto& r = exl3_rotated_;
+  const auto& r = staging_.exl3_rotated;
   if (r.x == nullptr || r.x != x || r.rows != rows ||
       r.count != consumers.size())
     return nullptr;
   for (std::size_t c = 0; c < consumers.size(); ++c)
     if (r.consumers[c] != consumers[c]->exl3)
       return nullptr;
-  exl3_rotated_ = {};
+  staging_.exl3_rotated = {};
   return exl3_.rotated_input;
 }
 
@@ -550,14 +572,14 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return HeadQ6K(x, out, n_tokens, error_msg);
   if (prefill_phase && w.exl3 != nullptr)
     return Exl3DensePrefill({&w}, {out}, x, n_tokens, error_msg);
-  if (diagnostics_active_ && prefill_phase && model_->output().exl3 != nullptr)
+  if (diagnostics_active_ && prefill_phase && format_.exl3_weights)
     cycle_diagnostics_.prefill_plain_rows += n_tokens;
   // Prefill plain operands use the accepted FP16 activation boundary
   // at every width. Decode/verify retain the established FP32-input path.
   // An EXL3 model's plain Q8_0 weights (its mixer copies) take the Q8_0
   // routes below.
   if (w.exl3 != nullptr ||
-      (model_->output().exl3 != nullptr && w.type != GgmlType::kQ8_0)) {
+      (format_.stable_projections && w.type != GgmlType::kQ8_0)) {
     try {
       if (prefill_phase && w.exl3 == nullptr &&
           (w.type == GgmlType::kF16 || w.type == GgmlType::kBF16 ||
@@ -611,13 +633,13 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
         }
         continue;
       }
-      if (!(q8t_src_ == src && q8t_rows_ == rows && q8t_cols_ == w.cols &&
-            q8t_tiled_)) {
+      if (!(staging_.q8t_src == src && staging_.q8t_rows == rows &&
+            staging_.q8t_cols == w.cols && staging_.q8t_tiled)) {
         QuantizeQ8Tiled(src, s_.x_q8t, rows, w.cols, stream_);
-        q8t_src_ = src;
-        q8t_rows_ = rows;
-        q8t_cols_ = w.cols;
-        q8t_tiled_ = true;
+        staging_.q8t_src = src;
+        staging_.q8t_rows = rows;
+        staging_.q8t_cols = w.cols;
+        staging_.q8t_tiled = true;
       }
       if (!W8A8Gemm(w.data, s_.x_q8t,
                     out + static_cast<std::size_t>(r0) * w.rows, rows, w.rows,
@@ -651,14 +673,14 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   }
   const bool bf16 = w.type == GgmlType::kBF16;
   const hipDataType type = bf16 ? HIP_R_16BF : HIP_R_16F;
-  if (!(half_src_ == x && half_rows_ == n_tokens && half_cols_ == w.cols &&
-        half_bf16_ == bf16)) {
+  if (!(staging_.half_src == x && staging_.half_rows == n_tokens &&
+        staging_.half_cols == w.cols && staging_.half_bf16 == bf16)) {
     NarrowActivations(x, s_.x_half, bf16, static_cast<std::size_t>(n) * k,
                       stream_);
-    half_src_ = x;
-    half_rows_ = n_tokens;
-    half_cols_ = w.cols;
-    half_bf16_ = bf16;
+    staging_.half_src = x;
+    staging_.half_rows = n_tokens;
+    staging_.half_cols = w.cols;
+    staging_.half_bf16 = bf16;
   }
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
 }

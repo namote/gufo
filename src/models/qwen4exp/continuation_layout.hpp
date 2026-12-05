@@ -35,6 +35,20 @@ enum class ContinuationPart {
   kKeptHidden,
 };
 
+/// The parts of the draft (MTP) block's state.
+[[nodiscard]] constexpr bool IsDraftPart(ContinuationPart part) {
+  return part == ContinuationPart::kDraftKey ||
+         part == ContinuationPart::kDraftValue ||
+         part == ContinuationPart::kDraftPooledKeys ||
+         part == ContinuationPart::kDraftRawKeys ||
+         part == ContinuationPart::kDraftResidual;
+}
+/// The parts whose rows are pooled indexer blocks.
+[[nodiscard]] constexpr bool IsPoolPart(ContinuationPart part) {
+  return part == ContinuationPart::kPooledKeys ||
+         part == ContinuationPart::kDraftPooledKeys;
+}
+
 struct ContinuationComponent {
   cache::ComponentDescriptor descriptor;
   ContinuationPart part;

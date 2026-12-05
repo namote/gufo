@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/models/qwen4exp/host_reencode.hpp"
@@ -947,6 +950,65 @@ void CheckUploadRoleFormats() {
   }
 }
 
+// Executor shape rules (cleanup track X): each equals the literal test the
+// executor used, over every geometry the profiles and synthetic configs have
+// and a sweep of hidden sizes.
+void CheckExecutorShapeRules() {
+  for (std::uint32_t hc = 1; hc <= 8; ++hc)
+    for (std::uint32_t h = 1; h <= 4096; ++h) {
+      Require(route::HcFourLaneCombine(hc, h) ==
+                  (hc == 4 && h % 128 == 0 && h <= 2560),
+              "HcFourLaneCombine");
+      Require(route::HcVec4Epilogue(hc, h) == (hc == 4 && h % 4 == 0),
+              "HcVec4Epilogue");
+      Require(route::HcWideMixerGeometry(hc, h) == (hc == 4 && h % 32 == 0),
+              "HcWideMixerGeometry");
+    }
+  for (const qfn::Config& c : {FlashNext(), Qwen4(), Synthetic()}) {
+    Require(route::HcVec4Epilogue(c.hc_count, c.hidden_size) &&
+                route::HcWideMixerGeometry(c.hc_count, c.hidden_size),
+            "every profile geometry takes the vectorized HC routes");
+  }
+  Require(route::HcFourLaneCombine(4, 2560) &&
+              route::HcFourLaneCombine(4, 2048) &&
+              !route::HcFourLaneCombine(4, 3072),
+          "four-lane combine: Flash-Next and Qwen4 yes, hidden 3072 no");
+  for (std::uint32_t rows = 0; rows <= 20000; rows += 64)
+    for (std::uint32_t cols = 32; cols <= 12288; cols += 32)
+      Require(
+          route::DenseF16Shape(rows, cols) == (rows >= 2048 && cols <= 2560),
+          "DenseF16Shape");
+  // The measured shapes (DenseF16Shape's comment) keep their side.
+  for (const auto& [rows, cols] :
+       std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{
+           {16384, 2560},
+           {13312, 2560},
+           {10240, 320},
+           {2560, 2560},
+           {2560, 640}})
+    Require(route::DenseF16Shape(rows, cols), "measured F16 shape");
+  for (const auto& [rows, cols] :
+       std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{
+           {2560, 6144}, {640, 2560}, {320, 10240}})
+    Require(!route::DenseF16Shape(rows, cols), "measured int8 shape");
+}
+
+// TEMPORARY(unmeasured): the Qwen4 tensor shapes that take the F16 route on
+// thresholds measured on Flash-Next only, pinned so a new one is noticed.
+void CheckDenseF16Unmeasured() {
+  const qfn::Config c = Qwen4();
+  std::set<std::pair<std::uint32_t, std::uint32_t>> admitted;
+  for (const route::MatrixShape& s : TensorShapes(c))
+    if (route::DenseF16Shape(s.rows, s.cols))
+      admitted.insert({s.rows, s.cols});
+  const std::set<std::pair<std::uint32_t, std::uint32_t>> unmeasured{
+      {9216, 2048}, {12288, 2048}, {8192, 2048}, {4096, 2048},
+      {8192, 256},  {2048, 2048},  {2048, 512}};
+  Require(admitted == unmeasured,
+          "the Qwen4 shapes on the unmeasured F16 threshold changed; measure "
+          "them or update the TEMPORARY(unmeasured) list");
+}
+
 int main() {
   try {
     CheckProfileTable();
@@ -959,6 +1021,8 @@ int main() {
     CheckSynthetic();
     CheckUploadEncoding();
     CheckUploadRoleFormats();
+    CheckExecutorShapeRules();
+    CheckDenseF16Unmeasured();
   } catch (const std::exception& e) {
     std::cerr << "route_policy_test: " << e.what() << '\n';
     return 1;

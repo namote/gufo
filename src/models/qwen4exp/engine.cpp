@@ -198,7 +198,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       *error_msg = "KVarN bits must be 4, 6 or 8";
     return nullptr;
   }
-  if (options.decode_concurrency == 0 || options.decode_concurrency > 8) {
+  if (options.decode_concurrency == 0 ||
+      options.decode_concurrency > rocm::kBatchSessions) {
     AssignError(error_msg, "decode concurrency must be between one and eight");
     return nullptr;
   }
@@ -208,8 +209,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   if (!options.mtp_model_path.empty() &&
       options.max_draft_tokens > kMaxMtpDraftTokens) {
-    AssignError(error_msg,
-                "Flash-Next MTP supports at most seven draft tokens");
+    AssignError(error_msg, "qwen4exp MTP supports at most seven draft tokens");
     return nullptr;
   }
   m->options_ = options;
@@ -2460,21 +2460,22 @@ bool Session::DecodeStep(std::size_t max_tokens,
 template<class Request>
 bool Session::RunIsolatedBatch(std::span<const Request> requests,
                                std::string* error_msg) {
-  if (requests.empty() || requests.size() > 8) {
+  constexpr auto kSessions = rocm::kBatchSessions;
+  if (requests.empty() || requests.size() > kSessions) {
     AssignError(error_msg, "batch must contain 1..8 sessions");
     return false;
   }
-  std::array<BatchOutcome, 8> outcomes{};
-  std::array<std::uint64_t, 8> epochs{};
-  std::array<sampling::SamplerState::DrawState, 8> draws{};
-  std::array<speculative::PromptLookup<>::State, 8> lookup_states{};
+  std::array<BatchOutcome, kSessions> outcomes{};
+  std::array<std::uint64_t, kSessions> epochs{};
+  std::array<sampling::SamplerState::DrawState, kSessions> draws{};
+  std::array<speculative::PromptLookup<>::State, kSessions> lookup_states{};
   std::vector<Request> active;
   active.reserve(requests.size());
   // Every session whose BeforeExecution succeeded may have batch work
   // submitted; mark the end of it once the batch and its retries return.
   struct AfterBatch {
     std::span<const Request> requests;
-    std::array<bool, 8> executed{};
+    std::array<bool, kSessions> executed{};
     ~AfterBatch() {
       for (std::size_t i = 0; i < requests.size(); ++i)
         if (executed[i])
@@ -2526,6 +2527,26 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
     if constexpr (std::is_same_v<Request, DecodeRequest>) {
       draws[i] = r.sampler->SaveDrawState();
       lookup_states[i] = r.session->lookup_.Save();
+    }
+    // Map every row a batched cycle can write before any MTP work changes a
+    // peer's mutation epoch: a peer whose epoch changed is not retried, so a
+    // shared-pool exhaustion found later (ForwardBatch) failed every MTP peer
+    // of the cohort. A batched decode writes at most PrepareDecode's cap rows
+    // (it never verifies wide), and its MTP rows lie below them. A session
+    // that cannot map them stays out of the batch, untouched, and is retried
+    // alone below, where it maps only the rows its cycle uses.
+    try {
+      std::size_t rows = 1;
+      if constexpr (std::is_same_v<Request, DecodeRequest>) {
+        const std::size_t cap = std::min<std::size_t>(
+            {r.max_tokens, r.session->ContextSize() - r.session->Position(),
+             r.session->model_->executor_->max_speculative()});
+        rows = r.session->MtpEnabled() ? cap : std::min<std::size_t>(cap, 1);
+      }
+      r.session->session_->EnsureKvRows(r.session->Position() +
+                                        static_cast<std::uint32_t>(rows));
+    } catch (const std::exception&) {
+      continue;
     }
     auto copy = r;
     copy.outcome = &outcome;
@@ -2627,7 +2648,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       std::ranges::none_of(requests, [](const auto& request) {
         return request.sampler->config().uses_random_sampling();
       })) {
-    std::array<MtpBatchController::Row, 8> rows{};
+    std::array<MtpBatchController::Row, rocm::kBatchSessions> rows{};
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const auto& r = requests[i];
       const auto cap = std::min<std::size_t>(

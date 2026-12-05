@@ -111,7 +111,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const auto& ab = l.ssm_alpha_beta;
   const bool ab_in_gdn =
       !projections_ready && !side_alpha_beta && ab.exl3 == nullptr &&
-      model_->output().exl3 == nullptr && !MatrixRows(n_tokens) &&
+      format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
       ab.rows == 2 * c.ssm_num_v_heads &&
       (ab.type == GgmlType::kF32 || ab.type == GgmlType::kF16 ||
        ab.type == GgmlType::kBF16);
@@ -180,7 +180,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                      : nullptr};
   // The tiled route writes x_q8t: no cached entry may name it after this.
   if (tiled && !half_output)
-    q8t_src_ = nullptr;
+    staging_.q8t_src = nullptr;
   if (!GatedDeltaNet(
           qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
           l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
@@ -192,8 +192,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
           c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
           c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
           c.rms_eps, stream_, out_half, checkpoint, half_stride,
-          out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
-          model_->output().exl3 != nullptr,
+          out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready, format_.stable_conv,
           out_slabs.count != 0 ? &out_slabs : nullptr, options_.recurrent_state,
           // One counter block: the fused launch runs on the main
           // stream only.
@@ -206,9 +205,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return false;
   }
   if (out_slabs.row_major != 0) {
-    exl3_prefill_rotated_ = {};
+    staging_.exl3_prefill_rotated = {};
     if (out_slabs.count != 0)
-      exl3_prefill_rotated_ = {s_.gdn_out, n_tokens, out_linear};
+      staging_.exl3_prefill_rotated = {s_.gdn_out, n_tokens, out_linear};
   } else {
     NoteExl3Rotated(out_slabs, s_.gdn_out, n_tokens, out_consumer);
   }
@@ -233,7 +232,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return true;
   }
   if (tiled) {
-    q8t_src_ = nullptr;
+    staging_.q8t_src = nullptr;
     if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                   l.ssm_out.cols, stream_)) {
       AssignError(error_msg, "W8A8 GEMM failed");
@@ -247,7 +246,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                  error_msg);
   }
   const bool projected = Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
-  exl3_prefill_rotated_ = {};  // consumed by that call or no longer valid
+  // Consumed by that call or no longer valid.
+  staging_.exl3_prefill_rotated = {};
   return projected;
 }
 
@@ -320,22 +320,14 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
   {
     GdnRestoreLayers batch;
     const bool conv = conv_restored != nullptr && keep < n;
-    bool fits = true;
-    for (auto& l : session.linear_) {
-      if (l.state == nullptr)
-        continue;
-      if (batch.count == GdnRestoreLayers::kMax) {
-        fits = false;
-        break;
-      }
-      batch.state[batch.count] = l.state;
-      batch.rows[batch.count] = l.state_snapshots;
-      batch.conv[batch.count] = l.conv_state;
-      batch.conv_src[batch.count++] =
-          conv ? l.conv_snapshots.rows[keep - 1] : nullptr;
-    }
-    const std::size_t conv_elems =
-        std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+    const bool fits = GatherGdnLayers(
+        session.linear_, batch, [&](int i, std::size_t, auto& l) {
+          batch.state[i] = l.state;
+          batch.rows[i] = l.state_snapshots;
+          batch.conv[i] = l.conv_state;
+          batch.conv_src[i] = conv ? l.conv_snapshots.rows[keep - 1] : nullptr;
+        });
+    const std::size_t conv_elems = c.ConvHistoryElements();
     if (fits && conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
         RestoreGdnLayers(batch, options_.recurrent_state, keep, n,
                          c.ssm_num_k_heads, c.ssm_num_v_heads,
@@ -386,8 +378,7 @@ bool Executor::RollbackWide(Session& session, std::uint32_t keep,
   const auto count = [&](std::uint32_t s) {
     return std::min(kRows, n - s * kRows);
   };
-  const std::size_t conv_bytes =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() * sizeof(float);
+  const std::size_t conv_bytes = c.ConvHistoryElements() * sizeof(float);
   const auto records = [&](std::uint32_t s, std::size_t il) -> RollbackRows {
     return s == 0 ? session.linear_[il].state_snapshots
                   : wide_segments_[s - 1].state[il];
@@ -409,29 +400,22 @@ bool Executor::RollbackWide(Session& session, std::uint32_t keep,
   if (keep < n) {
     const std::uint32_t first = segment == last ? last : 0;
     const auto& from = segment == last ? wide_state_ : wide_base_;
-    const std::size_t conv_elems =
-        std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+    const std::size_t conv_elems = c.ConvHistoryElements();
     for (std::uint32_t s = first; s <= segment; ++s) {
       const std::uint32_t rows = s < segment ? kRows : local;
       // One launch per segment for every layer's commit (and, with the
       // kept segment, its history copy) when it fits.
       GdnRestoreLayers batch;
-      bool fits = conv_elems <= std::numeric_limits<std::uint32_t>::max();
-      for (std::size_t il = 0; fits && il < session.linear_.size(); ++il) {
-        auto& l = session.linear_[il];
-        if (l.state == nullptr)
-          continue;
-        if (batch.count == GdnRestoreLayers::kMax) {
-          fits = false;
-          break;
-        }
-        batch.state[batch.count] = l.state;
-        batch.src[batch.count] = s == first ? from[il] : nullptr;
-        batch.rows[batch.count] = records(s, il);
-        batch.conv[batch.count] = l.conv_state;
-        batch.conv_src[batch.count++] =
-            s == segment ? conv_source(il) : nullptr;
-      }
+      const bool fits =
+          conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
+          GatherGdnLayers(
+              session.linear_, batch, [&](int i, std::size_t il, auto& l) {
+                batch.state[i] = l.state;
+                batch.src[i] = s == first ? from[il] : nullptr;
+                batch.rows[i] = records(s, il);
+                batch.conv[i] = l.conv_state;
+                batch.conv_src[i] = s == segment ? conv_source(il) : nullptr;
+              });
       if (fits &&
           RestoreGdnLayers(batch, options_.recurrent_state, rows, count(s),
                            c.ssm_num_k_heads, c.ssm_num_v_heads,
@@ -512,23 +496,16 @@ bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
   if (wide_bases_taken_) {
     // Every linear layer, reached or not: an unreached one copies its own
     // value back. One launch when it fits.
-    const std::size_t conv_elems =
-        std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+    const std::size_t conv_elems = c.ConvHistoryElements();
     GdnRestoreLayers live;
-    bool fits = conv_elems <= std::numeric_limits<std::uint32_t>::max();
-    for (std::size_t il = 0; fits && il < session.linear_.size(); ++il) {
-      auto& l = session.linear_[il];
-      if (l.state == nullptr)
-        continue;
-      if (live.count == GdnRestoreLayers::kMax) {
-        fits = false;
-        break;
-      }
-      live.state[live.count] = l.state;
-      live.src[live.count] = wide_base_[il];
-      live.conv[live.count] = l.conv_state;
-      live.conv_src[live.count++] = wide_conv_base_[il];
-    }
+    const bool fits = conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
+                      GatherGdnLayers(session.linear_, live,
+                                      [&](int i, std::size_t il, auto& l) {
+                                        live.state[i] = l.state;
+                                        live.src[i] = wide_base_[il];
+                                        live.conv[i] = l.conv_state;
+                                        live.conv_src[i] = wide_conv_base_[il];
+                                      });
     if (!fits ||
         !RestoreGdnLayers(live, options_.recurrent_state, 0, 1,
                           c.ssm_num_k_heads, c.ssm_num_v_heads,

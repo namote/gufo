@@ -47,9 +47,10 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     logit_offsets[i] = logit_rows;
     rows += n;
     logit_rows += static_cast<std::uint32_t>(item.targets.size());
-    const auto end = item.session->position_ + n;
-    sparse[i] = c.compress_ratio > 0 && end > c.indexer_top_k;
-    complete[i] = c.compress_ratio > 0 ? end / c.compress_ratio : 0;
+    const auto pooled =
+        PooledBlocksAt(c, item.session->position_ + n, item.session->blocks_);
+    sparse[i] = pooled.sparse;
+    complete[i] = pooled.complete;
   }
   if (rows > options_.max_batch) {
     AssignError(error_msg, "a scoring pack exceeds the executor's rows");
@@ -111,7 +112,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     if (session.continuation_hooks_)
       session.continuation_hooks_->BeforeWrite(
           false, session.position_, end, session.blocks_,
-          end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+          PooledBlocksAt(c, end, session.blocks_).after);
     session.PreserveSnapshots(session.position_, session.mtp_.position);
     ++session.mutation_epoch_;
     session.spec_base_ = session.position_;
@@ -173,11 +174,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     auto& session = *items[i].session;
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
     const float* const residual_settings = ResidualAbliteration(session);
-    const float* next_norm =
-        il + 1 < c.num_layers && residual_settings == nullptr
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
-            : nullptr;
+    const float* next_norm = NextMixerNorm(il, residual_settings != nullptr);
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     Combine(s_.res, next_norm, n, next_inject, false,
@@ -195,17 +192,8 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     const DeviceLayer& l = layers[il];
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, false, error_msg, true))
       return false;
-    const bool half_only = WidePrefill(n) && l.linear &&
-                           DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
-    const std::array<const DeviceTensor*, 3> mixer_rotate =
-        l.linear ? std::array<const DeviceTensor*, 3>{&l.ssm_qkv, &l.ssm_gate}
-                 : std::array<const DeviceTensor*, 3>{&l.attn_q, &l.attn_k,
-                                                      &l.attn_v};
-    const std::size_t mixer_count = l.linear ? (l.ssm_in.empty() ? 2 : 0) : 3;
     if (!HcMix(l.hc_attn, s_.res, normed[i], s_.mixed, s_.inject, n, error_msg,
-               half_only, false, std::span(mixer_rotate.data(), mixer_count)))
+               HalfOnlyMixer(l, n), false, MixerRotateOf(l).span()))
       return false;
     if (l.linear) {
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
@@ -221,7 +209,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                      sparse[i], error_msg, false, false, true))
         return false;
     }
-    defer_residual_ = false;
+    handoff_.defer_residual = false;
     Combine(s_.res, l.hc_ffn.norm.f32(), n, InjectWeights(l.hc_ffn), false,
             AbliterationAt(session, il, false));
     ApplyPendingResidual();
@@ -241,8 +229,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                               hipMemcpyHostToDevice, stream_),
                "scoring token upload", error_msg))
       return false;
-    exl3_res_pending_ = {};
-    DropPendingDispatch();
+    ResetPassState();
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
                 base.tokens, base.res, rows, c.hidden_size, c.hc_count,
                 stream_);
@@ -263,7 +250,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
         ApplyPendingResidual();
       }
       UseScratch(base);
-      exl3_moe_defer_ = false;
+      handoff_.exl3_moe_defer = false;
       if (!Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg))
         return false;
     }

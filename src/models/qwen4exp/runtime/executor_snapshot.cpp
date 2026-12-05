@@ -345,15 +345,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   view.abliteration_add_first_ = source.abliteration_add_first_;
   view.attention_ = source.attention_;
   view.linear_.resize(source.linear_.size());
-  view.blocks_ = c.compress_ratio > 0 && view.position_ > c.indexer_top_k
-                     ? view.position_ / c.compress_ratio
-                     : source.blocks_;
+  view.blocks_ = PooledBlocksAt(c, view.position_, source.blocks_).after;
   view.mtp_ = source.mtp_;
   if (source.mtp_enabled_) {
     view.mtp_.position = view.position_ - 1;
-    view.mtp_.blocks = view.mtp_.position > c.indexer_top_k
-                           ? view.mtp_.position / c.compress_ratio
-                           : source.mtp_.blocks;
+    view.mtp_.blocks =
+        PooledBlocksAt(c, view.mtp_.position, source.mtp_.blocks).after;
     if (prefix > 1)
       view.mtp_.residual_valid = false;
   }
@@ -368,7 +365,7 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     source.snapshot_lineage_ = std::make_shared<SnapshotLineage>();
   view.snapshots_ = source.snapshots_;
   view.snapshot_lineage_ = source.snapshot_lineage_;
-  const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const auto conv = c.ConvHistoryElements();
   // Recurrent states first: their FP16 rows keep every float region after
   // them 4-byte aligned.
   const auto recurrent = GdnStateBytes();
@@ -407,34 +404,40 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   return checkpoint;
 }
 
-/// KVarN sessions' payloads (records, FP16 sink and tail rows in place of
-/// the FP16 K/V of the trunk layers). FP16 payloads keep kSnapshotMagic.
-constexpr std::array<char, 8> kSnapshotKvarnMagic{'Q', 'F', 'N', 'S',
-                                                  'N', 'A', 'P', 'K'};
-constexpr std::array<char, 8> kSnapshotKvarn6Magic{'Q', 'F', 'N', 'S',
-                                                   'N', 'A', 'K', '6'};
-constexpr std::array<char, 8> kSnapshotKvarn8Magic{'Q', 'F', 'N', 'S',
-                                                   'N', 'A', 'K', '8'};
-constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
-                                             'N', 'A', 'P', '6'};
-/// FP16 recurrent state (GdnStateFormat::kFp16): the same three layouts with
-/// 'H' for 'A', and two bytes per recurrent state element. FP32 payloads keep
-/// the magics, header and bytes they had before the format existed.
-constexpr std::array<char, 8> HalfStateMagic(std::array<char, 8> magic) {
-  magic[5] = 'H';
-  return magic;
-}
-constexpr int SnapshotKvarnBits(std::array<char, 8> magic) {
-  if (magic[5] == 'H')
-    magic[5] = 'A';
-  if (magic == kSnapshotKvarn8Magic)
-    return 8;
-  if (magic == kSnapshotKvarn6Magic)
-    return 6;
-  if (magic == kSnapshotKvarnMagic)
-    return 4;
+/// Saved-session magics by trunk K/V format (KVarN width, 0 for FP16 K/V)
+/// and recurrent-state format. KVarN payloads hold records and FP16 sink and
+/// tail rows in place of the trunk layers' FP16 K/V; FP16 recurrent state
+/// (GdnStateFormat::kFp16) has 'H' for 'A' at [5] and two bytes per state
+/// element. FP32-state payloads keep the magics, header and bytes they had
+/// before the state format existed. The KVarN width is not in
+/// SnapshotPayloadVersion (engine.hpp): disk persistence keys on the adapter
+/// identity, which carries KvarnBits (continuation_adapter.cpp).
+namespace {
+
+struct SnapshotMagic {
+  int kvarn_bits;
+  bool half_state;
+  std::array<char, 8> magic;
+};
+constexpr std::array<SnapshotMagic, 8> kSnapshotMagics{{
+    {0, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'P', '6'}},
+    {4, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'P', 'K'}},
+    {6, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'K', '6'}},
+    {8, false, {'Q', 'F', 'N', 'S', 'N', 'A', 'K', '8'}},
+    {0, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'P', '6'}},
+    {4, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'P', 'K'}},
+    {6, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'K', '6'}},
+    {8, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'K', '8'}},
+}};
+/// The KVarN width a payload's magic records (0: FP16 K/V or unknown).
+constexpr int SnapshotKvarnBits(const std::array<char, 8>& magic) {
+  for (const auto& entry : kSnapshotMagics)
+    if (entry.magic == magic)
+      return entry.kvarn_bits;
   return 0;
 }
+
+}  // namespace
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -482,24 +485,15 @@ namespace {
 SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
                                   const Session& session) {
   SnapshotHeader h{};
-  h.magic = kSnapshotMagic;
-  if (session.kvarn()) {
-    switch (session.kvarn_bits()) {
-      case 4:
-        h.magic = kSnapshotKvarnMagic;
-        break;
-      case 6:
-        h.magic = kSnapshotKvarn6Magic;
-        break;
-      case 8:
-        h.magic = kSnapshotKvarn8Magic;
-        break;
-      default:
-        throw std::invalid_argument("unsupported KVarN snapshot width");
-    }
-  }
-  if (session.state_format() == GdnStateFormat::kFp16)
-    h.magic = HalfStateMagic(h.magic);
+  const int bits = session.kvarn() ? session.kvarn_bits() : 0;
+  const bool half = session.state_format() == GdnStateFormat::kFp16;
+  const auto entry =
+      std::ranges::find_if(kSnapshotMagics, [&](const SnapshotMagic& m) {
+        return m.kvarn_bits == bits && m.half_state == half;
+      });
+  if ((session.kvarn() && bits == 0) || entry == kSnapshotMagics.end())
+    throw std::invalid_argument("unsupported KVarN snapshot width");
+  h.magic = entry->magic;
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
@@ -541,6 +535,20 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
          h.rope_original_context == mine.rope_original_context &&
          h.rope_beta_fast == mine.rope_beta_fast &&
          h.rope_beta_slow == mine.rope_beta_slow;
+}
+
+/// End of the payload's leading state regions (WalkSnapshot's first two
+/// loops): every linear layer's convolution and recurrent state, then the
+/// PLE history. Their size does not depend on the position.
+std::uint64_t SnapshotStateEnd(const SnapshotHeader& h) {
+  std::uint64_t linear = 0;
+  for (std::uint32_t il = 0; il < h.num_layers; ++il)
+    linear += ((il + 1) % h.full_attention_interval) != 0;
+  return sizeof(SnapshotHeader) +
+         linear *
+             (std::uint64_t{h.conv_elems} * sizeof(float) +
+              std::uint64_t{h.state_elems} * SnapshotStateElementBytes(h)) +
+         std::uint64_t{h.ple_elems} * sizeof(float);
 }
 
 }  // namespace
@@ -613,8 +621,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;
         // The ring rows of the position's cell (KvarnSource), in at most
         // two runs where the ring wraps.
-        const std::uint32_t held =
-            std::max(hip::kKvarnSinkTokens, KvarnCellStart(h.position));
+        const std::uint32_t held = KvarnHeldStart(h.position);
         const std::uint32_t tail_rows =
             h.position > held ? h.position - held : 0;
         const std::uint32_t first_rows =
@@ -786,15 +793,22 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     pending->lineage_ = session.snapshot_lineage_;
     pending->storage_ = std::move(storage);
     pending->payload_ = payload.data();
-    std::uint64_t mutable_prefix = sizeof(SnapshotHeader);
-    (void)WalkSnapshot(h, nullptr,
-                       [&](void*, std::uint64_t offset, std::uint64_t bytes,
-                           const char*, std::uint64_t row_bytes, bool, bool) {
-                         if (row_bytes != 0)
-                           return false;
-                         mutable_prefix = offset + bytes;
-                         return true;
-                       });
+    // The mutable block holds the position-independent state regions that
+    // lead every payload (SnapshotStateEnd), so every capture asks the
+    // allocator for the same spare size, the one DeferredScratchBytes
+    // reserves. A KVarN payload's sink, records, tail rows and indexer ring
+    // that follow are not row regions; they grow with the position and go
+    // to the extra storage like those of the later attention layers.
+    const std::uint64_t mutable_prefix = SnapshotStateEnd(h);
+    (void)WalkSnapshot(
+        h, nullptr,
+        [&](void*, std::uint64_t offset, std::uint64_t bytes, const char*,
+            std::uint64_t row_bytes, bool, bool) {
+          if (offset < mutable_prefix &&
+              (row_bytes != 0 || offset + bytes > mutable_prefix))
+            throw std::logic_error("snapshot state regions changed layout");
+          return offset < mutable_prefix;
+        });
     std::uint64_t extra_bytes = 0;
     (void)WalkSnapshot(h, nullptr,
                        [&](void*, std::uint64_t offset, std::uint64_t bytes,
@@ -895,14 +909,10 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
   const auto& c = config();
   auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session);
   h.position = position;
-  h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
-                 ? position / c.compress_ratio
-                 : session.blocks_;
+  h.blocks = PooledBlocksAt(c, position, session.blocks_).after;
   if (session.mtp_enabled_) {
     h.mtp_position = position - 1;
-    h.mtp_blocks = h.mtp_position > c.indexer_top_k
-                       ? h.mtp_position / c.compress_ratio
-                       : session.mtp_.blocks;
+    h.mtp_blocks = PooledBlocksAt(c, h.mtp_position, session.mtp_.blocks).after;
     h.hidden_rows =
         std::min(position - session.position_, options_.max_speculative);
   }
@@ -984,8 +994,6 @@ bool Executor::RestoreSnapshot(Session& session,
                 "image snapshot layout does not match its prompt attachment");
     return false;
   }
-  if (layout.images.empty())
-    session.ConfigureVision(nullptr, nullptr, stream_);
   // The session's queued work targets buffers the copies overwrite.
   if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
     return false;
@@ -1062,6 +1070,10 @@ bool Executor::RestoreSnapshot(Session& session,
     session.snapshots_->Preserve(trunk_keep, draft_keep, trunk_blocks,
                                  draft_blocks);
   }
+  // The first change to the session, after every check that can refuse the
+  // restore: a refused restore keeps the session's images.
+  if (layout.images.empty())
+    session.ConfigureVision(nullptr, nullptr, stream_);
   // Every recurrent state and history is overwritten below: a chain no
   // longer applies (and no rollback rows may be read for it).
   session.DropGdnChain();
@@ -1207,21 +1219,8 @@ bool Executor::RestoreSnapshot(Session& session,
   session.blocks_ = h.blocks;
   if (session.kvarn_) {
     // The payload's records end at the group floor and its ring rows start
-    // at the position's cell, so a rewind before that must be refused:
-    // written_end is raised past the ring's reach of the group before
-    // (hip::PlanKvarnPass).
-    const std::uint32_t base =
-        std::max(hip::kKvarnSinkTokens,
-                 h.position >> hip::kKvarnGroupShift << hip::kKvarnGroupShift);
-    const std::uint32_t held =
-        std::max(hip::kKvarnSinkTokens, KvarnCellStart(h.position));
-    session.kvarn_tail_ = {
-        .flushed_end = base,
-        .written_end =
-            held == hip::kKvarnSinkTokens
-                ? h.position
-                : std::max(h.position, held + kKvarnRingTokens -
-                                           hip::kKvarnGroupTokens + 1)};
+    // at the position's cell.
+    session.kvarn_tail_ = KvarnTailAt(h.position);
     session.kvarn_pass_ = {};
   }
   session.mtp_.position = h.mtp_position;

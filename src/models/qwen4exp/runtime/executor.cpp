@@ -139,17 +139,16 @@ void Session::EnsureKvRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
   if (kv_unmapped_blocks_)
-    throw std::logic_error("Flash-Next KV restore has unmapped blocks");
+    throw std::logic_error("qwen4exp KV restore has unmapped blocks");
   if (rows > max_context_)
-    throw std::length_error("Flash-Next KV rows exceed context");
+    throw std::length_error("qwen4exp KV rows exceed context");
   const auto need =
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
            : 0;
   if (need <= kv_blocks_.size())
     return;
+  // All or nothing: Allocate throws when the pool cannot supply them.
   auto fresh = kv_pool_->Allocate(need - kv_blocks_.size(), &kv_reservation_);
-  if (fresh.size() != need - kv_blocks_.size())
-    throw std::length_error("Flash-Next shared KV pool exhausted");
   const auto first = kv_blocks_.size();
   kv_blocks_.insert(kv_blocks_.end(), fresh.begin(), fresh.end());
   std::copy(fresh.begin(), fresh.end(), kv_table_host_ + first);
@@ -186,7 +185,7 @@ void Session::PrepareKvRestoreRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
   if (rows > max_context_)
-    throw std::length_error("Flash-Next KV restore exceeds context");
+    throw std::length_error("qwen4exp KV restore exceeds context");
   const auto need =
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
            : 0;
@@ -223,7 +222,7 @@ void Session::UploadKvTable() {
   if (!kv_pool_ || kv_blocks_.empty())
     return;
   if (kv_unmapped_blocks_)
-    throw std::logic_error("Flash-Next KV restore has unmapped blocks");
+    throw std::logic_error("qwen4exp KV restore has unmapped blocks");
   const auto result = hipMemcpyAsync(kv_table_, kv_table_host_,
                                      kv_blocks_.size() * sizeof(std::uint32_t),
                                      hipMemcpyHostToDevice, owner_->stream());
@@ -245,7 +244,7 @@ void Session::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
        ++logical) {
     const auto shared = kv_blocks_[logical];
     if (shared == kUnmappedKvBlock)
-      throw std::logic_error("cannot write unmapped Flash-Next KV rows");
+      throw std::logic_error("cannot write unmapped qwen4exp KV rows");
     if (kv_pool_->references(shared) < 2)
       continue;
     // Drain graph/table users before changing the pinned table. Copy every
@@ -287,12 +286,12 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
   if (!kv_pool_)
     return 0;
   if (rows > max_context_)
-    throw std::length_error("Flash-Next KV reservation exceeds context");
+    throw std::length_error("qwen4exp KV reservation exceeds context");
   const auto target = std::min(hip::KvBlockGeometry::BlocksFor(rows) + margin,
                                hip::KvBlockGeometry::BlocksFor(
                                    std::size_t{max_context_} + kKvPooledRatio));
   if (kv_unmapped_blocks_)
-    throw std::logic_error("cannot reserve an incomplete Flash-Next restore");
+    throw std::logic_error("cannot reserve an incomplete qwen4exp restore");
   auto first = mtp_enabled_ ? std::min(position_, mtp_.position) : position_;
   if (kvarn_)
     first = std::min(first, kvarn_tail_.flushed_end);
@@ -311,7 +310,7 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
   // a request whose growth must wait does not lose its guarantee.
   if (!kv_pool_->TryResize(kv_reservation_, need))
     throw std::length_error(
-        "Flash-Next shared KV pool reservation exhausted: " +
+        "qwen4exp shared KV pool reservation exhausted: " +
         std::to_string(need) + " blocks needed, " +
         std::to_string(kv_pool_->free_blocks() + kv_reservation_.blocks()) +
         " available");
@@ -707,7 +706,7 @@ void Executor::CombineAbliterationBlocks(
   const std::uint32_t site_count = 3 * layers;
   const auto plan = PlanAbliteration(parts, table.profiles);
   const auto stride = qwen::AbliterationWeightedWords(layers);
-  if (adds.size() > 8)
+  if (adds.size() > kMaxAdditiveProfiles)
     throw std::invalid_argument("abliteration: more than 8 additive profiles");
   if (plan.blocks.size() + adds.size() > kAbliterationMaxBlocks)
     throw std::invalid_argument(
@@ -900,8 +899,7 @@ void Session::Reset(bool reuse_mtp) {
   };
   for (auto& l : linear_) {
     if (l.state != nullptr) {
-      zero(l.conv_state, static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
-                             c.SsmConvChannels() * sizeof(float));
+      zero(l.conv_state, c.ConvHistoryElements() * sizeof(float));
       zero(l.state, static_cast<std::size_t>(c.ssm_num_v_heads) *
                         c.ssm_head_dim * c.ssm_head_dim *
                         GdnStateElementBytes(state_format_));
@@ -975,6 +973,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
+  e->format_ = FormatPolicy::For(model);
   e->ngram_ = ngram;
   e->options_ = options;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
@@ -1024,7 +1023,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(model.output().exl3 != nullptr),
+  if (!Check(LoadCodeObjects(e->format_.exl3_weights),
              "kernel code object load", error_msg))
     return nullptr;
   if (!Check(PrepareHcDecodeKernels(), "HC decode kernel preparation",
@@ -1100,7 +1099,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   auto& a = e->allocations_;
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
-  if (model.output().exl3 != nullptr) {
+  if (e->format_.exl3_weights) {
     auto& ex = e->exl3_;
     auto& projection = ex.projection;
     const auto width = std::max(
@@ -1171,14 +1170,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // F32 plain weights do not contribute to max_half_cols during upload.
   // EXL3 prefill nevertheless narrows their inputs, including F32 HC/PLE.
   e->half_input_cols_ =
-      model.output().exl3 != nullptr
+      e->format_.exl3_weights
           ? std::max(
                 {model.max_half_cols(), hc_dim, hidden,
                  std::size_t{c.PleEmbeddingDim()}, std::size_t{c.SsmValueDim()},
                  std::size_t{c.AttentionQDim()}, std::size_t{c.hc_low_rank},
                  std::size_t{c.expert_ff}, std::size_t{c.shared_expert_ff}})
           : model.max_half_cols();
-  if (model.output().exl3 != nullptr) {
+  if (e->format_.exl3_weights) {
     e->hc_down_q8_ = !model.layers().empty();
     for (const auto& layer : model.layers())
       e->hc_down_q8_ = e->hc_down_q8_ && !layer.hc_attn.down_q8.empty() &&
@@ -1304,7 +1303,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
   // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
   // a Q8_0 down projection.
-  e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
+  e->wide_mixer_ = route::HcWideMixerGeometry(c.hc_count, c.hidden_size) &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   if (model.has_mtp()) {
@@ -1417,7 +1416,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
     return static_cast<std::uint16_t*>(bytes(n * sizeof(std::uint16_t)));
   };
   extras = {};
-  if (model.output().exl3 != nullptr) {
+  if (format_.exl3_weights) {
     const auto width = std::max(
         {c.hidden_size, c.SsmValueDim(), c.AttentionQDim(), c.expert_ff});
     extras.exl3_rotated_elements = std::max(T, std::size_t{64}) * width;
@@ -1578,10 +1577,10 @@ void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
   // Producer-readiness caches match by address. The wide set keeps its
   // addresses across unmap and remap but not its contents, so a stale match
   // would skip staging: forget them when the set changes.
-  exl3_rotated_ = {};
-  xn_q8_ready_ = {};
-  mixed_q8_ready_ = {};
-  shexp_half_ready_ = false;
+  staging_.exl3_rotated = {};
+  staging_.xn_q8_ready = {};
+  staging_.mixed_q8_ready = {};
+  staging_.shexp_half_ready = false;
 }
 
 bool Executor::WidePassesMapped() const noexcept {
@@ -1701,7 +1700,7 @@ std::unique_ptr<Session> Executor::CreateSession(
   const auto& logical = layout.geometry;
   if (pool &&
       !std::ranges::equal(pool->geometry().planes(), logical.planes())) {
-    AssignError(error_msg, "Flash-Next KV pool has incompatible planes");
+    AssignError(error_msg, "qwen4exp KV pool has incompatible planes");
     return nullptr;
   }
   s->kv_pool_ = std::move(pool);
@@ -1712,7 +1711,7 @@ std::unique_ptr<Session> Executor::CreateSession(
           (std::uint64_t{1} << 32) ||
       std::uint64_t{kv.blocks()} * hip::kKvarnGroupsPerBlock >=
           (std::uint64_t{1} << 23)) {
-    AssignError(error_msg, "Flash-Next KV pool has too many blocks");
+    AssignError(error_msg, "qwen4exp KV pool has too many blocks");
     return nullptr;
   }
   auto* kv_rows = s->kv_pool_ ? static_cast<std::byte*>(s->kv_pool_->data())
@@ -1766,8 +1765,7 @@ std::unique_ptr<Session> Executor::CreateSession(
     s->kvarn_records_pitch_ = kv.layer_pitch(layout.records);
   }
   std::uint32_t kv_slot = 0;
-  const std::size_t conv_elems =
-      static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+  const std::size_t conv_elems = c.ConvHistoryElements();
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.IsLinearLayer(il)) {
       auto& l = s->linear_[il];
@@ -1804,6 +1802,7 @@ std::unique_ptr<Session> Executor::CreateSession(
       at.index_k = Alloc<float>(
           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
           error_msg, &s->allocated_bytes_);
+      at.index_capacity = s->index_capacity_;
     }
   }
   if (c.ple_layer >= 0) {
@@ -1899,8 +1898,7 @@ bool Executor::PlanKvarn(Session& session, std::uint32_t start, std::uint32_t n,
     }
     // The chunk's lead (its cell's rows before it) must still be in the ring.
     if (start < session.kvarn_tail_.written_end &&
-        std::max(hip::kKvarnSinkTokens, KvarnCellStart(start)) +
-                kKvarnRingTokens <
+        KvarnHeldStart(start) + kKvarnRingTokens <
             session.kvarn_tail_.written_end) {
       AssignError(error_msg,
                   "KVarN cannot rewind into a cell whose FP16 rows the tail "
@@ -1935,8 +1933,7 @@ bool Executor::FinishKvarn(Session& session, std::string* error_msg) const {
       std::max(session.kvarn_tail_.written_end, end);
   // A pass ending exactly at a group end quantizes that group now, so the
   // records of every committed state reach its group floor (snapshots).
-  if (!pass.prefill && end % hip::kKvarnGroupTokens == 0 &&
-      end > hip::kKvarnSinkTokens && pass.flushed_end < end) {
+  if (!pass.prefill && KvarnEndsGroup(end) && pass.flushed_end < end) {
     FlushKvarnGroups(session, (end >> hip::kKvarnGroupShift) - 1, 1);
     session.kvarn_tail_.flushed_end = end;
     // The forward already synchronized; a snapshot capture right after it
@@ -1957,10 +1954,8 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     return false;
   }
   const auto& c = config();
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::size_t conv = c.ConvHistoryElements();
+  const std::size_t linear = c.LinearLayerCount();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
@@ -1998,8 +1993,7 @@ std::size_t Executor::SessionBytes(
   const auto& c = config();
   const std::size_t attention = c.num_layers / c.full_attention_interval;
   const std::size_t linear = c.num_layers - attention;
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t conv = c.ConvHistoryElements();
   const std::size_t state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
@@ -2052,12 +2046,12 @@ std::size_t Executor::SessionBytes(
 std::size_t Executor::DeferredScratchBytes() const {
   const auto& c = config();
   std::size_t bytes = batch_logits_ == nullptr
-                          ? std::size_t{8} *
-                                std::min(8U, options_.max_logit_rows) *
+                          ? std::size_t{kBatchSessions} *
+                                std::min(kDecodeRows, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
-  const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
-  const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const auto linear = c.LinearLayerCount();
+  const auto conv = c.ConvHistoryElements();
   const auto state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const auto ple =
@@ -2092,11 +2086,9 @@ std::size_t Executor::GdnStateBytes() const noexcept {
 
 std::size_t Executor::WideStateBytes() const {
   const auto& c = config();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::size_t linear = c.LinearLayerCount();
   // wide_state_ and wide_base_, then wide_conv_base_ and wide_ple_base_.
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() * sizeof(float);
+  const std::size_t conv = c.ConvHistoryElements() * sizeof(float);
   const std::size_t ple = c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} *
                                                  c.HcDim() * sizeof(float)
                                            : 0;
@@ -2105,8 +2097,7 @@ std::size_t Executor::WideStateBytes() const {
 
 std::size_t Executor::WideSegmentFloats() const {
   const auto& c = config();
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t conv = c.ConvHistoryElements();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
@@ -2151,8 +2142,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
       wide_base_[il] = next;
       next += GdnStateBytes();
     }
-    const std::size_t conv_bytes = std::size_t{c.ssm_conv_kernel - 1} *
-                                   c.SsmConvChannels() * sizeof(float);
+    const std::size_t conv_bytes = c.ConvHistoryElements() * sizeof(float);
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (!c.IsLinearLayer(il))
         continue;
@@ -2162,8 +2152,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
     wide_ple_base_ =
         c.ple_layer >= 0 ? reinterpret_cast<float*>(next) : nullptr;
   }
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t conv = c.ConvHistoryElements();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
@@ -2385,16 +2374,8 @@ std::size_t Executor::EstimateExl3PrefillScratchBytes(const Config& config,
   return PlanExl3Prefill(config, rows, &layout, error_msg) ? layout.bytes : 0;
 }
 
-std::uint32_t Executor::PrefillChunkRows(
-    std::uint32_t requested, std::uint32_t until_checkpoint) const noexcept {
-  auto limit = options_.max_batch;
-  if (model_->output().exl3 != nullptr && options_.exl3_prefill_chunk_rows != 0)
-    limit = std::min(limit, options_.exl3_prefill_chunk_rows);
-  return std::min({requested, until_checkpoint, limit});
-}
-
 bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) const {
-  if (diagnostics_active_ || model_->output().exl3 == nullptr) {
+  if (diagnostics_active_ || !format_.exl3_weights) {
     AssignError(error_msg, "MTP cycle diagnostics require idle EXL3 executor");
     return false;
   }

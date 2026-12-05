@@ -75,8 +75,8 @@ struct ExecutorTestAccess {
     executor.abliteration_directions_ = alloc({.5f, .5f, .5f, .5f});
     // One layer: direction row 0, attention strength .75.
     const float* settings = alloc(Settings(0, .75f, 0.f));
-    executor.moe_pending_ = true;
-    executor.res_deferred_ = true;
+    executor.handoff_.moe_pending = true;
+    executor.handoff_.res_deferred = true;
     executor.Combine(executor.s_.res, nullptr, 1, nullptr, false,
                      {settings, 0, false});
     std::array<float, 16> result;
