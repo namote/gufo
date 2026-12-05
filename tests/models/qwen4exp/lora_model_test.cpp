@@ -3,7 +3,8 @@
 // llama.cpp LoRA GGUFs:
 //   - one adapter per hooked target kind (head; attention q/k/v/o and the
 //     indexer; linear attention qkv/gate/alpha/beta/out; router; shared
-//     expert gate/up/down; GGUF routed experts gate/up/down): the GPU's
+//     expert gate/up/down; routed experts gate/up/down, on EXL3 with
+//     --exl3-experts since merging every expert probes each one): the GPU's
 //     logit change (adapted minus base session, prompt pass and two decode
 //     steps) against the scalar reference's change with the merged weight
 //     W + s B A, so quantisation drift common to both cancels;
@@ -14,11 +15,12 @@
 //   - the no-adapter path: a session after ConfigureLora(nullptr), and the
 //     model loaded without --lora, bit-identical to the base session;
 //   - optional --draft mtp|dflash PATH: greedy speculative decoding with
-//     trunk (and MTP block) adapters equal to greedy autoregressive decoding
-//     with the same adapters.
+//     trunk (and MTP block: attn_v and eh_proj) adapters equal to greedy
+//     autoregressive decoding with the same adapters.
 // Build: cmake --build --preset gpu-test --target qwen4exp_lora_model_test
 // Run:   build/gpu-test/tests/models/qwen4exp/qwen4exp_lora_model_test
 //          --model MODEL [--draft mtp|dflash PATH] [--prompt-tokens N]
+//          [--exl3-experts]
 // The reference model is scalar: expect several minutes per target kind.
 
 #include <unistd.h>
@@ -352,6 +354,7 @@ struct Args {
   std::string draft_kind;
   std::string draft_path;
   std::uint32_t prompt_tokens = 40;
+  bool exl3_experts = false;
 };
 
 Args Parse(int argc, char** argv) {
@@ -363,6 +366,8 @@ Args Parse(int argc, char** argv) {
     } else if (arg == "--draft" && i + 2 < argc) {
       args.draft_kind = argv[++i];
       args.draft_path = argv[++i];
+    } else if (arg == "--exl3-experts") {
+      args.exl3_experts = true;
     } else if (arg == "--prompt-tokens" && i + 1 < argc) {
       const std::string_view v = argv[++i];
       std::from_chars(v.data(), v.data() + v.size(), args.prompt_tokens);
@@ -434,8 +439,8 @@ int main(int argc, char** argv) {
         {"ffn_up_shexp", &L::shexp_up, false, 0.05F},
         {"ffn_down_shexp", &L::shexp_down, false, 0.05F},
     };
-    if (!exl3) {
-      // EXL3 routed experts have no hook (qwen4exp LoraHooked).
+    if (!exl3 || args.exl3_experts) {
+      // EXL3 merges probe every expert column by column: opt-in.
       specs.push_back({"ffn_gate_exps", &L::ffn_gate_exps, false, 0.05F});
       specs.push_back({"ffn_up_exps", &L::ffn_up_exps, false, 0.05F});
       specs.push_back({"ffn_down_exps", &L::ffn_down_exps, false, 0.05F});
@@ -496,6 +501,16 @@ int main(int argc, char** argv) {
           0.05F, rng);
       WriteAdapter(dir / "mtp_v.gguf", {*mtp_pair});
       options.lora.push_back({"mtp_v", (dir / "mtp_v.gguf").string(), 1.0F});
+      // eh_proj over [embedding | hidden]: its A splits into the two
+      // halves the runtime projects separately.
+      qfn::TensorRef eh;
+      eh.cols = 2 * c.hidden_size;
+      eh.rows = c.hidden_size;
+      const auto eh_pair = RandomPair(
+          eh, "blk." + std::to_string(c.num_layers) + ".nextn.eh_proj.weight",
+          0.05F, rng);
+      WriteAdapter(dir / "mtp_eh.gguf", {eh_pair});
+      options.lora.push_back({"mtp_eh", (dir / "mtp_eh.gguf").string(), 1.0F});
     } else if (args.draft_kind == "dflash") {
       options.dflash_model_path = args.draft_path;
     }
@@ -645,9 +660,10 @@ int main(int argc, char** argv) {
       auto loras = stacked;
       if (mtp_pair) {
         auto names = stacked_choices;
-        if (names.size() == gufo::adapt::kMaxSessionLoras)
+        while (names.size() + 2 > gufo::adapt::kMaxSessionLoras)
           names.pop_back();
         names.push_back({"mtp_v", std::nullopt});
+        names.push_back({"mtp_eh", std::nullopt});
         loras = std::make_shared<const gufo::adapt::SessionLoras>(
             model->Loras()->Select(names));
       }

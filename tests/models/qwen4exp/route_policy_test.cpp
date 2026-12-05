@@ -1021,7 +1021,7 @@ void CheckLoraRoutes() {
       F::kSsmHalfMixer,  F::kAlphaBetaInGdn,   F::kSsmOutStaged,
       F::kRouterFused,   F::kSharedGatedQ8,    F::kSharedDownStaged,
       F::kSharedExl3Mlp, F::kSharedSideStream, F::kFfnHalfMix,
-      F::kRoutedFused};
+      F::kRoutedFused,   F::kExl3Routed};
   for (const auto fused : kAll) {
     Require(route::LoraAllows(fused, 0), "an unadapted pass keeps a route");
     Require(route::LoraHiddenRoles(fused) != 0, "a route hides some role");
@@ -1040,27 +1040,32 @@ void CheckLoraRoutes() {
           "an adapted o keeps the QKV epilogue");
   Require(!route::LoraAllows(F::kRoutedFused, route::RoleBit(R::kExpertDown)),
           "an adapted expert down leaves the fused experts");
+  Require(!route::LoraAllows(F::kExl3Routed, route::RoleBit(R::kExpertGate)) &&
+              route::LoraAllows(F::kExl3Routed, route::RoleBit(R::kSharedUp)),
+          "only an adapted routed expert leaves the EXL3 expert route");
   Require(route::LoraAllows(F::kSharedDownStaged, route::RoleBit(R::kSharedUp)),
           "an adapted shared up keeps the staged shared down");
   // Hooks: every hidden role is one a pass can adapt (else the rule could
-  // never fire), and routed experts hook on GGUF only.
+  // never fire), on GGUF and EXL3.
   for (const auto fused : kAll) {
     for (unsigned r = 0; r < static_cast<unsigned>(R::kCount); ++r) {
       const auto role = static_cast<R>(r);
       if ((route::LoraHiddenRoles(fused) & route::RoleBit(role)) != 0)
-        Require(qfn::LoraHooked(role, false), "a hidden role is hooked");
+        Require(qfn::LoraHooked(role, false) && qfn::LoraHooked(role, true),
+                "a hidden role is hooked");
     }
   }
   Require(qfn::LoraHooked(R::kExpertDown, false) &&
-              !qfn::LoraHooked(R::kExpertDown, true),
-          "routed experts hook on GGUF only");
+              qfn::LoraHooked(R::kExpertDown, true),
+          "routed experts hook on GGUF and EXL3");
   Require(qfn::LoraHooked(R::kAttnQkv, true) &&
               qfn::LoraHooked(R::kSharedDown, true) &&
               qfn::LoraHooked(R::kOutputHead, true),
           "EXL3 dense projections hook");
-  Require(!qfn::LoraHooked(R::kMtpProj, false) &&
+  Require(qfn::LoraHooked(R::kMtpProj, false) &&
+              qfn::LoraHooked(R::kMtpProj, true) &&
               !qfn::LoraHooked(R::kEmbedding, false),
-          "MTP eh_proj and the embedding have no hook");
+          "MTP eh_proj hooks; the embedding has no hook");
 }
 
 int main() {

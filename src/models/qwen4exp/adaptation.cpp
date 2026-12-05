@@ -79,7 +79,7 @@ constexpr MatrixRule kMtpProj{"blk.{L}.nextn.eh_proj.weight",
 
 }  // namespace
 
-bool LoraHooked(adapt::MatrixRole role, bool exl3) noexcept {
+bool LoraHooked(adapt::MatrixRole role, [[maybe_unused]] bool exl3) noexcept {
   switch (role) {
     case MatrixRole::kOutputHead:
     case MatrixRole::kAttnQ:
@@ -98,17 +98,17 @@ bool LoraHooked(adapt::MatrixRole role, bool exl3) noexcept {
     case MatrixRole::kSharedUp:
     case MatrixRole::kSharedDown:
       return true;
-    // GGUF experts take the per-projection route (route::kRoutedFused).
-    // EXL3 experts run gate, up, activation and down in fused launches over
-    // rotated rows with no F32 route that materialises them: refused.
+    // GGUF experts take the per-projection route (route::kRoutedFused);
+    // EXL3 experts the routed GEMV route with the deltas added to its raw
+    // dots, B folded into the output basis (route::kExl3Routed).
     case MatrixRole::kExpertGate:
     case MatrixRole::kExpertUp:
     case MatrixRole::kExpertDown:
-      return !exl3;
     // eh_proj runs as two halves (embedding rows, and each HC stream's
-    // hidden rows), which one A over [embedding | hidden] does not split
-    // into: not hooked. Dense FFN and embedding rows do not exist here.
+    // hidden rows): A splits into its column halves over one B.
     case MatrixRole::kMtpProj:
+      return true;
+    // Dense FFN and embedding rows do not exist here.
     case MatrixRole::kEmbedding:
     case MatrixRole::kFfnGate:
     case MatrixRole::kFfnUp:

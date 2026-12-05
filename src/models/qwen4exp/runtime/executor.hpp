@@ -1134,10 +1134,8 @@ private:
   /// from the uploaded layers; fails when an adapted matrix has no device
   /// tensor of its geometry.
   bool BindLoraHooks(LoraDevice& device, std::string* error) const;
-  /// Index of `id` among the adapted matrices, or -1.
-  [[nodiscard]] int LoraMatrix(adapt::MatrixId id) const noexcept;
-  /// `session`'s words for adapted matrix `matrix` (LoraMatrix), or null
-  /// when the session does not adapt it.
+  /// `session`'s words for adapted matrix `matrix` (LoraDevice::matrices
+  /// index), or null when the session does not adapt it.
   [[nodiscard]] const LoraWord* LoraWords(const Session& session,
                                           int matrix) const noexcept;
   /// One destination of a matrix's LoRA delta: y[row][c] += delta of B row
@@ -1200,7 +1198,7 @@ private:
   };
   mutable LoraPassRows lora_pass_;
   /// The union of the pass's adapted roles per layer ([num_layers + 1], the
-  /// MTP block last), and of its adapted matrices (LoraMatrix order).
+  /// MTP block last), and of its adapted matrices (LoraDevice::matrices order).
   mutable std::vector<route::AdaptedRoles> lora_pass_roles_;
   mutable std::vector<bool> lora_pass_matrices_;
   /// Nesting depth of the hooked projection calls (LoraNest).
@@ -2041,6 +2039,13 @@ private:
                          std::uint32_t rows, std::string* error) const;
   bool Exl3Experts(const DeviceLayer& layer, const float* x, float* out,
                    std::uint32_t rows, std::string* error) const;
+  /// Exl3Experts for a pass that adapts a routed expert projection of the
+  /// layer (route::LoraFusedRoute::kExl3Routed): the routed GEMV route over
+  /// 64-row chunks in every phase, with the gate/up and down LoRA deltas
+  /// added to the raw dots between its stages (Exl3RoutedHooks; their B
+  /// folded into the output basis at upload), then Exl3RoutedCombine.
+  bool Exl3AdaptedExperts(const DeviceLayer& layer, const float* x, float* out,
+                          std::uint32_t rows, std::string* error) const;
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   void UseScratch(const Scratch& scratch) const;

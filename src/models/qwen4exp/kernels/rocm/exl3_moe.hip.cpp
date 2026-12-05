@@ -2040,7 +2040,8 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
                    const std::int32_t* ids, float* gate, float* up, float* out,
                    std::uint32_t rows, std::uint32_t used, const Exl3Scratch& s,
                    hipStream_t stream, const Exl3RoutedTrace* trace,
-                   bool tiles_ready, bool raw_down) {
+                   bool tiles_ready, bool raw_down,
+                   const Exl3RoutedHooks* hooks) {
   const unsigned assignments = rows * used;
   if (assignments == 0)
     return;
@@ -2089,11 +2090,16 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
     snapshot(trace->up_inner, up,
              std::size_t{assignments} * g.rows * sizeof(float));
   }
+  if (hooks != nullptr && hooks->gate_up)
+    hooks->gate_up(gate, up);
+  // A down hook reads the FP32 activation, which only the unfused restore
+  // (RestoreActivateRotate) stores.
+  const bool down_hook = hooks != nullptr && static_cast<bool>(hooks->down);
   // Without a trace the down rows' power-of-two scaling joins the restore
   // (RestoreActivateScale); RoutedDown then skips ScaleDownRows.
-  const bool prescaled = trace == nullptr && s.down_exponents != nullptr &&
-                         g.rows == d.cols && d.cols % 128 == 0 &&
-                         d.cols <= 4096;
+  const bool prescaled = trace == nullptr && !down_hook &&
+                         s.down_exponents != nullptr && g.rows == d.cols &&
+                         d.cols % 128 == 0 && d.cols <= 4096;
   if (prescaled)
     hipLaunchKernelGGL(RestoreActivateScale, dim3(assignments),
                        dim3(32 * (d.cols / 128)), 0, stream, g.device_exl3,
@@ -2126,6 +2132,8 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
   if (trace != nullptr)
     snapshot(trace->down_inner, out,
              std::size_t{assignments} * d.rows * sizeof(float));
+  if (down_hook)
+    hooks->down(gate, out);
   if (!raw_down)
     hipLaunchKernelGGL(RestoreDownAssignments, dim3(d.rows / 128, grid_rows),
                        dim3(32), 0, stream, d.device_exl3, ids, out, d.rows,

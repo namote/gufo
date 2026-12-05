@@ -632,6 +632,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
                            std::uint32_t rows, std::string* error) const {
+  if (!LoraAllows(route::LoraFusedRoute::kExl3Routed, l))
+    return Exl3AdaptedExperts(l, x, out, rows, error);
   const auto& c = config();
   const bool tiles_ready = std::exchange(exl3_tiles_ready_, false);
   try {
@@ -689,6 +691,62 @@ bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
     }
     Exl3RoutedCombine(l, s_.ids, rows, c.num_experts_used, s_.down_e,
                       s_.weights, s_.shexp_out, s_.router + c.num_experts,
+                      c.num_experts + 1, out, stream_);
+    return true;
+  } catch (const std::exception& e) {
+    AssignError(error, e.what());
+    return false;
+  }
+}
+
+bool Executor::Exl3AdaptedExperts(const DeviceLayer& l, const float* x,
+                                  float* out, std::uint32_t rows,
+                                  std::string* error) const {
+  const auto& c = config();
+  const std::uint32_t used = c.num_experts_used;
+  const bool tiles_ready = std::exchange(exl3_tiles_ready_, false);
+  // This route ends in its own combine: nothing is left to the HC combine.
+  handoff_.exl3_moe_defer = false;
+  try {
+    // The decode route in every phase: one routed GEMV reduction for every
+    // row of an adapted layer, whatever the pass width or prefill boundary.
+    for (std::uint32_t first = 0; first < rows; first += 64) {
+      const auto count = std::min(64U, rows - first);
+      const auto assignment = std::size_t{first} * used;
+      const std::uint32_t assignments = count * used;
+      const float* chunk_x = x + std::size_t{first} * c.hidden_size;
+      const std::int32_t* chunk_ids = s_.ids + assignment;
+      const LoraRowScope lora_rows(*this, first);
+      bool ok = true;
+      std::string hook_error;
+      Exl3RoutedHooks hooks;
+      hooks.gate_up = [&](float* gate, float* up) {
+        ok = ok &&
+             LoraAfterExperts(l.ffn_gate_exps, chunk_x, gate, assignments,
+                              chunk_ids, used, used, &hook_error) &&
+             LoraAfterExperts(l.ffn_up_exps, chunk_x, up, assignments,
+                              chunk_ids, used, used, &hook_error);
+      };
+      hooks.down = [&](const float* activation, float* down) {
+        ok = ok &&
+             LoraAfterExperts(l.ffn_down_exps, activation, down, assignments,
+                              chunk_ids, 1, used, &hook_error);
+      };
+      // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
+      Exl3RoutedMlp(l, chunk_x, chunk_ids, s_.gate_e, s_.up_e,
+                    s_.down_e + assignment * c.hidden_size, count, used, exl3_,
+                    stream_, nullptr, tiles_ready && rows <= 64, true, &hooks);
+      if (!ok) {
+        AssignError(error, hook_error);
+        return false;
+      }
+    }
+    if (!JoinSide(error))
+      return false;
+    if (out == s_.block_out)
+      ApplyPendingResidual();  // its update reads the attention output
+    Exl3RoutedCombine(l, s_.ids, rows, used, s_.down_e, s_.weights,
+                      s_.shexp_out, s_.router + c.num_experts,
                       c.num_experts + 1, out, stream_);
     return true;
   } catch (const std::exception& e) {

@@ -3,6 +3,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <functional>
+
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/kernels/rocm/exl3/prefill_bucket.hpp"
 #include "src/models/qwen4exp/runtime/device_model.hpp"
@@ -99,19 +101,39 @@ bool Exl3SharedMlp(const DeviceLayer& layer, const float* x, float* gate,
                    const Exl3Scratch& scratch, hipStream_t stream,
                    const std::uint16_t* rotated = nullptr);
 
+/// Host callbacks inside Exl3RoutedMlp, for the per-session LoRA of an
+/// adapted layer (Executor::Exl3AdaptedExperts). Each enqueues its own
+/// launches on the same stream; both see raw dots, so a delta's B must be
+/// folded into the output basis (adapt::FoldExl3OutputBasis). Only `down`
+/// changes the route's launches (see below).
+struct Exl3RoutedHooks {
+  /// After the gate and up projections, before their restore: `gate` and
+  /// `up` hold the raw FP32 dots ([assignments][expert FF], without H/svh).
+  std::function<void(float* gate, float* up)> gate_up;
+  /// After the down projection: `activation` holds the FP32 SwiGLU rows
+  /// ([assignments][expert FF], the down input in the plain basis) and `out`
+  /// the down rows' raw dots (before RestoreDownAssignments, or as raw_down
+  /// leaves them). Setting it runs the unfused
+  /// restore (RestoreActivateRotate), which stores the activation, in place
+  /// of RestoreActivateScale; the down input bytes are the same.
+  std::function<void(const float* activation, float* out)> down;
+};
+
 /// Groups actual assignments by expert into 1..8-row tiles on device. Every
 /// slot keeps its own rotation and output; the caller performs ordered MoE sum.
 /// tiles_ready: RouterTopKTiles already built scratch.tiles/tile_count for
 /// these IDs with Exl3RouteTileRows(rows). raw_down: out keeps the down
 /// projection's FP32 dots, without H/svh, for Exl3RoutedCombine. A trace
 /// runs the unfused restore/scale launches (the fused ones store the same
-/// bytes) so that it can copy their intermediates.
+/// bytes) so that it can copy their intermediates. `hooks` (null: none)
+/// run between the stages (Exl3RoutedHooks).
 void Exl3RoutedMlp(const DeviceLayer& layer, const float* x,
                    const std::int32_t* ids, float* gate, float* up, float* out,
                    std::uint32_t rows, std::uint32_t used,
                    const Exl3Scratch& scratch, hipStream_t stream,
                    const Exl3RoutedTrace* trace = nullptr,
-                   bool tiles_ready = false, bool raw_down = false);
+                   bool tiles_ready = false, bool raw_down = false,
+                   const Exl3RoutedHooks* hooks = nullptr);
 /// MoeEpilogue over Exl3RoutedMlp's raw_down rows: out[t] = sum_s
 /// weights[t*used+s] * restored(t, s) + sigmoid(gate[t*stride]) * shared[t],
 /// restoring each [t*used+s] row as Exl3RoutedMlp does, bit for bit, without

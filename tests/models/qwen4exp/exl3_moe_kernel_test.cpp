@@ -1,3 +1,4 @@
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -18,10 +19,12 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/adapt/output_basis.hpp"
 #include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/kernels/rocm/lora.hpp"
 #include "tests/models/qwen4exp/exl3_routed_reference.hpp"
 
 namespace gpu = gufo::models::qwen4exp::rocm;
@@ -2332,6 +2335,188 @@ void RoutedDownReference(int bits, bool half) {
   }
 }
 
+// Per-session LoRA on the EXL3 routed experts (Executor::Exl3AdaptedExperts):
+// Exl3RoutedMlp's hooks add gate/up/down deltas to the raw dots with B
+// folded into the output basis (adapt::FoldExl3OutputBasis), and the
+// restored rows must match an FP64 reference of the merged MLP,
+// y = W_d(silu(W_g x + dg) (W_u x + du)) + dd, per assignment; without
+// hooks the route's bytes are unchanged (the hooks force only the unfused
+// restore, whose down input bytes equal the fused one's).
+void RoutedLora(unsigned rows, int bits) {
+  namespace ka = gufo::kernels::rocm::adapt;
+  constexpr unsigned k = 256, ff = 256, used = 4, experts = 6, rank = 4;
+  const unsigned assignments = rows * used;
+  Buffers buffers;
+  Bank gate(buffers, k, ff, experts, 31, true, bits),
+      up(buffers, k, ff, experts, 32, true, bits),
+      down(buffers, ff, k, experts, 33, true, bits);
+  gpu::DeviceLayer layer;
+  layer.ffn_gate_exps = gate.weight;
+  layer.ffn_up_exps = up.weight;
+  layer.ffn_down_exps = down.weight;
+  std::mt19937 rng(41 + rows);
+  std::vector<float> input(rows * k);
+  for (auto& v : input)
+    v = (int(rng() % 2000) - 1000) * 0.001F;
+  std::vector<std::int32_t> ids(assignments);
+  for (unsigned t = 0; t < rows; ++t)
+    for (unsigned j = 0; j < used; ++j)
+      ids[t * used + j] = static_cast<std::int32_t>((t + 2 * j) % experts);
+  // F16-representable pairs (the device stores them as F16).
+  const auto half_values = [&](std::size_t n, double scale) {
+    std::vector<float> v(n);
+    for (auto& x : v)
+      x = static_cast<float>(ex::HalfToDouble(
+          ex::HalfFromDouble(scale * (int(rng() % 2001) - 1000) / 1000.0)));
+    return v;
+  };
+  struct Pair {
+    unsigned in, out;
+    std::vector<float> a, b, folded;
+  };
+  Pair pg{k,
+          ff,
+          half_values(std::size_t{experts} * rank * k, 0.05),
+          half_values(std::size_t{experts} * ff * rank, 0.05),
+          {}};
+  Pair pu{k,
+          ff,
+          half_values(std::size_t{experts} * rank * k, 0.05),
+          half_values(std::size_t{experts} * ff * rank, 0.05),
+          {}};
+  Pair pd{ff,
+          k,
+          half_values(std::size_t{experts} * rank * ff, 0.05),
+          half_values(std::size_t{experts} * k * rank, 0.05),
+          {}};
+  const auto fold = [&](Pair& p, const Bank& bank) {
+    p.folded = p.b;
+    std::string error;
+    Require(gufo::adapt::FoldExl3OutputBasis(p.folded, rank, p.out, experts,
+                                             bank.svh, &error),
+            "EXL3 output fold of a synthetic pair");
+  };
+  fold(pg, gate);
+  fold(pu, up);
+  fold(pd, down);
+  const auto halves = [&](const std::vector<float>& v) {
+    std::vector<__half> h(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i)
+      h[i] = __float2half(v[i]);
+    return buffers.Copy(h);
+  };
+  std::vector<ka::LoraSlot> slots;
+  for (const Pair* p : {&pg, &pu, &pd})
+    slots.push_back(
+        {halves(p->a), halves(p->folded), rank, p->in, p->out, experts, 1.0F});
+  auto* d_slots = buffers.Copy(slots);
+  std::vector<ka::LoraWord> words(3 * ka::kMaxSessionLoras,
+                                  ka::LoraWord{-1, 0.0F});
+  for (int m = 0; m < 3; ++m)
+    words[m * ka::kMaxSessionLoras] = {m, 1.0F};
+  auto* d_words = buffers.Copy(words);
+  auto* t = buffers.Make<float>(std::size_t{assignments} * ka::kTRowFloats);
+  auto* dx = buffers.Copy(input);
+  auto* di = buffers.Copy(ids);
+  const auto run = [&](bool hooked) {
+    auto* g = buffers.Make<float>(assignments * ff);
+    auto* u = buffers.Make<float>(assignments * ff);
+    auto* y = buffers.Make<float>(assignments * k);
+    gpu::Exl3Scratch s;
+    s.tiles = buffers.Make<gpu::Exl3RouteTile>(assignments);
+    s.tile_count = buffers.Make<std::uint32_t>(1);
+    s.down_exponents = buffers.Make<std::int32_t>(assignments);
+    s.routed_input = buffers.Make<std::uint16_t>(assignments * 2 * k);
+    const auto span = [&](int m) {
+      return ka::LoraSpan{assignments, d_words + m * ka::kMaxSessionLoras};
+    };
+    gpu::Exl3RoutedHooks hooks;
+    hooks.gate_up = [&](float* gate_y, float* up_y) {
+      const ka::LoraRows map{di, used};
+      for (int m = 0; m < 2; ++m) {
+        const auto sp = span(m);
+        gpu::LoraShrink(dx, k, d_slots, std::span(&sp, 1), t, assignments,
+                        nullptr, map);
+        gpu::LoraExpand(m == 0 ? gate_y : up_y, ff, ff, nullptr, 0, d_slots,
+                        std::span(&sp, 1), t, assignments, nullptr, map);
+      }
+    };
+    hooks.down = [&](const float* activation, float* out) {
+      const ka::LoraRows map{di, 1};
+      const auto sp = span(2);
+      gpu::LoraShrink(activation, ff, d_slots, std::span(&sp, 1), t,
+                      assignments, nullptr, map);
+      gpu::LoraExpand(out, k, k, nullptr, 0, d_slots, std::span(&sp, 1), t,
+                      assignments, nullptr, map);
+    };
+    gpu::Exl3RoutedMlp(layer, dx, di, g, u, y, rows, used, s, nullptr, nullptr,
+                       false, false, hooked ? &hooks : nullptr);
+    Check(hipDeviceSynchronize());
+    return Read(y, std::size_t{assignments} * k);
+  };
+  const auto base = run(false);
+  const auto adapted = run(true);
+  // FP64 reference through the banks' own rotate/dot/restore.
+  const auto delta = [&](const Pair& p, unsigned e, const float* x) {
+    std::vector<double> d(p.out);
+    for (unsigned r = 0; r < rank; ++r) {
+      double ax = 0;
+      for (unsigned i = 0; i < p.in; ++i)
+        ax += double{p.a[(std::size_t{e} * rank + r) * p.in + i]} * x[i];
+      for (unsigned o = 0; o < p.out; ++o)
+        d[o] += double{p.b[(std::size_t{e} * p.out + o) * rank + r]} * ax;
+    }
+    return d;
+  };
+  const auto reference = [&](bool lora) {
+    std::vector<float> y(std::size_t{assignments} * k);
+    for (unsigned a = 0; a < assignments; ++a) {
+      const unsigned e = static_cast<unsigned>(ids[a]);
+      const float* x = input.data() + std::size_t{a / used} * k;
+      auto g = gate.Restore(e, gate.Dot(e, gate.Rotate(e, x).data()));
+      auto u = up.Restore(e, up.Dot(e, up.Rotate(e, x).data()));
+      if (lora) {
+        const auto dg = delta(pg, e, x), du = delta(pu, e, x);
+        for (unsigned o = 0; o < ff; ++o) {
+          g[o] = static_cast<float>(g[o] + dg[o]);
+          u[o] = static_cast<float>(u[o] + du[o]);
+        }
+      }
+      std::vector<float> h(ff);
+      for (unsigned o = 0; o < ff; ++o)
+        h[o] =
+            static_cast<float>(g[o] / (1.0 + std::exp(-double{g[o]})) * u[o]);
+      auto yd = down.Restore(e, down.Dot(e, down.Rotate(e, h.data()).data()));
+      if (lora) {
+        const auto dd = delta(pd, e, h.data());
+        for (unsigned o = 0; o < k; ++o)
+          yd[o] = static_cast<float>(yd[o] + dd[o]);
+      }
+      std::copy(yd.begin(), yd.end(), y.begin() + std::size_t{a} * k);
+    }
+    return y;
+  };
+  const auto ref_base = reference(false);
+  const auto ref = reference(true);
+  // The change against the reference's change: quantisation common to both
+  // cancels.
+  double dot = 0, gg = 0, rr = 0, err = 0;
+  for (std::size_t i = 0; i < ref.size(); ++i) {
+    const double dg = double{adapted[i]} - base[i];
+    const double dr = double{ref[i]} - ref_base[i];
+    dot += dg * dr;
+    gg += dg * dg;
+    rr += dr * dr;
+    err += (dg - dr) * (dg - dr);
+  }
+  const double cosine = dot / std::sqrt(std::max(gg * rr, 1e-300));
+  const double relative = std::sqrt(err / std::max(rr, 1e-300));
+  std::cout << "CASE routed LoRA rows=" << rows << " K" << bits
+            << " cos=" << cosine << " rel=" << relative << '\n';
+  Require(rr > 0 && cosine >= 0.999 && relative <= 0.05,
+          "EXL3 routed LoRA deltas differ from the merged reference");
+}
+
 // Every codebook x rate (synthetic banks) through the Flash-Next expert
 // kernels against FP64: the bucket WMMA (FP32 and FP16 outputs), the routed
 // down decode (scaled and widened), the MTP draft head, the routed gate/up/
@@ -2450,6 +2635,8 @@ int main(int argc, char** argv) {
     RoutedDownReference(4, false);
     RoutedDownReference(3, true);
     RoutedDownReference(5, false);
+    for (unsigned rows : {1U, 3U, 8U})
+      RoutedLora(rows, 4);
     if (rates_only) {
       std::cout << "EXL3 rate generalization contracts passed\n";
       return 0;

@@ -884,6 +884,12 @@ enum class LoraFusedRoute : std::uint8_t {
   /// the Q4_K pair, the batched Q4_K route, WMMA buckets). Fallback:
   /// Experts gate, Experts up, Swiglu, Experts down over F32 rows.
   kRoutedFused,
+  /// EXL3 routed experts (Exl3Experts): the X3 prefill buckets keep gate/up
+  /// as FP16 raw dots in bucket order, and the decode route folds the down
+  /// scaling into the restore, leaving no activation rows. Fallback:
+  /// Exl3AdaptedExperts (the routed GEMV route with the deltas added to the
+  /// raw dots between its stages, the activation stored).
+  kExl3Routed,
 };
 
 /// The roles whose input or output `route` does not materialise.
@@ -919,6 +925,7 @@ enum class LoraFusedRoute : std::uint8_t {
              RoleBit(R::kExpertUp) | RoleBit(R::kSharedGate) |
              RoleBit(R::kSharedUp);
     case LoraFusedRoute::kRoutedFused:
+    case LoraFusedRoute::kExl3Routed:
       return RoleBit(R::kExpertGate) | RoleBit(R::kExpertUp) |
              RoleBit(R::kExpertDown);
   }
