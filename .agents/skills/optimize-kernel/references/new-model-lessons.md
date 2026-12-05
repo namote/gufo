@@ -54,10 +54,14 @@ cause and fix", 2026-12-05).
   llama.cpp within 0.1-0.2 nat per logprob before any GPU number was trusted
   ("accuracy bring-up", 2026-12-04).
 
-## Debt in the tree today
+## How the gates look now (2026-12-05, `f9695f60`)
 
-`src/models/qwen4exp/route_policy.hpp` still names exact Flash-Next and Qwen4
-dimensions (`kHiddenFlash = 2560`, `kRankFlash = 320`, `kHiddenQwen4 = 2048`,
-...), and `route::WideBatch` chooses between `kTallMatrices` for hidden 2048
-and `kFlashNextShapes` otherwise. Each is a candidate for a shape rule under
-"Fast paths by general rule" in SKILL.md.
+`src/models/qwen4exp/route_policy.hpp` decides every fast route by one of three
+kinds of rule: shape rules (what the kernel body handles, e.g. HC down rows % 64
+and K % 32), instance tables for kernels compiled at fixed dims (each kernel
+file `static_assert`s its entry), and measured-choice tables for tile/order
+choices that compute the same values. `route_policy_test` pins both models'
+decisions and checks a synthetic geometry (hidden 3072, rank 384). A new model
+with legal shapes now gets the shape-rule routes by default; instance-table
+kernels need an instantiation for its dims (KNOWHOW, "fast-route gates",
+2026-12-05). The vendored mmq code still tests its own fixed shapes.
