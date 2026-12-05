@@ -27,7 +27,7 @@ from tool_reasoning import ARGUMENTS, assert_edit, assert_terminal_call, assert_
 from discovery import assert_model_listing
 from messages_count_tokens import assert_count_response, assert_prompt_count
 from image_inputs import assert_color, image_cases, invalid_image_cases
-from cache_concurrency import check_cache_concurrency
+from cache_concurrency import ADMISSION_SPACING, check_cache_concurrency, spaced_admission
 from cache_shared_prefix import check_cache_shared_prefix
 from cache_bridge import check_cache_bridge
 from cache_compaction import check_cache_compaction, ARCHIVE_LINE
@@ -977,6 +977,20 @@ class FunctionalRunnerTest(unittest.TestCase):
         import re
         import threading
         lock, seen, previous, requests = threading.Lock(), set(), {}, []
+        # A cohort's turn advances when its admitted request reaches the
+        # server model, so arrival order follows admission order on any host.
+        turn, arrival = threading.Condition(), threading.local()
+
+        def admission(size):
+            state = {"next": 0}
+
+            def admit(index):
+                with turn:
+                    self.assertTrue(turn.wait_for(lambda: state["next"] == index, timeout=60),
+                                    f"request {index} of {size} was never admitted")
+                arrival.cohort = state
+
+            return admit
 
         def tokens(messages):
             return sum(len(m["content"]) // 4 + 10 for m in messages)
@@ -991,6 +1005,11 @@ class FunctionalRunnerTest(unittest.TestCase):
             key = json.dumps(messages)
             with lock:
                 requests.append(json.loads(json.dumps(body)))
+                cohort, arrival.cohort = getattr(arrival, "cohort", None), None
+                if cohort is not None:
+                    with turn:
+                        cohort["next"] += 1
+                        turn.notify_all()
                 cached, wait = 0, 0.0
                 if cold:
                     pass
@@ -1024,8 +1043,32 @@ class FunctionalRunnerTest(unittest.TestCase):
         checks = Checks()
         with contextlib.redirect_stderr(io.StringIO()):
             check_cache_concurrency(None, "fixture", checks, chat_result, 4,
-                                    abandon=lambda client, body, delay: None)
+                                    abandon=lambda client, body, delay: None,
+                                    admission=admission)
         return requests, checks
+
+    def test_spaced_admission_releases_a_cohort_in_index_order(self):
+        import time
+        admit, released = spaced_admission(4), {}
+
+        def enter(index):
+            admit(index)
+            released[index] = time.monotonic()
+
+        # Later requests wake first and still wait for their predecessors.
+        late = [threading.Thread(target=enter, args=(index,)) for index in (3, 2, 1)]
+        for thread in late:
+            thread.start()
+        for thread in late:
+            thread.join(timeout=.1)
+        self.assertTrue(all(thread.is_alive() for thread in late))
+        self.assertEqual(released, {})
+        enter(0)
+        for thread in late:
+            thread.join(timeout=60)
+            self.assertFalse(thread.is_alive())
+        for index in range(1, 4):
+            self.assertGreaterEqual(released[index] - released[index - 1], ADMISSION_SPACING)
 
     def test_cache_concurrency_sends_groups_and_cold_controls(self):
         requests, checks = self.run_cache_concurrency()
