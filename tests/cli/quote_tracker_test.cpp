@@ -111,6 +111,39 @@ void TestOwnershipAndLinearity() {
   Expect(tracker.bytes_scanned() - before == units * 3,
          "append and backward probes read each byte once");
 }
+
+// A streamed reply is reparsed after each token: a Reset to a text that
+// extends the one scanned last (from the same origin) reads only the new
+// bytes, and answers every query as a fresh scan of the whole text would.
+void TestResetReusesScannedPrefix() {
+  const std::string text =
+      "thinking `a\n<m>` then\n```xml\n<m>\n```\n<m> and `open <m>\n\nx` "
+      "~~~\n<m>\n~~~ tail `<m>";
+  for (const std::size_t origin : {std::size_t{0}, std::size_t{9}}) {
+    QuoteTracker streamed;
+    const auto before = streamed.bytes_scanned();
+    for (std::size_t size = 0; size <= text.size(); ++size) {
+      const std::string_view prefix(text.data(), size);
+      streamed.Reset(prefix, origin);
+      QuoteTracker fresh;
+      fresh.Reset(prefix, origin);
+      for (std::size_t at = 0; at < size; ++at)
+        Expect(streamed.QuotedAt(at) == fresh.QuotedAt(at) &&
+                   streamed.UnclosedAt(at) == fresh.UnclosedAt(at),
+               "a reused prefix scan answers as a fresh scan");
+    }
+    Expect(streamed.bytes_scanned() - before == text.size() - origin,
+           "growing resets read each byte once");
+  }
+  QuoteTracker tracker;
+  tracker.Reset("`<m>` x");
+  tracker.Reset("`<m> x");
+  Expect(!tracker.QuotedAt(1), "a text that is no extension is rescanned");
+  tracker.Reset("`<m> x", 1);
+  Expect(!tracker.UnclosedAt(1), "another origin is rescanned");
+  tracker.Reset("`<m> x");
+  Expect(tracker.UnclosedAt(1), "returning to the first origin rescans");
+}
 }  // namespace
 
 int main() {
@@ -118,5 +151,6 @@ int main() {
   TestUnfinishedFenceDecision();
   TestOwnershipAndLinearity();
   TestExplicitPhaseBoundary();
+  TestResetReusesScannedPrefix();
   std::cout << "quote_tracker_test: passed\n";
 }
