@@ -1143,17 +1143,12 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                const KvarnReadView* kvarn = nullptr,
                std::uint32_t dense_prefix = 0);
 
-/// Maximum visible sparse context for this WMMA geometry, or zero when the
-/// geometry is unsupported. Checkpoint planning uses the same dispatch limit.
-[[nodiscard]] std::uint32_t WmmaCausalAttentionContextLimit(
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
-    std::uint32_t ratio);
-
 /// Fused causal attention on the WMMA cores for wide batches: scores, online
 /// softmax, PV and the sigmoid output gate in one launch. `mask` follows
 /// Attention's block-selection contract (null for the dense window). Returns
-/// false, launching nothing, when the geometry is not the model's 24 x 256
-/// heads over two KV heads. `last_only` computes only the final dense query
+/// false, launching nothing, when the geometry is not 24 x 256 heads over
+/// two KV heads (route::WmmaPrefill::kHeads24; qwen4::WmmaCausalAttention16
+/// takes kHeads16). `last_only` computes only the final dense query
 /// tile, retaining its key sweep and leaving earlier output rows untouched.
 /// Returns false when the visible extent exceeds 262,144 tokens; the caller
 /// falls back to Attention. `gate_stride` 0: gate is [token][heads * d];
