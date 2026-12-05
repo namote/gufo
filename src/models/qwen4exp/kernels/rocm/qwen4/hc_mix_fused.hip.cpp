@@ -90,8 +90,8 @@ constexpr std::uint32_t kFusedMoeSlots = kHcMixFusedMoeSlots;
 static_assert(kFusedParts * kThreads == kFusedHidden &&
               kFusedParts * kFusedWaves == kFusedUnits);
 // The routes that reach this kernel are decided by route::FusedHcMixer.
-static_assert(kFusedHidden == route::kHiddenQwen4 &&
-              kFusedRank == route::kRankQwen4);
+static_assert(route::FusedHcMixer(4, kFusedHidden, kFusedRank) ==
+              route::FusedHcMixerKernel::kHidden2048Rank256);
 // HcMixQ8FusedQwen4Kernel maps four lanes to each Q8_0 block of a rank row: a
 // rank row of exactly eight blocks, one per group of four lanes. Another
 // rank gives wrong sums without any error, so a changed rank must rework

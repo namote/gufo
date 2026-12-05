@@ -63,9 +63,9 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 // route::WmmaPrefill selects this kernel for these constants only: the packed
 // sparse window (four queries x GQA 8 = 32 rows, two row blocks) and the
 // register-held mask words.
-static_assert(kWmmaQueryHeads == route::kQueryHeadsQwen4 &&
-              kWmmaKvHeads == route::kKvHeadsFlash &&
-              kWmmaHeadDim == route::kHeadDimFlash && kWmmaRatio == 4 &&
+static_assert(route::WmmaPrefillKernel(kWmmaQueryHeads, kWmmaKvHeads,
+                                       kWmmaHeadDim, kWmmaRatio) ==
+                  route::WmmaPrefill::kHeads16 &&
               kWmmaMaxMaskWords * kWmmaRatio * 32 == route::kWmmaMaskTokens);
 
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2

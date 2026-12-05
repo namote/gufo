@@ -28,10 +28,12 @@ namespace gufo::models::qwen4exp::rocm::qwen4 {
 namespace {
 
 /// Query heads of the stacked QKV projection and its [query | gate] tiles.
-constexpr unsigned kQueryHeads = route::kQueryHeadsQwen4;
+constexpr unsigned kQueryHeads =
+    route::QkvEpilogueDims(route::QkvEpilogue::kHeads16).heads;
 constexpr unsigned kGatedTiles = 2 * kQueryHeads;
 /// Convolved q|k|v channels of the SSM projection.
-constexpr std::uint32_t kConvChannels = route::kSsmChannelsQwen4;
+constexpr std::uint32_t kConvChannels =
+    route::SsmConvChannels(route::SsmConv::kQwen4);
 static_assert(kQueryHeads == 16 && kConvChannels == 8192);
 
 constexpr unsigned kSsmProjectionTileTokens = 32;
@@ -823,8 +825,10 @@ bool HcMixF16Gemm32(const void* up, const __half* low_rank, const __half* xn,
                     void* mixed_q8, float* inject, std::uint32_t n_tokens,
                     std::uint32_t hidden, std::uint32_t rank,
                     hipStream_t stream) {
-  if (n_tokens < 96 || !route::HcMixRowGroup32(hidden, rank) || up == nullptr ||
-      low_rank == nullptr || xn == nullptr ||
+  if (n_tokens < 96 ||
+      route::HcFusedProjectionKernel(4, hidden, rank) !=
+          route::HcProjection::kRowGroup32 ||
+      up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;

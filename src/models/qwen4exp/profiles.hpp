@@ -173,8 +173,8 @@ struct ProfileTraits {
           // upstream's does: once the inject rows were F32 it measured as
           // accurate as the F32 router (KNOWHOW, the gap-to-upstream entry).
           PrecisionPolicy(/*router_f32=*/false, /*bf16_matrices_as_f16=*/true),
-          // Runs the generic routes: route_policy.hpp turns the Flash-Next
-          // shape-specialized kernels off for its dimensions.
+          // Routes follow route_policy.hpp's shape rules and instance
+          // tables, which cover its dimensions.
           /*kernels_qualified=*/true, tokenization::ChatTemplateFamily::kQwen4,
           // Unmeasured: Qwen4 prices drafts with the Flash-Next table until
           // its own cost audit exists. Only the draft width can be mistuned.

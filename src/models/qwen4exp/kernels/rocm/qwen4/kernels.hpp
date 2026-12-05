@@ -41,8 +41,9 @@ bool RoutedDownQ5KF16Gemm(const void* w, const __half* x,
                           std::size_t m, std::size_t k, hipStream_t stream);
 
 /// AttentionF16Gemm (../kernels.hpp) for 16 query heads: the stacked Q8_0
-/// [q|gate|k|v] projection [9216, 2048] with head norm and RoPE (route::
-/// QkvEpilogue::kHeads16). Same contract and rounding.
+/// [q|gate|k|v] projection (Qwen4: [9216, 2048]) with head norm and RoPE
+/// (route::QkvEpilogue::kHeads16; K any multiple of 32). Same contract and
+/// rounding.
 bool AttentionF16Gemm16(const void* weights, const __half* input,
                         const float* q_gamma, const float* k_gamma,
                         float* query, float* gate, __half* keys, __half* values,
@@ -53,16 +54,17 @@ bool AttentionF16Gemm16(const void* weights, const __half* input,
                         std::uint32_t heads, std::uint32_t kv_heads,
                         std::uint32_t hidden);
 
-/// HcMixF16Gemm (../kernels.hpp) for hidden 2048 and rank 256 with all 32
-/// row tiles of a token tile in launch order (route::HcMixRowGroup32). The
-/// launch order is the only difference: outputs are identical.
+/// HcMixF16Gemm (../kernels.hpp) in groups of 32 row tiles of a token tile
+/// in launch order (route::HcProjection::kRowGroup32; Qwen4-35B-A3B's 32
+/// tiles at hidden 2048). The launch order is the only difference: outputs
+/// are identical.
 bool HcMixF16Gemm32(const void* up, const __half* low_rank, const __half* xn,
                     const float* inject_w, float* mixed, __half* mixed_half,
                     void* mixed_q8, float* inject, std::uint32_t n_tokens,
                     std::uint32_t hidden, std::uint32_t rank,
                     hipStream_t stream);
 
-/// The SSM output projection [2048, 4096] over padded F16 rows
+/// The SSM output projection (Qwen4: [2048, 4096]) over padded F16 rows
 /// (`input_stride` elements apart, a multiple of 8 and at least k) for at
 /// least 1024 tokens: DenseF16Gemm's strided route with four row tiles per
 /// token tile (route::SsmOutF16::kRowGroup4). Same values as the plain tile.
@@ -70,8 +72,8 @@ bool SsmOutF16Gemm(const void* w, const __half* x, float* out,
                    std::size_t batch, std::size_t m, std::size_t k,
                    hipStream_t stream, std::size_t input_stride);
 
-/// DenseF16SsmGemm (../kernels.hpp) for the [12288 = 8192 qkv + 4096 z,
-/// 2048] projection over 8192 conv channels (route::SsmConv::kQwen4).
+/// DenseF16SsmGemm (../kernels.hpp) over 8192 conv channels (Qwen4:
+/// [12288 = 8192 qkv + 4096 z, 2048]; route::SsmConv::kQwen4).
 bool DenseF16SsmGemm8192(const void* w, const __half* x, const float* conv_w,
                          const float* history, float* qkvz, float* convolved,
                          std::uint32_t n_tokens, std::uint32_t m,

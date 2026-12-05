@@ -31,6 +31,17 @@ __global__ void PrepareExl3DensePrefillKernel(
 
 constexpr unsigned kSsmProjectionTileTokens = 32;
 
+// The constants DenseF16GEMMKernel's epilogues are compiled for, as the route
+// tables record them: kAttention's 24 query heads (6144-wide q/gate rows),
+// two KV heads of 256 dims and 64 rotary dims; kSsmConv's 10240 channels.
+static_assert(
+    route::QkvEpilogueDims(route::QkvEpilogue::kHeads24).heads * 256 == 6144 &&
+    route::QkvEpilogueDims(route::QkvEpilogue::kHeads24).kv_heads * 256 ==
+        512 &&
+    route::QkvEpilogueDims(route::QkvEpilogue::kHeads24).head_dim == 256 &&
+    route::QkvEpilogueDims(route::QkvEpilogue::kHeads24).rotary == 64 &&
+    route::SsmConvChannels(route::SsmConv::kFlash) == 10240);
+
 // The fused projection leaves each 32-token tile's first and last three
 // raw rows in qkv. Only the first three convolutions need another tile or
 // the previous chunk's history; all other rows are produced in LDS. A
@@ -774,10 +785,11 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
       gate == nullptr || keys == nullptr || values == nullptr ||
       position == nullptr)
     return false;
-  // The epilogue's tile roles (48 query/gate tiles, two key, two value) and
-  // the GEMM shape below are the 24-head, hidden-2560 geometry's.
-  if (!route::AttentionQkvEpilogue(2 * (heads + kv_heads) * 256, hidden, heads,
-                                   kv_heads, 256, 64))
+  // The epilogue's tile roles (48 query/gate tiles, two key, two value) are
+  // the 24-head geometry's; K is the hidden size.
+  const std::uint32_t rows = 2 * (heads + kv_heads) * 256;
+  if (route::AttentionQkvEpilogueKernel(rows, hidden, heads, kv_heads, 256,
+                                        64) != route::QkvEpilogue::kHeads24)
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
                                          keys,    values,  position, kv_blocks,
@@ -791,15 +803,15 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false,
                                            true, false, false, false, true>),
                        dim3((n_tokens + 127) / 128, 52), dim3(kThreads), 0,
-                       stream, weights, input, nullptr, n_tokens, 13312, 2560,
+                       stream, weights, input, nullptr, n_tokens, rows, hidden,
                        nullptr, nullptr, nullptr, nullptr, nullptr, output);
     return true;
   }
   hipLaunchKernelGGL(
       (DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false, true>),
       dim3((n_tokens + 127) / 128, 52), dim3(kThreads), 0, stream, weights,
-      input, nullptr, n_tokens, 13312, 2560, nullptr, nullptr, nullptr, nullptr,
-      nullptr, output);
+      input, nullptr, n_tokens, rows, hidden, nullptr, nullptr, nullptr,
+      nullptr, nullptr, output);
   return true;
 }
 
@@ -808,15 +820,16 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank,
                   hipStream_t stream) {
-  if (n_tokens < 96 || hidden != 2560 || rank != 320 || up == nullptr ||
-      low_rank == nullptr || xn == nullptr ||
+  // The eight-row-tile groups of the kHcMix epilogue (whole 256-row tiles,
+  // K = rank in 32 blocks; route::HcFusedProjectionKernel).
+  if (n_tokens < 96 ||
+      route::HcFusedProjectionKernel(4, hidden, rank) !=
+          route::HcProjection::kRowGroup8 ||
+      up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;
   }
-  // The grouped raster order has no remainder: the row tiles divide by 8.
-  if (!route::RowTilesDivide(4 * hidden, 8))
-    return false;
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
   hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
                      dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
@@ -908,8 +921,11 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
     return false;
   }
   if (input_stride != 0 && input_stride != k) {
-    if (route::DenseF16WideTile(m, k, batch) !=
-            route::DenseF16Tile::kOutProjGrouped5 ||
+    // The SSM output projection's padded F16 rows (route::SsmOutF16).
+    if (batch < 1024 ||
+        route::SsmOutF16Kernel(static_cast<std::uint32_t>(m),
+                               static_cast<std::uint32_t>(k)) !=
+            route::SsmOutF16::kRowGroup5 ||
         input_stride < k || input_stride % 8 != 0)
       return false;
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 5, false, false,
@@ -1013,7 +1029,8 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, std::uint32_t checkpoint_tokens,
                      hipStream_t z_stream, hipEvent_t z_start) {
-  if (n_tokens == 0 || !route::SsmFusedConv(m, k, channels) ||
+  if (n_tokens == 0 ||
+      route::SsmFusedConvKernel(m, k, channels) != route::SsmConv::kFlash ||
       kernel != kSsmConvTaps) {
     return false;
   }

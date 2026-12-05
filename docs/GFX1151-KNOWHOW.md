@@ -9,6 +9,46 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Route gates as kernel requirements instead of model dimensions, December 5, 2026 (not deployed)
+
+`src/models/qwen4exp/route_policy.hpp` used to gate the fast routes on Flash-Next's exact dimensions (`kHiddenFlash`, `kRankFlash`, `== 2560`/`== 320`/`== 10240`...), and gave Qwen4 its own exact-dimension branches. Each gate is now one of three kinds, decided once in the header:
+
+- **Legality rules**, for kernels whose body handles any shape that meets them.
+- **Instance tables**, for kernels compiled for fixed dimensions. Each kernel file static_asserts that the table maps its compiled constants to itself.
+- **Measured-choice tables**, for launch orders and tiles that compute the same values as the generic route.
+
+No rule names a profile. `route_policy_test` pins every decision both profiles take on their real tensor shapes and pass widths (1 to 4096) to the old predicates, which the test keeps as a `legacy` copy. It also checks two synthetic geometries: hidden 3072 with rank 384 and 32 heads, and the same with Qwen4's 16 heads and 8192 SSM channels.
+
+| gate | sites | kernel's real requirement | kind | before | after |
+| --- | --- | --- | --- | --- | --- |
+| HcDownF16Gemm (`HcDownF16Tiles`) | w8a8, executor_hc | W8A8 tiles of 32/64 rows; grid `rows/32`, `rows/64` with no remainder; K blocks clamped | legality | 320x10240 or 256x8192 | rows % 64 == 0, K % 32 == 0 |
+| HC pair `HcFusedProjectionKernel` (HcMixF16Gemm, HcMixF16Gemm32) | executor_hc, dense_gemm x2 | kHcMix epilogue: hidden = m/4, 64 hidden per 256-row tile, K = rank in 32 blocks, row group divides the tile count | legality + order choice | 2560/320 -> group 8, 2048/256 -> group 32 | 4 streams, hidden % 64 == 0, down legal; group 32 if 32 divides the tiles, else 8, else none |
+| SSM out F16 (`SsmOutF16Kernel`, strided DenseF16Gemm gate) | executor_gdn, dense_gemm x2 | whole 256-row tiles the group divides, K % 32 == 0 | legality + order choice | 2560x6144 -> 5, 2048x4096 -> 4 | 5 if it divides, else 4; strided gate `batch >= 1024 && kRowGroup5` |
+| QKV epilogue (`AttentionQkvEpilogueKernel`) | executor_attention, dense_gemm x2 | epilogue fixes heads/kv/head_dim/rotary; K free (BK 1 loop) | instance + legality | 13312x2560/24 heads, 9216x2048/16 | instance {24,2,256,64} or {16,2,256,64}, rows = 2(h+kv)d, K % 32 == 0; the Flash launcher now passes `rows, hidden` instead of the literals |
+| SSM fused conv (`SsmFusedConvKernel`) | executor_gdn, dense_gemm x2 | epilogue fixes the channel count; m, K free; both launches use kRowGroup 2 | instance + legality | 16384x2560/10240, 12288x2048/8192 | instance 10240 or 8192, even tile counts in both the channel part and the z part, K % 32 == 0 |
+| fused decode mixer (`FusedHcMixer`) | executor_hc | lane mapping fixes hidden and rank | instance | == checks | `kFusedHcMixers` {2560/320, 2048/256} |
+| WMMA prefill (`WmmaPrefillKernel`) | executor_attention, engine | packed window and mask words fixed | instance | == checks | `kWmmaPrefills` {24,2,256,4}, {16,2,256,4} |
+| decode HC down (`HcDownTiles`: SiLU-Q8, deep F16, mmq hc_down) | executor_hc/batch, w8a8, small_gemm, mmq | kRows 320 and K 10240 in the bodies | instance | == 320/10240 | `kHcDownDecodeShapes` {320x10240}; `down_rows == rank` in place of `rank == 320`. The vendored mmq (C++17) keeps its own test |
+| DenseF16 tile plans (`DenseF16WideTile`) | dense_gemm | any shape with k % 32 == 0; grouping must divide | measured | chain of `==` | `kDenseF16Tiles` with the same 5 entries, plus `RowTilesDivide` |
+| wave64 W8A8 output projection | w8a8 | any shape | measured | 2560x6144 | `kWave64OutProjections` (upstream rejected 2048x4096) |
+| Q8_0 batch chunk (`WideBatchRule`) | executor_batch | mmq tiles: M >= 256, K % 32 == 0 | measured | `hidden == 2048 ? tall : Flash-Next list` | `kWideBatchTuned` {2560/320 -> hidden-K and HC-down list}; every other geometry `kTallMatrices`; the list is stated in config terms (hidden, rank, hc_dim) |
+| routed down by expert | mmq (vendored) | any K in whole blocks | measured | K 640 or 512 | `kRoutedDownByExpertK` {640, 512}; mmq keeps its own test |
+| SmallGemm tail vector | small_gemm | k % 4 == 0 | measured | `k == 320` | `kSmallGemmTailVectorK` {320} |
+| BlasLt own hidden K, OwnBf16 m in {512,...,64}, `ssm_head_dim == 128`, conv taps 4 | blaslt, executor_gdn/batch | already geometry rules shared by both profiles | unchanged | | |
+
+**Routes newly enabled for Flash-Next or Qwen4: none.** Every pinned decision is equal, so no operator test at a new shape and no timing was needed. What becomes general is for new geometries: a hidden 3072 / rank 384 model gets the HC pair (groups of 8), the F16 SSM-out route (groups of 4) and the tall-matrix batch chunks. With 16 heads and 8192 channels it also gets the QKV epilogue, the WMMA prefill and the SSM conv at K 3072. It does not get the fused decode mixer or the decode HC-down kernels; those need new instances.
+
+Bug in the first draft, found by review: the SSM conv rule admitted an odd number of z tiles. The kRowGroup-2 raster has no remainder, so the last z tile would have been computed for only half the token tiles. The rule now requires even tile counts.
+
+Evidence, with HEAD `fc9c7b24` as the base:
+- `tools/prof/kerncmp.py` (the per-kernel code-object comparator, now committed) against a build of `15427505d`: 11,321 of 11,321 gfx1151 symbols identical. The change is host-only.
+- CPU `qwen4exp.*` tests pass (19); `check-format` passes.
+- One combined GPU pass:
+  - `qwen4_ops`, `projection_ops`, `hc_mix_ops`, `routed_wmma_ops`, `attention_ops` and `gdn_ops` all pass.
+  - Flash-Next c03 greedy 64 tokens on the short, mid and long prompts are identical to the deployed outputs.
+  - Qwen4 UD-Q4_K_XL logits (5- and 10-token prompts at batch 1/5/16) are byte-identical to the base build. Against the F32 references: max KL 0.0061 / 0.0117 / 0.0124, top-1 5/5 and 10/10, unchanged.
+  - Qwen4 MTP greedy (own block, 128 tokens) equals AR.
+
 ## Qwen4-35B-A3B long prompts, code-object loads and draft passes, December 5, 2026 (not deployed)
 
 Brief `plan/qwen4/FINISH-BRIEF.md`, base `86f80aa8`.

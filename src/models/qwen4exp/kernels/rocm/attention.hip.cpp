@@ -602,9 +602,9 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 // WmmaCausalAttentionContextLimit is route::WmmaPrefillContextLimit: the
 // packed sparse window (four queries x GQA 12 = 48 rows, three row blocks)
 // and the register-held mask words exist for these constants only.
-static_assert(kWmmaQueryHeads == route::kQueryHeadsFlash &&
-              kWmmaKvHeads == route::kKvHeadsFlash &&
-              kWmmaHeadDim == route::kHeadDimFlash && kWmmaRatio == 4 &&
+static_assert(route::WmmaPrefillKernel(kWmmaQueryHeads, kWmmaKvHeads,
+                                       kWmmaHeadDim, kWmmaRatio) ==
+                  route::WmmaPrefill::kHeads24 &&
               kWmmaMaxMaskWords * kWmmaRatio * 32 == route::kWmmaMaskTokens);
 
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2

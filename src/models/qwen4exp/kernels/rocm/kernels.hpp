@@ -691,9 +691,10 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 
 /// Q8_0 HC down projection [rank, hc_dim], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
-/// `rows` x `cols` describe the weights: 320 x 10240 (Flash-Next) or
-/// 256 x 8192 (Qwen4-35B-A3B, route::HcDownF16Tiles); any other shape
-/// launches nothing and returns false.
+/// `rows` x `cols` describe the weights: any rows % 64 == 0 over
+/// cols % 32 == 0 (route::HcDownF16Tiles; 320 x 10240 on Flash-Next,
+/// 256 x 8192 on Qwen4-35B-A3B); any other shape launches nothing and
+/// returns false.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream,
                    std::uint32_t rows = 320, std::uint32_t cols = 10240);
@@ -717,9 +718,10 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t heads = 24, std::uint32_t kv_heads = 2,
                       std::uint32_t hidden = 2560);
 
-/// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
-/// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
-/// shapes. low_rank must not overlap mixed_half; side outputs are optional.
+/// Exact Q8_0 HC up projection and F16-input mixer in groups of eight row
+/// tiles (route::HcProjection::kRowGroup8; Flash-Next's hidden 2560, rank
+/// 320). Returns false below 96 tokens or for shapes the rule refuses. low_rank
+/// must not overlap mixed_half; side outputs are optional.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,

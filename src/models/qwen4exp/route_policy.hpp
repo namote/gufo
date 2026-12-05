@@ -1,23 +1,31 @@
 #ifndef GUFO_MODELS_QWEN4EXP_ROUTE_POLICY_HPP_
 #define GUFO_MODELS_QWEN4EXP_ROUTE_POLICY_HPP_
 
-// Which shape-specialized kernel routes a size profile may take. Several HIP
-// kernels were written and qualified for the Flash-Next dimensions only (a
-// fixed hidden size, HC rank, head count or tensor shape in the kernel body).
-// Each predicate below is the exact dimension test the code applied before
-// this header existed, so Flash-Next takes the same route in every case; for
-// any other dimensions the specialized route is off and the generic route
-// that already runs the same operation (named per predicate) takes over.
-// A route is enabled for another profile only after its kernel has been read
-// and qualified for those dimensions; keep the constants here equal to the
-// ones in the kernels (static_asserts in the .hip.cpp files check it).
-// Pure host code: no HIP, so the CPU test can cover every decision.
+// Which specialized kernel route a shape may take, stated as what each kernel
+// requires. Pure host code: no HIP, so the CPU test covers every decision.
+// No rule names a profile: a model whose shapes meet a rule takes the route.
+// Three kinds of rule, each written once here:
 //
-// Two kinds of decision, and where each is taken:
+// * Legality rules: the kernel body is written for any shape that meets them
+//   (whole 256-row tiles, K in 32-element blocks, a tile count the raster
+//   group divides). HcDownF16Tiles, HcFusedProjectionKernel, SsmOutF16Kernel,
+//   and the free dimensions of the instances below.
+// * Instance tables: the kernel is compiled for fixed dimensions (a hidden
+//   size, rank, head count or channel count is a constant of its body). The
+//   rule is "an instance exists for these dimensions" plus the legality
+//   rules of the dimensions it does not fix; each kernel file
+//   static_asserts that the table maps its compiled constants to itself.
+//   kFusedHcMixers, kHcDownDecodeShapes, kQkvEpilogues, kSsmConvs,
+//   kWmmaPrefills.
+// * Measured choices: launch orders and tile shapes that compute the same
+//   values as the generic route, taken for the shapes where they were
+//   measured faster. Generic is correct for every shape; a shape gains an
+//   entry after it is measured. kDenseF16Tiles, kWave64OutProjections,
+//   kWideBatchTuned, kRoutedDownByExpertK, kSmallGemmTailVectorK.
 //
-// * Config-level: the answer depends on the Config only. RoutePolicyFor
-//   evaluates them once; Executor::Create stores the result and call sites
-//   read Executor::routes():
+// Where each decision is taken:
+// * Config-level: RoutePolicyFor evaluates them once; Executor::Create stores
+//   the result and call sites read Executor::routes():
 //     fused_hc_mixer       executor_hc.cpp (one-launch decode HC mixer)
 //     hc_projection        executor_hc.cpp (wide prefill HC pair)
 //     wmma_prefill         executor_attention.cpp (which WMMA prefill kernel)
@@ -28,21 +36,23 @@
 //   batch count of one launch, so it stays a call at the launch site:
 //     DenseF16WideTile, RowTilesDivide   dense_gemm.hip.cpp
 //     HcDownTiles                        small_gemm/w8a8.hip.cpp
-//     HcDownF16Tiles, HcMixRowGroup32    w8a8.hip.cpp, qwen4/dense_gemm
+//     HcDownF16Tiles                     w8a8.hip.cpp, executor_hc.cpp
+//     HcFusedProjectionKernel            dense_gemm (both copies)
 //     HcDownDeepF16                      executor_hc.cpp, executor_batch.cpp
 //     HcDownSiluQ8                       executor_hc.cpp
 //     HcDownMmqSpecial, WideBatchChunk   executor_batch.cpp
-//     AttentionQkvEpilogue(Kernel)       executor_attention.cpp,
-//                                        dense_gemm.hip.cpp
-//     SsmFusedConv(Kernel)               executor_gdn.cpp, dense_gemm.hip.cpp
-//     SsmOutHalf, SsmOutF16Kernel        executor_gdn.cpp
+//     AttentionQkvEpilogueKernel         executor_attention.cpp, dense_gemm
+//     SsmFusedConvKernel                 executor_gdn.cpp, dense_gemm
+//     SsmOutF16Kernel                    executor_gdn.cpp, dense_gemm
 //     W8A8Wave64OutProjection            w8a8.hip.cpp W8A8Gemm
+//     SmallGemmTailVector                small_gemm.hip.cpp
 //     RoutedWmmaDown                     executor_moe.cpp (WMMA experts)
 //     BlasLtOwnsHiddenK                  blaslt.cpp
 //   RoutePolicy also records the value each takes on the tensors the loader
-//   binds for the Config (tests and logging). RoutedDownByExpert is not called:
-//   the mmq kernels test K == 640 / 512 themselves (vendored code), and it
-//   records that condition here.
+//   binds for the Config (tests and logging). The vendored mmq kernels
+//   (C++17, outside this header) test their own conditions: M == 320 &&
+//   K == 10240 (kHcDownDecodeShapes) and K == 640 || 512
+//   (kRoutedDownByExpertK); the tables here record them.
 //
 // Profile-level facts (precision, MTP costs, kernels qualified) are not
 // routes: they live in profiles.hpp.
@@ -55,42 +65,14 @@
 
 namespace gufo::models::qwen4exp::route {
 
-/// Flash-Next dimensions the specialized kernels are written for.
-inline constexpr std::uint32_t kHiddenFlash = 2560;
-inline constexpr std::uint32_t kRankFlash = 320;
-inline constexpr std::uint32_t kHcDimFlash = 4 * kHiddenFlash;  // 10240
-inline constexpr std::uint32_t kQueryHeadsFlash = 24;
-inline constexpr std::uint32_t kKvHeadsFlash = 2;
-inline constexpr std::uint32_t kHeadDimFlash = 256;
-inline constexpr std::uint32_t kRotaryFlash = 64;
-inline constexpr std::uint32_t kQkvRowsFlash = 13312;  // (2*24 + 2*2) * 256
-inline constexpr std::uint32_t kSsmInRowsFlash = 16384;
-inline constexpr std::uint32_t kSsmChannelsFlash = 10240;
-inline constexpr std::uint32_t kSsmValueDimFlash = 6144;
-inline constexpr std::uint32_t kExpertFfFlash = 640;
-/// Qwen4-35B-A3B dimensions of the kernels under kernels/rocm/qwen4/.
-inline constexpr std::uint32_t kHiddenQwen4 = 2048;
-inline constexpr std::uint32_t kRankQwen4 = 256;
-inline constexpr std::uint32_t kHcDimQwen4 = 4 * kHiddenQwen4;  // 8192
-inline constexpr std::uint32_t kQueryHeadsQwen4 = 16;
-inline constexpr std::uint32_t kQkvRowsQwen4 = 9216;  // (2*16 + 2*2) * 256
-inline constexpr std::uint32_t kSsmInRowsQwen4 = 12288;
-inline constexpr std::uint32_t kSsmChannelsQwen4 = 8192;
-inline constexpr std::uint32_t kSsmValueDimQwen4 = 4096;
-inline constexpr std::uint32_t kExpertFfQwen4 = 512;
 /// WmmaCausalAttentionKernel's union mask: 2048 words of 32 blocks of four
-/// tokens (attention.hip.cpp kWmmaMaxMaskWords).
+/// tokens (attention.hip.cpp kWmmaMaxMaskWords), both instances.
 inline constexpr std::uint32_t kWmmaMaskTokens = 2048U * 32U * 4U;  // 262144
 
-/// DenseF16Gemm's tile plan for a wide (>= 96 token) projection over more
-/// than 512 rows. Anything not named is `kGeneric`: the plain 256x128 tile
-/// with one row group, correct for every m and k with k % 32 == 0.
-enum class DenseF16Tile : std::uint8_t {
-  kGeneric,
-  kHcUpGrouped8,       ///< m 10240, k 320: eight row tiles per token tile
-  kOutProjGrouped5,    ///< m 2560, k 6144: five row tiles (also strided input)
-  kSsmQkvTile,         ///< m 16384 or 13312, k 2560: BK 2, eight row waves
-  kSharedDownGrouped2  ///< any other m 2560: pairs of row tiles
+/// A weight matrix shape: output rows x K.
+struct MatrixShape {
+  std::uint32_t rows;
+  std::uint32_t cols;
 };
 
 /// Row tiles of 256 rows divide into groups of `group` exactly. The grouped
@@ -101,25 +83,93 @@ enum class DenseF16Tile : std::uint8_t {
   return group != 0 && m != 0 && m % 256 == 0 && (m / 256) % group == 0;
 }
 
-/// Old chain (dense_gemm.hip.cpp DenseF16Gemm, HcUpF16Gemm):
-///   m == 10240 && k == 320 && batch >= 1024          -> kRowGroup 8
-///   batch >= 1024 && m == 2560 && k == 6144          -> kRowGroup 5
-///   batch >= 1024 && (m == 16384 || m == 13312) && k == 2560 -> BK 2 tile
-///   batch >= 1024 && m == 2560                       -> kRowGroup 2
-/// The divisibility terms are true for every shape named there; they only
-/// keep a group from ever meeting a tile count it does not divide.
+// ---------------------------------------------------------------------------
+// Measured choices of the dense GEMMs.
+
+/// DenseF16Gemm's tile plan for a wide (>= 96 token) projection over more
+/// than 512 rows. Anything not named is `kGeneric`: the plain 256x128 tile
+/// with one row group, correct for every m and k with k % 32 == 0. Every
+/// named plan computes the same values (only the launch order or the BK
+/// staging differs).
+enum class DenseF16Tile : std::uint8_t {
+  kGeneric,
+  kHcUpGrouped8,       ///< eight row tiles per token tile
+  kOutProjGrouped5,    ///< five row tiles (also the strided input)
+  kSsmQkvTile,         ///< BK 2, eight row waves
+  kSharedDownGrouped2  ///< pairs of row tiles
+};
+
+/// One measured DenseF16Gemm tile plan: `rows` x `cols` (cols 0: any K) at
+/// >= 1024 tokens, legal where the row group divides the tile count.
+struct DenseF16TileChoice {
+  std::uint32_t rows;
+  std::uint32_t cols;
+  DenseF16Tile tile;
+  std::uint32_t row_group;
+};
+
+/// Measured on Flash-Next prefill (first match wins): HC up 10240 x 320,
+/// output projection 2560 x 6144 (5.7 -> 3.4 ms at 4,096 tokens), SSM and
+/// attention QKV 16384 / 13312 x 2560, shared-expert down 2560 x any K
+/// (-11 %).
+inline constexpr std::array<DenseF16TileChoice, 5> kDenseF16Tiles = {{
+    {10240, 320, DenseF16Tile::kHcUpGrouped8, 8},
+    {2560, 6144, DenseF16Tile::kOutProjGrouped5, 5},
+    {16384, 2560, DenseF16Tile::kSsmQkvTile, 1},
+    {13312, 2560, DenseF16Tile::kSsmQkvTile, 1},
+    {2560, 0, DenseF16Tile::kSharedDownGrouped2, 2},
+}};
+
 [[nodiscard]] constexpr DenseF16Tile DenseF16WideTile(
     std::uint64_t m, std::uint64_t k, std::uint64_t batch) noexcept {
-  if (m == 10240 && k == 320 && batch >= 1024 && RowTilesDivide(m, 8))
-    return DenseF16Tile::kHcUpGrouped8;
-  if (batch >= 1024 && m == 2560 && k == 6144 && RowTilesDivide(m, 5))
-    return DenseF16Tile::kOutProjGrouped5;
-  if (batch >= 1024 && (m == 16384 || m == 13312) && k == 2560)
-    return DenseF16Tile::kSsmQkvTile;
-  if (batch >= 1024 && m == 2560 && RowTilesDivide(m, 2))
-    return DenseF16Tile::kSharedDownGrouped2;
+  if (batch < 1024)
+    return DenseF16Tile::kGeneric;
+  for (const DenseF16TileChoice& t : kDenseF16Tiles)
+    if (m == t.rows && (t.cols == 0 || k == t.cols) &&
+        RowTilesDivide(m, t.row_group))
+      return t.tile;
   return DenseF16Tile::kGeneric;
 }
+
+/// Native wave64 W8A8 output projection (w8a8_wave64.hip.cpp; any m and
+/// k % 32 == 0). Measured faster at Flash-Next's 2560 x 6144 at >= 1024
+/// tokens; upstream measured Qwen4's 2048 x 4096 and rejected it. Fallback:
+/// the generic blocked WMMA tiles of W8A8Gemm.
+inline constexpr std::array<MatrixShape, 1> kWave64OutProjections = {
+    {{2560, 6144}}};
+
+[[nodiscard]] constexpr bool W8A8Wave64OutProjection(std::uint64_t batch,
+                                                     std::uint64_t m,
+                                                     std::uint64_t k) noexcept {
+  if (batch < 1024)
+    return false;
+  for (const MatrixShape& s : kWave64OutProjections)
+    if (m == s.rows && k == s.cols)
+      return true;
+  return false;
+}
+
+/// SmallGemm's F16 stable route with vector loads of a partial four-step
+/// pass (kTailVector; legal for k % 4 == 0, the same products in the same
+/// order as the element route). Taken at the K it was measured for: the
+/// Flash-Next HC up (K 320).
+inline constexpr std::array<std::uint32_t, 1> kSmallGemmTailVectorK = {320};
+
+[[nodiscard]] constexpr bool SmallGemmTailVector(std::uint32_t k) noexcept {
+  for (const std::uint32_t t : kSmallGemmTailVectorK)
+    if (k == t)
+      return true;
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// The HC mixer.
+
+/// Hidden size and HC rank of a mixer.
+struct HcGeometry {
+  std::uint32_t hidden;
+  std::uint32_t rank;
+};
 
 /// The one-launch decode HC mixer, one kernel per geometry (each hard-codes
 /// its hidden size, rank and lane mapping).
@@ -133,105 +183,118 @@ enum class FusedHcMixerKernel : std::uint8_t {
   kHidden2048Rank256,
 };
 
+struct FusedHcMixerInstance {
+  HcGeometry dims;
+  FusedHcMixerKernel kernel;
+};
+
+/// The compiled fused decode mixers (four HC streams each).
+inline constexpr std::array<FusedHcMixerInstance, 2> kFusedHcMixers = {{
+    {{2560, 320}, FusedHcMixerKernel::kHidden2560Rank320},
+    {{2048, 256}, FusedHcMixerKernel::kHidden2048Rank256},
+}};
+
 [[nodiscard]] constexpr FusedHcMixerKernel FusedHcMixer(
     std::uint32_t hc_count, std::uint32_t hidden, std::uint32_t rank) noexcept {
   if (hc_count != 4)
     return FusedHcMixerKernel::kNone;
-  if (hidden == kHiddenFlash && rank == kRankFlash)
-    return FusedHcMixerKernel::kHidden2560Rank320;
-  if (hidden == kHiddenQwen4 && rank == kRankQwen4)
-    return FusedHcMixerKernel::kHidden2048Rank256;
+  for (const FusedHcMixerInstance& i : kFusedHcMixers)
+    if (hidden == i.dims.hidden && rank == i.dims.rank)
+      return i.kernel;
   return FusedHcMixerKernel::kNone;
 }
 
-/// Wide prefill HC projection pair HcDownF16Gemm + HcMixF16Gemm (fixed
-/// 320 x 10240 down tiles and 2560/320 mixer epilogue). Fallback: W8A8Gemm
-/// down, Dense up, HcMixEpilogueVec4F16.
-[[nodiscard]] constexpr bool HcFusedProjection(std::uint32_t hc_count,
-                                               std::uint32_t hidden,
-                                               std::uint32_t rank) noexcept {
-  return hc_count == 4 && hidden == kHiddenFlash && rank == kRankFlash;
+/// HcDownF16Gemm (w8a8.hip.cpp): W8A8BlockedWmmaGEMMKernel's F16 SiLU
+/// epilogue over 32-row (narrow) or 64-row tiles of the actual rows and K.
+/// The grid takes rows / 32 and rows / 64 without a remainder; stores are
+/// bounds-checked per row and K blocks past the end contribute zero.
+[[nodiscard]] constexpr bool HcDownF16Tiles(std::uint32_t rows,
+                                            std::uint32_t cols) noexcept {
+  return rows != 0 && rows % 64 == 0 && cols != 0 && cols % 32 == 0;
 }
 
-/// The wide prefill HC projection pair by geometry. Both take HcDownF16Gemm
-/// (w8a8.hip.cpp, HcDownF16Tiles) for the down projection; the up projection
-/// and mixer are HcMixF16Gemm (dense_gemm.hip.cpp, eight-row-tile groups) for
-/// kRowGroup8 and qwen4/dense_gemm.hip.cpp HcMixF16Gemm32 (all 32 row tiles
-/// of a token tile in launch order) for kRowGroup32. Fallback for kNone:
-/// W8A8Gemm down, Dense up, HcMixEpilogueVec4F16.
+/// The wide prefill HC projection pair by its up projection's row group.
+/// Both take HcDownF16Gemm for the down projection; the up projection and
+/// mixer are DenseF16GEMMKernel's kHcMix epilogue (hidden = m / 4, each
+/// 256-row tile mixes 64 hidden values of four streams; K = rank in 32
+/// blocks) launched in row groups: kRowGroup8 dense_gemm.hip.cpp
+/// HcMixF16Gemm, kRowGroup32 qwen4/dense_gemm.hip.cpp HcMixF16Gemm32 (the
+/// same epilogue). Fallback for kNone: W8A8Gemm down, Dense up,
+/// HcMixEpilogueVec4F16.
 enum class HcProjection : std::uint8_t { kNone, kRowGroup8, kRowGroup32 };
 
-/// HcMixF16Gemm32's geometry: Qwen4's 2048 x rank 256 (32 row tiles of the
-/// 8192-row up projection).
-[[nodiscard]] constexpr bool HcMixRowGroup32(std::uint32_t hidden,
-                                             std::uint32_t rank) noexcept {
-  return hidden == kHiddenQwen4 && rank == kRankQwen4 &&
-         RowTilesDivide(4 * hidden, 32);
-}
-
+/// Legal for four streams, hidden % 64 == 0 (whole 256-row up tiles) and a
+/// down projection HcDownF16Tiles takes (rank % 64 == 0, K = 4 * hidden).
+/// Row group: all 32 row tiles of a token tile in launch order when 32
+/// divides the tile count (upstream's Qwen4 order), else groups of eight
+/// (Flash-Next's 40 tiles), else no fused pair.
 [[nodiscard]] constexpr HcProjection HcFusedProjectionKernel(
     std::uint32_t hc_count, std::uint32_t hidden, std::uint32_t rank) noexcept {
-  if (HcFusedProjection(hc_count, hidden, rank))
-    return HcProjection::kRowGroup8;
-  if (hc_count == 4 && HcMixRowGroup32(hidden, rank))
+  if (hc_count != 4 || hidden == 0 || hidden % 64 != 0 ||
+      !HcDownF16Tiles(rank, hc_count * hidden))
+    return HcProjection::kNone;
+  const std::uint64_t up_rows = std::uint64_t{hc_count} * hidden;
+  if (RowTilesDivide(up_rows, 32))
     return HcProjection::kRowGroup32;
+  if (RowTilesDivide(up_rows, 8))
+    return HcProjection::kRowGroup8;
   return HcProjection::kNone;
 }
 
-/// HcDownF16Tiles: the shapes HcDownF16Gemm (w8a8.hip.cpp) launches, whole
-/// 64-row tiles of a W8A8 tile shape written for any rank: Flash-Next
-/// 320 x 10240 and Qwen4 256 x 8192 (upstream
-/// src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp@816c2f8a).
-[[nodiscard]] constexpr bool HcDownF16Tiles(std::uint32_t rows,
-                                            std::uint32_t cols) noexcept {
-  return (rows == kRankFlash && cols == kHcDimFlash) ||
-         (rows == kRankQwen4 && cols == kHcDimQwen4);
-}
+/// Decode kernels whose body fixes the HC down shape (rows x K):
+/// w8a8.hip.cpp HcDownSiluQ8Kernel (kRows 320, kBlocks 10240 / 32),
+/// small_gemm.hip.cpp HcDownSiluF16 (m 320, step counts for K 10240) and
+/// the vendored mmq qfn_q8_hc_down_kernel (tests M == 320 && K == 10240).
+inline constexpr std::array<MatrixShape, 1> kHcDownDecodeShapes = {
+    {{320, 10240}}};
 
-/// HcDownTiles: the decode kernels written for exactly 320 rows over K 10240
-/// (HcDownSiluF16, HcDownSiluQ8, the mmq HC down).
 [[nodiscard]] constexpr bool HcDownTiles(std::uint32_t rows,
                                          std::uint32_t cols) noexcept {
-  return rows == kRankFlash && cols == kHcDimFlash;
+  for (const MatrixShape& s : kHcDownDecodeShapes)
+    if (rows == s.rows && cols == s.cols)
+      return true;
+  return false;
 }
 
-/// F16 down + SiLU deep-step GEMV (small_gemm.hip.cpp HcDownSiluF16, steps
-/// sized for K 10240) and the EXL3 batch variant. Fallback: SmallGemmStable
-/// at the actual shape, then SiluScale (HcDownSiluF16 does it itself),
-/// or DenseBatch.
+/// F16 down + SiLU deep-step GEMV (small_gemm.hip.cpp HcDownSiluF16) and the
+/// EXL3 batch variant: the down projection of four streams onto the rank.
+/// Fallback: SmallGemmStable at the actual shape, then SiluScale (or
+/// DenseBatch).
 [[nodiscard]] constexpr bool HcDownDeepF16(std::uint32_t hc_count,
                                            std::uint32_t rank,
                                            std::uint32_t down_rows,
                                            std::uint32_t down_cols) noexcept {
-  return hc_count == 4 && rank == kRankFlash &&
+  return hc_count == 4 && down_rows == rank &&
          HcDownTiles(down_rows, down_cols);
 }
 
 /// Decode HC down + SiLU + Q8_1 in one launch (w8a8.hip.cpp
-/// HcDownSiluQ8Kernel: 320 rows, K 10240). Fallback: Dense down, then
-/// SiluScaleQ8_1.
+/// HcDownSiluQ8Kernel). Fallback: Dense down, then SiluScaleQ8_1.
 [[nodiscard]] constexpr bool HcDownSiluQ8(std::uint32_t hc_count,
                                           std::uint32_t rank,
                                           std::uint32_t down_rows,
                                           std::uint32_t down_cols) noexcept {
-  return hc_count == 4 && rank == kRankFlash &&
+  return hc_count == 4 && down_rows == rank &&
          HcDownTiles(down_rows, down_cols);
 }
 
-/// mmq 320 x 10240 HC down kernels and their wide-N argument exception
-/// (qfn_mmq.hip.cpp qfn_q8_hc_down_kernel). Fallback: eight-row chunks of
-/// the generic Q8_0 vector/matrix route, valid for every M >= 1, K % 32 == 0.
+/// mmq HC down kernels and their wide-N argument exception (qfn_mmq.hip.cpp
+/// qfn_q8_hc_down_kernel). Fallback: eight-row chunks of the generic Q8_0
+/// vector/matrix route, valid for every M >= 1, K % 32 == 0.
 [[nodiscard]] constexpr bool HcDownMmqSpecial(std::uint32_t rows,
                                               std::uint32_t cols) noexcept {
   return HcDownTiles(rows, cols);
 }
 
-/// Which Q8_0 batch projections (executor_batch.cpp DenseBatch) take the
-/// 32-row integer matrix tiles instead of eight-row vector chunks.
+// ---------------------------------------------------------------------------
+// Q8_0 batch projections (executor_batch.cpp DenseBatch).
+
+/// Which Q8_0 batch projections take the 32-row integer matrix tiles (mmq's
+/// matrix route: M >= 256, K % 32 == 0) instead of eight-row vector chunks.
 enum class WideBatch : std::uint8_t {
-  /// Only the shapes tuned for Flash-Next: K 2560 with at least 1024 rows,
-  /// and the 320 x 10240 HC down projection.
-  kFlashNextShapes,
+  /// The shapes measured on Flash-Next: K = hidden with at least 1024 rows,
+  /// and the HC down projection (rank x hc_dim).
+  kHiddenRowsAndHcDown,
   /// Every matrix of at least 256 rows (upstream gufo
   /// qwen4_35b_a3b/kernels/rocm/batch.cpp@816c2f8a DenseBatch): the eight-row
   /// launches re-read the weights once per eight rows, which made the MTP
@@ -239,27 +302,38 @@ enum class WideBatch : std::uint8_t {
   kTallMatrices,
 };
 
-/// Hidden 2048 (Qwen4) takes upstream's rule; anything else keeps the
-/// Flash-Next shape list.
-[[nodiscard]] constexpr WideBatch WideBatchRule(std::uint32_t hidden) noexcept {
-  return hidden == kHiddenQwen4 ? WideBatch::kTallMatrices
-                                : WideBatch::kFlashNextShapes;
+struct WideBatchTuning {
+  HcGeometry dims;
+  WideBatch rule;
+};
+
+/// Geometries whose batch chunks were measured with the narrower shape list;
+/// every other geometry takes kTallMatrices, legal for every matrix the mmq
+/// tiles accept.
+inline constexpr std::array<WideBatchTuning, 1> kWideBatchTuned = {
+    {{{2560, 320}, WideBatch::kHiddenRowsAndHcDown}}};
+
+[[nodiscard]] constexpr WideBatch WideBatchRule(std::uint32_t hidden,
+                                                std::uint32_t rank) noexcept {
+  for (const WideBatchTuning& t : kWideBatchTuned)
+    if (hidden == t.dims.hidden && rank == t.dims.rank)
+      return t.rule;
+  return WideBatch::kTallMatrices;
 }
 
-/// Rows of a Q8_0 batch projection chunk (executor_batch.cpp DenseBatch):
-/// 32 (48 for a 33..48 row batch of a matrix with K = hidden and at least
-/// 8192 rows) where `rule` takes the matrix tiles, else `decode_rows`. Every
-/// value is a legal chunk for M >= 256, so the generic value is correct
-/// everywhere.
+/// Rows of a Q8_0 batch projection chunk: 32 (48 for a 33..48 row batch of
+/// a matrix with K = hidden and at least 8192 rows) where `rule` takes the
+/// matrix tiles, else `decode_rows`. Every value is a legal chunk for
+/// M >= 256, so the generic value is correct everywhere.
 [[nodiscard]] constexpr std::uint32_t WideBatchChunk(
-    WideBatch rule, std::uint32_t hidden, std::uint32_t w_rows,
-    std::uint32_t w_cols, std::uint32_t batch_rows,
-    std::uint32_t decode_rows) noexcept {
+    WideBatch rule, std::uint32_t hidden, std::uint32_t rank,
+    std::uint32_t hc_dim, std::uint32_t w_rows, std::uint32_t w_cols,
+    std::uint32_t batch_rows, std::uint32_t decode_rows) noexcept {
   bool tiles = false;
   switch (rule) {
-    case WideBatch::kFlashNextShapes:
-      tiles = (w_cols == kHiddenFlash && w_rows >= 1024) ||
-              (w_cols == kRankFlash && w_rows == kHcDimFlash);
+    case WideBatch::kHiddenRowsAndHcDown:
+      tiles = (w_cols == hidden && w_rows >= 1024) ||
+              (w_cols == rank && w_rows == hc_dim);
       break;
     case WideBatch::kTallMatrices:
       tiles = w_rows >= 256;
@@ -273,113 +347,88 @@ enum class WideBatch : std::uint8_t {
              : 32U;
 }
 
-/// AttentionF16Gemm: stacked Q8_0 [q|gate|k|v] projection with the head norm
-/// and RoPE epilogue; the kernel hard-codes 24 query heads (52 tiles of 256
-/// rows: 48 q/gate, 2 key, 2 value), two KV heads, 256 dims, K 2560.
-/// Fallback: Dense + PrepareAttention (or UnpackQGate).
-[[nodiscard]] constexpr bool AttentionQkvEpilogue(
-    std::uint32_t rows, std::uint32_t cols, std::uint32_t heads,
-    std::uint32_t kv_heads, std::uint32_t head_dim,
-    std::uint32_t rotary) noexcept {
-  return rows == kQkvRowsFlash && cols == kHiddenFlash &&
-         heads == kQueryHeadsFlash && kv_heads == kKvHeadsFlash &&
-         head_dim == kHeadDimFlash && rotary == kRotaryFlash;
-}
+// ---------------------------------------------------------------------------
+// Attention.
 
-/// The fused QKV projection kernel by geometry: kHeads24 AttentionF16Gemm
-/// (dense_gemm.hip.cpp, AttentionQkvEpilogue), kHeads16
-/// qwen4/dense_gemm.hip.cpp AttentionF16Gemm16 (36 tiles: 32 q/gate, 2 key,
-/// 2 value; K 2048). Fallback for kNone: Dense + PrepareAttention.
+/// The fused QKV projection kernel: stacked Q8_0 [q|gate|k|v] projection with
+/// the head norm and RoPE epilogue, whose tile roles fix the head counts,
+/// head dim and rotary dim; K (the hidden size) is any multiple of 32.
+/// kHeads24 dense_gemm.hip.cpp AttentionF16Gemm (52 tiles of 256 rows: 48
+/// q/gate, 2 key, 2 value), kHeads16 qwen4/dense_gemm.hip.cpp
+/// AttentionF16Gemm16 (36 tiles). Fallback for kNone: Dense +
+/// PrepareAttention.
 enum class QkvEpilogue : std::uint8_t { kNone, kHeads24, kHeads16 };
+
+struct AttentionHeads {
+  std::uint32_t heads;
+  std::uint32_t kv_heads;
+  std::uint32_t head_dim;
+  std::uint32_t rotary;
+};
+
+struct QkvEpilogueInstance {
+  AttentionHeads dims;
+  QkvEpilogue kernel;
+};
+
+inline constexpr std::array<QkvEpilogueInstance, 2> kQkvEpilogues = {{
+    {{24, 2, 256, 64}, QkvEpilogue::kHeads24},
+    {{16, 2, 256, 64}, QkvEpilogue::kHeads16},
+}};
 
 [[nodiscard]] constexpr QkvEpilogue AttentionQkvEpilogueKernel(
     std::uint32_t rows, std::uint32_t cols, std::uint32_t heads,
     std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary) noexcept {
-  if (AttentionQkvEpilogue(rows, cols, heads, kv_heads, head_dim, rotary))
-    return QkvEpilogue::kHeads24;
-  if (rows == kQkvRowsQwen4 && cols == kHiddenQwen4 &&
-      heads == kQueryHeadsQwen4 && kv_heads == kKvHeadsFlash &&
-      head_dim == kHeadDimFlash && rotary == kRotaryFlash)
-    return QkvEpilogue::kHeads16;
+  if (cols == 0 || cols % 32 != 0 ||
+      std::uint64_t{rows} !=
+          2ULL * (std::uint64_t{heads} + kv_heads) * head_dim)
+    return QkvEpilogue::kNone;
+  for (const QkvEpilogueInstance& i : kQkvEpilogues)
+    if (heads == i.dims.heads && kv_heads == i.dims.kv_heads &&
+        head_dim == i.dims.head_dim && rotary == i.dims.rotary)
+      return i.kernel;
   return QkvEpilogue::kNone;
 }
 
-/// DenseF16SsmGemm: stacked qkv|z projection with the fused causal
-/// convolution; the epilogue hard-codes 10240 conv channels (kSsmConv).
-/// Fallback: Dense + the separate SsmConv kernels.
-[[nodiscard]] constexpr bool SsmFusedConv(std::uint64_t m, std::uint64_t k,
-                                          std::uint64_t channels) noexcept {
-  return m == kSsmInRowsFlash && k == kHiddenFlash &&
-         channels == kSsmChannelsFlash;
-}
-
-/// The fused SSM projection kernel by geometry: kFlash DenseF16SsmGemm
-/// (dense_gemm.hip.cpp, SsmFusedConv), kQwen4 qwen4/dense_gemm.hip.cpp
-/// DenseF16SsmGemm8192 (12288 = 8192 conv + 4096 z rows, K 2048). Fallback
-/// for kNone: Dense + the separate SsmConv kernels.
-enum class SsmConv : std::uint8_t { kNone, kFlash, kQwen4 };
-
-[[nodiscard]] constexpr SsmConv SsmFusedConvKernel(
-    std::uint64_t m, std::uint64_t k, std::uint64_t channels) noexcept {
-  if (SsmFusedConv(m, k, channels))
-    return SsmConv::kFlash;
-  if (m == kSsmInRowsQwen4 && k == kHiddenQwen4 &&
-      channels == kSsmChannelsQwen4)
-    return SsmConv::kQwen4;
-  return SsmConv::kNone;
-}
-
-/// SSM output projection through the padded-row F16 GEMM (kRowGroup 5).
-/// Fallback: W8A8Gemm over the tiled Q8 activations.
-[[nodiscard]] constexpr bool SsmOutHalf(std::uint32_t rows,
-                                        std::uint32_t cols) noexcept {
-  return rows == kHiddenFlash && cols == kSsmValueDimFlash;
-}
-
-/// The SSM output projection over F16 rows by geometry (executor_gdn.cpp:
-/// GatedDeltaNet writes F16 rows, padded for 1024 tokens or more).
-/// kRowGroup5: DenseF16Gemm (Flash-Next 2560 x 6144, SsmOutHalf; five row
-/// tiles per token tile on padded rows). kRowGroup4: Qwen4 2048 x 4096,
-/// qwen4/dense_gemm.hip.cpp SsmOutF16Gemm on padded rows (four row tiles),
-/// DenseF16Gemm's plain tile below 1024 tokens. Fallback for kNone:
-/// W8A8Gemm over the tiled Q8 activations.
-enum class SsmOutF16 : std::uint8_t { kNone, kRowGroup5, kRowGroup4 };
-
-[[nodiscard]] constexpr SsmOutF16 SsmOutF16Kernel(std::uint32_t rows,
-                                                  std::uint32_t cols) noexcept {
-  if (SsmOutHalf(rows, cols))
-    return SsmOutF16::kRowGroup5;
-  if (rows == kHiddenQwen4 && cols == kSsmValueDimQwen4 &&
-      RowTilesDivide(rows, 4))
-    return SsmOutF16::kRowGroup4;
-  return SsmOutF16::kNone;
-}
-
-/// Native wave64 W8A8 output projection (w8a8.hip.cpp W8A8Gemm). Fallback:
-/// the generic blocked WMMA tiles of the same function.
-[[nodiscard]] constexpr bool W8A8Wave64OutProjection(std::uint64_t batch,
-                                                     std::uint64_t m,
-                                                     std::uint64_t k) noexcept {
-  return batch >= 1024 && m == kHiddenFlash && k == kSsmValueDimFlash;
+/// The dimensions compiled as `kernel` (static_asserts in the kernel files).
+[[nodiscard]] constexpr AttentionHeads QkvEpilogueDims(
+    QkvEpilogue kernel) noexcept {
+  for (const QkvEpilogueInstance& i : kQkvEpilogues)
+    if (i.kernel == kernel)
+      return i.dims;
+  return {};
 }
 
 /// The WMMA prefill attention kernel for a head geometry. Both kernels pack
-/// the query heads of one KV head over two KV heads of 256 dims at ratio 4:
-/// kHeads24 attention.hip.cpp WmmaCausalAttention (GQA 12, Flash-Next),
-/// kHeads16 qwen4/wmma_attention.hip.cpp WmmaCausalAttention16 (GQA 8,
-/// Qwen4-35B-A3B). Fallback for kNone: Attention (the per-query kernel).
+/// the query heads of one KV head over two KV heads of 256 dims at
+/// compression ratio 4 (the packed sparse window and the register-held mask
+/// words are compiled for these constants): kHeads24 attention.hip.cpp
+/// WmmaCausalAttention (GQA 12), kHeads16 qwen4/wmma_attention.hip.cpp
+/// WmmaCausalAttention16 (GQA 8). Fallback for kNone: Attention (the
+/// per-query kernel).
 enum class WmmaPrefill : std::uint8_t { kNone, kHeads24, kHeads16 };
+
+struct WmmaPrefillInstance {
+  std::uint32_t heads;
+  std::uint32_t kv_heads;
+  std::uint32_t head_dim;
+  std::uint32_t ratio;
+  WmmaPrefill kernel;
+};
+
+inline constexpr std::array<WmmaPrefillInstance, 2> kWmmaPrefills = {{
+    {24, 2, 256, 4, WmmaPrefill::kHeads24},
+    {16, 2, 256, 4, WmmaPrefill::kHeads16},
+}};
 
 [[nodiscard]] constexpr WmmaPrefill WmmaPrefillKernel(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t ratio) noexcept {
-  if (kv_heads != kKvHeadsFlash || head_dim != kHeadDimFlash || ratio != 4)
-    return WmmaPrefill::kNone;
-  if (heads == kQueryHeadsFlash)
-    return WmmaPrefill::kHeads24;
-  if (heads == kQueryHeadsQwen4)
-    return WmmaPrefill::kHeads16;
+  for (const WmmaPrefillInstance& i : kWmmaPrefills)
+    if (heads == i.heads && kv_heads == i.kv_heads && head_dim == i.head_dim &&
+        ratio == i.ratio)
+      return i.kernel;
   return WmmaPrefill::kNone;
 }
 
@@ -396,6 +445,75 @@ enum class WmmaPrefill : std::uint8_t { kNone, kHeads24, kHeads16 };
              : 0U;
 }
 
+// ---------------------------------------------------------------------------
+// DeltaNet.
+
+/// The fused SSM projection: stacked qkv|z projection with the causal
+/// convolution in its epilogue, whose body fixes the conv channel count
+/// (rows below it are convolved, rows from it on are z). Legal for channels
+/// and rows in whole 256-row tiles with z rows after the channels
+/// (rows > channels), an even tile count in each part (the launches take
+/// pairs of row tiles) and K % 32 == 0. kFlash dense_gemm.hip.cpp
+/// DenseF16SsmGemm (10240 channels), kQwen4 qwen4/dense_gemm.hip.cpp
+/// DenseF16SsmGemm8192 (8192). Fallback for kNone: Dense + the separate
+/// SsmConv kernels.
+enum class SsmConv : std::uint8_t { kNone, kFlash, kQwen4 };
+
+struct SsmConvInstance {
+  std::uint32_t channels;
+  SsmConv kernel;
+};
+
+inline constexpr std::array<SsmConvInstance, 2> kSsmConvs = {{
+    {10240, SsmConv::kFlash},
+    {8192, SsmConv::kQwen4},
+}};
+
+[[nodiscard]] constexpr SsmConv SsmFusedConvKernel(
+    std::uint64_t m, std::uint64_t k, std::uint64_t channels) noexcept {
+  // Both launches (the convolved channels, then the z rows) take pairs of
+  // row tiles (kRowGroup 2), so each part's tile count must be even.
+  if (k == 0 || k % 32 != 0 || m <= channels || !RowTilesDivide(channels, 2) ||
+      !RowTilesDivide(m - channels, 2))
+    return SsmConv::kNone;
+  for (const SsmConvInstance& i : kSsmConvs)
+    if (channels == i.channels)
+      return i.kernel;
+  return SsmConv::kNone;
+}
+
+/// The channels compiled as `kernel` (static_asserts in the kernel files).
+[[nodiscard]] constexpr std::uint32_t SsmConvChannels(SsmConv kernel) noexcept {
+  for (const SsmConvInstance& i : kSsmConvs)
+    if (i.kernel == kernel)
+      return i.channels;
+  return 0;
+}
+
+/// The SSM output projection over the F16 rows GatedDeltaNet writes (padded
+/// for 1024 tokens or more; executor_gdn.cpp), by the row group of its
+/// strided route; below 1024 tokens both take DenseF16Gemm's plain tile.
+/// kRowGroup5: DenseF16Gemm's strided tile, five row tiles per token tile;
+/// kRowGroup4: qwen4/dense_gemm.hip.cpp SsmOutF16Gemm, four (the same kernel
+/// body, another launch order). Legal for whole 256-row tiles the group
+/// divides and K % 32 == 0; five (measured on Flash-Next) where it divides,
+/// else four. Fallback for kNone: W8A8Gemm over the tiled Q8 activations.
+enum class SsmOutF16 : std::uint8_t { kNone, kRowGroup5, kRowGroup4 };
+
+[[nodiscard]] constexpr SsmOutF16 SsmOutF16Kernel(std::uint32_t rows,
+                                                  std::uint32_t cols) noexcept {
+  if (cols == 0 || cols % 32 != 0)
+    return SsmOutF16::kNone;
+  if (RowTilesDivide(rows, 5))
+    return SsmOutF16::kRowGroup5;
+  if (RowTilesDivide(rows, 4))
+    return SsmOutF16::kRowGroup4;
+  return SsmOutF16::kNone;
+}
+
+// ---------------------------------------------------------------------------
+// Projections of the hidden row and the routed experts.
+
 /// hipBLASLt-bypassing own kernels (blaslt.cpp OwnF16/OwnBf16): the
 /// projections whose K is the hidden size (router, GDN alpha/beta, indexer)
 /// must not depend on the pass width. K is the model's own hidden size.
@@ -404,12 +522,20 @@ enum class WmmaPrefill : std::uint8_t { kNone, kHeads24, kHeads16 };
   return hidden != 0 && k == hidden;
 }
 
-/// Down projection of the routed experts takes the by-expert slot route
-/// (mmq K == 640 specializations, and K == 512 from upstream gufo
-/// qwen4_35b_a3b mmq@816c2f8a with its Q5_K banks). Fallback: the default
+/// Expert FF widths (the routed down projection's K) where that projection
+/// takes the by-expert slot route (expert-ordered Q8_1 rows, four or eight
+/// rows per wave; any K in whole blocks). Measured: K 640 (Flash-Next) and
+/// K 512 (Qwen4-35B-A3B, from upstream gufo qwen4_35b_a3b mmq@816c2f8a with
+/// its Q5_K banks; MTP tg128 +0.5-1 %). The vendored mmq (qfn_mmq.hip.cpp,
+/// mmvq.hip.cpp) tests these values itself. Fallback: the default
 /// launch_moe.
+inline constexpr std::array<std::uint32_t, 2> kRoutedDownByExpertK = {640, 512};
+
 [[nodiscard]] constexpr bool RoutedDownByExpert(std::uint32_t k) noexcept {
-  return k == kExpertFfFlash || k == kExpertFfQwen4;
+  for (const std::uint32_t t : kRoutedDownByExpertK)
+    if (k == t)
+      return true;
+  return false;
 }
 
 /// Down projection of the routed experts on the F16 WMMA route
@@ -572,7 +698,7 @@ struct RoutePolicy {
   bool hc_down_deep_f16{false};
   bool hc_down_silu_q8{false};
   bool hc_down_mmq_special{false};
-  WideBatch wide_batch{WideBatch::kFlashNextShapes};
+  WideBatch wide_batch{WideBatch::kTallMatrices};
   DenseF16Tile hc_up_tile{DenseF16Tile::kGeneric};
   QkvEpilogue attention_qkv_epilogue{QkvEpilogue::kNone};
   SsmConv ssm_fused_conv{SsmConv::kNone};
@@ -598,7 +724,7 @@ struct RoutePolicy {
   p.hc_down_silu_q8 =
       HcDownSiluQ8(c.hc_count, c.hc_low_rank, c.hc_low_rank, hc_dim);
   p.hc_down_mmq_special = HcDownMmqSpecial(c.hc_low_rank, hc_dim);
-  p.wide_batch = WideBatchRule(c.hidden_size);
+  p.wide_batch = WideBatchRule(c.hidden_size, c.hc_low_rank);
   p.hc_up_tile = DenseF16WideTile(hc_dim, c.hc_low_rank, 1024);
   p.attention_qkv_epilogue =
       AttentionQkvEpilogueKernel(qkv_rows, c.hidden_size, c.num_heads,

@@ -47,7 +47,7 @@ void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                              16 ==
                          0;
     if constexpr (stable && type == WeightType::kF16 && !kHcDown) {
-      if (aligned && k == 320) {
+      if (aligned && route::SmallGemmTailVector(k)) {
         hipLaunchKernelGGL((SmallGemmKernel<type, tokens, grouped, false,
                                             stable, false, true>),
                            grid, dim3(kSmallGemmRows * 32), 0, stream, w, x,
@@ -123,6 +123,7 @@ void LaunchHcDownDeep(const void* w, const float* x, float* out,
   constexpr std::uint32_t m = 320;
   constexpr std::uint32_t k = 10240;
   static_assert(k % (32 * 4 * steps) == 0);
+  static_assert(route::HcDownTiles(m, k), "route::kHcDownDecodeShapes");
   hipLaunchKernelGGL((SmallGemmKernel<WeightType::kF16, tokens, false, true,
                                       true, false, false, steps>),
                      dim3((m + kSmallGemmRows - 1) / kSmallGemmRows),

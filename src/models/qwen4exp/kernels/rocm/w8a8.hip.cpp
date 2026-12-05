@@ -44,6 +44,8 @@ __global__ __launch_bounds__(32 * kHcDownGroupRows) void HcDownSiluQ8Kernel(
     float* lo, float scale, std::uint32_t k_padded, void* lo_q8) {
   constexpr int kRows = 320;
   constexpr int kBlocks = 10240 / 32;
+  // An instance of route::kHcDownDecodeShapes.
+  static_assert(route::HcDownTiles(kRows, kBlocks * 32));
   constexpr int kPrefetch = 2;
   const int lane = static_cast<int>(threadIdx.x % 32);
   const unsigned wave = threadIdx.x / 32;
@@ -657,12 +659,10 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
   if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
       !route::HcDownF16Tiles(rows, cols))
     return false;
-  // Flash-Next [320, 10240], Qwen4-35B-A3B [256, 8192]: whole 64-row tiles
-  // (upstream src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp@816c2f8a;
-  // the same kernels, launched over the actual rank and K).
-  static_assert(route::kRankFlash % 64 == 0 && route::kRankQwen4 % 64 == 0 &&
-                route::kHcDimFlash <= kW8A8TailMaxK &&
-                route::kHcDimQwen4 <= kW8A8TailMaxK);
+  // Whole 32- and 64-row tiles of any K in 32 blocks (route::HcDownF16Tiles;
+  // upstream src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp@816c2f8a
+  // launches the same kernels over the actual rank and K). W8A8TailSplit
+  // keeps the tiled launch alone for K past kW8A8TailMaxK.
   const std::size_t tiled = W8A8TailSplit(n_tokens, cols);
   if (tiled <= kW8A8NarrowMaxTokens) {
     hipLaunchKernelGGL(

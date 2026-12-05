@@ -306,7 +306,7 @@ void CheckSizeProfiles() {
           "Qwen4-35B-A3B dimensions misread");
   Require(qfn::Traits(qfn::Profile::kFlashNext).kernels_qualified,
           "Flash-Next must have kernels");
-  // Qwen4 runs the generic routes (route_policy.hpp); keep this expectation
+  // Qwen4's routes follow route_policy.hpp's shape rules; keep this expectation
   // in step with ProfileTraits::kernels_qualified.
   Require(qfn::Traits(qfn::Profile::kQwen4_35bA3b).kernels_qualified,
           "Qwen4 kernels not enabled");
