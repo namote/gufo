@@ -9,6 +9,44 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Combined pass 2: DeepSeek removal, G2 moves, Qwen4 DFlash-2, multi-LoRA (head), December 5-6, 2026 (no deployment change)
+
+Brief `plan/shared/COMBINED-PASS2-BRIEF.md`. Candidate `ai-tools/port-u4f` (`24d9efb93` .. `7c89790ce`, built in the pinned ROCm 10.1 container, `build/merge`); base `76b660713` (pass 1 code + DeepSeek removal + G2 pure moves). Raw evidence and scripts: `build/combined2-20261205/` (`s1` correctness, `s2` GPU tests, `s3` serving, `s4` DFlash, `s5` LoRA, `s6` timing). Production stopped throughout.
+
+**Unchanged paths.** c03 production flags and Flash-Next GGUF + shared Q8_0 MTP: 10/10 greedy prompts byte-identical to pass 1 at 300 tokens (a first run at 200 tokens compared different lengths and was discarded). 27B + DFlash2 greedy, abliteration off / on at strength 0 / on: identical to pass 1; 27B logprobs on the pinned pass-1 texts: 8/8 tokens, max KL 0.0000 on all 5 prompts. Qwen4 5/10-token logits at batch 1/5/16 byte-identical to pass 1 (KL vs F32 max 0.0061 / 0.0117 / 0.0124), NLL 1.922429 / 1.921750, MTP (own block and sidecar) == AR.
+
+**Bugs found and fixed in this pass.**
+- Flash-Next serve with a disk cache refused to load c03 ("Failed to fingerprint ... MTP checkpoint: cannot open file for SHA-256"): the DFlash-2 drafter fingerprint helper was used for MTP drafters too, and it treats any directory with safetensors as a DFlash-2 checkpoint. MTP drafters are fingerprinted as model artifacts again (`7c89790ce`). Would have stopped production from starting with `--cache-disk`.
+- Qwen4 DFlash-2 requests answered HTTP 400 "invalid qwen4exp continuation frontier": in-pass prefill checkpoints set a draft frontier for every speculative slot; DFlash slots have no draft planes. Draft frontier only with MTP (`d60dc8736`).
+- The DFlash-2 drafter ignored the session's head LoRA (shares the target head): it now adds the session's head delta (`729a45634`).
+- `qwen4exp_dflash_test`: the gap case injected through the host path (refuses gaps) and the prefilled-continuation case compared a prefill pass against decode-pass AR output (different rounding); fixed to inject on device and to compare with AR from the same prefill (`96303306f`, `cddfea0b0`).
+- Stale tests, product unchanged: `publication_wait.py` assumed a held manifest makes the follow-up wait, but since `fe65d4714` a request restores from the queued write; base fails identically (`5e72e6818`). `inference_backend_gpu_test` asserted RAM-tier snapshot bytes removed in `c597eed11` and ran its DFlash/branch fixtures without a disk; never reached in pass 1 because the fork case failed first (`14011faa8`).
+
+**GPU tests.** 88 selected: 75 pass, 12 skip (ASR/TTS weights absent, 27B MTP file absent, vision), `inference_backend_gpu_test` fixed above (passes, 202 s). `qwen4exp_dflash_test` passes with the BF16 drafter + GGUF LoRA and the Q8_0 drafter + PEFT LoRA (draft forward vs CPU reference cos 0.9999 contiguous / 0.9996 after a gap; snapshot restore; mixed batch; drafter head LoRA delta rel 1.4e-7 / 3.1e-6). Disk faults, `session_test --pool-only`, `snapshot_test --kvarn-k4/k6/k8` pass. 27B first request (ttft ms, base / cand, 2 rounds): 271 / 228 then 224 / 224, the separate argmax code object costs nothing measurable.
+
+**Qwen4 DFlash-2 (RadixArk drafter, 5 causal layers, block 8).** Greedy == AR on the prompt set and all 16 chat prompts (Korean, English, code, math; thinking on and off) for both drafter files. Acceptance length (tokens per verify step), 16 chat prompts: BF16 2.222, Q8_0 2.224, MTP own block 2.236 (2.115 / 2.117 before the frontier fix, where two prompts failed). By type: Korean 1.5-1.85, English 1.7-2.2, code 2.4-2.9, math 3.4-4.5; the card's 3.0 (MT-Bench) / 5.8 (GSM8K) were measured in SGLang with an NVFP4 target. Tap = HC-stream mean of layer-id output (matches llama.cpp and vLLM `hc_mean`): +1 shift 2.141/2.257, -1 2.015, so the tap is right. Served decode was slower than MTP on every prompt and slower than AR on Korean/English. Not adopted; open: Qwen4 cost table for the block length (27B table used), drafter history lost on restore.
+
+**Multi-LoRA, real adapter** (`LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA`, lm_head r24, Qwen4 + MTP, greedy, 22 prompts per language). Runtime logits vs CPU F32 merged head: KL max 0.0062 (5-token) / 0.0116-0.0123 (10-token), same as without LoRA; top-1 5/5 and 10/10; GGUF and PEFT copies. Hanzi in answers, responses (chars), without -> with adapter: Korean no-think 20 (163) -> 3 (44), think 14 (91) -> 4 (19); Japanese non-JIS kanji no-think 10 (15) -> 1 (1), think 6 (8) -> 0; Thai no-think 15 (90) -> 0, think 12 (2223) -> 1 (2); several remaining Korean hits are legitimate Hanja glosses. Mixed sessions (with and without adapter, 2 and 6 concurrent) equal to alone; MTP+LoRA == AR+LoRA; DFlash+LoRA == AR+LoRA (AL 1.474 off / 1.478 on for ko/ja/th no-think).
+
+**Timing** (`bench -p 2048 -n 128 -d 0,8192 -r 2 --temperature 0 --seed 42`, base/cand alternated, 2 rounds, tok/s r1 / r2). Host preflight passed every check except free disk (132 G < 150 G threshold); no builds or other GPU jobs ran in the window.
+
+| config | arm | pp2048 | tg128 | pp2048 @ d8192 | tg128 @ d8192 |
+|---|---|---|---|---|---|
+| c03 MTP 7, k8v8 | base | 1451.2 / 1454.5 | 75.35 / 74.62 | 1360.0 / 1361.4 | 63.96 / 63.44 |
+| c03 MTP 7, k8v8 | cand | 1457.5 / 1455.3 | 75.10 / 75.20 | 1363.0 / 1361.9 | 63.13 / 63.90 |
+| Qwen4 AR | base | 3539.1 / 3530.5 | 56.87 / 58.38 | 3400.3 / 3388.8 | 55.47 / 56.08 |
+| Qwen4 AR | cand | 3540.1 / 3539.5 | 57.95 / 57.93 | 3402.7 / 3391.8 | 56.06 / 56.08 |
+| Qwen4 MTP own block | base | 3333.9 / 3339.6 | 80.86 / 80.90 | 3179.1 / 3182.0 | 209.98 / 207.26 |
+| Qwen4 MTP own block | cand | 3344.4 / 3346.2 | 80.86 / 80.86 | 3186.9 / 3184.1 | 206.27 / 206.98 |
+| Qwen4 DFlash-2 BF16 | cand | 3517.7 / 3524.5 | 49.38 / 49.77 | 2929.1 / 2925.5 | 53.93 / 53.84 |
+| Qwen4 DFlash-2 Q8_0 | cand | 3518.8 / 3515.6 | 57.64 / 57.72 | 2929.9 / 2929.5 | 58.76 / 61.24 |
+| Qwen4 AR + LoRA | cand | 3538.1 / 3538.4 | 57.27 / 57.24 | 3396.0 / 3394.8 | 55.45 / 54.05 |
+| Qwen4 MTP + LoRA | cand | 3336.8 / 3343.8 | 77.92 / 78.02 | 3179.0 / 3188.4 | 205.78 / 202.09 |
+
+Candidate vs base: every metric within run-to-run spread (c03 tg128 @ d8192 63.13-63.90 vs 63.44-63.96). LoRA head cost: AR tg128 -1.2 %, MTP tg128 -3.6 %, prefill unchanged. DFlash-2: tg128 below MTP (BF16 49.6, Q8_0 57.7 vs 80.9) and its depth prefill is 14 % below AR (2929 vs 3400 at d8192: tap capture turns off next-mixer fusion at 5 layers and the drafter is fed every pass). The d8192 MTP tg rows are inflated by the repetitive filler as before.
+
+**Open after this pass.** c03 functional suites on the candidate: cache-concurrency fan-out followers re-prefilled 5,434 of ~5,500 tokens (passed in pass 1; suspect `d3a47868e`), long-context failed after a correct answer, tool-streaming thinking case still reasons past the budget; under diagnosis. LoRA hooks beyond the head (attention, DeltaNet, experts, 27B, inkling2) are built on branches `lora-g2-hooks` .. `lora4-multi`, not merged or GPU-checked yet.
+
 ## Combined pass after the 2026-12-05 cleanups, December 5, 2026 (no deployment change)
 
 Brief `plan/shared/COMBINED-PASS-BRIEF.md`. Candidate: `ai-tools/port-u4f` at `9c6a3e8b9` (qwen4exp tracks P/X/K, serving SA/SB, stage G1), built in the pinned ROCm 10.1 container (`build/merge`, RelWithDebInfo with `-DNDEBUG`, as the baseline). Baseline: `gufo-base` at `8d68d88b6` (track X worktree `build/trackx/bins`). Production was stopped for the pass. Raw evidence and scripts: `build/combined-20261205/` (`s1` correctness, `s2` GPU tests, `s3` serving, `s4` timing, `scripts/`). These numbers are the "before" values for stage G4 (`plan/shared/PROGRAM.md`).
