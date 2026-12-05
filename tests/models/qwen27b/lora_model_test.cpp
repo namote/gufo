@@ -292,15 +292,41 @@ std::vector<std::vector<float>> GpuLogits(QwenGpuExecutor& e,
 }
 
 // The GPU change against the reference change, row by row.
+// KL(p || q) of two logit rows' softmaxes.
+double Kl(std::span<const float> p, std::span<const float> q) {
+  const double mp = *std::ranges::max_element(p);
+  const double mq = *std::ranges::max_element(q);
+  double zp = 0, zq = 0;
+  for (std::size_t v = 0; v < p.size(); ++v) {
+    zp += std::exp(double{p[v]} - mp);
+    zq += std::exp(double{q[v]} - mq);
+  }
+  double sum = 0;
+  for (std::size_t v = 0; v < p.size(); ++v) {
+    const double lp = double{p[v]} - mp - std::log(zp);
+    const double lq = double{q[v]} - mq - std::log(zq);
+    sum += std::exp(lp) * (lp - lq);
+  }
+  return sum;
+}
+
+// The GPU's change against the F32 reference's on every row. The GPU base
+// (quantized activations) and the reference base disagree by a KL of their
+// own; the adapted GPU must be as close to the adapted reference as the
+// bases are, within 30 % of the adapter's own effect (a wrong sign or a
+// doubled scale costs about 4x or 1x the effect), and point the same way
+// once the effect is large. Rows below the judging floor are not judged; at
+// least one row must be.
 bool CompareChange(const std::string& what,
                    const std::vector<std::vector<float>>& gpu_base,
                    const std::vector<std::vector<float>>& gpu,
                    const std::vector<std::vector<float>>& ref_base,
                    const std::vector<std::vector<float>>& ref) {
   bool ok = gpu.size() == ref.size() && gpu.size() == gpu_base.size();
+  std::size_t judged = 0;
   for (std::size_t row = 0; ok && row < gpu.size(); ++row) {
     const std::size_t n = std::min(gpu[row].size(), ref[row].size());
-    double gr = 0, gg = 0, rr = 0, err = 0, base = 0;
+    double gr = 0, gg = 0, rr = 0, err = 0;
     for (std::size_t i = 0; i < n; ++i) {
       const double g = gpu[row][i] - gpu_base[row][i];
       const double r = ref[row][i] - ref_base[row][i];
@@ -308,17 +334,35 @@ bool CompareChange(const std::string& what,
       gg += g * g;
       rr += r * r;
       err += (g - r) * (g - r);
-      base += double{ref_base[row][i]} * ref_base[row][i];
     }
     const double cosine = gr / std::sqrt(std::max(gg * rr, 1e-300));
     const double relative = std::sqrt(err / std::max(rr, 1e-300));
-    const double effect = std::sqrt(rr / std::max(base, 1e-300));
-    std::printf("     %s row %zu: effect %.4f cos %.4f rel %.4f\n",
-                what.c_str(), row, effect, cosine, relative);
-    // An adapter with no visible effect checks nothing.
-    ok = effect > 1e-3 && cosine >= 0.95 && relative <= 0.35;
+    const auto span = [n](const std::vector<float>& v) {
+      return std::span<const float>(v.data(), n);
+    };
+    const double kl_adapted = Kl(span(ref[row]), span(gpu[row]));
+    const double kl_base = Kl(span(ref_base[row]), span(gpu_base[row]));
+    const double kl_effect = Kl(span(ref[row]), span(ref_base[row]));
+    std::printf(
+        "     %s row %zu: cos %.4f rel %.4f | KL adapted %.6f base "
+        "%.6f effect %.6f gpu-effect %.6f%s\n",
+        what.c_str(), row, cosine, relative, kl_adapted, kl_base, kl_effect,
+        Kl(span(gpu[row]), span(gpu_base[row])),
+        kl_effect < 1e-5 ? " (below the floor)" : "");
+    if (kl_effect < 1e-5)
+      continue;
+    ++judged;
+    // The GPU's own change must exist and be of the reference's size (a
+    // dropped adapter gives 0, a doubled scale about 4x); a wide band while
+    // the effect is near the bases' disagreement.
+    const double kl_gpu_effect = Kl(span(gpu[row]), span(gpu_base[row]));
+    const bool strong = kl_effect >= 4 * (kl_base + 2e-5);
+    const double lo = strong ? 0.5 : 0.2, hi = strong ? 2.0 : 5.0;
+    ok = kl_adapted <= kl_base + 0.3 * kl_effect + 2e-5 &&
+         kl_gpu_effect >= lo * kl_effect && kl_gpu_effect <= hi * kl_effect &&
+         (kl_effect < 1e-3 || cosine >= 0.9);
   }
-  return ok;
+  return ok && judged != 0;
 }
 
 struct Options {
@@ -326,6 +370,10 @@ struct Options {
   std::string reference;
   std::string mtp;
   std::size_t prompt_tokens = 6;
+  /// Trunk adapters aim at gain x 10% of W x: at 1 a single matrix of the
+  /// 64 layers moves the logits less than the GPU and the F32 reference
+  /// disagree on the base.
+  double trunk_gain = 5.0;
 };
 
 Options Parse(int argc, char** argv) {
@@ -342,6 +390,8 @@ Options Parse(int argc, char** argv) {
       o.reference = value();
     else if (arg == "--mtp")
       o.mtp = value();
+    else if (arg == "--trunk-gain")
+      o.trunk_gain = std::stod(value());
     else if (arg == "--prompt-tokens")
       o.prompt_tokens = std::stoul(value());
     else
@@ -350,10 +400,11 @@ Options Parse(int argc, char** argv) {
   return o;
 }
 
-// Rank-8 random pair for `id`: B scaled so B A x is about 10% of W x.
+// Rank-8 random pair for `id`: B scaled so B A x is about `gain` x 10% of
+// W x.
 Pair MakePair(const QwenModelWeights& ref, const qwen::ModelConfig& c,
               const gufo::adapt::AdaptationSchema& schema, MatrixId id,
-              std::uint32_t seed) {
+              std::uint32_t seed, double gain = 1.0) {
   const gufo::adapt::SchemaMatrix* m = nullptr;
   for (const auto& candidate : schema.matrices())
     if (candidate.id == id)
@@ -371,8 +422,8 @@ Pair MakePair(const QwenModelWeights& ref, const qwen::ModelConfig& c,
   std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
   const float a_scale = 1.0f / std::sqrt(static_cast<float>(p.in));
   const float b_scale =
-      static_cast<float>(0.3 * std::sqrt(static_cast<double>(p.in)) * rms_w /
-                         std::sqrt(static_cast<double>(p.rank)));
+      static_cast<float>(gain * 0.3 * std::sqrt(static_cast<double>(p.in)) *
+                         rms_w / std::sqrt(static_cast<double>(p.rank)));
   p.a.resize(std::size_t{p.rank} * p.in);
   p.b.resize(std::size_t{p.out} * p.rank);
   for (auto& v : p.a)
@@ -428,11 +479,15 @@ int Run(const Options& opt) {
   std::vector<Pair> pairs;
   pairs.reserve(kinds.size() + 2);
   for (std::size_t k = 0; k < kinds.size(); ++k)
-    pairs.push_back(MakePair(*ref_weights, c, *schema, kinds[k].id,
-                             static_cast<std::uint32_t>(101 + 7 * k)));
+    pairs.push_back(MakePair(
+        *ref_weights, c, *schema, kinds[k].id,
+        static_cast<std::uint32_t>(101 + 7 * k),
+        kinds[k].id.role == MatrixRole::kOutputHead ? 1.0 : opt.trunk_gain));
   // Stacking: X adapts ffn_up and attn_q, Y the same ffn_up and the head.
-  const Pair stack_x_up = MakePair(*ref_weights, c, *schema, kinds[11].id, 901);
-  const Pair stack_y_up = MakePair(*ref_weights, c, *schema, kinds[11].id, 903);
+  const Pair stack_x_up =
+      MakePair(*ref_weights, c, *schema, kinds[11].id, 901, opt.trunk_gain);
+  const Pair stack_y_up =
+      MakePair(*ref_weights, c, *schema, kinds[11].id, 903, opt.trunk_gain);
 
   char dir_template[] = "/tmp/qwen27b_lora_XXXXXX";
   Require(mkdtemp(dir_template) != nullptr, "mkdtemp");
@@ -471,6 +526,13 @@ int Run(const Options& opt) {
 
   const auto gpu_base = GpuLogits(*session, tokens, vocab);
   const auto ref_base = ReferenceLogits(*ref_weights, {}, tokens, 3);
+  {
+    // Every merged-weight criterion is relative to this agreement.
+    const std::size_t n = std::min(gpu_base[0].size(), ref_base[0].size());
+    Expect(Kl(std::span<const float>(ref_base[0].data(), n),
+              std::span<const float>(gpu_base[0].data(), n)) < 1e-3,
+           "base prompt row: the GPU agrees with the reference (KL < 1e-3)");
+  }
 
   // No-adapter path: configured then cleared is the never-configured session.
   {

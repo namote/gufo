@@ -334,11 +334,32 @@ std::vector<std::vector<float>> Logits(Engine& e, Session& s,
   return out;
 }
 
+/// Cosine of two rows' changes against `base`.
+double ChangeCosine(const std::vector<float>& base, const std::vector<float>& x,
+                    const std::vector<float>& y) {
+  double dot = 0, xx = 0, yy = 0;
+  for (std::size_t i = 0; i < base.size(); ++i) {
+    const double a = double{x[i]} - base[i];
+    const double b = double{y[i]} - base[i];
+    dot += a * b;
+    xx += a * a;
+    yy += b * b;
+  }
+  return dot / std::sqrt(std::max(xx * yy, 1e-300));
+}
+
+/// `nudged`: the same adapter at scale 1.01. A row whose change turns by
+/// more than that 1 % nudge (cosine below 0.99) is chaotic: top-8 routing
+/// near-ties downstream of an early layer flip whole experts on a ~1 %
+/// difference, and the merged reference's BF16/Q8_0 rounding of W + BA is
+/// that large. Such rows are printed, not judged; at least one row must be.
 bool CompareChange(const std::string& what,
                    const std::vector<std::vector<float>>& base,
                    const std::vector<std::vector<float>>& gpu,
-                   const std::vector<std::vector<float>>& ref) {
+                   const std::vector<std::vector<float>>& ref,
+                   const std::vector<std::vector<float>>& nudged) {
   bool ok = true;
+  std::size_t judged = 0;
   for (std::size_t row = 0; row < base.size(); ++row) {
     double dot = 0, gg = 0, rr = 0, err = 0;
     for (std::size_t i = 0; i < base[row].size(); ++i) {
@@ -352,12 +373,19 @@ bool CompareChange(const std::string& what,
     const double cosine = dot / std::sqrt(std::max(gg * rr, 1e-300));
     const double relative = std::sqrt(err / std::max(rr, 1e-300));
     const double effect = std::sqrt(rr / base[row].size());
-    std::printf("     %s row %zu: effect %.4f cos %.4f rel %.4f\n",
-                what.c_str(), row, effect, cosine, relative);
+    const double stable = ChangeCosine(base[row], gpu[row], nudged[row]);
+    std::printf(
+        "     %s row %zu: effect %.4f cos %.4f rel %.4f | 1%% nudge "
+        "cos %.4f%s\n",
+        what.c_str(), row, effect, cosine, relative, stable,
+        stable < 0.99 ? " (chaotic, not judged)" : "");
+    if (stable < 0.99)
+      continue;
+    ++judged;
     // An adapter with no visible effect checks nothing.
     ok = ok && effect > 1e-3 && cosine >= 0.95 && relative <= 0.35;
   }
-  return ok;
+  return ok && judged != 0;
 }
 
 struct Options {
@@ -373,7 +401,8 @@ int Run(const Options& opt) {
   std::string error;
   auto probe = Engine::Create(reader, kContext, &error);
   Require(probe != nullptr, "engine: " + error);
-  const auto& c = probe->config();
+  // A copy: the probe engine (and its config) is released next.
+  const auto c = probe->config();
   probe.reset();
   const auto schema = ink::AdaptationSchemaFor(c);
   struct Kind {
@@ -460,14 +489,20 @@ int Run(const Options& opt) {
   }
 
   // Every target kind, and the stack, against the merged copy.
-  std::vector<std::vector<std::vector<float>>> adapted(kinds.size());
+  std::vector<std::vector<std::vector<float>>> adapted(kinds.size()),
+      nudged(kinds.size());
   for (std::size_t k = 0; k < kinds.size(); ++k) {
     engine->ConfigureLora(*session, select({{kinds[k].name, std::nullopt}}));
     adapted[k] = Logits(*engine, *session, tokens, prompt);
+    engine->ConfigureLora(*session, select({{kinds[k].name, 1.01f}}));
+    nudged[k] = Logits(*engine, *session, tokens, prompt);
   }
   engine->ConfigureLora(*session,
                         select({{"stack_x", 1.0f}, {"stack_y", 0.5f}}));
   const auto stacked = Logits(*engine, *session, tokens, prompt);
+  engine->ConfigureLora(*session,
+                        select({{"stack_x", 1.01f}, {"stack_y", 0.505f}}));
+  const auto stacked_nudged = Logits(*engine, *session, tokens, prompt);
   engine->ConfigureLora(*session, nullptr);
 
   // Mixed batches: the unadapted row keeps its bits whatever its peer runs,
@@ -582,12 +617,13 @@ int Run(const Options& opt) {
       };
   for (std::size_t k = 0; k < kinds.size(); ++k)
     Expect(CompareChange(kinds[k].name, base, adapted[k],
-                         reference({{&pairs[k], 1.0f}})),
+                         reference({{&pairs[k], 1.0f}}), nudged[k]),
            "target " + kinds[k].name + " matches the merged weight");
   Expect(CompareChange("stack", base, stacked,
                        reference({{&pairs.front(), 1.0f},
                                   {&pairs.back(), 1.0f},
-                                  {&stack_y_last, 0.5f}})),
+                                  {&stack_y_last, 0.5f}}),
+                       stacked_nudged),
          "stacked adapters match both merged");
 
   std::error_code ignored;
