@@ -20,8 +20,9 @@
 // Build: cmake --build --preset gpu-test --target qwen4exp_lora_model_test
 // Run:   build/gpu-test/tests/models/qwen4exp/qwen4exp_lora_model_test
 //          --model MODEL [--draft mtp|dflash PATH] [--prompt-tokens N]
-//          [--exl3-experts]
-// The reference model is scalar: expect several minutes per target kind.
+//          [--exl3-experts] [--ratio-scale X] [--no-reference]
+// The reference model is scalar: expect several minutes per target kind
+// (hours on a large EXL3 model: --no-reference keeps the GPU-only checks).
 
 #include <unistd.h>
 
@@ -228,6 +229,33 @@ qfn::TensorRef& Field(qfn::ModelWeights& w, const Target& t) {
   return t.field ? w.layers[t.layer].*(t.field) : w.output;
 }
 
+// RMS of expert 0. An EXL3 weight decodes one column per full matrix-vector
+// product, so its whole dense copy costs rows x cols^2 scalar decodes (most
+// of an hour for one c03 attention weight); 64 evenly spaced columns give
+// the RMS the adapter's scale needs.
+double WeightRms(const qfn::TensorRef& t) {
+  if (t.exl3.empty())
+    return Rms(DenseRows(t, 0));
+  if (t.rows * t.cols > kMaxExl3Probe)
+    return 0.02;
+  const auto& linear = t.exl3[0];
+  const std::uint64_t samples = std::min<std::uint64_t>(t.cols, 64);
+  std::vector<float> x(t.cols, 0.0F);
+  std::vector<float> complete(linear.view.n);
+  double sum = 0;
+  for (std::uint64_t i = 0; i < samples; ++i) {
+    const std::uint64_t c = i * t.cols / samples;
+    x[c] = 1.0F;
+    qfn::Exl3MatVec(linear, x, complete);
+    x[c] = 0.0F;
+    for (std::uint64_t r = 0; r < t.rows; ++r) {
+      const double v = complete[t.output_begin + r];
+      sum += v * v;
+    }
+  }
+  return std::sqrt(sum / static_cast<double>(samples * t.rows));
+}
+
 Pair RandomPair(const qfn::TensorRef& t, std::string base, float ratio,
                 std::mt19937& rng) {
   constexpr std::uint32_t kRank = 8;
@@ -240,8 +268,7 @@ Pair RandomPair(const qfn::TensorRef& t, std::string base, float ratio,
          {}};
   const std::uint64_t experts = std::max<std::uint32_t>(p.experts, 1);
   // |B A x| / |W x| ~ rms(A) rms(B) sqrt(rank) / rms(W).
-  const auto w0 = t.empty() ? std::vector<float>{} : DenseRows(t, 0);
-  const double w_rms = w0.empty() ? 0.02 : Rms(w0);
+  const double w_rms = t.empty() ? 0.02 : WeightRms(t);
   const double a_range = 1.0;
   const double b_rms =
       ratio * w_rms / ((a_range / std::sqrt(3.0)) * std::sqrt(double{kRank}));
@@ -410,6 +437,7 @@ struct Args {
   std::string draft_path;
   std::uint32_t prompt_tokens = 40;
   bool exl3_experts = false;
+  bool no_reference = false;
   /// Multiplies every adapter's aimed ratio. At 1 most single-matrix
   /// effects on the last layers stay below the bases' disagreement.
   float ratio_scale = 10.0F;
@@ -426,6 +454,8 @@ Args Parse(int argc, char** argv) {
       args.draft_path = argv[++i];
     } else if (arg == "--exl3-experts") {
       args.exl3_experts = true;
+    } else if (arg == "--no-reference") {
+      args.no_reference = true;
     } else if (arg == "--prompt-tokens" && i + 1 < argc) {
       const std::string_view v = argv[++i];
       std::from_chars(v.data(), v.data() + v.size(), args.prompt_tokens);
@@ -447,7 +477,8 @@ int main(int argc, char** argv) {
       (!args.draft_kind.empty() && args.draft_kind != "mtp" &&
        args.draft_kind != "dflash")) {
     std::cerr << "Usage: lora_model_test --model MODEL [--draft mtp|dflash "
-                 "PATH] [--prompt-tokens N]\n";
+                 "PATH] [--prompt-tokens N] [--exl3-experts] [--ratio-scale X] "
+                 "[--no-reference]\n";
     return 77;
   }
   try {
@@ -623,69 +654,76 @@ int main(int argc, char** argv) {
     auto session = model->CreateSession(mode, 1024, &error);
     Require(session != nullptr, error);
     const auto gpu_base = GpuRows(*session, prompt, forced);
-    std::cout << "reference base pass (" << prompt.size() << " tokens)\n";
-    const auto ref_base = ReferenceRows(*weights, ngram.get(), prompt, forced);
-    for (std::size_t row = 0; row < ref_base.size(); ++row) {
-      double err = 0, norm = 0;
-      for (std::size_t v = 0; v < ref_base[row].size(); ++v) {
-        const double d = double{gpu_base[row][v]} - ref_base[row][v];
-        err += d * d;
-        norm += double{ref_base[row][v]} * ref_base[row][v];
+    // --no-reference: the scalar F32 reference of a large EXL3 model runs
+    // for hours; the GPU-only checks below still run.
+    if (args.no_reference) {
+      std::cout << "skip merged-weight checks (--no-reference)\n";
+    } else {
+      std::cout << "reference base pass (" << prompt.size() << " tokens)\n";
+      const auto ref_base =
+          ReferenceRows(*weights, ngram.get(), prompt, forced);
+      for (std::size_t row = 0; row < ref_base.size(); ++row) {
+        double err = 0, norm = 0;
+        for (std::size_t v = 0; v < ref_base[row].size(); ++v) {
+          const double d = double{gpu_base[row][v]} - ref_base[row][v];
+          err += d * d;
+          norm += double{ref_base[row][v]} * ref_base[row][v];
+        }
+        std::printf("     base row %zu: |gpu - reference| / |reference| %.4f\n",
+                    row, std::sqrt(err / std::max(norm, 1e-300)));
       }
-      std::printf("     base row %zu: |gpu - reference| / |reference| %.4f\n",
-                  row, std::sqrt(err / std::max(norm, 1e-300)));
-    }
-    // Every merged-weight criterion is relative to this agreement.
-    Expect(SoftmaxKl(ref_base[0], gpu_base[0]) < 1e-3,
-           "base prompt row: the GPU agrees with the reference (KL < 1e-3)");
-    // The decode rows against a prefill of the same tokens (GPU only).
-    for (std::size_t k = 1; k <= forced.size(); ++k) {
-      std::vector<std::int32_t> longer(prompt.begin(), prompt.end());
-      longer.insert(longer.end(), forced.begin(), forced.begin() + k);
-      session->Reset();
-      Require(session->Sync(longer, &error), error);
-      double err = 0, norm = 0;
-      for (std::size_t v = 0; v < gpu_base[k].size(); ++v) {
-        const double d = double{session->Logits()[v]} - gpu_base[k][v];
-        err += d * d;
-        norm += double{gpu_base[k][v]} * gpu_base[k][v];
+      // Every merged-weight criterion is relative to this agreement.
+      Expect(SoftmaxKl(ref_base[0], gpu_base[0]) < 1e-3,
+             "base prompt row: the GPU agrees with the reference (KL < 1e-3)");
+      // The decode rows against a prefill of the same tokens (GPU only).
+      for (std::size_t k = 1; k <= forced.size(); ++k) {
+        std::vector<std::int32_t> longer(prompt.begin(), prompt.end());
+        longer.insert(longer.end(), forced.begin(), forced.begin() + k);
+        session->Reset();
+        Require(session->Sync(longer, &error), error);
+        double err = 0, norm = 0;
+        for (std::size_t v = 0; v < gpu_base[k].size(); ++v) {
+          const double d = double{session->Logits()[v]} - gpu_base[k][v];
+          err += d * d;
+          norm += double{gpu_base[k][v]} * gpu_base[k][v];
+        }
+        std::printf(
+            "     base row %zu: |gpu prefill - gpu decode| / |decode| "
+            "%.4f, argmax %zu / %zu\n",
+            k, std::sqrt(err / std::max(norm, 1e-300)),
+            ArgMax(session->Logits()), ArgMax(gpu_base[k]));
       }
-      std::printf(
-          "     base row %zu: |gpu prefill - gpu decode| / |decode| "
-          "%.4f, argmax %zu / %zu\n",
-          k, std::sqrt(err / std::max(norm, 1e-300)), ArgMax(session->Logits()),
-          ArgMax(gpu_base[k]));
-    }
 
-    // One adapter per target kind against its merged weight.
-    for (const auto& t : targets) {
-      session->ConfigureLora(select({t.name}));
-      const auto gpu = GpuRows(*session, prompt, forced);
-      std::deque<std::vector<float>> storage;
-      auto merged = *weights;
-      Field(merged, t) = Merge(Field(*weights, t), t.pair, 1.0F, storage);
-      const auto ref = ReferenceRows(merged, ngram.get(), prompt, forced);
-      // Known below the judging floor at this prompt length: the indexer
-      // (every key fits its budget) and ssm_alpha (the decay gate saturates).
-      const bool unjudged_ok =
-          t.name.starts_with("indexer.") || t.name == "ssm_alpha";
-      Expect(DeltaMatches(t.name, gpu_base, gpu, ref_base, ref, unjudged_ok),
-             "merged-weight match: " + t.name + " (" + t.tensor + ")");
-    }
+      // One adapter per target kind against its merged weight.
+      for (const auto& t : targets) {
+        session->ConfigureLora(select({t.name}));
+        const auto gpu = GpuRows(*session, prompt, forced);
+        std::deque<std::vector<float>> storage;
+        auto merged = *weights;
+        Field(merged, t) = Merge(Field(*weights, t), t.pair, 1.0F, storage);
+        const auto ref = ReferenceRows(merged, ngram.get(), prompt, forced);
+        // Known below the judging floor at this prompt length: the indexer
+        // (every key fits its budget) and ssm_alpha (the decay gate saturates).
+        const bool unjudged_ok =
+            t.name.starts_with("indexer.") || t.name == "ssm_alpha";
+        Expect(DeltaMatches(t.name, gpu_base, gpu, ref_base, ref, unjudged_ok),
+               "merged-weight match: " + t.name + " (" + t.tensor + ")");
+      }
 
-    // Stacking: the first two targets on one session.
-    if (targets.size() >= 2) {
-      const auto& x = targets[0];
-      const auto& y = targets[targets.size() / 2];
-      session->ConfigureLora(select({x.name, y.name}));
-      const auto gpu = GpuRows(*session, prompt, forced);
-      std::deque<std::vector<float>> storage;
-      auto merged = *weights;
-      Field(merged, x) = Merge(Field(*weights, x), x.pair, 1.0F, storage);
-      Field(merged, y) = Merge(Field(merged, y), y.pair, 1.0F, storage);
-      const auto ref = ReferenceRows(merged, ngram.get(), prompt, forced);
-      Expect(DeltaMatches("stacked", gpu_base, gpu, ref_base, ref),
-             "stacked " + x.name + " + " + y.name);
+      // Stacking: the first two targets on one session.
+      if (targets.size() >= 2) {
+        const auto& x = targets[0];
+        const auto& y = targets[targets.size() / 2];
+        session->ConfigureLora(select({x.name, y.name}));
+        const auto gpu = GpuRows(*session, prompt, forced);
+        std::deque<std::vector<float>> storage;
+        auto merged = *weights;
+        Field(merged, x) = Merge(Field(*weights, x), x.pair, 1.0F, storage);
+        Field(merged, y) = Merge(Field(merged, y), y.pair, 1.0F, storage);
+        const auto ref = ReferenceRows(merged, ngram.get(), prompt, forced);
+        Expect(DeltaMatches("stacked", gpu_base, gpu, ref_base, ref),
+               "stacked " + x.name + " + " + y.name);
+      }
     }
 
     // No adapter after an adapted request.
