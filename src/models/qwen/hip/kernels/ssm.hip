@@ -12,7 +12,7 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
-#include "src/models/qwen/hip/quant_ops.hpp"
+#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 

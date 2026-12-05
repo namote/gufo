@@ -1,8 +1,10 @@
-#ifndef GUFO_MODELS_QWEN_HIP_KERNELS_ABLITERATION_ROW_HPP_
-#define GUFO_MODELS_QWEN_HIP_KERNELS_ABLITERATION_ROW_HPP_
+#ifndef GUFO_KERNELS_ROCM_SESSION_ABLITERATION_ROW_HPP_
+#define GUFO_KERNELS_ROCM_SESSION_ABLITERATION_ROW_HPP_
 
 // The runtime abliteration row projection shared by the Qwen3.8-27B and
 // Qwen3.8-Flash-Next kernels. Device code only; include from HIP sources.
+// The namespace stays the one the kernels were compiled with, so their device
+// symbols keep their names.
 
 #include <hip/hip_runtime.h>
 
@@ -153,4 +155,4 @@ __device__ inline void AbliterateRow(float* __restrict__ row,
 
 }  // namespace gufo::models::qwen::hip_detail
 
-#endif  // GUFO_MODELS_QWEN_HIP_KERNELS_ABLITERATION_ROW_HPP_
+#endif  // GUFO_KERNELS_ROCM_SESSION_ABLITERATION_ROW_HPP_

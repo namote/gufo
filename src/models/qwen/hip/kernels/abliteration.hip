@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 #include "src/models/qwen/abliteration.hpp"
-#include "src/models/qwen/hip/kernels/abliteration_row.hpp"
+#include "src/kernels/rocm/session/abliteration_row.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 
 namespace gufo::hip {

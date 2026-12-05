@@ -6,7 +6,7 @@
 
 #include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/exl3/prefill_gemm.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
