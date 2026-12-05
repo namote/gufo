@@ -26,8 +26,8 @@ class JsonConstraint {
 public:
   // kInkling2 is Inkling 2 Mini's JSON-shaped call (upstream's provider
   // dialect, src/models/inkling2/stream_dialect.hpp): the only format with a
-  // ToolSyntax. The other three keep their own hard-coded grammars.
-  enum class ToolFormat { kJson, kQwen, kDeepSeek, kInkling2 };
+  // ToolSyntax. The other two keep their own hard-coded grammars.
+  enum class ToolFormat { kJson, kQwen, kInkling2 };
   // How JSON-shaped native arguments spell JSON values (upstream #1013,
   // reduced to what Inkling 2 uses). The defaults are JSON; schema semantics
   // (types, bounds, finite values, required and closed properties) are the
@@ -56,7 +56,7 @@ public:
     std::string name_delimiters;
     ValueSyntax values;
     // A complete call header (`open` + `name_prefix`) written inside the
-    // reasoning phase ends it, as for the Qwen and DeepSeek grammars.
+    // reasoning phase ends it, as for the Qwen grammar.
     bool reasoning_header{false};
     auto operator<=>(const ToolSyntax&) const = default;
   };
@@ -93,7 +93,7 @@ public:
   static std::shared_ptr<const JsonConstraint> ToolParameters(
       const json::Value& schema, bool strict, ToolFormat format);
   // Best-effort native framing for non-strict tools with no declared argument
-  // types. It preserves the model's native string/DSML typed-value semantics.
+  // types. It preserves the model's native string typed-value semantics.
   static std::shared_ptr<const JsonConstraint> OpenToolParameters(
       ToolFormat format);
   // Prefixes `answer` with a reasoning phase that ends at `close` (or, for a

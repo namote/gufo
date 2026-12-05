@@ -20,8 +20,7 @@ from gufo.control_tokens import kImEnd, kImStart  # noqa: E402
 
 
 GENERATED_RE = re.compile(
-    # Qwen reports "on GPU"; DeepSeek V4 Flash reports "on ROCm".
-    r"Generated\s+(?P<tokens>\d+)\s+tokens on (?:GPU|ROCm) in\s+"
+    r"Generated\s+(?P<tokens>\d+)\s+tokens on GPU in\s+"
     r"(?P<seconds>[0-9.]+)s\s+\((?P<tps>[0-9.]+)\s+tok/s\)"
 )
 SPECULATIVE_LINE_RE = re.compile(r"^\[Speculative\]:\s+(?P<body>.+)$", re.MULTILINE)
@@ -36,7 +35,6 @@ LLAMA_EVAL_RE = re.compile(
 SPECULATIVE_FIELD_RE = re.compile(
     r"(?P<key>[a-z_]+)=(?P<value>[0-9.eE+-]+)"
 )
-DSPARK_REFERENCE_SYSTEM_PROMPT = "You are a helpful assistant"
 QWEN_SYSTEM_PROMPT = "You are a helpful, respectful, and honest assistant."
 
 def parse_token_trace(stderr: str, tokens: int) -> str:
@@ -106,8 +104,6 @@ def build_prompt_command(
         command.append("--raw")
     else:
         system_prompt = args.system_prompt
-        if system_prompt is None and args.backend == "dspark":
-            system_prompt = DSPARK_REFERENCE_SYSTEM_PROMPT
         if system_prompt is not None:
             command.extend(["--system", system_prompt])
 
@@ -116,16 +112,8 @@ def build_prompt_command(
         command.extend(["--draft-tokens", str(args.draft_tokens)])
         if getattr(args, "draft_policy", None) is not None:
             command.extend(["--draft-policy", args.draft_policy])
-        if args.backend != "dspark":
-            command.extend(
-                [
-                    "--min-draft-tokens",
-                    str(args.min_draft_tokens),
-                ]
-            )
-        if args.backend == "dspark":
-            option = "--dspark-model"
-        elif args.backend == "dflash2":
+        command.extend(["--min-draft-tokens", str(args.min_draft_tokens)])
+        if args.backend == "dflash2":
             option = "--dflash-model"
         else:
             option = "--mtp-model"
@@ -352,8 +340,7 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft-model", required=True)
     parser.add_argument(
-        # dspark is DeepSeek V4 Flash's own drafter; dflash/mtp are Qwen's.
-        "--backend", choices=("dflash2", "mtp", "dspark"), default="dflash2"
+        "--backend", choices=("dflash2", "mtp"), default="dflash2"
     )
     parser.add_argument(
         "--suite",
@@ -368,7 +355,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--system-prompt",
-        help="chat-mode system prompt; DSpark auto mode uses the upstream default",
+        help="chat-mode system prompt",
     )
     parser.add_argument("--draft-tokens", type=int, default=7)
     parser.add_argument("--draft-policy", choices=("fixed", "adaptive"),
@@ -384,7 +371,7 @@ def main() -> int:
         "--min-verification-steps",
         type=int,
         default=0,
-        help="reject sparse per-prompt samples (DSpark defaults to 8)",
+        help="reject sparse per-prompt samples",
     )
     parser.add_argument("--allow-sparse", action="store_true")
     parser.add_argument(
@@ -453,8 +440,6 @@ def main() -> int:
     have_full_blocks = True
     speedups: list[float] = []
     minimum_steps = args.min_verification_steps
-    if minimum_steps == 0 and args.backend == "dspark":
-        minimum_steps = 8
 
     for case in prompts:
         key = autoregressive_key(args, case["text"])

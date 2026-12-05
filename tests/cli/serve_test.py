@@ -75,7 +75,7 @@ def main():
     assert "-1 = until EOS or context full" in help_text
     assert "Path to GGUF model file (required)" in help_text
     assert "8589934592" in help_text
-    assert "0 = auto, at most the disk budget and 1/8 available RAM" in help_text
+    assert "--cache-disk-staging-bytes" not in help_text
     assert "--log-progress" in help_text
     assert "--enable-yarn" in help_text
     assert "it applies to every request" in help_text
@@ -227,12 +227,10 @@ def main():
                         ("--frequency-penalty", "-2.01")):
         check(["serve", "llm", flag, value], 2,
               "sampling and scheduling limits are invalid")
-    for staging in (None, "0", "8589934592"):
-        args = ["serve", "llm", "--model", "missing.gguf",
-                "--cache-disk", "/unused-cache"]
-        if staging is not None:
-            args += ["--cache-disk-staging-bytes", staging]
-        check(args, 1, "Error loading model")
+    check(["serve", "llm", "--model", "missing.gguf",
+           "--cache-disk", "/unused-cache"], 1, "Error loading model")
+    check(["serve", "llm", "--cache-disk-staging-bytes", "0"], 2,
+          "Unknown option")
     check(["serve", "llm", "--cache-disk", "/unused-cache",
            "--cache-disk-bytes", "0"], 2,
           "sampling and scheduling limits are invalid")

@@ -11,7 +11,6 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks, and the Flash-Next serving supervisor with its installer ([`serving/flash_next/`](serving/flash_next/README.md)) |
-| `ds4/` | DeepSeek-specific validation and experiments |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen4exp/` | Flash-Next benchmarks (`bench/`), speculative-decoding analysis (`spec/`) and reference tools; see [its README](qwen4exp/README.md) |
 | `rotquant/` | Input-side Hadamard rotation converter for GGUF weights: rotated BF16 output with upstream llama.cpp `prism.hadamard.*` metadata, JSON recipes and exact `llama-quantize` rules (model input groups live beside each model, e.g. `qwen27b/rotquant_groups.py`; tests `rotquant_test`, `qwen27b.rotquant-groups`) |

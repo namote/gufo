@@ -622,7 +622,6 @@ void PrintServeHelp(std::string_view program_name,
     std::filesystem::path cache_disk_directory;
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
-    std::size_t cache_disk_staging_bytes = 0;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string abliteration_profiles;
@@ -732,7 +731,7 @@ void PrintServeHelp(std::string_view program_name,
         "DFlash2 block length: fixed or adaptive (default: adaptive)",
         "Speculative", &draft_policy);
     parser.AddOption("", "--dspark-model", "PATH",
-                     "Path to DeepSeek V4 Flash DSpark support GGUF file",
+                     "Path to the Inkling 2 Mini DSpark drafter GGUF file",
                      "Speculative", &dspark_model_path);
     parser.AddOption("", "--mtp-model", "PATH",
                      "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
@@ -796,13 +795,6 @@ void PrintServeHelp(std::string_view program_name,
                      "Retained disk-cache byte budget (default: " +
                          std::to_string(cache_disk_bytes) + ")",
                      "Cache", &cache_disk_bytes);
-    parser.AddOption(
-        "", "--cache-disk-staging-bytes", "N",
-        "DeepSeek: RAM limit for queued snapshots and each disk read "
-        "(default: 0 = auto, at most the disk budget and 1/8 available RAM). "
-        "Qwen27B and Flash-Next reject it: their disk transfers use an "
-        "internal 1 MiB buffer",
-        "Cache", &cache_disk_staging_bytes);
     parser.AddFlag("", "--log-progress",
                    "Log live prefill and decode progress (needs "
                    "--log-level=info or debug)",
@@ -1291,7 +1283,6 @@ int RunServe(std::span<const char* const> args) {
     std::filesystem::path cache_disk_directory;
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
-    std::size_t cache_disk_staging_bytes = 0;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string abliteration_profiles;
@@ -1405,7 +1396,7 @@ int RunServe(std::span<const char* const> args) {
         "DFlash2 block length: fixed or adaptive (default: adaptive)",
         "Speculative", &draft_policy);
     llm_parser.AddOption("", "--dspark-model", "PATH",
-                         "Path to DeepSeek V4 Flash DSpark support GGUF file",
+                         "Path to the Inkling 2 Mini DSpark drafter GGUF file",
                          "Speculative", &dspark_model_path);
     llm_parser.AddOption(
         "", "--mtp-model", "PATH",
@@ -1472,13 +1463,6 @@ int RunServe(std::span<const char* const> args) {
                          "Retained disk-cache byte budget (default: " +
                              std::to_string(cache_disk_bytes) + ")",
                          "Cache", &cache_disk_bytes);
-    llm_parser.AddOption(
-        "", "--cache-disk-staging-bytes", "N",
-        "DeepSeek: RAM limit for queued snapshots and each disk read "
-        "(default: 0 = auto, at most the disk budget and 1/8 available RAM). "
-        "Qwen27B and Flash-Next reject it: their disk transfers use an "
-        "internal 1 MiB buffer",
-        "Cache", &cache_disk_staging_bytes);
     llm_parser.AddFlag("", "--log-progress",
                        "Log live prefill and decode progress (needs "
                        "--log-level=info or debug)",
@@ -1643,7 +1627,6 @@ int RunServe(std::span<const char* const> args) {
         server::TextDiskCacheConfig{
             .directory = cache_disk_directory,
             .capacity_bytes = cache_disk_bytes,
-            .staging_capacity_bytes = cache_disk_staging_bytes,
             .model_artifact_fingerprint = {},
         },
         vision_model_path,

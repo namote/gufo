@@ -133,7 +133,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/persistence_identity.cpp)
   target_link_libraries(qwen_serving_test_support PUBLIC gufo_logging gufo_model_artifact
-    gufo_core gufo_kv_cache_type gufo_deepseek_v4_flash gufo_qwen4exp gufo_cache_hip
+    gufo_core gufo_kv_cache_type gufo_qwen4exp gufo_cache_hip
     gufo_inkling2_runner hip::host)
   add_executable(inference_backend_gpu_test serving_test.cpp)
   target_link_libraries(inference_backend_gpu_test PRIVATE qwen_serving_test_support)

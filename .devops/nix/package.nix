@@ -49,10 +49,9 @@ let
       || relativePath == "src"
       || lib.hasPrefix "src/" relativePath
       || relativePath == "tests"
-      || relativePath == "tests/models"
-      || relativePath == "tests/models/deepseek_v4_flash"
-      || relativePath == "tests/models/deepseek_v4_flash/fixtures"
-      || relativePath == "tests/models/deepseek_v4_flash/fixtures/antirez-ds4.json";
+      || relativePath == "tests/fixtures"
+      || relativePath == "tests/fixtures/eval"
+      || relativePath == "tests/fixtures/eval/antirez-ds4.json";
   };
 in
 assert lib.versions.majorMinor rocmPackages.clr.version == "10.1";
@@ -138,7 +137,7 @@ stdenv.mkDerivation {
     $out/bin/gufo-server --help >/dev/null
     test ! -e $out/bin/gufo-kernel-bench
     test -f $out/share/licenses/gufo/LICENSE
-    test -f $out/share/licenses/gufo/third-party/LICENSE.ds4
+    test -f $out/share/licenses/gufo/third-party/ds4.txt
 
     runHook postInstallCheck
   '';

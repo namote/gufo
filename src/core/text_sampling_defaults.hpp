@@ -12,7 +12,6 @@ namespace gufo::sampling {
 enum class TextModelPreset {
   kUnspecified,
   kQwen38,
-  kDeepSeekV4Flash,
   /// Inkling 2 Mini: its generation_config.json samples at temperature 1 with
   /// no truncation (top_k 0, top_p 1, min_p 0), as upstream Gufo's provider.
   kInkling2,

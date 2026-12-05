@@ -29,15 +29,15 @@ class PlanTest(unittest.TestCase):
         return devlab_plan.select(paths, self.data, **kwargs)
 
     def test_disabled_models_are_named_and_not_planned(self):
-        self.assertIn('deepseek4', self.registry['disabled'])
-        plan = devlab_plan.select(['src/models/deepseek_v4_flash/model.cpp', 'src/core/sampling.cpp'],
-                                  self.registry)
+        disabled = {**self.data, 'disabled': {'qwen27-q4': 'reason'}}
+        plan = devlab_plan.select(['src/models/qwen/hip/attention.hip', 'src/core/sampling.cpp'],
+                                  disabled)
         self.assertEqual({item['id'] for item in plan['models']}, {'flash-next-q4'})
-        self.assertNotIn('deepseek4', {group['profile'].split('/')[0] for group in plan['groups']})
-        self.assertEqual([row['id'] for row in plan['disabled']], ['deepseek4'])
+        self.assertNotIn('qwen27-q4', {group['profile'].split('/')[0] for group in plan['groups']})
+        self.assertEqual([row['id'] for row in plan['disabled']], ['qwen27-q4'])
         self.assertTrue(plan['disabled'][0]['reason'])
-        self.assertEqual(devlab_models.asset_keys(plan, self.registry), ['flash-next'])
-        broken = {**self.registry, 'disabled': {'deepseek-typo': 'reason'}}
+        self.assertEqual(devlab_models.asset_keys(plan, disabled), ['flash-next'])
+        broken = {**self.registry, 'disabled': {'qwen27-typo': 'reason'}}
         with patch('devlab_models.json.loads', return_value=broken):
             with self.assertRaises(ValueError):
                 devlab_models.registry()
@@ -61,10 +61,9 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(self.models(path), {'flash-next-q4'})
 
     def test_private_model_and_mixed_paths_preserve_both(self):
-        private = 'src/models/deepseek_v4_flash/model.cpp'
-        self.assertEqual(self.models(private), {'deepseek4'})
-        self.assertEqual(self.models(private, 'src/core/sampling.cpp'), {'deepseek4', 'flash-next-q4'})
-        self.assertEqual(self.models('src/models/qwen/hip/attention.hip'), {'qwen27-q4'})
+        private = 'src/models/qwen/hip/attention.hip'
+        self.assertEqual(self.models(private), {'qwen27-q4'})
+        self.assertEqual(self.models(private, 'src/core/sampling.cpp'), {'qwen27-q4', 'flash-next-q4'})
         self.assertEqual(self.models('src/models/qwen4exp/engine.cpp'), {'flash-next-q4'})
 
     def test_global_changes_cover_one_representative_per_category(self):
@@ -99,8 +98,8 @@ class PlanTest(unittest.TestCase):
     def test_full_tts_and_optional_ar(self):
         self.assertEqual(self.models('src/models/qwen3_tts/config.cpp', tier='full'),
                          {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design'})
-        plan = self.plan('src/models/deepseek_v4_flash/model.cpp', ar=True)
-        self.assertEqual({g['profile'] for g in plan['groups']}, {'deepseek4/off', 'deepseek4/dspark'})
+        plan = self.plan('src/models/qwen/hip/attention.hip', ar=True)
+        self.assertEqual({g['profile'] for g in plan['groups']}, {'qwen27-q4/off', 'qwen27-q4/dflash2'})
         self.assertEqual(self.models('docs/README.md', benchmark=True), {'flash-next-q4'})
 
     def test_timing_gates_follow_production_changes(self):
@@ -113,22 +112,21 @@ class PlanTest(unittest.TestCase):
     def test_dependency_downloads_are_plan_scoped(self):
         self.assertEqual(devlab_models.asset_keys(self.plan('src/cli/serve/audio_tts_api.cpp'), self.data),
                          ['asr', 'tts-base'])
-        self.assertEqual(devlab_models.asset_keys(self.plan('src/models/deepseek_v4_flash/model.cpp'), self.data),
-                         ['deepseek4', 'dspark'])
+        self.assertEqual(devlab_models.asset_keys(self.plan('src/models/qwen/hip/attention.hip'), self.data),
+                         ['dflash2', 'qwen27'])
         self.assertEqual(devlab_models.asset_keys(self.plan('docs/SERVER.md'), self.data), [])
         for asset in self.data['assets'].values():
             self.assertRegex(asset['revision'], r'^[0-9a-f]{40}$')
 
     def test_generic_llm_commands_keep_drafts_and_capabilities(self):
         assets = {key: '/weights/' + key for key in self.data['assets']}
-        for key, draft, preset in [('qwen27-q4', '--dflash-model', 'qwen38'),
-                                    ('deepseek4', '--dspark-model', 'deepseek4')]:
-            plan = self.plan('src/models/qwen/engine.cpp' if key.startswith('qwen') else
-                             'src/models/deepseek_v4_flash/model.cpp')
+        for path, draft in [('src/models/qwen/engine.cpp', '--dflash-model'),
+                            ('src/models/qwen4exp/engine.cpp', '--mtp-model')]:
+            plan = self.plan(path)
             args = cluster.command(plan['groups'][0], Path('/gufo'), None, Path('/out'), 'pr', assets)
             self.assertIn(draft, args)
-            self.assertEqual(args[args.index('--sampling-preset')+1], preset)
-            self.assertEqual('--mmproj' in args, key.startswith('qwen'))
+            self.assertEqual(args[args.index('--sampling-preset')+1], 'qwen38')
+            self.assertIn('--mmproj', args)
             self.assertIn('--record-baseline', args)
 
     def test_tts_evaluator_is_merge_base_and_fixture_is_packaged(self):

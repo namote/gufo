@@ -9,7 +9,7 @@ from gufo.serving_bench import load_fingerprint, source_identity
 
 from .config import TARGETS, BenchConfig, load_config, parse_file_args
 
-FILE_ROLES = ("gguf", "draft", "mtp", "dspark", "mmproj")
+FILE_ROLES = ("gguf", "draft", "mtp", "mmproj")
 
 
 def build_parser() -> argparse.ArgumentParser:

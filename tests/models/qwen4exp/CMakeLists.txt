@@ -216,7 +216,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/persistence_identity.cpp)
   target_link_libraries(qwen4exp_session_test PRIVATE gufo_logging gufo_model_artifact
-    gufo_kv_cache_type gufo_qwen4exp gufo_deepseek_v4_flash gufo_cache_hip
+    gufo_kv_cache_type gufo_qwen4exp gufo_cache_hip
     gufo_inkling2_runner hip::host)
   add_executable(qwen4exp_snapshot_test EXCLUDE_FROM_ALL snapshot_test.cpp
     device_headroom_fault.cpp)

@@ -309,7 +309,7 @@ def check_mixed_tool_schemas(client, model, checks, chat_result, vision, image_c
         # Auto calls may include ordinary assistant prose. Check that the
         # envelope was parsed rather than requiring a tool-only response.
         assert not any(marker in result["text"] for marker in
-                       ("<tool_call>", "<function=", "<｜DSML｜invoke")), result
+                       ("<tool_call>", "<function=")), result
         return result
 
     common = dict(model=model, tool_choice="auto", parallel_tool_calls=False,
@@ -418,8 +418,8 @@ def check_mixed_tool_schemas(client, model, checks, chat_result, vision, image_c
     ):
         prompt = ("Call record exactly once with these exact arguments: " +
                   json.dumps(arguments) + ". Preserve every JSON type. No explanation.")
-        if name == "pattern_root" and sampling_preset != "deepseek4":
-            # Only DeepSeek's string flag can carry an undeclared typed key.
+        if name == "pattern_root":
+            # An undeclared typed key is not a native parameter.
             arguments = {"value": "alpha"}
         if name == "nullable_null":
             # A union admitting strings keeps a bare word as text, as in
@@ -466,7 +466,7 @@ def check_union_continuation(client, model, checks, chat_result):
         assert called["name"] == function, result
         assert json.loads(called["arguments"]) == arguments, result
         assert not any(marker in result["text"] for marker in
-                       ("<tool_call>", "<function=", "<｜DSML｜invoke")), result
+                       ("<tool_call>", "<function=")), result
         return result
 
     call("search", chat_result(client, {**common, "messages": [{"role": "user", "content":
@@ -548,7 +548,7 @@ def check_tool_schema_edges(client, model, checks, chat_result, vision, image_co
         actual = json.loads(call["arguments"])
         if declared is not None:
             # Names only a pattern or branch admits are not native parameters
-            # in llama.cpp's Qwen grammar; DeepSeek's string flag may carry them.
+            # in llama.cpp's Qwen grammar.
             # Whatever is returned keeps its exact JSON type (#438).
             assert declared <= actual.keys() <= expected.keys(), result
             expected = {key: expected[key] for key in actual}

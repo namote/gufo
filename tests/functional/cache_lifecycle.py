@@ -23,9 +23,8 @@ from run import execution_coverage, option, provenance, server, write_json
 
 CASES = ("restart", "tiered", "oversized", "crash", "side-traffic")
 DISK_BYTES = 8 * 1024**3
-STAGING_BYTES = 2 * 1024**3
-# Flash-Next and Qwen27B reject --cache-disk-staging-bytes and stream every
-# checkpoint through this internal pinned buffer.
+# The component cache streams every checkpoint through this internal pinned
+# buffer.
 COMPONENT_STAGING_BYTES = 1024**2
 
 
@@ -59,13 +58,12 @@ def wait_until(predicate, description, timeout=30):
 class Lifecycle:
     def __init__(self, command, output, timeout, library, seed_lines=160,
                  minimum_published_tokens=0, publication_timeout=30,
-                 require_over_ram=False, staging_bytes=None):
+                 require_over_ram=False):
         self.command, self.output, self.timeout, self.library = command, output, timeout, library
         self.seed_lines = seed_lines
         self.minimum_published_tokens = minimum_published_tokens
         self.publication_timeout = publication_timeout
         self.require_over_ram = require_over_ram
-        self.staging_bytes = staging_bytes
         self.model = option(command, "--served-model-name", "cache-lifecycle")
         self.mode = option(command, "--speculative", "off")
         self.report = {**provenance(), "command": command,
@@ -74,8 +72,6 @@ class Lifecycle:
                        "minimum_published_tokens": minimum_published_tokens,
                        "publication_timeout": publication_timeout,
                        "require_over_ram": require_over_ram,
-                       "staging_bytes": staging_bytes,
-                       "legacy_staging": staging_bytes is not None,
                        "status": "running", "cases": {}}
         source = hashlib.sha256()
         source.update(self.report["harness_sha256"].encode())
@@ -86,17 +82,12 @@ class Lifecycle:
         write_json(output / "report.json", self.report)
 
     @contextmanager
-    def stage(self, name, staging=None, environment=None):
+    def stage(self, name, environment=None):
         self.stage_path = self.output / self.case / name
         self.stage_path.mkdir()
         command = [*self.command, "--host", "127.0.0.1", "--port", str(self.port),
                    "--cache-disk", str(self.disk), "--cache-disk-bytes", str(DISK_BYTES)]
-        if self.staging_bytes is None:
-            staging = COMPONENT_STAGING_BYTES
-        else:
-            if staging is None:
-                staging = self.staging_bytes
-            command += ["--cache-disk-staging-bytes", str(staging)]
+        staging = COMPONENT_STAGING_BYTES
         continuation.TRACE = Recorder(self.stage_path / "requests.requests.json")
         record = {"command": command, "status": "running", "staging_bytes": staging}
         self.row["stages"][name] = record
@@ -177,8 +168,8 @@ class Lifecycle:
             elif name == "side-traffic":
                 self.side_traffic_case()
             else:
-                staging = 1024**2 if name == "oversized" else self.staging_bytes
-                with self.stage("initial", staging):
+                staging = COMPONENT_STAGING_BYTES
+                with self.stage("initial"):
                     first = self.chat("seed", seed)
                     long = continue_history(seed, first, ARCHIVE_LINE * 800 + "Reply with only ALPHA.")
                     deep = self.chat("append", long, work(first)[0] - 16)
@@ -209,7 +200,7 @@ class Lifecycle:
                 else:
                     assert stored and boundary > work(first)[0] + 10000, (
                         "unqualified: no deep checkpoint published", stored)
-                with self.stage("restarted", staging):
+                with self.stage("restarted"):
                     if name == "tiered":
                         short = self.chat("short_ram", seed, disk=True, floor=1)
                         assert work(short)[0] < boundary, (short, boundary)
@@ -328,31 +319,18 @@ def main():
                         help="Seconds to await publication before a deliberate crash")
     parser.add_argument("--require-over-ram", action="store_true",
                         help="Require oversized/side-traffic publication to exceed actual committed RAM backing")
-    parser.add_argument("--model-kind", choices=("flash-next", "qwen27b", "deepseek"),
-                        default="flash-next",
-                        help="flash-next and qwen27b use the component cache's fixed 1 MiB "
-                             "transfer buffer; deepseek uses the legacy staging budget")
-    parser.add_argument("--staging-bytes", type=int,
-                        help="deepseek only: staging budget for restart, tiered and crash "
-                             f"(default: {STAGING_BYTES}; oversized always uses 1 MiB)")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.model_kind != "deepseek" and args.staging_bytes is not None:
-        parser.error(f"{args.model_kind} rejects --cache-disk-staging-bytes; omit --staging-bytes")
-    if args.model_kind == "deepseek" and args.staging_bytes is None:
-        args.staging_bytes = STAGING_BYTES
     if args.seed_lines <= 0 or args.minimum_published_tokens < 0 \
-            or args.publication_timeout <= 0 \
-            or (args.staging_bytes is not None and args.staging_bytes <= 0):
-        parser.error("seed lines, publication timeout and staging bytes must be positive; "
+            or args.publication_timeout <= 0:
+        parser.error("seed lines and publication timeout must be positive; "
                      "depth must be nonnegative")
     if args.require_over_ram and args.case and not set(args.case) & {"oversized", "side-traffic"}:
         parser.error("--require-over-ram requires --case oversized or side-traffic")
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if len(command) < 3 or command[1:3] != ["serve", "llm"]:
         parser.error("pass a gufo serve llm command after --")
-    for reserved in ("--host", "--port", "--cache-disk", "--cache-disk-bytes",
-                     "--cache-disk-staging-bytes", "--api-key"):
+    for reserved in ("--host", "--port", "--cache-disk", "--cache-disk-bytes", "--api-key"):
         if option(command, reserved) is not None:
             parser.error(f"the runner owns {reserved}")
     if int(option(command, "--context", "0")) < 32768:
@@ -366,7 +344,7 @@ def main():
         command += ["--served-model-name", "cache-lifecycle"]
     runner = Lifecycle(command, args.output, args.startup_timeout, args.fault_library,
                        args.seed_lines, args.minimum_published_tokens, args.publication_timeout,
-                       args.require_over_ram, args.staging_bytes)
+                       args.require_over_ram)
     runner.report["fault_library_sha256"] = hashlib.file_digest(
         args.fault_library.open("rb"), "sha256").hexdigest()
     try:

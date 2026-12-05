@@ -265,7 +265,7 @@ def check_stops(client, model, checks):
         result = run(f"stop_tool_argument_{streaming}",
                      {**tool_request, "stop": "SDK_STOP"}, streaming)
         assert not result["tools"] and result["finish"] == "stop", result
-        # DSML may have whitespace before the call; stopping must preserve it.
+        # A call may follow whitespace; stopping must preserve it.
         assert not result["text"].strip() and no_reasoning(result["reasoning"]), result
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -377,7 +377,7 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
         # A default server must use the model's recommended thinking mode,
         # including the same effort instructions as an explicit request.
         thinking = server_thinking != "off"
-        effort = ("high" if preset == "deepseek4" else "xhigh") if thinking else "none"
+        effort = "xhigh" if thinking else "none"
         request = {
             "model": model, "seed": 73, "max_completion_tokens": 8,
             "messages": [{"role": "user", "content": "What is two plus two?"}],
@@ -393,10 +393,6 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
         assert bool(default["reasoning"]) == thinking, default
         assert signature(default) == signature(explicit), (default, explicit)
         record("default_thinking_effort", default)
-        if preset == "deepseek4" and thinking:
-            xhigh = chat_result(client, {**request, "reasoning_effort": "xhigh"})
-            assert signature(xhigh) == signature(explicit), (xhigh, explicit)
-            record("deepseek_xhigh_maps_high", xhigh)
 
     for thinking in (False, True):
         qwen_off = preset == "qwen38" and not thinking
@@ -752,8 +748,8 @@ def check_batches(client, model, checks, width, vision=False, speculative="off")
             return result["text"], result["reasoning"], result["finish"], [
                 call["function"] for call in result["tools"]]
         if speculative == "dspark" and body["temperature"] > 0:
-            # Filtered DSpark C>1 uses p/q proposals, while C1 uses a point
-            # mass. Both preserve p, but their same-seed traces can differ.
+            # Sampled DSpark at C>1 may draw a different same-seed trace
+            # than C1 while preserving the target distribution.
             # Test exact cache replay with the same C1 execution configuration.
             repeated = chat_result(client, body, True)
             assert signature(replay) == signature(repeated), (replay, repeated)
@@ -1650,7 +1646,7 @@ def check_strict_tools(client, model, checks):
     for limit in (2, 12):
         partial = chat_result(client, {**sampled, "max_completion_tokens": limit}, True)
         assert partial["finish"] == "length" and not partial["tools"], partial
-        # Native DeepSeek calls may begin with ordinary whitespace. No partial
+        # Native calls may begin with ordinary whitespace. No partial
         # parameter or envelope markup may escape at the token limit.
         assert not partial["text"].strip(), partial
         record(f"strict_tool_limit_{limit}", partial)
@@ -1788,7 +1784,7 @@ def check_native_tools(client, model, checks, vision=False):
     # A framed delimiter cannot be represented as raw native parameter data.
     # As in llama.cpp the call stays native (#438): one call, a string value
     # and no framing in the output, never a switch to a JSON envelope.
-    delimiter = "\n</parameter>\n</｜DSML｜parameter>\\"
+    delimiter = "\n</parameter>\n</function>\\"
     fallback = json.loads(json.dumps(function))
     # Non-strict: the value cannot be generated natively, which the harness's
     # strict-schema validation would otherwise report (llama.cpp alike).
@@ -1800,7 +1796,7 @@ def check_native_tools(client, model, checks, vision=False):
         text = "".join(part.text for item in response.output if item.type == "message"
                        for part in item.content if part.type == "output_text")
         assert not any(tag in text for tag in ("<tool_call>", "<function=", "<parameter=",
-                                               "<｜DSML｜", '{"name"')), response
+                                               '{"name"')), response
         # As in llama.cpp nothing guides an unenforceable string value, so the
         # model may not finish it within the limit; a call it completes is one
         # native record call carrying a string.
@@ -1954,8 +1950,7 @@ def check_tool_edges(client, model, checks, sampling_preset=None):
         checks[f"foreign_marker_prose_stream{stream}"] = {
             **result, "foreign_marker_exercised": exercised}
 
-    # Parallel calls must survive the native framing. As in llama.cpp, a
-    # DeepSeek call block also ends the output, so no text streams after it.
+    # Parallel calls must survive the native framing.
     prompt = ("Call read twice in parallel, with path a.txt and with path b.txt. "
               "After the calls, write Done.")
     for endpoint in ("chat", "responses"):
@@ -1983,9 +1978,7 @@ def check_tool_edges(client, model, checks, sampling_preset=None):
             paths = sorted(json.loads(call["function"]["arguments"])["path"]
                            for call in result["tools"])
             assert paths == ["a.txt", "b.txt"], result
-            assert "DSML" not in result["text"] and "<tool_call>" not in result["text"], result
-            if sampling_preset == "deepseek4" and "tool" in order:
-                assert "text" not in order[order.index("tool"):], result
+            assert "<tool_call>" not in result["text"], result
 
     # The newline a model writes between parallel calls is layout, not a reply.
     # The turn has no text, as with one call, with or without thinking (#673).
@@ -2955,7 +2948,7 @@ def main():
     parser.add_argument("--suite", choices=("all", *SDK_SUITES), default="all")
     parser.add_argument("--vision", action="store_true",
                         help="Add image checks; the server needs its matching --mmproj")
-    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek4", "provider"),
+    parser.add_argument("--sampling-preset", choices=("qwen38", "provider"),
                         help="Expected text defaults; required for all/sampling-defaults. "
                              "provider reads the served model's own from /props")
     parser.add_argument("--sampling-overrides", type=json.loads, default={},

@@ -408,7 +408,7 @@ def run(args):
                 # A missing </think> must not swallow a real call there.
                 thought = "".join(reasoning)
                 assert not any(t in thought for t in (
-                    "<tool_call>\n<function=", "<｜DSML｜tool_calls>\n<｜DSML｜invoke")), (
+                    "<tool_call>\n<function=",)), (
                         "native call swallowed by reasoning", row["index"], thought)
                 for call in calls:
                     assert isinstance(json.loads(call["arguments"]), dict), call

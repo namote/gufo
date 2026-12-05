@@ -38,7 +38,7 @@ def request(model, api, thinking=False):
     )
     if thinking:
         # Asked to match the constants, greedy reasoning transcribes the long
-        # text (DeepSeek loops on its repeats); the call is what this streams.
+        # text; the call is what this streams.
         prompt = (
             "Call record exactly once. Its arguments are fixed by the constants "
             "in its schema; copy them exactly in the call. No visible prose."

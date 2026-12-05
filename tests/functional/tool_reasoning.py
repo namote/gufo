@@ -439,12 +439,8 @@ def tool_history(request, result, output):
         {"role": "tool", "tool_call_id": call["id"], "content": output}]
 
 
-def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=False):
-    """A closing tag of the client's envelope never reaches visible text.
-
-    DeepSeek follows llama.cpp instead: only its native block is a call, and
-    client envelope syntax it writes in place of one stays visible content.
-    """
+def check_envelope_closer_framing(client, model, checks, chat_result):
+    """A closing tag of the client's envelope never reaches visible text."""
     commands = {"closer_in_arguments": "printf '%s' '</invoke>'",
                 "vocab_token_in_arguments": f"printf '%s' 'EOS = \"{kImEnd}\"'",
                 "lookalike_in_arguments": "printf '%s' '<|not_a_vocab_entry|>'"}
@@ -467,15 +463,9 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
             checks[label] = result
             print(f"CHECK {label}", file=sys.stderr, flush=True)
             text = result["text"]
-            # DeepSeek may answer with the handed markup instead of a native
-            # call; as in llama.cpp, that is content and never an invented call.
-            visible_markup = deepseek and not result["tools"]
-            if name in commands and visible_markup:
-                assert commands[name] in text and result["finish"] == "stop", (
-                    "markup the model wrote instead of a call stays visible", result)
-            elif name in commands:
+            if name in commands:
                 assert_terminal_call(result, commands[name])
-            elif (not deepseek and result["tools"] and name in (
+            elif (result["tools"] and name in (
                     "explain_tool_call_syntax", "envelope_documented_then_prose",
                     "qwen_envelope_documented_then_prose")):
                 # A literal <tool_call> in Qwen prose triggers the call grammar,
@@ -549,8 +539,7 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
             # The shapes above keep their markup on the wire up to the call's
             # own arguments; every other shape must hand back neither the
             # envelope's opener nor one of its parameter tags.
-            if not visible_markup:
-                assert_no_envelope_framing(result)
+            assert_no_envelope_framing(result)
 
     # No tools: the envelope is prose, so nothing about it is framing.
     for streaming in streaming_modes():
@@ -565,8 +554,7 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
         result = chat_result(client, request, streaming)
         checks[label] = result
         print(f"CHECK {label}", file=sys.stderr, flush=True)
-        # DeepSeek may decline to copy the tag; its reply is returned as written.
-        assert "</invoke>" in result["text"] or (deepseek and result["text"].strip()), (
+        assert "</invoke>" in result["text"], (
             "framing with no tools offered is prose and must stay visible", result)
         assert not result["tools"] and result["finish"] == "stop", result
 
@@ -699,7 +687,7 @@ def without_fenced_blocks(text):
     return "\n".join(kept)
 
 
-def check_quoted_then_real_call(client, model, checks, chat_result, deepseek=False):
+def check_quoted_then_real_call(client, model, checks, chat_result):
     """A documented envelope stays prose while the call after it is parsed.
 
     The prompt hands the markup over and asks for both acts; the case reads the
@@ -744,9 +732,7 @@ def check_quoted_then_real_call(client, model, checks, chat_result, deepseek=Fal
                            "</parameter>", "</invoke>"):
                 assert marker not in prose, (
                     f"{marker} reached the visible prose", result)
-        # DeepSeek is not expected to document before calling; the call and the
-        # absence of framing in its prose are checked above.
-        assert documented or deepseek, (
+        assert documented, (
             f"{name}: the model wrote no documentation in either transport, so "
             "this case never exercised the documented-call interaction. That is "
             "a prompt or oracle problem, not a framing failure; sharpen the "
@@ -858,11 +844,10 @@ def check_tool_reasoning(client, model, checks, chat_result, sampling_preset=Non
         assert result["reasoning"].strip() == thought[:cut].strip(), result
         assert not result["text"] and not result["tools"] and result["finish"] == "stop", result
     check_disabled_tool_markers(client, model, checks, chat_result)
-    deepseek = sampling_preset == "deepseek4"
-    check_envelope_closer_framing(client, model, checks, chat_result, deepseek)
+    check_envelope_closer_framing(client, model, checks, chat_result)
     check_tail_lookalike_content(client, model, checks, chat_result)
     check_unfinished_lookalike(client, model, checks, chat_result)
     check_literal_protocol_data(client, model, checks, chat_result)
     check_html_content(client, model, checks, chat_result)
-    check_quoted_then_real_call(client, model, checks, chat_result, deepseek)
+    check_quoted_then_real_call(client, model, checks, chat_result)
     check_unfinished_inline_then_call(client, model, checks, chat_result)

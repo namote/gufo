@@ -9,12 +9,12 @@ checkpoints and unrelated small requests compete for a full RAM budget. From
 the third turn on, each turn must restore the history before the user turn two
 turns back, less one learning step, and answer as an uncached control does.
 
-Legacy runners (DeepSeek) size their RAM snapshot cache automatically; run
-this suite on a host where that budget holds at most SNAPSHOT_RATIO
-conversation checkpoints, or it fails as unqualified rather than passing
-without pressure. Qwen27B and Flash-Next keep no RAM checkpoints (capacity 0):
-the suite then skips the fill and checks that the learned divergence point is
-restored from disk, so run them with `--cache-disk`.
+A runner with a RAM snapshot cache sizes it automatically; run this suite on
+a host where that budget holds at most SNAPSHOT_RATIO conversation
+checkpoints, or it fails as unqualified rather than passing without pressure.
+Qwen27B and Flash-Next keep no RAM checkpoints (capacity 0): the suite then
+skips the fill and checks that the learned divergence point is restored from
+disk, so run them with `--cache-disk`.
 """
 
 from copy import deepcopy

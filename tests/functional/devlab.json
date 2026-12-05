@@ -1,8 +1,6 @@
 {
   "schema": 1,
-  "disabled": {
-  "deepseek4": "Temporarily disabled: its 81 GiB weights and 36-suite PR set make the Devlab run too long to finish within a PR; re-enable by removing this entry"
- },
+  "disabled": {},
  "representatives": {
     "llm": "flash-next-q4",
     "embedding": "embedding-gemma2",
@@ -47,26 +45,6 @@
       ],
       "required": [
         "Qwen3.8-27B-DFlash2-Q4_K_M.gguf"
-      ]
-    },
-    "deepseek4": {
-      "repo": "antirez/deepseek-v4-gguf",
-      "revision": "1cd7b564460821938add0475a60b942c409295e0",
-      "patterns": [
-        "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
-      ],
-      "required": [
-        "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
-      ]
-    },
-    "dspark": {
-      "repo": "antirez/deepseek-v4-gguf",
-      "revision": "e7f04037032990db0346398d249baf9fb9df1ccc",
-      "patterns": [
-        "DeepSeek-V4-Flash-DSpark-support-0731.gguf"
-      ],
-      "required": [
-        "DeepSeek-V4-Flash-DSpark-support-0731.gguf"
       ]
     },
     "embedding": {
@@ -183,17 +161,6 @@
       "mode": "dflash2",
       "sampling": "qwen38"
     },
-    "deepseek4": {
-      "title": "DeepSeek V4 Flash",
-      "category": "llm",
-      "asset": "deepseek4",
-      "target": "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf",
-      "draft_asset": "dspark",
-      "draft": "DeepSeek-V4-Flash-DSpark-support-0731.gguf",
-      "draft_option": "--dspark-model",
-      "mode": "dspark",
-      "sampling": "deepseek4"
-    },
     "embedding-gemma2": {
       "title": "EmbeddingGemma 2",
       "category": "embedding",
@@ -287,17 +254,6 @@
       "paths": ["src/models/inkling2/**", "tests/models/inkling2/**"],
       "owners": [],
       "local_check": "Run affected Inkling 2 tests locally. For decode changes, run inkling2_sampling_test and run inkling2_spec_test with the target and DSpark packs."
-    },
-    {
-      "id": "private-deepseek",
-      "priority": 20,
-      "paths": [
-        "src/models/deepseek_v4_flash/**",
-        "tests/models/deepseek_v4_flash/**"
-      ],
-      "owners": [
-        "deepseek4"
-      ]
     },
     {
       "id": "embedding",

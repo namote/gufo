@@ -3,7 +3,6 @@
 Build with `nix build` and measure binaries under `result/bin`. Per-model
 results and qualification gaps live in:
 
-- [DeepSeek V4 Flash](models/deepseek-v4-flash/BENCHMARKS.md)
 - [Qwen3.8 27B](models/qwen3.8-27b/BENCHMARKS.md)
 - [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/BENCHMARKS.md)
 - [Qwen3-TTS](models/qwen3-tts/BENCHMARKS.md)
@@ -14,7 +13,7 @@ results and qualification gaps live in:
 
 `tools/bench/model-bench.py` measures the tables of a model's `BENCHMARKS.md`
 over HTTP for Gufo and for the reference project of its category (llama.cpp
-for Qwen; antirez/ds4 for DeepSeek), writes per-table artifacts, and renders the tables
+for Qwen), writes per-table artifacts, and renders the tables
 and SVG charts between the `<!-- bench:<id> -->` markers. Workloads and table
 layouts are declared in `docs/models/<model>/artifacts/bench.json`; the
 `benchmark-model` skill in `.agents/skills` describes the procedure.
@@ -26,7 +25,6 @@ the normal development shell and hosted checks:
 | --- | --- | --- |
 | Qwen AR / DFlash2 | `.#llama-cpp-reference` | `llama-server` |
 | Flash-Next MTP | `.#llama-cpp-mtp-reference` | `llama-server-mtp` |
-| DeepSeek AR / DSpark | `.#ds4-reference` | `ds4-server`, `ds4-bench` |
 
 For example, enter the development shell and add only the needed baseline:
 
@@ -36,13 +34,6 @@ nix shell .#llama-cpp-reference .#llama-cpp-mtp-reference
 python3 tools/bench/model-bench.py --model qwen3.8-flash-next --gguf "$MODEL" \
   --mtp "$MTP" run --target reference --table single-mtp
 ```
-
-DeepSeek's HTTP payload omits pp/tg durations. The driver reads the pinned
-server's existing stage timers from its log and checks them against HTTP token
-counts. Native `ds4-bench` also supports single-session AR/DSpark, but not
-concurrency. The pinned ROCm server disables DSpark when batching, so C>1
-DSpark comparisons are **N/A**. See the
-[DS4 method](models/deepseek-v4-flash/QUALITY.md#benchmark-method).
 
 New or refreshed text-model cards use the same pp2048 prose/copying prompts
 for single-user d0 and concurrency, with tg128. The driver shares their prompt

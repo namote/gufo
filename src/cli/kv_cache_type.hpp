@@ -32,7 +32,7 @@ void RegisterKvCacheTypeOption(ArgParser& parser,
                                std::string_view group);
 
 /// The type used when `--kv-cache-type` is absent, by GGUF architecture;
-/// empty when the model's KV is not one of these types (DeepSeek's FP8).
+/// empty when the model's KV is not one of these types (unknown models).
 /// This is the only per-model default.
 [[nodiscard]] std::optional<KvCacheType> DefaultKvCacheType(
     std::string_view architecture) noexcept;

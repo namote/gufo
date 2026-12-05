@@ -166,8 +166,8 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
   const std::size_t block_qk = QuantizedBlockElements(type);
   std::size_t block_bytes = 0;
   switch (type) {
-    // GGML storage layouts also used by the DeepSeek runtime. Storage support
-    // here does not imply that every model has a compute kernel for the type.
+    // GGML storage layouts. Storage support here does not imply that every
+    // model has a compute kernel for the type.
     case core::GgmlType::kQ4_0:
       block_bytes = 18;
       break;

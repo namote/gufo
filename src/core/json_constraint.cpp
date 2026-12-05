@@ -319,15 +319,14 @@ private:
   }
 
 public:
+  // Qwen's native parameters (JsonConstraint::ToolFormat::kQwen).
   std::shared_ptr<const JsonConstraint> ToolParameters(
-      JsonConstraint::ToolFormat format, bool best_effort = false) {
+      bool best_effort = false) {
     ignore_unknown_keys_ = best_effort && !strict_;
     // Native envelope/typed-parameter approach: llama.cpp common/parsers/
-    // qwen3-coder.cpp and deepseek.cpp at
-    // 6a2743f028f78bfb88a7189607b49bde30df3769. Unlike an injected JSON
-    // envelope, this retains the syntax already taught by each model's chat
-    // template.
-    using Format = JsonConstraint::ToolFormat;
+    // qwen3-coder.cpp at 6a2743f028f78bfb88a7189607b49bde30df3769. Unlike an
+    // injected JSON envelope, this retains the syntax already taught by the
+    // model's chat template.
     const auto* root = NativeSchema(schema_);
     if (!root)
       return {};
@@ -344,7 +343,7 @@ public:
     // Qwen has no type flag for wildcard parameters. Unknown names are text
     // in its parser: emitting native tags would turn 1/true/null/[]/{} into
     // strings. Preserve JSON types instead of guessing from their spelling.
-    if (open && format == Format::kQwen)
+    if (open)
       return {};
     if (const auto* extra = root->find("additionalProperties");
         extra && !extra->is_bool() &&
@@ -365,14 +364,12 @@ public:
       if (name.empty() || name.find_first_of("<>\"=\r\n") != std::string::npos)
         return {};
       // The loose route handles literal names outside this simple subset.
-      if (format == Format::kQwen &&
-          (std::string_view(" \t\f\v").find(name.front()) !=
-               std::string_view::npos ||
-           std::string_view(" \t\f\v").find(name.back()) !=
-               std::string_view::npos))
+      if (std::string_view(" \t\f\v").find(name.front()) !=
+              std::string_view::npos ||
+          std::string_view(" \t\f\v").find(name.back()) !=
+              std::string_view::npos)
         return {};
-      const std::string close =
-          format == Format::kQwen ? "\n</parameter>\n" : "</｜DSML｜parameter>";
+      const std::string close = "\n</parameter>\n";
       const auto* schema = NativeSchema(original);
       const auto* type = schema ? schema->find("type") : nullptr;
       if (!type || !type->is_string() || schema->contains("anyOf")) {
@@ -390,7 +387,7 @@ public:
           return {};
         const bool text = types[kStringType];
         std::uint32_t typed = 0;
-        if (!text || format != Format::kQwen) {
+        if (!text) {
           bool supported = true;
           try {
             auto probe = JsonConstraintCompiler(schema_, strict_, true);
@@ -403,24 +400,9 @@ public:
         }
         const auto raw = Optional(
             Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
-        std::uint32_t value;
-        if (format == Format::kQwen) {
-          value =
-              Seq({Literal("<parameter=" + name + ">\n"), text ? raw : typed});
-        } else {
-          const auto open =
-              "<｜DSML｜parameter name=\"" + name + "\" string=\"";
-          Sequence choices;
-          if (text)
-            choices.push_back(Seq({Literal(open + "true\">"), raw}));
-          if (types.count() > (text ? 1U : 0U))
-            choices.push_back(Seq({Literal(open + "false\">"), typed}));
-          value = Alt(choices);
-        }
-        members.emplace_back(
-            name,
-            Seq({value,
-                 Literal(format == Format::kQwen ? close : close + "\n")}));
+        const auto value =
+            Seq({Literal("<parameter=" + name + ">\n"), text ? raw : typed});
+        members.emplace_back(name, Seq({value, Literal(close)}));
         continue;
       }
       const bool string = type->str() == "string";
@@ -469,35 +451,22 @@ public:
       } else {
         value = Visit(original, 1);
       }
-      const auto open = format == Format::kQwen
-                            ? "<parameter=" + name + ">\n"
-                            : "<｜DSML｜parameter name=\"" + name +
-                                  "\" string=\"" + (string ? "true" : "false") +
-                                  "\">";
-      members.emplace_back(
-          name, Seq({Literal(open), value,
-                     Literal(format == Format::kQwen ? close : close + "\n")}));
+      members.emplace_back(name, Seq({Literal("<parameter=" + name + ">\n"),
+                                      value, Literal(close)}));
     }
-    const auto body = Arguments(members, required);
-    grammar_->root_ =
-        open ? Seq({body, Repeat(OpenToolParameter(format, *properties))})
-             : body;
+    grammar_->root_ = Arguments(members, required);
     return Finish();
   }
 
   // Native parameters for schemas ToolParameters cannot enforce exactly, as
-  // llama.cpp common/parsers/qwen3-coder.cpp and deepseek.cpp build them: only
+  // llama.cpp common/parsers/qwen3-coder.cpp builds them: only
   // the root object's declared properties are parameters, a parameter
   // admitting strings is raw text, and other values follow the supported parts
   // of their schema. The request keeps the template's native syntax instead of
   // a JSON envelope.
-  std::shared_ptr<const JsonConstraint> LooseToolParameters(
-      JsonConstraint::ToolFormat format) {
-    using Format = JsonConstraint::ToolFormat;
+  std::shared_ptr<const JsonConstraint> LooseToolParameters() {
     ignore_unknown_keys_ = true;
-    const bool qwen = format == Format::kQwen;
-    const std::string close =
-        qwen ? "\n</parameter>\n" : "</｜DSML｜parameter>";
+    const std::string close = "\n</parameter>\n";
     // A root reference is followed as ToolParameters does; other roots that
     // are not objects declare no parameters, as in llama.cpp.
     const auto* root = &schema_;
@@ -529,8 +498,7 @@ public:
       // A name holding the tag's own delimiter cannot be read back. Other
       // names, including surrounding spaces, are written literally as llama.cpp
       // does; the parser matches declared names exactly.
-      if (name.empty() ||
-          name.find_first_of(qwen ? ">\r\n" : "\"\r\n") != std::string::npos) {
+      if (name.empty() || name.find_first_of(">\r\n") != std::string::npos) {
         required.erase(name);
         continue;
       }
@@ -539,7 +507,7 @@ public:
         types.set();
       const bool text = types[kStringType];
       std::uint32_t typed = 0;
-      if (!text || !qwen) {
+      if (!text) {
         // Probe separately, including productivity: an unsatisfiable value
         // is guidance here and must not make the whole tool uncallable.
         bool supported = true;
@@ -589,29 +557,16 @@ public:
         } catch (const std::invalid_argument&) {
         }
       }
-      std::uint32_t value;
-      if (qwen) {
-        value =
-            Seq({Literal("<parameter=" + name + ">\n"), text ? raw : typed});
-      } else {
-        const auto open = "<｜DSML｜parameter name=\"" + name + "\" string=\"";
-        Sequence choices;
-        if (text)
-          choices.push_back(Seq({Literal(open + "true\">"), raw}));
-        if (types.count() > (text ? 1U : 0U))
-          choices.push_back(Seq({Literal(open + "false\">"), typed}));
-        value = Alt(choices);
-      }
-      members.emplace_back(name,
-                           Seq({value, Literal(qwen ? close : close + "\n")}));
+      const auto value =
+          Seq({Literal("<parameter=" + name + ">\n"), text ? raw : typed});
+      members.emplace_back(name, Seq({value, Literal(close)}));
     }
     grammar_->root_ = Arguments(members, required);
     return Finish();
   }
 
-  std::shared_ptr<const JsonConstraint> OpenToolParameters(
-      JsonConstraint::ToolFormat format) {
-    grammar_->root_ = Repeat(OpenToolParameter(format, json::Value::object()));
+  std::shared_ptr<const JsonConstraint> OpenToolParameters() {
+    grammar_->root_ = Repeat(OpenToolParameter());
     return Finish();
   }
 
@@ -655,40 +610,18 @@ private:
     return suffix(suffix, 0);
   }
 
-  std::uint32_t OpenToolParameter(JsonConstraint::ToolFormat format,
-                                  const json::Value& properties) {
-    using Format = JsonConstraint::ToolFormat;
-    const bool qwen = format == Format::kQwen;
+  // One Qwen parameter of any name; its value is raw text.
+  std::uint32_t OpenToolParameter() {
     // Dynamic names must survive the native parser's trimming and cannot
     // contain tag/attribute delimiters. Values retain literal UTF-8 text.
-    auto name_schema = json::parse(
+    const auto name_schema = json::parse(
         R"({"type":"string","pattern":"^[^<>\"=\\s](?:[^<>\"=\\r\\n]*[^<>\"=\\s])?$"})");
-    if (!properties.empty()) {
-      std::string excluded = "^(?!(?:";
-      bool separator = false;
-      for (const auto& [name, value] : properties.members()) {
-        (void)value;
-        if (separator)
-          excluded += '|';
-        separator = true;
-        excluded += RegexLiteral(name);
-      }
-      excluded += ")$)";
-      name_schema["pattern"] =
-          excluded + name_schema.find("pattern")->str().substr(1);
-    }
-    const auto name =
-        Lexeme(JsonSchemaLexeme::RawString(name_schema, qwen ? ">" : "\""));
-    const std::string close =
-        qwen ? "\n</parameter>\n" : "</｜DSML｜parameter>";
+    const auto name = Lexeme(JsonSchemaLexeme::RawString(name_schema, ">"));
+    const std::string close = "\n</parameter>\n";
     const auto raw = Optional(
         Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
-    const auto value = qwen ? Seq({Literal(">\n"), raw})
-                            : Alt({Seq({Literal("\" string=\"true\">"), raw}),
-                                   Seq({Literal("\" string=\"false\">"),
-                                        GenericValue(kMaxDepth)})});
-    return Seq({Literal(qwen ? "<parameter=" : "<｜DSML｜parameter name=\""),
-                name, value, Literal(qwen ? close : close + "\n")});
+    const auto value = Seq({Literal(">\n"), raw});
+    return Seq({Literal("<parameter="), name, value, Literal(close)});
   }
 
   // JSON value kinds a parameter admits, as llama.cpp common/json-schema.cpp
@@ -2082,7 +2015,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   } else if (grammar && format != ToolFormat::kJson) {
     try {
       grammar = JsonConstraintCompiler(normalized, strict, true)
-                    .ToolParameters(format, best_effort);
+                    .ToolParameters(best_effort);
     } catch (const std::invalid_argument&) {
       if (strict)
         throw;
@@ -2100,7 +2033,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   if (!grammar && format != ToolFormat::kJson) {
     try {
       grammar = JsonConstraintCompiler(normalized, strict, true)
-                    .LooseToolParameters(format);
+                    .LooseToolParameters();
     } catch (const std::invalid_argument&) {
       grammar = OpenToolParameters(format);
     }
@@ -2119,15 +2052,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     return OpenSyntaxToolParameters(Syntax(format));
   static const auto qwen = [] {
     const auto schema = json::Value::object();
-    return JsonConstraintCompiler(schema, false)
-        .OpenToolParameters(ToolFormat::kQwen);
+    return JsonConstraintCompiler(schema, false).OpenToolParameters();
   }();
-  static const auto deepseek = [] {
-    const auto schema = json::Value::object();
-    return JsonConstraintCompiler(schema, false)
-        .OpenToolParameters(ToolFormat::kDeepSeek);
-  }();
-  return format == ToolFormat::kQwen ? qwen : deepseek;
+  return qwen;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
@@ -2262,18 +2189,16 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_.push_back({std::move(bytes)});
     return id;
   };
-  const bool deepseek = format == ToolFormat::kDeepSeek;
   // A JSON-shaped provider syntax (upstream #1013 BuildTools without tagged
-  // arguments); null for the three formats built in here.
+  // arguments); null for the two formats built in here.
   const ToolSyntax* syntax =
       format == ToolFormat::kInkling2 ? &Syntax(format) : nullptr;
-  const std::string_view marker = syntax     ? std::string_view(syntax->open)
-                                  : deepseek ? "<｜DSML｜tool_calls>"
-                                             : "<tool_call>";
-  const auto end = literal(syntax ? std::string_view(syntax->close)
-                           : format == ToolFormat::kJson ? "}</tool_call>"
-                           : deepseek                    ? "</｜DSML｜invoke>"
-                                      : "</function>\n</tool_call>");
+  const std::string_view marker =
+      syntax ? std::string_view(syntax->open) : "<tool_call>";
+  const auto end =
+      literal(syntax                        ? std::string_view(syntax->close)
+              : format == ToolFormat::kJson ? "}</tool_call>"
+                                            : "</function>\n</tool_call>");
   // llama.cpp SPACE_RULE: empty, one space, or 1–2 newlines followed by up to
   // 20 spaces/tabs (common/json-schema-to-grammar.cpp).
   auto space_rule = [&] {
@@ -2336,12 +2261,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     return base;
   };
   const auto prose = plain_answer ? text(calls) : UINT32_MAX;
-  // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end the
-  // output: parallel calls share one DeepSeek block, Qwen calls may follow
-  // each other, and no text may follow them. Text after a call is where
-  // echoed framing used to leak into content (#383, #438).
+  // As in llama.cpp's Qwen3-Coder parser, calls end the output: Qwen calls
+  // may follow each other, and no text may follow them. Text after a call is
+  // where echoed framing used to leak into content (#383, #438).
   const bool qwen = format == ToolFormat::kQwen;
-  const bool ends_output = deepseek || qwen || !plain_answer;
+  const bool ends_output = qwen || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);
@@ -2352,27 +2276,17 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       grammar->rules_[after] = {{space}};
       if (parallel)
         grammar->rules_[after].push_back({space, literal(marker), calls});
-    } else if (parallel && !deepseek) {
+    } else if (parallel) {
       const auto begin = literal(marker);
       grammar->rules_[after].push_back({begin, calls});
     }
-  }
-  if (deepseek) {
-    const auto finish = literal("\n</｜DSML｜tool_calls>");
-    const auto tail = static_cast<std::uint32_t>(grammar->rules_.size());
-    grammar->rules_.push_back({{finish, after}});
-    if (parallel)
-      grammar->rules_[tail].push_back({calls});
-    after = tail;
   }
   std::map<const JsonConstraint*, std::uint32_t> imported;
   if (answer)
     imported.emplace(answer.get(), answer->root_);
   if (format != ToolFormat::kJson) {
     grammar->reasoning_tool_prefix_ =
-        syntax     ? syntax->open + syntax->name_prefix
-        : deepseek ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
-                   : "<tool_call>\n<function=";
+        syntax ? syntax->open + syntax->name_prefix : "<tool_call>\n<function=";
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
@@ -2384,12 +2298,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
         syntax ? syntax->name_prefix + name + syntax->name_suffix
         : format == ToolFormat::kJson
             ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
-        : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
-                   : "\n<function=" + name + ">\n");
+            : "\n<function=" + name + ">\n");
     // The header text after the reasoning phase's tool prefix.
-    const auto header_tail = syntax     ? name + syntax->name_suffix
-                             : deepseek ? name + "\">\n"
-                                        : name + ">\n";
+    const auto header_tail = syntax ? name + syntax->name_suffix : name + ">\n";
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
       grammar->rules_[calls].push_back({begin, found->second, end, after});

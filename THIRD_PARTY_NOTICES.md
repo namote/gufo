@@ -35,19 +35,16 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | llama.cpp / ggml | Adapted quantization, attention and model-private HIP kernels | `MIT` | `5c0e9468378eba6bf3cc1989ff5d62fbbe4d9e3a`; attention `e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0` | [llama.cpp](https://github.com/ggml-org/llama.cpp) |
 | mikealanni/gufo | Adapted Flash-Next GDN row reuse and SSM stride optimization | `MIT` | `f450218743bcaf77e3e1f8fab78f4cd4e4aafae3` | [gufo fork](https://github.com/mikealanni/gufo/tree/f450218743bcaf77e3e1f8fab78f4cd4e4aafae3) |
 | Qwen chat templates | Reference Jinja and adapted renderer behavior | `Apache-2.0` | `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` (27B), `de4b8e4d43b917e7706784d8bb445c9af86a3540` (Flash-Next) | [Qwen](https://huggingface.co/Qwen/Qwen3.8-27B) |
-| DS4 | Adapted loader, tokenizer, sessions and HIP kernels | `MIT` | `84cc882352757baf628a1776badf7cc54d584e28` | [antirez/ds4](https://github.com/antirez/ds4) |
-| DS4 GB10/GX10 fork | Adapted paired MoE launch code, now HIP | `MIT` | `910501e` | [xangel82/DS4](https://github.com/xangel82/DS4-GB10-GX10-DSpark-CUDA) |
+| DS4 | Adapted HIP MMQ changes in the Flash-Next quantized tier (`ds4:` comments) and the pinned `gufo eval` capability cases; the DeepSeek V4 Flash runtime adapted from it was removed on 2026-12-05 | `MIT` | `84cc882352757baf628a1776badf7cc54d584e28` | [antirez/ds4](https://github.com/antirez/ds4) |
+| DS4 GB10/GX10 fork | Adapted paired MoE launch code, now HIP, carried into the Flash-Next quantized tier | `MIT` | `910501e` | [xangel82/DS4](https://github.com/xangel82/DS4-GB10-GX10-DSpark-CUDA) |
 | h3.c | Adapted H3 geometry, scheduling and sampler; implementation reference | `MIT` | `8974cc055ea9c02fcd14cc27dfda3e1027c05153` | [antirez/h3.c](https://github.com/antirez/h3.c) |
 | ccv TensorOps ancestry | Attribution retained through h3.c | `BSD-3-Clause` | h3.c pin above | [liuliu/ccv](https://github.com/liuliu/ccv) |
 
-Upstream license texts are retained in `licenses/` and
-[src/models/deepseek_v4_flash/LICENSE.ds4](src/models/deepseek_v4_flash/LICENSE.ds4)
+Upstream license texts are retained in `licenses/` (DS4: [licenses/ds4.txt](licenses/ds4.txt))
 and [src/models/inkling2/LICENSE.inkling2](src/models/inkling2/LICENSE.inkling2).
 CMake installs these with `LICENSE`, `NOTICE` and this inventory under
 `share/licenses/gufo`. Preserve embedded copyright notices when modifying
 adapted code. Model-private changes and import boundaries are recorded in the
-[DS4 provenance](src/models/deepseek_v4_flash/UPSTREAM.md),
-[DS4 HIP import](src/models/deepseek_v4_flash/kernels/rocm/mmq/VENDOR.md),
 [Flash-Next HIP import](src/models/qwen4exp/kernels/rocm/mmq/VENDOR.md),
 [Inkling 2 Mini import](src/models/inkling2/THIRD_PARTY.md)
 and [H3 quality record](docs/models/minimax-h3/QUALITY.md).
@@ -65,10 +62,10 @@ not just this MIT license. The pinned Nixpkgs expressions and `flake.lock`
 identify those sources and build recipes; a source URL alone is not a substitute
 for fulfilling the applicable distribution terms.
 
-The official 0731 DeepSeek continuations in
-`tests/models/deepseek_v4_flash/fixtures/official-0731.json` come from DS4 revision
-`6289c516273979173abbc062209a81dd3706b804`; the fixture retains source hashes and
-its upstream MIT notice. External model files are never part of the binary package.
+The `gufo eval` capability cases in `tests/fixtures/eval/antirez-ds4.json`
+come from DS4 revision `84cc882352757baf628a1776badf7cc54d584e28`; each case
+retains its dataset license and source hash. External model files are never
+part of the binary package.
 
 ## Optimization inspiration
 
@@ -99,7 +96,6 @@ Nathan Wilson's notice is retained in
 | Requests | Evaluation HTTP client | `Apache-2.0` | flake.lock | [Requests](https://github.com/psf/requests) |
 | OpenAI Python SDK | Local API compatibility checks; not shipped | `Apache-2.0` | 2.41.1; flake.lock | [openai-python](https://github.com/openai/openai-python) |
 | SoX | Development audio utility | `GPL-2.0-or-later` | flake.lock | [SoX](https://sourceforge.net/projects/sox/) |
-| antirez/ds4 | Optional benchmark package; not shipped with Gufo | `MIT` | `0aaea5a238fb41a35106a551e73c8409dfb751ac` | [Nix recipe](.devops/nix/ds4-reference.nix) |
 | llama.cpp reference builds | Optional benchmark packages; not shipped with Gufo | `MIT` | Release `68d9053a`; Flash-Next MTP `6fcaa16f` | [Nix recipes](.devops/nix/llama-cpp-reference.nix) |
 | Kyojin / ExLlamaV3 (Yamz-Labs fork of turboderp-org/exllamav3) | External EXL3 converter, fetched at build time for `tools/exl3_quant/`; never vendored or shipped | `MIT` (Copyright (c) 2025 Turboderp; LICENSE kept in the fetched archive) | v1.8.6 `fbde8a3670c80727a202da3bce581da2de7c88da`; archive SHA-256 `dae498bd6bb2767dd06e46a94fa1dafa9b33be9362d0c8bbce0ae1c2b99f7194` | [Yamz-Labs/kyojin](https://github.com/Yamz-Labs/kyojin), [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3); [pin](tools/exl3_quant/kyojin/pin.py) |
 | Torchvision AlexNet weights | Evaluation data only; not shipped | `NOASSERTION` | SHA-256 `7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02` | [PyTorch model distribution](https://download.pytorch.org/models/alexnet-owt-7be5be79.pth) |

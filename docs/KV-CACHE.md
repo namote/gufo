@@ -42,8 +42,9 @@ rows the session cannot lend are first copied into bounded pinned host arenas.
 Disk transfers use fixed 1 MiB staging regardless of checkpoint size.
 
 The RAM snapshot cache described in the sections below (grid checkpoints, RAM
-retention priorities, the 128-record pool, automatic RAM budget) remains in
-use only for DeepSeek and other legacy runners. Earlier Qwen examples and
+retention priorities, the 128-record pool, automatic RAM budget) remains only
+for legacy runners; no served model uses it since DeepSeek V4 Flash was
+removed (2026-12-05). Earlier Qwen examples and
 measurements describe that former implementation; they are historical
 evidence, rather than qualification of the component path.
 
@@ -81,7 +82,7 @@ flowchart LR
 ```
 
 The in-memory tier is always on: live session frontiers for every runner,
-plus retained RAM snapshots for legacy runners (DeepSeek). Qwen27B and
+plus retained RAM snapshots for legacy runners. Qwen27B and
 Flash-Next keep no RAM snapshots, so for them every checkpoint is on disk. The
 disk tier is opt-in, adds restart safety, and can additionally *learn*
 boundaries between conversations that merely share a prefix.
@@ -407,7 +408,6 @@ progress share the RAM budget. Qwen27B and Flash-Next keep no RAM checkpoints
 | Capture host arenas (Qwen27B, Flash-Next, Inkling 2 Mini) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
 | Cache metadata (Qwen27B, Flash-Next, Inkling 2 Mini) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
-| Disk staging bytes (DeepSeek; Qwen27B, Flash-Next and Inkling 2 Mini reject the option) | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
 | Paged KV pool bytes, device (Qwen27B, FP16 attention KV) | every session's full context | `--kv-pool-bytes` |
 | Inkling 2 Mini state pages, device | every session's full context, and never within the host floor (MemTotal / 16, 4–8 GiB) | `--sessions`, `--context`, `--kv-pool-bytes` |
 
@@ -425,8 +425,7 @@ one is written to disk first when there is a disk cache). Otherwise admission
 waits for running requests. The pool must hold one full-context session; other
 models refuse a nonzero value.
 
-The legacy RAM budget below applies only to DeepSeek and other legacy
-runners; it has no option. With a DFlash2 draft, the Qwen3.8-27B sessions pin
+The legacy RAM budget below applies only to legacy runners; it has no option. With a DFlash2 draft, the Qwen3.8-27B sessions pin
 one prompt capture of about 400 MiB at startup, shared by every session,
 reported as `slot_pinned_bytes`; the component-cache ledger keeps it charged.
 
@@ -473,9 +472,7 @@ conversations:
 - Run fewer `--sessions`: each Flash-Next session at 262144 context holds about
   6.3 GB of state that the cache can use instead.
 - Add `--cache-disk` so checkpoints that leave RAM can still be restored from
-  disk. DeepSeek also needs `--cache-disk-staging-bytes` above the
-  snapshot size; Qwen27B and Flash-Next stream any size through their
-  internal buffer and reject the option.
+  disk. Qwen27B and Flash-Next stream any size through their internal buffer.
 
 See #343.
 
@@ -547,10 +544,14 @@ checkpoint the index could not take; a restart finds it),
 `event=live_frontier_unindexed` (the next turn restores from disk instead of
 continuing in place).
 
+Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size
+stream through it. Its size did not change restore or write speed (#562), and a
+larger buffer only took pinned RAM and device heap, so there is no option for
+it.
+
 | Option | Meaning |
 | --- | --- |
 | `--cache-disk-bytes` | Counts referenced, temporary and orphaned files. A lower budget at startup removes temporaries and orphans, then the oldest checkpoints by creation order: use history does not survive a restart. |
-| `--cache-disk-staging-bytes` | Rejected: startup fails before any weights load. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. Its size did not change restore or write speed (#562), and a larger value only took pinned RAM and device heap. |
 | `--cache-disk DIR` | Owned by one Qwen27B or Flash-Next server. A second one fails at startup, before its sessions allocate, with an ownership error naming the directory. Other models do not take this lock. Startup removes earlier-release `*.kvc` and `.tmp-*` files from the directory, including those of another model's server sharing it. |
 
 The startup line `schema=component-cache-v1 event=configured` reports
@@ -842,7 +843,7 @@ full context (a larger N is clamped); it must hold one full-context session,
 else the load fails (checked after the weights load). Row admission
 then waits while the ledger cannot hold a request (one request at a time is
 guaranteed its full context, `event=kv_guarantor`; a decoder that cannot grow
-parks, `event=kv_wait`/`kv_resume`). `--cache-disk-staging-bytes` is refused.
+parks, `event=kv_wait`/`kv_resume`).
 
 ## What invalidates reuse
 
@@ -908,7 +909,7 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | `event=snapshot action=skipped reason=entry_capacity` | no checkpoint record could be replaced safely for this capture |
 | `event=snapshot action=skipped reason=byte_capacity` | legacy runners: a checkpoint did not fit the RAM budget |
 | `event=disk_cache action=removed reason=lru` | legacy runners: a disk entry was evicted to stay inside `--cache-disk-bytes` |
-| `event=disk_cache action=skipped reason=staging_capacity` | a checkpoint exceeded `--cache-disk-staging-bytes` and was never written |
+| `event=disk_cache action=skipped reason=staging_capacity` | legacy runners: a checkpoint exceeded the disk staging budget and was never written |
 | `event=disk_cache action=skipped reason=min_step` | a checkpoint was less than 2048 tokens past a stored prefix; RAM still retains it |
 
 Per-request outcomes appear in the completion log and in `usage.gufo`:

@@ -75,13 +75,13 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session |
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
-| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next, `kvarn-k6v6` on Inkling 2 Mini, FP8 (not selectable) on DeepSeek |
+| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next, `kvarn-k6v6` on Inkling 2 Mini |
 | `--recurrent-state` | `fp32`; Qwen3.8-27B takes `fp16` and `bf16`, Flash-Next `fp16` |
 | `--hc-mode` | `fp16`; Flash-Next only |
 | `--inkling-dense-precision` | `stored`; Inkling 2 Mini only |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
-| Thinking / reasoning effort | Enabled; Qwen `xhigh`, DeepSeek `high` |
+| Thinking / reasoning effort | Enabled; Qwen `xhigh` |
 
 `--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6|kvarn-k8v8` selects attention KV storage; a
 model takes an explicit value only when it stores KV that way. Qwen3.8-27B
@@ -95,8 +95,7 @@ and the DSpark layer stay FP16; see [KV-CACHE.md](KV-CACHE.md#inkling-2-mini))
 and also takes `fp16`, `kvarn-k4v2` and `kvarn-k4v4`. On a 9,176-token dump
 k6v6 adds +0.000 KL to decode and +0.004 to prefill over FP16 at the same
 speed, and stores 13,108 bytes per token of global K/V instead of 32,768.
-DeepSeek V4 Flash keeps FP8 KV and refuses any value: `DeepSeek V4 Flash does
-not take --kv-cache-type (its KV cache is FP8)`. The type is part of the Qwen
+The type is part of the Qwen
 continuation identity (`kv_storage=` and the state ABI), so checkpoints made
 with one KV type are never restored into another.
 
@@ -148,7 +147,6 @@ setting independently, including when changing thinking mode.
 
 | Model / mode | Temperature | Top-p | Top-k | Presence penalty |
 | --- | --- | --- | --- | --- |
-| DeepSeek V4 Flash 0731 (agentic) | 1.0 | 0.95 | 0 | 0 |
 | Qwen3.8 27B / Flash-Next, thinking | 1.0 | 0.95 | 20 | 0 |
 | Qwen3.8 27B / Flash-Next, thinking off | 0.7 | 0.8 | 20 | 1.5 |
 
@@ -158,18 +156,13 @@ Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
 their own settings.
 Use `--think off` or request `"reasoning_effort": "none"` to disable thinking.
-DeepSeek maps `minimal`/`low` to `low`, `medium`/`high`/`xhigh` to `high`,
-and `max` to `max`.
 The [functional suite](../tests/functional/README.md) with
-`--suite sampling-defaults --sampling-preset qwen38` (or
-`deepseek4`) compares omitted and explicit settings, including C2 replay.
+`--suite sampling-defaults --sampling-preset qwen38` compares omitted and
+explicit settings, including C2 replay.
 
 Sources: [Qwen27B](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices),
-[Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next#best-practices),
-[DeepSeek 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731/blob/7872f01b1d1fe23eabc4c98b48bffcef5a386062/README.md),
-[DeepSeek thinking defaults](https://api-docs.deepseek.com/guides/thinking_mode).
-DeepSeek's 0.95 top-p is its agentic recommendation; neutral penalties and
-disabled unspecified filters are Gufo defaults.
+[Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next#best-practices).
+Neutral penalties and disabled unspecified filters are Gufo defaults.
 
 ```sh
 nix build
@@ -200,20 +193,8 @@ actual prefill work; cache use; logical concurrency; physical execution width;
 and the executed plan. Prompts, generated text, local paths, request IDs, and
 token IDs are excluded.
 
-DeepSeek V4 Flash batches up to eight active requests. Each request owns its
-attention caches, compressor state, position, and sampling state. Dense and
-expert projections share weight reads across the batch; one request uses the
-single-session path.
-
-With `--dspark-model <support.gguf>`, DSpark is selected automatically unless
-`--speculative off` is explicit. Greedy and sampled requests keep independent
-samplers, cache state and draft policies. C1 uses point-mass proposals and
-retains seeded AR token identity; filtered sampled C>1 can use compact
-probabilistic proposals with exact p/q acceptance and residual correction.
-That route preserves the target distribution with its own seeded trace.
-Request decoding leaves EOS and later speculative tokens out of the reusable
-checkpoint. Fixed-length benchmarks may continue through EOS.
-See the [DS4 benchmark and quality contract](models/deepseek-v4-flash/BENCHMARKS.md).
+With `--dspark-model <drafter.gguf>` (Inkling 2 Mini), DSpark is selected
+automatically unless `--speculative off` is explicit.
 
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
 indexer, sampling and MTP state per session. Prefix snapshots retain complete
@@ -289,14 +270,7 @@ keeps that size); admission waits while it cannot hold a request.
 On Inkling 2 Mini `--kv-pool-bytes N` caps the demand-mapped state pages every
 session's growing K/V takes (0 keeps every session's full context); it must
 hold one full-context session.
-DeepSeek and other legacy runners keep an automatic RAM snapshot budget, capped
-at 32 GiB and half the available host RAM after model/state allocation,
-respecting container limits; it has no option. Available RAM is `MemAvailable`
-minus `CmaFree`: free CMA pages, such as the kernel's KHO scratch area on
-Ubuntu 26.04, only hold movable pages, not GPU allocations. Their disk staging
-and temporary disk-save buffers are separate from this RAM budget. The 128
-checkpoint records are independent of `--sessions`; more than one can belong
-to a conversation. Other models allocate payloads only when captured. Under pressure, optional
+Checkpoint payloads are allocated only when captured. Under pressure, optional
 copies give way before another conversation's last useful checkpoint.
 
 Qwen27B uses component-cache slots in both AR and DFlash2 modes. A checkpoint
@@ -310,23 +284,21 @@ evicts that state is described in [the KV cache](KV-CACHE.md).
 `cache_prompt: false` on
 `/v1/chat/completions`, `/v1/responses`, `/v1/completions` or `/completion`
 bypasses memory and disk lookup for that request; the result can still
-populate the cache. `null` keeps the default, `true`. DeepSeek and Qwen tool
+populate the cache. `null` keeps the default, `true`. Qwen tool
 requests retain a checkpoint before the assistant-generation suffix, including
-when a client drops the interrupted assistant and appends `"."` after a tool result. DeepSeek
-also accounts for tokenization changes where adjacent user/tool turns join.
+when a client drops the interrupted assistant and appends `"."` after a tool result.
 Qwen requests retain this checkpoint with thinking enabled or disabled.
 Warm continuations preserve the reused frontier before prefill and save the
 new stable boundary too. A second full-prompt checkpoint enables exact retries
-without prefill; on DeepSeek all copies share the same snapshot-memory budget.
+without prefill.
 Exact live continuations reuse generated tokens. The server reports cached
 and newly processed tokens separately; resuming from the checkpoint processes
 the short suffix. System instructions, tool definitions and image identities
 must match the retained prefix.
 
 `cache_persist: false` on the same endpoints keeps the request's own
-checkpoints off [`--cache-disk`](KV-CACHE.md#the-disk-tier): DeepSeek keeps
-them in RAM until eviction or a restart; Qwen27B and Flash-Next take none, and
-only the session's live frontier serves the next turn. The request can still restore disk
+checkpoints off [`--cache-disk`](KV-CACHE.md#the-disk-tier): Qwen27B and
+Flash-Next take none, and only the session's live frontier serves the next turn. The request can still restore disk
 checkpoints that other requests wrote, and a later request without the flag
 that sends the same prefix can write its own. `null` keeps the default, `true`.
 Each response echoes the value it applied as a top-level `cache_persist`
@@ -371,25 +343,12 @@ The first start on a directory written by an earlier release removes its old
 checkpoint files (`*.kvc`), and the cache refills as conversations run. Do not
 share a directory with another model server; the component cache removes
 their checkpoint and temporary files too, including writes in progress.
-Qwen27B, Flash-Next and Inkling 2 Mini reject `--cache-disk-staging-bytes`, with or without
-`--cache-disk`: startup fails with an error naming the option, before any
-weights load. Writes and restores
-stream each checkpoint through an internal 1 MiB pinned buffer, piece by piece;
-a larger buffer did not change restore or write speed and took pinned RAM and
-device heap from the sessions. Remove the option from Qwen27B,
-Flash-Next and Inkling 2 Mini command lines.
-
-For DeepSeek, `--cache-disk-staging-bytes 0` (the default) selects the
-smaller of one eighth of available host RAM after model/session loading
-(including cgroup limits) and the disk budget. This bounds queued
-captures/writes and each disk read separately; it allocates nothing upfront.
-Live model state and retained RAM snapshots have separate budgets.
-Snapshots that exceed either limit are skipped with their required size and
-available budget logged; live conversation reuse remains available. Existing
-files that exceed the current staging limit are preserved subject to disk LRU
-eviction and can be reused after restarting with sufficient staging.
-Qwen27B streams large checkpoints through the same fixed 1 MiB staging buffer;
-`--cache-disk-bytes` still needs to fit the retained checkpoints.
+Writes and restores stream each checkpoint through an internal 1 MiB pinned
+buffer, piece by piece; a larger buffer did not change restore or write speed
+and took pinned RAM and device heap from the sessions. There is no option to
+size it (the former `--cache-disk-staging-bytes` served only the removed
+DeepSeek V4 Flash model). `--cache-disk-bytes` still needs to fit the retained
+checkpoints.
 
 For a focused cancellation check, run
 `python3 tests/functional/continuation.py --output /tmp/cache-check.json`
@@ -455,7 +414,7 @@ it logs a `queue_budget_exceeded` warning and starts anyway.
 `--think auto` uses the model's default. Qwen27B and Flash-Next match the
 official Jinja: thinking enabled, `xhigh` effort, prior reasoning preserved.
 Use `--think off` or `chat_template_kwargs.enable_thinking=false` for direct
-answers. DeepSeek defaults to thinking with `high` effort. Quality comparisons
+answers. Quality comparisons
 must use the same reasoning mode and effort.
 
 `--reasoning-budget N` caps reasoning at N tokens on Chat, Responses and
@@ -465,7 +424,7 @@ ends reasoning at once. Chat and Responses override it per request with
 `thinking.budget_tokens` when `thinking.type` is `enabled`. Tokens are counted
 from the reasoning start, including the newline after Qwen's `<think>`. Once
 the budget is spent and the last token completes its UTF-8 character, the
-model's reasoning end is forced: `\n</think>` for Qwen, `</think>` for DeepSeek.
+model's reasoning end is forced: `\n</think>` for Qwen.
 For an ASCII Qwen response that reaches the cap, N generated reasoning tokens
 precede `</think>`. A natural end can use fewer tokens, and completing a UTF-8
 character can require more. A Qwen `<tool_call>` also ends reasoning. The budget
@@ -480,7 +439,7 @@ must also be positive. The server does not automatically reserve part of
 they need that room.
 
 Keep `reasoning_effort` (Chat) or `output_config.effort` (Messages) consistent
-across turns while thinking is enabled: Qwen and DeepSeek render the effort
+across turns while thinking is enabled: Qwen renders the effort
 instruction into the prompt, so changing it changes the prompt prefix and can
 force a full conversation prefill.
 
@@ -499,7 +458,7 @@ force a full conversation prefill.
 }
 ```
 
-Pi's native DeepSeek request shape is also accepted:
+Pi's DeepSeek-API request shape is also accepted:
 
 ```json
 {
@@ -508,8 +467,8 @@ Pi's native DeepSeek request shape is also accepted:
 }
 ```
 
-`thinking.type` accepts `enabled` or `disabled`. DeepSeek also accepts
-`thinking_mode` (`thinking`, `chat`, or `auto`) in `chat_template_kwargs`.
+`thinking.type` accepts `enabled` or `disabled`. `chat_template_kwargs` also
+accepts `thinking_mode` (`thinking`, `chat`, or `auto`).
 Conflicting controls return `invalid_reasoning`. In template kwargs,
 `enable_thinking=false` suppresses the configured effort, matching Qwen's
 Jinja; a non-off top-level `reasoning_effort` explicitly enables reasoning.
@@ -1492,8 +1451,7 @@ after any text block (`text`, `input_text`, or `output_text`) anywhere in the
 final assistant message returns 400,
 including empty text/thinking blocks and a later return to text. Streaming
 uses `thinking_delta` until the close, then `text_delta`. The count-tokens route
-uses the same open prompt. Other model families (DeepSeek, Gemma, MiniMax)
-return 400 `unsupported_continue_final_message` for either API. Responses keeps
+uses the same open prompt. Other model families return 400 `unsupported_continue_final_message` for either API. Responses keeps
 its existing behavior; it has no same-turn prefill control in this adapter.
 
 Cache lookup uses the complete rendered token sequence, including the partial
@@ -1555,7 +1513,7 @@ checks must run in a separate authorized window, not beside live production.
 - `model`
 - `messages`: `system` and `developer` messages may appear at any position.
   Agent clients such as Codex send them mid-conversation after context
-  compaction or when session settings change. DeepSeek renders them in place.
+  compaction or when session settings change.
   Qwen's template accepts only one leading system turn, so Qwen models hoist
   them into it in their original relative order. That changes the prompt head:
   the request that introduces such a message is prefilled again, and later
@@ -1824,10 +1782,7 @@ memory until restart. Without the option the paths answer 404; with
 
 Tool calls are emitted only for declared functions when `tool_choice` allows
 calling tools. With `auto`, ordinary text and reasoning remain allowed; once a
-call starts, decoding constrains its name and argument format. As in llama.cpp,
-a DeepSeek call block ends the output: parallel calls share one block, and no
-text follows it. Other DeepSeek output, including client call markup written in
-place of a native call, is returned as content. Non-strict tools
+call starts, decoding constrains its name and argument format. Non-strict tools
 keep optional arguments optional. Open nested objects retain native syntax and
 declared requirements/types, including nested fields; unsupported schema
 keywords remain guidance. Unsupported property-admitting rules, including
@@ -1836,15 +1791,14 @@ requirements. Union and untyped arguments keep the native syntax, as in
 llama.cpp: when the union admits strings the value is raw text, and its typed
 alternatives (such as `null` or an object) are tried before the string, so Qwen
 cannot return the literal string `"null"` for a string/null union.
-A model with a native call syntax (Qwen, DeepSeek, Inkling 2) never switches to a JSON
+A model with a native call syntax (Qwen, Inkling 2) never switches to a JSON
 envelope, whatever the schema, strict flag or tool choice: as in llama.cpp
-`common/parsers/qwen3-coder.cpp` and `deepseek.cpp`, every call uses the chat
+`common/parsers/qwen3-coder.cpp`, every call uses the chat
 template's syntax and no instruction is added to the prompt. Native tags enforce
 what they can carry. A string parameter whose `pattern` cannot be enforced is
 raw text; other values follow the supported parts of their schema, or any JSON
 value of their types when nothing can be enforced. Qwen tags carry no type, so
-Qwen generates declared parameters only; DeepSeek's `string` flag also carries
-wildcard fields. A value that must contain the native closing tag cannot be
+Qwen generates declared parameters only. A value that must contain the native closing tag cannot be
 written natively. Only runners without a native syntax use the JSON envelope.
 Historical calls render typed argument values with the chat template's
 `tojson` spelling (`", "` and `": "` separators, raw UTF-8), as llama.cpp's
@@ -2515,10 +2469,7 @@ The `debug` tier adds:
 
 Loader phases stay at INFO: the weight-mapping and session-preallocation work is
 HIP-only code, so deeper sub-phases there need a GPU build to verify and are not
-part of this tier. The imported DeepSeek V4 Flash runtime logs through the same
-threshold rather than writing to stderr directly, so its informational startup
-lines (the ROCm model-cache and managed-KV lines, DSpark attachment, the shared
-batch workspace) are suppressed by `--log-level=warn`/`error` too.
+part of this tier.
 
 Prompt text, message bodies and API keys stay unlogged at every level, and debug
 lines use the same escaping and redaction as the rest of the log. Only the
@@ -2634,15 +2585,8 @@ Compare greedy AR/speculative token traces and repeat each sampled mode with the
 same seed. Mix EOS and token-limit stops rather than testing only fixed-length
 generation. This is a session/replay check, not a capability or distribution test.
 
-2026-09-19: six-turn greedy AR/speculative traces matched for DS4/DSpark,
+2026-09-19: six-turn greedy AR/speculative traces matched for
 Flash-Next/MTP and Qwen27B Q4/Q8 with the Q4 DFlash2 draft. Speculative runs
 repeated exactly at temperature 0.6, seed 7, with a 32-token turn limit.
 Two simultaneous Qwen27B Q4/DFlash2 HTTP conversations also retained independent
 facts through six turns, with streaming and memory-cache reuse.
-
-DSpark's short boundary check is available without the complete serving suite:
-
-```sh
-# Set GUFO_DEEPSEEK_V4_FLASH_MODEL and GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL first.
-nix develop -c build/gpu-test/tests/models/deepseek_v4_flash/ds4_serving_test --dspark-eos
-```
