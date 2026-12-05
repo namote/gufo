@@ -303,6 +303,45 @@ int main() {
     std::printf("F16: PASS\n");
   }
 
+  // (5) IQ4_NL, IQ4_XS and IQ3_S (stored by Unsloth UD packs, e.g. the
+  // Qwen3.8-27B FFN): the dispatch equals the canonical routines bit for bit.
+  const Case iq_cases[] = {
+      {"IQ4_NL", gufo::core::GgmlType::kIQ4_NL, 64},
+      {"IQ4_XS", gufo::core::GgmlType::kIQ4_XS, 512},
+      {"IQ3_S", gufo::core::GgmlType::kIQ3_S, 256},
+  };
+  for (const auto& c : iq_cases) {
+    const auto packed = RandomPackedBytes(rng, RowBytes(c.type, c.k));
+    const auto x = RandomFloats(rng, c.k);
+    std::vector<float> got(c.k), want(c.k);
+    float want_dot = 0.0F;
+    switch (c.type) {
+      case gufo::core::GgmlType::kIQ4_NL:
+        gufo::quant::DequantizeIQ4_NL(packed.data(), want.data(), c.k);
+        want_dot = gufo::quant::DotProductIQ4_NL(packed.data(), x, c.k);
+        break;
+      case gufo::core::GgmlType::kIQ4_XS:
+        gufo::quant::DequantizeIQ4_XS(packed.data(), want.data(), c.k);
+        want_dot = gufo::quant::DotProductIQ4_XS(packed.data(), x, c.k);
+        break;
+      default:
+        gufo::quant::DequantizeIQ3_S(packed.data(), want.data(), c.k);
+        want_dot = gufo::quant::DotProductIQ3_S(packed.data(), x, c.k);
+        break;
+    }
+    gufo::quant::Dequantize(c.type, packed.data(), got.data(), c.k);
+    bool ok =
+        gufo::quant::IsSupported(c.type) &&
+        SameBits(gufo::quant::Dot(c.type, packed.data(), x, c.k), want_dot);
+    for (std::size_t i = 0; ok && i < c.k; ++i)
+      ok = SameBits(got[i], want[i]);
+    if (!ok) {
+      std::printf("IQ %s: FAIL\n", c.name);
+      return 1;
+    }
+    std::printf("IQ %s: PASS\n", c.name);
+  }
+
   // (4) IsSupported boundaries.
   if (!gufo::quant::IsSupported(gufo::core::GgmlType::kF32) ||
       !gufo::quant::IsSupported(gufo::core::GgmlType::kQ8_K) ||

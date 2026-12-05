@@ -18,6 +18,9 @@ bool IsQuantized(core::GgmlType type) noexcept {
     case core::GgmlType::kQ6_K:
     case core::GgmlType::kQ8_K:
     case core::GgmlType::kQ8_0:
+    case core::GgmlType::kIQ4_NL:
+    case core::GgmlType::kIQ4_XS:
+    case core::GgmlType::kIQ3_S:
       return true;
     default:
       return false;
@@ -69,6 +72,15 @@ void Dequantize(core::GgmlType type, const void* src, float* dst,
     case core::GgmlType::kQ8_0:
       DequantizeQ8_0(src, dst, k);
       return;
+    case core::GgmlType::kIQ4_NL:
+      DequantizeIQ4_NL(src, dst, k);
+      return;
+    case core::GgmlType::kIQ4_XS:
+      DequantizeIQ4_XS(src, dst, k);
+      return;
+    case core::GgmlType::kIQ3_S:
+      DequantizeIQ3_S(src, dst, k);
+      return;
     default:
       assert(false && "quant::Dequantize: unsupported GgmlType");
       std::abort();
@@ -114,6 +126,12 @@ float Dot(core::GgmlType type, const void* row, std::span<const float> x,
       return DotProductQ8_K(row, x, k);
     case core::GgmlType::kQ8_0:
       return DotProductQ8_0(row, x, k);
+    case core::GgmlType::kIQ4_NL:
+      return DotProductIQ4_NL(row, x, k);
+    case core::GgmlType::kIQ4_XS:
+      return DotProductIQ4_XS(row, x, k);
+    case core::GgmlType::kIQ3_S:
+      return DotProductIQ3_S(row, x, k);
     default:
       assert(false && "quant::Dot: unsupported GgmlType");
       std::abort();
