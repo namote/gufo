@@ -200,8 +200,12 @@ std::size_t QwenDFlashGpuSnapshot::SerializePersistent(
 }
 
 QwenDFlashGpuExecutor::QwenDFlashGpuExecutor(
-    std::shared_ptr<const QwenDFlashGpuModel> model, std::uint32_t max_context)
-    : model_(std::move(model)), max_context_(max_context) {
+    std::shared_ptr<const QwenDFlashGpuModel> model, std::uint32_t max_context,
+    hipStream_t stream)
+    : model_(std::move(model)),
+      max_context_(max_context),
+      stream_(stream),
+      owns_stream_(stream == nullptr) {
   try {
     Allocate();
     Reset();
@@ -220,7 +224,7 @@ QwenDFlashGpuExecutor::~QwenDFlashGpuExecutor() {
 
 std::unique_ptr<QwenDFlashGpuExecutor> QwenDFlashGpuExecutor::Create(
     std::shared_ptr<const QwenDFlashGpuModel> model, std::uint32_t max_context,
-    std::string* error_msg) {
+    std::string* error_msg, hipStream_t stream) {
   if (model == nullptr || max_context == 0 ||
       max_context > model->GetConfig().context_length) {
     if (error_msg != nullptr) {
@@ -230,7 +234,7 @@ std::unique_ptr<QwenDFlashGpuExecutor> QwenDFlashGpuExecutor::Create(
   }
   try {
     return std::unique_ptr<QwenDFlashGpuExecutor>(
-        new QwenDFlashGpuExecutor(std::move(model), max_context));
+        new QwenDFlashGpuExecutor(std::move(model), max_context, stream));
   } catch (const std::exception& exception) {
     if (error_msg != nullptr) {
       *error_msg = exception.what();
@@ -253,8 +257,8 @@ void QwenDFlashGpuExecutor::Allocate() {
   const std::size_t dynamic_size =
       2U * df_cfg.conv_kernel_size * (hidden_size / df_cfg.conv_group_size);
 
-  const auto error = hipStreamCreate(&stream_);
-  if (error != hipSuccess) {
+  if (owns_stream_ && hipStreamCreate(&stream_) != hipSuccess) {
+    stream_ = nullptr;
     throw std::runtime_error("DFlash hipStreamCreate failed");
   }
   if (block_size > kDFlashMaxSharedBatch) {
@@ -589,7 +593,7 @@ void QwenDFlashGpuExecutor::Free() noexcept {
     (void)hipblasDestroy(hipblas_handle_);
     hipblas_handle_ = nullptr;
   }
-  if (stream_ != nullptr) {
+  if (owns_stream_ && stream_ != nullptr) {
     (void)hipStreamDestroy(stream_);
     stream_ = nullptr;
   }
@@ -739,6 +743,7 @@ void QwenDFlashGpuExecutor::RestoreSnapshot(
   }
   HIP_CHECK(hipStreamSynchronize(stream_));
   injected_context_len_ = snapshot.valid_context_;
+  history_floor_ = 0;
 }
 
 void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
@@ -818,6 +823,7 @@ void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
   }
   HIP_CHECK(hipStreamSynchronize(stream_));
   injected_context_len_ = valid_context;
+  history_floor_ = 0;
 }
 
 void QwenDFlashGpuExecutor::Reset() noexcept {
@@ -830,6 +836,7 @@ void QwenDFlashGpuExecutor::Reset() noexcept {
   }
   // Attention only reads the valid prefix; new rows overwrite stale KV.
   injected_context_len_ = 0;
+  history_floor_ = 0;
 }
 
 bool QwenDFlashGpuExecutor::InjectTargetContext(
@@ -865,13 +872,7 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
 bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     std::span<const float> target_features, std::uint32_t position,
     std::uint32_t num_tokens, const DFlashTrace& trace) {
-  const auto& weights = model_->GetWeights();
-  const auto& cfg = model_->GetConfig();
-  const std::size_t hidden_size = cfg.hidden_size;
   const std::size_t enc_in_dim = GetTargetFeaturesSize();
-  const std::size_t kv_dim =
-      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-
   if (target_features.size() != num_tokens * enc_in_dim ||
       position + num_tokens > max_context_) {
     return false;
@@ -892,9 +893,51 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     ~DrainContextUpload() { (void)hipStreamSynchronize(stream); }
   } drain{stream_};
 
+  ProjectTargetContext(d_target_features_, position, num_tokens, trace);
+  return true;
+}
+
+bool QwenDFlashGpuExecutor::InjectTargetContextDevice(
+    const float* features, std::uint32_t position, std::uint32_t num_tokens) {
+  CheckContinuation();
+  if (num_tokens == 0)
+    return true;
+  if (features == nullptr || position > max_context_ ||
+      num_tokens > max_context_ - position) {
+    return false;
+  }
+  // Rows before `position` that this cache holds are not known to precede
+  // it in the same sequence: attend from `position` on.
+  if (position != injected_context_len_)
+    history_floor_ = position;
+  // Later blocks start at position + num_tokens or after; they attend only
+  // the final window, which never reaches the skipped rows.
+  const auto expired =
+      num_tokens > history_capacity_ ? num_tokens - history_capacity_ : 0U;
+  const std::size_t width = GetTargetFeaturesSize();
+  for (std::uint32_t offset = expired; offset < num_tokens;) {
+    const auto count = std::min(injection_capacity_, num_tokens - offset);
+    ProjectTargetContext(features + std::size_t{offset} * width,
+                         position + offset, count, {});
+    offset += count;
+  }
+  injected_context_len_ = position + num_tokens;
+  return true;
+}
+
+void QwenDFlashGpuExecutor::ProjectTargetContext(const float* features,
+                                                 std::uint32_t position,
+                                                 std::uint32_t num_tokens,
+                                                 const DFlashTrace& trace) {
+  const auto& weights = model_->GetWeights();
+  const auto& cfg = model_->GetConfig();
+  const std::size_t hidden_size = cfg.hidden_size;
+  const std::size_t enc_in_dim = GetTargetFeaturesSize();
+  const std::size_t kv_dim =
+      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
   // FC Projection & Norm
-  RunInjectGemm(weights.fc_projection, d_target_features_, d_fused_features_,
-                num_tokens, hidden_size, enc_in_dim);
+  RunInjectGemm(weights.fc_projection, features, d_fused_features_, num_tokens,
+                hidden_size, enc_in_dim);
 
   LaunchBatchedRMSNorm(
       d_fused_features_, static_cast<const float*>(weights.fc_norm.data),
@@ -951,7 +994,6 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
 
   injected_context_len_ =
       std::max(injected_context_len_, position + num_tokens);
-  return true;
 }
 
 kernels::DFlashSampling QwenDFlashGpuExecutor::PrepareDraftSampling(
@@ -1147,8 +1189,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
         block_count, df_cfg.sliding_window,
         static_cast<std::uint32_t>(num_q_heads),
         static_cast<std::uint32_t>(num_kv_heads),
-        static_cast<std::uint32_t>(head_dim), scale, stream_,
-        history_capacity_);
+        static_cast<std::uint32_t>(head_dim), scale, stream_, history_capacity_,
+        history_floor_, df_cfg.causal);
     emit("attention", d_attn_out_, q_dim);
 
     RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,
