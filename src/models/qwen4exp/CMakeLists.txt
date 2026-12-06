@@ -52,7 +52,7 @@ if (ENGINE_ENABLE_HIP)
   target_compile_definitions(gufo_qwen4exp_mmq PRIVATE
     GGML_HIP_NO_VMM ENGINE_ENABLE_HIP=1)
   target_compile_options(gufo_qwen4exp_mmq PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_qwen4exp_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
   target_link_libraries(gufo_qwen4exp_mmq PUBLIC hip::host roc::hipblas)
 
@@ -109,14 +109,10 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp PROPERTIES LANGUAGE HIP)
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
-  # Both quantizers need IEEE division and explicit rounding at code boundaries.
-  set_source_files_properties(${QFN_ROCM_DIR}/draft_head.hip.cpp
-    ${QFN_ROCM_DIR}/kvarn_quantize.hip.cpp
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
   target_compile_definitions(gufo_qwen4exp PRIVATE QFN_ROCM_BUILD=1)
   target_compile_options(gufo_qwen4exp PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
   target_include_directories(gufo_qwen4exp SYSTEM PUBLIC
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR}

@@ -111,10 +111,8 @@ void TestGpuBatchedRMSNorm() {
             gufo::hip::LaunchRMSNorm(input.data() + row * dim, norm_weight,
                                      output.data() + row * dim, dim, 1e-6F);
           const auto scalar = output.CopyToHost();
-          gufo::test::Expect(
-              std::memcmp(actual.data(), scalar.data(),
-                          actual.size() * sizeof(float)) == 0,
-              "scalar and batched RMSNorm must be byte identical");
+          gufo::test::ExpectSpanNear(expected, scalar, 1e-5F,
+                                     "scalar RMSNorm CPU formula");
           for (std::size_t i = 0; i < actual.size(); ++i) {
             const auto bits = std::bit_cast<std::uint32_t>(actual[i]);
             const auto rounded = static_cast<std::uint16_t>(

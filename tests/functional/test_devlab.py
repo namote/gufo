@@ -273,8 +273,9 @@ class TimingTest(unittest.TestCase):
                     'settings': {'repeats': 2, 'slowdown': .05, 'noise_ms': 10, 'requests': service_phases.REQUESTS},
                     'wall_s': 1}
             (root/'qwen3-asr.phases.json').write_text(json.dumps(data))
-            state, _, comment = report.render_models(args, plan, summary)
-            self.assertEqual(state, 'failure')
+            state, description, comment = report.render_models(args, plan, summary)
+            self.assertEqual(state, 'pending')
+            self.assertIn('paired F32 quality and speed review required', description)
             self.assertIn('Every repeat', comment)
             for phase in data['phases']:
                 if phase['verdict'] == 'slower':

@@ -1,15 +1,5 @@
-// Parity test for the unified quant::Dequantize / quant::Dot dispatch
-// (src/core/quant/ggml_gemm.cpp). Proves:
-//   (1) for the types the OLD CPU GEMV switch handles (Q3_K/Q4_K/Q6_K), the new
-//       dispatch is bit-identical to the old QuantizedDot/DequantizeRow
-//       behavior;
-//   (2) for the types the old switch silently skipped (Q8_K/Q8_0/Q5_K), the new
-//       dispatch actually dequantizes/dots (finite + nonzero) instead of
-//       returning 0.0F, matching the canonical DequantizeQ* routines exactly;
-//   (3) F32/F16/BF16 handling is correct.
-// The OLD reference below mirrors QuantizedDot/DequantizeRow in
-// src/models/qwen/forward.cpp (Q3_K/Q4_K/Q6_K only; everything else -> 0.0F).
-
+// GGML row decoding follows the canonical format; dot products are checked
+// against the decoded row times the F32 input.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,20 +14,17 @@
 
 namespace {
 
-// ---- OLD reference (mirrors models/qwen/forward.cpp, anonymous namespace)
-// ----
-float OldQuantizedDot(gufo::core::GgmlType type, const void* row,
-                      std::span<const float> x, std::size_t k) {
-  switch (type) {
-    case gufo::core::GgmlType::kQ3_K:
-      return gufo::quant::DotProductQ3_K(row, x, k);
-    case gufo::core::GgmlType::kQ4_K:
-      return gufo::quant::DotProductQ4_K(row, x, k);
-    case gufo::core::GgmlType::kQ6_K:
-      return gufo::quant::DotProductQ6_K(row, x, k);
-    default:
-      return 0.0F;  // silent fallback the new dispatch removes
+bool DotMatches(float actual, std::span<const float> weights,
+                std::span<const float> x) {
+  double sum = 0, magnitude = 0;
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    const double product = double(weights[i]) * x[i];
+    sum += product;
+    magnitude += std::abs(product);
   }
+  const double error = std::abs(double(actual) - float(sum));
+  return std::isfinite(actual) &&
+         error <= (x.size() + 1) * std::ldexp(1., -23) * magnitude;
 }
 void OldDequantizeRow(gufo::core::GgmlType type, const void* row, float* out,
                       std::size_t k) {
@@ -163,8 +150,7 @@ int main() {
       }
     }
     const float dot_new = gufo::quant::Dot(c.type, packed.data(), x, c.k);
-    const float dot_old = OldQuantizedDot(c.type, packed.data(), x, c.k);
-    const bool dot_ok = SameBits(dot_new, dot_old);
+    const bool dot_ok = DotMatches(dot_new, dst_old, x);
 
     if (!deq_ok || !dot_ok) {
       std::printf("PARITY %s: FAIL (deq=%d dot=%d)\n", c.name, deq_ok, dot_ok);
@@ -216,20 +202,14 @@ int main() {
     const bool wrote = !AllEquals(dst_new.data(), 7.0F, c.k);
 
     const float dot_new = gufo::quant::Dot(c.type, block->data(), x, c.k);
-    const float dot_old = OldQuantizedDot(c.type, block->data(), x, c.k);
 
     // OLD was silent:
     OldDequantizeRow(c.type, block->data(), dst_sentinel.data(), c.k);
     const bool old_noop = AllEquals(dst_sentinel.data(), 7.0F, c.k);
-    const bool old_zero_dot = (dot_old == 0.0F);
-    const bool dot_finite = std::isfinite(dot_new);
+    const bool dot_ok = DotMatches(dot_new, dst_ref, x);
 
-    if (!match || !finite || !wrote || !old_noop || !old_zero_dot ||
-        !dot_finite) {
-      std::printf(
-          "NEW %s: FAIL (match=%d finite=%d wrote=%d old_noop=%d "
-          "old_zero_dot=%d dotfinite=%d)\n",
-          c.name, match, finite, wrote, old_noop, old_zero_dot, dot_finite);
+    if (!match || !finite || !wrote || !old_noop || !dot_ok) {
+      std::printf("NEW %s: FAIL (decode=%d dot=%d)\n", c.name, match, dot_ok);
       return 1;
     }
     std::printf(
@@ -252,13 +232,10 @@ int main() {
         f32_deq = false;
         break;
       }
-    float f32_dot = 0.0F, f32_ref = 0.0F;
-    for (std::size_t i = 0; i < k; ++i)
-      f32_ref += f32[i] * x[i];
-    f32_dot = gufo::quant::Dot(gufo::core::GgmlType::kF32, f32.data(), x, k);
-    if (!f32_deq || !SameBits(f32_dot, f32_ref)) {
-      std::printf("F32: FAIL (deq=%d dot=%d) dot=%.6f ref=%.6f\n", f32_deq,
-                  SameBits(f32_dot, f32_ref), f32_dot, f32_ref);
+    const float f32_dot =
+        gufo::quant::Dot(gufo::core::GgmlType::kF32, f32.data(), x, k);
+    if (!f32_deq || !DotMatches(f32_dot, f32, x)) {
+      std::printf("F32: FAIL (deq=%d dot=%.6f)\n", f32_deq, f32_dot);
       return 1;
     }
     std::printf("F32: PASS\n");
@@ -275,7 +252,7 @@ int main() {
     bool bf16_finite = AllFinite(dst.data(), k);
     float bf16_dot =
         gufo::quant::Dot(gufo::core::GgmlType::kBF16, bf16.data(), x, k);
-    if (!bf16_finite || !std::isfinite(bf16_dot)) {
+    if (!bf16_finite || !DotMatches(bf16_dot, dst, x)) {
       std::printf("BF16: FAIL (finite=%d dotfinite=%d)\n", bf16_finite,
                   std::isfinite(bf16_dot));
       return 1;
@@ -314,25 +291,21 @@ int main() {
     const auto packed = RandomPackedBytes(rng, RowBytes(c.type, c.k));
     const auto x = RandomFloats(rng, c.k);
     std::vector<float> got(c.k), want(c.k);
-    float want_dot = 0.0F;
     switch (c.type) {
       case gufo::core::GgmlType::kIQ4_NL:
         gufo::quant::DequantizeIQ4_NL(packed.data(), want.data(), c.k);
-        want_dot = gufo::quant::DotProductIQ4_NL(packed.data(), x, c.k);
         break;
       case gufo::core::GgmlType::kIQ4_XS:
         gufo::quant::DequantizeIQ4_XS(packed.data(), want.data(), c.k);
-        want_dot = gufo::quant::DotProductIQ4_XS(packed.data(), x, c.k);
         break;
       default:
         gufo::quant::DequantizeIQ3_S(packed.data(), want.data(), c.k);
-        want_dot = gufo::quant::DotProductIQ3_S(packed.data(), x, c.k);
         break;
     }
     gufo::quant::Dequantize(c.type, packed.data(), got.data(), c.k);
     bool ok =
         gufo::quant::IsSupported(c.type) &&
-        SameBits(gufo::quant::Dot(c.type, packed.data(), x, c.k), want_dot);
+        DotMatches(gufo::quant::Dot(c.type, packed.data(), x, c.k), want, x);
     for (std::size_t i = 0; ok && i < c.k; ++i)
       ok = SameBits(got[i], want[i]);
     if (!ok) {

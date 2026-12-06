@@ -236,7 +236,6 @@ __global__ __launch_bounds__(128) void ShortAttention(
     const std::uint16_t* query, const std::uint16_t* key,
     const std::uint16_t* value, std::uint16_t* output, std::uint32_t rows,
     std::uint32_t heads) {
-#pragma clang fp contract(off)
   union Staging {
     std::uint16_t key[128][136];
     struct {

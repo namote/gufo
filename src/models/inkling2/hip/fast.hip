@@ -3828,8 +3828,7 @@ __global__ void __launch_bounds__(256)
     {
       // Rounded product, then rounded sum: the two kernels this replaces could
       // not contract them.
-#pragma clang fp contract(off)
-      const float out = (xin[3] + y) * scale;
+      const float out = __fmul_rn(xin[3] + y, scale);
       cur[o] = cur[o] + out;
     }
   }

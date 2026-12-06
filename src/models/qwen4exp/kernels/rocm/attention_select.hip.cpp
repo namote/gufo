@@ -99,7 +99,6 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
                                   std::uint32_t ratio, std::uint32_t budget,
                                   std::uint32_t max_blocks,
                                   const std::uint32_t* kv_blocks) {
-#pragma clang fp reassociate(off)
   const auto t0 = blockIdx.x;
   const auto complete = (*start_pos + first_token + t0 + 1) / ratio;
   const auto b = blockIdx.y * blockDim.x + threadIdx.x;

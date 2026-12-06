@@ -14,7 +14,10 @@ source=Path('/build/source/tools/exl3_quant/hc/gptq_gpu.hip.cpp')
 # Compile through the pinned HIP compiler, retaining separate FP64 multiply/add.
 compiler=env.get('HIP_PATH','')+'/bin/hipcc'
 if not Path(compiler).exists(): compiler='hipcc'
-cmd=[compiler,'-shared','-fPIC','-O2','-ffp-contract=off','--offload-arch=gfx1151','-std=c++20',
+repo = source.parents[3]
+math_flags = subprocess.check_output(['cmake', '-DGUFO_HIP_SOURCE=' + str(source.relative_to(repo)),
+                                      '-P', str(repo / 'cmake/Numerics.cmake')], env=env, text=True).split()
+cmd=[compiler,'-shared','-fPIC',*math_flags,'--offload-arch=gfx1151','-std=c++20',
      '--gcc-toolchain='+GCC_PREFIX,'-B'+GLIBC+'/lib',str(source),'-o','/build/libhc_feedback.so',
      '-L'+GLIBC+'/lib','-Wl,-rpath,'+GLIBC+'/lib']
 subprocess.run(cmd,env=env,check=True)

@@ -5,8 +5,8 @@
 // by the same up GEMV and epilogue. The production entry points are timed,
 // not copies. Rows R = 1..8 (decode and MTP verify widths), weights rotated
 // over enough copies to miss the GPU caches, each variant captured in one
-// graph of kCalls calls like a decode step. The fused lo and lo Q8_1 bytes
-// must equal the split sequence's for every R. Results:
+// graph of kCalls calls like a decode step. Both outputs are scored against
+// the scalar down projection and SiLU. Results:
 // docs/GFX1151-KNOWHOW.md, "Flash-Next B4".
 //
 // The HC up + mix fusion is not a variant: one block would have to own a
@@ -21,12 +21,17 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <span>
 #include <vector>
 
+#include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 
@@ -73,6 +78,13 @@ std::vector<std::uint8_t> Q8_0(std::size_t blocks, std::uint32_t seed) {
       bytes[b * 34 + 2 + i] = static_cast<std::uint8_t>(Next(&seed));
   }
   return bytes;
+}
+
+// Q8_1 stores a binary16 scale and scaled sum, then 32 signed codes.
+float Q8Value(const std::uint8_t* block, int lane) {
+  __half scale;
+  std::memcpy(&scale, block, sizeof(scale));
+  return __half2float(scale) * static_cast<std::int8_t>(block[4 + lane]);
 }
 
 // Mean microseconds per call of `body(copy)` over a captured graph of
@@ -144,6 +156,36 @@ int main() {
   Ck(hipMalloc(&gate, std::size_t{kMaxRows} * kHcDim * 4), "malloc");
   Ck(hipMalloc(&mixed, std::size_t{kMaxRows} * kHidden * 4), "malloc");
   Ck(hipMalloc(&mixed_q8, qfn_mmq_q8_1_bytes(kMaxRows, kHidden)), "malloc");
+  std::vector<std::uint8_t> host_xq(qfn_mmq_q8_1_bytes(kMaxRows, kHcDim));
+  Require(qfn_mmq_quantize_q8_1(d_xn, xq, kMaxRows, kHcDim, stream) == 0,
+          "quantize reference input");
+  Ck(hipStreamSynchronize(stream), "reference input");
+  Ck(hipMemcpy(host_xq.data(), xq, host_xq.size(), hipMemcpyDeviceToHost),
+     "read quantized input");
+  const auto weights = Q8_0(kRank * kHcDim / 32, 0x51EDU);
+  gufo::models::qwen4exp::TensorRef matrix{.data = weights.data(),
+                                           .type = gufo::core::GgmlType::kQ8_0,
+                                           .cols = kHcDim,
+                                           .rows = kRank,
+                                           .name = "HC down",
+                                           .exl3 = {}};
+  std::vector<float> reference(kMaxRows * kRank), reference_q(reference.size()),
+      dequant(kHcDim);
+  for (int t = 0; t < kMaxRows; ++t) {
+    for (int i = 0; i < kHcDim; ++i)
+      dequant[i] = Q8Value(
+          host_xq.data() + t * (host_xq.size() / kMaxRows) + (i / 32) * 36,
+          i % 32);
+    const auto project = [&](std::span<const float> input,
+                             std::span<float> out) {
+      gufo::models::qwen4exp::cpu::MatVec(matrix, 0, input, out);
+      for (float& v : out)
+        v = gufo::models::qwen4exp::cpu::Silu(v / kStreams);
+    };
+    project(std::span(xn).subspan(t * kHcDim, kHcDim),
+            std::span(reference).subspan(t * kRank, kRank));
+    project(dequant, std::span(reference_q).subspan(t * kRank, kRank));
+  }
   const float scale = 1.0F / kStreams;
   std::printf(
       "R  down+silu split  fused down  (GB/s split/fused)  up GEMV  mix  "
@@ -171,7 +213,7 @@ int main() {
       q::HcMixEpilogue(d_xn, gate, nullptr, mixed, nullptr, rows, kHidden,
                        kStreams, s, mixed_q8, q::Exl3InputSlabs{});
     };
-    // Equality first (one call of each, copy 0).
+    // Check both paths on the same weights and rows outside the timed graph.
     down_split(0, stream);
     down_fused(0, stream);
     Ck(hipStreamSynchronize(stream), "sync");
@@ -181,8 +223,60 @@ int main() {
     Ck(hipMemcpy(b.data(), lo_f, b.size() * 4, hipMemcpyDeviceToHost), "down");
     Ck(hipMemcpy(qa.data(), lo_q8, qa.size(), hipMemcpyDeviceToHost), "down");
     Ck(hipMemcpy(qb.data(), lo_q8_f, qb.size(), hipMemcpyDeviceToHost), "down");
-    Require(std::memcmp(a.data(), b.data(), a.size() * 4) == 0 && qa == qb,
-            "fused HC down differs from the split sequence");
+    for (bool fused : {false, true}) {
+      const auto& lo_out = fused ? b : a;
+      const auto& packed = fused ? qb : qa;
+      for (int r = 0; r < rows; ++r) {
+        auto padding = std::span(packed).subspan(r * lo_row + (kRank / 32) * 36,
+                                                 lo_row - (kRank / 32) * 36);
+        Require(std::all_of(padding.begin(), padding.end(),
+                            [](auto byte) { return byte == 0; }),
+                "HC wrote nonzero Q8_1 padding");
+      }
+      double lo_ss = 0, packed_ss = 0, ref_ss = 0, math_ss = 0,
+             quant_ref_ss = 0;
+      for (std::size_t i = 0; i < lo_out.size(); ++i) {
+        const auto* block =
+            packed.data() + (i / kRank) * lo_row + ((i % kRank) / 32) * 36;
+        const float value = Q8Value(block, i % 32);
+        Require(std::isfinite(value) && std::isfinite(lo_out[i]),
+                "nonfinite HC output");
+        lo_ss += std::pow(double(lo_out[i]) - reference[i], 2);
+        packed_ss += std::pow(double(value) - reference[i], 2);
+        math_ss += std::pow(double(lo_out[i]) - reference_q[i], 2);
+        quant_ref_ss += double(reference_q[i]) * reference_q[i];
+        ref_ss += double(reference[i]) * reference[i];
+        // Check the Q8_1 scale, codes and sum on the active output block.
+        if (i % 32 == 0) {
+          float peak = 0;
+          int sum = 0;
+          for (int lane = 0; lane < 32; ++lane) {
+            peak = std::max(peak, std::abs(lo_out[i + lane]));
+            sum += static_cast<std::int8_t>(block[4 + lane]);
+          }
+          __half header[2];
+          std::memcpy(header, block, sizeof(header));
+          const float step = peak / 127;
+          Require(__half2float(header[0]) == __half2float(__float2half(step)) &&
+                      __half2float(header[1]) ==
+                          __half2float(__float2half(step * sum)),
+                  "invalid Q8_1 scales");
+          for (int lane = 0; lane < 32; ++lane)
+            Require(std::abs(lo_out[i + lane] - step * static_cast<std::int8_t>(
+                                                           block[4 + lane])) <=
+                        step * (0.5f + 1e-5f),
+                    "invalid Q8_1 rounding");
+        }
+      }
+      const double math_error = std::sqrt(math_ss / quant_ref_ss);
+      Require(
+          math_error <= (kHcDim / 32) * std::numeric_limits<float>::epsilon(),
+          "HC projection differs from CPU on the same Q8 input");
+      std::printf(
+          "R=%d %s vs F32 relative L2: lo %.6g Q8_1 %.6g matched-input %.6g\n",
+          rows, fused ? "fused" : "split", std::sqrt(lo_ss / ref_ss),
+          std::sqrt(packed_ss / ref_ss), math_error);
+    }
     const double t_split = TimeGraph(stream, down_split);
     const double t_fused = TimeGraph(stream, down_fused);
     const double t_up = TimeGraph(stream, up_gemv);
@@ -206,6 +300,5 @@ int main() {
         rows, t_split, t_fused, w_bytes / t_split * 1e-3,
         w_bytes / t_fused * 1e-3, t_up, t_mix, t_chain_split, t_chain_fused);
   }
-  std::printf("fused HC down: lo and lo Q8_1 byte-identical for R = 1..8\n");
   return 0;
 }

@@ -349,18 +349,22 @@ histories. Both alternate main/candidate servers for two paired repeats,
 with GPU cool-down. Every request and phase retains all measurements; a slowdown
 requires both >5% and >10 ms in every repeat. A phase that is slower in only
 some repeats is inconclusive; one that is faster in some repeats and never
-slower counts as unchanged. Different output/work counters mark
-relevant comparisons incomparable and keep the status incomplete. The plan selects timing gates from production
+slower counts as unchanged. Different work counters make the comparison incomplete. Changed generated text calls for a paired quality review. The plan selects timing gates from production
 changes; harness-only changes retain timing observations without gating unrelated
 noise. Startup phases gate only loader/configuration/build changes. Missing timing
 evidence is always incomplete. Display medians do not determine verdicts.
 
+For a paired Flash-Next logit comparison, pass the functional model ID, the
+candidate SHA as `--label`, the production SHA as `--against-label`, and
+`--decision-out RESULTS/MODEL_ID.net-gain.json` to `f32_reference.py compare`.
+Pass the matching `--phase-evidence RESULTS/MODEL_ID.phases.json`. Provide `--tok-s BASE HEAD`, `--max-speed-loss-pct` and `--max-kl-increase`.
+The report checks the registered reference fixtures, token IDs, phase artifact and revisions and recomputes the decision from
+the rates, CPU-reference errors and loss limits.
+
 The hosted report job updates one PR comment with the same correctness and phase
 layout for every selected model, selection reasons, known limitations and links
 to the run/artifacts. Missing selected groups, missing timing arms or mismatched
-revisions cannot pass. Correctness failures and consistently slower server phases
-set the advisory status to `failure`; incomplete, incomparable or unavailable evidence
-sets `error`. On ordinary and release PRs, complete but noisy timing comparisons keep a
+revisions cannot pass. Correctness failures set `failure`. A repeated slowdown or changed output with matched work sets `pending` until a paired decision is available. Incomplete work sets `error`. On ordinary and release PRs, complete but noisy timing comparisons keep a
 successful status with an explicit warning and retain every observation. HTTP-ready timing uses server
 monotonic timestamps at load completion and listener readiness. Comparisons with
 older binaries that lack these timestamps retain poll-derived timings as advisory
@@ -878,7 +882,10 @@ required. A sampled disk restore with partial re-prefill can pass with
 Every request checks its applicable response format, expected output and timings.
 Missing measurements fail. `comparison.json` reports per-request prefill, decode,
 queue, restore and wall times, plus server startup/restart. Missing cases,
-changed output/token counts or unexpected prefill/cache work fail immediately.
+changed protocol fields or unexpected prefill/cache work fail immediately. A changed
+successful generation is recorded in `outputs_for_f32_review`. Compare both builds
+to the same teacher-forced CPU reference. The timing report stays inconclusive
+while the quality decision is pending.
 Timing margins remain **both 5% and 10 ms**. One overrun is **inconclusive**, not
 proof of regression. Exit codes: **0 pass, 1 fail, 2 inconclusive/unqualified**.
 
@@ -898,9 +905,9 @@ python3 tests/functional/compare.py \
 
 Add `--control /tmp/main-repeat /tmp/main-control` for a fresh unchanged-main
 control with the same focused history.
-Every request/phase is judged separately: all observed candidate times within
-margin pass; repeated separation from stable main fails; overlapping or variable
-timings stay inconclusive. Sample values and flag counts remain visible for
+Each request and phase keeps its own result. Repeated separation from a stable
+main marks that phase slower. The overall report flags it for review against
+the quality and speed gains. Overlapping or variable timings stay inconclusive. Sample values and flag counts remain visible for
 stall investigation. The verdicts are leads, not the adoption decision: that
 is net gain over production ([AGENTS.md](../../AGENTS.md), Structure first). A
 small, stated loss in one phase is acceptable inside a net gain; wrong

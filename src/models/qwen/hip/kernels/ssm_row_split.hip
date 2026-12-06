@@ -340,7 +340,6 @@ __global__ void BatchedSSMPostNormGateFp16Kernel(
     const float* raw, const float* weight, const float* gate, __half* out,
     std::size_t head_count, std::size_t heads_per_row,
     const std::uint32_t* __restrict__ signs) {
-#pragma clang fp reassociate(off) contract(off)
   const unsigned lane = threadIdx.x & 31U;
   const std::size_t head = std::size_t(blockIdx.x) * 8 + threadIdx.x / 32;
   if (head >= head_count) {

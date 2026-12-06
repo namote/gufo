@@ -54,8 +54,6 @@ __global__ void EulerUpdateKernel(float* sample, std::size_t sample_offset,
                                   std::size_t elements,
                                   float sigma_from_timestep, float ratio,
                                   float extrapolation) {
-#pragma clang fp contract(off)
-#pragma clang fp reassociate(off)
   const std::size_t index =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= elements) {

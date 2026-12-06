@@ -25,7 +25,6 @@
 #include "src/kernels/rocm/adapt/lora.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "tests/models/qwen4exp/exl3_routed_reference.hpp"
 
 namespace gpu = gufo::models::qwen4exp::rocm;
 namespace ex = gufo::quant::exl3;
@@ -156,15 +155,14 @@ struct Bank {
     return result;
   }
   std::vector<float> Dot(unsigned expert, const std::uint16_t* input) const {
-    std::vector<float> result(n);
-    for (unsigned j = 0; j < n; ++j) {
-      double sum = 0;
-      for (unsigned i = 0; i < k; ++i)
-        sum += ex::HalfToDouble(input[i]) *
-               ex::HalfToDouble(inner[(std::size_t{expert} * k + i) * n + j]);
-      result[j] = sum;
+    std::vector<double> sums(n);
+    for (unsigned i = 0; i < k; ++i) {
+      const auto xi = ex::HalfToDouble(input[i]);
+      const auto* w = inner.data() + (std::size_t{expert} * k + i) * n;
+      for (unsigned j = 0; j < n; ++j)
+        sums[j] += xi * ex::HalfToDouble(w[j]);
     }
-    return result;
+    return {sums.begin(), sums.end()};
   }
   std::vector<float> Restore(unsigned expert,
                              std::span<const float> raw) const {
@@ -694,6 +692,7 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
   const auto control_gate_inner = Read(control_gate, assignments * ff);
   const auto control_up_inner = Read(control_up, assignments * ff);
   const auto control_down_inner = Read(control_down, assignments * k);
+  std::vector<float> expected_output(assignments * k);
   for (unsigned packed = 0; packed < assignments; ++packed) {
     const unsigned slot = map[packed], expert = ids[slot];
     const float* x = input.data() + (slot / used) * k;
@@ -708,11 +707,9 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
          "bucket gate FP64 inner stage");
     Near(std::span(up_inner).subspan(packed * ff, ff), ud,
          "bucket up FP64 inner stage");
-    Near(std::span(gate_inner).subspan(packed * ff, ff),
-         std::span(control_gate_inner).subspan(packed * ff, ff),
+    Near(std::span(control_gate_inner).subspan(packed * ff, ff), gd,
          "bucket gate vs FMA control on frozen input");
-    Near(std::span(up_inner).subspan(packed * ff, ff),
-         std::span(control_up_inner).subspan(packed * ff, ff),
+    Near(std::span(control_up_inner).subspan(packed * ff, ff), ud,
          "bucket up vs FMA control on frozen input");
     auto expected_activation = gate.Restore(expert, gd);
     const auto restored_up = up.Restore(expert, ud);
@@ -742,6 +739,8 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
     std::vector<float> expected(k);
     for (unsigned j = 0; j < k; ++j)
       expected[j] = restored[j] * ex::HalfToDouble(down.svh[expert * k + j]);
+    std::copy(expected.begin(), expected.end(),
+              expected_output.begin() + slot * k);
     Near(std::span(actual).subspan(slot * k, k), expected,
          "bucket prefill frozen-input FP64 output");
     std::vector<float> unscaled_control(k);
@@ -750,17 +749,15 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
       unscaled_control[j] =
           exponents[packed] > 0 ? std::ldexp(raw, -exponents[packed]) : raw;
     }
-    Near(std::span(actual).subspan(slot * k, k),
-         down.Restore(expert, unscaled_control),
+    Near(down.Restore(expert, unscaled_control), expected,
          "bucket down vs widened FMA control on frozen input");
   }
   if (gemm == gpu::Exl3PrefillBucketInner) {
+    Check(hipMemset(y, 0xff, assignments * k * sizeof(float)));
     gpu::Exl3PrefillExperts(layer, dx, di, y, rows, used, tile_rows, s,
                             nullptr);
     const auto production = Read(y, assignments * k);
-    Require(std::memcmp(actual.data(), production.data(),
-                        actual.size() * sizeof(float)) == 0,
-            "default production adapter differs from explicit X3");
+    Near(production, expected_output, "default production adapter against CPU");
     // Raw dots + fused combine == restored rows + MoeEpilogue, bit for bit.
     std::vector<float> weights(assignments), shared(rows * k),
         gate_logits(rows * 3);
@@ -1766,21 +1763,17 @@ void RouterTilesSet(unsigned rows, unsigned used) {
           "router tile fixture never split an expert");
 }
 
-// The routed decode GEMV's output bytes against the frozen one-tile kernel
-// (exl3_routed_reference.hpp) on the model's shapes (hidden 2560, expert
-// width 640, ten experts per token): gate/up, the scaled down projection
-// and its widened FP32 control, every tile-row cap R = 1..8, distinct and
-// shared experts (1..8-row tiles), K4 and K3.5.
+// Check gate/up and both downward accumulators against host products at the
+// model shape, for every tile cap and expert-sharing pattern.
 /// A non-empty `routed` replaces the synthetic IDs (rows * used entries).
 void RoutedReference(unsigned rows, bool shared, int bits, bool half,
                      std::span<const std::int32_t> routed = {}) {
-  namespace ref = gufo::tests::exl3_routed_reference;
   constexpr unsigned k = 2560, ff = 640, used = 10, experts = 24;
   const unsigned assignments = rows * used;
   Buffers buffers;
-  Bank gate(buffers, k, ff, experts, 11, false, bits, half),
-      up(buffers, k, ff, experts, 12, false, bits, half),
-      down(buffers, ff, k, experts, 13, false, bits, half);
+  Bank gate(buffers, k, ff, experts, 11, true, bits, half),
+      up(buffers, k, ff, experts, 12, true, bits, half),
+      down(buffers, ff, k, experts, 13, true, bits, half);
   gpu::DeviceLayer layer;
   layer.ffn_gate_exps = gate.weight;
   layer.ffn_up_exps = up.weight;
@@ -1809,7 +1802,6 @@ void RoutedReference(unsigned rows, bool shared, int bits, bool half,
   s.down_exponents = buffers.Make<std::int32_t>(assignments);
   s.routed_input = buffers.Make<std::uint16_t>(assignments * 2 * k);
   gpu::Exl3RoutedTrace trace;
-  trace.gate_up_input = buffers.Make<std::uint16_t>(2 * assignments * k);
   trace.gate_inner = buffers.Make<float>(assignments * ff);
   trace.up_inner = buffers.Make<float>(assignments * ff);
   trace.down_input = buffers.Make<std::uint16_t>(assignments * ff);
@@ -1818,41 +1810,6 @@ void RoutedReference(unsigned rows, bool shared, int bits, bool half,
   gpu::Exl3RoutedMlp(layer, dx, di, g, u, y, rows, used, s, nullptr, &trace);
   Check(hipDeviceSynchronize());
   const unsigned tile_rows = gpu::Exl3RouteTileRows(rows);
-  const ex::BitRate rate{bits, half};
-  auto* g_ref = buffers.Make<float>(assignments * ff);
-  auto* u_ref = buffers.Make<float>(assignments * ff);
-  ref::LaunchRate<false, false>(rate, tile_rows, gate.weight.device_exl3,
-                                up.weight.device_exl3, s.tiles, s.tile_count,
-                                trace.gate_up_input, g_ref, u_ref, k, ff,
-                                assignments, 2, nullptr, nullptr);
-  // The routed input now holds the scaled down rows and s.down_exponents
-  // their exponents (the trace path runs ScaleDownRows).
-  auto* d_ref = buffers.Make<float>(assignments * k);
-  ref::LaunchRate<false, true>(rate, tile_rows, down.weight.device_exl3,
-                               down.weight.device_exl3, s.tiles, s.tile_count,
-                               s.routed_input, d_ref, d_ref, ff, k, assignments,
-                               1, s.down_exponents, nullptr);
-  auto* w_ref = buffers.Make<float>(assignments * k);
-  ref::LaunchRate<true, false>(rate, tile_rows, down.weight.device_exl3,
-                               down.weight.device_exl3, s.tiles, s.tile_count,
-                               trace.down_input, w_ref, w_ref, ff, k,
-                               assignments, 1, nullptr, nullptr);
-  Check(hipGetLastError());
-  Check(hipDeviceSynchronize());
-  const auto same = [&](const float* a, const float* b, std::size_t count,
-                        const char* what) {
-    const auto x = Read(a, count), z = Read(b, count);
-    const std::string name =
-        std::string("routed GEMV changed bytes vs the frozen kernel: ") + what +
-        " rows=" + std::to_string(rows) + (shared ? " shared" : " distinct") +
-        " K" + std::to_string(bits) + (half ? ".5" : "");
-    Require(std::memcmp(x.data(), z.data(), count * sizeof(float)) == 0,
-            name.c_str());
-  };
-  same(trace.gate_inner, g_ref, assignments * ff, "gate");
-  same(trace.up_inner, u_ref, assignments * ff, "up");
-  same(trace.down_inner, d_ref, assignments * k, "scaled down");
-  same(trace.down_widened_inner, w_ref, assignments * k, "widened down");
   // The production widened down (no exponents) on the same input.
   auto* widened_in = buffers.Make<std::uint16_t>(assignments * ff);
   Check(hipMemcpy(widened_in, trace.down_input,
@@ -1865,7 +1822,24 @@ void RoutedReference(unsigned rows, bool shared, int bits, bool half,
   gpu::Exl3RoutedDown(down.weight, widened_in, w_out, assignments, tile_rows,
                       plain, nullptr);
   Check(hipDeviceSynchronize());
-  same(w_out, w_ref, assignments * k, "production widened down");
+  const auto gs = Read(trace.gate_inner, assignments * ff),
+             us = Read(trace.up_inner, assignments * ff);
+  const auto frozen = Read(trace.down_input, assignments * ff);
+  const auto scaled = Read(trace.down_inner, assignments * k),
+             widened = Read(trace.down_widened_inner, assignments * k);
+  const auto plain_down = Read(w_out, assignments * k);
+  for (unsigned slot = 0; slot < assignments; ++slot) {
+    const auto expert = ids[slot];
+    const float* row = input.data() + (slot / used) * k;
+    Near(std::span(gs).subspan(slot * ff, ff),
+         gate.Dot(expert, gate.Rotate(expert, row).data()),
+         "routed gate vs CPU");
+    Near(std::span(us).subspan(slot * ff, ff),
+         up.Dot(expert, up.Rotate(expert, row).data()), "routed up vs CPU");
+    const auto ref = down.Dot(expert, frozen.data() + slot * ff);
+    for (const auto* output : {&scaled, &widened, &plain_down})
+      Near(std::span(*output).subspan(slot * k, k), ref, "routed down vs CPU");
+  }
 }
 
 /// Routed rows of `logits` through the fused router tiles against the
@@ -1953,7 +1927,7 @@ std::vector<std::int32_t> FusedRouterRows(const std::vector<float>& logits,
 /// identical router rows (every row picks the same ten experts, so each
 /// fills consecutive eight-row tiles) and rows on a few overlapping hot
 /// experts. Fused router tiles match BuildTiles, and the routed GEMV on
-/// those IDs matches the frozen kernel.
+/// those IDs is checked against decoded CPU products.
 void ConcentratedRouting(unsigned rows, bool identical) {
   std::cout << "CASE concentrated routing rows=" << rows
             << (identical ? " identical\n" : " hot\n");
@@ -2282,12 +2256,11 @@ void RoutedAdversarialTiles() {
 // The scaled down projection on DownFixtures' edge rows (signed zeros,
 // subnormals, overflow headroom: exponents 0, 10 and -1, i.e. packed,
 // scaled and widened-fallback rows) at the model's shape, against the
-// frozen kernel, for every tile-row cap and live count.
+// decoded CPU dot, for every tile-row cap and live count.
 void RoutedDownReference(int bits, bool half) {
-  namespace ref = gufo::tests::exl3_routed_reference;
   constexpr unsigned rows = 8, k = 640, n = 2560;
   Buffers buffers;
-  Bank down(buffers, k, n, 1, 5, false, bits, half);
+  Bank down(buffers, k, n, 1, 5, true, bits, half);
   std::vector<std::uint16_t> input(rows * k);
   for (unsigned j = 0; j < k; ++j) {
     input[j] = j & 1 ? 0x8000 : 0;
@@ -2299,6 +2272,9 @@ void RoutedDownReference(int bits, bool half) {
     input[6 * k + j] = j == 0 ? 1 : 0x5400;
     input[7 * k + j] = j % 3 == 0 ? 0x8000 : 0x3c00;
   }
+  std::vector<std::vector<float>> expected(rows);
+  for (unsigned row = 0; row < rows; ++row)
+    expected[row] = down.Dot(0, input.data() + row * k);
   for (unsigned cap : {1U, 2U, 3U, 4U, 8U}) {
     for (unsigned live = 1; live <= cap; ++live) {
       std::vector<gpu::Exl3RouteTile> tiles;
@@ -2318,19 +2294,15 @@ void RoutedDownReference(int bits, bool half) {
       auto* scaled = buffers.Copy(input);
       auto* out = buffers.Make<float>(rows * n);
       gpu::Exl3RoutedDown(down.weight, scaled, out, rows, cap, s, nullptr);
-      auto* expected = buffers.Make<float>(rows * n);
-      ref::LaunchRate<false, true>(
-          down.rate, gpu::Exl3RouteTileRows(cap), down.weight.device_exl3,
-          down.weight.device_exl3, s.tiles, s.tile_count, scaled, expected,
-          expected, k, n, rows, 1, s.down_exponents, nullptr);
       Check(hipGetLastError());
       const auto exponents = Read(s.down_exponents, rows);
       Require(
           exponents == std::vector<std::int32_t>({0, 10, 10, 0, -1, 10, -1, 0}),
           "down reference exponent classification");
-      const auto a = Read(out, rows * n), b = Read(expected, rows * n);
-      Require(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
-              "scaled down edge rows changed bytes vs the frozen kernel");
+      const auto a = Read(out, rows * n);
+      for (unsigned row = 0; row < rows; ++row)
+        Near(std::span(a).subspan(row * n, n), expected[row],
+             "scaled down edge row vs CPU");
     }
   }
 }

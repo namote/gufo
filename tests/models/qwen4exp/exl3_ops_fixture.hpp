@@ -497,6 +497,16 @@ struct Bank {
                                std::vector<float>* raw = nullptr) const {
     return ProjectRotated(expert, RotatedInput(expert, x, rounded), raw);
   }
+  std::vector<float> ReferenceRows(std::span<const float> input,
+                                   bool rounded) const {
+    std::vector<float> result;
+    result.reserve(input.size() / k * n);
+    for (std::size_t first = 0; first < input.size(); first += k) {
+      const auto row = Reference(0, input.data() + first, rounded);
+      result.insert(result.end(), row.begin(), row.end());
+    }
+    return result;
+  }
 };
 
 inline gpu::Exl3Scratch Scratch(Buffers& buffers, unsigned rows, unsigned k,

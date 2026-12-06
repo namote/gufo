@@ -302,7 +302,6 @@ __device__ __forceinline__ void CombineRow(const float* scratch,
                                            const float* gate, float* out,
                                            unsigned kv, unsigned m, unsigned M,
                                            unsigned nsplit, unsigned lane) {
-#pragma clang fp contract(off)
   const float* base =
       scratch +
       (static_cast<std::size_t>(kv) * nsplit * M + m) * kPartialStride;
@@ -384,7 +383,6 @@ template<int VBits, unsigned Rows>
 __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
   // No implicit contraction: which product of a sum the compiler fuses may
   // differ between row-count instances.
-#pragma clang fp contract(off)
   using R = Record<VBits>;
   constexpr unsigned M = kGqa * Rows, MT = (M + 15) / 16, MR = MT * 16;
   constexpr unsigned kQStride = kDim + 8, kPStride = kGroup + 8;

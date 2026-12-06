@@ -110,6 +110,7 @@ endif()
 
 if (ENGINE_ENABLE_HIP)
   enable_language(HIP)
+  include(cmake/Numerics.cmake)
   # clang-cl compiles HIP like C++ on Windows, so ccache covers it there.
   if (GUFO_CCACHE_CLANG_CL)
     set(CMAKE_HIP_COMPILER_LAUNCHER "${GUFO_CCACHE_PROGRAM}")

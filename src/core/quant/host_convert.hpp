@@ -15,7 +15,7 @@
 #include <cstring>
 
 #if defined(__FAST_MATH__)
-#error "host_convert.hpp needs IEEE arithmetic (no -ffast-math)"
+#error "host_convert.hpp needs IEEE arithmetic (fast math disabled)"
 #endif
 
 namespace gufo::quant {

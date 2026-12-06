@@ -24,7 +24,9 @@ clang-offload-bundler), else the first `/nix/store/*-rocm-toolchain/bin`.
 Output: one line per symbol present in only one binary (`ONLY A`, `ONLY B`)
 or whose bytes differ (`DIFF`), then
 `RESULT IDENTICAL` or `RESULT <n> only-A, <n> only-B, <n> differ`.
-Exit status 0 when identical, 1 otherwise.
+Exit status 0 means the selected symbols match. Status 1 indicates changed
+symbols and calls for an F32 quality and speed comparison. Neither outcome
+scores the candidate's numerical quality.
 """
 
 import collections
@@ -103,8 +105,7 @@ def code_objects(fatbin):
                                 "--output=" + d + "/out", "--targets=" + TARGET],
                                capture_output=True)
             if r.returncode != 0:
-                print("bundler failed at offset", i, r.stderr.decode()[:200], file=sys.stderr)
-                continue
+                raise ValueError(f"bundler failed at offset {i}: {r.stderr.decode()[:200]}")
             with open(d + "/out", "rb") as f:
                 objs.append(f.read())
         pos = i + total
@@ -160,6 +161,8 @@ def main(argv):
     na, ta = collect(argv[1])
     nb, tb = collect(argv[2])
     keys = sorted(k for k in set(ta) | set(tb) if prefix in k[0])
+    if not na or not nb or not keys:
+        sys.exit("kerncmp: no comparable code objects or matching symbols")
     print("code objects: %d / %d" % (na, nb))
     print("symbols: %d / %d (%d matching prefix %r)" % (len(ta), len(tb), len(keys), prefix))
     only_a = [k for k in keys if k not in tb]

@@ -129,8 +129,7 @@ __launch_bounds__(256) __global__
   D16AbliterateRow(rows, directions, settings, weight_index, hidden);
 }
 
-/// Qwen3.8-Flash-Next declared none (and compiles with -ffast-math; build
-/// the including test like its library).
+/// Qwen3.8-Flash-Next declared no launch bound.
 __global__ void D16AbliterateRowsUnbounded(float* __restrict__ rows,
                                            const float* __restrict__ directions,
                                            const float* __restrict__ settings,

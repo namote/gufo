@@ -1631,8 +1631,8 @@ class FunctionalRunnerTest(unittest.TestCase):
         thinking["content"][0]["thinking"] = "The code is OTHER."
         stopped = {**response, "stop_reason": "stop_sequence", "stop_sequence": "END"}
         cases = [
-            ("text", response, text, "failed"),
-            ("thinking", response, thinking, "failed"),
+            ("text", response, text, "inconclusive"),
+            ("thinking", response, thinking, "inconclusive"),
             ("stop_reason", response, {**response, "stop_reason": "max_tokens"}, "failed"),
             ("stop_sequence", stopped, {**stopped, "stop_sequence": "HALT"}, "failed"),
             ("generated_id", response, {**response, "id": "msg_other"}, "passed"),
@@ -1653,6 +1653,7 @@ class FunctionalRunnerTest(unittest.TestCase):
                             step.finish()
                     result = compare(baseline, candidate)
                     self.assertEqual(result["status"], expected)
+                    self.assertEqual(bool(result["outputs_for_f32_review"]), expected == "inconclusive")
                     if expected == "failed":
                         self.assertTrue(any("output_sha256 changed" in issue
                                             for issue in result["quality_or_coverage_changes"]))
@@ -1790,7 +1791,7 @@ class FunctionalRunnerTest(unittest.TestCase):
             payload = json.loads(original)
             payload["requests"][0]["output_sha256"] = "changed"
             (b / "tools.requests.json").write_text(json.dumps(payload))
-            self.assertTrue(compare(a, b)["quality_or_coverage_changes"])
+            self.assertTrue(compare(a, b)["outputs_for_f32_review"])
             payload["requests"][0]["metrics"]["decode_ms"] = float("nan")
             (b / "tools.requests.json").write_text(json.dumps(payload))
             with self.assertRaisesRegex(ValueError, "nonfinite"):
@@ -1813,7 +1814,7 @@ class FunctionalRunnerTest(unittest.TestCase):
         self.assertEqual(qualify([pair(20, 30)])["status"], "passed")
         self.assertEqual(qualify([pair(1000, 1049)])["status"], "passed")
         self.assertEqual(qualify([pair(100, 111)])["status"], "inconclusive")
-        self.assertEqual(qualify([pair(100, 120), pair(101, 119)])["status"], "failed")
+        self.assertEqual(qualify([pair(100, 120), pair(101, 119)])["status"], "inconclusive")
         noisy = qualify([pair(100, 700), pair(700, 100)])
         self.assertEqual(noisy["status"], "inconclusive")
         self.assertEqual(len(noisy["measurements"][0]["samples"]), 2)
@@ -1925,7 +1926,7 @@ class FunctionalRunnerTest(unittest.TestCase):
             a, b = record("a", "main", 100), record("b", "pr", 125)
             c, d = record("c", "main", 101), record("d", "pr", 124)
             result = evidence([(a, b), (c, d)])
-            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["status"], "inconclusive")
             self.assertEqual(len(result["evidence"]), 2)
             with self.assertRaisesRegex(ValueError, "reused"):
                 evidence([(a, b), (a, d)])

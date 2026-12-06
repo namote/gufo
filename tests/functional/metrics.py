@@ -264,7 +264,7 @@ def validate_response(events, endpoint, body, status, ended, usage, output, choi
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(value)
 
 
-def summarize(parts, streaming, ended, contract=None):
+def summarize(parts, streaming, ended, contract=None, record=None):
     """Parse after timing ends, including SSE split across arbitrary byte boundaries."""
     data = b"".join(chunk for _, chunk in parts)
     events, first_output_ms = [], None
@@ -379,6 +379,31 @@ def summarize(parts, streaming, ended, contract=None):
     for phase, tokens in (("prefill", "prefill_tokens"), ("decode", "completion_tokens")):
         if measured.get(tokens, 0) > 0 and measured.get(phase + "_ms", 0) > 0:
             measured[phase + "_ms_per_token"] = measured[phase + "_ms"] / measured[tokens]
+    if record is not None and usage:
+        # Keep tool arguments and termination semantics exact while tracking
+        # generated text separately. Opaque tool inputs may contain "text".
+        def block(part):
+            kind = part.get("type")
+            field = {"text": "text", "output_text": "text", "summary_text": "text",
+                     "reasoning_text": "text", "thinking": "thinking"}.get(kind)
+            return {k: v for k, v in part.items() if k != field}
+
+        if message_output is not None:
+            protocol = {**message_output, "content": [block(b) for b in message_output["content"]]}
+        elif output is not None:
+            items = []
+            for item in output["output"]:
+                item = dict(item)
+                if item.get("type") in ("message", "reasoning"):
+                    for key in ("content", "summary"):
+                        if isinstance(item.get(key), list):
+                            item[key] = [block(b) for b in item[key]]
+                items.append(item)
+            protocol = {**output, "output": items}
+        else:
+            protocol = {i: {k: v for k, v in choice.items() if k not in ("text", "reasoning")}
+                        for i, choice in choices.items()}
+        record["protocol_sha256"] = digest(protocol)
     if message_output is not None:
         return measured, digest(message_output) if usage else None
     completed = bool(usage) and (output is not None or bool(choices))
@@ -495,7 +520,7 @@ class Measurement:
                 measured, output_hash = summarize(
                     self.parts, self.row["stream"] and self.row.get("http_status", 0) < 400,
                     self.ended,
-                    (self.row["endpoint"], self.body, self.row.get("http_status", 0)))
+                    (self.row["endpoint"], self.body, self.row.get("http_status", 0)), self.row)
                 self.row.update(metrics=measured, output_sha256=output_hash)
                 if output_hash is not None:
                     self.row["status"] = "complete"
@@ -518,14 +543,14 @@ def timing_measurement(case, metric, old, new, count=1, request_key=None):
             "status": "inconclusive" if exceeded else "passed"}
 
 
-def comparison_status(rows, issues):
-    if issues or any(row["status"] == "failed" for row in rows):
+def comparison_status(rows, issues, quality_reviews=()):
+    if issues:
         return "failed"
-    return "inconclusive" if any(row["status"] == "inconclusive" for row in rows) else "passed"
+    return "inconclusive" if quality_reviews or any(row["status"] != "passed" for row in rows) else "passed"
 
 
 def compare(baseline, candidate):
-    """One matched observation flags timings; deterministic differences fail immediately."""
+    """Retain matched timings and identify outputs requiring independent F32 scoring."""
     def index(directory):
         result, history = {}, []
         root = Path(directory)
@@ -584,17 +609,30 @@ def compare(baseline, candidate):
         return result
 
     before, after = index(baseline), index(candidate)
-    rows, issues = [], []
+    rows, issues, reviews = [], [], []
     if not before or before.keys() != after.keys():
         issues.append("request coverage differs or no per-request measurements exist")
     for key in sorted(before.keys() & after.keys()):
         a, b = before[key], after[key]
         label = f"{key[0]}:{b.get('case', b['index'])}:{key[2]}"
-        for field in ("http_status", "status", "output_sha256", "case", "history_sha256"):
+        for field in ("http_status", "status", "case", "history_sha256", "endpoint"):
             if a.get(field) != b.get(field) or b.get("status") in ("running", "invalid"):
                 issues.append(f"{label}: {field} changed")
+        output_changed = a.get("output_sha256") != b.get("output_sha256")
+        generated = (b.get("endpoint") in (*GENERATION_ENDPOINTS, "/v1/messages")
+                     and b.get("http_status") == 200 and a.get("output_sha256")
+                     and b.get("output_sha256"))
+        if output_changed:
+            if not generated or (a.get("protocol_sha256") and b.get("protocol_sha256")
+                                 and a["protocol_sha256"] != b["protocol_sha256"]):
+                issues.append(f"{label}: output_sha256 changed")
+            else:
+                reviews.append({"case": label, "request_sha256": key[1],
+                                "baseline": a["output_sha256"], "candidate": b["output_sha256"]})
         am, bm = a.get("metrics", {}), b.get("metrics", {})
         for field in ("prompt_tokens", "completion_tokens", "prefill_tokens", "cached_tokens"):
+            if field == "completion_tokens" and generated and output_changed and field in am and field in bm:
+                continue  # A new completion can end at a different length.
             if am.get(field) != bm.get(field):
                 issues.append(f"{label}: {field} changed ({am.get(field)} -> {bm.get(field)})")
         if am.keys() != bm.keys():
@@ -608,7 +646,7 @@ def compare(baseline, candidate):
             measurement = timing_measurement(label, field, old, new, count, list(key))
             measurement["history_sha256"] = b["history_sha256"]
             rows.append(measurement)
-    return {"status": comparison_status(rows, issues),
+    return {"status": comparison_status(rows, issues, reviews), "outputs_for_f32_review": reviews,
             "slowdown_tolerance": SLOWDOWN, "noise_ms": NOISE_MS,
             "quality_or_coverage_changes": issues, "measurements": rows}
 
@@ -622,13 +660,14 @@ def qualify(comparisons, controls=()):
     """
     if not comparisons:
         raise ValueError("at least one matched main/PR comparison is required")
-    rows, issues = {}, []
+    rows, issues, reviews = {}, [], []
     for index, comparison in enumerate([*comparisons, *controls]):
         control = index >= len(comparisons)
         if comparison.get("slowdown_tolerance") != SLOWDOWN \
                 or comparison.get("noise_ms") != NOISE_MS:
             raise ValueError("timing margins must remain 5% and 10 ms")
         issues.extend(comparison["quality_or_coverage_changes"])
+        reviews.extend(comparison.get("outputs_for_f32_review", ()))
         seen = set()
         for item in comparison["measurements"]:
             key = (*item["request_key"], item["metric"])
@@ -670,7 +709,7 @@ def qualify(comparisons, controls=()):
                 "confirmation required" if len(candidate) == 1 and not row["controls"]
                 else "variable or overlapping observations; inspect stalls"))
     measurements = list(rows.values())
-    return {"status": comparison_status(measurements, issues),
+    return {"status": comparison_status(measurements, issues, reviews), "outputs_for_f32_review": reviews,
             "slowdown_tolerance": SLOWDOWN, "noise_ms": NOISE_MS,
             "quality_or_coverage_changes": issues, "measurements": measurements}
 

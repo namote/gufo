@@ -6248,3 +6248,22 @@ on the original deployment run and 161.5/200.7 ms on the original candidate;
 the replay measured 166.2/190.4 ms on deployment and 168.3/185.3 ms on candidate.
 Across both pairs, 48 of these 216 timings remain inconclusive and 168 pass.
 All request outputs and cache work matched. See `build/b1/audit-1203/ab/flagged-live-1-qualification.json`.
+
+### Stage 8a numerical qualification
+
+The common HIP policy preserves ordered arithmetic. Consumers requiring a
+rounded intermediate product are listed in `cmake/Numerics.cmake`. No gfx1151
+speed or model-quality measurements were taken in this change. The intended comparison
+revision is ea410c786. The following changes affect qualification, not the
+historical measurements above.
+
+| Workload | Previous criterion | Current criterion and reason |
+| --- | --- | --- |
+| Qwen small projection, Qwen4 plain EXL3 projection, GGML dot | GPU route or dispatch bits equal | Error against F32-rounded CPU products. Stable-GEMM uses its existing sum-of-magnitudes bound, Qwen4 small GEMM its existing 2e-5 scaled limit, plain EXL3 relative L2 1e-5. Routed projections, MTP K/V and chunked slices use their host EXL3 formula; fused MLP reuses the 1e-3 end-to-end FP16-input bound. GGML uses the F32 summation bound. |
+| Inkling BF16 and WMMA | Scalar, fused and tiled bytes equal | CPU products use the split precision and reduction length. Every differing output is checked; matching routes also have independent samples. |
+| GDN stable prefill and decode | Fused, split and cohort outputs equal | Check each output row and state head against the model recurrence with the existing 1e-3 max-error/reference-RMS criterion. Copied history must agree. |
+| Attention and RMSNorm | Replay, split, packed gates, mask/list walks and scalar/batch bytes equal | Gated attention uses the existing CPU operator bound (1e-6, or 2e-2 for WMMA). RMSNorm reuses its 1e-5 CPU bound. Query preparation and scalar RoPE use the angle-scaled F32 error. The packed-gate bench uses the same independent attention formula. Buffer and cache guards remain exact. |
+| EXL3, KVarN, HC, H3 LayerNorm and projection-plan microbenchmarks | A different route's bits veto timing; sampled projection plans also used absolute 0.002 | Compare decoded products, attention, SiLU or normalization against the CPU definition. Keep representation and guard checks. The projection-plan bound scales with input magnitude and dot length. The padded Q8_0 dense bench uses the F32 dot and the existing 1e-2 relative L2. |
+| Functional comparisons and text logits | Generated text hash or a repeatedly slower phase could reject a candidate | Record different text for paired F32 evaluation. A confirmed slower phase or changed output awaits paired evidence in the advisory report. For paired logit dumps declare allowed mean grouped-KL increase and throughput loss, then require at least one gain. Tool arguments, termination, cache work and functional assertions still have to pass. |
+
+Removed the frozen 27B small-GEMM and Flash-Next routed GEMV test kernels. The routed gate, up, scaled and widened down products use the test bank’s decoded CPU dots and its existing 1e-5 relative-L2 limit.

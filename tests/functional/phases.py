@@ -354,6 +354,7 @@ def main():
             mismatched_work.add(label)
     diverged = sorted(set(diverged) | mismatched_work)
     for phase in phases:
+        phase['comparable_work'] = phase['group'] not in mismatched_work
         if phase['group'] in mismatched_work or (
                 phase['group'] in diverged and phase['key'].endswith('predicted_ms')):
             phase['verdict'] = 'noisy'

@@ -14,7 +14,7 @@
 // Each run also times the EXL3 prefill query pass plus attention with an
 // unpacked gate copy (AttentionQueryRows unpacks the gate, the kernel reads it)
 // against the current one (no copy; the kernel reads the gate halves of the
-// packed projection rows); both outputs must be byte-equal.
+// packed projection rows); score both against CPU gated attention.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -26,16 +26,15 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/models/qwen4exp/attention_reference.hpp"
 
 namespace {
 
 namespace q = gufo::models::qwen4exp::rocm;
 
-constexpr std::uint32_t kHeads = 24;
-constexpr std::uint32_t kKvHeads = 2;
-constexpr std::uint32_t kDim = 256;
-constexpr std::uint32_t kRatio = 4;
+using namespace gufo::tests::attention;
 constexpr std::uint32_t kSelected = 512;
 
 void CheckHip(hipError_t error, const char* operation) {
@@ -144,16 +143,19 @@ int main(int argc, char** argv) try {
     const std::uint32_t mask_words =
         replay ? replays[run_index][2] : (blocks + 31) / 32;
     std::uint32_t* d_mask = nullptr;
+    std::vector<std::uint32_t> mask;
     if (replay) {
-      d_mask = Upload(std::vector<std::uint32_t>(replays[run_index].begin() + 3,
-                                                 replays[run_index].end()));
+      mask.assign(replays[run_index].begin() + 3, replays[run_index].end());
+      d_mask = Upload(mask);
     } else if (start_pos != 0) {
-      std::vector<std::uint32_t> mask(std::size_t{tokens} * mask_words);
+      mask.resize(std::size_t{tokens} * mask_words);
       std::vector<std::uint32_t> base;
       std::uint32_t s = 0xDEADBEEFU;
       for (std::uint32_t t = 0; t < tokens; ++t) {
         const std::uint32_t complete = (start_pos + t + 1) / kRatio;
-        if (t % 16 == 0) {
+        if (!complete)
+          continue;
+        if (t % 16 == 0 || base.empty()) {
           base.clear();
           for (std::uint32_t j = 0; j < kSelected; ++j)
             base.push_back(Next(&s) % complete);
@@ -193,9 +195,10 @@ int main(int argc, char** argv) try {
     {
       // Query pass + attention, old (unpacked gate) vs new (packed gate).
       const std::uint32_t pair = 2 * kHeads * kDim;
-      float* d_qg =
-          Upload(Values(std::size_t{tokens} * pair, 0x51ED5EEDU, 3.0F));
-      float* d_gamma = Upload(Values(kDim, 0x6A33A000U, 0.5F));
+      const auto qg = Values(std::size_t{tokens} * pair, 0x51ED5EEDU, 3.0F);
+      const auto gamma = Values(kDim, 0x6A33A000U, 0.5F);
+      float* d_qg = Upload(qg);
+      float* d_gamma = Upload(gamma);
       std::uint32_t* d_start = nullptr;
       CheckHip(hipMalloc(&d_start, sizeof(std::uint32_t)), "hipMalloc");
       CheckHip(hipMemcpy(d_start, &start_pos, sizeof(std::uint32_t),
@@ -233,11 +236,48 @@ int main(int argc, char** argv) try {
       const float old_again = std::min(old_ms, time(false));
       const float new_again = std::min(new_ms, time(true));
       CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
-      const bool same = Hash(d_out, q_count) == Hash(d_out_new, q_count);
-      std::printf("  query pass + attention: old %8.3f ms  new %8.3f ms  %s\n",
-                  old_again, new_again, same ? "equal" : "DIFFER");
-      if (!same)
-        throw std::runtime_error("packed-gate attention changed the output");
+      std::vector<float> unpacked(q_count), packed(q_count), query(kQWidth),
+          gate(kQWidth);
+      CheckHip(
+          hipMemcpy(unpacked.data(), d_out, q_count * 4, hipMemcpyDeviceToHost),
+          "unpacked output");
+      CheckHip(hipMemcpy(packed.data(), d_out_new, q_count * 4,
+                         hipMemcpyDeviceToHost),
+               "packed output");
+      double worst = 0;
+      for (unsigned row = 0; row < tokens; ++row) {
+        const auto a =
+            std::span(unpacked).subspan(std::size_t{row} * kQWidth, kQWidth);
+        const auto b =
+            std::span(packed).subspan(std::size_t{row} * kQWidth, kQWidth);
+        if (row && row + 1 != tokens &&
+            std::equal(a.begin(), a.end(), b.begin(), [](float u, float v) {
+              return std::isfinite(u) && u == v;
+            }))
+          continue;
+        for (unsigned h = 0; h < kHeads; ++h) {
+          const float* source =
+              qg.data() + std::size_t{row} * pair + 2 * h * kDim;
+          auto qh = std::span(query).subspan(h * kDim, kDim);
+          std::copy_n(source, kDim, qh.begin());
+          std::copy_n(source + kDim, kDim, gate.begin() + h * kDim);
+          gufo::models::qwen4exp::cpu::RmsNorm(qh, gamma.data(), 1e-6F);
+          gufo::models::qwen4exp::cpu::Rope(qh.data(), 1, kDim, 64,
+                                            start_pos + row, 1e7F);
+        }
+        const auto exact = Fp64Attention(
+            query, gate, kh, vh,
+            mask.empty() ? nullptr
+                         : mask.data() + std::size_t{row} * mask_words,
+            mask_words, 1, start_pos + row);
+        worst = std::max({worst, CpuError(exact, a), CpuError(exact, b)});
+      }
+      std::printf(
+          "  query pass + attention: unpacked %.3f ms packed %.3f ms CPU max "
+          "error %.6g\n",
+          old_again, new_again, worst);
+      if (!(worst < 2e-2))
+        throw std::runtime_error("query pass attention exceeds CPU bound");
       for (void* p :
            {static_cast<void*>(d_qg), static_cast<void*>(d_gamma),
             static_cast<void*>(d_start), static_cast<void*>(d_out_new)})

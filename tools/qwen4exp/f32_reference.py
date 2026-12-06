@@ -28,11 +28,15 @@ bootstrap 95% intervals (NLL also per prompt).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gufo.net_gain import net_gain, reference_digest
 
 VOCAB = 248320
 
@@ -80,6 +84,10 @@ def write(args: argparse.Namespace) -> int:
 
 def score(fixture: dict, gpu: np.ndarray, next_tokens: np.ndarray) -> dict:
     """Per-position metrics of one GPU dump against a fixture."""
+    if not np.isfinite(fixture["lse"]).all() or not np.isfinite(fixture["top_logits"]).all():
+        raise ValueError("nonfinite reference logit or normalizer")
+    if not np.isfinite(gpu).all():
+        raise ValueError("nonfinite logit in GPU dump")
     lg = log_softmax(gpu)
     ids = fixture["top_ids"].astype(np.int64)
     lp_ref = fixture["top_logits"].astype(np.float64) - fixture["lse"][:, None]
@@ -88,7 +96,7 @@ def score(fixture: dict, gpu: np.ndarray, next_tokens: np.ndarray) -> dict:
     kl_top = (p_ref * (lp_ref - lp_gpu)).sum(axis=1)
     tail_ref = np.clip(1.0 - p_ref.sum(axis=1), 1e-300, 1.0)
     tail_gpu = np.clip(1.0 - np.exp(lp_gpu).sum(axis=1), 1e-300, 1.0)
-    kl = kl_top + tail_ref * (np.log(tail_ref) - np.log(tail_gpu))
+    kl = np.maximum(0.0, kl_top + tail_ref * (np.log(tail_ref) - np.log(tail_gpu)))
     ref_top1 = ids[:, 0]
     gpu_top1 = lg.argmax(axis=1)
     rank = (lg > np.take_along_axis(lg, ref_top1[:, None], axis=1)).sum(axis=1)
@@ -223,6 +231,34 @@ def compare(args: argparse.Namespace) -> int:
         b = load(Path(args.manifest), Path(args.against))
         summary(args.against_label, b)
         paired(a, b, args.label, args.against_label)
+        if args.tok_s:
+            # Throughputs must come from the matched production and candidate
+            # workloads. Quality is computed from the actual paired dumps.
+            prod_rate, cand_rate = args.tok_s
+            prod_kl = float(np.concatenate([m["kl"] for m, _ in b.values()]).mean())
+            cand_kl = float(np.concatenate([m["kl"] for m, _ in a.values()]).mean())
+            kl_change = cand_kl - prod_kl
+            measurements = dict(base_rate=prod_rate, head_rate=cand_rate, base_error=prod_kl,
+                                head_error=cand_kl, max_speed_loss_pct=args.max_speed_loss_pct,
+                                max_error_increase=args.max_kl_increase)
+            gain = net_gain(**measurements)
+            speed_change = 100 * (cand_rate / prod_rate - 1)
+            if args.decision_out:
+                revisions = {"base": args.against_label, "head": args.label}
+                phases = args.phase_evidence.read_bytes()
+                if json.loads(phases).get("revisions") != revisions:
+                    raise ValueError("phase evidence and logit comparison revisions differ")
+                args.decision_out.write_text(json.dumps({
+                    "model": args.model_id, "revisions": revisions,
+                    "phases_sha256": hashlib.sha256(phases).hexdigest(),
+                    "reference_sha256": reference_digest(Path(args.manifest)),
+                    "metric": "mean_grouped_kl", "measurements": measurements}, indent=2) + "\n")
+            print(f"matched {args.against_label} -> {args.label}: "
+                  f"{prod_rate:g} -> {cand_rate:g} tok/s ({speed_change:+.3f}%), "
+                  f"mean KL {prod_kl:.6g} -> {cand_kl:.6g} ({kl_change:+.6g} nat); "
+                  f"allowed losses {args.max_speed_loss_pct:g}% speed, "
+                  f"{args.max_kl_increase:g} nat; net gain {gain}")
+            return 0 if gain else 1
     return 0
 
 
@@ -242,7 +278,27 @@ def main() -> int:
     c.add_argument("--label", default="candidate")
     c.add_argument("--against")
     c.add_argument("--against-label", default="baseline")
+    c.add_argument("--tok-s", type=float, nargs=2, metavar=("PRODUCTION", "CANDIDATE"),
+                   help="matched throughput measurements for a speed/mean-KL decision")
+    c.add_argument("--max-speed-loss-pct", type=float, help="predeclared throughput loss limit")
+    c.add_argument("--max-kl-increase", type=float, help="predeclared mean KL loss in nats")
+    c.add_argument("--decision-out", type=Path, help="write a matched decision for the functional report")
+    c.add_argument("--phase-evidence", type=Path, help="matched functional phases JSON")
+    c.add_argument("--model-id", choices=["flash-next-q4"], help="functional model ID for --decision-out")
     args = parser.parse_args()
+    if args.command == "compare" and (args.decision_out or args.model_id or args.phase_evidence):
+        if not args.decision_out or not args.model_id or not args.tok_s or not args.phase_evidence:
+            c.error("an exported decision requires --decision-out, --model-id, --phase-evidence and --tok-s")
+        if args.label == "candidate" or args.against_label == "baseline" or args.label == args.against_label:
+            c.error("set --label and --against-label to the two compared source revisions")
+
+    if args.command == "compare" and any(v is not None for v in
+            (args.tok_s, args.max_speed_loss_pct, args.max_kl_increase)):
+        if not args.against or not args.tok_s or any(not np.isfinite(r) or r <= 0 for r in args.tok_s):
+            c.error("net gain needs --against and two positive finite --tok-s measurements")
+        if any(v is None or not np.isfinite(v) or v < 0 for v in
+               (args.max_speed_loss_pct, args.max_kl_increase)):
+            c.error("state both nonnegative finite loss limits before measuring")
     return write(args) if args.command == "write" else compare(args)
 
 

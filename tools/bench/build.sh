@@ -53,12 +53,11 @@ for t in "${targets[@]}"; do
     extra+=(-lhipblas -lhipblaslt -lrocblas)
   fi
   echo "==> $src -> $out"
-  compile=(hipcc -O3 --offload-arch=gfx1151 -std=c++20
+  relative_src="$(realpath --relative-to=. "$src")"
+  flags="$(cmake "-DGUFO_HIP_SOURCE=$relative_src" -P cmake/Numerics.cmake)"
+  read -r -a math_flags <<<"$flags"
+  compile=(hipcc "${math_flags[@]}" --offload-arch=gfx1151 -std=c++20
     -I. "${inc[@]}" -Rpass-analysis=kernel-resource-usage)
-  if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
-    # Exact projection comparisons use the production compiler optimization level.
-    compile[1]=-O2
-  fi
   native_sources=()
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ||
         "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ]]; then

@@ -1,19 +1,23 @@
-// AttentionQueryRows and GateRotatedContext against the separate kernels
-// they replace, byte for byte, at the Flash-Next attention geometry (24 query
-// heads of 256, RoPE over 64 dims), with and without the KVarN rotation and
-// with YaRN off and on.
+// Fused query and gated context rows against the scalar attention definition,
+// with and without the KVarN rotation and YaRN.
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/support/kvarn_fake_quant.hpp"
 
+namespace cpu = gufo::models::qwen4exp::cpu;
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 
@@ -55,9 +59,21 @@ std::vector<float> Normal(std::size_t n, std::uint32_t seed, float scale) {
   return v;
 }
 
-bool Same(const std::vector<float>& a, const std::vector<float>& b) {
-  return a.size() == b.size() &&
-         std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+void CheckRows(std::span<const float> reference, std::span<const float> actual,
+               const char* label, float bound) {
+  double max_abs = 0, sum_squared = 0;
+  for (std::size_t i = 0; i < reference.size(); ++i) {
+    const double error = std::abs(double(actual[i]) - reference[i]);
+    if (!std::isfinite(error))
+      throw std::runtime_error(std::string(label) + " nonfinite output");
+    sum_squared += error * error;
+    max_abs = std::max(max_abs, error);
+  }
+  std::cout << label << " vs F32: RMSE "
+            << std::sqrt(sum_squared / reference.size()) << ", max abs "
+            << max_abs << '\n';
+  if (max_abs > bound)
+    throw std::runtime_error(std::string(label) + " exceeds F32 roundoff");
 }
 
 }  // namespace
@@ -71,11 +87,17 @@ int main() {
     Buffer<float> qg(std::size_t{kTokens} * kStride);
     Buffer<float> gamma(kDim);
     Buffer<std::uint32_t> pos(1);
-    qg.Upload(Normal(qg.count, 1, 1.0F));
-    gamma.Upload(Normal(kDim, 2, 0.3F));
+    const auto input = Normal(qg.count, 1, 1.0F);
+    const auto weights = Normal(kDim, 2, 0.3F);
+    qg.Upload(input);
+    gamma.Upload(weights);
     pos.Upload({1234});
     const std::size_t rows = std::size_t{kTokens} * kHeads * kDim;
-    bool ok = true;
+    std::vector<float> queries(rows), gates(rows);
+    for (std::size_t base = 0; base < rows; base += kDim) {
+      std::copy_n(input.data() + 2 * base, kDim, queries.data() + base);
+      std::copy_n(input.data() + 2 * base + kDim, kDim, gates.data() + base);
+    }
     for (const bool yarn_on : {false, true}) {
       gufo::models::qwen4exp::YarnRope yarn{};
       if (yarn_on) {
@@ -86,46 +108,48 @@ int main() {
         yarn.mscale = 1.1F;
       }
       for (const bool rotate : {false, true}) {
-        Buffer<float> q_ref(rows), gate_ref(rows), q_new(rows), gate_new(rows);
-        q::UnpackQGate(qg.data, kStride, q_ref.data, gate_ref.data, nullptr,
-                       nullptr, kTokens, kHeads, kDim, 0, nullptr);
-        q::RmsNormRows(q_ref.data, gamma.data, q_ref.data, kTokens * kHeads,
-                       kDim, 1, kEps, nullptr);
-        q::Rope(q_ref.data, kTokens, kHeads, kDim, kRotary, pos.data, kTheta,
-                nullptr, nullptr, yarn);
-        if (rotate)
-          q::RotateHeadRows(q_ref.data, kTokens * kHeads, nullptr);
+        auto reference = queries;
+        for (std::size_t base = 0; base < rows; base += kDim) {
+          auto head = std::span(reference).subspan(base, kDim);
+          cpu::RmsNorm(head, weights.data(), kEps);
+          cpu::Rope(head.data(), 1, kDim, kRotary,
+                    1234 + base / (kHeads * kDim), kTheta, yarn);
+          if (rotate)
+            gufo::testing::kvarn::Hadamard(head);
+        }
+        Buffer<float> q_new(rows), gate_new(rows);
         if (!q::AttentionQueryRows(qg.data, kStride, gamma.data, q_new.data,
                                    gate_new.data, kTokens, kHeads, kDim,
                                    kRotary, pos.data, kTheta, kEps, rotate,
                                    nullptr, nullptr, yarn))
           throw std::runtime_error("AttentionQueryRows refused the shape");
         CheckHip(hipDeviceSynchronize(), "sync");
-        const bool q_ok = Same(q_ref.Download(), q_new.Download());
-        const bool g_ok = Same(gate_ref.Download(), gate_new.Download());
-        std::cout << "query rows yarn=" << yarn_on << " rotate=" << rotate
-                  << ": q " << (q_ok ? "equal" : "DIFFERS") << ", gate "
-                  << (g_ok ? "equal" : "DIFFERS") << '\n';
-        ok = ok && q_ok && g_ok;
+        // Float frequency rounding is amplified by the absolute rotary
+        // position.
+        const float eps = std::numeric_limits<float>::epsilon();
+        CheckRows(reference, q_new.Download(), "query",
+                  4 * (1234 + kTokens) * eps);
+        if (gate_new.Download() != gates)
+          throw std::runtime_error("unpacked gate differs from input");
       }
     }
     // Context: rotate out of the KVarN frame, then the output gate.
-    Buffer<float> ctx_ref(rows), ctx_new(rows), gate(rows);
-    const auto ctx = Normal(rows, 3, 1.0F);
-    ctx_ref.Upload(ctx);
+    Buffer<float> ctx_new(rows);
+    auto ctx = Normal(rows, 3, 1.0F);
     ctx_new.Upload(ctx);
-    Buffer<float> q_scratch(rows);
-    q::UnpackQGate(qg.data, kStride, q_scratch.data, gate.data, nullptr,
-                   nullptr, kTokens, kHeads, kDim, 0, nullptr);
-    q::RotateHeadRows(ctx_ref.data, kTokens * kHeads, nullptr);
-    q::SigmoidMul(ctx_ref.data, gate.data, rows, nullptr);
+    for (std::size_t base = 0; base < rows; base += kDim) {
+      auto head = std::span(ctx).subspan(base, kDim);
+      gufo::testing::kvarn::Hadamard(head);
+      for (std::size_t i = 0; i < kDim; ++i)
+        head[i] *= cpu::Sigmoid(gates[base + i]);
+    }
     q::GateRotatedContext(ctx_new.data, qg.data, kStride, kTokens, kHeads,
                           nullptr);
     CheckHip(hipDeviceSynchronize(), "sync");
-    const bool c_ok = Same(ctx_ref.Download(), ctx_new.Download());
-    std::cout << "gated rotated context: " << (c_ok ? "equal" : "DIFFERS")
-              << '\n';
-    return ok && c_ok ? 0 : 1;
+    // Eight butterfly stages and one sigmoid/product on unit-scale inputs.
+    CheckRows(ctx, ctx_new.Download(), "gated context",
+              32 * std::numeric_limits<float>::epsilon());
+    return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

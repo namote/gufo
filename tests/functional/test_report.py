@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CPU-only checks for the Devlab functional PR report."""
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -57,7 +58,7 @@ class ReportTest(unittest.TestCase):
         for tier in ("pr", "full"):
             plan = {**self.plan, "schema": 2, "tier": tier, "release_only": [],
                     "models": [{"id": "flash-next-q4", "reasons": []}], "groups": [group]}
-            for timing, expected in (("inconclusive", "success"), ("slower", "failure"),
+            for timing, expected in (("inconclusive", "success"), ("slower", "pending"),
                                      ("missing", "error"), ("incomparable", "error")):
                 with self.subTest(tier=tier, timing=timing), tempfile.TemporaryDirectory() as directory:
                     with patch.object(report, "timing_state", return_value=timing):
@@ -65,9 +66,34 @@ class ReportTest(unittest.TestCase):
                             "flash-next-q4.phases.json": json.dumps({
                                 "revisions": {"base": plan["base"], "head": plan["head"]}})})
                     self.assertEqual(status["state"], expected)
+                    if timing == "slower":
+                        self.assertIn("paired F32 quality and speed review required", comment)
                     if timing == "inconclusive":
                         self.assertIn("timing warning: inconclusive comparisons retained", comment)
                         self.assertIn("| Flash-Next Q4 | passed | inconclusive |", comment)
+            revisions = {'base': plan['base'], 'head': plan['head']}
+            manifest = HERE.parent / 'fixtures/qwen4exp/f32_reference/manifest.json'
+            digest = report.reference_digest(manifest)
+            evidence = json.dumps({'revisions': revisions})
+            phases_sha = hashlib.sha256(evidence.encode()).hexdigest()
+            for rate, sha, fixture, phase_hash, error, expected in (
+                (9.5, plan['head'], digest, phases_sha, .09, 'success'),
+                (9, plan['head'], digest, phases_sha, .09, 'failure'),
+                (11, 'stale', digest, phases_sha, .09, 'error'),
+                (11, plan['head'], 'a' * 64, phases_sha, .09, 'error'),
+                (11, plan['head'], digest, 'c' * 64, .09, 'error'),
+                (11, plan['head'], digest, phases_sha, -1, 'error'),
+            ):
+                decision = {'model': 'flash-next-q4', 'revisions': {**revisions, 'head': sha},
+                            'reference_sha256': fixture, 'phases_sha256': phase_hash,
+                            'metric': 'mean_grouped_kl',
+                            'measurements': dict(base_rate=10, head_rate=rate, base_error=.1, head_error=error,
+                                                 max_speed_loss_pct=5, max_error_increase=0)}
+                with tempfile.TemporaryDirectory() as directory, patch.object(report, 'timing_state', return_value='slower'):
+                    status, _ = self.run_report(directory, plan, summary, bench={
+                        'flash-next-q4.phases.json': evidence,
+                        'flash-next-q4.net-gain.json': json.dumps(decision)})
+                    self.assertEqual(status['state'], expected)
             failed = {**summary, "groups": [{**group, "status": "failed"}]}
             with tempfile.TemporaryDirectory() as directory:
                 status, _ = self.run_report(directory, plan, failed)

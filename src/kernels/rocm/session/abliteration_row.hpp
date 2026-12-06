@@ -28,7 +28,7 @@ inline constexpr unsigned kAbliterationRowThreads = 256;
 /// deterministic. One direction without norm preservation (word 0 is the
 /// bare row) runs the single-direction code verbatim, block-uniformly, so
 /// its output stays bit-identical to the single-direction kernel even where
-/// the library compiles with -ffast-math. Strength 0 returns before touching
+/// compiled with relaxed arithmetic. Strength 0 returns before touching
 /// the row.
 /// The block-shared scratch of AbliterateRowIn. Slots 0..kMax-1 of
 /// `partial`: dot products; kMax: |y|^2 before; kMax + 1: after. A kernel

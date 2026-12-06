@@ -7,9 +7,6 @@ if(ENGINE_ENABLE_HIP)
     hip/kernels.hip hip/attention.hip hip/dense.hip hip/convolution.hip
     hip/pipeline.cpp hip/blas.cpp)
   target_link_libraries(gufo_qwen_image_21 PUBLIC hip::host roc::hipblas roc::hipblaslt)
-  # Preserve BF16 operation boundaries and explicit FP32 arithmetic.
-  target_compile_options(gufo_qwen_image_21 PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffp-contract=off>)
   # Schedule independent FP32 value-product chains without changing arithmetic.
   # Line tables avoid LLVM's full-debug register-pressure crash.
   set_source_files_properties(hip/attention.hip PROPERTIES

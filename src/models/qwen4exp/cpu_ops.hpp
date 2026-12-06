@@ -42,6 +42,14 @@ void Rope(float* x, std::uint32_t heads, std::uint32_t head_dim,
           std::uint32_t rotary_dim, std::uint32_t pos, float theta,
           const YarnRope& yarn = {});
 
+/// One projected token through causal convolution, recurrence and output
+/// gating.
+void GatedDeltaNetRow(const Config& config, const LayerWeights& l,
+                      std::span<const float> qkv, std::span<const float> z,
+                      std::span<const float> alpha, std::span<const float> beta,
+                      std::span<float> history, std::span<float> state,
+                      std::span<float> attn);
+
 }  // namespace gufo::models::qwen4exp::cpu
 
 #endif  // GUFO_MODELS_QWEN4EXP_CPU_OPS_HPP_

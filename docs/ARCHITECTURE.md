@@ -319,12 +319,11 @@ references) and the small-matrix dispatch threshold `kDFlashMaxSharedBatch`.
 
 ## 10. Numerics policy
 
-- **One compile-flag policy** for all device code, set in one CMake place:
-  the default set, and one named IEEE set for sources that need exact
-  rounding (quantizers, draft-head selection). A source opts into IEEE in one
-  table with its reason. No per-model flag sets. The default is chosen by one
-  measurement across models (candidates: today's qwen4exp set `-O3
-  -ffast-math -fno-finite-math-only`, and plain `-O3`).
+- [cmake/Numerics.cmake](../cmake/Numerics.cmake) sets the HIP default for
+  libraries, tests and standalone tools. It lists the kernel families that
+  require separately rounded products. The default preserves finite checks
+  and ordered sums. Its speed and quality against production await the
+  matched gfx1151 run.
 - **Acceptance is net gain over production.** A change is adopted when it is
   better on speed or on quality (KL, top-1/top-5, long-text NLL against the
   reference built from the model's definition) and the other loses only a
@@ -337,11 +336,7 @@ references) and the small-matrix dispatch threshold `kDFlashMaxSharedBatch`.
   edit".
 - A criterion that blocks a net gain is changed, with the reason recorded.
 
-**Replaces:** per-library flags (`qwen4exp`, `inkling2` and `qwen_image_21`
-`CMakeLists.txt`; 27B sets none);
-the rules "device code must stay byte-identical when code moves" and "do not
-move a kernel out of its translation unit" (removed; old text in
-`archive/rules-removed.md`). Reopened by this policy: a fused GDN prefill of
+Reopened by this policy: a fused GDN prefill of
 our own design. The earlier attempt was reverted only for byte identity; our
 split path costs 293 ms at pp2048 where a fused one was traced at 137 ms.
 
@@ -368,7 +363,7 @@ Inkling plans on the CPU, so the plan vocabulary is not frozen on one model.
 | 0 | Do not merge `lora-fused`. LoRA fast path scope: head, attention, dense | decision | none | 완료 |
 | 1 | Delete dead code: old continuation cache and tests, old snapshot virtuals, leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests | 일부 |
 | 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass | 일부 |
-| 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models | 미착수 |
+| 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models | HIP flags centralized; GPU qualification pending |
 | 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps | 일부 |
 | 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling onto the shared executor; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family | 일부 |
 | 6 | Speculative module: provider, verifier, one width policy | 1 week | greedy draft equals AR, speed per model | 일부 |

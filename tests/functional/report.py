@@ -2,6 +2,7 @@
 """Render the Devlab functional PR comment and its advisory commit status."""
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -9,14 +10,15 @@ import re
 import statistics
 import sys
 
-from metrics import NOISE_MS, SLOWDOWN
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from gufo.net_gain import net_gain, reference_digest
 
 
 MARKER = "<!-- devlab-functional -->"
 STATUS_CONTEXT = "devlab/functional"
 ERROR_CHARS = 300
 LOG_CHARS = 3000
-ICONS = {"success": "✅", "failure": "❌", "error": "⚠️"}
+ICONS = {"pending": "⚠️", "success": "✅", "failure": "❌", "error": "⚠️"}
 MODES = {"off": "AR", "mtp": "MTP", "dflash2": "DFlash2", "dspark": "DSpark", "native": "Native"}
 
 
@@ -224,7 +226,7 @@ def timing_state(data):
     applicable = [phase for phase in applicable if phase.get('checked', True)]
     if not applicable:
         return 'observations'
-    if any(phase.get('comparable_work') is False or phase['group'] in data.get('diverged', [])
+    if any(not phase.get('comparable_work', phase['group'] not in data.get('diverged', []))
            for phase in applicable):
         return 'incomparable'
     if any(phase['verdict'] == 'missing' for phase in applicable):
@@ -263,8 +265,6 @@ def render_models(args, plan, summary):
         state, description = 'failure', 'Selected model correctness checks failed'
     elif any(item['correctness'] != 'passed' or item['timing'] != 'passed' for item in items.values()):
         state, description = 'error', 'Selected model correctness or timing evidence is incomplete'
-    elif any(speed == 'slower' for speed in speeds.values()):
-        state, description = 'failure', f'Server phases slower in every paired repeat (>{SLOWDOWN * 100:g}% and >{NOISE_MS} ms)'
     elif any(speed in ('missing', 'incomparable') for speed in speeds.values()):
         state, description = 'error', 'Correctness passed; speed comparison incomplete or work differs'
     elif args.smoke != 'success':
@@ -272,8 +272,36 @@ def render_models(args, plan, summary):
     timing_warning = state == 'success' and any(speed == 'inconclusive' for speed in speeds.values())
     if timing_warning:
         description = 'Correctness passed; timing warning: inconclusive comparisons retained'
+    if state == 'success':
+        for key in sorted(expected):
+            data = phases[key]
+            path = args.results / (key + '.net-gain.json')
+            if not path.exists():
+                needs_review = speeds[key] == 'slower' or (speeds[key] != 'observations' and data.get('diverged'))
+                if needs_review and state == 'success':
+                    state, description = 'pending', 'Correctness passed; paired F32 quality and speed review required'
+                continue
+            record = load_json(path)
+            try:
+                manifest = Path(__file__).resolve().parents[2] / definitions[key]['f32_manifest']
+                phases_sha = hashlib.sha256((args.results / (key + '.phases.json')).read_bytes()).hexdigest()
+                if (record['model'] != key or record['revisions'] != data['revisions']
+                        or record['reference_sha256'] != reference_digest(manifest)
+                        or record['phases_sha256'] != phases_sha
+                        or record['metric'] != 'mean_grouped_kl'):
+                    raise ValueError('unmatched reference or revisions')
+                accepted = net_gain(**record['measurements'])
+            except (KeyError, TypeError, ValueError, OSError):
+                state, description = 'error', 'Paired F32 decision is invalid or does not match selected work'
+                break
+            if not accepted:
+                state, description = 'failure', 'Matched speed and CPU-reference quality fall outside the accepted trade'
+                break
+            speeds[key] += ' · net gain'
+        if state == 'success' and any('net gain' in speed for speed in speeds.values()):
+            description = 'Correctness passed; matched CPU quality and speed satisfy the stated loss limits'
     tier = ' · PR tier' if plan['tier'] == 'pr' else ''
-    icon = "⚠️" if timing_warning else ICONS[state]
+    icon = "⚠️" if state == "success" and timing_warning else ICONS[state]
     lines = [MARKER, f'### {icon} Devlab functional checks{tier}: {description}', '',
              '| Model | Correctness | Speed · main → PR |', '| --- | --- | --- |']
     for selection in plan['models']:

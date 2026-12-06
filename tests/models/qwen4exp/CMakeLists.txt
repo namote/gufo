@@ -17,6 +17,7 @@ function(add_qwen4exp_test name library labels)
 endfunction()
 
 add_qwen4exp_test(exl3_reference gufo_qwen4exp_reference "cpu;exl3")
+add_qwen4exp_test(gdn_reference gufo_qwen4exp_reference "cpu")
 
 add_qwen4exp_test(exl3_loader gufo_qwen4exp "cpu;exl3")
 
@@ -54,13 +55,11 @@ if (ENGINE_ENABLE_HIP)
   add_qwen4exp_test(abliteration_ops gufo_qwen4exp "hip;gpu")
   # Match production device arithmetic (the single-direction reference kernel
   # must compile like the library) while keeping CPU oracles strict.
-  set_source_files_properties(abliteration_ops_test.cpp PROPERTIES LANGUAGE HIP
-    COMPILE_OPTIONS "-O3;-Xarch_device;-ffast-math;-fno-finite-math-only")
+  set_source_files_properties(abliteration_ops_test.cpp PROPERTIES LANGUAGE HIP)
   # Multi-LoRA shrink/expand against merged weights, mixed and stacked
   # adapters, the draft column map, and the masked additive launch.
   add_qwen4exp_test(lora_ops gufo_qwen4exp "hip;gpu")
-  set_source_files_properties(lora_ops_test.cpp PROPERTIES LANGUAGE HIP
-    COMPILE_OPTIONS "-O3;-Xarch_device;-ffast-math;-fno-finite-math-only")
+  set_source_files_properties(lora_ops_test.cpp PROPERTIES LANGUAGE HIP)
   add_executable(qwen4exp_rq_logits_probe EXCLUDE_FROM_ALL rq_logits_probe.cpp)
   target_link_libraries(qwen4exp_rq_logits_probe PRIVATE
     gufo_qwen4exp hip::host)
@@ -72,7 +71,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_BENCH_DIR}/hc_decode_bench.hip
     PROPERTIES LANGUAGE HIP)
   target_link_libraries(qwen4exp_hc_decode_bench PRIVATE
-    gufo_qwen4exp)
+    gufo_qwen4exp_reference)
 
   # U4-5 screen: upstream #894's one-launch decode HC mixer (a copy, not
   # production) against the production decode mixer sequence.
@@ -80,8 +79,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_BENCH_DIR}/experiments/hc_mix_fused_bench.hip)
   set_source_files_properties(
     ${QFN_BENCH_DIR}/experiments/hc_mix_fused_bench.hip
-    PROPERTIES LANGUAGE HIP
-    COMPILE_OPTIONS "-O3;-ffast-math;-fno-finite-math-only")
+    PROPERTIES LANGUAGE HIP)
   target_link_libraries(qwen4exp_hc_mix_fused_bench PRIVATE
     gufo_qwen4exp)
 
@@ -91,8 +89,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_BENCH_DIR}/moe_glue_bench.hip)
   set_source_files_properties(
     ${QFN_BENCH_DIR}/moe_glue_bench.hip
-    PROPERTIES LANGUAGE HIP
-    COMPILE_OPTIONS "-O3;-ffast-math;-fno-finite-math-only")
+    PROPERTIES LANGUAGE HIP)
   target_link_libraries(qwen4exp_moe_glue_bench PRIVATE
     gufo_qwen4exp)
 
@@ -102,8 +99,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_BENCH_DIR}/hc_prefill_bench.hip)
   set_source_files_properties(
     ${QFN_BENCH_DIR}/hc_prefill_bench.hip
-    PROPERTIES LANGUAGE HIP
-    COMPILE_OPTIONS "-O3;-ffast-math;-fno-finite-math-only")
+    PROPERTIES LANGUAGE HIP)
   target_link_libraries(qwen4exp_hc_prefill_bench PRIVATE
     gufo_qwen4exp)
 
@@ -137,9 +133,6 @@ if (ENGINE_ENABLE_HIP)
     exl3_mtp_ops.cpp exl3_wide_ops.cpp PROPERTIES LANGUAGE HIP)
   add_qwen4exp_test(exl3_moe_kernel gufo_qwen4exp "hip;gpu;gfx1151;exl3")
   set_source_files_properties(exl3_moe_kernel_test.cpp PROPERTIES LANGUAGE HIP)
-  # Match production device arithmetic while keeping CPU oracles strict.
-  set_source_files_properties(exl3_moe_kernel_test.cpp PROPERTIES
-    COMPILE_OPTIONS "-O3;-Xarch_device;-ffast-math;-fno-finite-math-only")
   # Every codebook x rate through the expert kernels (synthetic banks).
   add_test(NAME qwen4exp.exl3_format_matrix
     COMMAND qwen4exp_exl3_moe_kernel_test --format-matrix)
@@ -157,6 +150,8 @@ if (ENGINE_ENABLE_HIP)
       glue_ops)
     add_qwen4exp_test(${name} gufo_qwen4exp "hip;gpu;gfx1151")
   endforeach()
+  target_link_libraries(qwen4exp_gdn_ops_test PRIVATE gufo_qwen4exp_reference)
+  target_link_libraries(qwen4exp_attention_rows_test PRIVATE gufo_qwen4exp_reference)
   foreach(width IN ITEMS 6 8)
     add_test(NAME qwen4exp.kvarn_ops_k${width}v${width}
       COMMAND qwen4exp_kvarn_ops_test --k${width}v${width})
@@ -192,12 +187,12 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME qwen4exp.hc_down_f16
     COMMAND qwen4exp_projection_ops_test --hc-down-f16)
   # Fused versus separate stable GDN route: see RunStableCase in gdn_ops_test.cpp.
-  add_test(NAME qwen4exp.gdn_stable_route_equality
-    COMMAND qwen4exp_gdn_ops_test --stable-route-equality)
+  add_test(NAME qwen4exp.gdn_stable_route_quality
+    COMMAND qwen4exp_gdn_ops_test --stable-route-quality)
   set_tests_properties(qwen4exp.mtp_kv qwen4exp.mtp_kv_group
     qwen4exp.mtp_kv_executor qwen4exp.exl3_wide_verification
     qwen4exp.hc_down_f16
-    qwen4exp.gdn_stable_route_equality
+    qwen4exp.gdn_stable_route_quality
     qwen4exp.exl3_producer_rotation
     qwen4exp.exl3_decode_side_branches
     qwen4exp.exl3_prefill_executor
@@ -255,11 +250,11 @@ if (ENGINE_ENABLE_HIP)
   add_executable(qwen4exp_dense_gemm_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/dense_gemm_bench.cpp)
   target_link_libraries(qwen4exp_dense_gemm_bench PRIVATE
-    gufo_qwen4exp hip::host)
+    gufo_qwen4exp_reference gufo_qwen4exp hip::host)
 
   add_executable(qwen4exp_attn_bench EXCLUDE_FROM_ALL ${QFN_BENCH_DIR}/attn_bench.cpp)
   target_link_libraries(qwen4exp_attn_bench PRIVATE
-    gufo_qwen4exp hip::host)
+    gufo_qwen4exp_reference gufo_qwen4exp hip::host)
 
   add_executable(qwen4exp_decode_attn_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/decode_attn_bench.cpp)
@@ -279,7 +274,7 @@ if (ENGINE_ENABLE_HIP)
   add_executable(qwen4exp_gdn_prefill_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/gdn_prefill_bench.cpp)
   target_link_libraries(qwen4exp_gdn_prefill_bench PRIVATE
-    gufo_qwen4exp hip::host)
+    gufo_qwen4exp_reference gufo_qwen4exp hip::host)
 
   add_executable(qwen4exp_routed_gemm_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/routed_gemm_bench.cpp)

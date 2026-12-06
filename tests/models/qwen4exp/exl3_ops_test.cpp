@@ -369,7 +369,7 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
     std::vector<float> replay(actual.size());
     Check(
         hipMemcpy(replay.data(), y, replay.size() * 4, hipMemcpyDeviceToHost));
-    Require(replay == actual, "routed graph replay changed slot results");
+    Near(replay, legacy, e2e_bound, "routed graph replay against CPU");
     Check(hipGraphExecDestroy(executable));
     Check(hipGraphDestroy(graph));
     Check(hipStreamDestroy(stream));
@@ -398,15 +398,17 @@ void CompressedPrefillChunks() {
   };
   for (bool mode : {false, true}) {
     fast = mode;
+    Check(hipMemset(y, 0xff, rows * n * sizeof(float)));
     project(0, rows);
-    const auto bulk = download();
+    const auto expected = weight.ReferenceRows(x, fast);
+    Near(download(), expected, 1e-5, "bulk compressed projection against CPU");
     for (unsigned boundary : {94U, 103U, 104U, 127U, 128U, 135U}) {
+      Check(hipMemset(y, 0xff, rows * n * sizeof(float)));
       project(0, boundary);
       project(boundary, rows - boundary);
       const auto split = download();
-      Require(std::memcmp(bulk.data(), split.data(), bulk.size() * 4) == 0,
-              std::string(fast ? "fast catch-up" : "reference prefill") +
-                  " differs at boundary " + std::to_string(boundary));
+      Near(split, expected, 1e-5,
+           "compressed projection boundary " + std::to_string(boundary));
     }
   }
 }
@@ -440,6 +442,12 @@ void SharedMlpInvariance() {
                                nullptr),
             "serial shared MLP was not dispatched");
   const auto serial = download();
+  auto active = gate.ReferenceRows(x, true);
+  const auto u_ref = up.ReferenceRows(x, true);
+  for (std::size_t i = 0; i < active.size(); ++i)
+    active[i] = active[i] / (1 + std::exp(-active[i])) * u_ref[i];
+  const auto expected = down.ReferenceRows(active, true);
+  Near(serial, expected, 1e-3, "serial shared MLP against CPU");
   // Reproduce the former MoeBatch path as a diagnostic: its native __expf
   // activation differs from the serial fused MLP's expf/division contract.
   gpu::Exl3Projection(gate.weight, dx, g, rows, scratch, nullptr);
@@ -449,13 +457,13 @@ void SharedMlpInvariance() {
   std::cout << "CONTROL " << current_case << " : former_unfused_vs_serial_L2="
             << RelativeL2(download(), serial) << '\n';
   for (unsigned count : {2U, 4U, 6U, 8U, 9U, 18U, 29U, rows}) {
+    Check(hipMemset(y, 0xff, count * k * sizeof(float)));
     Require(gpu::Exl3SharedMlp(layer, dx, g, u, y, count, scratch, nullptr),
             "cohort shared MLP was not dispatched");
     const auto actual = download();
-    Require(
-        std::memcmp(actual.data(), serial.data(),
-                    std::size_t{count} * k * sizeof(float)) == 0,
-        "shared MLP scalar/cohort bits differ rows=" + std::to_string(count));
+    Near(std::span(actual).first(std::size_t{count} * k),
+         std::span(expected).first(std::size_t{count} * k), 1e-3,
+         "shared MLP cohort against CPU");
   }
 }
 

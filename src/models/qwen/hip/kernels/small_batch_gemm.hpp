@@ -650,12 +650,9 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
                        staged_sums[(token * kSubsPerTile) + slot]);
                 } else {
                   // Decode rounds the scaled dot before accumulating it. Keep
-                  // contraction disabled only here; the dot above still uses
-                  // its original FMAs. Symmetric formats need no activation
-                  // sums.
-#pragma clang fp contract(off)
+                  // its explicit rounding local to that product.
                   const float contribution =
-                      decoded[r].scale * dots[r][local_token];
+                      __fmul_rn(decoded[r].scale, dots[r][local_token]);
                   sums[phase][r][token] += contribution;
                 }
               }

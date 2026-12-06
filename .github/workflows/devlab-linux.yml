@@ -536,7 +536,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: tests/functional
+          sparse-checkout: |
+            tests/functional
+            tests/fixtures/qwen4exp/f32_reference
+            tools/gufo
 
       - name: Download selection plan
         continue-on-error: true

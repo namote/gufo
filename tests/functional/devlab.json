@@ -139,6 +139,7 @@
   "models": {
     "flash-next-q4": {
       "title": "Flash-Next Q4",
+      "f32_manifest": "tests/fixtures/qwen4exp/f32_reference/manifest.json",
       "category": "llm",
       "asset": "flash-next",
       "target": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",

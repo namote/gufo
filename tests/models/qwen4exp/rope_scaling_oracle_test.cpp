@@ -1,9 +1,5 @@
-// YaRN in the scalar CPU oracle (cpu::Rope): bit-identical to the pre-YaRN
-// loop when disabled, and matching the HF golden table (shared with
-// rope_scaling_test.cpp via rope_scaling_golden.hpp) when enabled. This test
-// links the model oracle library, so per docs/DEVELOPMENT.md it stays out of
-// the hosted `check-pr` set; it is still a "cpu"-labeled CTest target run by
-// the cpu-test preset and any explicit validation run.
+// Scalar RoPE against the pair rotation and the YaRN golden frequencies.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -28,26 +24,6 @@ qfn::RopeScaling Yarn(float factor) {
   return {.factor = factor, .original_context = 262144};
 }
 
-// Today's cpu::Rope loop, verbatim: the disabled path must equal it bitwise.
-void LegacyRope(float* x, std::uint32_t heads, std::uint32_t head_dim,
-                std::uint32_t rotary_dim, std::uint32_t pos, float theta) {
-  const std::uint32_t half = rotary_dim / 2;
-  for (std::uint32_t h = 0; h < heads; ++h) {
-    float* v = x + static_cast<std::size_t>(h) * head_dim;
-    for (std::uint32_t i = 0; i < half; ++i) {
-      const float freq = std::pow(theta, -2.0F * static_cast<float>(i) /
-                                             static_cast<float>(rotary_dim));
-      const float angle = static_cast<float>(pos) * freq;
-      const float c = std::cos(angle);
-      const float s = std::sin(angle);
-      const float a = v[i];
-      const float b = v[i + half];
-      v[i] = a * c - b * s;
-      v[i + half] = a * s + b * c;
-    }
-  }
-}
-
 std::vector<float> Values(std::size_t count, std::uint32_t seed) {
   std::vector<float> out(count);
   for (float& v : out) {
@@ -59,14 +35,28 @@ std::vector<float> Values(std::size_t count, std::uint32_t seed) {
 
 void CheckCpuOracle() {
   constexpr std::uint32_t kHeads = 4, kDim = 128, kRotary = 64;
-  // Off: bitwise identical to the pre-YaRN loop at native and deep positions.
   for (const std::uint32_t pos : {0U, 1000U, 131069U, 262143U}) {
-    auto a = Values(kHeads * kDim, pos + 7);
-    auto b = a;
-    gufo::models::qwen4exp::cpu::Rope(a.data(), kHeads, kDim, kRotary, pos,
-                                      1e7F);
-    LegacyRope(b.data(), kHeads, kDim, kRotary, pos, 1e7F);
-    Require(a == b, "disabled YaRN changed cpu::Rope bits");
+    const auto input = Values(kHeads * kDim, pos + 7);
+    auto output = input;
+    qfn::cpu::Rope(output.data(), kHeads, kDim, kRotary, pos, 1e7F);
+    for (unsigned h = 0; h < kHeads; ++h) {
+      const auto* x = input.data() + h * kDim;
+      const auto* y = output.data() + h * kDim;
+      for (unsigned i = 0; i < kRotary / 2; ++i) {
+        const double angle = pos * std::pow(1e7, -2.0 * i / kRotary);
+        const auto lo = float(x[i] * std::cos(angle) -
+                              x[i + kRotary / 2] * std::sin(angle));
+        const auto hi = float(x[i] * std::sin(angle) +
+                              x[i + kRotary / 2] * std::cos(angle));
+        const auto tolerance = 4 * std::ldexp(1., -23) * (1 + angle) *
+                               std::hypot(x[i], x[i + kRotary / 2]);
+        Require(std::abs(y[i] - lo) <= tolerance &&
+                    std::abs(y[i + kRotary / 2] - hi) <= tolerance,
+                "disabled YaRN differs from rotary pair");
+      }
+      Require(std::equal(x + kRotary, x + kDim, y + kRotary),
+              "RoPE changed unrotated channels");
+    }
   }
   // On: every pair against the HF float32 inv_freq in double, mscale on
   // cos and sin, partial-rotary tail untouched.

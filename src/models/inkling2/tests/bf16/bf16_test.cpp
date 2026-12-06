@@ -1,33 +1,5 @@
-// The exact BF16 kernels (hip/fast_bf16.hpp) against the generic kernels
-// (hip/kernels.hpp), byte for byte, on random data (GPU, no model file).
-//
-//   inkling2_bf16_test [--quick]
-//
-// 1. GemvBf16 of one matrix = kk::Gemm, for K 1152 / 2304 / 3072 / 9216,
-//    odd and even row counts and 1 to 2,048 tokens (token groups), with
-//    strided inputs and outputs.
-// 2. A fused launch (the decode projection: five matrices of two inputs plus
-//    the sink and conv-tap rows, each with its own output stride) = one
-//    kk::Gemm per matrix.
-// 3. Softcap = kk::Gemm then kk::Softcap; a row map = kk::Gemm of the whole
-//    matrix, rows picked.
-// 4. MoeGemvBf16 (MoeRouteGroup) = kk::MoeGemm (RouteBuild), gate/up
-//    (gather 8) and down (per pair) shapes, with and without expert scales,
-//    1 to 64 tokens.
-// 5. The drafter's BF16 Markov logits (dsp::LrLogitsBf16Batch) against a host
-//    FP64 reference (relative 1e-5: the drafter's arithmetic is free).
-// 6. MoeGemvBf16 on MXFP8 experts = the same kernel on their BF16 expansion
-//    (mxfp8.hpp), byte for byte, codes with subnormals, zeros and -0.
-// 7. The BF16 WMMA prefill (hip/prefill_bf16.hpp), for 1, 2 and 3 terms:
-//    the dense GEMM against an FP64 reference (bound 2^(-8 terms) of the
-//    absolute product sum, plus F32 accumulation), and width independence:
-//    every token of a sub-range launch equals the full launch bit for bit.
-// 8. The WMMA experts (MoeRoute + gate/up + down): MXFP8 = BF16 expansion
-//    bit for bit, 32- and 128-pair tiles bit for bit, a sub-range of the
-//    tokens as its own ubatch bit for bit, and the pair rows
-//    against an FP64 reference of SITU and both projections.
-// The inputs are full F32 values (not BF16-exact), so any rounding of the
-// activations shows. Exit 0 on success, 1 on a mismatch, 77 without a GPU.
+// BF16 dense, expert, DSpark and WMMA projections against scalar products
+// of the stored weights and input activations. Use --quick for smaller batches.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -35,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -116,20 +89,59 @@ std::vector<float> Down(const float* d, std::size_t n) {
   return h;
 }
 
-/// Rows [0, rows) of tokens [0, nb) of two [nb][stride] outputs, compared bit
-/// for bit.
-void Same(const char* what, const std::vector<float>& a,
-          const std::vector<float>& b, int nb, int stride, int rows) {
-  for (int t = 0; t < nb; ++t)
+// Error bound of an nt-term product sum: the split's relative error (2^-8
+// per dropped term) plus F32 accumulation over k products.
+double Bound(int nt, int k, double abs_sum) {
+  return ((nt ? std::ldexp(1.0, -8 * nt) : 0.0) +
+          4.0 * k * std::ldexp(1.0, -24)) *
+             abs_sum +
+         1e-30;
+}
+
+struct DotInput {
+  const std::uint16_t* weight;
+  const float* x;
+  float scale = 1;
+};
+
+// Check every differing output against the CPU product. Matching routes
+// still get independent samples in every token and every output channel.
+template<class Inputs>
+void CheckDots(const std::string& what, const std::vector<float>& a,
+               const std::vector<float>& b, int tokens, int stride, int rows,
+               int k, Inputs inputs, int terms = 0, float cap = 0,
+               int offset = 0) {
+  double max_error = 0.0;
+  for (int t = 0; t < tokens; ++t) {
     for (int r = 0; r < rows; ++r) {
-      const std::size_t i = static_cast<std::size_t>(t) * stride + r;
-      if (std::memcmp(&a[i], &b[i], 4) != 0) {
-        std::fprintf(stderr, "%s: token %d row %d: %.9g vs %.9g\n", what, t, r,
-                     a[i], b[i]);
+      const auto i = std::size_t(t) * stride + offset + r;
+      if (a[i] == b[i] && std::isfinite(a[i]) && t && r != t % rows &&
+          (r + t) % 127)
+        continue;
+      const auto [w, x, scale] = inputs(t, r);
+      double dot = 0, mag = 0;
+      for (int c = 0; c < k; ++c) {
+        const double product = double(Bf16Value(w[c])) * x[c];
+        dot += product;
+        mag += std::abs(product);
+      }
+      const float value = static_cast<float>(dot) * scale;
+      const float want = cap ? cap * std::tanh(value / cap) : value;
+      const double err = std::max(std::abs(double(a[i]) - want),
+                                  std::abs(double(b[i]) - want));
+      const double bound = Bound(terms, k, std::abs(scale) * mag);
+      if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || !(err <= bound)) {
+        std::fprintf(
+            stderr,
+            "%s token %d row %d: CPU %.9g routes %.9g %.9g bound %.4g\n",
+            what.c_str(), t, r, want, a[i], b[i], bound);
         ++g_failures;
         return;
       }
+      max_error = std::max(max_error, err);
     }
+  }
+  std::printf("%s max absolute CPU error %.6g\n", what.c_str(), max_error);
 }
 
 void TestDense(bool quick) {
@@ -161,8 +173,12 @@ void TestDense(bool quick) {
       fs::GemvBf16(nullptr, g);
       const std::string what = "dense k" + std::to_string(c.k) + " m" +
                                std::to_string(c.m) + " nb" + std::to_string(nb);
-      Same(what.c_str(), Down(ref, static_cast<std::size_t>(nb) * ldo),
-           Down(got, static_cast<std::size_t>(nb) * ldo), nb, ldo, c.m);
+      CheckDots(what, Down(ref, static_cast<std::size_t>(nb) * ldo),
+                Down(got, static_cast<std::size_t>(nb) * ldo), nb, ldo, c.m,
+                c.k, [&](int t, int r) {
+                  return DotInput{w.data() + std::size_t(r) * c.k,
+                                  x.data() + std::size_t(t) * ldx};
+                });
       (void)hipFree(const_cast<float*>(dx));
       (void)hipFree(ref);
       (void)hipFree(got);
@@ -198,10 +214,12 @@ void TestFused() {
     g.ldx = kSIn;
     g.nb = nb;
     std::vector<const std::uint16_t*> keep;
+    std::vector<std::vector<std::uint16_t>> weights;
     for (int i = 0; i < 8; ++i) {
       const auto& m = ms[i];
-      const std::uint16_t* dw =
-          Up(RandomBf16(static_cast<std::size_t>(m.rows) * K, 0.05f));
+      weights.push_back(
+          RandomBf16(static_cast<std::size_t>(m.rows) * K, 0.05f));
+      const auto* dw = Up(weights.back());
       keep.push_back(dw);
       float* ref = (i < 5 ? proj_ref : i == 5 ? sink_ref : dyn_ref) + m.off;
       float* got = (i < 5 ? proj_got : i == 5 ? sink_got : dyn_got) + m.off;
@@ -211,16 +229,26 @@ void TestFused() {
     }
     fs::GemvBf16(nullptr, g);
     const std::string w = "fused nb" + std::to_string(nb);
-    Same((w + " proj").c_str(),
-         Down(proj_ref, static_cast<std::size_t>(nb) * kSProj),
-         Down(proj_got, static_cast<std::size_t>(nb) * kSProj), nb, kSProj,
-         8576);
-    Same((w + " sink").c_str(),
-         Down(sink_ref, static_cast<std::size_t>(nb) * 24),
-         Down(sink_got, static_cast<std::size_t>(nb) * 24), nb, 24, 24);
-    Same((w + " taps").c_str(),
-         Down(dyn_ref, static_cast<std::size_t>(nb) * 64),
-         Down(dyn_got, static_cast<std::size_t>(nb) * 64), nb, 64, 64);
+    for (int i = 0; i < 8; ++i) {
+      const auto& m = ms[i];
+      const auto count = std::size_t(nb) * m.ys;
+      CheckDots(
+          w,
+          Down(i < 5    ? proj_ref
+               : i == 5 ? sink_ref
+                        : dyn_ref,
+               count),
+          Down(i < 5    ? proj_got
+               : i == 5 ? sink_got
+                        : dyn_got,
+               count),
+          nb, m.ys, m.rows, K,
+          [&](int t, int r) {
+            return DotInput{weights[i].data() + std::size_t(r) * K,
+                            x.data() + std::size_t(t) * kSIn + m.in * K};
+          },
+          0, 0, m.off);
+    }
     for (auto* p : keep)
       (void)hipFree(const_cast<std::uint16_t*>(p));
     for (float* p : {proj_ref, proj_got, sink_ref, sink_got, dyn_ref, dyn_got})
@@ -231,10 +259,11 @@ void TestFused() {
 
 void TestSoftcapAndRowmap() {
   constexpr int K = 2304, M = 4099;
-  const std::uint16_t* dw =
-      Up(RandomBf16(static_cast<std::size_t>(M) * K, 0.2f));
+  const auto w = RandomBf16(static_cast<std::size_t>(M) * K, 0.2f);
+  const auto* dw = Up(w);
   for (const int nb : {1, 8, 64}) {
-    const float* dx = Up(RandomF32(static_cast<std::size_t>(nb) * K, 1.f));
+    const auto x = RandomF32(static_cast<std::size_t>(nb) * K, 1.f);
+    const float* dx = Up(x);
     float* ref = Zeros(static_cast<std::size_t>(nb) * M);
     float* got = Zeros(static_cast<std::size_t>(nb) * M);
     kk::Gemm(nullptr, kk::kTBF16, dw, M, K, dx, K, ref, M, nb);
@@ -248,9 +277,15 @@ void TestSoftcapAndRowmap() {
     g.softcap = 30.f;
     g.m[g.n++] = {.w = dw, .rows = M, .in = 0, .y = got, .ys = M};
     fs::GemvBf16(nullptr, g);
-    Same(("softcap nb" + std::to_string(nb)).c_str(),
-         Down(ref, static_cast<std::size_t>(nb) * M),
-         Down(got, static_cast<std::size_t>(nb) * M), nb, M, M);
+    CheckDots(
+        "softcap nb" + std::to_string(nb),
+        Down(ref, static_cast<std::size_t>(nb) * M),
+        Down(got, static_cast<std::size_t>(nb) * M), nb, M, M, K,
+        [&](int t, int r) {
+          return DotInput{w.data() + std::size_t(r) * K,
+                          x.data() + std::size_t(t) * K};
+        },
+        0, 30.f);
     // row map: 1,000 sorted rows out of the 4,099
     std::vector<int> map(M);
     std::iota(map.begin(), map.end(), 0);
@@ -272,8 +307,12 @@ void TestSoftcapAndRowmap() {
       for (int r = 0; r < 1000; ++r)
         want[static_cast<std::size_t>(t) * 1000 + r] =
             plain[static_cast<std::size_t>(t) * M + map[r]];
-    Same(("rowmap nb" + std::to_string(nb)).c_str(), want,
-         Down(sub, static_cast<std::size_t>(nb) * 1000), nb, 1000, 1000);
+    CheckDots("rowmap nb" + std::to_string(nb), want,
+              Down(sub, static_cast<std::size_t>(nb) * 1000), nb, 1000, 1000, K,
+              [&](int t, int r) {
+                return DotInput{w.data() + std::size_t(map[r]) * K,
+                                x.data() + std::size_t(t) * K};
+              });
     for (float* p : {ref, got, sub})
       (void)hipFree(p);
     (void)hipFree(const_cast<float*>(dx));
@@ -290,9 +329,11 @@ void TestMoe() {
                         // 128 experts small.
   };
   for (const Shape sh : {Shape{264, 2304, 8}, Shape{264, 1152, 0}}) {
-    const std::uint16_t* dw =
-        Up(RandomBf16(static_cast<std::size_t>(E) * sh.rows * sh.k, 0.05f));
-    const float* dscale = Up(RandomF32(E, 1.f));
+    const auto w =
+        RandomBf16(static_cast<std::size_t>(E) * sh.rows * sh.k, 0.05f);
+    const auto scales = RandomF32(E, 1.f);
+    const auto* dw = Up(w);
+    const auto* dscale = Up(scales);
     for (const int nb : {1, 3, 8, 64}) {
       const int P = 8 * nb;
       std::vector<int> ids(P);
@@ -306,8 +347,8 @@ void TestMoe() {
       }
       const int* dids = Up(ids);
       const int rows_in = sh.gdiv ? nb : P;
-      const float* dx =
-          Up(RandomF32(static_cast<std::size_t>(rows_in) * sh.k, 1.f));
+      const auto x = RandomF32(static_cast<std::size_t>(rows_in) * sh.k, 1.f);
+      const auto* dx = Up(x);
       int* off = Up(std::vector<int>(E + 1, 0));
       int* sorted = Up(std::vector<int>(P, 0));
       fs::MoeGroups mg{};
@@ -329,9 +370,15 @@ void TestMoe() {
                         std::min(E, P), got, sh.rows);
         const std::string what = "moe k" + std::to_string(sh.k) + " nb" +
                                  std::to_string(nb) + (scaled ? " scaled" : "");
-        Same(what.c_str(), Down(ref, static_cast<std::size_t>(P) * sh.rows),
-             Down(got, static_cast<std::size_t>(P) * sh.rows), P, sh.rows,
-             sh.rows);
+        CheckDots(
+            what, Down(ref, static_cast<std::size_t>(P) * sh.rows),
+            Down(got, static_cast<std::size_t>(P) * sh.rows), P, sh.rows,
+            sh.rows, sh.k, [&](int t, int r) {
+              return DotInput{
+                  w.data() + (std::size_t(ids[t]) * sh.rows + r) * sh.k,
+                  x.data() + std::size_t(sh.gdiv ? t / sh.gdiv : t) * sh.k,
+                  scaled ? scales[ids[t]] : 1.f};
+            });
         (void)hipFree(ref);
         (void)hipFree(got);
       }
@@ -377,7 +424,7 @@ void TestLrLogits() {
                    Bf16Value(pt[static_cast<std::size_t>(j) * R + r])) *
                lat[s][j];
         const double want = base[s][r] + a + cb[r];
-        if (std::fabs(got[r] - want) > 1e-5 * (1.0 + std::fabs(want))) {
+        if (!(std::fabs(got[r] - want) <= 1e-5 * (1.0 + std::fabs(want)))) {
           std::fprintf(stderr, "lr logits session %d row %d: %.9g vs %.9g\n", s,
                        r, got[r], want);
           ++g_failures;
@@ -440,8 +487,9 @@ void TestMoeMx() {
       for (auto& id : ids)
         id = pe(g_rng);
       const int* dids = Up(ids);
-      const float* dx =
-          Up(RandomF32(static_cast<std::size_t>(gdiv ? nb : P) * k, 1.f));
+      const auto x =
+          RandomF32(static_cast<std::size_t>(gdiv ? nb : P) * k, 1.f);
+      const auto* dx = Up(x);
       fs::MoeGroups mg{};
       mg.sorted = Up(std::vector<int>(P, 0));
       mg.ue = Up(std::vector<int>(E, 0));
@@ -458,8 +506,13 @@ void TestMoeMx() {
                       std::min(E, P), got, rows, de);
       const std::string what =
           "moe mxfp8 k" + std::to_string(k) + " nb" + std::to_string(nb);
-      Same(what.c_str(), Down(ref, static_cast<std::size_t>(P) * rows),
-           Down(got, static_cast<std::size_t>(P) * rows), P, rows, rows);
+      CheckDots(what, Down(ref, static_cast<std::size_t>(P) * rows),
+                Down(got, static_cast<std::size_t>(P) * rows), P, rows, rows, k,
+                [&](int t, int r) {
+                  return DotInput{
+                      mx.bf.data() + (std::size_t(ids[t]) * rows + r) * k,
+                      x.data() + std::size_t(gdiv ? t / gdiv : t) * k};
+                });
       (void)hipFree(ref);
       (void)hipFree(got);
       (void)hipFree(const_cast<float*>(dx));
@@ -479,13 +532,6 @@ void* Raw(std::size_t bytes) {
   void* p = nullptr;
   Check(hipMalloc(&p, std::max<std::size_t>(bytes, 16)), "malloc");
   return p;
-}
-
-// Error bound of an nt-term product sum: the split's relative error (2^-8
-// per dropped term) plus F32 accumulation over k products.
-double Bound(int nt, int k, double abs_sum) {
-  return (std::ldexp(1.0, -8 * nt) + 4.0 * k * std::ldexp(1.0, -24)) * abs_sum +
-         1e-30;
 }
 
 void TestWmmaDense(bool quick) {
@@ -559,9 +605,16 @@ void TestWmmaDense(bool quick) {
         const std::vector<float> want(
             got.begin() + static_cast<std::ptrdiff_t>(a) * ldo,
             got.begin() + static_cast<std::ptrdiff_t>(b) * ldo);
-        Same((tag + " tokens " + std::to_string(a) + "-" + std::to_string(b))
-                 .c_str(),
-             want, Down(part, static_cast<std::size_t>(m) * ldo), m, ldo, c.m);
+        CheckDots(
+            (tag + " tokens " + std::to_string(a) + "-" + std::to_string(b))
+                .c_str(),
+            want, Down(part, static_cast<std::size_t>(m) * ldo), m, ldo, c.m,
+            c.k,
+            [&](int t, int r) {
+              return DotInput{w.data() + std::size_t(r) * c.k,
+                              x.data() + std::size_t(t + a) * ldx};
+            },
+            nt);
         (void)hipFree(part);
       }
       (void)hipFree(full);
@@ -572,19 +625,25 @@ void TestWmmaDense(bool quick) {
   }
 }
 
-// The fused launch (GemmBf16WmmaMulti) = one launch per matrix, bit for bit:
+// Compare the fused launch and one launch per matrix to their CPU products:
 // the engine's five matrices (q, gate, rel, k, v) on three inputs, padded
 // output strides, a ragged token count, every term count.
 void TestWmmaMulti() {
   constexpr int K = 2304, n = 211;
   const int rows[5] = {3072, 3072, 384, 1024, 1024};
   const int input[5] = {0, 0, 0, 1, 2};
+  std::vector<std::vector<std::uint16_t>> weights;
   std::vector<const std::uint16_t*> w;
-  for (const int r : rows)
-    w.push_back(Up(RandomBf16(static_cast<std::size_t>(r) * K, 0.05f)));
+  for (const int r : rows) {
+    weights.push_back(RandomBf16(std::size_t(r) * K, 0.05f));
+    w.push_back(Up(weights.back()));
+  }
+  std::vector<std::vector<float>> inputs;
   std::vector<const float*> x;
-  for (int i = 0; i < 3; ++i)
-    x.push_back(Up(RandomF32(static_cast<std::size_t>(n) * K, 1.f)));
+  for (int i = 0; i < 3; ++i) {
+    inputs.push_back(RandomF32(std::size_t(n) * K, 1.f));
+    x.push_back(Up(inputs.back()));
+  }
   void* pl[3];
   for (auto& p : pl)
     p = Raw(3ull * n * K * 2);
@@ -605,10 +664,15 @@ void TestWmmaMulti() {
     for (int i = 0; i < 5; ++i) {
       const int ldo = rows[i] + 3;
       const std::size_t c = static_cast<std::size_t>(n) * ldo;
-      Same(("wmma multi nt" + std::to_string(nt) + " matrix " +
-            std::to_string(i))
-               .c_str(),
-           Down(one[i], c), Down(fused[i], c), n, ldo, rows[i]);
+      CheckDots(("wmma multi nt" + std::to_string(nt) + " matrix " +
+                 std::to_string(i))
+                    .c_str(),
+                Down(one[i], c), Down(fused[i], c), n, ldo, rows[i], K,
+                [&](int t, int r) {
+                  return DotInput{weights[i].data() + std::size_t(r) * K,
+                                  inputs[input[i]].data() + std::size_t(t) * K};
+                },
+                nt);
       (void)hipFree(one[i]);
       (void)hipFree(fused[i]);
     }
@@ -687,9 +751,7 @@ void TestWmmaMoe(bool quick) {
       }
       const std::string tag =
           "wmma moe n" + std::to_string(n) + " nt" + std::to_string(nt);
-      Same((tag + " tile 128 = 32").c_str(), outs[0], outs[1], P, K, K);
-      Same((tag + " mxfp8 = bf16").c_str(), outs[0], outs[2], P, K, K);
-      Same((tag + " mxfp8 tile 128").c_str(), outs[0], outs[3], P, K, K);
+      std::vector<float> partial;
       {
         // the per-expert scale path: a scale of 1 gives the same bits
         const float* ones = Up(std::vector<float>(kE, 1.f));
@@ -701,8 +763,7 @@ void TestWmmaMoe(bool quick) {
                           apl, P, 4.f, 25.f);
         fs::MoeDownBf16Wmma(nullptr, db, nullptr, ones, apl, P, nt, ws, items,
                             32, ye);
-        Same((tag + " unit scale").c_str(), outs[0],
-             Down(ye, static_cast<std::size_t>(P) * K), P, K, K);
+        outs.push_back(Down(ye, static_cast<std::size_t>(P) * K));
         (void)hipFree(ye);
         (void)hipFree(const_cast<float*>(ones));
       }
@@ -719,16 +780,28 @@ void TestWmmaMoe(bool quick) {
                           32, apl, Pm, 4.f, 25.f);
         fs::MoeDownBf16Wmma(nullptr, db, nullptr, nullptr, apl, Pm, nt, ws,
                             items, 32, ye);
-        const std::vector<float> want(
-            outs[0].begin() + static_cast<std::ptrdiff_t>(8 * a) * K,
-            outs[0].begin() + static_cast<std::ptrdiff_t>(8 * (a + m)) * K);
-        Same((tag + " sub-ubatch").c_str(), want,
-             Down(ye, static_cast<std::size_t>(Pm) * K), Pm, K, K);
+        partial = Down(ye, static_cast<std::size_t>(Pm) * K);
         (void)hipFree(ye);
       }
       // FP64 reference of a few pairs: w * down(situ(gate, up))
       int bad = 0;
-      for (int pr = 0; pr < P; pr += P / 6 + 1) {
+      double worst = 0;
+      for (int pr = 0; pr < P; ++pr) {
+        const bool has_partial = pr >= 16 && pr < P - 8;
+        const auto different = [&](int r) {
+          const auto i = std::size_t(pr) * K + r;
+          return !std::isfinite(outs[0][i]) ||
+                 std::any_of(
+                     outs.begin() + 1, outs.end(),
+                     [&](const auto& out) { return out[i] != outs[0][i]; }) ||
+                 (has_partial && partial[i - 16 * K] != outs[0][i]);
+        };
+        std::vector<int> channels;
+        for (int r = 0; r < K; ++r)
+          if ((pr % (P / 6 + 1) == 0 && r % 97 == 0) || different(r))
+            channels.push_back(r);
+        if (channels.empty())
+          continue;
         const int t = pr / 8, e = ids[pr];
         std::vector<double> act(FF);
         double act_abs = 0;
@@ -748,7 +821,7 @@ void TestWmmaMoe(bool quick) {
           act[j] = SituHost(g, u);
           act_abs += std::fabs(act[j]);
         }
-        for (int r = 0; r < K; r += 97) {
+        for (const int r : channels) {
           double a = 0, s = 0;
           for (int j = 0; j < FF; ++j) {
             const double p =
@@ -760,16 +833,25 @@ void TestWmmaMoe(bool quick) {
           }
           a *= wt[pr];
           s *= wt[pr];
-          const float g = outs[0][static_cast<std::size_t>(pr) * K + r];
+          const auto index = std::size_t(pr) * K + r;
           // the gate/up inputs and the activations each carry the split's
           // error (and SITU's slope is below 6): a loose, term-scaled bound
           const double tol =
               (std::ldexp(1.0, -8 * nt) * 16 + 1e-5) * (s + 1e-3 * act_abs);
-          if (!(std::fabs(g - a) <= tol) && bad++ < 3)
-            std::fprintf(stderr, "%s: pair %d row %d: %.9g vs %.9g\n",
-                         tag.c_str(), pr, r, g, a);
+          const auto check = [&](float g) {
+            const double error = std::abs(g - static_cast<float>(a));
+            worst = std::max(worst, error);
+            if (!(error <= tol) && bad++ < 3)
+              std::fprintf(stderr, "%s: pair %d row %d: %.9g vs %.9g\n",
+                           tag.c_str(), pr, r, g, a);
+          };
+          for (const auto& out : outs)
+            check(out[index]);
+          if (has_partial)
+            check(partial[index - 16 * K]);
         }
       }
+      std::printf("%s max absolute CPU error %.6g\n", tag.c_str(), worst);
       if (bad)
         ++g_failures;
     }

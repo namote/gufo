@@ -7,9 +7,8 @@
 //
 // Prints the mean time per call and FNV-1a hashes of the outputs, the final
 // recurrent and conv states and the checkpoint state, so two builds can be
-// compared bit for bit: the hashes must not change when only the kernels'
-// scheduling does. "chunk invariance" checks that 2048 tokens as 1 x 2048,
-// 2 x 1024 and 1000 + 1048 leave the same final state and outputs.
+// compared offline. Full and split outputs and recurrent state are checked
+// against the CPU recurrence; copied convolution history is exact.
 //
 //   qwen4exp_gdn_prefill_bench [tokens] [iterations] [exl3|gguf]
 #include <hip/hip_runtime.h>
@@ -25,14 +24,12 @@
 #include <vector>
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/models/qwen4exp/gdn_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 
-constexpr std::uint32_t kKHeads = 16, kVHeads = 48, kDim = 128, kKernel = 4;
-constexpr std::uint32_t kChannels = (2 * kKHeads + kVHeads) * kDim;
-constexpr std::uint32_t kZ = kVHeads * kDim;
-constexpr float kEps = 1e-6F;
+using namespace gufo::tests::gdn;
 
 void CheckHip(hipError_t e, const char* what) {
   if (e != hipSuccess)
@@ -224,22 +221,22 @@ int main(int argc, char** argv) {
                 << std::dec << '\n';
     }
     // Chunk invariance: the same tokens in other chunkings.
-    bool invariant = true;
+    const auto reference = StableReference(
+        in.qkv.Download(), in.z.Download(), in.ab.Download(),
+        in.conv_w.Download(), in.a.Download(), in.dt.Download(),
+        in.norm_w.Download(), initial_state, std::vector<float>(s.conv.count));
+    CheckStableReference(reference,
+                         {std::move(out), std::move(st), std::move(conv)});
     for (const auto& chunks :
          {std::vector<std::uint32_t>{tokens / 2, tokens - tokens / 2},
           std::vector<std::uint32_t>{tokens / 2 - 24,
                                      tokens - tokens / 2 + 24}}) {
       std::vector<float> o2, s2, c2;
       full(&o2, &s2, &c2, chunks);
-      const auto same = [](const std::vector<float>& x,
-                           const std::vector<float>& y) {
-        return x.size() == y.size() &&
-               std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
-      };
-      invariant = invariant && same(o2, out) && same(s2, st) && same(c2, conv);
+      CheckStableReference(reference,
+                           {std::move(o2), std::move(s2), std::move(c2)});
     }
-    std::cout << "chunk invariance " << (invariant ? "PASS" : "FAIL") << '\n';
-    return invariant ? 0 : 1;
+    return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

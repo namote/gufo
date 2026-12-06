@@ -17,8 +17,6 @@
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
-#pragma clang fp contract(off)
-
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 

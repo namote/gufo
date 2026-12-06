@@ -31,8 +31,7 @@ Benchmarks and model tools are in
 [tools/qwen4exp/](../../../tools/qwen4exp/README.md), and the
 EXL3 conversion pipeline is in [tools/exl3_quant/](../../../tools/exl3_quant/README.md).
 
-Most device code uses `-O3 -ffast-math -fno-finite-math-only`. The draft head
-and KVarN group quantizers require IEEE rounding. Moving a kernel or a shared
-helper between translation units can change its code; that is allowed, and
-is accepted by the quality and speed pass
-([docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md), numerics policy).
+The HIP policy and its rounding exceptions are defined in
+[cmake/Numerics.cmake](../../../cmake/Numerics.cmake). Changes to device
+arithmetic are qualified by speed and quality against the CPU reference
+under the [numerics policy](../../../docs/ARCHITECTURE.md#10-numerics-policy).

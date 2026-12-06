@@ -6,9 +6,8 @@
 // instantiates). Production now streams the wide prefill residual write-back
 // with non-temporal stores, which must not change a byte; the HC prefill
 // bench (tools/qwen4exp/bench/hc_prefill_bench.hip) compares the
-// production combine's bytes against this copy and times both. Include from a
-// HIP TU compiled with the production library's flags (-O3 -ffast-math
-// -fno-finite-math-only).
+// production combine's bytes against this copy and times both. Both targets
+// inherit the central HIP policy.
 #ifndef GUFO_TESTS_MODELS_QWEN4EXP_HC_COMBINE_REFERENCE_HPP_
 #define GUFO_TESTS_MODELS_QWEN4EXP_HC_COMBINE_REFERENCE_HPP_
 

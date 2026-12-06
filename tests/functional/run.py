@@ -176,7 +176,8 @@ def compare_lifecycle(comparison, baseline, candidate):
             raise ValueError(f"missing/invalid server {key}")
         comparison["measurements"].append(timing_measurement("server", key, old, new))
     comparison["status"] = comparison_status(
-        comparison["measurements"], comparison.get("quality_or_coverage_changes", []))
+        comparison["measurements"], comparison.get("quality_or_coverage_changes", []),
+        comparison.get("outputs_for_f32_review", []))
 
 
 def compare_runs(baseline_dir, candidate_dir):

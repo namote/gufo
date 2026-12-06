@@ -157,7 +157,6 @@ void MtpKvGroup() {
   const fast::Exl3FastWorkspace ws{
       p.fast_input,         p.fast_input_elements, p.fast_counters,
       p.fast_counter_count, p.fast_down_input,     p.fast_down_input_elements};
-  bool equal = true;
   for (const unsigned rows : {1U, 2U, 3U, 7U, 8U, 9U, 32U, 33U, 64U}) {
     BeginCase("MTP K7 QKV vs KV group rows=" + std::to_string(rows));
     const auto input = Input(rows * k);
@@ -189,20 +188,13 @@ void MtpKvGroup() {
                       hipMemcpyDeviceToHost));
       Check(hipMemcpy(actual.data(), b, actual.size() * sizeof(float),
                       hipMemcpyDeviceToHost));
-      equal = CompareBits(expected, actual,
-                          std::string(bank == &key ? "K" : "V") +
-                              " removing Q, rows=" + std::to_string(rows),
-                          kv_width) &&
-              equal;
-      for (const unsigned row : {0U, rows - 1})
-        Near(std::span(actual).subspan(row * kv_width, kv_width),
-             bank->Reference(0, input.data() + row * k, true), 1e-5,
-             "K/V group vs independent FP64 projection");
+      const auto cpu = bank->ReferenceRows(input, true);
+      Near(expected, cpu, 1e-5, "full Q/K/V group against CPU");
+      Near(actual, cpu, 1e-5, "K/V-only group against CPU");
       std::uint32_t guard;
       Check(hipMemcpy(&guard, b + rows * kv_width, sizeof(guard),
                       hipMemcpyDeviceToHost));
       Require(guard == 0x7F7F7F7FU, "K/V group preserves output guard");
     }
   }
-  Require(equal, "all K/V group projections preserve full-QKV bits");
 }

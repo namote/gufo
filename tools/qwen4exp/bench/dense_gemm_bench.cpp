@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/runtime/blaslt.hpp"
 
@@ -128,8 +129,10 @@ int main(int argc, char** argv) try {
   {
     constexpr std::size_t m = 2560;
     constexpr std::size_t k = 6144;
-    auto* w = Upload(Q8Weights(m, k, 11U));
-    auto* x = Upload(Activations(tokens * k, 12U));
+    const auto weights = Q8Weights(m, k, 11U);
+    const auto activations = Activations(tokens * k, 12U);
+    auto* w = Upload(weights);
+    auto* x = Upload(activations);
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
     const double ms = MedianMs(
         [&] {
@@ -147,7 +150,12 @@ int main(int argc, char** argv) try {
           hipMemcpy2D(padded, stride * sizeof(__half), x, k * sizeof(__half),
                       k * sizeof(__half), tokens, hipMemcpyDeviceToDevice),
           "padded activation");
-      const auto expected = Hash(y, tokens * m * sizeof(float));
+      std::vector<float> plain(tokens * m), strided(plain.size());
+      CheckHip(hipMemcpy(plain.data(), y, plain.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "plain output");
+      CheckHip(hipMemset(y, 0xff, plain.size() * sizeof(float)),
+               "poison strided output");
       const double padded_ms = MedianMs(
           [&] {
             if (!q::DenseF16Gemm(w, padded, y, tokens, m, k, nullptr, stride))
@@ -155,8 +163,37 @@ int main(int argc, char** argv) try {
           },
           reps);
       const auto actual = Hash(y, tokens * m * sizeof(float));
-      if (actual != expected)
-        throw std::runtime_error("strided projection changed output");
+      CheckHip(hipMemcpy(strided.data(), y, strided.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "strided output");
+      gufo::models::qwen4exp::TensorRef matrix{};
+      matrix.data = weights.data();
+      matrix.type = gufo::core::GgmlType::kQ8_0;
+      matrix.cols = k;
+      matrix.rows = m;
+      std::vector<float> row(k);
+      double err = 0, energy = 0;
+      for (std::size_t t = 0; t < tokens; ++t) {
+        std::transform(activations.begin() + t * k,
+                       activations.begin() + (t + 1) * k, row.begin(),
+                       [](__half v) { return __half2float(v); });
+        for (std::size_t j = 0; j < m; ++j) {
+          const auto slot = t * m + j;
+          if (!std::isfinite(plain[slot]) || !std::isfinite(strided[slot]))
+            throw std::runtime_error("nonfinite dense output");
+          if (t && j != t % m && plain[slot] == strided[slot])
+            continue;
+          const double ref =
+              gufo::models::qwen4exp::cpu::DotRow(matrix, 0, j, row);
+          energy += ref * ref;
+          err += std::max(std::pow(plain[slot] - ref, 2),
+                          std::pow(strided[slot] - ref, 2));
+        }
+      }
+      const double relative = std::sqrt(err / energy);
+      std::printf("out/out-padded CPU relative L2 %.6g\n", relative);
+      if (!(relative < 1e-2))
+        throw std::runtime_error("dense projection exceeds CPU bound");
       report("out-padded", padded_ms, 2.0 * tokens * m * k, actual);
       CheckHip(hipFree(padded), "hipFree");
     }

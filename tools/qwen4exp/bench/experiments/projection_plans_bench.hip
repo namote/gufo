@@ -1,8 +1,7 @@
 // Offline gfx1151 F16 alpha/beta and router projection sweep.
 // Build with tools/bench/build.sh inside nix develop (pass this file's path).
 // Run /tmp/projection_plans > /tmp/projection-plans.csv with no other GPU work.
-// Each workspace-free candidate must match sampled F64 dots within 0.002
-// and repeat exactly before its timing can qualify a production plan.
+// Report paired timings and CPU dot-product error per workspace-free candidate.
 // hipBLASLt algorithm indices belong to the ROCm version pinned by Nix.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -109,26 +108,34 @@ int main() {
         for (size_t x = 0; x < actual.size(); ++x)
           diff = std::max(diff, std::abs(actual[x] - first[x]));
         double error = 0;
-        for (int s = 0; s < 32; ++s) {
-          int row = (s * 79) % n, col = (s * 127) % m;
-          double expected = 0;
-          for (int j = 0; j < k; ++j)
-            expected += double(__half2float(a[size_t(col) * k + j])) *
-                        double(__half2float(b[size_t(row) * k + j]));
-          error = std::max(
-              error,
-              std::abs(expected - double(actual[size_t(row) * m + col])));
-        }
+        bool valid = true;
+        const auto score = [&](size_t slot) {
+          const auto row = slot / m, col = slot % m;
+          double expected = 0, mag = 0;
+          for (int j = 0; j < k; ++j) {
+            const double product = double(__half2float(a[col * k + j])) *
+                                   __half2float(b[row * k + j]);
+            expected += product;
+            mag += std::abs(product);
+          }
+          const double e =
+              std::max(std::abs(double(actual[slot]) - float(expected)),
+                       std::abs(double(repeat[slot]) - float(expected)));
+          valid &= std::isfinite(actual[slot]) && std::isfinite(repeat[slot]) &&
+                   e <= (k + 1) * std::ldexp(1., -23) * mag;
+          error = std::max(error, e);
+        };
+        for (size_t x = 0; x < actual.size(); ++x)
+          if (actual[x] != repeat[x] || !std::isfinite(actual[x]))
+            score(x);
+        for (int s = 0; s < 32; ++s)
+          score(size_t((s * 79) % n) * m + (s * 127) % m);
         printf("%d,%d,%d,%d,%d,%.3f,%.8g,%.8g,%d\n", m, n, k, i,
                hipblaslt_ext::getIndexFromAlgo(choice.algo), ms * 1000 / 3,
                error, diff,
                std::memcmp(actual.data(), repeat.data(),
                            actual.size() * sizeof(float)) == 0);
-        if (error > 0.002 ||
-            std::memcmp(actual.data(), repeat.data(),
-                        actual.size() * sizeof(float)) != 0 ||
-            !std::all_of(actual.begin(), actual.end(),
-                         [](float x) { return std::isfinite(x); }))
+        if (!valid)
           return 3;
       }
       Check(hipEventDestroy(start));

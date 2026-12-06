@@ -32,9 +32,8 @@
 //
 // Modes: check | time [reps]
 //   check  decoded tiles against the CPU reference (FP16 bits), GEMV outputs
-//          against an FP64 reference fed the same FP16 input, every M, input
-//          layout and N tiles per wave against M = 1 (bits), and every slot
-//          of a multi-matrix launch against its own launch (bits).
+//          against CPU products for every M, input layout, tile count and
+//          matrix slot, using the same decoded weights and FP16 input.
 //   time   case x M x warps x N tiles per wave (1, 2, 4) x variant (1:
 //          lane-major input with shuffle quad reduction, 2: lane-major with
 //          DPP quad reduction; 0 = row-major is checked only), then a plain
@@ -50,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <span>
 #include <string>
@@ -765,8 +765,20 @@ int CheckDecode(std::mt19937& rng) {
   return failures;
 }
 
-// Single matrices: M = 1 per row (row-major) against FP64; every M, layout
-// and N tiles per wave bit-identical to that.
+// Output rows are prefixes of the same independent decoded CPU matrix product.
+double RelativeL2(const std::vector<float>& actual,
+                  const std::vector<double>& ref) {
+  double error = 0.0, norm = 0.0;
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    if (!std::isfinite(actual[i]))
+      return std::numeric_limits<double>::infinity();
+    const double diff = actual[i] - ref[i];
+    error += diff * diff;
+    norm += ref[i] * ref[i];
+  }
+  return std::sqrt(error / norm);
+}
+
 int CheckSingles(std::mt19937& rng) {
   int failures = 0;
   const Case cases[] = {{"kv", 5120, 5, {1024}},
@@ -782,7 +794,6 @@ int CheckSingles(std::mt19937& rng) {
     // The split-K warp count sets the summation order, so the M = 1
     // baseline is taken per N tiles per wave (each picks its own count).
     double rel = 0.0;
-    int differ = 0;
     int runs = 0;
     for (int tn : {1, 2, 4}) {
       const unsigned w = SplitWarps(k_tiles, Blocks(c, tn));
@@ -795,64 +806,57 @@ int CheckSingles(std::mt19937& rng) {
         std::copy(y.begin(), y.end(),
                   rows1.begin() + static_cast<std::ptrdiff_t>(r) * n);
       }
-      double num = 0.0;
-      double den = 0.0;
-      for (std::size_t i = 0; i < rows1.size(); ++i) {
-        num += (rows1[i] - ref[i]) * (rows1[i] - ref[i]);
-        den += ref[i] * ref[i];
-      }
-      rel = std::max(rel, std::sqrt(num / den));
+      rel = std::max(rel, RelativeL2(rows1, ref));
       for (int layout : {0, 1, 2}) {
         for (int m : {1, 2, 4, 8}) {
           Pick(c.bits, m, w, tn, layout)(Args(c, d, 0, m, layout), nullptr);
           const std::vector<float> got = ReadY(d.slots[0], n, m);
           ++runs;
-          differ += std::memcmp(got.data(), rows1.data(), got.size() * 4) != 0;
+          rel = std::max(rel, RelativeL2(got, ref));
         }
       }
     }
     failures += !(rel < 1e-5);
-    failures += differ != 0;
-    std::printf(
-        "check %s K=%d: max rel L2 vs FP64 %.3e; %d/%d (tn, layout, M) "
-        "runs differ from M=1 row-major of the same tn\n",
-        c.name, c.bits, rel, differ, runs);
+    std::printf("check %s K=%d: max rel L2 vs CPU %.3e across %d runs\n",
+                c.name, c.bits, rel, runs);
     Free(d);
   }
   return failures;
 }
 
-// Multi-matrix launches: every slot bit-identical to its own single launch.
+// Validate each single and multi-matrix slot against its own CPU projection.
 int CheckMulti(std::mt19937& rng) {
   int failures = 0;
   const Case c{"q+k+v small", 5120, 5, {2048, 1024, 1024}};
   std::vector<SlotHost> hosts;
   Device d = Allocate(c, 1, rng, &hosts);
-  int differ = 0;
+  double rel = 0.0;
+  std::vector<std::vector<double>> refs;
+  for (unsigned s = 0; s < c.ns.size(); ++s)
+    refs.push_back(Reference(c.k, c.ns[s], c.bits, hosts[s], 8));
   int runs = 0;
   for (int tn : {1, 2, 4}) {
     for (int layout : {0, 1, 2}) {
       for (int m : {1, 8}) {
         const unsigned w = SplitWarps(c.k / 16, Blocks(c, tn));
-        std::vector<std::vector<float>> single;
         for (unsigned s = 0; s < c.ns.size(); ++s) {
           Pick(c.bits, m, w, tn, layout)(Args(c, d, 0, m, layout, s, 1),
                                          nullptr);
-          single.push_back(ReadY(d.slots[s], c.ns[s], m));
+          rel =
+              std::max(rel, RelativeL2(ReadY(d.slots[s], c.ns[s], m), refs[s]));
         }
         Pick(c.bits, m, w, tn, layout)(Args(c, d, 0, m, layout), nullptr);
         for (unsigned s = 0; s < c.ns.size(); ++s) {
           const std::vector<float> got = ReadY(d.slots[s], c.ns[s], m);
           ++runs;
-          differ +=
-              std::memcmp(got.data(), single[s].data(), got.size() * 4) != 0;
+          rel = std::max(rel, RelativeL2(got, refs[s]));
         }
       }
     }
   }
-  failures += differ != 0;
-  std::printf("check %s: %d/%d slot outputs differ from single launches\n",
-              c.name, differ, runs);
+  failures += !(rel < 1e-5);
+  std::printf("check %s: max rel L2 vs CPU %.3e across %d slot outputs\n",
+              c.name, rel, runs);
   Free(d);
   return failures;
 }

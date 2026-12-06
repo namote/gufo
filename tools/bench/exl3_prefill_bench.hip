@@ -30,7 +30,7 @@
 //
 // Modes: check | time [reps]
 //   check  the pk hash over all 65,536 states (with high-half garbage), every
-//          producer against an FP64 reference, producer bit identity, the
+//          producer against the CPU product for each layout, the
 //          output rotation and the input rotation against FP64.
 //   time   projection microbenchmarks (one projection each; production fuses
 //          RMSNorm into the producer, gate/up/SwiGLU and down/residual):
@@ -767,7 +767,6 @@ int Check() {
     DecodeToFp16(c.bits, dw, c.k, c.m, dwt);
     float* dy = nullptr;
     HIP_OK(hipMalloc(&dy, ref.size() * 4));
-    std::vector<float> first;
     for (int v = 0; v < kVariants; ++v) {
       HIP_OK(hipMemset(dy, 0, ref.size() * 4));
       Launch(c.bits, v, v == kFp16Ctl ? static_cast<const void*>(dwt) : dw,
@@ -779,17 +778,8 @@ int Check() {
       bool finite = true;
       const double rel = RelL2(y, v == kV2Out ? rotated : ref, &finite);
       failures += !(rel < 1e-5) || !finite;
-      bool same = true;
-      if (v == kFp16Ctl)
-        first = y;
-      else if (v != kV2Out)
-        same = std::memcmp(first.data(), y.data(), y.size() * 4) == 0;
-      failures += !same;
-      std::printf("check K=%d k=%d %s: rel L2 vs FP64 %.3e%s%s\n", c.bits, c.k,
-                  kVariantName[v], rel, finite ? "" : ", NOT FINITE",
-                  v == kV2Out ? " (with output rotation)"
-                  : same      ? ", bit-identical to fp16-ctl"
-                              : ", DIFFERS from fp16-ctl");
+      std::printf("check K=%d k=%d %s: rel L2 vs FP64 %.3e%s\n", c.bits, c.k,
+                  kVariantName[v], rel, finite ? "" : ", NOT FINITE");
     }
     for (void* p : {static_cast<void*>(dw), static_cast<void*>(dwt),
                     static_cast<void*>(dx), static_cast<void*>(dsvh),

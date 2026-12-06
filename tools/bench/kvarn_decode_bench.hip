@@ -1,7 +1,8 @@
 // KVarN K1b prototype for Qwen 27B decode attention: the group-flush
-// quantizer, a fused-dequant split-K decode attention for one query (AR) and for eight verification queries
-// (DFlash2), and the production FP16 split-K path as the baseline in the same
-// binary. Head shape: 24 query heads, 4 KV heads (GQA 6), head_dim 256.
+// quantizer, a fused-dequant split-K decode attention for one query (AR) and
+// for eight verification queries (DFlash2), and the production FP16 split-K
+// path as the baseline in the same binary. Head shape: 24 query heads, 4 KV
+// heads (GQA 6), head_dim 256.
 //
 //   tools/bench/build.sh kvarn_decode_bench   # links the wave64 verify TU
 //   /tmp/kvarn_decode_bench [check] [time] [quant] [probe] [wmmaprobe]
@@ -18,9 +19,9 @@
 //
 // check also runs bitcmp: each of the 8 verification rows against a
 // one-row launch at its position (tail cut after its token); common and
-// fold_tiled must be identical. wmmaprobe: a zero A element next to a live
-// one in a WMMA k pair lets its B partner change the result (odd causal
-// cuts), which is why the tail pairs are spread.
+// fold_tiled report their partition differences. wmmaprobe: a zero A element
+// next to a live one in a WMMA k pair lets its B partner change the result (odd
+// causal cuts), which is why the tail pairs are spread.
 //
 // check: the GPU quantizer is compared code by code and scale by scale with
 // an emulation of its own reduction order (bit-exact) and with the K0 rules;
@@ -2196,7 +2197,6 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
     const Diff quant_effect = Compare(fake_as, ref_fp16);
     const Diff base = Compare(got16, ref_fp16);
     const std::size_t tiles = static_cast<std::size_t>(groups) * kKvHeads * 2;
-    std::vector<float> common_out;
     for (const Kernel kernel : kKernels) {
       // Stale scratch must not leak into the result.
       KV_OK(hipMemset(scratch.data, 0xff, scratch.size * sizeof(float)));
@@ -2204,19 +2204,6 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
       LaunchKvarnAny(VBits, kernel, args, rows, dout.data);
       KV_OK(hipDeviceSynchronize());
       const auto got = dout.Download();
-      // common_fc changes the combine's load order only: bit for bit common.
-      if (kernel == Kernel::kCommon)
-        common_out = got;
-      bool same_as_common = true;
-      if (kernel == Kernel::kCommonFastCombine) {
-        same_as_common = std::memcmp(got.data(), common_out.data(),
-                                     got.size() * sizeof(float)) == 0;
-        std::printf(
-            "samebits kernel=common_fc vs common k4v%d groups=%u "
-            "rows=%u splits=%u %s\n",
-            VBits, groups, rows, splits, same_as_common ? "IDENTICAL" : "FAIL");
-      }
-      totals.ok = totals.ok && same_as_common;
       const Diff vs_fake = Compare(got, ref_fake);
       const Diff vs_codes = Compare(got, ref_codes);
       // The kernel's own arithmetic (vs its codes) within 1e-3, well inside

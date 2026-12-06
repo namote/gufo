@@ -52,7 +52,7 @@ if (ENGINE_ENABLE_HIP)
     vision/vision_encoder.hip
     ${PROJECT_SOURCE_DIR}/src/ext/session_state_hip.cpp)
   target_compile_options(gufo_inkling2_hip PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
   target_include_directories(gufo_inkling2_hip PUBLIC
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(gufo_inkling2_hip PUBLIC
@@ -188,7 +188,7 @@ if (BUILD_TESTING)
     target_link_libraries(inkling2_lora_model_test PRIVATE gufo_inkling2_hip)
     add_executable(inkling2_cache_test tests/cache/cache_test.cpp)
     target_link_libraries(inkling2_cache_test PRIVATE gufo_inkling2_hip)
-    # The BF16 kernels against the generic ones, byte for byte (random data,
+    # The BF16 kernels and the generic kernels against CPU products (random data,
     # no model file).
     add_executable(inkling2_bf16_test tests/bf16/bf16_test.cpp)
     target_link_libraries(inkling2_bf16_test PRIVATE gufo_inkling2_hip)

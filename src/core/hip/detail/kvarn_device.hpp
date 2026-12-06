@@ -72,7 +72,6 @@ __device__ __forceinline__ void SumAdd(float& h, float& l, float x) {
 // beside d when x is within an ulp of the mean.
 __device__ __forceinline__ void SumSquareAdd(float& h, float& l, float x,
                                              float mh, float ml) {
-#pragma clang fp contract(off)
   float d, e;
   TwoSum(x, -mh, d, e);
   e -= ml;
@@ -107,7 +106,6 @@ __device__ __forceinline__ void SumMean(float h, float l, float inverse_count,
 // (exact remainder), then one Newton correction of the rounded square root,
 // whose remainder q - y*y is exact.
 __device__ __forceinline__ float SumStd(float h, float l, float divisor) {
-#pragma clang fp contract(off)
   float s, t;
   TwoSum(h, l, s, t);
   if (s == 0.0F)
@@ -170,7 +168,6 @@ __device__ __forceinline__ Float2 Add(Float2 a, Float2 b) {
 }
 
 __device__ __forceinline__ Float2 Multiply(Float2 a, Float2 b) {
-#pragma clang fp contract(off)
   const float p = a.h * b.h;
   float e = fmaf(a.h, b.h, -p);
   e = fmaf(a.h, b.l, e);
@@ -196,7 +193,6 @@ constexpr float kLn2Hi = 0x1.62e4p-1F, kLn2Lo = 0x1.7f7d1cp-20F,
 // log m = 2 atanh(f) = 2f (1 + f^2 / 3 + f^4 / 5 + ...), f = (m - 1) / (m + 1),
 // |f| <= 0.172, through f^16.
 __device__ __forceinline__ float RoundedLog(float x) {
-#pragma clang fp contract(off)
   const unsigned bits = __float_as_uint(x);
   int k = static_cast<int>(bits >> 23) - 127;
   float m = __uint_as_float((bits & 0x7fffffU) | 0x3f800000U);
@@ -234,7 +230,6 @@ __device__ __forceinline__ float RoundedLog(float x) {
 
 // exp x for x in [-0.3, 10]: x = k ln2 + r, |r| <= 0.35, exp r through r^13.
 __device__ __forceinline__ float RoundedExp(float x) {
-#pragma clang fp contract(off)
   const float kf = rintf(x * 0x1.715476p+0F);
   const float rh = fmaf(-kf, kLn2Hi, x);  // exact
   const Float2 r = Normalize(rh, -fmaf(kf, kLn2Lo, kf * kLn2Lo2));
@@ -275,7 +270,6 @@ template<int VBits, KvarnValueOrder Order, int KBits = 4>
 __device__ __forceinline__ void KvarnQuantizeTile(
     const __half* __restrict__ src, std::size_t row_stride,
     std::uint8_t* __restrict__ record, bool key) {
-#pragma clang fp contract(off)
   static_assert(VBits == 2 || VBits == 4 || VBits == 6 || VBits == 8);
   static_assert(KBits == 4 || KBits == 6 || KBits == 8);
   static_assert(

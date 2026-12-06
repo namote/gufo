@@ -196,4 +196,86 @@ void Rope(float* x, std::uint32_t heads, std::uint32_t head_dim,
   }
 }
 
+void GatedDeltaNetRow(const Config& config, const LayerWeights& l,
+                      std::span<const float> qkv, std::span<const float> z,
+                      std::span<const float> alpha, std::span<const float> beta,
+                      std::span<float> history, std::span<float> state,
+                      std::span<float> attn) {
+  const std::uint32_t channels = config.SsmConvChannels();
+  const std::uint32_t key_dim = config.SsmKeyDim();
+  const std::uint32_t d = config.ssm_head_dim;
+  const std::uint32_t kern = config.ssm_conv_kernel;
+
+  // Causal depthwise conv over the last `kern` projections, then SiLU.
+  const auto* conv_w = static_cast<const float*>(l.ssm_conv1d.data);
+  std::vector<float> conv(channels);
+  for (std::uint32_t ch = 0; ch < channels; ++ch) {
+    float acc =
+        conv_w[static_cast<std::size_t>(ch) * kern + kern - 1] * qkv[ch];
+    for (std::uint32_t k = 0; k + 1 < kern; ++k) {
+      acc += conv_w[static_cast<std::size_t>(ch) * kern + k] *
+             history[static_cast<std::size_t>(k) * channels + ch];
+    }
+    conv[ch] = Silu(acc);
+  }
+  if (kern > 1) {
+    std::copy(history.begin() + channels, history.end(), history.begin());
+    std::copy(qkv.begin(), qkv.end(), history.end() - channels);
+  }
+
+  float* q = conv.data();
+  float* k = conv.data() + key_dim;
+  float* v = conv.data() + 2 * key_dim;
+  for (std::uint32_t h = 0; h < config.ssm_num_k_heads; ++h) {
+    cpu::L2Norm(std::span<float>(q + static_cast<std::size_t>(h) * d, d),
+                config.rms_eps);
+    cpu::L2Norm(std::span<float>(k + static_cast<std::size_t>(h) * d, d),
+                config.rms_eps);
+  }
+
+  const auto* a = static_cast<const float*>(l.ssm_a.data);
+  const auto* dt = static_cast<const float*>(l.ssm_dt.data);
+  const auto* norm_w = static_cast<const float*>(l.ssm_norm.data);
+  const float q_scale = 1.0F / std::sqrt(static_cast<float>(d));
+  std::vector<float> u(d);
+  for (std::uint32_t h = 0; h < config.ssm_num_v_heads; ++h) {
+    // Value head h reads key head h % n_k_heads, the tiled layout the GGUF
+    // converter permuted the value-side tensors into.
+    const float* qh =
+        q + static_cast<std::size_t>(h % config.ssm_num_k_heads) * d;
+    const float* kh =
+        k + static_cast<std::size_t>(h % config.ssm_num_k_heads) * d;
+    const float* vh = v + static_cast<std::size_t>(h) * d;
+    float* S = state.data() + static_cast<std::size_t>(h) * d * d;
+    const float decay = std::exp(a[h] * cpu::Softplus(alpha[h] + dt[h]));
+    const float b = Sigmoid(beta[h]);
+    // S[j][i]: j over value dim, i over key dim.
+    for (std::uint32_t j = 0; j < d; ++j) {
+      float* row = S + static_cast<std::size_t>(j) * d;
+      double acc = 0.0;
+      for (std::uint32_t i = 0; i < d; ++i) {
+        row[i] *= decay;
+        acc += static_cast<double>(row[i]) * kh[i];
+      }
+      u[j] = static_cast<float>(acc);
+    }
+    float* o = attn.data() + static_cast<std::size_t>(h) * d;
+    for (std::uint32_t j = 0; j < d; ++j) {
+      const float delta = (vh[j] - u[j]) * b;
+      float* row = S + static_cast<std::size_t>(j) * d;
+      double acc = 0.0;
+      for (std::uint32_t i = 0; i < d; ++i) {
+        row[i] += delta * kh[i];
+        acc += static_cast<double>(row[i]) * qh[i];
+      }
+      o[j] = static_cast<float>(acc) * q_scale;
+    }
+    // Per-head RMSNorm, then the sigmoid output gate (Qwen3.5 used SiLU).
+    cpu::RmsNorm(std::span<float>(o, d), norm_w, config.rms_eps);
+    for (std::uint32_t j = 0; j < d; ++j) {
+      o[j] *= Sigmoid(z[static_cast<std::size_t>(h) * d + j]);
+    }
+  }
+}
+
 }  // namespace gufo::models::qwen4exp::cpu
