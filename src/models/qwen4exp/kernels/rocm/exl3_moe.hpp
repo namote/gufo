@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <functional>
 
 #include "src/core/quant/exl3/reference.hpp"
@@ -60,6 +61,16 @@ constexpr std::uint32_t Exl3RouteTileRows(std::uint32_t rows) {
 constexpr std::uint32_t kExl3RoutedGridRows = 160;
 /// Largest assignment count whose tiles RouterTopKTiles builds.
 constexpr std::uint32_t kExl3FusedTileAssignments = 256;
+
+/// Bind compressed decode projection kernels to the resident format and the
+/// lane's workspace. A second output reads another slice of the same parent.
+using Exl3DecodeLaunch = void (*)(const DeviceTensor&, const float*, float*,
+                                  unsigned, const Exl3Scratch&, hipStream_t,
+                                  const std::uint16_t*, const DeviceTensor*,
+                                  float*);
+using Exl3DecodeKernels = std::array<Exl3DecodeLaunch, 2>;
+Exl3DecodeKernels ResolveExl3Decode(const DeviceTensor& weight,
+                                    const Exl3Scratch& scratch, bool fast);
 
 /// Compressed projections, or the pack's plain operands with fixed FP32 math.
 /// A non-null `rotated` (scratch.rotated_input) holds the rows already

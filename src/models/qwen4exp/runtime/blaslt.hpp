@@ -45,16 +45,16 @@ public:
   [[nodiscard]] static bool UsesOwnKernel(hipDataType type, int m, int k,
                                           std::uint32_t hidden);
 
-private:
-  BlasLt() = default;
-
   using Plan = core::hip::BlasLtPlan;
-  std::unique_ptr<Plan> MakePlan(hipDataType type, int m, int n, int k,
-                                 std::string* error_msg) const;
   Plan* FindPlan(hipDataType type, int m, int n, int k, std::string* error_msg);
   bool Run(Plan& plan, const void* weights, const void* input, float* out,
            std::string* error_msg);
 
+private:
+  BlasLt() = default;
+
+  std::unique_ptr<Plan> MakePlan(hipDataType type, int m, int n, int k,
+                                 std::string* error_msg) const;
   core::hip::BlasLtCache<std::array<int, 4>> cache_;
   hipStream_t stream_{nullptr};
   std::uint32_t hidden_{0};

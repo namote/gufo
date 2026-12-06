@@ -1,0 +1,158 @@
+#pragma once
+
+#include "src/core/text/launch_plan.hpp"
+
+namespace gufo::models::qwen4exp::route {
+
+enum class DenseWeight { kQ6Head, kExl3, kQ8, kFloat, kHalf, kBfloat };
+struct DenseGeometry {
+  DenseWeight weight;
+  bool stable{}, half_gemm{}, batch_full{};
+  unsigned batch_chunk{}, batch_mid_chunk{};
+  bool library{};
+  auto operator<=>(const DenseGeometry&) const = default;
+};
+enum DenseKey : unsigned {
+  DenseMatrix = 1,
+  DensePrefill = 2,
+  DenseBatch = 4,
+  DenseSide = 8,
+  DenseHalf = 16,
+  DenseTiled = 32,
+  DenseQ8 = 64,
+  DenseMid = 128,
+  DenseLarge = 256
+};
+enum class DenseFamily {
+  kHead,
+  kExl3,
+  kExl3Prefill,
+  kStable,
+  kPlainPrefill,
+  kSmall,
+  kSgemm,
+  kHgemm,
+  kBgemm,
+  kVec,
+  kHalfGemm,
+  kTiledGemm,
+  kBatchVec
+};
+enum class DenseConvert { kNone, kRows, kBatchRows, kHalf, kBfloat, kTiled };
+enum class DensePieces { kPass, kScratch, kHead };
+struct DenseLayout {
+  DenseFamily family;
+  DenseConvert convert{};
+  unsigned chunk{};
+  bool group_full{};
+  DensePieces pieces{};
+  auto operator<=>(const DenseLayout&) const = default;
+};
+inline DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
+  using W = DenseWeight;
+  using F = DenseFamily;
+  using C = DenseConvert;
+  const bool mat = key & DenseMatrix, prefill = key & DensePrefill;
+  if (g.weight == W::kQ6Head)
+    return {.family = F::kHead,
+            .convert = key & DenseQ8 ? C::kNone : C::kRows,
+            .pieces = DensePieces::kHead};
+  if (g.weight == W::kExl3)
+    return {.family = prefill ? F::kExl3Prefill : F::kExl3,
+            .pieces = prefill ? DensePieces::kPass : DensePieces::kScratch};
+  if (g.weight != W::kQ8 && g.stable)
+    return prefill
+               ? DenseLayout{.family = F::kPlainPrefill,
+                             .convert = key & DenseHalf ? C::kNone : C::kHalf,
+                             .pieces = DensePieces::kScratch}
+               : DenseLayout{F::kStable};
+  if (key & DenseBatch) {
+    if (g.weight != W::kQ8)
+      return {F::kSmall};
+    const unsigned chunk = key & DenseMid ? g.batch_mid_chunk : g.batch_chunk;
+    return {F::kBatchVec, key & DenseQ8 ? C::kNone : C::kBatchRows, chunk,
+            g.batch_full || (chunk == 32 && bool(key & DenseLarge))};
+  }
+  if (g.weight == W::kQ8) {
+    if ((key & DenseQ8) || !mat)
+      return {F::kVec, key & DenseQ8 ? C::kNone : C::kRows};
+    if (g.half_gemm && (!(key & DenseSide) || key & DenseHalf))
+      return {.family = F::kHalfGemm,
+              .convert = key & DenseHalf ? C::kNone : C::kHalf,
+              .pieces = DensePieces::kScratch};
+    return {.family = F::kTiledGemm,
+            .convert = key & DenseTiled ? C::kNone : C::kTiled,
+            .pieces = DensePieces::kScratch};
+  }
+  if (!mat)
+    return {F::kSmall};
+  if (g.weight == W::kFloat)
+    return {F::kSgemm};
+  if (g.weight == W::kBfloat)
+    return {.family = F::kBgemm,
+            .convert = C::kBfloat,
+            .pieces = DensePieces::kScratch};
+  return {.family = F::kHgemm,
+          .convert = key & DenseHalf ? C::kNone : C::kHalf,
+          .pieces = DensePieces::kScratch};
+}
+
+inline auto BuildDensePlan(DenseLayout layout,
+                           const core::plan::KernelTable& kernels) {
+  using namespace core::plan;
+  using C = DenseConvert;
+  using F = DenseFamily;
+  constexpr std::string_view names[]{
+      "head_q6",   "exl3",       "exl3_prefill", "stable", "plain_prefill",
+      "small",     "sgemm",      "hgemm",        "bgemm",  "vec",
+      "half_gemm", "tiled_gemm", "batch_vec"};
+  const Buffer x{"x"}, weight{"weight", 0, Format::kBytes}, y{"out"};
+  Buffer input = x;
+  switch (layout.family) {
+    case F::kPlainPrefill:
+    case F::kHgemm:
+    case F::kHalfGemm:
+      input = {"x.half", 0, Format::kF16};
+      break;
+    case F::kBgemm:
+      input = {"x.bfloat", 0, Format::kBF16};
+      break;
+    case F::kHead:
+    case F::kVec:
+    case F::kBatchVec:
+      input = {"x.q8_rows", 0, Format::kQ8};
+      break;
+    case F::kTiledGemm:
+      input = {"x.q8_tiled", 0, Format::kQ8};
+      break;
+    default:
+      break;
+  }
+  LaunchList list{{weight}, {y}, {}};
+  if (layout.convert != C::kNone) {
+    constexpr std::string_view conversions[]{"",     "pack_rows", "pack_batch",
+                                             "half", "bfloat",    "tile"};
+    list.inputs.push_back(x);
+    list.launches.push_back({conversions[static_cast<unsigned>(layout.convert)],
+                             Shape::PassRows(),
+                             {x},
+                             {input}});
+  } else
+    list.inputs.push_back(input);
+  list.launches.push_back({names[static_cast<unsigned>(layout.family)],
+                           Shape::PassRows(),
+                           {weight, input},
+                           {y}});
+  return BuildPlan(std::move(list), kernels);
+}
+
+class DensePlans : public core::plan::PlanCache<DenseLayout> {
+public:
+  DensePlans(DenseGeometry g, const core::plan::KernelTable& kernels)
+      : PlanCache(
+            DenseLarge * 2 - 1,
+            [&](unsigned key) { return SelectDense(g, key); },
+            [&](DenseLayout l) { return BuildDensePlan(l, kernels); }) {}
+};
+
+}  // namespace gufo::models::qwen4exp::route

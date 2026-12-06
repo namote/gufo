@@ -894,7 +894,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       model.layers().begin(), model.layers().end(), [&](const auto& layer) {
         return !layer.ffn_gate_exps.empty() &&
                layer.ffn_gate_exps.exl3 == nullptr &&
-               !e->WmmaExperts(layer, options.wide_batch);
+               !(ExpertMatrixRows(options.wide_batch) &&
+                 WmmaExpertShape(layer, model.config()));
       });
   if (options.wide_batch > e->options_.max_batch && mmq_experts) {
     e->wide_unavailable_ = "mmq_routed_experts";
@@ -1006,24 +1007,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->blaslt_ == nullptr) {
     return nullptr;
   }
-  if (MatrixRows(T)) {
-    // The first indexer heuristic query also loads the library's code object.
-    // Do that before readiness instead of leaving a ~100 ms GPU idle gap in
-    // the first prefill. Exact geometry still determines every plan; no trial
-    // GEMM runs and no model activations or session state are touched.
-    for (const auto& layer : model.layers()) {
-      for (const auto* tensor : {&layer.indexer_k, &layer.indexer_q}) {
-        if (!tensor->empty() &&
-            (tensor->type == GgmlType::kBF16 ||
-             tensor->type == GgmlType::kF16) &&
-            !e->blaslt_->Prepare(
-                tensor->type == GgmlType::kBF16 ? HIP_R_16BF : HIP_R_16F,
-                tensor->rows, T, tensor->cols, error_msg)) {
-          return nullptr;
-        }
-      }
-    }
-  }
   const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
   const std::size_t wide_slots = Tw * c.num_experts_used;
@@ -1052,7 +1035,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     ex.rotated_input_elements = std::size_t{3 * 8} * width;
     ex.rotated_input =
         Alloc<std::uint16_t>(a, ex.rotated_input_elements, error_msg);
-    // The decode side branch's projections (ForkSide): kVecBatch rows of
+    // The decode side branch's projections: kVecBatch rows of
     // one hidden-width consumer.
     auto& side = e->exl3_side_;
     auto& side_projection = side.projection;
@@ -1314,6 +1297,17 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->wide_extras_ = {};
     }
   }
+  try {
+    const PrefillPhase decode(false);
+    e->PrepareBatchPlans();
+    e->PrepareAttentionPlans();
+    e->PrepareGdnPlans();
+    e->PrepareCombinePlans();
+    e->PrepareMoePlans();
+  } catch (const std::exception& ex) {
+    AssignError(error_msg, std::string("layer plan preparation: ") + ex.what());
+    return nullptr;
+  }
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
   // The weight prefetch adds cross-stream dependencies of the same kind as
@@ -1321,15 +1315,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // (upstream #1107), the prefetch would too. EXL3 (nothing measured) stays
   // off until a GPU A/B on c03 qualifies it.
   e->decode_prefetch_ = e->decode_overlap_;
-  try {
-    const PrefillPhase decode(false);
-    e->PrepareAttentionPlans();
-    e->PrepareGdnPlans();
-    e->PrepareBatchPlans();
-  } catch (const std::exception& ex) {
-    AssignError(error_msg, std::string("layer plan preparation: ") + ex.what());
-    return nullptr;
-  }
   return e;
 }
 
@@ -1519,8 +1504,6 @@ void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
   // Producer-readiness caches match by address. The wide set keeps its
   // addresses across unmap and remap but not its contents, so a stale match
   // would skip staging: forget them when the set changes.
-  staging_.xn_q8_ready = {};
-  staging_.mixed_q8_ready = {};
 }
 
 bool Executor::WidePassesMapped() const noexcept {
@@ -2364,10 +2347,6 @@ bool Executor::WaitSide(std::string* error) const {
   if (status != hipSuccess && !SideCapturing())
     (void)hipStreamSynchronize(side_stream_);
   return Check(status, "side stream join wait", error);
-}
-
-bool Executor::JoinSide(std::string* error) const {
-  return !std::exchange(side_pending_, false) || WaitSide(error);
 }
 
 std::size_t Executor::LayerIndex(const DeviceLayer& layer) const noexcept {

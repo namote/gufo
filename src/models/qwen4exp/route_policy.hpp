@@ -796,6 +796,11 @@ struct RoutePolicy {
   return hc_count == 4 && hidden % 128 == 0 && hidden <= 2560;
 }
 
+/// Twelve floats per thread fit the combined half expert / HC epilogue.
+constexpr bool HcHalfExpertCombine(unsigned streams, unsigned hidden) {
+  return streams == 4 && hidden % 128 == 0 && hidden <= 12 * 256;
+}
+
 /// The vectorized four-stream HC epilogues read and write float4 rows.
 [[nodiscard]] constexpr bool HcVec4Epilogue(std::uint32_t hc_count,
                                             std::uint32_t hidden) noexcept {

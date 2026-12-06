@@ -33,6 +33,7 @@ struct Executor::GdnRun {
   GdnChain chain;
   const std::uint16_t* mixed_rotated;
   std::uint16_t* prefill_slab;
+  ConvertedRows mixed;
   Q8Input xq{};
   hipEvent_t z_ready{};
   Exl3InputSlabs out_slabs{};
@@ -42,22 +43,25 @@ struct Executor::GdnRun {
       (void)hipStreamWaitEvent(e.stream_, z_ready, 0);
   }
   const auto& c() const { return e.config(); }
-  ProjectionLaunch main() const { return {e.stream_, e.exl3_}; }
+  ProjectionLaunch main() const { return {e.stream_, e.exl3_, nullptr, mixed}; }
 
   bool alpha_side() {
-    return e.Dense({e.side_stream_, e.exl3_side_}, l.ssm_alpha_beta, x,
-                   e.s_.alpha_beta, n_tokens, error_msg);
+    return e.Dense({e.side_stream_, e.exl3_side_, nullptr, mixed},
+                   l.ssm_alpha_beta, x, e.s_.alpha_beta, n_tokens, error_msg);
   }
   bool half_input() {
-    e.PrepareHalfInput(e.stream_, x, n_tokens, l.ssm_in.cols);
+    if (!mixed.half) {
+      e.PrepareHalfInput(e.stream_, x, n_tokens, l.ssm_in.cols);
+      mixed.half = static_cast<const __half*>(e.s_.x_half);
+    }
     return true;
   }
   bool convolve() {
-    if (!layer.conv(l.ssm_in.data, static_cast<const __half*>(e.s_.x_half),
-                    l.ssm_conv1d.f32(), state.conv_state, e.s_.qkvz,
-                    e.s_.conv_scratch, n_tokens, l.ssm_in.rows, l.ssm_in.cols,
-                    c().SsmConvChannels(), c().ssm_conv_kernel, e.stream_,
-                    checkpoint.tokens, e.side_stream_, e.side_start_)) {
+    if (!layer.conv(l.ssm_in.data, mixed.half, l.ssm_conv1d.f32(),
+                    state.conv_state, e.s_.qkvz, e.s_.conv_scratch, n_tokens,
+                    l.ssm_in.rows, l.ssm_in.cols, c().SsmConvChannels(),
+                    c().ssm_conv_kernel, e.stream_, checkpoint.tokens,
+                    e.side_stream_, e.side_start_)) {
       AssignError(error_msg, "fused SSM convolution launch failed");
       return false;
     }
@@ -79,7 +83,8 @@ struct Executor::GdnRun {
                            n_tokens, error_msg, 0, mixed_rotated);
   }
   bool quantize() {
-    return e.Quantize(e.stream_, x, n_tokens, c().hidden_size, &xq, error_msg);
+    return e.Quantize(e.stream_, x, n_tokens, c().hidden_size, &xq, error_msg,
+                      mixed.q8);
   }
   template<auto W, auto Y, bool Quantized>
   bool project_input() {
@@ -116,8 +121,6 @@ struct Executor::GdnRun {
     const bool half = recipe.output == GdnOutput::kHalf ||
                       recipe.output == GdnOutput::kHalfPadded;
     const bool tiled = recipe.output == GdnOutput::kTiled;
-    if (tiled)
-      e.staging_.q8 = {};
     if (recipe.output == GdnOutput::kRotated) {
       out_slabs = layer.decode_slab;
       out_slabs.pass_rows = gufo::hip::Exl3FastPassRows(n_tokens);
@@ -180,7 +183,7 @@ struct Executor::GdnRun {
   }
   bool project_q8() {
     return e.Dense(
-        main(), l.ssm_out,
+        {e.stream_, e.exl3_}, l.ssm_out,
         Q8Input{e.s_.gdn_out, e.s_.gdn_q8_1, n_tokens, c().SsmValueDim()}, out,
         error_msg);
   }
@@ -313,7 +316,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                std::string* error_msg, bool projections_ready,
                                bool project_output, GdnCheckpoint checkpoint,
                                GdnChain chain,
-                               const std::uint16_t* mixed_rotated) const {
+                               const std::uint16_t* mixed_rotated,
+                               ConvertedRows mixed) const {
   const auto& layer = gdn_programs_->layers[LayerIndex(l)];
   const auto [slab, capacity] = Exl3DenseRotationSlab();
   const auto roles = lora_pass_.active ? LoraRoles(l) : 0;
@@ -337,7 +341,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const auto& [recipe, launches] = (*layer.plans)[key];
   GdnRun run{*this,         l,        s,           layer,     recipe,     x,
              out,           n_tokens, speculative, error_msg, checkpoint, chain,
-             mixed_rotated, slab};
+             mixed_rotated, slab,     mixed};
   return RunLayerPlan(launches, &run, error_msg);
 }
 

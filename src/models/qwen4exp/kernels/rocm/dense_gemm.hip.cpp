@@ -7,6 +7,7 @@
 #include "src/models/qwen4exp/kernels/rocm/dense_gemm.hpp"
 
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
+#include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -127,44 +128,49 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
   return true;
 }
 
-bool PlainPrefillGemm(const void* w, WeightType type, const __half* x,
-                      float* out, std::size_t batch, std::size_t m,
-                      std::size_t k, hipStream_t stream) {
+namespace {
+template<WeightType Plain, bool Wide = false>
+bool PlainPrefill(const void* w, const __half* x, float* out, std::size_t batch,
+                  std::size_t m, std::size_t k, hipStream_t stream) {
   if (m == 0 || batch == 0 || k == 0 || k % 32 != 0)
     return false;
-  // The HC projections (F16, very wide or very long) take the X3 core's
-  // FP16 tile: 0.59 / 0.76 ms vs 1.09 / 0.88 ms at 2,048 tokens. Chosen by
-  // shape alone, so every chunk of a projection uses the same kernel.
-  if (type == WeightType::kF16 && (m >= 4096 || k >= 8192)) {
+  if constexpr (Wide) {
     gufo::hip::LaunchPlainF16PrefillGemm(w, x, out, batch,
                                          static_cast<std::uint32_t>(m),
                                          static_cast<std::uint32_t>(k), stream);
-    return true;
-  }
-  // Fixed at every M, including singleton/tail chunks: each output keeps
-  // one K16 chain for each half of a K32 block, then adds the two totals.
-  // Row/token tile coordinates only select operands, never rotate K.
-  const auto launch = [&]<WeightType plain>() {
+  } else {
+    // One K16 chain per half of a K32 block, including singleton tails.
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true,
-                            false, false, false, plain, true>),
+                            false, false, false, Plain, true>),
         dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
         w, x, out, batch, m, k);
-  };
-  switch (type) {
-    case WeightType::kF16:
-      launch.template operator()<WeightType::kF16>();
-      break;
-    case WeightType::kBF16:
-      launch.template operator()<WeightType::kBF16>();
-      break;
-    case WeightType::kF32:
-      launch.template operator()<WeightType::kF32>();
-      break;
-    default:
-      return false;
   }
   return true;
+}
+}  // namespace
+
+PlainPrefillLaunch ResolvePlainPrefill(WeightType type, std::size_t m,
+                                       std::size_t k) {
+  switch (type) {
+    // Wide HC projections take the X3 core at 0.59 / 0.76 ms vs
+    // 1.09 / 0.88 ms for the standard FP16 tile at 2,048 tokens.
+    case WeightType::kF16:
+      return (m >= 4096 || k >= 8192) ? PlainPrefill<WeightType::kF16, true>
+                                      : PlainPrefill<WeightType::kF16>;
+    case WeightType::kBF16:
+      return PlainPrefill<WeightType::kBF16>;
+    case WeightType::kF32:
+      return PlainPrefill<WeightType::kF32>;
+    default:
+      return nullptr;
+  }
+}
+bool PlainPrefillGemm(const void* w, WeightType type, const __half* x,
+                      float* out, std::size_t batch, std::size_t m,
+                      std::size_t k, hipStream_t stream) {
+  const auto gemm = ResolvePlainPrefill(type, m, k);
+  return gemm && gemm(w, x, out, batch, m, k, stream);
 }
 
 bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,

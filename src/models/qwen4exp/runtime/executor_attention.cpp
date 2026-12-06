@@ -34,6 +34,7 @@ struct Executor::AttentionCall {
   std::uint32_t pool_grid, max_context;
   std::string* error_msg;
   const std::uint16_t* mixed_rotated;
+  ConvertedRows mixed;
   const Config& c = exec.config();
   const Scratch& b = exec.s_;
   const bool stage = program.layout.staged, stacked = layer.stacked,
@@ -61,8 +62,9 @@ struct Executor::AttentionCall {
   const hipStream_t istream =
       program.layout.side ? exec.side_stream_ : exec.stream_;
   const ProjectionLaunch ilaunch{
-      istream, program.layout.side ? exec.exl3_side_ : exec.exl3_};
-  const ProjectionLaunch main{exec.stream_, exec.exl3_};
+      istream, program.layout.side ? exec.exl3_side_ : exec.exl3_, nullptr,
+      mixed};
+  const ProjectionLaunch main{exec.stream_, exec.exl3_, nullptr, mixed};
   Exl3InputSlabs slabs = layer.decode_slabs;
   const ProjectionLaunch output{exec.stream_, exec.exl3_,
                                 program.layout.rotated ? slabs.out : nullptr};
@@ -186,16 +188,18 @@ struct Executor::AttentionCall {
     return true;
   }
   bool prepare_half_input(const BoundLaunch&) {
-    exec.PrepareHalfInput(exec.stream_, x, n_tokens, l.attn_qkv.cols);
+    if (!mixed.half) {
+      exec.PrepareHalfInput(exec.stream_, x, n_tokens, l.attn_qkv.cols);
+      mixed.half = static_cast<const __half*>(b.x_half);
+    }
     return true;
   }
   bool fused_qkv(const BoundLaunch&) {
-    if (layer.qkv_gemm(l.attn_qkv.data, static_cast<const __half*>(b.x_half),
-                       l.attn_q_norm.f32(), l.attn_k_norm.f32(), b.q,
-                       b.attn_gate, write_k, write_v, n_tokens, pos,
-                       c.rope_theta, c.rms_eps, exec.stream_, s.rope,
-                       exec.yarn_, write_rows, c.num_heads, c.num_kv_heads,
-                       l.attn_qkv.cols))
+    if (layer.qkv_gemm(l.attn_qkv.data, mixed.half, l.attn_q_norm.f32(),
+                       l.attn_k_norm.f32(), b.q, b.attn_gate, write_k, write_v,
+                       n_tokens, pos, c.rope_theta, c.rms_eps, exec.stream_,
+                       s.rope, exec.yarn_, write_rows, c.num_heads,
+                       c.num_kv_heads, l.attn_qkv.cols))
       return true;
     AssignError(error_msg, "fused attention projection failed");
     return false;
@@ -209,7 +213,7 @@ struct Executor::AttentionCall {
   }
   bool quantize_input(const BoundLaunch&) {
     return exec.Quantize(exec.stream_, x, n_tokens, c.hidden_size, &xq,
-                         error_msg);
+                         error_msg, mixed.q8);
   }
   bool add_qkv_terms(const BoundLaunch&) {
     return exec.LoraAfterGroup(exec.stream_, {&l.attn_q, &l.attn_k, &l.attn_v},
@@ -394,7 +398,7 @@ struct Executor::AttentionCall {
     return exec.Dense(ilaunch, l.indexer_k, x, b.ik, n_tokens, error_msg);
   }
   bool index_key_batch(const BoundLaunch&) {
-    return exec.DenseBatch(l.indexer_k, x, b.ik, n_tokens, error_msg);
+    return exec.DenseBatch(l.indexer_k, x, b.ik, n_tokens, error_msg, mixed);
   }
   template<bool Project>
   bool index_fused(const BoundLaunch&) {
@@ -656,16 +660,14 @@ void Executor::PrepareAttentionPlans() {
     prepare(model_->mtp());
 }
 
-bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
-                         const float* x, float* out, std::uint32_t n_tokens,
-                         const std::uint32_t* pos,
-                         const std::uint32_t* first_block,
-                         std::uint32_t start_pos, std::uint32_t pool_grid,
-                         std::uint32_t max_context, bool sparse,
-                         std::string* error_msg, bool last_only,
-                         bool projections_ready, bool project_output,
-                         std::uint32_t checkpoint_tokens,
-                         const std::uint16_t* mixed_rotated) const {
+bool Executor::Attention(
+    const DeviceLayer& l, Session::AttentionState& s, const float* x,
+    float* out, std::uint32_t n_tokens, const std::uint32_t* pos,
+    const std::uint32_t* first_block, std::uint32_t start_pos,
+    std::uint32_t pool_grid, std::uint32_t max_context, bool sparse,
+    std::string* error_msg, bool last_only, bool projections_ready,
+    bool project_output, std::uint32_t checkpoint_tokens,
+    const std::uint16_t* mixed_rotated, ConvertedRows mixed) const {
   using namespace route;
   const auto& layer = *attention_plans_[LayerIndex(l)];
   const auto roles = lora_pass_.active ? LoraRoles(l) : 0;
@@ -697,9 +699,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       BindAttentionRows(program.layout, start_pos, n_tokens,
                         config().indexer_top_k, checkpoint_tokens);
   AttentionCall call{
-      *this,     l,           s,         layer,        program,
-      pass,      x,           out,       pos,          first_block,
-      pool_grid, max_context, error_msg, mixed_rotated};
+      *this,     l,           s,         layer,         program,
+      pass,      x,           out,       pos,           first_block,
+      pool_grid, max_context, error_msg, mixed_rotated, mixed};
   call.slabs.pass_rows = gufo::hip::Exl3FastPassRows(n_tokens);
   call.tiles = AttentionTileShapes(pass);
   return RunLayerPlan(program.launches, &call, error_msg);

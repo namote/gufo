@@ -1377,41 +1377,6 @@ namespace {
 /// The complete l.n-row projection of `rows` input rows into `target`
 /// (row stride l.n): the launch sequence Exl3Projection runs for one
 /// tensor, shared by its sliced and complete views.
-void Exl3ProjectInto(const ex::DeviceLinear& l, const float* x, float* target,
-                     std::uint32_t rows, bool slice, const Exl3Scratch& scratch,
-                     hipStream_t stream, bool fast,
-                     const std::uint16_t* rotated) {
-  const auto& s = scratch.projection;
-  const gufo::hip::Exl3FastWorkspace ws{
-      s.fast_input,         s.fast_input_elements, s.fast_counters,
-      s.fast_counter_count, s.fast_down_input,     s.fast_down_input_elements};
-  const gufo::hip::Exl3FastTarget t{&l, target, l.n};
-  const gufo::hip::Exl3FastWorkspace pre{const_cast<std::uint16_t*>(rotated),
-                                         scratch.rotated_input_elements,
-                                         ws.counters,
-                                         ws.counter_count,
-                                         ws.down_input,
-                                         ws.down_input_elements};
-  if (fast && rotated != nullptr && !slice &&
-      rows <= gufo::hip::kExl3FastRotatedRows &&
-      gufo::hip::Exl3FastGroupSupported({&t, 1}, pre)) {
-    gufo::hip::LaunchExl3FastProjections({&t, 1}, x, l.k, rows, pre, stream,
-                                         true);
-  } else if (fast && gufo::hip::Exl3FastGroupSupported({&t, 1}, ws)) {
-    for (std::uint32_t first = 0; first < rows;
-         first += gufo::hip::kExl3FastMaxRows) {
-      const auto count =
-          std::min<std::uint32_t>(gufo::hip::kExl3FastMaxRows, rows - first);
-      const gufo::hip::Exl3FastTarget pass{
-          &l, target + std::size_t{first} * l.n, l.n};
-      gufo::hip::LaunchExl3FastProjections(
-          {&pass, 1}, x + std::size_t{first} * l.k, l.k, count, ws, stream);
-    }
-  } else {
-    ex::LaunchReferenceProjection(l, x, l.k, rows, target, l.n, s, stream);
-  }
-}
-
 void CopySlice(const DeviceTensor& w, const float* target, float* out,
                std::uint32_t rows, hipStream_t stream) {
   hipLaunchKernelGGL(
@@ -1427,7 +1392,71 @@ float* SliceTarget(const Exl3Scratch& scratch, const ex::DeviceLinear& l,
   return scratch.slice;
 }
 
+enum class DecodeDot { kReference, kFast, kRotated };
+
+template<bool Slice, DecodeDot Dot>
+void DecodeProjection(const DeviceTensor& w, const float* x, float* out,
+                      unsigned rows, const Exl3Scratch& scratch,
+                      hipStream_t stream, const std::uint16_t* rotated,
+                      const DeviceTensor* second, float* second_out) {
+  const auto& l = *w.exl3;
+  const auto& p = scratch.projection;
+  float* target = Slice ? SliceTarget(scratch, l, rows) : out;
+  if constexpr (Dot == DecodeDot::kReference) {
+    ex::LaunchReferenceProjection(l, x, l.k, rows, target, l.n, p, stream);
+  } else {
+    constexpr bool pre = Dot == DecodeDot::kRotated;
+    const gufo::hip::Exl3FastWorkspace ws{
+        pre ? const_cast<std::uint16_t*>(rotated) : p.fast_input,
+        pre ? scratch.rotated_input_elements : p.fast_input_elements,
+        p.fast_counters,
+        p.fast_counter_count,
+        p.fast_down_input,
+        p.fast_down_input_elements};
+    for (unsigned first = 0; first < rows;
+         first += gufo::hip::kExl3FastMaxRows) {
+      const auto count =
+          std::min<unsigned>(gufo::hip::kExl3FastMaxRows, rows - first);
+      const gufo::hip::Exl3FastTarget pass{
+          &l, target + std::size_t{first} * l.n, l.n};
+      gufo::hip::LaunchExl3FastProjections({&pass, 1},
+                                           x + std::size_t{first} * l.k, l.k,
+                                           count, ws, stream, pre);
+    }
+  }
+  if constexpr (Slice) {
+    CopySlice(w, target, out, rows, stream);
+    if (second)
+      CopySlice(*second, target, second_out, rows, stream);
+  }
+  Check();
+}
+
 }  // namespace
+
+Exl3DecodeKernels ResolveExl3Decode(const DeviceTensor& w,
+                                    const Exl3Scratch& scratch, bool fast) {
+  const auto& l = *w.exl3;
+  const auto& p = scratch.projection;
+  const bool sliced = w.output_begin != 0 || w.rows != l.n;
+  const gufo::hip::Exl3FastTarget target{&l, nullptr, l.n};
+  gufo::hip::Exl3FastWorkspace ws{
+      p.fast_input,         p.fast_input_elements, p.fast_counters,
+      p.fast_counter_count, p.fast_down_input,     p.fast_down_input_elements};
+  const bool supported =
+      fast && gufo::hip::Exl3FastGroupSupported({&target, 1}, ws);
+  ws.input = scratch.rotated_input;
+  ws.input_elements = scratch.rotated_input_elements;
+  const auto plain =
+      sliced ? (supported ? DecodeProjection<true, DecodeDot::kFast>
+                          : DecodeProjection<true, DecodeDot::kReference>)
+             : (supported ? DecodeProjection<false, DecodeDot::kFast>
+                          : DecodeProjection<false, DecodeDot::kReference>);
+  return {plain,
+          fast && !sliced && gufo::hip::Exl3FastGroupSupported({&target, 1}, ws)
+              ? DecodeProjection<false, DecodeDot::kRotated>
+              : plain};
+}
 
 void Exl3Projection(const DeviceTensor& w, const float* x, float* out,
                     std::uint32_t rows, const Exl3Scratch& scratch,
@@ -1452,13 +1481,10 @@ void Exl3Projection(const DeviceTensor& w, const float* x, float* out,
     Check();
     return;
   }
-  const auto& l = *w.exl3;
-  const bool slice = w.output_begin != 0 || w.rows != l.n;
-  auto* target = slice ? SliceTarget(scratch, l, rows) : out;
-  Exl3ProjectInto(l, x, target, rows, slice, scratch, stream, fast, rotated);
-  if (slice)
-    CopySlice(w, target, out, rows, stream);
-  Check();
+  const auto kernels = ResolveExl3Decode(w, scratch, fast);
+  const auto launch =
+      kernels[rotated && rows <= gufo::hip::kExl3FastRotatedRows];
+  launch(w, x, out, rows, scratch, stream, rotated, nullptr, nullptr);
 }
 
 void Exl3ProjectionSlices(const DeviceTensor& a, float* out_a,
@@ -1469,14 +1495,8 @@ void Exl3ProjectionSlices(const DeviceTensor& a, float* out_a,
       (a.output_begin == 0 && a.rows == a.exl3->n) ||
       (b.output_begin == 0 && b.rows == b.exl3->n))
     throw std::logic_error("EXL3 slice pair requires two views of one tensor");
-  const auto& l = *a.exl3;
-  auto* target = SliceTarget(scratch, l, rows);
-  // Exactly the launches each view's Exl3Projection runs (a view never takes
-  // the rotated hand-off), once, then each view's column copy.
-  Exl3ProjectInto(l, x, target, rows, true, scratch, stream, fast, nullptr);
-  CopySlice(a, target, out_a, rows, stream);
-  CopySlice(b, target, out_b, rows, stream);
-  Check();
+  ResolveExl3Decode(a, scratch, fast)[0](a, x, out_a, rows, scratch, stream,
+                                         nullptr, &b, out_b);
 }
 
 void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,

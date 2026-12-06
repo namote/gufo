@@ -148,8 +148,10 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
     prefetch_next_ = {};
   }
   const std::uint32_t hc_dim = c.HcDim();
-  Q8Input emb;
-  if (!Quantize(stream_, s_.ple_emb, n, c.PleEmbeddingDim(), &emb, error_msg) ||
+  Q8Input emb{s_.ple_emb, nullptr, n, c.PleEmbeddingDim()};
+  if ((!format_.stable_projections && !MatrixRows(n) &&
+       !Quantize(stream_, s_.ple_emb, n, c.PleEmbeddingDim(), &emb,
+                 error_msg)) ||
       !Dense({stream_, exl3_}, l.ple_key, emb, s_.ple_key, error_msg) ||
       !Dense({stream_, exl3_}, l.ple_value, emb, s_.ple_value, error_msg)) {
     return false;

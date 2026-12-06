@@ -12,7 +12,6 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   PrefillPhase phase(true);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
-  DropReadyQ8();
   if (items.empty() || items.size() > kScorePackSessions) {
     AssignError(error_msg, "a scoring pack holds 1..32 sessions");
     return false;
@@ -166,6 +165,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     return v;
   };
   std::array<bool, kScorePackSessions> normed{};
+  ConvertedRows xn_input;
   const auto& layers = model_->layers();
   // The FFN combine of layer `il` for segment i: the MoE output rows the
   // segment's view names, the next mixer's norm (unless the session
@@ -177,8 +177,8 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     const float* next_norm = NextMixerNorm(il, residual_settings != nullptr);
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
-    Combine(s_.res, next_norm, n, next_inject, false,
-            AbliterationAt(session, il, true));
+    xn_input = Combine(s_.res, next_norm, n, next_inject, false,
+                       AbliterationAt(session, il, true));
     if (residual_settings != nullptr) {
       ApplyPendingResidual();
       ProjectResidual(s_.res, session, il, n);
@@ -194,12 +194,15 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     const DeviceLayer& l = layers[il];
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, false, error_msg, true))
       return false;
+    ConvertedRows mixed;
     if (!HcMix(l.hc_attn, s_.res, normed[i], s_.mixed, s_.inject, n, error_msg,
-               HalfOnlyMixer(l, n)))
+               HalfOnlyMixer(l, n), false, {}, nullptr, nullptr, xn_input,
+               &mixed))
       return false;
     if (l.linear) {
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
-                           false, error_msg, false, true))
+                           false, error_msg, false, true, {}, {}, nullptr,
+                           mixed))
         return false;
     } else {
       const std::uint32_t pool_grid = sparse[i] && complete[i] > session.blocks_
@@ -208,13 +211,15 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
       if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
                      &session.control_->position, &session.control_->blocks,
                      session.position_, pool_grid, session.max_context_,
-                     sparse[i], error_msg, false, false, true))
+                     sparse[i], error_msg, false, false, true, 0, nullptr,
+                     mixed))
         return false;
     }
-    Combine(s_.res, l.hc_ffn.norm.f32(), n, InjectWeights(l.hc_ffn), false,
-            AbliterationAt(session, il, false));
+    xn_input = Combine(s_.res, l.hc_ffn.norm.f32(), n, InjectWeights(l.hc_ffn),
+                       false, AbliterationAt(session, il, false));
     ApplyPendingResidual();
-    return HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, n, error_msg);
+    return HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, n, error_msg,
+                 false, false, {}, nullptr, nullptr, xn_input);
   };
   // Each session's LoRA hooks over its rows (the shared MoE spans them all).
   std::array<LoraPassSpan, kScorePackSessions> lora_spans{};

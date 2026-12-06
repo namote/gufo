@@ -40,19 +40,14 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
   // Every pass (and so every capture) ends with its weight prefetches
   // joined, however it exits.
   const auto body = [&] {
-    // Nor does a pass inherit or leave a fused-mixer combine or deferred
-    // MoE epilogue (a cancelled pass can return between Combine and HcMix):
-    // dropped, never run, also when the pass throws.
     struct Join {
       const Executor* executor;
       bool outer;
       ~Join() {
         executor->JoinWeightPrefetch();
         executor->weight_prefetch_scope_ = outer;
-        executor->DropPendingDispatch();
       }
     } join{this, std::exchange(weight_prefetch_scope_, true)};
-    DropPendingDispatch();
     return pass();
   };
   // Host counters must observe each executed operation. Captured/replayed
@@ -169,7 +164,6 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
-  DropReadyQ8();
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (checkpoint && (mode != ForwardMode::kPrefill ||
@@ -566,7 +560,6 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // The suffix after a PLE split continues the prefix's staging and
     // hand-offs; only a failed prefix can leave these.
     handoff_.exl3_res_pending = {};
-    DropPendingDispatch();
   }
   // Dynamic-abliteration detectors read the residual exactly where the
   // collector does (the observer below): after the layer's last combine and
@@ -590,6 +583,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  c.hc_count, stream_);
   }
   const auto& layers = model_->layers();
+  PendingCombine pending{};
+  ConvertedRows xn_input, mixed;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
@@ -609,9 +604,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const auto* next_weight =
         l.linear ? (l.ssm_in.empty() ? &l.ssm_qkv : &l.ssm_in)
                  : (l.attn_qkv.empty() ? &l.attn_q : &l.attn_qkv);
-    const bool mixed_ok = HcMix(
-        l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg, half_only,
-        false, mixer_rotate.span(), next_weight, &mixed_rotated);
+    const bool mixed_ok =
+        HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
+              half_only, false, mixer_rotate.span(), next_weight,
+              &mixed_rotated, xn_input, &mixed, &pending);
     if (!mixed_ok)
       return false;
     // The last target layer's query outputs have no later cache consumer.
@@ -634,15 +630,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  : GdnChain{};
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
                            speculative, error_msg, false, true, capture, chain,
-                           mixed_rotated)) {
+                           mixed_rotated, mixed)) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                          &session.control_->position,
-                          &session.control_->blocks, start_pos, pool_grid,
-                          session.max_context_, sparse, error_msg,
-                          last_attention, false, true,
-                          checkpoint ? checkpoint->tokens : 0, mixed_rotated)) {
+    } else if (!Attention(
+                   l, session.attention_[il], s_.mixed, s_.block_out, n,
+                   &session.control_->position, &session.control_->blocks,
+                   start_pos, pool_grid, session.max_context_, sparse,
+                   error_msg, last_attention, false, true,
+                   checkpoint ? checkpoint->tokens : 0, mixed_rotated, mixed)) {
       return false;
     }
 
@@ -675,50 +671,36 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
-      // Deferring the combine's residual store pays only when nothing reads
-      // the residual before the MoE combine: a mixer whose inject projection
-      // is not F32 normalizes the residual again (HcMix).
-      const bool defer_wmma_residual =
-          WmmaExperts(l, rows) &&
-          (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
-      // The wide FFN reads the mix only through its F16 rows (router, routed
-      // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_wmma_residual &&
-                          rows <= scratch_rows_ &&
-                          LoraAllows(route::LoraFusedRoute::kFfnHalfMix, l) &&
-                          l.router.type == GgmlType::kF16 &&
-                          l.shexp_gate.type == GgmlType::kQ8_0 &&
-                          l.shexp_up.type == GgmlType::kQ8_0;
+      const auto ffn = FfnRoutesFor(l, rows, next_mixer);
       // EXL3 experts settle or consume the deferred update before writing
       // block_out.
-      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
-              l.ffn_gate_exps.exl3 != nullptr,
-              AbliterationAt(session, il, false), &l.hc_ffn,
-              defer_wmma_residual);
+      xn_input =
+          Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+                  ffn.exl3, AbliterationAt(session, il, false), &l.hc_ffn,
+                  ffn.defer_residual, {}, &pending);
       const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
       const std::uint16_t* shared_rotated = nullptr;
       const bool mixed_ok =
           HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                false, no_f32, shared_rotate, &l.router, &shared_rotated);
+                false, ffn.half_mix, shared_rotate, &l.router, &shared_rotated,
+                xn_input, &mixed, &pending);
       if (!mixed_ok)
         return false;
       // Only the combine below reads this MoE output: EXL3 prefill folds the
       // expert sum into it. A decode MoE epilogue runs in the next layer's
       // fused mixer when the combine below joins it.
-      const bool defer_epilogue =
-          l.ffn_gate_exps.exl3 != nullptr
-              ? prefill_phase
-              : (next_mixer != nullptr && FusedMixer(*next_mixer, rows));
+      MoeOutput moe_output{};
       if (!Moe(l, s_.mixed, s_.block_out, rows, error_msg, false,
-               defer_epilogue, shared_rotated))
+               ffn.defer_epilogue, shared_rotated, &moe_output, mixed))
         return false;
       // The next layer's attention mixer follows the MoE epilogue (upstream
       // #1433).
       if (il + 1 < end_layer)
         PrefetchWeights(rows, &DecodeMixerDown(layers[il + 1].hc_attn),
                         kPrefetchMixerBytes);
-      Combine(s_.res, next_norm, rows, next_inject, false,
-              AbliterationAt(session, il, true), next_mixer);
+      xn_input = Combine(s_.res, next_norm, rows, next_inject, false,
+                         AbliterationAt(session, il, true), next_mixer, false,
+                         moe_output, &pending);
       if (residual_settings != nullptr) {
         // A residual projection leaves this combine without a next norm and
         // it is called with defer_res false, so it defers nothing; settle any
@@ -772,7 +754,6 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   // Every layer's FFN combine consumes its deferred update; never leave one
   // across a split forward or to the head.
   ApplyPendingResidual();
-  FlushPendingCombine();
   if (end_layer < c.num_layers) {
     return true;
   }
@@ -790,9 +771,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     PrefillPhase head_phase(false);
     if (!HcMix(model_->hc_head(),
                s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(), false,
-               s_.mixed, nullptr, 1, error_msg) ||
-        !Dense({stream_, exl3_}, model_->output(), s_.mixed, s_.logits, 1,
-               error_msg) ||
+               s_.mixed, nullptr, 1, error_msg, false, false, {}, nullptr,
+               nullptr, {}, &mixed) ||
+        !Dense({stream_, exl3_, nullptr, mixed}, model_->output(), s_.mixed,
+               s_.logits, 1, error_msg) ||
         !HeadLora(session, s_.mixed, s_.logits, 1, error_msg) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
@@ -820,8 +802,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg) ||
-        !Dense({stream_, exl3_}, model_->output(), s_.mixed,
+               n_logits, error_msg, false, false, {}, nullptr, nullptr, {},
+               &mixed) ||
+        !Dense({stream_, exl3_, nullptr, mixed}, model_->output(), s_.mixed,
                score_pass_ ? score_logits_ : s_.logits, n_logits, error_msg) ||
         !HeadLora(session, s_.mixed, score_pass_ ? score_logits_ : s_.logits,
                   n_logits, error_msg)) {
@@ -1021,15 +1004,13 @@ bool Executor::ReplayOutputHead(std::uint32_t batch_rows,
     AssignError(error_msg, "invalid output head replay rows");
     return false;
   }
-  DropReadyQ8();
-  staging_.q8 = {};
-  staging_.half = {};
   PrefillPhase head_phase(false);
+  ConvertedRows mixed;
   return HcMix(model_->hc_head(), s_.res + (batch_rows - rows) * c.HcDim(),
                false, s_.mixed, nullptr, static_cast<std::uint32_t>(rows),
                error_msg) &&
-         Dense({stream_, exl3_}, model_->output(), s_.mixed, s_.logits,
-               static_cast<std::uint32_t>(rows), error_msg) &&
+         Dense({stream_, exl3_, nullptr, mixed}, model_->output(), s_.mixed,
+               s_.logits, static_cast<std::uint32_t>(rows), error_msg) &&
          Check(hipMemcpyAsync(logits.data(), s_.logits, logits.size_bytes(),
                               hipMemcpyDeviceToHost, stream_),
                "output head replay download", error_msg) &&

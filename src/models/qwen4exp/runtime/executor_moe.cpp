@@ -1,380 +1,728 @@
-// MoE layers: routing hints, routed expert GEMMs (GGUF, WMMA and EXL3)
-// and the MoE block with its shared expert.
-
+// MoE projection, expert dispatch and reduction families.
+#include "src/models/qwen4exp/kernels/rocm/router_shape.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
+#include "src/models/qwen4exp/runtime/moe_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
+namespace {
+using route::MoeFeatures;
+using route::MoeLayout;
+using RawExpert = decltype(&qfn_mmq_q4_K_moe_raw);
 
-void Executor::RoutedHints(const DeviceTensor& w,
-                           std::uint32_t n_tokens) const {
-  // The column grid is bounded by the largest expert bucket and the tile
-  // width fitted to the whole distribution (see RouteHints); the fallback
-  // bound is the token count with a tile near twice the mean bucket.
-  if (routed_max_rows_ > 0) {
-    qfn_mmq_set_routed_max_expert_rows(static_cast<int>(routed_max_rows_));
-    qfn_mmq_set_routed_tile_cols(routed_tile_cols_);
-    return;
+RawExpert RawProjection(GgmlType type) {
+  switch (type) {
+    case GgmlType::kQ4_K:
+      return qfn_mmq_q4_K_moe_raw;
+    case GgmlType::kQ5_K:
+      return qfn_mmq_q5_K_moe_raw;
+    case GgmlType::kQ5_1:
+      return qfn_mmq_q5_1_moe_raw;
+    case GgmlType::kQ8_0:
+      return qfn_mmq_q8_0_moe_raw;
+    default:
+      return nullptr;
   }
-  qfn_mmq_set_routed_max_expert_rows(static_cast<int>(n_tokens));
-  qfn_mmq_set_routed_tile_cols(
-      RoutedTileCols(n_tokens, config().num_experts_used, w.experts));
+}
+struct ExpertProjection {
+  int type;
+  RawExpert tiled;
+};
+}  // namespace
+
+bool Executor::WmmaExpertShape(const DeviceLayer& l, const Config& c) {
+  return (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+          l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
+         l.ffn_gate_exps.type == l.ffn_up_exps.type &&
+         route::RoutedWmmaDown(l.ffn_down_exps.type) !=
+             route::RoutedDown::kNone &&
+         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
-                          bool wide) const {
-  // Every column tile past an expert's bucket still costs a dispatch and a
-  // full shared-memory reservation, so the grid is cut to the real largest
-  // bucket. Counts are downloaded before the shared expert; wait only for
-  // that download while the shared expert continues (on the side stream in
-  // overlapped passes, joined by JoinSide).
-  const Config& c = config();
-  routed_max_rows_ = 0;
-  routed_n_tiles_ = 0;
-  routed_wide_tiles_ = 0;
-  if (!ExpertMatrixRows(n_tokens)) {
+struct Executor::MoePrograms {
+  using Cache = core::plan::PlanCache<MoeLayout>;
+  struct Layer {
+    const Cache* cache{};
+    bool wmma{}, exl3{}, defer_wmma{}, half_mix{};
+    ExpertProjection raw_gate{}, raw_up{}, raw_down{};
+    RouterFusedLaunch router{};
+    WeightType gate{}, down{};
+  };
+  std::map<MoeFeatures, Cache> shapes;
+  std::vector<Layer> layers;
+};
+
+struct Executor::MoeRun {
+  const Executor& e;
+  const DeviceLayer& l;
+  const MoePrograms::Layer& layer;
+  const float* x;
+  float* out;
+  unsigned rows;
+  std::string* error;
+  ConvertedRows converted;
+  const std::uint16_t* rotated{};
+  MoeOutput* produced{};
+  const MoeLayout* layout{};
+  const Config& c = e.config();
+  const Scratch& s = e.s_;
+  // The routed kernels own the routed_input/tiles banks. The shared MLP
+  // owns these projection, slice and rotated-input slots even on a side lane.
+  const Exl3Scratch shared_decode{
+      .projection = e.exl3_.projection,
+      .slice = e.exl3_.slice,
+      .slice_elements = e.exl3_.slice_elements,
+      .rotated_input = e.exl3_.rotated_input,
+      .rotated_input_elements = e.exl3_.rotated_input_elements};
+  const unsigned used = c.num_experts_used;
+  unsigned slots = rows * used;
+  std::uint32_t max_rows{}, tiles{}, tile_rows{};
+  int tile_cols{};
+  std::optional<Scratch> original;
+  std::optional<LoraRowScope> tail_scope;
+  std::optional<PrefillPhase> tail_phase;
+  ~MoeRun() {
+    if (original)
+      e.UseScratch(*original);
+  }
+  bool check(bool ok, const char* message) const {
+    if (!ok)
+      AssignError(error, message);
+    return ok;
+  }
+  bool router() {
+    return e.Dense({e.stream_, e.exl3_, nullptr, converted}, l.router, x,
+                   s.router, rows, error);
+  }
+  bool fused_router() {
+    layer.router(l.router.data, x, s.router, rows, l.router.rows, l.router.cols,
+                 s.ids, s.weights, c.num_experts, used, e.router_fused_state_,
+                 e.stream_);
     return true;
   }
-  if (!Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg)) {
-    return false;
+  bool topk() {
+    RouterTopK(s.router, c.num_experts + 1, s.ids, s.weights, rows,
+               c.num_experts, used, e.stream_);
+    return true;
   }
-  // The F16 expert GEMM launches one block per (expert, row tile of its
-  // 16-padded bucket): the map is built here and uploaded ahead of the
-  // launches on the same stream. Tile heights are multiples of 16, so a
-  // bucket's tile count follows from its unpadded rows.
-  std::uint32_t max_rows = 0;
-  std::uint32_t n_tiles = 0;
-  routed_tile_rows_ = RoutedTileRows(
-      static_cast<std::size_t>(n_tokens) * c.num_experts_used, c);
-  for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-    max_rows = std::max(max_rows, counts_host_[e]);
+  bool topk_tiles() {
+    RouterTopKTiles(s.router, c.num_experts + 1, s.ids, s.weights, rows,
+                    c.num_experts, used, e.exl3_.tiles, e.exl3_.tile_count,
+                    e.exl3_.route_arrivals, Exl3RouteTileRows(rows), e.stream_);
+    return true;
   }
-  routed_max_rows_ = std::max<std::uint32_t>(1, max_rows);
-  const auto append = [&](std::uint32_t tile_rows) {
-    for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-      for (std::uint32_t j = 0;
-           j < (counts_host_[e] + tile_rows - 1) / tile_rows; ++j) {
-        tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
+  bool counts() {
+    ExpertCounts(s.ids, s.expert_counts, rows, c.num_experts, used, e.stream_);
+    return Check(hipMemcpyAsync(e.counts_host_, s.expert_counts,
+                                c.num_experts * sizeof(std::uint32_t),
+                                hipMemcpyDeviceToHost, e.stream_),
+                 "expert counts download", error) &&
+           Check(hipEventRecord(e.counts_ready_, e.stream_),
+                 "expert counts event", error);
+  }
+  hipStream_t stream(const core::plan::BoundLaunch& op) const {
+    return op.lane == core::plan::Lane::kSide ? e.side_stream_ : e.stream_;
+  }
+  bool shared_prefill(const core::plan::BoundLaunch& op) {
+    const auto h = stream(op);
+    if (!e.Exl3DensePrefill({&l.shexp_gate, &l.shexp_up},
+                            {s.shexp_up, s.shexp_gate}, x, rows, error,
+                            &e.exl3_shared_workspace_, h))
+      return false;
+    Swiglu(s.shexp_up, s.shexp_gate, std::size_t{rows} * l.shexp_gate.rows, h);
+    if (!e.Exl3DensePrefill({&l.shexp_down}, {s.shexp_out}, s.shexp_up, rows,
+                            error, &e.exl3_shared_workspace_, h))
+      return false;
+    if (e.diagnostics_active_)
+      ++e.cycle_diagnostics_.prefill_shared_overlaps;
+    return true;
+  }
+  bool shared_fast(const core::plan::BoundLaunch& op) {
+    return check(Exl3SharedMlp(l, x, s.shexp_gate, s.shexp_up, s.shexp_out,
+                               rows, shared_decode, stream(op), rotated),
+                 "shared EXL3 MLP launch failed");
+  }
+  bool shared_gate(const core::plan::BoundLaunch& op) {
+    return e.GatedDense({stream(op), shared_decode, nullptr, converted},
+                        l.shexp_up, l.shexp_gate, x, s.shexp_up, rows,
+                        layout->stage_gate ? &l.shexp_down : nullptr, error,
+                        layout->fused_gate) != GatedRows::kFailed;
+  }
+  template<bool Narrow>
+  bool shared_half(const core::plan::BoundLaunch& op) {
+    const auto h = stream(op);
+    const LoraNest nest(e);
+    if constexpr (Narrow)
+      NarrowActivations(s.shexp_up, s.shexp_half, false,
+                        std::size_t{rows} * l.shexp_down.cols, h);
+    if (!check(DenseF16Gemm(l.shexp_down.data, s.shexp_half, s.shexp_out, rows,
+                            l.shexp_down.rows, l.shexp_down.cols, h),
+               "shared expert F16 GEMM failed"))
+      return false;
+    if constexpr (Narrow)
+      return e.LoraAfter(h, nest, l.shexp_down, s.shexp_up, s.shexp_out, rows,
+                         error);
+    return true;
+  }
+  template<bool Tiled>
+  bool shared_down(const core::plan::BoundLaunch& op) {
+    ConvertedRows input{};
+    if constexpr (Tiled)
+      input.tiled = s.x_q8t;
+    return e.Dense({stream(op), shared_decode, nullptr, input}, l.shexp_down,
+                   s.shexp_up, s.shexp_out, rows, error);
+  }
+  bool final_row() {
+    original.emplace(s);
+    e.UseScratch(e.RowScratch(*original, rows - 1));
+    tail_scope.emplace(e, rows - 1);
+    tail_phase.emplace(true);
+    x += std::size_t{rows - 1} * c.hidden_size;
+    out += std::size_t{rows - 1} * c.hidden_size;
+    rows = 1;
+    slots = used;
+    return true;
+  }
+  template<bool Wide>
+  bool tile_map() {
+    if (!Check(hipEventSynchronize(e.counts_ready_), "expert counts", error))
+      return false;
+    tile_rows = Wide ? 128 : RoutedTileRows(slots, c);
+    max_rows = 1;
+    for (unsigned i = 0; i < c.num_experts; ++i) {
+      max_rows = std::max(max_rows, e.counts_host_[i]);
+      for (unsigned j = 0; j < (e.counts_host_[i] + tile_rows - 1) / tile_rows;
+           ++j)
+        e.tiles_host_[tiles++] = static_cast<int>(i | (j << 16));
+    }
+    tile_cols = qfn_mmq_routed_tile_cols_for_counts(
+        e.counts_host_, static_cast<int>(c.num_experts));
+    return !tiles || Check(hipMemcpyAsync(s.routed_tiles, e.tiles_host_,
+                                          tiles * sizeof(int),
+                                          hipMemcpyHostToDevice, e.stream_),
+                           "routed tile map upload", error);
+  }
+  void set_hints(const DeviceTensor& w) const {
+    qfn_mmq_set_routed_max_expert_rows(
+        static_cast<int>(max_rows ? max_rows : rows));
+    qfn_mmq_set_routed_tile_cols(
+        max_rows ? tile_cols : RoutedTileCols(rows, used, w.experts));
+  }
+  template<bool Preq>
+  bool gated_vec() {
+    const auto& w = l.ffn_gate_exps;
+    if constexpr (Preq)
+      return check(!qfn_mmq_moe_gated_vec_preq(
+                       layer.raw_gate.type, w.data, l.ffn_up_exps.data,
+                       converted.q8, s.ids, s.gate_e, w.rows, w.cols, rows,
+                       w.experts, used, e.stream_),
+                   "gated expert vector projection failed");
+    return check(
+        !qfn_mmq_moe_gated_vec(layer.raw_gate.type, w.data, l.ffn_up_exps.data,
+                               x, s.ids, s.gate_e, w.rows, w.cols, rows,
+                               w.experts, used, e.stream_),
+        "gated expert vector projection failed");
+  }
+  bool pair_vec() {
+    const auto& w = l.ffn_gate_exps;
+    return check(!qfn_mmq_moe_vec(layer.raw_gate.type, w.data, x, s.ids,
+                                  s.gate_e, w.rows, w.cols, rows, w.experts,
+                                  used, e.stream_, l.ffn_up_exps.data, s.up_e),
+                 "expert vector pair GEMM failed");
+  }
+  bool pair_q4() {
+    const auto& w = l.ffn_gate_exps;
+    set_hints(w);
+    return check(!qfn_mmq_q4_K_moe_pair_unique(
+                     w.data, l.ffn_up_exps.data, x, s.ids, s.gate_e, s.up_e,
+                     w.rows, w.cols, rows, w.experts, used, e.stream_),
+                 "expert pair GEMM failed");
+  }
+  template<auto Weight, auto Output, auto Raw, bool Tiled, bool Down = false>
+  bool project() {
+    const auto& w = l.*Weight;
+    auto* y = s.*Output;
+    const auto* input = Down ? s.gate_e : x;
+    const auto n = Down ? slots : rows, top = Down ? 1U : used;
+    int rc;
+    if constexpr (Tiled) {
+      set_hints(w);
+      auto launch = (layer.*Raw).tiled;
+      rc = launch ? launch(w.data, input, s.ids, y, w.rows, w.cols, n,
+                           w.experts, top, e.stream_)
+                  : -1;
+    } else
+      rc = qfn_mmq_moe_vec((layer.*Raw).type, w.data, input, s.ids, y, w.rows,
+                           w.cols, n, w.experts, top, e.stream_);
+    if (!check(!rc, "expert GEMM failed"))
+      return false;
+    if constexpr (Down)
+      return e.LoraAfterExperts(w, input, y, slots, s.ids, 1, used, error);
+    return true;
+  }
+  bool expert_swiglu() {
+    if (!e.LoraAfterGroup(e.stream_, {&l.ffn_gate_exps, &l.ffn_up_exps},
+                          {s.gate_e, s.up_e}, x, slots, error, {s.ids, used},
+                          used))
+      return false;
+    Swiglu(s.gate_e, s.up_e, std::size_t{slots} * c.expert_ff, e.stream_);
+    return true;
+  }
+  bool compact() {
+    RoutedCompact(s.ids, s.expert_counts, s.routed_bounds, s.routed_cursors,
+                  s.rows_token, s.rows_slot, rows, used, c.num_experts,
+                  e.stream_);
+    return true;
+  }
+  bool half_input() {
+    e.PrepareHalfInput(e.stream_, x, rows, c.hidden_size);
+    converted.half = static_cast<const __half*>(s.x_half);
+    return true;
+  }
+  template<bool Wide>
+  bool wmma_gate() {
+    auto* up = reinterpret_cast<__half*>(s.up_e);
+    if constexpr (Wide)
+      return check(
+          RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                             layer.gate, converted.half, s.routed_tiles, tiles,
+                             s.routed_bounds, s.rows_token, s.rows_slot, up,
+                             c.expert_ff, c.hidden_size, e.stream_),
+          "routed F16 gate/up GEMM failed");
+    return check(
+        RoutedF16Gemm(l.ffn_gate_exps.data, layer.gate, converted.half,
+                      s.routed_tiles, tiles, tile_rows, s.routed_bounds,
+                      s.rows_token, s.rows_slot, nullptr, s.gate_e, nullptr,
+                      c.expert_ff, c.hidden_size, e.stream_) &&
+            RoutedF16Gemm(l.ffn_up_exps.data, layer.gate, converted.half,
+                          s.routed_tiles, tiles, tile_rows, s.routed_bounds,
+                          s.rows_token, s.rows_slot, s.gate_e, nullptr, up,
+                          c.expert_ff, c.hidden_size, e.stream_),
+        "routed F16 gate/up GEMM failed");
+  }
+  template<bool WideQ5>
+  bool wmma_down() {
+    const auto* act = reinterpret_cast<const __half*>(s.up_e);
+    auto* down = reinterpret_cast<__half*>(s.down_e);
+    if constexpr (WideQ5)
+      return check(qwen4::RoutedDownQ5KF16Gemm(
+                       l.ffn_down_exps.data, act, s.routed_tiles, tiles,
+                       s.routed_bounds, s.rows_slot, s.rows_slot, down,
+                       c.hidden_size, c.expert_ff, e.stream_),
+                   "routed F16 down GEMM failed");
+    return check(
+        RoutedF16Gemm(l.ffn_down_exps.data, layer.down, act, s.routed_tiles,
+                      tiles, tile_rows, s.routed_bounds, s.rows_slot,
+                      s.rows_slot, nullptr, nullptr, down, c.hidden_size,
+                      c.expert_ff, e.stream_),
+        "routed F16 down GEMM failed");
+  }
+  bool adapted_wmma() {
+    // The compacted rows (sorted by expert) are the LoRA row list: each
+    // expert's rows of a hook block read its A and B once. Rows past the
+    // padded bucket end are skipped on the device.
+    const auto list_rows =
+        static_cast<std::uint32_t>(RoutedCompactRows(slots, c.num_experts));
+    const LoraRows gate_rows{s.ids, used, s.rows_slot,
+                             s.routed_bounds + c.num_experts, 0};
+    const LoraRows down_rows{s.ids, 1, s.rows_slot,
+                             s.routed_bounds + c.num_experts, 0};
+    // Gate into s.gate_e and up into s.down_e (F32 rows by assignment; the
+    // down rows are free until the down GEMM, the adapted WMMA route requires
+    // expert_ff
+    // <= hidden), each with its delta, then SwiGLU into the F16 rows the down
+    // GEMM reads. The narrow map's tiles (tiles) serve all three.
+    float* const up = s.down_e;
+    auto* const act = reinterpret_cast<__half*>(s.up_e);
+    const LoraInput tokens{nullptr, converted.half};
+    if (!RoutedF16Gemm(l.ffn_gate_exps.data, layer.gate, converted.half,
+                       s.routed_tiles, tiles, tile_rows, s.routed_bounds,
+                       s.rows_token, s.rows_slot, nullptr, s.gate_e, nullptr,
+                       c.expert_ff, c.hidden_size, e.stream_) ||
+        !RoutedF16Gemm(l.ffn_up_exps.data, layer.gate, converted.half,
+                       s.routed_tiles, tiles, tile_rows, s.routed_bounds,
+                       s.rows_token, s.rows_slot, nullptr, up, nullptr,
+                       c.expert_ff, c.hidden_size, e.stream_)) {
+      AssignError(error, "routed F16 gate/up GEMM failed");
+      return false;
+    }
+    if (!e.LoraAfterExperts(l.ffn_gate_exps, tokens,
+                            LoraColumns{s.gate_e, 0, 0, nullptr, 0}, slots,
+                            gate_rows, used, error, list_rows) ||
+        !e.LoraAfterExperts(l.ffn_up_exps, tokens,
+                            LoraColumns{up, 0, 0, nullptr, 0}, slots, gate_rows,
+                            used, error, list_rows))
+      return false;
+    SwigluHalf(s.gate_e, up, act, std::size_t{slots} * c.expert_ff, e.stream_);
+    auto* const down = reinterpret_cast<__half*>(s.down_e);
+    if (!RoutedF16Gemm(l.ffn_down_exps.data, layer.down, act, s.routed_tiles,
+                       tiles, tile_rows, s.routed_bounds, s.rows_slot,
+                       s.rows_slot, nullptr, nullptr, down, c.hidden_size,
+                       c.expert_ff, e.stream_)) {
+      AssignError(error, "routed F16 down GEMM failed");
+      return false;
+    }
+    // The down delta reads the F16 SwiGLU rows and adds to the F16 down rows
+    // the epilogue weights.
+    return e.LoraAfterExperts(l.ffn_down_exps, LoraInput{nullptr, act},
+                              LoraColumns{nullptr, 0, 0, nullptr, 0, down},
+                              slots, down_rows, used, error, list_rows);
+  }
+
+  bool exl3_decode() {
+    for (std::uint32_t first = 0; first < rows; first += 64) {
+      const auto count = std::min(64U, rows - first);
+      const auto assignment = std::size_t{first} * c.num_experts_used;
+      // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
+      Exl3RoutedMlp(
+          l, x + std::size_t{first} * c.hidden_size, s.ids + assignment,
+          s.gate_e, s.up_e, s.down_e + assignment * c.hidden_size, count,
+          c.num_experts_used, e.exl3_, e.stream_, nullptr, layout->tiles, true);
+      if (e.diagnostics_active_) {
+        if (e.exl3_.down_exponents != nullptr)
+          e.cycle_diagnostics_.scaled_down_rows +=
+              std::uint64_t{count} * c.num_experts_used;
+        if (!e.DiagnosticCount(e.exl3_.tile_count,
+                               &e.cycle_diagnostics_.expert_tile_reads, error))
+          return false;
       }
     }
-  };
-  if (wide && WidePrefill(n_tokens)) {
-    // Prefill batches: one map of 128-token tiles serves the paired gate/up
-    // and the down projections.
-    append(128);
-    routed_wide_tiles_ = n_tiles;
-  } else {
-    append(routed_tile_rows_);
-    routed_n_tiles_ = n_tiles;
+    return true;
   }
-  routed_tile_cols_ = qfn_mmq_routed_tile_cols_for_counts(
-      counts_host_, static_cast<int>(c.num_experts));
-  return n_tiles == 0 || Check(hipMemcpyAsync(s_.routed_tiles, tiles_host_,
-                                              n_tiles * sizeof(std::int32_t),
-                                              hipMemcpyHostToDevice, stream_),
-                               "routed tile map upload", error_msg);
-}
-
-bool Executor::Experts(const DeviceTensor& w, const float* x,
-                       const std::int32_t* ids, float* out,
-                       std::uint32_t n_rows, std::uint32_t n_used,
-                       std::uint32_t n_tokens, std::string* error_msg) const {
-  const int M = static_cast<int>(w.rows);
-  const int K = static_cast<int>(w.cols);
-  const int E = static_cast<int>(w.experts);
-  const int T = static_cast<int>(n_rows);
-  const int U = static_cast<int>(n_used);
-  // The vector entries loop over column chunks, so the decode-time down
-  // projection (top-k rows, one expert each) stays on them as well.
-  // Verification keeps the same quantization and reduction as single-token
-  // decoding even when top-k expansion produces more than 32 slot rows.
-  const bool tiled =
-      (prefill_phase || n_rows > 4 * kVecBatch) && MatrixRows(n_tokens);
-  if (tiled) {
-    RoutedHints(w, n_tokens);
-  }
-  int rc = -1;
-  if (!tiled) {
-    rc = qfn_mmq_moe_vec(static_cast<int>(w.type), w.data, x, ids, out, M, K, T,
-                         E, U, stream_);
-  } else {
-    switch (w.type) {
-      case GgmlType::kQ4_K:
-        rc = qfn_mmq_q4_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
-        break;
-      case GgmlType::kQ5_K:
-        rc = qfn_mmq_q5_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
-        break;
-      case GgmlType::kQ5_1:
-        rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
-        break;
-      case GgmlType::kQ8_0:
-        rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
-        break;
-      default:
-        break;
-    }
-  }
-  if (rc != 0) {
-    AssignError(error_msg, "expert GEMM failed");
-    return false;
-  }
-  return true;
-}
-
-bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
-                            const float* x, const std::int32_t* ids, float* out,
-                            std::uint32_t n_tokens, std::uint32_t n_used,
-                            std::string* error_msg, bool fused) const {
-  // Unfused (an adapted pass): the gated vector route, which never
-  // materialises gate or up, is skipped; the paired routes below write both
-  // and take their deltas before the activation.
-  const bool same_shape = a.type == b.type && a.rows == b.rows &&
-                          a.cols == b.cols && a.experts == b.experts;
-  const std::uint32_t slots = n_tokens * n_used;
-  if (fused && !MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
-      (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
-    // The shared expert quantized the same rows (or their producer did).
-    const void* ready = ReadyQ8(x, n_tokens, a.cols);
-    if ((ready != nullptr
-             ? qfn_mmq_moe_gated_vec_preq(
-                   static_cast<int>(a.type), a.data, b.data, ready, ids, out,
-                   static_cast<int>(a.rows), static_cast<int>(a.cols),
-                   static_cast<int>(n_tokens), static_cast<int>(a.experts),
-                   static_cast<int>(n_used), stream_)
-             : qfn_mmq_moe_gated_vec(
-                   static_cast<int>(a.type), a.data, b.data, x, ids, out,
-                   static_cast<int>(a.rows), static_cast<int>(a.cols),
-                   static_cast<int>(n_tokens), static_cast<int>(a.experts),
-                   static_cast<int>(n_used), stream_)) != 0) {
-      AssignError(error_msg, "gated expert vector projection failed");
-      return false;
+  bool exl3_prefill() {
+    // Keep this route for EVERY kPrefill row, including singleton tails.
+    // Selecting decode GEMV by token/bucket width changes the reduction
+    // tree when a Sync/checkpoint boundary moves. X3 is a phase contract,
+    // not a minimum-row heuristic; its 64-row tile never changes here.
+    const auto scratch = e.Exl3PrefillView();
+    // Raw down dots stay packed; the combine below restores and sums them.
+    Exl3PrefillExpertsRaw(l, x, s.ids, rows, c.num_experts_used,
+                          kExl3PrefillTileRows, scratch, e.stream_);
+    if (e.diagnostics_active_) {
+      e.cycle_diagnostics_.prefill_expert_rows += rows;
+      e.cycle_diagnostics_.expert_tile_reads_complete = false;
+      if (!e.DiagnosticCount(e.exl3_prefill_.bucket_count,
+                             &e.cycle_diagnostics_.prefill_expert_buckets,
+                             error))
+        return false;
     }
     return true;
   }
-  if (!ExpertMatrixRows(n_tokens) && same_shape) {
-    if (qfn_mmq_moe_vec(static_cast<int>(a.type), a.data, x, ids, out,
-                        static_cast<int>(a.rows), static_cast<int>(a.cols),
-                        static_cast<int>(n_tokens), static_cast<int>(a.experts),
-                        static_cast<int>(n_used), stream_, b.data,
-                        s_.up_e) != 0) {
-      AssignError(error_msg, "expert vector pair GEMM failed");
-      return false;
-    }
-  } else if (same_shape && a.type == GgmlType::kQ4_K) {
-    // The wide Q4_K path shares its gather and tiled quantization as well.
-    RoutedHints(a, n_tokens);
-    if (qfn_mmq_q4_K_moe_pair_unique(
-            a.data, b.data, x, ids, out, s_.up_e, static_cast<int>(a.rows),
-            static_cast<int>(a.cols), static_cast<int>(n_tokens),
-            static_cast<int>(a.experts), static_cast<int>(n_used),
-            stream_) != 0) {
-      AssignError(error_msg, "expert pair GEMM failed");
-      return false;
-    }
-  } else {
-    if (!Experts(a, x, ids, out, n_tokens, n_used, n_tokens, error_msg) ||
-        !Experts(b, x, ids, s_.up_e, n_tokens, n_used, n_tokens, error_msg))
-      return false;
-  }
-  // Gate and up materialise per (token, slot): each takes its LoRA delta
-  // before the activation (nothing without an adapted pass).
-  if (!LoraAfterGroup(stream_, {&a, &b}, {out, s_.up_e}, x, slots, error_msg,
-                      {ids, n_used}, n_used))
-    return false;
-  Swiglu(out, s_.up_e, static_cast<std::size_t>(n_tokens) * n_used * a.rows,
-         stream_);
-  return true;
-}
-
-bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
-                   std::uint32_t n_tokens, std::string* error_msg,
-                   bool last_only, bool defer_epilogue,
-                   const std::uint16_t* shared_rotated) const {
-  const Config& c = config();
-  const std::uint32_t used = c.num_experts_used;
-  // This guard must precede the early shared fork: router failures must
-  // still order all side writes before a subsequent pass reuses scratch.
-  struct JoinGuard {
-    const Executor* executor;
-    ~JoinGuard() { (void)executor->JoinSide(nullptr); }
-  } join_guard{this};
-  const auto full_exl3 = [](const DeviceTensor& w) {
-    return w.exl3 != nullptr && w.experts == 1 && w.output_begin == 0 &&
-           w.rows == w.exl3->n && w.cols == w.exl3->k;
-  };
-  const bool exl3_overlap =
-      prefill_phase && !last_only && n_tokens >= 512 &&
-      LoraAllows(route::LoraFusedRoute::kSharedSideStream, l) &&
-      exl3_shared_workspace_.input != nullptr && n_tokens <= scratch_rows_ &&
-      full_exl3(l.shexp_gate) && full_exl3(l.shexp_up) &&
-      full_exl3(l.shexp_down);
-  if (exl3_overlap) {
-    const auto shared = [&](hipStream_t stream) {
-      // The gate lands in s_.shexp_up and up in s_.shexp_gate: Swiglu then
-      // writes its product over the gate rows the down projection reads.
-      if (!Exl3DensePrefill({&l.shexp_gate, &l.shexp_up},
-                            {s_.shexp_up, s_.shexp_gate}, x, n_tokens,
-                            error_msg, &exl3_shared_workspace_, stream))
+  bool exl3_adapted() {
+    // The decode route in every phase: one routed GEMV reduction for every
+    // row of an adapted layer, whatever the pass width or prefill boundary.
+    for (std::uint32_t first = 0; first < rows; first += 64) {
+      const auto count = std::min(64U, rows - first);
+      const auto assignment = std::size_t{first} * used;
+      const std::uint32_t assignments = count * used;
+      const float* chunk_x = x + std::size_t{first} * c.hidden_size;
+      const std::int32_t* chunk_ids = s.ids + assignment;
+      const LoraRowScope lora_rows(e, first);
+      bool ok = true;
+      std::string hook_error;
+      Exl3RoutedHooks hooks;
+      hooks.gate_up = [&](float* gate, float* up) {
+        ok = ok &&
+             e.LoraAfterGroup(e.stream_, {&l.ffn_gate_exps, &l.ffn_up_exps},
+                              {gate, up}, chunk_x, assignments, &hook_error,
+                              {chunk_ids, used}, used);
+      };
+      hooks.down = [&](const float* activation, float* down) {
+        ok = ok &&
+             e.LoraAfterExperts(l.ffn_down_exps, activation, down, assignments,
+                                chunk_ids, 1, used, &hook_error);
+      };
+      // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
+      Exl3RoutedMlp(l, chunk_x, chunk_ids, s.gate_e, s.up_e,
+                    s.down_e + assignment * c.hidden_size, count, used, e.exl3_,
+                    e.stream_, nullptr, layout->tiles, true, &hooks);
+      if (!ok) {
+        AssignError(error, hook_error);
         return false;
-      Swiglu(s_.shexp_up, s_.shexp_gate,
-             std::size_t{n_tokens} * l.shexp_gate.rows, stream);
-      return Exl3DensePrefill({&l.shexp_down}, {s_.shexp_out}, s_.shexp_up,
-                              n_tokens, error_msg, &exl3_shared_workspace_,
-                              stream);
+      }
+    }
+    return true;
+  }
+  template<auto Epilogue>
+  bool epilogue() {
+    Epilogue(s.down_e, s.weights, s.shexp_out, s.router + c.num_experts,
+             c.num_experts + 1, out, rows, used, c.hidden_size, e.stream_);
+    return true;
+  }
+  bool epilogue_half() {
+    MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s.down_e), s.weights,
+                       s.shexp_out, s.router + c.num_experts, c.num_experts + 1,
+                       out, rows, used, c.hidden_size, e.stream_);
+    return true;
+  }
+  bool settle() {
+    e.ApplyPendingResidual();
+    return true;
+  }
+  bool exl3_combine() {
+    Exl3RoutedCombine(l, s.ids, rows, used, s.down_e, s.weights, s.shexp_out,
+                      s.router + c.num_experts, c.num_experts + 1, out,
+                      e.stream_);
+    return true;
+  }
+  bool exl3_prefill_combine() {
+    Exl3PrefillCombine(l, e.Exl3PrefillView(), s.ids, rows, used, s.weights,
+                       s.shexp_out, s.router + c.num_experts, c.num_experts + 1,
+                       out, e.stream_);
+    return true;
+  }
+  template<MoeOutput::Kind Kind>
+  bool publish() {
+    *produced = {Kind, &l};
+    return true;
+  }
+  static core::plan::KernelTable Kernels() {
+    using R = MoeRun;
+    using L = MoePrograms::Layer;
+    using core::plan::FamilyKernel;
+    return {
+        {"router", FamilyKernel<R, &R::router>},
+        {"fused_router", FamilyKernel<R, &R::fused_router>},
+        {"topk", FamilyKernel<R, &R::topk>},
+        {"topk_tiles", FamilyKernel<R, &R::topk_tiles>},
+        {"shared_fast", FamilyKernel<R, &R::shared_fast>},
+        {"shared_prefill", FamilyKernel<R, &R::shared_prefill>},
+        {"shared_gate", FamilyKernel<R, &R::shared_gate>},
+        {"shared_down", FamilyKernel<R, &R::shared_down<false>>},
+        {"shared_half", FamilyKernel<R, &R::shared_half<false>>},
+        {"shared_tiled", FamilyKernel<R, &R::shared_down<true>>},
+        {"shared_narrow_half", FamilyKernel<R, &R::shared_half<true>>},
+        {"expert_counts", FamilyKernel<R, &R::counts>},
+        {"final_row", FamilyKernel<R, &R::final_row>},
+        {"tile_map", FamilyKernel<R, &R::tile_map<false>>},
+        {"wide_map", FamilyKernel<R, &R::tile_map<true>>},
+        {"gated_vec", FamilyKernel<R, &R::gated_vec<false>>},
+        {"gated_preq", FamilyKernel<R, &R::gated_vec<true>>},
+        {"pair_vec", FamilyKernel<R, &R::pair_vec>},
+        {"pair_q4", FamilyKernel<R, &R::pair_q4>},
+        {"expert_swiglu", FamilyKernel<R, &R::expert_swiglu>},
+        {"compact", FamilyKernel<R, &R::compact>},
+        {"half_input", FamilyKernel<R, &R::half_input>},
+        {"wmma_gate", FamilyKernel<R, &R::wmma_gate<false>>},
+        {"wide_gate", FamilyKernel<R, &R::wmma_gate<true>>},
+        {"wmma_down", FamilyKernel<R, &R::wmma_down<false>>},
+        {"wide_down_q5", FamilyKernel<R, &R::wmma_down<true>>},
+        {"adapted_wmma", FamilyKernel<R, &R::adapted_wmma>},
+        {"exl3_decode", FamilyKernel<R, &R::exl3_decode>},
+        {"exl3_prefill", FamilyKernel<R, &R::exl3_prefill>},
+        {"exl3_adapted", FamilyKernel<R, &R::exl3_adapted>},
+        {"epilogue_vec", FamilyKernel<R, &R::epilogue<MoeEpilogue>>},
+        {"epilogue_vec4", FamilyKernel<R, &R::epilogue<MoeEpilogueVec4>>},
+        {"epilogue_half", FamilyKernel<R, &R::epilogue_half>},
+        {"exl3_combine", FamilyKernel<R, &R::exl3_combine>},
+        {"exl3_prefill_combine", FamilyKernel<R, &R::exl3_prefill_combine>},
+        {"return_vec", FamilyKernel<R, &R::publish<MoeOutput::kVector>>},
+        {"return_half", FamilyKernel<R, &R::publish<MoeOutput::kHalf>>},
+        {"return_exl3", FamilyKernel<R, &R::publish<MoeOutput::kExl3>>},
+        {"settle", FamilyKernel<R, &R::settle>},
+        {"gate_raw",
+         FamilyKernel<R,
+                      &R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
+                                  &L::raw_gate, true, false>>},
+        {"gate_vec",
+         FamilyKernel<R,
+                      &R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
+                                  &L::raw_gate, false, false>>},
+        {"up_raw",
+         FamilyKernel<R, &R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
+                                     &L::raw_up, true, false>>},
+        {"up_vec",
+         FamilyKernel<R, &R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
+                                     &L::raw_up, false, false>>},
+        {"down_raw",
+         FamilyKernel<R,
+                      &R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
+                                  &L::raw_down, true, true>>},
+        {"down_vec",
+         FamilyKernel<R,
+                      &R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
+                                  &L::raw_down, false, true>>},
     };
-    if (!ForkSide(shared, error_msg))
-      return false;
-    if (diagnostics_active_)
-      ++cycle_diagnostics_.prefill_shared_overlaps;
   }
-  // An EXL3 decode call of one routed chunk also builds its expert tiles in
-  // the router launch (Exl3RoutedMlp skips its counter reset and BuildTiles).
-  const bool tiles_ready = l.ffn_gate_exps.exl3 != nullptr && !prefill_phase &&
-                           n_tokens <= 64 &&
-                           n_tokens * used <= kExl3FusedTileAssignments &&
-                           exl3_.route_arrivals != nullptr;
-  // A GGUF decode pass projects and selects in one launch (RouterFused, the
-  // same SmallGemm rows and top-k block); Dense would take SmallGemm here.
-  const bool router_fused =
-      !tiles_ready && l.router.exl3 == nullptr &&
-      LoraAllows(route::LoraFusedRoute::kRouterFused, l) &&
-      format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
-      stream_ != side_stream_ &&  // one counter block, main stream only
-      l.router.rows == c.num_experts + 1 &&
-      (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
-       l.router.type == GgmlType::kBF16) &&
-      RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
-                  s_.weights, n_tokens, l.router.rows, l.router.cols,
-                  c.num_experts, used, router_fused_state_, stream_);
-  if (!router_fused) {
-    // Router logits and the shared-expert gate come out of one GEMM.
-    if (!Dense({stream_, exl3_}, l.router, x, s_.router, n_tokens, error_msg)) {
-      return false;
-    }
-    if (tiles_ready)
-      RouterTopKTiles(s_.router, c.num_experts + 1, s_.ids, s_.weights,
-                      n_tokens, c.num_experts, used, exl3_.tiles,
-                      exl3_.tile_count, exl3_.route_arrivals,
-                      Exl3RouteTileRows(n_tokens), stream_);
-    else
-      RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-                 c.num_experts, used, stream_);
-  }
-  if (l.ffn_gate_exps.exl3 == nullptr && ExpertMatrixRows(n_tokens)) {
-    ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
-                 stream_);
-    if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
-                              c.num_experts * sizeof(std::uint32_t),
-                              hipMemcpyDeviceToHost, stream_),
-               "expert counts download", error_msg) ||
-        !Check(hipEventRecord(counts_ready_, stream_), "expert counts event",
-               error_msg)) {
-      return false;
-    }
-  }
-  // The shared expert (gated by the last router row) does not depend on
-  // routing. Queue its GEMMs after the count download, then prepare the
-  // routed dispatch on the CPU without waiting for these GEMMs to finish.
-  // A wide batch runs them on the side stream beside the routed experts,
-  // which leave compute idle while they stream expert weights. The shared
-  // expert writes its own scratch and may quantize x into s_.x_q8t, so no
-  // main-stream work may use s_.x_q8t before JoinSide.
-  // The fork below overlaps wide Q8_0 batches and EXL3 decode/verify; EXL3
-  // prefill uses the explicit-stream workspace above. Other routes retain
-  // their original stream ownership.
-  // EXL3 decode/verify: the fused shared MLP (its own fast-path slabs,
-  // counters and shexp rows) runs beside the routed GEMVs (routed_input,
-  // tiles, gate_e/up_e/down_e); Exl3Experts joins before the combine reads
-  // shexp_out.
-  const bool exl3_decode_overlap =
-      !exl3_overlap && !prefill_phase && !last_only &&
-      full_exl3(l.shexp_gate) && full_exl3(l.shexp_up) &&
-      full_exl3(l.shexp_down) && l.ffn_gate_exps.exl3 != nullptr;
-  // A Q8_0 decode pass of 1-8 rows overlaps too where Create measured it to
-  // pay for its joins (decode_overlap_, upstream #1048/#1107). Its fork and
-  // join stay inside a graph capture: side_stream_ joins the capture through
-  // side_start_, the main stream joins back through side_done_. The shared
-  // expert then quantizes its rows into s_.x_q8 slots on the side stream;
-  // the routed vector kernels on the main stream read only producer rows
-  // (ReadyQ8) or their own per-stream scratch. The intermediate 9-32-row
-  // route keeps its serial dispatch until it is separately qualified. Rows
-  // are the total token rows, not sessions.
-  const bool overlap = exl3_decode_overlap ||
-                       (!exl3_overlap &&
-                        (ExpertMatrixRows(n_tokens) ||
-                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
-                        !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
-                        l.shexp_up.type == GgmlType::kQ8_0 &&
-                        l.shexp_down.type == GgmlType::kQ8_0);
-  const auto shared_expert = [&](hipStream_t stream) {
-    const ProjectionLaunch launch{stream, exl3_};
-    if (l.shexp_gate.exl3 != nullptr && !prefill_phase &&
-        LoraAllows(route::LoraFusedRoute::kSharedExl3Mlp, l) &&
-        Exl3SharedMlp(l, x, s_.shexp_gate, s_.shexp_up, s_.shexp_out, n_tokens,
-                      exl3_, stream, shared_rotated))
-      return true;
-    // An adapted shared down reads the F32 SwiGLU rows, not a staged copy.
-    const auto gated = GatedDense(
-        launch, l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
-        LoraAllows(route::LoraFusedRoute::kSharedDownStaged, l) ? &l.shexp_down
-                                                                : nullptr,
-        error_msg, LoraAllows(route::LoraFusedRoute::kSharedGatedQ8, l));
-    if (gated == GatedRows::kFailed)
-      return false;
-    // A shared down projection GatedDense left unstaged (an adapted one) on
-    // the F16 route stages its rows in the private s_.shexp_half, not
-    // through Dense's s_.x_half: overlapped,
-    // this branch runs on the side stream while the routed experts on the
-    // main stream narrow their token rows into s_.x_half and read them
-    // (a race that changed adapted prompts run by run). Same bits as
-    // Dense's route: one F16 narrowing of the F32 SwiGLU rows.
-    if (DenseF16Route(l.shexp_down, n_tokens) && n_tokens <= scratch_rows_) {
-      const LoraNest nest(*this);
-      if (gated != GatedRows::kF16)
-        NarrowActivations(s_.shexp_up, s_.shexp_half, false,
-                          std::size_t{n_tokens} * l.shexp_down.cols, stream);
-      if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
-                        n_tokens, l.shexp_down.rows, l.shexp_down.cols,
-                        stream)) {
-        AssignError(error_msg, "shared expert F16 GEMM failed");
-        return false;
-      }
-      return gated == GatedRows::kF16 ||
-             LoraAfter(stream, nest, l.shexp_down, s_.shexp_up, s_.shexp_out,
-                       n_tokens, error_msg);
-    }
-    return Dense(launch, l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
-                 error_msg);
-  };
-  if (!exl3_overlap &&
-      !(overlap ? ForkSide(shared_expert, error_msg) : shared_expert(stream_)))
-    return false;
-  if (last_only && l.ffn_gate_exps.type == GgmlType::kQ8_0 &&
-      l.ffn_up_exps.type == GgmlType::kQ8_0 &&
-      l.ffn_down_exps.type == GgmlType::kQ8_0) {
-    // Catch-up retains only the final predictor residual. Keep the router
-    // and shared-expert shapes, then run its routed experts with the same
-    // tiled quantization and accumulation as the complete prompt batch.
-    const auto base = s_;
-    UseScratch(RowScratch(base, n_tokens - 1));
-    const LoraRowScope lora_rows(*this, n_tokens - 1);
-    PrefillPhase phase(true);
+  bool execute(unsigned mode) {
+    using namespace route;
+    using F = LoraFusedRoute;
+    const auto roles = e.lora_pass_.active ? e.LoraRoles(l) : 0;
+    const unsigned key =
+        mode | (prefill_phase ? PrefillMoe : 0U) |
+        (rows > kVecBatch ? WideRows : 0U) |
+        (ExpertMatrixRows(rows) ? MatrixExperts : 0U) |
+        ((prefill_phase || slots > 4 * kVecBatch) && MatrixRows(rows)
+             ? MatrixSlots
+             : 0U) |
+        (rows <= e.scratch_rows_ ? FitsMoe : 0U) |
+        (rows >= 512 && rows <= e.scratch_rows_ &&
+                 e.exl3_shared_workspace_.input
+             ? EarlyShared
+             : 0U) |
+        (e.stream_ != e.side_stream_ &&
+                 (reinterpret_cast<std::uintptr_t>(x) % 16) == 0 &&
+                 route::LoraAllows(F::kRouterFused, roles)
+             ? FuseRouter
+             : 0U) |
+        (rows <= 64 && slots <= kExl3FusedTileAssignments ? TilesReady : 0U) |
+        (e.decode_overlap_ ? DecodeOverlap : 0U) |
+        (LoraHiddenRoles(F::kSharedGatedQ8) & roles ? AdaptSharedGate : 0U) |
+        (LoraHiddenRoles(F::kSharedDownStaged) & roles ? AdaptSharedDown : 0U) |
+        (LoraHiddenRoles(F::kRoutedFused) & roles ? AdaptRouted : 0U) |
+        (out == s.block_out ? BlockOutput : 0U) |
+        (converted.q8 ? InputQ8 : 0U) | (converted.half ? InputHalf : 0U);
+    const auto& program = (*layer.cache)[key];
+    layout = &program.layout;
     try {
-      const std::size_t offset =
-          static_cast<std::size_t>(n_tokens - 1) * c.hidden_size;
-      const bool ok =
-          MoeExperts(l, x + offset, out + offset, 1, error_msg, defer_epilogue);
-      UseScratch(base);
-      return ok;
-    } catch (...) {
-      UseScratch(base);
-      throw;
+      return e.RunLayerPlan(program.launches, this, error);
+    } catch (const std::exception& ex) {
+      AssignError(error, ex.what());
+      return false;
     }
   }
-  return MoeExperts(l, x, out, n_tokens, error_msg, defer_epilogue,
-                    tiles_ready) &&
-         JoinSide(error_msg);
+};
+
+Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
+                                           const DeviceMixer* next) const {
+  const auto& layer = moe_programs_->layers[LayerIndex(l)];
+  const auto roles = lora_pass_.active ? LoraRoles(l) : 0;
+  using F = route::LoraFusedRoute;
+  const bool defer = layer.defer_wmma && ExpertMatrixRows(rows) &&
+                     (route::LoraAllows(F::kRoutedFused, roles) ||
+                      config().expert_ff <= config().hidden_size);
+  const bool half = defer && layer.half_mix && prefill_phase &&
+                    rows <= scratch_rows_ &&
+                    route::LoraAllows(F::kFfnHalfMix, roles) &&
+                    route::LoraAllows(F::kSharedDownStaged, roles);
+  return {defer, half, layer.exl3,
+          layer.exl3 ? prefill_phase : next && FusedMixer(*next, rows)};
+}
+
+void Executor::PrepareMoePlans() {
+  using namespace route;
+  auto programs = std::make_shared<MoePrograms>();
+  const auto kernels = MoeRun::Kernels();
+  const auto& c = config();
+  const auto prepare = [&](const DeviceLayer& l) {
+    const auto& a = l.ffn_gate_exps;
+    const auto& b = l.ffn_up_exps;
+    const auto& d = l.ffn_down_exps;
+    const auto& sd = l.shexp_down;
+    MoePrograms::Layer layer;
+    layer.wmma = WmmaExpertShape(l, c);
+    const auto projection = [](GgmlType t) {
+      return ExpertProjection{static_cast<int>(t), RawProjection(t)};
+    };
+    layer.raw_gate = projection(a.type);
+    layer.raw_up = projection(b.type);
+    layer.raw_down = projection(d.type);
+    layer.gate =
+        a.type == GgmlType::kQ5_K ? WeightType::kQ5_K : WeightType::kQ4_K;
+    layer.down = d.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+                 : d.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                             : WeightType::kQ5_1;
+    const bool plain = !l.router.exl3 && (l.router.type == GgmlType::kF32 ||
+                                          l.router.type == GgmlType::kF16 ||
+                                          l.router.type == GgmlType::kBF16);
+    if (plain)
+      layer.router = ResolveFusedRouter(SmallType(l.router.type));
+    const auto full = [](const DeviceTensor& w) {
+      return w.exl3 && w.experts == 1 && !w.output_begin &&
+             w.rows == w.exl3->n && w.cols == w.exl3->k;
+    };
+    const bool full_shared = full(l.shexp_gate) && full(l.shexp_up) && full(sd);
+    const bool same = a.type == b.type && a.rows == b.rows &&
+                      a.cols == b.cols && a.experts == b.experts;
+    const auto& p = exl3_.projection;
+    const gufo::hip::Exl3FastWorkspace ws{
+        p.fast_input,      p.fast_input_elements,
+        p.fast_counters,   p.fast_counter_count,
+        p.fast_down_input, p.fast_down_input_elements};
+    const gufo::hip::Exl3FastMlp mlp{
+        l.shexp_gate.exl3, l.shexp_up.exl3, sd.exl3, s_.shexp_gate,
+        s_.shexp_up,       s_.shexp_out,    sd.rows};
+    const MoeFeatures f{
+        .exl3 = a.exl3 != nullptr,
+        .tile_router = a.exl3 && exl3_.route_arrivals,
+        .fused_router =
+            plain && format_.fused_decode_kernels &&
+            l.router.rows == c.num_experts + 1 &&
+            RouterFusedShape(l.router.data, s_.mixed, 1, l.router.rows,
+                             l.router.cols, c.num_experts, c.num_experts_used,
+                             router_fused_state_),
+        .half_router = !format_.stable_projections && !l.router.exl3 &&
+                       l.router.type == GgmlType::kF16 &&
+                       l.router.cols == c.hidden_size,
+        .shared_exl3 = full_shared && SideBranchAvailable(),
+        .shared_fast = l.shexp_gate.exl3 && l.shexp_up.exl3 && sd.exl3 &&
+                       gufo::hip::Exl3FastMlpSupported(mlp, ws),
+        .shared_prefill = full_shared,
+        .group_gate = l.shexp_gate.exl3 && l.shexp_up.exl3 &&
+                      l.shexp_gate.cols == l.shexp_up.cols,
+        .can_fork = side_stream_ && side_start_ && side_done_,
+        .shared_q8 = l.shexp_gate.type == GgmlType::kQ8_0 &&
+                     l.shexp_up.type == GgmlType::kQ8_0 &&
+                     sd.type == GgmlType::kQ8_0,
+        .down_half = sd.type == GgmlType::kQ8_0 &&
+                     DenseF16Shape(sd.rows, sd.cols) &&
+                     sd.cols <= model_->max_half_cols(),
+        .down_tiled = sd.type == GgmlType::kQ8_0 && sd.cols % 32 == 0,
+        .stage_down = sd.cols == l.shexp_up.rows,
+        .trim_final = a.type == GgmlType::kQ8_0 && b.type == GgmlType::kQ8_0 &&
+                      d.type == GgmlType::kQ8_0,
+        .pair = same,
+        .pair_q4 = same && a.type == GgmlType::kQ4_K,
+        .gated_vector =
+            same && c.num_experts_used <= 32 &&
+            (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
+             a.type == GgmlType::kQ8_0),
+        .wmma = layer.wmma,
+        .wmma_adapted = c.expert_ff <= c.hidden_size,
+        .wide_down_q5 = RoutedWmmaDown(d.type) == RoutedDown::kQ5K,
+        .defer_vec = c.num_experts_used <= kFusedMoeEpilogueSlots};
+    layer.exl3 = f.exl3;
+    layer.defer_wmma =
+        !f.exl3 && f.wmma &&
+        (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
+    layer.half_mix = f.half_router && f.shared_q8 && !l.shexp_gate.exl3 &&
+                     !l.shexp_up.exl3 && !sd.exl3 && f.stage_down &&
+                     (f.down_half || f.down_tiled);
+    layer.cache = &programs->shapes
+                       .try_emplace(
+                           f, MoeShapeMask(f),
+                           [&](unsigned key) { return SelectMoe(f, key); },
+                           [&](const MoeLayout& recipe) {
+                             return BuildMoePlan(f, recipe, kernels);
+                           })
+                       .first->second;
+    programs->layers.push_back(layer);
+  };
+  for (const auto& l : model_->layers())
+    prepare(l);
+  if (model_->has_mtp())
+    prepare(model_->mtp());
+  moe_programs_ = std::move(programs);
+}
+bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+                   std::uint32_t rows, std::string* error, bool last,
+                   bool defer, const std::uint16_t* rotated,
+                   MoeOutput* produced, ConvertedRows converted) const {
+  using namespace route;
+  if (produced)
+    *produced = {};
+  const bool result = produced && out == s_.block_out;
+  MoeRun run{*this,   l,         moe_programs_->layers[LayerIndex(l)],
+             x,       out,       rows,
+             error,   converted, rotated,
+             produced};
+  return run.execute((last ? FinalRow : 0U) | (result ? HalfResult : 0U) |
+                     (result && defer ? DeferredResult : 0U));
+}
+bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+                          unsigned rows, std::string* error) const {
+  MoeRun run{*this, l, moe_programs_->layers[LayerIndex(l)], x, out, rows,
+             error, {}};
+  return run.execute(route::RoutedOnly);
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
@@ -416,12 +764,6 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       for (const auto& l : layers) {
         if (!q8_shared(l))
           continue;
-        // In decode the HC mixer rewrites each layer's MoE input, which
-        // invalidates the converted-input caches: clear them here too, so
-        // every layer converts its input as it would.
-        DropReadyQ8();
-        staging_.q8 = {};
-        staging_.half = {};
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg)) {
           decode_overlap_ = false;
           DispatchState() = dispatch;
@@ -448,329 +790,6 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // layouts' outputs are identical, so either choice changes only speed.
   decode_overlap_ = best[1] < 0.98 * best[0];
   return true;
-}
-
-bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
-  const Config& c = config();
-  // An adapted pass takes the split WMMA route (WmmaAdaptedExperts): the up
-  // rows stage in the down rows' F32 scratch.
-  return ExpertMatrixRows(n_tokens) &&
-         (LoraAllows(route::LoraFusedRoute::kRoutedFused, l) ||
-          c.expert_ff <= c.hidden_size) &&
-         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-          l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
-         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-         route::RoutedWmmaDown(l.ffn_down_exps.type) !=
-             route::RoutedDown::kNone &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
-}
-
-bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                          std::uint32_t n_tokens, std::string* error_msg,
-                          bool defer_epilogue, bool tiles_ready) const {
-  const Config& c = config();
-  const std::uint32_t used = c.num_experts_used;
-  const std::uint32_t slots = n_tokens * used;
-  if (l.ffn_gate_exps.exl3 != nullptr)
-    return Exl3Experts(l, x, out, n_tokens, error_msg, defer_epilogue,
-                       tiles_ready);
-  // An adapted pass keeps the WMMA route with gate and up apart (the paired
-  // gate/up tiles never materialise either), so it takes the narrow map.
-  const bool adapted = !LoraAllows(route::LoraFusedRoute::kRoutedFused, l);
-  if (!RouteHints(n_tokens, error_msg, !adapted)) {
-    return false;
-  }
-  // Tiled batches take the WMMA route: assignments compacted by expert
-  // into 16-row padded buckets, token rows narrowed to F16 once, then the
-  // F16 matrix-core GEMM per (expert, row tile).
-  const bool wmma_experts = WmmaExperts(l, n_tokens);
-  if (wmma_experts) {
-    RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
-                  s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
-                  stream_);
-    // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
-    // usually left them in s_.x_half already.
-    PrepareHalfInput(stream_, x, n_tokens, c.hidden_size);
-    const auto* x_half = static_cast<const __half*>(s_.x_half);
-    // Prefill pairs the gate/up projections and applies SwiGLU without
-    // materializing the gate; decode-time batches keep separate projections.
-    auto* up_half = reinterpret_cast<__half*>(s_.up_e);
-    const WeightType gate_type = l.ffn_gate_exps.type == GgmlType::kQ5_K
-                                     ? WeightType::kQ5_K
-                                     : WeightType::kQ4_K;
-    if (adapted) {
-      if (!WmmaAdaptedExperts(l, x_half, gate_type, n_tokens, error_msg))
-        return false;
-    } else {
-      const bool gated_ok =
-          routed_wide_tiles_ != 0
-              ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                                   gate_type, x_half, s_.routed_tiles,
-                                   routed_wide_tiles_, s_.routed_bounds,
-                                   s_.rows_token, s_.rows_slot, up_half,
-                                   c.expert_ff, c.hidden_size, stream_)
-              : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
-                               s_.routed_tiles, routed_n_tiles_,
-                               routed_tile_rows_, s_.routed_bounds,
-                               s_.rows_token, s_.rows_slot, nullptr, s_.gate_e,
-                               nullptr, c.expert_ff, c.hidden_size, stream_) &&
-                 RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
-                               s_.routed_tiles, routed_n_tiles_,
-                               routed_tile_rows_, s_.routed_bounds,
-                               s_.rows_token, s_.rows_slot, s_.gate_e, nullptr,
-                               up_half, c.expert_ff, c.hidden_size, stream_));
-      if (!gated_ok) {
-        AssignError(error_msg, "routed F16 gate/up GEMM failed");
-        return false;
-      }
-      const auto down_route = route::RoutedWmmaDown(l.ffn_down_exps.type);
-      const WeightType down_type =
-          l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-          : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-                                                    : WeightType::kQ5_1;
-      // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
-      // rows' weights once for up to 128 tokens.
-      const bool wide_down = routed_wide_tiles_ != 0;
-      // The down projection's rows are F16 too: the epilogue reads half the
-      // bytes of the largest routed intermediate.
-      if (!(wide_down && down_route == route::RoutedDown::kQ5K
-                ? qwen4::RoutedDownQ5KF16Gemm(
-                      l.ffn_down_exps.data, up_half, s_.routed_tiles,
-                      routed_wide_tiles_, s_.routed_bounds, s_.rows_slot,
-                      s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
-                      c.hidden_size, c.expert_ff, stream_)
-                : RoutedF16Gemm(
-                      l.ffn_down_exps.data, down_type, up_half, s_.routed_tiles,
-                      wide_down ? routed_wide_tiles_ : routed_n_tiles_,
-                      wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
-                      s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-                      reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                      c.expert_ff, stream_))) {
-        AssignError(error_msg, "routed F16 down GEMM failed");
-        return false;
-      }
-    }
-  } else {
-    if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
-                      n_tokens, used, error_msg,
-                      LoraAllows(route::LoraFusedRoute::kRoutedFused, l))) {
-      return false;
-    }
-    // The down projection sees one (token, slot) row per expert id. Its
-    // LoRA delta joins each slot's output before the epilogue weights it
-    // (adapt::ExpertGate::kWeightAfterDown).
-    if (!Experts(l.ffn_down_exps, s_.gate_e, s_.ids, s_.down_e, slots, 1,
-                 n_tokens, error_msg) ||
-        !LoraAfterExperts(l.ffn_down_exps, s_.gate_e, s_.down_e, slots, s_.ids,
-                          1, used, error_msg)) {
-      return false;
-    }
-  }
-  // The epilogue reads the shared expert's output.
-  if (!JoinSide(error_msg))
-    return false;
-  if (wmma_experts) {
-    // The combine that follows folds this epilogue into its own pass when
-    // it takes the F16 route (Combine); otherwise it runs here.
-    handoff_.moe_pending = out == s_.block_out;
-    if (!handoff_.moe_pending) {
-      MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
-                         s_.shexp_out, s_.router + c.num_experts,
-                         c.num_experts + 1, out, n_tokens, used, c.hidden_size,
-                         stream_);
-    }
-  } else if (MatrixRows(n_tokens)) {
-    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
-                    s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
-                    used, c.hidden_size, stream_);
-  } else if (defer_epilogue && out == s_.block_out &&
-             used <= kFusedMoeEpilogueSlots) {
-    // The combine that follows computes it inside the next layer's fused
-    // mixer (Combine), or launches it there.
-    handoff_.moe_vec_pending = true;
-  } else {
-    MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
-                c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
-  }
-  return true;
-}
-
-bool Executor::WmmaAdaptedExperts(const DeviceLayer& l, const __half* x_half,
-                                  WeightType gate_type, std::uint32_t n_tokens,
-                                  std::string* error) const {
-  const Config& c = config();
-  const std::uint32_t used = c.num_experts_used;
-  const std::uint32_t slots = n_tokens * used;
-  // The compacted rows (sorted by expert) are the LoRA row list: each
-  // expert's rows of a hook block read its A and B once. Rows past the
-  // padded bucket end are skipped on the device.
-  const auto list_rows =
-      static_cast<std::uint32_t>(RoutedCompactRows(slots, c.num_experts));
-  const LoraRows gate_rows{s_.ids, used, s_.rows_slot,
-                           s_.routed_bounds + c.num_experts, 0};
-  const LoraRows down_rows{s_.ids, 1, s_.rows_slot,
-                           s_.routed_bounds + c.num_experts, 0};
-  // Gate into s_.gate_e and up into s_.down_e (F32 rows by assignment; the
-  // down rows are free until the down GEMM, WmmaExperts requires expert_ff
-  // <= hidden), each with its delta, then SwiGLU into the F16 rows the down
-  // GEMM reads. The narrow map's tiles (routed_n_tiles_) serve all three.
-  float* const up = s_.down_e;
-  auto* const act = reinterpret_cast<__half*>(s_.up_e);
-  const LoraInput tokens{nullptr, x_half};
-  if (!RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half, s_.routed_tiles,
-                     routed_n_tiles_, routed_tile_rows_, s_.routed_bounds,
-                     s_.rows_token, s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                     c.expert_ff, c.hidden_size, stream_) ||
-      !RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half, s_.routed_tiles,
-                     routed_n_tiles_, routed_tile_rows_, s_.routed_bounds,
-                     s_.rows_token, s_.rows_slot, nullptr, up, nullptr,
-                     c.expert_ff, c.hidden_size, stream_)) {
-    AssignError(error, "routed F16 gate/up GEMM failed");
-    return false;
-  }
-  if (!LoraAfterExperts(l.ffn_gate_exps, tokens,
-                        LoraColumns{s_.gate_e, 0, 0, nullptr, 0}, slots,
-                        gate_rows, used, error, list_rows) ||
-      !LoraAfterExperts(l.ffn_up_exps, tokens,
-                        LoraColumns{up, 0, 0, nullptr, 0}, slots, gate_rows,
-                        used, error, list_rows))
-    return false;
-  SwigluHalf(s_.gate_e, up, act, std::size_t{slots} * c.expert_ff, stream_);
-  const WeightType down_type =
-      l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-      : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-                                                : WeightType::kQ5_1;
-  auto* const down = reinterpret_cast<__half*>(s_.down_e);
-  if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, act, s_.routed_tiles,
-                     routed_n_tiles_, routed_tile_rows_, s_.routed_bounds,
-                     s_.rows_slot, s_.rows_slot, nullptr, nullptr, down,
-                     c.hidden_size, c.expert_ff, stream_)) {
-    AssignError(error, "routed F16 down GEMM failed");
-    return false;
-  }
-  // The down delta reads the F16 SwiGLU rows and adds to the F16 down rows
-  // the epilogue weights.
-  return LoraAfterExperts(l.ffn_down_exps, LoraInput{nullptr, act},
-                          LoraColumns{nullptr, 0, 0, nullptr, 0, down}, slots,
-                          down_rows, used, error, list_rows);
-}
-
-bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
-                           std::uint32_t rows, std::string* error,
-                           bool defer_epilogue, bool tiles_ready) const {
-  if (!LoraAllows(route::LoraFusedRoute::kExl3Routed, l))
-    return Exl3AdaptedExperts(l, x, out, rows, error, tiles_ready);
-  const auto& c = config();
-  try {
-    if (!prefill_phase) {
-      for (std::uint32_t first = 0; first < rows; first += 64) {
-        const auto count = std::min(64U, rows - first);
-        const auto assignment = std::size_t{first} * c.num_experts_used;
-        // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
-        Exl3RoutedMlp(l, x + std::size_t{first} * c.hidden_size,
-                      s_.ids + assignment, s_.gate_e, s_.up_e,
-                      s_.down_e + assignment * c.hidden_size, count,
-                      c.num_experts_used, exl3_, stream_, nullptr,
-                      tiles_ready && rows <= 64, true);
-        if (diagnostics_active_) {
-          if (exl3_.down_exponents != nullptr)
-            cycle_diagnostics_.scaled_down_rows +=
-                std::uint64_t{count} * c.num_experts_used;
-          if (!DiagnosticCount(exl3_.tile_count,
-                               &cycle_diagnostics_.expert_tile_reads, error))
-            return false;
-        }
-      }
-    } else {
-      // Keep this route for EVERY kPrefill row, including singleton tails.
-      // Selecting decode GEMV by token/bucket width changes the reduction
-      // tree when a Sync/checkpoint boundary moves. X3 is a phase contract,
-      // not a minimum-row heuristic; its 64-row tile never changes here.
-      const auto scratch = Exl3PrefillView();
-      // Raw down dots stay packed; the combine below restores and sums them.
-      Exl3PrefillExpertsRaw(l, x, s_.ids, rows, c.num_experts_used,
-                            kExl3PrefillTileRows, scratch, stream_);
-      if (diagnostics_active_) {
-        cycle_diagnostics_.prefill_expert_rows += rows;
-        cycle_diagnostics_.expert_tile_reads_complete = false;
-        if (!DiagnosticCount(exl3_prefill_.bucket_count,
-                             &cycle_diagnostics_.prefill_expert_buckets, error))
-          return false;
-      }
-    }
-    if (!JoinSide(error))
-      return false;
-    if (prefill_phase) {
-      if (defer_epilogue && out == s_.block_out) {
-        handoff_.exl3_moe_pending = {&l, rows};
-        return true;
-      }
-      if (out == s_.block_out)
-        ApplyPendingResidual();  // its update reads the attention output
-      Exl3PrefillCombine(l, Exl3PrefillView(), s_.ids, rows, c.num_experts_used,
-                         s_.weights, s_.shexp_out, s_.router + c.num_experts,
-                         c.num_experts + 1, out, stream_);
-      return true;
-    }
-    Exl3RoutedCombine(l, s_.ids, rows, c.num_experts_used, s_.down_e,
-                      s_.weights, s_.shexp_out, s_.router + c.num_experts,
-                      c.num_experts + 1, out, stream_);
-    return true;
-  } catch (const std::exception& e) {
-    AssignError(error, e.what());
-    return false;
-  }
-}
-
-bool Executor::Exl3AdaptedExperts(const DeviceLayer& l, const float* x,
-                                  float* out, std::uint32_t rows,
-                                  std::string* error, bool tiles_ready) const {
-  const auto& c = config();
-  const std::uint32_t used = c.num_experts_used;
-  try {
-    // The decode route in every phase: one routed GEMV reduction for every
-    // row of an adapted layer, whatever the pass width or prefill boundary.
-    for (std::uint32_t first = 0; first < rows; first += 64) {
-      const auto count = std::min(64U, rows - first);
-      const auto assignment = std::size_t{first} * used;
-      const std::uint32_t assignments = count * used;
-      const float* chunk_x = x + std::size_t{first} * c.hidden_size;
-      const std::int32_t* chunk_ids = s_.ids + assignment;
-      const LoraRowScope lora_rows(*this, first);
-      bool ok = true;
-      std::string hook_error;
-      Exl3RoutedHooks hooks;
-      hooks.gate_up = [&](float* gate, float* up) {
-        ok = ok && LoraAfterGroup(stream_, {&l.ffn_gate_exps, &l.ffn_up_exps},
-                                  {gate, up}, chunk_x, assignments, &hook_error,
-                                  {chunk_ids, used}, used);
-      };
-      hooks.down = [&](const float* activation, float* down) {
-        ok = ok &&
-             LoraAfterExperts(l.ffn_down_exps, activation, down, assignments,
-                              chunk_ids, 1, used, &hook_error);
-      };
-      // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
-      Exl3RoutedMlp(l, chunk_x, chunk_ids, s_.gate_e, s_.up_e,
-                    s_.down_e + assignment * c.hidden_size, count, used, exl3_,
-                    stream_, nullptr, tiles_ready && rows <= 64, true, &hooks);
-      if (!ok) {
-        AssignError(error, hook_error);
-        return false;
-      }
-    }
-    if (!JoinSide(error))
-      return false;
-    if (out == s_.block_out)
-      ApplyPendingResidual();  // its update reads the attention output
-    Exl3RoutedCombine(l, s_.ids, rows, used, s_.down_e, s_.weights,
-                      s_.shexp_out, s_.router + c.num_experts,
-                      c.num_experts + 1, out, stream_);
-    return true;
-  } catch (const std::exception& e) {
-    AssignError(error, e.what());
-    return false;
-  }
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

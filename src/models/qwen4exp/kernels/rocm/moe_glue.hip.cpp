@@ -4,6 +4,7 @@
 
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
+#include "src/models/qwen4exp/kernels/rocm/router_shape.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -478,38 +479,33 @@ std::size_t RouterFusedStateBytes() {
   return sizeof(RouterFusedState);
 }
 
+RouterFusedLaunch ResolveFusedRouter(WeightType type) {
+  switch (type) {
+    case WeightType::kF32:
+      return RouterFusedForType<WeightType::kF32>;
+    case WeightType::kBF16:
+      return RouterFusedForType<WeightType::kBF16>;
+    case WeightType::kF16:
+      return RouterFusedForType<WeightType::kF16>;
+    default:
+      return nullptr;
+  }
+}
+
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
                  std::uint32_t top_k, void* state, hipStream_t stream) {
   // The shapes LaunchSmallGemm gives its whole-pass rows, at the widths
   // RouterTopKKernel<512> selects from.
-  const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
-                        reinterpret_cast<std::uintptr_t>(x)) %
-                           16 ==
-                       0;
-  if (state == nullptr || n_tokens == 0 || n_tokens > 8 || !aligned ||
-      k % (32 * 4 * 4) != 0 || n_experts > 512 || n_experts > m || top_k > 32)
+  if (!RouterFusedShape(w, x, n_tokens, m, k, n_experts, top_k, state))
     return false;
-  switch (type) {
-    case WeightType::kF32:
-      RouterFusedForType<WeightType::kF32>(w, x, logits, n_tokens, m, k, ids,
-                                           weights, n_experts, top_k, state,
-                                           stream);
-      return true;
-    case WeightType::kBF16:
-      RouterFusedForType<WeightType::kBF16>(w, x, logits, n_tokens, m, k, ids,
-                                            weights, n_experts, top_k, state,
-                                            stream);
-      return true;
-    case WeightType::kF16:
-      RouterFusedForType<WeightType::kF16>(w, x, logits, n_tokens, m, k, ids,
-                                           weights, n_experts, top_k, state,
-                                           stream);
-      return true;
-    default:
-      return false;
-  }
+  auto launch = ResolveFusedRouter(type);
+  if (!launch)
+    return false;
+  launch(w, x, logits, n_tokens, m, k, ids, weights, n_experts, top_k, state,
+         stream);
+  return true;
 }
 
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

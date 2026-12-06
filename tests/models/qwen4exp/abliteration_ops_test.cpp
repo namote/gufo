@@ -75,10 +75,11 @@ struct ExecutorTestAccess {
     executor.abliteration_directions_ = alloc({.5f, .5f, .5f, .5f});
     // One layer: direction row 0, attention strength .75.
     const float* settings = alloc(Settings(0, .75f, 0.f));
-    executor.handoff_.moe_pending = true;
+    executor.PrepareCombinePlans();
     executor.handoff_.res_deferred = true;
     executor.Combine(executor.s_.res, nullptr, 1, nullptr, false,
-                     {settings, 0, false});
+                     {settings, 0, false}, nullptr, false,
+                     {Executor::MoeOutput::kHalf, nullptr});
     std::array<float, 16> result;
     Check(hipMemcpy(result.data(), executor.s_.res, sizeof(result),
                     hipMemcpyDeviceToHost));

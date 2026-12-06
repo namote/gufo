@@ -3,6 +3,7 @@
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
+#include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -171,40 +172,30 @@ void HcDownSiluF16(const void* w, const float* x, float* out,
   SiluScale(out, 0.25F, std::size_t{n_tokens} * m, stream);
 }
 
-void SmallGemm(const void* w, WeightType type, const float* x, float* out,
-               std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
-               hipStream_t stream) {
+SmallGemmLaunch ResolveSmallGemm(WeightType type, bool stable) {
   switch (type) {
     case WeightType::kF32:
-      return SmallGemmForType<WeightType::kF32>(w, x, out, n_tokens, m, k,
-                                                stream);
+      return stable ? SmallGemmForType<WeightType::kF32, true>
+                    : SmallGemmForType<WeightType::kF32>;
     case WeightType::kBF16:
-      return SmallGemmForType<WeightType::kBF16>(w, x, out, n_tokens, m, k,
-                                                 stream);
+      return stable ? SmallGemmForType<WeightType::kBF16, true>
+                    : SmallGemmForType<WeightType::kBF16>;
     case WeightType::kF16:
-      return SmallGemmForType<WeightType::kF16>(w, x, out, n_tokens, m, k,
-                                                stream);
+      return stable ? SmallGemmForType<WeightType::kF16, true>
+                    : SmallGemmForType<WeightType::kF16>;
     default:
       throw std::logic_error("unsupported small projection format");
   }
 }
-
+void SmallGemm(const void* w, WeightType type, const float* x, float* out,
+               std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+               hipStream_t stream) {
+  ResolveSmallGemm(type, false)(w, x, out, n_tokens, m, k, stream);
+}
 void SmallGemmStable(const void* w, WeightType type, const float* x, float* out,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      hipStream_t stream) {
-  switch (type) {
-    case WeightType::kF32:
-      return SmallGemmForType<WeightType::kF32, true>(w, x, out, n_tokens, m, k,
-                                                      stream);
-    case WeightType::kBF16:
-      return SmallGemmForType<WeightType::kBF16, true>(w, x, out, n_tokens, m,
-                                                       k, stream);
-    case WeightType::kF16:
-      return SmallGemmForType<WeightType::kF16, true>(w, x, out, n_tokens, m, k,
-                                                      stream);
-    default:
-      throw std::logic_error("unsupported small projection format");
-  }
+  ResolveSmallGemm(type, true)(w, x, out, n_tokens, m, k, stream);
 }
 
 // Loaded at executor creation (code_objects.hpp).

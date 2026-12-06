@@ -93,12 +93,30 @@ struct ExecutorTestAccess {
                            std::initializer_list<const DeviceTensor*> weights,
                            std::initializer_list<float*> outputs,
                            const float* x, unsigned rows, std::string* error) {
-    return exec.Exl3DensePrefill(weights, outputs, x, rows, error);
+    const auto group = exec.PrepareDenseGroup(weights);
+    return exec.RunDenseGroup(*group, outputs, x, rows, error, nullptr,
+                              exec.stream_, nullptr, true, 0);
   }
   static bool PlainPrefill(const Executor& exec, const DeviceTensor& weight,
                            const float* x, float* out, unsigned rows,
                            std::string* error) {
-    return exec.PlainDensePrefill(exec.stream_, weight, x, out, rows, error);
+    const auto type = weight.type == core::GgmlType::kF32    ? WeightType::kF32
+                      : weight.type == core::GgmlType::kBF16 ? WeightType::kBF16
+                                                             : WeightType::kF16;
+    const auto gemm = ResolvePlainPrefill(type, weight.rows, weight.cols);
+    if (!gemm || weight.cols > exec.half_input_cols_)
+      return false;
+    for (unsigned first = 0; first < rows; first += exec.scratch_rows_) {
+      const auto count = std::min(rows - first, exec.scratch_rows_);
+      exec.PrepareHalfInput(exec.stream_, x + std::size_t{first} * weight.cols,
+                            count, weight.cols);
+      if (!exec.PlainDensePrefill(exec.stream_, weight, gemm,
+                                  static_cast<const __half*>(exec.s_.x_half),
+                                  out + std::size_t{first} * weight.rows, count,
+                                  error))
+        return false;
+    }
+    return true;
   }
   struct State {
     std::vector<std::uint16_t> k, v, pooled;
@@ -137,7 +155,7 @@ struct ExecutorTestAccess {
                         Executor::ForwardMode::kPrefill, error);
   }
   // The production serial order of a decode/verify forward: without the
-  // side branch's scratch (no runtime switch), ForkSide is never taken.
+  // side branch's scratch, so the prepared plans run on the main stream.
   static bool ForwardWithoutSideBranch(Executor& exec, Session& session,
                                        std::span<const std::int32_t> tokens,
                                        std::uint32_t n_logits, float* logits,
@@ -148,16 +166,19 @@ struct ExecutorTestAccess {
       Exl3Scratch side;
       decltype(exec.attention_plans_) attention;
       decltype(exec.gdn_programs_) gdn;
+      decltype(exec.moe_programs_) moe;
       ~Restore() {
         exec.exl3_side_ = side;
         exec.attention_plans_ = std::move(attention);
         exec.gdn_programs_ = std::move(gdn);
+        exec.moe_programs_ = std::move(moe);
       }
     } restore{exec, exec.exl3_side_, std::move(exec.attention_plans_),
-              std::move(exec.gdn_programs_)};
+              std::move(exec.gdn_programs_), std::move(exec.moe_programs_)};
     exec.exl3_side_ = {};
     exec.PrepareAttentionPlans();
     exec.PrepareGdnPlans();
+    exec.PrepareMoePlans();
     return exec.Forward(session, tokens, n_logits, logits, mode, error);
   }
   static bool SideBranchAvailable(const Executor& exec) {

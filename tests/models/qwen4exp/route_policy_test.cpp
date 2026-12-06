@@ -22,7 +22,11 @@
 #include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
+#include "src/models/qwen4exp/runtime/combine_plan.hpp"
+#include "src/models/qwen4exp/runtime/dense_plan.hpp"
 #include "src/models/qwen4exp/runtime/gdn_plan.hpp"
+#include "src/models/qwen4exp/runtime/moe_plan.hpp"
+#include "tests/support/launch_plan.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 namespace route = qfn::route;
@@ -1305,6 +1309,114 @@ void CheckLoraRoutes() {
           "MTP eh_proj hooks; the embedding has no hook");
 }
 
+void CheckMoePlan() {
+  using namespace route;
+  using namespace gufo::core::plan;
+  // CPU recorders stand in for the same family entries as the resident layer.
+  const auto names =
+      std::to_array<std::string_view>({"router",         "topk",
+                                       "fused_router",   "topk_tiles",
+                                       "expert_counts",  "shared_gate",
+                                       "shared_down",    "shared_half",
+                                       "shared_tiled",   "shared_narrow_half",
+                                       "shared_prefill", "shared_fast",
+                                       "half_input",     "compact",
+                                       "tile_map",       "wide_map",
+                                       "wide_gate",      "wmma_gate",
+                                       "wide_down_q5",   "wmma_down",
+                                       "adapted_wmma",   "gated_vec",
+                                       "gated_preq",     "gate_vec",
+                                       "up_vec",         "gate_raw",
+                                       "up_raw",         "pair_vec",
+                                       "pair_q4",        "expert_swiglu",
+                                       "down_vec",       "down_raw",
+                                       "exl3_prefill",   "exl3_decode",
+                                       "exl3_adapted",   "settle",
+                                       "final_row",      "return_vec",
+                                       "return_half",    "return_exl3",
+                                       "exl3_combine",   "exl3_prefill_combine",
+                                       "epilogue_vec",   "epilogue_vec4",
+                                       "epilogue_half"});
+  const auto kernels = gufo::test::KernelTableFor(names);
+  std::map<MoeFeatures, PlanCache<MoeLayout>> plans;
+  const auto run = [&](const MoeFeatures& f, unsigned key) {
+    const auto& cache =
+        plans
+            .try_emplace(
+                f, MoeShapeMask(f), [&](unsigned k) { return SelectMoe(f, k); },
+                [&](const MoeLayout& layout) {
+                  return BuildMoePlan(f, layout, kernels);
+                })
+            .first->second;
+    const auto& program = cache[key].launches;
+    std::vector<std::size_t> indices;
+    Require(ExecutePlan(
+                program, &indices,
+                [&] {
+                  indices.push_back(names.size());
+                  return true;
+                },
+                [&] {
+                  indices.push_back(names.size() + 1);
+                  return true;
+                }),
+            "bound MoE execution");
+    std::vector<std::string_view> calls;
+    for (auto i : indices)
+      calls.push_back(i < names.size()    ? names[i]
+                      : i == names.size() ? "fork"
+                                          : "join");
+    return calls;
+  };
+  using V = std::vector<std::string_view>;
+  const MoeFeatures gguf{.fused_router = true,
+                         .half_router = true,
+                         .can_fork = true,
+                         .shared_q8 = true,
+                         .down_half = true,
+                         .stage_down = true,
+                         .pair = true,
+                         .pair_q4 = true,
+                         .gated_vector = true,
+                         .wmma = true,
+                         .wmma_adapted = true,
+                         .wide_down_q5 = true,
+                         .defer_vec = true};
+  Require(run(gguf, FuseRouter | DecodeOverlap | InputQ8 | DeferredResult) ==
+              V{"fused_router", "fork", "shared_gate", "shared_down",
+                "gated_preq", "down_vec", "join", "return_vec"},
+          "decode router rewrite and side join before consuming shared rows");
+  Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
+                        FitsMoe | InputHalf | HalfResult) ==
+              V{"router", "topk", "expert_counts", "fork", "shared_gate",
+                "shared_half", "wide_map", "compact", "wide_gate",
+                "wide_down_q5", "join", "return_half"},
+          "padded WMMA consumes the producer's half rows");
+  Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
+                        FitsMoe | HalfResult) ==
+              V{"half_input", "router", "topk", "expert_counts", "fork",
+                "shared_gate", "shared_half", "wide_map", "compact",
+                "wide_gate", "wide_down_q5", "join", "return_half"},
+          "router publishes narrowed rows before the shared side lane");
+  Require(run(gguf, RoutedOnly | AdaptRouted) ==
+              V{"pair_vec", "expert_swiglu", "down_vec", "epilogue_vec"},
+          "adapted batch experts consume existing shared and router rows");
+  const MoeFeatures ex{.exl3 = true,
+                       .tile_router = true,
+                       .shared_exl3 = true,
+                       .shared_fast = true,
+                       .shared_prefill = true,
+                       .can_fork = true};
+  Require(run(ex, PrefillMoe | WideRows | EarlyShared | DeferredResult) ==
+              V{"fork", "shared_prefill", "router", "topk", "exl3_prefill",
+                "join", "return_exl3"},
+          "EXL3 prefill starts the shared lane before the router");
+  Require(
+      run(ex, TilesReady) == V{"router", "topk_tiles", "fork", "shared_fast",
+                               "exl3_decode", "join", "exl3_combine"},
+      "EXL3 decode reuses router-built tiles");
+}
+
 void CheckGdnPlan() {
   using gufo::core::plan::Lane;
   using qfn::GdnInput;
@@ -1450,7 +1562,18 @@ void CheckBatchPlans() {
                               {"prepare_packed", RecordBatchOp<'P'>},
                               {"index", RecordBatchOp<'p'>},
                               {"store", RecordBatchOp<'s'>},
-                              {"pool", RecordBatchOp<'c'>}};
+                              {"pool", RecordBatchOp<'c'>},
+                              {"layer", RecordBatchOp<'L'>},
+                              {"pack", RecordBatchOp<'p'>},
+                              {"router", RecordBatchOp<'r'>},
+                              {"select", RecordBatchOp<'k'>},
+                              {"shared_q8", RecordBatchOp<'q'>},
+                              {"shared_gate", RecordBatchOp<'g'>},
+                              {"shared_down", RecordBatchOp<'s'>},
+                              {"routed_gate", RecordBatchOp<'G'>},
+                              {"routed_down", RecordBatchOp<'D'>},
+                              {"sum", RecordBatchOp<'+'>},
+                              {"expert_slabs", RecordBatchOp<'E'>}};
     const auto plan = BuildPlan(std::move(list), kernels);
     std::string calls;
     Require(ExecutePlan(
@@ -1458,6 +1581,17 @@ void CheckBatchPlans() {
             "batch launch execution");
     return calls;
   };
+  const auto moe = [&](bool serial, bool shared_q8, bool routed_q4,
+                       bool supplied, bool router_q8) {
+    return trace(route::BatchMoe(serial, shared_q8 || router_q8, shared_q8,
+                                 routed_q4, supplied, router_q8));
+  };
+  Require(
+      moe(true, false, false, false, false) == "L" &&
+          moe(false, true, true, false, true) == "prkqsGD+" &&
+          moe(false, true, true, true, true) == "rkqsGD+" &&
+          moe(false, false, false, false, false) == "rkgsE",
+      "batch MoE shares one input conversion and joins routed and shared rows");
   const auto inputs = [&](bool packed, bool grouped, bool linear, bool terms) {
     return trace(route::BatchInputs(packed, grouped, linear, terms));
   };
@@ -1481,9 +1615,86 @@ void CheckBatchPlans() {
           "single and preprojected MTP store keys before pooling");
 }
 
+// Resolve the real plans against CPU recorders so each expected trace also
+// checks that the producer and consumer agreed on the buffer format.
+static void CheckDenseAndCombine() {
+  using namespace gufo::core::plan;
+  using namespace route;
+  constexpr auto dense_names = std::to_array<std::string_view>(
+      {"head_q6", "exl3", "exl3_prefill", "stable", "plain_prefill", "small",
+       "sgemm", "hgemm", "bgemm", "vec", "half_gemm", "tiled_gemm", "batch_vec",
+       "pack_rows", "pack_batch", "half", "bfloat", "tile"});
+  auto kernels = gufo::test::KernelTableFor(dense_names);
+  auto trace = [&](const auto& launches, auto& names) {
+    std::vector<std::size_t> observed;
+    Require(ExecutePlan(
+                launches, &observed, [] { return true; }, [] { return true; }),
+            "execute family plan");
+    std::vector<std::string_view> result;
+    for (auto i : observed)
+      result.push_back(names.at(i));
+    return result;
+  };
+  using Names = std::vector<std::string_view>;
+  const DensePlans q8({DenseWeight::kQ8, false, true, false, 32, 48}, kernels);
+  Require(trace(q8[0].launches, dense_names) == Names{"pack_rows", "vec"} &&
+              trace(q8[DenseQ8].launches, dense_names) == Names{"vec"} &&
+              q8[DenseQ8].launches.front().reads.back().format == Format::kQ8,
+          "decode consumes supplied Q8 rows");
+  Require(trace(q8[DenseMatrix | DenseHalf].launches, dense_names) ==
+                  Names{"half_gemm"} &&
+              trace(q8[DenseMatrix | DenseSide].launches, dense_names) ==
+                  Names{"tile", "tiled_gemm"} &&
+              trace(q8[DenseMatrix | DenseSide | DenseTiled].launches,
+                    dense_names) == Names{"tiled_gemm"},
+          "side lane uses its prepared half rows or tiled activations");
+  Require(q8[DenseBatch | DenseMatrix | DenseMid].layout.chunk == 48 &&
+              q8[DenseBatch | DenseMatrix | DenseLarge].layout.chunk == 32 &&
+              &q8[DenseQ8] == &q8[DenseQ8 | DenseMid],
+          "ragged vector slabs and interned decode");
+  const DensePlans exl3({DenseWeight::kExl3}, kernels),
+      stable({DenseWeight::kHalf, true}, kernels),
+      head({DenseWeight::kQ6Head}, kernels);
+  Require(trace(exl3[DensePrefill].launches, dense_names) ==
+                  Names{"exl3_prefill"} &&
+              trace(stable[0].launches, dense_names) == Names{"stable"} &&
+              trace(stable[DensePrefill].launches, dense_names) ==
+                  Names{"half", "plain_prefill"} &&
+              trace(stable[DensePrefill | DenseHalf].launches, dense_names) ==
+                  Names{"plain_prefill"} &&
+              trace(head[DenseBatch].launches, dense_names) ==
+                  Names{"pack_rows", "head_q6"} &&
+              trace(head[DenseBatch | DenseQ8].launches, dense_names) ==
+                  Names{"head_q6"},
+          "resident families");
+  constexpr auto hc_names = std::to_array<std::string_view>(
+      {"settle_half", "sum_half", "sum_vector", "sum_exl3", "ablate",
+       "hc_moe_half", "next_mixer", "hc_wide", "hc_q8", "hc"});
+  const auto hc = gufo::test::KernelTableFor(hc_names);
+  const auto combine = [&](CombineGeometry g, MoeRows op, unsigned key) {
+    return trace(BuildCombinePlan(SelectCombine(g, unsigned(op) | key), hc),
+                 hc_names);
+  };
+  const CombineGeometry wide{true, true, true, false, false, true},
+      prompt{false, true, false, true, true, true};
+  Require(combine(wide, MoeRows::kVector, Norm | NextMixer) ==
+                  Names{"next_mixer"} &&
+              combine(wide, MoeRows::kVector, Norm | NextMixer | Ablate) ==
+                  Names{"sum_vector", "ablate", "hc_q8"} &&
+              combine(wide, MoeRows::kHalf, Norm | Matrix | HalfResidual) ==
+                  Names{"hc_moe_half"} &&
+              combine(wide, MoeRows::kHalf, Matrix | HalfResidual | Ablate) ==
+                  Names{"settle_half", "sum_half", "ablate", "hc"} &&
+              combine(prompt, MoeRows::kExl3,
+                      Matrix | Prompt | Norm | FitsNorm) == Names{"hc"},
+          "MoE combine honors prior residual and ablation barriers");
+}
+
 int main() {
   try {
     CheckGdnPlan();
+    CheckMoePlan();
+    CheckDenseAndCombine();
     CheckBatchPlans();
     CheckLoraRoutes();
     CheckAttentionTiles();

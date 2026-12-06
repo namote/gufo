@@ -1843,7 +1843,8 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      const float* prior_out, const float* prior_w,
                      float* inject_out, const float* inject_w) {
   CheckInPlaceInject(inject, inject_parts, inject_out, inject_w, hidden);
-  if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
+  static_assert(kThreads == 256);
+  if (!route::HcHalfExpertCombine(streams, hidden) ||
       (gamma != nullptr && xn_q8 == nullptr) ||
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
     return false;

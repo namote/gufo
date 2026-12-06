@@ -37,8 +37,8 @@
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
+#include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -54,6 +54,15 @@ namespace gufo::models::qwen4exp::rocm {
 using kernels::rocm::adapt::LoraRows;
 using kernels::rocm::adapt::LoraSpan;
 using kernels::rocm::adapt::LoraWord;
+
+// Optional representations of the same activation rows, supplied by the
+// producer to its immediate readers. q8 is row-major Q8_1, tiled is W8A8.
+enum class WeightType : std::uint32_t;
+struct ConvertedRows {
+  const void* q8{};
+  const void* tiled{};
+  const __half* half{};
+};
 
 class Executor;
 class SnapshotAllocator;
@@ -1450,32 +1459,32 @@ private:
     std::uint32_t n;
     std::uint32_t k;
   };
-  /// `q8_weight`: the consumer is a plain Q8_0 GEMV (an EXL3 model's mixer
-  /// copies), which needs the Q8_1 rows even where EXL3 reads FP32.
   bool Quantize(hipStream_t stream, const float* x, std::uint32_t n_tokens,
                 std::uint32_t k, Q8Input* q, std::string* error_msg,
-                bool q8_weight = false) const;
+                const void* ready = nullptr) const;
   struct ProjectionLaunch {
     hipStream_t stream;
     const Exl3Scratch& scratch;
     const std::uint16_t*
         rotated_input{};  // Whole input in this pass's EXL3 layout.
+    ConvertedRows input{};
+    const DeviceTensor* basis{};
   };
-  /// Q8_1 rows of a small-batch input that its producer kernel already
-  /// wrote (byte-identical to Quantize's), or null.
-  const void* ReadyQ8(const float* x, std::uint32_t n_tokens,
-                      std::uint32_t k) const;
-  /// Forgets the producer-written Q8_1 rows (their sources are rewritten).
-  void DropReadyQ8() const;
+  struct GroupRun;
+  struct DenseGroup;
+  struct GatedCall;
+  struct DenseRun;
+  struct DensePrograms;
+  std::shared_ptr<const DensePrograms> dense_programs_;
+  DeviceTensor draft_table_basis_;
+  void PrepareDensePlans(const DeviceTensor* packed_kv);
+  bool RunDense(ProjectionLaunch launch, const DeviceTensor& weight,
+                const Q8Input& input, float* out, std::string* error,
+                bool batch = false) const;
   bool Dense(ProjectionLaunch launch, const DeviceTensor& w, const Q8Input& q,
              float* out, std::string* error_msg) const;
   bool DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
                  const Q8Input& q, float* out, std::string* error_msg) const;
-  /// The Q6_K output head (DeviceModel::output_q6k) through the native
-  /// kernel, eight rows per launch at most, so a row's logits do not depend
-  /// on the batch width.
-  bool HeadQ6K(hipStream_t stream, const float* x, float* out,
-               std::uint32_t n_tokens, std::string* error_msg) const;
   /// Hooked (LoraAfter) when outermost; the *Impl bodies project only.
   bool Dense(ProjectionLaunch launch, const DeviceTensor& w, const float* x,
              float* out, std::uint32_t n_tokens, std::string* error_msg) const;
@@ -1498,7 +1507,8 @@ private:
   /// Cache-only MTP uses the packed GGUF slice or the separate EXL3 K/V
   /// group. Separate outputs retain the full attention path's arithmetic.
   bool MtpKvProjection(const DeviceLayer& layer, std::uint32_t rows,
-                       bool project_index, std::string* error_msg) const;
+                       bool project_index, std::string* error_msg,
+                       ConvertedRows mixed = {}) const;
   bool MtpCacheSupported() const;
   bool ProjectMtpTail(const DeviceLayer& layer, std::uint32_t rows,
                       std::string* error) const;
@@ -1543,23 +1553,6 @@ private:
   /// the last layer, before a PLE layer, or when the session projects its
   /// post-layer residual (`residual_projected`).
   const float* NextMixerNorm(std::uint32_t il, bool residual_projected) const;
-  void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
-  /// Reads the routing of the current batch back and derives the tile
-  /// hints for its expert GEMMs (tiled batches only).
-  /// `wide`: prefill passes may take the 128-row map (the paired gate/up
-  /// tiles); false keeps the narrow map every split route reads.
-  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg,
-                  bool wide = true) const;
-  /// Routed gate/up projections followed by SwiGLU.
-  /// `fused` false (route::LoraFusedRoute::kRoutedFused): gate and up
-  /// through Experts each, with their LoRA hooks, then Swiglu.
-  bool GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
-                    const float* x, const std::int32_t* ids, float* out,
-                    std::uint32_t n_tokens, std::uint32_t n_used,
-                    std::string* error_msg, bool fused = true) const;
-  bool Experts(const DeviceTensor& w, const float* x, const std::int32_t* ids,
-               float* out, std::uint32_t n_rows, std::uint32_t n_used,
-               std::uint32_t n_tokens, std::string* error_msg) const;
   /// `normed` says the previous Combine already produced m's grouped norm
   /// of res (F32 in s_.xn, or F16 plus tiled Q8 on the wide route).
   /// `half_only` leaves only the F16 copy of `mixed`; `no_f32` keeps its
@@ -1567,59 +1560,49 @@ private:
   /// `rotate_for`: the EXL3 decode projections (one group, or gate/up of
   /// the shared MLP) that read `mixed` next; the epilogue also writes their
   /// rotated input where Exl3Slabs applies.
+  struct PendingCombine;
   bool HcMix(const DeviceMixer& m, const float* res, bool normed, float* mixed,
              float* inject, std::uint32_t n_tokens, std::string* error_msg,
              bool half_only = false, bool no_f32 = false,
              std::span<const DeviceTensor* const> rotate_for = {},
              const DeviceTensor* next_weight = nullptr,
-             const std::uint16_t** rotated = nullptr) const;
+             const std::uint16_t** rotated = nullptr, ConvertedRows xn = {},
+             ConvertedRows* mixed_rows = nullptr,
+             PendingCombine* pending = nullptr) const;
   /// Share mixer projections across decode requests without selecting the
   /// prefill arithmetic. Injection rows are compact across the whole batch.
   bool HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                   float* mixed, float* inject, std::uint32_t rows,
-                  std::string* error) const;
-  void CombineBatch(float* res, const float* gamma, std::uint32_t rows) const;
-  /// Residual update by the block output plus the grouped norm for the next
-  /// mixer (`gamma`); wide batches write it as F16 and tiled Q8. With that
-  /// mixer's F32 `inject_w`, the fused MoE combine also leaves its inject
-  /// partials in s_.inject (handoff_.inject_fused).
-  /// defer_res: the caller's next mixer and combine read res (EXL3
-  /// prefill attention combine); a four-lane combine with a deferred norm
-  /// may then leave its update to them (handoff_.exl3_res_pending).
-  /// `next`: a GGUF decode combine whose next mixer HcMix runs immediately
-  /// after, with nothing reading res, xn or block_out in between, is left
-  /// to that mixer's single HcMixQ8Fused launch (FusedMixer; see
-  /// handoff_.pending_combine).
-  void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
-               const float* inject_w = nullptr, bool defer_res = false,
-               AbliterationSite ablation = {},
-               const DeviceMixer* next = nullptr,
-               bool defer_wmma_residual = false) const;
-  /// Whether HcMix runs a decode batch of `m` as one HcMixQ8Fused launch:
-  /// GGUF Q8_0 mixers of the model's geometry, 1 to 8 decode rows. EXL3
-  /// keeps its separate kernels (its epilogue rotates the EXL3 input slabs).
-  bool FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const;
-  /// Launches the combine (and MoE epilogue) a Combine left to a fused
-  /// mixer that did not follow; nothing when none is pending.
-  void FlushPendingCombine() const;
-  /// Forgets, without running it, any fused-mixer combine, deferred decode
-  /// MoE epilogue or deferral permission an earlier (cancelled or failed)
-  /// pass left: its operands belong to that pass, never to the next one.
-  void DropPendingDispatch() const {
-    handoff_.pending_combine = {};
-    handoff_.moe_vec_pending = false;
-  }
-  /// Moe's deferred decode epilogue into s_.block_out
-  /// (handoff_.moe_vec_pending).
-  void PendingMoeEpilogue(std::uint32_t n_tokens) const;
-  struct PendingCombine;
+                  std::string* error, ConvertedRows xn = {},
+                  ConvertedRows* mixed_rows = nullptr) const;
+  ConvertedRows CombineBatch(float* res, const float* gamma,
+                             std::uint32_t rows) const;
+  struct MoeOutput {
+    enum Kind { kBlock, kVector, kHalf, kExl3 };
+    Kind kind;
+    const DeviceLayer* layer;
+  };
+  struct CombinePrograms;
+  struct CombineCall;
+  std::shared_ptr<const CombinePrograms> combine_plans_;
+  void PrepareCombinePlans();
+  ConvertedRows Combine(float* res, const float* gamma, std::uint32_t n_tokens,
+                        const float* inject_w = nullptr, bool defer_res = false,
+                        AbliterationSite ablation = {},
+                        const DeviceMixer* next = nullptr,
+                        bool defer_wmma_residual = false, MoeOutput moe = {},
+                        PendingCombine* pending = nullptr) const;
+  bool FusedMixer(const DeviceMixer& mixer, std::uint32_t rows) const;
+  void FlushPendingCombine(const PendingCombine& operands) const;
+  void PendingMoeEpilogue(std::uint32_t rows) const;
   /// HcMix of `m` as one HcMixQ8Fused launch that also runs the pending
   /// combine `p` (and its MoE epilogue). `handled` is false, with nothing
   /// launched, when the launch rejects the operands; otherwise returns
   /// whether the rest of the mixer (a quantized inject projection) ran.
   bool FusedHcMix(const DeviceMixer& m, const PendingCombine& p, float* mixed,
                   float* inject, std::uint32_t n_tokens, std::string* error_msg,
-                  bool* handled, const DeviceTensor* next_weight) const;
+                  bool* handled, const DeviceTensor* next_weight,
+                  ConvertedRows* mixed_rows) const;
   /// An EXL3 prefill combine's residual update left out of `res` for the
   /// FFN mixer's recomputed norm and the next combine.
   struct PendingResidual {
@@ -1655,7 +1638,8 @@ private:
                        bool projections_ready = false,
                        bool project_output = true,
                        GdnCheckpoint checkpoint = {}, GdnChain chain = {},
-                       const std::uint16_t* mixed_rotated = nullptr) const;
+                       const std::uint16_t* mixed_rotated = nullptr,
+                       ConvertedRows mixed = {}) const;
   /// `pos`/`first_block` are device values; `start_pos` and `pool_grid`
   /// are their host-side counterparts for the eager-only decisions.
   struct AttentionLayer;
@@ -1670,7 +1654,8 @@ private:
                  bool last_only = false, bool projections_ready = false,
                  bool project_output = true,
                  std::uint32_t checkpoint_tokens = 0,
-                 const std::uint16_t* mixed_rotated = nullptr) const;
+                 const std::uint16_t* mixed_rotated = nullptr,
+                 ConvertedRows mixed = {}) const;
   /// Whether side_stream_ is part of a graph capture (no synchronize).
   [[nodiscard]] bool SideCapturing() const;
   /// Decode weight prefetch (upstream #1433): inside a Run pass of at most
@@ -1701,32 +1686,27 @@ private:
   bool WaitSide(std::string* error) const;
   bool RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
                     void* context, std::string* error) const;
-  /// Orders the main stream after the work queued on side_stream_.
-  bool JoinSide(std::string* error_msg) const;
-  /// Orders side work after main and publishes its completion even on failure.
-  template<class Enqueue>
-  bool ForkSide(Enqueue&& enqueue, std::string* error) const;
   [[nodiscard]] bool SideBranchAvailable() const noexcept;
+  struct MoeRun;
+  struct MoePrograms;
+  std::shared_ptr<const MoePrograms> moe_programs_;
+  void PrepareMoePlans();
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
            bool last_only = false, bool defer_epilogue = false,
-           const std::uint16_t* shared_rotated = nullptr) const;
-  /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
-  /// following combine absorbs (see Moe).
-  bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
-  /// The WMMA routed experts of an adapted pass (after RoutedCompact and
-  /// the narrow map): gate and up apart, each with its LoRA delta over the
-  /// expert-sorted rows, SwiGLU, the down GEMM and its delta on the F16
-  /// down rows. Leaves s_.down_e as the paired route does.
-  bool WmmaAdaptedExperts(const DeviceLayer& l, const __half* x_half,
-                          WeightType gate_type, std::uint32_t n_tokens,
-                          std::string* error) const;
-  /// Runs routed experts after the router and shared expert are ready.
+           const std::uint16_t* shared_rotated = nullptr,
+           MoeOutput* produced = nullptr, ConvertedRows converted = {}) const;
+  static bool WmmaExpertShape(const DeviceLayer& l, const Config& c);
+  struct FfnRoutes {
+    bool defer_residual, half_mix, exl3, defer_epilogue;
+  };
+  FfnRoutes FfnRoutesFor(const DeviceLayer& l, unsigned rows,
+                         const DeviceMixer* next) const;
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                  std::uint32_t n_tokens, std::string* error_msg,
-                  bool defer_epilogue = false, bool tiles_ready = false) const;
+                  std::uint32_t n_tokens, std::string* error) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
-                std::uint32_t rows, std::string* error) const;
+                std::uint32_t rows, std::string* error,
+                ConvertedRows mixed = {}) const;
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&
@@ -1743,12 +1723,12 @@ private:
   /// copy's exact logits, the other prefix rows -infinity.
   /// Each row then takes the session's LoRA head delta (DraftHeadLora).
   bool DraftLogits(const Session& session, const float* x, float* logits,
-                   std::string* error_msg, bool q4k_prefix,
-                   bool sketch = false) const;
+                   std::string* error_msg, bool q4k_prefix, bool sketch = false,
+                   ConvertedRows input = {}) const;
   /// DraftLogits without the LoRA delta.
   bool DraftLogitsBase(const Session& session, const float* x, float* logits,
                        std::string* error_msg, bool q4k_prefix,
-                       bool sketch = false) const;
+                       bool sketch = false, ConvertedRows input = {}) const;
   /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
   /// for `rows` (1..Scratch::kDraftHeadRows) rows `x`, [rows][prefix]. Each
   /// row's logits are the same at any `rows`.
@@ -1783,9 +1763,7 @@ private:
   /// The host-side dispatch state a pass advances. A pass that is executed
   /// and then recorded again must restore it first (Run), as must a pass
   /// that only measures (CalibrateDecodeOverlap).
-  [[nodiscard]] auto DispatchState() const {
-    return std::tie(staging_, handoff_, q8_slot_);
-  }
+  [[nodiscard]] auto DispatchState() const { return std::tie(handoff_); }
   /// A copy of the DispatchState values, to assign back to it.
   [[nodiscard]] auto SavedDispatch() const {
     return std::apply(
@@ -1858,7 +1836,6 @@ private:
   hipStream_t side_stream_{nullptr};
   hipEvent_t side_start_{nullptr};
   hipEvent_t side_done_{nullptr};
-  mutable bool side_pending_{false};  ///< side_done_ not yet waited on
   /// MaterializeGdn(kIdle)'s stream (never the executor stream, which a
   /// peer may be recording a graph on).
   hipStream_t chain_stream_{nullptr};
@@ -1917,7 +1894,7 @@ private:
   struct Scratch {
     std::int32_t* tokens;
     void* x_half;   ///< activations narrowed to the weight's 16-bit type
-    void* x_q8[2];  ///< Q8_1 activations of a decode batch, alternating
+    void* x_q8[2];  ///< Q8_1 activation scratch for the main and side lanes
     /// Q8_1 rows of a decode batch written by the kernel that produces
     /// them: xn by HcCombine, lo by SiluScale, mixed by the mix epilogue.
     void* xn_q8_1;
@@ -2015,11 +1992,12 @@ private:
   mutable Scratch s_{};
   std::size_t half_input_cols_{0};
   Exl3Scratch exl3_{};
-  /// A decode side branch's EXL3 projection scratch (ForkSide): its own
+  /// A decode side branch's EXL3 projection scratch: its own
   /// rotated-input slab, segment counters and slice rows, so it may run
   /// beside a main-stream EXL3 GEMV.
   Exl3Scratch exl3_side_{};
-  mutable std::uint64_t side_branches_{0};  ///< ForkSide calls (tests)
+  mutable std::uint64_t side_branches_{
+      0};  ///< Side lanes opened by plans (tests)
   mutable std::atomic<std::uint64_t> mixed_kv_only_cohorts_{0};  ///< tests
   gufo::hip::Exl3RotateProblem* exl3_dense_rotations_{nullptr};
   gufo::hip::Exl3GemmProblem* exl3_dense_gemms_{nullptr};
@@ -2036,13 +2014,16 @@ private:
                         const Exl3DenseWorkspace* workspace = nullptr,
                         hipStream_t launch_stream = nullptr,
                         const std::uint16_t* rotated_input = nullptr) const;
-  bool Exl3DensePrefillImpl(std::initializer_list<const DeviceTensor*> weights,
-                            std::initializer_list<float*> outputs,
-                            const float* x, std::uint32_t rows,
-                            std::string* error,
-                            const Exl3DenseWorkspace* workspace,
-                            hipStream_t launch_stream,
-                            const std::uint16_t* rotated_input) const;
+  std::shared_ptr<const DenseGroup> PrepareDenseGroup(
+      std::initializer_list<const DeviceTensor*> weights) const;
+  Exl3InputSlabs CompileExl3Slabs(
+      std::span<const DeviceTensor* const> weights) const;
+  bool RunDenseGroup(const DenseGroup& group,
+                     std::initializer_list<float*> outputs, const float* x,
+                     unsigned rows, std::string* error,
+                     const Exl3DenseWorkspace* workspace, hipStream_t stream,
+                     const std::uint16_t* produced, bool prefill,
+                     std::size_t shape_basis) const;
   Exl3PrefillScratch exl3_prefill_{};
   std::size_t exl3_prefill_scratch_bytes_{0};
   [[nodiscard]] Exl3PrefillScratch Exl3PrefillView() const;
@@ -2061,19 +2042,8 @@ private:
   [[nodiscard]] bool Exl3FastGroup(
       std::initializer_list<const DeviceTensor*> weights) const;
   bool PlainDensePrefill(hipStream_t stream, const DeviceTensor& weight,
-                         const float* x, float* out, std::uint32_t rows,
-                         std::string* error) const;
-  bool Exl3Experts(const DeviceLayer& layer, const float* x, float* out,
-                   std::uint32_t rows, std::string* error, bool defer_epilogue,
-                   bool tiles_ready) const;
-  /// Exl3Experts for a pass that adapts a routed expert projection of the
-  /// layer (route::LoraFusedRoute::kExl3Routed): the routed GEMV route over
-  /// 64-row chunks in every phase, with the gate/up and down LoRA deltas
-  /// added to the raw dots between its stages (Exl3RoutedHooks; their B
-  /// folded into the output basis at upload), then Exl3RoutedCombine.
-  bool Exl3AdaptedExperts(const DeviceLayer& layer, const float* x, float* out,
-                          std::uint32_t rows, std::string* error,
-                          bool tiles_ready) const;
+                         PlainPrefillLaunch gemm, const __half* x, float* out,
+                         std::uint32_t rows, std::string* error) const;
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   void UseScratch(const Scratch& scratch) const;
@@ -2118,19 +2088,19 @@ private:
   /// Set while a pass wider than max_batch is in flight.
   mutable bool wide_pass_running_{false};
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
-                  std::uint32_t rows, std::string* error_msg) const;
+                  std::uint32_t rows, std::string* error_msg,
+                  ConvertedRows input = {}) const;
   bool DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
-                      std::uint32_t rows, std::string* error_msg) const;
+                      std::uint32_t rows, std::string* error_msg,
+                      ConvertedRows input = {}) const;
   struct BatchCall;
   struct BatchPlans;
   std::shared_ptr<const BatchPlans> batch_plans_;
   void PrepareBatchPlans();
   /// Batched GDN, attention or cache-only projections into the active row view.
   bool ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
-                          std::string* error, bool cache_only = false) const;
-  bool GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
-                       const float* x, float* out, std::uint32_t rows,
-                       std::string* error, bool fused = true) const;
+                          std::string* error, bool cache_only = false,
+                          ConvertedRows mixed = {}) const;
   bool QuantizeBatch(const float* x, std::uint32_t rows, std::uint32_t cols,
                      std::string* error) const;
   bool AllocateBatch(std::string* error_msg) const;
@@ -2264,12 +2234,7 @@ private:
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
   std::uint32_t* counts_host_{nullptr};
-  std::int32_t* tiles_host_{nullptr};           ///< routed tile map staging
-  mutable std::uint32_t routed_max_rows_{0};    ///< 0 = no readback yet
-  mutable std::uint32_t routed_n_tiles_{0};     ///< routed_tile_rows_ tiles
-  mutable std::uint32_t routed_wide_tiles_{0};  ///< prefill 128-row tiles
-  mutable std::uint32_t routed_tile_rows_{48};  ///< token rows per tile
-  mutable int routed_tile_cols_{0};
+  std::int32_t* tiles_host_{nullptr};  ///< routed tile map staging
   float* logits_host_{nullptr};
   /// Scoring passes: max_score_rows() head rows on the device, and
   /// max_batch() targets and results on the device and pinned host,
@@ -2321,7 +2286,7 @@ private:
     void* xn_q8{nullptr};
     std::uint32_t n{0};
     /// block_out is the decode MoE epilogue's, still to be computed from
-    /// its slot rows (moe_vec_pending when Combine ran).
+    /// its routed and shared rows in the caller’s pass.
     bool moe{false};
   };
   /// An EXL3 prefill combine that wrote the F16 norm and s_.xn_scale but no
@@ -2335,18 +2300,6 @@ private:
   /// Every trunk mixer has a Q8_0 down copy (DeviceMixer::down_q8): EXL3
   /// prefill combines then emit tiled Q8 norms instead of F16.
   bool hc_down_q8_{false};
-  struct PendingExl3Moe {
-    const DeviceLayer* layer{nullptr};
-    std::uint32_t rows{0};
-  };
-  mutable unsigned q8_slot_{0};
-  /// Producer-written Q8_1 rows (see ReadyQ8): source, rows and width.
-  struct ReadyRows {
-    const float* src{nullptr};
-    const void* data{nullptr};
-    std::uint32_t n{0};
-    std::uint32_t k{0};
-  };
   /// Replays `keep` of the deferred n-token speculative batch into every
   /// recurrent state (nothing for n <= 1). With `conv_restored` and a proper
   /// prefix of a narrow batch, the same launch may also copy every layer's
@@ -2357,55 +2310,13 @@ private:
   /// Keeps all of a speculative batch that was never rolled back (before a
   /// new forward overwrites its records).
   bool CommitPendingSpeculation(Session& session, std::string* error_msg) const;
-  /// What the activation staging buffers hold, so a later reader of the
-  /// same rows skips its conversion pass. Each entry names its source by
-  /// address: anything that rewrites the source clears it, and a pass never
-  /// inherits one (ResetPassState). A cleared entry only costs a recompute
-  /// of identical rows.
-  enum class RowFormat { kF16, kBF16, kQ8Rows, kTiledQ8 };
-  struct StagedRows {
-    const float* source{};
-    std::uint32_t rows{};
-    std::size_t cols{};
-    RowFormat format{};
-    bool operator==(const StagedRows&) const = default;
-  };
-  struct StagingCache {
-    StagedRows q8, half;
-    /// Producer-written Q8_1 rows of xn and mixed (ReadyQ8).
-    ReadyRows xn_q8_ready;
-    ReadyRows mixed_q8_ready;
-    void Reset() { *this = {}; }
-  };
-  mutable StagingCache staging_;
-  /// Work and permissions one step of a pass leaves to the next one: a
-  /// deferred combine, MoE epilogue, residual update or norm, and inject
-  /// partials. Each is consumed inside the pass that set it; a pass never
-  /// inherits one (ResetPassState).
+  /// HC residual updates, norms and inject partials shared by adjacent mixers.
   struct PassHandoff {
-    /// A GGUF decode combine left to the next fused mixer (Combine).
-    PendingCombine pending_combine;
-    /// Set by Moe when its epilogue is left for the combine that follows.
-    bool moe_pending{false};
-    /// Set by a decode Moe whose MoeEpilogue was left to the Combine that
-    /// follows (defer_epilogue): it folds it into the next fused mixer or
-    /// launches it first.
-    bool moe_vec_pending{false};
-    PendingExl3Moe exl3_moe_pending{};
     /// An EXL3 prefill combine's residual update left out of `res`.
     PendingResidual exl3_res_pending{};
     bool res_deferred{false};
-    /// Set by a combine that wrote s_.xn_half / s_.xn_q8t instead of s_.xn.
-    bool xn_half{false};
     /// The F16 norm an EXL3 prefill combine left without F32 s_.xn.
     DeferredNorm xn_deferred{};
-    /// The norm (residual, gamma, rows) whose tiled Q8 rows an EXL3 prefill
-    /// combine left in s_.xn_q8t for the next mixer's W8A8 down projection.
-    DeferredNorm xn_q8t_norm{};
-    /// Set by CombineBatch when it published xn's Q8_1 rows (xn_q8_ready or
-    /// q8t_src == xn); HcMixBatch(normed) trusts them only then and clears
-    /// it. Anything that rewrites xn in between clears it.
-    bool xn_q8_combined{false};
     /// Partial sums per inject logit the last HcMix left in s_.inject.
     std::uint32_t inject_parts{1};
     /// Inject weights whose partials the last combine already wrote to
@@ -2414,12 +2325,8 @@ private:
     void Reset() { *this = {}; }
   };
   mutable PassHandoff handoff_;
-  /// Forgets every staging entry and hand-off at the entry of a whole pass:
-  /// nothing a previous (possibly failed or cancelled) pass left applies.
-  void ResetPassState() const {
-    staging_.Reset();
-    handoff_.Reset();
-  }
+  /// Clear pending HC updates at the start of each pass.
+  void ResetPassState() const { handoff_.Reset(); }
   /// Whether the GDN epilogue rotates ssm_out's prefill input itself.
   /// Always on; ExecutorTestAccess turns it off to compare the separate
   /// rotation bit for bit.
