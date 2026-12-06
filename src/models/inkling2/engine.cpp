@@ -3706,7 +3706,7 @@ void Engine::CommitVerifyBatch(std::span<Session* const> sessions,
 }
 
 bool Engine::AttachDrafter(const std::string& path, std::string* error,
-                           DraftPrecision precision) {
+                           DraftPrecision precision, std::uint32_t requested) {
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
   const auto& w = weights_;
@@ -3731,7 +3731,7 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   t.vocab = static_cast<int>(w.config.n_vocab_text);
   t.eps = w.config.rms_eps;
   t.softcap = w.config.logit_softcap;
-  auto d = Drafter::Open(path, t, error, precision);
+  auto d = Drafter::Open(path, t, error, precision, requested);
   if (!d)
     return false;
   {

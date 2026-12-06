@@ -406,7 +406,8 @@ public:
   /// position).
   [[nodiscard]] bool AttachDrafter(
       const std::string& path, std::string* error,
-      DraftPrecision precision = DraftPrecision::kQ8_0);
+      DraftPrecision precision = DraftPrecision::kQ8_0,
+      std::uint32_t requested = dsp::kBlock - 1);
   [[nodiscard]] bool has_drafter() const;
   [[nodiscard]] bool DraftReady(const Session& s) const;
   int Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,

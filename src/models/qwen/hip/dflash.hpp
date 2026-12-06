@@ -2,6 +2,7 @@
 #ifndef GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
 #define GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -140,6 +141,12 @@ public:
   [[nodiscard]] const speculative::QwenDFlashConfig& GetDFlashConfig()
       const noexcept {
     return weights_.dflash_config;
+  }
+  [[nodiscard]] std::uint32_t ProposalCapacity(
+      std::uint32_t requested) const noexcept {
+    const auto block = GetDFlashConfig().block_size;
+    return std::min({requested, block ? block - 1U : 0U,
+                     speculative::DFlashLengthController::kMaxDraftTokens});
   }
   /// The Qwen target's tokenizer; only a drafter bound to a QwenGpuModel
   /// (the DraftProvider path) has one.

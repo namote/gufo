@@ -3438,7 +3438,7 @@ HttpResponse NonStreamingResponse(
     RethrowAdmittedFailure();
   }
   if (result.cancelled) {
-    RecordServerMetrics(result);
+    RecordServerMetrics(*backend.generation_counters(), result);
     throw CancelledReply();
   }
   const auto format = generation->ToolFormat();
@@ -3540,7 +3540,7 @@ HttpResponse NonStreamingResponse(
   response["timings"] = GenerationTimings(result);
   AddAbliterationReport(result, response);
   response["cache_persist"] = request.chat.cache_persist;
-  RecordServerMetrics(result);
+  RecordServerMetrics(*backend.generation_counters(), result);
 
   std::ostringstream timing;
   timing << std::fixed << std::setprecision(3) << "ttft;dur=" << result.ttft_ms
@@ -3582,8 +3582,9 @@ HttpResponse StreamingResponse(
               {"X-Accel-Buffering", "no"},
           },
       .streaming_body =
-          [shared_request, generation = std::move(generation), id, created,
-           model, initial_output_state, markers, closers,
+          [shared_request, counters = backend.generation_counters(),
+           generation = std::move(generation), id, created, model,
+           initial_output_state, markers, closers,
            stream_log](const HttpResponse::BodyWriter& writer) {
             const ParsedChatRequest& request = *shared_request;
             bool connected = true;
@@ -3686,7 +3687,7 @@ HttpResponse StreamingResponse(
                   },
                   on_progress, begin);
               stream_log->details = GenerationLogDetails(result);
-              RecordServerMetrics(result);
+              RecordServerMetrics(*counters, result);
               if (!connected || result.cancelled) {
                 return;
               }
@@ -4674,7 +4675,8 @@ HttpResponse CreateCompatibilityResponse(
   auto timing = std::make_shared<std::string>();
   // One copy of the request, shared by the stream body's copies of `run`.
   const auto shared_chat = std::make_shared<const ChatRequest>(chat);
-  const auto run = [generation, initial, shared_chat, markers, closers,
+  const auto run = [generation, counters = backend.generation_counters(),
+                    initial, shared_chat, markers, closers,
                     model = requested_model.empty()
                                 ? backend.model_id()
                                 : std::string(requested_model),
@@ -4755,7 +4757,7 @@ HttpResponse CreateCompatibilityResponse(
                     on_progress, begin)
               : generation->Wait();
       stream_log->details = GenerationLogDetails(result);
-      RecordServerMetrics(result);
+      RecordServerMetrics(*counters, result);
       if (!writer) {
         std::ostringstream value;
         value << std::fixed << std::setprecision(3)
@@ -4863,7 +4865,7 @@ namespace {
 // `score_assistant`: the final assistant content's tokens with their raw
 // logprobs, as `logprobs` defines them, and their sum. No text is generated.
 HttpResponse ScoringResponse(
-    const ParsedChatRequest& request,
+    GenerationCounters& counters, const ParsedChatRequest& request,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>&
         generation) {
   TextGenerationBackend::Result result;
@@ -4914,7 +4916,7 @@ HttpResponse ScoringResponse(
   response["usage"] = Usage(result);
   response["timings"] = GenerationTimings(result);
   response["cache_persist"] = false;
-  RecordServerMetrics(result);
+  RecordServerMetrics(counters, result);
   return {
       .status = 200,
       .reason = "OK",
@@ -5013,7 +5015,8 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
         backend.start_chat(parsed.chat, parsed.max_tokens, parsed.sampling,
                            request.is_cancelled, parsed.stream);
     if (parsed.chat.score_assistant)
-      return ScoringResponse(parsed, generation);
+      return ScoringResponse(*backend.generation_counters(), parsed,
+                             generation);
     if (parsed.stream) {
       return StreamingResponse(std::move(parsed), backend,
                                std::move(generation), initial_output_state);

@@ -468,8 +468,8 @@ void TestExpectContinue() {
 }
 
 void TestFallbackBackendMetrics() {
-  namespace metrics = gufo::server::detail;
   RunningServer server;
+  const auto& counters = *server.backend->generation_counters();
   struct Endpoint {
     const char* path;
     const char* body;
@@ -481,14 +481,14 @@ void TestFallbackBackendMetrics() {
            Endpoint{"/v1/responses", R"({"input":"hi"})"},
        }) {
     for (const bool stream : {false, true}) {
-      const auto prompt_before = metrics::TotalPromptTokens().load();
-      const auto generated_before = metrics::TotalGenTokens().load();
-      const auto cached_before = metrics::TotalCachedPromptTokens().load();
-      const auto rounds_before = metrics::TotalDraftRounds().load();
-      const auto drafts_before = metrics::TotalDraftTokens().load();
-      const auto accepted_before = metrics::TotalDraftAcceptedTokens().load();
-      const auto prompt_seconds_before = metrics::TotalPromptSeconds().load();
-      const auto gen_seconds_before = metrics::TotalGenSeconds().load();
+      const auto prompt_before = counters.total_prompt_tokens.load();
+      const auto generated_before = counters.total_gen_tokens.load();
+      const auto cached_before = counters.total_cached_prompt_tokens.load();
+      const auto rounds_before = counters.total_draft_rounds.load();
+      const auto drafts_before = counters.total_draft_tokens.load();
+      const auto accepted_before = counters.total_draft_accepted_tokens.load();
+      const auto prompt_seconds_before = counters.total_prompt_seconds.load();
+      const auto gen_seconds_before = counters.total_gen_seconds.load();
       auto body = gufo::json::parse(endpoint.body);
       body["model"] = "test";
       body["stream"] = stream;
@@ -511,15 +511,19 @@ void TestFallbackBackendMetrics() {
       assert(response.find("llamacpp:spec_decode_num_accepted_tokens_total " +
                            std::to_string(accepted_before + 4) + "\n") !=
              std::string::npos);
-      assert(metrics::TotalPromptSeconds().load() - prompt_seconds_before >
+      assert(counters.total_prompt_seconds.load() - prompt_seconds_before >
                  0.0039 &&
-             metrics::TotalGenSeconds().load() - gen_seconds_before > 0.0019);
-      assert(metrics::MaxSequenceTokens().load() >= 11);
+             counters.total_gen_seconds.load() - gen_seconds_before > 0.0019);
+      assert(counters.max_sequence_tokens.load() >= 11);
       assert(response.find("llamacpp:tokens_predicted_total " +
                            std::to_string(generated_before + 1) + "\n") !=
              std::string::npos);
     }
   }
+  RunningServer independent;
+  const auto scrape = independent.Send("GET /metrics HTTP/1.1\r\n\r\n");
+  ExpectStatus(scrape, 200);
+  assert(scrape.find("llamacpp:prompt_tokens_total 0\n") != std::string::npos);
   struct Case {
     std::size_t prefill, cached;
     bool cancelled;
@@ -533,18 +537,19 @@ void TestFallbackBackendMetrics() {
            Case{0, 0, true, 0},
            Case{3, 0, true, 3},
        }) {
-    const auto prompt_before = metrics::TotalPromptTokens().load();
-    const auto generated_before = metrics::TotalGenTokens().load();
+    const auto prompt_before = counters.total_prompt_tokens.load();
+    const auto generated_before = counters.total_gen_tokens.load();
     TextGenerationBackend::Result result;
     result.prompt_tokens = 10;
     result.cached_prompt_tokens = test.cached;
     result.prefill_tokens = test.prefill;
     result.completion_tokens = 2;
     result.cancelled = test.cancelled;
-    gufo::server::RecordServerMetrics(result);
-    assert(metrics::TotalPromptTokens().load() ==
+    gufo::server::RecordServerMetrics(*server.backend->generation_counters(),
+                                      result);
+    assert(counters.total_prompt_tokens.load() ==
            prompt_before + test.expected_prompt);
-    assert(metrics::TotalGenTokens().load() == generated_before + 2);
+    assert(counters.total_gen_tokens.load() == generated_before + 2);
   }
 }
 

@@ -172,9 +172,11 @@ public:
     std::unique_ptr<Impl> impl_;
   };
 
-  explicit TextGenerationScheduler(std::shared_ptr<TextRunnerPool> runner_pool,
-                                   TextPrefillPolicy prefill_policy = {},
-                                   TextSchedulerPolicy scheduler_policy = {});
+  explicit TextGenerationScheduler(
+      std::shared_ptr<TextRunnerPool> runner_pool,
+      TextPrefillPolicy prefill_policy = {},
+      TextSchedulerPolicy scheduler_policy = {},
+      std::shared_ptr<GenerationCounters> counters = {});
   ~TextGenerationScheduler();
 
   TextGenerationScheduler(const TextGenerationScheduler&) = delete;

@@ -13,6 +13,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/text/text_model_runner.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
+#include "src/models/inkling2/dspark_shape.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 #include "src/models/inkling2/state_budget.hpp"
 
@@ -41,7 +42,7 @@ struct Inkling2RunnerOptions {
   /// A DSpark drafter GGUF; empty without speculative decoding.
   std::string dspark_model_path;
   /// Proposals per DSpark cycle (--draft-tokens).
-  std::uint32_t max_draft_tokens{7};
+  std::uint32_t max_draft_tokens{dsp::kBlock - 1};
   /// The image encoder (--mmproj); empty for text only.
   std::string vision_model_path;
   /// `--lora` adapters, selectable per request (Engine::AttachLoras).

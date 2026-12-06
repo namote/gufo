@@ -41,7 +41,6 @@ private:
   int exceptions_{std::uncaught_exceptions()};
 };
 
-constexpr std::size_t kMaxDecodeBatch = 8;
 using R = adapt::MatrixRole;
 // One LoRA launch covers every session of a batched pass.
 static_assert(kMaxDecodeBatch <= kernels::rocm::adapt::kMaxSpans);

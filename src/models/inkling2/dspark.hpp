@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "src/models/inkling2/draft_precision.hpp"
+#include "src/models/inkling2/dspark_shape.hpp"
 
 // The HIP stream type, declared as hip_runtime.h does (this header is also
 // read by host-only code).
@@ -59,7 +60,6 @@ public:
     std::size_t first = 0, valid = 0;
     std::size_t f_pos = static_cast<std::size_t>(-1);
   };
-  static constexpr int kMaxDraft = 7;
   static constexpr std::size_t kWindow = 1024;
   /// Feature row of one token: [4][2304] floats.
   static constexpr std::size_t kFeatureFloats = 4 * 2304;
@@ -68,7 +68,8 @@ public:
   /// Q8_0 at load (draft_precision.hpp).
   [[nodiscard]] static std::unique_ptr<Drafter> Open(
       const std::string& path, const Target& target, std::string* error,
-      DraftPrecision precision = DraftPrecision::kQ8_0);
+      DraftPrecision precision = DraftPrecision::kQ8_0,
+      std::uint32_t requested = dsp::kBlock - 1);
   ~Drafter();
   Drafter(const Drafter&) = delete;
   Drafter& operator=(const Drafter&) = delete;
@@ -112,11 +113,11 @@ public:
   /// proposal i - 1 will use. Null: greedy proposals.
   struct Coupled {
     float temperature = 1.f, min_p = 0.f;
-    float u[kMaxDraft] = {};
+    float u[dsp::kBlock - 1] = {};
   };
-  /// Up to `n` (<= kMaxDraft) greedy proposals after `anchor` at `pos`, and
-  /// optionally each one's draft probability (the softmax maximum over the
-  /// proposal head). Returns how many were drafted.
+  /// Up to `n` (within the configured proposal capacity) greedy proposals after
+  /// `anchor` at `pos`, and optionally each one's draft probability (the
+  /// softmax maximum over the proposal head). Returns how many were drafted.
   int Propose(hipStream_t s, State& st, std::int32_t anchor, std::size_t pos,
               int n, std::int32_t* out, float* confidence = nullptr,
               const More& more = {}, const Coupled* coupled = nullptr);

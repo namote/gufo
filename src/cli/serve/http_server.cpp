@@ -410,9 +410,9 @@ json::Value UsageJson(const TextGenerationBackend::Result& result) {
   return usage;
 }
 
-HttpResponse WithTiming(HttpResponse response,
+HttpResponse WithTiming(GenerationCounters& counters, HttpResponse response,
                         const TextGenerationBackend::Result& result) {
-  RecordServerMetrics(result);
+  RecordServerMetrics(counters, result);
 
   std::ostringstream value;
   value << std::fixed << std::setprecision(3) << "ttft;dur=" << result.ttft_ms
@@ -1019,7 +1019,8 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     {"Cache-Control", "no-cache"},
                     {"X-Accel-Buffering", "no"}},
         .streaming_body =
-            [generation = std::move(generation), id, created, model,
+            [generation = std::move(generation),
+             counters = b.generation_counters(), id, created, model,
              include_usage, return_progress, cache_persist,
              logprobs = sampling_config.logprobs,
              stream_log](const HttpResponse::BodyWriter& writer) {
@@ -1095,7 +1096,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                       return connected;
                     });
                 stream_log->details = GenerationLogDetails(result);
-                RecordServerMetrics(result);
+                RecordServerMetrics(*counters, result);
                 if (!connected || result.cancelled)
                   return;
                 const auto trailing = decoder.Push({}, true);
@@ -1158,7 +1159,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
     RethrowAdmittedFailure();
   }
   if (res.cancelled) {
-    RecordServerMetrics(res);
+    RecordServerMetrics(*b.generation_counters(), res);
     throw CancelledReply();
   }
 
@@ -1182,7 +1183,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   resp["usage"] = UsageJson(res);
   resp["timings"] = GenerationTimings(res);
   resp["cache_persist"] = cache_persist;
-  return WithTiming(Ok(resp), res);
+  return WithTiming(*b.generation_counters(), Ok(resp), res);
 } catch (const std::length_error& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
              "context_length_exceeded");
@@ -1570,7 +1571,7 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
     RethrowAdmittedFailure();
   }
   if (res.cancelled) {
-    RecordServerMetrics(res);
+    RecordServerMetrics(*b.generation_counters(), res);
     throw CancelledReply();
   }
 
@@ -1596,7 +1597,7 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
   resp["timings"] = GenerationTimings(res);
   resp["usage"] = UsageJson(res);
   resp["cache_persist"] = cache_persist;
-  return WithTiming(Ok(resp), res);
+  return WithTiming(*b.generation_counters(), Ok(resp), res);
 } catch (const std::length_error& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
              "context_length_exceeded");
@@ -1919,87 +1920,88 @@ double KvCacheUsageRatio(const TextGenerationBackend& b) {
 }
 
 HttpResponse LlamaMetrics(const HttpRequest&, TextGenerationBackend& b) {
+  const auto& counters = *b.generation_counters();
   std::ostringstream out;
   out << std::setprecision(std::numeric_limits<double>::max_digits10);
   out << "# HELP gufo_device_lost_total Confirmed GPU context losses\n"
       << "# TYPE gufo_device_lost_total counter\n"
       << "gufo_device_lost_total "
-      << detail::DeviceLostTotal().load(std::memory_order_relaxed) << "\n";
+      << counters.device_lost_total.load(std::memory_order_relaxed) << "\n";
   out << "# HELP llamacpp:prompt_tokens_total Total prompt tokens processed, "
          "excluding cache hits\n"
       << "# TYPE llamacpp:prompt_tokens_total counter\n"
       << "llamacpp:prompt_tokens_total "
-      << detail::TotalPromptTokens().load(std::memory_order_relaxed) << "\n"
+      << counters.total_prompt_tokens.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:prompt_tokens_cached_total Total prompt tokens "
          "reused from cache\n"
       << "# TYPE llamacpp:prompt_tokens_cached_total counter\n"
       << "llamacpp:prompt_tokens_cached_total "
-      << detail::TotalCachedPromptTokens().load(std::memory_order_relaxed)
+      << counters.total_cached_prompt_tokens.load(std::memory_order_relaxed)
       << "\n"
       << "# HELP llamacpp:prompt_seconds_total Prompt process time\n"
       << "# TYPE llamacpp:prompt_seconds_total counter\n"
       << "llamacpp:prompt_seconds_total "
-      << detail::TotalPromptSeconds().load(std::memory_order_relaxed) << "\n"
+      << counters.total_prompt_seconds.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:tokens_predicted_total Total tokens generated\n"
       << "# TYPE llamacpp:tokens_predicted_total counter\n"
       << "llamacpp:tokens_predicted_total "
-      << detail::TotalGenTokens().load(std::memory_order_relaxed) << "\n"
+      << counters.total_gen_tokens.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:tokens_predicted_seconds_total Predict process "
          "time\n"
       << "# TYPE llamacpp:tokens_predicted_seconds_total counter\n"
       << "llamacpp:tokens_predicted_seconds_total "
-      << detail::TotalGenSeconds().load(std::memory_order_relaxed) << "\n"
+      << counters.total_gen_seconds.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:n_tokens_max Largest observed n_tokens.\n"
       << "# TYPE llamacpp:n_tokens_max counter\n"
       << "llamacpp:n_tokens_max "
-      << detail::MaxSequenceTokens().load(std::memory_order_relaxed) << "\n"
+      << counters.max_sequence_tokens.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:spec_decode_num_drafts_total Total speculative "
          "verification rounds\n"
       << "# TYPE llamacpp:spec_decode_num_drafts_total counter\n"
       << "llamacpp:spec_decode_num_drafts_total "
-      << detail::TotalDraftRounds().load(std::memory_order_relaxed) << "\n"
+      << counters.total_draft_rounds.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:spec_decode_num_draft_tokens_total Total draft "
          "tokens proposed\n"
       << "# TYPE llamacpp:spec_decode_num_draft_tokens_total counter\n"
       << "llamacpp:spec_decode_num_draft_tokens_total "
-      << detail::TotalDraftTokens().load(std::memory_order_relaxed) << "\n"
+      << counters.total_draft_tokens.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:spec_decode_num_accepted_tokens_total Total draft "
          "tokens accepted\n"
       << "# TYPE llamacpp:spec_decode_num_accepted_tokens_total counter\n"
       << "llamacpp:spec_decode_num_accepted_tokens_total "
-      << detail::TotalDraftAcceptedTokens().load(std::memory_order_relaxed)
+      << counters.total_draft_accepted_tokens.load(std::memory_order_relaxed)
       << "\n"
       << "# HELP gufo_spec_lookup_tokens_total Total prompt-lookup copies "
          "proposed\n"
       << "# TYPE gufo_spec_lookup_tokens_total counter\n"
       << "gufo_spec_lookup_tokens_total "
-      << detail::TotalLookupTokens().load(std::memory_order_relaxed) << "\n"
+      << counters.total_lookup_tokens.load(std::memory_order_relaxed) << "\n"
       << "# HELP gufo_spec_lookup_accepted_tokens_total Total prompt-lookup "
          "copies accepted\n"
       << "# TYPE gufo_spec_lookup_accepted_tokens_total counter\n"
       << "gufo_spec_lookup_accepted_tokens_total "
-      << detail::TotalLookupAcceptedTokens().load(std::memory_order_relaxed)
+      << counters.total_lookup_accepted_tokens.load(std::memory_order_relaxed)
       << "\n"
       << "# HELP llamacpp:prompt_tokens_seconds Prompt processing speed in "
          "tokens per second\n"
       << "# TYPE llamacpp:prompt_tokens_seconds gauge\n"
       << "llamacpp:prompt_tokens_seconds "
-      << detail::LastPromptSpeed().load(std::memory_order_relaxed) << "\n"
+      << counters.last_prompt_speed.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:predicted_tokens_seconds Generation speed in tokens "
          "per second\n"
       << "# TYPE llamacpp:predicted_tokens_seconds gauge\n"
       << "llamacpp:predicted_tokens_seconds "
-      << detail::LastGenSpeed().load(std::memory_order_relaxed) << "\n"
+      << counters.last_gen_speed.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:requests_processing Number of admitted requests, "
          "including cache preparation\n"
       << "# TYPE llamacpp:requests_processing gauge\n"
       << "llamacpp:requests_processing "
-      << detail::RequestsProcessing().load(std::memory_order_relaxed) << "\n"
+      << counters.requests_processing.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:requests_deferred Number of requests waiting for a "
          "session\n"
       << "# TYPE llamacpp:requests_deferred gauge\n"
       << "llamacpp:requests_deferred "
-      << detail::RequestsDeferred().load(std::memory_order_relaxed) << "\n"
+      << counters.requests_deferred.load(std::memory_order_relaxed) << "\n"
       << "# HELP llamacpp:kv_cache_usage_ratio In-flight prompt and generated "
          "tokens over sessions times context; excludes retained cache\n"
       << "# TYPE llamacpp:kv_cache_usage_ratio gauge\n"

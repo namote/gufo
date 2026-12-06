@@ -59,6 +59,8 @@ public:
 class HipblasLtGemm;
 class QwenGpuExecutor;
 
+inline constexpr std::size_t kMaxDecodeBatch = 8;
+
 struct QwenGpuBatchItem {
   QwenGpuExecutor* executor{nullptr};
   tokenization::TokenId token_id{0};

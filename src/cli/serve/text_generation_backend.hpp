@@ -108,6 +108,26 @@ private:
   TextGenerationErrorCode code_;
 };
 
+/// Counters shared by a backend and its active or draining schedulers.
+struct GenerationCounters {
+  std::atomic<std::uint64_t> device_lost_total{0};
+  std::atomic<std::uint64_t> total_prompt_tokens{0};
+  std::atomic<std::uint64_t> total_gen_tokens{0};
+  std::atomic<std::uint64_t> total_cached_prompt_tokens{0};
+  std::atomic<double> total_prompt_seconds{0};
+  std::atomic<double> total_gen_seconds{0};
+  std::atomic<std::uint64_t> max_sequence_tokens{0};
+  std::atomic<std::uint64_t> total_draft_rounds{0};
+  std::atomic<std::uint64_t> total_draft_tokens{0};
+  std::atomic<std::uint64_t> total_draft_accepted_tokens{0};
+  std::atomic<std::uint64_t> total_lookup_tokens{0};
+  std::atomic<std::uint64_t> total_lookup_accepted_tokens{0};
+  std::atomic<double> last_prompt_speed{0};
+  std::atomic<double> last_gen_speed{0};
+  std::atomic<std::int64_t> requests_processing{0};
+  std::atomic<std::int64_t> requests_deferred{0};
+};
+
 /// Inside a catch block of a reply that is not streamed, for a failure after
 /// admission: rethrows it, except that an engine std::length_error becomes an
 /// internal error, as the streaming path reports it.
@@ -135,6 +155,11 @@ inline TextGenerationError CancelledReply() {
 /// generated text pieces, optional token probabilities and aggregate metrics.
 class TextGenerationBackend {
 public:
+  [[nodiscard]] const std::shared_ptr<GenerationCounters>& generation_counters()
+      const noexcept {
+    return counters_;
+  }
+
   using CancellationCheck = std::function<bool()>;
   using TokenCallback = std::function<bool(const TokenPiece&)>;
 
@@ -509,6 +534,10 @@ public:
       std::string_view) const {
     return std::nullopt;
   }
+
+private:
+  const std::shared_ptr<GenerationCounters> counters_ =
+      std::make_shared<GenerationCounters>();
 };
 
 inline std::shared_ptr<TextGenerationBackend::GenerationRequest>

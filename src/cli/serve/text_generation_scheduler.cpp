@@ -325,7 +325,8 @@ void ReleaseBufferedOutputLocked(
   request->buffered_output_bytes = 0;
 }
 
-void PublishTerminal(const std::shared_ptr<ScheduledRequest>& request,
+void PublishTerminal(GenerationCounters& counters,
+                     const std::shared_ptr<ScheduledRequest>& request,
                      std::exception_ptr failure = {},
                      bool discard_pending_output = false) noexcept {
   {
@@ -342,7 +343,7 @@ void PublishTerminal(const std::shared_ptr<ScheduledRequest>& request,
         request->sessions->requests[std::exchange(request->session, kNoSession)]
             .reset();
       }
-      detail::RequestsProcessing().fetch_sub(1, std::memory_order_relaxed);
+      counters.requests_processing.fetch_sub(1, std::memory_order_relaxed);
     }
     request->phase.store(TextRequestPhase::kTerminal,
                          std::memory_order_release);
@@ -655,8 +656,11 @@ struct TextGenerationScheduler::Request::Impl {
 struct TextGenerationScheduler::Impl {
   Impl(std::shared_ptr<TextRunnerPool> model_runner_pool,
        TextPrefillPolicy model_prefill_policy,
-       TextSchedulerPolicy model_scheduler_policy)
-      : runner_pool(std::move(model_runner_pool)),
+       TextSchedulerPolicy model_scheduler_policy,
+       std::shared_ptr<GenerationCounters> generation_counters)
+      : counters(generation_counters ? std::move(generation_counters)
+                                     : std::make_shared<GenerationCounters>()),
+        runner_pool(std::move(model_runner_pool)),
         prefill_policy(model_prefill_policy),
         scheduler_policy(model_scheduler_policy),
         output_budget(std::make_shared<OutputBudget>(
@@ -811,9 +815,9 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
-  /// Keeps the process-wide deferred gauge in step. Requires queue_mutex.
+  /// Keeps the backend deferred gauge in step. Requires queue_mutex.
   void SetQueuedCountLocked(std::size_t count) {
-    detail::RequestsDeferred().fetch_add(
+    counters->requests_deferred.fetch_add(
         static_cast<std::int64_t>(count) -
             static_cast<std::int64_t>(queued_count),
         std::memory_order_relaxed);
@@ -843,7 +847,7 @@ struct TextGenerationScheduler::Impl {
       }
     }
     request->counted_processing = true;
-    detail::RequestsProcessing().fetch_add(1, std::memory_order_relaxed);
+    counters->requests_processing.fetch_add(1, std::memory_order_relaxed);
     SetQueuedCountLocked(queued_count - 1);
     if (!client.requests.empty()) {
       queued_clients.push_back(std::move(client));
@@ -948,10 +952,10 @@ struct TextGenerationScheduler::Impl {
       request->result.cancelled = true;
       FinalizeResult(request, TextGenerationBackend::FinishReason::kCancelled);
       LogDecodeProgress(request, true);
-      RecordRequestMetrics(request->result);
-      PublishTerminal(request, {}, true);
+      RecordRequestMetrics(*counters, request->result);
+      PublishTerminal(*counters, request, {}, true);
     } catch (...) {
-      PublishTerminal(request, std::current_exception(), true);
+      PublishTerminal(*counters, request, std::current_exception(), true);
     }
   }
 
@@ -977,13 +981,13 @@ struct TextGenerationScheduler::Impl {
     }
     request->result.completion_tokens = request->result.tokens.size();
     LogDecodeProgress(request, true);
-    PublishTerminal(request, std::move(failure), true);
+    PublishTerminal(*counters, request, std::move(failure), true);
   }
 
   void MarkDeviceLost(std::string_view reason) noexcept {
     if (device_lost.exchange(true, std::memory_order_acq_rel))
       return;
-    detail::DeviceLostTotal().fetch_add(1, std::memory_order_relaxed);
+    counters->device_lost_total.fetch_add(1, std::memory_order_relaxed);
     try {
       Logger::Error("scheduler", "event=device_lost remedy=restart reason=" +
                                      std::string(reason));
@@ -1206,8 +1210,8 @@ struct TextGenerationScheduler::Impl {
     LogDecodeProgress(request, true);
     // Recorded here rather than by the HTTP adapter, so a client that leaves
     // before reading the result still counts.
-    RecordRequestMetrics(request->result);
-    PublishTerminal(request);
+    RecordRequestMetrics(*counters, request->result);
+    PublishTerminal(*counters, request);
   }
 
   void ProcessQueuedCancellations() {
@@ -1883,8 +1887,8 @@ struct TextGenerationScheduler::Impl {
       }
       request->live_prefill_tokens.store(request->result.prefill_tokens,
                                          std::memory_order_relaxed);
-      detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
-                                            std::memory_order_relaxed);
+      counters->total_prompt_tokens.fetch_add(step.consumed_tokens,
+                                              std::memory_order_relaxed);
       ++request->result.prefill_chunks;
       request->result.max_prefill_chunk_tokens = std::max(
           request->result.max_prefill_chunk_tokens, step.consumed_tokens);
@@ -2131,7 +2135,7 @@ struct TextGenerationScheduler::Impl {
     request->result.tokens.push_back(selection.token);
     request->live_generated_tokens.store(request->result.tokens.size(),
                                          std::memory_order_relaxed);
-    detail::TotalGenTokens().fetch_add(1, std::memory_order_relaxed);
+    counters->total_gen_tokens.fetch_add(1, std::memory_order_relaxed);
     const auto piece = request->stop_filter.enabled()
                            ? request->stop_filter.Push(selection.piece)
                            : selection.piece;
@@ -2496,8 +2500,8 @@ struct TextGenerationScheduler::Impl {
             TextGenerationBackend::FinishReason::kStop;
         request->result.completion_tokens = 0;
         LogDecodeProgress(request, true);
-        RecordRequestMetrics(request->result);
-        PublishTerminal(request);
+        RecordRequestMetrics(*counters, request->result);
+        PublishTerminal(*counters, request);
       } catch (...) {
         const auto failure = std::current_exception();
         if (!CompleteIfStopped(request))
@@ -3410,6 +3414,7 @@ struct TextGenerationScheduler::Impl {
   }
 
   std::weak_ptr<ScheduledRequest> kv_guarantor;
+  const std::shared_ptr<GenerationCounters> counters;
   std::shared_ptr<TextRunnerPool> runner_pool;
   TextPrefillPolicy prefill_policy;
   TextSchedulerPolicy scheduler_policy;
@@ -3638,9 +3643,10 @@ void TextGenerationScheduler::Request::Cancel() noexcept {
 
 TextGenerationScheduler::TextGenerationScheduler(
     std::shared_ptr<TextRunnerPool> runner_pool,
-    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy)
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    std::shared_ptr<GenerationCounters> counters)
     : impl_(std::make_unique<Impl>(std::move(runner_pool), prefill_policy,
-                                   scheduler_policy)) {}
+                                   scheduler_policy, std::move(counters))) {}
 
 TextGenerationScheduler::~TextGenerationScheduler() = default;
 

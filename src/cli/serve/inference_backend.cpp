@@ -293,7 +293,8 @@ bool InferenceBackend::load(const TextModelBuilder& build,
     auto pool = std::make_shared<TextRunnerPool>(
         std::move(runner), spec.session_count, std::move(disk));
     state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(pool), prefill_policy, scheduler_policy);
+        std::move(pool), prefill_policy, scheduler_policy,
+        generation_counters());
     const std::lock_guard lock(impl_->state_mutex);
     impl_->state = std::move(state);
     return true;

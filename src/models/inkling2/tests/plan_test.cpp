@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/models/inkling2/dspark_layout.hpp"
+#include "src/models/inkling2/dspark_shape.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/mxfp8.hpp"
@@ -598,6 +599,9 @@ void TestDraftLayout() {
 }  // namespace
 
 int main() {
+  static_assert(dsp::ProposalCapacity(0) == 0);
+  static_assert(dsp::ProposalCapacity(3) == 3);
+  static_assert(dsp::ProposalCapacity(UINT32_MAX) == dsp::kBlock - 1);
   TestOfficialLayout();
   TestMxfp8Layout();
   TestMxfp8Decode();

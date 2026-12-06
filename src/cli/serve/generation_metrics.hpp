@@ -12,78 +12,6 @@
 
 namespace gufo::server {
 
-// Process-wide `/metrics` values. Token counters advance per prefill chunk and
-// per generated token, so scrapes see work while requests are still running.
-namespace detail {
-inline std::atomic<std::uint64_t>& DeviceLostTotal() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalPromptTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalGenTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-// Request totals below are added once per request when it finishes.
-inline std::atomic<std::uint64_t>& TotalCachedPromptTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<double>& TotalPromptSeconds() {
-  static std::atomic<double> seconds{0.0};
-  return seconds;
-}
-inline std::atomic<double>& TotalGenSeconds() {
-  static std::atomic<double> seconds{0.0};
-  return seconds;
-}
-inline std::atomic<std::uint64_t>& MaxSequenceTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalDraftRounds() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalDraftTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalDraftAcceptedTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalLookupTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<std::uint64_t>& TotalLookupAcceptedTokens() {
-  static std::atomic<std::uint64_t> count{0};
-  return count;
-}
-inline std::atomic<double>& LastPromptSpeed() {
-  static std::atomic<double> val{0.0};
-  return val;
-}
-inline std::atomic<double>& LastGenSpeed() {
-  static std::atomic<double> val{0.0};
-  return val;
-}
-// Schedulers add their own deltas, so a draining scheduler and its
-// replacement can both contribute during a model reload.
-inline std::atomic<std::int64_t>& RequestsProcessing() {
-  static std::atomic<std::int64_t> count{0};
-  return count;
-}
-inline std::atomic<std::int64_t>& RequestsDeferred() {
-  static std::atomic<std::int64_t> count{0};
-  return count;
-}
-}  // namespace detail
-
 inline double PrefillTokensPerSecond(
     const TextGenerationBackend::Result& result) {
   return result.prefill_ms > 0.0 ? static_cast<double>(result.prefill_tokens) *
@@ -94,36 +22,37 @@ inline double PrefillTokensPerSecond(
 /// Adds one finished request to the request totals and speed gauges. The
 /// scheduler calls this when a request ends, whether or not its client reads
 /// the result; failed requests are not added.
-inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
+inline void RecordRequestMetrics(GenerationCounters& counters,
+                                 const TextGenerationBackend::Result& result) {
   const auto add_seconds = [](std::atomic<double>& total, double ms) {
     double current = total.load(std::memory_order_relaxed);
     while (!total.compare_exchange_weak(current, current + ms / 1000.0,
                                         std::memory_order_relaxed)) {
     }
   };
-  detail::TotalCachedPromptTokens().fetch_add(
+  counters.total_cached_prompt_tokens.fetch_add(
       std::min(result.cached_prompt_tokens, result.prompt_tokens),
       std::memory_order_relaxed);
-  add_seconds(detail::TotalPromptSeconds(), result.prefill_ms);
-  add_seconds(detail::TotalGenSeconds(), result.decode_ms);
+  add_seconds(counters.total_prompt_seconds, result.prefill_ms);
+  add_seconds(counters.total_gen_seconds, result.decode_ms);
   const std::uint64_t sequence_tokens =
       result.prompt_tokens + result.completion_tokens;
   std::uint64_t max_tokens =
-      detail::MaxSequenceTokens().load(std::memory_order_relaxed);
+      counters.max_sequence_tokens.load(std::memory_order_relaxed);
   while (max_tokens < sequence_tokens &&
-         !detail::MaxSequenceTokens().compare_exchange_weak(
+         !counters.max_sequence_tokens.compare_exchange_weak(
              max_tokens, sequence_tokens, std::memory_order_relaxed)) {
   }
-  detail::TotalDraftRounds().fetch_add(result.draft_rounds,
-                                       std::memory_order_relaxed);
-  detail::TotalDraftTokens().fetch_add(result.draft_tokens,
-                                       std::memory_order_relaxed);
-  detail::TotalDraftAcceptedTokens().fetch_add(result.draft_accepted_tokens,
-                                               std::memory_order_relaxed);
-  detail::TotalLookupTokens().fetch_add(result.lookup_tokens,
+  counters.total_draft_rounds.fetch_add(result.draft_rounds,
                                         std::memory_order_relaxed);
-  detail::TotalLookupAcceptedTokens().fetch_add(result.lookup_accepted_tokens,
-                                                std::memory_order_relaxed);
+  counters.total_draft_tokens.fetch_add(result.draft_tokens,
+                                        std::memory_order_relaxed);
+  counters.total_draft_accepted_tokens.fetch_add(result.draft_accepted_tokens,
+                                                 std::memory_order_relaxed);
+  counters.total_lookup_tokens.fetch_add(result.lookup_tokens,
+                                         std::memory_order_relaxed);
+  counters.total_lookup_accepted_tokens.fetch_add(result.lookup_accepted_tokens,
+                                                  std::memory_order_relaxed);
   const double prompt_per_second = PrefillTokensPerSecond(result);
   const double tok_per_sec =
       (result.decode_ms > 0.0 && result.completion_tokens > 0)
@@ -132,11 +61,11 @@ inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
           : 0.0;
 
   if (prompt_per_second > 0.0) {
-    detail::LastPromptSpeed().store(prompt_per_second,
-                                    std::memory_order_relaxed);
+    counters.last_prompt_speed.store(prompt_per_second,
+                                     std::memory_order_relaxed);
   }
   if (tok_per_sec > 0.0) {
-    detail::LastGenSpeed().store(tok_per_sec, std::memory_order_relaxed);
+    counters.last_gen_speed.store(tok_per_sec, std::memory_order_relaxed);
   }
 }
 

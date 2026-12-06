@@ -65,7 +65,7 @@ inline constexpr std::string_view kModelId = "inkling-2-mini";
   // A lone decoding request runs DecodeStep (with DSpark several tokens a
   // step); concurrent ones keep batched one-token steps.
   c.multi_token_decode = batch_capable;
-  c.batched_multi_token_decode = batch_capable;
+  c.batched_multi_token_decode = batch_capable && max_batch > 1;
   c.batched_multi_token_decode_max_width = max_batch;
   c.prefix_reuse = true;
   c.in_pass_checkpoint = true;

@@ -211,7 +211,8 @@ private:
 
 /// Scheduled requests are recorded by the scheduler when they finish. Other
 /// backends contribute here, at completion.
-inline void RecordServerMetrics(const TextGenerationBackend::Result& result) {
+inline void RecordServerMetrics(GenerationCounters& counters,
+                                const TextGenerationBackend::Result& result) {
   if (result.token_metrics_recorded)
     return;
   // Older backends may only report prompt/cache totals. Infer their completed
@@ -221,11 +222,11 @@ inline void RecordServerMetrics(const TextGenerationBackend::Result& result) {
           ? result.prefill_tokens
           : result.prompt_tokens -
                 std::min(result.prompt_tokens, result.cached_prompt_tokens);
-  detail::TotalPromptTokens().fetch_add(prompt_tokens,
-                                        std::memory_order_relaxed);
-  detail::TotalGenTokens().fetch_add(result.completion_tokens,
-                                     std::memory_order_relaxed);
-  RecordRequestMetrics(result);
+  counters.total_prompt_tokens.fetch_add(prompt_tokens,
+                                         std::memory_order_relaxed);
+  counters.total_gen_tokens.fetch_add(result.completion_tokens,
+                                      std::memory_order_relaxed);
+  RecordRequestMetrics(counters, result);
 }
 
 }  // namespace gufo::server

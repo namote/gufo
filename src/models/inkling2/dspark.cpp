@@ -84,11 +84,9 @@ struct Drafter::Impl {
   // through hipMemcpyAsync)
   ::gufo::hip::HostAllocations host_pinned;
   int* h_in = nullptr;
-  struct HostProposals {
-    std::array<int, kMaxDraft> tokens;
-    std::array<float, kMaxDraft> confidence;
-  };
-  HostProposals* h_out = nullptr;
+  int proposal_capacity = 0;
+  int* h_tokens = nullptr;
+  float* h_conf = nullptr;
   // work items of n = 1 .. 8 rows (one item each) for injections
   int* small_items = nullptr;
   int *it_n, *it_e, *it_s, *it_c;  // GEMM work items (n rows)
@@ -202,7 +200,8 @@ struct Drafter::Impl {
 
 std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
                                        const Target& target, std::string* error,
-                                       DraftPrecision precision) {
+                                       DraftPrecision precision,
+                                       std::uint32_t requested) {
   std::unique_ptr<Drafter> d(new Drafter());
   try {
     auto impl = std::make_unique<Impl>();
@@ -222,7 +221,7 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
         u32("dflash.feed_forward_length") != 9216u ||
         u32("dflash.attention.head_count") != 24u ||
         u32("dflash.attention.head_count_kv") != 8u ||
-        u32("dflash.block_size") != 8u ||
+        u32("dflash.block_size") != dsp::kBlock ||
         // llama.cpp's n_swa: the block's 1024 previous positions plus 1
         u32("dflash.attention.sliding_window") != 1025u)
       throw std::runtime_error("unsupported DSpark hyperparameters");
@@ -340,7 +339,7 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.state = I.Alloc<float>(S * 256);
     I.joint = I.Alloc<float>(S * 1024);
     I.ws = I.Alloc<float>(S * (3 * 128 + 1));
-    I.d_conf = I.Alloc<float>(S * 8);
+    I.proposal_capacity = dsp::ProposalCapacity(requested);
     if (I.bf16) {
       I.o32 = I.Alloc<float>(S * B * 3072);
       I.a32 = I.Alloc<float>(S * B * 9216);
@@ -455,7 +454,6 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.d_anchor = I.Alloc<int>(kMaxSessions);
     I.d_pos = I.Alloc<int>(kMaxSessions);
     I.d_prev = I.Alloc<int>(kMaxSessions);
-    I.d_tokens = I.Alloc<int>(kMaxSessions * 8);
     I.it_n = I.Alloc<int>(1);
     I.it_e = I.Alloc<int>(Impl::kMaxInject / 64);
     I.it_s = I.Alloc<int>(Impl::kMaxInject / 64);
@@ -463,8 +461,16 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.blk_items = I.Alloc<int>(4);
     Check(I.host_pinned.Allocate(&I.h_in, 2 * kMaxSessions * sizeof(int)),
           "pinned");
-    Check(I.host_pinned.Allocate(&I.h_out, kMaxSessions * sizeof(*I.h_out)),
-          "pinned");
+    const auto slots = S * I.proposal_capacity;
+    if (slots > 0) {
+      I.d_tokens = I.Alloc<int>(slots);
+      I.d_conf = I.Alloc<float>(slots);
+      static_assert(alignof(int) == alignof(float));
+      Check(I.host_pinned.Allocate(&I.h_tokens,
+                                   slots * (sizeof(int) + sizeof(float))),
+            "pinned proposals");
+      I.h_conf = reinterpret_cast<float*>(I.h_tokens + slots);
+    }
     I.small_items = I.Alloc<int>(8 * 4);
     {
       int host[8 * 4];
@@ -713,7 +719,7 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   constexpr std::size_t R = Impl::kHeadRows;
   int nmax = 0;
   for (int g = 0; g < S; ++g) {
-    req[g].n = std::clamp(req[g].n, 0, kMaxDraft);
+    req[g].n = std::clamp(req[g].n, 0, I.proposal_capacity);
     req[g].done = 0;
     nmax = std::max(nmax, req[g].n);
     I.h_in[g] = req[g].anchor;
@@ -869,13 +875,15 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
       float* logits = I.logits + static_cast<std::size_t>(g) * R;
       float* ws = I.ws + g * (3 * 128 + 1);
       if (rq.coupled != nullptr)
-        dsp::CoupledSample(
-            s, logits, static_cast<int>(R), I.head_ids, I.target.softcap,
-            rq.coupled->temperature, rq.coupled->min_p, rq.coupled->u[i - 1],
-            ws, I.d_tokens + g * 8, i - 1, I.d_prev + g, I.d_conf + g * 8);
+        dsp::CoupledSample(s, logits, static_cast<int>(R), I.head_ids,
+                           I.target.softcap, rq.coupled->temperature,
+                           rq.coupled->min_p, rq.coupled->u[i - 1], ws,
+                           I.d_tokens + g * I.proposal_capacity, i - 1,
+                           I.d_prev + g, I.d_conf + g * I.proposal_capacity);
       else
         dsp::Argmax(s, logits, static_cast<int>(R), I.head_ids, ws,
-                    I.d_tokens + g * 8, i - 1, I.d_prev + g, I.d_conf + g * 8);
+                    I.d_tokens + g * I.proposal_capacity, i - 1, I.d_prev + g,
+                    I.d_conf + g * I.proposal_capacity);
       rq.done = i;
       if (i >= rq.n)
         live[g] = false;
@@ -885,15 +893,16 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
     if (any_more) {  // read this step's probabilities to decide on the next
       for (int g = 0; g < S; ++g)
         if (live[g] && req[g].more != nullptr)
-          Check(hipMemcpyAsync(I.h_out[g].confidence.data(), I.d_conf + g * 8,
+          Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
+                               I.d_conf + g * I.proposal_capacity,
                                static_cast<std::size_t>(i) * 4,
                                hipMemcpyDeviceToHost, s),
                 "confidence");
       Check(hipStreamSynchronize(s), "propose step");
       for (int g = 0; g < S; ++g)
         if (live[g] && req[g].more != nullptr &&
-            (I.h_out[g].confidence[i - 1] == 0.f ||
-             !(*req[g].more)(i, I.h_out[g].confidence.data())))
+            (I.h_conf[g * I.proposal_capacity + i - 1] == 0.f ||
+             !(*req[g].more)(i, I.h_conf + g * I.proposal_capacity)))
           live[g] = false;
     }
     if (std::none_of(live.begin(), live.begin() + S, [](bool b) { return b; }))
@@ -901,10 +910,12 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   }
   for (int g = 0; g < S; ++g) {
     const std::size_t d = static_cast<std::size_t>(req[g].done);
-    Check(hipMemcpyAsync(I.h_out[g].tokens.data(), I.d_tokens + g * 8, d * 4,
+    Check(hipMemcpyAsync(I.h_tokens + g * I.proposal_capacity,
+                         I.d_tokens + g * I.proposal_capacity, d * 4,
                          hipMemcpyDeviceToHost, s),
           "drafts");
-    Check(hipMemcpyAsync(I.h_out[g].confidence.data(), I.d_conf + g * 8, d * 4,
+    Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
+                         I.d_conf + g * I.proposal_capacity, d * 4,
                          hipMemcpyDeviceToHost, s),
           "confidence");
   }
@@ -912,14 +923,14 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   for (int g = 0; g < S; ++g) {
     // A proposal row without finite logits ends the chain. Already queued
     // Markov steps used the last valid prev and their proposals are discarded.
-    const int* tokens = I.h_out[g].tokens.data();
+    const int* tokens = I.h_tokens + g * I.proposal_capacity;
     const int* end = std::find(tokens, tokens + req[g].done, -1);
     req[g].done = static_cast<int>(end - tokens);
     if (req[g].done == 0)
       continue;
     std::memcpy(req[g].out, tokens, req[g].done * sizeof(*tokens));
     if (req[g].confidence != nullptr)
-      std::memcpy(req[g].confidence, I.h_out[g].confidence.data(),
+      std::memcpy(req[g].confidence, I.h_conf + g * I.proposal_capacity,
                   req[g].done * sizeof(float));
   }
 }
