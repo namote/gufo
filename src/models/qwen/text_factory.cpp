@@ -508,7 +508,6 @@ public:
             max_context)) {
     if (auto* bank = model_->LoraDevice())
       bank->DescribeCapacity(capacities_);
-    hip::CheckQwenBatchShape(*model_, capacities_.batch);
     Logger::Info("loader",
                  "event=shared_pass_scratch rows=" +
                      std::to_string(pass_scratch_->rows()) +

@@ -250,9 +250,10 @@ void LaunchSSMConvRecurrenceBatch(
     const float* qkv_in, const float* conv_weights, float* conv_out,
     const float* alpha_buf, const float* beta_buf, const float* ssm_a,
     const float* ssm_dt, const float* ssm_norm, const float* gate,
-    float* out_buf, std::span<const SsmSequenceState> sequences, const SsmSequenceState* device_sequences,
-    std::uint32_t layer_idx, std::size_t qkv_size, std::uint32_t num_key_heads,
-    std::uint32_t num_heads, std::uint32_t key_dim, std::uint32_t val_dim,
+    float* out_buf, std::span<const QwenBatchSequence> sequences,
+    const QwenBatchSequence* device_sequences, std::uint32_t layer_idx,
+    std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
+    std::uint32_t key_dim, std::uint32_t val_dim,
     std::size_t projection_row_stride, std::size_t inner_row_stride,
     hipStream_t stream, QwenRecurrentStateStorage state_storage) {
   if (sequences.empty())
@@ -276,13 +277,13 @@ void LaunchSSMConvRecurrenceBatch(
   // sequences share one launch.
 
   const auto count = static_cast<unsigned>(sequences.size());
-  SSMConvKernel<true, const SsmSequenceState*>
+  SSMConvKernel<true, const QwenBatchSequence*>
       <<<dim3((qkv_size + 255) / 256, count), 256, 0, stream>>>(
           qkv_in, conv_weights, nullptr, conv_out, qkv_size, layer_idx, {}, 0,
           qkv_size, nullptr, device_sequences);
   const auto launch = [&]<typename StateT, bool Resident, bool WriteOutput>() {
     DeltaNetRecurrenceKernel<StateT, Resident, WriteOutput, true,
-                             const SsmSequenceState*>
+                             const QwenBatchSequence*>
         <<<dim3(num_heads, count), Resident ? 128 : 256, 0, stream>>>(
             conv_out, nullptr, alpha_buf, beta_buf, ssm_a, ssm_dt, ssm_norm,
             gate, out_buf, layer_idx, num_key_heads, num_heads, key_dim,

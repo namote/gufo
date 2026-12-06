@@ -32,8 +32,8 @@ what differs for the dense Qwen3.8-27B (`qwen35`, GGUF or native EXL3 pack).
 | --- | --- | --- | --- |
 | Decode (graph-captured) | `hip/decode_step.cpp`, `attention_scratch.output` | `hip/decode_step.cpp`, `ffn_scratch.out` | `hip/decode_step.cpp`, `decode_scratch.hidden` |
 | Prompt chunk | `hip/prefill_chunk.cpp`, `d_attn_out` | `hip/prefill_chunk.cpp`, `d_ffn_out` | `hip/prefill_chunk.cpp`, `d_hidden` |
-| Batched decode, 2-8 sessions | `hip/batched_decode.cpp` `ForwardTokenBatch` | same | same, `scratch.decode.hidden` |
-| Speculative verification, 1-8 sessions | `hip/batched_decode.cpp` `ForwardVerificationBatch` | same | same, `scratch.decode.hidden` |
+| Batched decode, 2 through the loaded batch capacity | `hip/batched_decode.cpp` `ForwardTokenBatch` | same | same, `scratch.decode.hidden` |
+| Speculative verification, 1 through the loaded batch capacity | `hip/batched_decode.cpp` `ForwardVerificationBatch` | same | same, `scratch.decode.hidden` |
 
   Committing verified rows replays recorded recurrent inputs or reruns
   `ForwardToken`, so both stay within the selected mode.
@@ -52,7 +52,7 @@ what differs for the dense Qwen3.8-27B (`qwen35`, GGUF or native EXL3 pack).
   once). The residual projection launches only for a session with a nonzero
   residual strength, then at every layer (zero-strength layers return at
   once); writer-only ON settings therefore launch exactly what they did
-  before residual strengths existed. One masked kernel covers up to eight sessions at each writer, in
+  before residual strengths existed. One masked kernel covers the sessions in the loaded batch at each writer, in
   place, without a second activation tensor; each row reads its session's
   direction row and strength from that session's device settings.
 - Any settings change resets the session (the server first invalidates the

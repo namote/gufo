@@ -66,7 +66,7 @@ void TestConcurrentSsmRecurrence() {
   const auto initial_conv = values(count * conv_per_sequence, 6);
   const auto initial_state = values(count * state_per_sequence, 7);
   std::vector<std::uint32_t> positions(total_rows), enabled(count);
-  std::array<gufo::hip::SsmSequenceState, count> sequences{};
+  std::array<gufo::hip::QwenBatchSequence, count> sequences{};
   std::size_t offset = 0;
   for (std::size_t i = 0; i < count; ++i) {
     sequences[i].row_offset = static_cast<std::uint32_t>(offset);
@@ -121,7 +121,7 @@ void TestConcurrentSsmRecurrence() {
                          device_positions.data() + sequence.row_offset,
                          device_enabled.data() + i};
     }
-    DeviceBuffer<gufo::hip::SsmSequenceState> device_sequences{
+    DeviceBuffer<gufo::hip::QwenBatchSequence> device_sequences{
         std::span(sequences)};
     const auto reset = [&] {
       conv_state.CopyFrom(initial_conv);
@@ -515,7 +515,7 @@ void TestRecurrentForkPingPong() {
     pinned_arena.SaveState(7);
     diverged_arena.SaveState(7);
     run(diverged_arena, diverged_arena.BeginRecurrentWrite(), 0, 4);
-    const std::array<gufo::hip::SsmSequenceState, 3> sequences{{
+    const std::array<gufo::hip::QwenBatchSequence, 3> sequences{{
         {pinned_arena.BeginRecurrentWrite(), {}, 0, 3},
         {plain_arena.BeginRecurrentWrite(), {}, 3, 5},
         {diverged_arena.BeginRecurrentWrite(), {}, 8, 2},
@@ -523,7 +523,7 @@ void TestRecurrentForkPingPong() {
     expect(sequences[0].state.Diverges() && !sequences[1].state.Diverges() &&
                !sequences[2].state.Diverges(),
            "batched sequences did not get the expected buffer pairs");
-    gufo::test::DeviceBuffer<gufo::hip::SsmSequenceState> device_sequences{
+    gufo::test::DeviceBuffer<gufo::hip::QwenBatchSequence> device_sequences{
         std::span(sequences)};
     poison(sequences[0].state, pinned_arena.stream);
     for (std::uint32_t layer = 0; layer < layers; ++layer) {

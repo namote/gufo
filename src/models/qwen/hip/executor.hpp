@@ -60,9 +60,6 @@ public:
 class HipblasLtGemm;
 class QwenGpuExecutor;
 
-class QwenGpuModel;
-void CheckQwenBatchShape(const QwenGpuModel& model, std::size_t sessions);
-
 struct QwenGpuBatchItem {
   QwenGpuExecutor* executor{nullptr};
   tokenization::TokenId token_id{0};
@@ -290,8 +287,8 @@ struct QwenAttentionScratch {
 };
 
 struct QwenSsmScratch {
-  std::span<SsmSequenceState> sequences;
-  SsmSequenceState* device_sequences;
+  std::span<QwenBatchSequence> sequences;
+  QwenBatchSequence* device_sequences;
   std::span<float> qkv;
   std::span<float> conv_out;
   std::span<float> gate;
@@ -339,8 +336,8 @@ template<typename T>
 /// set, which holds the widest pass's rows for every session.
 struct QwenPassScratchSet {
   std::unique_ptr<std::uint32_t[]> host_rows;
-  std::unique_ptr<SsmSequenceState[]> sequences;
-  SsmSequenceState* device_sequences{};
+  std::unique_ptr<QwenBatchSequence[]> sequences;
+  QwenBatchSequence* device_sequences{};
   std::size_t rows{0};
   float* hidden{nullptr};
   float* normed{nullptr};

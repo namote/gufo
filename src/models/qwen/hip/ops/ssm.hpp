@@ -48,11 +48,14 @@ struct QwenRecurrentStateIo {
   }
 };
 
-struct SsmSequenceState {
+// Device row ranges and per-session state for a packed decode or verification.
+struct QwenBatchSequence {
   QwenRecurrentStateIo state;
   SsmReplayCapture replay;
   std::uint32_t row_offset{0};
   std::uint32_t rows{0};
+  const float* writer_settings{};
+  const float* residual_settings{};
 };
 
 /// Captures the raw recurrent inputs for every row in a verification batch so
@@ -100,8 +103,8 @@ void LaunchSSMConvRecurrenceBatch(
     const float* qkv_in, const float* conv_weights, float* conv_out,
     const float* alpha_buf, const float* beta_buf, const float* ssm_a,
     const float* ssm_dt, const float* ssm_norm, const float* gate,
-    float* out_buf, std::span<const SsmSequenceState> sequences,
-    const SsmSequenceState* device_sequences, std::uint32_t layer_idx,
+    float* out_buf, std::span<const QwenBatchSequence> sequences,
+    const QwenBatchSequence* device_sequences, std::uint32_t layer_idx,
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim,
     std::size_t projection_row_stride, std::size_t inner_row_stride,

@@ -490,7 +490,7 @@ std::size_t Q8ActivationBytes(std::size_t rows, std::size_t row_elements) {
 std::size_t QwenPassScratchSet::Bytes(const models::qwen::ModelConfig& config,
                                       std::size_t rows, bool weights) {
   const auto w = ScratchWidths(config);
-  std::size_t bytes = CheckedMultiply(rows, sizeof(SsmSequenceState));
+  std::size_t bytes = CheckedMultiply(rows, sizeof(QwenBatchSequence));
   for (const std::size_t width :
        {w.hidden, w.hidden, w.attention, w.kv, w.kv, w.hidden, w.intermediate,
         w.intermediate, w.intermediate, w.hidden, w.projection, w.ssm_qkv,
@@ -510,10 +510,10 @@ QwenPassScratchSet QwenPassScratchSet::Allocate(
   QwenPassScratchSet set;
   set.rows = rows;
   set.host_rows = std::make_unique<std::uint32_t[]>(CheckedMultiply(rows, 3));
-  set.sequences = std::make_unique<SsmSequenceState[]>(rows);
+  set.sequences = std::make_unique<QwenBatchSequence[]>(rows);
   try {
     HIP_CHECK(hipMalloc(&set.device_sequences,
-                        CheckedMultiply(rows, sizeof(SsmSequenceState))));
+                        CheckedMultiply(rows, sizeof(QwenBatchSequence))));
     const auto floats = [&](float** buffer, std::size_t width) {
       HIP_CHECK(hipMalloc(buffer, CheckedMultiply(CheckedMultiply(rows, width),
                                                   sizeof(float))));

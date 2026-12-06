@@ -306,12 +306,6 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
 
 }  // namespace
 
-void CheckQwenBatchShape(const QwenGpuModel& model, std::size_t sessions) {
-  if (model.AbliterationDirections() && sessions > kQwenAbliterationMaxSpans)
-    throw std::length_error(
-        "Qwen batch exceeds the loaded adaptation kernel span capacity");
-}
-
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     std::span<const QwenGpuBatchItem> items) {
   for (const auto& item : items)
@@ -350,7 +344,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
         "Qwen GPU decode width exceeds the coordinator arena capacity");
   }
 
-  CheckQwenBatchShape(*coordinator->model_, items.size());
   bool capture_replay = false;
   std::vector<models::qwen::ContinuationWrite> writes(items.size());
   for (std::size_t i = 0; i < items.size(); ++i)
@@ -404,8 +397,13 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     auto& state_arena = items[row].executor->arena_;
     auto replay = state_arena.GetSsmReplayCapture();
     replay.position = scratch.decode.prompt_tokens.data() + row;
-    ssm_sequences[row] = {state_arena.BeginRecurrentWrite(), replay,
-                          static_cast<std::uint32_t>(row), 1};
+    ssm_sequences[row] = {
+        state_arena.BeginRecurrentWrite(),
+        replay,
+        static_cast<std::uint32_t>(row),
+        1,
+        items[row].executor->AbliterationDeviceSettings(),
+        items[row].executor->AbliterationResidualDeviceSettings()};
   }
   if (ssm_sequences.size() > 1)
     HIP_CHECK(hipMemcpyAsync(scratch.ssm.device_sequences, ssm_sequences.data(),
@@ -446,33 +444,22 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
       std::span(lora_ends.data(), batch_size), arena.stream, &lora_plain);
   // Each session's row takes its own mode; nothing launches without a loaded
   // profile or while every session is OFF.
-  const float* abliteration_directions =
-      coordinator->model_->AbliterationDirections();
+  const float* directions = coordinator->model_->AbliterationDirections();
+  const auto writer = QwenAbliterationBatch::From(
+      ssm_sequences, scratch.ssm.device_sequences, false);
+  const auto residual = QwenAbliterationBatch::From(
+      ssm_sequences, scratch.ssm.device_sequences, true);
   const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
-    if (abliteration_directions == nullptr)
-      return;
-    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
-    for (std::size_t row = 0; row < batch_size; ++row)
-      spans[row] = {static_cast<std::uint32_t>(row + 1),
-                    items[row].executor->AbliterationDeviceSettings()};
-    LaunchQwenAbliterateRows(
-        rows, abliteration_directions, std::span(spans.data(), batch_size),
-        layer, mlp, config.num_layers, static_cast<std::uint32_t>(batch_size),
-        static_cast<std::uint32_t>(hidden_size), arena.stream);
+    if (writer.count)
+      LaunchQwenAbliterateRows(rows, directions, writer, layer, mlp,
+                               config.num_layers, batch_size, hidden_size,
+                               arena.stream);
   };
-  // The post-layer residual of sessions with nonzero residual strengths;
-  // launches nothing when no session has one.
   const auto project_residual = [&](float* rows, std::uint32_t layer) {
-    if (abliteration_directions == nullptr)
-      return;
-    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
-    for (std::size_t row = 0; row < batch_size; ++row)
-      spans[row] = {static_cast<std::uint32_t>(row + 1),
-                    items[row].executor->AbliterationResidualDeviceSettings()};
-    LaunchQwenAbliterateResidualRows(
-        rows, abliteration_directions, std::span(spans.data(), batch_size),
-        layer, config.num_layers, static_cast<std::uint32_t>(batch_size),
-        static_cast<std::uint32_t>(hidden_size), arena.stream);
+    if (residual.count)
+      LaunchQwenAbliterateResidualRows(rows, directions, residual, layer,
+                                       config.num_layers, batch_size,
+                                       hidden_size, arena.stream);
   };
   EmitDecodeRouteTelemetry(weights, coordinator->policy_);
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
@@ -684,7 +671,6 @@ QwenGpuExecutor::ForwardVerificationBatch(
     throw std::invalid_argument("Qwen verification requires a coordinator");
   }
   auto& coordinator = *items.front().executor;
-  CheckQwenBatchShape(*coordinator.model_, items.size());
   const PassScratchLease pass_scratch(coordinator);
   const DrainOnUnwind drain(coordinator.arena_.stream);
   auto& arena_ = coordinator.arena_;
@@ -787,9 +773,13 @@ QwenGpuExecutor::ForwardVerificationBatch(
     auto& state_arena = item.executor->arena_;
     auto replay = state_arena.GetSsmReplayCapture();
     replay.position = scratch.decode.prompt_tokens.data() + offsets[index];
-    ssm_sequences[index] = {state_arena.BeginRecurrentWrite(), replay,
-                            static_cast<std::uint32_t>(offsets[index]),
-                            static_cast<std::uint32_t>(item.tokens.size())};
+    ssm_sequences[index] = {
+        state_arena.BeginRecurrentWrite(),
+        replay,
+        static_cast<std::uint32_t>(offsets[index]),
+        static_cast<std::uint32_t>(item.tokens.size()),
+        item.executor->AbliterationDeviceSettings(),
+        item.executor->AbliterationResidualDeviceSettings()};
     for (std::size_t row = 0; row < item.tokens.size(); ++row) {
       const auto position = item.position + static_cast<std::uint32_t>(row);
       host_tokens[offsets[index] + row] = item.tokens[row];
@@ -836,36 +826,22 @@ QwenGpuExecutor::ForwardVerificationBatch(
   // Each session's rows take its own mode, so target verification uses the
   // intervention (drafts stay unmodified); nothing launches without a loaded
   // profile or while every session is OFF.
-  const float* abliteration_directions =
-      coordinator.model_->AbliterationDirections();
+  const float* directions = coordinator.model_->AbliterationDirections();
+  const auto writer = QwenAbliterationBatch::From(
+      ssm_sequences, scratch.ssm.device_sequences, false);
+  const auto residual = QwenAbliterationBatch::From(
+      ssm_sequences, scratch.ssm.device_sequences, true);
   const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
-    if (abliteration_directions == nullptr)
-      return;
-    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
-    for (std::size_t index = 0; index < items.size(); ++index)
-      spans[index] = {static_cast<std::uint32_t>(offsets[index] +
-                                                 items[index].tokens.size()),
-                      items[index].executor->AbliterationDeviceSettings()};
-    LaunchQwenAbliterateRows(
-        rows, abliteration_directions, std::span(spans.data(), items.size()),
-        layer, mlp, config.num_layers, static_cast<std::uint32_t>(batch_size),
-        static_cast<std::uint32_t>(hidden_size), arena_.stream);
+    if (writer.count)
+      LaunchQwenAbliterateRows(rows, directions, writer, layer, mlp,
+                               config.num_layers, batch_size, hidden_size,
+                               arena_.stream);
   };
-  // The post-layer residual of sessions with nonzero residual strengths;
-  // launches nothing when no session has one.
   const auto project_residual = [&](float* rows, std::uint32_t layer) {
-    if (abliteration_directions == nullptr)
-      return;
-    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
-    for (std::size_t index = 0; index < items.size(); ++index)
-      spans[index] = {
-          static_cast<std::uint32_t>(offsets[index] +
-                                     items[index].tokens.size()),
-          items[index].executor->AbliterationResidualDeviceSettings()};
-    LaunchQwenAbliterateResidualRows(
-        rows, abliteration_directions, std::span(spans.data(), items.size()),
-        layer, config.num_layers, static_cast<std::uint32_t>(batch_size),
-        static_cast<std::uint32_t>(hidden_size), arena_.stream);
+    if (residual.count)
+      LaunchQwenAbliterateResidualRows(rows, directions, residual, layer,
+                                       config.num_layers, batch_size,
+                                       hidden_size, arena_.stream);
   };
   EmitDecodeRouteTelemetry(weights_, coordinator.policy_);
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;

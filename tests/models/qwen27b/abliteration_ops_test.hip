@@ -23,6 +23,7 @@
 
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/models/qwen/hip/ops/ssm.hpp"
 #include "tests/models/qwen/support/abliteration_subspace.hpp"
 
 namespace {
@@ -53,6 +54,31 @@ struct Device {
                     hipMemcpyDeviceToHost));
     return values;
   }
+};
+
+struct TestBatch {
+  hip::QwenBatchSequence* device{};
+  hip::QwenAbliterationBatch view{};
+  struct Span {
+    unsigned end;
+    const float* writer;
+    const float* residual{writer};
+  };
+  TestBatch(std::initializer_list<Span> spans, bool residual = false) {
+    std::vector<hip::QwenBatchSequence> sequences;
+    unsigned first = 0;
+    for (const auto& [end, writer, post_layer] : spans) {
+      sequences.push_back({{}, {}, first, end - first, writer, post_layer});
+      first = end;
+    }
+    const auto bytes = sequences.size() * sizeof(*device);
+    Check(hipMalloc(&device, bytes));
+    Check(hipMemcpy(device, sequences.data(), bytes, hipMemcpyHostToDevice));
+    view = hip::QwenAbliterationBatch::From(sequences, device, residual);
+  }
+  TestBatch(const TestBatch&) = delete;
+  ~TestBatch() { (void)hipFree(device); }
+  operator hip::QwenAbliterationBatch() const { return view; }
 };
 
 // One layer's device settings (AbliterationSettings::DeviceWords), written
@@ -117,8 +143,8 @@ void Formula(std::uint32_t hidden, std::mt19937& rng) {
   // span (left unchanged).
   const Device full(Settings2(1, {9, 9}, {7, 1.0F})),
       half(Settings2(1, {9, 9}, {7, .5F})), zero(Settings2(0, {9, 9}, {7, 0}));
-  const std::vector<hip::QwenAbliterationSpan> spans{
-      {2, full.data}, {3, nullptr}, {6, half.data}, {7, zero.data}};
+  const TestBatch spans(
+      {{2, full.data}, {3, nullptr}, {6, half.data}, {7, zero.data}});
   const std::vector<float> row_weights{1, 1, 0, .5F, .5F, .5F, 0, 0};
   const auto rows = static_cast<std::uint32_t>(row_weights.size());
   std::normal_distribution<float> normal(0.F, 3.F);
@@ -126,8 +152,8 @@ void Formula(std::uint32_t hidden, std::mt19937& rng) {
   for (auto& x : values)
     x = normal(rng);
   const Device device_rows(values), device_directions(directions);
-  hip::LaunchQwenAbliterateRows(device_rows.data, device_directions.data,
-                                spans, 1, true, 2, rows, hidden, nullptr);
+  hip::LaunchQwenAbliterateRows(device_rows.data, device_directions.data, spans,
+                                1, true, 2, rows, hidden, nullptr);
   Check(hipDeviceSynchronize());
   const auto actual = device_rows.Read(values.size());
   CheckClose(actual, Reference(values, direction, row_weights, hidden),
@@ -152,22 +178,29 @@ void OffLaunchesNothing(std::mt19937& rng) {
   // A null direction would fault if any launch read it.
   hip::LaunchQwenAbliterateRows(device_rows.data, nullptr, nullptr, 0, false, 1,
                                 2, hidden, nullptr);
-  const std::vector<hip::QwenAbliterationSpan> spans{{1, nullptr},
-                                                     {2, nullptr}};
+  const TestBatch spans({{1, nullptr}, {2, nullptr}});
   hip::LaunchQwenAbliterateRows(device_rows.data, nullptr, spans, 0, false, 1,
                                 2, hidden, nullptr);
   Check(hipDeviceSynchronize());
   Require(device_rows.Read(values.size()) == values, "OFF changed rows");
   const Device settings(Settings(0, 1, 1));
-  bool rejected = false;
-  try {
-    const std::vector<hip::QwenAbliterationSpan> nine(9, {1, settings.data});
-    hip::LaunchQwenAbliterateRows(device_rows.data, device_direction.data,
-                                  nine, 0, false, 1, 1, hidden, nullptr);
-  } catch (const std::invalid_argument&) {
-    rejected = true;
-  }
-  Require(rejected, "more than eight spans accepted");
+  const TestBatch nine({{1, nullptr},
+                        {2, nullptr},
+                        {3, nullptr},
+                        {4, nullptr},
+                        {5, nullptr},
+                        {6, nullptr},
+                        {7, nullptr},
+                        {8, nullptr},
+                        {9, settings.data}});
+  const std::vector<float> wide(9 * hidden, 1.25F);
+  const Device result(wide);
+  hip::LaunchQwenAbliterateRows(result.data, device_direction.data, nine, 0,
+                                false, 1, 9, hidden, nullptr);
+  Check(hipDeviceSynchronize());
+  CheckClose(result.Read(wide.size()),
+             Reference(wide, direction, {0, 0, 0, 0, 0, 0, 0, 0, 1}, hidden),
+             "ninth session projection");
 }
 
 // A captured graph reads the settings at launch: in-place strength and
@@ -263,8 +296,11 @@ void ResidualFormula(std::uint32_t hidden, std::mt19937& rng) {
   // every span. Writer strengths (9, 7) must not apply.
   const Device full(Settings6(1, {3, 1.0F})), over(Settings6(1, {0, 2.5F})),
       zero(Settings6(0, {4, 0}));
-  const std::vector<hip::QwenAbliterationSpan> spans{
-      {2, full.data}, {3, nullptr}, {5, over.data}, {6, zero.data}};
+  const TestBatch spans({{2, nullptr, full.data},
+                         {3, full.data, nullptr},
+                         {5, nullptr, over.data},
+                         {6, nullptr, zero.data}},
+                        true);
   const std::vector<float> row_weights{1, 1, 0, 2.5F, 2.5F, 0, 0};
   const auto rows = static_cast<std::uint32_t>(row_weights.size());
   std::normal_distribution<float> normal(0.F, 3.F);
@@ -291,7 +327,7 @@ void ResidualFormula(std::uint32_t hidden, std::mt19937& rng) {
     Require(std::abs(dot) < 1e-3, "residual strength 1 left the direction");
   }
   // No residual session: nothing launches (a null direction would fault).
-  const std::vector<hip::QwenAbliterationSpan> off{{rows, nullptr}};
+  const TestBatch off({{rows, full.data, nullptr}}, true);
   hip::LaunchQwenAbliterateResidualRows(device_rows.data, nullptr, off, 1, 2,
                                         rows, hidden, nullptr);
   Check(hipDeviceSynchronize());
@@ -420,11 +456,11 @@ void SubspaceFormula(std::uint32_t hidden, std::uint32_t k, bool residual,
       half_norm(PackedSettings(8, k, true, .5F, .5F)),
       strong(PackedSettings(16, other_k, false, 2, 2)),
       zero(PackedSettings(16, k, true, 0, 0));
-  const std::vector<hip::QwenAbliterationSpan> spans{{2, full.data},
-                                                     {3, nullptr},
-                                                     {5, half_norm.data},
-                                                     {6, strong.data},
-                                                     {7, zero.data}};
+  const TestBatch spans({{2, full.data},
+                         {3, nullptr},
+                         {5, half_norm.data},
+                         {6, strong.data},
+                         {7, zero.data}});
   struct Row {
     std::uint32_t first, count;
     double weight;
