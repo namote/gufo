@@ -153,8 +153,11 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
     return true;
   }
   // Swiglu is in place over its first operand.
-  if (!Dense(gate, x, out, n_tokens, error_msg) ||
-      !Dense(up, x, s_.shexp_gate, n_tokens, error_msg)) {
+  const LoraNest nest(*this);
+  if (!DenseImpl(gate, x, out, n_tokens, error_msg) ||
+      !DenseImpl(up, x, s_.shexp_gate, n_tokens, error_msg) ||
+      (nest.outer && !LoraAfterGroup({&gate, &up}, {out, s_.shexp_gate}, x,
+                                     n_tokens, error_msg))) {
     return false;
   }
   // A wide batch writes the down projection's staged input directly (the
@@ -758,8 +761,8 @@ bool Executor::DenseSharedSlices(const DeviceTensor& a, float* out_a,
                                  std::string* error_msg) const {
   const LoraNest nest(*this);
   return DenseSharedSlicesImpl(a, out_a, b, out_b, x, n_tokens, error_msg) &&
-         LoraAfter(nest, a, x, out_a, n_tokens, error_msg) &&
-         LoraAfter(nest, b, x, out_b, n_tokens, error_msg);
+         (!nest.outer ||
+          LoraAfterGroup({&a, &b}, {out_a, out_b}, x, n_tokens, error_msg));
 }
 
 bool Executor::Exl3DensePrefill(
@@ -782,10 +785,8 @@ bool Executor::Exl3DensePrefill(
       AssignError(error, "LoRA hook on an explicit projection stream");
       return false;
     }
-    if (!LoraAfter(nest, *weight, x, y, rows, error))
-      return false;
   }
-  return true;
+  return !nest.outer || LoraAfterGroup(weights, outputs, x, rows, error);
 }
 
 bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
@@ -795,14 +796,7 @@ bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
   const LoraNest nest(*this);
   if (!Exl3GroupImpl(weights, outputs, x, rows, error, shape_basis_n))
     return false;
-  auto output = outputs.begin();
-  for (const auto* weight : weights) {
-    if (output == outputs.end())
-      break;
-    if (!LoraAfter(nest, *weight, x, *output++, rows, error))
-      return false;
-  }
-  return true;
+  return !nest.outer || LoraAfterGroup(weights, outputs, x, rows, error);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

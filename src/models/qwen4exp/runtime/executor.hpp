@@ -1145,22 +1145,9 @@ private:
                                           int matrix) const noexcept;
   using LoraColumns = adapt::LoraColumns;
   using LoraInput = adapt::LoraInput;
-  /// adapt::AfterMatrix: adds adapted matrix `matrix`'s stacked deltas of the
-  /// input rows x ([rows][ldx], plain basis) to every destination, rows
-  /// grouped by `spans` (end rows count from x's first row; null words leave
-  /// rows unchanged). One shrink and one expand per destination for every
-  /// LoraDevice::t_rows rows; nothing is launched when no span carries
-  /// words. `row_map` (LoraRows) picks each row's x row and expert pair;
-  /// chunks then start at multiples of its x_div. With a row list, spans
-  /// count source rows and chunks move through the list.
-  bool AfterMatrix(int matrix, std::span<const LoraSpan> spans, const float* x,
-                   std::uint32_t ldx, std::uint32_t rows,
-                   std::span<const LoraColumns> columns, std::string* error,
-                   LoraRows row_map = {}) const;
-  bool AfterMatrix(int matrix, std::span<const LoraSpan> spans, LoraInput x,
-                   std::uint32_t ldx, std::uint32_t rows,
-                   std::span<const LoraColumns> columns, std::string* error,
-                   LoraRows row_map = {}) const;
+  bool ApplyHead(std::span<const LoraSpan> spans, const float* x,
+                 std::uint32_t rows, std::span<const LoraColumns> columns,
+                 std::string* error) const;
   /// The output head's delta on `rows` full-vocabulary logit rows
   /// ([rows][vocab]) of `session` from its head input rows `x`.
   bool HeadLora(const Session& session, const float* x, float* logits,
@@ -1281,6 +1268,12 @@ private:
                  float* y, std::uint32_t rows, std::string* error,
                  std::uint32_t ldy = 0, std::uint32_t first_col = 0,
                  std::uint32_t cols = 0) const;
+  bool LoraAfterGroup(std::initializer_list<const DeviceTensor*> weights,
+                      std::initializer_list<float*> outputs, const float* x,
+                      std::uint32_t rows, std::string* error, LoraRows map = {},
+                      std::uint32_t per_row = 0, std::uint32_t ldy = 0,
+                      std::uint32_t first_col = 0,
+                      std::uint32_t cols = 0) const;
   /// The routed experts' deltas over `assignments` = tokens * used rows of
   /// y ([assignments][w.rows]) in token-major order: assignment r reads
   /// expert ids[r] and x row r / x_div ([.][w.cols]); x_div = used for the
@@ -1302,8 +1295,12 @@ private:
   /// AfterMatrix per group of at most kMaxSpans sessions.
   /// With a row list (LoraRows::list), every group launches over its
   /// `list_rows` entries.
-  bool PassLora(int matrix, LoraInput x, std::uint32_t ldx, std::uint32_t rows,
-                std::uint32_t per_row, const LoraColumns& columns,
+  struct LoraTargetView {
+    int matrix;
+    LoraColumns columns;
+  };
+  bool PassLora(std::span<const LoraTargetView> targets, LoraInput x,
+                std::uint32_t ldx, std::uint32_t rows, std::uint32_t per_row,
                 LoraRows row_map, std::string* error,
                 std::uint32_t list_rows = 0) const;
   /// Every profile direction, [rows][hidden], uploaded once at load.

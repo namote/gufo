@@ -991,9 +991,12 @@ bool Executor::AttentionProjectionsBatch(const DeviceLayer& l, const float* x,
                      error);
   // Separate Q/gate has a shorter row stride than the stacked buffer; the
   // caller's views account for it.
-  return DenseBatch(l.attn_q, x, qg, rows, error) &&
-         DenseBatch(l.attn_k, x, k, rows, error) &&
-         DenseBatch(l.attn_v, x, v, rows, error);
+  const LoraNest nest(*this);
+  return DenseBatchImpl(l.attn_q, x, qg, rows, error) &&
+         DenseBatchImpl(l.attn_k, x, k, rows, error) &&
+         DenseBatchImpl(l.attn_v, x, v, rows, error) &&
+         (!nest.outer || LoraAfterGroup({&l.attn_q, &l.attn_k, &l.attn_v},
+                                        {qg, k, v}, x, rows, error));
 }
 
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
@@ -1556,22 +1559,29 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
-      if (l.linear && l.ssm_qkv.exl3 != nullptr) {
-        if (!Exl3Group({&l.ssm_qkv, &l.ssm_gate}, {base.qkv, base.z},
-                       base.mixed, rows, error) ||
-            !DenseBatch(l.ssm_alpha_beta, base.mixed, base.alpha_beta, rows,
-                        error))
+      if (l.linear) {
+        const LoraNest nest(*this);
+        const bool packed = !l.ssm_in.empty();
+        if (packed) {
+          if (!DenseBatchImpl(l.ssm_in, base.mixed, base.qkvz, rows, error))
+            return false;
+        } else if (l.ssm_qkv.exl3) {
+          if (!Exl3Group({&l.ssm_qkv, &l.ssm_gate}, {base.qkv, base.z},
+                         base.mixed, rows, error))
+            return false;
+        } else if (!DenseBatchImpl(l.ssm_qkv, base.mixed, base.qkv, rows,
+                                   error) ||
+                   !DenseBatchImpl(l.ssm_gate, base.mixed, base.z, rows, error))
           return false;
-      } else if (l.linear) {
-        if ((!l.ssm_in.empty()
-                 ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz, rows, error)
-                 : (!DenseBatch(l.ssm_qkv, base.mixed, base.qkv, rows, error) ||
-                    !DenseBatch(l.ssm_gate, base.mixed, base.z, rows,
-                                error))) ||
-            !DenseBatch(l.ssm_alpha_beta, base.mixed, base.alpha_beta, rows,
-                        error)) {
+        if (!DenseBatchImpl(l.ssm_alpha_beta, base.mixed, base.alpha_beta, rows,
+                            error) ||
+            (nest.outer &&
+             !LoraAfterGroup(
+                 {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &l.ssm_alpha_beta},
+                 {packed ? base.qkvz : nullptr, packed ? nullptr : base.qkv,
+                  packed ? nullptr : base.z, base.alpha_beta},
+                 base.mixed, rows, error)))
           return false;
-        }
       } else if (!AttentionProjectionsBatch(l, base.mixed, base.qg, base.k,
                                             base.v, rows, error)) {
         return false;

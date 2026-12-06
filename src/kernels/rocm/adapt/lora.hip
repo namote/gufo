@@ -24,14 +24,27 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 
 #include "src/kernels/rocm/adapt/lora.hpp"
 
 namespace gufo::kernels::rocm::adapt {
+
+LoraSpans PackLoraSpans(std::span<const LoraSpan> spans) {
+  if (spans.size() > kMaxSpans)
+    throw std::invalid_argument("LoRA launch exceeds eight sessions");
+  LoraSpans s{};
+  s.count = static_cast<std::uint32_t>(spans.size());
+  for (std::size_t i = 0; i < spans.size(); ++i)
+    s.spans[i] = spans[i];
+  return s;
+}
 
 namespace {
 
@@ -338,16 +351,6 @@ inline bool AnyLora(std::span<const LoraSpan> spans) {
   return false;
 }
 
-inline LoraSpans PackSpans(std::span<const LoraSpan> spans) {
-  if (spans.size() > kMaxSpans)
-    throw std::invalid_argument("LoRA launch exceeds eight sessions");
-  LoraSpans s{};
-  s.count = static_cast<std::uint32_t>(spans.size());
-  for (std::size_t i = 0; i < spans.size(); ++i)
-    s.spans[i] = spans[i];
-  return s;
-}
-
 /// `rows` launch rows (LoraRows) of x ([.][ldx], F32 or F16) into t
 /// ([rows][kMaxSessionLoras * t_rank]). Spans count source rows of this
 /// launch (end rows already relative to its first source row).
@@ -358,7 +361,7 @@ inline void LaunchLoraShrink(const X* x, std::uint32_t ldx,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
                              std::uint32_t t_rank = kMaxRank) {
-  const LoraSpans s = PackSpans(spans);
+  const LoraSpans s = PackLoraSpans(spans);
   if (rows == 0 || !AnyLora(spans))
     return;
   // Routed rows in token order rarely share an expert: a block per row
@@ -382,7 +385,7 @@ inline void LaunchLoraExpand(Y* y, std::uint32_t ldy, std::uint32_t cols,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
                              std::uint32_t t_rank = kMaxRank) {
-  const LoraSpans s = PackSpans(spans);
+  const LoraSpans s = PackLoraSpans(spans);
   if (rows == 0 || cols == 0 || !AnyLora(spans))
     return;
   hipLaunchKernelGGL(LoraExpandKernel<Y>,
@@ -390,6 +393,142 @@ inline void LaunchLoraExpand(Y* y, std::uint32_t ldy, std::uint32_t cols,
                           (rows + kExpandRows - 1) / kExpandRows),
                      dim3(kExpandThreads), 0, stream, y, ldy, cols, map,
                      col_base, slots, s, t, rows, row_map, t_rank);
+}
+
+// One block owns a disjoint K interval of one input row. Cooperating waves
+// take ranks of every projection/adapter and every expert fed by that row.
+constexpr unsigned kWave = 32;
+struct DecodeGeometry {
+  const float* x;
+  const __half* x_half;
+  const LoraSlot* slots;
+  float* partial;
+  LoraRows map;
+  std::uint32_t ldx, rows, rank, count, splits, grain;
+};
+struct DecodeGroup {
+  DecodeGeometry g;
+  // HIP's portable 4 KiB argument packet. Larger groups use the general
+  // projection path; this launch needs no device-side descriptor updates.
+  LoraDecodeProjection projection[(4096 - sizeof(DecodeGeometry)) /
+                                  sizeof(LoraDecodeProjection)];
+};
+static_assert(sizeof(DecodeGroup) <= 4096);
+
+__device__ __forceinline__ float* DecodePartials(const DecodeGeometry& g,
+                                                 unsigned p, unsigned row,
+                                                 unsigned j) {
+  return g.partial + ((std::size_t{p} * g.rows + row) * kMaxSessionLoras + j) *
+                         g.rank * g.splits;
+}
+
+__global__ void __launch_bounds__(kShrinkThreads)
+    LoraDecodeShrinkKernel(const DecodeGroup group) {
+  extern __shared__ float tile[];
+  const auto& g = group.g;
+  const auto stripes = (std::size_t{g.ldx} + g.grain - 1) / g.grain;
+  const auto begin = (stripes * blockIdx.x / g.splits) * g.grain;
+  const auto end = (stripes * (blockIdx.x + 1) / g.splits) * g.grain;
+  const unsigned lane = threadIdx.x % kWave, warp = threadIdx.x / kWave;
+  const auto first = std::size_t{blockIdx.y} * g.map.x_div;
+  const std::size_t x_offset = std::size_t{blockIdx.y} * g.ldx + begin;
+  std::size_t loaded = 0;
+  for (unsigned p = 0; p < g.count; ++p) {
+    for (auto row = first; row < first + g.map.x_div && row < g.rows; ++row) {
+      const auto* words = RowWords(group.projection[p].spans, row);
+      if (!words)
+        continue;
+      for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
+        if (words[j].slot < 0)
+          continue;
+        const auto& slot = g.slots[words[j].slot];
+        const int expert = RowPair(slot, g.map, row);
+        if (expert < 0 || slot.rank > g.rank)
+          continue;
+        // A strided projection can occupy only a prefix of its input row.
+        const auto stop = end < slot.in ? end : slot.in;
+        const auto n = stop > begin ? stop - begin : 0;
+        if (n > loaded) {
+          for (auto i = loaded + threadIdx.x; i < n; i += blockDim.x)
+            tile[i] = g.x_half ? LoraLoad(g.x_half + x_offset + i)
+                               : LoraLoad(g.x + x_offset + i);
+          __syncthreads();
+          loaded = n;
+        }
+        auto* partial = DecodePartials(g, p, row, j);
+        for (unsigned r = warp; r < slot.rank; r += kShrinkThreads / kWave) {
+          float dot = 0;
+          for (std::size_t i = lane; i < n; i += kWave) {
+            const auto at =
+                (std::size_t(expert) * slot.rank + r) * slot.in + begin + i;
+            dot += tile[i] * LoraLoad(slot.a + at);
+          }
+          for (unsigned step = kWave / 2; step; step /= 2)
+            dot += __shfl_down(dot, step, kWave);
+          if (lane == 0)
+            partial[std::size_t{r} * g.splits + blockIdx.x] = dot;
+        }
+      }
+    }
+  }
+}
+
+// Fold partials in a fixed order into LDS once per output tile. One block
+// writes one disjoint projection tile, including its stacked deltas.
+__global__ void __launch_bounds__(kExpandThreads)
+    LoraDecodeExpandKernel(const DecodeGroup group) {
+  extern __shared__ float coeff[];
+  const auto& g = group.g;
+  const unsigned p = blockIdx.z, row = blockIdx.y;
+  const auto& dst = group.projection[p];
+  const std::size_t first = std::size_t{blockIdx.x} * kExpandThreads;
+  if (first >= dst.cols)
+    return;
+  const auto* words = RowWords(dst.spans, row);
+  if (!words)
+    return;
+  const auto c = first + threadIdx.x;
+  const std::int64_t brow = c >= dst.cols
+                                ? -1
+                                : (dst.map ? std::int64_t{dst.map[c]}
+                                           : std::int64_t(dst.col_base + c));
+  float delta = 0;
+  bool written = false;
+  for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
+    if (words[j].slot < 0)
+      continue;
+    const auto& slot = g.slots[words[j].slot];
+    const int expert = RowPair(slot, g.map, row);
+    if (expert < 0 || slot.rank > g.rank)
+      continue;
+    const auto* partial = DecodePartials(g, p, row, j);
+    const unsigned lane = threadIdx.x % kWave, warp = threadIdx.x / kWave;
+    for (unsigned r = warp; r < slot.rank; r += kExpandThreads / kWave) {
+      float sum = 0;
+      for (unsigned s = lane; s < g.splits; s += kWave)
+        sum += partial[std::size_t{r} * g.splits + s];
+      for (unsigned step = kWave / 2; step; step /= 2)
+        sum += __shfl_down(sum, step, kWave);
+      if (lane == 0)
+        coeff[r] = (words[j].scale * slot.scale) * sum;
+    }
+    __syncthreads();
+    if (brow >= 0 && brow < slot.out) {
+      const auto* b =
+          slot.b + (std::size_t(expert) * slot.out + brow) * slot.rank;
+      for (unsigned r = 0; r < slot.rank; ++r)
+        delta += LoraLoad(b + r) * coeff[r];
+      written = true;
+    }
+    __syncthreads();
+  }
+  if (written) {
+    const auto offset = std::size_t{row} * dst.ldy + c;
+    if (dst.y_half)
+      LoraAdd(dst.y_half + offset, delta);
+    else
+      LoraAdd(dst.y + offset, delta);
+  }
 }
 
 }  // namespace
@@ -424,8 +563,67 @@ void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
                    row_map, t_rank);
 }
 
+bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
+                   const LoraSlot* slots,
+                   std::span<const LoraDecodeProjection> projections,
+                   std::uint32_t rows, LoraRows row_map, std::uint32_t t_rank,
+                   std::span<float> scratch, hipStream_t stream) {
+  if (projections.empty() || !rows)
+    return true;
+  unsigned cols = 0;
+  for (const auto& view : projections) {
+    if (view.spans.count > kMaxSpans)
+      throw std::invalid_argument(
+          "LoRA launch exceeds its session span capacity");
+    cols = std::max(cols, view.cols);
+  }
+  if (!cols)
+    return true;
+  row_map.x_div = std::max(row_map.x_div, 1u);
+  const auto input_rows = 1 + (rows - 1) / row_map.x_div;
+  DecodeGroup group{};
+  const auto small_rows = row_map.ids ? kExpandRows : kShrinkRows;
+  if (row_map.list || input_rows > small_rows || !ldx || !t_rank ||
+      projections.size() > std::size(group.projection))
+    return false;
+  const std::size_t per_split =
+      projections.size() * rows * kMaxSessionLoras * t_rank;
+  // Narrow K stripes still expose one block per CU on the 40-CU target
+  // when just one token and one adapter rank are live.
+  const auto grain = std::min(kWave, std::bit_floor(std::max(1u, ldx / 40)));
+  const auto stripes = (std::size_t{ldx} + grain - 1) / grain;
+  const auto splits = std::min(stripes, scratch.size() / per_split);
+  if (!splits)
+    return false;
+  const auto tile = ((stripes + splits - 1) / splits) * grain;
+  // gfx1151 has 64 KiB of LDS per workgroup.
+  if (tile * sizeof(float) > 64 * 1024)
+    return false;
+  std::copy(projections.begin(), projections.end(), group.projection);
+  group.g = {x,
+             x_half,
+             slots,
+             scratch.data(),
+             row_map,
+             ldx,
+             rows,
+             t_rank,
+             static_cast<unsigned>(projections.size()),
+             static_cast<unsigned>(splits),
+             grain};
+  hipLaunchKernelGGL(LoraDecodeShrinkKernel, dim3(splits, input_rows),
+                     dim3(kShrinkThreads), tile * sizeof(float), stream, group);
+  hipLaunchKernelGGL(LoraDecodeExpandKernel,
+                     dim3(1 + (cols - 1) / kExpandThreads, rows, group.g.count),
+                     dim3(kExpandThreads), t_rank * sizeof(float), stream,
+                     group);
+  return true;
+}
+
 hipError_t LoadLoraCodeObject() noexcept {
   const void* const kernels[] = {
+      reinterpret_cast<const void*>(LoraDecodeShrinkKernel),
+      reinterpret_cast<const void*>(LoraDecodeExpandKernel),
       reinterpret_cast<const void*>(LoraShrinkKernel<float>),
       reinterpret_cast<const void*>(LoraShrinkKernel<__half>),
       reinterpret_cast<const void*>(LoraExpandKernel<float>),

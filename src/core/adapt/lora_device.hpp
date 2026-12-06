@@ -57,18 +57,22 @@ public:
   [[nodiscard]] std::size_t ScratchFloats() const noexcept;
   [[nodiscard]] std::vector<Word> Words(const SessionLoras& loras,
                                         std::vector<bool>* mask) const;
-  /// Every destination reads the same scaled shrink. A sorted map indexes
-  /// source rows even when its list is traversed in several chunks.
-  bool Apply(hipStream_t stream, float* t, std::span<const Span> spans,
-             LoraInput x, std::uint32_t ldx, std::uint32_t rows,
-             std::span<const LoraColumns> columns, Rows map,
-             std::string* error) const;
+  using ProjectionView = kernels::rocm::adapt::LoraDecodeProjection;
+  static ProjectionView Projection(std::span<const Span> spans,
+                                   const LoraColumns& col);
+  bool ApplyGroup(hipStream_t stream, float* t, LoraInput x, std::uint32_t ldx,
+                  std::uint32_t rows,
+                  std::span<const ProjectionView> projections, Rows map,
+                  std::string* error) const;
   void Apply(hipStream_t stream, float* t, std::span<const Span> spans,
              const float* x, std::size_t ldx, float* y, std::size_t ldy,
              std::uint32_t cols, std::uint32_t rows, Rows map = {},
              const std::int32_t* colmap = nullptr) const;
 
 private:
+  bool ApplyRows(hipStream_t stream, float* t, const ProjectionView& col,
+                 LoraInput x, std::uint32_t ldx, std::uint32_t rows, Rows map,
+                 std::string* error) const;
   LoraDevice() = default;
   std::shared_ptr<const LoraRegistry> registry_;
   std::vector<const SchemaMatrix*> matrices_;

@@ -329,12 +329,16 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       if (!Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v}, {s_.qg, s_.k, s_.v}, x,
                      n_tokens, error_msg))
         return false;
-    } else if (!projections_ready &&
-               (!Quantize(x, n_tokens, c.hidden_size, &xq, error_msg) ||
-                !Dense(l.attn_q, xq, s_.qg, error_msg) ||
-                !Dense(l.attn_k, xq, s_.k, error_msg) ||
-                !Dense(l.attn_v, xq, s_.v, error_msg))) {
-      return false;
+    } else if (!projections_ready) {
+      const LoraNest nest(*this);
+      if (!Quantize(x, n_tokens, c.hidden_size, &xq, error_msg) ||
+          !DenseImpl(l.attn_q, xq, s_.qg, error_msg) ||
+          !DenseImpl(l.attn_k, xq, s_.k, error_msg) ||
+          !DenseImpl(l.attn_v, xq, s_.v, error_msg) ||
+          (nest.outer &&
+           !LoraAfterGroup({&l.attn_q, &l.attn_k, &l.attn_v},
+                           {s_.qg, s_.k, s_.v}, x, n_tokens, error_msg)))
+        return false;
     }
     // EXL3 prefill: the query rows are unpacked, normalized, rotated by
     // RoPE and (KVarN) into the KVarN frame in one pass; a KVarN layer's

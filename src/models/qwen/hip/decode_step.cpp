@@ -152,12 +152,10 @@ void ExecuteDecodeStep(
             q_projection_size, kv_size, hidden_size, arena.stream);
       }
       // Raw q (with its gate), k and v rows, before the unpack.
-      lora.After(R::kAttnQ, l, decode_scratch.normed.data(), hidden_size,
-                 ssm_scratch.qkv.data(), q_projection_size, 1);
-      lora.After(R::kAttnK, l, decode_scratch.normed.data(), hidden_size,
-                 attention_scratch.k.data(), kv_size, 1);
-      lora.After(R::kAttnV, l, decode_scratch.normed.data(), hidden_size,
-                 attention_scratch.v.data(), kv_size, 1);
+      lora.AfterGroup(l, decode_scratch.normed.data(), hidden_size, 1,
+                      {{R::kAttnQ, ssm_scratch.qkv.data(), q_projection_size},
+                       {R::kAttnK, attention_scratch.k.data(), kv_size},
+                       {R::kAttnV, attention_scratch.v.data(), kv_size}});
       // De-interleave Q and Gate from attn_q projection
       LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
                      ssm_scratch.gate.data(), config.num_attention_heads,
@@ -291,14 +289,11 @@ void ExecuteDecodeStep(
       }
       // Before the recurrence (and its replay capture) reads them.
       const float* normed = decode_scratch.normed.data();
-      lora.After(R::kAttnQkv, l, normed, hidden_size, ssm_scratch.qkv.data(),
-                 ssm_qkv_size, 1);
-      lora.After(R::kAttnGate, l, normed, hidden_size, ssm_scratch.gate.data(),
-                 ssm_inner_size, 1);
-      lora.After(R::kSsmAlpha, l, normed, hidden_size, ssm_scratch.alpha.data(),
-                 time_step_rank, 1);
-      lora.After(R::kSsmBeta, l, normed, hidden_size, ssm_scratch.beta.data(),
-                 time_step_rank, 1);
+      lora.AfterGroup(l, normed, hidden_size, 1,
+                      {{R::kAttnQkv, ssm_scratch.qkv.data(), ssm_qkv_size},
+                       {R::kAttnGate, ssm_scratch.gate.data(), ssm_inner_size},
+                       {R::kSsmAlpha, ssm_scratch.alpha.data(), time_step_rank},
+                       {R::kSsmBeta, ssm_scratch.beta.data(), time_step_rank}});
       LaunchSSMConvRecurrence(
           ssm_scratch.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
@@ -383,10 +378,9 @@ void ExecuteDecodeStep(
                    ffn_scratch.up.data(), intermediate, hidden_size,
                    arena.stream);
       }
-      lora.After(R::kFfnGate, l, normed, hidden_size, ffn_scratch.gate.data(),
-                 intermediate, 1);
-      lora.After(R::kFfnUp, l, normed, hidden_size, ffn_scratch.up.data(),
-                 intermediate, 1);
+      lora.AfterGroup(l, normed, hidden_size, 1,
+                      {{R::kFfnGate, ffn_scratch.gate.data(), intermediate},
+                       {R::kFfnUp, ffn_scratch.up.data(), intermediate}});
       LaunchBatchedSwiGLUActivation(
           ffn_scratch.gate.data(), ffn_scratch.up.data(),
           ffn_scratch.activation.data(), nullptr, intermediate, arena.stream);

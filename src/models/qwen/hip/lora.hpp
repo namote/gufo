@@ -91,11 +91,27 @@ public:
              std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
              std::uint32_t first_row = 0) const;
 
+  struct Output {
+    adapt::MatrixRole role;
+    float* y;
+    std::size_t ldy;
+  };
+
+  template<std::size_t N>
+  void AfterGroup(std::uint32_t layer, const float* x, std::size_t ldx,
+                  std::uint32_t rows, const Output (&outputs)[N]) const {
+    if (!active_)
+      return;
+    std::array<kernels::rocm::adapt::LoraDecodeProjection, N> projections;
+    AfterOutputs(layer, {x, nullptr}, ldx, rows, 0, outputs, projections);
+  }
+
 private:
-  template<typename X>
-  void AfterRows(adapt::MatrixRole role, std::uint32_t layer, const X* x,
-                 std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
-                 std::uint32_t first_row) const;
+  void AfterOutputs(
+      std::uint32_t layer, adapt::LoraInput input, std::size_t ldx,
+      std::uint32_t rows, std::uint32_t first_row,
+      std::span<const Output> outputs,
+      std::span<kernels::rocm::adapt::LoraDecodeProjection> projections) const;
   const QwenLoraDevice* device_{nullptr};
   std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows_{};
   std::size_t count_{0};

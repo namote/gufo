@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <stdexcept>
-#include <type_traits>
 
 #include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
@@ -92,49 +91,63 @@ bool QwenLoraPass::AdaptsAny(std::initializer_list<MatrixRole> roles,
 void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const float* x,
                          std::size_t ldx, float* y, std::size_t ldy,
                          std::uint32_t rows, std::uint32_t first_row) const {
-  AfterRows(role, layer, x, ldx, y, ldy, rows, first_row);
+  if (!active_)
+    return;
+  const Output output{role, y, ldy};
+  lora::LoraDecodeProjection projection;
+  AfterOutputs(layer, {x, nullptr}, ldx, rows, first_row, std::span(&output, 1),
+               std::span(&projection, 1));
 }
 
 void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const __half* x,
                          std::size_t ldx, float* y, std::size_t ldy,
                          std::uint32_t rows, std::uint32_t first_row) const {
-  AfterRows(role, layer, x, ldx, y, ldy, rows, first_row);
+  if (!active_)
+    return;
+  const Output output{role, y, ldy};
+  lora::LoraDecodeProjection projection;
+  AfterOutputs(layer, {nullptr, x}, ldx, rows, first_row, std::span(&output, 1),
+               std::span(&projection, 1));
 }
 
-template<typename X>
-void QwenLoraPass::AfterRows(MatrixRole role, std::uint32_t layer, const X* x,
-                             std::size_t ldx, float* y, std::size_t ldy,
-                             std::uint32_t rows,
-                             std::uint32_t first_row) const {
-  if (!active_ || rows == 0)
-    return;
-  const int m = device_->Matrix(role, layer);
-  if (m < 0 || !union_[static_cast<std::size_t>(m)])
-    return;
-  const auto words_of = [&](const QwenLoraRows& r) -> const QwenLoraWord* {
-    if (r.words == nullptr || r.mask == nullptr ||
-        static_cast<std::size_t>(m) >= r.mask->size() ||
-        !(*r.mask)[static_cast<std::size_t>(m)])
-      return nullptr;
-    return r.words + static_cast<std::size_t>(m) * lora::kMaxSessionLoras;
-  };
-  std::array<lora::LoraSpan, lora::kMaxSpans> spans{};
-  for (std::size_t i = 0; i < count_; ++i) {
-    auto end = rows_[i].end_row;
-    spans[i] = {end <= first_row ? 0U : std::min(end - first_row, rows),
-                words_of(rows_[i])};
+void QwenLoraPass::AfterOutputs(
+    std::uint32_t layer, adapt::LoraInput input, std::size_t ldx,
+    std::uint32_t rows, std::uint32_t first_row,
+    std::span<const Output> outputs,
+    std::span<lora::LoraDecodeProjection> projections) const {
+  std::size_t used = 0;
+  for (const auto& out : outputs) {
+    const int m = device_->Matrix(out.role, layer);
+    if (m < 0 || !union_[m])
+      continue;
+    std::array<lora::LoraSpan, lora::kMaxSpans> spans{};
+    bool any = false;
+    std::uint32_t previous = 0;
+    for (std::size_t i = 0; i < count_; ++i) {
+      const auto& r = rows_[i];
+      const auto end =
+          r.end_row <= first_row ? 0U : std::min(r.end_row - first_row, rows);
+      const bool active = r.words && r.mask &&
+                          static_cast<std::size_t>(m) < r.mask->size() &&
+                          (*r.mask)[m];
+      any |= active && end > previous;
+      previous = end;
+      spans[i] = {end, active ? r.words + static_cast<std::size_t>(m) *
+                                              lora::kMaxSessionLoras
+                              : nullptr};
+    }
+    if (!any)
+      continue;
+    const adapt::LoraColumns col{out.y, static_cast<std::uint32_t>(out.ldy),
+                                 device_->Out(m), nullptr, 0};
+    projections[used++] =
+        adapt::LoraDevice::Projection(std::span(spans.data(), count_), col);
   }
-  adapt::LoraInput input{};
-  if constexpr (std::is_same_v<X, float>)
-    input.f32 = x;
-  else
-    input.f16 = x;
-  const adapt::LoraColumns col{y, static_cast<std::uint32_t>(ldy),
-                               device_->Out(m), nullptr, 0};
+  if (used == 0 || rows == 0)
+    return;
   std::string error;
-  if (!device_->Apply(stream_, t_, std::span(spans.data(), count_), input,
-                      static_cast<std::uint32_t>(ldx), rows, std::span(&col, 1),
-                      {}, &error))
+  if (!device_->ApplyGroup(stream_, t_, input, static_cast<std::uint32_t>(ldx),
+                           rows, projections.first(used), {}, &error))
     throw std::invalid_argument(error);
 }
 

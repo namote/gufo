@@ -440,6 +440,75 @@ LoraTarget ExpertTarget(std::uint32_t rank, std::uint32_t in, std::uint32_t out,
   return t;
 }
 
+// Two expert projections share a strided token row. Ragged K crosses a
+// split, per-projection session words differ, and invalid ids skip both.
+void GroupedDecode(std::mt19937& rng) {
+  constexpr unsigned in = 1031, ldx = in + 11, out = 43, used = 2, rows = 4;
+  const auto gate = ExpertTarget(7, in, out, 3, 0.75f, rng);
+  const auto up = ExpertTarget(9, in, out, 3, 0.5f, rng);
+  const auto g = UploadSlot(gate), u = UploadSlot(up);
+  const auto first = MakeWords({{0, -0.5f}, {1, 0.75f}});
+  const auto second = MakeWords({{1, 2.0f}});
+  auto* w0 = Upload(std::vector<ka::LoraWord>(first.begin(), first.end()));
+  auto* w1 = Upload(std::vector<ka::LoraWord>(second.begin(), second.end()));
+  const auto x = HalfValues(ldx + in, rng, 1.0f);
+  const auto base = HalfValues(rows * out, rng, 1.0f);
+  const std::vector<std::int32_t> ids{1, 2, -1, 0};
+  auto* dx = Upload(x);
+  auto* di = Upload(ids);
+  auto* dg = Upload(base);
+  auto* du = Upload(std::vector<__half>(base.begin(), base.end()));
+  std::vector<std::int32_t> map(out);
+  for (unsigned c = 0; c < out; ++c)
+    map[c] = c == 0 ? -1 : static_cast<std::int32_t>(out - c);
+  auto* dm = Upload(map);
+  auto* slots = Upload(std::vector<ka::LoraSlot>{g.slot, u.slot});
+  const ka::LoraSpans gate_spans{{{used, w0}, {rows, w1}}, 2};
+  const ka::LoraSpans up_spans{{{used, nullptr}, {rows, w0}}, 2};
+  const std::array<ka::LoraDecodeProjection, 2> views{{
+      {gate_spans, dg, nullptr, out, out, nullptr, 0},
+      {up_spans, nullptr, du, out, out, dm, 0},
+  }};
+  constexpr unsigned rank = ka::LoraTRank(9);
+  // Force several waves of K into each of three splits.
+  constexpr unsigned floats =
+      3 * rows * views.size() * ka::kMaxSessionLoras * rank;
+  float* t = nullptr;
+  Check(hipMalloc(&t, floats * sizeof(float)));
+  const ka::LoraRows row_map{di, used, nullptr, nullptr, 0};
+  Expect(ka::TryLoraDecode(dx, nullptr, ldx, slots, views, rows, row_map, rank,
+                           {t, floats}, nullptr),
+         "grouped decode shape");
+  Check(hipGetLastError());
+  const auto check = [&](bool gate_view, const std::vector<float>& got) {
+    auto expected = base;
+    for (unsigned row = 0; row < rows; ++row) {
+      if (ids[row] < 0 || (!gate_view && row < used))
+        continue;
+      std::vector<float> delta(out);
+      const auto token = std::span(x).subspan((row / used) * ldx, in);
+      if (gate_view && row >= used) {
+        gufo::adapt::LoraDeltaRows(up, 2.0f, token, delta, 1, ids[row]);
+      } else {
+        gufo::adapt::LoraDeltaRows(gate, -0.5f, token, delta, 1, ids[row]);
+        gufo::adapt::LoraDeltaRows(up, 0.75f, token, delta, 1, ids[row]);
+      }
+      for (unsigned c = 0; c < out; ++c) {
+        if (gate_view || map[c] >= 0)
+          expected[row * out + c] += delta[gate_view ? c : map[c]];
+      }
+    }
+    Expect(Close(got, expected, 2e-3f, "grouped decode"),
+           "grouped split-K and session scales");
+  };
+  check(true, Download(dg, base.size()));
+  const auto halves = Download(du, base.size());
+  check(false, std::vector<float>(halves.begin(), halves.end()));
+  for (void* p : std::initializer_list<void*>{g.a, g.b, u.a, u.b, w0, w1, dx,
+                                              di, dg, du, dm, slots, t})
+    Check(hipFree(p));
+}
+
 // Routed experts: rows are (token, slot) assignments, ids[r] the expert,
 // x row r / x_div (gate/up read the token's row with x_div = used; down
 // reads its own row). An id outside the bank skips the row. Two sessions:
@@ -622,6 +691,7 @@ int main() {
     SortedList(rng);
     DraftMap(rng);
     MaskedAdds(rng);
+    GroupedDecode(rng);
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << '\n';
     return 1;

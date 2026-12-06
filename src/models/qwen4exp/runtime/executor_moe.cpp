@@ -179,8 +179,8 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
   }
   // Gate and up materialise per (token, slot): each takes its LoRA delta
   // before the activation (nothing without an adapted pass).
-  if (!LoraAfterExperts(a, x, out, slots, ids, n_used, n_used, error_msg) ||
-      !LoraAfterExperts(b, x, s_.up_e, slots, ids, n_used, n_used, error_msg))
+  if (!LoraAfterGroup({&a, &b}, {out, s_.up_e}, x, slots, error_msg,
+                      {ids, n_used}, n_used))
     return false;
   Swiglu(out, s_.up_e, static_cast<std::size_t>(n_tokens) * n_used * a.rows,
          stream_);
@@ -815,11 +815,9 @@ bool Executor::Exl3AdaptedExperts(const DeviceLayer& l, const float* x,
       std::string hook_error;
       Exl3RoutedHooks hooks;
       hooks.gate_up = [&](float* gate, float* up) {
-        ok = ok &&
-             LoraAfterExperts(l.ffn_gate_exps, chunk_x, gate, assignments,
-                              chunk_ids, used, used, &hook_error) &&
-             LoraAfterExperts(l.ffn_up_exps, chunk_x, up, assignments,
-                              chunk_ids, used, used, &hook_error);
+        ok = ok && LoraAfterGroup({&l.ffn_gate_exps, &l.ffn_up_exps},
+                                  {gate, up}, chunk_x, assignments, &hook_error,
+                                  {chunk_ids, used}, used);
       };
       hooks.down = [&](const float* activation, float* down) {
         ok = ok &&

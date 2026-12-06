@@ -11,6 +11,8 @@
 
 namespace gufo::kernels::rocm::adapt {
 
+LoraSpans PackLoraSpans(std::span<const LoraSpan> spans);
+
 /// t ([rows][kMaxSessionLoras * t_rank]) = each row's stacked A x, scaled;
 /// x F32 or F16 rows. Launches nothing when no span carries words.
 /// `row_map` picks each launch row's source row, x row and expert pair
@@ -36,6 +38,25 @@ void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
                 const LoraSlot* slots, std::span<const LoraSpan> spans,
                 const float* t, std::uint32_t rows, hipStream_t stream,
                 LoraRows row_map = {}, std::uint32_t t_rank = kMaxRank);
+/// Disjoint output view for one projection of the common input. The by-value
+/// spans carry device word pointers so a captured graph follows each session.
+struct LoraDecodeProjection {
+  LoraSpans spans;
+  float* y;
+  __half* y_half;
+  std::uint32_t ldy, cols;
+  const std::int32_t* map;
+  std::uint32_t col_base;
+};
+
+/// Two launches per group. Returns false before launching when the row
+/// geometry, argument packet or supplied scratch requires the general path.
+bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
+                   const LoraSlot* slots,
+                   std::span<const LoraDecodeProjection> projections,
+                   std::uint32_t rows, LoraRows row_map, std::uint32_t t_rank,
+                   std::span<float> scratch, hipStream_t stream);
+
 /// Loads the LoRA code object (once adapters are uploaded, never during a
 /// graph capture).
 hipError_t LoadLoraCodeObject() noexcept;

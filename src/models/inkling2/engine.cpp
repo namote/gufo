@@ -436,27 +436,50 @@ struct Engine::Impl {
       return LoraWords(r.session, m) != nullptr;
     });
   }
-  /// y rows [rows][ldy] += the deltas of (role, ip) (ip -1: the head) of
-  /// the pass's sessions, x rows [rows][ldx] the matrix input; columns
-  /// [0, cols) (0: the matrix's rows).
-  void LoraAfter(hipStream_t st, float* t, LoraPass pass,
-                 adapt::MatrixRole role, int ip, const float* x, int ldx,
-                 float* y, int ldy, int rows, int cols = 0) {
-    const int m = LoraM(role, ip);
-    if (m < 0 || rows <= 0)
+  struct Projection {
+    adapt::MatrixRole role;
+    const float* x;
+    float* y;
+    int ldy;
+  };
+
+  /// Consecutive projections with the same input share their decode shrink.
+  /// The text head projects only the visible prefix of the stored vocabulary.
+  template<std::size_t N>
+  void LoraAfter(hipStream_t st, float* t, LoraPass pass, int ip, int ldx,
+                 int rows, const Projection (&outputs)[N]) {
+    if (!lora || rows <= 0)
       return;
-    std::array<LoraSpan, kernels::rocm::adapt::kMaxSpans> spans{};
-    bool any = false;
-    for (std::size_t i = 0; i < pass.size(); ++i) {
-      spans[i] = {pass[i].end_row, LoraWords(pass[i].session, m)};
-      any = any || spans[i].words != nullptr;
+    std::array<kernels::rocm::adapt::LoraDecodeProjection, N> projections;
+    for (std::size_t begin = 0; begin < N;) {
+      const float* x = outputs[begin].x;
+      std::size_t count = 0;
+      do {
+        const auto& output = outputs[begin++];
+        const int m = LoraM(output.role, ip);
+        if (m < 0)
+          continue;
+        std::array<LoraSpan, kernels::rocm::adapt::kMaxSpans> spans;
+        bool active = false;
+        for (std::size_t i = 0; i < pass.size(); ++i) {
+          spans[i] = {pass[i].end_row, LoraWords(pass[i].session, m)};
+          active = active || spans[i].words;
+        }
+        if (active) {
+          const auto stride = static_cast<std::uint32_t>(output.ldy);
+          const adapt::LoraColumns col{
+              output.y, stride, std::min(stride, lora->Out(m)), nullptr, 0};
+          projections[count++] =
+              LoraDevice::Projection(std::span(spans.data(), pass.size()), col);
+        }
+      } while (begin < N && outputs[begin].x == x);
+      std::string error;
+      if (count && !lora->ApplyGroup(
+                       st, t, {x, nullptr}, static_cast<std::uint32_t>(ldx),
+                       static_cast<std::uint32_t>(rows),
+                       std::span(projections.data(), count), {}, &error))
+        throw std::invalid_argument(error);
     }
-    if (!any)
-      return;
-    lora->Apply(st, t, std::span(spans.data(), pass.size()), x,
-                static_cast<std::size_t>(ldx), y, static_cast<std::size_t>(ldy),
-                cols > 0 ? static_cast<std::uint32_t>(cols) : lora->Out(m),
-                static_cast<std::uint32_t>(rows));
   }
   /// One session's `n` tokens of an adapted expert layer through the
   /// unfused kernels (BF16 / MXFP8: the grouped BF16 GEMV; other formats:
@@ -1556,10 +1579,11 @@ struct Engine::Impl {
       G(L.attn_rel, iq, kEmbd, Rb, kRel, T);
       G(L.attn_gate, iq, kEmbd, Gb, kQ, T);
     }
-    LoraAfter(s, lt_s, lp, R::kAttnQ, ip, iq, kEmbd, Qb, kQ, T);
-    LoraAfter(s, lt_s, lp, R::kAttnGate, ip, iq, kEmbd, Gb, kQ, T);
-    LoraAfter(s, lt_s, lp, R::kAttnK, ip, ik, kEmbd, Kb, kKV, T);
-    LoraAfter(s, lt_s, lp, R::kAttnV, ip, iv, kEmbd, Vb, kKV, T);
+    LoraAfter(s, lt_s, lp, ip, kEmbd, T,
+              {{R::kAttnQ, iq, Qb, kQ},
+               {R::kAttnGate, iq, Gb, kQ},
+               {R::kAttnK, ik, Kb, kKV},
+               {R::kAttnV, iv, Vb, kKV}});
     const float* dk = is_swa ? nullptr : dynK;
     const float* dv = is_swa ? nullptr : dynV;
     if (F.tiny_pad) {
@@ -1664,7 +1688,7 @@ struct Engine::Impl {
     } else {
       G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
     }
-    LoraAfter(s, lt_s, lp, R::kAttnOut, ip, Ob, kQ, AOp, kEmbd, T);
+    LoraAfter(s, lt_s, lp, ip, kQ, T, {{R::kAttnOut, Ob, AOp, kEmbd}});
     // E. residual / block bookkeeping
     if (ubatch_cps != nullptr) {
       for (const auto& cp : *ubatch_cps) {
@@ -2147,10 +2171,11 @@ struct Engine::Impl {
     }
     if (dpass_n != 0) {
       using R = adapt::MatrixRole;
-      LoraAfter(ds, lt_ds, DPass(), R::kAttnQ, ip, iq, kSIn, Qb, kSProj, nb);
-      LoraAfter(ds, lt_ds, DPass(), R::kAttnGate, ip, iq, kSIn, Gb, kSProj, nb);
-      LoraAfter(ds, lt_ds, DPass(), R::kAttnK, ip, ik, kSIn, Kb, kSProj, nb);
-      LoraAfter(ds, lt_ds, DPass(), R::kAttnV, ip, iv, kSIn, Vb, kSProj, nb);
+      LoraAfter(ds, lt_ds, DPass(), ip, kSIn, nb,
+                {{R::kAttnQ, iq, Qb, kSProj},
+                 {R::kAttnGate, iq, Gb, kSProj},
+                 {R::kAttnK, ik, Kb, kSProj},
+                 {R::kAttnV, iv, Vb, kSProj}});
     }
     float* dynK = d_dyn;
     float* dynV = d_dyn + 32;
@@ -2318,8 +2343,8 @@ struct Engine::Impl {
     } else
       GenericG(L.attn_output, d_ob, d_ao);
     if (dpass_n != 0)
-      LoraAfter(ds, lt_ds, DPass(), adapt::MatrixRole::kAttnOut, ip, d_ob, kQ,
-                d_ao, kEmbd, nb);
+      LoraAfter(ds, lt_ds, DPass(), ip, kQ, nb,
+                {{adapt::MatrixRole::kAttnOut, d_ob, d_ao, kEmbd}});
     {
       fs::ConvResidArgs ca{};
       ca.x = d_ao;
@@ -3085,8 +3110,8 @@ struct Engine::Impl {
     const LoraPassRows lora_rows[1] = {{~0U, &ss}};
     auto chunk = [&](const float* src_hn, int n, std::vector<float>* host) {
       G(w->output, src_hn, kEmbd, logits_d, V, n, V);
-      LoraAfter(s, lt_s, LoraPass(lora_rows), adapt::MatrixRole::kOutputHead,
-                -1, src_hn, kEmbd, logits_d, V, n, V);
+      LoraAfter(s, lt_s, LoraPass(lora_rows), -1, kEmbd, n,
+                {{adapt::MatrixRole::kOutputHead, src_hn, logits_d, V}});
       kk::Softcap(s, logits_d, static_cast<std::int64_t>(n) * V,
                   cfg->logit_softcap);
       host->resize(static_cast<std::size_t>(n) * V);

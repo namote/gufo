@@ -219,6 +219,9 @@ y += U t         then, optionally, rescale y to its norm before the step
 LoRA slot residency, session words and chunk execution live in
 `core/adapt/lora_device`. The three runtimes bind projection views and basis
 transforms to one shrink/expand implementation in `kernels/rocm/adapt`.
+On small batches, projections with a common input share a split-K shrink.
+Each workgroup reads its input stripe once, and the grouped expand reduces
+the partials in fixed order before adding them to disjoint output views.
 
 **Replaces:** `LoraFusedRoute` and the remaining per-model pass routing;
 the per-model abliteration launchers

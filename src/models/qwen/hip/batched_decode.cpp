@@ -152,10 +152,9 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
   LaunchProjection(up, scratch.decode.normed.data(), scratch.ffn.up.data(),
                    batch_size, intermediate_size, hidden_size, stream, exl3);
   const auto rows = static_cast<std::uint32_t>(batch_size);
-  lora.After(R::kFfnGate, layer_index, scratch.decode.normed.data(),
-             hidden_size, scratch.ffn.gate.data(), intermediate_size, rows);
-  lora.After(R::kFfnUp, layer_index, scratch.decode.normed.data(), hidden_size,
-             scratch.ffn.up.data(), intermediate_size, rows);
+  lora.AfterGroup(layer_index, scratch.decode.normed.data(), hidden_size, rows,
+                  {{R::kFfnGate, scratch.ffn.gate.data(), intermediate_size},
+                   {R::kFfnUp, scratch.ffn.up.data(), intermediate_size}});
   LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(), scratch.ffn.up.data(),
                                 scratch.ffn.activation.data(), nullptr,
                                 batch_size * intermediate_size, stream);
@@ -164,7 +163,7 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
 // The attention input projections of `layer` for `batch_size` normed rows:
 // q, k, v (full attention) or qkv, z (linear attention). EXL3 runs them as
 // one group; other formats project one weight at a time.
-// Then each adapted projection's LoRA delta (`lora` of `layer_index`).
+// Linear attention applies all four deltas after its control projections.
 void LaunchAttentionInputs(const models::QwenLayerWeights& layer,
                            const models::qwen::ModelConfig& config,
                            const QwenGpuScratchView& scratch,
@@ -199,17 +198,11 @@ void LaunchAttentionInputs(const models::QwenLayerWeights& layer,
     return;
   const auto rows = static_cast<std::uint32_t>(batch_size);
   if (layer.is_full_attention) {
-    lora.After(R::kAttnQ, layer_index, normed, hidden_size,
-               scratch.ssm.qkv.data(), 2 * config.AttentionSize(), rows);
-    lora.After(R::kAttnK, layer_index, normed, hidden_size,
-               scratch.attention.k.data(), kv_size, rows);
-    lora.After(R::kAttnV, layer_index, normed, hidden_size,
-               scratch.attention.v.data(), kv_size, rows);
-  } else {
-    lora.After(R::kAttnQkv, layer_index, normed, hidden_size,
-               scratch.ssm.qkv.data(), config.SsmQkvSize(), rows);
-    lora.After(R::kAttnGate, layer_index, normed, hidden_size,
-               scratch.ssm.gate.data(), config.ssm_inner_size, rows);
+    lora.AfterGroup(
+        layer_index, normed, hidden_size, rows,
+        {{R::kAttnQ, scratch.ssm.qkv.data(), 2 * config.AttentionSize()},
+         {R::kAttnK, scratch.attention.k.data(), kv_size},
+         {R::kAttnV, scratch.attention.v.data(), kv_size}});
   }
 }
 
@@ -231,10 +224,9 @@ void LaunchFfn(const models::QwenLayerWeights& layer,
         {&layer.ffn_gate, scratch.ffn.gate.data()},
         {&layer.ffn_up, scratch.ffn.up.data()}};
     LaunchExl3Projections(gate_up, normed, batch_size, exl3, stream);
-    lora.After(R::kFfnGate, layer_index, normed, hidden_size,
-               scratch.ffn.gate.data(), intermediate_size, rows);
-    lora.After(R::kFfnUp, layer_index, normed, hidden_size,
-               scratch.ffn.up.data(), intermediate_size, rows);
+    lora.AfterGroup(layer_index, normed, hidden_size, rows,
+                    {{R::kFfnGate, scratch.ffn.gate.data(), intermediate_size},
+                     {R::kFfnUp, scratch.ffn.up.data(), intermediate_size}});
     LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
                                   scratch.ffn.up.data(),
                                   scratch.ffn.activation.data(), nullptr,
@@ -265,17 +257,30 @@ void LaunchFfn(const models::QwenLayerWeights& layer,
 }
 
 struct SsmControls {
-  const float* alpha;
-  const float* beta;
+  float* alpha;
+  float* beta;
   std::size_t row_stride;
 };
 
-// Then the alpha and beta LoRA deltas (`lora` of `layer_index`).
-SsmControls LaunchSsmControls(
-    const models::QwenLayerWeights& layer, const QwenGpuScratchView& scratch,
-    std::size_t batch_size, std::size_t time_step_rank, std::size_t hidden_size,
-    hipStream_t stream, const QwenLoraPass& lora, std::uint32_t layer_index) {
+// The linear-attention input and control projections read the same normed rows.
+SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
+                              const models::qwen::ModelConfig& config,
+                              const QwenGpuScratchView& scratch,
+                              std::size_t batch_size, hipStream_t stream,
+                              const QwenLoraPass& lora,
+                              std::uint32_t layer_index) {
+  const std::size_t time_step_rank = config.ssm_time_step_rank;
+  const std::size_t hidden_size = config.hidden_size;
   const auto rows = static_cast<std::uint32_t>(batch_size);
+  const auto finish = [&](SsmControls controls) {
+    lora.AfterGroup(
+        layer_index, scratch.decode.normed.data(), hidden_size, rows,
+        {{R::kAttnQkv, scratch.ssm.qkv.data(), config.SsmQkvSize()},
+         {R::kAttnGate, scratch.ssm.gate.data(), config.ssm_inner_size},
+         {R::kSsmAlpha, controls.alpha, controls.row_stride},
+         {R::kSsmBeta, controls.beta, controls.row_stride}});
+    return controls;
+  };
   const auto& alpha = layer.ssm_alpha;
   const auto& beta = layer.ssm_beta;
   if (time_step_rank == 48 && hidden_size == 5120 &&
@@ -294,11 +299,7 @@ SsmControls LaunchSsmControls(
           reinterpret_cast<float*>(scratch.decode.weight_bf16.data());
       LaunchProjection(alpha, scratch.decode.normed.data(), packed, batch_size,
                        row_stride, hidden_size, stream);
-      lora.After(R::kSsmAlpha, layer_index, scratch.decode.normed.data(),
-                 hidden_size, packed, row_stride, rows);
-      lora.After(R::kSsmBeta, layer_index, scratch.decode.normed.data(),
-                 hidden_size, packed + time_step_rank, row_stride, rows);
-      return {packed, packed + time_step_rank, row_stride};
+      return finish({packed, packed + time_step_rank, row_stride});
     }
   }
   LaunchProjection(alpha, scratch.decode.normed.data(),
@@ -306,11 +307,8 @@ SsmControls LaunchSsmControls(
                    hidden_size, stream);
   LaunchProjection(beta, scratch.decode.normed.data(), scratch.ssm.beta.data(),
                    batch_size, time_step_rank, hidden_size, stream);
-  lora.After(R::kSsmAlpha, layer_index, scratch.decode.normed.data(),
-             hidden_size, scratch.ssm.alpha.data(), time_step_rank, rows);
-  lora.After(R::kSsmBeta, layer_index, scratch.decode.normed.data(),
-             hidden_size, scratch.ssm.beta.data(), time_step_rank, rows);
-  return {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank};
+  return finish(
+      {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank});
 }
 
 // Item indices of a batch split by whether their session's LoRA adapters
@@ -440,7 +438,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatchRows(
       static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
   const std::size_t ssm_qkv_size = config.SsmQkvSize();
   const std::size_t ssm_inner_size = config.ssm_inner_size;
-  const std::size_t time_step_rank = config.ssm_time_step_rank;
 
   std::array<std::uint32_t, kMaxDecodeBatch> host_tokens{};
   std::array<std::uint32_t, kMaxDecodeBatch> host_positions{};
@@ -601,9 +598,8 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatchRows(
     } else {
       LaunchAttentionInputs(layer, config, scratch, batch_size, arena.stream,
                             arena.Exl3Scratch(), lora, layer_index);
-      const auto controls =
-          LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
-                            hidden_size, arena.stream, lora, layer_index);
+      const auto controls = LaunchSsmControls(
+          layer, config, scratch, batch_size, arena.stream, lora, layer_index);
 
       LaunchSSMConvRecurrenceBatch(
           scratch.ssm.qkv.data(),
@@ -816,7 +812,6 @@ QwenGpuExecutor::ForwardVerificationBatch(
       static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
   const std::size_t ssm_qkv_size = config.SsmQkvSize();
   const std::size_t ssm_inner_size = config.ssm_inner_size;
-  const std::size_t time_step_rank = config.ssm_time_step_rank;
   const std::size_t captured_layer_count =
       arena_.GetTargetLayerCapture().size();
   const std::size_t feature_width = captured_layer_count * hidden_size;
@@ -1093,9 +1088,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
     } else {
       LaunchAttentionInputs(layer, config, scratch, batch_size, arena_.stream,
                             arena_.Exl3Scratch(), lora, layer_index);
-      const auto controls =
-          LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
-                            hidden_size, arena_.stream, lora, layer_index);
+      const auto controls = LaunchSsmControls(
+          layer, config, scratch, batch_size, arena_.stream, lora, layer_index);
       LaunchSSMConvRecurrenceBatch(
           scratch.ssm.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data),
