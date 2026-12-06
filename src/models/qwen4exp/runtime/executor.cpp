@@ -964,7 +964,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_speculative, 1, e->options_.max_logit_rows);
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(), "kernel code object load", error_msg))
+  if (!Check(LoadCodeObjects(), "kernel code object load", error_msg) ||
+      !Check(hip::recurrent::PrepareGdnModule(), "recurrent kernel module",
+             error_msg))
     return nullptr;
   if ((options.kvarn &&
        !Check(hip::kv::PrepareQuantizer(), "KV quantizer module", error_msg)) ||
@@ -1121,8 +1123,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->hc_fused_state_ =
       Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
   if (c.ple_layer >= 0) {
-    s.ple_history_scratch =
-        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
     // The quantizer reads each n-gram row once. On this UMA target it can
     // consume the coherent reader buffer directly, without another device
     // allocation or upload. Its address stays fixed for graph replay; the
@@ -1212,7 +1212,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     s.draft_sketch_maximum = Alloc<std::uint32_t>(a, 1, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
-        e->options_.max_speculative * kArgmaxParts *
+        std::size_t{e->options_.max_speculative} * kArgmaxParts *
             sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
     s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
     s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
@@ -1230,7 +1230,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     std::construct_at(e->mtp_candidates_host_);
     e->mtp_candidates_host_->size =
         std::min<std::size_t>(c.GenerationVocabSize(), kMtpCandidates);
-    const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
+    const auto rows =
+        std::min<std::size_t>(kTileDrafts, e->options_.max_speculative - 1);
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(
           a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
@@ -1352,7 +1353,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   const std::size_t linear_projection = std::max<std::size_t>(
       c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
   std::size_t linear_floats = T * (linear_projection + 2 * c.ssm_num_v_heads) +
-                              (T + c.ssm_conv_kernel) * c.SsmConvChannels(),
+                              T * c.SsmConvChannels(),
               attention_floats = 0, expert_floats = 0;
   const auto measure = [T](std::size_t& size) {
     return [T, &size](auto&, std::size_t width) { size += T * width; };
@@ -1384,7 +1385,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   s.qkv = s.qkvz;
   s.z = s.qkvz + T * c.SsmConvChannels();
   s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
-  s.conv_scratch = take((T + c.ssm_conv_kernel) * c.SsmConvChannels());
+  s.conv_scratch = take(T * c.SsmConvChannels());
   const auto bind_stage = [&](auto& slot, std::size_t width) {
     using Pointer = std::remove_reference_t<decltype(slot)>;
     static_assert(sizeof(*slot) == sizeof(float));
@@ -1709,7 +1710,7 @@ std::unique_ptr<Session> Executor::CreateSession(
   std::uint32_t kv_slot = 0;
   const std::size_t conv_elems = c.ConvHistoryElements();
   RollbackTables tables;
-  const auto depth = std::min(kProposalRows, options_.max_speculative - 1);
+  const auto depth = options_.max_speculative - 1;
   const auto table_count = 2 * c.LinearLayerCount() + (c.ple_layer >= 0);
   if (!tables.Allocate(s->kv_table_host_owner_, table_count, depth, error_msg))
     return nullptr;
@@ -1916,8 +1917,7 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
                               std::string* error_msg) const {
   if (depth <= session.rollback_depth_)
     return true;
-  if (depth >= options_.max_speculative || depth > kProposalRows ||
-      session.spec_tokens_ != 0) {
+  if (depth >= options_.max_speculative || session.spec_tokens_ != 0) {
     AssignError(error_msg, "invalid rollback allocation depth");
     return false;
   }
@@ -1999,8 +1999,7 @@ std::size_t Executor::SessionBytes(
           linear * (rollback_state + ring)) *
              sizeof(float) +
          linear * state * GdnStateElementBytes(options_.recurrent_state) +
-         (2 * linear + (c.ple_layer >= 0)) *
-             std::min(kProposalRows, options_.max_speculative - 1) *
+         (2 * linear + (c.ple_layer >= 0)) * (options_.max_speculative - 1) *
              sizeof(float*) +
          linear * (sizeof(GdnChainLayer) + sizeof(GdnRestoreLayer)) +
          kv_blocks + attention * index + sizeof(Session::Control) +
@@ -2045,7 +2044,7 @@ std::size_t Executor::DeferredScratchBytes() const {
   if (wide_segments > 1 + wide_segments_.size())
     bytes += (wide_segments - 1 - wide_segments_.size()) *
              (WideSegmentFloats() * sizeof(float) +
-              (2 * linear + (ple != 0)) * kProposalRows * sizeof(float*));
+              (2 * linear + (ple != 0)) * kTileDrafts * sizeof(float*));
   if (wide_segments > 1 && wide_state_.empty())
     bytes += WideStateBytes();
   // Committed spare blocks for captures, whether or not they exist yet.
@@ -2130,7 +2129,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
-  static_assert(kRows == kProposalRows);
+  static_assert(kRows == kTileDrafts);
   wide_segments_.reserve(segments);
   wide_allocations_.reserve(wide_allocations_.size() + segments -
                             wide_segments_.size());

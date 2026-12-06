@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+#include "src/kernels/rocm/recurrent/shape.hpp"
+
 namespace gufo::core {
 class GgufReader;
 }  // namespace gufo::core
@@ -83,10 +85,11 @@ struct ModelConfig {
            full_attention_interval == 4 &&
            (num_layers % full_attention_interval) == 0 && rotary_dim > 0 &&
            rotary_dim <= head_dim && (rotary_dim % 2) == 0 &&
-           ssm_conv_kernel == 4 && ssm_state_size == 128 &&
+           ssm_conv_kernel == hip::recurrent::kSsmConvTaps &&
            ssm_group_count > 0 && ssm_time_step_rank > 0 &&
            ssm_inner_size > 0 && (ssm_inner_size % ssm_time_step_rank) == 0 &&
-           SsmValueSize() == 128 && is_text_only;
+           hip::recurrent::ResidentDeltaShape(ssm_state_size, SsmValueSize()) &&
+           is_text_only;
   }
 };
 

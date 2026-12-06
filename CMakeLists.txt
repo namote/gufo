@@ -361,6 +361,10 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/w8a8/direct_wave64.hip
     src/kernels/rocm/kv/quantize.hip
     src/kernels/rocm/kv/paged_records.hip
+    src/kernels/rocm/recurrent/gdn.hip
+    src/kernels/rocm/recurrent/delta_decode.hip
+    src/kernels/rocm/recurrent/delta_rows.hip
+    src/kernels/rocm/recurrent/epilogue.hip
     src/kernels/rocm/kv/store.hip
     src/kernels/rocm/ggml/indexed_half.hip
     src/kernels/rocm/ggml/projection.hip

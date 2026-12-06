@@ -456,11 +456,10 @@ struct QwenGpuExecutor::ReplayFrame {
                                  rows * width * sizeof(float),
                                  hipMemcpyDeviceToDevice, arena.stream));
       };
-      copy(scratch.ssm.qkv.data(), arena.GetReplayQkv(op.layer, start), qkv);
-      copy(scratch.ssm.alpha.data(), arena.GetReplayAlpha(op.layer, start),
-           heads);
-      copy(scratch.ssm.beta.data(), arena.GetReplayBeta(op.layer, start),
-           heads);
+      const auto input = arena.GetReplayInputs(op.layer, start);
+      copy(scratch.ssm.qkv.data(), input.qkv, qkv);
+      copy(scratch.ssm.alpha.data(), input.alpha, heads);
+      copy(scratch.ssm.beta.data(), input.beta, heads);
       offset += rows;
     }
   }
@@ -478,14 +477,14 @@ struct QwenGpuExecutor::ReplayFrame {
               ? count
               : std::min({count - offset, until_wrap,
                           static_cast<std::uint32_t>(arena.GetScratchRows())});
+      const auto input = Staged
+                             ? recurrent::ReplayInputs{scratch.ssm.qkv.data(),
+                                                       scratch.ssm.alpha.data(),
+                                                       scratch.ssm.beta.data()}
+                             : arena.GetReplayInputs(op.layer, start);
       LaunchSSMConvRecurrenceRows(
-          Staged ? scratch.ssm.qkv.data() : arena.GetReplayQkv(op.layer, start),
-          static_cast<const float*>(layer.ssm_conv1d.data), layer_state,
-          scratch.ssm.conv_out.data(),
-          Staged ? scratch.ssm.alpha.data()
-                 : arena.GetReplayAlpha(op.layer, start),
-          Staged ? scratch.ssm.beta.data()
-                 : arena.GetReplayBeta(op.layer, start),
+          input.qkv, static_cast<const float*>(layer.ssm_conv1d.data),
+          layer_state, scratch.ssm.conv_out.data(), input.alpha, input.beta,
           static_cast<const float*>(layer.ssm_a.data),
           static_cast<const float*>(layer.ssm_dt.data), nullptr, nullptr,
           nullptr, config.SsmLayerIndex(op.layer), config.SsmQkvSize(),

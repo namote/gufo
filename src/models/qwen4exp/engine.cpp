@@ -212,12 +212,6 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     AssignError(error_msg, "draft token limit must be positive");
     return nullptr;
   }
-  if (!options.mtp_model_path.empty() &&
-      options.max_draft_tokens > kProposalRows) {
-    AssignError(error_msg,
-                "qwen4exp MTP draft width exceeds its recurrent tile");
-    return nullptr;
-  }
   if (!options.dflash_model_path.empty() && !options.mtp_model_path.empty()) {
     AssignError(error_msg, "load either an MTP or a DFlash-2 drafter");
     return nullptr;
@@ -322,7 +316,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   rocm::Executor::Options exec;
   exec.max_batch = m->PrefillThroughCapacity();
   exec.wide_batch = std::min(options.wide_pass_rows, options.max_context);
-  // A verified chain is the anchor and its drafts: at most a DFlash-2 block.
+  // Reserve one target logit row for the anchor and one for each proposal.
   const auto drafts =
       m->mtp_weights_ || m->dflash_ ? options.max_draft_tokens : 0U;
   if (drafts >= exec.max_batch) {
@@ -650,11 +644,8 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   dflash_ = hip::QwenDFlashGpuModel::Create(path, std::move(target), error_msg);
   if (!dflash_)
     return false;
-  if (options_.max_draft_tokens >= rocm::kRecurrentTileRows ||
-      !dflash_->SupportsProposal(options_.max_draft_tokens)) {
-    AssignError(
-        error_msg,
-        "DFlash capacity exceeds the draft block or target recurrent tile");
+  if (!dflash_->SupportsProposal(options_.max_draft_tokens)) {
+    AssignError(error_msg, "DFlash capacity exceeds the draft block");
     dflash_.reset();
     return false;
   }
@@ -1383,14 +1374,15 @@ bool Session::ProbeDraftChain(std::int32_t anchor, std::uint32_t depth,
                               DraftProbe* probe, std::string* error_msg) {
   const ExecutionScope execution(continuation_hooks_);
   if (!valid_ || probe == nullptr || !MtpEnabled() || tokens_.empty() ||
-      depth == 0 || depth > model_->options_.max_draft_tokens ||
-      depth > kProposalRows) {
+      depth == 0 || depth > model_->options_.max_draft_tokens) {
     AssignError(error_msg,
                 "draft probe needs a synced MTP session and a depth within its "
                 "loaded capacity");
     return false;
   }
   *probe = {};
+  probe->tokens.resize(depth);
+  probe->candidates.resize(depth);
   rocm::Executor& exec = *model_->executor_;
   const auto base = static_cast<std::uint32_t>(tokens_.size());
   valid_ = false;
@@ -2265,11 +2257,10 @@ bool Session::ProposalWork::ProposeOne(
                                         sampler.config().logit_bias_active());
   pending->gpu_greedy = gpu_greedy;
   pending->gpu_verification = gpu_verification;
-  if (!gpu_verification &&
-      session.verify_logits_.size() <
-          exec.max_speculative() * session.model_->VocabSize()) {
-    session.verify_logits_.resize(exec.max_speculative() *
-                                  session.model_->VocabSize());
+  const auto logit_values =
+      std::size_t{exec.max_speculative()} * session.model_->VocabSize();
+  if (!gpu_verification && session.verify_logits_.size() < logit_values) {
+    session.verify_logits_.resize(logit_values);
   }
   // Both execution paths use the same request-local copy rule. Scheduling
   // a peer must not change a sampled request's proposals or RNG sequence.
@@ -2401,11 +2392,11 @@ std::size_t Session::ResolveDecode(const DecodeRequest& request,
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
   if (!pending.speculative)
     return 1;
-  std::array<rocm::ArgmaxCandidate, rocm::Executor::kWideRows - 1> greedy{};
-  if (gpu_greedy &&
-      !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
-                                 std::span(chain).subspan(1), error_msg)) {
-    return false;
+  if (gpu_greedy) {
+    verify_greedy_.resize(k - 1);
+    if (!exec.GreedyMtpPredictions(verify_greedy_, sampler,
+                                   std::span(chain).subspan(1), error_msg))
+      return false;
   }
   // Full-row verification starts on the host. Compact verification may
   // download a suffix later if the target constraint changes.
@@ -2420,19 +2411,17 @@ std::size_t Session::ResolveDecode(const DecodeRequest& request,
     first_host_row = first;
     return true;
   };
-  std::array<std::span<const sampling::LogitCandidate>,
-             rocm::Executor::kWideRows - 1>
-      candidates{};
   if (gpu_verification && !gpu_greedy) {
+    verify_candidates_.resize(k - 1);
     // Accepting the anchor may activate a tool grammar, reasoning budget,
     // or exceed the bounded penalty workspace. Keep the complete-row path.
     if (!rocm::Executor::CanCompactMtpVerification(sampler) ||
-        (k > exec.max_speculative() &&
+        (k > rocm::kDecodeRows &&
          !rocm::Executor::CanCompactWideVerification(sampler, k))) {
       if (!download_remaining(0))
         return false;
-    } else if (!exec.SampledMtpCandidates(std::span(candidates).first(k - 1),
-                                          sampler, std::span(chain).subspan(1),
+    } else if (!exec.SampledMtpCandidates(verify_candidates_, sampler,
+                                          std::span(chain).subspan(1),
                                           error_msg)) {
       return false;
     }
@@ -2442,7 +2431,7 @@ std::size_t Session::ResolveDecode(const DecodeRequest& request,
                               std::int32_t draft) -> Loop::TargetRow {
     const auto row = static_cast<std::uint32_t>(index);
     if (gpu_greedy && first_host_row == k) {
-      const auto& prediction = greedy[row];
+      const auto& prediction = verify_greedy_[row];
       if (!std::isfinite(prediction.value)) {
         AssignError(error_msg, "logit distribution contains no finite values");
         return {0, Loop::RowKind::kUnavailable};
@@ -2461,8 +2450,8 @@ std::size_t Session::ResolveDecode(const DecodeRequest& request,
         return {0, Loop::RowKind::kUnavailable};
       const auto verified =
           first_host_row == k
-              ? VerifyMtpProposal(candidates[row], logical, proposals[row],
-                                  sampler)
+              ? VerifyMtpProposal(verify_candidates_[row], logical,
+                                  proposals[row], sampler)
               : VerifyMtpProposal(std::span<const float>(verify_logits_)
                                       .subspan(row * vocab, logical),
                                   proposals[row], sampler);
@@ -2794,11 +2783,10 @@ bool Session::ProposalWork::ProposeDFlash(
   pending->sampled = sampled;
   pending->gpu_greedy = gpu_greedy;
   pending->gpu_verification = gpu_verification;
-  if (!gpu_verification &&
-      session.verify_logits_.size() <
-          exec.max_speculative() * session.model_->VocabSize())
-    session.verify_logits_.resize(exec.max_speculative() *
-                                  session.model_->VocabSize());
+  const auto logit_values =
+      std::size_t{exec.max_speculative()} * session.model_->VocabSize();
+  if (!gpu_verification && session.verify_logits_.size() < logit_values)
+    session.verify_logits_.resize(logit_values);
   return true;
 }
 
@@ -3131,15 +3119,19 @@ Session::ProposalWork::ProposeBatch(
 
 bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                               std::string* error_msg, std::uint32_t residents) {
-  if (requests.size() == 1) {
-    // A cohort that lost its peers keeps their count: they are still held.
-    const auto& r = requests.front();
-    r.outcome->completed =
-        r.session->DecodeStep(r.max_tokens, *r.sampler, r.result,
-                              &r.outcome->error, r.stop_at_eos, 1, residents);
-    return r.outcome->completed;
-  }
   auto& exec = *requests.front().session->model_->executor_;
+  if (requests.size() == 1 || exec.max_speculative() > rocm::kDecodeRows) {
+    // Long proposals use the per-session verifier and its full rollback
+    // table. Packed sessions share one short tile per request.
+    bool completed = true;
+    for (const auto& r : requests) {
+      r.outcome->completed = r.session->DecodeStep(
+          r.max_tokens, *r.sampler, r.result, &r.outcome->error, r.stop_at_eos,
+          requests.size(), residents);
+      completed &= r.outcome->completed;
+    }
+    return completed;
+  }
   // Before any of this cycle's trunk work, as DecodeStep does.
   for (const auto& r : requests)
     r.session->ApplyDynamicAbliteration();

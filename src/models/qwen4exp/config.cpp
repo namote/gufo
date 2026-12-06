@@ -10,6 +10,7 @@
 #include <variant>
 
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
+#include "src/kernels/rocm/recurrent/shape.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -273,8 +274,8 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
       c.rope_sections != std::array<std::uint32_t, 4>{11, 11, 10, 0} ||
       c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
       c.indexer_top_k != 2048 || c.compress_ratio != 4 ||
-      c.ssm_conv_kernel != 4 || c.ssm_head_dim != 128 ||
-      c.ssm_num_k_heads != 16 ||
+      c.ssm_conv_kernel != hip::recurrent::kSsmConvTaps ||
+      !hip::recurrent::ResidentDeltaShape(c.ssm_head_dim, c.ssm_head_dim) ||
       (c.ple_layer >= 0 &&
        (c.ple_ngram_size != 3 || c.ple_heads_per_ngram != 8 ||
         c.ple_conv_kernel != 4))) {

@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "src/core/text/storage.hpp"
+#include "src/kernels/rocm/recurrent/storage.hpp"
 
 namespace gufo::hip {
 
@@ -34,15 +35,7 @@ enum class QwenKvCacheStorage : std::uint8_t {
   return "invalid";
 }
 
-// DeltaNet state matrix storage. Updates and reductions stay FP32; compact
-// storage rounds once per pass when the state is stored. Values are
-// serialized in compact snapshots: append, never renumber.
-enum class QwenRecurrentStateStorage : std::uint8_t {
-  kFp32,
-  kBf16,
-  // FP16 saturated to +-65504 on store (exllamav3 0244652).
-  kFp16,
-};
+using QwenRecurrentStateStorage = RecurrentStateStorage;
 
 [[nodiscard]] constexpr std::size_t QwenRecurrentStateElementBytes(
     QwenRecurrentStateStorage storage) noexcept {

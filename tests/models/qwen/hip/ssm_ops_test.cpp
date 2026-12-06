@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,8 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include "tests/support/recurrent_reference.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
@@ -34,6 +37,32 @@
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/models/qwen/support/synthetic_weights.hpp"
+
+namespace {
+using Storage = gufo::hip::QwenRecurrentStateStorage;
+namespace cpu = gufo::testing::recurrent;
+std::vector<float> DecodeState(std::span<const std::uint8_t> bytes,
+                               Storage storage) {
+  const auto stride = gufo::hip::QwenRecurrentStateElementBytes(storage);
+  std::vector<float> values(bytes.size() / stride);
+  if (storage == Storage::kFp32) {
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    return values;
+  }
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    std::uint16_t bits;
+    std::memcpy(&bits, bytes.data() + i * stride, sizeof(bits));
+    values[i] = storage == Storage::kFp16 ? float(std::bit_cast<_Float16>(bits))
+                                          : gufo::test::Bf16BitsToFloat(bits);
+  }
+  return values;
+}
+double StateBudget(Storage storage) {
+  return storage == Storage::kFp32   ? 1e-4
+         : storage == Storage::kFp16 ? .003
+                                     : .01;
+}
+}  // namespace
 
 void TestConcurrentSsmRecurrence() {
   using gufo::test::DeviceBuffer;
@@ -89,8 +118,10 @@ void TestConcurrentSsmRecurrence() {
       throw std::runtime_error(
           "concurrent SSM changed output, state or replay");
   };
-  // FP16 runs the resident recurrence (one rounding per pass) in both
-  // launches, so they still agree bit for bit.
+  const auto raw = input.CopyToHost(), w = weights.CopyToHost(),
+             ctrl = controls.CopyToHost(), aa = decay.CopyToHost(),
+             bias = dt.CopyToHost(), gamma = norm.CopyToHost(),
+             z = gate.CopyToHost();
   for (const auto storage : {Storage::kFp32, Storage::kBf16, Storage::kFp16}) {
     const std::size_t element_bytes =
         gufo::hip::QwenRecurrentStateElementBytes(storage);
@@ -132,6 +163,70 @@ void TestConcurrentSsmRecurrence() {
     };
     for (const std::size_t width : {1U, 2U, 4U, 6U, 8U, 9U}) {
       for (const bool write_output : {false, true}) {
+        const auto check_math = [&] {
+          auto history = initial_conv,
+               expected_state = DecodeState(state_bytes, storage);
+          std::vector<float> conv(total_rows * qkv), out(total_rows * inner);
+          for (std::size_t i = 0; i < width; ++i) {
+            auto h = std::span(history).subspan(
+                i * conv_per_sequence + layer * qkv * 4, qkv * 4);
+            auto state =
+                std::span(expected_state)
+                    .subspan(i * state_per_sequence + layer * heads * dim * dim,
+                             heads * dim * dim);
+            for (std::size_t row = sequences[i].row_offset;
+                 row < sequences[i].row_offset + sequences[i].rows; ++row) {
+              auto c = std::span(conv).subspan(row * qkv, qkv);
+              cpu::Convolve(std::span(raw).subspan(row * qkv, qkv), w, h, c);
+              cpu::DeltaRow(
+                  {key_heads, heads, dim, dim}, c,
+                  std::span(ctrl).subspan(row * 2 * heads, heads),
+                  std::span(ctrl).subspan((2 * row + 1) * heads, heads), aa,
+                  bias, state, std::span(out).subspan(row * inner, inner), true,
+                  gamma, std::span(z).subspan(row * inner, inner));
+              if (storage == Storage::kBf16)
+                for (auto& x : state)
+                  x = gufo::test::Bf16BitsToFloat(
+                      gufo::test::FloatToBf16Bits(x));
+            }
+          }
+          expect_equal(history, conv_state.CopyToHost());
+          const auto result = recurrent.CopyToHost();
+          const auto actual = DecodeState(result, storage);
+          const auto state_elems = heads * dim * dim;
+          for (std::size_t i = 0; i < count * layers; ++i) {
+            if (i / layers < width && i % layers == layer)
+              cpu::Error(
+                  std::span(expected_state)
+                      .subspan(i * state_elems, state_elems),
+                  std::span(actual).subspan(i * state_elems, state_elems),
+                  StateBudget(storage), "ragged state");
+            else if (std::memcmp(
+                         result.data() + i * state_elems * element_bytes,
+                         state_bytes.data() + i * state_elems * element_bytes,
+                         state_elems * element_bytes))
+              throw std::runtime_error(
+                  "concurrent SSM modified an inactive state");
+          }
+          // Both paths produce a full convolution workspace, even for
+          // state-only replay.
+          const auto actual_conv = conv_output.CopyToHost(),
+                     actual_out = output.CopyToHost();
+          const auto end =
+              sequences[width - 1].row_offset + sequences[width - 1].rows;
+          if (!std::ranges::all_of(std::span(actual_conv).subspan(end * qkv),
+                                   [](float x) { return x == 0; }) ||
+              !std::ranges::all_of(
+                  std::span(actual_out).subspan(write_output ? end * inner : 0),
+                  [](float x) { return x == 0; }))
+            throw std::runtime_error("concurrent SSM wrote inactive output");
+          cpu::Error(conv, actual_conv, 1e-4, "ragged convolution");
+          if (!write_output)
+            std::ranges::fill(out, 0.F);
+          cpu::Error(out, actual_out,
+                     storage == Storage::kBf16 ? .02 : StateBudget(storage),
+                     "ragged output");
+        };
         reset();
         for (const auto& sequence : std::span(sequences).first(width)) {
           const std::size_t row = sequence.row_offset;
@@ -144,11 +239,10 @@ void TestConcurrentSsmRecurrence() {
               key_heads, heads, dim, dim, sequence.rows, heads * 2, inner,
               nullptr, sequence.replay, storage);
         }
-        const auto expected_state = recurrent.CopyToHost();
-        std::vector<std::vector<float>> expected;
-        for (auto* buffer : {&conv_state, &conv_output, &output, &captured_qkv,
-                             &captured_alpha, &captured_beta})
-          expected.push_back(buffer->CopyToHost());
+        check_math();
+        const auto logged_qkv = captured_qkv.CopyToHost(),
+                   logged_a = captured_alpha.CopyToHost(),
+                   logged_b = captured_beta.CopyToHost();
         reset();
         gufo::hip::LaunchSSMConvRecurrenceBatch(
             input.data(), weights.data(), conv_output.data(), controls.data(),
@@ -157,16 +251,15 @@ void TestConcurrentSsmRecurrence() {
             std::span(sequences).first(width), device_sequences.data(), layer,
             qkv, key_heads, heads, dim, dim, heads * 2, inner, nullptr,
             storage);
-        expect_equal(expected_state, recurrent.CopyToHost());
-        std::size_t index = 0;
-        for (auto* buffer : {&conv_state, &conv_output, &output, &captured_qkv,
-                             &captured_alpha, &captured_beta})
-          expect_equal(expected[index++], buffer->CopyToHost());
+        check_math();
+        expect_equal(logged_qkv, captured_qkv.CopyToHost());
+        expect_equal(logged_a, captured_alpha.CopyToHost());
+        expect_equal(logged_b, captured_beta.CopyToHost());
       }
     }
   }
   std::cout << "Concurrent SSM: FP32/BF16/FP16 state, ragged rows and replay "
-               "exact\n";
+               "checked against F32\n";
 }
 
 void TestRecurrentRollbackRows(bool large_state) {
@@ -292,7 +385,7 @@ void TestRecurrentRollbackRows(bool large_state) {
 // A rollback pin moves the recurrent state between two buffers instead of
 // copying it: the pass after SaveState or RestoreState reads the pinned buffer
 // and writes the other one, later passes update in place. Every variant must
-// produce the same bytes as an unpinned in-place run of the same rows, over
+// produce the scalar model state for the committed rows, over
 // both buffer parities, a replay followed by a second (cancellation) restore,
 // FP32 resident and generic shapes, BF16 storage, launches split within one
 // pass, and pinned/unpinned sequences sharing one batched launch.
@@ -320,8 +413,8 @@ void TestRecurrentForkPingPong() {
   constexpr std::uint32_t total_rows = 16, replayed_rows = 7, split_rows = 5;
   for (const auto& shape :
        {Shape{128, 256, 2, Storage::kFp32}, Shape{128, 256, 2, Storage::kBf16},
-        Shape{128, 256, 2, Storage::kFp16},
-        Shape{32, 128, 4, Storage::kFp32}}) {
+        Shape{128, 256, 2, Storage::kFp16}, Shape{32, 128, 4, Storage::kFp32},
+        Shape{137, 2 * 257, 2, Storage::kFp32}}) {
     auto config = gufo::models::qwen::make_small_qwen_config();
     config.ssm_state_size = shape.state_size;
     config.ssm_inner_size = shape.inner_size;
@@ -425,20 +518,58 @@ void TestRecurrentForkPingPong() {
                unpinned.conv_out == reference.d_ssm_conv_state &&
                unpinned.recurrent_out == reference.d_ssm_deltanet_state,
            "an unpinned arena must update in place");
-    // FP16 state rounds once per launch: its reference splits the pass where
-    // the candidate does (a ring-bound split), so the comparison checks the
-    // buffer routing rather than the split.
-    if (shape.storage == Storage::kFp16) {
-      run(reference, unpinned, 0, split_rows);
-      run(reference, unpinned.Continued(), split_rows, total_rows - split_rows);
-    } else {
-      run(reference, unpinned, 0, total_rows);
-    }
-    const auto after_all = state_bytes(reference);
-    seed(reference);
-    run(reference, reference.BeginRecurrentWrite(), 0, replayed_rows);
-    const auto after_replay = state_bytes(reference);
-
+    const auto raw = input.CopyToHost(), w = weights.CopyToHost(),
+               al = alpha.CopyToHost(), be = beta.CopyToHost(),
+               aa = decay.CopyToHost(), bias = dt.CopyToHost(),
+               gamma = norm.CopyToHost(), z = gate.CopyToHost();
+    const auto verify =
+        [&](QwenGpuArena& arena,
+            std::initializer_list<std::pair<unsigned, unsigned>> passes) {
+          const auto bytes = state_bytes(arena);
+          const auto actual_output = output.CopyToHost();
+          const auto final_pass = *(passes.end() - 1);
+          std::vector<float> history(conv_bytes / sizeof(float)), c(qkv),
+              y(inner);
+          std::memcpy(history.data(), seed_bytes.data(), conv_bytes);
+          auto state = DecodeState(std::span(seed_bytes).subspan(conv_bytes),
+                                   shape.storage);
+          const auto actual =
+              DecodeState(std::span(bytes).subspan(conv_bytes), shape.storage);
+          for (std::size_t l = 0; l < layers; ++l) {
+            auto h = std::span(history).subspan(l * qkv * 4, qkv * 4);
+            auto r = std::span(state).subspan(l * heads * key_dim * val_dim,
+                                              heads * key_dim * val_dim);
+            for (const auto [first, rows] : passes) {
+              for (unsigned t = first; t < first + rows; ++t) {
+                cpu::Convolve(std::span(raw).subspan(t * qkv, qkv), w, h, c);
+                cpu::DeltaRow({key_heads, heads, key_dim, val_dim}, c,
+                              std::span(al).subspan(t * heads, heads),
+                              std::span(be).subspan(t * heads, heads), aa, bias,
+                              r, y, true, gamma,
+                              std::span(z).subspan(t * inner, inner));
+                if (l + 1 == layers && t >= final_pass.first &&
+                    t < final_pass.first + final_pass.second)
+                  cpu::Error(y,
+                             std::span(actual_output).subspan(t * inner, inner),
+                             shape.storage == Storage::kBf16
+                                 ? .02
+                                 : StateBudget(shape.storage),
+                             "forked output");
+                if (shape.storage == Storage::kBf16)
+                  for (auto& v : r)
+                    v = gufo::test::Bf16BitsToFloat(
+                        gufo::test::FloatToBf16Bits(v));
+              }
+              if (shape.storage == Storage::kFp16)
+                for (auto& v : r)
+                  v = static_cast<_Float16>(v);
+            }
+            cpu::Error(r, std::span(actual).subspan(l * r.size(), r.size()),
+                       StateBudget(shape.storage), "forked state");
+          }
+          if (std::memcmp(bytes.data(), history.data(), conv_bytes))
+            throw std::runtime_error("forked convolution history differs");
+        };
     seed(candidate);
     const float* previous_pin = nullptr;
     for (unsigned parity = 0; parity < 2; ++parity) {
@@ -456,8 +587,9 @@ void TestRecurrentForkPingPong() {
       poison(pass, candidate.stream);
       run(candidate, pass, 0, split_rows);
       run(candidate, pass.Continued(), split_rows, total_rows - split_rows);
-      expect(state_bytes(candidate) == after_all,
-             "diverging pass changed the recurrence");
+      verify(candidate,
+             {{0, split_rows}, {split_rows, total_rows - split_rows}});
+      const auto after_all = state_bytes(candidate);
       // A persistent snapshot must read the live buffer, whichever parity
       // holds it, and survive resetting/reusing a different arena.
       auto snapshot = candidate.SaveSnapshot(0);
@@ -488,8 +620,7 @@ void TestRecurrentForkPingPong() {
              "replay must read the pin and write elsewhere");
       poison(replay, candidate.stream);
       run(candidate, replay, 0, replayed_rows);
-      expect(state_bytes(candidate) == after_replay,
-             "replay after restore changed the recurrence");
+      verify(candidate, {{0, replayed_rows}});
       // Cancellation restores a second time; the pin survived the replay.
       candidate.RestoreState();
       expect(state_bytes(candidate) == seed_bytes,
@@ -535,27 +666,16 @@ void TestRecurrentForkPingPong() {
           shape.storage);
     }
     HIP_CHECK(hipStreamSynchronize(pinned_arena.stream));
-    seed(reference);
-    run(reference, reference.BeginRecurrentWrite(), 0, 3);
-    expect(state_bytes(pinned_arena) == state_bytes(reference),
-           "pinned sequence in a batched launch changed the recurrence");
-    seed(reference);
-    run(reference, reference.BeginRecurrentWrite(), 3, 5);
-    expect(state_bytes(plain_arena) == state_bytes(reference),
-           "unpinned sequence in a batched launch changed the recurrence");
-    seed(reference);
-    run(reference, reference.BeginRecurrentWrite(), 0, 4);
-    run(reference, reference.BeginRecurrentWrite(), 8, 2);
-    expect(state_bytes(diverged_arena) == state_bytes(reference),
-           "in-place pinned sequence in a batched launch changed the "
-           "recurrence");
+    verify(pinned_arena, {{0, 3}});
+    verify(plain_arena, {{3, 5}});
+    verify(diverged_arena, {{0, 4}, {8, 2}});
     pinned_arena.RestoreState();
     diverged_arena.RestoreState();
     expect(state_bytes(pinned_arena) == seed_bytes &&
                state_bytes(diverged_arena) == seed_bytes,
            "batched launch wrote into a pinned buffer");
   }
-  std::cout << "Recurrent fork ping-pong: pinned passes bit-exact\n";
+  std::cout << "Recurrent fork ping-pong: pinned passes match F32\n";
 }
 
 void TestBf16RecurrentMemoryAndSnapshot() {
@@ -844,75 +964,46 @@ void TestBatchedSSMConvEquivalence() {
                       batch * inner_size * sizeof(float),
                       hipMemcpyDeviceToHost));
 
-  float max_diff = 0.0F;
-  for (std::size_t i = 0; i < res_seq.size(); ++i) {
-    const float d = std::abs(res_seq[i] - res_batch[i]);
-    if (d > max_diff)
-      max_diff = d;
+  namespace ref = gufo::testing::recurrent;
+  std::vector<float> reference_state(delta_size), expected(res_seq.size()),
+      history(qkv_dim * 4), convolved(qkv_dim), zeros(num_heads);
+  for (std::size_t t = 0; t < batch; ++t) {
+    ref::Convolve(std::span(h_qkv).subspan(t * qkv_dim, qkv_dim), h_weights,
+                  history, convolved);
+    ref::DeltaRow({num_key_heads, num_heads, key_dim, val_dim}, convolved,
+                  zeros, zeros, h_ssm_a, h_ssm_dt, reference_state,
+                  std::span(expected).subspan(t * inner_size, inner_size), true,
+                  h_ssm_norm,
+                  std::span(h_gate).subspan(t * inner_size, inner_size));
   }
-  std::cout << "DeltaNet Seq vs Batch max diff: " << max_diff << "\n";
-  if (max_diff >= 1e-4F) {
-    std::cerr << "DeltaNet batched recurrence mismatch\n";
-    std::abort();
-  }
-
-  float bf16_output_max_diff = 0.0F;
-  for (std::size_t i = 0; i < res_seq.size(); ++i) {
-    if (!std::isfinite(res_bf16[i])) {
-      std::cerr << "BF16 DeltaNet decode produced non-finite output\n";
-      std::abort();
-    }
-    bf16_output_max_diff =
-        std::max(bf16_output_max_diff, std::abs(res_seq[i] - res_bf16[i]));
-  }
-
-  std::vector<float> delta_fp32(delta_size);
-  std::vector<std::uint16_t> delta_bf16(delta_size);
-  HIP_CHECK(hipMemcpy(delta_fp32.data(), d_delta_seq,
-                      delta_size * sizeof(float), hipMemcpyDeviceToHost));
-  HIP_CHECK(hipMemcpy(delta_bf16.data(), d_delta_bf16,
-                      delta_size * sizeof(std::uint16_t),
-                      hipMemcpyDeviceToHost));
-  float bf16_state_max_diff = 0.0F;
-  for (std::size_t i = 0; i < delta_size; ++i) {
-    const float value = gufo::test::Bf16BitsToFloat(delta_bf16[i]);
-    if (!std::isfinite(value)) {
-      std::cerr << "BF16 DeltaNet decode produced non-finite state\n";
-      std::abort();
-    }
-    bf16_state_max_diff =
-        std::max(bf16_state_max_diff, std::abs(delta_fp32[i] - value));
-  }
-  std::cout << "DeltaNet BF16 decode max output diff: " << bf16_output_max_diff
-            << " state diff: " << bf16_state_max_diff << "\n";
-  if (bf16_output_max_diff >= 2e-2F || bf16_state_max_diff >= 1e-2F) {
-    std::cerr << "BF16 DeltaNet decode exceeded the storage envelope\n";
-    std::abort();
-  }
-
-  // Verification and rollback replay must preserve every state bit. Reuse the
-  // existing buffers to cover both storage formats, per-row and whole-block
-  // dispatch, and omission of outputs that replay never consumes.
-  const auto expect_device_equal = [](const void* expected, const void* actual,
-                                      std::size_t bytes) {
-    std::vector<std::uint8_t> reference(bytes), candidate(bytes);
-    HIP_CHECK(
-        hipMemcpy(reference.data(), expected, bytes, hipMemcpyDeviceToHost));
-    HIP_CHECK(
-        hipMemcpy(candidate.data(), actual, bytes, hipMemcpyDeviceToHost));
-    if (reference != candidate) {
-      throw std::runtime_error("SSM verification/replay changed stored bits");
-    }
+  ref::Error(expected, res_seq, 1e-4, "serial output");
+  ref::Error(expected, res_batch, 1e-4, "prefill output");
+  ref::Error(expected, res_bf16, 2e-2, "BF16 output");
+  const auto download = []<class T>(const T* p, std::size_t n) {
+    std::vector<T> out(n);
+    HIP_CHECK(hipMemcpy(out.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
+    return out;
   };
+  const auto read_state = [&](const void* p, bool bf16) {
+    if (!bf16)
+      return download(static_cast<const float*>(p), delta_size);
+    auto bits = download(static_cast<const std::uint16_t*>(p), delta_size);
+    std::vector<float> decoded;
+    decoded.reserve(bits.size());
+    for (const auto b : bits)
+      decoded.push_back(gufo::test::Bf16BitsToFloat(b));
+    return decoded;
+  };
+  ref::Error(reference_state, read_state(d_delta_seq, false), 1e-4,
+             "serial state");
+  ref::Error(reference_state, read_state(d_delta_batch, false), 1e-4,
+             "prefill state");
+  ref::Error(reference_state, read_state(d_delta_bf16, true), 1e-2,
+             "BF16 state");
   using Storage = gufo::hip::QwenRecurrentStateStorage;
   for (const auto storage : {Storage::kFp32, Storage::kBf16}) {
     const std::size_t state_bytes =
         delta_size * gufo::hip::QwenRecurrentStateElementBytes(storage);
-    const void* reference_state = storage == Storage::kFp32
-                                      ? static_cast<void*>(d_delta_seq)
-                                      : d_delta_bf16;
-    const float* reference_output =
-        storage == Storage::kFp32 ? d_out_seq : d_out_bf16;
     for (const bool write_output : {true, false}) {
       for (const auto rows_per_launch : {std::size_t{1}, batch}) {
         HIP_CHECK(hipMemset(d_state_batch, 0, qkv_dim * 4 * sizeof(float)));
@@ -930,17 +1021,18 @@ void TestBatchedSSMConvEquivalence() {
               static_cast<std::uint32_t>(rows_per_launch), num_heads,
               inner_size, nullptr, {}, storage);
         }
-        expect_device_equal(reference_state, d_delta_batch, state_bytes);
-        expect_device_equal(d_state_seq, d_state_batch,
-                            qkv_dim * 4 * sizeof(float));
-        if (write_output) {
-          expect_device_equal(reference_output, d_out_batch,
-                              batch * inner_size * sizeof(float));
-        }
+        const bool bf16 = storage == Storage::kBf16;
+        ref::Error(reference_state, read_state(d_delta_batch, bf16),
+                   bf16 ? 1e-2 : 1e-4, "verification/replay state");
+        if (history != download(d_state_batch, history.size()))
+          throw std::runtime_error("incorrect replay convolution history");
+        if (write_output)
+          ref::Error(expected, download(d_out_batch, expected.size()),
+                     bf16 ? 2e-2 : 1e-4, "verification output");
       }
     }
   }
-  std::cout << "SSM verification and state-only replay: bit-exact\n";
+  std::cout << "SSM verification and state-only replay versus F32\n";
 
   HIP_CHECK(hipFree(d_qkv));
   HIP_CHECK(hipFree(d_w));
@@ -1141,68 +1233,17 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
     delta_bf16[i] = gufo::test::Bf16BitsToFloat(delta_bf16_bits[i]);
   }
 
-  const auto compare = [](const char* label, const std::vector<float>& want,
-                          const std::vector<float>& got) {
-    double max_abs = 0.0;
-    double magnitude = 0.0;
-    std::size_t non_finite = 0;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      if (!std::isfinite(got[i])) {
-        ++non_finite;
-        continue;
-      }
-      max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                             static_cast<double>(want[i])));
-      magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
-    }
-    const double rel = (magnitude > 0.0) ? (max_abs / magnitude) : max_abs;
-    std::cout << "  " << label << ": max_abs=" << max_abs
-              << " magnitude=" << magnitude << " rel=" << rel
-              << " non_finite=" << non_finite << "\n";
-    if (non_finite != 0 || rel > 1e-5) {
-      std::cerr << label
-                << ": row-split recurrence disagrees with the single-block "
-                   "kernel\n";
-      std::abort();
-    }
-  };
-  compare("gated output", out_ref, out_new);
-  compare("carried state", delta_ref, delta_new);
-
-  const auto compare_bf16 = [](const char* label,
-                               const std::vector<float>& want,
-                               const std::vector<float>& got,
-                               double relative_tolerance) {
-    double max_abs = 0.0;
-    double magnitude = 0.0;
-    std::size_t non_finite = 0;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      if (!std::isfinite(got[i])) {
-        ++non_finite;
-        continue;
-      }
-      max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                             static_cast<double>(want[i])));
-      magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
-    }
-    const double relative = magnitude > 0.0 ? max_abs / magnitude : max_abs;
-    std::cout << "  BF16 " << label << ": max_abs=" << max_abs
-              << " magnitude=" << magnitude << " rel=" << relative
-              << " non_finite=" << non_finite << "\n";
-    if (non_finite != 0 || relative > relative_tolerance) {
-      std::cerr << "BF16 " << label
-                << " exceeded the recurrent-storage envelope\n";
-      std::abort();
-    }
-  };
-  compare_bf16("gated output", out_ref, out_bf16, 3e-2);
-  compare_bf16("carried state", delta_ref, delta_bf16, 3e-2);
-
-  // Direct FP16 output must match the original FP32 epilogue followed by a
-  // cast, for both recurrent-state formats and both register-tile sizes.
-  // Reuse the existing scratch and restart from the same nonzero state.
+  const auto expected = cpu::ConvolvedDelta(
+      {num_key_heads, num_heads, key_dim, val_dim}, h_qkv, h_weights, h_alpha,
+      h_beta, h_ssm_a, h_ssm_dt, h_ssm_norm, h_gate, h_history, h_delta0);
+  cpu::Error(expected.out, out_ref, 1e-5, "prefill output");
+  cpu::Error(expected.out, out_new, 1e-5, "row-split output");
+  cpu::Error(expected.state, delta_ref, 1e-5, "prefill state");
+  cpu::Error(expected.state, delta_new, 1e-5, "row-split state");
+  cpu::Error(expected.state, delta_bf16, 3e-2, "row-split BF16 state");
+  cpu::Error(expected.out, out_bf16, 3e-2, "row-split BF16 output");
+  // FP16 is a stored view of the same gated output.
   for (const bool bf16_state : {false, true}) {
-    gufo::test::DeviceBuffer<std::uint16_t> expected(batch * inner_size);
     gufo::test::DeviceBuffer<std::uint16_t> actual(batch * inner_size);
     float* output = bf16_state ? d_out_bf16 : d_out_new;
     float* conv_state = bf16_state ? d_state_bf16 : d_state_new;
@@ -1211,8 +1252,6 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
     const auto storage = bf16_state
                              ? gufo::hip::QwenRecurrentStateStorage::kBf16
                              : gufo::hip::QwenRecurrentStateStorage::kFp32;
-    gufo::hip::LaunchFloatToFp16(output, expected.data(), batch * inner_size,
-                                 nullptr);
     upload(conv_state, h_history);
     if (bf16_state) {
       HIP_CHECK(hipMemcpy(state, h_delta0_bf16.data(),
@@ -1227,87 +1266,39 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
         output, nullptr, d_kq, d_ab, 0, batch, qkv_dim, num_key_heads,
         num_heads, key_dim, val_dim, nullptr, storage, actual.data());
     const auto actual_bits = actual.CopyToHost();
-    const auto expected_bits = expected.CopyToHost();
-    {
-      // This route leaves the pre-normalization recurrence output in scratch.
-      // Evaluate the formula independently to distinguish an inaccurate
-      // fusion from harmless differences in the separate FP32 calculation.
-      std::vector<float> raw(batch * inner_size);
-      download(raw, output);
-      double fused_squared_error = 0, separate_squared_error = 0;
-      double fused_max_error = 0, separate_max_error = 0;
-      std::size_t mismatches = 0, fused_closer = 0, separate_closer = 0;
-      for (std::size_t head = 0; head < batch * num_heads; ++head) {
-        double sum = 0;
-        for (std::size_t column = 0; column < val_dim; ++column) {
-          const double value = raw[head * val_dim + column];
-          sum += value * value;
-        }
-        const double inv = 1 / std::sqrt(sum / val_dim + double(1e-6F));
-        for (std::size_t column = 0; column < val_dim; ++column) {
-          const auto i = head * val_dim + column;
-          const double g = h_gate[i];
-          const double reference = double(raw[i]) * inv *
-                                   double(h_ssm_norm[column]) * g /
-                                   (1 + std::exp(-g));
-          const double fused = gufo::quant::Fp16ToFloat(actual_bits[i]);
-          const double separate = gufo::quant::Fp16ToFloat(expected_bits[i]);
-          const double fused_error = std::abs(fused - reference);
-          const double separate_error = std::abs(separate - reference);
-          // FP16 half-ULP rounding plus the existing 1e-5 FP32 envelope.
-          // Include half a subnormal step for outputs close to zero.
-          const double bound =
-              std::abs(reference) * (1.0 / 2048 + 1e-5) + std::ldexp(1.0, -25);
-          if (!std::isfinite(fused) || !std::isfinite(separate) ||
-              fused_error > bound || separate_error > bound) {
-            throw std::runtime_error("SSM FP16 epilogue exceeded FP64 bound");
-          }
-          fused_squared_error += fused_error * fused_error;
-          separate_squared_error += separate_error * separate_error;
-          fused_max_error = std::max(fused_max_error, fused_error);
-          separate_max_error = std::max(separate_max_error, separate_error);
-          if (actual_bits[i] != expected_bits[i]) {
-            if (mismatches++ < 4)
-              std::cout << "  FP16 difference " << i << ": fused=" << fused
-                        << " separate=" << separate << " FP64=" << reference
-                        << "\n";
-            fused_closer += fused_error < separate_error;
-            separate_closer += separate_error < fused_error;
-          }
-        }
+    std::vector<float> raw(batch * inner_size);
+    download(raw, output);
+    // The direct half epilogue reads this raw state projection. Check its
+    // RMS, SiLU and cast against the scalar formula as well as the full model.
+    std::vector<float> half_out(actual_bits.size());
+    for (std::size_t h = 0; h < batch * num_heads; ++h) {
+      auto row = std::span(raw).subspan(h * val_dim, val_dim);
+      double energy = 0;
+      for (const auto x : row)
+        energy += double(x) * x;
+      const double inv = 1 / std::sqrt(energy / val_dim + double(1e-6F));
+      for (unsigned j = 0; j < val_dim; ++j) {
+        const auto i = h * val_dim + j;
+        const double gate = h_gate[i], reference = row[j] * inv *
+                                                   h_ssm_norm[j] * gate /
+                                                   (1 + std::exp(-gate));
+        const double bound =
+            std::abs(reference) * (1. / 2048 + 1e-5) + std::ldexp(1., -25);
+        half_out[i] = gufo::quant::Fp16ToFloat(actual_bits[i]);
+        if (!(std::abs(half_out[i] - reference) <= bound))
+          throw std::runtime_error("FP16 gated epilogue");
       }
-      std::cout << "  FP16 oracle: mismatches=" << mismatches
-                << " fused_closer=" << fused_closer
-                << " separate_closer=" << separate_closer
-                << " fused_rmse=" << std::sqrt(fused_squared_error / raw.size())
-                << " separate_rmse="
-                << std::sqrt(separate_squared_error / raw.size())
-                << " fused_max=" << fused_max_error
-                << " separate_max=" << separate_max_error << "\n";
     }
-    if (actual_bits != expected_bits) {
-      throw std::runtime_error("fused SSM FP16 epilogue changed output bits");
-    }
+    cpu::Error(expected.out, half_out, bf16_state ? 3e-2 : 1e-3,
+               "FP16 stored output");
     std::vector<std::uint8_t> state_bits(
         delta_size * gufo::hip::QwenRecurrentStateElementBytes(storage));
     HIP_CHECK(hipMemcpy(state_bits.data(), state, state_bits.size(),
                         hipMemcpyDeviceToHost));
-    const void* expected_state =
-        bf16_state ? static_cast<void*>(delta_bf16_bits.data())
-                   : static_cast<void*>(delta_new.data());
-    if (std::memcmp(state_bits.data(), expected_state, state_bits.size()) !=
-        0) {
-      throw std::runtime_error("FP16 epilogue changed recurrent state");
-    }
+    cpu::Error(expected.state, DecodeState(state_bits, storage),
+               bf16_state ? 3e-2 : 1e-5, "FP16 epilogue state");
   }
-  // Restore the FP32 reference consumed by the Q8_1 epilogue check below.
   upload(d_out_new, out_new);
-
-  // opt-c174-ssm-epilogue-quant: with a Q8_1 destination the epilogue quantizes
-  // the gated row in the same pass instead of storing FP32 for the quantizer to
-  // read back. That has to be byte-for-byte identical to the FP32 path followed
-  // by an FP32 quantize, including the per-block scales and the tail-tile
-  // zeros.
   if (gufo::hip::IsFusedSSMEpilogueQuantizeQ8_1Supported(val_dim, inner_size)) {
     const std::size_t q8_bytes =
         gufo::hip::QuantizedActivationBytes(batch, inner_size) + 4096;
@@ -1347,20 +1338,45 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
         hipMemcpy(q8_ref.data(), d_q8_ref, q8_bytes, hipMemcpyDeviceToHost));
     HIP_CHECK(
         hipMemcpy(q8_got.data(), d_q8_got, q8_bytes, hipMemcpyDeviceToHost));
-    std::size_t mismatches = 0;
-    for (std::size_t i = 0; i < q8_bytes; ++i) {
-      if (q8_ref[i] != q8_got[i]) {
-        ++mismatches;
-      }
+    // A K32 block scales by its peak / 127. Check reconstructed values,
+    // scale and sum independently, plus every byte beyond the live rows.
+    const auto blocks = inner_size / 32, tiles = (batch + 15) / 16;
+    for (const auto* bytes : {&q8_ref, &q8_got}) {
+      for (std::size_t t = 0; t < tiles * 16; ++t)
+        for (std::size_t block = 0; block < blocks; ++block) {
+          const auto tile = t / 16 * blocks + block, lane = t % 16;
+          const auto* p = bytes->data() + tile * 576;
+          float scale, sum;
+          std::memcpy(&scale, p + 512 + lane * 4, 4);
+          std::memcpy(
+              &sum,
+              bytes->data() + tiles * blocks * 576 + (tile * 16 + lane) * 4, 4);
+          float peak = 0;
+          if (t < batch)
+            for (unsigned j = 0; j < 32; ++j)
+              peak = std::max(
+                  peak,
+                  std::abs(expected.out[t * inner_size + block * 32 + j]));
+          if (!(std::abs(scale * 127 - peak) <= peak * 1e-4))
+            throw std::runtime_error("Q8 block scale");
+          int code_sum = 0;
+          for (unsigned j = 0; j < 32; ++j) {
+            const auto c =
+                static_cast<std::int8_t>(p[j / 16 * 256 + lane * 16 + j % 16]);
+            code_sum += c;
+            const float value =
+                t < batch ? expected.out[t * inner_size + block * 32 + j] : 0.F;
+            if ((t >= batch && c != 0) ||
+                !(std::abs(c * scale - value) <= peak * (.5F / 127 + 1e-4F)))
+              throw std::runtime_error("Q8 code or tail row");
+          }
+          if (sum != code_sum * scale)
+            throw std::runtime_error("Q8 sum sidecar");
+        }
+      if (!std::all_of(bytes->end() - 4096, bytes->end(),
+                       [](auto x) { return x == 0xA5; }))
+        throw std::runtime_error("Q8 epilogue wrote past its activation");
     }
-    std::cout << "  fused Q8_1 epilogue mismatching bytes: " << mismatches
-              << " of " << q8_bytes << "\n";
-    if (mismatches != 0) {
-      std::cerr << "fused SSM Q8_1 epilogue differs from the FP32 epilogue "
-                   "plus a separate quantize\n";
-      std::abort();
-    }
-
     HIP_CHECK(hipFree(d_q8_ref));
     HIP_CHECK(hipFree(d_q8_got));
     HIP_CHECK(hipFree(d_state_q8));
@@ -1460,12 +1476,19 @@ void TestBatchedRecurrenceDivergingState(std::size_t batch) {
       HIP_CHECK(
           hipMemset(output.data(), 0, batch * inner_size * sizeof(float)));
     };
+    const auto expected = cpu::ConvolvedDelta(
+        {num_key_heads, num_heads, key_dim, val_dim}, qkv.CopyToHost(),
+        weights.CopyToHost(), alpha.CopyToHost(), beta.CopyToHost(),
+        decay.CopyToHost(), dt.CopyToHost(), norm.CopyToHost(),
+        gate.CopyToHost(), history, DecodeState(delta_seed, storage));
     const auto compare = [&](const char* route) {
       HIP_CHECK(hipDeviceSynchronize());
-      expect(
-          same_bytes(conv_in_place.CopyToHost(), conv_out.CopyToHost()) &&
-              same_bytes(delta_in_place.CopyToHost(), delta_out.CopyToHost()),
-          route);
+      expect(same_bytes(expected.history, conv_in_place.CopyToHost()) &&
+                 same_bytes(expected.history, conv_out.CopyToHost()),
+             route);
+      for (const auto* buffer : {&delta_in_place, &delta_out})
+        cpu::Error(expected.state, DecodeState(buffer->CopyToHost(), storage),
+                   StateBudget(storage), route);
       expect(same_bytes(history, conv_in.CopyToHost()) &&
                  same_bytes(delta_seed, delta_in.CopyToHost()),
              "diverging prefill wrote into the pinned buffers");
@@ -1492,8 +1515,10 @@ void TestBatchedRecurrenceDivergingState(std::size_t batch) {
     const auto plain_output = output.CopyToHost();
     run_plain(diverging);
     compare("diverging batched recurrence changed the state");
-    expect(same_bytes(plain_output, output.CopyToHost()),
-           "diverging batched recurrence changed the output");
+    cpu::Error(expected.out, plain_output, StateBudget(storage),
+               "plain output");
+    cpu::Error(expected.out, output.CopyToHost(), StateBudget(storage),
+               "diverging output");
 
     reseed();
     run_row_split(in_place);
@@ -1501,8 +1526,10 @@ void TestBatchedRecurrenceDivergingState(std::size_t batch) {
     const auto row_split_output = output.CopyToHost();
     run_row_split(diverging);
     compare("diverging row-split recurrence changed the state");
-    expect(same_bytes(row_split_output, output.CopyToHost()),
-           "diverging row-split recurrence changed the output");
+    cpu::Error(expected.out, row_split_output, StateBudget(storage),
+               "row-split output");
+    cpu::Error(expected.out, output.CopyToHost(), StateBudget(storage),
+               "diverging row-split output");
   }
 }
 

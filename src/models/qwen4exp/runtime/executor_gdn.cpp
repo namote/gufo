@@ -131,7 +131,7 @@ struct Executor::GdnRun {
     const auto& ab = l.ssm_alpha_beta;
     const auto [qkv, gate] = layer.inputs.Bind(sc);
     const auto& columns = layer.inputs.columns;
-    if (!GatedDeltaNet(
+    if (!hip::recurrent::GatedDeltaNet(
             qkv, columns.first_stride, gate, columns.second_stride,
             sc.alpha_beta, l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
             l.ssm_norm.f32(), state.conv_state, sc.conv_scratch, sc.qn, sc.kn,
@@ -267,7 +267,9 @@ void Executor::PrepareGdnPlans() {
         .fused_alpha = plain && format_.fused_decode_kernels &&
                        ab.rows == 2 * c.ssm_num_v_heads,
         .tiled = w.type == GgmlType::kQ8_0,
-        .q8 = w.type == GgmlType::kQ8_0 && c.ssm_head_dim == 128 &&
+        .q8 = w.type == GgmlType::kQ8_0 &&
+              hip::recurrent::ResidentDeltaShape(c.ssm_head_dim,
+                                                 c.ssm_head_dim) &&
               w.cols == c.SsmValueDim() && UnpaddedQ8(c.SsmValueDim()),
         .decode_rotate =
             loaded.decode_slab.count && loaded.decode_slab.k == c.SsmValueDim(),
@@ -281,20 +283,8 @@ void Executor::PrepareGdnPlans() {
                 ? 0U
                 : unsigned(l.ssm_qkv.type == GgmlType::kQ8_0) |
                       (unsigned(l.ssm_gate.type == GgmlType::kQ8_0) << 1)};
-    if (geometry.prefill_rotate) {
+    if (geometry.prefill_rotate)
       loaded.prefill_suh = output->suh;
-      // A row offset preserves the required alignment whenever the
-      // corresponding row stride satisfies SelectGdnPrefill's float2/float4
-      // predicate.
-      const auto [qkv, z] = loaded.inputs.Bind(s_);
-      const auto& stride = loaded.inputs.columns;
-      for (const bool convolved : {false, true})
-        geometry.prefill_unrotated[convolved] =
-            SelectGdnPrefill(
-                true, false, format_.stable_conv, convolved, c.ssm_conv_kernel,
-                false, true, qkv, stride.first_stride, z, stride.second_stride,
-                s_.conv_scratch, geometry.channels) != GdnPrefillRoute::kDecode;
-    }
     loaded.plans = &programs->shapes.try_emplace(geometry, geometry, kernels)
                         .first->second;
   }
@@ -378,7 +368,7 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
     *conv_restored = false;
   if (n <= 1)
     return true;  // a one-token batch updates its state in place
-  if (n > kWideSegmentRows)
+  if (session.segmented_speculation_)
     return RollbackWide(session, keep, n, error_msg);
   const Config& c = config();
   const bool conv = conv_restored && keep < n;

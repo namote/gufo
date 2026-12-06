@@ -4,6 +4,7 @@
 #include <iostream>
 
 #include "src/models/qwen4exp/cpu_ops.hpp"
+#include "tests/support/recurrent_reference.hpp"
 
 int main() {
   namespace q = gufo::models::qwen4exp;
@@ -32,5 +33,29 @@ int main() {
       return 1;
     }
     input[2] = 2;
+  }
+  // A signed scalar key and a changing V have an analytic update. Restore a
+  // prefix across the old eight-row boundary, then take a different suffix.
+  std::array<float, 1> delta{2.F}, y{}, control{}, checkpoint{};
+  std::array<float, 3> qkv{-2.F, 3.F, 0.F};
+  const double key = 3. / std::sqrt(9. + 1e-6),
+               query = -2. / std::sqrt(4. + 1e-6);
+  double analytic = 2, saved = 0;
+  for (unsigned t = 0; t < 30; ++t) {
+    if (t == 17) {
+      delta = checkpoint;
+      analytic = saved;
+    }
+    qkv[2] = std::sin(float(t));
+    gufo::testing::recurrent::DeltaRow({1, 1, 1, 1}, qkv, control, control,
+                                       control, control, delta, y, false);
+    analytic += .5 * (qkv[2] - analytic * key) * key;
+    if (std::abs(delta[0] - analytic) > 1e-6 ||
+        std::abs(y[0] - analytic * query) > 1e-6)
+      return 1;
+    if (t == 9) {
+      checkpoint = delta;
+      saved = analytic;
+    }
   }
 }

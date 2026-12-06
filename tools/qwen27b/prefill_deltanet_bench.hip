@@ -1,10 +1,8 @@
 // Standalone microbenchmark + ablation harness for the Qwen3.8-27B batched
 // DeltaNet (gated delta rule) prefill recurrence.
 //
-// Self-contained (no repository headers) so it compiles directly with hipcc on
-// the supported gfx1151 host for fast kernel-design iteration. Winning variants
-// are ported into src/models/qwen/hip/kernels/ssm_recurrence.hip and validated
-// through `nix build` plus the CTest oracles.
+// The baseline runs the production row-split kernel. Every variant is
+// scored against the host F32 recurrence outside the timed region.
 //
 // Build inside Nix with tools/bench/build.sh and this source path.
 // Run: /tmp/prefill_deltanet_bench -b 2048 -i 3
@@ -27,6 +25,7 @@
 // 2048-token layer pass. There is no matrix-core path worth taking: the
 // chunkwise-parallel form needs 1.2x (chunk 16) to 1.9x (chunk 64) more MACs,
 // which cancels the 2x BF16 WMMA rate.
+#define ENGINE_ENABLE_HIP 1
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -36,6 +35,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "src/kernels/rocm/recurrent/ssm.hpp"
+#include "tests/support/recurrent_reference.hpp"
 
 #define HIP_OK(expr)                                                    \
   do {                                                                  \
@@ -55,193 +57,6 @@ constexpr int kQkvSize = (2 * kNumKeyHeads * kKeyDim) + (kNumHeads * kValDim);
 constexpr int kInnerSize = kNumHeads * kValDim;
 constexpr int kStatePerHead = kKeyDim * kValDim;
 
-// ---------------------------------------------------------------------------
-// Baseline: verbatim copy of the production kernel
-// (src/models/qwen/hip/kernels/ssm_recurrence.hip). Two lanes own one state
-// row; every token runs four block-wide barriers and two single-thread
-// cross-warp reductions.
-// ---------------------------------------------------------------------------
-
-__launch_bounds__(256) __global__ void BaselineDeltaNet(
-    const float* __restrict__ conv_out, float* __restrict__ deltanet_state,
-    const float* __restrict__ alpha_buf, const float* __restrict__ beta_buf,
-    const float* __restrict__ ssm_a, const float* __restrict__ ssm_dt,
-    float* __restrict__ raw_out, std::size_t batch_size, std::size_t qkv_size,
-    std::uint32_t num_key_heads, std::uint32_t num_heads, std::uint32_t key_dim,
-    std::uint32_t val_dim) {
-  const std::uint32_t h = blockIdx.x;
-  if (h >= num_heads) {
-    return;
-  }
-
-  const std::size_t tid = threadIdx.x;
-  const std::size_t lane_id = tid & 31u;
-  const std::size_t warp_id = tid >> 5u;
-  const std::uint32_t kh_idx = h % num_key_heads;
-
-  float* s_matrix = deltanet_state + (static_cast<std::size_t>(h) * key_dim *
-                                      static_cast<std::size_t>(val_dim));
-
-  const float dt = ssm_dt[h];
-  const float a_val = ssm_a[h];
-
-  __shared__ float s_k[128];
-  __shared__ float s_q[128];
-  __shared__ float s_warp_k[8];
-  __shared__ float s_warp_q[8];
-  __shared__ float s_warp_kq[8];
-  __shared__ float s_scales[3];
-
-  constexpr std::size_t row_vectors_per_thread = 16;
-  constexpr std::size_t row_values_per_thread =
-      row_vectors_per_thread * sizeof(float4) / sizeof(float);
-  const std::size_t j = tid >> 1U;
-  const std::size_t row_segment = tid & 1U;
-  const std::size_t row_offset = row_segment * row_values_per_thread;
-
-  float4 s_reg[row_vectors_per_thread];
-  if (j < val_dim) {
-    const float* s_row = s_matrix + (j * key_dim) + row_offset;
-    const auto* s_row_vec = reinterpret_cast<const float4*>(s_row);
-#pragma unroll
-    for (std::size_t vi = 0; vi < row_vectors_per_thread; ++vi) {
-      s_reg[vi] = s_row_vec[vi];
-    }
-  }
-
-  for (std::size_t t = 0; t < batch_size; ++t) {
-    const float* conv_t = conv_out + (t * qkv_size);
-    const float* q_h = conv_t + (kh_idx * key_dim);
-    const float* k_h = conv_t + (num_key_heads * key_dim) + (kh_idx * key_dim);
-    const float* v_h = conv_t + (2 * num_key_heads * key_dim) + (h * val_dim);
-    const std::size_t inner_size =
-        static_cast<std::size_t>(num_heads) * val_dim;
-    float* o_h = raw_out + (t * inner_size) + (h * val_dim);
-
-    const float alpha_in = (alpha_buf + (t * num_heads))[h];
-    const float beta_in = (beta_buf + (t * num_heads))[h];
-
-    const float alpha_biased = alpha_in + dt;
-    const float alpha_softplus =
-        (alpha_biased > 20.0F) ? alpha_biased : log1pf(expf(alpha_biased));
-    const float alpha_h = expf(alpha_softplus * a_val);
-    const float beta_h = 1.0F / (1.0F + expf(-beta_in));
-
-    const float raw_k = (tid < key_dim) ? k_h[tid] : 0.0F;
-    const float raw_q = (tid < key_dim) ? q_h[tid] : 0.0F;
-    float k_sq = raw_k * raw_k;
-    float q_sq = raw_q * raw_q;
-
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      k_sq += __shfl_xor(k_sq, offset);
-      q_sq += __shfl_xor(q_sq, offset);
-    }
-    if (lane_id == 0) {
-      s_warp_k[warp_id] = k_sq;
-      s_warp_q[warp_id] = q_sq;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-      float total_k_sq = 0.0F;
-      float total_q_sq = 0.0F;
-#pragma unroll
-      for (std::size_t warp = 0; warp < 8; ++warp) {
-        total_k_sq += s_warp_k[warp];
-        total_q_sq += s_warp_q[warp];
-      }
-      s_scales[0] = 1.0F / sqrtf(total_k_sq + 1e-6F);
-      s_scales[1] = (1.0F / sqrtf(static_cast<float>(key_dim))) *
-                    (1.0F / sqrtf(total_q_sq + 1e-6F));
-    }
-    __syncthreads();
-
-    const float inv_k_norm = s_scales[0];
-    const float q_scale = s_scales[1];
-    const float norm_k = raw_k * inv_k_norm;
-    const float norm_q = raw_q * q_scale;
-
-    if (tid < 128) {
-      s_k[tid] = norm_k;
-      s_q[tid] = norm_q;
-    }
-
-    float local_kq = norm_k * norm_q;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      local_kq += __shfl_xor(local_kq, offset);
-    }
-    if (lane_id == 0) {
-      s_warp_kq[warp_id] = local_kq;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-      float total_kq = 0.0F;
-#pragma unroll
-      for (std::size_t warp = 0; warp < 8; ++warp) {
-        total_kq += s_warp_kq[warp];
-      }
-      s_scales[2] = total_kq;
-    }
-    __syncthreads();
-    const float kq_dot = s_scales[2];
-
-    if (j < val_dim) {
-      const auto* k_vec = reinterpret_cast<const float4*>(s_k) +
-                          (row_segment * row_vectors_per_thread);
-      const auto* q_vec = reinterpret_cast<const float4*>(s_q) +
-                          (row_segment * row_vectors_per_thread);
-
-      float u_j = 0.0F;
-      float p_j = 0.0F;
-
-#pragma unroll
-      for (std::size_t vi = 0; vi < row_vectors_per_thread; ++vi) {
-        float4 s4 = s_reg[vi];
-        s4.x *= alpha_h;
-        s4.y *= alpha_h;
-        s4.z *= alpha_h;
-        s4.w *= alpha_h;
-        s_reg[vi] = s4;
-
-        const float4 kv = k_vec[vi];
-        const float4 qv = q_vec[vi];
-
-        u_j += (s4.x * kv.x) + (s4.y * kv.y) + (s4.z * kv.z) + (s4.w * kv.w);
-        p_j += (s4.x * qv.x) + (s4.y * qv.y) + (s4.z * qv.z) + (s4.w * qv.w);
-      }
-
-      u_j += __shfl_xor(u_j, 1);
-      p_j += __shfl_xor(p_j, 1);
-      const float d_j = (v_h[j] - u_j) * beta_h;
-      if (row_segment == 0) {
-        o_h[j] = p_j + (d_j * kq_dot);
-      }
-
-#pragma unroll
-      for (std::size_t vi = 0; vi < row_vectors_per_thread; ++vi) {
-        float4 s4 = s_reg[vi];
-        const float4 kv = k_vec[vi];
-        s4.x += (d_j * kv.x);
-        s4.y += (d_j * kv.y);
-        s4.z += (d_j * kv.z);
-        s4.w += (d_j * kv.w);
-        s_reg[vi] = s4;
-      }
-    }
-  }
-
-  if (j < val_dim) {
-    float* s_row = s_matrix + (j * key_dim) + row_offset;
-    auto* s_row_vec = reinterpret_cast<float4*>(s_row);
-#pragma unroll
-    for (std::size_t vi = 0; vi < row_vectors_per_thread; ++vi) {
-      s_row_vec[vi] = s_reg[vi];
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Shared prologue for the row-split variants: everything in the token loop that
 // is uniform across state rows, hoisted out of the recurrence.
 //
@@ -800,8 +615,6 @@ int main(int argc, char** argv) {
   float* d_dt = nullptr;
   float* d_state = nullptr;
   float* d_out = nullptr;
-  float* d_ref = nullptr;
-  float* d_ref_state = nullptr;
   float* d_kq = nullptr;
   float* d_ab = nullptr;
   const std::size_t state_elems =
@@ -812,9 +625,7 @@ int main(int argc, char** argv) {
   HIP_OK(hipMalloc(&d_a, h_a.size() * sizeof(float)));
   HIP_OK(hipMalloc(&d_dt, h_dt.size() * sizeof(float)));
   HIP_OK(hipMalloc(&d_state, state_elems * sizeof(float)));
-  HIP_OK(hipMalloc(&d_ref_state, state_elems * sizeof(float)));
   HIP_OK(hipMalloc(&d_out, batch * kInnerSize * sizeof(float)));
-  HIP_OK(hipMalloc(&d_ref, batch * kInnerSize * sizeof(float)));
   HIP_OK(hipMalloc(&d_kq, batch * kNumKeyHeads * 3 * sizeof(float)));
   HIP_OK(hipMalloc(&d_ab, batch * kNumHeads * 2 * sizeof(float)));
   HIP_OK(hipMemcpy(d_conv, h_conv.data(), h_conv.size() * sizeof(float),
@@ -838,24 +649,14 @@ int main(int argc, char** argv) {
                      hipMemcpyDeviceToDevice));
   };
 
-  // Reference run.
-  reset_state(d_ref_state);
-  BaselineDeltaNet<<<kNumHeads, 256>>>(
-      d_conv, d_ref_state, d_alpha, d_beta, d_a, d_dt, d_ref, batch, kQkvSize,
-      kNumKeyHeads, kNumHeads, kKeyDim, kValDim);
-  HIP_OK(hipDeviceSynchronize());
-  std::vector<float> ref(batch * kInnerSize);
-  std::vector<float> ref_state(state_elems);
-  HIP_OK(hipMemcpy(ref.data(), d_ref, ref.size() * sizeof(float),
-                   hipMemcpyDeviceToHost));
-  HIP_OK(hipMemcpy(ref_state.data(), d_ref_state,
-                   ref_state.size() * sizeof(float), hipMemcpyDeviceToHost));
-
-  double ref_mag = 0.0;
-  for (float x : ref) {
-    ref_mag = std::fmax(ref_mag, std::fabs(static_cast<double>(x)));
-  }
-
+  std::vector<float> ref(batch * kInnerSize), ref_state = h_state0;
+  for (std::size_t t = 0; t < batch; ++t)
+    gufo::testing::recurrent::DeltaRow(
+        {kNumKeyHeads, kNumHeads, kKeyDim, kValDim},
+        std::span(h_conv).subspan(t * kQkvSize, kQkvSize),
+        std::span(h_alpha).subspan(t * kNumHeads, kNumHeads),
+        std::span(h_beta).subspan(t * kNumHeads, kNumHeads), h_a, h_dt,
+        ref_state, std::span(ref).subspan(t * kInnerSize, kInnerSize), false);
   const double lane_ops = static_cast<double>(kNumHeads) * kStatePerHead * 4.0 *
                           static_cast<double>(batch);
   std::printf("batch=%zu iters=%d  heads=%d key_heads=%d dk=%d dv=%d\n", batch,
@@ -865,8 +666,8 @@ int main(int argc, char** argv) {
       "lanes/cyc, 2.64 GHz = %.2f ms)\n",
       static_cast<double>(state_elems) * 4.0 / 1048576.0, lane_ops / 1e9,
       lane_ops / 2560.0 / 2.64e6);
-  std::printf("%-30s %10s %9s %10s %9s\n", "variant", "ms", "cyc/tok", "maxrel",
-              "state_rel");
+  std::printf("%-30s %10s %9s %10s %9s\n", "variant", "ms", "cyc/tok",
+              "out_rel_l2", "state_rel_l2");
 
   std::vector<float> got(batch * kInnerSize);
   std::vector<float> got_state(state_elems);
@@ -875,40 +676,35 @@ int main(int argc, char** argv) {
                      hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(got_state.data(), d_state,
                      got_state.size() * sizeof(float), hipMemcpyDeviceToHost));
-    double maxabs = 0.0;
-    bool bad = false;
-    for (std::size_t i = 0; i < ref.size(); ++i) {
-      if (!std::isfinite(got[i])) {
-        bad = true;
-        break;
-      }
-      maxabs = std::fmax(maxabs, std::fabs(static_cast<double>(got[i]) -
-                                           static_cast<double>(ref[i])));
-    }
-    double smaxabs = 0.0;
-    double smag = 0.0;
-    for (std::size_t i = 0; i < ref_state.size(); ++i) {
-      smaxabs =
-          std::fmax(smaxabs, std::fabs(static_cast<double>(got_state[i]) -
-                                       static_cast<double>(ref_state[i])));
-      smag = std::fmax(smag, std::fabs(static_cast<double>(ref_state[i])));
-    }
-    const double cyc =
-        static_cast<double>(ms) * 1e-3 * 2.64e9 / static_cast<double>(batch);
-    if (bad) {
-      std::printf("%-30s %10.3f %9.0f %10s %9s\n", name, ms, cyc, "NONFINITE",
-                  "-");
-      return;
-    }
+    const double cyc = static_cast<double>(ms) * 1e-3 * 2.64e9 / batch;
+    const double output_error =
+        gufo::testing::recurrent::Error(ref, got, 1e-4, name);
+    const double state_error =
+        gufo::testing::recurrent::Error(ref_state, got_state, 1e-4, name);
     std::printf("%-30s %10.3f %9.0f %10.2e %9.2e\n", name, ms, cyc,
-                maxabs / ref_mag, smaxabs / smag);
+                output_error, state_error);
+  };
+
+  const auto run_alpha_beta = [&] {
+    const std::size_t n = batch * kNumHeads;
+    PrepAlphaBetaKernel<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(
+        d_alpha, d_beta, d_a, d_dt, d_ab, n, kNumHeads);
+  };
+  const auto run_prep = [&] {
+    const dim3 g(kNumKeyHeads, static_cast<unsigned int>(batch));
+    PrepKqScalesKernel<<<g, 32>>>(d_conv, d_kq, batch, kQkvSize, kNumKeyHeads,
+                                  kKeyDim);
+    run_alpha_beta();
   };
 
   if (only.empty() || only == "baseline") {
     const auto launch = [&] {
-      BaselineDeltaNet<<<kNumHeads, 256>>>(
-          d_conv, d_state, d_alpha, d_beta, d_a, d_dt, d_out, batch, kQkvSize,
-          kNumKeyHeads, kNumHeads, kKeyDim, kValDim);
+      run_alpha_beta();
+      gufo::hip::LaunchDeltaRows(
+          d_conv, d_kq, d_ab,
+          gufo::hip::RecurrentStateIo::InPlace(nullptr, d_state), d_out, 0,
+          batch, kNumKeyHeads, kNumHeads,
+          gufo::hip::RecurrentStateStorage::kFp32, nullptr);
     };
     // Correctness from a clean state, then time with the reset outside the loop
     // (the state drifts across iterations, which does not change the work).
@@ -930,15 +726,6 @@ int main(int argc, char** argv) {
                      keep_state.size() * sizeof(float), hipMemcpyHostToDevice));
     check("baseline (production)", ms);
   }
-
-  const auto run_prep = [&] {
-    const dim3 g(kNumKeyHeads, static_cast<unsigned int>(batch));
-    PrepKqScalesKernel<<<g, 32>>>(d_conv, d_kq, batch, kQkvSize, kNumKeyHeads,
-                                  kKeyDim);
-    const std::size_t n = batch * kNumHeads;
-    PrepAlphaBetaKernel<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(
-        d_alpha, d_beta, d_a, d_dt, d_ab, n, kNumHeads);
-  };
 
   if (only.empty() || only == "prep") {
     const float ms = TimeMs(iters, run_prep);

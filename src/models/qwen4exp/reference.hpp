@@ -53,6 +53,12 @@ public:
                              const MtpTrace* stage_inputs = nullptr);
 
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
+  [[nodiscard]] std::span<const float> ConvHistory(unsigned layer) const {
+    return linear_.at(layer).conv;
+  }
+  [[nodiscard]] std::span<const float> DeltaState(unsigned layer) const {
+    return linear_.at(layer).state;
+  }
   void Reset();
 
 private:

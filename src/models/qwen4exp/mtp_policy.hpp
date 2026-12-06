@@ -7,15 +7,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 #include "src/core/speculative/draft_policy.hpp"
-#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/mtp_costs.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 
 namespace gufo::models::qwen4exp {
 
-using rocm::kProposalRows;
+inline constexpr unsigned kMeasuredMtpDrafts =
+    std::extent_v<decltype(kFlashNextMtpSampledSubsetMilliseconds), 1> - 1;
 
 /// The occupancy an unplanned draft cycle is priced at, or 0 for the
 /// configured session count. Greedy output does not depend on the width, and
@@ -29,11 +30,13 @@ using rocm::kProposalRows;
 }
 
 using MtpLengthState =
-    core::speculative::WidthPolicy::PrefixEvidence<kProposalRows>;
+    core::speculative::WidthPolicy::PrefixEvidence<kMeasuredMtpDrafts>;
 using MtpLengthController =
-    core::speculative::WidthPolicy::ChainHistory<MtpCostTable, kProposalRows>;
+    core::speculative::WidthPolicy::ChainHistory<MtpCostTable,
+                                                 kMeasuredMtpDrafts>;
 using MtpBatchController =
-    core::speculative::WidthPolicy::CohortHistory<MtpCostTable, kProposalRows>;
+    core::speculative::WidthPolicy::CohortHistory<MtpCostTable,
+                                                  kMeasuredMtpDrafts>;
 
 /// Softmax probability of a drafted `token` over the head's reported top
 /// candidates, or -1 when the token is not among them (the draft is their

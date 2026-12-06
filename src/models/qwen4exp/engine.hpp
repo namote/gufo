@@ -56,6 +56,7 @@ class Executor;
 class Session;
 class SnapshotState;
 struct PrefillCheckpoint;
+struct ArgmaxCandidate;
 struct ExecutorTestAccess;  // GPU tests (session_test)
 }  // namespace rocm
 
@@ -574,8 +575,8 @@ public:
   /// lookup), then rewinds the draft block to the committed position. Each
   /// depth reports the draft token and its top candidate logits.
   struct DraftProbe {
-    std::array<std::int32_t, kProposalRows> tokens{};
-    std::array<MtpCandidateLogits, kProposalRows> candidates{};
+    std::vector<std::int32_t> tokens;
+    std::vector<MtpCandidateLogits> candidates;
     std::uint32_t depth{0};
     bool small_head{false};
   };
@@ -737,6 +738,8 @@ private:
   std::vector<float> logits_;
   std::int32_t draft_token_{0};
   std::vector<float> verify_logits_;
+  std::vector<rocm::ArgmaxCandidate> verify_greedy_;
+  std::vector<std::span<const sampling::LogitCandidate>> verify_candidates_;
   std::uint32_t hidden_base_{0};  ///< first position whose hidden row is kept
   MtpLengthController draft_length_;
   /// DFlash-2 drafting state of a speculative session of a model with a

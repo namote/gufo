@@ -4,8 +4,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
-#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -562,7 +562,8 @@ void Executor::PrepareBatchPlans() {
     cache->quantize_groups =
         ResolveKvarnQuantizers(options_.kvarn_bits, c.head_dim).groups;
   cache->gdn_supported =
-      c.ssm_head_dim == 128 && c.ssm_conv_kernel == kSsmConvTaps;
+      hip::recurrent::ResidentDeltaShape(c.ssm_head_dim, c.ssm_head_dim) &&
+      c.ssm_conv_kernel == kSsmConvTaps;
   const auto add_layer = [&](const DeviceLayer& l) {
     const bool linear = l.linear;
     const bool packed = !(linear ? l.ssm_in : l.attn_qkv).empty();
@@ -1787,6 +1788,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
     auto& session = *item.session;
     ++session.mutation_epoch_;
     session.spec_base_ = session.position_;
+    session.segmented_speculation_ = wide;
     session.spec_tokens_ = item.speculative ? item.tokens.size() : 0;
     // The pending wide batch's rows are the executor's from here on, also
     // when the pass below fails (RollbackWide still owns them).

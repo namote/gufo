@@ -1,5 +1,4 @@
-#ifndef GUFO_MODELS_QWEN_HIP_KERNELS_DELTANET_DECODE_HPP_
-#define GUFO_MODELS_QWEN_HIP_KERNELS_DELTANET_DECODE_HPP_
+#pragma once
 
 #include <hip/hip_runtime.h>
 
@@ -8,8 +7,11 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "src/models/qwen/hip/detail/recurrent_state.hpp"
-#include "src/models/qwen/hip/ops/ssm.hpp"
+#include "src/kernels/rocm/recurrent/gates.hpp"
+#include "src/kernels/rocm/recurrent/rule.hpp"
+#include "src/kernels/rocm/recurrent/shape.hpp"
+#include "src/kernels/rocm/recurrent/ssm.hpp"
+#include "src/kernels/rocm/recurrent/state.hpp"
 
 namespace gufo::hip {
 
@@ -20,10 +22,10 @@ namespace gufo::hip {
 // path keeps per-row storage transitions, so only its first row reads the
 // pinned tile. Per-sequence launches take both pointers from the sequence and
 // may alias per block.
-template<detail::QwenRecurrentStateElement StateT, bool Resident = false,
+template<detail::RecurrentStateElement StateT, bool Resident = false,
          bool WriteOutput = true, bool Diverge = false,
          typename Sequences = std::nullptr_t>
-__launch_bounds__(Resident ? 128 : 1024, 1) __global__
+__launch_bounds__(Resident ? 128 : 256, 1) __global__
     void DeltaNetRecurrenceKernel(
         const float* __restrict__ conv_out, StateT* __restrict__ deltanet_state,
         const float* __restrict__ alpha_buf, const float* __restrict__ beta_buf,
@@ -58,7 +60,7 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
       out_buf += offset * inner_row_stride;
   }
   // BF16 keeps its per-token storage transitions (the rejected #138 route).
-  static_assert(!Resident || !std::is_same_v<StateT, hip_bfloat16>);
+
   const std::uint32_t key_dim = Resident ? 128 : key_dimension;
   const std::uint32_t val_dim = Resident ? 128 : value_dimension;
   const std::uint32_t h = blockIdx.x;
@@ -66,12 +68,16 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
     return;
 
   const std::size_t tid = threadIdx.x;
+  // The vector path stages one wave's four-wide loads. Wider or unaligned
+  // heads stream normalized operands directly from their packed row.
+  const bool vector_tile =
+      Resident || (key_dim <= recurrent::kDeltaHeadTile && key_dim % 4 == 0);
 
   // opt-c191-ssm-rows: block `h` owns head h's recurrent state exclusively, so
   // walking `rows` consecutive verification rows here reproduces exactly the
   // sequence of updates that `rows` separate launches produced.
-  __shared__ float s_k[128];
-  __shared__ float s_q[128];
+  __shared__ float s_k[recurrent::kDeltaHeadTile];
+  __shared__ float s_q[recurrent::kDeltaHeadTile];
   __shared__ float s_norm[2];
   __shared__ float s_warp_k[8];
   __shared__ float s_warp_q[8];
@@ -130,23 +136,19 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
     if (tid == 0 && replay_capture.alpha != nullptr &&
         replay_capture.beta != nullptr && replay_capture.position != nullptr &&
         replay_capture.enabled != nullptr && replay_capture.enabled[0] != 0U) {
-      const std::size_t slot =
-          static_cast<std::size_t>(replay_capture.position[row]) %
-          replay_capture.capacity;
-      const std::size_t offset =
-          ((static_cast<std::size_t>(layer_idx) * replay_capture.capacity +
-            slot) *
-           num_heads) +
+      const auto offset =
+          recurrent::ReplaySlot(layer_idx, replay_capture.capacity,
+                                replay_capture.position[row]) *
+              num_heads +
           h;
       replay_capture.alpha[offset] = alpha_in;
       replay_capture.beta[offset] = beta_in;
     }
 
-    const float alpha_biased = alpha_in + dt;
-    const float alpha_softplus =
-        (alpha_biased > 20.0F) ? alpha_biased : log1pf(expf(alpha_biased));
-    const float alpha_h = expf(alpha_softplus * a_val);
-    const float beta_h = 1.0F / (1.0F + expf(-beta_in));
+    const float alpha_h = recurrent::Decay(alpha_in, a_val, dt);
+    const float beta_h = recurrent::Beta(beta_in);
+
+    const recurrent::DeltaRule rule{alpha_h, beta_h};
 
     // 2. Normalize key ||k_h||_2 and query ||q_h||_2 in parallel
     const std::size_t lane_id = tid & 31u;
@@ -154,15 +156,17 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
 
     float local_k_sq = 0.0F;
     float local_q_sq = 0.0F;
-    if (tid < key_dim) {
-      const float kv = k_h[tid];
-      const float qv = q_h[tid];
-      s_k[tid] = kv;
-      if constexpr (WriteOutput)
-        s_q[tid] = qv;
-      local_k_sq = kv * kv;
-      if constexpr (WriteOutput)
-        local_q_sq = qv * qv;
+    for (unsigned c = tid; c < key_dim; c += blockDim.x) {
+      const float k = k_h[c];
+      local_k_sq += k * k;
+      if (vector_tile)
+        s_k[c] = k;
+      if constexpr (WriteOutput) {
+        const float q = q_h[c];
+        local_q_sq += q * q;
+        if (vector_tile)
+          s_q[c] = q;
+      }
     }
     for (int off = 16; off > 0; off >>= 1) {
       local_k_sq += __shfl_xor(local_k_sq, off);
@@ -207,7 +211,7 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
     const float q_scale =
         WriteOutput ? (1.0F / sqrtf(static_cast<float>(key_dim))) * inv_q_norm
                     : 0.0F;
-    if (tid < key_dim) {
+    if (vector_tile && tid < key_dim) {
       s_k[tid] *= inv_k_norm;
       if constexpr (WriteOutput)
         s_q[tid] *= q_scale;
@@ -215,13 +219,35 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
     __syncthreads();
 
     // 3. Associative retrieval & state update with vectorized float4
-    if (tid < val_dim) {
-      const std::size_t j = tid;
+    for (std::size_t j = tid; j < val_dim; j += blockDim.x) {
       StateT* s_row = s_matrix + (j * key_dim);
       // Only the first row of a diverging pass reads the pinned tile; later
       // rows read what this launch stored.
       const StateT* s_row_in =
           (Diverge && row == 0) ? s_matrix_in + (j * key_dim) : s_row;
+      if (!vector_tile) {
+        float prediction = 0;
+        for (unsigned c = 0; c < key_dim; ++c)
+          prediction +=
+              rule.Dot(rule.DecayState(static_cast<float>(s_row_in[c])),
+                       k_h[c] * inv_k_norm);
+        const float delta = rule.Gain(rule.Error(v_h[j], prediction));
+        float y = 0;
+        for (unsigned c = 0; c < key_dim; ++c) {
+          const float value =
+              rule.Correct(rule.DecayState(static_cast<float>(s_row_in[c])),
+                           k_h[c] * inv_k_norm, delta);
+          if constexpr (std::is_same_v<StateT, __half>)
+            s_row[c] = __float2half_rn(detail::SaturateRecurrentHalf(value));
+          else
+            s_row[c] = static_cast<StateT>(value);
+          if constexpr (WriteOutput)
+            y += rule.Dot(value, q_h[c] * q_scale);
+        }
+        if constexpr (WriteOutput)
+          o_h[j] = y;
+        continue;
+      }
       const float4* k4 = reinterpret_cast<const float4*>(s_k);
       const float4* q4 = reinterpret_cast<const float4*>(s_q);
 
@@ -236,8 +262,7 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
         else
           st = detail::LoadRecurrentState4(s_row_in, vi);
         const float4 kv = k4[vi];
-        u_j += (st.x * alpha_h) * kv.x + (st.y * alpha_h) * kv.y +
-               (st.z * alpha_h) * kv.z + (st.w * alpha_h) * kv.w;
+        u_j += rule.Dot(rule.DecayState(st), kv);
         if constexpr (Resident) {
           // Bound shared-memory load hoisting so the 128 state values remain
           // in registers. This compiler barrier emits no GPU instruction.
@@ -245,7 +270,7 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
             asm volatile("" ::: "memory");
         }
       }
-      const float d_j = (v_h[j] - u_j) * beta_h;
+      const float d_j = rule.Gain(rule.Error(v_h[j], u_j));
 
       float o_j = 0.0F;
 #pragma unroll
@@ -257,25 +282,13 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
           st = detail::LoadRecurrentState4(s_row_in, vi);
         const float4 kv = k4[vi];
         const float4 qv = WriteOutput ? q4[vi] : float4{};
-        if constexpr (Resident) {
-          // Match decode's rounding: delta*key rounds before the state-decay
-          // FMA. Reusing the rounded state*alpha here changes the recurrence.
-          st.x = fmaf(st.x, alpha_h, d_j * kv.x);
-          st.y = fmaf(st.y, alpha_h, d_j * kv.y);
-          st.z = fmaf(st.z, alpha_h, d_j * kv.z);
-          st.w = fmaf(st.w, alpha_h, d_j * kv.w);
-        } else {
-          st.x = (st.x * alpha_h) + (d_j * kv.x);
-          st.y = (st.y * alpha_h) + (d_j * kv.y);
-          st.z = (st.z * alpha_h) + (d_j * kv.z);
-          st.w = (st.w * alpha_h) + (d_j * kv.w);
-        }
+        st = rule.Correct(rule.DecayState(st), kv, d_j);
         if constexpr (Resident)
           resident[vi] = st;
         else
           detail::StoreRecurrentState4(s_row, vi, st);
         if constexpr (WriteOutput)
-          o_j += st.x * qv.x + st.y * qv.y + st.z * qv.z + st.w * qv.w;
+          o_j += rule.Dot(st, qv);
         if constexpr (Resident) {
           // Bound shared-memory load hoisting so the 128 state values remain
           // in registers. This compiler barrier emits no GPU instruction.
@@ -294,7 +307,9 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
       continue;
 
     // 4. Per-head RMSNorm on o_h with warp reductions
-    float val_sq = (tid < val_dim) ? (o_h[tid] * o_h[tid]) : 0.0F;
+    float val_sq = 0.0F;
+    for (unsigned j = tid; j < val_dim; j += blockDim.x)
+      val_sq += o_h[j] * o_h[j];
     for (int off = 16; off > 0; off >>= 1) {
       val_sq += __shfl_xor(val_sq, off);
     }
@@ -320,15 +335,15 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
       rms = s_norm[0];
     }
 
-    if (tid < val_dim) {
-      const float w = (ssm_norm != nullptr) ? ssm_norm[tid] : 1.0F;
-      float val = o_h[tid] * rms * w;
+    for (unsigned j = tid; j < val_dim; j += blockDim.x) {
+      const float w = (ssm_norm != nullptr) ? ssm_norm[j] : 1.0F;
+      float val = o_h[j] * rms * w;
       if (row_gate != nullptr) {
-        const float g = row_gate[h * val_dim + tid];
+        const float g = row_gate[h * val_dim + j];
         const float sig = 1.0F / (1.0F + expf(-g));
         val *= (g * sig);  // SiLU gating
       }
-      o_h[tid] = val;
+      o_h[j] = val;
     }
     __syncthreads();
   }
@@ -392,4 +407,3 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
 }
 
 }  // namespace gufo::hip
-#endif  // GUFO_MODELS_QWEN_HIP_KERNELS_DELTANET_DECODE_HPP_

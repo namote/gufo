@@ -9,6 +9,37 @@ namespace gufo::models::qwen4exp::rocm {
 
 namespace {
 
+__global__ void PleGateKernel(const float* key_n, const float* query_n,
+                              const float* value, float* gated,
+                              std::uint32_t hidden, std::uint32_t streams) {
+  __shared__ float shared[32];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  const std::size_t base = (static_cast<std::size_t>(t) * streams + s) * hidden;
+  float dot = 0.0f;
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+    dot += key_n[base + i] * query_n[base + i];
+  }
+  dot = BlockSum(dot, shared);
+  const float sc = dot * rsqrtf(static_cast<float>(hidden));
+  const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+  const float sign = sc < 0.0f ? -1.0f : (sc > 0.0f ? 1.0f : 0.0f);
+  const float gate = SigmoidF(sign * mag);
+  const float* v = value + static_cast<std::size_t>(t) * hidden;
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+    gated[base + i] = v[i] * gate;
+  }
+}
+
+__global__ void PleInjectKernel(float* res, const float* gated,
+                                const float* conv, std::size_t count) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < count) {
+    res[i] += gated[i] + conv[i];
+  }
+}
+
 __global__ void SiluScaleKernel(float* x, float scale, std::size_t count) {
   const std::size_t i =
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
@@ -283,6 +314,19 @@ void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
                        dim3(kThreads), 0, stream, x, static_cast<__half*>(out),
                        count);
   }
+}
+
+void PleGate(const float* key_n, const float* query_n, const float* value,
+             float* gated, std::uint32_t n_tokens, std::uint32_t hidden,
+             std::uint32_t streams, hipStream_t stream) {
+  hipLaunchKernelGGL(PleGateKernel, dim3(n_tokens, streams), dim3(kThreads), 0,
+                     stream, key_n, query_n, value, gated, hidden, streams);
+}
+
+void PleInject(float* res, const float* gated, const float* conv,
+               std::size_t count, hipStream_t stream) {
+  hipLaunchKernelGGL(PleInjectKernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, res, gated, conv, count);
 }
 
 // Loaded at executor creation (code_objects.hpp).

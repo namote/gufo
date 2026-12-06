@@ -28,8 +28,7 @@ struct GdnGeometry {
   bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{},
       prefill_rotate{};
   bool side{};
-  unsigned q8_inputs{};         // bit 0: qkv, bit 1: gate
-  bool prefill_unrotated[2]{};  // plain / already convolved
+  unsigned q8_inputs{};  // bit 0: qkv, bit 1: gate
   auto operator<=>(const GdnGeometry&) const = default;
 };
 
@@ -84,8 +83,7 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
       output = GdnOutput::kQ8;
     else if (!matrix && g.decode_rotate)
       output = GdnOutput::kRotated;
-    else if (prefill && g.prefill_rotate && (key & kGdnRotationSpace) &&
-             (verify || !g.prefill_unrotated[input == GdnInput::kConvolved]))
+    else if (prefill && g.prefill_rotate && (key & kGdnRotationSpace))
       output = GdnOutput::kPrefillRotated;
   }
   return {input,

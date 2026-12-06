@@ -433,12 +433,8 @@ public:
   [[nodiscard]] bool IsSsmReplayCaptureActive() const noexcept {
     return replay_capture_active_;
   }
-  [[nodiscard]] const float* GetReplayQkv(std::uint32_t layer,
-                                          std::uint32_t position) const;
-  [[nodiscard]] const float* GetReplayAlpha(std::uint32_t layer,
-                                            std::uint32_t position) const;
-  [[nodiscard]] const float* GetReplayBeta(std::uint32_t layer,
-                                           std::uint32_t position) const;
+  [[nodiscard]] recurrent::ReplayInputs GetReplayInputs(
+      std::uint32_t layer, std::uint32_t position) const;
 
   float* d_alpha_buf{nullptr};
   float* d_beta_buf{nullptr};

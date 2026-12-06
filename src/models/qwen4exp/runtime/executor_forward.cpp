@@ -235,7 +235,8 @@ bool Executor::ForwardImpl(Session& session,
   // every other pass reads the states as they are, so the chain is stored
   // first (ordered on the stream before this pass).
   const bool chain = gdn_chain_enabled_ && !prefill_phase &&
-                     checkpoint == nullptr && n <= kVecBatch && !scoring;
+                     checkpoint == nullptr && n <= kRecurrentTileRows &&
+                     !scoring;
   if (!chain && !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
     return false;
   if (chain) {
@@ -281,6 +282,7 @@ bool Executor::ForwardImpl(Session& session,
   }
   ++session.mutation_epoch_;
   session.spec_base_ = start_pos;
+  session.segmented_speculation_ = false;
   session.spec_tokens_ = speculative ? n : 0;
   // Everything the launched work reads from the host sits in pinned
   // buffers the graph nodes point at: tokens, the control block (positions
@@ -889,7 +891,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       // A wide batch's convolution and PLE histories were cut back with its
       // recurrent states (RollbackWide); the batched commit may have copied
       // the convolution histories as well.
-      const bool wide = n > kWideSegmentRows;
+      const bool wide = session.segmented_speculation_;
       for (auto& l : session.linear_) {
         if (l.state == nullptr || wide || conv_restored) {
           continue;

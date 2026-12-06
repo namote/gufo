@@ -243,8 +243,7 @@ bool Executor::SetHanRows(const sampling::SamplerState& sampler,
   try {
     if (settings.han_bias() != 0)
       rows->han_tokens = han_tokens_.Get(settings.han_tokens, vocab, stream_);
-    for (std::size_t row = 0; row < row_bias.size() && row < kProposalRows;
-         ++row)
+    for (std::size_t row = 0; row < row_bias.size() && row < kTileDrafts; ++row)
       rows->logit_bias[row] =
           logit_bias_.Row(settings.logit_bias, row_bias[row], vocab, stream_);
   } catch (const std::exception& exception) {
@@ -259,25 +258,27 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     std::span<const std::int32_t> drafts,
                                     std::string* error_msg) {
   const auto rows = predictions.size();
-  if (rows > kProposalRows && rows < wide_rows_ && drafts.size() == rows &&
-      selected_logits_ != nullptr) {
-    // A wide copy verification: rows of at most seven at a time, each with
+  if (rows > kTileDrafts &&
+      rows < std::max(options_.max_speculative, wide_rows_) &&
+      drafts.size() == rows) {
+    // Verify one penalty tile at a time, each with
     // the penalty history of the drafts before it.
-    const float* logits = selected_logits_;
+    const float* previous = selected_logits_;
+    const float* logits = VerificationLogits();
     auto tentative = sampler.WithoutConstraint();
     bool ok = true;
-    for (std::size_t first = 0; ok && first < rows; first += kProposalRows) {
-      const auto count = std::min<std::size_t>(kProposalRows, rows - first);
+    for (std::size_t first = 0; ok && first < rows; first += kTileDrafts) {
+      const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
       selected_logits_ = logits + first * config().vocab_size;
       ok = GreedyMtpPredictions(predictions.subspan(first, count), tentative,
                                 drafts.subspan(first, count), error_msg);
       for (std::size_t i = first; ok && i < first + count; ++i)
         tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
     }
-    selected_logits_ = logits;
+    selected_logits_ = previous;
     return ok;
   }
-  if (rows == 0 || rows > options_.max_logit_rows || rows > kProposalRows ||
+  if (rows == 0 || rows > options_.max_logit_rows || rows > kTileDrafts ||
       drafts.size() != rows || s_.mtp_ids == nullptr) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
@@ -294,7 +295,7 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     // history is needed here; FinishDecode checks each winner's grammar.
     auto tentative = sampler.WithoutConstraint();
     GreedyPenaltyRows batch{};
-    std::array<const std::vector<float>*, kProposalRows> row_bias{};
+    std::array<const std::vector<float>*, kTileDrafts> row_bias{};
     for (std::size_t row = 0; row < rows; ++row) {
       const auto counts = tentative.penalties();
       penalties.insert(penalties.end(), counts.begin(), counts.end());
@@ -378,19 +379,20 @@ bool Executor::SampledMtpCandidates(
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
     std::string* error_msg) {
   const auto rows = output.size();
-  if (rows > kProposalRows && rows < wide_rows_ && drafts.size() == rows &&
-      selected_logits_ != nullptr &&
-      CanCompactWideVerification(sampler, rows)) {
-    // A wide copy verification: rows of at most seven at a time, each with
+  if (rows > kTileDrafts &&
+      rows < std::max(options_.max_speculative, wide_rows_) &&
+      drafts.size() == rows && CanCompactWideVerification(sampler, rows)) {
+    // Verify one penalty tile at a time, each with
     // the penalty history of the drafts before it, kept beyond the next
     // piece's download.
-    const float* logits = selected_logits_;
+    const float* previous = selected_logits_;
+    const float* logits = VerificationLogits();
     auto tentative = sampler.WithoutConstraint();
     wide_candidates_.resize(std::max(wide_candidates_.size(), rows));
     bool ok = true;
-    for (std::size_t first = 0; ok && first < rows; first += kProposalRows) {
-      const auto count = std::min<std::size_t>(kProposalRows, rows - first);
-      std::array<std::span<const sampling::LogitCandidate>, kProposalRows>
+    for (std::size_t first = 0; ok && first < rows; first += kTileDrafts) {
+      const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
+      std::array<std::span<const sampling::LogitCandidate>, kTileDrafts>
           piece{};
       selected_logits_ = logits + first * config().vocab_size;
       ok = SampledMtpCandidates(std::span(piece).first(count), tentative,
@@ -402,10 +404,10 @@ bool Executor::SampledMtpCandidates(
         tentative.Accept(static_cast<sampling::TokenId>(drafts[first + i]));
       }
     }
-    selected_logits_ = logits;
+    selected_logits_ = previous;
     return ok;
   }
-  if (rows == 0 || rows > kProposalRows || rows >= options_.max_speculative ||
+  if (rows == 0 || rows > kTileDrafts || rows >= options_.max_speculative ||
       rows != drafts.size() || verification_ids_ == nullptr ||
       !CanCompactMtpVerification(sampler)) {
     AssignError(error_msg, "invalid compact MTP verification request");
@@ -414,7 +416,7 @@ bool Executor::SampledMtpCandidates(
   auto& penalties = verification_penalty_host_;
   penalties.clear();
   GreedyPenaltyRows batch{};
-  std::array<const std::vector<float>*, kProposalRows> row_bias{};
+  std::array<const std::vector<float>*, kTileDrafts> row_bias{};
   auto tentative = sampler.WithoutConstraint();
   for (std::size_t row = 0; row < rows; ++row) {
     const auto counts = tentative.penalties();

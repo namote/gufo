@@ -868,10 +868,11 @@ void ExecutorPrefillFinalTail() {
 
 namespace {
 
-bool ExecutorGdnPrefillCase(bool linear_only) {
-  BeginCase(linear_only
-                ? "isolated GDN output and state before attention"
-                : "executor linear GDN dense X3 wiring and 1/64/65 chunk bits");
+void ExecutorGdnPrefillCase(bool linear_only) {
+  BeginCase(
+      linear_only
+          ? "isolated GDN output and state before attention"
+          : "executor linear GDN dense X3 wiring and 1/64/65 chunk states");
   constexpr unsigned rows = 65;
   // A genuine linear layer followed by attention keeps the resident model
   // geometry valid and observes the GDN output through its downstream consumer.
@@ -908,6 +909,7 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
       // 5 GEMMs. Add the existing attention layer's exact totals.
       dense_rows += (linear_only ? 6 : std::uint64_t{14} + sparse) * count;
       rotations += linear_only ? 4 : 9 + sparse;
+      prerotated += producer_rotation;
       gemms += linear_only ? 5 : 11 + sparse;
       Require(linear_only
                   ? Access::PrefillLinearOnly(
@@ -930,11 +932,8 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
                 d.prefill_dense_rotation_groups == rotations &&
                 d.prefill_dense_gemm_groups == gemms,
             "GDN QKV/Z grouping or output X3 dispatch was reverted");
-    // The fused GDN prefill kernels (GdnPrefillConvKernel) do not rotate:
-    // GatedDeltaNet declines the producer rotation's slab and the output
-    // projection rotates the stored rows itself, so nothing is prerotated.
     Require(d.prefill_dense_prerotated == prerotated,
-            "the fused GDN prefill route must decline the producer rotation");
+            "GDN output projection did not consume its planned rotation");
     Require(d.prefill_expert_rows == rows * (linear_only ? 1 : c.num_layers) &&
                 d.prefill_plain_rows != 0 && d.scaled_down_rows == 0,
             "GDN fixture must retain the prefill phase through both layers");
@@ -955,8 +954,13 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
     return result;
   };
   ExecutorOracle oracle(f, linear_only);
-  const auto expected = oracle.Forward(tokens);
+  q::ReferenceModel scalar(oracle.weights, nullptr, rows);
+  const auto expected = oracle.Forward(scalar, tokens);
   const auto check = [&](const Result& v) {
+    oracle.CheckRows(v.conv, scalar.ConvHistory(0), c.SsmConvChannels(),
+                     "GDN history");
+    oracle.CheckRows(v.recurrent, scalar.DeltaState(0),
+                     c.ssm_head_dim * c.ssm_head_dim, "GDN state");
     oracle.CheckRows(v.hidden, expected.hidden, c.HcDim(), "GDN residual");
     oracle.CheckRows(v.logits, std::span(expected.logits).last(c.vocab_size),
                      c.vocab_size, "GDN logits");
@@ -965,18 +969,8 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
   check(bulk);
   check(run(rows, false));
   Access::SetProducerRotation(exec, true);
-  bool equal = true;
-  for (unsigned chunk : {1U, 64U, 65U}) {
-    const auto split = run(chunk);
-    check(split);
-    equal = CompareBits(bulk.conv, split.conv, "GDN convolution history",
-                        c.SsmConvChannels()) &&
-            equal;
-    equal = CompareBits(bulk.recurrent, split.recurrent, "GDN recurrent state",
-                        c.ssm_head_dim) &&
-            equal;
-  }
-  return equal;
+  for (unsigned chunk : {1U, 64U, 65U})
+    check(run(chunk));
 }
 
 }  // namespace
@@ -1038,25 +1032,20 @@ void ExecutorSharedOverlap() {
   const auto serial = run(false);
   const auto concurrent = run(true);
   const ExecutorOracle oracle(f);
-  const auto expected = oracle.Forward(tokens);
+  q::ReferenceModel scalar(oracle.weights, nullptr, tokens.size());
+  const auto expected = oracle.Forward(scalar, tokens);
   for (const auto* v : {&serial, &concurrent}) {
+    oracle.CheckRows(v->conv, scalar.ConvHistory(0), c.SsmConvChannels(),
+                     "overlap history");
+    oracle.CheckRows(v->recurrent, scalar.DeltaState(0),
+                     c.ssm_head_dim * c.ssm_head_dim, "overlap state");
     oracle.CheckRows(v->hidden, expected.hidden, c.HcDim(), "overlap residual");
     oracle.CheckRows(v->logits, std::span(expected.logits).last(c.vocab_size),
                      c.vocab_size, "overlap logits");
   }
-  bool equal = true;
-  equal =
-      CompareBits(serial.conv, concurrent.conv,
-                  "shared overlap convolution history", c.SsmConvChannels()) &&
-      equal;
-  equal = CompareBits(serial.recurrent, concurrent.recurrent,
-                      "shared overlap recurrent state", c.ssm_head_dim) &&
-          equal;
-  Require(equal, "shared overlap changed executor results");
 }
 
 void ExecutorGdnPrefill() {
-  bool equal = ExecutorGdnPrefillCase(true);
-  equal = ExecutorGdnPrefillCase(false) && equal;
-  Require(equal, "GDN histories and CPU output checks");
+  ExecutorGdnPrefillCase(true);
+  ExecutorGdnPrefillCase(false);
 }

@@ -909,6 +909,23 @@ void CheckConfidenceRule() {
   // deeper ones continue at 0.9 and keep at 0.4; the first draft is always
   // kept.
   using gufo::core::speculative::WidthMode;
+  constexpr unsigned wide = 17;
+  qfn::MtpLengthController fixed_wide(kCosts, wide, 1, WidthMode::kFixed),
+      adaptive(kCosts, wide), resumed(kCosts, wide);
+  Require(fixed_wide.Choose(wide) == wide &&
+              fixed_wide.VerificationRows(wide + 1, true, {}, false, 0, 1) ==
+                  wide + 1,
+          "fixed verification truncated a multi-tile request");
+  adaptive.Observe(9, 9);
+  Require(adaptive.Choose(wide) == wide && adaptive.Choose(11) == 11 &&
+              resumed.Restore(adaptive.State()) && resumed.Choose(wide) == wide,
+          "accepted wider prefix or restored probe was truncated");
+  resumed.Observe(wide, wide);
+  Require(resumed.Choose(wide) == wide,
+          "fully accepted wide capacity was lost");
+  resumed.Observe(9, wide);
+  Require(resumed.State().probe_depth == 0 && resumed.Choose(wide) <= wide,
+          "rejected wide suffix was counted as a full acceptance");
   qfn::MtpLengthController fixed(kCosts, 7, 1, WidthMode::kFixed);
   for (int i = 0; i < 10; ++i)
     fixed.Observe(0, 7);

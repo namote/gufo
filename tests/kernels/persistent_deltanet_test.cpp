@@ -13,6 +13,7 @@
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/model_config.hpp"
+#include "tests/support/recurrent_reference.hpp"
 
 namespace {
 
@@ -155,7 +156,7 @@ void TestArenaRestoresOnlyMutableRecurrentState() {
   Expect(!arena.CanReplaySsmPosition(4), "overflowed replay window fallback");
 }
 
-void TestCapturedInputsReplayBitExactly() {
+void TestCapturedInputsReplay(std::size_t token_count, std::size_t capacity) {
   constexpr std::uint32_t layer = 0;
   constexpr std::uint32_t num_key_heads = 1;
   constexpr std::uint32_t num_heads = 2;
@@ -164,7 +165,6 @@ void TestCapturedInputsReplayBitExactly() {
   constexpr std::size_t qkv_size =
       (2 * num_key_heads * key_dim) + (num_heads * val_dim);
   constexpr std::size_t output_size = num_heads * val_dim;
-  constexpr std::size_t token_count = 4;
   constexpr std::uint32_t start_position = 14;
   constexpr std::size_t conv_state_size = qkv_size * 4;
   constexpr std::size_t deltanet_state_size = num_heads * key_dim * val_dim;
@@ -186,6 +186,17 @@ void TestCapturedInputsReplayBitExactly() {
     beta[index] = static_cast<float>(index + 1) * -0.003F;
   }
 
+  namespace ref = gufo::testing::recurrent;
+  std::vector<float> history(conv_state_size), state(deltanet_state_size),
+      convolved(qkv_size), expected(output_size);
+  for (std::size_t t = 0; t < token_count; ++t) {
+    ref::Convolve(std::span(qkv).subspan(t * qkv_size, qkv_size), weights,
+                  history, convolved);
+    ref::DeltaRow({num_key_heads, num_heads, key_dim, val_dim}, convolved,
+                  std::span(alpha).subspan(t * num_heads, num_heads),
+                  std::span(beta).subspan(t * num_heads, num_heads), ssm_a,
+                  ssm_dt, state, expected);
+  }
   HipBuffer<float> d_qkv(qkv.size());
   HipBuffer<float> d_weights(weights.size());
   HipBuffer<float> d_alpha(alpha.size());
@@ -198,9 +209,9 @@ void TestCapturedInputsReplayBitExactly() {
   HipBuffer<float> d_delta_capture(deltanet_state_size);
   HipBuffer<float> d_conv_out(qkv_size);
   HipBuffer<float> d_output(output_size);
-  HipBuffer<float> d_log_qkv(gufo::hip::kDefaultSsmReplayRows * qkv_size);
-  HipBuffer<float> d_log_alpha(gufo::hip::kDefaultSsmReplayRows * num_heads);
-  HipBuffer<float> d_log_beta(gufo::hip::kDefaultSsmReplayRows * num_heads);
+  HipBuffer<float> d_log_qkv(capacity * qkv_size);
+  HipBuffer<float> d_log_alpha(capacity * num_heads);
+  HipBuffer<float> d_log_beta(capacity * num_heads);
   HipBuffer<std::uint32_t> d_position(1);
   HipBuffer<std::uint32_t> d_enabled(1);
 
@@ -241,6 +252,7 @@ void TestCapturedInputsReplayBitExactly() {
       .beta = d_log_beta.Get(),
       .position = d_position.Get(),
       .enabled = d_enabled.Get(),
+      .capacity = capacity,
   };
   for (std::size_t token = 0; token < token_count; ++token) {
     const auto position = start_position + static_cast<std::uint32_t>(token);
@@ -255,12 +267,14 @@ void TestCapturedInputsReplayBitExactly() {
   }
   HIP_CHECK(hipDeviceSynchronize());
 
-  Expect(CopyToHost(d_conv_capture.Get(), conv_state_size) ==
-             CopyToHost(d_conv_golden.Get(), conv_state_size),
-         "captured convolution state");
-  Expect(CopyToHost(d_delta_capture.Get(), deltanet_state_size) ==
-             CopyToHost(d_delta_golden.Get(), deltanet_state_size),
-         "captured DeltaNet state");
+  for (const auto* buffer : {d_conv_golden.Get(), d_conv_capture.Get()})
+    Expect(CopyToHost(buffer, conv_state_size) == history,
+           "captured convolution history");
+  for (const auto* buffer : {d_delta_golden.Get(), d_delta_capture.Get()})
+    ref::Error(state, CopyToHost(buffer, deltanet_state_size), 1e-4,
+               "captured DeltaNet state");
+  ref::Error(expected, CopyToHost(d_output.Get(), output_size), 1e-4,
+             "captured output");
 
   HIP_CHECK(
       hipMemset(d_conv_capture.Get(), 0, conv_state_size * sizeof(float)));
@@ -268,8 +282,7 @@ void TestCapturedInputsReplayBitExactly() {
       hipMemset(d_delta_capture.Get(), 0, deltanet_state_size * sizeof(float)));
   for (std::size_t token = 0; token < token_count; ++token) {
     const auto position = start_position + static_cast<std::uint32_t>(token);
-    const std::size_t slot =
-        static_cast<std::size_t>(position) % gufo::hip::kDefaultSsmReplayRows;
+    const std::size_t slot = static_cast<std::size_t>(position) % capacity;
     const float* replay_qkv = d_log_qkv.Get() + slot * qkv_size;
     const float* replay_alpha = d_log_alpha.Get() + slot * num_heads;
     const float* replay_beta = d_log_beta.Get() + slot * num_heads;
@@ -293,18 +306,19 @@ void TestCapturedInputsReplayBitExactly() {
   }
   HIP_CHECK(hipDeviceSynchronize());
 
-  Expect(CopyToHost(d_conv_capture.Get(), conv_state_size) ==
-             CopyToHost(d_conv_golden.Get(), conv_state_size),
-         "replayed convolution state");
-  Expect(CopyToHost(d_delta_capture.Get(), deltanet_state_size) ==
-             CopyToHost(d_delta_golden.Get(), deltanet_state_size),
-         "replayed DeltaNet state");
+  Expect(CopyToHost(d_conv_capture.Get(), conv_state_size) == history,
+         "replayed convolution history");
+  ref::Error(state, CopyToHost(d_delta_capture.Get(), deltanet_state_size),
+             1e-4, "replayed DeltaNet state");
+  ref::Error(expected, CopyToHost(d_output.Get(), output_size), 1e-4,
+             "replayed output");
 }
 
 }  // namespace
 
 int main() {
   TestArenaRestoresOnlyMutableRecurrentState();
-  TestCapturedInputsReplayBitExactly();
+  TestCapturedInputsReplay(13, gufo::hip::kDefaultSsmReplayRows);
+  TestCapturedInputsReplay(21, 23);
   return 0;
 }

@@ -78,7 +78,7 @@ int RunMtpTrace(const MtpTraceOptions& o) {
   qfn::ModelOptions options;
   options.max_context = o.context;
   options.mtp_model_path = o.mtp_path;
-  options.max_draft_tokens = qfn::kProposalRows;
+  options.max_draft_tokens = o.depth;
   options.decode_concurrency = 1;
   auto model = qfn::Model::Load(o.model_path, options, &error);
   if (!model || !model->HasMtp()) {

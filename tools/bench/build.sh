@@ -56,7 +56,7 @@ for t in "${targets[@]}"; do
   relative_src="$(realpath --relative-to=. "$src")"
   flags="$(cmake "-DGUFO_HIP_SOURCE=$relative_src" -P cmake/Numerics.cmake)"
   read -r -a math_flags <<<"$flags"
-  compile=(hipcc "${math_flags[@]}" --offload-arch=gfx1151 -std=c++20
+  compile=(hipcc --offload-arch=gfx1151 -std=c++20
     -I. "${inc[@]}" -Rpass-analysis=kernel-resource-usage)
   native_sources=()
   wave32_sources=()
@@ -76,6 +76,9 @@ for t in "${targets[@]}"; do
     wave32_sources+=(src/kernels/rocm/gemm/fp32_projection.hip)
     wave32_sources+=(src/models/qwen/hip/kernels/swiglu.hip)
     wave32_sources+=(src/models/qwen/hip/kernels/prefill_swiglu.hip)
+  fi
+  if [[ "$src" -ef tools/qwen27b/prefill_deltanet_bench.hip ]]; then
+    wave32_sources+=(src/kernels/rocm/recurrent/delta_rows.hip src/kernels/rocm/recurrent/epilogue.hip)
   fi
   if [[ "$src" -ef tools/qwen27b/attention_bench.hip ||
         "$src" -ef tools/bench/kvarn_decode_bench.hip ]]; then
@@ -104,7 +107,7 @@ for t in "${targets[@]}"; do
     objects="$(mktemp -d "/tmp/${t}.XXXXXX")"
     trap 'rm -rf "$objects"' EXIT
     (
-      "${compile[@]}" -c "$src" -o "$objects/main.o" || exit 1
+      "${compile[@]}" "${math_flags[@]}" -c "$src" -o "$objects/main.o" || exit 1
       native_objects=()
       for unit in "${native_sources[@]}"; do
         object="$objects/$(basename "$unit").o"
@@ -112,7 +115,7 @@ for t in "${targets[@]}"; do
         if [[ "$unit" == src/kernels/rocm/ggml/prefill_wave64.hip ]]; then
           native_extra+=(-fno-slp-vectorize)
         fi
-        "${compile[@]}" -DENGINE_ENABLE_HIP=1 -mwavefrontsize64 \
+        "${compile[@]}" "${math_flags[@]}" -DENGINE_ENABLE_HIP=1 -mwavefrontsize64 \
           "${native_extra[@]}" \
           -c "$unit" -o "$object" || exit 1
         native_objects+=("$object")
@@ -123,13 +126,15 @@ for t in "${targets[@]}"; do
         if [[ "$unit" == src/kernels/rocm/ggml/prefill.hip ]]; then
           unit_extra+=(-fno-slp-vectorize)
         fi
-        "${compile[@]}" -DENGINE_ENABLE_HIP=1 "${unit_extra[@]}" \
+        unit_flags="$(cmake "-DGUFO_HIP_SOURCE=$unit" -P cmake/Numerics.cmake)" || exit 1
+        read -r -a unit_math <<<"$unit_flags"
+        "${compile[@]}" "${unit_math[@]}" -DENGINE_ENABLE_HIP=1 "${unit_extra[@]}" \
           -c "$unit" -o "$object" || exit 1
         native_objects+=("$object")
       done
       for unit in "${cpu_sources[@]}"; do
         object="$objects/$(basename "$unit").o"
-        "${compile[@]}" -c "$unit" -o "$object" || exit 1
+        "${compile[@]}" "${math_flags[@]}" -c "$unit" -o "$object" || exit 1
         native_objects+=("$object")
       done
       hipcc --offload-arch=gfx1151 "${lib[@]}" \
@@ -139,7 +144,7 @@ for t in "${targets[@]}"; do
     rm -rf "$objects"
     trap - EXIT
   else
-    "${compile[@]}" "${lib[@]}" \
+    "${compile[@]}" "${math_flags[@]}" "${lib[@]}" \
       "$src" "${extra[@]}" -o "$out" 2>"/tmp/${t}.build.log" ||
       { tail -40 "/tmp/${t}.build.log"; exit 1; }
   fi

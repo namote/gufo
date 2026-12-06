@@ -1,0 +1,18 @@
+#pragma once
+#include <cstdint>
+
+namespace gufo::hip::recurrent {
+// Four FP32 values per wave lane form a 128-key register stripe.
+inline constexpr unsigned kDeltaHeadTile = 32 * 4;
+constexpr bool ResidentDeltaShape(unsigned keys, unsigned values) {
+  return keys == kDeltaHeadTile && values == kDeltaHeadTile;
+}
+inline constexpr unsigned kSsmConvTaps = 4;
+// Amortize one history load over two four-tap windows. This unroll factor
+// chooses work per tile; the number of tiles follows the pass length.
+inline constexpr unsigned kRecurrentTileRows = 2 * kSsmConvTaps;
+inline constexpr unsigned kTileDrafts = kRecurrentTileRows - 1;
+constexpr unsigned RecurrentTiles(unsigned rows) {
+  return rows / kRecurrentTileRows + (rows % kRecurrentTileRows != 0);
+}
+}  // namespace gufo::hip::recurrent

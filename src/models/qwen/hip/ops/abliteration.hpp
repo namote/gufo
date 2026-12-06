@@ -14,7 +14,8 @@
 
 namespace gufo::hip {
 
-struct QwenBatchSequence;
+struct RecurrentSequence;
+using QwenBatchSequence = RecurrentSequence;
 struct QwenAbliterationBatch {
   const QwenBatchSequence* sequences{};
   const float* uniform{};

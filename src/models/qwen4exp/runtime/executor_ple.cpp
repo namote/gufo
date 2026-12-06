@@ -167,8 +167,7 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
     HistoryPrefix(s_.ple_norm, hc_dim, session.ple_history_,
                   checkpoint->state->ple_history_, checkpoint->tokens, hc_dim,
                   c.PleConvHistory(), stream_);
-  PleConv(s_.ple_norm, l.ple_conv1d.f32(), session.ple_history_,
-          s_.ple_history_scratch, s_.ple_conv,
+  PleConv(s_.ple_norm, l.ple_conv1d.f32(), session.ple_history_, s_.ple_conv,
           speculative ? session.ple_snapshots_ : RollbackRows{}, n, hc_dim,
           c.ple_conv_kernel, c.ple_ngram_size, stream_);
   PleInject(res, s_.ple_gated, s_.ple_conv,

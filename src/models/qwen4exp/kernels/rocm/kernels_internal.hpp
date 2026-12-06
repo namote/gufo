@@ -210,17 +210,6 @@ __device__ __forceinline__ RasterTile GroupedRasterTile() {
 using hip::attention::DenseWeight;
 using hip::attention::ProjectRow;
 
-// The separate four-tap convolution's F32 rounding order (SsmConv4Kernel),
-// for kernels that convolve their inputs themselves (the projection's LDS
-// tile, the fused decode GDN).
-__device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
-                                               float x2, float x3) {
-  float acc = __fmaf_rn(w.x, x0, __fmul_rn(w.y, x1));
-  acc = __fmaf_rn(w.z, x2, acc);
-  acc = __fmaf_rn(w.w, x3, acc);
-  return SiluF(acc);
-}
-
 using hip::attention::FusedClear;
 using hip::attention::FusedDone;
 using hip::attention::FusedWait;

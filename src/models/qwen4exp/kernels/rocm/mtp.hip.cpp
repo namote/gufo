@@ -486,7 +486,7 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
                      hipStream_t stream, std::uint32_t row_stride) {
   if (!row_stride)
     row_stride = vocab;
-  if (row_stride < vocab || rows == 0 || rows > kProposalRows || vocab == 0)
+  if (row_stride < vocab || rows == 0 || rows > kTileDrafts || vocab == 0)
     throw std::invalid_argument("invalid penalty argmax shape");
   PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
       logits, penalties, repeat, frequency, presence, partial, vocab,
@@ -602,7 +602,7 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
   if (!row_stride)
     row_stride = vocab;
   if (row_stride < vocab || !logits || !ids || !scratch_ids || !out || !vocab ||
-      !rows || rows > kProposalRows)
+      !rows || rows > kTileDrafts)
     throw std::invalid_argument("invalid verification candidate shape");
   const auto stride = MtpCandidateWorkspaceSize(vocab);
   const auto tiles = [](std::uint32_t n) { return 1U + (n - 1U) / 1024; };

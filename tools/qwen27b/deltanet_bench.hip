@@ -1,4 +1,4 @@
-// Exact decode/verification/replay ablation using the production kernel.
+// F32-checked decode/verification/replay ablation using the production kernel.
 // Build: nix develop -c tools/bench/build.sh tools/qwen27b/deltanet_bench.hip
 // Run: /tmp/deltanet_bench [rows=8] [iterations=48] [seed=1]
 // Rotating 48 recurrent states models the 144 MiB production working set.
@@ -14,7 +14,8 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen/hip/kernels/deltanet_decode.hpp"
+#include "src/kernels/rocm/recurrent/delta_decode.hpp"
+#include "tests/support/recurrent_reference.hpp"
 
 namespace {
 void Check(hipError_t error) {
@@ -74,16 +75,6 @@ std::vector<float> Download(const float* data, std::size_t count) {
   return result;
 }
 
-void ExpectExact(const std::vector<float>& reference,
-                 const std::vector<float>& candidate) {
-  if (!std::ranges::all_of(candidate,
-                           [](float x) { return std::isfinite(x); }) ||
-      std::memcmp(reference.data(), candidate.data(),
-                  reference.size() * sizeof(float)) != 0) {
-    throw std::runtime_error("recurrence changed output/state bits");
-  }
-}
-
 void Run(unsigned rows, unsigned iterations, unsigned seed) {
   using gufo::hip::DeltaNetRecurrenceKernel;
   constexpr unsigned heads = 48, key_heads = 16, dim = 128, layers = 48;
@@ -120,10 +111,22 @@ void Run(unsigned rows, unsigned iterations, unsigned seed) {
     Check(hipMemcpy(states.get(), initial.get(), state_size * sizeof(float),
                     hipMemcpyDeviceToDevice));
   };
-  reset();
-  launch.template operator()<false, true>(states.get());
-  const auto expected_state = Download(states.get(), state_size);
-  const auto expected_output = Download(output.get(), rows * inner);
+  namespace ref = gufo::testing::recurrent;
+  const auto input = Download(x.get(), rows * conv),
+             al = Download(alpha.get(), rows * heads),
+             be = Download(beta.get(), rows * heads),
+             bias = Download(dt.get(), heads),
+             gamma = Download(norm.get(), dim),
+             z = Download(gate.get(), rows * inner);
+  auto expected_state = Download(initial.get(), state_size);
+  std::vector<float> expected_output(rows * inner);
+  for (unsigned t = 0; t < rows; ++t)
+    ref::DeltaRow(
+        {key_heads, heads, dim, dim}, std::span(input).subspan(t * conv, conv),
+        std::span(al).subspan(t * heads, heads),
+        std::span(be).subspan(t * heads, heads), decay, bias, expected_state,
+        std::span(expected_output).subspan(t * inner, inner), true, gamma,
+        std::span(z).subspan(t * inner, inner));
   struct Geometry {
     const char* name;
     bool writes_output;
@@ -138,7 +141,7 @@ void Run(unsigned rows, unsigned iterations, unsigned seed) {
        [&](float* state) { launch.template operator()<true, false>(state); }},
   };
   Events events;
-  std::puts("rows,round,variant,ms,state_exact,output_exact");
+  std::puts("rows,round,variant,ms,state_rel_l2,output_rel_l2");
   for (unsigned round = 0; round < 4; ++round) {
     for (std::size_t i = 0; i < geometries.size(); ++i) {
       const auto& geometry =
@@ -146,9 +149,13 @@ void Run(unsigned rows, unsigned iterations, unsigned seed) {
       reset();
       geometry.launch(states.get());
       Check(hipGetLastError());
-      ExpectExact(expected_state, Download(states.get(), state_size));
-      if (geometry.writes_output)
-        ExpectExact(expected_output, Download(output.get(), rows * inner));
+      const auto state_error = ref::Error(
+          expected_state, Download(states.get(), state_size), 1e-4, "state");
+      const auto output_error =
+          geometry.writes_output
+              ? ref::Error(expected_output,
+                           Download(output.get(), rows * inner), 1e-4, "output")
+              : std::numeric_limits<double>::quiet_NaN();
       Check(hipEventRecord(events.begin));
       for (unsigned iteration = 0; iteration < iterations; ++iteration)
         geometry.launch(states.get() + (iteration % layers) * state_size);
@@ -156,8 +163,8 @@ void Run(unsigned rows, unsigned iterations, unsigned seed) {
       Check(hipEventSynchronize(events.end));
       float ms = 0;
       Check(hipEventElapsedTime(&ms, events.begin, events.end));
-      std::printf("%u,%u,%s,%.6f,true,%s\n", rows, round, geometry.name,
-                  ms / iterations, geometry.writes_output ? "true" : "unused");
+      std::printf("%u,%u,%s,%.6f,%.7g,%.7g\n", rows, round, geometry.name,
+                  ms / iterations, state_error, output_error);
     }
   }
 }
@@ -171,8 +178,8 @@ int main(int argc, char** argv) {
     const unsigned rows = argc > 1 ? ParseUnsigned(argv[1]) : 8;
     const unsigned iterations = argc > 2 ? ParseUnsigned(argv[2]) : 48;
     const unsigned seed = argc > 3 ? ParseUnsigned(argv[3]) : 1;
-    if (rows < 1 || rows > 16 || iterations == 0)
-      throw std::invalid_argument("require 1..16 rows and positive iterations");
+    if (rows < 1 || iterations == 0)
+      throw std::invalid_argument("require positive rows and iterations");
     Run(rows, iterations, seed);
     return 0;
   } catch (const std::exception& error) {

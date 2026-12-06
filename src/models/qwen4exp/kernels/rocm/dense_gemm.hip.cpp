@@ -10,7 +10,6 @@ namespace gufo::models::qwen4exp::rocm {
 using dense_gemm::AttentionProjectionOutput;
 namespace gemm = ::gufo::hip::gemm;
 using dense_gemm::kSsmProjectionTileTokens;
-using dense_gemm::SsmConvBoundaryKernel;
 
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
@@ -164,16 +163,18 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
     if (hipGetLastError() != hipSuccess)
       return false;
   }
-  hipLaunchKernelGGL(
-      SsmConvBoundaryKernel,
-      dim3(Blocks(channels / 4), (n_tokens + kSsmProjectionTileTokens - 1) /
-                                     kSsmProjectionTileTokens),
-      dim3(kThreads), 0, stream, qkvz, conv_w, history, convolved, n_tokens,
-      channels, m);
+  // Projection tiles produce all but their first three convolved rows in LDS.
+  const hip::recurrent::ConvRows rows{qkvz,    history,  convolved,
+                                      nullptr, n_tokens, channels,
+                                      m,       channels, false};
+  hip::recurrent::Conv4Kernel<<<
+      dim3(Blocks(channels), (n_tokens - 1) / kSsmProjectionTileTokens + 1),
+      kThreads, 0, stream>>>(rows, conv_w, kSsmProjectionTileTokens, 3);
   return hipGetLastError() == hipSuccess;
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{SsmConvBoundaryKernel};
+const CodeObjectAnchor kCodeObject{
+    hip::recurrent::Conv4Kernel<false, hip::recurrent::ConvRows>};
 
 }  // namespace gufo::models::qwen4exp::rocm

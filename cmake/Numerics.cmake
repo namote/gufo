@@ -26,7 +26,7 @@ function(gufo_apply_ieee_sources)
   # The draft quantizer rounds at Q4_K bin boundaries.
   gufo_ieee_sources(gufo_qwen4exp src/models/qwen4exp/kernels/rocm/draft_head.hip.cpp)
   # The post-norm gate preserves the scaled state before the gate product.
-  gufo_ieee_sources(gufo_core src/models/qwen/hip/kernels/ssm_row_split.hip)
+  gufo_ieee_sources(gufo_core src/kernels/rocm/recurrent/delta_rows.hip src/kernels/rocm/recurrent/epilogue.hip)
   # BF16 attention and diffusion steps preserve intermediate rounding.
   gufo_ieee_sources(gufo_minimax_h3 src/models/minimax_h3/attention.hip
     src/models/minimax_h3/sampling.hip)

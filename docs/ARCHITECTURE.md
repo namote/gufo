@@ -171,7 +171,7 @@ is created when its first kernel moves in:
 | `norm/` | RMSNorm and its fused forms |
 | `rope/` | RoPE, YaRN scaling |
 | `moe/` | Router top-k, gather, routed GEMM/GEMV, combine |
-| `recurrent/` | Gated DeltaNet, SSM convolution, history |
+| `recurrent/` | Gated DeltaNet state update and replay, causal depthwise convolution, prefix history and gated head output |
 | `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
 | `epilogue/` | The add-term (section 5), activations, residual and mixer epilogues |
 | `sampling/` | Argmax, log-softmax, candidate selection |
@@ -195,7 +195,7 @@ is created when its first kernel moves in:
 
 **Replaces:** `__global__` kernels per model (qwen4exp 159, qwen 136,
 inkling2 116) for RMSNorm, RoPE, argmax and MoE gather, and
-the exact-dimension tables `kFusedHcMixers`, `kSsmConvs` and `kMaxHidden`
+the exact-dimension tables `kFusedHcMixers` and `kMaxHidden`
 in the remaining model paths. Consolidation continues one family per step. The winner of each pair is
 decided by net gain (section 10); the other is deleted.
 ## 5. One add-term contract

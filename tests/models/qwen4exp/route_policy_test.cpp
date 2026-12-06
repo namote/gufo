@@ -22,9 +22,9 @@
 #include "src/families/decoder/recurrent.hpp"
 #include "src/families/decoder/residual.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
-#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "tests/support/launch_plan.hpp"
@@ -1184,18 +1184,10 @@ void CheckMoePlan() {
 void CheckGdnPlan() {
   using decoder::GdnInput;
   using gufo::core::plan::Lane;
-  using qfn::rocm::GdnPrefillRoute;
-  alignas(16) float storage[4]{};
-  auto prefill = [&](bool split, bool stable, unsigned taps, float* z) {
-    return qfn::rocm::SelectGdnPrefill(split, false, stable, false, taps, false,
-                                       true, storage, 4, z, 4, storage, 4);
-  };
-  Require(prefill(true, true, 4, storage) == GdnPrefillRoute::kConvolve &&
-              prefill(true, false, 4, storage) == GdnPrefillRoute::kPrefill,
-          "both fused prefill kernels require the output projection to rotate");
-  Require(prefill(false, true, 4, storage) == GdnPrefillRoute::kDecode &&
-              prefill(true, true, 3, storage + 2) == GdnPrefillRoute::kDecode,
-          "split alignment and tap legality decide the rotating epilogue");
+  using gufo::hip::recurrent::RecurrentTiles;
+  Require(RecurrentTiles(1) == 1 && RecurrentTiles(8) == 1 &&
+              RecurrentTiles(9) == 2 && RecurrentTiles(65) == 9,
+          "recurrent tiles cover the complete pass including a ragged tail");
   using namespace gufo::core::plan;
   struct Trace {
     std::string calls;
@@ -1260,6 +1252,16 @@ void CheckGdnPlan() {
                                .q8 = true,
                                .side = true,
                                .q8_inputs = 3};
+  auto rotated = g;
+  rotated.prefill_rotate = true;
+  const unsigned projected_prefill =
+      decoder::kGdnProject | decoder::kGdnPrefill;
+  Require(decoder::SelectGdnPlan(rotated,
+                                 projected_prefill | decoder::kGdnRotationSpace)
+                      .output == decoder::GdnOutput::kPrefillRotated &&
+              decoder::SelectGdnPlan(rotated, projected_prefill).output ==
+                  decoder::GdnOutput::kFloat,
+          "prefill rotation requires its planned output storage");
   const decoder::GdnPlanSet cache(g, kernels);
   const unsigned plain_out = decoder::kGdnProject | decoder::kGdnAdaptOutput;
   Require(execute(cache[plain_out].launches, 1).calls == "pfRo",

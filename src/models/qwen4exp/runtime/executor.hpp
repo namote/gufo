@@ -498,6 +498,8 @@ private:
   // Prefetches count against the const session that will consume them.
   NgramCounters ngram_counters_;
   std::uint32_t spec_base_{0};    ///< position before the speculative batch
+  bool segmented_speculation_{};  ///< per-segment rollback tables from
+                                  ///< ForwardWide
   std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
   /// The chained recurrent state (GdnChainWords): the update rows from ring
   /// slot chain_.start that the states in memory still lack, the FP16 rounding
@@ -1894,7 +1896,6 @@ private:
     float* ple_gated;
     float* ple_norm;
     float* ple_conv;
-    float* ple_history_scratch;
     // moe
     float* router;
     std::int32_t* ids;

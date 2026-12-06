@@ -182,43 +182,15 @@ SsmReplayCapture QwenGpuArena::GetSsmReplayCapture() const noexcept {
   };
 }
 
-const float* QwenGpuArena::GetReplayQkv(std::uint32_t layer,
-                                        std::uint32_t position) const {
-  if (!CanReplaySsmPosition(position)) {
+recurrent::ReplayInputs QwenGpuArena::GetReplayInputs(
+    std::uint32_t layer, std::uint32_t position) const {
+  if (!CanReplaySsmPosition(position))
     throw std::out_of_range("SSM replay position is outside the capture");
-  }
-  const std::size_t slot = static_cast<std::size_t>(position) % replay_rows_;
-  const std::size_t offset =
-      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) * replay_rows_ +
-       slot) *
-      config_.SsmQkvSize();
-  return d_ssm_replay_qkv_ + offset;
-}
-
-const float* QwenGpuArena::GetReplayAlpha(std::uint32_t layer,
-                                          std::uint32_t position) const {
-  if (!CanReplaySsmPosition(position)) {
-    throw std::out_of_range("SSM replay position is outside the capture");
-  }
-  const std::size_t slot = static_cast<std::size_t>(position) % replay_rows_;
-  const std::size_t offset =
-      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) * replay_rows_ +
-       slot) *
-      config_.ssm_time_step_rank;
-  return d_ssm_replay_alpha_ + offset;
-}
-
-const float* QwenGpuArena::GetReplayBeta(std::uint32_t layer,
-                                         std::uint32_t position) const {
-  if (!CanReplaySsmPosition(position)) {
-    throw std::out_of_range("SSM replay position is outside the capture");
-  }
-  const std::size_t slot = static_cast<std::size_t>(position) % replay_rows_;
-  const std::size_t offset =
-      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) * replay_rows_ +
-       slot) *
-      config_.ssm_time_step_rank;
-  return d_ssm_replay_beta_ + offset;
+  const auto slot = recurrent::ReplaySlot(config_.SsmLayerIndex(layer),
+                                          replay_rows_, position);
+  const auto head = slot * config_.ssm_time_step_rank;
+  return {d_ssm_replay_qkv_ + slot * config_.SsmQkvSize(),
+          d_ssm_replay_alpha_ + head, d_ssm_replay_beta_ + head};
 }
 
 }  // namespace gufo::hip

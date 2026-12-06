@@ -1,7 +1,7 @@
 // GDN prefill microbenchmark at the Flash-Next shape (16 key heads, 48 value
 // heads, head dim 128, conv kernel 4): GatedDeltaNet on the EXL3 prefill
-// route (row split, stable conv, F32 output; GdnPrefillConvKernel) or, with
-// `gguf`, the GGUF route (separate convolution, then GdnPrefillKernel) for a
+// route (shared row-split recurrence, stable convolution, F32 output) or, with
+// `gguf`, the GGUF convolution and shared row-split recurrence for a
 // 2,048-token chunk, plus a checkpointed call and a chunk-split replay of the
 // same tokens.
 //

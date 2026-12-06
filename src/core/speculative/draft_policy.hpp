@@ -314,7 +314,7 @@ struct WidthPolicy {
                  WidthMode mode = WidthMode::kAdaptive)
         : mode_(mode),
           costs_(&costs),
-          limit_(std::clamp(limit, 1U, Depths)),
+          limit_(std::max(1U, limit)),
           concurrency_(std::clamp(concurrency, 1U, Costs::kMeasuredCohort)) {
       Reset();
     }
@@ -353,7 +353,7 @@ struct WidthPolicy {
     [[nodiscard]] float ExpectedTokens(std::uint32_t drafts) const noexcept {
       float expected = 1.0F, survival = 1.0F;
       for (unsigned depth = 0; depth < std::min(drafts, limit_); ++depth) {
-        survival *= Probability(depth);
+        survival *= Probability(std::min(depth, Depths - 1));
         expected += survival;
       }
       return expected;
@@ -365,7 +365,9 @@ struct WidthPolicy {
                  bool recover_backoff = false) noexcept {
       if (drafted == 0)
         return;
-      drafted = std::min<std::size_t>(drafted, limit_);
+      const auto attempted = std::min<std::size_t>(drafted, limit_);
+      const bool all_accepted = accepted >= attempted;
+      drafted = std::min<std::size_t>(attempted, Depths);
       accepted = std::min(accepted, drafted);
       const auto observed = accepted + (accepted < drafted ? 1 : 0);
       for (std::size_t depth = 0; depth < observed; ++depth) {
@@ -376,10 +378,15 @@ struct WidthPolicy {
       }
       // A fully accepted chain supplies no observations for its tail. Probe
       // farther rather than permanently treating those depths as the prior.
-      state_.probe_depth = 0;
-      if (accepted == drafted && drafted < limit_) {
+      // For widths beyond measured costs, a fully accepted capacity remains
+      // eligible until its next rejection supplies contrary evidence.
+      state_.probe_depth =
+          all_accepted && attempted == limit_ && attempted > Depths ? limit_
+                                                                    : 0;
+      if (all_accepted && attempted < limit_) {
         if (drafted >= state_.explored_depth || state_.probe_delay == 0) {
-          state_.probe_depth = std::min<std::uint32_t>(2 * drafted, limit_);
+          state_.probe_depth = static_cast<unsigned>(
+              std::min<std::uint64_t>(2 * std::uint64_t{attempted}, limit_));
           state_.probe_delay = 16;
         } else {
           --state_.probe_delay;
@@ -419,8 +426,9 @@ struct WidthPolicy {
 
     [[nodiscard]] bool Restore(const PrefixEvidence<Depths>& state) noexcept {
       if (state.retry_tokens > 16 || state.probe_depth > limit_ ||
-          state.explored_depth > limit_ || state.probe_delay > 16 ||
-          state.failed_depths >= (1U << limit_))
+          state.explored_depth > std::min(limit_, Depths) ||
+          state.probe_delay > 16 ||
+          state.failed_depths >= (1U << std::min(limit_, Depths)))
         return false;
       for (std::size_t depth = 0; depth < Depths; ++depth) {
         const float success = state.successes[depth];
@@ -451,8 +459,8 @@ struct WidthPolicy {
                     sampled_subset);
       float survival = 1.0F;
       float expected_tokens = 1.0F;  // The sampled target anchor.
-      return WidthPolicy::Choose(WidthMode::kAdaptive, 0U, cap,
-                                 [&](unsigned length) {
+      return WidthPolicy::Choose(WidthMode::kAdaptive, 0U,
+                                 std::min(cap, Depths), [&](unsigned length) {
                                    if (!length)
                                      return 1.0F;
                                    const auto depth = length - 1;

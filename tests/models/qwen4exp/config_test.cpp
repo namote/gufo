@@ -167,6 +167,11 @@ Metadata ValidMetadata() {
 void CheckMalformedMetadata() {
   const auto valid = ValidMetadata();
   assert(Parse(valid));
+  auto grouped = valid;
+  grouped["qwen4exp.ssm.group_count"] = 8U;
+  assert(Parse(grouped));
+  grouped["qwen4exp.ssm.group_count"] = 5U;
+  assert(!Parse(grouped));
   for (const auto key : {"qwen4exp.rope.dimension_sections",
                          "qwen4exp.attention.compress_ratios"}) {
     auto wrong = valid;
