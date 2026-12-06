@@ -38,7 +38,8 @@
 void TestConcurrentSsmRecurrence() {
   using gufo::test::DeviceBuffer;
   using Storage = gufo::hip::QwenRecurrentStateStorage;
-  constexpr std::size_t count = 8, total_rows = 36, layers = 2;
+  constexpr std::size_t count = 9, total_rows = count * (count + 1) / 2,
+                        layers = 2;
   constexpr unsigned heads = 4, key_heads = 2, dim = 128, layer = 1;
   constexpr std::size_t inner = heads * dim;
   constexpr std::size_t qkv = 2 * key_heads * dim + inner;
@@ -120,6 +121,8 @@ void TestConcurrentSsmRecurrence() {
                          device_positions.data() + sequence.row_offset,
                          device_enabled.data() + i};
     }
+    DeviceBuffer<gufo::hip::SsmSequenceState> device_sequences{
+        std::span(sequences)};
     const auto reset = [&] {
       conv_state.CopyFrom(initial_conv);
       recurrent.CopyFrom(state_bytes);
@@ -127,7 +130,7 @@ void TestConcurrentSsmRecurrence() {
                            &captured_alpha, &captured_beta})
         clear(*buffer);
     };
-    for (const std::size_t width : {1U, 2U, 4U, 6U, 8U}) {
+    for (const std::size_t width : {1U, 2U, 4U, 6U, 8U, 9U}) {
       for (const bool write_output : {false, true}) {
         reset();
         for (const auto& sequence : std::span(sequences).first(width)) {
@@ -151,8 +154,9 @@ void TestConcurrentSsmRecurrence() {
             input.data(), weights.data(), conv_output.data(), controls.data(),
             controls.data() + heads, decay.data(), dt.data(), norm.data(),
             gate.data(), write_output ? output.data() : nullptr,
-            std::span(sequences).first(width), layer, qkv, key_heads, heads,
-            dim, dim, heads * 2, inner, nullptr, storage);
+            std::span(sequences).first(width), device_sequences.data(), layer,
+            qkv, key_heads, heads, dim, dim, heads * 2, inner, nullptr,
+            storage);
         expect_equal(expected_state, recurrent.CopyToHost());
         std::size_t index = 0;
         for (auto* buffer : {&conv_state, &conv_output, &output, &captured_qkv,
@@ -519,13 +523,16 @@ void TestRecurrentForkPingPong() {
     expect(sequences[0].state.Diverges() && !sequences[1].state.Diverges() &&
                !sequences[2].state.Diverges(),
            "batched sequences did not get the expected buffer pairs");
+    gufo::test::DeviceBuffer<gufo::hip::SsmSequenceState> device_sequences{
+        std::span(sequences)};
     poison(sequences[0].state, pinned_arena.stream);
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
       gufo::hip::LaunchSSMConvRecurrenceBatch(
           input.data(), weights.data(), conv_output.data(), alpha.data(),
           beta.data(), decay.data(), dt.data(), norm.data(), gate.data(),
-          output.data(), sequences, layer, qkv, key_heads, heads, key_dim,
-          val_dim, heads, inner, pinned_arena.stream, shape.storage);
+          output.data(), sequences, device_sequences.data(), layer, qkv,
+          key_heads, heads, key_dim, val_dim, heads, inner, pinned_arena.stream,
+          shape.storage);
     }
     HIP_CHECK(hipStreamSynchronize(pinned_arena.stream));
     seed(reference);

@@ -395,7 +395,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
 
   std::array<std::uint32_t, kMaxDecodeBatch> host_tokens{};
   std::array<std::uint32_t, kMaxDecodeBatch> host_positions{};
-  std::array<SsmSequenceState, kMaxDecodeBatch> ssm_sequences{};
+  auto ssm_sequences = scratch.ssm.sequences.first(items.size());
   for (std::size_t row = 0; row < batch_size; ++row) {
     host_tokens[row] = items[row].token_id;
     host_positions[row] = items[row].position;
@@ -405,6 +405,10 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     ssm_sequences[row] = {state_arena.BeginRecurrentWrite(), replay,
                           static_cast<std::uint32_t>(row), 1};
   }
+  if (ssm_sequences.size() > 1)
+    HIP_CHECK(hipMemcpyAsync(scratch.ssm.device_sequences, ssm_sequences.data(),
+                             ssm_sequences.size_bytes(), hipMemcpyHostToDevice,
+                             arena.stream));
   HIP_CHECK(hipMemcpyAsync(
       scratch.decode.prompt_tokens.data(), host_tokens.data(),
       batch_size * sizeof(std::uint32_t), hipMemcpyHostToDevice, arena.stream));
@@ -562,10 +566,9 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
           static_cast<const float*>(layer.ssm_a.data),
           static_cast<const float*>(layer.ssm_dt.data),
           static_cast<const float*>(layer.ssm_norm.data),
-          scratch.ssm.gate.data(), scratch.ssm.out.data(),
-          std::span(ssm_sequences).first(batch_size),
-          config.SsmLayerIndex(layer_index), ssm_qkv_size,
-          config.ssm_group_count, config.ssm_time_step_rank,
+          scratch.ssm.gate.data(), scratch.ssm.out.data(), ssm_sequences,
+          scratch.ssm.device_sequences, config.SsmLayerIndex(layer_index),
+          ssm_qkv_size, config.ssm_group_count, config.ssm_time_step_rank,
           config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
           ssm_inner_size, arena.stream, arena.GetRecurrentStateStorage());
 
@@ -777,7 +780,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   }
   std::array<std::uint32_t, kMaxRows> host_tokens{};
   std::array<std::uint32_t, kMaxRows> host_positions{};
-  std::array<SsmSequenceState, kMaxDecodeBatch> ssm_sequences{};
+  auto ssm_sequences = scratch.ssm.sequences.first(items.size());
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
     auto& state_arena = item.executor->arena_;
@@ -793,6 +796,10 @@ QwenGpuExecutor::ForwardVerificationBatch(
       item.executor->arena_.MarkSsmReplayPosition(position);
     }
   }
+  if (ssm_sequences.size() > 1)
+    HIP_CHECK(hipMemcpyAsync(scratch.ssm.device_sequences, ssm_sequences.data(),
+                             ssm_sequences.size_bytes(), hipMemcpyHostToDevice,
+                             arena_.stream));
   HIP_CHECK(hipMemcpyAsync(scratch.decode.prompt_tokens.data(),
                            host_tokens.data(),
                            batch_size * sizeof(std::uint32_t),
@@ -1036,10 +1043,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
           static_cast<const float*>(layer.ssm_a.data),
           static_cast<const float*>(layer.ssm_dt.data),
           static_cast<const float*>(layer.ssm_norm.data),
-          scratch.ssm.gate.data(), scratch.ssm.out.data(),
-          std::span(ssm_sequences).first(items.size()),
-          config.SsmLayerIndex(layer_index), ssm_qkv_size,
-          config.ssm_group_count, config.ssm_time_step_rank,
+          scratch.ssm.gate.data(), scratch.ssm.out.data(), ssm_sequences,
+          scratch.ssm.device_sequences, config.SsmLayerIndex(layer_index),
+          ssm_qkv_size, config.ssm_group_count, config.ssm_time_step_rank,
           config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
           ssm_inner_size, arena_.stream, arena_.GetRecurrentStateStorage());
 

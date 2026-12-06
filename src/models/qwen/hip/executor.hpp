@@ -287,6 +287,8 @@ struct QwenAttentionScratch {
 };
 
 struct QwenSsmScratch {
+  std::span<SsmSequenceState> sequences;
+  SsmSequenceState* device_sequences;
   std::span<float> qkv;
   std::span<float> conv_out;
   std::span<float> gate;
@@ -333,6 +335,8 @@ template<typename T>
 /// only the rows of a single-token decode, and wider passes lease the shared
 /// set, which holds the widest pass's rows for every session.
 struct QwenPassScratchSet {
+  std::unique_ptr<SsmSequenceState[]> sequences;
+  SsmSequenceState* device_sequences{};
   std::size_t rows{0};
   float* hidden{nullptr};
   float* normed{nullptr};

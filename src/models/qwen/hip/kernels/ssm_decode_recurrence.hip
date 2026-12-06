@@ -94,7 +94,7 @@ __global__ void SSMConvKernel(
   float* state_out = conv_state;
   if constexpr (!std::is_same_v<Sequences, std::nullptr_t>) {
     static_assert(Diverge, "per-sequence launches decide aliasing per block");
-    const auto& sequence = sequences.sequences[blockIdx.y];
+    const auto& sequence = sequences[blockIdx.y];
     qkv_in += sequence.row_offset * qkv_dim;
     conv_out += sequence.row_offset * qkv_dim;
     const std::size_t layer_offset = layer_idx * qkv_dim * 4;
@@ -157,11 +157,6 @@ __global__ void SSMConvKernel(
   }
 }
 
-namespace {
-struct SsmSequenceBatch {
-  SsmSequenceState sequences[8];
-};
-}  // namespace
 
 void LaunchSSMConvRecurrenceRows(
     const float* qkv_in, const float* conv_weights, QwenRecurrentStateIo state,
@@ -255,15 +250,13 @@ void LaunchSSMConvRecurrenceBatch(
     const float* qkv_in, const float* conv_weights, float* conv_out,
     const float* alpha_buf, const float* beta_buf, const float* ssm_a,
     const float* ssm_dt, const float* ssm_norm, const float* gate,
-    float* out_buf, std::span<const SsmSequenceState> sequences,
+    float* out_buf, std::span<const SsmSequenceState> sequences, const SsmSequenceState* device_sequences,
     std::uint32_t layer_idx, std::size_t qkv_size, std::uint32_t num_key_heads,
     std::uint32_t num_heads, std::uint32_t key_dim, std::uint32_t val_dim,
     std::size_t projection_row_stride, std::size_t inner_row_stride,
     hipStream_t stream, QwenRecurrentStateStorage state_storage) {
   if (sequences.empty())
     return;
-  if (sequences.size() > 8)
-    throw std::invalid_argument("SSM batch exceeds eight sequences");
   if (sequences.size() == 1) {
     const auto& sequence = sequences.front();
     const std::size_t offset = sequence.row_offset;
@@ -281,21 +274,20 @@ void LaunchSSMConvRecurrenceBatch(
   }
   // Each block takes its state pointers from its sequence; pinned and in-place
   // sequences share one launch.
-  SsmSequenceBatch batch{};
-  std::copy(sequences.begin(), sequences.end(), batch.sequences);
+
   const auto count = static_cast<unsigned>(sequences.size());
-  SSMConvKernel<true, SsmSequenceBatch>
+  SSMConvKernel<true, const SsmSequenceState*>
       <<<dim3((qkv_size + 255) / 256, count), 256, 0, stream>>>(
           qkv_in, conv_weights, nullptr, conv_out, qkv_size, layer_idx, {}, 0,
-          qkv_size, nullptr, batch);
+          qkv_size, nullptr, device_sequences);
   const auto launch = [&]<typename StateT, bool Resident, bool WriteOutput>() {
     DeltaNetRecurrenceKernel<StateT, Resident, WriteOutput, true,
-                             SsmSequenceBatch>
+                             const SsmSequenceState*>
         <<<dim3(num_heads, count), Resident ? 128 : 256, 0, stream>>>(
             conv_out, nullptr, alpha_buf, beta_buf, ssm_a, ssm_dt, ssm_norm,
             gate, out_buf, layer_idx, num_key_heads, num_heads, key_dim,
             val_dim, {}, 0, qkv_size, projection_row_stride, inner_row_stride,
-            nullptr, batch);
+            nullptr, device_sequences);
   };
   const auto launch_output = [&]<typename StateT, bool Resident>() {
     if (out_buf)

@@ -490,7 +490,7 @@ std::size_t Q8ActivationBytes(std::size_t rows, std::size_t row_elements) {
 std::size_t QwenPassScratchSet::Bytes(const models::qwen::ModelConfig& config,
                                       std::size_t rows, bool weights) {
   const auto w = ScratchWidths(config);
-  std::size_t bytes = 0;
+  std::size_t bytes = CheckedMultiply(rows, sizeof(SsmSequenceState));
   for (const std::size_t width :
        {w.hidden, w.hidden, w.attention, w.kv, w.kv, w.hidden, w.intermediate,
         w.intermediate, w.intermediate, w.hidden, w.projection, w.ssm_qkv,
@@ -509,7 +509,10 @@ QwenPassScratchSet QwenPassScratchSet::Allocate(
   const auto w = ScratchWidths(config);
   QwenPassScratchSet set;
   set.rows = rows;
+  set.sequences = std::make_unique<SsmSequenceState[]>(rows);
   try {
+    HIP_CHECK(hipMalloc(&set.device_sequences,
+                        CheckedMultiply(rows, sizeof(SsmSequenceState))));
     const auto floats = [&](float** buffer, std::size_t width) {
       HIP_CHECK(hipMalloc(buffer, CheckedMultiply(CheckedMultiply(rows, width),
                                                   sizeof(float))));
@@ -544,6 +547,10 @@ QwenPassScratchSet QwenPassScratchSet::Allocate(
 }
 
 void QwenPassScratchSet::Free() noexcept {
+  sequences.reset();
+  if (device_sequences)
+    LogCleanupError(hipFree(device_sequences));
+  device_sequences = nullptr;
   for (float** buffer :
        {&hidden, &normed, &q, &k, &v, &attn_out, &ffn_gate, &ffn_up, &ffn_act,
         &ffn_out, &ssm_qkv, &conv_out, &ssm_gate, &ssm_out}) {
@@ -1496,6 +1503,7 @@ std::uint8_t* QwenGpuArena::KvPlaneBase(std::uint32_t plane) const {
 }
 
 QwenGpuScratchView QwenGpuArena::GetScratchView(std::size_t batch_size) {
+  const auto& set = scratch_leased_ ? shared_scratch_->set_ : own_scratch_;
   const std::size_t batch = std::min<std::size_t>(batch_size, max_batch_);
   if (batch > GetScratchRows())
     throw std::logic_error("Qwen pass needs " + std::to_string(batch) +
@@ -1551,6 +1559,8 @@ QwenGpuScratchView QwenGpuArena::GetScratchView(std::size_t batch_size) {
           },
       .ssm =
           {
+              .sequences = {set.sequences.get(), batch},
+              .device_sequences = set.device_sequences,
               .qkv = {d_ssm_qkv, batch * projection},
               .conv_out = {d_conv_out, batch * ssm_qkv},
               .gate = {d_ssm_gate, batch * recurrent},

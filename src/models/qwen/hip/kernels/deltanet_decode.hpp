@@ -41,7 +41,7 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
   StateT* state_out = deltanet_state;
   if constexpr (!std::is_same_v<Sequences, std::nullptr_t>) {
     static_assert(Diverge, "per-sequence launches decide aliasing per block");
-    const auto& sequence = sequences.sequences[blockIdx.y];
+    const auto& sequence = sequences[blockIdx.y];
     state_in = static_cast<const StateT*>(sequence.state.recurrent_in);
     state_out = static_cast<StateT*>(sequence.state.recurrent_out);
     replay_capture = sequence.replay;
