@@ -1,0 +1,23 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+
+namespace gufo::core {
+
+// Physical batch width from configured sessions and the resident row workspace.
+struct Capacities {
+  std::size_t batch;
+  std::uint32_t draft;
+
+  static constexpr Capacities FromRows(std::size_t sessions, std::size_t rows,
+                                       std::uint32_t draft = 0) {
+    if (!sessions || rows <= draft)
+      throw std::invalid_argument(
+          "pass scratch cannot hold one configured session");
+    return {std::min(sessions, rows / (std::size_t{draft} + 1)), draft};
+  }
+};
+}  // namespace gufo::core

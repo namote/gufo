@@ -59,7 +59,8 @@ public:
 class HipblasLtGemm;
 class QwenGpuExecutor;
 
-inline constexpr std::size_t kMaxDecodeBatch = 8;
+class QwenGpuModel;
+void CheckQwenBatchShape(const QwenGpuModel& model, std::size_t sessions);
 
 struct QwenGpuBatchItem {
   QwenGpuExecutor* executor{nullptr};
@@ -276,6 +277,7 @@ struct QwenDecodeScratch {
   /// Aliases the first element of QwenSsmScratch::alpha. It is legal only
   /// after all layer execution has completed, during the sampling/output epoch.
   std::span<std::uint32_t> sampled_token;
+  std::span<std::uint32_t> host_tokens, host_positions, host_predictions;
 };
 
 struct QwenAttentionScratch {
@@ -335,6 +337,7 @@ template<typename T>
 /// only the rows of a single-token decode, and wider passes lease the shared
 /// set, which holds the widest pass's rows for every session.
 struct QwenPassScratchSet {
+  std::unique_ptr<std::uint32_t[]> host_rows;
   std::unique_ptr<SsmSequenceState[]> sequences;
   SsmSequenceState* device_sequences{};
   std::size_t rows{0};

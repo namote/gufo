@@ -314,9 +314,9 @@ core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
 std::vector<core::speculative::DraftProposal>
 QwenDFlashGpuDraftBackend::ProposeBatch(
     std::span<const core::speculative::DraftProposalRequest> requests) {
-  if (requests.size() < 2 || requests.size() > 8)
+  if (requests.size() < 2)
     return DraftProvider::ProposeBatch(requests);
-  std::array<QwenDFlashGpuDraftBackend*, 8> backends{};
+  std::vector<QwenDFlashGpuDraftBackend*> backends(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto* backend =
         dynamic_cast<QwenDFlashGpuDraftBackend*>(requests[index].backend);
@@ -358,10 +358,7 @@ QwenDFlashGpuDraftBackend::ProposeBatch(
       backend->pending_target_features_.clear();
   }
   std::vector<core::speculative::DraftProposal> proposals(requests.size());
-  std::array<
-      std::array<float, speculative::DFlashLengthController::kMaxDraftTokens>,
-      8>
-      uniforms{};
+  std::vector<std::vector<float>> uniforms(requests.size());
   std::vector<QwenDFlashBlockRequest> blocks;
   std::vector<std::size_t> indices;
   blocks.reserve(requests.size());
@@ -373,8 +370,10 @@ QwenDFlashGpuDraftBackend::ProposeBatch(
           [](const auto& request) { return request.temperature == 0.0F; })
           ? requests.size()
           : 1U;
-  std::array<const speculative::DFlashLengthController*, 8> controllers{};
-  std::array<std::uint32_t, 8> budgets{}, positions{};
+  std::vector<const speculative::DFlashLengthController*> controllers(
+      requests.size());
+  std::vector<std::uint32_t> budgets(requests.size()),
+      positions(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     const auto& backend = *backends[index];
@@ -410,6 +409,7 @@ QwenDFlashGpuDraftBackend::ProposeBatch(
       continue;
     }
     backend.proposed_tokens_.clear();
+    uniforms[index].resize(count);
     if (request.temperature > 0.0F) {
       for (std::uint32_t row = 0; row < count; ++row)
         uniforms[index][row] =

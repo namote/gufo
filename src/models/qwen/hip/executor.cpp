@@ -320,17 +320,16 @@ QwenLoraPass QwenGpuExecutor::BatchLoraPass(
     std::span<const std::uint32_t> end_rows, hipStream_t stream,
     float** plain) {
   *plain = nullptr;
-  std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows{};
-  const QwenGpuExecutor* adapted = nullptr;
-  if (executors.size() > rows.size() || executors.size() != end_rows.size())
-    throw std::invalid_argument("LoRA pass exceeds eight sessions");
-  for (std::size_t i = 0; i < executors.size(); ++i) {
-    rows[i] = executors[i]->LoraRows(end_rows[i]);
-    if (adapted == nullptr && executors[i]->lora_)
-      adapted = executors[i];
-  }
-  if (adapted == nullptr)
+  const auto active = std::ranges::find_if(
+      executors, [](const auto* e) { return bool(e->lora_); });
+  if (active == executors.end())
     return {};
+  const auto* adapted = *active;
+  std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows{};
+  if (executors.size() > rows.size() || executors.size() != end_rows.size())
+    throw std::invalid_argument("LoRA pass exceeds span capacity");
+  for (std::size_t i = 0; i < executors.size(); ++i)
+    rows[i] = executors[i]->LoraRows(end_rows[i]);
   // The scratch of a session of the pass: it runs nothing else meanwhile.
   *plain = adapted->lora_plain_;
   return QwenLoraPass(adapted->model_->LoraDevice(),

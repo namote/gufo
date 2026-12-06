@@ -42,11 +42,6 @@ private:
 };
 
 using R = adapt::MatrixRole;
-// One LoRA launch covers every session of a batched pass.
-static_assert(kMaxDecodeBatch <= kernels::rocm::adapt::kMaxSpans);
-// One masked projection launch covers every session of a batched pass.
-static_assert(kMaxDecodeBatch <= kQwenAbliterationMaxSpans);
-
 // Batched RMSNorm; a rotated input group gets the rotated row instead.
 void LaunchGroupNorm(const float* hidden, const float* weight, float* normed,
                      std::size_t rows, std::size_t hidden_size,
@@ -311,14 +306,22 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
 
 }  // namespace
 
+void CheckQwenBatchShape(const QwenGpuModel& model, std::size_t sessions) {
+  if ((model.AbliterationDirections() &&
+       sessions > kQwenAbliterationMaxSpans) ||
+      (model.LoraDevice() && sessions > kernels::rocm::adapt::kMaxSpans))
+    throw std::length_error(
+        "Qwen batch exceeds the loaded adaptation kernel span capacity");
+}
+
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     std::span<const QwenGpuBatchItem> items) {
   for (const auto& item : items)
     if (item.executor)
       item.executor->CheckBatchLane(item.position);
-  if (items.size() < 2 || items.size() > kMaxDecodeBatch) {
+  if (items.size() < 2) {
     throw std::invalid_argument(
-        "Qwen GPU decode batch requires two to eight sessions");
+        "Qwen GPU decode batch requires at least two sessions");
   }
 
   QwenGpuExecutor* coordinator = items.front().executor;
@@ -349,8 +352,9 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
         "Qwen GPU decode width exceeds the coordinator arena capacity");
   }
 
+  CheckQwenBatchShape(*coordinator->model_, items.size());
   bool capture_replay = false;
-  std::array<models::qwen::ContinuationWrite, kMaxDecodeBatch> writes;
+  std::vector<models::qwen::ContinuationWrite> writes(items.size());
   for (std::size_t i = 0; i < items.size(); ++i)
     if (auto* hooks = items[i].executor->continuation_hooks_)
       hooks->BeforeWrite(items[i].position, items[i].position + 1);
@@ -372,7 +376,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     executor.last_hidden_offset_ = 0;
   }
   // KVarN sessions quantize their completed groups on the pass stream.
-  std::array<std::uint32_t, kMaxDecodeBatch> kvarn_groups{};
+  std::vector<std::uint32_t> kvarn_groups(items.size());
   for (std::size_t i = 0; i < items.size(); ++i)
     if (auto& state = items[i].executor->arena_; state.UsesKvarn())
       kvarn_groups[i] = state
@@ -393,8 +397,8 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   const std::size_t ssm_qkv_size = config.SsmQkvSize();
   const std::size_t ssm_inner_size = config.ssm_inner_size;
 
-  std::array<std::uint32_t, kMaxDecodeBatch> host_tokens{};
-  std::array<std::uint32_t, kMaxDecodeBatch> host_positions{};
+  auto host_tokens = scratch.decode.host_tokens;
+  auto host_positions = scratch.decode.host_positions;
   auto ssm_sequences = scratch.ssm.sequences.first(items.size());
   for (std::size_t row = 0; row < batch_size; ++row) {
     host_tokens[row] = items[row].token_id;
@@ -433,8 +437,8 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   // Each session's rows take its own LoRA adapters (inactive while every
   // session is OFF).
   float* lora_plain = nullptr;
-  std::array<QwenGpuExecutor*, kMaxDecodeBatch> lora_executors{};
-  std::array<std::uint32_t, kMaxDecodeBatch> lora_ends{};
+  std::vector<QwenGpuExecutor*> lora_executors(items.size());
+  std::vector<std::uint32_t> lora_ends(items.size());
   for (std::size_t row = 0; row < batch_size; ++row) {
     lora_executors[row] = items[row].executor;
     lora_ends[row] = static_cast<std::uint32_t>(row + 1);
@@ -449,7 +453,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
     if (abliteration_directions == nullptr)
       return;
-    std::array<QwenAbliterationSpan, kMaxDecodeBatch> spans{};
+    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
     for (std::size_t row = 0; row < batch_size; ++row)
       spans[row] = {static_cast<std::uint32_t>(row + 1),
                     items[row].executor->AbliterationDeviceSettings()};
@@ -463,7 +467,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   const auto project_residual = [&](float* rows, std::uint32_t layer) {
     if (abliteration_directions == nullptr)
       return;
-    std::array<QwenAbliterationSpan, kMaxDecodeBatch> spans{};
+    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
     for (std::size_t row = 0; row < batch_size; ++row)
       spans[row] = {static_cast<std::uint32_t>(row + 1),
                     items[row].executor->AbliterationResidualDeviceSettings()};
@@ -630,7 +634,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
                          config.GenerationVocabSize(), scratch.ffn.out,
                          arena.stream, vocab_size);
 
-  std::array<std::uint32_t, kMaxDecodeBatch> host_frontiers{};
+  auto host_frontiers = scratch.decode.host_predictions;
   HIP_CHECK(hipMemcpyAsync(
       host_frontiers.data(), scratch.decode.prompt_tokens.data(),
       batch_size * sizeof(std::uint32_t), hipMemcpyDeviceToHost, arena.stream));
@@ -653,8 +657,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     (void)CheckedSampleToken(host_frontiers[row], config.GenerationVocabSize());
   for (std::size_t i = 0; i < items.size(); ++i)
     writes[i].Commit(items[i].position + 1, true);
-  return {host_frontiers.begin(),
-          host_frontiers.begin() + static_cast<std::ptrdiff_t>(batch_size)};
+  return {host_frontiers.begin(), host_frontiers.end()};
 }
 
 std::vector<tokenization::TokenId>
@@ -679,12 +682,11 @@ QwenGpuExecutor::ForwardVerificationBatch(
   for (const auto& item : items)
     if (item.executor)
       item.executor->CheckReset();
-  if (items.empty() || items.size() > kMaxDecodeBatch ||
-      items.front().executor == nullptr) {
-    throw std::invalid_argument(
-        "Qwen verification requires one to eight sessions");
+  if (items.empty() || items.front().executor == nullptr) {
+    throw std::invalid_argument("Qwen verification requires a coordinator");
   }
   auto& coordinator = *items.front().executor;
+  CheckQwenBatchShape(*coordinator.model_, items.size());
   const PassScratchLease pass_scratch(coordinator);
   const DrainOnUnwind drain(coordinator.arena_.stream);
   auto& arena_ = coordinator.arena_;
@@ -692,8 +694,10 @@ QwenGpuExecutor::ForwardVerificationBatch(
   const auto& config = weights_.config;
   const bool capture_prompt_hidden_ = coordinator.capture_prompt_hidden_;
   const auto policy = coordinator.policy_.Fingerprint();
-  constexpr std::size_t kMaxRows = kMaxDecodeBatch * kMaxDecodeBatch;
-  std::array<std::size_t, kMaxDecodeBatch> offsets{};
+  if (items.size() > arena_.GetMaxBatch())
+    throw std::length_error(
+        "Qwen verification exceeds coordinator scratch capacity");
+  std::vector<std::size_t> offsets(items.size());
   std::size_t batch_size = 0;
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
@@ -703,7 +707,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
         executor->capture_prompt_hidden_ != capture_prompt_hidden_ ||
         !std::ranges::equal(executor->arena_.GetTargetLayerCapture(),
                             arena_.GetTargetLayerCapture()) ||
-        item.tokens.empty() || item.tokens.size() > kMaxDecodeBatch) {
+        item.tokens.empty()) {
       throw std::invalid_argument(
           "Qwen verification has incompatible sessions or token counts");
     }
@@ -716,13 +720,12 @@ QwenGpuExecutor::ForwardVerificationBatch(
       throw std::length_error("Qwen verification exceeds a session context");
     }
     offsets[index] = batch_size;
+    if (item.tokens.size() > arena_.GetMaxBatch() - batch_size)
+      throw std::length_error(
+          "Qwen verification exceeds coordinator scratch capacity");
     batch_size += item.tokens.size();
   }
-  if (batch_size > arena_.GetMaxBatch()) {
-    throw std::length_error(
-        "Qwen verification exceeds coordinator scratch capacity");
-  }
-  std::array<models::qwen::ContinuationWrite, kMaxDecodeBatch> writes;
+  std::vector<models::qwen::ContinuationWrite> writes(items.size());
   for (std::size_t i = 0; i < items.size(); ++i)
     if (auto* hooks = items[i].executor->continuation_hooks_)
       hooks->BeforeWrite(items[i].position,
@@ -740,7 +743,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
     executor.h_verification_logits_.clear();
   }
   // KVarN sessions quantize their completed groups on the pass stream.
-  std::array<KvarnPassPlan, kMaxDecodeBatch> kvarn_plans{};
+  std::vector<KvarnPassPlan> kvarn_plans(items.size());
   for (std::size_t i = 0; i < items.size(); ++i)
     if (auto& state = items[i].executor->arena_; state.UsesKvarn())
       kvarn_plans[i] = state.PrepareKvarnPass(
@@ -778,8 +781,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
       item.executor->h_verification_hidden_.resize(
           item.tokens.size() * (feature_width ? feature_width : hidden_size));
   }
-  std::array<std::uint32_t, kMaxRows> host_tokens{};
-  std::array<std::uint32_t, kMaxRows> host_positions{};
+  auto host_tokens = scratch.decode.host_tokens;
+  auto host_positions = scratch.decode.host_positions;
   auto ssm_sequences = scratch.ssm.sequences.first(items.size());
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
@@ -821,8 +824,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
   // Each session's rows take its own LoRA adapters (inactive while every
   // session is OFF).
   float* lora_plain = nullptr;
-  std::array<QwenGpuExecutor*, kMaxDecodeBatch> lora_executors{};
-  std::array<std::uint32_t, kMaxDecodeBatch> lora_ends{};
+  std::vector<QwenGpuExecutor*> lora_executors(items.size());
+  std::vector<std::uint32_t> lora_ends(items.size());
   for (std::size_t index = 0; index < items.size(); ++index) {
     lora_executors[index] = items[index].executor;
     lora_ends[index] =
@@ -839,7 +842,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
     if (abliteration_directions == nullptr)
       return;
-    std::array<QwenAbliterationSpan, kMaxDecodeBatch> spans{};
+    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
     for (std::size_t index = 0; index < items.size(); ++index)
       spans[index] = {static_cast<std::uint32_t>(offsets[index] +
                                                  items[index].tokens.size()),
@@ -854,7 +857,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   const auto project_residual = [&](float* rows, std::uint32_t layer) {
     if (abliteration_directions == nullptr)
       return;
-    std::array<QwenAbliterationSpan, kMaxDecodeBatch> spans{};
+    std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans{};
     for (std::size_t index = 0; index < items.size(); ++index)
       spans[index] = {
           static_cast<std::uint32_t>(offsets[index] +
@@ -1136,7 +1139,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, batch_size,
                          config.GenerationVocabSize(), scratch.ffn.out,
                          arena_.stream, vocab_size);
-  std::array<tokenization::TokenId, kMaxRows> host_predictions{};
+  auto host_predictions = scratch.decode.host_predictions;
   HIP_CHECK(hipMemcpyAsync(host_predictions.data(), d_out_tokens,
                            batch_size * sizeof(tokenization::TokenId),
                            hipMemcpyDeviceToHost, arena_.stream));

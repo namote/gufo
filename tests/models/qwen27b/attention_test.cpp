@@ -328,12 +328,13 @@ void TestBatchedSelector() {
                                std::bit_cast<std::uint32_t>(b);
                       });
   };
-  for (const auto users : {1U, 2U, 4U, 6U, 8U}) {
+  for (const auto users : {1U, 2U, 4U, 6U, 8U, 9U}) {
     std::vector<DFlashSelectorSequence> sequences(users);
     std::uint32_t rows = 0;
     for (std::uint32_t index = 0; index < users; ++index) {
       sequences[index] = {users == 1 ? 7U : 1U + (index * 3U) % 7U,
                           std::array{0.0F, 0.8F, 1e-38F, 1.2F}[index % 4]};
+      sequences[index].row_offset = rows;
       rows += sequences[index].count;
     }
     std::vector<std::uint32_t> tokens(rows + users, 0);
@@ -388,11 +389,13 @@ void TestBatchedSelector() {
       d_confidences.CopyFrom(std::vector<float>(rows, -1.0F));
       d_scores.CopyFrom(std::vector<float>(rows * partials, 1e20F));
       d_ids.CopyFrom(std::vector<std::uint32_t>(rows * partials, vocab - 1));
+      DeviceBuffer<DFlashSelectorSequence> d_sequences(users);
       gufo::hip::kernels::LaunchDFlashSelectorBatch(
           d_logits.data(), d_hidden.data(), d_predecessor.data(),
           d_successor.data(), d_tokens.data(), d_confidences.data(),
           d_scores.data(), d_ids.data(), d_uniforms.data(), d_candidates.data(),
-          d_probabilities.data(), sequences, vocab, rank, top_k, nullptr);
+          d_probabilities.data(), sequences, d_sequences.data(), vocab, rank,
+          top_k, nullptr);
       const auto actual_tokens = d_tokens.CopyToHost();
       const auto actual_candidates = d_candidates.CopyToHost();
       const auto actual_probabilities = d_probabilities.CopyToHost();

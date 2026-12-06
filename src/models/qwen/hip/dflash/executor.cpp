@@ -621,9 +621,9 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::GetMemoryUsage() const noexcept {
 
 QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
     const QwenDFlashGpuModel& model, std::uint32_t max_context,
-    std::size_t max_batch_width) {
+    std::size_t max_batch_width, std::uint32_t draft_tokens) {
   if (max_context == 0 || max_context > model.GetConfig().context_length ||
-      max_batch_width == 0 || max_batch_width > 8)
+      max_batch_width == 0)
     throw std::invalid_argument("DFlash memory estimate has invalid limits");
   const auto& config = model.GetConfig();
   const auto& draft = model.GetDFlashConfig();
@@ -656,7 +656,9 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
         block * config.intermediate_size * sizeof(hip_bfloat16);
   if (max_batch_width > 1 && config.head_dim <= 256)
     usage.temporary_scratch_bytes += BatchScratchBytes(
-        model, max_batch_width * std::min<std::size_t>(block, max_context));
+        model, max_batch_width *
+                   std::min<std::size_t>(
+                       {block, max_context, std::size_t{draft_tokens} + 1}));
   return usage;
 }
 
@@ -1314,7 +1316,7 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
       out_candidate_probabilities != nullptr
           ? d_selector_candidate_probabilities_
           : nullptr,
-      sequences, cfg.GenerationVocabSize(), df_cfg.selector_rank,
+      sequences, nullptr, cfg.GenerationVocabSize(), df_cfg.selector_rank,
       df_cfg.selector_top_k, stream_, vocab_size);
 
   const auto token_copy =

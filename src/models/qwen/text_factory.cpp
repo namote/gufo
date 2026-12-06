@@ -9,6 +9,7 @@
 #include "src/cache/persistence_identity.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/speculative/verification_loop.hpp"
+#include "src/core/text/capacities.hpp"
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/core/text/request_memory_budget.hpp"
@@ -505,14 +506,12 @@ public:
         pass_scratch_(std::make_shared<hip::QwenSharedPassScratch>(
             model_->GetConfig(), max_context_)),
         kv_pool_(MakeKvPool(session_count, kv_pool_bytes)),
-        decode_batch_capacity_(std::max<std::size_t>(
-            1, std::min(
-                   {session_count, hip::kMaxDecodeBatch,
-                    pass_scratch_->rows() /
-                        (1U + (dflash_model_
-                                   ? dflash_model_->ProposalCapacity(
-                                         speculative_options_.max_draft_tokens)
-                                   : 0U))}))) {
+        capacities_(core::Capacities::FromRows(
+            session_count, pass_scratch_->rows(),
+            dflash_model_ ? dflash_model_->ProposalCapacity(
+                                speculative_options_.max_draft_tokens)
+                          : 0U)) {
+    hip::CheckQwenBatchShape(*model_, capacities_.batch);
     Logger::Info("loader",
                  "event=shared_pass_scratch rows=" +
                      std::to_string(pass_scratch_->rows()) +
@@ -641,9 +640,9 @@ public:
                 .incremental_text_is_exact = true,
                 .multi_token_decode = speculative_enabled,
                 .batched_multi_token_decode =
-                    speculative_enabled && decode_batch_capacity_ > 1,
+                    speculative_enabled && capacities_.batch > 1,
                 .batched_multi_token_decode_max_width =
-                    speculative_enabled ? decode_batch_capacity_ : 0,
+                    speculative_enabled ? capacities_.batch : 0,
                 .prefix_reuse = true,
                 .partial_prefill_retention = true,
                 .prefill_rollback = true,
@@ -708,7 +707,7 @@ public:
     std::size_t resident_weights = model_->GetResidentBytes();
     if (dflash_model_ != nullptr) {
       const auto draft = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
-          *dflash_model_, max_context_, decode_batch_capacity_);
+          *dflash_model_, max_context_, capacities_.batch, capacities_.draft);
       usage.request_state_bytes += draft.request_state_bytes;
       usage.temporary_scratch_bytes += draft.temporary_scratch_bytes;
       resident_weights += dflash_model_->GetPackedWeightBytes();
@@ -746,9 +745,7 @@ public:
             .physical_width = 1,
         },
     };
-    // Report actual session widths, including C6. Speculation reserves up to
-    // eight token rows per session in the coordinator's existing scratch.
-    for (std::size_t width = 2; width <= decode_batch_capacity_; ++width) {
+    for (std::size_t width = 2; width <= capacities_.batch; ++width) {
       plans.push_back({
           .kind = TextExecutionPlanKind::kBatched,
           .physical_width = width,
@@ -940,7 +937,7 @@ public:
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
     if (dflash_model_ == nullptr || decodes.size() < 2 ||
-        decodes.size() > decode_batch_capacity_) {
+        decodes.size() > capacities_.batch) {
       return TextModelRunner::DecodeBatch(decodes);
     }
     std::vector<TextDecodeStep> steps(decodes.size());
@@ -1011,7 +1008,7 @@ public:
       throw std::logic_error(
           "Qwen DFlash sessions do not support batch advance");
     }
-    if (advances.size() < 2 || advances.size() > decode_batch_capacity_) {
+    if (advances.size() < 2 || advances.size() > capacities_.batch) {
       throw std::invalid_argument(
           "Qwen batched decode width is outside the loaded capacity");
     }
@@ -1093,7 +1090,7 @@ private:
   // FP16 attention rows of every session, taken in blocks as they write;
   // null for the FP32 reference policy.
   std::shared_ptr<hip::KvBlockPool> kv_pool_;
-  const std::size_t decode_batch_capacity_;
+  const core::Capacities capacities_;
 
   // `bytes` zero: every session at the full context, the memory each would
   // otherwise hold. An explicit size is used as given.

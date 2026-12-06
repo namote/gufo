@@ -759,27 +759,22 @@ __global__ void dflash_selector_finalize_kernel(
                    selector_rank, selector_top_k);
 }
 
-struct SelectorBatch {
-  DFlashSelectorSequence sequences[8];
-  uint32_t row_offsets[8];
-  uint32_t token_offsets[8];
-};
-
 __global__ void dflash_selector_finalize_batch_kernel(
     const float* partial_scores, const uint32_t* partial_ids,
     const float* projected_hidden, const hip_bfloat16* predecessor_codebook,
     const hip_bfloat16* successor_codebook, uint32_t* tokens,
     float* confidences, const float* uniforms, uint32_t* candidate_ids,
-    float* candidate_probabilities, SelectorBatch batch, uint32_t partial_count,
+    float* candidate_probabilities, const DFlashSelectorSequence* sequences, DFlashSelectorSequence single, uint32_t partial_count,
     uint32_t selector_rank, uint32_t selector_top_k) {
-  const auto sequence = batch.sequences[blockIdx.x];
+  const auto sequence = sequences ? sequences[blockIdx.x] : single;
+  const auto token_offset = sequence.row_offset + blockIdx.x;
   __shared__ uint32_t predecessor;
   if (threadIdx.x == 0U)
-    predecessor = tokens[batch.token_offsets[blockIdx.x]];
+    predecessor = tokens[token_offset];
   __syncthreads();
   for (uint32_t step = 0; step < sequence.count; ++step) {
-    const uint32_t row = batch.row_offsets[blockIdx.x] + step;
-    const uint32_t token = batch.token_offsets[blockIdx.x] + step;
+    const uint32_t row = sequence.row_offset + step;
+    const uint32_t token = token_offset + step;
     const uint64_t partial = uint64_t(row) * partial_count * selector_top_k;
     const uint64_t candidate = uint64_t(row) * selector_top_k;
     FinalizeSelector(
@@ -793,7 +788,7 @@ __global__ void dflash_selector_finalize_batch_kernel(
         candidate_probabilities != nullptr ? candidate_probabilities + candidate
                                            : nullptr,
         partial_count, selector_rank, selector_top_k, sequence.sampling,
-        tokens + batch.token_offsets[blockIdx.x] + 1U, step);
+        tokens + token_offset + 1U, step);
     // Thread zero publishes the predecessor for this sequence's next step.
     // Other sequences own separate token, probability and partial buffers.
     if (threadIdx.x == 0U)
@@ -961,12 +956,12 @@ void LaunchDFlashSelectorBatch(
     std::uint32_t* tokens, float* confidences, float* partial_scores,
     std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
+    std::span<const DFlashSelectorSequence> sequences, DFlashSelectorSequence* device_sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t row_stride) {
   if (!row_stride)
     row_stride = vocab_size;
-  if (row_stride < vocab_size || sequences.empty() || sequences.size() > 8 ||
+  if (row_stride < vocab_size || sequences.empty() || (sequences.size() > 1 && !device_sequences) ||
       logits == nullptr || projected_hidden == nullptr ||
       predecessor_codebook_bf16 == nullptr ||
       successor_codebook_bf16 == nullptr || tokens == nullptr ||
@@ -974,21 +969,21 @@ void LaunchDFlashSelectorBatch(
       selector_rank == 0 || selector_top_k == 0 ||
       selector_top_k > kMaxSelectorTopK || selector_top_k > vocab_size)
     throw std::invalid_argument("invalid DFlash selector batch or scratch");
-  SelectorBatch batch{};
+  if (sequences.size() > std::numeric_limits<std::uint32_t>::max())
+    throw std::length_error("DFlash selector batch exceeds token address range");
   std::uint32_t rows = 0;
   for (std::size_t index = 0; index < sequences.size(); ++index) {
     const auto sequence = sequences[index];
-    if (sequence.count == 0 ||
+    if (sequence.row_offset != rows || sequence.count == 0 ||
         sequence.count >
-            std::numeric_limits<std::uint32_t>::max() - 8U - rows ||
+            std::numeric_limits<std::uint32_t>::max() - sequences.size() - rows ||
         !std::isfinite(sequence.temperature) || sequence.temperature < 0.0F ||
         (sequence.temperature > 0.0F && uniforms == nullptr))
       throw std::invalid_argument("invalid DFlash selector sequence");
-    batch.sequences[index] = sequence;
-    batch.row_offsets[index] = rows;
-    batch.token_offsets[index] = rows + static_cast<std::uint32_t>(index);
     rows += sequence.count;
   }
+  if (device_sequences && hipMemcpyAsync(device_sequences, sequences.data(), sequences.size_bytes(), hipMemcpyHostToDevice, stream) != hipSuccess)
+    throw std::runtime_error("DFlash selector sequence upload failed");
   const auto partial_count = static_cast<std::uint32_t>(
       (static_cast<std::uint64_t>(vocab_size) + kSelectorTokensPerBlock - 1U) /
       kSelectorTokensPerBlock);
@@ -1001,7 +996,7 @@ void LaunchDFlashSelectorBatch(
       partial_scores, partial_ids, projected_hidden,
       static_cast<const hip_bfloat16*>(predecessor_codebook_bf16),
       static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
-      confidences, uniforms, candidate_ids, candidate_probabilities, batch,
+      confidences, uniforms, candidate_ids, candidate_probabilities, device_sequences, sequences.front(),
       partial_count, selector_rank, selector_top_k);
 }
 

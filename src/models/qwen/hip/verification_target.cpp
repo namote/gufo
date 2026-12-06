@@ -106,8 +106,7 @@ public:
                            item.capture_logits});
       rows += item.tokens.size();
     }
-    if (items.size() > 8 ||
-        rows > targets.front()->executor_.GetMaxPromptBatch())
+    if (rows > targets.front()->executor_.GetMaxPromptBatch())
       return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
     auto predictions = QwenGpuExecutor::ForwardVerificationBatch(gpu_items);
     TargetVerificationBatch result;

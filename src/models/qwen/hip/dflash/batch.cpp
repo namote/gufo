@@ -62,6 +62,9 @@ struct BlockWorkspace {
     logits = take(rows * config.vocab_size);
     selector = take(rows * draft.selector_rank);
     tokens = reinterpret_cast<std::uint32_t*>(take(rows));
+    static_assert(sizeof(kernels::DFlashSelectorSequence) % sizeof(float) == 0);
+    sequences = reinterpret_cast<kernels::DFlashSelectorSequence*>(
+        take(rows * (sizeof(kernels::DFlashSelectorSequence) / sizeof(float))));
     uniforms = take(rows);
     candidates =
         reinterpret_cast<std::uint32_t*>(take(rows * draft.selector_top_k));
@@ -79,6 +82,7 @@ struct BlockWorkspace {
 
   [[nodiscard]] std::size_t Bytes() const { return elements_ * sizeof(float); }
 
+  kernels::DFlashSelectorSequence* sequences;
   float *hidden, *normed, *conv, *dynamic, *query, *key, *value, *attention;
   float *projected, *gate, *up, *down, *logits, *selector;
   std::uint32_t *tokens, *candidates, *partial_ids;
@@ -131,16 +135,14 @@ std::size_t QwenDFlashGpuExecutor::BatchScratchBytes(
 
 void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     std::span<const QwenDFlashContextRequest> requests) {
-  if (requests.empty() || requests.size() > 8 ||
-      requests.front().executor == nullptr)
-    throw std::invalid_argument(
-        "DFlash2 context batch requires one to eight sessions");
+  if (requests.empty() || requests.front().executor == nullptr)
+    throw std::invalid_argument("DFlash2 context batch requires a coordinator");
   auto& coordinator = *requests.front().executor;
   const auto& config = coordinator.model_->GetConfig();
   const auto& weights = coordinator.model_->GetWeights();
   const auto feature_width = coordinator.GetTargetFeaturesSize();
-  std::array<std::size_t, 9> offsets{};
-  std::array<std::uint32_t, 8> counts{};
+  std::vector<std::size_t> offsets(requests.size() + 1);
+  std::vector<std::uint32_t> counts(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     const auto* executor = request.executor;
@@ -270,16 +272,14 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
       request.executor->CheckContinuation();
   }
 
-  if (requests.empty() || requests.size() > 8 ||
-      requests.front().executor == nullptr)
-    throw std::invalid_argument(
-        "DFlash2 block batch requires one to eight sessions");
+  if (requests.empty() || requests.front().executor == nullptr)
+    throw std::invalid_argument("DFlash2 block batch requires a coordinator");
   auto& coordinator = *requests.front().executor;
   const auto& config = coordinator.model_->GetConfig();
   const auto& draft = coordinator.model_->GetDFlashConfig();
   const auto& weights = coordinator.model_->GetWeights();
-  std::array<std::size_t, 9> offsets{};
-  std::array<std::uint32_t, 8> counts{};
+  std::vector<std::size_t> offsets(requests.size() + 1);
+  std::vector<std::uint32_t> counts(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     const auto* executor = request.executor;
@@ -335,6 +335,9 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const auto stream = coordinator.stream_;
   for (const auto& request : requests)
     HIP_CHECK(hipStreamSynchronize(request.executor->stream_));
+  std::vector<std::uint32_t> tokens(rows, draft.mask_token_id);
+  std::vector<float> uniforms(proposal_rows, 0.0F);
+  std::vector<kernels::DFlashSelectorSequence> sequences(requests.size());
   BatchCompletion completion{stream};
   const BlockWorkspace layout(nullptr, capacity, config, draft);
   if (layout.Bytes() > coordinator.batch_scratch_bytes_) {
@@ -347,8 +350,6 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const BlockWorkspace scratch(
       static_cast<float*>(coordinator.d_batch_scratch_), capacity, config,
       draft);
-  std::vector<std::uint32_t> tokens(rows, draft.mask_token_id);
-  std::vector<float> uniforms(proposal_rows, 0.0F);
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     tokens[offsets[index]] = request.anchor;
@@ -515,18 +516,19 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
         counts[index], stream);
   }
   emit("logits", scratch.logits, config.vocab_size, true);
-  std::array<kernels::DFlashSelectorSequence, 8> sequences{};
+
   for (std::size_t index = 0; index < requests.size(); ++index)
     sequences[index] = {counts[index], requests[index].temperature,
                         requests[index].executor->PrepareDraftSampling(
-                            requests[index].sampler, stream)};
+                            requests[index].sampler, stream),
+                        static_cast<std::uint32_t>(offsets[index] - index)};
   kernels::LaunchDFlashSelectorBatch(
       scratch.logits, scratch.selector, weights.selector_predecessor.data,
       weights.selector_successor.data, scratch.tokens, scratch.confidences,
       scratch.partial_scores, scratch.partial_ids, scratch.uniforms,
-      scratch.candidates, scratch.probabilities,
-      std::span(sequences).first(requests.size()), config.GenerationVocabSize(),
-      draft.selector_rank, draft.selector_top_k, stream, config.vocab_size);
+      scratch.candidates, scratch.probabilities, sequences, scratch.sequences,
+      config.GenerationVocabSize(), draft.selector_rank, draft.selector_top_k,
+      stream, config.vocab_size);
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& proposal = proposals[index];

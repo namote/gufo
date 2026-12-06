@@ -108,6 +108,7 @@ struct DFlashSelectorSequence {
   std::uint32_t count;
   float temperature;
   DFlashSampling sampling;
+  std::uint32_t row_offset{};
 };
 
 // Proposal rows are contiguous by sequence. Each token sequence includes its
@@ -120,7 +121,8 @@ void LaunchDFlashSelectorBatch(
     std::uint32_t* tokens, float* confidences, float* partial_scores,
     std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
+    std::span<const DFlashSelectorSequence> sequences,
+    DFlashSelectorSequence* device_sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t row_stride = 0);
 

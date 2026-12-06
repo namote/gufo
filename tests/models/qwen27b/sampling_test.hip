@@ -887,7 +887,7 @@ void TestDraftSamplingControls() {
         rows, config.temperature, controls}};
     hip::kernels::LaunchDFlashSelectorBatch(
         d_logits, hidden, codebook, codebook, tokens, nullptr, partial,
-        partial_ids, draws, candidates, probabilities, sequences, vocab, rank,
+        partial_ids, draws, candidates, probabilities, sequences, nullptr, vocab, rank,
         count, nullptr, stride);
     std::array<std::uint32_t, rows + 1> actual{};
     std::array<std::uint32_t, rows * count> actual_ids{};

@@ -241,7 +241,7 @@ public:
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const noexcept;
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const QwenDFlashGpuModel& model, std::uint32_t max_context,
-      std::size_t max_batch_width = 1);
+      std::size_t max_batch_width = 1, std::uint32_t draft_tokens = UINT32_MAX);
 
   [[nodiscard]] std::size_t GetHiddenSize() const noexcept {
     return model_->GetConfig().hidden_size;

@@ -509,6 +509,7 @@ QwenPassScratchSet QwenPassScratchSet::Allocate(
   const auto w = ScratchWidths(config);
   QwenPassScratchSet set;
   set.rows = rows;
+  set.host_rows = std::make_unique<std::uint32_t[]>(CheckedMultiply(rows, 3));
   set.sequences = std::make_unique<SsmSequenceState[]>(rows);
   try {
     HIP_CHECK(hipMalloc(&set.device_sequences,
@@ -547,6 +548,7 @@ QwenPassScratchSet QwenPassScratchSet::Allocate(
 }
 
 void QwenPassScratchSet::Free() noexcept {
+  host_rows.reset();
   sequences.reset();
   if (device_sequences)
     LogCleanupError(hipFree(device_sequences));
@@ -1548,6 +1550,9 @@ QwenGpuScratchView QwenGpuArena::GetScratchView(std::size_t batch_size) {
               // uint32 view.
               .sampled_token = {reinterpret_cast<std::uint32_t*>(d_alpha_buf),
                                 1},
+              .host_tokens = {set.host_rows.get(), batch},
+              .host_positions = {set.host_rows.get() + set.rows, batch},
+              .host_predictions = {set.host_rows.get() + 2 * set.rows, batch},
           },
       .attention =
           {
