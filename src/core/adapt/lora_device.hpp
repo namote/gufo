@@ -80,7 +80,7 @@ private:
   std::vector<std::vector<std::int32_t>> slot_;  // [adapter][matrix]
   std::vector<core::hip::DeviceBuffer<>> allocations_;
   const Slot* slots_{};
-  std::uint32_t t_rows_{}, t_rank_{};
+  std::uint32_t t_rows_{}, t_rank_{}, compute_units_{};
 };
 
 }  // namespace gufo::adapt

@@ -51,11 +51,13 @@ struct LoraDecodeProjection {
 
 /// Two launches per group. Returns false before launching when the row
 /// geometry, argument packet or supplied scratch requires the general path.
+/// `compute_units` is the device's multiProcessorCount, queried at upload.
 bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
                    const LoraSlot* slots,
                    std::span<const LoraDecodeProjection> projections,
                    std::uint32_t rows, LoraRows row_map, std::uint32_t t_rank,
-                   std::span<float> scratch, hipStream_t stream);
+                   std::uint32_t compute_units, std::span<float> scratch,
+                   hipStream_t stream);
 
 /// Loads the LoRA code object (once adapters are uploaded, never during a
 /// graph capture).

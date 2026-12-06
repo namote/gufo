@@ -30,6 +30,15 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
   if (!registry || registry->empty())
     return nullptr;
   std::unique_ptr<LoraDevice> device(new LoraDevice);
+  int ordinal = 0;
+  hipDeviceProp_t properties{};
+  if (hipGetDevice(&ordinal) != hipSuccess ||
+      hipGetDeviceProperties(&properties, ordinal) != hipSuccess ||
+      properties.multiProcessorCount <= 0) {
+    Fail(error, "LoRA device compute-unit query failed");
+    return nullptr;
+  }
+  device->compute_units_ = properties.multiProcessorCount;
   device->registry_ = registry;
   device->index_.assign(
       (std::size_t{layers} + 1) * static_cast<std::size_t>(MatrixRole::kCount),
@@ -180,7 +189,8 @@ bool LoraDevice::ApplyGroup(hipStream_t stream, float* t, LoraInput x,
                             std::span<const ProjectionView> projections,
                             Rows map, std::string* error) const {
   if (lora::TryLoraDecode(x.f32, x.f16, ldx, slots_, projections, rows, map,
-                          t_rank_, {t, ScratchFloats()}, stream))
+                          t_rank_, compute_units_, {t, ScratchFloats()},
+                          stream))
     return true;
   for (const auto& p : projections) {
     if (!ApplyRows(stream, t, p, x, ldx, rows, map, error))

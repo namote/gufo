@@ -567,7 +567,8 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
                    const LoraSlot* slots,
                    std::span<const LoraDecodeProjection> projections,
                    std::uint32_t rows, LoraRows row_map, std::uint32_t t_rank,
-                   std::span<float> scratch, hipStream_t stream) {
+                   std::uint32_t compute_units, std::span<float> scratch,
+                   hipStream_t stream) {
   if (projections.empty() || !rows)
     return true;
   unsigned cols = 0;
@@ -584,13 +585,14 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
   DecodeGroup group{};
   const auto small_rows = row_map.ids ? kExpandRows : kShrinkRows;
   if (row_map.list || input_rows > small_rows || !ldx || !t_rank ||
-      projections.size() > std::size(group.projection))
+      !compute_units || projections.size() > std::size(group.projection))
     return false;
   const std::size_t per_split =
       projections.size() * rows * kMaxSessionLoras * t_rank;
-  // Narrow K stripes still expose one block per CU on the 40-CU target
+  // Narrow K stripes still expose one block per CU on the loaded device
   // when just one token and one adapter rank are live.
-  const auto grain = std::min(kWave, std::bit_floor(std::max(1u, ldx / 40)));
+  const auto grain =
+      std::min(kWave, std::bit_floor(std::max(1u, ldx / compute_units)));
   const auto stripes = (std::size_t{ldx} + grain - 1) / grain;
   const auto splits = std::min(stripes, scratch.size() / per_split);
   if (!splits)

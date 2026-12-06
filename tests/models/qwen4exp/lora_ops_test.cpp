@@ -442,7 +442,7 @@ LoraTarget ExpertTarget(std::uint32_t rank, std::uint32_t in, std::uint32_t out,
 
 // Two expert projections share a strided token row. Ragged K crosses a
 // split, per-projection session words differ, and invalid ids skip both.
-void GroupedDecode(std::mt19937& rng) {
+void GroupedDecode(std::mt19937& rng, std::uint32_t compute_units) {
   constexpr unsigned in = 1031, ldx = in + 11, out = 43, used = 2, rows = 4;
   const auto gate = ExpertTarget(7, in, out, 3, 0.75f, rng);
   const auto up = ExpertTarget(9, in, out, 3, 0.5f, rng);
@@ -477,7 +477,7 @@ void GroupedDecode(std::mt19937& rng) {
   Check(hipMalloc(&t, floats * sizeof(float)));
   const ka::LoraRows row_map{di, used, nullptr, nullptr, 0};
   Expect(ka::TryLoraDecode(dx, nullptr, ldx, slots, views, rows, row_map, rank,
-                           {t, floats}, nullptr),
+                           compute_units, {t, floats}, nullptr),
          "grouped decode shape");
   Check(hipGetLastError());
   const auto check = [&](bool gate_view, const std::vector<float>& got) {
@@ -675,6 +675,10 @@ int main() {
     return 77;
   }
   try {
+    int ordinal = 0;
+    hipDeviceProp_t properties{};
+    Check(hipGetDevice(&ordinal));
+    Check(hipGetDeviceProperties(&properties, ordinal));
     Check(ka::LoadLoraCodeObject());
     std::mt19937 rng(20261205);
     // Target kinds by shape: the output head (wide out, many rows across a
@@ -691,7 +695,7 @@ int main() {
     SortedList(rng);
     DraftMap(rng);
     MaskedAdds(rng);
-    GroupedDecode(rng);
+    GroupedDecode(rng, properties.multiProcessorCount);
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << '\n';
     return 1;

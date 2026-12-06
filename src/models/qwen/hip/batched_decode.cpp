@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -311,40 +310,14 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
       {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank});
 }
 
-// Item indices of a batch split by whether their session's LoRA adapters
-// change the batched routes (QwenGpuExecutor::LoraChangesBatchRoutes); none
-// when every session agrees.
-struct LoraSplit {
-  std::array<std::vector<std::size_t>, 2> groups;
-};
-template<class Item>
-std::optional<LoraSplit> SplitByLoraRoutes(std::span<const Item> items) {
-  LoraSplit split;
-  // A null session is refused by the caller's own checks.
-  for (const auto& item : items)
-    if (item.executor == nullptr)
-      return std::nullopt;
-  for (std::size_t i = 0; i < items.size(); ++i)
-    split.groups[items[i].executor->LoraChangesBatchRoutes() ? 1 : 0].push_back(
-        i);
-  if (split.groups[0].empty() || split.groups[1].empty())
-    return std::nullopt;
-  return split;
-}
-
 }  // namespace
 
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     std::span<const QwenGpuBatchItem> items) {
-  return ForwardTokenBatchRows(items, 2);
-}
-
-std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatchRows(
-    std::span<const QwenGpuBatchItem> items, std::size_t min_rows) {
   for (const auto& item : items)
     if (item.executor)
       item.executor->CheckBatchLane(item.position);
-  if (items.size() < min_rows || items.size() > kMaxDecodeBatch) {
+  if (items.size() < 2 || items.size() > kMaxDecodeBatch) {
     throw std::invalid_argument(
         "Qwen GPU decode batch requires two to eight sessions");
   }
@@ -369,24 +342,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatchRows(
             "Qwen GPU decode batch contains a duplicate session");
       }
     }
-  }
-  // Sessions whose LoRA adapters change the batched routes and sessions
-  // without never share a pass: the fallback routes would change the others'
-  // arithmetic. Every group, even of one, keeps the batched routes, so an
-  // unadapted row's bits do not depend on whether such a peer is scheduled.
-  if (const auto split = SplitByLoraRoutes(items); split.has_value()) {
-    std::vector<tokenization::TokenId> tokens(items.size());
-    for (const auto& group : split->groups) {
-      if (group.empty())
-        continue;
-      std::vector<QwenGpuBatchItem> sub;
-      for (const auto index : group)
-        sub.push_back(items[index]);
-      const auto result = ForwardTokenBatchRows(sub, 1);
-      for (std::size_t i = 0; i < group.size(); ++i)
-        tokens[group[i]] = result[i];
-    }
-    return tokens;
   }
   const PassScratchLease pass_scratch(*coordinator);
   const DrainOnUnwind drain(coordinator->arena_.stream);
@@ -726,21 +681,6 @@ QwenGpuExecutor::ForwardVerificationBatch(
       items.front().executor == nullptr) {
     throw std::invalid_argument(
         "Qwen verification requires one to eight sessions");
-  }
-  // As ForwardTokenBatch: LoRA fallback routes never mix with other sessions.
-  if (const auto split = SplitByLoraRoutes(items); split.has_value()) {
-    std::vector<std::vector<tokenization::TokenId>> predictions(items.size());
-    for (const auto& group : split->groups) {
-      if (group.empty())
-        continue;
-      std::vector<QwenGpuVerificationItem> sub;
-      for (const auto index : group)
-        sub.push_back(items[index]);
-      auto result = ForwardVerificationBatch(sub);
-      for (std::size_t i = 0; i < group.size(); ++i)
-        predictions[group[i]] = std::move(result[i]);
-    }
-    return predictions;
   }
   auto& coordinator = *items.front().executor;
   const PassScratchLease pass_scratch(coordinator);

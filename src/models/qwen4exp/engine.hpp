@@ -702,18 +702,8 @@ private:
                                 std::string* error_msg,
                                 std::span<const std::uint8_t> propose = {});
   template<class Request>
-  /// `residents`: the cohort's request count when it was split
-  /// (RunLoraSeparated); at least requests.size() is used.
   static bool RunIsolatedBatch(std::span<const Request> requests,
-                               std::string* error_msg,
-                               std::uint32_t residents = 0);
-  /// Layer adapters may change a whole pass's arithmetic (LoraAllows).
-  /// Head-only and plain sessions share the same layer routes.
-  template<class Request>
-  static bool RunLoraSeparated(std::span<const Request> requests,
                                std::string* error_msg);
-  /// Whether the session has a layer adapter (null: no).
-  [[nodiscard]] static bool AdaptsLayer(const Session* session) noexcept;
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
                               std::string* error_msg, std::uint32_t residents);
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
@@ -747,7 +737,6 @@ private:
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
-  bool lora_layers_{false};  ///< Selected adapters with layer projections.
   std::vector<std::int32_t> tokens_;
   std::vector<float> logits_;
   std::int32_t draft_token_{0};

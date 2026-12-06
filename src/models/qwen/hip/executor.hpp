@@ -840,12 +840,6 @@ public:
   [[nodiscard]] QwenLoraPass LoraPass(hipStream_t stream = nullptr) const;
   /// Whether this session adapts the output head.
   [[nodiscard]] bool AdaptsHead() const noexcept;
-  /// Whether this session's adapters take batched routes other sessions do
-  /// not (an adapted FFN runs unfused): batched passes never mix such a
-  /// session with others (ForwardTokenBatch, ForwardVerificationBatch).
-  [[nodiscard]] bool LoraChangesBatchRoutes() const noexcept {
-    return lora_batch_routes_;
-  }
   /// The head delta of the DFlash drafter's proposal rows (plain normed rows
   /// x, [rows][hidden]; logits [rows][vocab]) on `stream`, with a delta
   /// scratch of its own. Launches nothing unless AdaptsHead().
@@ -1087,7 +1081,6 @@ private:
   std::shared_ptr<const adapt::SessionLoras> lora_;
   std::vector<bool> lora_mask_;
   std::uint64_t lora_mask_identity_{0};
-  bool lora_batch_routes_{false};
   QwenLoraWord* lora_words_{nullptr};
   float* lora_t_{nullptr};
   float* lora_t_draft_{nullptr};
@@ -1103,10 +1096,6 @@ private:
       std::span<QwenGpuExecutor* const> executors,
       std::span<const std::uint32_t> end_rows, hipStream_t stream,
       float** plain);
-  /// ForwardTokenBatch for `min_rows`..eight sessions: the LoRA route split
-  /// runs each group, even of one, through the batched routes.
-  [[nodiscard]] static std::vector<tokenization::TokenId> ForwardTokenBatchRows(
-      std::span<const QwenGpuBatchItem> items, std::size_t min_rows);
   ActivationObserver activation_observer_;
 };
 

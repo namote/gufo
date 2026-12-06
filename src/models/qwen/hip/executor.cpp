@@ -277,15 +277,6 @@ void QwenGpuExecutor::ConfigureLora(
   }
   if (identity != lora_mask_identity_)
     graph_executor_.Reset();
-  bool batch_routes = false;
-  for (std::size_t m = 0; m < mask.size(); ++m) {
-    const auto role = device->Id(static_cast<int>(m)).role;
-    batch_routes =
-        batch_routes || (mask[m] && (role == adapt::MatrixRole::kFfnGate ||
-                                     role == adapt::MatrixRole::kFfnUp ||
-                                     role == adapt::MatrixRole::kFfnDown));
-  }
-  lora_batch_routes_ = batch_routes;
   lora_ = std::move(loras);
   lora_mask_ = std::move(mask);
   lora_mask_identity_ = identity;

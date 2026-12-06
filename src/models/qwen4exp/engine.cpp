@@ -1026,19 +1026,6 @@ void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
   if (!tokens_.empty())
     Reset();
   session_->ConfigureLora(loras);
-  lora_layers_ = false;
-  if (loras) {
-    const auto adapters = model_->Loras()->adapters();
-    for (const auto& entry : loras->entries) {
-      if (std::ranges::any_of(
-              adapters[entry.adapter].targets, [](const auto& target) {
-                return target.matrix->id.layer != adapt::kGlobalLayer;
-              })) {
-        lora_layers_ = true;
-        break;
-      }
-    }
-  }
 }
 
 std::shared_ptr<const adapt::SessionLoras> Model::AllLoras() const {
@@ -1837,18 +1824,6 @@ std::size_t Session::ScorePackRows(const Model& model) noexcept {
 void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
   if (requests.empty())
     return;
-  // Head deltas address each session directly. A layer adapter can change
-  // the arithmetic of the whole pack (RunLoraSeparated).
-  const auto adapted = std::ranges::count_if(
-      requests, [](const ScoreRequest& r) { return AdaptsLayer(r.session); });
-  if (adapted != 0 && adapted != std::ssize(requests)) {
-    std::vector<ScoreRequest> groups[2];
-    for (const auto& r : requests)
-      groups[AdaptsLayer(r.session) ? 1 : 0].push_back(r);
-    for (const auto& group : groups)
-      ScoreBatch(group);
-    return;
-  }
   const auto fail = [](const ScoreRequest& r, const std::string& error) {
     r.scored->clear();
     if (r.error)
@@ -2855,16 +2830,13 @@ bool Session::DecodeStep(std::size_t max_tokens,
 
 template<class Request>
 bool Session::RunIsolatedBatch(std::span<const Request> requests,
-                               std::string* error_msg,
-                               std::uint32_t residents) {
+                               std::string* error_msg) {
   constexpr auto kSessions = rocm::kBatchSessions;
   if (requests.empty() || requests.size() > kSessions) {
     AssignError(error_msg, "batch must contain 1..8 sessions");
     return false;
   }
-  // The requests the server holds: the whole cohort when it was split.
-  const auto cohort =
-      std::max(residents, static_cast<std::uint32_t>(requests.size()));
+  const auto cohort = static_cast<std::uint32_t>(requests.size());
   std::array<BatchOutcome, kSessions> outcomes{};
   std::array<std::uint64_t, kSessions> epochs{};
   std::array<sampling::SamplerState::DrawState, kSessions> draws{};
@@ -3011,57 +2983,18 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
   return success;
 }
 
-bool Session::AdaptsLayer(const Session* session) noexcept {
-  return session && session->lora_layers_;
-}
-
-template<class Request>
-bool Session::RunLoraSeparated(std::span<const Request> requests,
-                               std::string* error_msg) {
-  const auto adapted = std::ranges::count_if(
-      requests, [](const Request& r) { return AdaptsLayer(r.session); });
-  // The cohort's own checks apply before it is split.
-  if (adapted == 0 || adapted == std::ssize(requests) ||
-      requests.size() > rocm::kBatchSessions)
-    return RunIsolatedBatch(requests, error_msg);
-  const Model* model = nullptr;
-  for (const auto& r : requests) {
-    if (r.session == nullptr)
-      continue;
-    if (model != nullptr && r.session->model_.get() != model) {
-      // Rejected per request by RunIsolatedBatch, as before.
-      return RunIsolatedBatch(requests, error_msg);
-    }
-    model = r.session->model_.get();
-  }
-  std::vector<Request> groups[2];
-  for (const auto& r : requests)
-    groups[AdaptsLayer(r.session) ? 1 : 0].push_back(r);
-  bool success = true;
-  for (const auto& group : groups) {
-    std::string group_error;
-    if (!RunIsolatedBatch(std::span<const Request>(group), &group_error,
-                          static_cast<std::uint32_t>(requests.size()))) {
-      if (success)
-        AssignError(error_msg, group_error);
-      success = false;
-    }
-  }
-  return success;
-}
-
 bool Session::DecodeBatch(std::span<const DecodeRequest> requests,
                           std::string* error_msg) {
   if (!requests.empty())  // as in Evaluate
     (void)requests.front().session->model_->ReleaseWidePasses();
-  return RunLoraSeparated(requests, error_msg);
+  return RunIsolatedBatch(requests, error_msg);
 }
 
 bool Session::EvaluateBatch(std::span<const AdvanceRequest> requests,
                             std::string* error_msg) {
   if (!requests.empty())  // as in Evaluate
     (void)requests.front().session->model_->ReleaseWidePasses();
-  return RunLoraSeparated(requests, error_msg);
+  return RunIsolatedBatch(requests, error_msg);
 }
 
 bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
