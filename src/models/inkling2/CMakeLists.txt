@@ -2,15 +2,9 @@
 # (src/models/inkling2/extension.cmake); this fork builds it in tree and the
 # server selects it by GGUF architecture.
 
-# The call dialect alone (tool_dialect and its JSON reader), host-only, for
-# the server's HTTP layer (openai_chat.cpp, via stream_dialect.hpp). The
-# extension include shims stay private to it.
-add_library(gufo_inkling2_dialect STATIC
-  text/json.cpp
-  text/tool_dialect.cpp)
+# Host-only tool call dialect for the server's HTTP layer.
+add_library(gufo_inkling2_dialect STATIC text/tool_dialect.cpp)
 target_include_directories(gufo_inkling2_dialect PUBLIC ${PROJECT_SOURCE_DIR})
-target_include_directories(gufo_inkling2_dialect PRIVATE
-  ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(gufo_inkling2_dialect PUBLIC gufo_core)
 
 # Host-only: configuration, probe, weight table, the cache component layout

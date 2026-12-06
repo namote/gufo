@@ -1,6 +1,7 @@
 #ifndef GUFO_CORE_JSON_HPP_
 #define GUFO_CORE_JSON_HPP_
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -20,9 +21,52 @@
 
 namespace gufo::json {
 
+/// Byte-string metadata preserves unescaped bytes and limits integer tokens
+/// to int64/uint64. Its depth limit counts nested values, so the last value
+/// may be an empty object or array. Unicode escapes are checked in both modes.
+enum class ParseMode { kUtf8, kByteStrings64Bit };
+
 namespace detail {
 struct Parser;
 }  // namespace detail
+
+/// Python floats have a padded scientific exponent, and switch to it below
+/// 1e-4. Compact formats switch below 1e-5 and omit exponent padding.
+enum class FloatStyle { kPython, kCompact, kCompactUnsigned };
+
+inline std::string format_float(double number,
+                                FloatStyle style = FloatStyle::kPython) {
+  if (!std::isfinite(number))
+    throw std::invalid_argument("JSON numbers must be finite");
+  if (number == 0)
+    return std::signbit(number) ? "-0.0" : "0.0";
+
+  char buffer[64];
+  const auto scientific = std::to_chars(buffer, buffer + sizeof(buffer), number,
+                                        std::chars_format::scientific);
+  std::string text(buffer, scientific.ptr);
+  const auto e = text.find('e');
+  auto power = std::string_view(text).substr(e + 1);
+  if (power.starts_with('+'))
+    power.remove_prefix(1);
+  int exponent = 0;
+  std::from_chars(power.data(), power.data() + power.size(), exponent);
+  if (exponent < (style == FloatStyle::kPython ? -4 : -5) || exponent >= 16) {
+    if (style == FloatStyle::kPython)
+      return text;
+    text.resize(e + 1);
+    if (exponent >= 0 && style == FloatStyle::kCompact)
+      text += '+';
+    return text + std::to_string(exponent);
+  }
+
+  const auto fixed = std::to_chars(buffer, buffer + sizeof(buffer), number,
+                                   std::chars_format::fixed);
+  text.assign(buffer, fixed.ptr);
+  if (text.find('.') == std::string::npos)
+    text += ".0";
+  return text;
+}
 
 /// Minimal, ordered JSON value with a recursive-descent parser and serializer.
 /// Object member order is preserved via a vector of (key, value) pairs.
@@ -50,6 +94,15 @@ public:
     kCanonical,
     kAsParsed,
     kCanonicalIfExact
+  };
+
+  struct DumpOptions {
+    Numbers numbers = Numbers::kCanonical;
+    bool spaced = false;
+    bool sort_keys = false;
+    // With a float renderer, parsed integers retain their exact integer
+    // value. Fractions and exponents use the supplied dialect's spelling.
+    std::optional<FloatStyle> floats = std::nullopt;
   };
 
   Value() = default;
@@ -109,7 +162,7 @@ public:
     obj_.emplace_back(key, Value());
     return obj_.back().second;
   }
-  const Value* find(const std::string& key) const noexcept {
+  const Value* find(std::string_view key) const noexcept {
     if (type_ != Type::kObject)
       return nullptr;
     for (const auto& kv : obj_) {
@@ -198,23 +251,78 @@ public:
     return is_string() ? str_ : def;
   }
 
-  std::string dump(Numbers numbers = Numbers::kCanonical) const {
-    std::ostringstream o;
-    dump_to(o, false, numbers);
-    return o.str();
+  const Array& require_array() const {
+    if (!is_array())
+      throw std::runtime_error("JSON value is not an array");
+    return items();
+  }
+  const Object& require_object() const {
+    if (!is_object())
+      throw std::runtime_error("JSON value is not an object");
+    return members();
+  }
+  const std::string& require_string() const {
+    if (!is_string())
+      throw std::runtime_error("JSON value is not a string");
+    return str();
+  }
+  double require_number() const {
+    if (!is_number())
+      throw std::runtime_error("JSON value is not a number");
+    return num_;
+  }
+  std::uint64_t require_uint64() const {
+    return require_integer<std::uint64_t>();
+  }
+  std::int64_t require_int64() const { return require_integer<std::int64_t>(); }
+
+  bool truthy() const noexcept {
+    return as_bool() || as_double() != 0 || !str().empty() || size() != 0;
   }
 
-  /// Jinja's `tojson` spelling, as Python's json.dumps(ensure_ascii=False)
-  /// writes it: ", " between items and ": " after keys. Chat templates render
-  /// non-string tool arguments this way, so models generate it.
+  std::string dump(const DumpOptions& options) const {
+    std::ostringstream out;
+    dump_to(out, options);
+    return out.str();
+  }
+  std::string dump(Numbers numbers = Numbers::kCanonical) const {
+    return dump(DumpOptions{.numbers = numbers});
+  }
+
+  /// Jinja's spaced serialization for chat template arguments.
   std::string tojson(Numbers numbers = Numbers::kCanonical) const {
-    std::ostringstream o;
-    dump_to(o, true, numbers);
-    return o.str();
+    return dump(DumpOptions{.numbers = numbers, .spaced = true});
+  }
+
+  static std::string quote(std::string_view text) {
+    return '"' + escape(text) + '"';
   }
 
 private:
   friend struct detail::Parser;
+
+  template<class Integer>
+  Integer require_integer() const {
+    if (is_number()) {
+      if (!str_.empty()) {
+        // Read the original token to retain every bit of a 64-bit offset.
+        if (str_ == "-0")
+          return 0;
+        Integer value;
+        const auto end = str_.data() + str_.size();
+        const auto result = std::from_chars(str_.data(), end, value);
+        if (result.ec == std::errc{} && result.ptr == end)
+          return value;
+      } else {
+        const double bound =
+            std::ldexp(1., std::numeric_limits<Integer>::digits);
+        if (std::trunc(num_) == num_ && num_ < bound &&
+            num_ >= (std::numeric_limits<Integer>::is_signed ? -bound : 0.))
+          return static_cast<Integer>(num_);
+      }
+    }
+    throw std::runtime_error("JSON value is not a representable integer");
+  }
 
   // Compare decimal values without rounding through double. Normalize to
   // signed significant digits and a base-ten exponent; no powers of ten or
@@ -261,7 +369,8 @@ private:
   }
 
   // NOLINTNEXTLINE(misc-no-recursion)
-  void dump_to(std::ostream& os, bool spaced, Numbers numbers) const {
+  void dump_to(std::ostream& os, const DumpOptions& options) const {
+    const auto numbers = options.numbers;
     switch (type_) {
       case Type::kNull:
         os << "null";
@@ -270,6 +379,13 @@ private:
         os << (bool_ ? "true" : "false");
         break;
       case Type::kNumber: {
+        if (options.floats) {
+          if (!str_.empty() && str_.find_first_of(".eE") == std::string::npos)
+            os << (str_ == "-0" ? "0" : str_);
+          else
+            os << format_float(num_, *options.floats);
+          break;
+        }
         // An integer token already suits the integer grammar. Even an exact
         // double above 2^53 may serialize with a decimal point/exponent.
         const bool parsed_integer =
@@ -323,19 +439,29 @@ private:
         os << '[';
         for (std::size_t i = 0; i < arr_.size(); ++i) {
           if (i)
-            os << (spaced ? ", " : ",");
-          arr_[i].dump_to(os, spaced, numbers);
+            os << (options.spaced ? ", " : ",");
+          arr_[i].dump_to(os, options);
         }
         os << ']';
         break;
       }
       case Type::kObject: {
         os << '{';
+        std::vector<const Member*> sorted;
+        if (options.sort_keys) {
+          for (const auto& member : obj_)
+            sorted.push_back(&member);
+          std::stable_sort(sorted.begin(), sorted.end(),
+                           [](const Member* left, const Member* right) {
+                             return left->first < right->first;
+                           });
+        }
         for (std::size_t i = 0; i < obj_.size(); ++i) {
           if (i)
-            os << (spaced ? ", " : ",");
-          os << '"' << escape(obj_[i].first) << (spaced ? "\": " : "\":");
-          obj_[i].second.dump_to(os, spaced, numbers);
+            os << (options.spaced ? ", " : ",");
+          const auto& [key, value] = options.sort_keys ? *sorted[i] : obj_[i];
+          os << '"' << escape(key) << (options.spaced ? "\": " : "\":");
+          value.dump_to(os, options);
         }
         os << '}';
         break;
@@ -343,7 +469,7 @@ private:
     }
   }
 
-  static std::string escape(const std::string& s) {
+  static std::string escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 2);
     for (const unsigned char c : s) {
@@ -395,6 +521,7 @@ namespace detail {
 struct Parser {
   std::string_view s;
   std::size_t i = 0;
+  ParseMode mode = ParseMode::kUtf8;
 
   [[noreturn]] void fail(const char* msg) const {
     throw std::runtime_error(std::string("JSON parse error: ") + msg);
@@ -415,7 +542,8 @@ struct Parser {
     if (i >= s.size())
       fail("unexpected end of input");
     const char c = s[i];
-    if ((c == '{' || c == '[') && depth >= 128) {
+    if (depth > 128 ||
+        (depth == 128 && mode == ParseMode::kUtf8 && (c == '{' || c == '['))) {
       fail("maximum nesting depth exceeded");
     }
     if (c == '{')
@@ -582,7 +710,7 @@ struct Parser {
         const auto lead = static_cast<unsigned char>(c);
         if (lead < 0x20)
           fail("unescaped control character");
-        if (lead < 0x80) {
+        if (lead < 0x80 || mode == ParseMode::kByteStrings64Bit) {
           out += c;
           continue;
         }
@@ -667,20 +795,42 @@ struct Parser {
     }
     Value number(value);
     number.str_ = tok;
+    if (mode == ParseMode::kByteStrings64Bit &&
+        tok.find_first_of(".eE") == std::string::npos) {
+      number.num_ = tok.starts_with('-')
+                        ? static_cast<double>(number.require_int64())
+                        : static_cast<double>(number.require_uint64());
+    }
     return number;
   }
 };
 }  // namespace detail
 
 /// Parses `text` into a Value. Throws std::runtime_error on malformed input.
-[[nodiscard]] inline Value parse(std::string_view text) {
+[[nodiscard]] inline Value parse(std::string_view text,
+                                 ParseMode mode = ParseMode::kUtf8) {
   detail::Parser p;
   p.s = text;
+  p.mode = mode;
   Value value = p.parse_value();
   p.skip_ws();
   if (p.i != text.size())
     p.fail("trailing input");
   return value;
+}
+
+inline bool try_parse(std::string_view text, Value* out,
+                      std::string* error = nullptr) {
+  if (error)
+    error->clear();
+  try {
+    *out = parse(text);
+    return true;
+  } catch (const std::runtime_error& e) {
+    if (error)
+      *error = e.what();
+    return false;
+  }
 }
 
 }  // namespace gufo::json

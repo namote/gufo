@@ -24,9 +24,9 @@
 #include <vector>
 
 #include "src/cli/serve/logging.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/os_info.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 
 namespace gufo::server {
 namespace {
@@ -600,7 +600,7 @@ struct VideoJobService::Impl {
         generation.prompt = std::move(job->request.prompt);
         WipeString(&job->request.prompt);
       }
-      const std::string prompt_hash = minimax_h3::Sha256(std::span(
+      const std::string prompt_hash = gufo::crypto::Sha256Hex(std::span(
           reinterpret_cast<const unsigned char*>(generation.prompt.data()),
           generation.prompt.size()));
       std::string metadata_error;

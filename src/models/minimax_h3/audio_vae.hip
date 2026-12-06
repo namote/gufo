@@ -17,12 +17,12 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/json_file.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/models/minimax_h3/audio_vae.hpp"
 #include "src/models/minimax_h3/audio_vae_ops.hip.hpp"
-#include "src/models/minimax_h3/json.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
@@ -608,25 +608,27 @@ struct AudioVaeDecoder::Impl {
       std::array<float, kH3AudioVaeLatentChannels>* deviation,
       std::string* error) {
     try {
-      const json::Value config = json::ParseFile(
-          inventory->model_root() / "FL2VA/audio_vae/config.json", 1U << 20U);
-      const json::Value* mean_value = config.Find("latents_mean");
-      const json::Value* std_value = config.Find("latents_std");
+      const json::Value config = json::parse_file(
+          inventory->model_root() / "FL2VA/audio_vae/config.json", 1U << 20U,
+          json::ParseMode::kByteStrings64Bit);
+      const json::Value* mean_value = config.find("latents_mean");
+      const json::Value* std_value = config.find("latents_std");
       if (mean_value == nullptr || std_value == nullptr ||
-          !mean_value->IsArray() || !std_value->IsArray() ||
-          mean_value->AsArray().size() != mean->size() ||
-          std_value->AsArray().size() != deviation->size()) {
-        throw json::Error("latent normalization shape differs");
+          !mean_value->is_array() || !std_value->is_array() ||
+          mean_value->require_array().size() != mean->size() ||
+          std_value->require_array().size() != deviation->size()) {
+        throw std::runtime_error("latent normalization shape differs");
       }
       for (std::size_t index = 0; index < mean->size(); ++index) {
-        (*mean)[index] =
-            static_cast<float>(mean_value->AsArray()[index].AsDouble());
-        (*deviation)[index] =
-            static_cast<float>(std_value->AsArray()[index].AsDouble());
+        (*mean)[index] = static_cast<float>(
+            mean_value->require_array()[index].require_number());
+        (*deviation)[index] = static_cast<float>(
+            std_value->require_array()[index].require_number());
         if (!std::isfinite((*mean)[index]) ||
             !std::isfinite((*deviation)[index]) ||
             (*deviation)[index] <= 0.0F) {
-          throw json::Error("latent normalization contains invalid values");
+          throw std::runtime_error(
+              "latent normalization contains invalid values");
         }
       }
       return true;

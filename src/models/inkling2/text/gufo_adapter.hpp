@@ -12,13 +12,15 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/json.hpp"
 #include "src/ext/text.hpp"  // gufo/ext/text.hpp forwards here
 #include "src/models/inkling2/text/chat_template.hpp"
-#include "src/models/inkling2/text/json.hpp"
 #include "src/models/inkling2/text/tokenizer.hpp"
 #include "src/models/inkling2/text/tool_dialect.hpp"
 
 namespace inkling2::text::gufo_adapter {
+
+namespace json = ::gufo::json;
 
 namespace g = ::gufo::ext;
 
@@ -39,17 +41,17 @@ inline std::string RoleName(g::ChatRole role) {
 
 /// A tool call's arguments as one JSON object text.
 inline std::string ArgumentsJson(const g::ChatMessage::ToolCall& call) {
-  json::Value obj = json::Value::Object();
+  json::Value obj = json::Value::object();
   for (const auto& a : call.arguments) {
     if (a.is_string) {
-      obj.Set(a.name, json::Value::String(a.value));
+      obj[a.name] = a.value;
     } else {
       json::Value v;
-      obj.Set(a.name, json::Parse(a.value, &v) ? std::move(v)
-                                               : json::Value::String(a.value));
+      obj[a.name] =
+          json::try_parse(a.value, &v) ? std::move(v) : json::Value(a.value);
     }
   }
-  return json::Dump(obj);
+  return obj.dump({.spaced = true, .floats = json::FloatStyle::kPython});
 }
 
 /// A message whose parts keep their order: thoughts and text in place, and
@@ -135,17 +137,18 @@ inline std::vector<Tool> ToTools(const g::ChatRequest& request) {
       out.push_back({t.definition_json});
       continue;
     }
-    json::Value fn = json::Value::Object();
-    fn.Set("name", json::Value::String(t.name));
-    fn.Set("description", json::Value::String(t.description));
+    json::Value fn = json::Value::object();
+    fn["name"] = t.name;
+    fn["description"] = t.description;
     json::Value params;
-    fn.Set("parameters", json::Parse(t.parameters_json, &params)
-                             ? std::move(params)
-                             : json::Value::Object());
-    json::Value tool = json::Value::Object();
-    tool.Set("type", json::Value::String("function"));
-    tool.Set("function", std::move(fn));
-    out.push_back({json::Dump(tool)});
+    fn["parameters"] = json::try_parse(t.parameters_json, &params)
+                           ? std::move(params)
+                           : json::Value::object();
+    json::Value tool = json::Value::object();
+    tool["type"] = "function";
+    tool["function"] = std::move(fn);
+    out.push_back(
+        {tool.dump({.spaced = true, .floats = json::FloatStyle::kPython})});
   }
   return out;
 }

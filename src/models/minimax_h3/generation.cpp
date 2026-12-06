@@ -11,9 +11,9 @@
 #include <system_error>
 #include <utility>
 
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/models/minimax_h3/sampling.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 #include "src/models/minimax_h3/tokenizer.hpp"
 
 namespace gufo::minimax_h3 {
@@ -332,12 +332,12 @@ bool WriteLatentsAtomic(const std::filesystem::path& directory,
            << geometry.temporal.video_latent_frames << ", "
            << geometry.latent_height << ", " << geometry.latent_width
            << "], \"bytes\": " << video.size_bytes() << ", \"sha256\": \""
-           << Sha256(bytes(video)) << "\"},\n"
+           << gufo::crypto::Sha256Hex(bytes(video)) << "\"},\n"
            << "  \"audio\": {\"dtype\": \"F32\", \"shape\": ["
            << kH3AudioLatentChannels << ", " << kH3AudioTracks << ", "
            << geometry.temporal.audio_latent_frames
            << "], \"bytes\": " << audio.size_bytes() << ", \"sha256\": \""
-           << Sha256(bytes(audio)) << "\"}";
+           << gufo::crypto::Sha256Hex(bytes(audio)) << "\"}";
   if (context != nullptr && context->parameters != nullptr) {
     const GenerationParameters& parameters = *context->parameters;
     manifest << ",\n"
@@ -706,8 +706,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
     const LatentManifestContext context{
         .parameters = &request.parameters,
         .seed = request.seed,
-        .prompt_sha256 = Sha256(prompt_bytes),
-        .conditioning_sha256 = Sha256(conditioning_bytes),
+        .prompt_sha256 = gufo::crypto::Sha256Hex(prompt_bytes),
+        .conditioning_sha256 = gufo::crypto::Sha256Hex(conditioning_bytes),
     };
     if (!WriteLatentsAtomic(request.latents_directory, *geometry, noise->video,
                             noise->audio, &context, cancellation, error)) {

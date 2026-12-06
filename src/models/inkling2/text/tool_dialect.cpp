@@ -2,9 +2,11 @@
 
 #include <cstdint>
 
-#include "src/models/inkling2/text/json.hpp"
+#include "src/core/json.hpp"
 
 namespace inkling2::text::dialect {
+
+namespace json = ::gufo::json;
 
 namespace {
 
@@ -147,7 +149,7 @@ std::string DecodePartialString(std::string_view body) {
       if (i + 6 > body.size())
         break;
       json::Value v;
-      if (json::Parse("\"" + std::string(body.substr(i, 6)) + "\"", &v))
+      if (json::try_parse("\"" + std::string(body.substr(i, 6)) + "\"", &v))
         out += v.str();
       i += 6;
       continue;
@@ -204,7 +206,7 @@ CallResult ParseCall(std::string_view t, std::size_t p, bool partial,
   if (const auto r = Expect(t, &i, kInvokeJson); r != R::kOk)
     return r == R::kIncomplete ? CallResult::kIncomplete
                                : CallResult::kMalformed;
-  const std::string quoted = json::QuoteString(name);
+  const std::string quoted = json::Value::quote(name);
   if (const auto r = Expect(t, &i, "{\"name\":"); r != R::kOk)
     return r == R::kIncomplete ? CallResult::kIncomplete
                                : CallResult::kMalformed;
@@ -244,7 +246,7 @@ CallResult ParseCall(std::string_view t, std::size_t p, bool partial,
       return r == R::kIncomplete ? CallResult::kIncomplete
                                  : CallResult::kMalformed;
     json::Value key;
-    if (!json::Parse(t.substr(key_begin, i - key_begin), &key))
+    if (!json::try_parse(t.substr(key_begin, i - key_begin), &key))
       return CallResult::kMalformed;
     if (i >= t.size())
       return CallResult::kIncomplete;
@@ -268,7 +270,7 @@ CallResult ParseCall(std::string_view t, std::size_t p, bool partial,
     a.name = key.str();
     if (t[v_begin] == '"') {
       json::Value s;
-      if (!json::Parse(t.substr(v_begin, i - v_begin), &s))
+      if (!json::try_parse(t.substr(v_begin, i - v_begin), &s))
         return CallResult::kMalformed;
       a.value = s.str();
       a.is_string = true;

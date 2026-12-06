@@ -4,7 +4,11 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "src/core/json.hpp"
+
 namespace inkling2::text {
+
+namespace json = ::gufo::json;
 
 namespace {
 
@@ -89,7 +93,7 @@ std::string EffortText(double num) {
     return "0";
   if (hundredths == 1.0)
     return "1";
-  return json::PythonFloatRepr(hundredths);
+  return json::format_float(hundredths);
 }
 
 void EmitEffort(Builder& b, double num) {
@@ -100,22 +104,23 @@ void EmitEffort(Builder& b, double num) {
 }
 
 const json::Value* Defined(const json::Value& obj, std::string_view key) {
-  return obj.Find(key);
+  return obj.find(key);
 }
 
 bool BuildToolSpecs(const std::vector<Tool>& tools, json::Value* specs,
                     std::string* error) {
-  *specs = json::Value::Array();
+  *specs = json::Value::array();
   for (const auto& t : tools) {
     json::Value tool;
     std::string perr;
-    if (!json::Parse(t.definition_json, &tool, &perr) || !tool.IsObject()) {
+    if (!json::try_parse(t.definition_json, &tool, &perr) ||
+        !tool.is_object()) {
       *error = "tool definition is not a JSON object: " + perr;
       return false;
     }
     const json::Value* fnp = Defined(tool, "function");
     const json::Value& fn = fnp != nullptr ? *fnp : tool;
-    if (!fn.IsObject()) {
+    if (!fn.is_object()) {
       *error = "tool function must be an object";
       return false;
     }
@@ -127,18 +132,15 @@ bool BuildToolSpecs(const std::vector<Tool>& tools, json::Value* specs,
       *error = "tool function has no name";
       return false;
     }
-    json::Value spec = json::Value::Object();
-    spec.Set("description", desc != nullptr && desc->Truthy()
-                                ? *desc
-                                : json::Value::String(""));
-    spec.Set("name", *name);
-    spec.Set("parameters", params != nullptr && params->Truthy()
-                               ? *params
-                               : json::Value::Object());
-    spec.Set("type", type != nullptr && type->Truthy()
-                         ? *type
-                         : json::Value::String("function"));
-    specs->Push(std::move(spec));
+    json::Value spec = json::Value::object();
+    spec["description"] =
+        desc != nullptr && desc->truthy() ? *desc : json::Value("");
+    spec["name"] = *name;
+    spec["parameters"] =
+        params != nullptr && params->truthy() ? *params : json::Value::object();
+    spec["type"] =
+        type != nullptr && type->truthy() ? *type : json::Value("function");
+    specs->push_back(std::move(spec));
   }
   return true;
 }
@@ -196,12 +198,10 @@ bool RenderChat(const std::vector<Message>& messages,
     b.Control(kMsgSystem);
     b.Text("tool_declare");
     b.Control(kXml);
-    json::DumpOptions d;
+    json::Value::DumpOptions d;
     d.sort_keys = true;
-    d.item_separator = ",";
-    d.key_separator = ":";
-    d.floats = json::FloatStyle::kTml;
-    b.Text(json::Dump(specs, d));
+    d.floats = json::FloatStyle::kCompact;
+    b.Text(specs.dump(d));
     b.Control(kEnd);
   }
 
@@ -213,10 +213,8 @@ bool RenderChat(const std::vector<Message>& messages,
       options.preserve_thinking && !*options.preserve_thinking;
 
   bool effort_emitted = false;
-  json::DumpOptions compact;
-  compact.item_separator = ",";
-  compact.key_separator = ":";
-  compact.floats = json::FloatStyle::kTmlUnsigned;
+  json::Value::DumpOptions compact;
+  compact.floats = json::FloatStyle::kCompactUnsigned;
 
   std::size_t image_index = 0;
   for (std::size_t mi = 0; mi < messages.size(); ++mi) {
@@ -341,18 +339,18 @@ bool RenderChat(const std::vector<Message>& messages,
                    " does not match its tool call " + tc.name;
           return false;
         }
-        json::Value args = json::Value::Object();
+        json::Value args = json::Value::object();
         if (!tc.arguments_json.empty()) {
           std::string perr;
           json::Value parsed;
-          if (!json::Parse(tc.arguments_json, &parsed, &perr)) {
+          if (!json::try_parse(tc.arguments_json, &parsed, &perr)) {
             *error =
                 "tool call arguments must be a parsed object, not a JSON "
                 "string; canonicalize upstream";
             return false;
           }
-          if (parsed.Truthy()) {
-            if (!parsed.IsObject()) {
+          if (parsed.truthy()) {
+            if (!parsed.is_object()) {
               *error = "tool call arguments must be an object";
               return false;
             }
@@ -363,7 +361,7 @@ bool RenderChat(const std::vector<Message>& messages,
         b.Text(tc.name);
         b.Control(kInvokeJson);
         std::string body =
-            "{\"name\":" + json::QuoteString(tc.name) + ",\"args\":{";
+            "{\"name\":" + json::Value::quote(tc.name) + ",\"args\":{";
         std::vector<const json::Value::Member*> ms;
         for (const auto& mem : args.members())
           ms.push_back(&mem);
@@ -371,8 +369,8 @@ bool RenderChat(const std::vector<Message>& messages,
             ms.begin(), ms.end(),
             [](const auto* x, const auto* y) { return x->first < y->first; });
         for (std::size_t k = 0; k < ms.size(); ++k) {
-          body += json::QuoteString(ms[k]->first) + ":" +
-                  json::Dump(ms[k]->second, compact);
+          body += json::Value::quote(ms[k]->first) + ":" +
+                  ms[k]->second.dump(compact);
           if (k + 1 < ms.size())
             body += ",";
         }

@@ -11,9 +11,9 @@
 #include <system_error>
 #include <utility>
 
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/json_file.hpp"
 #include "src/core/platform/fs.hpp"
-#include "src/models/minimax_h3/json.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 
 namespace gufo::minimax_h3 {
 
@@ -37,9 +37,9 @@ void SetError(std::string* error, std::string message) {
 
 const json::Value& RequireField(const json::Value& object,
                                 std::string_view key) {
-  const json::Value* value = object.Find(key);
+  const json::Value* value = object.find(key);
   if (value == nullptr) {
-    throw json::Error("missing required field " + std::string(key));
+    throw std::runtime_error("missing required field " + std::string(key));
   }
   return *value;
 }
@@ -48,11 +48,11 @@ std::filesystem::path SafeRelativePath(std::string_view value) {
   const std::filesystem::path path(value);
   if (value.empty() || path.is_absolute() ||
       path.lexically_normal().generic_string() != value) {
-    throw json::Error("unsafe relative path " + std::string(value));
+    throw std::runtime_error("unsafe relative path " + std::string(value));
   }
   for (const auto& part : path) {
     if (part == ".." || part == ".") {
-      throw json::Error("unsafe relative path " + std::string(value));
+      throw std::runtime_error("unsafe relative path " + std::string(value));
     }
   }
   return path;
@@ -61,7 +61,7 @@ std::filesystem::path SafeRelativePath(std::string_view value) {
 std::uint64_t CheckedMultiply(std::uint64_t left, std::uint64_t right,
                               std::string_view description) {
   if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left) {
-    throw json::Error(std::string(description) + " overflows uint64");
+    throw std::runtime_error(std::string(description) + " overflows uint64");
   }
   return left * right;
 }
@@ -76,7 +76,7 @@ DType ParseDType(std::string_view value) {
   if (value == "I32") {
     return DType::kInt32;
   }
-  throw json::Error("unsupported H3 tensor dtype " + std::string(value));
+  throw std::runtime_error("unsupported H3 tensor dtype " + std::string(value));
 }
 
 Phase TensorPhase(std::string_view component, std::string_view name) {
@@ -90,7 +90,8 @@ Phase TensorPhase(std::string_view component, std::string_view name) {
     return Phase::kAudioVae;
   }
   if (component != "transformer") {
-    throw json::Error("unsupported H3 component " + std::string(component));
+    throw std::runtime_error("unsupported H3 component " +
+                             std::string(component));
   }
   if (name.find("adaln_proj") != std::string_view::npos ||
       name.starts_with("time_embedder.")) {
@@ -148,35 +149,37 @@ ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
   const platform::PlatformFile descriptor =
       platform::OpenReadFile(path, &open_error);
   if (!platform::FileValid(descriptor)) {
-    throw json::Error(open_error.empty() ? "cannot open " + path.string()
-                                         : open_error);
+    throw std::runtime_error(open_error.empty() ? "cannot open " + path.string()
+                                                : open_error);
   }
   const auto file_size = platform::FileSizeBytes(descriptor);
   if (!file_size.has_value() || *file_size < 8) {
     platform::CloseFile(descriptor);
-    throw json::Error("invalid safetensors file " + path.string());
+    throw std::runtime_error("invalid safetensors file " + path.string());
   }
   std::array<std::byte, 8> encoded_length{};
   if (!ReadExact(descriptor, encoded_length.data(), encoded_length.size(), 0)) {
     platform::CloseFile(descriptor);
-    throw json::Error("cannot read safetensors length " + path.string());
+    throw std::runtime_error("cannot read safetensors length " + path.string());
   }
   const std::uint64_t header_bytes = DecodeLittleEndian64(encoded_length);
   if (header_bytes == 0 || header_bytes > kMaximumHeaderBytes ||
       header_bytes > *file_size - 8U) {
     platform::CloseFile(descriptor);
-    throw json::Error("invalid safetensors header length " + path.string());
+    throw std::runtime_error("invalid safetensors header length " +
+                             path.string());
   }
   std::string header(static_cast<std::size_t>(header_bytes), '\0');
   if (!ReadExact(descriptor, header.data(), header.size(), 8)) {
     platform::CloseFile(descriptor);
-    throw json::Error("cannot read safetensors header " + path.string());
+    throw std::runtime_error("cannot read safetensors header " + path.string());
   }
   platform::CloseFile(descriptor);
   telemetry->safetensors_header_bytes_read += 8U + header_bytes;
 
-  const json::Value root = json::Parse(header);
-  const auto& object = root.AsObject();
+  const json::Value root =
+      json::parse(header, json::ParseMode::kByteStrings64Bit);
+  const auto& object = root.require_object();
   ParsedHeader parsed;
   parsed.payload_offset = 8U + header_bytes;
   parsed.file_bytes = *file_size;
@@ -185,38 +188,41 @@ ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
     if (name == "__metadata__") {
       continue;
     }
-    const DType dtype = ParseDType(RequireField(value, "dtype").AsString());
+    const DType dtype =
+        ParseDType(RequireField(value, "dtype").require_string());
     std::vector<std::uint64_t> shape;
     std::uint64_t elements = 1;
-    for (const auto& dimension : RequireField(value, "shape").AsArray()) {
-      const std::uint64_t parsed_dimension = dimension.AsUint64();
+    for (const auto& dimension : RequireField(value, "shape").require_array()) {
+      const std::uint64_t parsed_dimension = dimension.require_uint64();
       elements = CheckedMultiply(elements, parsed_dimension, "tensor elements");
       shape.push_back(parsed_dimension);
     }
-    const auto& offsets = RequireField(value, "data_offsets").AsArray();
+    const auto& offsets = RequireField(value, "data_offsets").require_array();
     if (offsets.size() != 2) {
-      throw json::Error("tensor " + name + " has invalid data_offsets");
+      throw std::runtime_error("tensor " + name + " has invalid data_offsets");
     }
-    const std::uint64_t begin = offsets[0].AsUint64();
-    const std::uint64_t end = offsets[1].AsUint64();
+    const std::uint64_t begin = offsets[0].require_uint64();
+    const std::uint64_t end = offsets[1].require_uint64();
     const std::uint64_t expected_bytes =
         CheckedMultiply(elements, DTypeSize(dtype), "tensor bytes");
     if (begin >= end || end - begin != expected_bytes ||
         end > parsed.file_bytes - parsed.payload_offset) {
-      throw json::Error("tensor " + name + " has invalid payload bounds");
+      throw std::runtime_error("tensor " + name +
+                               " has invalid payload bounds");
     }
     const auto [unused, inserted] = parsed.tensors.emplace(
         name, HeaderTensor{dtype, std::move(shape), begin, end});
     (void)unused;
     if (!inserted) {
-      throw json::Error("duplicate tensor " + name);
+      throw std::runtime_error("duplicate tensor " + name);
     }
     intervals.emplace_back(begin, end);
   }
   std::sort(intervals.begin(), intervals.end());
   for (std::size_t index = 1; index < intervals.size(); ++index) {
     if (intervals[index].first < intervals[index - 1].second) {
-      throw json::Error("overlapping safetensors payloads in " + path.string());
+      throw std::runtime_error("overlapping safetensors payloads in " +
+                               path.string());
     }
   }
   return parsed;
@@ -227,20 +233,21 @@ std::map<std::string, std::string, std::less<>> ParseWeightMap(
   std::error_code error;
   const std::uintmax_t size = std::filesystem::file_size(path, error);
   if (error) {
-    throw json::Error("cannot stat index " + path.string());
+    throw std::runtime_error("cannot stat index " + path.string());
   }
   telemetry->json_bytes_read += size;
-  const json::Value root = json::ParseFile(path, kMaximumJsonBytes);
-  const auto& weight_map = RequireField(root, "weight_map").AsObject();
+  const json::Value root = json::parse_file(path, kMaximumJsonBytes,
+                                            json::ParseMode::kByteStrings64Bit);
+  const auto& weight_map = RequireField(root, "weight_map").require_object();
   std::map<std::string, std::string, std::less<>> result;
   for (const auto& [name, shard_value] : weight_map) {
     const std::filesystem::path shard =
-        SafeRelativePath(shard_value.AsString());
+        SafeRelativePath(shard_value.require_string());
     const auto [unused, inserted] =
         result.emplace(name, shard.generic_string());
     (void)unused;
     if (!inserted) {
-      throw json::Error("duplicate tensor in index " + name);
+      throw std::runtime_error("duplicate tensor in index " + name);
     }
   }
   return result;
@@ -383,35 +390,36 @@ std::optional<ModelInventory> ModelInventory::Inspect(
     ModelInventory inventory;
     inventory.model_root_ = std::filesystem::weakly_canonical(model_root);
     if (!std::filesystem::is_directory(inventory.model_root_)) {
-      throw json::Error("model root is not a directory");
+      throw std::runtime_error("model root is not a directory");
     }
     std::error_code size_error;
     const std::uintmax_t manifest_size =
         std::filesystem::file_size(source_manifest, size_error);
     if (size_error) {
-      throw json::Error("cannot stat source manifest");
+      throw std::runtime_error("cannot stat source manifest");
     }
     inventory.telemetry_.json_bytes_read += manifest_size;
     if (options.require_pinned_manifest &&
-        Sha256File(source_manifest) != kSourceManifestSha256) {
-      throw json::Error(
+        gufo::crypto::Sha256FileHex(source_manifest) != kSourceManifestSha256) {
+      throw std::runtime_error(
           "source manifest SHA-256 does not match the compiled contract");
     }
-    const json::Value manifest =
-        json::ParseFile(source_manifest, kMaximumJsonBytes);
-    if (RequireField(manifest, "schema").AsString() != kManifestSchema ||
-        RequireField(manifest, "model_kind").AsString() != kModelKind ||
-        RequireField(manifest, "revision").AsString() != kRevision) {
-      throw json::Error("source manifest identity does not match MiniMax H3");
+    const json::Value manifest = json::parse_file(
+        source_manifest, kMaximumJsonBytes, json::ParseMode::kByteStrings64Bit);
+    if (RequireField(manifest, "schema").require_string() != kManifestSchema ||
+        RequireField(manifest, "model_kind").require_string() != kModelKind ||
+        RequireField(manifest, "revision").require_string() != kRevision) {
+      throw std::runtime_error(
+          "source manifest identity does not match MiniMax H3");
     }
 
     std::map<std::filesystem::path, std::uint64_t> expected_file_sizes;
-    for (const auto& file : RequireField(manifest, "files").AsArray()) {
+    for (const auto& file : RequireField(manifest, "files").require_array()) {
       const auto relative =
-          SafeRelativePath(RequireField(file, "path").AsString());
-      const std::uint64_t size = RequireField(file, "size").AsUint64();
+          SafeRelativePath(RequireField(file, "path").require_string());
+      const std::uint64_t size = RequireField(file, "size").require_uint64();
       if (!expected_file_sizes.emplace(relative, size).second) {
-        throw json::Error("duplicate file in source manifest");
+        throw std::runtime_error("duplicate file in source manifest");
       }
     }
 
@@ -421,31 +429,36 @@ std::optional<ModelInventory> ModelInventory::Inspect(
       std::uint64_t relative_end{0};
     };
     std::vector<ExpectedTensor> expected_tensors;
-    for (const auto& tensor : RequireField(manifest, "tensors").AsArray()) {
+    for (const auto& tensor :
+         RequireField(manifest, "tensors").require_array()) {
       TensorDescriptor descriptor;
-      descriptor.component = RequireField(tensor, "component").AsString();
-      descriptor.name = RequireField(tensor, "name").AsString();
-      descriptor.dtype = ParseDType(RequireField(tensor, "dtype").AsString());
-      for (const auto& dimension : RequireField(tensor, "shape").AsArray()) {
-        descriptor.shape.push_back(dimension.AsUint64());
+      descriptor.component = RequireField(tensor, "component").require_string();
+      descriptor.name = RequireField(tensor, "name").require_string();
+      descriptor.dtype =
+          ParseDType(RequireField(tensor, "dtype").require_string());
+      for (const auto& dimension :
+           RequireField(tensor, "shape").require_array()) {
+        descriptor.shape.push_back(dimension.require_uint64());
       }
       descriptor.shard =
-          SafeRelativePath(RequireField(tensor, "shard").AsString());
-      descriptor.payload_bytes = RequireField(tensor, "byte_count").AsUint64();
+          SafeRelativePath(RequireField(tensor, "shard").require_string());
+      descriptor.payload_bytes =
+          RequireField(tensor, "byte_count").require_uint64();
       descriptor.phase = TensorPhase(descriptor.component, descriptor.name);
-      const auto& offsets = RequireField(tensor, "data_offsets").AsArray();
+      const auto& offsets =
+          RequireField(tensor, "data_offsets").require_array();
       if (offsets.size() != 2) {
-        throw json::Error("source manifest tensor has invalid offsets");
+        throw std::runtime_error("source manifest tensor has invalid offsets");
       }
-      const std::uint64_t begin = offsets[0].AsUint64();
-      const std::uint64_t end = offsets[1].AsUint64();
+      const std::uint64_t begin = offsets[0].require_uint64();
+      const std::uint64_t end = offsets[1].require_uint64();
       if (begin >= end || end - begin != descriptor.payload_bytes) {
-        throw json::Error("source manifest tensor byte count differs");
+        throw std::runtime_error("source manifest tensor byte count differs");
       }
       expected_tensors.push_back({std::move(descriptor), begin, end});
     }
     if (expected_tensors.empty()) {
-      throw json::Error("source manifest contains no tensors");
+      throw std::runtime_error("source manifest contains no tensors");
     }
 
     std::map<std::string, std::string, std::less<>> indexed;
@@ -462,7 +475,7 @@ std::optional<ModelInventory> ModelInventory::Inspect(
         const std::filesystem::path full_relative =
             std::filesystem::path(relative_index).parent_path() / shard;
         if (!indexed.emplace(key, full_relative.generic_string()).second) {
-          throw json::Error("duplicate indexed tensor " + key);
+          throw std::runtime_error("duplicate indexed tensor " + key);
         }
       }
     }
@@ -478,13 +491,13 @@ std::optional<ModelInventory> ModelInventory::Inspect(
         const auto iterator = indexed.find(key);
         if (iterator == indexed.end() ||
             iterator->second != expected.descriptor.shard.generic_string()) {
-          throw json::Error("safetensors index differs for " + key);
+          throw std::runtime_error("safetensors index differs for " + key);
         }
         indexed.erase(iterator);
       }
     }
     if (!indexed.empty()) {
-      throw json::Error("safetensors index contains an unknown tensor");
+      throw std::runtime_error("safetensors index contains an unknown tensor");
     }
 
     inventory.tensors_.reserve(expected_tensors.size());
@@ -492,29 +505,29 @@ std::optional<ModelInventory> ModelInventory::Inspect(
     for (auto& [relative_shard, expected] : expected_by_shard) {
       const auto size_iterator = expected_file_sizes.find(relative_shard);
       if (size_iterator == expected_file_sizes.end()) {
-        throw json::Error("source manifest lacks shard file inventory");
+        throw std::runtime_error("source manifest lacks shard file inventory");
       }
       const ParsedHeader actual = ParseSafetensorsHeader(
           inventory.model_root_ / relative_shard, &inventory.telemetry_);
       if (actual.file_bytes != size_iterator->second ||
           actual.tensors.size() != expected.size()) {
-        throw json::Error("safetensors shard inventory differs: " +
-                          relative_shard.string());
+        throw std::runtime_error("safetensors shard inventory differs: " +
+                                 relative_shard.string());
       }
       for (ExpectedTensor* tensor : expected) {
         const auto actual_iterator =
             actual.tensors.find(tensor->descriptor.name);
         if (actual_iterator == actual.tensors.end()) {
-          throw json::Error("safetensors shard lacks tensor " +
-                            tensor->descriptor.name);
+          throw std::runtime_error("safetensors shard lacks tensor " +
+                                   tensor->descriptor.name);
         }
         const HeaderTensor& header = actual_iterator->second;
         if (header.dtype != tensor->descriptor.dtype ||
             header.shape != tensor->descriptor.shape ||
             header.begin != tensor->relative_begin ||
             header.end != tensor->relative_end) {
-          throw json::Error("safetensors tensor metadata differs: " +
-                            tensor->descriptor.name);
+          throw std::runtime_error("safetensors tensor metadata differs: " +
+                                   tensor->descriptor.name);
         }
         tensor->descriptor.file_offset =
             actual.payload_offset + tensor->relative_begin;
@@ -533,7 +546,7 @@ std::optional<ModelInventory> ModelInventory::Inspect(
       const std::size_t index = inventory.tensors_.size();
       if (!inventory.tensor_index_.emplace(expected.descriptor.name, index)
                .second) {
-        throw json::Error("duplicate tensor name across H3 components");
+        throw std::runtime_error("duplicate tensor name across H3 components");
       }
       inventory.tensors_.push_back(std::move(expected.descriptor));
     }

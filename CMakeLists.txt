@@ -315,13 +315,11 @@ add_library(gufo_core STATIC
   src/models/minimax_h3/denoiser.cpp
   src/models/minimax_h3/dit.cpp
   src/models/minimax_h3/generation.cpp
-  src/models/minimax_h3/json.cpp
   "$<$<PLATFORM_ID:Windows>:src/models/minimax_h3/media_windows.cpp>"
   "$<$<NOT:$<PLATFORM_ID:Windows>>:src/models/minimax_h3/media_posix.cpp>"
   src/models/minimax_h3/prompt_encoder.cpp
   src/models/minimax_h3/runtime.cpp
   src/models/minimax_h3/sampling.cpp
-  src/models/minimax_h3/sha256.cpp
   src/models/minimax_h3/tokenizer.cpp
   src/models/minimax_h3/video_vae.cpp
   src/testing/compare/logit_comparator.cpp

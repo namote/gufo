@@ -13,11 +13,12 @@
 namespace {
 
 using gufo::json::parse;
+using gufo::json::ParseMode;
 using gufo::json::Value;
 
-void ExpectInvalid(std::string_view input) {
+void ExpectInvalid(std::string_view input, ParseMode mode = ParseMode::kUtf8) {
   try {
-    (void)parse(input);
+    (void)parse(input, mode);
   } catch (const std::runtime_error&) {
     return;
   }
@@ -135,6 +136,13 @@ void TestStructures() {
     ExpectInvalid(std::string("\"") + bytes + '"');
     ExpectInvalid(std::string("{\"") + bytes + "\":0}");
   }
+  constexpr auto byte_strings = ParseMode::kByteStrings64Bit;
+  const std::string opaque = "\x80\xFF";
+  const std::string object = "{\"" + opaque + "\":\"" + opaque + "\"}";
+  ExpectInvalid(object);
+  assert(parse(object, byte_strings).member_str(opaque) == opaque);
+  ExpectInvalid(R"("\uD800")", byte_strings);
+  ExpectInvalid(std::string{'"', '\x1f', '"'}, byte_strings);
   const std::string utf8 = "\xC2\x80\xE0\xA0\x80\xF4\x8F\xBF\xBF";
   assert(parse('"' + utf8 + '"').str() == utf8);
   for (const auto input :
@@ -160,6 +168,12 @@ void TestStructures() {
   const auto bounded = std::string(128, '[') + "null" + std::string(128, ']');
   assert(parse(bounded).is_array());
   ExpectInvalid("[" + bounded + "]");
+  const auto empty_at_limit =
+      std::string(128, '[') + "{}" + std::string(128, ']');
+  ExpectInvalid(empty_at_limit);
+  assert(parse(empty_at_limit, byte_strings).is_array());
+  ExpectInvalid("[" + empty_at_limit + "]", byte_strings);
+  ExpectInvalid("[" + bounded + "]", byte_strings);
   std::string wide = "{";
   for (int i = 0; i < 4096; ++i) {
     if (i != 0)

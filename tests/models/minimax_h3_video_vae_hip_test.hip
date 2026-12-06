@@ -13,9 +13,9 @@
 #include <string_view>
 #include <vector>
 
-#include "src/models/minimax_h3/json.hpp"
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/json_file.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
 
 namespace {
@@ -46,11 +46,11 @@ std::vector<float> ReadF32(const std::filesystem::path& path,
   return values;
 }
 
-const h3::json::Value& RequireField(const h3::json::Value& object,
-                                    std::string_view name) {
-  const h3::json::Value* value = object.Find(name);
+const gufo::json::Value& RequireField(const gufo::json::Value& object,
+                                      std::string_view name) {
+  const gufo::json::Value* value = object.find(name);
   if (value == nullptr) {
-    throw h3::json::Error("missing fixture field " + std::string(name));
+    throw std::runtime_error("missing fixture field " + std::string(name));
   }
   return *value;
 }
@@ -103,8 +103,7 @@ int main() {
   const char* root = std::getenv("GUFO_H3_MODEL_ROOT");
   const char* golden_value = std::getenv("GUFO_H3_VIDEO_VAE_GOLDEN");
   if (root == nullptr || golden_value == nullptr) {
-    std::cout
-        << "SKIP: GUFO_H3_MODEL_ROOT or GUFO_H3_VIDEO_VAE_GOLDEN unset\n";
+    std::cout << "SKIP: GUFO_H3_MODEL_ROOT or GUFO_H3_VIDEO_VAE_GOLDEN unset\n";
     return 77;
   }
   constexpr std::size_t kLatentElements = 24 * 7 * 16 * 16;
@@ -114,34 +113,37 @@ int main() {
   double relative_l2_bound = 0.0;
   double relative_max_bound = 0.0;
   try {
-    const h3::json::Value fixture =
-        h3::json::ParseFile(GUFO_H3_VIDEO_VAE_FIXTURE, 1U << 20U);
-    CHECK(RequireField(fixture, "schema").AsString() ==
+    const gufo::json::Value fixture =
+        gufo::json::parse_file(GUFO_H3_VIDEO_VAE_FIXTURE, 1U << 20U,
+                               gufo::json::ParseMode::kByteStrings64Bit);
+    CHECK(RequireField(fixture, "schema").require_string() ==
           "gufo.minimax-h3-video-vae-golden.v1");
-    CHECK(RequireField(fixture, "model_revision").AsString() ==
+    CHECK(RequireField(fixture, "model_revision").require_string() ==
           "42ed227ee7df40d41602854ae760620d6eb651fe");
-    CHECK(RequireField(fixture, "reference_revision").AsString() ==
+    CHECK(RequireField(fixture, "reference_revision").require_string() ==
           "8974cc055ea9c02fcd14cc27dfda3e1027c05153");
-    const h3::json::Value& selected =
+    const gufo::json::Value& selected =
         RequireField(fixture, "selected_frame_indices");
-    CHECK(selected.AsArray().size() == kSelectedIndexes.size());
+    CHECK(selected.require_array().size() == kSelectedIndexes.size());
     for (std::size_t index = 0;
-         index < std::min(selected.AsArray().size(), kSelectedIndexes.size());
+         index <
+         std::min(selected.require_array().size(), kSelectedIndexes.size());
          ++index) {
-      CHECK(selected.AsArray()[index].AsInt64() == kSelectedIndexes[index]);
+      CHECK(selected.require_array()[index].require_int64() ==
+            kSelectedIndexes[index]);
     }
-    const h3::json::Value& bounds = RequireField(fixture, "quality_bounds");
-    relative_l2_bound = RequireField(bounds, "relative_l2").AsDouble();
-    relative_max_bound = RequireField(bounds, "relative_max").AsDouble();
+    const gufo::json::Value& bounds = RequireField(fixture, "quality_bounds");
+    relative_l2_bound = RequireField(bounds, "relative_l2").require_number();
+    relative_max_bound = RequireField(bounds, "relative_max").require_number();
     CHECK(relative_l2_bound > 0.0 && relative_l2_bound <= 0.05);
     CHECK(relative_max_bound > 0.0 && relative_max_bound <= 0.05);
-    const h3::json::Value& files = RequireField(fixture, "files");
+    const gufo::json::Value& files = RequireField(fixture, "files");
     for (std::string_view name : {"latent.f32", "selected_frames.f32"}) {
-      const h3::json::Value& entry = RequireField(files, name);
+      const gufo::json::Value& entry = RequireField(files, name);
       CHECK(std::filesystem::file_size(golden / name) ==
-            RequireField(entry, "bytes").AsUint64());
-      CHECK(h3::Sha256File(golden / name) ==
-            RequireField(entry, "sha256").AsString());
+            RequireField(entry, "bytes").require_uint64());
+      CHECK(gufo::crypto::Sha256FileHex(golden / name) ==
+            RequireField(entry, "sha256").require_string());
     }
   } catch (const std::exception& exception) {
     std::cerr << exception.what() << '\n';

@@ -13,9 +13,9 @@
 #include <string>
 #include <vector>
 
+#include "src/core/json.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/models/minimax_h3/generation.hpp"
-#include "src/models/minimax_h3/json.hpp"
 
 namespace {
 
@@ -202,7 +202,8 @@ void TestPresetsAndReports() {
         "parameter report pins implementation reference");
   Check(report.find("/var/") == std::string::npos,
         "parameter report contains no private model path");
-  Check(h3::json::Parse(report).IsObject(), "parameter report is valid JSON");
+  Check(gufo::json::parse(report).is_object(),
+        "parameter report is valid JSON");
 
   h3::GenerationTelemetry telemetry;
   telemetry.prompt_tokens = 6;
@@ -224,7 +225,7 @@ void TestPresetsAndReports() {
   telemetry.denoiser.forward_ms = {12.5, 13.25};
   telemetry.denoiser.dispatches = 123;
   const std::string telemetry_json = h3::GenerationTelemetryJson(telemetry);
-  Check(h3::json::Parse(telemetry_json).IsObject(),
+  Check(gufo::json::parse(telemetry_json).is_object(),
         "telemetry report is valid JSON");
   Check(telemetry_json.find("\"denoiser_evaluations\": 2") != std::string::npos,
         "telemetry records fresh denoiser evaluations");
@@ -347,7 +348,8 @@ void TestAtomicLatents() {
   std::ifstream manifest_stream(target / "manifest.json");
   const std::string manifest((std::istreambuf_iterator<char>(manifest_stream)),
                              std::istreambuf_iterator<char>());
-  Check(h3::json::Parse(manifest).IsObject(), "latent manifest is valid JSON");
+  Check(gufo::json::parse(manifest).is_object(),
+        "latent manifest is valid JSON");
   Check(manifest.find("gufo.minimax-h3-final-latents.v1") != std::string::npos,
         "latent manifest is versioned");
   Check(!h3::WriteDiagnosticLatents(target, *geometry, video, audio, nullptr,

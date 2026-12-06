@@ -17,14 +17,16 @@
 #include <sstream>
 #include <string>
 
+#include "src/core/json.hpp"
 #include "src/models/inkling2/text/chat_template.hpp"
-#include "src/models/inkling2/text/json.hpp"
 #include "src/models/inkling2/text/pretokenizer.hpp"
 #include "src/models/inkling2/text/tokenizer.hpp"
 #include "src/models/inkling2/text/tool_dialect.hpp"
 #include "src/models/inkling2/text/unicode.hpp"
 
 using namespace inkling2::text;
+
+namespace json = ::gufo::json;
 
 namespace {
 
@@ -67,7 +69,7 @@ std::string ReadFile(const std::string& path) {
 json::Value LoadJson(const std::string& path) {
   json::Value v;
   std::string err;
-  if (!json::Parse(ReadFile(path), &v, &err)) {
+  if (!json::try_parse(ReadFile(path), &v, &err)) {
     std::printf("cannot parse %s: %s\n", path.c_str(), err.c_str());
     std::exit(2);
   }
@@ -123,8 +125,7 @@ std::unique_ptr<Tokenizer> LoadTokenizer(const std::string& path) {
 std::vector<TokenId> ToIds(const json::Value& a) {
   std::vector<TokenId> v;
   for (const auto& x : a.items())
-    v.push_back(
-        static_cast<TokenId>(std::strtoul(x.str().c_str(), nullptr, 10)));
+    v.push_back(static_cast<TokenId>(x.require_uint64()));
   return v;
 }
 
@@ -196,19 +197,19 @@ void TestTokenizer(const Tokenizer& tok) {
   Group enc("tokenization goldens");
   Group rt("decode round trip (text)");
   Group stream("stream decoder (valid UTF-8)");
-  for (const auto& c : g.Find("cases")->items()) {
-    const std::string& text = c.Find("text")->str();
-    const bool special = c.Find("special")->AsBool();
-    const auto want = ToIds(*c.Find("ids"));
+  for (const auto& c : g.find("cases")->items()) {
+    const std::string& text = c.find("text")->str();
+    const bool special = c.find("special")->as_bool();
+    const auto want = ToIds(*c.find("ids"));
     const auto got = tok.Encode(text, special);
     enc.Record(got == want, [&] {
-      return "[" + c.Find("note")->str() +
-             "] text=" + json::QuoteString(text.substr(0, 60)) + "\n  want " +
+      return "[" + c.find("note")->str() +
+             "] text=" + json::Value::quote(text.substr(0, 60)) + "\n  want " +
              Ids(want) + "\n  got  " + Ids(got);
     });
     const auto back = tok.Decode(got);
     rt.Record(back == text, [&] {
-      return "round trip " + json::QuoteString(text.substr(0, 60));
+      return "round trip " + json::Value::quote(text.substr(0, 60));
     });
     if (ValidUtf8(text)) {
       StreamDecoder sd(tok);
@@ -221,7 +222,7 @@ void TestTokenizer(const Tokenizer& tok) {
       }
       all += sd.Flush();
       stream.Record(ok && all == text, [&] {
-        return "stream " + json::QuoteString(text.substr(0, 60));
+        return "stream " + json::Value::quote(text.substr(0, 60));
       });
     }
   }
@@ -230,9 +231,9 @@ void TestTokenizer(const Tokenizer& tok) {
   stream.Summary();
 
   Group dec("decode goldens (random ids)");
-  for (const auto& c : g.Find("decode_cases")->items()) {
-    const auto ids = ToIds(*c.Find("ids"));
-    dec.Record(Hex(tok.Decode(ids)) == c.Find("hex")->str(),
+  for (const auto& c : g.find("decode_cases")->items()) {
+    const auto ids = ToIds(*c.find("ids"));
+    dec.Record(Hex(tok.Decode(ids)) == c.find("hex")->str(),
                [&] { return "ids " + Ids(ids); });
   }
   dec.Summary();
@@ -291,25 +292,25 @@ void TestTokenizer(const Tokenizer& tok) {
 bool ToMessages(const json::Value& msgs, std::vector<Message>* out) {
   for (const auto& m : msgs.items()) {
     Message r;
-    r.role = m.Find("role")->str();
-    const auto* content = m.Find("content");
-    if (content == nullptr || content->IsNull()) {
+    r.role = m.find("role")->str();
+    const auto* content = m.find("content");
+    if (content == nullptr || content->is_null()) {
       r.content_kind = Message::Content::kNone;
-    } else if (content->IsString()) {
+    } else if (content->is_string()) {
       r.content_kind = Message::Content::kString;
       r.content = content->str();
-    } else if (content->IsArray()) {
+    } else if (content->is_array()) {
       r.content_kind = Message::Content::kParts;
       for (const auto& p : content->items()) {
         ContentPart part;
-        if (p.IsString()) {
+        if (p.is_string()) {
           part.text = p.str();
         } else {
-          const auto* type = p.Find("type");
+          const auto* type = p.find("type");
           const std::string t = type != nullptr ? type->str() : "text";
           if (type == nullptr || t == "text" || t == "input_text") {
-            const auto* text = p.Find("text");
-            part.text = text != nullptr && text->IsString() ? text->str() : "";
+            const auto* text = p.find("text");
+            part.text = text != nullptr && text->is_string() ? text->str() : "";
           } else if (t == "image" || t == "input_image" || t == "image_url") {
             part.kind = ContentPart::Kind::kImage;
           } else if (t == "audio" || t == "input_audio" || t == "audio_url") {
@@ -324,23 +325,24 @@ bool ToMessages(const json::Value& msgs, std::vector<Message>* out) {
     } else {
       return false;
     }
-    if (const auto* v = m.Find("name"); v != nullptr && v->IsString())
+    if (const auto* v = m.find("name"); v != nullptr && v->is_string())
       r.name = v->str();
-    if (const auto* v = m.Find("reasoning_content");
-        v != nullptr && v->IsString())
+    if (const auto* v = m.find("reasoning_content");
+        v != nullptr && v->is_string())
       r.reasoning_content = v->str();
-    if (const auto* v = m.Find("tool_call_id"); v != nullptr && v->IsString())
+    if (const auto* v = m.find("tool_call_id"); v != nullptr && v->is_string())
       r.tool_call_id = v->str();
-    if (const auto* calls = m.Find("tool_calls");
-        calls != nullptr && calls->IsArray()) {
+    if (const auto* calls = m.find("tool_calls");
+        calls != nullptr && calls->is_array()) {
       for (const auto& c : calls->items()) {
         ToolCall tc;
-        if (const auto* id = c.Find("id"))
+        if (const auto* id = c.find("id"))
           tc.id = id->str();
-        const auto* f = c.Find("function");
-        tc.name = f->Find("name")->str();
-        if (const auto* a = f->Find("arguments"))
-          tc.arguments_json = json::Dump(*a);
+        const auto* f = c.find("function");
+        tc.name = f->find("name")->str();
+        if (const auto* a = f->find("arguments"))
+          tc.arguments_json =
+              a->dump({.spaced = true, .floats = json::FloatStyle::kPython});
         r.tool_calls.push_back(std::move(tc));
       }
     }
@@ -355,36 +357,37 @@ void TestRender(const Tokenizer* tok) {
   Group toks("render goldens (tokens)");
   Group errs("render goldens (errors)");
   int skipped = 0;
-  for (const auto& c : g.Find("cases")->items()) {
-    const std::string name = c.Find("name")->str();
-    const bool want_err = c.Find("error")->AsBool();
-    if (c.Find("cpp_skip") != nullptr) {
+  for (const auto& c : g.find("cases")->items()) {
+    const std::string name = c.find("name")->str();
+    const bool want_err = c.find("error")->as_bool();
+    if (c.find("cpp_skip") != nullptr) {
       ++skipped;
       continue;
     }
     if (want_err &&
-        c.Find("expected")
+        c.find("expected")
                 ->str()
                 .rfind("Cannot apply chat template to an empty", 0) == 0) {
       ++skipped;
       continue;
     }
     std::vector<Message> msgs;
-    const bool representable = ToMessages(*c.Find("messages"), &msgs);
+    const bool representable = ToMessages(*c.find("messages"), &msgs);
     std::vector<Tool> tools;
-    if (const auto* t = c.Find("tools"))
+    if (const auto* t = c.find("tools"))
       for (const auto& tool : t->items())
-        tools.push_back({json::Dump(tool)});
+        tools.push_back(
+            {tool.dump({.spaced = true, .floats = json::FloatStyle::kPython})});
     RenderOptions opt;
-    if (const auto* e = c.Find("reasoning_effort")) {
-      if (e->IsString())
+    if (const auto* e = c.find("reasoning_effort")) {
+      if (e->is_string())
         opt.effort_name = e->str();
-      else if (e->kind() == json::Value::Kind::kBool) {
+      else if (e->is_bool()) {
         ++skipped;
         continue;
       }  // Python bool: not representable
-      else if (!e->IsNull())
-        opt.effort_number = e->AsDouble();
+      else if (!e->is_null())
+        opt.effort_number = e->as_double();
     }
     Rendered r;
     std::string err;
@@ -393,25 +396,25 @@ void TestRender(const Tokenizer* tok) {
       errs.Record(!ok,
                   [&] { return name + ": expected an error, got a prompt"; });
       if (ok == false && representable) {
-        const std::string want = c.Find("expected")->str();
+        const std::string want = c.find("expected")->str();
         errs.Record(err == want, [&] {
           return name + ": error text '" + err + "' != '" + want + "'";
         });
       }
       continue;
     }
-    text.Record(ok && r.Text() == c.Find("expected")->str(), [&] {
+    text.Record(ok && r.Text() == c.find("expected")->str(), [&] {
       return name + ": " +
              (ok ? "text differs\n  want " +
-                       json::QuoteString(c.Find("expected")->str()) +
-                       "\n  got  " + json::QuoteString(r.Text())
+                       json::Value::quote(c.find("expected")->str()) +
+                       "\n  got  " + json::Value::quote(r.Text())
                  : "render failed: " + err);
     });
     if (tok == nullptr)
       continue;
     PromptTokens pt;
     const bool ok2 = RenderAndTokenize(*tok, msgs, tools, opt, &pt, &err);
-    const auto want = ToIds(*c.Find("tokens"));
+    const auto want = ToIds(*c.find("tokens"));
     toks.Record(ok2 && pt.ids == want, [&] {
       return name + ": tokens differ\n  want " + Ids(want) + "\n  got  " +
              Ids(pt.ids);
@@ -421,7 +424,7 @@ void TestRender(const Tokenizer* tok) {
   toks.Summary();
   errs.Summary();
   std::printf("render cases total %zu (%d not applicable to C++)\n",
-              g.Find("cases")->items().size(), skipped);
+              g.find("cases")->items().size(), skipped);
 }
 
 // ---- chat template behaviour beyond the goldens ----
@@ -642,21 +645,21 @@ void TestTemplateExtras(const Tokenizer* tokp) {
   // Numbers as tml-renderers spells them: declarations keep the exponent
   // sign, call arguments drop it.
   {
-    using json::FloatRepr;
     using json::FloatStyle;
-    CHECK(
-        FloatRepr(1e20, FloatStyle::kTml) == "1e+20" &&
-            FloatRepr(1e20, FloatStyle::kTmlUnsigned) == "1e20" &&
-            FloatRepr(1e15, FloatStyle::kTmlUnsigned) == "1000000000000000.0" &&
-            FloatRepr(1e-5, FloatStyle::kTmlUnsigned) == "0.00001" &&
-            FloatRepr(2.5e-5, FloatStyle::kTml) == "0.000025" &&
-            FloatRepr(1.5e-7, FloatStyle::kTml) == "1.5e-7" &&
-            FloatRepr(5e-324, FloatStyle::kTml) == "5e-324" &&
-            FloatRepr(-2.5e300, FloatStyle::kTml) == "-2.5e+300" &&
-            FloatRepr(-0.0, FloatStyle::kTml) == "-0.0",
-        "tml float spelling");
-    CHECK(json::PythonFloatRepr(1e-5) == "1e-05" &&
-              json::PythonFloatRepr(1e20) == "1e+20",
+    using json::format_float;
+    CHECK(format_float(1e20, FloatStyle::kCompact) == "1e+20" &&
+              format_float(1e20, FloatStyle::kCompactUnsigned) == "1e20" &&
+              format_float(1e15, FloatStyle::kCompactUnsigned) ==
+                  "1000000000000000.0" &&
+              format_float(1e-5, FloatStyle::kCompactUnsigned) == "0.00001" &&
+              format_float(2.5e-5, FloatStyle::kCompact) == "0.000025" &&
+              format_float(1.5e-7, FloatStyle::kCompact) == "1.5e-7" &&
+              format_float(5e-324, FloatStyle::kCompact) == "5e-324" &&
+              format_float(-2.5e300, FloatStyle::kCompact) == "-2.5e+300" &&
+              format_float(-0.0, FloatStyle::kCompact) == "-0.0",
+          "tml float spelling");
+    CHECK(json::format_float(1e-5) == "1e-05" &&
+              json::format_float(1e20) == "1e+20",
           "python spelling unchanged");
   }
   // preserve_thinking=false drops thoughts before the last user message only.
@@ -694,16 +697,16 @@ void TestTemplateExtras(const Tokenizer* tokp) {
         "drop equals removing the thought");
   }
   // JSON helpers
-  CHECK(json::PythonFloatRepr(0.1) == "0.1" &&
-            json::PythonFloatRepr(1e-05) == "1e-05" &&
-            json::PythonFloatRepr(1e16) == "1e+16" &&
-            json::PythonFloatRepr(123456789012345680.0) ==
+  CHECK(json::format_float(0.1) == "0.1" &&
+            json::format_float(1e-05) == "1e-05" &&
+            json::format_float(1e16) == "1e+16" &&
+            json::format_float(123456789012345680.0) ==
                 "1.2345678901234568e+17" &&
-            json::PythonFloatRepr(100.0) == "100.0" &&
-            json::PythonFloatRepr(0.0001) == "0.0001" &&
-            json::PythonFloatRepr(0.00001) == "1e-05" &&
-            json::PythonFloatRepr(1e15) == "1000000000000000.0" &&
-            json::PythonFloatRepr(-2.5) == "-2.5",
+            json::format_float(100.0) == "100.0" &&
+            json::format_float(0.0001) == "0.0001" &&
+            json::format_float(0.00001) == "1e-05" &&
+            json::format_float(1e15) == "1000000000000000.0" &&
+            json::format_float(-2.5) == "-2.5",
         "python float repr");
 }
 

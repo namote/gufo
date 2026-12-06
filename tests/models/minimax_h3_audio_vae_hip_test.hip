@@ -16,11 +16,11 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/json_file.hpp"
 #include "src/models/minimax_h3/audio_vae.hpp"
 #include "src/models/minimax_h3/audio_vae_ops.hip.hpp"
-#include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 
 #ifndef GUFO_H3_SOURCE_MANIFEST
 #define GUFO_H3_SOURCE_MANIFEST ""
@@ -37,9 +37,8 @@ using gufo::minimax_h3::AudioVaeTelemetry;
 using gufo::minimax_h3::AudioWaveform;
 using gufo::minimax_h3::CancellationToken;
 using gufo::minimax_h3::ModelInventory;
-using gufo::minimax_h3::Sha256File;
 namespace audio_ops = gufo::minimax_h3::audio_vae_ops;
-namespace json = gufo::minimax_h3::json;
+namespace json = gufo::json;
 
 [[noreturn]] void Fail(const std::string& message) {
   std::cerr << "FAIL minimax_h3_audio_vae_hip_test: " << message << '\n';
@@ -122,7 +121,7 @@ void Compare(std::span<const float> got, std::span<const float> expected,
 }
 
 const json::Value& Required(const json::Value& object, std::string_view key) {
-  const json::Value* value = object.Find(key);
+  const json::Value* value = object.find(key);
   if (value == nullptr) {
     Fail("oracle contract is missing " + std::string(key));
   }
@@ -422,12 +421,13 @@ int RealTest() {
                  "GUFO_H3_AUDIO_VAE_GOLDEN\n";
     return 77;
   }
-  const json::Value contract = json::ParseFile(fixture, 1U << 20U);
-  if (Required(contract, "schema").AsString() !=
+  const json::Value contract =
+      json::parse_file(fixture, 1U << 20U, json::ParseMode::kByteStrings64Bit);
+  if (Required(contract, "schema").require_string() !=
           "gufo.minimax-h3-audio-vae-golden.v1" ||
-      Required(contract, "model_revision").AsString() !=
+      Required(contract, "model_revision").require_string() !=
           "42ed227ee7df40d41602854ae760620d6eb651fe" ||
-      Required(contract, "reference_revision").AsString() !=
+      Required(contract, "reference_revision").require_string() !=
           "8974cc055ea9c02fcd14cc27dfda3e1027c05153") {
     Fail("AudioVAE oracle identity differs");
   }
@@ -437,18 +437,20 @@ int RealTest() {
        {"audio_latent.f32", "waveform.f32", "spectrogram.f32"}) {
     const json::Value& entry = Required(files, name);
     if (std::filesystem::file_size(golden / name) !=
-        Required(entry, "bytes").AsUint64()) {
+        Required(entry, "bytes").require_uint64()) {
       Fail("AudioVAE oracle size differs for " + std::string(name));
     }
-    if (Sha256File(golden / name) != Required(entry, "sha256").AsString()) {
+    if (gufo::crypto::Sha256FileHex(golden / name) !=
+        Required(entry, "sha256").require_string()) {
       Fail("AudioVAE oracle hash differs for " + std::string(name));
     }
   }
   const int latent_frames =
-      static_cast<int>(Required(contract, "latent_frames").AsInt64());
-  const int samples = static_cast<int>(Required(contract, "samples").AsInt64());
-  const int spectrogram_frames =
-      static_cast<int>(Required(contract, "spectrogram_frames").AsInt64());
+      static_cast<int>(Required(contract, "latent_frames").require_int64());
+  const int samples =
+      static_cast<int>(Required(contract, "samples").require_int64());
+  const int spectrogram_frames = static_cast<int>(
+      Required(contract, "spectrogram_frames").require_int64());
   const std::vector<float> latent =
       ReadF32(golden / "audio_latent.f32",
               static_cast<std::size_t>(32 * 2 * latent_frames));
@@ -527,12 +529,13 @@ int RealTest() {
   const double relative_l2 =
       std::sqrt(square_error / std::max(square_value, 1.0e-24));
   const json::Value& bounds = Required(contract, "quality_bounds");
-  const double maximum_gate = Required(bounds, "maximum_error").AsDouble();
-  const double l2_gate = Required(bounds, "relative_l2").AsDouble();
+  const double maximum_gate =
+      Required(bounds, "maximum_error").require_number();
+  const double l2_gate = Required(bounds, "relative_l2").require_number();
   const double spectrogram_l2_gate =
-      Required(bounds, "spectrogram_relative_l2").AsDouble();
+      Required(bounds, "spectrogram_relative_l2").require_number();
   const double spectrogram_max_gate =
-      Required(bounds, "spectrogram_relative_max").AsDouble();
+      Required(bounds, "spectrogram_relative_max").require_number();
   if (maximum_gate <= 0.0 || maximum_gate > 1.0e-3 || l2_gate <= 0.0 ||
       l2_gate > 0.05 || spectrogram_l2_gate <= 0.0 ||
       spectrogram_l2_gate > 0.08 || spectrogram_max_gate <= 0.0 ||
@@ -557,12 +560,11 @@ int RealTest() {
          ", swap_bytes=" + std::to_string(telemetry.swap_bytes) +
          ", dispatches=" + std::to_string(telemetry.dispatches) +
          ", scratch_address=" +
-         std::to_string(static_cast<std::uint64_t>(
-             telemetry.scratch_address)));
+         std::to_string(static_cast<std::uint64_t>(telemetry.scratch_address)));
   }
   std::cout << "AudioVAE waveform: max abs " << maximum << ", relative L2 "
-            << relative_l2 << ", "
-            << first_telemetry.decode_ms / 1000.0 << " s, "
+            << relative_l2 << ", " << first_telemetry.decode_ms / 1000.0
+            << " s, "
             << static_cast<double>(first_telemetry.peak_live_bytes) /
                    (1024.0 * 1024.0 * 1024.0)
             << " GiB peak, cold major faults "

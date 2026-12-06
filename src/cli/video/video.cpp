@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "src/cli/arg_parser.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 
 #ifndef GUFO_H3_SOURCE_MANIFEST
 #define GUFO_H3_SOURCE_MANIFEST \
@@ -206,7 +206,7 @@ bool WriteAtomic(const std::filesystem::path& path, std::string_view contents,
 }
 
 std::string PromptSha256(std::string_view prompt) {
-  return minimax_h3::Sha256(std::span(
+  return gufo::crypto::Sha256Hex(std::span(
       reinterpret_cast<const unsigned char*>(prompt.data()), prompt.size()));
 }
 

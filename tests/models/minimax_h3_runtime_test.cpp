@@ -14,9 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/minimax_h3/json.hpp"
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace {
@@ -50,7 +50,8 @@ std::uint64_t WriteSafetensors(const std::filesystem::path& path,
                                std::vector<TensorSpec>* tensors) {
   std::filesystem::create_directories(path.parent_path());
   std::ostringstream header;
-  header << '{';
+  // Historical metadata can carry opaque, unescaped bytes.
+  header << "{\"__metadata__\":{\"tag\":\"\xFF\"}";
   std::uint64_t offset = 0;
   for (std::size_t index = 0; index < tensors->size(); ++index) {
     TensorSpec& tensor = (*tensors)[index];
@@ -62,10 +63,7 @@ std::uint64_t WriteSafetensors(const std::filesystem::path& path,
     tensor.begin = offset;
     tensor.end = offset + elements * element_bytes;
     offset = tensor.end;
-    if (index != 0) {
-      header << ',';
-    }
-    header << '"' << tensor.name << "\":{\"dtype\":\"" << tensor.dtype
+    header << ",\"" << tensor.name << "\":{\"dtype\":\"" << tensor.dtype
            << "\",\"shape\":[";
     for (std::size_t dimension = 0; dimension < tensor.shape.size();
          ++dimension) {
@@ -156,7 +154,9 @@ struct ModelFixture {
 
   void WriteManifest() const {
     std::ostringstream manifest;
-    manifest << "{\"schema\":\"gufo.minimax-h3-source.v1\","
+    manifest << "{\"tag\":\"\x80\",\"tree\":" << std::string(127, '[') << "{}"
+             << std::string(127, ']')
+             << ",\"schema\":\"gufo.minimax-h3-source.v1\","
              << "\"model_kind\":\"minimax-h3-fl2va-bf16\","
              << "\"revision\":\"42ed227ee7df40d41602854ae760620d6eb651fe\","
              << "\"files\":[";
@@ -275,24 +275,35 @@ ModelInventory InspectFixture(const ModelFixture& fixture) {
 }
 
 void TestStrictJson() {
-  using gufo::minimax_h3::json::Error;
-  using gufo::minimax_h3::json::Parse;
-  const auto parsed = Parse(
+  using gufo::json::parse;
+  const auto parsed = parse(
       "{\"u\":18446744073709551615,\"s\":-7,\"f\":1e-6,"
       "\"unicode\":\"\\uD83E\\uDD8A\"}");
-  Expect(parsed.Find("u")->AsUint64() == UINT64_MAX, "JSON preserves uint64");
-  Expect(parsed.Find("s")->AsInt64() == -7, "JSON preserves int64");
-  Expect(parsed.Find("unicode")->AsString() == "\xF0\x9F\xA6\x8A",
+  Expect(parsed.find("u")->require_uint64() == UINT64_MAX,
+         "JSON preserves uint64");
+  Expect(parsed.find("s")->require_int64() == -7, "JSON preserves int64");
+  Expect(parsed.find("unicode")->require_string() == "\xF0\x9F\xA6\x8A",
          "JSON decodes surrogate pairs");
   bool duplicate_rejected = false;
   try {
-    (void)Parse("{\"x\":1,\"x\":2}");
-  } catch (const Error&) {
+    (void)parse("{\"x\":1,\"x\":2}");
+  } catch (const std::runtime_error&) {
     duplicate_rejected = true;
   }
   Expect(duplicate_rejected, "JSON duplicate keys rejected");
+  for (const char* too_wide : {R"({"unused":18446744073709551616})",
+                               R"({"unused":-9223372036854775809})"}) {
+    bool rejected = false;
+    try {
+      (void)parse(too_wide, gufo::json::ParseMode::kByteStrings64Bit);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    Expect(rejected,
+           "bounded integer metadata rejects overflow in unused fields");
+  }
   const std::string abc = "abc";
-  Expect(gufo::minimax_h3::Sha256(std::span(
+  Expect(gufo::crypto::Sha256Hex(std::span(
              reinterpret_cast<const unsigned char*>(abc.data()), abc.size())) ==
              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
          "SHA-256 known-answer test");

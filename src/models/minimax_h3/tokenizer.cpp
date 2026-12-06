@@ -14,7 +14,7 @@
 #include <optional>
 #include <utility>
 
-#include "src/models/minimax_h3/json.hpp"
+#include "src/core/json_file.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 
 namespace gufo::minimax_h3 {
@@ -37,9 +37,9 @@ void SetError(std::string* error, std::string message) {
 
 const json::Value& RequireField(const json::Value& object,
                                 std::string_view name) {
-  const json::Value* value = object.Find(name);
+  const json::Value* value = object.find(name);
   if (value == nullptr) {
-    throw json::Error("missing tokenizer field " + std::string(name));
+    throw std::runtime_error("missing tokenizer field " + std::string(name));
   }
   return *value;
 }
@@ -291,7 +291,7 @@ std::vector<std::string> SplitCodepoints(std::string_view text) {
   std::vector<Codepoint> points;
   std::string unused;
   if (!DecodeUtf8(text, &points, &unused)) {
-    throw json::Error("tokenizer contains invalid UTF-8");
+    throw std::runtime_error("tokenizer contains invalid UTF-8");
   }
   std::vector<std::string> result;
   result.reserve(points.size());
@@ -302,8 +302,8 @@ std::vector<std::string> SplitCodepoints(std::string_view text) {
 }
 
 bool OptionalFalse(const json::Value& object, std::string_view name) {
-  const json::Value* value = object.Find(name);
-  return value == nullptr || (value->IsBool() && !value->AsBool());
+  const json::Value* value = object.find(name);
+  return value == nullptr || (value->is_bool() && !value->as_bool());
 }
 
 }  // namespace
@@ -328,13 +328,13 @@ void Tokenizer::ValidatePinnedContract(const Tokenizer& tokenizer) {
       }};
   if (tokenizer.vocab_.size() != kBaseVocabularySize ||
       tokenizer.vocabulary_size() != kTokenizerVocabularySize) {
-    throw json::Error("pinned H3 tokenizer vocabulary size mismatch");
+    throw std::runtime_error("pinned H3 tokenizer vocabulary size mismatch");
   }
   for (const auto& [content, expected] : kSpecials) {
     const auto found = tokenizer.added_tokens_.find(std::string(content));
     if (found == tokenizer.added_tokens_.end() || found->second != expected) {
-      throw json::Error("pinned H3 special token mismatch: " +
-                        std::string(content));
+      throw std::runtime_error("pinned H3 special token mismatch: " +
+                               std::string(content));
     }
   }
 }
@@ -352,75 +352,78 @@ bool Tokenizer::Load(const std::filesystem::path& path,
     return false;
   }
   try {
-    const json::Value root = json::ParseFile(path, kMaximumTokenizerBytes);
+    const json::Value root = json::parse_file(
+        path, kMaximumTokenizerBytes, json::ParseMode::kByteStrings64Bit);
     const json::Value& model = RequireField(root, "model");
     const json::Value& normalizer = RequireField(root, "normalizer");
-    if (RequireField(model, "type").AsString() != "BPE" ||
-        !RequireField(model, "unk_token").IsNull() ||
-        RequireField(normalizer, "type").AsString() != "NFC") {
-      throw json::Error("unexpected tokenizer specification");
+    if (RequireField(model, "type").require_string() != "BPE" ||
+        !RequireField(model, "unk_token").is_null() ||
+        RequireField(normalizer, "type").require_string() != "NFC") {
+      throw std::runtime_error("unexpected tokenizer specification");
     }
 
     Tokenizer tokenizer;
     std::uint32_t maximum_id = 0;
     for (const auto& [symbol, identifier] :
-         RequireField(model, "vocab").AsObject()) {
-      const std::uint64_t parsed = identifier.AsUint64();
+         RequireField(model, "vocab").require_object()) {
+      const std::uint64_t parsed = identifier.require_uint64();
       if (parsed > std::numeric_limits<std::uint32_t>::max()) {
-        throw json::Error("tokenizer vocabulary ID is out of range");
+        throw std::runtime_error("tokenizer vocabulary ID is out of range");
       }
       const auto id = static_cast<std::uint32_t>(parsed);
       if (!tokenizer.vocab_.emplace(symbol, id).second) {
-        throw json::Error("duplicate tokenizer vocabulary symbol");
+        throw std::runtime_error("duplicate tokenizer vocabulary symbol");
       }
       maximum_id = std::max(maximum_id, id);
     }
 
     std::uint32_t rank = 0;
-    for (const json::Value& entry : RequireField(model, "merges").AsArray()) {
+    for (const json::Value& entry :
+         RequireField(model, "merges").require_array()) {
       std::string left;
       std::string right;
-      if (entry.IsString()) {
-        const std::string& merged = entry.AsString();
+      if (entry.is_string()) {
+        const std::string& merged = entry.require_string();
         const std::size_t separator = merged.find(' ');
         if (separator == std::string::npos) {
-          throw json::Error("invalid tokenizer merge");
+          throw std::runtime_error("invalid tokenizer merge");
         }
         left = merged.substr(0, separator);
         right = merged.substr(separator + 1);
       } else {
-        const auto& pair = entry.AsArray();
+        const auto& pair = entry.require_array();
         if (pair.size() != 2) {
-          throw json::Error("invalid tokenizer merge");
+          throw std::runtime_error("invalid tokenizer merge");
         }
-        left = pair[0].AsString();
-        right = pair[1].AsString();
+        left = pair[0].require_string();
+        right = pair[1].require_string();
       }
       if (left.empty() || right.empty() ||
           !tokenizer.merge_ranks_.emplace(PairKey(left, right), rank).second) {
-        throw json::Error("invalid or duplicate tokenizer merge");
+        throw std::runtime_error("invalid or duplicate tokenizer merge");
       }
       ++rank;
     }
 
-    const json::Value* added_value = root.Find("added_tokens");
+    const json::Value* added_value = root.find("added_tokens");
     if (added_value != nullptr) {
-      for (const json::Value& entry : added_value->AsArray()) {
+      for (const json::Value& entry : added_value->require_array()) {
         if (!OptionalFalse(entry, "single_word") ||
             !OptionalFalse(entry, "lstrip") ||
             !OptionalFalse(entry, "rstrip") ||
             !OptionalFalse(entry, "normalized")) {
-          throw json::Error("unsupported added-token policy");
+          throw std::runtime_error("unsupported added-token policy");
         }
-        const std::string content = RequireField(entry, "content").AsString();
-        const std::uint64_t parsed = RequireField(entry, "id").AsUint64();
+        const std::string content =
+            RequireField(entry, "content").require_string();
+        const std::uint64_t parsed = RequireField(entry, "id").require_uint64();
         if (content.empty() ||
             parsed > std::numeric_limits<std::uint32_t>::max()) {
-          throw json::Error("invalid added token");
+          throw std::runtime_error("invalid added token");
         }
         const auto id = static_cast<std::uint32_t>(parsed);
         if (!tokenizer.added_tokens_.emplace(content, id).second) {
-          throw json::Error("duplicate added-token content");
+          throw std::runtime_error("duplicate added-token content");
         }
         tokenizer.added_alternatives_.push_back({content, id});
         maximum_id = std::max(maximum_id, id);
@@ -435,14 +438,14 @@ bool Tokenizer::Load(const std::filesystem::path& path,
         static_cast<std::size_t>(maximum_id) + 1, false);
     for (const auto& [symbol, id] : tokenizer.vocab_) {
       if (tokenizer.inverse_vocab_present_[id]) {
-        throw json::Error("duplicate tokenizer vocabulary ID");
+        throw std::runtime_error("duplicate tokenizer vocabulary ID");
       }
       tokenizer.inverse_vocab_[id] = symbol;
       tokenizer.inverse_vocab_present_[id] = true;
     }
     for (const AddedToken& token : tokenizer.added_alternatives_) {
       if (tokenizer.inverse_added_present_[token.id]) {
-        throw json::Error("duplicate added-token ID");
+        throw std::runtime_error("duplicate added-token ID");
       }
       tokenizer.inverse_added_[token.id] = token.content;
       tokenizer.inverse_added_present_[token.id] = true;
