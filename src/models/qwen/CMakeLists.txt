@@ -42,7 +42,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_adapter.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/device_input.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_ssm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/abliteration.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_embed.hip
@@ -69,13 +68,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm_recurrence.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm_row_split.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/swiglu.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_batched.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_decode.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_decode_verify_wave64.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_decode_graph.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_kvarn.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_tile.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_wmma.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/dflash_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/arena.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_decode.cpp
@@ -97,12 +89,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/batch.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/backend.cpp)
 
-  # HIP helpers must share the kernel's wave size, so compile this unit
-  # separately while the other Qwen kernels retain wave32.
-  set_source_files_properties(
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_decode_verify_wave64.hip
-    TARGET_DIRECTORY gufo_core
-    PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
 endif()
 
 if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)

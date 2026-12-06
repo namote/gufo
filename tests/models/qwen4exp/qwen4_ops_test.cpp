@@ -1,3 +1,4 @@
+#include "tests/models/qwen4exp/attention_reference.hpp"
 // Qwen4-35B-A3B profile kernels (src/models/qwen4exp/kernels/rocm/qwen4/)
 // against the routes they replace, at the Qwen4 shapes and ragged pass
 // widths. Q8 projections use F32 CPU dots, and the fused mixer also checks
@@ -18,13 +19,11 @@
 #include <vector>
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 #include "tests/models/qwen4exp/dense_epilogue_reference.hpp"
 #include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace de = gufo::tests::dense_epilogue;
-namespace q4 = gufo::models::qwen4exp::rocm::qwen4;
 
 namespace {
 
@@ -439,7 +438,7 @@ void CheckSsmProjection(std::uint32_t batch) {
   CheckHip(hipStreamDestroy(z_stream), "Z stream");
 }
 
-/// WmmaCausalAttention16 against the per-query kernel with the output gate.
+/// WmmaCausalAttention against the per-query kernel with the output gate.
 double CheckWmmaAttention(std::uint32_t n_tokens, std::uint32_t start_pos,
                           bool masked, std::uint32_t seed) {
   Arena arena;
@@ -447,10 +446,14 @@ double CheckWmmaAttention(std::uint32_t n_tokens, std::uint32_t start_pos,
   const std::uint32_t mask_words = ((n_kv + kRatio - 1) / kRatio + 31) / 32;
   const std::size_t q_count = std::size_t(n_tokens) * kQWidth;
   const std::size_t kv_count = std::size_t(n_kv) * kKvWidth;
-  auto* d_q = arena.Upload(Values(q_count, seed, 4.0F));
-  auto* d_gate = arena.Upload(Values(q_count, seed ^ 0x5555U, 3.0F));
-  auto* d_k = arena.Upload(Halves(Values(kv_count, seed ^ 0xAAAAU, 1.0F)));
-  auto* d_v = arena.Upload(Halves(Values(kv_count, seed ^ 0x3333U, 1.0F)));
+  const auto query = Values(q_count, seed, 4.F);
+  const auto gate = Values(q_count, seed ^ 0x5555U, 3.F);
+  const auto key = Halves(Values(kv_count, seed ^ 0xAAAAU, 1.F));
+  const auto value = Halves(Values(kv_count, seed ^ 0x3333U, 1.F));
+  auto* d_q = arena.Upload(query);
+  auto* d_gate = arena.Upload(gate);
+  auto* d_k = arena.Upload(key);
+  auto* d_v = arena.Upload(value);
   std::vector<std::uint32_t> mask(std::size_t(n_tokens) * mask_words);
   std::uint32_t state = seed ^ 0x77777777U;
   for (auto& word : mask)
@@ -463,45 +466,42 @@ double CheckWmmaAttention(std::uint32_t n_tokens, std::uint32_t start_pos,
   q::Attention(d_q, d_k, d_v, mask_ptr, mask_words, ref, nullptr, 1, n_tokens,
                d_pos, kHeads, kKvHeads, kDim, kRatio, nullptr);
   q::SigmoidMul(ref, d_gate, q_count, nullptr);
-  if (!q4::WmmaCausalAttention16(d_q, d_gate, d_k, d_v, mask_ptr, mask_words,
-                                 out, n_tokens, start_pos, kHeads, kKvHeads,
-                                 kDim, kRatio, nullptr))
-    throw std::runtime_error("WmmaCausalAttention16 rejected 16 heads");
+  if (!q::WmmaCausalAttention(d_q, d_gate, d_k, d_v, mask_ptr, mask_words, out,
+                              n_tokens, start_pos, kHeads, kKvHeads, kDim,
+                              kRatio, nullptr))
+    throw std::runtime_error("WmmaCausalAttention rejected 16 heads");
   CheckHip(hipDeviceSynchronize(), "attention");
   const auto r = Download(ref, q_count);
   const auto o = Download(out, q_count);
-  double worst = 0.0;
-  for (std::size_t i = 0; i < q_count; ++i) {
-    if (!std::isfinite(o[i]))
-      throw std::runtime_error("WMMA attention output is not finite");
-    worst = std::max(worst, std::abs(static_cast<double>(r[i] - o[i])));
-  }
-  // last_only: only the final query tile is written, with the same bytes.
+  using gufo::tests::attention::CpuError;
+  using gufo::tests::attention::ReferenceAttention;
+  const auto expected = ReferenceAttention<float>(
+      query, gate, key, value, masked ? mask.data() : nullptr, mask_words,
+      n_tokens, start_pos, kRatio, kHeads, kKvHeads);
+  double worst = std::max(CpuError(expected, o), CpuError(expected, r));
+  // The final query tile is written; the prefix is a storage guard.
   constexpr float kPoison = -12345.0F;
   CheckHip(hipMemcpy(out, std::vector<float>(q_count, kPoison).data(),
                      q_count * 4, hipMemcpyHostToDevice),
            "poison");
-  if (!q4::WmmaCausalAttention16(d_q, d_gate, d_k, d_v, mask_ptr, mask_words,
-                                 out, n_tokens, start_pos, kHeads, kKvHeads,
-                                 kDim, kRatio, nullptr, true))
+  if (!q::WmmaCausalAttention(d_q, d_gate, d_k, d_v, mask_ptr, mask_words, out,
+                              n_tokens, start_pos, kHeads, kKvHeads, kDim,
+                              kRatio, nullptr, true))
     throw std::runtime_error("last-tile WMMA attention rejected");
   const auto tail = Download(out, q_count);
   const std::uint32_t tile_rows = masked ? 4 : 16;
   const std::size_t begin =
       std::size_t((n_tokens - 1) / tile_rows * tile_rows) * kQWidth;
-  for (std::size_t i = 0; i < q_count; ++i)
-    if (i < begin ? tail[i] != kPoison
-                  : std::memcmp(&o[i], &tail[i], sizeof(float)) != 0)
-      throw std::runtime_error("last-tile WMMA attention changed a row");
+  worst = std::max(worst, CpuError(expected, tail, begin, kPoison));
   std::cout << "WMMA attention 16 heads, " << n_tokens << " rows at "
             << start_pos << (masked ? " sparse" : " dense")
             << ": worst absolute error " << worst << '\n';
   if (worst > 1e-2)
     throw std::runtime_error("WMMA attention exceeds its tolerance");
-  if (q4::WmmaCausalAttention16(d_q, d_gate, d_k, d_v, mask_ptr, mask_words,
-                                out, n_tokens, start_pos, 24, kKvHeads, kDim,
-                                kRatio, nullptr))
-    throw std::runtime_error("WmmaCausalAttention16 accepted zero KV heads");
+  if (q::WmmaCausalAttention(d_q, d_gate, d_k, d_v, mask_ptr, mask_words, out,
+                             n_tokens, start_pos, 24, kKvHeads, kDim, kRatio,
+                             nullptr))
+    throw std::runtime_error("WmmaCausalAttention accepted zero KV heads");
   return worst;
 }
 

@@ -33,7 +33,6 @@
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
 

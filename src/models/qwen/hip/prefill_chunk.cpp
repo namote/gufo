@@ -208,7 +208,7 @@ struct PromptCall {
   }
   void wmma() {
     const auto v = views();
-    if (!LaunchQwenWmmaAttention(
+    if (!LaunchPagedWmmaAttention(
             v.q, v.k, v.v, v.gate, v.kc, v.vc, v.kh, v.vh, a.GetKvBlockTable(),
             a.d_ssm_out, attn_layer(), pos, rows, a.GetMaxContext(),
             c.num_attention_heads, c.num_key_value_heads, c.head_dim, stream,
@@ -225,18 +225,8 @@ struct PromptCall {
                            rows, a.GetMaxContext(), c.num_attention_heads,
                            c.num_key_value_heads, c.head_dim, stream,
                            rules.fused_qk);
-    if (detail::DispatchTelemetryEnabled()) {
-      const auto context = std::size_t{pos} + rows;
-      if (!detail::BatchedAttentionScoresFitLds(context))
-        detail::EmitAttentionDispatch(
-            a.d_kv_cache ? "prefill_online_fp32" : "prefill_online_fp16",
-            "prefill_baseline: score_rows_exceed_lds");
-      else
-        detail::EmitAttentionDispatch(
-            "prefill_baseline", detail::ShouldAttemptOptimizedAttention(context)
-                                    ? "prefill_tiled: rejected"
-                                    : "prefill_tiled: below_threshold");
-    }
+    detail::EmitAttentionDispatch(
+        a.d_kv_cache ? "prefill_online_fp32" : "prefill_online_fp16", "");
   }
   void capture_ssm() {
     if (a.IsSsmReplayCaptureActive())
@@ -548,10 +538,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   const auto kvarn_rows = static_cast<std::uint32_t>(batch_size);
   const bool kvarn_pass =
       programs_->prompt->rules.kvarn &&
-      UseKvarnPrefillPass(kvarn_rows, KvarnPrefillHeadsPerGroup(
-                                          start_pos + kvarn_rows,
-                                          attention_workspace.gate.size_bytes(),
-                                          attention_workspace.up.size_bytes()));
+      UseKvarnPrefillPass(
+          kvarn_rows,
+          KvarnPrefillHeadsPerGroup(
+              start_pos + kvarn_rows, attention_workspace.gate.size_bytes(),
+              attention_workspace.up.size_bytes(), config.num_key_value_heads),
+          config.num_key_value_heads);
   QwenCarry carry{arena_, start_pos, kvarn_rows};
   ExecutePlan(programs_->carry[!kvarn_pass], &carry);
   const std::size_t target_layer_count = arena_.GetTargetLayerCapture().size();

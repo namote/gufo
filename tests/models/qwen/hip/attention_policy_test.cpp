@@ -64,7 +64,11 @@ void TestBackendSupportPredicates() {
   Check(!IsTiledAttentionSupported(params), "cached prefix exceeds capacity");
   params = valid;
   params.num_heads = 16;
-  Check(!IsTiledAttentionSupported(params), "unsupported query-head count");
+  Check(IsTiledAttentionSupported(params),
+        "four queries per KV fill two-head tiles");
+  params.num_heads = 15;
+  Check(!IsTiledAttentionSupported(params),
+        "partial GQA groups cannot fill tiled WMMA");
   params = valid;
   params.num_kv_heads = 8;
   Check(!IsTiledAttentionSupported(params), "unsupported KV-head count");

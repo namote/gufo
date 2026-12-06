@@ -6,9 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/models/qwen/hip/detail/attention_policy.hpp"
-#include "src/models/qwen/hip/kernels/attention_decode_split_k.hpp"
-#include "src/models/qwen/hip/kernels/attention_decode_verify_wave64.hpp"
+#include "src/kernels/rocm/attention/paged_shape.hpp"
+#include "src/kernels/rocm/attention/split_half.hpp"
+#include "src/kernels/rocm/attention/split_wave64.hpp"
 
 namespace gufo::hip::detail {
 namespace {
@@ -16,10 +16,10 @@ namespace {
 // Verification rows > 1 in wave64: two KV heads, twelve query heads of
 // sixteen lanes, four heads per wave, 192 threads per block. The per-head
 // arithmetic and scratch layout are SplitKAttentionHead's, as in
-// QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16>; the score tree
+// DecodeSplitKAttentionHalfPartialsKernel<true, 16>; the score tree
 // runs on DPP row exchanges because a 16-lane head is one DPP row.
 __launch_bounds__(192) __global__
-    void QwenVerifySplitKAttentionHalfPartialsWave64Kernel(
+    void VerifySplitKAttentionHalfPartialsWave64Kernel(
         const float* __restrict__ q, const __half* __restrict__ k_cache,
         const __half* __restrict__ v_cache, KvBlockTable kv_table,
         float* __restrict__ scratch, std::uint32_t layer_idx, std::uint32_t pos,
@@ -129,7 +129,7 @@ void LaunchVerifySplitKAttentionHalfPartialsWave64(
   assert(num_kv_heads % 2 == 0 && "wave64 verification pairs KV heads");
   assert(num_heads == 6 * num_kv_heads && "twelve query heads per block");
   assert(rows > 1 && "single rows keep the 32-lane kernel");
-  QwenVerifySplitKAttentionHalfPartialsWave64Kernel<<<
+  VerifySplitKAttentionHalfPartialsWave64Kernel<<<
       dim3(num_kv_heads / 2, rows, splits), 192, 0, stream>>>(
       q, k_cache, v_cache, kv_table, scratch, layer_idx, start_pos, max_context,
       num_heads, num_kv_heads, splits);

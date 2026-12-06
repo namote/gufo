@@ -1,11 +1,11 @@
-#ifndef GUFO_MODELS_QWEN_HIP_OPS_KVARN_HPP_
-#define GUFO_MODELS_QWEN_HIP_OPS_KVARN_HPP_
+#ifndef GUFO_KERNELS_ROCM_ATTENTION_OPS_KVARN_HPP_
+#define GUFO_KERNELS_ROCM_ATTENTION_OPS_KVARN_HPP_
 
 #include <cstddef>
 #include <cstdint>
 #include <span>
 
-#include "src/models/qwen/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/attention/kvarn_shape.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -18,6 +18,7 @@ namespace gufo::hip {
 /// plane is the pool's, its groups found through the block table.
 struct KvarnKvView {
   int value_bits{0};
+  unsigned kv_heads{};
   std::uint8_t* records{nullptr};
   std::size_t records_layer_pitch{0};
   const std::uint32_t* blocks{nullptr};
@@ -48,8 +49,8 @@ void LaunchKvarnFlush(const KvarnKvView& kv, std::uint32_t layers,
                       hipStream_t stream, std::uint32_t first_layer = 0);
 
 /// Causal attention of `rows` (1 to kKvarnMaxRows) consecutive query rows
-/// ([row][24][256] floats, roped) over the sink, `groups` quantized groups
-/// after it and the FP16 tail to the last row's position, gated like the
+/// ([row][query head][256] floats, roped) over the sink, `groups` quantized
+/// groups after it and the FP16 tail to the last row's position, gated like the
 /// FP16 decode path (out *= sigmoid(gate) when gate is non-null). Positions
 /// start at `*d_pos` when it is given, else at `start_pos`; the first query
 /// position must not precede the end of the quantized groups. `start_pos`
@@ -103,14 +104,16 @@ void LaunchKvarnPrefillAttention(const float* q, const float* k, const float* v,
 /// [first_head, first_head + heads) already packed head-major: K
 /// [head][length][256], V [head][length / 16][256][16] (length padded to
 /// 16), FP16, length = start_pos + batch_size.
-void LaunchQwenWmmaPackedHeadsAttention(
-    const float* q, const float* gate, const void* packed_k,
-    const void* packed_v, float* out_context, std::uint32_t start_pos,
-    std::size_t batch_size, std::uint32_t first_head, std::uint32_t heads,
-    std::size_t first_query, hipStream_t stream);
+void LaunchPackedHeadsAttention(const float* q, const float* gate,
+                                const void* packed_k, const void* packed_v,
+                                float* out_context, std::uint32_t start_pos,
+                                std::size_t batch_size,
+                                std::uint32_t first_head, std::uint32_t heads,
+                                std::size_t first_query, unsigned kv_heads,
+                                unsigned gqa, hipStream_t stream);
 
 }  // namespace gufo::hip
 
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-#endif  // GUFO_MODELS_QWEN_HIP_OPS_KVARN_HPP_
+#endif  // GUFO_KERNELS_ROCM_ATTENTION_OPS_KVARN_HPP_

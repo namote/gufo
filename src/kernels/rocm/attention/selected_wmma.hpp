@@ -1,50 +1,19 @@
-#ifndef GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_WMMA_ATTENTION_HPP_
-#define GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_WMMA_ATTENTION_HPP_
+#pragma once
 
-// The masked causal prefill attention on the WMMA matrix cores, one body for
-// every head count route::WmmaPrefill names. Private to the units that
-// instantiate it: attention.hip.cpp (24 query heads) and
-// wmma_heads16.hip.cpp (16), so each profile's code object holds
-// only its own instance. The 16-head instance is upstream gufo's
-// qwen4_35b_a3b change (kQueryHeads, kernels.hip.cpp@816c2f8a); the body is
-// this engine's (KVarN reads, K/V block table, packed gate stride).
-// HIP kernels follow the layouts and operator formulas in reference.cpp.
+#include "src/kernels/rocm/attention/device.hpp"
+#include "src/kernels/rocm/attention/kv_read.hpp"
+#include "src/kernels/rocm/attention/wmma_ops.hpp"
 
-#include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
-#include "src/models/qwen4exp/kvarn_plane.hpp"
-#include "src/models/qwen4exp/route_policy.hpp"
-
-namespace gufo::models::qwen4exp::rocm::wmma_attention {
-
+namespace gufo::hip::attention::wmma_attention {
 namespace {
 
-// F16 fragments: 16 contiguous halves from two 16-byte loads.
-__device__ __forceinline__ v16h LoadFrag(const __half* p) {
-  union {
-    v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
-}
-
-// Masked prefill attention on the WMMA matrix cores, ported from the Qwen
-// 27B route (src/models/qwen/hip/kernels/attention_wmma.hip) to 256-wide
-// query heads over two KV heads. Wave32 fragment layout: A
-// holds row L%16 and 16 contiguous k, B holds column L%16 and 16 contiguous
-// k, and C element i is row 2i + L/16, column L%16. A dense block owns 16
-// queries x 2 heads = 32 rows against one 16-key tile at a time; eight waves
-// split as two S tiles x two halves of the head dimension, and the next
-// tile's K/V is prefetched into registers behind the current tile's S,
+// Eight waves split as two S tiles x two halves of the head dimension, and the
+// next tile's K/V is prefetched into registers behind the current tile's S,
 // softmax and PV phases. V reaches LDS transposed with one key per lane so
 // the writes stay conflict-free. The optional block mask follows the model's
 // sparse selection: keys at or past the query's incomplete tail block are
 // always visible, earlier blocks only when their bit is set.
 constexpr std::uint32_t kWmmaHeadDim = 256;
-constexpr std::uint32_t kWmmaKvHeads = 2;
-constexpr std::uint32_t kWmmaKvWidth = kWmmaKvHeads * kWmmaHeadDim;
 constexpr std::uint32_t kWmmaHeads = 2;  // query heads per block, divides GQA
 // Sixteen queries keep the causal-tail accumulator in registers.
 constexpr std::uint32_t kWmmaQueryRows = 16;
@@ -56,8 +25,8 @@ constexpr std::uint32_t kWmmaKStride = kWmmaHeadDim + 8;
 // Union-mask capacity of the live visible extent: one bit per 4-token block,
 // 262,144 visible tokens. Rows may be strided wider.
 constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
-// route::WmmaPrefillContextLimit: the register-held mask words.
-static_assert(kWmmaMaxMaskWords * kWmmaRatio * 32 == route::kWmmaMaskTokens);
+// WmmaPrefillContextLimit: the register-held mask words.
+static_assert(kWmmaMaxMaskWords * kWmmaRatio * 32 == kWmmaMaskTokens);
 
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2
 /// heads (a row block is 16 queries of one head, grid.y over head pairs).
@@ -66,26 +35,27 @@ static_assert(kWmmaMaxMaskWords * kWmmaRatio * 32 == route::kWmmaMaskTokens);
 /// key tiles are gathered from the union of the block's query selections and
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
-/// `kQueryHeads` query heads share the two KV heads (route::WmmaPrefill).
-template<std::uint32_t kQueryHeads, std::uint32_t kQueryRows,
-         std::uint32_t kKeys, bool kPackHeads, int kKvarn = 0>
+/// A packed tile holds one aligned subgroup of one KV head.
+template<std::uint32_t Pack, std::uint32_t kQueryRows, std::uint32_t kKeys,
+         bool kPackHeads, int kKvarn = 0>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
-    std::uint32_t first_query_group, const std::uint32_t* kv_blocks,
+    std::uint32_t first_query_group, std::uint32_t heads,
+    std::uint32_t kv_heads, const std::uint32_t* kv_blocks,
     KvarnReadView kvarn = {}, std::uint32_t gate_stride = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
-  constexpr std::uint32_t kWmmaGqa = kQueryHeads / kWmmaKvHeads;
-  constexpr std::uint32_t kWmmaAttnWidth = kQueryHeads * kWmmaHeadDim;
+  const std::size_t kv_width = std::size_t{kv_heads} * kWmmaHeadDim;
+  const std::size_t query_width = std::size_t{heads} * kWmmaHeadDim;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
   constexpr std::uint32_t kRowBlocks = kPackHeads
-                                           ? (kQueryRows * kWmmaGqa + 15) / 16
+                                           ? (kQueryRows * Pack + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kWmmaGqa % 16 == 0,
+  static_assert(!kPackHeads || kQueryRows * Pack % 16 == 0,
                 "packed queries fill whole row tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
@@ -94,7 +64,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == (kPackHeads ? kQueryRows * kWmmaGqa / 16 : 2),
+  static_assert(kSTiles == (kPackHeads ? kQueryRows * Pack / 16 : 2),
                 "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
@@ -110,32 +80,28 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t sub = lane & 15u;
   const std::uint32_t half_id = lane >> 4u;
 
-  // Keep the two KV heads of nearby queries together in the launch order.
-  // This improves cache reuse without changing any query's key sweep.
+  // Schedule adjacent groups together before advancing to the next query tile.
   const std::uint32_t linear = blockIdx.y * gridDim.x + blockIdx.x;
   const std::uint32_t query_group =
-      first_query_group + (kPackHeads ? linear / kWmmaKvHeads : blockIdx.x);
+      first_query_group + (kPackHeads ? linear / gridDim.y : blockIdx.x);
   const std::uint32_t query_start = query_group * kQueryRows;
-  const std::uint32_t kv_head =
-      kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kWmmaGqa / kWmmaHeads);
   const std::uint32_t first_query_head =
-      kPackHeads ? kv_head * kWmmaGqa
-                 : (kv_head * kWmmaGqa) +
-                       ((blockIdx.y % (kWmmaGqa / kWmmaHeads)) * kWmmaHeads);
+      kPackHeads ? (linear % gridDim.y) * Pack : blockIdx.y * kWmmaHeads;
+  const std::uint32_t kv_head = first_query_head / (heads / kv_heads);
   constexpr float attention_scale = 1.0F / 16.0F;
 
   // Row (row block rb, row r) -> (local query, query head, live).
   const auto row_query = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? query_start + (rb * 16 + r) / kWmmaGqa
+    return kPackHeads ? query_start + (rb * 16 + r) / Pack
                       : query_start + ((rb / kWmmaHeads) * 16) + r;
   };
   const auto row_head = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? first_query_head + (rb * 16 + r) % kWmmaGqa
+    return kPackHeads ? first_query_head + (rb * 16 + r) % Pack
                       : first_query_head + (rb % kWmmaHeads);
   };
   const auto row_live = [&](std::uint32_t rb, std::uint32_t r) {
     return row_query(rb, r) < n_tokens &&
-           (!kPackHeads || rb * 16 + r < kQueryRows * kWmmaGqa);
+           (!kPackHeads || rb * 16 + r < kQueryRows * Pack);
   };
 
   // K and V^T have their own buffers so the next tile's S overlaps this
@@ -163,13 +129,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t s_rb = s_tile % kRowBlocks;
   const std::uint32_t s_kb = s_tile / kRowBlocks;
 
-  v16h q_frag[kKStepsPerWave];
+  Fragment q_frag[kKStepsPerWave];
   if (wave < 2 * kSTiles) {
     const std::uint32_t local_query = row_query(s_rb, sub);
     const bool live = row_live(s_rb, sub);
     const float* q_row =
-        q +
-        (static_cast<std::size_t>(live ? local_query : 0) * kWmmaAttnWidth) +
+        q + (static_cast<std::size_t>(live ? local_query : 0) * query_width) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
 #pragma unroll
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -187,7 +152,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   }
 
   // This wave owns dim tiles `wave` and `wave + 8` for every row block.
-  v8f o_acc[kRowBlocks][2] = {};
+  Accumulator o_acc[kRowBlocks][2] = {};
   // The same four threads own each softmax row throughout the key sweep.
   // Keep its running statistics in registers; only the final denominator
   // and each tile's rescale factor need to cross waves.
@@ -444,7 +409,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
                       : make_uint4(0u, 0u, 0u, 0u);
       return;
     }
-    const auto* src = v_base + (std::size_t{row} * kWmmaKvWidth);
+    const auto* src = v_base + (std::size_t{row} * kv_width);
 #pragma unroll
     for (std::uint32_t j = 0; j < kVRegs; ++j) {
       dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))
@@ -469,7 +434,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         continue;
       }
       dst[n] = live ? *reinterpret_cast<const uint4*>(
-                          k_base + (std::size_t{row} * kWmmaKvWidth) + d8)
+                          k_base + (std::size_t{row} * kv_width) + d8)
                     : make_uint4(0u, 0u, 0u, 0u);
     }
   };
@@ -513,20 +478,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // reader sums them.
   const auto scores = [&] {
     if (wave < 2 * kSTiles) {
-      v8f s_acc = {};
-#pragma unroll
-      for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
-        const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
-        const v16h k_frag =
-            LoadFrag(&k_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
-        s_acc = Wmma(q_frag[ks], k_frag, s_acc);
-        if constexpr (kPackHeads) {
-          // Bound temporary K fragments without changing the dot-product
-          // sequence. Hoisting all eight LDS fragments raises register use.
-          if ((ks + 1) % 2 == 0)
-            __builtin_amdgcn_sched_barrier(0);
-        }
-      }
+      const auto* key = &k_lds[((s_kb * 16 + sub) * kWmmaKStride) +
+                               s_kh * kKStepsPerWave * 16];
+      const Accumulator s_acc = QkTile<kKStepsPerWave, kPackHeads>(q_frag, key);
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
         s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
@@ -617,13 +571,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       }
       const float prev_max = running_max;
       const float next_max = fmaxf(prev_max, part_max);
-      const float prior_scale =
-          isfinite(prev_max) ? __expf(prev_max - next_max) : 0.0F;
+      const float prior_scale = SoftmaxScale(prev_max, next_max);
       float part_sum = 0.0F;
       __half p[kPerLane];
 #pragma unroll
       for (std::uint32_t m = 0; m < kPerLane; ++m) {
-        const float w = isfinite(vals[m]) ? __expf(vals[m] - next_max) : 0.0F;
+        const float w = SoftmaxScale(vals[m], next_max);
         part_sum += w;
         p[m] = static_cast<__half>(w);
         if constexpr (!kVectorSoftmax)
@@ -676,18 +629,19 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 #pragma unroll
     for (std::uint32_t t = 0; t < 2; ++t) {
       const std::uint32_t dim_tile = wave + (t * 8);
-      v16h v_frag[kKeyBlocks];
+      Fragment v_frag[kKeyBlocks];
 #pragma unroll
       for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-        v_frag[kb] =
-            LoadFrag(&v_lds[(((dim_tile * 16) + sub) * kVtStride) + (kb * 16)]);
+        v_frag[kb] = LoadFragment(
+            &v_lds[(((dim_tile * 16) + sub) * kVtStride) + (kb * 16)]);
       }
 #pragma unroll
       for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb) {
 #pragma unroll
         for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-          const v16h p_frag = LoadFrag(&p_lds[(rb * 16) + sub][kb * 16]);
-          v8f next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
+          const Fragment p_frag =
+              LoadFragment(&p_lds[(rb * 16) + sub][kb * 16]);
+          Accumulator next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
           if constexpr (!kPackHeads) {
             const std::uint32_t first_key = tile.block[0] * ratio;
             // WMMA's dot accumulation can change its last bits when zero
@@ -805,7 +759,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
         const float denominator = row_sum[(rb * 16) + row];
         const std::size_t offset =
-            (static_cast<std::size_t>(row_query(rb, row)) * kWmmaAttnWidth) +
+            (static_cast<std::size_t>(row_query(rb, row)) * query_width) +
             (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
             (dim_tile * 16) + sub;
         float value =
@@ -831,14 +785,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 
 // One score kernel and row packing per entry. The plan supplies compatible
 // head geometry. Context length and tile origin may change on every invocation.
-template<std::uint32_t Heads, bool Masked, int Bits>
+template<std::uint32_t Pack, bool Masked, int Bits>
 bool RunWmma(const float* q, const float* gate, const __half* k_cache,
              const __half* v_cache, const std::uint32_t* mask,
              std::uint32_t mask_words, float* out, std::uint32_t n_tokens,
-             std::uint32_t start_pos, std::uint32_t, std::uint32_t,
-             std::uint32_t, std::uint32_t, hipStream_t stream, bool last_only,
-             const std::uint32_t* kv_blocks, const KvarnReadView* kvarn,
-             std::uint32_t gate_stride) {
+             std::uint32_t start_pos, std::uint32_t heads,
+             std::uint32_t kv_heads, std::uint32_t, std::uint32_t,
+             hipStream_t stream, bool last_only, const std::uint32_t* kv_blocks,
+             const KvarnReadView* kvarn, std::uint32_t gate_stride) {
   if (!n_tokens)
     return false;
   KvarnReadView view{};
@@ -857,21 +811,24 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
       return false;
   }
   constexpr unsigned rows = Masked ? 4 : kWmmaQueryRows;
-  constexpr unsigned heads_per_grid =
-      Masked ? kWmmaKvHeads : Heads / kWmmaHeads;
+  const unsigned heads_per_grid = heads / (Masked ? Pack : kWmmaHeads);
   const auto first = last_only ? (n_tokens - 1) / rows : 0;
   const dim3 grid((n_tokens + rows - 1) / rows - first, heads_per_grid);
   hipLaunchKernelGGL(
-      (WmmaCausalAttentionKernel<Heads, rows, kWmmaKeys, Masked, Bits>), grid,
+      (WmmaCausalAttentionKernel<Pack, rows, kWmmaKeys, Masked, Bits>), grid,
       dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-      out, start_pos, n_tokens, first, kv_blocks, view, gate_stride);
+      out, start_pos, n_tokens, first, heads, kv_heads, kv_blocks, view,
+      gate_stride);
   return true;
 }
 
-template<std::uint32_t Heads>
+template<std::uint32_t Pack>
 WmmaLaunch Resolve(bool masked, int bits) {
   const auto choose = [&]<int Bits>() -> WmmaLaunch {
-    return masked ? RunWmma<Heads, true, Bits> : RunWmma<Heads, false, Bits>;
+    if constexpr (Bits == 0)
+      return RunWmma<Pack, true, 0>;
+    else
+      return masked ? RunWmma<Pack, true, Bits> : RunWmma<4, false, Bits>;
   };
   if (!bits)
     return choose.template operator()<0>();
@@ -881,30 +838,5 @@ WmmaLaunch Resolve(bool masked, int bits) {
   return result;
 }
 
-// The standalone operator entry points also accept unplanned inputs.
-template<std::uint32_t kQueryHeads, route::WmmaPrefill kRoute>
-bool LaunchWmmaCausalAttention(
-    const float* q, const float* gate, const __half* k_cache,
-    const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
-    float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
-    std::uint32_t ratio, hipStream_t stream, bool last_only,
-    const std::uint32_t* kv_blocks, const KvarnReadView* kvarn,
-    std::uint32_t gate_stride) {
-  static_assert(route::WmmaPrefillKernel(kQueryHeads, kWmmaKvHeads,
-                                         kWmmaHeadDim, kWmmaRatio) == kRoute);
-  if (kvarn && !SupportedKvarnBits(kvarn->bits))
-    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
-  if (route::WmmaPrefillKernel(heads, kv_heads, d, ratio) != kRoute)
-    return false;
-  auto launch = Resolve<kQueryHeads>(mask != nullptr, kvarn ? kvarn->bits : 0);
-  return launch(q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens,
-                start_pos, heads, kv_heads, d, ratio, stream, last_only,
-                kv_blocks, kvarn, gate_stride);
-}
-
 }  // namespace
-
-}  // namespace gufo::models::qwen4exp::rocm::wmma_attention
-
-#endif  // GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_WMMA_ATTENTION_HPP_
+}  // namespace gufo::hip::attention::wmma_attention

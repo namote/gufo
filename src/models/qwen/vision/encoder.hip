@@ -25,6 +25,7 @@
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/memory.hpp"
+#include "src/kernels/rocm/attention/strided_blas.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
@@ -116,13 +117,6 @@ __device__ __forceinline__ float PositionRound(float x, unsigned dtype) {
   if (dtype == 2)
     return Round<Bf16>(x);
   return x;
-}
-
-template<class T>
-__device__ __forceinline__ float AttentionScore(float x) {
-  if constexpr (std::is_same_v<T, Half>)
-    return x * 0.1178511301977579F;
-  return Round<T>(Round<T>(x) * 0.1178511301977579F);
 }
 
 template<class T = Bf16>
@@ -308,92 +302,6 @@ __global__ void QkvRope(const float* input, const float* bias, T* q, T* k, T* v,
   v[target] =
       T(ProjectionBias<T>(input[base + 2 * kHidden + head * kHeadDim + d],
                           bias[2 * kHidden + head * kHeadDim + d]));
-}
-
-// Keep bounded rows in registers through normalization. Larger rows retain
-// the streaming path; caching them would spill and reread private memory.
-template<unsigned kValues, class T = Bf16>
-__global__ void Softmax(const float* scores, T* probabilities,
-                        unsigned length) {
-  const unsigned row = blockIdx.x;
-  __shared__ float reduce[kThreads];
-  float values[kValues != 0 ? kValues : 1];
-  float maximum = -INFINITY;
-  if constexpr (kValues != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < kValues; ++j) {
-      const unsigned i = threadIdx.x + j * kThreads;
-      values[j] =
-          i < length ? AttentionScore<T>(scores[row * length + i]) : -INFINITY;
-      maximum = fmaxf(maximum, values[j]);
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads) {
-      maximum = fmaxf(maximum, AttentionScore<T>(scores[row * length + i]));
-    }
-  }
-  reduce[threadIdx.x] = maximum;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride; stride /= 2) {
-    if (threadIdx.x < stride)
-      reduce[threadIdx.x] =
-          fmaxf(reduce[threadIdx.x], reduce[threadIdx.x + stride]);
-    __syncthreads();
-  }
-  maximum = reduce[0];
-  __syncthreads();
-  float sum = 0;
-  if constexpr (kValues != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < kValues; ++j) {
-      if (threadIdx.x + j * kThreads < length) {
-        values[j] = expf(values[j] - maximum);
-        sum += values[j];
-        // Limit overlapping exponential temporaries without changing their
-        // order. Wider shapes otherwise spill registers on gfx1151.
-        if constexpr (kValues > 16)
-          __builtin_amdgcn_sched_barrier(0);
-      }
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads)
-      sum += expf(AttentionScore<T>(scores[row * length + i]) - maximum);
-  }
-  reduce[threadIdx.x] = sum;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride; stride /= 2) {
-    if (threadIdx.x < stride)
-      reduce[threadIdx.x] += reduce[threadIdx.x + stride];
-    __syncthreads();
-  }
-  const float inverse = 1.0F / reduce[0];
-  if constexpr (kValues != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < kValues; ++j) {
-      const unsigned i = threadIdx.x + j * kThreads;
-      if (i < length)
-        probabilities[row * length + i] = T(values[j] * inverse);
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads) {
-      probabilities[row * length + i] =
-          T(expf(AttentionScore<T>(scores[row * length + i]) - maximum) *
-            inverse);
-    }
-  }
-}
-
-template<class T = Bf16>
-__global__ void AttentionRows(const float* input, T* output, unsigned begin,
-                              unsigned rows) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * kHidden)
-    return;
-  const unsigned token = i / kHidden;
-  const unsigned head = (i % kHidden) / kHeadDim;
-  const unsigned d = i % kHeadDim;
-  output[(begin + token) * kHidden + head * kHeadDim + d] =
-      T(input[(head * rows + token) * kHeadDim + d]);
 }
 
 template<class T = Bf16>
@@ -883,7 +791,6 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   impl_->Upload();
   const auto plan = PlanImageEncoding(image.width, image.height);
   const auto encode = [&]<class T>() -> std::shared_ptr<const Embedding> {
-    constexpr auto data_type = std::is_same_v<T, Half> ? HIP_R_16F : HIP_R_16BF;
     const auto stream = impl_->stream;
     const unsigned count = plan.count;
     const unsigned merged = count / 4;
@@ -974,37 +881,10 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       for (unsigned begin = 0; begin < count; begin += tile) {
         check_cancelled();
         const unsigned rows = std::min(tile, count - begin);
-        constexpr float zero = 0, one = 1;
-        CheckBlas(hipblasGemmStridedBatchedEx(
-            impl_->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, count, rows, kHeadDim,
-            &one, k, data_type, kHeadDim, count * kHeadDim,
-            q + begin * kHeadDim, data_type, kHeadDim, count * kHeadDim, &zero,
-            scores.data(), HIP_R_32F, count, rows * count, kHeads,
-            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-        if (count <= 1024)
-          Softmax<4, T><<<kHeads * rows, kThreads, 0, stream>>>(
-              scores.As<float>(), probabilities.As<T>(), count);
-        else if (count <= 2048)
-          Softmax<8, T><<<kHeads * rows, kThreads, 0, stream>>>(
-              scores.As<float>(), probabilities.As<T>(), count);
-        else if (count <= 4096)
-          Softmax<16, T><<<kHeads * rows, kThreads, 0, stream>>>(
-              scores.As<float>(), probabilities.As<T>(), count);
-        else if (count <= 8192)
-          Softmax<32, T><<<kHeads * rows, kThreads, 0, stream>>>(
-              scores.As<float>(), probabilities.As<T>(), count);
-        else
-          Softmax<0, T><<<kHeads * rows, kThreads, 0, stream>>>(
-              scores.As<float>(), probabilities.As<T>(), count);
-        CheckBlas(hipblasGemmStridedBatchedEx(
-            impl_->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, kHeadDim, rows, count,
-            &one, v, data_type, kHeadDim, count * kHeadDim,
-            probabilities.data(), data_type, count, rows * count, &zero,
-            output_tile.data(), HIP_R_32F, kHeadDim, rows * kHeadDim, kHeads,
-            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-        AttentionRows<<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                        stream>>>(output_tile.As<float>(), attention.As<T>(),
-                                  begin, rows);
+        CheckBlas(gufo::hip::attention::StridedBlas(
+            impl_->blas, stream, q, k, v, attention.As<T>(), scores.As<float>(),
+            probabilities.As<T>(), output_tile.As<float>(), count, kHeads,
+            kHeadDim, begin, rows, 1.F / std::sqrt(float(kHeadDim))));
       }
       // Every token's attention is complete; the rest of the layer is
       // row-local.
@@ -1012,11 +892,10 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
         float* const row = residual + begin * kHidden;
         gemm(prefix + "attn_out.weight", attention.As<T>() + begin * kHidden,
              work.As<float>(), rows, kHidden, kHidden);
-        BiasResidual<T>
-            <<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-               stream>>>(row, work.As<float>(),
-                         impl_->FloatWeight(prefix + "attn_out.bias"),
-                         rows * kHidden, kHidden);
+        BiasResidual<T><<<(rows * kHidden + kThreads - 1) / kThreads, kThreads,
+                          0, stream>>>(
+            row, work.As<float>(), impl_->FloatWeight(prefix + "attn_out.bias"),
+            rows * kHidden, kHidden);
         LayerNorm<<<rows, kThreads, 0, stream>>>(
             row, normalized.As<T>(), impl_->FloatWeight(prefix + "ln2.weight"),
             impl_->FloatWeight(prefix + "ln2.bias"), kHidden);
@@ -1028,11 +907,10 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
                              normalized.As<T>(), rows * ffn, ffn, true);
         gemm(prefix + "ffn_down.weight", normalized.As<T>(), work.As<float>(),
              rows, kHidden, ffn);
-        BiasResidual<T>
-            <<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-               stream>>>(row, work.As<float>(),
-                         impl_->FloatWeight(prefix + "ffn_down.bias"),
-                         rows * kHidden, kHidden);
+        BiasResidual<T><<<(rows * kHidden + kThreads - 1) / kThreads, kThreads,
+                          0, stream>>>(
+            row, work.As<float>(), impl_->FloatWeight(prefix + "ffn_down.bias"),
+            rows * kHidden, kHidden);
       });
       observe("layer" + std::to_string(layer), residual,
               std::size_t{count} * kHidden);
@@ -1057,8 +935,8 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
                            normalized.As<T>(), group * kMergeHidden,
                            kMergeHidden, impl_->exl3 != nullptr);
       gemm("mm.2.weight", normalized.As<T>(),
-           embedding->data_ + std::size_t{begin / 4} * embedding->width_,
-           group, embedding->width_, kMergeHidden);
+           embedding->data_ + std::size_t{begin / 4} * embedding->width_, group,
+           embedding->width_, kMergeHidden);
     });
     Finish<T>
         <<<(merged * embedding->width_ + kThreads - 1) / kThreads, kThreads, 0,

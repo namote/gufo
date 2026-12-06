@@ -43,6 +43,7 @@
 
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/models/qwen4exp/attention_reference.hpp"
 #include "tests/support/kvarn_fake_quant.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
@@ -837,6 +838,7 @@ private:
     // groups that ended before a prompt row's cell, or at or before a decode
     // or verification row.
     const auto records = records_.Download();
+    const auto got = out.Download();
     for (std::uint32_t first = 0; first < n;) {
       const auto records_end = [&](std::uint32_t p) {
         return prefill ? std::max(hip::kKvarnSinkTokens, q::KvarnCellStart(p))
@@ -853,6 +855,23 @@ private:
         ReadRow(records, j, records_end(start + first),
                 k_rows.data() + std::size_t{j} * kRow,
                 v_rows.data() + std::size_t{j} * kRow);
+      // Sample both edges of each record regime. The full pass below also
+      // checks every row and address against the materialized cache.
+      const auto as_half = [](const std::vector<std::uint16_t>& bits) {
+        std::vector<__half> result(bits.size());
+        std::memcpy(result.data(), bits.data(), bits.size() * sizeof(__half));
+        return result;
+      };
+      const auto keys = as_half(k_rows), values = as_half(v_rows);
+      for (auto row : {first, last - 1}) {
+        const auto offset = std::size_t{row} * kQRow;
+        const auto exact = gufo::tests::attention::ReferenceAttention<float>(
+            std::span(query).subspan(offset, kQRow), {}, keys, values, nullptr,
+            0, 1, start + row, kRatio, kHeads, kKvHeads);
+        if (gufo::tests::attention::CpuError(
+                exact, std::span(got).subspan(offset, kQRow)) > 2e-3)
+          throw std::runtime_error("KVarN attention differs from F32");
+      }
       Buffer<__half> d_k(k_rows.size()), d_v(v_rows.size());
       CheckHip(hipMemcpy(d_k.get(), k_rows.data(), 2 * k_rows.size(),
                          hipMemcpyHostToDevice),
@@ -864,10 +883,13 @@ private:
              nullptr);
       first = last;
     }
-    const auto got = out.Download(), want = ref.Download();
+    const auto want = ref.Download();
     float difference = 0;
-    for (std::size_t i = 0; i < got.size(); ++i)
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      if (!std::isfinite(got[i]) || !std::isfinite(want[i]))
+        throw std::runtime_error("nonfinite attention result");
       difference = std::max(difference, std::abs(got[i] - want[i]));
+    }
     ++launches_;
     bitwise_ += std::memcmp(got.data(), want.data(), 4 * got.size()) == 0;
     max_difference_ = std::max(max_difference_, difference);

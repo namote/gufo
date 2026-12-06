@@ -1,11 +1,27 @@
 // Full attention layers: FP16 K/V and KVarN.
 
 #include "src/families/decoder/operands.hpp"
+#include "src/kernels/rocm/attention/paged.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
+
+void PrepareAttentionKv(float* k, const float* v, const float* k_gamma,
+                        __half* k_cache, __half* v_cache,
+                        std::uint32_t n_tokens, std::uint32_t kv_heads,
+                        std::uint32_t d, std::uint32_t rotary_dim,
+                        const std::uint32_t* start_pos, float theta, float eps,
+                        hipStream_t stream,
+                        const qwen::vision::DeviceRope* rope,
+                        const YarnRope& yarn, const std::uint32_t* kv_blocks) {
+  RmsNormRows(k, k_gamma, k, n_tokens * kv_heads, d, 1, eps, stream);
+  Rope(k, n_tokens, kv_heads, d, rotary_dim, start_pos, theta, stream, rope,
+       yarn);
+  StoreKv(k, k_cache, n_tokens, kv_heads * d, start_pos, stream, kv_blocks);
+  StoreKv(v, v_cache, n_tokens, kv_heads * d, start_pos, stream, kv_blocks);
+}
 
 using core::plan::BoundLaunch;
 using core::plan::Shape;
@@ -13,6 +29,11 @@ using core::plan::Shape;
 struct Executor::AttentionLayer {
   std::shared_ptr<const route::AttentionPrograms> programs;
   Exl3InputSlabs decode_slabs;
+  std::array<std::array<hip::attention::IndexerLaunch,
+                        hip::attention::kIndexerRowVariants>,
+             2>
+      index{};
+  hip::attention::SelectionPlan selection{};
   IndexerFusedArgs index_args;
   std::array<WmmaLaunch, 2> wmma;
   std::array<PerQueryLaunch, route::kPerQueryClasses> query;
@@ -169,13 +190,13 @@ struct Executor::AttentionCall {
       // max_blocks).
       const std::uint32_t live =
           n_tokens > kVecBatch ? (start_pos + t0 + n) / c.compress_ratio : 0;
-      SelectBlocks(b.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
-                              c.indexer_head_dim,
-                   s.block_k,
-                   b.mask + static_cast<std::size_t>(t0) * exec.mask_words_,
-                   b.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
-                   c.compress_ratio, c.indexer_top_k / c.compress_ratio,
-                   exec.mask_words_, max_blocks, istream, live, s.kv_blocks);
+      layer.selection.For(n)(
+          b.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
+                     c.indexer_head_dim,
+          s.block_k, b.mask + static_cast<std::size_t>(t0) * exec.mask_words_,
+          b.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
+          c.compress_ratio, c.indexer_top_k / c.compress_ratio,
+          exec.mask_words_, max_blocks, istream, live, s.kv_blocks);
     }
   }
   void prepare_half_input(const BoundLaunch&) {
@@ -395,7 +416,7 @@ struct Executor::AttentionCall {
     args.project = Project;
     args.state = program.layout.side ? exec.indexer_side_fused_state_
                                      : exec.indexer_fused_state_;
-    return IndexerDecodeFused(args, istream);
+    return layer.index[Project][args.n_tokens - 1](args, istream);
   }
   template<bool SparseTile>
   bool attend_tile(const BoundLaunch& op) {
@@ -471,6 +492,8 @@ struct Executor::AttentionCall {
 };
 
 void Executor::PrepareAttentionPlans() {
+  if (routes_.wmma_prefill != route::WmmaPrefill::kNone)
+    hip::attention::PrepareDenseRows();
   const auto& c = config();
   const auto kernels = AttentionCall::Kernels();
   std::map<route::AttentionFeatures,
@@ -526,9 +549,14 @@ void Executor::PrepareAttentionPlans() {
     a.capacity = 1;
     a.n_tokens = 1;
     a.state = indexer_fused_state_;
-    a.project = false;
-    const bool tail = SupportsIndexerDecode(a);
-    a.project = true;
+    for (bool project : {false, true}) {
+      a.project = project;
+      for (a.n_tokens = 1; a.n_tokens <= f.index[project].size(); ++a.n_tokens)
+        f.index[project][a.n_tokens - 1] = hip::attention::ResolveIndexer(a);
+    }
+    a.n_tokens = 1;
+    const bool tail = f.index[false][0] != nullptr;
+    f.selection = hip::attention::ResolveSelection(a.heads, a.dim);
     const auto terms = ResidentTerms(l);
     f.term_key =
         (terms & route::kQkvTerms ? route::AdaptQkv | route::Terms : 0U) |
@@ -562,7 +590,7 @@ void Executor::PrepareAttentionPlans() {
             small(l.indexer_q) && l.indexer_k.type == l.indexer_q.type &&
             l.indexer_k.rows == c.indexer_head_dim &&
             l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
-            l.indexer_k.cols == l.indexer_q.cols && SupportsIndexerDecode(a),
+            l.indexer_k.cols == l.indexer_q.cols && f.index[true][0],
         .fused_tail = tail,
         .side_key = side_view(l.indexer_k),
         .side_query = side_view(l.indexer_q),

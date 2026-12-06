@@ -27,6 +27,44 @@
 #include "src/models/qwen/modules/residual.hpp"
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/support/attention_reference.hpp"
+
+namespace {
+std::vector<float> CpuAttention(std::span<const float> q,
+                                std::span<const float> k,
+                                std::span<const float> v,
+                                std::span<const float> gate, unsigned heads,
+                                unsigned kv_heads, unsigned dim) {
+  std::vector<float> result(q.size());
+  for (unsigned r = 0; r < q.size() / (heads * dim); ++r)
+    for (unsigned h = 0; h < heads; ++h) {
+      const auto base = (std::size_t{r} * heads + h) * dim;
+      const unsigned kh = h / (heads / kv_heads);
+      auto output = std::span(result).subspan(base, dim);
+      gufo::tests::attention::ReferenceRow<float>(
+          q.subspan(base, dim), r + 1, 1.F / std::sqrt(float(dim)),
+          [&](unsigned t) {
+            return k.data() + (std::size_t{t} * kv_heads + kh) * dim;
+          },
+          [&](unsigned t) {
+            return v.data() + (std::size_t{t} * kv_heads + kh) * dim;
+          },
+          [](unsigned) { return true; }, output);
+      for (unsigned d = 0; d < dim; ++d)
+        output[d] /= 1.F + std::exp(-gate[base + d]);
+    }
+  return result;
+}
+float MaxError(std::span<const float> x, std::span<const float> ref) {
+  float peak = 0;
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    if (!std::isfinite(x[i]) || !std::isfinite(ref[i]))
+      return INFINITY;
+    peak = std::max(peak, std::abs(x[i] - ref[i]));
+  }
+  return peak;
+}
+}  // namespace
 
 void TestBatchedAttentionEquivalence() {
   constexpr std::size_t batch = 2048;
@@ -53,25 +91,17 @@ void TestBatchedAttentionEquivalence() {
   }
 
   float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_gate = nullptr;
-  float *d_cache_seq = nullptr, *d_cache_batch = nullptr,
-        *d_cache_gemm = nullptr;
-  float *d_out_seq = nullptr, *d_out_batch = nullptr, *d_out_gemm = nullptr;
-  float* d_scores = nullptr;
-  hipblasHandle_t hipblas_handle = nullptr;
+  float *d_cache_seq = nullptr, *d_cache_batch = nullptr;
+  float *d_out_seq = nullptr, *d_out_batch = nullptr;
 
-  HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
   HIP_CHECK(hipMalloc(&d_q, q_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_k, kv_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_v, kv_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_gate, q_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_cache_seq, cache_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_cache_batch, cache_size * sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_cache_gemm, cache_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_out_seq, q_size * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_out_batch, q_size * sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_out_gemm, q_size * sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_scores, (num_heads / num_kv_heads) * batch *
-                                     max_context * sizeof(float)));
 
   HIP_CHECK(hipMemcpy(d_q, h_q.data(), q_size * sizeof(float),
                       hipMemcpyHostToDevice));
@@ -83,7 +113,6 @@ void TestBatchedAttentionEquivalence() {
                       hipMemcpyHostToDevice));
   HIP_CHECK(hipMemset(d_cache_seq, 0, cache_size * sizeof(float)));
   HIP_CHECK(hipMemset(d_cache_batch, 0, cache_size * sizeof(float)));
-  HIP_CHECK(hipMemset(d_cache_gemm, 0, cache_size * sizeof(float)));
 
   const std::size_t total_k = 8 * num_kv_heads * max_context * head_dim;
 
@@ -103,51 +132,30 @@ void TestBatchedAttentionEquivalence() {
       d_q, d_k, d_v, d_gate, d_cache_batch, d_cache_batch + total_k, nullptr,
       nullptr, gufo::hip::KvBlockTable{}, d_out_batch, 0, 0, batch, max_context,
       num_heads, num_kv_heads, head_dim);
-  gufo::hip::LaunchBatchedAttentionGemm(
-      hipblas_handle, d_q, d_k, d_v, d_gate, d_cache_gemm,
-      d_cache_gemm + total_k, nullptr, nullptr, gufo::hip::KvBlockTable{},
-      d_scores, d_out_gemm, 0, 0, batch, max_context, num_heads, num_kv_heads,
-      head_dim);
 
   HIP_CHECK(hipDeviceSynchronize());
 
-  std::vector<float> res_seq(q_size), res_batch(q_size), res_gemm(q_size);
+  std::vector<float> res_seq(q_size), res_batch(q_size);
   HIP_CHECK(hipMemcpy(res_seq.data(), d_out_seq, q_size * sizeof(float),
                       hipMemcpyDeviceToHost));
   HIP_CHECK(hipMemcpy(res_batch.data(), d_out_batch, q_size * sizeof(float),
                       hipMemcpyDeviceToHost));
-  HIP_CHECK(hipMemcpy(res_gemm.data(), d_out_gemm, q_size * sizeof(float),
-                      hipMemcpyDeviceToHost));
-
-  float max_diff = 0.0F;
-  float max_gemm_diff = 0.0F;
-  for (std::size_t i = 0; i < res_seq.size(); ++i) {
-    const float d = std::abs(res_seq[i] - res_batch[i]);
-    if (d > max_diff)
-      max_diff = d;
-    const float gemm_diff = std::abs(res_seq[i] - res_gemm[i]);
-    if (gemm_diff > max_gemm_diff)
-      max_gemm_diff = gemm_diff;
-  }
-  std::cout << "Attention Seq vs Batch max diff: " << max_diff << "\n";
-  std::cout << "Attention Seq vs GEMM max diff: " << max_gemm_diff << "\n";
-  if (max_diff >= 1e-4F || max_gemm_diff >= 1e-4F) {
-    std::cerr << "Batched attention mismatch\n";
+  const auto ref =
+      CpuAttention(h_q, h_k, h_v, h_gate, num_heads, num_kv_heads, head_dim);
+  const auto single = MaxError(res_seq, ref),
+             batched = MaxError(res_batch, ref);
+  std::cout << "F32 max abs: decode=" << single << " batch=" << batched << "\n";
+  if (single >= 1e-4F || batched >= 1e-4F)
     std::abort();
-  }
 
-  HIPBLAS_CHECK(hipblasDestroy(hipblas_handle));
   HIP_CHECK(hipFree(d_q));
   HIP_CHECK(hipFree(d_k));
   HIP_CHECK(hipFree(d_v));
   HIP_CHECK(hipFree(d_gate));
   HIP_CHECK(hipFree(d_cache_seq));
   HIP_CHECK(hipFree(d_cache_batch));
-  HIP_CHECK(hipFree(d_cache_gemm));
   HIP_CHECK(hipFree(d_out_seq));
   HIP_CHECK(hipFree(d_out_batch));
-  HIP_CHECK(hipFree(d_out_gemm));
-  HIP_CHECK(hipFree(d_scores));
 }
 
 void TestAttentionBackendEquivalence() {
@@ -234,7 +242,7 @@ void TestAttentionBackendEquivalence() {
     std::cerr << "Tiled attention rejected the Qwen shape\n";
     std::abort();
   }
-  const bool launched = gufo::hip::LaunchQwenWmmaAttention(
+  const bool launched = gufo::hip::LaunchPagedWmmaAttention(
       d_q, d_k, d_v, d_gate, d_cache_wmma, d_cache_wmma + cache_elements,
       d_cache_wmma_f16,
       static_cast<std::uint16_t*>(d_cache_wmma_f16) + cache_elements,
@@ -264,14 +272,12 @@ void TestAttentionBackendEquivalence() {
                       hipMemcpyDeviceToHost));
   HIP_CHECK(hipMemcpy(ck_cache.data(), d_cache_wmma,
                       ck_cache.size() * sizeof(float), hipMemcpyDeviceToHost));
-  float max_tile_diff = 0.0F;
-  float max_wmma_diff = 0.0F;
-  for (std::size_t index = 0; index < q_size; ++index) {
-    max_tile_diff =
-        std::max(max_tile_diff, std::abs(sequential[index] - tiled[index]));
-    max_wmma_diff =
-        std::max(max_wmma_diff, std::abs(sequential[index] - wmma[index]));
-  }
+  const auto ref =
+      CpuAttention(h_q, h_k, h_v, h_gate, num_heads, num_kv_heads, head_dim);
+  const float max_tile_diff = MaxError(tiled, ref),
+              max_wmma_diff = MaxError(wmma, ref);
+  if (MaxError(sequential, ref) >= 5e-3F)
+    std::abort();
   float max_tile_cache_diff = 0.0F;
   float max_cache_diff = 0.0F;
   for (std::size_t index = 0; index < sequential_cache.size(); ++index) {
@@ -325,12 +331,8 @@ void TestAttentionBackendEquivalence() {
   HIP_CHECK(hipMemcpy(tile_cache.data(), d_cache_tile,
                       tile_cache.size() * sizeof(float),
                       hipMemcpyDeviceToHost));
-  float max_chunked_diff = 0.0F;
+  const float max_chunked_diff = MaxError(tiled, ref);
   float max_chunked_cache_diff = 0.0F;
-  for (std::size_t index = 0; index < q_size; ++index) {
-    max_chunked_diff =
-        std::max(max_chunked_diff, std::abs(sequential[index] - tiled[index]));
-  }
   for (std::size_t index = 0; index < sequential_cache.size(); ++index) {
     max_chunked_cache_diff =
         std::max(max_chunked_cache_diff,

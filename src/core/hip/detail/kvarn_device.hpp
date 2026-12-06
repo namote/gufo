@@ -6,8 +6,7 @@
 // transform and the group-flush quantizer tile, bit-identical to the CPU
 // reference tests/support/kvarn_fake_quant.hpp. Include only from HIP
 // translation units; each model wraps the tile in its own kernel with its
-// row and record addressing. Moved from
-// src/models/qwen/hip/kernels/attention_kvarn.hip unchanged in arithmetic.
+// row and record addressing.
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

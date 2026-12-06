@@ -16,30 +16,6 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
-/// Which models launch a translation unit's kernels: every model, or only
-/// the models whose weights or stored routes (route_policy.hpp) reach the
-/// unit. code_object_routes.hpp decides the keyed uses from a RoutePolicy.
-enum class CodeObjectUse {
-  kEveryModel,
-  // The qwen4/ units, by the route that launches them:
-  kWmmaPrefillHeads16,  ///< route::WmmaPrefill::kHeads16
-};
-
-/// The keyed uses a model loads (kEveryModel always loads).
-struct CodeObjectNeeds {
-  bool wmma_prefill_heads16 = false;
-
-  constexpr bool Loads(CodeObjectUse use) const noexcept {
-    switch (use) {
-      case CodeObjectUse::kEveryModel:
-        return true;
-      case CodeObjectUse::kWmmaPrefillHeads16:
-        return wmma_prefill_heads16;
-    }
-    return true;
-  }
-};
-
 namespace code_objects {
 
 inline constexpr std::size_t kCapacity = 64;
@@ -49,7 +25,6 @@ inline constexpr std::size_t kCapacity = 64;
 /// initialization of any translation unit finds it ready.
 struct Registry {
   const void* kernels[kCapacity]{};
-  CodeObjectUse uses[kCapacity]{};
   std::size_t count = 0;
   bool overflow = false;  ///< more anchors than kCapacity
 };
@@ -63,29 +38,24 @@ inline Registry registry;
 class CodeObjectAnchor {
 public:
   template<typename... Args>
-  explicit CodeObjectAnchor(
-      void (*kernel)(Args...),
-      CodeObjectUse use = CodeObjectUse::kEveryModel) noexcept {
+  explicit CodeObjectAnchor(void (*kernel)(Args...)) noexcept {
     auto& r = code_objects::registry;
     if (r.count < code_objects::kCapacity) {
-      r.kernels[r.count] = reinterpret_cast<const void*>(kernel);
-      r.uses[r.count++] = use;
+      r.kernels[r.count++] = reinterpret_cast<const void*>(kernel);
     } else {
       r.overflow = true;
     }
   }
 };
 
-/// Loads the registered code objects `needs` selects, on the current device.
+/// Loads the registered code objects, on the current device.
 /// HIP resolves a kernel's code object when its attributes are first
 /// queried, as on its first launch, without launching anything.
-inline hipError_t LoadCodeObjects(const CodeObjectNeeds& needs) noexcept {
+inline hipError_t LoadCodeObjects() noexcept {
   const auto& r = code_objects::registry;
   if (r.overflow)
     return hipErrorInvalidValue;
   for (std::size_t i = 0; i < r.count; ++i) {
-    if (!needs.Loads(r.uses[i]))
-      continue;
     hipFuncAttributes attributes{};
     if (const auto status = hipFuncGetAttributes(&attributes, r.kernels[i]);
         status != hipSuccess)

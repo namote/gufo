@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kernels/rocm/attention/appended.hpp"
 #include "src/kernels/rocm/w8a8/projection.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
@@ -190,131 +191,6 @@ __global__ void __launch_bounds__(64)
   rope_pair(x0, x1, d, *pos + r, theta);
   x[d] = x0;
   x[d + 64] = x1;
-}
-
-// ---- block attention
-// --------------------------------------------------------- grid (query head,
-// split): a 256-thread block holds the 8 block rows of one query head; wave w
-// (8 waves) takes keys w, w + 8, ... of its split, lane l holds dims 4l..4l+3.
-// Online softmax per row in registers, merged across the waves in LDS, then
-// across the splits.
-__global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
-  constexpr int NQ = kBlock;
-  const int h = blockIdx.x, kvh = h / 3, split = blockIdx.y,
-            w = threadIdx.x / 32, l = threadIdx.x % 32;
-  const int pos = *a.pos;
-  const int lo = max(a.first, a.window ? max(0, pos - a.window) : 0);
-  const int nctx = pos - lo, nkeys = nctx + kBlock;
-  const int nsplits = a.nsplits;
-  const int per = (nkeys + nsplits - 1) / nsplits;
-  const int k0 = split * per, k1 = min(nkeys, k0 + per);
-  float4 qv[NQ];
-#pragma unroll
-  for (int r = 0; r < NQ; ++r)
-    qv[r] = ((const float4*)(a.q + (size_t)r * kQ + h * kHead))[l];
-  constexpr float scale = 0.08838834764831845f;
-  float m[NQ], s[NQ];
-  float4 o[NQ];
-#pragma unroll
-  for (int r = 0; r < NQ; ++r) {
-    m[r] = -INFINITY;
-    s[r] = 0.f;
-    o[r] = make_float4(0.f, 0.f, 0.f, 0.f);
-  }
-  for (int j = k0 + w; j < k1; j += 8) {
-    float4 kk, vv;
-    if (j < nctx) {
-      const size_t row = (size_t)((lo + j) % a.cap) * kKV + kvh * kHead + 4 * l;
-      const __half2* kp = (const __half2*)(a.kc + row);
-      const __half2* vp = (const __half2*)(a.vc + row);
-      const float2 k01 = __half22float2(kp[0]), k23 = __half22float2(kp[1]);
-      const float2 v01 = __half22float2(vp[0]), v23 = __half22float2(vp[1]);
-      kk = make_float4(k01.x, k01.y, k23.x, k23.y);
-      vv = make_float4(v01.x, v01.y, v23.x, v23.y);
-    } else {
-      const int b = j - nctx;
-      kk = ((const float4*)(a.k + (size_t)b * kKV + kvh * kHead))[l];
-      vv = ((const float4*)(a.v + (size_t)b * kKV + kvh * kHead))[l];
-    }
-#pragma unroll
-    for (int r = 0; r < NQ; ++r) {
-      const float sc = wsum(qv[r].x * kk.x + qv[r].y * kk.y + qv[r].z * kk.z +
-                            qv[r].w * kk.w) *
-                       scale;
-      const float mn = fmaxf(m[r], sc), al = __expf(m[r] - mn),
-                  p = __expf(sc - mn);
-      s[r] = s[r] * al + p;
-      o[r].x = o[r].x * al + p * vv.x;
-      o[r].y = o[r].y * al + p * vv.y;
-      o[r].z = o[r].z * al + p * vv.z;
-      o[r].w = o[r].w * al + p * vv.w;
-      m[r] = mn;
-    }
-  }
-  __shared__ float sm[8][NQ][2];
-  __shared__ float so[8][4][kHead];
-#pragma unroll
-  for (int r = 0; r < NQ; ++r) {
-    if (l == 0) {
-      sm[w][r][0] = m[r];
-      sm[w][r][1] = s[r];
-    }
-  }
-  float* ws = a.ws + ((size_t)h * nsplits + split) * NQ * (kHead + 2);
-  for (int half = 0; half < 2; ++half) {
-    if (half > 0)
-      __syncthreads();
-#pragma unroll
-    for (int ri = 0; ri < 4; ++ri) {
-      const int r = half * 4 + ri;
-      so[w][ri][4 * l] = o[r].x;
-      so[w][ri][4 * l + 1] = o[r].y;
-      so[w][ri][4 * l + 2] = o[r].z;
-      so[w][ri][4 * l + 3] = o[r].w;
-    }
-    __syncthreads();
-    for (int e = threadIdx.x; e < 4 * kHead; e += 256) {
-      const int ri = e / kHead, r = half * 4 + ri, d = e % kHead;
-      float mm = -INFINITY;
-      for (int x = 0; x < 8; ++x)
-        mm = fmaxf(mm, sm[x][r][0]);
-      float ss = 0.f, oo = 0.f;
-      if (mm > -INFINITY)
-        for (int x = 0; x < 8; ++x) {
-          const float f = __expf(sm[x][r][0] - mm);
-          ss += sm[x][r][1] * f;
-          oo += so[x][ri][d] * f;
-        }
-      ws[(size_t)r * (kHead + 2) + 2 + d] = oo;
-      if (d == 0) {
-        ws[(size_t)r * (kHead + 2)] = mm;
-        ws[(size_t)r * (kHead + 2) + 1] = ss;
-      }
-    }
-  }
-}
-__global__ void __launch_bounds__(128) k_attn_combine(AttnArgs a) {
-  constexpr int NQ = kBlock;
-  const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
-  const int nsplits = a.nsplits;
-  const float* ws = a.ws + (size_t)h * nsplits * NQ * (kHead + 2);
-  float mm = -INFINITY;
-  for (int x = 0; x < nsplits; ++x)
-    mm = fmaxf(mm, ws[((size_t)x * NQ + r) * (kHead + 2)]);
-  float ss = 0.f, oo = 0.f;
-  for (int x = 0; x < nsplits; ++x) {
-    const float* e = ws + ((size_t)x * NQ + r) * (kHead + 2);
-    if (e[0] == -INFINITY)
-      continue;
-    const float f = __expf(e[0] - mm);
-    ss += e[1] * f;
-    oo += e[2 + d] * f;
-  }
-  const float o = oo / ss;
-  if (a.out16)
-    a.out16[(size_t)r * kQ + h * kHead + d] = (_Float16)o;
-  if (a.out)
-    a.out[(size_t)r * kQ + h * kHead + d] = o;
 }
 
 // ---- residual + norm
@@ -870,9 +746,9 @@ void QkNormRope(hipStream_t s, float* q, float* k, const float* qnorm,
   Chk("qk");
 }
 void Attn(hipStream_t s, const AttnArgs& a) {
-  k_attn<<<dim3(kHeads, a.nsplits), 256, 0, s>>>(a);
-  k_attn_combine<<<dim3(kHeads, kBlock), 128, 0, s>>>(a);
-  Chk("attn");
+  gufo::hip::attention::AppendedAttention<kHead>(a, kBlock, kHeads, kKvHeads,
+                                                 s);
+  Chk("attention");
 }
 void AddNorm(hipStream_t s, float* x, const float* y, const float* w, float* h,
              _Float16* h16, int n, float eps) {
@@ -914,7 +790,8 @@ void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
   else if (batch.count <= 4)
     k_lr_logits8_batch<4><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
   else
-    k_lr_logits8_batch<kHeadSessions><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
+    k_lr_logits8_batch<kHeadSessions>
+        <<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
   Chk("lr logits");
 }
 void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
@@ -929,7 +806,8 @@ void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
   else if (batch.count <= 4)
     k_lr_logits_bf16_batch<4><<<grid, 256, 0, s>>>(pt, cb, batch, n);
   else
-    k_lr_logits_bf16_batch<kHeadSessions><<<grid, 256, 0, s>>>(pt, cb, batch, n);
+    k_lr_logits_bf16_batch<kHeadSessions>
+        <<<grid, 256, 0, s>>>(pt, cb, batch, n);
   Chk("lr logits bf16");
 }
 void LrLogits8(hipStream_t s, const int8_t* pt, const float* ps,

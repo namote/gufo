@@ -80,7 +80,7 @@ for t in "${targets[@]}"; do
   if [[ "$src" -ef tools/qwen27b/attention_bench.hip ||
         "$src" -ef tools/bench/kvarn_decode_bench.hip ]]; then
     native_sources+=(
-      src/models/qwen/hip/kernels/attention_decode_verify_wave64.hip)
+      src/kernels/rocm/attention/split_wave64.hip)
   fi
   experiments=tools/qwen4exp/bench/experiments
   case "$relative_src" in

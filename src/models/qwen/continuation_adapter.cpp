@@ -80,9 +80,10 @@ struct KvarnRingSegment {
 };
 // `fp16_rows`: the arena's FP16 plane of `plane_elements` per K and V.
 std::vector<KvarnRingSegment> KvarnRingSegments(void* fp16_rows,
-                                                std::size_t plane_elements) {
-  const std::size_t line = std::size_t{hip::kKvarnKvHeads} *
-                           hip::kKvarnHeadDim * sizeof(std::uint16_t);
+                                                std::size_t plane_elements,
+                                                unsigned kv_heads) {
+  const std::size_t line =
+      std::size_t{kv_heads} * hip::kKvarnHeadDim * sizeof(std::uint16_t);
   const std::size_t layers =
       plane_elements * sizeof(std::uint16_t) / (hip::kKvarnFp16Tokens * line);
   const std::size_t ring = std::size_t{hip::kKvarnTailRingTokens} * line;
@@ -655,7 +656,8 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
         .written_end = state.position};
     std::memcpy(host.data(), &header, sizeof(header));
     const auto segments =
-        KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements);
+        KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements,
+                          arena.config_.num_key_value_heads);
     return state.Transfer(false, stream, [&](hip::TransferStream& transfer) {
       constexpr auto kHead = kContinuationKvarnHeaderBytes;
       const auto end = offset + bytes.size();
@@ -779,7 +781,8 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
                                                   offset + bytes.size());
       }
       const auto segments =
-          KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements);
+          KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements,
+                            arena.config_.num_key_value_heads);
       return state.Transfer(true, stream, [&](hip::TransferStream& transfer) {
         constexpr auto kHead = kContinuationKvarnHeaderBytes;
         const auto end = offset + bytes.size();

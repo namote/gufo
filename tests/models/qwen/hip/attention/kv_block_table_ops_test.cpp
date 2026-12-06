@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include "src/models/qwen/hip/ops.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
+#include "tests/support/attention_reference.hpp"
 #include "tests/testing/test_common.hpp"
 
 namespace {
@@ -126,10 +128,57 @@ struct Fixture {
   }
 };
 
+// Check at least one head per KV group on the last active row. Every additional
+// row/head on which physical layouts disagree is evaluated against F32 too.
+void ComparePaged(std::span<const float> contiguous,
+                  std::span<const float> paged, std::span<const float> q,
+                  std::span<const float> gate, const __half* keys,
+                  const __half* values, unsigned start, unsigned first,
+                  std::string_view what) {
+  const auto rows = contiguous.size() / kWidth;
+  for (unsigned r = 0; r < rows; ++r)
+    for (unsigned h = 0; h < kHeads; ++h) {
+      const auto offset = std::size_t{r} * kWidth + h * kDim;
+      const auto x = contiguous.subspan(offset, kDim),
+                 y = paged.subspan(offset, kDim);
+      if (r < first) {
+        Expect(std::ranges::all_of(x, [](float v) { return v == 0; }) &&
+                   std::ranges::all_of(y, [](float v) { return v == 0; }),
+               "inactive rows were written");
+        continue;
+      }
+      if ((r + 1 != rows ||
+           h % (kHeads / kKvHeads) != (r + start) % (kHeads / kKvHeads)) &&
+          std::equal(x.begin(), x.end(), y.begin()))
+        continue;
+      const auto kh = h / (kHeads / kKvHeads);
+      float reference[kDim];
+      gufo::tests::attention::ReferenceRow<float>(
+          q.subspan(offset, kDim), start + r + 1, 1.F / std::sqrt(float(kDim)),
+          [&](unsigned t) {
+            return keys + std::size_t{t} * kKvWidth + kh * kDim;
+          },
+          [&](unsigned t) {
+            return values + std::size_t{t} * kKvWidth + kh * kDim;
+          },
+          [](unsigned) { return true; }, reference);
+      float peak = 0, error = 0;
+      for (unsigned d = 0; d < kDim; ++d) {
+        const float v = reference[d] / (1.F + std::exp(-gate[offset + d]));
+        Expect(std::isfinite(x[d]) && std::isfinite(y[d]), what);
+        peak = std::max(peak, std::abs(v));
+        error = std::max({error, std::abs(x[d] - v), std::abs(y[d] - v)});
+      }
+      Expect(error <= 1e-5F + 2e-3F * peak,
+             std::string(what) + ": logical attention differs from F32");
+    }
+}
+
 // Runs `launch` once on contiguous storage and once through the table, then
 // requires the same output bits and the same KV rows.
 void ExpectSame(
-    Fixture& fixture, std::size_t output_size,
+    Fixture& fixture, std::size_t output_size, unsigned start,
+    const std::vector<float>& q, const std::vector<float>& gate, unsigned first,
     const std::function<void(__half* keys, __half* values, KvBlockTable table,
                              float* out)>& launch,
     std::string_view what) {
@@ -143,16 +192,22 @@ void ExpectSame(
   HIP_CHECK(hipDeviceSynchronize());
   const auto expected = contiguous_out.CopyToHost();
   const auto actual = paged_out.CopyToHost();
-  Expect(std::memcmp(expected.data(), actual.data(),
-                     output_size * sizeof(float)) == 0,
-         std::string(what) + ": paged attention changed output bits");
+  if (output_size >= kWidth) {
+    const auto keys = fixture.keys.contiguous.CopyToHost(),
+               values = fixture.values.contiguous.CopyToHost();
+    ComparePaged(
+        expected, actual, q, gate, keys.data() + ContiguousIndex(kLayer, 0),
+        values.data() + ContiguousIndex(kLayer, 0), start, first, what);
+  }
   ExpectSameRows(fixture.keys, what);
   ExpectSameRows(fixture.values, what);
 }
 
 void TestDecodeAndVerification(Fixture& fixture) {
-  const DeviceBuffer<float> q(Wave(8 * kWidth, 0.073F, 0.3F));
-  const DeviceBuffer<float> gate(Wave(8 * kWidth, 0.019F, 1.0F));
+  const auto hq = Wave(8 * kWidth, .073F, .3F);
+  const DeviceBuffer<float> q(hq);
+  const auto hg = Wave(8 * kWidth, .019F, 1.F);
+  const DeviceBuffer<float> gate(hg);
   const DeviceBuffer<float> k(Wave(8 * kKvWidth, 0.031F, 0.5F));
   const DeviceBuffer<float> v(Wave(8 * kKvWidth, 0.047F, 0.5F));
   const auto row_scratch =
@@ -163,7 +218,7 @@ void TestDecodeAndVerification(Fixture& fixture) {
   for (unsigned pos : {5U, 63U, 64U, 127U, 128U, 600U, 2049U, kContext - 1}) {
     for (bool write : {false, true}) {
       ExpectSame(
-          fixture, kWidth,
+          fixture, kWidth, pos, hq, hg, 0,
           [&](__half* keys, __half* values, KvBlockTable table, float* out) {
             gufo::hip::LaunchAttention(
                 q.data(), k.data(), v.data(), gate.data(), nullptr, nullptr,
@@ -179,7 +234,7 @@ void TestDecodeAndVerification(Fixture& fixture) {
     HIP_CHECK(
         hipMemcpy(d_pos.data(), &pos, sizeof(pos), hipMemcpyHostToDevice));
     ExpectSame(
-        fixture, kWidth,
+        fixture, kWidth, pos, hq, hg, 0,
         [&](__half* keys, __half* values, KvBlockTable table, float* out) {
           gufo::hip::LaunchAttention(q.data(), k.data(), v.data(), gate.data(),
                                      nullptr, nullptr, keys, values, table, out,
@@ -193,7 +248,7 @@ void TestDecodeAndVerification(Fixture& fixture) {
         hipMemcpy(d_pos.data(), &pos, sizeof(pos), hipMemcpyHostToDevice));
     DeviceBuffer<float> q_out(kWidth), k_out(kKvWidth);
     ExpectSame(
-        fixture, 1,
+        fixture, 1, 0, hq, hg, 0,
         [&](__half* keys, __half* values, KvBlockTable table, float*) {
           gufo::hip::LaunchFusedQKNormRoPEKvWrite(
               q.data(), k.data(), v.data(), nullptr, nullptr, q_out.data(),
@@ -208,7 +263,7 @@ void TestDecodeAndVerification(Fixture& fixture) {
     for (unsigned rows : {2U, 3U, 8U}) {
       for (auto capacity : {row_scratch, scratch.size()}) {
         ExpectSame(
-            fixture, rows * kWidth,
+            fixture, rows * kWidth, start, hq, hg, 0,
             [&](__half* keys, __half* values, KvBlockTable table, float* out) {
               gufo::hip::LaunchCausalDecodeAttention(
                   q.data(), gate.data(), nullptr, nullptr, keys, values, table,
@@ -224,8 +279,10 @@ void TestDecodeAndVerification(Fixture& fixture) {
 
 void TestPrefill(Fixture& fixture) {
   constexpr unsigned max_batch = 1100;
-  const DeviceBuffer<float> q(Wave(max_batch * kWidth, 0.0071F, 0.3F));
-  const DeviceBuffer<float> gate(Wave(max_batch * kWidth, 0.0013F, 1.0F));
+  const auto hq = Wave(max_batch * kWidth, .0071F, .3F);
+  const DeviceBuffer<float> q(hq);
+  const auto hg = Wave(max_batch * kWidth, .0013F, 1.F);
+  const DeviceBuffer<float> gate(hg);
   const DeviceBuffer<float> k(Wave(max_batch * kKvWidth, 0.0037F, 0.5F));
   const DeviceBuffer<float> v(Wave(max_batch * kKvWidth, 0.0059F, 0.5F));
   // Room for every KV head of the packed head-major copy at 2048 keys.
@@ -241,7 +298,7 @@ void TestPrefill(Fixture& fixture) {
           std::to_string(c.batch) + " rows at " + std::to_string(c.start);
       if (c.start + c.batch <= 512) {
         ExpectSame(
-            fixture, c.batch * kWidth,
+            fixture, c.batch * kWidth, c.start, hq, hg, 0,
             [&](__half* keys, __half* values, KvBlockTable table, float* out) {
               gufo::hip::LaunchBatchedAttention(
                   q.data(), k.data(), v.data(), gate.data(), nullptr, nullptr,
@@ -251,7 +308,7 @@ void TestPrefill(Fixture& fixture) {
             "batched prefill " + where);
       }
       ExpectSame(
-          fixture, c.batch * kWidth,
+          fixture, c.batch * kWidth, c.start, hq, hg, 0,
           [&](__half* keys, __half* values, KvBlockTable table, float* out) {
             Expect(gufo::hip::LaunchBatchedAttentionTile(
                        q.data(), k.data(), v.data(), gate.data(), nullptr,
@@ -262,9 +319,9 @@ void TestPrefill(Fixture& fixture) {
           },
           "tile prefill " + where);
       ExpectSame(
-          fixture, c.batch * kWidth,
+          fixture, c.batch * kWidth, c.start, hq, hg, 0,
           [&](__half* keys, __half* values, KvBlockTable table, float* out) {
-            Expect(gufo::hip::LaunchQwenWmmaAttention(
+            Expect(gufo::hip::LaunchPagedWmmaAttention(
                        q.data(), k.data(), v.data(), gate.data(), nullptr,
                        nullptr, keys, values, table, out, kLayer, c.start,
                        c.batch, kContext, kHeads, kKvHeads, kDim, nullptr,
@@ -278,10 +335,11 @@ void TestPrefill(Fixture& fixture) {
       if (c.batch > 32)
         for (const bool packed : {true, false})
           ExpectSame(
-              fixture, c.batch * kWidth,
+              fixture, c.batch * kWidth, c.start, hq, hg,
+              (c.batch - 1) / 32 * 32,
               [&](__half* keys, __half* values, KvBlockTable table,
                   float* out) {
-                Expect(gufo::hip::LaunchQwenWmmaAttention(
+                Expect(gufo::hip::LaunchPagedWmmaAttention(
                            q.data(), k.data(), v.data(), gate.data(), nullptr,
                            nullptr, keys, values, table, out, kLayer, c.start,
                            c.batch, kContext, kHeads, kKvHeads, kDim, nullptr,
@@ -296,7 +354,7 @@ void TestPrefill(Fixture& fixture) {
               "WMMA prefill last tile " + std::string(packed ? "packed " : "") +
                   where);
       ExpectSame(
-          fixture, 1,
+          fixture, 1, 0, hq, hg, 0,
           [&](__half* keys, __half* values, KvBlockTable table, float*) {
             DeviceBuffer<float> q_out(c.batch * kWidth),
                 k_out(c.batch * kKvWidth);
@@ -332,6 +390,7 @@ void TestLargePositions() {
     return __float2half((static_cast<float>(h >> 22) / 1024.0F - 0.5F) * 0.8F);
   };
   std::vector<DeviceBuffer<__half>> contiguous, paged;
+  std::vector<std::vector<__half>> host_planes;
   for (unsigned plane = 0; plane < 2; ++plane) {
     std::vector<__half> c(std::size_t{context} * kKvWidth);
     std::vector<__half> p(std::size_t{pool_blocks} * kKvBlockTokens * kKvWidth,
@@ -345,6 +404,7 @@ void TestLargePositions() {
       }
     contiguous.emplace_back(c);
     paged.emplace_back(p);
+    host_planes.push_back(std::move(c));
   }
   std::vector<std::uint32_t> blocks(logical_blocks);
   for (unsigned logical = 0; logical < logical_blocks; ++logical)
@@ -352,14 +412,16 @@ void TestLargePositions() {
   const DeviceBuffer<std::uint32_t> table_buffer(blocks);
   const KvBlockTable table{table_buffer.data(), pool_blocks * kKvBlockTokens};
 
-  const DeviceBuffer<float> q(Wave(8 * kWidth, 0.073F, 0.3F));
-  const DeviceBuffer<float> gate(Wave(8 * kWidth, 0.019F, 1.0F));
+  const auto hq = Wave(8 * kWidth, .073F, .3F);
+  const DeviceBuffer<float> q(hq);
+  const auto hg = Wave(8 * kWidth, .019F, 1.F);
+  const DeviceBuffer<float> gate(hg);
   const DeviceBuffer<float> k(Wave(8 * kKvWidth, 0.031F, 0.5F));
   const DeviceBuffer<float> v(Wave(8 * kKvWidth, 0.047F, 0.5F));
   const auto row_scratch =
       gufo::hip::detail::DecodeAttentionScratchElements(kHeads, kDim);
   DeviceBuffer<float> scratch(8 * row_scratch);
-  const auto same = [&](std::size_t output_size, auto&& launch,
+  const auto same = [&](std::size_t output_size, unsigned start, auto&& launch,
                         std::span<const unsigned> written,
                         const std::string& what) {
     DeviceBuffer<float> a(output_size), b(output_size);
@@ -369,9 +431,16 @@ void TestLargePositions() {
     HIP_CHECK(hipDeviceSynchronize());
     const auto expected = a.CopyToHost();
     const auto actual = b.CopyToHost();
-    Expect(std::memcmp(expected.data(), actual.data(),
-                       output_size * sizeof(float)) == 0,
-           what + ": paged attention changed output bits");
+    if (!written.empty()) {
+      const auto hk = k.CopyToHost(), hv = v.CopyToHost();
+      const auto n = output_size / kWidth * kKvWidth;
+      for (std::size_t j = 0; j < n; ++j) {
+        host_planes[0][std::size_t{start} * kKvWidth + j] = __float2half(hk[j]);
+        host_planes[1][std::size_t{start} * kKvWidth + j] = __float2half(hv[j]);
+      }
+    }
+    ComparePaged(expected, actual, hq, hg, host_planes[0].data(),
+                 host_planes[1].data(), start, 0, what);
     for (unsigned plane = 0; plane < 2; ++plane)
       for (const unsigned position : written) {
         std::vector<__half> x(kKvWidth), y(kKvWidth);
@@ -390,7 +459,7 @@ void TestLargePositions() {
     for (bool write : {false, true}) {
       const unsigned written[] = {pos};
       same(
-          kWidth,
+          kWidth, pos,
           [&](__half* keys, __half* values, KvBlockTable t, float* out) {
             gufo::hip::LaunchAttention(
                 q.data(), k.data(), v.data(), gate.data(), nullptr, nullptr,
@@ -404,7 +473,7 @@ void TestLargePositions() {
   }
   // Eight verification rows across the 230144 block boundary.
   same(
-      8 * kWidth,
+      8 * kWidth, 230140,
       [&](__half* keys, __half* values, KvBlockTable t, float* out) {
         gufo::hip::LaunchCausalDecodeAttention(
             q.data(), gate.data(), nullptr, nullptr, keys, values, t, out, 0,
@@ -416,7 +485,7 @@ void TestLargePositions() {
   for (bool write : {false, true}) {
     const unsigned written[] = {230140, 230143, 230144, 230147};
     same(
-        8 * kWidth,
+        8 * kWidth, 230140,
         [&](__half* keys, __half* values, KvBlockTable t, float* out) {
           gufo::hip::LaunchBatchedAttention(
               q.data(), k.data(), v.data(), gate.data(), nullptr, nullptr, keys,

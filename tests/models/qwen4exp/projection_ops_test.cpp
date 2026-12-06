@@ -1768,9 +1768,7 @@ int main(int argc, char** argv) {
       CheckHcDownSilu();
       return 0;
     }
-    CheckHip(q::LoadCodeObjects(
-                 {.exl3_weights = true, .wmma_prefill_heads16 = true}),
-             "load the kernel code objects");
+    CheckHip(q::LoadCodeObjects(), "load the kernel code objects");
     CheckHip(ggml::PrepareRows(), "prepare GGML row module");
     CheckRoutedQ8Placement();
     CheckQuantizeHalfQ8_0();

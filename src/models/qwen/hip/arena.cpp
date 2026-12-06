@@ -702,7 +702,8 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     CheckedAdd(
         KvarnFp16Bytes(layers, config.num_key_value_heads, config.head_dim),
         &state);
-    AddAllocation(KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits),
+    AddAllocation(KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits,
+                                       config.num_key_value_heads),
                   sizeof(float), &scratch);
     AddAllocation(
         CheckedMultiply(2 * KvarnStagingRows(static_cast<std::uint32_t>(batch)),
@@ -1248,11 +1249,10 @@ void QwenGpuArena::AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared) {
 
 void QwenGpuArena::AllocateKvarn() {
   const auto layers = config_.FullAttentionLayerCount();
-  if (config_.num_key_value_heads != kKvarnKvHeads ||
-      !KvarnSupportsHeadDim(config_.head_dim) ||
-      config_.num_attention_heads != kKvarnQueryHeads)
+  if (!KvarnSupportsGeometry(config_.num_attention_heads,
+                             config_.num_key_value_heads, config_.head_dim))
     throw std::invalid_argument(
-        "KVarN attention KV needs 24 query heads over 4 KV heads of 256");
+        "KVarN attention KV needs six queries per KV head of width 256");
   kvarn_.value_bits = KvarnValueBits(policy_.kv_cache_storage);
   kvarn_.plane_elements = static_cast<std::size_t>(layers) * kKvarnFp16Tokens *
                           config_.num_key_value_heads * config_.head_dim;
@@ -1261,16 +1261,18 @@ void QwenGpuArena::AllocateKvarn() {
   HIP_CHECK(hipMalloc(&kvarn_.d_rows, bytes));
   // Masked rows of a short sink are multiplied by zero: keep them finite.
   HIP_CHECK(hipMemset(kvarn_.d_rows, 0, bytes));
-  kvarn_.scratch_elements =
-      KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits);
+  kvarn_.scratch_elements = KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits,
+                                                 config_.num_key_value_heads);
   HIP_CHECK(
       hipMalloc(&kvarn_.d_scratch, kvarn_.scratch_elements * sizeof(float)));
   kvarn_.staging_elements = 2 * KvarnStagingRows(max_batch_) *
                             config_.num_key_value_heads * config_.head_dim;
   HIP_CHECK(hipMalloc(&kvarn_.d_staging,
                       kvarn_.staging_elements * sizeof(std::uint16_t)));
-  HIP_CHECK(hipMalloc(&kvarn_.d_counters, kKvarnKvHeads * sizeof(unsigned)));
-  HIP_CHECK(hipMemset(kvarn_.d_counters, 0, kKvarnKvHeads * sizeof(unsigned)));
+  HIP_CHECK(hipMalloc(&kvarn_.d_counters,
+                      config_.num_key_value_heads * sizeof(unsigned)));
+  HIP_CHECK(hipMemset(kvarn_.d_counters, 0,
+                      config_.num_key_value_heads * sizeof(unsigned)));
   kvarn_.tail = {};
 }
 
@@ -1278,6 +1280,7 @@ KvarnKvView QwenGpuArena::GetKvarnView() const noexcept {
   if (!UsesKvarn())
     return {};
   return {.value_bits = kvarn_.value_bits,
+          .kv_heads = config_.num_key_value_heads,
           .records = reinterpret_cast<std::uint8_t*>(kv_pool_->plane_data(0)),
           .records_layer_pitch = kv_pool_->geometry().layer_pitch(0),
           .blocks = d_kv_block_table_,

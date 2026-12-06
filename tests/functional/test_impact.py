@@ -42,7 +42,7 @@ class ImpactTest(unittest.TestCase):
 
     def test_multiple_changes_preserve_independent_reasons(self):
         result = impact.plan(self.manifest, ["src/models/qwen4exp/engine.cpp",
-                                             "src/models/qwen/hip/attention.hip"])
+                                             "src/models/qwen/hip/arena.cpp"])
         for row in result["selected"]:
             if row["profile"].startswith("flash-next"):
                 self.assertTrue(all("qwen4exp" in reason["path"] for reason in row["reasons"]))

@@ -30,7 +30,7 @@ class PlanTest(unittest.TestCase):
 
     def test_disabled_models_are_named_and_not_planned(self):
         disabled = {**self.data, 'disabled': {'qwen27-q4': 'reason'}}
-        plan = devlab_plan.select(['src/models/qwen/hip/attention.hip', 'src/core/sampling.cpp'],
+        plan = devlab_plan.select(['src/models/qwen/hip/arena.cpp', 'src/core/sampling.cpp'],
                                   disabled)
         self.assertEqual({item['id'] for item in plan['models']}, {'flash-next-q4'})
         self.assertNotIn('qwen27-q4', {group['profile'].split('/')[0] for group in plan['groups']})
@@ -61,7 +61,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(self.models(path), {'flash-next-q4'})
 
     def test_private_model_and_mixed_paths_preserve_both(self):
-        private = 'src/models/qwen/hip/attention.hip'
+        private = 'src/models/qwen/hip/arena.cpp'
         self.assertEqual(self.models(private), {'qwen27-q4'})
         self.assertEqual(self.models(private, 'src/core/sampling.cpp'), {'qwen27-q4', 'flash-next-q4'})
         self.assertEqual(self.models('src/models/qwen4exp/engine.cpp'), {'flash-next-q4'})
@@ -98,7 +98,7 @@ class PlanTest(unittest.TestCase):
     def test_full_tts_and_optional_ar(self):
         self.assertEqual(self.models('src/models/qwen3_tts/config.cpp', tier='full'),
                          {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design'})
-        plan = self.plan('src/models/qwen/hip/attention.hip', ar=True)
+        plan = self.plan('src/models/qwen/hip/arena.cpp', ar=True)
         self.assertEqual({g['profile'] for g in plan['groups']}, {'qwen27-q4/off', 'qwen27-q4/dflash2'})
         self.assertEqual(self.models('docs/README.md', benchmark=True), {'flash-next-q4'})
 
@@ -112,7 +112,7 @@ class PlanTest(unittest.TestCase):
     def test_dependency_downloads_are_plan_scoped(self):
         self.assertEqual(devlab_models.asset_keys(self.plan('src/cli/serve/audio_tts_api.cpp'), self.data),
                          ['asr', 'tts-base'])
-        self.assertEqual(devlab_models.asset_keys(self.plan('src/models/qwen/hip/attention.hip'), self.data),
+        self.assertEqual(devlab_models.asset_keys(self.plan('src/models/qwen/hip/arena.cpp'), self.data),
                          ['dflash2', 'qwen27'])
         self.assertEqual(devlab_models.asset_keys(self.plan('docs/SERVER.md'), self.data), [])
         for asset in self.data['assets'].values():

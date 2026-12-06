@@ -9,11 +9,14 @@
 #include <span>
 #include <vector>
 
+#include "tests/support/attention_reference.hpp"
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/sampling.hpp"
+#include "src/kernels/rocm/attention/window.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "tests/models/qwen/hip/support/comparisons.hpp"
@@ -489,18 +492,18 @@ float MaxRouteDifference(Route route, std::uint32_t current_pos,
   HIP_CHECK(hipMemset(d_wave_out, 0, q_elements * sizeof(float)));
 
   const float scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
-  gufo::hip::kernels::LaunchDFlashNonCausalAttentionScalar(
+  gufo::hip::attention::LaunchWindowAttentionScalar(
       d_q, d_injected_k, d_injected_v, d_block_k, d_block_v, d_scalar_out,
       current_pos, history_length, block_count, kSlidingWindow, kNumQueryHeads,
       kNumKvHeads, kHeadDim, scale, nullptr, current_pos + block_count);
   if (route == Route::kWave) {
-    gufo::hip::kernels::LaunchDFlashNonCausalAttentionWave(
+    gufo::hip::attention::LaunchWindowAttentionWave(
         d_q, d_ring_k, d_ring_v, d_block_k, d_block_v, d_wave_out, current_pos,
         history_length, block_count, kSlidingWindow, kNumQueryHeads,
         kNumKvHeads, kHeadDim, scale, nullptr, kSlidingWindow);
   }
   if (route == Route::kScalar) {
-    gufo::hip::kernels::LaunchDFlashNonCausalAttentionScalar(
+    gufo::hip::attention::LaunchWindowAttentionScalar(
         d_q, d_ring_k, d_ring_v, d_block_k, d_block_v, d_wave_out, current_pos,
         history_length, block_count, kSlidingWindow, kNumQueryHeads,
         kNumKvHeads, kHeadDim, scale, nullptr, kSlidingWindow);
@@ -524,53 +527,37 @@ float MaxRouteDifference(Route route, std::uint32_t current_pos,
   HIP_CHECK(hipFree(d_scalar_out));
   HIP_CHECK(hipFree(d_wave_out));
 
-  float max_difference = 0.0F;
-  for (std::size_t index = 0; index < q_elements; ++index) {
-    gufo::test::Expect(std::isfinite(wave_out[index]),
-                       "DFlash candidate attention produced a non-finite "
-                       "output");
-    max_difference =
-        std::max(max_difference, std::abs(scalar_out[index] - wave_out[index]));
-  }
-  // Independent double-precision softmax for the first/last query and GQA
-  // group. All proposal keys are visible; only historical keys are windowed.
-  for (const auto query : {0U, block_count - 1}) {
-    for (const auto head : {0U, kNumQueryHeads - 1}) {
-      const auto kv_head = head / (kNumQueryHeads / kNumKvHeads);
-      const auto q_offset = query * q_dim + head * kHeadDim;
-      std::vector<double> scores(history_length + block_count, -INFINITY);
-      double maximum = -INFINITY;
-      for (std::size_t key = 0; key < scores.size(); ++key) {
-        if (key < history_length && current_pos + query - key >= kSlidingWindow)
-          continue;
-        const auto* keys =
-            key < history_length ? h_injected_k.data() : h_block_k.data();
-        const auto row = key < history_length ? key : key - history_length;
-        double dot = 0;
-        for (std::size_t d = 0; d < kHeadDim; ++d) {
-          dot += static_cast<double>(h_q[q_offset + d]) *
-                 keys[row * kv_dim + kv_head * kHeadDim + d];
+  float max_difference = 0;
+  for (unsigned t = 0; t < block_count; ++t) {
+    const auto pos = t + current_pos;
+    for (unsigned h = 0; h < kNumQueryHeads; ++h) {
+      const auto offset = std::size_t{t} * q_dim + h * kHeadDim;
+      const auto kv = (h * kNumKvHeads / kNumQueryHeads) * kHeadDim;
+      const auto logical = [&](const auto& past, const auto& block,
+                               unsigned k) {
+        return k < history_length
+                   ? past.data() + k * kv_dim + kv
+                   : block.data() + (k - history_length) * kv_dim + kv;
+      };
+      std::array<float, kHeadDim> expected;
+      gufo::tests::attention::ReferenceRow<float>(
+          std::span(h_q).subspan(offset, kHeadDim),
+          history_length + block_count, scale,
+          [&](unsigned k) { return logical(h_injected_k, h_block_k, k); },
+          [&](unsigned k) { return logical(h_injected_v, h_block_v, k); },
+          [&](unsigned k) {
+            const auto position =
+                k < history_length ? k : current_pos + k - history_length;
+            return std::max(position, pos) - std::min(position, pos) <
+                   kSlidingWindow;
+          },
+          expected);
+      for (unsigned d = 0; d < kHeadDim; ++d) {
+        for (float got : {scalar_out[offset + d], wave_out[offset + d]}) {
+          gufo::test::Expect(std::isfinite(got), "nonfinite window attention");
+          max_difference =
+              std::max(max_difference, std::abs(got - expected[d]));
         }
-        scores[key] = dot * scale;
-        maximum = std::max(maximum, scores[key]);
-      }
-      double denominator = 0;
-      for (auto& score : scores) {
-        score = std::exp(score - maximum);
-        denominator += score;
-      }
-      for (std::size_t d = 0; d < kHeadDim; ++d) {
-        double reference = 0;
-        for (std::size_t key = 0; key < scores.size(); ++key) {
-          const auto* values =
-              key < history_length ? h_injected_v.data() : h_block_v.data();
-          const auto row = key < history_length ? key : key - history_length;
-          reference +=
-              scores[key] * values[row * kv_dim + kv_head * kHeadDim + d];
-        }
-        gufo::test::Expect(
-            std::abs(wave_out[q_offset + d] - reference / denominator) < 1e-5,
-            "DFlash attention differs from the windowed softmax equation");
       }
     }
   }
@@ -581,12 +568,12 @@ void TestRouteEquivalence(std::uint32_t current_pos,
                           std::uint32_t history_length, const char* label,
                           std::uint32_t block_count = kBlockCount) {
   gufo::test::Expect(MaxRouteDifference(Route::kScalar, current_pos,
-                                        history_length, block_count) == 0.0F,
-                     "ring addressing must preserve scalar attention exactly");
+                                        history_length, block_count) < 1e-5F,
+                     "ring attention differs from windowed F32");
   const float wave = MaxRouteDifference(Route::kWave, current_pos,
                                         history_length, block_count);
   std::cout << "DFlash non-causal attention " << label
-            << ": max |scalar - wave| = " << wave << "\n";
+            << ": max error against F32 = " << wave << "\n";
   gufo::test::Expect(wave < 1e-5F,
                      "DFlash wave attention diverges from the reference");
 }

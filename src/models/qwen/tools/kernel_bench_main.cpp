@@ -715,7 +715,7 @@ gufo::bench::KernelBenchResult BenchmarkBatchedAttention(
       "batched_attention/context=" + std::to_string(context) +
       "/heads=24/kv_heads=4/head_dim=256/backend=auto";
   const auto launch = [&] {
-    if (gufo::hip::LaunchQwenWmmaAttention(
+    if (gufo::hip::LaunchPagedWmmaAttention(
             query.Get(), key.Get(), value.Get(), gate.Get(), key_cache.Get(),
             value_cache.Get(), key_cache_f16.Get(), value_cache_f16.Get(),
             gufo::hip::KvBlockTable{}, output.Get(), 0, 0, context,

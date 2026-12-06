@@ -1,0 +1,247 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include "src/core/quant/exl3/input_slabs.hpp"
+#include "src/kernels/rocm/attention/kvarn_view.hpp"
+#include "src/kernels/rocm/attention/rope.hpp"
+#include "src/kernels/rocm/attention/selected_shape.hpp"
+#include "src/kernels/rocm/gemm/weight_type.hpp"
+
+namespace gufo::hip::attention {
+
+using exl3::Exl3InputSlabs;
+using gemm::WeightType;
+
+/// Tokens per pooled indexer key row. K/V rows (one per token) and pooled rows
+/// share a session's block table (src/core/hip/kv_block_table.hpp): logical
+/// block b holds tokens [256 b, 256 b + 256) and pooled rows [64 b, 64 b + 64).
+/// Every `kv_blocks` argument below is that table, or null for contiguous
+/// rows indexed by position.
+inline constexpr std::uint32_t kKvPooledRatio = 4;
+
+/// Rotates the K and V rows of positions [*start_pos, *start_pos + n_tokens)
+/// in a KVarN FP16 sink/tail ring (KvarnPlaneRow, rows of kv_heads x 256
+/// halves) in place by the normalized 256-point Hadamard, as the KVarN
+/// store writes them (src/core/hip/detail/kvarn_device.hpp Fwht256).
+/// With `staging_first` other than kKvarnRingRows the rows are a contiguous
+/// staging buffer whose row 0 holds that position. Each block rotates up to
+/// four KV heads.
+void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
+                  std::uint32_t kv_heads, const std::uint32_t* start_pos,
+                  hipStream_t stream,
+                  std::uint32_t staging_first = kKvarnRingRows);
+
+/// Rotates `rows` FP32 rows of 256 in place by the normalized Hadamard: the
+/// queries into, and the attention context out of, the KVarN frame.
+void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream);
+
+/// UnpackQGate's query half, RmsNormRows (gamma), Rope and, with `rotate`,
+/// RotateHeadRows of every (token, head) row of 256 in one pass, each in
+/// the separate kernel's arithmetic: q[t][h] from the packed [q | gate] head
+/// pairs of qg. Non-null `gate` also receives the gate half. Returns false
+/// (launching nothing) unless d == 256 and rotary_dim <= 256.
+bool SupportsAttentionQuery(const float* gamma, std::uint32_t rows,
+                            std::uint32_t d, std::uint32_t rotary_dim);
+bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
+                        const float* gamma, float* q, float* gate,
+                        std::uint32_t n_tokens, std::uint32_t heads,
+                        std::uint32_t d, std::uint32_t rotary_dim,
+                        const std::uint32_t* start_pos, float theta, float eps,
+                        bool rotate, hipStream_t stream, const DeviceRope* rope,
+                        const YarnRope& yarn);
+/// RotateHeadRows of the context rows, then SigmoidMul by the gate half of
+/// the packed qg rows (UnpackQGate's layout), in one pass.
+/// Non-empty `slabs` (one consumer, k == heads * 256) also receive the
+/// gated context rotated for the EXL3 output projection; returns whether
+/// they were written.
+bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
+                        std::uint32_t n_tokens, std::uint32_t heads,
+                        hipStream_t stream, const Exl3InputSlabs& slabs = {});
+
+/// Splits the interleaved [q|gate] projection (rows `qg_stride` apart) into
+/// q [t][heads][d] and gate [t][heads*d]. With non-null `k`, the row
+/// continues with k and v (`kv_width` each), copied out contiguously.
+void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
+                 float* gate, float* k, float* v, std::uint32_t n_tokens,
+                 std::uint32_t heads, std::uint32_t d, std::uint32_t kv_width,
+                 hipStream_t stream);
+
+/// Unpacks a stacked Q/gate/K/V projection, normalizes and rotates Q/K,
+/// and writes the F16 caches. Returns false for heads wider than 256.
+/// With zero query heads, packed contains only K/V and q/gate may be null.
+/// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
+/// Non-null `k_src` and `v_src` ([t][kv_heads * d] rows, both or neither)
+/// supply K/V from split projections; packed then holds only [q|gate].
+bool SupportsAttentionPrep(std::uint32_t stride, std::uint32_t heads,
+                           std::uint32_t kv_heads, std::uint32_t d,
+                           std::uint32_t rotary_dim, bool split);
+bool PrepareAttention(
+    const float* packed, std::uint32_t stride, const float* q_gamma,
+    const float* k_gamma, float* q, float* gate, __half* k_cache,
+    __half* v_cache, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary_dim,
+    const std::uint32_t* start_pos, float theta, float eps, hipStream_t stream,
+    const DeviceRope* rope = nullptr, bool prefill = false,
+    const YarnRope& yarn = {}, const std::uint32_t* kv_blocks = nullptr,
+    const float* k_src = nullptr, const float* v_src = nullptr);
+
+/// NEOX partial rotary on x [t][heads][d] at positions start_pos + t.
+/// Positions are read from device memory (`start_pos` points at the
+/// session's control block) so a captured decode graph replays at any
+/// position.
+/// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
+void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
+          std::uint32_t d, std::uint32_t rotary_dim,
+          const std::uint32_t* start_pos, float theta, hipStream_t stream,
+          const DeviceRope* rope = nullptr, const YarnRope& yarn = {});
+
+/// Stores f32 rows into the f16 cache at positions start_pos + t:
+/// cache[(start_pos + t)][row_dim].
+void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+             std::uint32_t row_dim, const std::uint32_t* start_pos,
+             hipStream_t stream, const std::uint32_t* kv_blocks = nullptr);
+/// Stores raw indexer rows in a power-of-two ring of `capacity` rows.
+void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
+               std::uint32_t row_dim, const std::uint32_t* start_pos,
+               std::uint32_t capacity, hipStream_t stream);
+
+/// Pools raw indexer keys ([pos % capacity][dim] f32) of the blocks the batch
+/// completes, [*first_block, (*start_pos + n_tokens) / ratio), into block
+/// keys: mean over `ratio` positions, RMSNorm with gamma, rotary at the
+/// block start position, then round once to F16 for scoring.
+/// `grid_blocks` bounds how many blocks one launch
+/// can pool (a device-side bound is not available at launch time).
+/// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
+void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
+                       __half* blocks, const std::uint32_t* first_block,
+                       const std::uint32_t* start_pos, std::uint32_t n_tokens,
+                       std::uint32_t grid_blocks, std::uint32_t ratio,
+                       std::uint32_t dim, std::uint32_t rotary_dim, float theta,
+                       float eps, std::uint32_t capacity, hipStream_t stream,
+                       const DeviceRope* rope = nullptr,
+                       const YarnRope& yarn = {},
+                       const std::uint32_t* kv_blocks = nullptr);
+
+/// Bytes of the zeroed device state IndexerDecodeFused takes.
+std::size_t IndexerFusedStateBytes();
+
+struct IndexerFusedArgs {
+  const void* wk;  ///< key projection [dim][k]
+  const void* wq;  ///< query projection [heads * dim][k], same type
+  WeightType type;
+  const float* x;  ///< [n_tokens][k]
+  std::uint32_t k;
+  float* ik;    ///< raw keys [n_tokens][dim]
+  float* iq;    ///< normalized, rotated queries [n_tokens][heads][dim]
+  float* ring;  ///< raw key ring [capacity][dim]
+  const float* q_gamma;
+  const float* k_gamma;
+  __half* blocks;  ///< pooled block keys (PooledRow through kv_blocks)
+  const std::uint32_t* first_block;
+  const std::uint32_t* start_pos;
+  std::uint32_t n_tokens, heads, dim, ratio, rotary_dim;
+  float theta, eps;
+  std::uint32_t capacity;     ///< ring rows, a power of two
+  std::uint32_t pool_blocks;  ///< PoolIndexerBlocks' grid_blocks
+  const DeviceRope* rope;
+  YarnRope yarn;
+  const std::uint32_t* kv_blocks;  ///< PoolIndexerBlocks' kv_blocks
+  void* state;  ///< IndexerFusedStateBytes() of zeroed device memory
+  /// False: ik and iq already hold the raw projections (wk, wq, type, x and
+  /// k are unused) and the launch runs only the store, norm/RoPE and pool.
+  bool project{true};
+};
+
+/// One launch for a sparse decode pass's indexer: the key
+/// and query projections (SmallGemm's whole-pass rows), StoreRows of the
+/// keys, RmsNormRows and Rope of the queries and PoolIndexerBlocks, with the
+/// same values; with project false, the same launch without the
+/// projections (EXL3 models, whose index_qk_proj runs before it). Each
+/// stream that launches it needs its own state. Returns false without
+/// launching for a shape it does not cover. Blocks of a range wait on the
+/// previous range's counter and assume in-order block dispatch, as
+/// RouterFused does.
+inline constexpr unsigned kIndexerRowVariants = 8;
+using IndexerLaunch = bool (*)(const IndexerFusedArgs&, hipStream_t);
+IndexerLaunch ResolveIndexer(const IndexerFusedArgs& args);
+bool SupportsIndexerDecode(const IndexerFusedArgs& args);
+bool IndexerDecodeFused(const IndexerFusedArgs& args, hipStream_t stream);
+
+/// Per query t (position *start_pos + first_token + t): scores every
+/// complete block below its own tail, keeps the `budget` highest, and
+/// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
+/// b visible). Every block is visible when the count fits the budget.
+/// Queries retain F32 precision; pooled cache keys are F16. Scores
+/// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats;
+/// blocks past max_blocks are neither scored nor selected, whatever the
+/// device position (`mask_words` * 32 must cover max_blocks).
+/// `live_blocks`, when nonzero, bounds the complete blocks of the last
+/// query (eager launches only: a captured graph must cover max_blocks).
+/// One wave scores each key of a general head geometry.
+void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
+                  float* scores, std::uint32_t n_tokens,
+                  const std::uint32_t* start_pos, std::uint32_t first_token,
+                  std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
+                  std::uint32_t budget, std::uint32_t mask_words,
+                  std::uint32_t max_blocks, hipStream_t stream,
+                  std::uint32_t live_blocks = 0,
+                  const std::uint32_t* kv_blocks = nullptr);
+
+using SelectionLaunch = decltype(&SelectBlocks);
+struct SelectionPlan {
+  SelectionLaunch narrow, wide;
+  SelectionLaunch For(unsigned rows) const { return rows <= 4 ? narrow : wide; }
+};
+SelectionPlan ResolveSelection(unsigned heads, unsigned dim);
+/// Per-token attention (decode and narrow batches). With `partials`
+/// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split
+/// across `splits` blocks per row and merged in a second launch.
+/// With `lists` (n_tokens * list_capacity entries), `counts` (n_tokens) and a
+/// mask at ratio 4, each row's selected blocks are first compacted once into
+/// `lists`; `list_capacity` is the selection budget (blocks per row). The
+/// Null lists use the mask walk.
+/// Complete blocks past a row's `mask_words` * 32 bits are not selected,
+/// whatever the device position; keys up to the position must exist.
+/// Nonzero dense_prefix forces queries at earlier absolute positions through
+/// the dense sweep even if this chunk also contains sparse queries (EXL3).
+/// KVarN uses 256-wide heads.
+void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+               const std::uint32_t* mask, std::uint32_t mask_words, float* out,
+               float* partials, std::uint32_t splits, std::uint32_t n_tokens,
+               const std::uint32_t* start_pos, std::uint32_t heads,
+               std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
+               hipStream_t stream, std::uint32_t* lists = nullptr,
+               std::uint32_t* counts = nullptr, std::uint32_t list_capacity = 0,
+               const std::uint32_t* kv_blocks = nullptr,
+               const KvarnReadView* kvarn = nullptr,
+               std::uint32_t dense_prefix = 0);
+
+/// Causal WMMA over dense or selected four-token blocks. With last_only,
+/// only the last query tile is written. A nonzero gate_stride reads packed
+/// [query,gate] head pairs from the token rows.
+bool WmmaCausalAttention(
+    const float* q, const float* gate, const __half* k_cache,
+    const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
+    float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t ratio, hipStream_t stream, bool last_only = false,
+    const std::uint32_t* kv_blocks = nullptr,
+    const KvarnReadView* kvarn = nullptr, std::uint32_t gate_stride = 0);
+
+using PerQueryLaunch = decltype(&Attention);
+PerQueryLaunch ResolvePerQuery(unsigned shape, int kvarn_bits,
+                               std::uint32_t heads, std::uint32_t kv_heads,
+                               std::uint32_t dim);
+
+using WmmaLaunch = decltype(&WmmaCausalAttention);
+// Select the compiled head count, mask and KV representation at plan creation.
+// A zero bit width selects FP16. A profile without a WMMA family returns null.
+WmmaLaunch ResolveWmmaAttention(WmmaPrefill profile, bool masked,
+                                int kvarn_bits);
+
+hipError_t PrepareSelected();
+hipError_t PrepareSelection();
+hipError_t PrepareInputs();
+
+}  // namespace gufo::hip::attention

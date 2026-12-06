@@ -93,9 +93,11 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
   // versions 3 (k4v2) and 4 (k4v4) keep them apart from FP16 (1) and FP32
   // (2) rows.
   const int kvarn_bits = hip::KvarnValueBits(policy.kv_cache_storage);
-  if (kvarn_bits != 0 && (c.num_key_value_heads != hip::kKvarnKvHeads ||
-                          !hip::KvarnSupportsHeadDim(c.head_dim)))
-    throw std::invalid_argument("KVarN needs 4 KV heads of 256");
+  if (kvarn_bits != 0 &&
+      !hip::KvarnSupportsGeometry(c.num_attention_heads, c.num_key_value_heads,
+                                  c.head_dim))
+    throw std::invalid_argument(
+        "KVarN needs six queries per KV head of width 256");
   const auto kvarn_row = kvarn_bits == 0
                              ? 0
                              : std::size_t{c.num_key_value_heads} *

@@ -35,6 +35,7 @@
 #include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
@@ -59,7 +60,7 @@ using kernels::rocm::adapt::LoraWord;
 
 // Optional representations of the same activation rows, supplied by the
 // producer to its immediate readers. q8 is row-major Q8_1, tiled is W8A8.
-enum class WeightType : std::uint32_t;
+using hip::gemm::WeightType;
 struct ConvertedRows {
   const void* q8{};
   const void* tiled{};

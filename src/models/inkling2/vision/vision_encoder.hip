@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "mmproj_gguf.hpp"
+#include "src/kernels/rocm/attention/dense_rows.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
@@ -28,9 +29,7 @@ constexpr int kEmbd = 1024, kHeads = 16, kHeadDim = 64, kFfn = 4096,
 constexpr int kPosGrid = 32;  // learned position table is 32 x 32
 constexpr int kPatchElems = kPatch * kPatch * 3;  // 1200
 
-typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef float v8f __attribute__((ext_vector_type(8)));
-typedef uint32_t v4u __attribute__((ext_vector_type(4)));
 
 enum Epi { kEpiStore = 0, kEpiGelu = 1, kEpiResScale = 2 };
 
@@ -68,29 +67,6 @@ __device__ __forceinline__ void epilogue(float v, int m, int n, int ldc,
 }
 
 // The value of lane ln of the other 16-lane half (ln ^ 16).
-__device__ __forceinline__ float other_half(float v) {
-  return __int_as_float(__builtin_amdgcn_permlanex16(
-      0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
-}
-__device__ __forceinline__ uint32_t other_half(uint32_t v) {
-  return uint32_t(__builtin_amdgcn_permlanex16(0, int(v), 0x76543210,
-                                               0xfedcba98, false, false));
-}
-
-__device__ __forceinline__ v16h
-ld16h(const _Float16* p) {  // p must be 16-byte aligned
-  typedef _Float16 v8h __attribute__((ext_vector_type(8)));
-  const v8h a = *reinterpret_cast<const v8h*>(p),
-            b = *reinterpret_cast<const v8h*>(p + 8);
-  v16h r;
-#pragma unroll
-  for (int i = 0; i < 8; i++) {
-    r[i] = a[i];
-    r[8 + i] = b[i];
-  }
-  return r;
-}
-
 // Vision epilogues for the shared GEMM's F32 output fragments.
 enum FastEpi { kFStore = 0, kFResScale = 1, kFGeluH = 2, kFQkv = 3 };
 
@@ -130,7 +106,7 @@ __device__ __forceinline__ void qkv_epilogue(const v8f (&acc)[TN], int mrow,
       float r[4];
 #pragma unroll
       for (int j = 0; j < 4; j++)
-        r[j] = other_half(hi ? v[j] : v[4 + j]);
+        r[j] = gufo::hip::XorLane(hi ? v[j] : v[4 + j],16);
       typedef _Float16 v8h __attribute__((ext_vector_type(8)));
       v8h o;
 #pragma unroll
@@ -346,80 +322,6 @@ __global__ void k_rope(float* __restrict__ Q, float* __restrict__ K, int gw,
   K[o + 1] = x0 * sn + x1 * cs;
 }
 
-// Full (non-causal) attention, online softmax. Block = one head x 64 queries
-// (thread = query); K/V tiles of 32 keys staged in LDS (broadcast reads).
-__global__ void __launch_bounds__(64)
-    k_attn(const float* __restrict__ Q, const float* __restrict__ K,
-           const float* __restrict__ V, float* __restrict__ O, int n,
-           float scale) {
-  __shared__ float4 Ks[32][16], Vs[32][16];
-  const int head = blockIdx.y, q = blockIdx.x * 64 + threadIdx.x;
-  const bool live = q < n;
-  float qv[kHeadDim], acc[kHeadDim];
-  const float qs = scale * 1.4426950408889634f;
-#pragma unroll
-  for (int d = 0; d < kHeadDim; d++) {
-    qv[d] = live ? Q[size_t(q) * kEmbd + head * kHeadDim + d] * qs : 0.f;
-    acc[d] = 0.f;
-  }
-  float mrun = -INFINITY, lrun = 0.f;
-  for (int k0 = 0; k0 < n; k0 += 32) {
-    const int nk = min(32, n - k0);
-    __syncthreads();
-    for (int i = threadIdx.x; i < 32 * 16; i += 64) {
-      const int j = i >> 4, c = i & 15;
-      float4 kk = make_float4(0, 0, 0, 0), vv = kk;
-      if (j < nk) {
-        const size_t o = size_t(k0 + j) * kEmbd + head * kHeadDim + c * 4;
-        kk = *reinterpret_cast<const float4*>(K + o);
-        vv = *reinterpret_cast<const float4*>(V + o);
-      }
-      Ks[j][c] = kk;
-      Vs[j][c] = vv;
-    }
-    __syncthreads();
-    float s[32], tmax = -INFINITY;
-#pragma unroll
-    for (int j = 0; j < 32; j++) {
-      float a = 0.f;
-#pragma unroll
-      for (int c = 0; c < 16; c++) {
-        const float4 kk = Ks[j][c];
-        a += qv[4 * c] * kk.x + qv[4 * c + 1] * kk.y + qv[4 * c + 2] * kk.z +
-             qv[4 * c + 3] * kk.w;
-      }
-      a = j < nk ? a : -INFINITY;
-      s[j] = a;
-      tmax = fmaxf(tmax, a);
-    }
-    const float mnew = fmaxf(mrun, tmax), corr = exp2f(mrun - mnew);
-    lrun *= corr;
-#pragma unroll
-    for (int d = 0; d < kHeadDim; d++)
-      acc[d] *= corr;
-#pragma unroll
-    for (int j = 0; j < 32; j++) {
-      const float p = exp2f(s[j] - mnew);
-      lrun += p;
-#pragma unroll
-      for (int c = 0; c < 16; c++) {
-        const float4 vv = Vs[j][c];
-        acc[4 * c] += p * vv.x;
-        acc[4 * c + 1] += p * vv.y;
-        acc[4 * c + 2] += p * vv.z;
-        acc[4 * c + 3] += p * vv.w;
-      }
-    }
-    mrun = mnew;
-  }
-  if (live) {
-    const float inv = 1.f / lrun;
-#pragma unroll
-    for (int d = 0; d < kHeadDim; d++)
-      O[size_t(q) * kEmbd + head * kHeadDim + d] = acc[d] * inv;
-  }
-}
-
 // cos/sin of the 2-D RoPE angles: rope[pos][i] = (cos, sin)(pos *
 // theta^(-2i/32)), the same expressions as k_rope.
 __global__ void k_rope_table(float2* __restrict__ rope, int n_pos_max,
@@ -433,236 +335,6 @@ __global__ void k_rope_table(float2* __restrict__ rope, int n_pos_max,
   float sn, cs;
   sincosf(ang, &sn, &cs);
   rope[idx] = make_float2(cs, sn);
-}
-
-// One 64-key step of the transposed flash attention below for the wave's 16
-// queries: Ks = 64 keys x 64 dims (row stride 72), Vt = 64 dims x 64 keys (row
-// stride LDV), lim = keys left from this step (masked when < 64).
-template<int LDV>
-__device__ __forceinline__ void attn_step(const v16h (&qf)[4],
-                                          const _Float16* Ks,
-                                          const _Float16* Vt, float& m,
-                                          float (&l)[8], v8f (&oacc)[4],
-                                          int lim, int ln, int hi) {
-  constexpr int LD = 72;
-  // S^T = K Q^T: s[j][i] = S[query ln][key 16 j + 2 i + hi], K16 order
-  v8f s[4];
-#pragma unroll
-  for (int j = 0; j < 4; j++)
-    s[j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-  for (int kk = 0; kk < 4; kk++)
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const v16h kb = ld16h(&Ks[(j * 16 + ln) * LD + kk * 16]);
-      s[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kb, qf[kk], s[j]);
-    }
-  if (lim < 64) {
-#pragma unroll
-    for (int j = 0; j < 4; j++)
-#pragma unroll
-      for (int i = 0; i < 8; i++)
-        if (j * 16 + 2 * i + hi >= lim)
-          s[j][i] = -INFINITY;
-  }
-  float mx = -INFINITY, mn = INFINITY;
-#pragma unroll
-  for (int j = 0; j < 4; j++)
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-      mx = fmaxf(mx, s[j][i]);
-      mn = fminf(mn, s[j][i]);
-    }
-  const float mnew = fmaxf(m, fmaxf(mx, other_half(mx)));
-  const float carg = m - mnew;
-  const bool slow =
-      __builtin_amdgcn_ballot_w32((mn - mnew < -126.f) |
-                                  ((carg < -126.f) & (carg != -INFINITY))) != 0;
-  float corr;
-  auto step = [&](auto exp_fn) {
-    corr = exp_fn(carg);
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-      float ps = 0.f;
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const float p = exp_fn(s[j][i] - mnew);
-        ps += p;
-        s[j][i] = p;
-      }
-      l[i] = l[i] * corr + ps;
-    }
-  };
-  if (slow)
-    step([](float x) { return exp2f(x); });
-  else
-    step([](float x) { return __builtin_amdgcn_exp2f(x); });
-  m = mnew;
-  // P^T as f16 pairs: ph[j][u] = keys 16 j + 2 (2u) + hi, 16 j + 2 (2u+1) + hi
-  uint32_t ph[4][4];
-#pragma unroll
-  for (int j = 0; j < 4; j++)
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      const _Float16 lo = (_Float16)s[j][2 * u], h2 = (_Float16)s[j][2 * u + 1];
-      ph[j][u] = uint32_t(__builtin_bit_cast(uint16_t, lo)) |
-                 (uint32_t(__builtin_bit_cast(uint16_t, h2)) << 16);
-    }
-  // O *= corr; multiplying by exactly 1 changes nothing
-  if (__builtin_amdgcn_ballot_w32(corr != 1.f) != 0) {
-#pragma unroll
-    for (int t = 0; t < 4; t++)
-#pragma unroll
-      for (int i = 0; i < 8; i++)
-        oacc[t][i] *= corr;
-  }
-  // O^T += V^T P^T: the B fragment of query ln is keys kk*16 + 0..15, i.e. this
-  // lane's keys 2i + hi interleaved with the other half's. Keys 4u..4u+3 =
-  // (even.lo, odd.lo), (even.hi, odd.hi) from one v_perm_b32 each (own bytes
-  // 4..7, other half's 0..3; the selector depends on hi).
-  const uint32_t sel0 = hi ? 0x05040100u : 0x01000504u,
-                 sel1 = hi ? 0x07060302u : 0x03020706u;
-#pragma unroll
-  for (int kk = 0; kk < 4; kk++) {
-    uint32_t w[8];
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      const uint32_t own = ph[kk][u], oth = other_half(own);
-      w[2 * u] = __builtin_amdgcn_perm(own, oth, sel0);
-      w[2 * u + 1] = __builtin_amdgcn_perm(own, oth, sel1);
-    }
-    const v16h pb = __builtin_bit_cast(v16h, w);
-#pragma unroll
-    for (int t = 0; t < 4; t++) {
-      const v16h va = ld16h(&Vt[(t * 16 + ln) * LDV + kk * 16]);
-      oacc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, pb, oacc[t]);
-    }
-  }
-}
-
-// WMMA flash attention, transposed. Q is pre-scaled by (1/8) * log2(e); K is
-// [key][1024] and V^T [1024][keys] (row stride ldvt, a multiple of 128), all
-// f16. Block = 8 waves of 16 queries; 128-key tiles are staged in LDS (K as
-// [key][d], V^T as [d][key]; the next tile is prefetched into registers) and
-// consumed in two 64-key softmax steps. Each step computes S^T = K Q^T and
-// O^T += V^T P^T: v_wmma_f32_16x16x16_f16 is exactly symmetric in its
-// operands (wmma(B, A, C^T) == wmma(A, B, C)^T, checked bitwise on gfx1151),
-// so every value equals the row-major kernel's (S = Q K^T in K16 order, P =
-// f16(exp2(S - m)), O += P V per 64 keys), while a lane owns one query: lane
-// (ln, hi) holds query ln and keys / dims 2i + hi of each 16-block. The
-// softmax state keeps that kernel's arithmetic: one running max per query,
-// the sum as 16 per-(key mod 16) partials (l = l * corr + the lane's 4 keys of
-// the step) reduced by the same pairwise tree at the end, O *= corr before
-// P V. exp2f lowers to v_exp_f32 with an x + 64 / ldexp(-64) fix-up for
-// arguments below -126; when no argument in the wave is a finite value below
-// -126 it is skipped (same value; masked keys give exp2(-inf) = 0 either
-// way). Keys past n are zero in LDS and masked to -inf. O rows are f16
-// (stride ldo).
-__global__ void __launch_bounds__(256)
-    k_attn_h(const _Float16* __restrict__ Q, const _Float16* __restrict__ K,
-             const _Float16* __restrict__ VT, int ldvt,
-             _Float16* __restrict__ O, int ldo, int n) {
-  constexpr int LD = 72, NT = 256, KT = 128, LDV = KT + 8;
-  __shared__ _Float16 Ks[KT * LD], Vt[64 * LDV];
-  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, ln = lane & 15,
-            hi = lane >> 4;
-  const int head = blockIdx.y, q0 = blockIdx.x * 128 + wave * 16;
-  v16h qf[4];
-  {
-    const _Float16* qp =
-        Q + size_t(min(q0 + ln, n - 1)) * kEmbd + head * kHeadDim;
-#pragma unroll
-    for (int kk = 0; kk < 4; kk++)
-      qf[kk] = ld16h(qp + kk * 16);
-  }
-  v8f oacc[4];
-#pragma unroll
-  for (int t = 0; t < 4; t++)
-    oacc[t] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-  float m = -INFINITY, l[8];
-#pragma unroll
-  for (int i = 0; i < 8; i++)
-    l[i] = 0.f;
-  const _Float16* kbase = K + head * kHeadDim;
-  const _Float16* vbase = VT + size_t(head) * kHeadDim * ldvt;
-  // thread chunk c = tid + i NT: K row c / 8, halves 8 (c % 8); V^T row
-  // c / 16, keys 8 (c % 16)
-  constexpr int CH = KT * 8 / NT, VS = KT / 8;
-  v4u kr[CH], vr[CH];
-  auto gload = [&](int k0) {
-#pragma unroll
-    for (int i = 0; i < CH; i++) {
-      const int c = tid + i * NT;
-      kr[i] = *reinterpret_cast<const v4u*>(
-          kbase + size_t(min(k0 + (c >> 3), n - 1)) * kEmbd + (c & 7) * 8);
-      vr[i] = *reinterpret_cast<const v4u*>(vbase + size_t(c / VS) * ldvt + k0 +
-                                            (c % VS) * 8);
-    }
-  };
-  gload(0);
-  for (int k0 = 0; k0 < n; k0 += KT) {
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < CH; i++) {
-      const int c = tid + i * NT;
-      const int krow = c >> 3, kseg = (c & 7) * 8, vrow = c / VS,
-                key = (c % VS) * 8;
-      v4u kv = kr[i], vv = vr[i];
-      if (k0 + KT > n) {  // keys past n are zero
-        if (k0 + krow >= n)
-          kv = (v4u){0, 0, 0, 0};
-#pragma unroll
-        for (int e = 0; e < 4; e++) {
-          if (k0 + key + 2 * e >= n)
-            vv[e] &= 0xffff0000u;
-          if (k0 + key + 2 * e + 1 >= n)
-            vv[e] &= 0x0000ffffu;
-        }
-      }
-      *reinterpret_cast<v4u*>(&Ks[krow * LD + kseg]) = kv;
-      *reinterpret_cast<v4u*>(&Vt[vrow * LDV + key]) = vv;
-    }
-    __syncthreads();
-    if (k0 + KT < n)
-      gload(k0 + KT);
-    attn_step<LDV>(qf, Ks, Vt, m, l, oacc, n - k0, ln, hi);
-    if (k0 + 64 < n)
-      attn_step<LDV>(qf, Ks + 64 * LD, Vt + 64, m, l, oacc, n - k0 - 64, ln,
-                     hi);
-  }
-  // the row kernel's xor tree over the 16 partials (lanes 2i + hi):
-  // ((l0 + l1) + (l2 + l3)) + ... in pairs
-  float s1[8];
-#pragma unroll
-  for (int i = 0; i < 8; i++)
-    s1[i] = l[i] + other_half(l[i]);
-  const float s2[4] = {s1[0] + s1[1], s1[2] + s1[3], s1[4] + s1[5],
-                       s1[6] + s1[7]};
-  const float s3[2] = {s2[0] + s2[1], s2[2] + s2[3]};
-  const float inv = 1.f / (s3[0] + s3[1]);
-  const int q = q0 + ln;
-  // O^T rows 2i + hi -> 8 consecutive dims per lane: the even half writes
-  // dims 0..7 of each 16-block, the odd half 8..15
-#pragma unroll
-  for (int t = 0; t < 4; t++) {
-    float x[8], r[4];
-#pragma unroll
-    for (int i = 0; i < 8; i++)
-      x[i] = oacc[t][i] * inv;
-#pragma unroll
-    for (int u = 0; u < 4; u++)
-      r[u] = other_half(hi ? x[u] : x[4 + u]);
-    typedef _Float16 v8h __attribute__((ext_vector_type(8)));
-    v8h o;
-#pragma unroll
-    for (int u = 0; u < 4; u++) {
-      o[2 * u] = to_h(hi ? r[u] : x[u]);
-      o[2 * u + 1] = to_h(hi ? x[4 + u] : r[u]);
-    }
-    if (q < n)
-      *reinterpret_cast<v8h*>(O + size_t(q) * ldo + head * kHeadDim + t * 16 +
-                              8 * hi) = o;
-  }
 }
 
 // X rows 1.. (patches, raster) -> M[token (i, j)][(dh, dw, e)] = patch (2i +
@@ -1313,8 +985,11 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
            kEpiStore);
     k_rope<<<blocks(size_t(n_pos) * kHeads * 32, 256), 256, 0, s>>>(
         m.Q.p, m.K.p, gw, n_pos, m.theta);
-    k_attn<<<dim3((n_pos + 63) / 64, kHeads), 64, 0, s>>>(m.Q.p, m.K.p, m.V.p,
-                                                          m.O.p, n_pos, scale);
+    gufo::hip::attention::LaunchPerQuery<kHeadDim>(
+        gufo::hip::attention::DenseRows<float>{
+            m.Q.p, m.K.p, m.V.p, m.O.p, unsigned(n_pos), kHeadDim, 1, kEmbd,
+            kEmbd, kEmbd, 1, kHeadDim, kEmbd, scale},
+        n_pos, kHeads, 1, s);
     if (m.tap_dir && il == 0)
       m.Tap(s, "attnO-0", m.O.p, n_pos, kEmbd);
     m.Gemm(s, L.o, m.O.p, kEmbd, n_pos, m.X.p, kEmbd, L.bo, L.ls1,
@@ -1383,8 +1058,8 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
 
   k_patchify<<<blocks(size_t(np) * kPatchElems, 256), 256, 0, s>>>(
       m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.PF.p);
-  Gemm(s, m.patch, m.PF.p, kPatchElems, np, m.EF.p, kEmbd, nullptr,
-               nullptr, kEpiStore);
+  Gemm(s, m.patch, m.PF.p, kPatchElems, np, m.EF.p, kEmbd, nullptr, nullptr,
+       kEpiStore);
   k_embed<<<blocks(size_t(n_pos) * kEmbd, 256), 256, 0, s>>>(
       m.EF.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);
   k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd,
@@ -1406,8 +1081,12 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
     k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, L.ln1_w, L.ln1_b, XH, ldx, m.eps);
     qkv.bias = L.bqkv;
     m.FastGemm<kFQkv>(s, L.qkv, XH, ldx, n_pos, qkv);
-    k_attn_h<<<dim3((n_pos + 127) / 128, kHeads), 256, 0, s>>>(
-        Q16, K16, VT, ldvt, XH, ldx, n_pos);
+    gufo::hip::attention::LaunchWmmaRows<kHeadDim>(
+        gufo::hip::attention::DenseRows<_Float16>{
+            Q16, K16, VT, XH, unsigned(n_pos), kHeadDim, 1, kEmbd, kEmbd, 1,
+            unsigned(ldvt), unsigned(kHeadDim * ldvt), unsigned(ldx),
+            0.6931471805599453F},
+        n_pos, kHeads, s);
     FastEpiArgs o{};
     o.bias = L.bo;
     o.ls = L.ls1;

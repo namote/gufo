@@ -61,6 +61,8 @@ std::vector<float> Normal(std::size_t n, std::uint32_t seed, float scale) {
 
 void CheckRows(std::span<const float> reference, std::span<const float> actual,
                const char* label, float bound) {
+  if (reference.size() != actual.size() || actual.empty())
+    throw std::runtime_error(std::string(label) + " row shape mismatch");
   double max_abs = 0, sum_squared = 0;
   for (std::size_t i = 0; i < reference.size(); ++i) {
     const double error = std::abs(double(actual[i]) - reference[i]);
@@ -129,8 +131,7 @@ int main() {
         const float eps = std::numeric_limits<float>::epsilon();
         CheckRows(reference, q_new.Download(), "query",
                   4 * (1234 + kTokens) * eps);
-        if (gate_new.Download() != gates)
-          throw std::runtime_error("unpacked gate differs from input");
+        CheckRows(gates, gate_new.Download(), "unpacked gate", 0.F);
       }
     }
     // Context: rotate out of the KVarN frame, then the output gate.

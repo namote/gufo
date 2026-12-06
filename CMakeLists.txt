@@ -377,6 +377,14 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/ggml/prefill_wave64.hip
     src/kernels/rocm/ggml/grouped_wave64.hip
     src/kernels/rocm/gemm/hipblaslt.hip
+    src/kernels/rocm/attention/window.hip
+    src/kernels/rocm/attention/paged.hip
+    src/kernels/rocm/attention/split_wave64.hip
+    src/kernels/rocm/attention/kvarn.hip
+    src/kernels/rocm/attention/dense_wmma.hip
+    src/kernels/rocm/attention/selected.hip
+    src/kernels/rocm/attention/selection.hip
+    src/kernels/rocm/attention/prepare.hip
     src/kernels/rocm/adapt/lora.hip
     src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip
@@ -384,7 +392,7 @@ if (ENGINE_ENABLE_HIP)
   )
   set_source_files_properties(src/kernels/rocm/gemm/staged_wave64.hip src/kernels/rocm/w8a8/direct_wave64.hip
     PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
-  set_source_files_properties(src/kernels/rocm/ggml/prefill_wave64.hip
+  set_source_files_properties(src/kernels/rocm/attention/split_wave64.hip src/kernels/rocm/ggml/prefill_wave64.hip
     src/kernels/rocm/ggml/grouped_wave64.hip PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
   # Avoid wide scale/offset SLP tuples which spill Q3_K/Q6_K 128x128 tiles.
   set_property(SOURCE src/kernels/rocm/ggml/prefill.hip src/kernels/rocm/ggml/prefill_wave64.hip
@@ -680,6 +688,11 @@ if (BUILD_TESTING)
   target_include_directories(launch_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME launch_plan_test COMMAND launch_plan_test)
   set_tests_properties(launch_plan_test PROPERTIES LABELS "cpu;core")
+
+  add_executable(attention_test tests/core/attention_test.cpp)
+  target_include_directories(attention_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME attention_test COMMAND attention_test)
+  set_tests_properties(attention_test PROPERTIES LABELS "cpu;core;attention")
 
   add_executable(kv_block_layout_test tests/core/kv_block_layout_test.cpp)
   target_include_directories(kv_block_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -1495,6 +1508,16 @@ if (BUILD_TESTING)
     set_tests_properties(minimax_h3_audio_vae_real PROPERTIES
       LABELS "gpu;hip;gfx1151;minimax-h3;audio;vae;quality;external-model;very-slow"
       SKIP_RETURN_CODE 77)
+
+    add_executable(vision_attention_test tests/core/vision_attention_test.hip)
+    target_link_libraries(vision_attention_test PRIVATE gufo_core hip::host roc::hipblas)
+    add_test(NAME vision_attention_test COMMAND vision_attention_test)
+    set_tests_properties(vision_attention_test PROPERTIES LABELS "hip;gpu;attention;vision")
+
+    add_executable(attention_q8_test tests/core/attention_q8_test.hip)
+    target_link_libraries(attention_q8_test PRIVATE gufo_core hip::host)
+    add_test(NAME attention_q8_test COMMAND attention_q8_test)
+    set_tests_properties(attention_q8_test PROPERTIES LABELS "hip;gpu;attention")
 
     add_executable(hip_memory_visibility_test
       tests/core/hip_memory_visibility_test.hip)

@@ -12,6 +12,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/kernels/rocm/attention/window.hpp"
 #include "src/models/qwen/dflash_plan.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
@@ -287,7 +288,7 @@ struct QwenDFlashGpuExecutor::ProposalPass {
       const auto& request = requests[index];
       const auto& executor = *request.executor;
       const auto row = attention_rows(index);
-      kernels::LaunchDFlashNonCausalAttention(
+      attention::LaunchWindowAttention(
           row.q, executor.d_injected_k_[op.layer],
           executor.d_injected_v_[op.layer], row.k, row.v, row.out,
           request.position, executor.injected_context_len_, counts[index] + 1U,

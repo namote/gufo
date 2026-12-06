@@ -3,10 +3,13 @@
 // gated-context row passes.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
-#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
+#include "src/core/hip/detail/kvarn_device.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/attention/device.hpp"
+#include "src/kernels/rocm/attention/kv_read.hpp"
+#include "src/kernels/rocm/w8a8/row_q8.hpp"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace gufo::hip::attention {
 
 namespace {
 
@@ -42,9 +45,9 @@ __global__ void PrepareAttentionKernel(
     __half* __restrict__ k_cache, __half* __restrict__ v_cache,
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
     std::uint32_t rotary, const std::uint32_t* start_pos, float theta,
-    float eps, const qwen::vision::DeviceRope* rope,
-    [[maybe_unused]] YarnRope yarn, const std::uint32_t* kv_blocks,
-    const float* __restrict__ k_src, const float* __restrict__ v_src) {
+    float eps, const DeviceRope* rope, [[maybe_unused]] YarnRope yarn,
+    const std::uint32_t* kv_blocks, const float* __restrict__ k_src,
+    const float* __restrict__ v_src) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
   const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
@@ -108,8 +111,7 @@ __global__ void PrepareAttentionKernel(
         theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary));
     if constexpr (kYarn)
       freq = YarnFrequency(freq, tid, yarn);
-    sincosf(qwen::vision::RopePosition(rope, *start_pos + t, tid) * freq, &sine,
-            &cosine);
+    sincosf(RopePosition(rope, *start_pos + t, tid) * freq, &sine, &cosine);
     if constexpr (kYarn)
       YarnScale(sine, cosine, yarn);
   }
@@ -146,7 +148,7 @@ template<bool kYarn>
 __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
                            std::uint32_t rotary_dim,
                            const std::uint32_t* start_pos, float theta,
-                           const qwen::vision::DeviceRope* rope,
+                           const DeviceRope* rope,
                            [[maybe_unused]] YarnRope yarn) {
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t half = rotary_dim / 2;
@@ -160,7 +162,7 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
       freq = YarnFrequency(freq, i, yarn);
     float s = 0.0f;
     float c = 0.0f;
-    sincosf(qwen::vision::RopePosition(rope, *start_pos + t, i) * freq, &s, &c);
+    sincosf(RopePosition(rope, *start_pos + t, i) * freq, &s, &c);
     if constexpr (kYarn)
       YarnScale(s, c, yarn);
     const float a = v[i];
@@ -200,7 +202,9 @@ __launch_bounds__(256) __global__
                             const std::uint32_t* __restrict__ start_pos,
                             std::uint32_t staging_first) {
   const std::uint32_t wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const std::uint32_t head = wave / 2;
+  const std::uint32_t head = blockIdx.y * 4 + wave / 2;
+  if (head >= kv_heads)
+    return;
   const bool key = (wave & 1) == 0;
   const std::size_t row =
       KvarnFp16RowOf(*start_pos + blockIdx.x, staging_first);
@@ -265,7 +269,7 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       std::uint32_t kv_heads, std::uint32_t d,
                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
                       float theta, float eps, hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope, bool prefill,
+                      const DeviceRope* rope, bool prefill,
                       const YarnRope& yarn, const std::uint32_t* kv_blocks,
                       const float* k_src, const float* v_src) {
   const bool split = k_src != nullptr || v_src != nullptr;
@@ -309,25 +313,10 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
   return true;
 }
 
-void PrepareAttentionKv(float* k, const float* v, const float* k_gamma,
-                        __half* k_cache, __half* v_cache,
-                        std::uint32_t n_tokens, std::uint32_t kv_heads,
-                        std::uint32_t d, std::uint32_t rotary_dim,
-                        const std::uint32_t* start_pos, float theta, float eps,
-                        hipStream_t stream,
-                        const qwen::vision::DeviceRope* rope,
-                        const YarnRope& yarn, const std::uint32_t* kv_blocks) {
-  RmsNormRows(k, k_gamma, k, n_tokens * kv_heads, d, 1, eps, stream);
-  Rope(k, n_tokens, kv_heads, d, rotary_dim, start_pos, theta, stream, rope,
-       yarn);
-  StoreKv(k, k_cache, n_tokens, kv_heads * d, start_pos, stream, kv_blocks);
-  StoreKv(v, v_cache, n_tokens, kv_heads * d, start_pos, stream, kv_blocks);
-}
-
 void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
           std::uint32_t d, std::uint32_t rotary_dim,
           const std::uint32_t* start_pos, float theta, hipStream_t stream,
-          const qwen::vision::DeviceRope* rope, const YarnRope& yarn) {
+          const DeviceRope* rope, const YarnRope& yarn) {
   if (yarn.enabled != 0)
     hipLaunchKernelGGL(RopeKernel<true>, dim3(n_tokens), dim3(kThreads), 0,
                        stream, x, heads, d, rotary_dim, start_pos, theta, rope,
@@ -349,13 +338,11 @@ void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
                   std::uint32_t kv_heads, const std::uint32_t* start_pos,
                   hipStream_t stream, std::uint32_t staging_first) {
   // One 64-thread group per KV head; the block holds at most four.
-  if (kv_heads > 4)
-    throw std::invalid_argument("RotateKvRows supports at most 4 KV heads");
   if (n_tokens == 0 || kv_heads == 0)
     return;
-  hipLaunchKernelGGL(RotateKvRowsKernel, dim3(n_tokens), dim3(64 * kv_heads), 0,
-                     stream, k_rows, v_rows, kv_heads, start_pos,
-                     staging_first);
+  hipLaunchKernelGGL(RotateKvRowsKernel, dim3(n_tokens, (kv_heads + 3) / 4),
+                     dim3(64 * std::min(kv_heads, 4u)), 0, stream, k_rows,
+                     v_rows, kv_heads, start_pos, staging_first);
 }
 
 /// AttentionQueryRows: one (token, head) row of 256 per block.
@@ -365,7 +352,7 @@ __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
     const float* __restrict__ gamma, float* __restrict__ q,
     float* __restrict__ gate, std::uint32_t heads, std::uint32_t rotary_dim,
     const std::uint32_t* start_pos, float theta, float eps,
-    const qwen::vision::DeviceRope* rope, [[maybe_unused]] YarnRope yarn) {
+    const DeviceRope* rope, [[maybe_unused]] YarnRope yarn) {
   constexpr std::uint32_t d = hip::kKvarnHeadDim;
   __shared__ float shared[32];
   __shared__ float s_row[d];
@@ -381,10 +368,10 @@ __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
   const float x = src[i];
   // The square stays its own rounding: fast-math would otherwise fold the
   // first lane exchange into an FMA with the partner's square.
-  const float ss = BlockSum(Materialize(x * x), shared);
+  const float ss = BlockSum(w8a8::Materialize(x * x), shared);
   const float scale = rsqrtf(ss / static_cast<float>(d) + eps);
   // RmsNormKernel's (x * scale) * gamma.
-  s_row[i] = Materialize(Materialize(x * scale) * gamma[i]);
+  s_row[i] = w8a8::Materialize(w8a8::Materialize(x * scale) * gamma[i]);
   __syncthreads();
   // RopeKernel's pair (i, i + half).
   const std::uint32_t half = rotary_dim / 2;
@@ -395,7 +382,7 @@ __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
       freq = YarnFrequency(freq, i, yarn);
     float s = 0.0f;
     float c = 0.0f;
-    sincosf(qwen::vision::RopePosition(rope, *start_pos + t, i) * freq, &s, &c);
+    sincosf(RopePosition(rope, *start_pos + t, i) * freq, &s, &c);
     if constexpr (kYarn)
       YarnScale(s, c, yarn);
     const float a = s_row[i];
@@ -436,8 +423,7 @@ bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
                         std::uint32_t n_tokens, std::uint32_t heads,
                         std::uint32_t d, std::uint32_t rotary_dim,
                         const std::uint32_t* start_pos, float theta, float eps,
-                        bool rotate, hipStream_t stream,
-                        const qwen::vision::DeviceRope* rope,
+                        bool rotate, hipStream_t stream, const DeviceRope* rope,
                         const YarnRope& yarn) {
   if (!SupportsAttentionQuery(gamma, n_tokens, d, rotary_dim))
     return false;
@@ -482,8 +468,8 @@ __launch_bounds__(256) __global__
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
     // RotateHeadRowsKernel's stored value, then SigmoidMulKernel's product.
-    const float rotated = Materialize(y[k] * 0.0625F);
-    out[k] = rotated * Materialize(SigmoidF(g[k]));
+    const float rotated = w8a8::Materialize(y[k] * 0.0625F);
+    out[k] = rotated * w8a8::Materialize(SigmoidF(g[k]));
   }
   reinterpret_cast<float4*>(p)[0] = make_float4(out[0], out[1], out[2], out[3]);
   reinterpret_cast<float4*>(p)[1] = make_float4(out[4], out[5], out[6], out[7]);
@@ -529,6 +515,10 @@ void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream) {
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{UnpackQGateKernel};
+hipError_t PrepareInputs() {
+  hipFuncAttributes attributes{};
+  return hipFuncGetAttributes(&attributes,
+                              reinterpret_cast<const void*>(UnpackQGateKernel));
+}
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace gufo::hip::attention

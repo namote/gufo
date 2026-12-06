@@ -8,7 +8,7 @@
 
 #include "src/kernels/rocm/ggml/indexed_half.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
-#include "src/models/qwen4exp/kernels/rocm/code_object_routes.hpp"
+#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor_snapshot.hpp"
 
@@ -964,8 +964,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_speculative, 1, e->options_.max_logit_rows);
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(CodeObjectNeedsFor(e->routes_)),
-             "kernel code object load", error_msg))
+  if (!Check(LoadCodeObjects(), "kernel code object load", error_msg))
+    return nullptr;
+  if (!Check(hip::attention::PrepareSelected(), "selected attention module",
+             error_msg) ||
+      !Check(hip::attention::PrepareSelection(), "attention indexer module",
+             error_msg) ||
+      !Check(hip::attention::PrepareInputs(), "attention input module",
+             error_msg))
     return nullptr;
   if (!Check(gufo::hip::ggml::PrepareProjection(), "GGML projection module",
              error_msg) ||

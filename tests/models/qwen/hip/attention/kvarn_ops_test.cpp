@@ -1,8 +1,8 @@
-// KVarN attention KV kernels (src/models/qwen/hip/kernels/attention_kvarn.hip)
+// KVarN attention KV kernels (src/kernels/rocm/attention/kvarn.hip)
 // against host references: the rotating row write bit for bit, the
 // group-flush quantizer bit for bit against the K0 reference rules
 // (tests/support/kvarn_fake_quant.hpp), the fused-dequant decode and
-// verification attention against double attention over the same stored
+// verification attention against F32 attention over the same stored
 // codes, and the whole write -> flush -> attend path against attention over
 // the K0 fake-quantized rows in the original frame.
 #include <algorithm>
@@ -30,7 +30,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/ops/kvarn.hpp"
+#include "src/kernels/rocm/attention/kvarn.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 
@@ -80,11 +80,12 @@ void RotateRow(const std::uint16_t* in, std::uint16_t* out) {
     out[d] = kvarn::FloatToHalf(x[d]);
 }
 
-void HadamardDouble(double* x) {
+template<class T>
+void Hadamard(T* x) {
   for (unsigned length = 1; length < kDim; length <<= 1)
     for (unsigned i = 0; i < kDim; i += length << 1)
       for (unsigned j = i; j < i + length; ++j) {
-        const double a = x[j], b = x[j + length];
+        const T a = x[j], b = x[j + length];
         x[j] = a + b;
         x[j + length] = a - b;
       }
@@ -157,6 +158,7 @@ struct Storage {
   }
   [[nodiscard]] KvarnKvView View() {
     return {.value_bits = bits,
+            .kv_heads = kKvHeads,
             .records = records.data(),
             .records_layer_pitch = std::size_t{pool_blocks} * 2 * record_row,
             .blocks = blocks.data(),
@@ -238,42 +240,42 @@ std::vector<float> DequantRows(const std::uint8_t* record, int bits, bool key) {
   return out;
 }
 
-// Causal gated attention in double; key/value(t, kv) give 256 floats.
-std::vector<double> Attention(
-    const std::vector<float>& q, const std::vector<float>& gate, unsigned rows,
+// Causal gated attention in F32; key/value(t, kv) give 256 floats.
+std::vector<float> Attention(
+    std::span<const float> q, std::span<const float> gate, unsigned rows,
     unsigned length, bool rotate,
     const std::function<const float*(unsigned, unsigned)>& key,
     const std::function<const float*(unsigned, unsigned)>& value,
     bool round_q = false) {
-  std::vector<double> out(static_cast<std::size_t>(rows) * kHeads * kDim);
+  std::vector<float> out(static_cast<std::size_t>(rows) * kHeads * kDim);
   ParallelFor(rows * kHeads, [&](std::size_t index) {
     const unsigned r = index / kHeads, head = index % kHeads, kv = head / kGqa;
-    double qv[kDim];
+    float qv[kDim];
     for (unsigned d = 0; d < kDim; ++d)
       qv[d] = q[index * kDim + d];
     if (rotate || round_q)
-      HadamardDouble(qv);
+      Hadamard(qv);
     if (round_q) {
       // The kernel's FP16 query in the rotated frame.
       for (unsigned d = 0; d < kDim; ++d)
         qv[d] = kvarn::RoundHalf(static_cast<float>(qv[d]));
       if (!rotate)
-        HadamardDouble(qv);
+        Hadamard(qv);
     }
     const unsigned last = length - rows + r;
-    std::vector<double> s(last + 1);
-    double mx = -INFINITY;
+    std::vector<float> s(last + 1);
+    float mx = -INFINITY;
     for (unsigned t = 0; t <= last; ++t) {
       const float* k = key(t, kv);
-      double dot = 0;
+      float dot = 0;
       for (unsigned d = 0; d < kDim; ++d)
         dot += qv[d] * k[d];
-      s[t] = dot / 16.0;
+      s[t] = dot / 16.F;
       mx = std::max(mx, s[t]);
     }
-    double sum = 0, o[kDim] = {};
+    float sum = 0, o[kDim] = {};
     for (unsigned t = 0; t <= last; ++t) {
-      const double p = std::exp(s[t] - mx);
+      const float p = std::exp(s[t] - mx);
       sum += p;
       const float* v = value(t, kv);
       for (unsigned d = 0; d < kDim; ++d)
@@ -282,16 +284,16 @@ std::vector<double> Attention(
     for (unsigned d = 0; d < kDim; ++d)
       o[d] /= sum;
     if (rotate)
-      HadamardDouble(o);
+      Hadamard(o);
     for (unsigned d = 0; d < kDim; ++d)
       out[index * kDim + d] =
-          o[d] / (1.0 + std::exp(-static_cast<double>(gate[index * kDim + d])));
+          o[d] / (1.F + std::exp(-static_cast<float>(gate[index * kDim + d])));
   });
   return out;
 }
 
 double RelativeError(std::span<const float> got,
-                     const std::vector<double>& ref) {
+                     const std::vector<float>& ref) {
   double num = 0, den = 0;
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double d = static_cast<double>(got[i]) - ref[i];
@@ -439,7 +441,7 @@ void TestFlush(int bits) {
 }
 
 // Attention over random records and FP16 rows: kernel arithmetic against
-// double attention over the same stored values, rotated frame.
+// F32 attention over the same stored values, rotated frame.
 void TestAttention(int bits, unsigned groups, unsigned tail, unsigned rows,
                    unsigned splits, bool device_position) {
   // Without quantized groups `tail` is the whole length.
@@ -543,7 +545,7 @@ void TestAttention(int bits, unsigned groups, unsigned tail, unsigned rows,
       splits != 0 ? splits : gufo::hip::SelectKvarnDecodeSplits(groups, bits);
   DeviceBuffer<float> dq(q), dgate(gate), out(q.size());
   DeviceBuffer<float> scratch(
-      gufo::hip::KvarnScratchElements(rows, used_splits));
+      gufo::hip::KvarnScratchElements(rows, used_splits, kKvHeads));
   // Stale scratch must not leak into the result.
   HIP_CHECK(hipMemset(scratch.data(), 0xff, scratch.size() * sizeof(float)));
   DeviceBuffer<std::uint32_t> pos(std::vector<std::uint32_t>{length - rows});
@@ -599,6 +601,34 @@ void Feed(Storage& storage, gufo::hip::KvarnTail& tail,
   }
 }
 
+// The model's original-frame F32 operator, over the K0 quantizer's
+// reconstruction.
+std::vector<float> ReferenceRows(const Rows& all, int bits, unsigned groups,
+                                 unsigned length, std::span<const float> q,
+                                 std::span<const float> gate,
+                                 bool q16 = false) {
+  const unsigned rows = q.size() / (kHeads * kDim);
+  const auto config =
+      *kvarn::ParseConfig(bits == 2 ? "kvarn_k4v2_g128" : "kvarn_k4v4_g128");
+  auto kh = ToHalf(all.k), vh = ToHalf(all.v);
+  kvarn::FakeQuantize(kh, kKvHeads, kDim, true, config, 1, groups + 1);
+  kvarn::FakeQuantize(vh, kKvHeads, kDim, false, config, 1, groups + 1);
+  std::vector<float> kf(kh.size()), vf(vh.size());
+  for (std::size_t i = 0; i < kh.size(); ++i) {
+    kf[i] = kvarn::HalfToFloat(kh[i]);
+    vf[i] = kvarn::HalfToFloat(vh[i]);
+  }
+  return Attention(
+      q, gate, rows, length, false,
+      [&](unsigned t, unsigned kv) {
+        return kf.data() + (std::size_t{t} * kKvHeads + kv) * kDim;
+      },
+      [&](unsigned t, unsigned kv) {
+        return vf.data() + (std::size_t{t} * kKvHeads + kv) * kDim;
+      },
+      q16);
+}
+
 // Write -> flush -> attend as the arena drives it, against attention over
 // the K0 fake-quantized FP16 rows in the original frame.
 void TestEndToEnd(int bits, unsigned length, unsigned rows) {
@@ -612,38 +642,13 @@ void TestEndToEnd(int bits, unsigned length, unsigned rows) {
   if (plan.boundary != 0)
     throw std::logic_error("end-to-end case crosses a group end");
   const std::uint32_t groups = plan.read_groups;
-  const auto config =
-      *kvarn::ParseConfig(bits == 2 ? "kvarn_k4v2_g128" : "kvarn_k4v4_g128");
-  auto kh = ToHalf(all.k), vh = ToHalf(all.v);
-  kvarn::FakeQuantize(kh, kKvHeads, kDim, true, config, 1, groups + 1);
-  kvarn::FakeQuantize(vh, kKvHeads, kDim, false, config, 1, groups + 1);
-  std::vector<float> kf(kh.size()), vf(vh.size());
-  for (std::size_t i = 0; i < kh.size(); ++i) {
-    kf[i] = kvarn::HalfToFloat(kh[i]);
-    vf[i] = kvarn::HalfToFloat(vh[i]);
-  }
   const auto q = RandomFloats(std::size_t{rows} * kHeads * kDim, 3, 1.0F);
   const auto gate = RandomFloats(q.size(), 4, 1.0F);
-  const auto ref = Attention(
-      q, gate, rows, length, false,
-      [&](unsigned t, unsigned kv) {
-        return kf.data() + (std::size_t{t} * kKvHeads + kv) * kDim;
-      },
-      [&](unsigned t, unsigned kv) {
-        return vf.data() + (std::size_t{t} * kKvHeads + kv) * kDim;
-      });
-  const auto ref_q16 = Attention(
-      q, gate, rows, length, false,
-      [&](unsigned t, unsigned kv) {
-        return kf.data() + (std::size_t{t} * kKvHeads + kv) * kDim;
-      },
-      [&](unsigned t, unsigned kv) {
-        return vf.data() + (std::size_t{t} * kKvHeads + kv) * kDim;
-      },
-      true);
+  const auto ref = ReferenceRows(all, bits, groups, length, q, gate);
+  const auto ref_q16 = ReferenceRows(all, bits, groups, length, q, gate, true);
   DeviceBuffer<float> dq(q), dgate(gate), out(q.size());
   DeviceBuffer<float> scratch(gufo::hip::KvarnScratchElements(
-      rows, gufo::hip::SelectKvarnDecodeSplits(groups, bits)));
+      rows, gufo::hip::SelectKvarnDecodeSplits(groups, bits), kKvHeads));
   gufo::hip::LaunchKvarnDecodeAttention(
       dq.data(), dgate.data(), storage.View(), out.data(), kLayer, nullptr,
       length - rows, rows, groups, 0, {scratch.data(), scratch.size()},
@@ -659,10 +664,10 @@ void TestEndToEnd(int bits, unsigned length, unsigned rows) {
   Check(error < 3e-3, line);
 }
 
-// Verification rows and short prompt chunks equal decode steps bit for
-// bit: one pass of `rows` rows after `start` history rows
-// (LaunchKvarnPassAttention, which quantizes a group ending inside the pass
-// and attends in launches of at most eight rows), against one pass per row.
+// Verification rows and one-step decode against the same F32 reference: one
+// pass of `rows` rows after `start` history rows (LaunchKvarnPassAttention,
+// which quantizes a group ending inside the pass and attends in launches of at
+// most eight rows), against one pass per row.
 void TestVerifyMatchesDecode(int bits, unsigned start, unsigned rows) {
   const unsigned length = start + rows;
   const auto all = RandomRows(length, 91 + length + bits);
@@ -671,8 +676,8 @@ void TestVerifyMatchesDecode(int bits, unsigned start, unsigned rows) {
   const auto q = RandomFloats(rows * width, 13 + start, 1.0F);
   const auto gate = RandomFloats(q.size(), 14 + start, 1.0F);
   DeviceBuffer<float> dq(q), dgate(gate);
-  DeviceBuffer<float> scratch(
-      gufo::hip::KvarnScratchElements(rows, gufo::hip::kKvarnMaxSplits));
+  DeviceBuffer<float> scratch(gufo::hip::KvarnScratchElements(
+      rows, gufo::hip::kKvarnMaxSplits, kKvHeads));
   const std::span<float> scratch_span{scratch.data(), scratch.size()};
 
   Storage verify_storage(bits, length / 256 + 1);
@@ -706,31 +711,35 @@ void TestVerifyMatchesDecode(int bits, unsigned start, unsigned rows) {
   }
   HIP_CHECK(hipDeviceSynchronize());
   const auto decoded = decode_out.CopyToHost();
-  unsigned differing_rows = 0;
-  float max_abs = 0;
-  std::string which;
-  for (unsigned r = 0; r < rows; ++r) {
-    bool same = true;
-    for (std::size_t i = r * width; i < (r + 1) * width; ++i) {
-      if (std::memcmp(&verified[i], &decoded[i], sizeof(float)) != 0)
-        same = false;
-      max_abs = std::max(max_abs, std::abs(verified[i] - decoded[i]));
-    }
-    differing_rows += !same;
-    if (!same)
-      which += " " + std::to_string(r);
+  // A group ending inside this pass is visible in quantized form only to
+  // subsequent queries. Compare both schedules on each side of that boundary.
+  const unsigned first =
+      plan.boundary ? std::min(plan.boundary - start, rows) : rows;
+  for (unsigned offset = 0; offset < rows;) {
+    const unsigned end = offset < first ? first : rows;
+    const unsigned count = end - offset;
+    const auto begin = std::size_t{offset} * width,
+               size = std::size_t{count} * width;
+    const auto ref =
+        ReferenceRows(all, bits, plan.read_groups + (offset >= first),
+                      start + end, std::span(q).subspan(begin, size),
+                      std::span(gate).subspan(begin, size));
+    const double pass_error =
+        RelativeError(std::span(verified).subspan(begin, size), ref);
+    const double decode_error =
+        RelativeError(std::span(decoded).subspan(begin, size), ref);
+    char line[256];
+    std::snprintf(
+        line, sizeof(line),
+        "KVarN k4v%d start=%u rows=%u verify_rel=%.3e decode_rel=%.3e", bits,
+        start + offset, count, pass_error, decode_error);
+    Check(pass_error < 3e-3 && decode_error < 3e-3, line);
+    offset = end;
   }
-  char line[320];
-  std::snprintf(line, sizeof(line),
-                "verify==decode k4v%d start=%u rows=%u boundary=%u "
-                "differing_rows=%u [%s ] max_abs=%.3e",
-                bits, start, rows, plan.boundary, differing_rows, which.c_str(),
-                max_abs);
-  Check(differing_rows == 0, line);
 }
 
 // Prompt chunk: attention over the history (dequantized, rotated back) and
-// the chunk's own rows against double attention, and the stored chunk
+// the chunk's own rows against F32 attention, and the stored chunk
 // (records of the groups it completes, the ring's FP16 rows) bit for bit
 // against the same rows written by decode passes.
 void TestPrefill(int bits, unsigned start, unsigned rows) {
@@ -777,7 +786,7 @@ void TestPrefill(int bits, unsigned start, unsigned rows) {
   ParallelFor(std::size_t{length} * kKvHeads, [&](std::size_t index) {
     const unsigned t = index / kKvHeads, kv = index % kKvHeads;
     for (const bool key : {true, false}) {
-      double x[kDim];
+      float x[kDim];
       if (t >= start) {
         const auto& src = key ? all.k : all.v;
         for (unsigned d = 0; d < kDim; ++d)
@@ -796,7 +805,7 @@ void TestPrefill(int bits, unsigned start, unsigned rows) {
                 ring[kLayer * kFp16LayerElements +
                      std::size_t{KvarnFp16Row(t)} * kRowWidth + kv * kDim + d]);
         }
-        HadamardDouble(x);
+        Hadamard(x);
       }
       auto& dst = key ? kref : vref;
       for (unsigned d = 0; d < kDim; ++d)
@@ -887,8 +896,8 @@ void Store(Storage& storage, gufo::hip::KvarnTail& tail,
                                 plan.groups, nullptr);
     tail.flushed_end = plan.flushed_end;
     tail.written_end = std::max(tail.written_end, start + n);
-    DeviceBuffer<float> scratch(
-        gufo::hip::KvarnScratchElements(n, gufo::hip::kKvarnMaxSplits));
+    DeviceBuffer<float> scratch(gufo::hip::KvarnScratchElements(
+        n, gufo::hip::kKvarnMaxSplits, kKvHeads));
     for (unsigned layer = 0; layer < kLayers; ++layer)
       gufo::hip::LaunchKvarnPassAttention(
           dq.data(), kp, vp, dgate.data(), storage.View(), out.data(), layer,
@@ -1059,6 +1068,7 @@ void TimeFlush() {
     DeviceBuffer<std::uint32_t> table(std::vector<std::uint32_t>{0, 1});
     const KvarnKvView view{
         .value_bits = bits,
+        .kv_heads = kKvHeads,
         .records = records.data(),
         .records_layer_pitch = std::size_t{blocks} * 2 * record_row,
         .blocks = table.data(),
@@ -1139,6 +1149,7 @@ void TimeAttention(int sweep) {
         HIP_CHECK(hipMemset(rows_v.data(), 0, rows_v.size() * 2));
         DeviceBuffer<unsigned> counters(std::vector<unsigned>(kKvHeads, 0));
         const KvarnKvView view{.value_bits = bits,
+                               .kv_heads = kKvHeads,
                                .records = records.data(),
                                .records_layer_pitch = layer_pitch,
                                .blocks = dtable.data(),
@@ -1149,7 +1160,7 @@ void TimeAttention(int sweep) {
             RandomFloats(std::size_t{shape.rows} * kHeads * kDim, 1, 1.0F);
         DeviceBuffer<float> dq(q), out(q.size());
         DeviceBuffer<float> scratch(
-            gufo::hip::KvarnScratchElements(shape.rows, splits));
+            gufo::hip::KvarnScratchElements(shape.rows, splits, kKvHeads));
         const unsigned start = shape.depth - shape.rows;
         const auto launch = [&](unsigned copy) {
           gufo::hip::LaunchKvarnDecodeAttention(

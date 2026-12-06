@@ -11,14 +11,11 @@
 
 #include "src/core/adapt/schema.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/kernels/rocm/attention/selected_shape.hpp"
 #include "src/kernels/rocm/w8a8/shape.hpp"
 #include "src/models/qwen4exp/config.hpp"
 
 namespace gufo::models::qwen4exp::route {
-
-/// WmmaCausalAttentionKernel's union mask: 2048 words of 32 blocks of four
-/// tokens (attention.hip.cpp kWmmaMaxMaskWords), both instances.
-inline constexpr std::uint32_t kWmmaMaskTokens = 2048U * 32U * 4U;  // 262144
 
 // The HC mixer.
 
@@ -101,57 +98,12 @@ inline constexpr std::array<FusedHcMixerInstance, 2> kFusedHcMixers = {{
          rotary == 64 && rows == 2 * (std::uint64_t{heads} + kv_heads) * dim;
 }
 
-/// The WMMA prefill attention kernel for a head geometry. Both kernels pack
-/// the query heads of one KV head over two KV heads of 256 dims at
-/// compression ratio 4 (the packed sparse window and the register-held mask
-/// words are compiled for these constants): kHeads24 attention.hip.cpp
-/// WmmaCausalAttention (GQA 12), kHeads16 wmma_heads16.hip.cpp
-/// WmmaCausalAttention16 (GQA 8). Fallback for kNone: Attention (the
-/// per-query kernel).
-enum class WmmaPrefill : std::uint8_t { kNone, kHeads24, kHeads16 };
-
-// The two-row decode group, sparse index-list compaction and split merge
-// identify the compiled per-query launch sequence.
-constexpr unsigned PerQueryClass(bool pair, bool compact, bool merge) {
-  return unsigned(pair) | unsigned(compact) * 2 | unsigned(merge) * 4;
-}
-constexpr unsigned kPerQueryClasses = PerQueryClass(true, true, true) + 1;
-
-struct WmmaPrefillInstance {
-  std::uint32_t heads;
-  std::uint32_t kv_heads;
-  std::uint32_t head_dim;
-  std::uint32_t ratio;
-  WmmaPrefill kernel;
-};
-
-inline constexpr std::array<WmmaPrefillInstance, 2> kWmmaPrefills = {{
-    {24, 2, 256, 4, WmmaPrefill::kHeads24},
-    {16, 2, 256, 4, WmmaPrefill::kHeads16},
-}};
-
-[[nodiscard]] constexpr WmmaPrefill WmmaPrefillKernel(
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
-    std::uint32_t ratio) noexcept {
-  for (const WmmaPrefillInstance& i : kWmmaPrefills)
-    if (heads == i.heads && kv_heads == i.kv_heads && head_dim == i.head_dim &&
-        ratio == i.ratio)
-      return i.kernel;
-  return WmmaPrefill::kNone;
-}
-
-/// Token limit of the WMMA prefill attention (both kernels' union mask spans
-/// at most kWmmaMaskTokens visible tokens; the launcher in
-/// kernels/rocm/wmma_attention.hpp checks it), 0 when no kernel applies.
-/// Fallback beyond the limit: Attention.
-[[nodiscard]] constexpr std::uint32_t WmmaPrefillContextLimit(
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
-    std::uint32_t ratio) noexcept {
-  return WmmaPrefillKernel(heads, kv_heads, head_dim, ratio) !=
-                 WmmaPrefill::kNone
-             ? kWmmaMaskTokens
-             : 0U;
-}
+using hip::attention::kPerQueryClasses;
+using hip::attention::kWmmaMaskTokens;
+using hip::attention::PerQueryClass;
+using hip::attention::WmmaPrefill;
+using hip::attention::WmmaPrefillContextLimit;
+using hip::attention::WmmaPrefillKernel;
 
 // ---------------------------------------------------------------------------
 // DeltaNet.

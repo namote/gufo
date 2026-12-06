@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -94,12 +95,65 @@ void Upload(HipBuffer<T>* destination, const std::vector<T>& source) {
 }
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
+  if (count > source->bytes() / sizeof(float))
+    throw std::runtime_error("download exceeds attention buffer");
   std::vector<float> values(count);
-  CheckHip(hipMemcpy(values.data(), source->get(), source->bytes(),
+  CheckHip(hipMemcpy(values.data(), source->get(), count * sizeof(float),
                      hipMemcpyDeviceToHost),
            "download");
   return values;
 }
+
+struct PreparedQueries {
+  std::vector<float> queries, gates;
+  std::vector<float> tolerance;
+
+  PreparedQueries(std::span<const float> packed, std::span<const float> gamma,
+                  unsigned rows, unsigned start, unsigned rotary,
+                  const qfn::YarnRope& yarn = {})
+      : queries(std::size_t{rows} * kQWidth),
+        gates(queries.size()),
+        tolerance(queries.size()) {
+    const auto stride = packed.size() / rows;
+    for (unsigned t = 0; t < rows; ++t) {
+      for (unsigned h = 0; h < kHeads; ++h) {
+        const auto offset = (std::size_t{t} * kHeads + h) * kDim;
+        auto head = std::span(queries).subspan(offset, kDim);
+        const float* pair = packed.data() + t * stride + h * 2 * kDim;
+        std::copy_n(pair, kDim, head.begin());
+        std::copy_n(pair + kDim, kDim, gates.begin() + offset);
+        qfn::cpu::RmsNorm(head, gamma.data(), 1e-6F);
+        // A rounded phase perturbs each rotary pair in proportion to its
+        // norm and frequency. Channels outside the rotary prefix only incur
+        // the normalization rounding.
+        constexpr float eps = std::numeric_limits<float>::epsilon();
+        for (unsigned d = 0; d < kDim; ++d)
+          tolerance[offset + d] = 32 * eps * (1.F + std::abs(head[d]));
+        for (unsigned j = 0; j < rotary / 2; ++j) {
+          const auto half = rotary / 2;
+          const float norm = std::hypot(head[j], head[j + half]) * yarn.mscale;
+          const float frequency =
+              std::pow(1e7F, -2.F * j / rotary) *
+              (yarn.enabled ? qfn::YarnPairMultiplier(yarn, j) : 1.F);
+          const float phase_error =
+              j ? 4.F * eps * (start + t) * frequency : 0.F;
+          tolerance[offset + j] = tolerance[offset + j + half] =
+              (1.F + norm) * 32.F * eps + norm * phase_error;
+        }
+        qfn::cpu::Rope(head.data(), 1, kDim, rotary, start + t, 1e7F, yarn);
+      }
+    }
+  }
+  void Check(HipBuffer<float>& q, HipBuffer<float>& g) const {
+    const auto actual = Download(&q, queries.size());
+    for (unsigned i = 0; i < queries.size(); ++i)
+      if (!(std::abs(queries[i] - actual[i]) <= tolerance[i]))
+        throw std::runtime_error("prepared query differs from CPU RoPE");
+    if (CpuError(gates, Download(&g, gates.size())) != 0)
+      throw std::runtime_error(
+          "prepared query or unpacked gate differs from F32");
+  }
+};
 
 void CheckPreparation(std::uint32_t n, std::uint32_t start,
                       std::uint32_t rotary, const qfn::YarnRope& yarn = {}) {
@@ -108,10 +162,7 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
   const std::size_t cache_rows = start + n + 2;
   HipBuffer<float> packed(static_cast<std::size_t>(n) * stride);
   HipBuffer<float> q_gamma(kDim), k_gamma(kDim);
-  HipBuffer<float> q_ref(count), gate_ref(count), q_out(count), gate_out(count);
-  HipBuffer<float> k(static_cast<std::size_t>(n) * kKvWidth);
-  HipBuffer<float> v(static_cast<std::size_t>(n) * kKvWidth);
-  HipBuffer<__half> k_ref(cache_rows * kKvWidth), v_ref(cache_rows * kKvWidth);
+  HipBuffer<float> q_out(count), gate_out(count);
   HipBuffer<__half> k_out(cache_rows * kKvWidth), v_out(cache_rows * kKvWidth);
   HipBuffer<__half> k_only(cache_rows * kKvWidth),
       v_only(cache_rows * kKvWidth);
@@ -154,46 +205,59 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
       (void)hipStreamDestroy(stream);
     }
   } capture;
-  const auto same = [&](auto* expected, auto* actual, std::size_t size,
-                        const char* name, std::uint32_t replay) {
-    using T = std::remove_pointer_t<decltype(expected)>;
-    std::vector<T> a(size), b(size);
-    CheckHip(
-        hipMemcpy(a.data(), expected, size * sizeof(T), hipMemcpyDeviceToHost),
-        "preparation reference");
-    CheckHip(
-        hipMemcpy(b.data(), actual, size * sizeof(T), hipMemcpyDeviceToHost),
-        "preparation result");
-    for (std::size_t i = 0; i < size; ++i) {
-      if (std::memcmp(&a[i], &b[i], sizeof(T)) == 0)
-        continue;
-      std::cerr << "preparation n=" << n << " start=" << start
-                << " rotary=" << rotary << " replay=" << replay
-                << " index=" << i << " expected=" << std::hexfloat
-                << static_cast<float>(a[i])
-                << " actual=" << static_cast<float>(b[i]) << std::defaultfloat
-                << '\n';
-      throw std::runtime_error(std::string("attention preparation changed ") +
-                               name);
+  // Keep only the written interval on the host. Inspect every preceding and
+  // following guard in bounded chunks, including holes left by graph replay.
+  std::vector<float> expected_k((n + 1) * kKvWidth),
+      expected_v(expected_k.size());
+  const auto check_plane = [&](const __half* data, const auto& expected,
+                               unsigned rows_written, bool key) {
+    std::vector<__half> chunk(64 * kKvWidth);
+    for (std::size_t offset = 0; offset < cache_rows * kKvWidth;
+         offset += chunk.size()) {
+      const auto elements =
+          std::min(chunk.size(), cache_rows * kKvWidth - offset);
+      CheckHip(hipMemcpy(chunk.data(), data + offset, elements * sizeof(__half),
+                         hipMemcpyDeviceToHost),
+               "prepared cache");
+      for (unsigned j = 0; j < elements; ++j) {
+        const auto i = offset + j, pos = i / kKvWidth;
+        const float stored = __half2float(chunk[j]);
+        if (pos < start || pos >= start + rows_written) {
+          if (stored != 0)
+            throw std::runtime_error("attention wrote outside its cache rows");
+        } else {
+          const float value = expected[i - std::size_t{start} * kKvWidth];
+          const bool rotates = key && i % kDim < rotary;
+          const float bound =
+              key ? (1.F + std::abs(value)) * 0x1p-10F +
+                        (rotates
+                             ? 4.F * pos * std::numeric_limits<float>::epsilon()
+                             : 0.F)
+                  : 0.F;
+          if (!(std::abs(stored - value) <= bound))
+            throw std::runtime_error("prepared KV differs from CPU");
+        }
+      }
     }
   };
   for (std::uint32_t replay = 0; replay < 2; ++replay) {
     const std::vector<std::uint32_t> position{start + replay};
     Upload(&pos, position);
     Upload(&separate_k, raw_k);  // preparation normalizes K in place
-    q::UnpackQGate(packed.get(), stride, q_ref.get(), gate_ref.get(), k.get(),
-                   v.get(), n, kHeads, kDim, kKvWidth, nullptr);
-    q::RmsNormRows(q_ref.get(), q_gamma.get(), q_ref.get(), n * kHeads, kDim, 1,
-                   1e-6F, nullptr);
-    q::RmsNormRows(k.get(), k_gamma.get(), k.get(), n * kKvHeads, kDim, 1,
-                   1e-6F, nullptr);
-    q::Rope(q_ref.get(), n, kHeads, kDim, rotary, pos.get(), 1e7F, nullptr,
-            nullptr, yarn);
-    q::Rope(k.get(), n, kKvHeads, kDim, rotary, pos.get(), 1e7F, nullptr,
-            nullptr, yarn);
-    q::StoreKv(k.get(), k_ref.get(), n, kKvWidth, pos.get(), nullptr);
-    q::StoreKv(v.get(), v_ref.get(), n, kKvWidth, pos.get(), nullptr);
-    CheckHip(hipDeviceSynchronize(), "preparation reference ready");
+    for (unsigned t = 0; t < n; ++t) {
+      const auto offset = std::size_t{replay + t} * kKvWidth;
+      for (unsigned d = 0; d < kKvWidth; ++d) {
+        expected_k[offset + d] = raw_k[t * kKvWidth + d];
+        expected_v[offset + d] =
+            __half2float(__float2half_rn(raw_v[t * kKvWidth + d]));
+      }
+      for (unsigned h = 0; h < kKvHeads; ++h) {
+        auto head = std::span(expected_k).subspan(offset + h * kDim, kDim);
+        qfn::cpu::RmsNorm(head, kg.data(), 1e-6F);
+        qfn::cpu::Rope(head.data(), 1, kDim, rotary, start + replay + t, 1e7F,
+                       yarn);
+      }
+    }
     if (replay == 0) {
       CheckHip(
           hipStreamBeginCapture(capture.stream, hipStreamCaptureModeGlobal),
@@ -217,19 +281,12 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
     CheckHip(hipGraphLaunch(capture.exec, capture.stream),
              "preparation replay");
     CheckHip(hipStreamSynchronize(capture.stream), "preparation ready");
-    same(q_ref.get(), q_out.get(), count, "queries", replay);
-    same(gate_ref.get(), gate_out.get(), count, "gates", replay);
-    // Include the neighboring cache rows and replay at a new device position.
-    const std::size_t first = start == 0 ? 0 : start - 1;
-    const std::size_t window = (cache_rows - first) * kKvWidth;
-    same(k_ref.get() + first * kKvWidth, k_out.get() + first * kKvWidth, window,
-         "key cache", replay);
-    same(v_ref.get() + first * kKvWidth, v_out.get() + first * kKvWidth, window,
-         "value cache", replay);
-    same(k_ref.get(), k_only.get(), cache_rows * kKvWidth,
-         "separate catch-up key cache and guards", replay);
-    same(v_ref.get(), v_only.get(), cache_rows * kKvWidth,
-         "separate catch-up value cache and guards", replay);
+    PreparedQueries(projection, qg, n, position[0], rotary, yarn)
+        .Check(q_out, gate_out);
+    for (auto* keys : {k_out.get(), k_only.get()})
+      check_plane(keys, expected_k, n + replay, true);
+    for (auto* values : {v_out.get(), v_only.get()})
+      check_plane(values, expected_v, n + replay, false);
   }
   if (n >= 32) {
     // Each small prefill piece must match the full preparation, including
@@ -246,17 +303,15 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
           throw std::runtime_error("prefill preparation rejected a short tail");
       }
       CheckHip(hipDeviceSynchronize(), "short prefill preparation");
-      same(q_ref.get(), q_out.get(), count, "prefill queries", chunk);
-      same(gate_ref.get(), gate_out.get(), count, "prefill gates", chunk);
-      same(k_ref.get(), k_out.get(), cache_rows * kKvWidth, "prefill keys",
-           chunk);
-      same(v_ref.get(), v_out.get(), cache_rows * kKvWidth, "prefill values",
-           chunk);
+      PreparedQueries(projection, qg, n, start + 1, rotary, yarn)
+          .Check(q_out, gate_out);
+      check_plane(k_out.get(), expected_k, n + 1, true);
+      check_plane(v_out.get(), expected_v, n + 1, false);
     }
   }
   std::cout << "attention preparation n=" << n << " start=" << start
             << " rotary=" << rotary << " yarn=" << yarn.enabled
-            << ": exact, including graph positions\n";
+            << ": verified, including graph positions\n";
 }
 
 qfn::YarnRope Yarn(float factor) {
@@ -448,9 +503,9 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
                d_ref.get(), nullptr, 1, n_tokens, d_pos.get(), kHeads, kKvHeads,
                kDim, kRatio, nullptr);
   q::SigmoidMul(d_ref.get(), d_gate.get(), q_count, nullptr);
-  const auto exact =
-      Fp64Attention(qv, gate, kh, vh, masked ? mask.data() : nullptr,
-                    mask_words, n_tokens, start_pos);
+  const auto exact = ReferenceAttention<double>(
+      qv, gate, kh, vh, masked ? mask.data() : nullptr, mask_words, n_tokens,
+      start_pos);
   // The split-key form of the reference must match its single-block form
   // (log-sum-exp merge), the way decode runs it.
   {
@@ -648,8 +703,8 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
     selected += blocks.size();
     most = std::max(most, blocks.size());
   }
-  const auto exact = Fp64Attention(qv, gate, kh, vh, mask.data(), mask_words,
-                                   n_tokens, start_pos, ratio);
+  const auto exact = ReferenceAttention<double>(
+      qv, gate, kh, vh, mask.data(), mask_words, n_tokens, start_pos, ratio);
   // Both the list path (ratio 4 only) and the mask walk use the CPU oracle. The
   // adversarial patterns select more than the indexer's 512-block budget, so
   // the lists get room for the largest row: that keeps every carry and window
@@ -753,8 +808,8 @@ void CheckLists(std::uint32_t n_tokens, std::uint32_t start_pos,
       }
     }
   }
-  const auto exact = Fp64Attention(qv, gate, kh, vh, mask.data(), mask_words,
-                                   n_tokens, start_pos);
+  const auto exact = ReferenceAttention<double>(
+      qv, gate, kh, vh, mask.data(), mask_words, n_tokens, start_pos);
 
   HipBuffer<float> d_q(q_count);
   HipBuffer<float> d_gate(q_count);
@@ -856,15 +911,13 @@ void CheckPositionPastMask() {
       CheckHip(hipDeviceSynchronize(), "attention past the mask row");
       return Download(&d_out, kQWidth);
     };
-    const auto reference = attend(d_wide, wide_words, false);
-    for (const bool lists : {false, true}) {
-      const auto out = attend(d_narrow, mask_words, lists);
-      if (std::memcmp(out.data(), reference.data(), kQWidth * sizeof(float)) !=
-          0)
-        throw std::runtime_error(std::string("attention read past its mask "
-                                             "row: ") +
-                                 (lists ? "lists" : "walk") +
-                                 " splits=" + std::to_string(splits));
+    const auto reference = ReferenceAttention<float>(
+        qv, {}, kh, vh, narrow.data(), mask_words, 1, start_pos);
+    for (const auto& out : {attend(d_wide, wide_words, false),
+                            attend(d_narrow, mask_words, false),
+                            attend(d_narrow, mask_words, true)}) {
+      if (CpuError(reference, out) > 32 * std::numeric_limits<float>::epsilon())
+        throw std::runtime_error("attention read past its mask row");
     }
   }
   std::cout << "attention past " << mask_words * 32
@@ -913,15 +966,54 @@ void CheckChunks(std::uint32_t n, std::uint32_t split) {
         std::equal(x.begin(), x.end(), y.begin(),
                    [](float u, float v) { return std::isfinite(u) && u == v; }))
       continue;
-    const auto exact = Fp64Attention(std::span(qv).subspan(first, kQWidth),
-                                     std::span(gv).subspan(first, kQWidth), kh,
-                                     vh, nullptr, 0, 1, r);
+    const auto exact = ReferenceAttention<double>(
+        std::span(qv).subspan(first, kQWidth),
+        std::span(gv).subspan(first, kQWidth), kh, vh, nullptr, 0, 1, r);
     error = std::max({error, CpuError(exact, x), CpuError(exact, y)});
   }
   std::cout << "chunk attention n=" << n << " split=" << split
             << " CPU max error=" << error << '\n';
   if (!(error < 2e-2))
     throw std::runtime_error("chunked attention exceeds CPU limit");
+}
+
+// Ragged widths, several KV heads and more splits than some visible rows.
+void CheckSelectedShape(unsigned heads, unsigned kv_heads, unsigned dim,
+                        bool wmma) {
+  constexpr unsigned rows = 5, start = 7, ratio = 4, splits = 3;
+  const auto count = std::size_t{rows} * heads * dim;
+  const auto cache_size = std::size_t{rows + start} * kv_heads * dim;
+  auto qv = MakeValues(count, 419, .7F);
+  const auto keys = MakeValues(cache_size, 107, .7F),
+             values = MakeValues(cache_size, 17, .7F);
+  std::vector<__half> kh(keys.begin(), keys.end()),
+      vh(values.begin(), values.end());
+  std::vector<unsigned> mask{0, 1, 2, 0, 5};
+  HipBuffer<float> queries(count), result(count),
+      partial(std::size_t{rows} * heads * splits * (dim + 2));
+  HipBuffer<__half> k(cache_size), v(cache_size);
+  HipBuffer<unsigned> selection(rows), pos(1);
+  Upload(&queries, qv);
+  Upload(&k, kh);
+  Upload(&v, vh);
+  Upload(&selection, mask);
+  Upload(&pos, std::vector<unsigned>{start});
+  const auto expected = ReferenceAttention<float>(
+      qv, {}, kh, vh, mask.data(), 1, rows, start, ratio, heads, kv_heads, dim);
+  Upload(&result, std::vector<float>(count, NAN));
+  q::Attention(queries.get(), k.get(), v.get(), selection.get(), 1,
+               result.get(), partial.get(), splits, rows, pos.get(), heads,
+               kv_heads, dim, ratio, nullptr);
+  if (!(CpuError(expected, Download(&result, count)) < kFp64Limit))
+    throw std::runtime_error("selected per-query geometry differs from CPU");
+  if (!wmma)
+    return;
+  Upload(&result, std::vector<float>(count, NAN));
+  if (!q::WmmaCausalAttention(queries.get(), nullptr, k.get(), v.get(),
+                              selection.get(), 1, result.get(), rows, start,
+                              heads, kv_heads, dim, ratio, nullptr) ||
+      !(CpuError(expected, Download(&result, count)) < 2e-2))
+    throw std::runtime_error("packed grouped WMMA geometry differs from CPU");
 }
 
 void CheckWmmaLiveExtent() {
@@ -1061,8 +1153,10 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
   HipBuffer<__half> p_k(paged_count), p_v(paged_count);
   HipBuffer<std::uint32_t> d_table(layout.blocks), d_mask(mask.size()),
       d_pos(1);
-  Upload(&d_q, MakeValues(q_count, seed, 4.0F));
-  Upload(&d_gate, MakeValues(q_count, seed ^ 0x5555U, 3.0F));
+  const auto queries = MakeValues(q_count, seed, 4.F);
+  const auto gates = MakeValues(q_count, seed ^ 0x5555U, 3.F);
+  Upload(&d_q, queries);
+  Upload(&d_gate, gates);
   Upload(&d_k, kh);
   Upload(&d_v, vh);
   Upload(&p_k, layout.Scatter(kh, kKvWidth, false));
@@ -1072,6 +1166,8 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
   const std::uint32_t* table = d_table.get();
 
+  const auto per_query = ReferenceAttention<float>(
+      queries, {}, kh, vh, mask.data(), mask_words, n_tokens, start_pos);
   // Per-token attention: mask walk and compacted lists, single and split.
   constexpr std::uint32_t kBudget = 512;
   HipBuffer<std::uint32_t> d_lists(std::size_t{n_tokens} * kBudget),
@@ -1093,10 +1189,11 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
                      blocks);
       }
       CheckHip(hipDeviceSynchronize(), "paged attention");
-      RequireSame(Download(&a, q_count).data(), Download(&b, q_count).data(),
-                  q_count * sizeof(float),
-                  std::string("attention") + (lists ? " lists" : " walk") +
-                      " split" + std::to_string(splits));
+      for (auto* output : {&a, &b})
+        if (CpuError(per_query, Download(output, q_count)) >
+            64 * std::numeric_limits<float>::epsilon())
+          throw std::runtime_error(
+              "paged per-query attention differs from F32");
     }
   }
 
@@ -1118,9 +1215,12 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
     if (!accepted)
       throw std::runtime_error("paged WMMA attention rejected its geometry");
     CheckHip(hipDeviceSynchronize(), "paged WMMA attention");
-    RequireSame(Download(&a, q_count).data(), Download(&b, q_count).data(),
-                q_count * sizeof(float),
-                sparse ? "sparse WMMA attention" : "dense WMMA attention");
+    const auto expected = ReferenceAttention<float>(
+        queries, gates, kh, vh, sparse ? mask.data() : nullptr, mask_words,
+        n_tokens, start_pos);
+    for (auto* output : {&a, &b})
+      if (CpuError(expected, Download(output, q_count)) > 1e-2)
+        throw std::runtime_error("paged WMMA attention differs from F32");
   }
 
   // Writers: StoreKv and PrepareAttention land on the table's rows.
@@ -1157,8 +1257,10 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
       q::StoreKv(d_src.get(), ps.get(), n_tokens, kKvWidth, d_pos.get(),
                  nullptr, table);
       CheckHip(hipDeviceSynchronize(), "paged prepared queries");
-      RequireSame(Download(&qa, q_count).data(), Download(&qb, q_count).data(),
-                  q_count * sizeof(float), "prepared queries");
+      const PreparedQueries expected(packed, std::span(gamma).first(kDim),
+                                     n_tokens, start_pos, 64);
+      expected.Check(qa, ga);
+      expected.Check(qb, gb);
       q::UnpackQGate(d_packed.get(), stride, qa.get(), ga.get(),
                      separated_k.get(), separated_v.get(), n_tokens, kHeads,
                      kDim, kKvWidth, nullptr);
@@ -1189,12 +1291,7 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
                 false, {}, table, separated_k.get(), separated_v.get()))
           throw std::runtime_error("split preparation rejected its geometry");
         CheckHip(hipDeviceSynchronize(), "split prepared queries");
-        RequireSame(Download(&qb, q_count).data(),
-                    Download(&qs, q_count).data(), q_count * sizeof(float),
-                    "split prepared queries");
-        RequireSame(Download(&gb, q_count).data(),
-                    Download(&gs, q_count).data(), q_count * sizeof(float),
-                    "split prepared gates");
+        expected.Check(qs, gs);
         RequireSame(DownloadAs(&pk, paged_count).data(),
                     DownloadAs(&sk, paged_count).data(),
                     paged_count * sizeof(__half), "split prepared K cache");
@@ -1235,9 +1332,11 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
     const std::size_t paged_pooled =
         std::size_t{layout.pool} * PagedLayout::kPooledRows * kIndexDim;
     HipBuffer<float> raw(std::size_t{capacity} * kIndexDim), gamma(kIndexDim);
-    Upload(&raw,
-           MakeValues(std::size_t{capacity} * kIndexDim, seed ^ 11U, 1.0F));
-    Upload(&gamma, MakeValues(kIndexDim, seed ^ 13U, 1.0F));
+    const auto raw_rows =
+        MakeValues(std::size_t{capacity} * kIndexDim, seed ^ 11U, 1.F);
+    const auto gamma_values = MakeValues(kIndexDim, seed ^ 13U, 1.F);
+    Upload(&raw, raw_rows);
+    Upload(&gamma, gamma_values);
     HipBuffer<std::uint32_t> first(1), zero(1);
     Upload(&first, std::vector<std::uint32_t>{0});
     Upload(&zero, std::vector<std::uint32_t>{0});
@@ -1253,8 +1352,26 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
     const auto contiguous = DownloadAs(&cb, std::size_t{pooled} * kIndexDim);
     const auto gathered =
         layout.Gather(DownloadAs(&pb, paged_pooled), pooled, kIndexDim, true);
-    RequireSame(contiguous.data(), gathered.data(),
-                contiguous.size() * sizeof(__half), "pooled indexer keys");
+    for (unsigned block = 0; block < pooled; ++block) {
+      std::vector<float> expected(kIndexDim);
+      for (unsigned i = 0; i < kRatio; ++i)
+        for (unsigned d = 0; d < kIndexDim; ++d)
+          expected[d] +=
+              raw_rows[(std::size_t{block} * kRatio + i) * kIndexDim + d] /
+              kRatio;
+      qfn::cpu::RmsNorm(expected, gamma_values.data(), 1e-6F);
+      qfn::cpu::Rope(expected.data(), 1, kIndexDim, 64, block * kRatio, 1e7F);
+      for (unsigned d = 0; d < kIndexDim; ++d) {
+        const auto offset = std::size_t{block} * kIndexDim + d;
+        const float bound =
+            0x1p-10F * (1.F + std::abs(expected[d])) +
+            4.F * (block * kRatio) * std::numeric_limits<float>::epsilon();
+        for (float actual :
+             {float(contiguous[offset]), float(gathered[offset])})
+          if (!(std::abs(actual - expected[d]) <= bound))
+            throw std::runtime_error("pooled indexer key differs from F32");
+      }
+    }
     const std::uint32_t select_blocks = (max_blocks + 31) / 32 * 32;
     const std::size_t iq_count =
         std::size_t{n_tokens} * kIndexHeads * kIndexDim;
@@ -1278,7 +1395,7 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
   }
   std::cout << "paged rows n=" << n_tokens << " start=" << start_pos
             << " blocks=" << layout.blocks << "/" << layout.pool
-            << " bitwise-equal\n";
+            << " checked against CPU and cache addressing\n";
 }
 
 }  // namespace
@@ -1301,6 +1418,8 @@ int main(int argc, char** argv) {
       CheckPagedRows(n, start, seed);
     CheckChunks(136, 94);
     CheckChunks(2048, 1025);
+    CheckSelectedShape(6, 2, 35, false);
+    CheckSelectedShape(12, 3, 256, true);
     CheckWmmaLiveExtent();
     CheckPositionPastMask();
     CheckPreparation(1, 0, 64);

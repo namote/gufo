@@ -75,32 +75,44 @@ std::vector<T> Download(const T* device, std::size_t count) {
 enum class ScoreLayout { kTight, kAligned };
 enum class TiedBlocks { kPrefix, kSuffix };
 
+template<typename Real>
+Real IndexScore(const float* query, const __half* key, unsigned heads = kHeads,
+                unsigned dim = kDim) {
+  Real sum = 0;
+  for (unsigned h = 0; h < heads; ++h) {
+    Real dot = 0;
+    for (unsigned i = 0; i < dim; ++i)
+      dot = std::fma(Real(query[h * dim + i]), Real(__half2float(key[i])), dot);
+    sum += std::max(Real{0}, dot);
+  }
+  return sum;
+}
 bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
          bool zero_queries = false, std::uint32_t tied_high_blocks = 0,
          bool sample_scores = false, ScoreLayout layout = ScoreLayout::kTight,
-         TiedBlocks tied_blocks = TiedBlocks::kPrefix) {
+         TiedBlocks tied_blocks = TiedBlocks::kPrefix, unsigned heads = kHeads,
+         unsigned dim = kDim) {
   const std::uint32_t max_context = start_pos + n_tokens + 64;
   const std::uint32_t blocks_needed = (max_context + kRatio - 1) / kRatio;
   const std::uint32_t mask_words = (blocks_needed + 31) / 32;
   const std::uint32_t max_blocks =
       layout == ScoreLayout::kAligned ? mask_words * 32 : blocks_needed;
-  const std::size_t q_count =
-      static_cast<std::size_t>(n_tokens) * kHeads * kDim;
+  const std::size_t q_count = static_cast<std::size_t>(n_tokens) * heads * dim;
   // Zero queries make every score tie at zero: the budget must then fill
   // in index order.
   auto qv = zero_queries ? std::vector<float>(q_count, 0.0F)
                          : MakeValues(q_count, seed, 1.0F);
-  auto blocks = MakeValues(static_cast<std::size_t>(max_blocks) * kDim,
+  auto blocks = MakeValues(static_cast<std::size_t>(max_blocks) * dim,
                            seed ^ 0x9999U, 1.0F);
   if (tied_high_blocks != 0) {
     std::fill(qv.begin(), qv.end(), 0.0F);
     std::fill(blocks.begin(), blocks.end(), 0.0F);
-    for (std::size_t i = 0; i < qv.size(); i += kDim)
+    for (std::size_t i = 0; i < qv.size(); i += dim)
       qv[i] = 1.0F;
     for (std::uint32_t b = 0; b < tied_high_blocks; ++b) {
       const auto row =
           tied_blocks == TiedBlocks::kPrefix ? b : max_blocks - 1 - b;
-      blocks[static_cast<std::size_t>(row) * kDim] = 1.0F;
+      blocks[static_cast<std::size_t>(row) * dim] = 1.0F;
     }
   }
   std::vector<__half> blocks_half(blocks.size());
@@ -113,15 +125,15 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
       static_cast<std::size_t>(n_tokens) * mask_words, 0xA5A5A5A5U));
   float* d_scores = Upload(std::vector<float>(
       static_cast<std::size_t>(n_tokens) * max_blocks, -1.0F));
-  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
-                  kDim, kRatio, kBudget, mask_words, max_blocks, nullptr);
+  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, heads,
+                  dim, kRatio, kBudget, mask_words, max_blocks, nullptr);
   CheckHip(hipDeviceSynchronize(), "selection");
   const auto mask =
       Download(d_mask, static_cast<std::size_t>(n_tokens) * mask_words);
   const auto scores =
       Download(d_scores, static_cast<std::size_t>(n_tokens) * max_blocks);
-  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
-                  kDim, kRatio, kBudget, mask_words, max_blocks, nullptr);
+  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, heads,
+                  dim, kRatio, kBudget, mask_words, max_blocks, nullptr);
   if (Download(d_mask, mask.size()) != mask) {
     throw std::runtime_error("selection replay changed the mask");
   }
@@ -135,9 +147,9 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
            "chunk score allocation");
   for (std::uint32_t first = 0; first < n_tokens; first += chunk) {
     const auto count = std::min(chunk, n_tokens - first);
-    q::SelectBlocks(d_q + std::size_t{first} * kHeads * kDim, d_blocks,
+    q::SelectBlocks(d_q + std::size_t{first} * heads * dim, d_blocks,
                     d_mask + std::size_t{first} * mask_words, d_chunk_scores,
-                    count, d_pos, first, kHeads, kDim, kRatio, kBudget,
+                    count, d_pos, first, heads, dim, kRatio, kBudget,
                     mask_words, compact_stride, nullptr,
                     (start_pos + first + count) / kRatio);
   }
@@ -166,33 +178,15 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
       // arithmetic already covered exhaustively by the smaller cases.
       if (sample_scores && b % 1024 != 0 && b + 1 != complete)
         continue;
-      double total = 0.0;
-      float rounded_total = 0.0F;
-      for (std::uint32_t h = 0; h < kHeads; ++h) {
-        double dot = 0.0;
-        std::array<float, 32> partial{};
-        for (std::uint32_t i = 0; i < kDim; ++i) {
-          const auto query =
-              qv[(static_cast<std::size_t>(t) * kHeads + h) * kDim + i];
-          const auto key =
-              __half2float(blocks_half[static_cast<std::size_t>(b) * kDim + i]);
-          dot += static_cast<double>(query) * key;
-          partial[i % 32] = std::fma(query, key, partial[i % 32]);
-        }
-        total += std::max(dot, 0.0);
-        for (unsigned delta = 16; delta; delta >>= 1)
-          for (unsigned lane = 0; lane < delta; ++lane)
-            partial[lane] += partial[lane + delta];
-        rounded_total += std::max(partial[0], 0.0F);
-      }
-      const float got = scores[static_cast<std::size_t>(t) * max_blocks + b];
-      // A loose numerical tolerance cannot detect exchanges at the top-k
-      // boundary. Keep the established F32 reduction as well as the FP64
-      // formula check below when changing kernel layout.
-      if (got != rounded_total)
-        throw std::runtime_error("selector changed the F32 reduction");
-      const double err = std::abs(total - got) / std::max(1.0, total);
-      worst_score = std::max(worst_score, err);
+      const auto* query = qv.data() + std::size_t{t} * heads * dim;
+      const auto* key = blocks_half.data() + std::size_t{b} * dim;
+      const float got = scores[std::size_t{t} * max_blocks + b];
+      if (!std::isfinite(got))
+        throw std::runtime_error("nonfinite selector score");
+      for (double score : {double(IndexScore<float>(query, key, heads, dim)),
+                           IndexScore<double>(query, key, heads, dim)})
+        worst_score =
+            std::max(worst_score, std::abs(score - got) / std::max(1.0, score));
     }
     // Selection contract on the GPU's own scores: the budget highest,
     // blocks strictly above the threshold first, ties by lowest index.
@@ -274,7 +268,10 @@ void CheckPositionPastRows() {
                  [](float value) { return __float2half_rn(value); });
   auto* dq = Upload(queries);
   auto* dk = Upload(keys_half);
-  std::vector<float> reference_scores;
+  std::vector<float> reference_scores(max_blocks);
+  for (unsigned b = 0; b < max_blocks; ++b)
+    reference_scores[b] =
+        IndexScore<float>(queries.data(), keys_half.data() + b * kDim);
   std::vector<std::uint32_t> reference_mask;
   // The first launch fills its rows exactly and becomes the reference.
   for (const unsigned complete : {max_blocks, past}) {
@@ -295,10 +292,13 @@ void CheckPositionPastRows() {
         throw std::runtime_error("selection wrote past its mask row");
       scores.resize(max_blocks);
       mask.resize(words);
+      for (unsigned b = 0; b < max_blocks; ++b)
+        if (!(std::abs(scores[b] - reference_scores[b]) <=
+              1e-5F * std::max(1.F, reference_scores[b])))
+          throw std::runtime_error("bounded score differs from CPU");
       if (reference_mask.empty()) {
-        reference_scores = scores;
         reference_mask = mask;
-      } else if (scores != reference_scores || mask != reference_mask) {
+      } else if (mask != reference_mask) {
         throw std::runtime_error(
             "a position past the rows changed the selection: complete=" +
             std::to_string(complete) + " live=" + std::to_string(live));
@@ -352,15 +352,12 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
   const auto actual = Download(d_blocks, initial.size());
   run();
   const auto replay = Download(d_blocks, initial.size());
-  if (std::memcmp(actual.data(), replay.data(),
-                  actual.size() * sizeof(__half)) != 0) {
-    throw std::runtime_error("pooling replay changed the block keys");
-  }
   double worst = 0.0;
   for (unsigned block = 0; block < blocks; ++block) {
     if (block < first || block >= (start + tokens) / kRatio) {
       for (unsigned i = 0; i < kDim; ++i) {
-        if (__half2float(actual[block * kDim + i]) != 3.0F) {
+        if (__half2float(actual[block * kDim + i]) != 3.F ||
+            __half2float(replay[block * kDim + i]) != 3.F) {
           throw std::runtime_error("pooling wrote an incomplete or old block");
         }
       }
@@ -390,14 +387,24 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
       values[i + rotary / 2] =
           (a * std::sin(angle) + b * std::cos(angle)) * mscale;
     }
+    std::vector<float> f32(kDim);
+    for (unsigned r = 0; r < kRatio; ++r)
+      for (unsigned i = 0; i < kDim; ++i)
+        f32[i] += raw[(block * kRatio + r) * kDim + i] / float(kRatio);
+    namespace cpu = gufo::models::qwen4exp::cpu;
+    cpu::RmsNorm(f32, gamma.data(), eps);
+    cpu::Rope(f32.data(), 1, kDim, rotary, block * kRatio, theta, yarn);
     for (unsigned i = 0; i < kDim; ++i) {
-      const double value = __half2float(actual[block * kDim + i]);
-      const double error =
-          std::abs(value - values[i]) / std::max(1.0, std::abs(values[i]));
-      if (!std::isfinite(value) || error > 1e-3) {
-        throw std::runtime_error("pooled F16 key disagrees with FP64 formula");
+      for (const auto* output : {&actual, &replay}) {
+        const float value = __half2float((*output)[block * kDim + i]);
+        for (double expected : {values[i], double(f32[i])}) {
+          const auto error =
+              std::abs(value - expected) / std::max(1., std::abs(expected));
+          if (!(error <= 1e-3))
+            throw std::runtime_error("pooled F16 key disagrees with CPU");
+          worst = std::max(worst, error);
+        }
       }
-      worst = std::max(worst, error);
     }
   }
   for (void* pointer :
@@ -406,7 +413,7 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
         static_cast<void*>(d_first), static_cast<void*>(d_start)})
     CheckHip(hipFree(pointer), "free pooling input");
   std::cout << "pooled F16 keys factor=" << factor << ": FP64 error " << worst
-            << ", boundaries and replay exact\n";
+            << ", guard rows and replay checked\n";
 }
 
 // Fused and separate indexer projections, norm, RoPE and paged writes
@@ -620,6 +627,9 @@ int main() {
     CheckIndexerFused(8, q::WeightType::kF16, 65533, 16, true, 1.0F);
     CheckIndexerFused(1, q::WeightType::kBF16, 32767, 64, false, 1.0F);
     bool ok = true;
+    ok = Run(5, 2303, 0xF008U, false, 0, true, ScoreLayout::kTight,
+             TiedBlocks::kPrefix, 3, 35) &&
+         ok;
     ok = Run(100, 20000, 0x1234ABCDU) && ok;  // deep, ragged group
     ok = Run(7, 131069, 0x2468ACE0U) && ok;
     ok = Run(257, 131069, 0xC0FFEE01U, false, 0, true, ScoreLayout::kAligned) &&

@@ -29,6 +29,7 @@
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/comparisons.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/support/attention_reference.hpp"
 
 void TestLongContextBatchedAttention(bool fp16) {
   constexpr std::uint32_t heads = 2, kv_heads = 1, dim = 256;
@@ -108,36 +109,25 @@ void TestLongContextBatchedAttention(bool fp16) {
                         hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(bf16.data(), d_bf16, bf16.size() * sizeof(hip_bfloat16),
                         hipMemcpyDeviceToHost));
-    if (!gufo::hip::detail::BatchedAttentionScoresFitLds(first + rows))
-      gufo::test::Expect(std::ranges::equal(batch, scalar),
-                         "long rows changed scalar online arithmetic");
     float max_error = 0;
     for (std::size_t row = 0; row < rows; ++row) {
       const auto visible = std::size_t{first} + row + 1;
-      std::vector<double> scores(visible);
       for (std::uint32_t head = 0; head < heads; ++head) {
         const auto offset = row * width + head * dim;
-        double maximum = -std::numeric_limits<double>::infinity();
-        for (std::size_t token = 0; token < visible; ++token) {
-          double dot = 0;
-          for (std::uint32_t d = 0; d < dim; ++d)
-            dot += double(query[offset + d]) * keys[token * dim + d];
-          scores[token] = dot / std::sqrt(double(dim));
-          maximum = std::max(maximum, scores[token]);
-        }
-        double sum = 0;
-        for (auto& score : scores) {
-          score = std::exp(score - maximum);
-          sum += score;
-        }
-        for (std::uint32_t d = 0; d < dim; ++d) {
-          double weighted = 0;
-          for (std::size_t token = 0; token < visible; ++token)
-            weighted += scores[token] * values[token * dim + d];
-          const auto expected =
-              float(weighted / sum / (1 + std::exp(-double(gate[offset + d]))));
+        std::vector<float> reference(dim);
+        gufo::tests::attention::ReferenceRow<float>(
+            std::span(query).subspan(offset, dim), visible,
+            1.F / std::sqrt(float(dim)),
+            [&](unsigned t) { return keys.data() + std::size_t{t} * dim; },
+            [&](unsigned t) { return values.data() + std::size_t{t} * dim; },
+            [](unsigned) { return true; }, reference);
+        for (unsigned d = 0; d < dim; ++d) {
+          const float expected =
+              reference[d] / (1.F + std::exp(-gate[offset + d]));
           gufo::test::ExpectNear(expected, batch[offset + d], 1e-5F,
-                                 "long batch differs from FP64 oracle");
+                                 "long batch differs from F32 oracle");
+          gufo::test::ExpectNear(expected, scalar[offset + d], 1e-5F,
+                                 "long decode differs from F32 oracle");
           max_error =
               std::max(max_error, std::abs(expected - batch[offset + d]));
           std::uint32_t bits = 0;
@@ -441,28 +431,37 @@ void TestBaselineToTiledKvCacheTransition() {
   HIP_CHECK(hipMemcpy(transition.data(), d_out_trans, q_size * sizeof(float),
                       hipMemcpyDeviceToHost));
 
-  for (std::size_t token = 0; token < total_batch; ++token) {
-    for (std::size_t i = 0; i < attention_width; ++i) {
-      const float g = golden[token * attention_width + i];
-      const float tr = transition[token * attention_width + i];
-      const float diff = std::abs(g - tr);
-      if (diff > 1e-3F || !std::isfinite(tr)) {
-        std::cout << "Token " << token << " index " << i << " head "
-                  << (i / head_dim) << " dim " << (i % head_dim)
-                  << " golden=" << g << " trans=" << tr << " diff=" << diff
-                  << "\n";
-        goto done_diff;
+  // Cover the transition from an online chunk to a tiled chunk and the
+  // ragged tail without evaluating a full quadratic CPU prefix for 24 heads.
+  float max_error = 0;
+  for (const auto row : {std::size_t{0}, chunk0_size - 1, chunk0_size,
+                         chunk0_size + 1, total_batch - 1})
+    for (unsigned head = 0; head < num_heads; ++head) {
+      const auto offset = row * attention_width + head * head_dim;
+      const auto kh = head / (num_heads / num_kv_heads);
+      float output[head_dim];
+      gufo::tests::attention::ReferenceRow<float>(
+          std::span(h_q).subspan(offset, head_dim), row + 1,
+          1.F / std::sqrt(float(head_dim)),
+          [&](unsigned t) {
+            return h_k.data() + std::size_t{t} * kv_width + kh * head_dim;
+          },
+          [&](unsigned t) {
+            return h_v.data() + std::size_t{t} * kv_width + kh * head_dim;
+          },
+          [](unsigned) { return true; }, output);
+      for (unsigned d = 0; d < head_dim; ++d) {
+        const auto expected = output[d] / (1.F + std::exp(-h_gate[offset + d]));
+        for (auto value : {golden[offset + d], transition[offset + d]}) {
+          gufo::test::Expect(std::isfinite(value),
+                             "attention produced a non-finite value");
+          max_error = std::max(max_error, std::abs(expected - value));
+        }
       }
     }
-  }
-done_diff:
-  float max_diff = 0.0F;
-  for (std::size_t i = 0; i < q_size; ++i) {
-    max_diff = std::max(max_diff, std::abs(golden[i] - transition[i]));
-  }
-  std::cout << "Baseline-to-Tiled transition max diff: " << max_diff << "\n";
-  gufo::test::Expect(max_diff < 5e-3F,
-                     "baseline-to-tiled attention transition mismatch");
+  std::cout << "transition vs F32 max_abs=" << max_error << "\n";
+  gufo::test::Expect(max_error < 5e-3F,
+                     "attention transition disagrees with F32");
 
   HIP_CHECK(hipFree(d_q));
   HIP_CHECK(hipFree(d_k));

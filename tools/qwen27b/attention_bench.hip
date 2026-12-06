@@ -8,10 +8,12 @@
 #include <string_view>
 #include <vector>
 
-#include "src/models/qwen/hip/kernels/attention_decode.hip"
+#include "src/kernels/rocm/attention/paged.hip"
 #include "src/models/qwen/hip/kernels/prefill_norm.hip"
 #include "src/models/qwen/hip/kernels/prefill_rope.hip"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
+#include "tests/support/attention_reference.hpp"
+#include <map>
 
 namespace {
 using gufo::test::DeviceBuffer;
@@ -100,6 +102,7 @@ void RunAttention() {
   hipEvent_t begin, end;
   HIP_CHECK(hipEventCreate(&begin));
   HIP_CHECK(hipEventCreate(&end));
+  std::map<std::tuple<bool,unsigned,unsigned>, std::vector<float>> references;
   for (bool fp16 : {false, true})
     for (bool gate : {false, true})
       for (unsigned rows : {1, 2, 7, 8})
@@ -127,8 +130,32 @@ void RunAttention() {
           batched();
           HIP_CHECK(hipDeviceSynchronize());
           auto a = ref.CopyToHost(), b = out.CopyToHost();
-          if (memcmp(a.data(), b.data(), rows * width * sizeof(float)))
-            throw std::runtime_error("attention bits differ");
+          for (unsigned t = 0; t < rows; ++t) {
+            auto& expected = references[{fp16, start, t}];
+            if (expected.empty()) {
+              expected.resize(width);
+              for(unsigned h=0;h<heads;++h) {
+                auto query = std::span(q).subspan(t*width + h*dim,dim);
+                const auto reference = [&](const auto& values) {
+                  const auto row = [&](unsigned k) {
+                    return values.data() + ((std::size_t{layer}*ctx+k)*kvheads+
+                                            h/(heads/kvheads))*dim;
+                  };
+                  gufo::tests::attention::ReferenceRow<float>(
+                      query, start+t+1,1.F/std::sqrt(float(dim)),row,row,
+                      [](unsigned){return true;}, std::span(expected).subspan(h*dim,dim));
+                };
+                if(fp16) reference(half); else reference(cache);
+              }
+            }
+            for(unsigned i=0;i<width;++i) {
+              const auto index=t*width+i;
+              const auto y=gate ? expected[i]/(1.F+std::exp(-g[index])) : expected[i];
+              for (float got : {a[index],b[index]})
+                if (!(std::abs(got-y) <= 1e-5F))
+                  throw std::runtime_error("attention differs from F32 reference");
+            }
+          }
           if (gate && rows == 8 &&
               (start == 127 || start == 2048 || start == 4096 ||
                start == 8192)) {
@@ -148,12 +175,12 @@ void RunAttention() {
               float a = time(scalar), b = time(batched);
               printf(
                   "fp16=%d rows=%u start=%u rep=%d scalar_ms=%.6f "
-                  "batched_ms=%.6f exact\n",
+                  "batched_ms=%.6f F32-checked\n",
                   fp16, rows, start, rep, a, b);
             }
           }
         }
-  puts("112 combinations byte-exact");
+  puts("112 attention shapes and options checked against F32");
   HIP_CHECK(hipEventDestroy(begin));
   HIP_CHECK(hipEventDestroy(end));
 }

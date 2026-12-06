@@ -17,9 +17,10 @@
 #include <type_traits>
 
 #include "src/core/hip/detail/kvarn_device.hpp"
-#include "src/core/hip/kv_block_table.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/attention/device.hpp"
+#include "src/kernels/rocm/attention/kv_read.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
@@ -32,35 +33,15 @@ namespace gufo::models::qwen4exp::rocm {
 
 namespace {
 
-constexpr unsigned kThreads = 256;
+using hip::attention::kThreads;
 
-/// Row of token position `pos` in one layer of a K/V plane: through the
-/// session's block table, or `pos` itself when `kv_blocks` is null.
-__device__ __forceinline__ std::size_t KvRow(const std::uint32_t* kv_blocks,
-                                             std::uint32_t pos) {
-  return hip::KvRowInLayer(hip::KvBlockTable{kv_blocks, 0}, pos);
-}
+using hip::attention::KvarnFp16RowOf;
+using hip::attention::KvRow;
 
-/// Row of position `pos` in a KVarN FP16 sink/tail ring, or in a staging
-/// buffer whose row 0 holds `staging_first`.
-__device__ __forceinline__ std::size_t KvarnFp16RowOf(
-    std::uint32_t pos, std::uint32_t staging_first) {
-  return staging_first == kKvarnRingRows ? KvarnPlaneRow(pos)
-                                         : pos - staging_first;
-}
+using hip::attention::KvWriteRow;
 
-/// Row a K/V writer stores position `pos` at: KvRow, or the KVarN FP16 sink
-/// and tail ring row for kKvarnFp16RowTag (kernels.hpp).
-__device__ __forceinline__ std::size_t KvWriteRow(
-    const std::uint32_t* kv_blocks, std::uint32_t pos) {
-  if (reinterpret_cast<std::uintptr_t>(kv_blocks) == kKvarnFp16RowTag)
-    return KvarnPlaneRow(pos);
-  return KvRow(kv_blocks, pos);
-}
+using hip::attention::SigmoidF;
 
-__device__ __forceinline__ float SigmoidF(float x) {
-  return 1.0f / (1.0f + __expf(-x));
-}
 __device__ __forceinline__ float SoftplusF(float x) {
   return x > 20.0f ? x : log1pf(__expf(x));
 }
@@ -111,54 +92,10 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
   return 0;
 }
 
-/// Sum over one wave; every lane receives the total. The wave-per-row
-/// kernels split rows across lanes (gfx1151 runs wave32).
-__device__ __forceinline__ float WaveSum(float v) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += XorLane(v, offset);
-  }
-  return v;
-}
+using hip::attention::WaveSum;
 
-/// Block-wide sum over kThreads threads; every thread receives the total.
-__device__ float BlockSum(float v, float* shared) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += XorLane(v, offset);
-  }
-  const int lane = threadIdx.x % warpSize;
-  const int warp = threadIdx.x / warpSize;
-  __syncthreads();
-  if (lane == 0) {
-    shared[warp] = v;
-  }
-  __syncthreads();
-  float total = 0.0f;
-  for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w) {
-    total += shared[w];
-  }
-  return total;
-}
-
-__device__ float BlockMax(float v, float* shared) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v = fmaxf(v, XorLane(v, offset));
-  }
-  const int lane = threadIdx.x % warpSize;
-  const int warp = threadIdx.x / warpSize;
-  __syncthreads();
-  if (lane == 0) {
-    shared[warp] = v;
-  }
-  __syncthreads();
-  float total = -INFINITY;
-  for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w) {
-    total = fmaxf(total, shared[w]);
-  }
-  return total;
-}
+using hip::attention::BlockMax;
+using hip::attention::BlockSum;
 
 /// Four adjacent hidden lanes per thread. This keeps the stream arithmetic in
 /// registers while cutting the number of blocks and inject partials by almost
@@ -179,223 +116,23 @@ using ::gufo::hip::kQ8ActTileBytes;
 using ::gufo::hip::kQ8ActTileTokens;
 using ::gufo::hip::Q8ActTile;
 
-// YarnRope travels to the kernels by value as a plain 20-byte argument.
-// Every rope kernel is instantiated with and without YaRN (`kYarn`) and the
-// launcher picks one on the host: a runtime branch in the default kernel let
-// fast-math contract its rotation differently, so the default instantiation
-// keeps the original code and only the YaRN one carries the extra work.
-static_assert(std::is_trivially_copyable_v<YarnRope> && sizeof(YarnRope) == 20);
+using hip::attention::YarnFrequency;
+using hip::attention::YarnScale;
 
-// YaRN frequency. The product is kept opaque so every rope site rounds the
-// angle identically: fast-math may otherwise reassociate position * freq *
-// multiplier differently per kernel and break cross-site byte identity.
-__device__ __forceinline__ float YarnFrequency(float freq, std::uint32_t pair,
-                                               const YarnRope& yarn) {
-  float scaled = freq * YarnPairMultiplier(yarn, pair);
-  asm volatile("" : "+v"(scaled));
-  return scaled;
-}
+using hip::attention::BlockTableEntry;
+using hip::attention::kKvarnFromRecord;
+using hip::attention::kKvarnFromStaging;
+using hip::attention::kKvarnOrder;
+using hip::attention::kKvarnRecord;
+using hip::attention::kKvarnSourceRow;
+using hip::attention::kKvarnSourceShift;
+using hip::attention::KvarnRecordOffset;
+using hip::attention::KvarnSource;
+using hip::attention::UniformKvRow;
 
-// YaRN attention factor on cos and sin, opaque for the same reason: the
-// sites rotate with different expressions (explicit FMA or fast-math
-// contraction), which must all see the same rounded scaled values.
-__device__ __forceinline__ void YarnScale(float& sine, float& cosine,
-                                          const YarnRope& yarn) {
-  sine *= yarn.mscale;
-  cosine *= yarn.mscale;
-  asm volatile("" : "+v"(sine), "+v"(cosine));
-}
+using hip::attention::DispatchKvarnBits;
 
-constexpr auto kKvarnOrder = hip::KvarnValueOrder::kTokenMajor;
-template<int Bits>
-constexpr auto kKvarnRecord = hip::KvarnRecord(Bits, kKvarnOrder, Bits);
-
-/// Record of global group `group` and KV head `kv` in one layer's plane.
-template<int Bits>
-__device__ __forceinline__ std::size_t KvarnRecordOffset(
-    const std::uint32_t* kv_blocks, std::uint32_t kv_heads, std::uint32_t group,
-    std::uint32_t kv) {
-  const std::size_t plane_row =
-      kv_blocks == nullptr
-          ? group
-          : std::size_t{kv_blocks[group / hip::kKvarnGroupsPerBlock]} *
-                    hip::kKvarnGroupsPerBlock +
-                group % hip::kKvarnGroupsPerBlock;
-  return (plane_row * kv_heads + kv) * kKvarnRecord<Bits>.bytes;
-}
-
-/// Entry `index` of a block table. kUniform: `index` is the same in every
-/// lane of the wave, so the read is one scalar load (constant address space).
-/// It then waits on its own counter instead of behind the wave's outstanding
-/// K/V prefetches, which a vector load of the table would have to do.
-template<bool kUniform>
-__device__ __forceinline__ std::uint32_t BlockTableEntry(
-    const std::uint32_t* table, std::uint32_t index) {
-  if constexpr (kUniform) {
-    // Only a C-style cast converts between address spaces.
-    using ConstantU32 = const __attribute__((address_space(4))) std::uint32_t;
-    const auto* constant = (ConstantU32*)table;  // NOLINT
-    return constant[__builtin_amdgcn_readfirstlane(index)];
-  } else {
-    return table[index];
-  }
-}
-
-/// KvRow for a position that is the same in every lane of the wave, read with
-/// a scalar load. Rows of a layer fit 32 bits (a layer holds the pool's
-/// blocks x 256 tokens).
-__device__ __forceinline__ std::uint32_t UniformKvRow(
-    const std::uint32_t* kv_blocks, std::uint32_t pos) {
-  pos = __builtin_amdgcn_readfirstlane(pos);
-  if (kv_blocks == nullptr)
-    return pos;
-  return (BlockTableEntry<true>(kv_blocks, pos >> hip::kKvBlockShift)
-          << hip::kKvBlockShift) +
-         (pos & (hip::kKvBlockTokens - 1));
-}
-
-/// Where a query at position `query` reads position j's K and V rows
-/// (KvarnReadView), resolved once so that the row loads skip the position
-/// tests and the block-table read. Bits 31-30 name the plane, bits 29-0 the
-/// row: an FP16 sink or tail ring row, a staging row, or a record row
-/// (plane row << 7 | token in its group). The positions of a 16-aligned run
-/// that does not cross staging_first or a group start have consecutive
-/// sources.
-///
-/// A prompt chunk's view (`cells`) gives a query the records of the groups
-/// that ended before its 2048-token cell (KvarnCellStart; groups its own
-/// chunk completed are quantized from staging before attention) and FP16
-/// rows from the cell start on: a prompt row reads the same values whatever
-/// pass it runs in (one pass, or a split at a cache boundary or a scheduler
-/// budget). Decode and verification rows read every complete group's
-/// records (KvarnReadGroups).
-constexpr std::uint32_t kKvarnSourceShift = 30;
-constexpr std::uint32_t kKvarnSourceRow = (1u << kKvarnSourceShift) - 1;
-constexpr std::uint32_t kKvarnFromFp16 = 0;
-constexpr std::uint32_t kKvarnFromStaging = 1;
-constexpr std::uint32_t kKvarnFromRecord = 2;
-
-/// kUniform: j is the same in every lane (the table read is scalar).
-template<bool kUniform = false>
-__device__ __forceinline__ std::uint32_t KvarnSource(const KvarnReadView& v,
-                                                     std::uint32_t query,
-                                                     std::uint32_t j) {
-  const std::uint32_t end =
-      v.cells ? max(hip::kKvarnSinkTokens, KvarnCellStart(query))
-      : v.quant_end != 0
-          ? v.quant_end
-          : hip::kKvarnGroupTokens * (1 + hip::KvarnReadGroups(query));
-  const bool record = j >= hip::kKvarnSinkTokens && j < end;
-  if (v.k_staging != nullptr && j >= v.staging_first && !record)
-    return (kKvarnFromStaging << kKvarnSourceShift) | (j - v.staging_first);
-  if (j < hip::kKvarnSinkTokens)
-    return j;
-  if (!record)
-    return KvarnPlaneRow(j);
-  const std::uint32_t group = j >> hip::kKvarnGroupShift;
-  // Plane rows stay below 2^23 (a billion tokens) to fit the field.
-  const std::uint32_t plane_row =
-      v.blocks == nullptr ? group
-                          : BlockTableEntry<kUniform>(
-                                v.blocks, group / hip::kKvarnGroupsPerBlock) *
-                                    hip::kKvarnGroupsPerBlock +
-                                group % hip::kKvarnGroupsPerBlock;
-  return (kKvarnFromRecord << kKvarnSourceShift) |
-         (plane_row << hip::kKvarnGroupShift) |
-         (j & (hip::kKvarnGroupTokens - 1));
-}
-
-template<class Launch>
-inline void DispatchKvarnBits(int bits, Launch launch) {
-  switch (bits) {
-    case 4:
-      return launch.template operator()<4>();
-    case 6:
-      return launch.template operator()<6>();
-    case 8:
-      return launch.template operator()<8>();
-    default:
-      throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
-  }
-}
-
-/// Eight FP16 values, dims d0..d0+7 of KV head `kv`, of the K (`key`) or V
-/// row at `source` (KvarnSource). Records dequantize as
-/// (code * scale + zero) * column in FP32, rounded once to FP16 as the
-/// fake-quantized cache stores them. Records are 16-byte aligned, so the
-/// eight per-channel factors of d0..d0+7 are one 16-byte load.
-template<int Bits, bool key>
-__device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
-                                            std::uint32_t source,
-                                            std::uint32_t kv,
-                                            std::uint32_t d0) {
-  constexpr auto kRecord = kKvarnRecord<Bits>;
-  const std::uint32_t plane = source >> kKvarnSourceShift;
-  const std::uint32_t row = source & kKvarnSourceRow;
-  if (plane != kKvarnFromRecord) {
-    const __half* base = plane == kKvarnFromStaging
-                             ? (key ? v.k_staging : v.v_staging)
-                             : (key ? v.k_fp16 : v.v_fp16);
-    return *reinterpret_cast<const uint4*>(
-        base + (std::size_t{row} * v.kv_heads + kv) * hip::kKvarnHeadDim + d0);
-  }
-  const std::uint32_t t = row & (hip::kKvarnGroupTokens - 1);
-  const std::uint8_t* record =
-      v.records +
-      (std::size_t{row >> hip::kKvarnGroupShift} * v.kv_heads + kv) *
-          kRecord.bytes;
-  constexpr std::size_t codes = key ? kRecord.k_codes : kRecord.v_codes;
-  const auto* row_codes = record + codes + t * (hip::kKvarnHeadDim * Bits / 8);
-  std::uint64_t bytes = 0;
-  std::uint32_t word = 0, high = 0;
-  if constexpr (Bits == 8) {
-    bytes = reinterpret_cast<const std::uint64_t*>(row_codes)[d0 / 8];
-  } else {
-    word = reinterpret_cast<const std::uint32_t*>(row_codes)[d0 / 8];
-    if constexpr (Bits == 6)
-      high = reinterpret_cast<const std::uint16_t*>(
-          row_codes + hip::kKvarnHeadDim / 2)[d0 / 8];
-  }
-  // K: scale and zero per channel, column per token; V the other way.
-  const auto* scale = reinterpret_cast<const __half*>(
-      record + (key ? kRecord.k_scale : kRecord.v_scale));
-  const auto* zero = reinterpret_cast<const __half*>(
-      record + (key ? kRecord.k_zero : kRecord.v_zero));
-  const auto* column = reinterpret_cast<const __half*>(
-      record + (key ? kRecord.k_column : kRecord.v_column));
-  union Half8 {
-    uint4 u;
-    __half h[8];
-  };
-  Half8 channel_a{};  // K scale or V column
-  Half8 channel_b{};  // K zero
-  __half token_a{};   // K column or V scale
-  __half token_b{};   // V zero
-  if constexpr (key) {
-    channel_a.u = *reinterpret_cast<const uint4*>(scale + d0);
-    channel_b.u = *reinterpret_cast<const uint4*>(zero + d0);
-    token_a = column[t];
-  } else {
-    channel_a.u = *reinterpret_cast<const uint4*>(column + d0);
-    token_a = scale[t];
-    token_b = zero[t];
-  }
-  _Float16 h[8];
-#pragma unroll
-  for (std::uint32_t i = 0; i < 8; ++i) {
-    // Channels c..c+7 of a word: c + 2i in nibble i, c + 2i + 1 in i + 4.
-    const std::uint32_t nibble = (i % 2 == 0) ? i / 2 : 4 + i / 2;
-    const float code =
-        Bits == 8 ? static_cast<float>((bytes >> (8 * i)) & 255U)
-                  : static_cast<float>(((word >> (4 * nibble)) & 15U) |
-                                       (((high >> (2 * i)) & 3U) << 4));
-    const float s = __half2float(key ? channel_a.h[i] : token_a);
-    const float z = __half2float(key ? channel_b.h[i] : token_b);
-    const float c = __half2float(key ? token_a : channel_a.h[i]);
-    h[i] = static_cast<_Float16>((code * s + z) * c);
-  }
-  return *reinterpret_cast<const uint4*>(h);
-}
+using hip::attention::KvarnLoad8;
 
 // F16 WMMA fragments (wave32): sixteen halves per lane, eight F32
 // accumulators per lane.
@@ -414,19 +151,8 @@ __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
       __builtin_bit_cast(v16bf, a), __builtin_bit_cast(v16bf, b), c);
 }
 
-inline unsigned Blocks(std::size_t count) {
-  return static_cast<unsigned>((count + kThreads - 1) / kThreads);
-}
-
-// A barrier for kernels whose waves exchange data through LDS only.
-// __syncthreads also waits for every outstanding global load and drops the
-// L0 cache, which serializes register prefetches behind the barrier. The
-// global inputs are read-only here, so completing LDS traffic is enough.
-__device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
-  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-  __builtin_amdgcn_s_barrier();
-  asm volatile("" ::: "memory");
-}
+using hip::attention::Blocks;
+using hip::attention::SyncLds;
 
 using ::gufo::hip::Q8_0Block;
 
@@ -501,24 +227,8 @@ __device__ __forceinline__ RasterTile GroupedRasterTile() {
   return {first + (rem % width), rem % width, rem / width, width};
 }
 
-template<WeightType Type>
-using DenseWeight = std::conditional_t<
-    Type == WeightType::kF32, float,
-    std::conditional_t<Type == WeightType::kF16, __half, hip_bfloat16>>;
-
-// The fused consumers reserve one wave per output row.
-template<WeightType Type, unsigned Tokens>
-__device__ void ProjectRow(const void* weights, const float* x, float* out,
-                           unsigned m, unsigned k, unsigned row,
-                           unsigned lane) {
-  const auto* w =
-      static_cast<const DenseWeight<Type>*>(weights) + std::size_t{row} * k;
-  float sums[Tokens];
-  ::gufo::hip::gemm::RowDots(w, x, k, k, Tokens, sums);
-  if (!lane)
-    for (unsigned t = 0; t < Tokens; ++t)
-      out[std::size_t{t} * m + row] = sums[t];
-}
+using hip::attention::DenseWeight;
+using hip::attention::ProjectRow;
 
 // The separate four-tap convolution's F32 rounding order (SsmConv4Kernel),
 // for kernels that convolve their inputs themselves (the projection's LDS
@@ -531,34 +241,9 @@ __device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
   return SiluF(acc);
 }
 
-/// Block-range fusion (one launch running consecutive phases as block
-/// ranges): a producer block publishes its writes, then counts itself done.
-__device__ __forceinline__ void FusedDone(unsigned* counter) {
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    __hip_atomic_fetch_add(counter, 1u, __ATOMIC_RELEASE,
-                           __HIP_MEMORY_SCOPE_AGENT);
-  }
-}
-
-/// Waits for `count` done producer blocks, then reads their writes from L2.
-/// Producers occupy lower block indices and never wait, so they always run.
-__device__ __forceinline__ void FusedWait(unsigned* counter, unsigned count) {
-  if (threadIdx.x == 0) {
-    while (__hip_atomic_load(counter, __ATOMIC_ACQUIRE,
-                             __HIP_MEMORY_SCOPE_AGENT) < count) {
-      __builtin_amdgcn_s_sleep(1);
-    }
-  }
-  __syncthreads();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-}
-
-/// Zeroes a counter no other block of this launch uses any more.
-__device__ __forceinline__ void FusedClear(unsigned* counter) {
-  __hip_atomic_store(counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
+using hip::attention::FusedClear;
+using hip::attention::FusedDone;
+using hip::attention::FusedWait;
 
 }  // namespace
 

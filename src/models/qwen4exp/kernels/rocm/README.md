@@ -18,16 +18,12 @@ translation unit holds one stage:
 | `exl3_moe.cpp` | Host adapter for tensor slices and selection of the shared EXL3 decode launch at load |
 | `moe_glue.hip.cpp` | Router top-k, expert counts, expert-output epilogues |
 | `recurrent.hip.cpp` | Gated DeltaNet, SSM convolution, PLE gate/conv/inject, rolling history |
-| `attention_prep.hip.cpp` | Q/gate unpack, RoPE, K/V stores, KVarN rotation |
 | `kvarn_quantize.hip.cpp` | KVarN group and pass-boundary writers with IEEE arithmetic |
-| `attention_select.hip.cpp` | Sparse-attention indexer: key rows, pooled blocks, block selection |
-| `attention.hip.cpp` | Selected-block decode attention and WMMA causal prefill attention |
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
 | `kernels_internal.hpp` | Private device helpers shared by the TUs above |
+| [Shared attention](../../../../kernels/rocm/attention/) | Dense and selected attention, indexer, input preparation and row rotation |
+| `code_objects.hpp` | Kernel module registration and preload |
 | [Shared GGML projections](../../../../kernels/rocm/ggml/) | Block-quantized matrix products and the Q6_K output head |
-| `wmma_attention.hpp` | The WMMA causal prefill attention body, instantiated per head count by `attention.hip.cpp` (24) and `wmma_heads16.hip.cpp` (16) |
-| `code_objects.hpp`, `code_object_routes.hpp` | Code-object anchors and the route-keyed choice of the units a model loads |
-| [`qwen4/`](qwen4/README.md) | Kernels of the Qwen4 profile imported from upstream gufo, each with its `path@commit` provenance |
 
 These kernels move to the shared library by op family
 ([docs/ARCHITECTURE.md](../../../../../docs/ARCHITECTURE.md), section 4). Moves

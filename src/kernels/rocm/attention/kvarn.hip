@@ -1,5 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
-// KVarN attention KV kernels for Qwen3.8-27B (kvarn_layout.hpp): the
+// KVarN attention KV kernels (kvarn_layout.hpp): the
 // rotating row write, the group-flush quantizer and the fused-dequant split-K
 // decode/verification attention. Promoted from the K1b prototype
 // (tools/bench/kvarn_decode_bench.hip), with the storage of the block pool
@@ -17,7 +17,9 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/kvarn_device.hpp"
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/ops/kvarn.hpp"
+#include "src/kernels/rocm/attention/kvarn.hpp"
+#include "src/kernels/rocm/attention/record_codes.hpp"
+#include "src/kernels/rocm/attention/wmma_ops.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -25,12 +27,9 @@ namespace {
 using kvarn_detail::Fwht256;
 using kvarn_detail::KvarnQuantizeTile;
 
-constexpr unsigned kHeads = kKvarnQueryHeads, kKvHeads = kKvarnKvHeads;
-constexpr unsigned kGqa = kHeads / kKvHeads, kDim = kKvarnHeadDim;
-constexpr unsigned kGroup = kKvarnGroupTokens, kRowWidth = kKvHeads * kDim;
+constexpr unsigned kGqa = kKvarnGqa, kDim = kKvarnHeadDim,
+                   kGroup = kKvarnGroupTokens;
 constexpr unsigned kPartialStride = kDim + 2;
-constexpr std::size_t kFp16LayerElements =
-    static_cast<std::size_t>(kKvarnFp16Tokens) * kRowWidth;
 
 // Rows of a position: the sink and tail ring (kRingRows), or a contiguous
 // staging buffer whose row 0 holds position `staging_first`.
@@ -61,8 +60,8 @@ struct Record {
 // record for KV head `kv`: plane row (pool block * 2 + group in block).
 template<int VBits>
 __device__ __forceinline__ std::size_t RecordOffset(const std::uint32_t* blocks,
-                                                    unsigned group,
-                                                    unsigned kv) {
+                                                    unsigned group, unsigned kv,
+                                                    unsigned kKvHeads) {
   const std::size_t row =
       static_cast<std::size_t>(blocks[group >> 1]) * kKvarnGroupsPerBlock +
       (group & 1);
@@ -75,7 +74,7 @@ using u32x8 = __attribute__((__vector_size__(8 * sizeof(unsigned)))) unsigned;
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return attention::Wmma(a, b, c);
 }
 
 __device__ __forceinline__ v16h LoadFrag(const _Float16* p) {
@@ -109,16 +108,17 @@ __device__ __forceinline__ unsigned Codes2(unsigned codes) {
 // Rotating row write. One 256-thread block per row; wave w handles KV head
 // w / 2, K for even w and V for odd w, lane l elements 8l..8l+7.
 // ---------------------------------------------------------------------------
-__launch_bounds__(256) __global__
-    void KvarnWriteRowsKernel(const float* __restrict__ k,
-                              const float* __restrict__ v,
-                              __half* __restrict__ k_rows,
-                              __half* __restrict__ v_rows,
-                              const std::uint32_t* __restrict__ d_pos,
-                              unsigned start_pos, unsigned staging_first) {
+__launch_bounds__(256) __global__ void KvarnWriteRowsKernel(
+    const float* __restrict__ k, const float* __restrict__ v,
+    __half* __restrict__ k_rows, __half* __restrict__ v_rows,
+    const std::uint32_t* __restrict__ d_pos, unsigned start_pos,
+    unsigned staging_first, unsigned kKvHeads) {
+  const unsigned kRowWidth = kKvHeads * kDim;
   const unsigned row = blockIdx.x;
   const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const unsigned kv = wave / 2;
+  const unsigned kv = blockIdx.y * 4 + wave / 2;
+  if (kv >= kKvHeads)
+    return;
   const bool key = (wave & 1) == 0;
   const unsigned position = (d_pos != nullptr ? *d_pos : start_pos) + row;
   const float* src = (key ? k : v) +
@@ -153,6 +153,7 @@ __launch_bounds__(512) __global__ void KvarnQuantizeKernel(
     std::uint8_t* __restrict__ records, std::size_t records_layer_pitch,
     const std::uint32_t* __restrict__ blocks, unsigned first_group,
     std::size_t source_layer_elements, unsigned staging_first) {
+  const unsigned kRowWidth = gridDim.x * kDim;
   const unsigned kv = blockIdx.x;
   const unsigned group = first_group + blockIdx.y;
   const unsigned layer = blockIdx.z >> 1;
@@ -161,7 +162,7 @@ __launch_bounds__(512) __global__ void KvarnQuantizeKernel(
                       RowOf(group * kGroup, staging_first) * kRowWidth +
                       kv * kDim;
   std::uint8_t* record = records + layer * records_layer_pitch +
-                         RecordOffset<VBits>(blocks, group, kv);
+                         RecordOffset<VBits>(blocks, group, kv, gridDim.x);
   KvarnQuantizeTile<VBits, KvarnValueOrder::kChannelMajor>(src, kRowWidth,
                                                            record, key);
 }
@@ -235,6 +236,7 @@ __device__ __forceinline__ void BiasedCodes(unsigned w, unsigned* out) {
 }
 
 struct DecodeArgs {
+  unsigned kv_heads;
   const float* q;               // [rows][24][256], original frame
   const float* gate;            // [rows][24][256] or null
   float* out;                   // [rows][24][256]
@@ -301,7 +303,8 @@ __device__ __forceinline__ void Pin(v8f (&acc)[N]) {
 __device__ __forceinline__ void CombineRow(const float* scratch,
                                            const float* gate, float* out,
                                            unsigned kv, unsigned m, unsigned M,
-                                           unsigned nsplit, unsigned lane) {
+                                           unsigned nsplit, unsigned lane,
+                                           unsigned kHeads) {
   const float* base =
       scratch +
       (static_cast<std::size_t>(kv) * nsplit * M + m) * kPartialStride;
@@ -371,16 +374,17 @@ __launch_bounds__(256) __global__
     void KvarnCombineKernel(const float* __restrict__ scratch,
                             const float* __restrict__ gate,
                             float* __restrict__ out, unsigned nsplit,
-                            unsigned rows) {
+                            unsigned rows, unsigned kKvHeads) {
   const unsigned M = kGqa * rows;
   const unsigned pair = blockIdx.x * 8 + threadIdx.x / 32;
   if (pair < kKvHeads * M)
     CombineRow(scratch, gate, out, pair / M, pair % M, M, nsplit,
-               threadIdx.x % 32);
+               threadIdx.x % 32, kKvHeads * kGqa);
 }
 
 template<int VBits, unsigned Rows>
 __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
+  const unsigned kHeads = a.kv_heads * kGqa, kRowWidth = a.kv_heads * kDim;
   // No implicit contraction: which product of a sum the compiler fuses may
   // differ between row-count instances.
   using R = Record<VBits>;
@@ -643,7 +647,8 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
       float column[2];
     };
     const auto record_of = [&](unsigned group) {
-      return a.records + RecordOffset<VBits>(a.blocks, group + 1, kv);
+      return a.records +
+             RecordOffset<VBits>(a.blocks, group + 1, kv, a.kv_heads);
     };
     // Threads < 64: the K scale (< 32) or zero pairs, for the LDS copy.
     const auto load_scales = [&](unsigned group) {
@@ -883,7 +888,7 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
       return;
     __threadfence();
     for (unsigned m = wave; m < M; m += 8)
-      CombineRow(a.scratch, a.gate, a.out, kv, m, M, nsplit, lane);
+      CombineRow(a.scratch, a.gate, a.out, kv, m, M, nsplit, lane, kHeads);
   }
 }
 
@@ -897,6 +902,7 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
 // cache stores them.
 // ---------------------------------------------------------------------------
 struct PackArgs {
+  unsigned kv_heads;
   const std::uint8_t* records;  // this layer's record plane
   const std::uint32_t* blocks;
   const __half* k_rows;  // this layer's FP16 plane, rotated
@@ -910,7 +916,9 @@ struct PackArgs {
 
 template<int VBits>
 __launch_bounds__(256) __global__ void KvarnPackHeadsKernel(PackArgs a) {
-  using R = Record<VBits>;
+  const unsigned kKvHeads = a.kv_heads, kRowWidth = kKvHeads * kDim;
+  using Records =
+      attention::PagedPairRecords<4, VBits, KvarnValueOrder::kChannelMajor>;
   __shared__ __half tile[16][kDim + 8];
   const unsigned head = blockIdx.x, kv = a.first_head + head;
   const unsigned base = blockIdx.y * 16;
@@ -936,42 +944,12 @@ __launch_bounds__(256) __global__ void KvarnPackHeadsKernel(PackArgs a) {
     } else if (t >= kGroup && t < quantized_end) {
       const unsigned group = t / kGroup, u = t % kGroup;
       const std::uint8_t* record =
-          a.records + RecordOffset<VBits>(a.blocks, group, kv);
-      const auto* halves = reinterpret_cast<const __half*>(record);
-      if (key) {
-        const unsigned word = reinterpret_cast<const unsigned*>(
-            record + R::kKCodes)[u * 32 + lane];
-        const float column = __half2float(halves[R::kKColumn / 2 + u]);
+          a.records + RecordOffset<VBits>(a.blocks, group, kv, a.kv_heads);
 #pragma unroll
-        for (unsigned j = 0; j < 8; ++j) {
-          const unsigned nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
-          const float code = static_cast<float>((word >> (4 * nibble)) & 15);
-          const unsigned c = 8 * lane + j;
-          y[j] = (code * __half2float(halves[R::kKScale / 2 + c]) +
-                  __half2float(halves[R::kKZero / 2 + c])) *
-                 column;
-        }
-      } else {
-        const float scale = __half2float(halves[R::kVScale / 2 + u]);
-        const float zero = __half2float(halves[R::kVZero / 2 + u]);
-        const auto* words =
-            reinterpret_cast<const unsigned*>(record + R::kVCodes);
-#pragma unroll
-        for (unsigned j = 0; j < 8; ++j) {
-          const unsigned c = 8 * lane + j;
-          unsigned code;
-          if constexpr (VBits == 2) {
-            const unsigned w = u % 16;
-            const unsigned crumb = (w % 2 == 0) ? w / 2 : 8 + w / 2;
-            code = (words[c * 8 + u / 16] >> (2 * crumb)) & 3;
-          } else {
-            const unsigned w = u % 8;
-            const unsigned nibble = (w % 2 == 0) ? w / 2 : 4 + w / 2;
-            code = (words[c * 16 + u / 8] >> (4 * nibble)) & 15;
-          }
-          y[j] = (static_cast<float>(code) * scale + zero) *
-                 __half2float(halves[R::kVColumn / 2 + c]);
-        }
+      for (unsigned j = 0; j < 8; ++j) {
+        const auto c = 8 * lane + j;
+        y[j] = key ? Records{}.template Read<true>(record, u, c)
+                   : Records{}.template Read<false>(record, u, c);
       }
     } else {
       const __half* src =
@@ -980,7 +958,7 @@ __launch_bounds__(256) __global__ void KvarnPackHeadsKernel(PackArgs a) {
           8 * lane;
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j)
-        y[j] = __half2float(src[j]);
+        y[j] = attention::ReadKv<attention::KvFormat::kFp16>(src[j]);
     }
     if (rotated) {
       Fwht256(y, lane);
@@ -1021,7 +999,7 @@ __launch_bounds__(256) __global__ void KvarnPackHeadsKernel(PackArgs a) {
 
 template<int VBits, unsigned Rows>
 void LaunchPartials(const DecodeArgs& args, hipStream_t stream) {
-  const dim3 grid(kKvHeads, 1, SplitCount(args));
+  const dim3 grid(args.kv_heads, 1, SplitCount(args));
   KvarnDecodePartialsKernel<VBits, Rows><<<grid, 256, 0, stream>>>(args);
 }
 
@@ -1056,19 +1034,29 @@ void LaunchKvarnWriteRows(const float* k, const float* v, const KvarnKvView& kv,
                           std::uint32_t layer, const std::uint32_t* d_pos,
                           std::uint32_t start_pos, std::uint32_t rows,
                           hipStream_t stream) {
+  const unsigned kKvHeads = kv.kv_heads;
+  const std::size_t kRowWidth = std::size_t{kKvHeads} * kDim,
+                    kFp16LayerElements = kKvarnFp16Tokens * kRowWidth;
+  if (!kKvHeads)
+    throw std::invalid_argument("KVarN needs a KV head");
   if (rows == 0)
     return;
   auto* const k_rows =
       static_cast<__half*>(kv.k_rows) + layer * kFp16LayerElements;
   auto* const v_rows =
       static_cast<__half*>(kv.v_rows) + layer * kFp16LayerElements;
-  KvarnWriteRowsKernel<<<rows, 256, 0, stream>>>(k, v, k_rows, v_rows, d_pos,
-                                                 start_pos, kRingRows);
+  KvarnWriteRowsKernel<<<dim3(rows, (kKvHeads + 3) / 4), 256, 0, stream>>>(
+      k, v, k_rows, v_rows, d_pos, start_pos, kRingRows, kKvHeads);
 }
 
 void LaunchKvarnFlush(const KvarnKvView& kv, std::uint32_t layers,
                       std::uint32_t first_group, std::uint32_t groups,
                       hipStream_t stream, std::uint32_t first_layer) {
+  const unsigned kKvHeads = kv.kv_heads;
+  const std::size_t kRowWidth = std::size_t{kKvHeads} * kDim,
+                    kFp16LayerElements = kKvarnFp16Tokens * kRowWidth;
+  if (!kKvHeads)
+    throw std::invalid_argument("KVarN needs a KV head");
   if (groups == 0 || layers == 0)
     return;
   if (first_group == 0)
@@ -1097,6 +1085,11 @@ void LaunchKvarnDecodeAttention(const float* q, const float* gate,
                                 std::uint32_t start_pos, std::uint32_t rows,
                                 std::uint32_t groups, std::uint32_t splits,
                                 std::span<float> scratch, hipStream_t stream) {
+  const unsigned kKvHeads = kv.kv_heads;
+  const std::size_t kRowWidth = std::size_t{kKvHeads} * kDim,
+                    kFp16LayerElements = kKvarnFp16Tokens * kRowWidth;
+  if (!kKvHeads)
+    throw std::invalid_argument("KVarN needs a KV head");
   if (rows == 0 || rows > kKvarnMaxRows)
     throw std::invalid_argument("KVarN attention takes 1 to 8 query rows");
   if (splits == 0)
@@ -1113,7 +1106,7 @@ void LaunchKvarnDecodeAttention(const float* q, const float* gate,
       (tail + kTailBlockTokens - 1) / kTailBlockTokens;
   if (tail_blocks > kKvarnMaxTailBlocks)
     throw std::invalid_argument("KVarN FP16 tail exceeds its blocks");
-  if (scratch.size() < KvarnScratchElements(rows, splits))
+  if (scratch.size() < KvarnScratchElements(rows, splits, kv.kv_heads))
     throw std::invalid_argument("KVarN attention scratch is too small");
   if (rows == 1 && kv.counters == nullptr)
     throw std::invalid_argument("KVarN decode needs its arrival counters");
@@ -1122,6 +1115,7 @@ void LaunchKvarnDecodeAttention(const float* q, const float* gate,
                                     : "decode_split_k_kvarn_k4v4",
                                 "");
   const DecodeArgs args{
+      .kv_heads = kv.kv_heads,
       .q = q,
       .gate = gate,
       .out = out_context,
@@ -1149,7 +1143,7 @@ void LaunchKvarnDecodeAttention(const float* q, const float* gate,
   // KV head) in a wave-per-row launch.
   if (rows > 1)
     KvarnCombineKernel<<<(kKvHeads * kGqa * rows + 7) / 8, 256, 0, stream>>>(
-        scratch.data(), gate, out_context, SplitCount(args), rows);
+        scratch.data(), gate, out_context, SplitCount(args), rows, kv.kv_heads);
 }
 
 void LaunchKvarnPassAttention(const float* q, const float* k, const float* v,
@@ -1166,7 +1160,7 @@ void LaunchKvarnPassAttention(const float* q, const float* k, const float* v,
                      layer);
   // Rows attend in launches of at most kKvarnMaxRows; each slice reads the
   // groups of its side of the boundary, as a decode step at its position.
-  constexpr std::size_t kWidth = std::size_t{kHeads} * kDim;
+  const std::size_t kWidth = std::size_t{kv.kv_heads} * kGqa * kDim;
   for (std::uint32_t first = 0; first < rows;) {
     const std::uint32_t side_end = first < split ? split : rows;
     const std::uint32_t count = std::min(kKvarnMaxRows, side_end - first);
@@ -1187,11 +1181,17 @@ void LaunchKvarnPrefillAttention(const float* q, const float* k, const float* v,
                                  std::span<float> packed_v_workspace,
                                  std::span<std::uint16_t> staging,
                                  std::size_t first_query, hipStream_t stream) {
+  const unsigned kKvHeads = kv.kv_heads;
+  const std::size_t kRowWidth = std::size_t{kKvHeads} * kDim,
+                    kFp16LayerElements = kKvarnFp16Tokens * kRowWidth;
+  if (!kKvHeads)
+    throw std::invalid_argument("KVarN needs a KV head");
   if (rows == 0)
     return;
   const std::uint32_t length = start + rows;
-  const std::uint32_t heads_per_group = KvarnPrefillHeadsPerGroup(
-      length, packed_k_workspace.size_bytes(), packed_v_workspace.size_bytes());
+  const std::uint32_t heads_per_group =
+      KvarnPrefillHeadsPerGroup(length, packed_k_workspace.size_bytes(),
+                                packed_v_workspace.size_bytes(), kv.kv_heads);
   if (heads_per_group == 0)
     throw std::length_error("KVarN prefill workspace holds no KV head");
   if (staging.size() < 2 * KvarnStagingRows(rows) * kRowWidth)
@@ -1208,6 +1208,7 @@ void LaunchKvarnPrefillAttention(const float* q, const float* k, const float* v,
   for (std::uint32_t first = 0; first < kKvHeads; first += heads_per_group) {
     const auto heads = std::min(heads_per_group, kKvHeads - first);
     const PackArgs args{
+        .kv_heads = kv.kv_heads,
         .records = layer_records,
         .blocks = kv.blocks,
         .k_rows = layer_k,
@@ -1228,9 +1229,9 @@ void LaunchKvarnPrefillAttention(const float* q, const float* k, const float* v,
       KvarnPackHeadsKernel<4><<<grid, 256, 0, stream>>>(args);
     else
       throw std::invalid_argument("KVarN value codes are 2 or 4 bits");
-    LaunchQwenWmmaPackedHeadsAttention(q, gate, args.packed_k, args.packed_v,
-                                       out_context, start, rows, first, heads,
-                                       first_query, stream);
+    LaunchPackedHeadsAttention(q, gate, args.packed_k, args.packed_v,
+                               out_context, start, rows, first, heads,
+                               first_query, kKvHeads, kGqa, stream);
   }
 
   // Store the chunk. Rows in the sink go straight there.
@@ -1259,10 +1260,11 @@ void LaunchKvarnPrefillAttention(const float* q, const float* k, const float* v,
                              hipMemcpyDeviceToDevice, stream));
   }
   const std::uint32_t first_row = std::max(start, kKvarnSinkTokens);
-  KvarnWriteRowsKernel<<<end - first_row, 256, 0, stream>>>(
+  KvarnWriteRowsKernel<<<dim3(end - first_row, (kKvHeads + 3) / 4), 256, 0,
+                         stream>>>(
       k + static_cast<std::size_t>(first_row - start) * kRowWidth,
       v + static_cast<std::size_t>(first_row - start) * kRowWidth, staging_k,
-      staging_v, nullptr, first_row, target);
+      staging_v, nullptr, first_row, target, kKvHeads);
   const std::uint32_t complete_end = end >> kKvarnGroupShift
                                                 << kKvarnGroupShift;
   if (complete_end > target) {

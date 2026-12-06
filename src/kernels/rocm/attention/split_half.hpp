@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_HIP_KERNELS_ATTENTION_DECODE_SPLIT_K_HPP_
-#define GUFO_MODELS_QWEN_HIP_KERNELS_ATTENTION_DECODE_SPLIT_K_HPP_
+#ifndef GUFO_KERNELS_ROCM_ATTENTION_KERNELS_ATTENTION_DECODE_SPLIT_K_HPP_
+#define GUFO_KERNELS_ROCM_ATTENTION_KERNELS_ATTENTION_DECODE_SPLIT_K_HPP_
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/kernels/rocm/attention/paged_shape.hpp"
 
 // Per-head steps of the split-K fp16 decode attention partials, shared by the
 // wave32 kernels in attention_decode.hip and the wave64 verification kernel.
@@ -213,4 +213,4 @@ struct SplitKAttentionHead {
 }  // namespace gufo::hip::detail
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-#endif  // GUFO_MODELS_QWEN_HIP_KERNELS_ATTENTION_DECODE_SPLIT_K_HPP_
+#endif  // GUFO_KERNELS_ROCM_ATTENTION_KERNELS_ATTENTION_DECODE_SPLIT_K_HPP_

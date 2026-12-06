@@ -44,10 +44,6 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/dense_gemm.hip.cpp
     ${QFN_ROCM_DIR}/recurrent.hip.cpp
     ${QFN_ROCM_DIR}/kvarn_quantize.hip.cpp
-    ${QFN_ROCM_DIR}/attention_prep.hip.cpp
-    ${QFN_ROCM_DIR}/attention_select.hip.cpp
-    ${QFN_ROCM_DIR}/attention.hip.cpp
-    ${QFN_ROCM_DIR}/wmma_heads16.hip.cpp
     ${QFN_ROCM_DIR}/moe_glue.hip.cpp
     ${QFN_ROCM_DIR}/mtp.hip.cpp
     ${QFN_ROCM_DIR}/draft_head.hip.cpp)

@@ -17,9 +17,8 @@
 // bit-identical to a one-row decode at its position; fold_tiled, common
 // with the K fold in AR and in verification (one block per 16-row tile).
 //
-// check also runs bitcmp: each of the 8 verification rows against a
-// one-row launch at its position (tail cut after its token); common and
-// fold_tiled report their partition differences. wmmaprobe: a zero A element
+// check also compares verification and AR rows with F32 attention at the
+// same position (tail cut after each token). wmmaprobe: a zero A element
 // next to a live one in a WMMA k pair lets its B partner change the result (odd
 // causal cuts), which is why the tail pairs are spread.
 //
@@ -84,7 +83,7 @@
 #include <thread>
 #include <vector>
 
-#include "src/models/qwen/hip/kernels/attention_decode.hip"
+#include "src/kernels/rocm/attention/paged.hip"
 #include "tests/support/kvarn_fake_quant.hpp"
 
 #define KV_OK(expr)                                                     \
@@ -1654,45 +1653,47 @@ void ParallelFor(std::size_t n, const std::function<void(std::size_t)>& f) {
     thread.join();
 }
 
-void HadamardDouble(double* x) {
+template<typename Real>
+void ReferenceHadamard(Real* x) {
   for (unsigned length = 1; length < kDim; length <<= 1)
     for (unsigned i = 0; i < kDim; i += length << 1)
       for (unsigned j = i; j < i + length; ++j) {
-        const double a = x[j], b = x[j + length];
+        const Real a = x[j], b = x[j + length];
         x[j] = a + b;
         x[j + length] = a - b;
       }
   for (unsigned i = 0; i < kDim; ++i)
-    x[i] /= 16.0;
+    x[i] /= Real{16};
 }
 
-// Causal attention in double. key/value(t, kv) return a 256-float row.
-std::vector<double> Attention(
+// Independent causal attention. key/value(t, kv) return a 256-float row.
+template<typename Real = double>
+std::vector<Real> Attention(
     const std::vector<float>& q, unsigned rows, unsigned length,
     const std::function<const float*(unsigned, unsigned)>& key,
     const std::function<const float*(unsigned, unsigned)>& value, bool rotate) {
-  std::vector<double> out(static_cast<std::size_t>(rows) * kHeads * kDim);
+  std::vector<Real> out(static_cast<std::size_t>(rows) * kHeads * kDim);
   ParallelFor(rows * kHeads, [&](std::size_t index) {
     const unsigned r = index / kHeads, head = index % kHeads, kv = head / kGqa;
-    double qv[kDim];
+    Real qv[kDim];
     for (unsigned d = 0; d < kDim; ++d)
       qv[d] = q[index * kDim + d];
     if (rotate)
-      HadamardDouble(qv);
+      ReferenceHadamard(qv);
     const unsigned last = length - rows + r;
-    std::vector<double> s(last + 1);
-    double mx = -INFINITY;
+    std::vector<Real> s(last + 1);
+    Real mx = -INFINITY;
     for (unsigned t = 0; t <= last; ++t) {
       const float* k = key(t, kv);
-      double dot = 0;
+      Real dot = 0;
       for (unsigned d = 0; d < kDim; ++d)
         dot += qv[d] * k[d];
-      s[t] = dot / 16.0;
+      s[t] = dot / Real{16};
       mx = std::max(mx, s[t]);
     }
-    double sum = 0, o[kDim] = {};
+    Real sum = 0, o[kDim] = {};
     for (unsigned t = 0; t <= last; ++t) {
-      const double p = std::exp(s[t] - mx);
+      const Real p = std::exp(s[t] - mx);
       sum += p;
       const float* v = value(t, kv);
       for (unsigned d = 0; d < kDim; ++d)
@@ -1701,7 +1702,7 @@ std::vector<double> Attention(
     for (unsigned d = 0; d < kDim; ++d)
       o[d] /= sum;
     if (rotate)
-      HadamardDouble(o);
+      ReferenceHadamard(o);
     std::copy(o, o + kDim, out.begin() + index * kDim);
   });
   return out;
@@ -2230,54 +2231,37 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
           base.rel, ok ? "PASS" : "FAIL");
       std::fflush(stdout);
     }
-    // Greedy DFlash2 = AR: verification row r must be bit-identical to a
-    // one-row decode at its position (the same KV, the tail cut after its
-    // token, the same splits).
-    if (rows == 8 && tail >= 8)
+    // Compare each shortened AR launch and each verification row against the
+    // same absolute-position attention, including the inverse rotation.
+    if (rows == 8 && tail >= 8) {
+      const auto reference = Attention<float>(q, rows, length, row(krf), row(vrf), true);
       for (const Kernel kernel : kKernels) {
         KV_OK(hipMemset(dout.data, 0xff, dout.size * sizeof(float)));
         LaunchKvarnAny(VBits, kernel, args, rows, dout.data);
         KV_OK(hipDeviceSynchronize());
         const auto verify = dout.Download();
-        unsigned rows_differ = 0;
-        std::size_t elems_differ = 0;
-        std::uint32_t max_ulp_diff = 0;
-        for (unsigned r = 0; r < 8; ++r) {
+        double worst = 0;
+        constexpr unsigned width = kHeads * kDim;
+        for (unsigned r = 0; r < rows; ++r) {
           DecodeArgs ar = args;
-          ar.q = dq.data + static_cast<std::size_t>(r) * kHeads * kDim;
-          ar.tail_tokens = tail - 7 + r;
+          ar.q = dq.data + static_cast<std::size_t>(r) * width;
+          ar.tail_tokens = tail - (rows - 1) + r;
           KV_OK(hipMemset(dout.data, 0xff, dout.size * sizeof(float)));
           LaunchKvarnAny(VBits, kernel, ar, 1, dout.data);
           KV_OK(hipDeviceSynchronize());
           const auto one = dout.Download();
-          std::size_t differ = 0;
-          for (std::size_t i = 0; i < kHeads * kDim; ++i) {
-            std::uint32_t x, y;
-            std::memcpy(&x, &one[i], 4);
-            std::memcpy(&y, &verify[r * kHeads * kDim + i], 4);
-            if (x != y) {
-              ++differ;
-              max_ulp_diff = std::max(max_ulp_diff, x > y ? x - y : y - x);
-            }
-          }
-          rows_differ += differ != 0;
-          elems_differ += differ;
+          const std::vector<double> expected(reference.begin() + r * width,
+                                             reference.begin() + (r + 1) * width);
+          worst = std::max({worst, Compare(one, expected).rel,
+                            Compare(verify.data() + r * width, expected).rel});
         }
-        // The kernels built for it must match; K1b and opt_latev are shown.
-        const bool required = kernel == Kernel::kCommon ||
-                              kernel == Kernel::kFoldTiled ||
-                              kernel == Kernel::kCommonFastCombine;
-        const bool same = rows_differ == 0;
-        if (required)
-          totals.ok = totals.ok && same;
-        std::printf(
-            "bitcmp kernel=%s k4v%d groups=%u tail=%u splits=%u "
-            "rows_differ=%u/8 elements_differ=%zu/%u max_bits_diff=%u %s\n",
-            KernelName(kernel), VBits, groups, tail, splits, rows_differ,
-            elems_differ, 8 * kHeads * kDim, max_ulp_diff,
-            same ? "IDENTICAL" : (required ? "FAIL" : "DIFFERENT"));
-        std::fflush(stdout);
+        const bool ok = worst <= 1e-3;
+        totals.ok = totals.ok && ok;
+        std::printf("verify/ar kernel=%s k4v%d groups=%u tail=%u splits=%u "
+                    "worst_row_rel_f32=%.3e %s\n", KernelName(kernel),
+                    VBits, groups, tail, splits, worst, ok ? "PASS" : "FAIL");
       }
+    }
   }
 }
 

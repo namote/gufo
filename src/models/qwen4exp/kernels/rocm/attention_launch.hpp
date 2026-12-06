@@ -5,16 +5,10 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
-using PerQueryLaunch = decltype(&Attention);
-PerQueryLaunch ResolvePerQuery(unsigned shape, int kvarn_bits,
-                               std::uint32_t heads, std::uint32_t kv_heads,
-                               std::uint32_t dim);
-
-using WmmaLaunch = decltype(&WmmaCausalAttention);
-// Select the compiled head count, mask and KV representation at plan creation.
-// A zero bit width selects FP16. A profile without a WMMA family returns null.
-WmmaLaunch ResolveWmmaAttention(route::WmmaPrefill profile, bool masked,
-                                int kvarn_bits);
+using hip::attention::PerQueryLaunch;
+using hip::attention::ResolvePerQuery;
+using hip::attention::ResolveWmmaAttention;
+using hip::attention::WmmaLaunch;
 
 // Entries for the resident KV precision. Both accept nonempty row/group
 // ranges; group zero belongs to the unquantized sink.

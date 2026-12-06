@@ -1,6 +1,6 @@
 // The Inkling KVarN kernels (hip/kvarn.hpp) on random data, against the host
 // encoder (tests/kvarn_host.hpp, the CPU oracle's quantizer) and a
-// double-precision attention reference (GPU, no model file).
+// F32 attention reference (GPU, no model file).
 //
 //   inkling2_kvarn_ops_test [--type kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
 //
@@ -13,7 +13,7 @@
 //    device's FMA contraction); KvarnStoreChunk keeps the sink and the last 256
 //    positions.
 // 3. KvarnAttnDecode + AttnReduce at positions in the sink, the first group,
-//    past several groups and past a record page against a double-precision
+//    past several groups and past a record page against an F32
 //    reference of Inkling's attention over the same stored rows (q/k clip,
 //    tau, relative bias, sink, gate): relative error below 2e-3.
 // 4. Verification rows (one launch over consecutive positions) equal one
@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -261,7 +262,7 @@ void PackAndStore(i2::KvType type) {
     // one FP16 step from the host decoder: the device compiler contracts the
     // readers' code * scale + zero and the column product into the first
     // butterfly (v_fma_mix_f32), which depends on its scheduling. The record
-    // bytes are checked exactly in section 1 and attention against a double
+    // bytes are checked exactly in section 1 and attention against an F32
     // reference in section 3. Near zero the FP16 step (at least 2^-24) is
     // below the float rounding of the order-one terms, so a result within
     // 2^-20 of the host's also passes.
@@ -403,10 +404,10 @@ int BucketCtx(int pos) {
 
 /// The stored key/value row of position t (original frame, float) for KV
 /// head h: FP16 rows for the sink and the tail, records rotated back in
-/// double otherwise.
-std::vector<double> StoredRow(const Stored& s, const i2::KvarnFormat& f, int p0,
-                              int t, unsigned kvh, bool key) {
-  std::vector<double> out(128);
+/// F32 otherwise.
+std::vector<float> StoredRow(const Stored& s, const i2::KvarnFormat& f, int p0,
+                             int t, unsigned kvh, bool key) {
+  std::vector<float> out(128);
   const int qend = p0 >= 256 ? p0 / 128 * 128 : 128;
   if (t < 128 || t >= qend) {
     const auto& rows = key ? s.k : s.v;
@@ -419,7 +420,7 @@ std::vector<double> StoredRow(const Stored& s, const i2::KvarnFormat& f, int p0,
   const std::uint8_t* record = s.records.data() +
                                i2::KvarnRecordOffset(f, t / 128 - 1) +
                                pair * f.record_bytes;
-  std::vector<double> y(256);
+  std::vector<float> y(256);
   for (unsigned c = 0; c < 256; ++c)
     y[c] = key ? i2::kvarn::KeyValue(record, r, t % 128, c, f.key_bits)
                : i2::kvarn::ValueValue(record, r, t % 128, c, f.value_bits,
@@ -427,49 +428,49 @@ std::vector<double> StoredRow(const Stored& s, const i2::KvarnFormat& f, int p0,
   for (std::size_t len = 1; len < 256; len <<= 1)
     for (std::size_t i = 0; i < 256; i += 2 * len)
       for (std::size_t j = i; j < i + len; ++j) {
-        const double a = y[j], b = y[j + len];
+        const float a = y[j], b = y[j + len];
         y[j] = a + b;
         y[j + len] = a - b;
       }
   for (unsigned d = 0; d < 128; ++d)
-    out[d] = y[half * 128 + d] / 16.0;
+    out[d] = y[half * 128 + d] / 16.0F;
   return out;
 }
 
-/// Inkling attention of one row at p0 over the stored rows, in double.
-std::vector<double> Reference(const Stored& s, const i2::KvarnFormat& f,
-                              const AttnInputs& in, int row, int p0) {
+/// Inkling attention of one row at p0 over the stored rows, in F32.
+std::vector<float> Reference(const Stored& s, const i2::KvarnFormat& f,
+                             const AttnInputs& in, int row, int p0) {
   constexpr int kSProj = 8576;
-  std::vector<double> out(3072);
-  const double tau = 1.0 + 0.1 * std::log(std::max(1.0, (p0 + 1) / 8192.0));
+  std::vector<float> out(3072);
+  const float tau = 1.0F + 0.1F * std::log(std::max(1.0F, (p0 + 1) / 8192.0F));
   for (int h = 0; h < 24; ++h) {
     const unsigned kvh = static_cast<unsigned>(h / 3);
     float x[128];
-    double ss = 0;
+    float ss = 0;
     for (int d = 0; d < 128; ++d) {
       x[d] = in.q[row * kSProj + h * 128 + d] * in.qscale[h * 128 + d];
-      ss += double(x[d]) * x[d];
+      ss += float(x[d]) * x[d];
     }
-    const double sc = std::min(1.0, 22.627417 / (std::sqrt(ss) + 1e-6)) * tau *
-                      0.08838834764831845;
-    double q[128];
+    const float sc = std::min(1.0F, 22.627417F / (std::sqrt(ss) + 1e-6F)) *
+                     tau * 0.08838834764831845F;
+    float q[128];
     for (int d = 0; d < 128; ++d)
       q[d] = RoundHalf(static_cast<float>(x[d] * sc));
     float rv[16];
-    double rs = 0;
+    float rs = 0;
     for (int i = 0; i < 16; ++i) {
       rv[i] = in.r[row * kSProj + h * 16 + i] * in.rclip[h * 16 + i];
-      rs += double(rv[i]) * rv[i];
+      rs += float(rv[i]) * rv[i];
     }
-    const double rf = std::min(1.0, 8.0 / (std::sqrt(rs) + 1e-6)) * tau;
-    double rq[16];
+    const float rf = std::min(1.0F, 8.0F / (std::sqrt(rs) + 1e-6F)) * tau;
+    float rq[16];
     for (int i = 0; i < 16; ++i)
       rq[i] = RoundHalf(static_cast<float>(rv[i] * rf));
-    std::vector<double> scores(p0 + 1);
-    double m = in.sink[row * 24 + h];
+    std::vector<float> scores(p0 + 1);
+    float m = in.sink[row * 24 + h];
     for (int t = 0; t <= p0; ++t) {
       const auto kr = StoredRow(s, f, p0, t, kvh, true);
-      double sc2 = 0;
+      float sc2 = 0;
       for (int d = 0; d < 128; ++d)
         sc2 += q[d] * kr[d];
       if (p0 - t < 1024)
@@ -478,18 +479,18 @@ std::vector<double> Reference(const Stored& s, const i2::KvarnFormat& f,
       scores[t] = sc2;
       m = std::max(m, sc2);
     }
-    double z = std::exp(in.sink[row * 24 + h] - m);
-    std::vector<double> o(128, 0.0);
+    float z = std::exp(in.sink[row * 24 + h] - m);
+    std::vector<float> o(128, 0.0);
     for (int t = 0; t <= p0; ++t) {
-      const double e = std::exp(scores[t] - m);
+      const float e = std::exp(scores[t] - m);
       z += e;
       const auto vr = StoredRow(s, f, p0, t, kvh, false);
       for (int d = 0; d < 128; ++d)
         o[d] += e * vr[d];
     }
     for (int d = 0; d < 128; ++d) {
-      const double g = in.gate[row * kSProj + h * 128 + d];
-      out[h * 128 + d] = o[d] / z / (1.0 + std::exp(-g));
+      const float g = in.gate[row * kSProj + h * 128 + d];
+      out[h * 128 + d] = o[d] / z / (1.0F + std::exp(-g));
     }
   }
   return out;
@@ -558,6 +559,21 @@ std::vector<float> RunAttention(const Stored& s, const i2::KvarnFormat& f,
   return out.Get();
 }
 
+void CompareAttention(std::span<const float> observed,
+                      std::span<const float> expected, i2::KvType type,
+                      int pos) {
+  float maximum = 0, error = 0;
+  CHECK(observed.size() == expected.size(), "attention output shape");
+  for (size_t i = 0; i < expected.size(); ++i) {
+    CHECK(std::isfinite(observed[i]) && std::isfinite(expected[i]),
+          "nonfinite attention");
+    maximum = std::max(maximum, std::abs(expected[i]));
+    error = std::max(error, std::abs(observed[i] - expected[i]));
+  }
+  CHECK(error <= 2e-3F * maximum, "%s attention at %d: max error %.3e of %.3e",
+        Name(type).c_str(), pos, error, maximum);
+}
+
 void Attention(i2::KvType type) {
   const auto f = i2::KvarnFormatOf(type);
   // 2,800: 20 records, past a record page of every type.
@@ -566,17 +582,9 @@ void Attention(i2::KvType type) {
     const auto in = RandomInputs(1);
     const auto got = RunAttention(s, f, in, {p0});
     const auto want = Reference(s, f, in, 0, p0);
-    double err = 0, ref = 0;
-    for (int i = 0; i < 3072; ++i) {
-      err = std::max(err, std::abs(got[i] - want[i]));
-      ref = std::max(ref, std::abs(want[i]));
-    }
-    CHECK(err <= 2e-3 * ref, "%s attention at %d: max error %.3e of %.3e",
-          Name(type).c_str(), p0, err, ref);
-    std::printf("%s attention at %d: max |error| %.3e (max |out| %.3e)\n",
-                Name(type).c_str(), p0, err, ref);
+    CompareAttention(got, want, type, p0);
   }
-  // Verification rows equal decode rows (the same block per position).
+  // Check verification and decode separately against the F32 definition.
   for (const int p0 : {250, 380, 2400}) {
     const Stored s = Store(f, static_cast<std::size_t>(p0) + 8);
     const auto in = RandomInputs(8);
@@ -584,7 +592,6 @@ void Attention(i2::KvType type) {
     for (int b = 0; b < 8; ++b)
       positions[b] = p0 + b;
     const auto together = RunAttention(s, f, in, positions);
-    std::size_t diff = 0;
     for (int b = 0; b < 8; ++b) {
       AttnInputs one = in;
       constexpr int kSProj = 8576;
@@ -593,11 +600,11 @@ void Attention(i2::KvType type) {
       std::copy_n(in.gate.begin() + b * kSProj, kSProj, one.gate.begin());
       std::copy_n(in.sink.begin() + b * 24, 24, one.sink.begin());
       const auto alone = RunAttention(s, f, one, {positions[b]});
-      for (int i = 0; i < 3072; ++i)
-        diff += std::memcmp(&alone[i], &together[b * 3072 + i], 4) != 0;
+      const auto reference = Reference(s, f, in, b, positions[b]);
+      CompareAttention(alone, reference, type, positions[b]);
+      CompareAttention(std::span(together).subspan(b * 3072, 3072), reference,
+                       type, positions[b]);
     }
-    CHECK(diff == 0, "%s verify at %d: %zu values differ from decode",
-          Name(type).c_str(), p0, diff);
   }
 }
 

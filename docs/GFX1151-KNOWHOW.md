@@ -6348,3 +6348,21 @@ or accepted performance loss for this change yet.
 | QKV, HC and GDN projection epilogues | Compare fused output buffers to unfused GPU buffers or per-profile kernels | Score the projection and the RMS/RoPE, residual mixer or recurrence against independent host formulas. QKV/GDN reuse the 1% peak-scaled projection budget. The HC injector allows 32 F32 epsilons times the sum of absolute products and the four-stream mixer 8 epsilons times (1 + absolute CPU output). Cache addresses, overwritten histories and unwritten guards keep their structural checks. |
 | Indexer and router | Fused and standalone output bits match | Check F32 keys, queries and pooled outputs within 1% of their peak signal, live ring rows within 0.1%, logits within 2e-5 of signal peak and probabilities within 2e-5 absolute. The CPU top-k IDs and unwritten rows remain exact. |
 | EXL3 grouped indexer at the dense tile boundary | Identical grouped and 64-token outputs | F32 projection and output Hadamard, relative L2 at most (K/16) × 2^-23, the existing X3 budget. |
+
+### Shared text and vision attention (stage 8f)
+
+The FP16 prefill kernels keep the recorded next-tile prefetch and WMMA QK/PV
+layout. The earlier single-call measurements were 3.250 to 2.500 ms at shallow
+depth and 51.595 to 46.107 ms at depth. The prior Flash-Next sparse prefill
+measured 13.7 useful TFLOPS at 8192. Stage 8f has no new GPU measurement.
+Inkling's former fused KV preparation and attention now take three launches
+including the split merge, up from two. Matched speed and model quality against
+production remain to be measured.
+
+| Operator | Previous criterion | Current criterion and reason |
+| --- | --- | --- |
+| GQA, causal and selected attention | Paged output, mask walks, replays or the last tile had to equal another device output byte for byte | Evaluate each logical cache against F32 masked softmax and V. Flash-Next per-query tests allow 32 or 64 F32 epsilons and gated WMMA uses its existing 0.01 absolute bound. A wrong page, mask or gate can affect both device controls. |
+| Packed queries, indexer and pooled keys | Exact prepared query bytes, GPU reduction tree, pooled FP16 replay bytes | Check F32 RMS, rotary pairs, per-head ReLU scores and block means. Bounds include position-dependent phase and FP16 storage rounding. Selector relative error is below 1e-5 (denominator at least one). Exact selected IDs, tie order, copied gates and untouched slots remain structural checks. |
+| 27B decode, WMMA and KVarN verification | Batched and scalar, packed, replayed or chunked contexts and log-sum-exp matched each other's bits | Use logical F32 K/V, the causal window and an independent softmax. Decode and window checks allow 1e-5 absolute error. The WMMA output and LSE check uses 0.002 of the peak reference magnitude. The KVarN pass and decode each use the existing 0.003 relative L2 bound. |
+| Inkling KVarN and the standalone KVarN bench | Eight verification rows were bitwise identical to single-row decode at each position | Check both calculations against decoded F32 attention. Inkling keeps 0.002 of peak absolute reference for bias, sink and gate. The bench applies its existing 0.001 relative L2 limit to each row. |
+| Vision and symmetric Q8 | No independent common operator test for both vision layouts or the Q8 row reader | Check bidirectional attention, transposed V, ragged tiles and independently scaled signed K/V. Vision uses relative L2 of 64 F32 epsilons or four storage epsilons. Q8 per-query uses 32 F32 epsilons and FP16 WMMA uses 0.003 absolute. |

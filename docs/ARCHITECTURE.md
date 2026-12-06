@@ -167,7 +167,7 @@ is created when its first kernel moves in:
 | `src/core/quant/exl3/` | EXL3 trellis and codebooks, H128 rotations, dense and expert projections, expert row tables, and prepared workspaces. The WMMA projection shares its contraction with `gemm/`. |
 | `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
-| `attention/` | WMMA causal prefill, decode, sparse block selection |
+| `attention/` | Masked, windowed and bidirectional attention for text and vision. Per-query, tiled WMMA and paged split-K implementations share GQA and KV reads. Sparse indexing and gated output are plan operations. |
 | `norm/` | RMSNorm and its fused forms |
 | `rope/` | RoPE, YaRN scaling |
 | `moe/` | Router top-k, gather, routed GEMM/GEMV, combine |
@@ -194,13 +194,9 @@ is created when its first kernel moves in:
   formula, with a bound stated before measuring.
 
 **Replaces:** `__global__` kernels per model (qwen4exp 159, qwen 136,
-inkling2 116) for RMSNorm, RoPE, WMMA prefill
-attention, KVarN read, argmax, MoE gather; `qwen4exp/kernels/rocm/qwen4/`
-(remaining routed instances);
-exact-dimension tables `kFusedHcMixers`, `kWmmaPrefills`,
-`kSsmConvs`, `kMaxHidden`; `qwen/hip/kernels`, `inkling2/hip`.
-Consolidation order, one family per step with a GPU pass each: WMMA
-attention, KVarN read, then the rest. The winner of each pair is
+inkling2 116) for RMSNorm, RoPE, argmax and MoE gather, and
+the exact-dimension tables `kFusedHcMixers`, `kSsmConvs` and `kMaxHidden`
+in the remaining model paths. Consolidation continues one family per step. The winner of each pair is
 decided by net gain (section 10); the other is deleted.
 ## 5. One add-term contract
 
@@ -381,7 +377,6 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| The 16-head host entry in `src/models/qwen4exp/kernels/rocm/wmma_heads16.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
 | `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
 | ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
 

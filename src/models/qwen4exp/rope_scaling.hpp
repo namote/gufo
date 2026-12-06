@@ -5,11 +5,7 @@
 #include <optional>
 #include <string>
 
-#if defined(__HIPCC__)
-#define QFN_HOST_DEVICE __host__ __device__
-#else
-#define QFN_HOST_DEVICE
-#endif
+#include "src/kernels/rocm/attention/rope.hpp"
 
 namespace gufo::models::qwen4exp {
 
@@ -30,14 +26,8 @@ struct RopeScaling {
 /// Rope angles use float positions, which are exact below 2^24.
 inline constexpr std::uint32_t kMaxRopePositions = 1U << 24;
 
-/// Launch constants shared by the CPU oracle and every HIP rope site.
-struct YarnRope {
-  std::uint32_t enabled{0};
-  float low{0.0F};         ///< First ramped rotary pair.
-  float high{0.0F};        ///< Pair from which frequencies are divided.
-  float inv_factor{1.0F};  ///< 1 / factor.
-  float mscale{1.0F};      ///< Multiplies cos and sin.
-};
+using hip::attention::YarnPairMultiplier;
+using hip::attention::YarnRope;
 
 /// Rejects non-finite or sub-unit factors, an original context outside
 /// (0, native], betas that are not beta_fast > beta_slow > 0, and scaled
@@ -87,17 +77,6 @@ struct YarnRope {
 [[nodiscard]] inline RopeScaling NormalizedRopeScaling(
     const RopeScaling& scaling) noexcept {
   return scaling.Enabled() ? scaling : RopeScaling{};
-}
-
-/// Frequency multiplier of rotary pair `pair`: 1 below `low`, 1 / factor
-/// from `high`, linear between (HF `linear_ramp_factor`).
-QFN_HOST_DEVICE inline float YarnPairMultiplier(const YarnRope& yarn,
-                                                std::uint32_t pair) noexcept {
-  const float width = yarn.high - yarn.low;
-  const float span = width > 0.001F ? width : 0.001F;
-  float ramp = (static_cast<float>(pair) - yarn.low) / span;
-  ramp = ramp < 0.0F ? 0.0F : (ramp > 1.0F ? 1.0F : ramp);
-  return 1.0F - ramp * (1.0F - yarn.inv_factor);
 }
 
 }  // namespace gufo::models::qwen4exp

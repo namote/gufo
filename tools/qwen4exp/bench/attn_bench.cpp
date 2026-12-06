@@ -265,7 +265,7 @@ int main(int argc, char** argv) try {
           gufo::models::qwen4exp::cpu::Rope(qh.data(), 1, kDim, 64,
                                             start_pos + row, 1e7F);
         }
-        const auto exact = Fp64Attention(
+        const auto exact = ReferenceAttention<double>(
             query, gate, kh, vh,
             mask.empty() ? nullptr
                          : mask.data() + std::size_t{row} * mask_words,

@@ -3,13 +3,15 @@
 // prefill attention on the WMMA matrix cores.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
-#include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
-#include "src/models/qwen4exp/kernels/rocm/wmma_attention.hpp"
-#include "src/models/qwen4exp/kvarn_plane.hpp"
-#include "src/models/qwen4exp/route_policy.hpp"
+#include <array>
 
-namespace gufo::models::qwen4exp::rocm {
+#include "src/kernels/rocm/attention/device.hpp"
+#include "src/kernels/rocm/attention/kv_read.hpp"
+#include "src/kernels/rocm/attention/merge.hpp"
+#include "src/kernels/rocm/attention/paged.hpp"
+#include "src/kernels/rocm/attention/selected_wmma.hpp"
+
+namespace gufo::hip::attention {
 
 namespace {
 
@@ -100,7 +102,7 @@ __global__ void CompactSelectionKernel(
 /// work costs the budget rather than the context.
 /// grid.z splits the key tiles round-robin across `gridDim.z` blocks; with
 /// more than one split each block writes (max, sum, unnormalized acc) to
-/// `partials[(t * heads + h) * splits + z]` and AttentionMergeKernel
+/// `partials[(t * heads + h) * splits + z]` and MergeSplits
 /// combines them, otherwise the normalized row goes straight to `out`.
 /// With `lists`/`counts` (CompactSelectionKernel's output, ratio 4 only) the
 /// selected blocks are read from the ready-made list instead of being
@@ -333,9 +335,8 @@ __global__ void AttentionKernel(
 #pragma unroll
     for (std::uint32_t g = 0; g < kGroup; ++g) {
       const float m_new = fmaxf(m[g], tile_max[g]);
-      rescale[g] = m[g] == -INFINITY ? 0.0f : __expf(m[g] - m_new);
-      const float pj =
-          s_mine[g] == -INFINITY ? 0.0f : __expf(s_mine[g] - m_new);
+      rescale[g] = SoftmaxScale(m[g], m_new);
+      const float pj = SoftmaxScale(s_mine[g], m_new);
       p[g][i] = pj;
       tile_sum[g] = pj;
       m[g] = m_new;
@@ -511,7 +512,8 @@ __global__ void AttentionKernel(
     }
     if (splits == 1) {
       if (i < d) {
-        out[(static_cast<std::size_t>(t) * heads + h) * d + i] = total / l[g];
+        out[(static_cast<std::size_t>(t) * heads + h) * d + i] =
+            l[g] ? total / l[g] : 0.F;
       }
     } else {
       float* part =
@@ -530,36 +532,32 @@ __global__ void AttentionKernel(
   }
 }
 
-/// grid (heads, queries): merges the split partials of one row with the
-/// usual log-sum-exp rescaling.
-__global__ void AttentionMergeKernel(const float* partials, float* out,
-                                     std::uint32_t heads, std::uint32_t d,
-                                     std::uint32_t splits) {
-  const std::uint32_t h = blockIdx.x;
-  const std::uint32_t t = blockIdx.y;
-  const std::uint32_t i = threadIdx.x;
-  const float* base =
-      partials + (static_cast<std::size_t>(t) * heads + h) * splits * (d + 2);
-  float m = -INFINITY;
-  for (std::uint32_t s = 0; s < splits; ++s) {
-    m = fmaxf(m, base[s * (d + 2)]);
-  }
-  float l = 0.0f;
-  float acc = 0.0f;
-  for (std::uint32_t s = 0; s < splits; ++s) {
-    const float* part = base + s * (d + 2);
-    const float ms = part[0];
-    const float scale = ms == -INFINITY ? 0.0f : __expf(ms - m);
-    l += part[1] * scale;
-    if (i < d) {
-      acc += part[2 + i] * scale;
+struct SelectedPartials {
+  const float* partials;
+  float* output;
+  unsigned heads, width, splits;
+  struct Row {
+    const float* part;
+    float* out;
+    unsigned stride;
+    __device__ float Sink() const { return -INFINITY; }
+    __device__ float Max(unsigned s) const {
+      return part[std::size_t{s} * stride];
     }
+    __device__ float Sum(unsigned s) const {
+      return part[std::size_t{s} * stride + 1];
+    }
+    __device__ float Numerator(unsigned s, unsigned d) const {
+      return part[std::size_t{s} * stride + 2 + d];
+    }
+    __device__ void Store(unsigned d, float x) const { out[d] = x; }
+  };
+  __device__ Row operator()(unsigned token, unsigned head) const {
+    const auto row = std::size_t{token} * heads + head;
+    return {partials + row * splits * (width + 2), output + row * width,
+            width + 2};
   }
-  if (i < d) {
-    out[(static_cast<std::size_t>(t) * heads + h) * d + i] = acc / l;
-  }
-}
-
+};
 template<unsigned Class, int Bits>
 void LaunchPerQuery(const float* q, const __half* k_cache,
                     const __half* v_cache, const std::uint32_t* mask,
@@ -600,33 +598,150 @@ void LaunchPerQuery(const float* q, const __half* k_cache,
                      partials, start_pos, heads, kv_heads, d, ratio, lists,
                      counts, list_capacity, kv_blocks, view, dense_prefix);
   if constexpr (merge)
-    hipLaunchKernelGGL(AttentionMergeKernel, dim3(heads, n_tokens),
-                       dim3(kThreads), 0, stream, partials, out, heads, d, z);
+    LaunchMerge<256>(SelectedPartials{partials, out, heads, d, z}, n_tokens,
+                     heads, z, stream);
 }
+// Other head geometries use the common per-query kernel. Only the causal
+// bounds, sparse block visibility and cache representation belong to this map.
+template<int Bits>
+struct SelectedRows {
+  const float* queries;
+  const __half *keys, *values;
+  const unsigned *mask, *pages, *position;
+  float *out, *partials;
+  unsigned words, heads, kv_heads, width, ratio, prefix, splits;
+  KvarnReadView cache;
+  struct Row {
+    const SelectedRows& map;
+    unsigned token, head, split, end;
+    std::size_t offset;
+    __device__ int Begin() const {
+      return std::uint64_t{end} * split / map.splits;
+    }
+    __device__ int End() const {
+      return std::uint64_t{end} * (split + 1) / map.splits;
+    }
+    __device__ float Query(unsigned d) const { return map.queries[offset + d]; }
+    template<bool Key>
+    __device__ float Read(unsigned pos, unsigned d) const {
+      const unsigned kv = head / (map.heads / map.kv_heads);
+      if constexpr (Bits) {
+        const auto source = KvarnSource(map.cache, end - 1, pos);
+        const auto raw = KvarnLoad8<Bits, Key>(map.cache, source, kv, d & ~7u);
+        return __half2float(reinterpret_cast<const __half*>(&raw)[d % 8]);
+      } else {
+        const auto row = KvRow(map.pages, pos);
+        const auto* base = Key ? map.keys : map.values;
+        return ReadKv<KvFormat::kFp16>(
+            base[(row * map.kv_heads + kv) * map.width + d]);
+      }
+    }
+    __device__ float Key(unsigned pos, unsigned d) const {
+      return Read<true>(pos, d);
+    }
+    __device__ float Value(unsigned pos, unsigned d) const {
+      return Read<false>(pos, d);
+    }
+    __device__ bool Visible(unsigned pos) const {
+      const unsigned block = pos / map.ratio;
+      return !map.mask || end - 1 < map.prefix || block >= end / map.ratio ||
+             (block / 32 < map.words &&
+              (map.mask[std::size_t{token} * map.words + block / 32] &
+               (1u << (block % 32))));
+    }
+    __device__ float Score(float dot, unsigned) const {
+      return dot * rsqrtf(float(map.width));
+    }
+    __device__ void Store(unsigned d, float value, float maximum,
+                          float sum) const {
+      if (map.splits == 1) {
+        map.out[offset + d] = sum ? value / sum : 0.F;
+        return;
+      }
+      float* part =
+          map.partials +
+          ((std::size_t{token} * map.heads + head) * map.splits + split) *
+              (map.width + 2);
+      part[d + 2] = value;
+      if (!d) {
+        part[0] = maximum;
+        part[1] = sum;
+      }
+    }
+  };
+  __device__ Row operator()(unsigned token, unsigned head,
+                            unsigned split) const {
+    return {*this,
+            token,
+            head,
+            split,
+            *position + token + 1,
+            (std::size_t{token} * heads + head) * width};
+  }
+};
+
+template<int Bits>
+void RunSelectedRows(const float* q, const __half* k, const __half* v,
+                     const unsigned* mask, unsigned words, float* out,
+                     float* partials, unsigned splits, unsigned n,
+                     const unsigned* start, unsigned heads, unsigned kv_heads,
+                     unsigned d, unsigned ratio, hipStream_t stream, unsigned*,
+                     unsigned*, unsigned, const unsigned* pages,
+                     const KvarnReadView* view, unsigned prefix) {
+  const SelectedRows<Bits> map{q,
+                               k,
+                               v,
+                               mask,
+                               pages,
+                               start,
+                               out,
+                               partials,
+                               words,
+                               heads,
+                               kv_heads,
+                               d,
+                               ratio,
+                               prefix,
+                               partials ? std::max(1u, splits) : 1,
+                               view ? *view : KvarnReadView{}};
+  if (d == 256)
+    attention::LaunchPerQuery<256>(map, n, heads, map.splits, stream);
+  else
+    attention::LaunchPerQuery<0>(map, n, heads, map.splits, stream, d);
+  if (map.splits > 1)
+    LaunchMerge<0>(SelectedPartials{partials, out, heads, d, map.splits}, n,
+                   heads, map.splits, stream, d);
+}
+
 template<int Bits>
 PerQueryLaunch QueryForShape(unsigned shape) {
   constexpr auto table = []<std::size_t... I>(std::index_sequence<I...>) {
     return std::array<PerQueryLaunch, sizeof...(I)>{LaunchPerQuery<I, Bits>...};
-  }(std::make_index_sequence<route::kPerQueryClasses>{});
+  }(std::make_index_sequence<kPerQueryClasses>{});
   return table.at(shape);
 }
 }  // namespace
 
+static int ReadBits(const KvarnReadView* view) {
+  if (view && !SupportedKvarnBits(view->bits))
+    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
+  return view ? view->bits : 0;
+}
+
 PerQueryLaunch ResolvePerQuery(unsigned shape, int bits, std::uint32_t heads,
                                std::uint32_t kv_heads, std::uint32_t d) {
-  // The kernel is written for 256-wide heads, and its blocks take two or
-  // four query heads that share one KV head.
-  if (d != 256)
-    throw std::invalid_argument("Attention requires 256-wide heads");
-  if (kv_heads == 0 || heads % kv_heads != 0 || (heads / kv_heads) % 4 != 0)
-    throw std::invalid_argument(
-        "Attention requires a multiple of 4 query heads per KV head");
-
+  if (!heads || !kv_heads || heads % kv_heads || !d ||
+      (bits && d != kKvarnHeadDim))
+    throw std::invalid_argument("invalid grouped attention head geometry");
+  const bool tiled = d == 256 && (heads / kv_heads) % 4 == 0;
+  auto entry = [&]<int Bits>() -> PerQueryLaunch {
+    return tiled ? QueryForShape<Bits>(shape) : RunSelectedRows<Bits>;
+  };
   if (!bits)
-    return QueryForShape<0>(shape);
+    return entry.template operator()<0>();
   PerQueryLaunch launch{};
-  DispatchKvarnBits(bits,
-                    [&]<int Bits>() { launch = QueryForShape<Bits>(shape); });
+  DispatchKvarnBits(
+      bits, [&]<int Bits>() { launch = entry.template operator()<Bits>(); });
   return launch;
 }
 
@@ -638,29 +753,41 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                hipStream_t stream, std::uint32_t* lists, std::uint32_t* counts,
                std::uint32_t list_capacity, const std::uint32_t* kv_blocks,
                const KvarnReadView* kvarn, std::uint32_t dense_prefix) {
-  if (kvarn && !SupportedKvarnBits(kvarn->bits))
-    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
+  if (!n_tokens)
+    return;
+  if (!ratio)
+    throw std::invalid_argument("selection block width must be positive");
   const std::uint32_t z = partials != nullptr ? std::max(splits, 1u) : 1u;
-  const auto shape = route::PerQueryClass(
+  const auto shape = PerQueryClass(
       n_tokens <= 2, ratio == 4 && mask && lists && counts && list_capacity,
       z > 1);
-  ResolvePerQuery(shape, kvarn ? kvarn->bits : 0, heads, kv_heads, d)(
+  ResolvePerQuery(shape, ReadBits(kvarn), heads, kv_heads, d)(
       q, k_cache, v_cache, mask, mask_words, out, partials, z, n_tokens,
       start_pos, heads, kv_heads, d, ratio, stream, lists, counts,
       list_capacity, kv_blocks, kvarn, dense_prefix);
 }
 
-// The 16-head template lives in its own lazily loaded code object.
-WmmaLaunch ResolveWmma16(bool masked, int bits);
-
-WmmaLaunch ResolveWmmaAttention(route::WmmaPrefill profile, bool masked,
+WmmaLaunch ResolveWmmaAttention(WmmaPrefill profile, bool masked,
                                 int kvarn_bits) {
+  if (profile != WmmaPrefill::kNone && !masked && !kvarn_bits)
+    return
+        [](const float* q, const float* gate, const __half* k, const __half* v,
+           const unsigned*, unsigned, float* out, unsigned rows, unsigned pos,
+           unsigned heads, unsigned kv_heads, unsigned, unsigned,
+           hipStream_t stream, bool last_only, const unsigned* pages,
+           const KvarnReadView*, unsigned gate_stride) {
+          return LaunchDenseRows(
+              q, gate, gate_stride, k, v, {pages, 0}, out, pos, rows, heads,
+              kv_heads, last_only && rows ? (rows - 1) / 16 * 16 : 0, stream);
+        };
   switch (profile) {
-    case route::WmmaPrefill::kHeads24:
-      return wmma_attention::Resolve<24>(masked, kvarn_bits);
-    case route::WmmaPrefill::kHeads16:
-      return ResolveWmma16(masked, kvarn_bits);
-    case route::WmmaPrefill::kNone:
+    case WmmaPrefill::kGroup12:
+      return wmma_attention::Resolve<12>(masked, kvarn_bits);
+    case WmmaPrefill::kGroup8:
+      return wmma_attention::Resolve<8>(masked, kvarn_bits);
+    case WmmaPrefill::kGroup4:
+      return wmma_attention::Resolve<4>(masked, kvarn_bits);
+    case WmmaPrefill::kNone:
       return nullptr;
   }
   return nullptr;
@@ -676,14 +803,19 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          bool last_only, const std::uint32_t* kv_blocks,
                          const KvarnReadView* kvarn,
                          std::uint32_t gate_stride) {
-  return wmma_attention::LaunchWmmaCausalAttention<
-      24, route::WmmaPrefill::kHeads24>(
-      q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens, start_pos,
-      heads, kv_heads, d, ratio, stream, last_only, kv_blocks, kvarn,
-      gate_stride);
+  const auto run =
+      ResolveWmmaAttention(WmmaPrefillKernel(heads, kv_heads, d, ratio),
+                           mask != nullptr, ReadBits(kvarn));
+  return run && run(q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens,
+                    start_pos, heads, kv_heads, d, ratio, stream, last_only,
+                    kv_blocks, kvarn, gate_stride);
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{AttentionMergeKernel};
+hipError_t PrepareSelected() {
+  hipFuncAttributes attributes{};
+  return hipFuncGetAttributes(
+      &attributes, reinterpret_cast<const void*>(CompactSelectionKernel));
+}
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace gufo::hip::attention

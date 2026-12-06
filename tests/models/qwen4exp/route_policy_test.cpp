@@ -154,9 +154,9 @@ route::WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,
   if (kv_heads != 2 || head_dim != 256 || ratio != 4)
     return route::WmmaPrefill::kNone;
   if (heads == 24)
-    return route::WmmaPrefill::kHeads24;
+    return route::WmmaPrefill::kGroup12;
   if (heads == 16)
-    return route::WmmaPrefill::kHeads16;
+    return route::WmmaPrefill::kGroup8;
   return route::WmmaPrefill::kNone;
 }
 
@@ -315,7 +315,7 @@ void CheckFlashNext() {
   Require(sr.ssm_fused_conv, "Flash-Next SSM fused conv");
   Require(sr.ssm_out_half, "Flash-Next SSM out half route");
   Require(sr.w8a8_wave64_out_projection, "Flash-Next wave64 out projection");
-  Require(p.wmma_prefill == route::WmmaPrefill::kHeads24 &&
+  Require(p.wmma_prefill == route::WmmaPrefill::kGroup12 &&
               p.wmma_context_limit == 262144,
           "Flash-Next WMMA 24-head kernel, 262144 tokens");
 }
@@ -338,7 +338,7 @@ void CheckQwen4() {
   Require(sr.ssm_fused_conv, "Qwen4 SSM fused conv over 8192 channels");
   Require(sr.ssm_out_half, "Qwen4 SSM out F16 route, four row tiles");
   Require(!sr.w8a8_wave64_out_projection, "Qwen4 wave64 route must be off");
-  Require(p.wmma_prefill == route::WmmaPrefill::kHeads16 &&
+  Require(p.wmma_prefill == route::WmmaPrefill::kGroup8 &&
               p.wmma_context_limit == 262144,
           "Qwen4 WMMA prefill takes the 16-head kernel");
   using gufo::hip::gemm::PreferTiledProjection;
@@ -389,9 +389,9 @@ void CheckSynthetic() {
             "aligned 384 x 12288 uses the shared Q8 epilogue");
     Require(sr.attention_qkv_epilogue, "32-head QKV epilogue");
     Require(sr.ssm_fused_conv, "12288-channel SSM convolution");
-    Require(p.wmma_prefill == route::WmmaPrefill::kNone &&
-                p.wmma_context_limit == 0,
-            "no 32-head WMMA prefill instance");
+    Require(p.wmma_prefill == route::WmmaPrefill::kGroup8 &&
+                p.wmma_context_limit == route::kWmmaMaskTokens,
+            "32 query heads partition into complete WMMA groups");
     Require(sr.w8a8_wave64_out_projection,
             "3072 x 8192 has the alignment and reduction depth for wave64");
   }
@@ -404,7 +404,7 @@ void CheckSynthetic() {
     const ShapeRoutes sr = ShapeRoutesFor(c);
     Require(sr.attention_qkv_epilogue, "16-head QKV epilogue at K 3072");
     Require(sr.ssm_fused_conv, "8192-channel SSM conv at K 3072");
-    Require(p.wmma_prefill == route::WmmaPrefill::kHeads16,
+    Require(p.wmma_prefill == route::WmmaPrefill::kGroup8,
             "16-head WMMA prefill at hidden 3072");
     Require(p.hc_projection && sr.ssm_out_half,
             "generic HC pair and SSM out at hidden 3072");

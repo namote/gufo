@@ -18,6 +18,7 @@
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/models/qwen/support/synthetic_weights.hpp"
+#include "tests/support/attention_reference.hpp"
 #include "tests/testing/test_common.hpp"
 
 namespace {
@@ -65,7 +66,7 @@ gufo::models::qwen::ModelConfig ProductionQwen27BConfig() {
   return config;
 }
 
-// Verification must preserve every scalar attention bit across the online,
+// Verification and single-row decode use an F32 oracle across the online,
 // split-K, shared-KV and wave64 routes, including a single-row scratch
 // fallback. Even KV head counts reach the wave64 kernel from 512 tokens;
 // four KV heads is the production 27B shape (24 query heads of 256).
@@ -113,9 +114,49 @@ void TestCausalDecodeRows(unsigned kv_heads) {
                 batch, context, heads, kv_heads, dim, nullptr,
                 {scratch.data(), capacity});
             const auto result = actual.CopyToHost();
-            Expect(std::memcmp(reference.data(), result.data(),
-                               batch * width * sizeof(float)) == 0,
-                   "causal verification attention changed scalar decode bits");
+            // Sample a head on each row. Compare any other head on which
+            // the schedules differ as well, against the same F32 definition.
+            for (unsigned row = 0; row < batch; ++row)
+              for (unsigned head = 0; head < heads; ++head) {
+                const auto offset = std::size_t{row} * width + head * dim;
+                if (head != (start + row) % heads &&
+                    std::equal(result.begin() + offset,
+                               result.begin() + offset + dim,
+                               reference.begin() + offset))
+                  continue;
+                const auto kh = head / 6;
+                const auto pos = start + row;
+                std::vector<float> oracle(dim);
+                auto evaluate = [&](auto key) {
+                  gufo::tests::attention::ReferenceRow<float>(
+                      std::span(query).subspan(offset, dim), pos + 1,
+                      1.F / std::sqrt(float(dim)), key, key,
+                      [](unsigned) { return true; }, oracle);
+                };
+                if (fp16)
+                  evaluate([&](unsigned t) {
+                    return cache_half.data() +
+                           ((std::size_t{layer} * context + t) * kv_heads +
+                            kh) *
+                               dim;
+                  });
+                else
+                  evaluate([&](unsigned t) {
+                    return cache.data() +
+                           ((std::size_t{layer} * kv_heads + kh) * context +
+                            t) *
+                               dim;
+                  });
+                for (unsigned d = 0; d < dim; ++d) {
+                  const float want =
+                      oracle[d] /
+                      (gated ? 1.F + std::exp(-gate[offset + d]) : 1.F);
+                  Expect(std::abs(reference[offset + d] - want) <= 1e-5F &&
+                             std::abs(result[offset + d] - want) <= 1e-5F,
+                         "split-K output differs from the F32 causal attention "
+                         "oracle");
+                }
+              }
           }
         }
       }

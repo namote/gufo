@@ -295,19 +295,15 @@ struct AttnArgs {
   int ldp = 0;     // token stride of q / r / gate (decode batches); out is
                    // [nb][3072], sink [nb][24]
   int ws_tok = 0;  // token stride of ws_m / ws_l (floats); ws_o is ws_tok * 128
-  int nrows = 0;   // attn_decode_rows: rows of the step (groups of NB per z)
 };
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb = 1);
 /// The split reduction of AttnDecode alone (the sink, the gate, the output):
 /// for partials another kernel wrote in its layout (hip/kvarn.hip).
 void AttnReduce(hipStream_t s, const AttnArgs& a, int nb = 1);
-/// KvPrep and the attention in one launch, then the split reduction, for rows
-/// of distinct sessions (no verification capture): the same arithmetic.
+/// Write each session's K/V row before its split decode.
 void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,
                   int nb = 1);
-/// AttnDecode of nb (2 to 4) rows of one session at consecutive positions
-/// (a verification step) on a global visit: one block reads each K/V tile for
-/// all rows; every row's result is AttnDecode's.
+/// Consecutive verification rows share the first session's cache slot.
 void AttnDecodeRows(hipStream_t s, const AttnArgs& a, int nb);
 
 /// Counting sort of pair -> expert (P <= 4096): offsets [E+1], sorted pair ids.
