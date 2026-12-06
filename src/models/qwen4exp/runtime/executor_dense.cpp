@@ -625,7 +625,15 @@ bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
       // The staging buffer may already hold this input (a producer wrote
       // it, or the previous projection read the same rows).
       const float* src = x + static_cast<std::size_t>(r0) * w.cols;
-      if (f16) {
+      // The side stream (an overlapped shared expert's Q8_0 gate/up of
+      // 2048+ rows) reads s_.x_half only when it already holds these rows:
+      // narrowing there would race the routed experts reading s_.x_half
+      // and the host staging cache on the main stream. A miss takes the
+      // W8A8 route on s_.x_q8t, which the side stream owns until JoinSide.
+      const bool half_ready =
+          staging_.half_src == src && staging_.half_rows == rows &&
+          staging_.half_cols == w.cols && !staging_.half_bf16;
+      if (f16 && (stream_ != side_stream_ || half_ready)) {
         PrepareHalfInput(src, rows, w.cols);
         if (!DenseF16Gemm(w.data, static_cast<const __half*>(s_.x_half),
                           out + static_cast<std::size_t>(r0) * w.rows, rows,
