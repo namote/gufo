@@ -3,14 +3,10 @@
 #include <cstdint>
 #include <iostream>
 #include <string_view>
-#include <vector>
+
+#include "src/models/qwen/prompt_plan.hpp"
 
 namespace {
-
-enum class Attempt {
-  kTiled,
-  kBaseline,
-};
 
 int failures{0};
 
@@ -21,23 +17,29 @@ void Check(bool condition, std::string_view message) {
   }
 }
 
-void TestDispatchThresholdAndFallbackOrder() {
-  using gufo::hip::detail::DispatchPrefillAttention;
-  for (const std::size_t length : {1023U, 1024U}) {
-    for (const bool supported : {false, true}) {
-      std::vector<Attempt> attempts;
-      DispatchPrefillAttention(
-          length,
-          [&] {
-            attempts.push_back(Attempt::kTiled);
-            return supported;
-          },
-          [&] { attempts.push_back(Attempt::kBaseline); });
-      const auto expected =
-          length < 1024 ? std::vector{Attempt::kBaseline}
-          : supported   ? std::vector{Attempt::kTiled}
-                        : std::vector{Attempt::kTiled, Attempt::kBaseline};
-      Check(attempts == expected, "threshold and unsupported-shape fallback");
+void TestBoundPromptAttention() {
+  using namespace gufo;
+  models::qwen::ModelConfig c;
+  c.num_attention_heads = 24;
+  models::QwenLayerWeights w;
+  w.is_full_attention = true;
+  for (unsigned length : {1023u, 1024u}) {
+    Check(hip::detail::ShouldAttemptOptimizedAttention(length) ==
+              (length >= 1024),
+          "optimized attention telemetry threshold");
+    for (bool f16 : {false, true}) {
+      const bool wmma = hip::detail::IsTiledAttentionSupported(
+          {length, 0, 4096, c.num_attention_heads, c.num_key_value_heads,
+           c.head_dim, f16, f16});
+      const auto list = models::qwen::PromptMixer(c, w, 3, models::qwen::Multi,
+                                                  {.wmma = wmma});
+      auto count = [&](std::string_view family) {
+        return std::ranges::count(list.launches, family,
+                                  &core::plan::Launch::kernel);
+      };
+      Check(count("wmma") == unsigned(f16) &&
+                count("attention") == unsigned(!f16),
+            "bound attention uses the supported family exactly once");
     }
   }
 }
@@ -131,7 +133,7 @@ void TestDecodeSplitPolicy() {
 }  // namespace
 
 int main() {
-  TestDispatchThresholdAndFallbackOrder();
+  TestBoundPromptAttention();
   TestBackendSupportPredicates();
   TestDecodeSplitPolicy();
   Check(gufo::hip::detail::BatchedAttentionScoresFitLds(16128),

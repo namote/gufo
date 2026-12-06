@@ -71,6 +71,10 @@ public:
                              std::size_t k, hipStream_t stream = nullptr,
                              HipblasLtDispatchInfo* dispatch_info = nullptr);
 
+  void RunBf16OrBlas(hipblasHandle_t handle, const void* weight, const void* x,
+                     float* y, std::size_t rows, std::size_t m, std::size_t k,
+                     hipStream_t stream);
+
   /// Benchmarks supported algorithms, installs the fastest plan, and retains
   /// it for SavePlans(). Buffers must use the same layout as RunBf16().
   [[nodiscard]] bool TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
@@ -152,30 +156,6 @@ namespace detail {
                                                  std::size_t m, std::size_t k,
                                                  hipStream_t stream,
                                                  std::size_t groups = 1);
-
-/// opt-q4kxl: true for the formats that run natively through the K-quant GPU
-/// kernels -- the blocked WMMA GEMM at prefill batch, the exact shared-weight
-/// kernel at draft width, and the routing and activation-fusion gates that feed
-/// them. That is everything with a DecodeQuantSub16 implementation except Q8_0
-/// (which keeps its own untouched kernels) and Q8_K (whose row layout carries
-/// block sums the WMMA staging does not use).
-///
-/// The name says Wmma for the kernel it was introduced for; the predicate is
-/// now the general "decoded in-kernel from packed form" test.
-[[nodiscard]] constexpr bool IsNativeWmmaQuant(core::GgmlType type) noexcept {
-  switch (type) {
-    case core::GgmlType::kQ4_K:
-    case core::GgmlType::kQ5_K:
-    case core::GgmlType::kQ6_K:
-    case core::GgmlType::kQ3_K:
-    case core::GgmlType::kIQ4_NL:
-    case core::GgmlType::kIQ4_XS:
-    case core::GgmlType::kIQ3_S:
-      return true;
-    default:
-      return false;
-  }
-}
 
 }  // namespace detail
 

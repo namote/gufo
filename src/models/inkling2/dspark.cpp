@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "src/core/hip/host_allocations.hpp"
+#include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
+#include "src/models/inkling2/dspark_proposal_plan.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
@@ -90,7 +92,6 @@ struct Drafter::Impl {
   // work items of n = 1 .. 8 rows (one item each) for injections
   int* small_items = nullptr;
   int *it_n, *it_e, *it_s, *it_c;  // GEMM work items (n rows)
-  int* blk_items;                  // the 8-row block: one item
   static constexpr int kMaxInject = 2048;
 
   template<class T>
@@ -138,9 +139,212 @@ struct Drafter::Impl {
   const float* F32(std::string_view n, std::uint64_t e, std::size_t* tot) {
     return static_cast<const float*>(Upload(Need(n, GgmlType::kF32, e), tot));
   }
-  const void* Q8(std::string_view n, std::uint64_t e, std::size_t* tot) {
-    return Upload(Need(n, GgmlType::kQ8_0, e), tot);
+
+  // QKV has three destinations, gate/up two, and each writer one. The same
+  // resident bindings feed the BF16 and Q8_0 group kernels.
+  struct ProjectionGroup {
+    const void* w[3];
+    int m[3];
+    float* y[3];
+    int count, k;
+    const float* f32;
+    const _Float16* f16;
+  };
+  std::array<std::array<ProjectionGroup,
+                        static_cast<unsigned>(dsp::Projection::Count)>,
+             std::tuple_size_v<decltype(layer)>>
+      proposal_groups;
+  struct Proposal {
+    Impl& I;
+    hipStream_t s;
+    std::span<Request> req;
+    const HeadDelta& delta;
+    const int S = static_cast<int>(req.size()), nrows = B * S;
+    static constexpr int B = dsp::kBlock, R = kHeadRows;
+    std::array<bool, dsp::kHeadSessions> live{};
+    dsp::LrBatch lr{};
+    int i = 0, lane = 0;
+    using Op = core::plan::BoundLaunch;
+    void embed() {
+      for (int g = 0; g < S; ++g) {
+        auto offset = std::size_t(g) * B * kE;
+        dsp::Embed(s, I.target.token_embd, I.target.token_embd_type,
+                   I.target.token_embd_norm, I.d_anchor + g, I.mask,
+                   I.layer[0].attn_norm, I.x + offset, I.h + offset,
+                   I.h16 + offset, I.eps);
+      }
+    }
+    template<bool Bf>
+    void project(const Op& op) {
+      const auto& g = I.proposal_groups[op.layer][op.shape.range];
+      if constexpr (Bf)
+        I.Bf16(s, g.count, g.w, g.m, g.y, g.k, g.f32, g.k, nrows);
+      else
+        dsp::Gemv8N(s, g.count, g.w, g.m, g.k, g.f16, g.y, nrows, I.qa, I.qs);
+    }
+    void qk(const Op& op) {
+      const auto g = op.shape.range;
+      const auto row = std::size_t(g) * B;
+      const auto& L = I.layer[op.layer];
+      dsp::QkNormRope(s, I.q + row * 3072, I.k + row * 1024, L.q_norm, L.k_norm,
+                      I.d_pos + g, I.theta, I.eps);
+    }
+    template<bool Bf>
+    void attention(const Op& op) {
+      const auto g = op.shape.range;
+      const auto row = std::size_t(g) * B;
+      const auto& st = *req[g].st;
+      const auto l = op.layer;
+      dsp::AttnArgs a{};
+      a.q = I.q + row * 3072;
+      a.k = I.k + row * 1024;
+      a.v = I.v + row * 1024;
+      a.kc = static_cast<const _Float16*>(st.k[l]);
+      a.vc = static_cast<const _Float16*>(st.v[l]);
+      a.cap = static_cast<int>(st.cap[l]);
+      a.pos = I.d_pos + g;
+      a.window = WindowLayer(l) ? static_cast<int>(kWindow) : 0;
+      a.first = static_cast<int>(st.first);
+      a.ws = I.wsa;
+      if constexpr (Bf)
+        a.out = I.o32 + row * 3072;
+      else
+        a.out16 = I.o16 + row * 3072;
+      const int pos = static_cast<int>(req[g].pos),
+                lo = std::max(a.first,
+                              a.window ? std::max(0, pos - a.window) : 0);
+      a.nsplits = std::clamp((std::max(0, pos - lo) + B + 127) / 128, 2,
+                             dsp::kAttnSplits);
+      dsp::Attn(s, a);
+    }
+    template<bool Next>
+    void norm(const Op& op) {
+      const auto l = op.layer;
+      const auto* gamma =
+          Next
+              ? (l + 1 < I.layer.size() ? I.layer[l + 1].attn_norm : I.out_norm)
+              : I.layer[l].ffn_norm;
+      dsp::AddNorm(s, I.x, I.y, gamma, I.h, I.h16, nrows, I.eps);
+    }
+    template<bool Bf>
+    void swiglu() {
+      dsp::Swiglu(s, I.g, I.u, Bf ? nullptr : I.a16, nrows * 9216,
+                  Bf ? I.a32 : nullptr);
+    }
+    void bf_head() {
+      fs::Bf16Gemv hg{};
+      hg.k = kE;
+      hg.x = I.h;
+      hg.ldx = kE;
+      hg.nb = nrows;
+      hg.m[hg.n++] = {.w = I.target.output,
+                      .rows = R,
+                      .in = 0,
+                      .y = I.base,
+                      .ys = R,
+                      .rowmap = I.head_ids};
+      fs::GemvBf16(s, hg);
+    }
+    void q8_head() {
+      dsp::Gemv8(s, I.head, R, kE, I.h16, I.base, nrows, I.qa, I.qs);
+    }
+    void head_delta() {
+      if (delta)
+        for (int g = 0; g < S; ++g)
+          if (req[g].n > 0)
+            delta(s, g, I.h + std::size_t(g) * B * kE,
+                  I.base + std::size_t(g) * B * R, B, R, I.head_ids);
+    }
+    void markov() {
+      lr.count = 0;
+      for (int g = 0; g < S; ++g)
+        if (live[g]) {
+          dsp::MarkovArgs ma{.w1 = I.w1,
+                             .wj = I.wj,
+                             .bj = I.bj,
+                             .h = I.h + std::size_t(g) * B * kE,
+                             .f = req[g].st->f,
+                             .state = I.state + g * 256,
+                             .joint = I.joint + g * 1024,
+                             .prev = I.d_prev + g,
+                             .row = i};
+          dsp::MarkovStep(s, ma);
+          lr.base[lr.count] = I.base + (std::size_t(g) * B + i) * R;
+          lr.lat[lr.count] = ma.joint + 3 * dsp::kRank;
+          lr.out[lr.count++] = I.logits + std::size_t(g) * R;
+        }
+    }
+    template<bool Bf>
+    void logits() {
+      if constexpr (Bf)
+        dsp::LrLogitsBf16Batch(s, I.ptb, I.cb, lr, R);
+      else
+        dsp::LrLogits8Batch(s, I.pt, I.ps, I.cb, lr, R);
+    }
+    template<bool Coupled>
+    void draw() {
+      const auto g = lane, offset = g * I.proposal_capacity;
+      float* logits = I.logits + std::size_t(g) * R;
+      float* ws = I.ws + g * (3 * 128 + 1);
+      if constexpr (Coupled) {
+        const auto& p = *req[g].coupled;
+        dsp::CoupledSample(s, logits, R, I.head_ids, I.target.softcap,
+                           p.temperature, p.min_p, p.u[i - 1], ws,
+                           I.d_tokens + offset, i - 1, I.d_prev + g,
+                           I.d_conf + offset);
+      } else
+        dsp::Argmax(s, logits, R, I.head_ids, ws, I.d_tokens + offset, i - 1,
+                    I.d_prev + g, I.d_conf + offset);
+    }
+  };
+  using ProposalPass = std::vector<core::plan::BoundLaunch>;
+  std::array<ProposalPass, dsp::kHeadSessions> blocks;
+  ProposalPass markov, draws[2];
+  void PrepareProposal() {
+    using F = Proposal;
+    using core::plan::FamilyKernel;
+    core::plan::KernelTable kernels{
+        {"embed", FamilyKernel<F, &F::embed>},
+        {"qk_rope", FamilyKernel<F, &F::qk>},
+        {"attn_f32", FamilyKernel<F, &F::attention<true>>},
+        {"attn_f16", FamilyKernel<F, &F::attention<false>>},
+        {"ffn_norm", FamilyKernel<F, &F::norm<false>>},
+        {"next_norm", FamilyKernel<F, &F::norm<true>>},
+        {"swiglu_f32", FamilyKernel<F, &F::swiglu<true>>},
+        {"swiglu_f16", FamilyKernel<F, &F::swiglu<false>>},
+        {"head_bf16", FamilyKernel<F, &F::bf_head>},
+        {"head_q8", FamilyKernel<F, &F::q8_head>},
+        {"head_delta", FamilyKernel<F, &F::head_delta>},
+        {"markov", FamilyKernel<F, &F::markov>},
+        {"lr_bf16", FamilyKernel<F, &F::logits<true>>},
+        {"lr_q8", FamilyKernel<F, &F::logits<false>>},
+        {"argmax", FamilyKernel<F, &F::draw<false>>},
+        {"coupled", FamilyKernel<F, &F::draw<true>>}};
+    for (auto name : {"qkv_bf16", "out_bf16", "gate_bf16", "down_bf16"})
+      kernels.emplace(name, FamilyKernel<F, &F::project<true>>);
+    for (auto name : {"qkv_q8", "out_q8", "gate_q8", "down_q8"})
+      kernels.emplace(name, FamilyKernel<F, &F::project<false>>);
+    for (std::size_t i = 0; i < layer.size(); ++i) {
+      const auto& l = layer[i];
+      auto bind = [&](dsp::Projection r, ProjectionGroup group) {
+        proposal_groups[i][static_cast<unsigned>(r)] = group;
+      };
+      bind(dsp::Projection::Qkv,
+           {{l.wq, l.wk, l.wv}, {3072, 1024, 1024}, {q, k, v}, 3, kE, h, h16});
+      bind(dsp::Projection::AttentionOut,
+           {{l.wo}, {kE}, {y}, 1, 3072, o32, o16});
+      bind(dsp::Projection::GateUp,
+           {{l.wg, l.wu}, {9216, 9216}, {g, u}, 2, kE, h, h16});
+      bind(dsp::Projection::Down, {{l.wd}, {kE}, {y}, 1, 9216, a32, a16});
+    }
+    for (unsigned n = 0; n < blocks.size(); ++n)
+      blocks[n] = BuildPlan(
+          dsp::ProposalBlock(n + 1, layer.size(), bf16, head_bf16), kernels);
+    markov = BuildPlan(dsp::ProposalMarkov(bf16), kernels);
+    for (bool coupled : {false, true})
+      draws[coupled] = BuildPlan(dsp::ProposalDraw(coupled), kernels);
   }
+
   /// A BF16 drafter quantized to Q8_0 at load (DraftPrecision::kQ8_0).
   bool q8_at_load = false;
   /// A layer matrix in the drafter's matrix type.
@@ -192,9 +396,150 @@ struct Drafter::Impl {
     it.tile = tile;
     return it;
   }
-  void Gemm(hipStream_t s, const void* w, int m, int k, const void* a,
-            float* out, const fs::GemmItems& it) {
-    fs::GemmDense(s, w, m, k, a, out, it);
+  struct Injection {
+    Impl& e;
+    hipStream_t s;
+    std::span<const Rows> rows;
+    int m;
+    std::span<const InjectCapture> captures{};
+    int done{};
+    fs::GemmItems it{};
+    template<class F>
+    void each(F visit) {
+      int off = 0;
+      for (const Rows& r : rows) {
+        if (r.n <= 0)
+          continue;
+        visit(r, off);
+        off += r.n;
+      }
+    }
+    void items() {
+      if (m <= 8) {
+        int* b = e.small_items + (m - 1) * 4;
+        it = e.Items(b, b + 1, b + 2, b + 3, m, 64);
+      } else {
+        const int tile = m >= 256 ? 128 : 64;
+        const int ni = (m + tile - 1) / tile;
+        // Pageable stack buffer: hipMemcpyAsync stages it before returning, so
+        // back-to-back ubatches never overwrite each other's item lists.
+        int items[1 + 2 * (Impl::kMaxInject / 64)];
+        items[0] = ni;
+        for (int i = 0; i < ni; ++i) {
+          items[1 + i] = i * tile;
+          items[1 + ni + i] = std::min(tile, m - i * tile);
+        }
+        Check(hipMemcpyAsync(e.it_n, items, 4, hipMemcpyHostToDevice, s),
+              "items");
+        Check(
+            hipMemcpyAsync(e.it_s, items + 1, ni * 4, hipMemcpyHostToDevice, s),
+            "items");
+        Check(hipMemcpyAsync(e.it_c, items + 1 + ni, ni * 4,
+                             hipMemcpyHostToDevice, s),
+              "items");
+        it = e.Items(e.it_n, e.it_e, e.it_s, e.it_c, m, tile);
+      }
+    }
+    void mix() {
+      each([&](const Rows& r, int off) {
+        dsp::MixArgs ma{};
+        ma.feat = r.feats;
+        std::memcpy(ma.alpha, e.alpha, sizeof ma.alpha);
+        for (int l = 0; l < 3; ++l)
+          ma.w[l] = e.layer[l].ctx_norm;
+        ma.w[3] = e.markov_norm;
+        ma.out = e.mix + static_cast<std::size_t>(off) * 4 * kE;
+        ma.out16 = e.mix16 + static_cast<std::size_t>(off) * kE;
+        ma.n = r.n;
+        ma.ld16 = m;
+        ma.eps = e.eps;
+        dsp::Mix(s, ma);
+      });
+    }
+    void checkpoint() {
+      for (const auto& cap : captures)
+        if (cap.dst && cap.row >= done && cap.row < done + m)
+          Check(hipMemcpyAsync(
+                    cap.dst,
+                    e.mix +
+                        (static_cast<std::size_t>(cap.row - done) * 4 + 3) * kE,
+                    kE * 4, hipMemcpyDeviceToDevice, s),
+                "markov checkpoint");
+    }
+    template<bool Bf>
+    void kv(const core::plan::BoundLaunch& op) {
+      const auto l = op.layer;
+      const void* w[]{e.layer[l].wk_ctx, e.layer[l].wv_ctx};
+      const int sizes[]{1024, 1024};
+      float* y[]{e.ikv, e.ikv + static_cast<std::size_t>(m) * 1024};
+      if constexpr (Bf)
+        e.Bf16(s, 2, w, sizes, y, kE, e.mix + l * kE, 4 * kE, m);
+      else
+        dsp::Gemv8N(s, 2, w, sizes, kE,
+                    e.mix16 + static_cast<std::size_t>(l) * m * kE, y, m, e.qa,
+                    e.qs);
+    }
+    template<bool Value>
+    void dense(const core::plan::BoundLaunch& op) {
+      const auto& layer = e.layer[op.layer];
+      fs::GemmDense(s, Value ? layer.wv_ctx : layer.wk_ctx, 1024, kE,
+                    e.mix16 + static_cast<std::size_t>(op.layer) * m * kE,
+                    e.ikv + (Value ? static_cast<std::size_t>(m) * 1024 : 0),
+                    it);
+    }
+    void store(const core::plan::BoundLaunch& op) {
+      const auto l = op.layer;
+      each([&](const Rows& r, int off) {
+        State& st = *r.st;
+        dsp::KvStoreArgs ka{};
+        ka.k = e.ikv + static_cast<std::size_t>(off) * 1024;
+        ka.v = e.ikv + static_cast<std::size_t>(m) * 1024 +
+               static_cast<std::size_t>(off) * 1024;
+        ka.ldk = ka.ldv = 1024;
+        ka.knorm = e.layer[l].k_ctx_norm;
+        ka.kc = static_cast<_Float16*>(st.k[l]);
+        ka.vc = static_cast<_Float16*>(st.v[l]);
+        ka.cap = static_cast<int>(st.cap[l]);
+        ka.pos0 = static_cast<int>(r.pos0);
+        ka.n = r.n;
+        ka.theta = e.theta;
+        ka.eps = e.eps;
+        dsp::KvStore(s, ka);
+      });
+    }
+    void finish() {
+      each([&](const Rows& r, int off) {
+        State& st = *r.st;
+        if (r.pos0 > st.valid || r.pos0 < st.first)
+          st.first = r.pos0;  // a gap: the context before pos0 is missing
+        // the Markov context of the request's last row
+        Check(
+            hipMemcpyAsync(
+                st.f,
+                e.mix + (static_cast<std::size_t>(off + r.n - 1) * 4 + 3) * kE,
+                kE * 4, hipMemcpyDeviceToDevice, s),
+            "markov context");
+        st.f_pos = r.pos0 + static_cast<std::size_t>(r.n) - 1;
+        st.valid = r.pos0 + static_cast<std::size_t>(r.n);
+      });
+    }
+  };
+  std::array<std::vector<core::plan::BoundLaunch>, 2> injection;
+  void PrepareInjection() {
+    using namespace core::plan;
+    using F = Injection;
+    static const KernelTable kernels{
+        {"Items", FamilyKernel<F, &F::items>},
+        {"Mix", FamilyKernel<F, &F::mix>},
+        {"Checkpoint", FamilyKernel<F, &F::checkpoint>},
+        {"KVbf16", FamilyKernel<F, &F::kv<true>>},
+        {"KVq8", FamilyKernel<F, &F::kv<false>>},
+        {"KeyDense", FamilyKernel<F, &F::dense<false>>},
+        {"ValueDense", FamilyKernel<F, &F::dense<true>>},
+        {"Store", FamilyKernel<F, &F::store>},
+        {"Markov", FamilyKernel<F, &F::finish>}};
+    for (unsigned batched = 0; batched < injection.size(); ++batched)
+      injection[batched] = BuildPlan(InjectionList(bf16, batched), kernels);
   }
 };
 
@@ -458,7 +803,6 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.it_e = I.Alloc<int>(Impl::kMaxInject / 64);
     I.it_s = I.Alloc<int>(Impl::kMaxInject / 64);
     I.it_c = I.Alloc<int>(Impl::kMaxInject / 64);
-    I.blk_items = I.Alloc<int>(4);
     Check(I.host_pinned.Allocate(&I.h_in, 2 * dsp::kHeadSessions * sizeof(int)),
           "pinned");
     const auto slots = S * I.proposal_capacity;
@@ -484,9 +828,6 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
             "items");
     }
     {
-      const int host[4] = {1, 0, 0, B};
-      Check(hipMemcpy(I.blk_items, host, sizeof host, hipMemcpyHostToDevice),
-            "items");
       std::vector<int> zeros(Impl::kMaxInject / 64, 0);
       Check(hipMemcpy(I.it_e, zeros.data(), zeros.size() * 4,
                       hipMemcpyHostToDevice),
@@ -496,6 +837,8 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     // mapping's pages from the process.
     for (const auto& region : I.reader->GetMappedRegions())
       ::gufo::platform::ReleaseMappedPages(region.data, region.size);
+    impl->PrepareInjection();
+    I.PrepareProposal();
     d->impl_ = std::move(impl);
   } catch (const std::exception& e) {
     if (error)
@@ -514,100 +857,14 @@ bool Drafter::bf16() const {
 void Drafter::Inject(hipStream_t s, State& st, const float* feats,
                      std::size_t pos0, int n,
                      std::span<const InjectCapture> captures) {
-  Impl& I = *impl_;
-  if (n <= 0)
-    return;
-  if (pos0 > st.valid || pos0 < st.first)
-    st.first = pos0;  // a gap: the context before pos0 is missing
   for (int done = 0; done < n; done += Impl::kMaxInject) {
     const int m = std::min(n - done, Impl::kMaxInject);
-    const float* f = feats + static_cast<std::size_t>(done) * kFeatureFloats;
-    const std::size_t p0 = pos0 + static_cast<std::size_t>(done);
-    // work items of m rows (tile 64): preset for the few rows of a decode
-    // step, uploaded for a prefill chunk
-    fs::GemmItems it{};
-    if (m <= 8) {
-      int* b = I.small_items + (m - 1) * 4;
-      it = I.Items(b, b + 1, b + 2, b + 3, m, 64);
-    } else {
-      const int tile = m >= 256 ? 128 : 64;
-      const int ni = (m + tile - 1) / tile;
-      // Pageable stack buffer: hipMemcpyAsync stages it before returning, so
-      // back-to-back ubatches never overwrite each other's item lists.
-      int items[1 + 2 * (Impl::kMaxInject / 64)];
-      items[0] = ni;
-      for (int i = 0; i < ni; ++i) {
-        items[1 + i] = i * tile;
-        items[1 + ni + i] = std::min(tile, m - i * tile);
-      }
-      Check(hipMemcpyAsync(I.it_n, items, 4, hipMemcpyHostToDevice, s),
-            "items");
-      Check(hipMemcpyAsync(I.it_s, items + 1, ni * 4, hipMemcpyHostToDevice, s),
-            "items");
-      Check(hipMemcpyAsync(I.it_c, items + 1 + ni, ni * 4,
-                           hipMemcpyHostToDevice, s),
-            "items");
-      it = I.Items(I.it_n, I.it_e, I.it_s, I.it_c, m, tile);
-    }
-    dsp::MixArgs ma{};
-    ma.feat = f;
-    std::memcpy(ma.alpha, I.alpha, sizeof ma.alpha);
-    for (int l = 0; l < 3; ++l)
-      ma.w[l] = I.layer[l].ctx_norm;
-    ma.w[3] = I.markov_norm;
-    ma.out = I.mix;
-    ma.out16 = I.mix16;
-    ma.n = m;
-    ma.eps = I.eps;
-    dsp::Mix(s, ma);
-    for (const auto& cap : captures) {
-      if (cap.dst != nullptr && cap.row >= done && cap.row < done + m)
-        Check(
-            hipMemcpyAsync(
-                cap.dst,
-                I.mix + (static_cast<std::size_t>(cap.row - done) * 4 + 3) * kE,
-                kE * 4, hipMemcpyDeviceToDevice, s),
-            "markov checkpoint");
-    }
-    for (int l = 0; l < 3; ++l) {
-      const _Float16* a = I.mix16 + static_cast<std::size_t>(l) * m * kE;
-      float* kraw = I.ikv;
-      float* vraw = I.ikv + static_cast<std::size_t>(m) * 1024;
-      if (I.bf16) {
-        // the F32 mixes: layer l's row n at mix + (n * 4 + l) * 2304
-        const void* w[2] = {I.layer[l].wk_ctx, I.layer[l].wv_ctx};
-        const int mm[2] = {1024, 1024};
-        float* y[2] = {kraw, vraw};
-        I.Bf16(s, 2, w, mm, y, kE, I.mix + static_cast<std::size_t>(l) * kE,
-               4 * kE, m);
-      } else {
-        I.Gemm(s, I.layer[l].wk_ctx, 1024, kE, a, kraw, it);
-        I.Gemm(s, I.layer[l].wv_ctx, 1024, kE, a, vraw, it);
-      }
-      dsp::KvStoreArgs ka{};
-      ka.k = kraw;
-      ka.v = vraw;
-      ka.ldk = ka.ldv = 1024;
-      ka.knorm = I.layer[l].k_ctx_norm;
-      ka.kc = static_cast<_Float16*>(st.k[l]);
-      ka.vc = static_cast<_Float16*>(st.v[l]);
-      ka.cap = static_cast<int>(st.cap[l]);
-      ka.pos0 = static_cast<int>(p0);
-      ka.n = m;
-      ka.theta = I.theta;
-      ka.eps = I.eps;
-      dsp::KvStore(s, ka);
-    }
-    // the Markov context of the last row
-    Check(hipMemcpyAsync(st.f,
-                         I.mix + (static_cast<std::size_t>(m - 1) * 4 + 3) * kE,
-                         kE * 4, hipMemcpyDeviceToDevice, s),
-          "markov context");
-    st.f_pos = p0 + static_cast<std::size_t>(m) - 1;
+    const Rows row{&st, feats + static_cast<std::size_t>(done) * kFeatureFloats,
+                   pos0 + done, m};
+    Impl::Injection frame{*impl_, s, {&row, 1}, m, captures, done};
+    core::plan::ExecutePlan(impl_->injection[0], &frame);
   }
-  st.valid = pos0 + static_cast<std::size_t>(n);
 }
-
 void Drafter::InjectRows(hipStream_t s, std::span<const Rows> rows) {
   Impl& I = *impl_;
   int m = 0;
@@ -620,78 +877,8 @@ void Drafter::InjectRows(hipStream_t s, std::span<const Rows> rows) {
       Inject(s, *r.st, r.feats, r.pos0, r.n);
     return;
   }
-  // mix of each request's rows into rows [off, off + n) of the step;
-  // F16 layers `m` rows apart, the GEMV operand
-  int off = 0;
-  for (const auto& r : rows) {
-    if (r.n <= 0)
-      continue;
-    dsp::MixArgs ma{};
-    ma.feat = r.feats;
-    std::memcpy(ma.alpha, I.alpha, sizeof ma.alpha);
-    for (int l = 0; l < 3; ++l)
-      ma.w[l] = I.layer[l].ctx_norm;
-    ma.w[3] = I.markov_norm;
-    ma.out = I.mix + static_cast<std::size_t>(off) * 4 * kE;
-    ma.out16 = I.mix16 + static_cast<std::size_t>(off) * kE;
-    ma.n = r.n;
-    ma.ld16 = m;
-    ma.eps = I.eps;
-    dsp::Mix(s, ma);
-    off += r.n;
-  }
-  float* kraw = I.ikv;
-  float* vraw = I.ikv + static_cast<std::size_t>(m) * 1024;
-  for (int l = 0; l < 3; ++l) {
-    const _Float16* a = I.mix16 + static_cast<std::size_t>(l) * m * kE;
-    {
-      const void* w[2] = {I.layer[l].wk_ctx, I.layer[l].wv_ctx};
-      const int mm[2] = {1024, 1024};
-      float* y[2] = {kraw, vraw};
-      if (I.bf16)
-        I.Bf16(s, 2, w, mm, y, kE, I.mix + static_cast<std::size_t>(l) * kE,
-               4 * kE, m);
-      else
-        dsp::Gemv8N(s, 2, w, mm, kE, a, y, m, I.qa, I.qs);
-    }
-    off = 0;
-    for (const auto& r : rows) {
-      if (r.n <= 0)
-        continue;
-      State& st = *r.st;
-      dsp::KvStoreArgs ka{};
-      ka.k = kraw + static_cast<std::size_t>(off) * 1024;
-      ka.v = vraw + static_cast<std::size_t>(off) * 1024;
-      ka.ldk = ka.ldv = 1024;
-      ka.knorm = I.layer[l].k_ctx_norm;
-      ka.kc = static_cast<_Float16*>(st.k[l]);
-      ka.vc = static_cast<_Float16*>(st.v[l]);
-      ka.cap = static_cast<int>(st.cap[l]);
-      ka.pos0 = static_cast<int>(r.pos0);
-      ka.n = r.n;
-      ka.theta = I.theta;
-      ka.eps = I.eps;
-      dsp::KvStore(s, ka);
-      off += r.n;
-    }
-  }
-  off = 0;
-  for (const auto& r : rows) {
-    if (r.n <= 0)
-      continue;
-    State& st = *r.st;
-    if (r.pos0 > st.valid || r.pos0 < st.first)
-      st.first = r.pos0;  // a gap: the context before pos0 is missing
-    // the Markov context of the request's last row
-    Check(hipMemcpyAsync(
-              st.f,
-              I.mix + (static_cast<std::size_t>(off + r.n - 1) * 4 + 3) * kE,
-              kE * 4, hipMemcpyDeviceToDevice, s),
-          "markov context");
-    st.f_pos = r.pos0 + static_cast<std::size_t>(r.n) - 1;
-    st.valid = r.pos0 + static_cast<std::size_t>(r.n);
-    off += r.n;
-  }
+  Impl::Injection frame{I, s, rows, m};
+  core::plan::ExecutePlan(I.injection[1], &frame);
 }
 
 int Drafter::Propose(hipStream_t s, State& st, std::int32_t anchor,
@@ -715,12 +902,14 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   const int S = static_cast<int>(req.size());
   if (S < 1 || S > dsp::kHeadSessions)
     throw std::runtime_error("inkling2 dspark: bad proposal batch");
-  constexpr int B = dsp::kBlock;
-  constexpr std::size_t R = Impl::kHeadRows;
+  Impl::Proposal pass{I, s, req, head_delta_};
+  std::array<const Impl::ProposalPass*, dsp::kHeadSessions> draws{};
   int nmax = 0;
   for (int g = 0; g < S; ++g) {
     req[g].n = std::clamp(req[g].n, 0, I.proposal_capacity);
     req[g].done = 0;
+    pass.live[g] = req[g].n > 0;
+    draws[g] = &I.draws[req[g].coupled != nullptr];
     nmax = std::max(nmax, req[g].n);
     I.h_in[g] = req[g].anchor;
     I.h_in[dsp::kHeadSessions + g] = static_cast<int>(req[g].pos);
@@ -734,156 +923,23 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
         "pos");
   Check(hipMemcpyAsync(I.d_prev, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
         "prev");
-  // The block rows of session g are rows [8g, 8g + 8) of every buffer; the
-  // weight GEMVs read each weight row once for all sessions (their blocks run
-  // next to each other), everything else runs per session.
-  for (int g = 0; g < S; ++g)
-    dsp::Embed(s, I.target.token_embd, I.target.token_embd_type,
-               I.target.token_embd_norm, I.d_anchor + g, I.mask,
-               I.layer[0].attn_norm, I.x + static_cast<std::size_t>(g) * B * kE,
-               I.h + static_cast<std::size_t>(g) * B * kE,
-               I.h16 + static_cast<std::size_t>(g) * B * kE, I.eps);
-  const int nrows = B * S;
-  for (int l = 0; l < 3; ++l) {
-    const auto& L = I.layer[l];
-    {
-      const void* w[3] = {L.wq, L.wk, L.wv};
-      const int m[3] = {3072, 1024, 1024};
-      float* y[3] = {I.q, I.k, I.v};
-      if (I.bf16)
-        I.Bf16(s, 3, w, m, y, kE, I.h, kE, nrows);
-      else
-        dsp::Gemv8N(s, 3, w, m, kE, I.h16, y, nrows, I.qa, I.qs);
-    }
-    for (int g = 0; g < S; ++g) {
-      State& st = *req[g].st;
-      float* q = I.q + static_cast<std::size_t>(g) * B * 3072;
-      float* k = I.k + static_cast<std::size_t>(g) * B * 1024;
-      float* v = I.v + static_cast<std::size_t>(g) * B * 1024;
-      dsp::QkNormRope(s, q, k, L.q_norm, L.k_norm, I.d_pos + g, I.theta, I.eps);
-      dsp::AttnArgs aa{};
-      aa.q = q;
-      aa.k = k;
-      aa.v = v;
-      aa.kc = static_cast<const _Float16*>(st.k[l]);
-      aa.vc = static_cast<const _Float16*>(st.v[l]);
-      aa.cap = static_cast<int>(st.cap[l]);
-      aa.pos = I.d_pos + g;
-      aa.window = WindowLayer(l) ? static_cast<int>(kWindow) : 0;
-      aa.first = static_cast<int>(st.first);
-      aa.ws = I.wsa;
-      aa.out16 =
-          I.bf16 ? nullptr : I.o16 + static_cast<std::size_t>(g) * B * 3072;
-      aa.out =
-          I.bf16 ? I.o32 + static_cast<std::size_t>(g) * B * 3072 : nullptr;
-      const int pos_i = static_cast<int>(req[g].pos);
-      const int lo =
-          std::max(aa.first, aa.window ? std::max(0, pos_i - aa.window) : 0);
-      const int nkeys = std::max(0, pos_i - lo) + B;
-      aa.nsplits = std::clamp((nkeys + 127) / 128, 2, dsp::kAttnSplits);
-      dsp::Attn(s, aa);
-    }
-    if (I.bf16) {
-      const int mo = kE;
-      I.Bf16(s, 1, &L.wo, &mo, &I.y, 3072, I.o32, 3072, nrows);
-    } else {
-      dsp::Gemv8(s, L.wo, kE, 3072, I.o16, I.y, nrows, I.qa, I.qs);
-    }
-    dsp::AddNorm(s, I.x, I.y, L.ffn_norm, I.h, I.h16, nrows, I.eps);
-    {
-      const void* w[2] = {L.wg, L.wu};
-      const int m[2] = {9216, 9216};
-      float* y[2] = {I.g, I.u};
-      if (I.bf16)
-        I.Bf16(s, 2, w, m, y, kE, I.h, kE, nrows);
-      else
-        dsp::Gemv8N(s, 2, w, m, kE, I.h16, y, nrows, I.qa, I.qs);
-    }
-    if (I.bf16) {
-      dsp::Swiglu(s, I.g, I.u, nullptr, nrows * 9216, I.a32);
-      const int md = kE;
-      I.Bf16(s, 1, &L.wd, &md, &I.y, 9216, I.a32, 9216, nrows);
-    } else {
-      dsp::Swiglu(s, I.g, I.u, I.a16, nrows * 9216);
-      dsp::Gemv8(s, L.wd, kE, 9216, I.a16, I.y, nrows, I.qa, I.qs);
-    }
-    dsp::AddNorm(s, I.x, I.y, l < 2 ? I.layer[l + 1].attn_norm : I.out_norm,
-                 I.h, I.h16, nrows, I.eps);
-  }
-  // W_U h_i of every block row, one pass over the proposal head
-  if (I.head_bf16) {
-    fs::Bf16Gemv hg{};
-    hg.k = kE;
-    hg.x = I.h;
-    hg.ldx = kE;
-    hg.nb = nrows;
-    hg.m[hg.n++] = {.w = I.target.output,
-                    .rows = static_cast<int>(R),
-                    .in = 0,
-                    .y = I.base,
-                    .ys = static_cast<int>(R),
-                    .rowmap = I.head_ids};
-    fs::GemvBf16(s, hg);
-  } else {
-    dsp::Gemv8(s, I.head, static_cast<int>(R), kE, I.h16, I.base, nrows, I.qa,
-               I.qs);
-  }
-  if (head_delta_)
-    for (int g = 0; g < S; ++g)
-      if (req[g].n > 0)
-        head_delta_(s, static_cast<std::size_t>(g),
-                    I.h + static_cast<std::size_t>(g) * B * kE,
-                    I.base + static_cast<std::size_t>(g) * B * R, B,
-                    static_cast<int>(R), I.head_ids);
+  auto run = [&](const Impl::ProposalPass& p) {
+    core::plan::ExecutePlan(p, &pass, [] { return true; }, [] { return true; });
+  };
+  run(I.blocks[S - 1]);
   Check(hipMemsetAsync(I.state, 0, static_cast<std::size_t>(S) * 256 * 4, s),
         "rnn state");
-  std::array<bool, dsp::kHeadSessions> live{};
-  for (int g = 0; g < S; ++g)
-    live[g] = req[g].n > 0;
+  auto& live = pass.live;
   for (int i = 1; i <= nmax; ++i) {
     bool any_more = false;
-    dsp::LrBatch lrb{};
-    lrb.count = 0;
+    pass.i = i;
+    run(I.markov);
     for (int g = 0; g < S; ++g) {
       if (!live[g])
         continue;
-      Request& rq = req[g];
-      dsp::MarkovArgs ma{};
-      ma.w1 = I.w1;
-      ma.wj = I.wj;
-      ma.bj = I.bj;
-      ma.h = I.h + static_cast<std::size_t>(g) * B * kE;
-      ma.f = rq.st->f;
-      ma.state = I.state + g * 256;
-      ma.joint = I.joint + g * 1024;
-      ma.prev = I.d_prev + g;
-      ma.row = i;
-      dsp::MarkovStep(s, ma);
-      lrb.base[lrb.count] = I.base + (static_cast<std::size_t>(g) * B + i) * R;
-      lrb.lat[lrb.count] = ma.joint + 3 * dsp::kRank;
-      lrb.out[lrb.count] = I.logits + static_cast<std::size_t>(g) * R;
-      ++lrb.count;
-    }
-    if (lrb.count > 0 && I.bf16)
-      dsp::LrLogitsBf16Batch(s, I.ptb, I.cb, lrb, static_cast<int>(R));
-    else if (lrb.count > 0)
-      dsp::LrLogits8Batch(s, I.pt, I.ps, I.cb, lrb, static_cast<int>(R));
-    for (int g = 0; g < S; ++g) {
-      if (!live[g])
-        continue;
-      Request& rq = req[g];
-      float* logits = I.logits + static_cast<std::size_t>(g) * R;
-      float* ws = I.ws + g * (3 * 128 + 1);
-      if (rq.coupled != nullptr)
-        dsp::CoupledSample(s, logits, static_cast<int>(R), I.head_ids,
-                           I.target.softcap, rq.coupled->temperature,
-                           rq.coupled->min_p, rq.coupled->u[i - 1], ws,
-                           I.d_tokens + g * I.proposal_capacity, i - 1,
-                           I.d_prev + g, I.d_conf + g * I.proposal_capacity);
-      else
-        dsp::Argmax(s, logits, static_cast<int>(R), I.head_ids, ws,
-                    I.d_tokens + g * I.proposal_capacity, i - 1, I.d_prev + g,
-                    I.d_conf + g * I.proposal_capacity);
+      auto& rq = req[g];
+      pass.lane = g;
+      run(*draws[g]);
       rq.done = i;
       if (i >= rq.n)
         live[g] = false;

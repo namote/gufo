@@ -2,7 +2,6 @@
 #include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -37,10 +36,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
 
   // KVarN quantizes the groups completed before this row first; the
   // captured graph (rows below the first group's end) never quantizes.
-  const std::uint32_t kvarn_groups =
-      arena_.UsesKvarn()
-          ? arena_.PrepareKvarnPass(pos, 1, arena_.stream).read_groups
-          : 0;
+  QwenCarry carry{arena_, pos, 1};
+  core::plan::ExecutePlan(programs_->carry[0], &carry);
   arena_.MarkSsmReplayPosition(pos);
   // One recurrent pass per step. Its buffer pair is part of the graph key below
   // because the captured launches bake the state pointers.
@@ -48,9 +45,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   last_hidden_offset_ = 0;
   const auto& config = weights_.config;
   const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
-  const bool use_split_k_decode = detail::IsSplitKDecodeAttentionSupported(
-      sequence_length, config.num_attention_heads, config.num_key_value_heads,
-      config.head_dim);
+  const bool use_split_k_decode =
+      sequence_length >= programs_->split_k_threshold;
 
   auto scratch = arena_.GetScratchView();
   auto* d_out_token = scratch.decode.sampled_token.data();
@@ -61,7 +57,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
                            sizeof(in_params), hipMemcpyHostToDevice,
                            arena_.stream));
 
-  EmitDecodeRouteTelemetry(weights_, policy_);
+  EmitDecodeRouteTelemetry();
   auto graph_key = graph_key_;
   const auto target_layers = arena_.GetTargetLayerCapture();
   graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
@@ -105,6 +101,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
     }
   };
 
+  auto run = [&] {
+    RunDecodePlan(pos, compute_logits, recurrent_state, carry.pass.read_groups,
+                  use_split_k_decode);
+  };
   if (graph_rejections == QwenGraphRejection::kNone) {
     if (graph_executor_.IsCapturedFor(graph_key)) {
       launch_captured_graph();
@@ -112,27 +112,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
       // Target feature taps change the captured copy operations.
       if (graph_executor_.IsCaptured())
         graph_executor_.Reset();
-      const bool ok =
-          graph_executor_.TryCapture(arena_.stream, graph_key, [&]() {
-            ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
-                              compute_logits, recurrent_state, &vision_input_,
-                              kvarn_groups, abliteration, &model_->RowTerms(),
-                              abliteration_residual, &lora, lora_plain_);
-          });
+      const bool ok = graph_executor_.TryCapture(arena_.stream, graph_key, run);
       if (ok) {
         launch_captured_graph();
       } else {
-        ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
-                          compute_logits, recurrent_state, &vision_input_,
-                          kvarn_groups, abliteration, &model_->RowTerms(),
-                          abliteration_residual, &lora, lora_plain_);
+        run();
       }
     }
   } else {
-    ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
-                      recurrent_state, &vision_input_, kvarn_groups,
-                      abliteration, &model_->RowTerms(), abliteration_residual,
-                      &lora, lora_plain_);
+    run();
   }
 
   if (!compute_logits) {

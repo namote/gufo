@@ -720,9 +720,8 @@ bool TryLaunchPackedQuantSwiGLUFp32(core::GgmlType type, const void* gate_up,
                                     std::size_t intermediate_size,
                                     std::size_t hidden_size,
                                     hipStream_t stream) {
-  if (intermediate_size != 17408 || hidden_size != 5120 ||
-      !(batch_size == 14 ||
-        (batch_size >= 16 && batch_size <= 64 && batch_size % 16 == 0)) ||
+  if (!PackedQuantSwiGLUShape(intermediate_size, hidden_size) ||
+      !PackedQuantSwiGLURows(batch_size) ||
       !(type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K ||
         type == core::GgmlType::kIQ4_XS))
     return false;

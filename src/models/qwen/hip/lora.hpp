@@ -44,6 +44,11 @@ struct QwenTermPlans {
   QwenTermPlans(const models::QwenModelWeights&, const QwenLoraDevice*);
   std::vector<QwenLayerTerms> layers;  // head at zero; layer l at l+1
   inline static const adapt::ProjectionTerms empty{};
+  bool Has(unsigned index, QwenSite site) const {
+    return !layers.empty() &&
+           !layers[index][static_cast<unsigned>(site)].empty();
+  }
+  bool HasHead() const { return Has(0, QwenSite::kHead); }
   std::vector<QwenBoundLayer> Selection(
       const std::vector<bool>& matrix_mask) const;
 };

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -61,10 +62,17 @@ using KernelTable = std::map<std::string_view, Kernel>;
 template<class Frame, auto Method>
 constexpr Kernel FamilyKernel = [](void* context, const BoundLaunch& op) {
   auto& frame = *static_cast<Frame*>(context);
-  if constexpr (requires { (frame.*Method)(op); })
-    return (frame.*Method)(op);
-  else
-    return (frame.*Method)();
+  auto run = [&]() -> decltype(auto) {
+    if constexpr (requires { (frame.*Method)(op); })
+      return (frame.*Method)(op);
+    else
+      return (frame.*Method)();
+  };
+  if constexpr (std::is_void_v<decltype(run())>) {
+    run();
+    return true;
+  } else
+    return run();
 };
 
 // The model supplies its unfused launches in execution order.
@@ -264,12 +272,12 @@ inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
 
 // Bind each distinct launch layout once. A pass supplies only its shape-class
 // bits at execution, including for decode. The layout map owns stable entries.
-template<class Layout>
+template<class Layout, class Launches = std::vector<BoundLaunch>>
 class PlanCache {
 public:
   struct Program {
     Layout layout;
-    std::vector<BoundLaunch> launches;
+    Launches launches;
   };
   template<class Classify, class Build>
   PlanCache(unsigned mask, Classify classify, Build build)
@@ -328,4 +336,11 @@ bool ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
   return !side_open || join();
 }
 
+// Single-stream programs have no backend lane operations.
+inline bool ExecutePlan(std::span<const BoundLaunch> plan, void* context) {
+  constexpr auto single = []() -> bool {
+    throw std::logic_error("side lane in single-stream program");
+  };
+  return ExecutePlan(plan, context, single, single);
+}
 }  // namespace gufo::core::plan

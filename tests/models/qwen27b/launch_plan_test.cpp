@@ -1,190 +1,279 @@
-#include "src/models/qwen/launch_plan.hpp"
-
-#include <stdexcept>
-
-#include "tests/support/launch_plan.hpp"
+#include "src/core/hip/kvarn_layout.hpp"
+#include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/model_programs.hpp"
+#include "src/models/qwen/prompt_plan.hpp"
+#include "tests/models/qwen27b/batch_plan_cases.hpp"
 
 namespace {
 using namespace gufo;
-using core::plan::PassKind;
-constexpr std::string_view names[]{"EmbeddingLookup",
-                                   "RMSNorm",
-                                   "FusedSSMInputProjections",
-                                   "SSMConvRecurrence",
-                                   "FusedQKVProjections",
-                                   "UnpackQG",
-                                   "FusedQKNormRoPEKvWrite",
-                                   "KvarnWriteRows",
-                                   "KvarnDecodeAttention",
-                                   "SplitKAttentionPartials",
-                                   "SplitKAttentionReduce",
-                                   "Attention",
-                                   "GEMV",
-                                   "ResidualAdd",
-                                   "FusedSwiGLUGEMV",
-                                   "BatchedGPUArgmax",
-                                   "BatchedEmbeddingLookup",
-                                   "BatchedRMSNorm",
-                                   "ExactBf16GEMMFp32SmallBatch",
-                                   "QuantizeActivationQ8_1",
-                                   "BatchedSSMConvRecurrenceRowSplit",
-                                   "SSMConvRecurrenceBatch",
-                                   "BatchedUnpackQG",
-                                   "BatchedFusedQKNormRoPEKvWrite",
-                                   "QwenWmmaAttention",
-                                   "CausalDecodeAttention",
-                                   "FloatToBfloat16",
-                                   "BatchedResidualAdd",
-                                   "BatchedSwiGLUActivation",
-                                   "GPUArgmax",
-                                   "PerHeadRMSNorm",
-                                   "RoPE",
-                                   "WriteKVCache",
-                                   "KvarnPassAttention",
-                                   "KvarnPrefillAttention",
-                                   "KvarnFlush"};
-
-void Check(PassKind kind, std::uint32_t context, bool kvarn = false,
-           bool fused = true, bool logits = true,
-           std::uint32_t prefill_rows = 65, bool already_flushed = false) {
-  models::qwen::ModelConfig c;
+using namespace models::qwen;
+using core::plan::LaunchList;
+using T = core::GgmlType;
+constexpr auto names = std::to_array<std::string_view>({"embed",
+                                                        "batch_embed",
+                                                        "image",
+                                                        "head_norm",
+                                                        "head_rotated",
+                                                        "head",
+                                                        "head_exl3",
+                                                        "head_terms",
+                                                        "argmax",
+                                                        "prompt_argmax",
+                                                        "input_norm",
+                                                        "qkv",
+                                                        "qkv_terms",
+                                                        "unpack",
+                                                        "q_norm",
+                                                        "k_norm",
+                                                        "rope",
+                                                        "qk_rope_store",
+                                                        "tail_write",
+                                                        "kvarn_attention",
+                                                        "split_attention",
+                                                        "attention",
+                                                        "ssm_inputs",
+                                                        "ssm_terms",
+                                                        "recurrence",
+                                                        "gemv",
+                                                        "writer_terms",
+                                                        "writer_direction",
+                                                        "writer_add",
+                                                        "ffn_norm",
+                                                        "gate_swiglu",
+                                                        "down_terms",
+                                                        "mlp_direction",
+                                                        "ffn_add",
+                                                        "residual_direction",
+                                                        "tap",
+                                                        "gate_terms",
+                                                        "swiglu",
+                                                        "norm",
+                                                        "quantize",
+                                                        "bf16_gemm",
+                                                        "qk_store",
+                                                        "wmma",
+                                                        "bf16_context",
+                                                        "kvarn_pass",
+                                                        "kvarn_prefill",
+                                                        "capture_ssm",
+                                                        "row_split",
+                                                        "residual",
+                                                        "bf16_swiglu",
+                                                        "f32_gemm",
+                                                        "q8_gemm",
+                                                        "exl3",
+                                                        "half_norm",
+                                                        "half_pair",
+                                                        "half_residual",
+                                                        "half_gemm",
+                                                        "half_qkv_terms",
+                                                        "half_context",
+                                                        "half_gate_terms",
+                                                        "half_swiglu",
+                                                        "half_writer_terms",
+                                                        "q8_norm",
+                                                        "pair_q8_swiglu",
+                                                        "q8_context",
+                                                        "quant_gemm",
+                                                        "dequant",
+                                                        "lt_gemm",
+                                                        "blas_gemm"});
+const auto table = test::KernelTableFor(names);
+TextProgram Check(LaunchList list,
+                  std::initializer_list<std::string_view> sequence) {
+  const auto layer = list.launches.front().layer;
+  auto program = core::plan::BuildPlan(std::move(list), table);
+  std::vector<std::size_t> trace;
+  if (!core::plan::ExecutePlan(program, &trace) ||
+      !std::ranges::equal(trace, sequence, {},
+                          [](auto i) { return names[i]; }) ||
+      !std::ranges::all_of(program, [&](const auto& op) {
+        return op.layer == layer && op.shape.from_pass;
+      }))
+    throw std::runtime_error("incorrect 27B launch order or shape");
+  return program;
+}
+void CheckResidentPrograms() {
+  hip::QwenModelPrograms model;
+  const hip::QwenProgramKey key{1, 0, true, true, true};
+  unsigned bindings = 0;
+  const auto bind = [&] {
+    ++bindings;
+    return hip::QwenPassPrograms{};
+  };
+  const auto* first = &model.Get(key, bind);
+  if (&model.Get(key, bind) != first || bindings != 1)
+    throw std::runtime_error("session rebound resident 27B programs");
+  for (auto other : {hip::QwenProgramKey{2, 0, true, true, true},
+                     {1, 8, true, true, true},
+                     {1, 0, false, true, true},
+                     {1, 0, true, false, true},
+                     {1, 0, true, true, false}})
+    if (&model.Get(other, bind) == first)
+      throw std::runtime_error("27B programs crossed policy or workspace");
+}
+void CheckSingle() {
+  models::QwenModelWeights weights;
+  auto& c = weights.config;
   c.num_layers = 64;
   c.hidden_size = 5120;
   c.intermediate_size = 17408;
   c.num_attention_heads = 24;
-  c.ssm_time_step_rank = 48;
   c.ssm_inner_size = 6144;
-  const bool decode = kind == PassKind::kDecode,
-             prefill = kind == PassKind::kPrefill;
-  const auto rows = decode ? 1u : prefill ? prefill_rows : 3u;
-  auto policy = hip::QwenExecutionPolicy::Production();
-  if (kvarn)
-    policy.kv_cache_storage = hip::QwenKvCacheStorage::kKvarnK4V2;
-  policy.fuse_qk_norm_rope_kv = fused;
-  auto plan = models::qwen::PlanBf16TextPass(
-      c, policy, {2, 4, 8192}, {kind, rows, 1, context},
-      test::KernelTableFor(std::to_array(names)), 128,
-      {already_flushed ? 256u : 128u, context - rows}, logits);
-  // These sequences follow ExecuteDecodeStep, ForwardPromptChunk and
-  // ForwardVerificationBatch, respectively, for the BF16 text-weight layout.
-  std::size_t cursor = 0;
-  unsigned layer = 0;
-  std::vector<std::size_t> called;
-  auto take = [&](std::string_view expected) {
-    auto& launch = plan.at(cursor++);
-    launch.kernel(&called, launch);
-    if (names[called.back()] != expected || launch.layer != layer ||
-        launch.shape.rows != (prefill && layer == 64 ? 1 : rows))
-      throw std::runtime_error("wrong launch or shape at " +
-                               std::to_string(cursor) + ": " +
-                               std::string(expected));
-  };
-  if (kvarn && context - rows == 256 && !already_flushed) {
-    const auto& flush = plan.at(cursor);
-    if (flush.shape.first_row != 1 || flush.shape.rows != 1 ||
-        flush.reads.size() != 16 || flush.writes.size() != 16)
-      throw std::runtime_error("wrong carried KVarN group");
-    take("KvarnFlush");
+  c.ssm_time_step_rank = 48;
+  constexpr auto carry_names = std::to_array<std::string_view>(
+      {"prepare_kvarn_pass", "prepare_kvarn_prefill"});
+  for (bool packed : {false, true}) {
+    auto carry = core::plan::BuildPlan(TextCarry(16, true, packed),
+                                       test::KernelTableFor(carry_names));
+    std::vector<std::size_t> trace;
+    if (!core::plan::ExecutePlan(carry, &trace) ||
+        trace != std::vector<std::size_t>{unsigned(packed)} ||
+        carry[0].writes.size() != 16 || carry[0].reads != carry[0].writes)
+      throw std::runtime_error("wrong carried KVarN layer planes");
   }
-  take(decode ? "EmbeddingLookup" : "BatchedEmbeddingLookup");
-  for (; layer < 64; ++layer) {
-    take(decode ? "RMSNorm" : "BatchedRMSNorm");
-    if (layer % 4 == 3) {
-      // Stacked q|gate, k, v in decode; the dense Q projection in a batch.
-      const auto& proj = plan.at(cursor);
-      if (proj.shape.cols != (decode ? 14336u : 12288u) ||
-          proj.shape.inner != 5120 || proj.reads.front().slot != "q_weight" ||
-          proj.reads.front().index != layer)
-        throw std::runtime_error("incorrect attention projection binding");
-      if (decode)
-        take("FusedQKVProjections");
-      else
-        for (int p = 0; p < 3; ++p)
-          take("ExactBf16GEMMFp32SmallBatch");
-      take(decode ? "UnpackQG" : "BatchedUnpackQG");
-      if (fused)
-        take(decode ? "FusedQKNormRoPEKvWrite"
-                    : "BatchedFusedQKNormRoPEKvWrite");
-      else {
-        take("PerHeadRMSNorm");
-        take("PerHeadRMSNorm");
-        take("RoPE");
-      }
-      if (kvarn) {
-        if (decode) {
-          take("KvarnWriteRows");
-          take("KvarnDecodeAttention");
-        } else
-          take(prefill && rows > 64 ? "KvarnPrefillAttention"
-                                    : "KvarnPassAttention");
-      } else if (!decode)
-        take(prefill ? "QwenWmmaAttention" : "CausalDecodeAttention");
-      else {
-        if (!fused)
-          take("WriteKVCache");
-        if (context >= 128) {
-          take("SplitKAttentionPartials");
-          take("SplitKAttentionReduce");
-        } else
-          take("Attention");
-      }
+  Check(TextEmbedding(false), {"embed", "image"});
+  Check(TextEmbedding(true), {"batch_embed", "image"});
+  Check(TextHead(weights, false),
+        {"head_norm", "head", "head_terms", "argmax"});
+  Check(TextHead(weights, true),
+        {"head_norm", "head", "head_terms", "prompt_argmax"});
+  const TextTerms terms{true, true, true, true, true};
+  models::QwenLayerWeights w;
+  for (auto ref : text_matrices)
+    (w.*ref).type = T::kBF16;
+  w.attn_k_norm = w.attn_q_norm = {&w, T::kF32, 256};
+  PromptRules rules{.fused_qk = true,
+                    .wmma = true,
+                    .split_ssm = true,
+                    .norm_q8 = true,
+                    .directions = true};
+  for (unsigned l = 0; l < c.num_layers; ++l) {
+    w.is_full_attention = l % 4 == 3;
+    if (!w.is_full_attention) {
+      auto gdn =
+          Check(DecodeMixer(c, w, l, false, false, false, false, terms),
+                {"input_norm", "ssm_inputs", "ssm_terms", "recurrence", "gemv",
+                 "writer_terms", "writer_direction", "writer_add"});
+      auto prompt =
+          Check(PromptMixer(c, w, l, Multi, rules),
+                {"norm", "quantize", "bf16_gemm", "bf16_gemm", "bf16_gemm",
+                 "bf16_gemm", "capture_ssm", "row_split", "bf16_context",
+                 "quantize", "bf16_gemm", "writer_direction"});
+      for (const auto& op : {gdn[3], prompt[7]})
+        if (op.writes.front() != core::plan::Buffer{"state", l - l / 4})
+          throw std::runtime_error("incorrect GDN state");
     } else {
-      if (decode)
-        take("FusedSSMInputProjections");
-      else {
-        if (prefill)
-          take("QuantizeActivationQ8_1");
-        for (int p = 0; p < 4; ++p)
-          take("ExactBf16GEMMFp32SmallBatch");
+      for (unsigned context : {127u, 128u, 257u}) {
+        bool split = context >= hip::detail::SplitKDecodeThreshold(
+                                    c.num_attention_heads,
+                                    c.num_key_value_heads, c.head_dim);
+        auto p =
+            Check(DecodeMixer(c, w, l, true, false, split, false, terms),
+                  {"input_norm", "qkv", "qkv_terms", "unpack", "qk_rope_store",
+                   context >= 128 ? "split_attention" : "attention", "gemv",
+                   "writer_terms", "writer_direction", "writer_add"});
+        if (p[1].shape.cols != 14336 || p[1].shape.inner != 5120 ||
+            p[1].reads.front() != core::plan::Buffer{"q_weight", l})
+          throw std::runtime_error("incorrect QKV projection");
       }
-      const auto state = plan.at(cursor).writes.front();
-      if (state.index != layer - layer / 4 || state.slot != "state")
-        throw std::runtime_error("wrong recurrent layer");
-      take(decode    ? "SSMConvRecurrence"
-           : prefill ? "BatchedSSMConvRecurrenceRowSplit"
-                     : "SSMConvRecurrenceBatch");
+      Check(DecodeMixer(c, w, l, false, false, false, false, terms),
+            {"input_norm", "qkv", "qkv_terms", "unpack", "q_norm", "k_norm",
+             "rope", "attention", "gemv", "writer_terms", "writer_direction",
+             "writer_add"});
+      Check(DecodeMixer(c, w, l, true, true, false, false, terms),
+            {"input_norm", "qkv", "qkv_terms", "unpack", "qk_rope_store",
+             "tail_write", "kvarn_attention", "gemv", "writer_terms",
+             "writer_direction", "writer_add"});
+      for (unsigned mode : {0u, 1u, 2u}) {
+        rules.kvarn = mode != 0;
+        auto p = Check(
+            PromptMixer(c, w, l, mode == 1 ? KvarnShort : 0u, rules),
+            {"norm", "bf16_gemm", "bf16_gemm", "bf16_gemm", "unpack",
+             "qk_store",
+             mode == 0   ? "wmma"
+             : mode == 1 ? "kvarn_pass"
+                         : "kvarn_prefill",
+             "bf16_context", "quantize", "bf16_gemm", "writer_direction"});
+        if (p[1].shape.cols != 12288 || p[1].shape.inner != 5120 ||
+            p[1].shape.range != Wq)
+          throw std::runtime_error("incorrect prompt Q binding");
+      }
+      rules.kvarn = false;
     }
-    if (prefill) {
-      take("FloatToBfloat16");
-      take("QuantizeActivationQ8_1");
-    }
-    take(decode ? "GEMV" : "ExactBf16GEMMFp32SmallBatch");
-    take(decode ? "ResidualAdd" : "BatchedResidualAdd");
-    take(decode ? "RMSNorm" : "BatchedRMSNorm");
-    if (decode)
-      take("FusedSwiGLUGEMV");
-    else {
-      if (prefill)
-        take("QuantizeActivationQ8_1");
-      take("ExactBf16GEMMFp32SmallBatch");
-      take("ExactBf16GEMMFp32SmallBatch");
-      take("BatchedSwiGLUActivation");
-      if (prefill)
-        take("QuantizeActivationQ8_1");
-    }
-    take(decode ? "GEMV" : "ExactBf16GEMMFp32SmallBatch");
-    take(decode ? "ResidualAdd" : "BatchedResidualAdd");
+    Check(DecodeFfn(c, w, l, false, false, false, terms),
+          {"ffn_norm", "gate_swiglu", "gemv", "down_terms", "mlp_direction",
+           "ffn_add", "residual_direction", "tap"});
+    Check(PromptFfn(c, w, l, Multi, rules),
+          {"residual", "norm", "quantize", "bf16_gemm", "bf16_gemm",
+           "bf16_swiglu", "quantize", "bf16_gemm", "writer_direction",
+           "residual", "residual_direction"});
   }
-  if (logits) {
-    if (plan.at(cursor).shape.first_row != (prefill ? rows - 1 : 0))
-      throw std::runtime_error("wrong head input row");
-    take(kind == PassKind::kVerify ? "BatchedRMSNorm" : "RMSNorm");
-    take(kind == PassKind::kVerify ? "ExactBf16GEMMFp32SmallBatch" : "GEMV");
-    take(prefill ? "GPUArgmax" : "BatchedGPUArgmax");
+  for (unsigned flushed : {128u, 256u}) {
+    const auto plan = hip::PlanKvarnPass({flushed, 256}, 256, 1);
+    if (!plan.error.empty() || plan.groups != (flushed == 128) ||
+        plan.read_groups != 1)
+      throw std::runtime_error("incorrect carried KVarN group");
   }
-  if (cursor != plan.size())
-    throw std::runtime_error("trailing launch");
+  w.attn_q.type = T::kQ4_K;
+  w.attn_v.type = T::kF32;
+  Check(PromptMixer(c, w, 3, InputTerms, rules),
+        {"norm", "quantize", "q8_gemm", "bf16_gemm", "f32_gemm", "qkv_terms",
+         "unpack", "qk_store", "wmma", "bf16_context", "quantize", "bf16_gemm",
+         "writer_direction"});
+  w.attn_q.type = T::kQ8_K;
+  Check(PromptMixer(c, w, 3, 0, rules),
+        {"norm", "quant_gemm", "bf16_gemm", "f32_gemm", "unpack", "qk_store",
+         "wmma", "bf16_context", "quantize", "bf16_gemm", "writer_direction"});
+  for (bool lt : {false, true}) {
+    rules.blas_lt = lt;
+    const auto plan =
+        Check(PromptMixer(c, w, 3, Multi, rules),
+              {"norm", "dequant", lt ? "lt_gemm" : "blas_gemm", "bf16_gemm",
+               "f32_gemm", "unpack", "qk_store", "wmma", "bf16_context",
+               "quantize", "bf16_gemm", "writer_direction"});
+    if (plan[1].writes.front() != plan[2].reads.back())
+      throw std::runtime_error("Q8_K projection lost its unpacked weight slot");
+  }
+  w.ffn_gate.type = T::kQ4_K;
+  w.ffn_up.type = T::kQ5_K;
+  w.ffn_down.type = T::kQ8_0;
+  Check(PromptFfn(c, w, 3, Half, rules),
+        {"half_norm", "half_pair", "half_residual", "residual_direction"});
+  Check(PromptFfn(c, w, 3, Half | GateTerms | DownTerms | Direction, rules),
+        {"half_norm", "half_gemm", "half_gemm", "half_gate_terms",
+         "half_swiglu", "half_gemm", "half_writer_terms", "writer_direction",
+         "residual", "residual_direction"});
+  const auto gates = Check(
+      DecodeFfn(c, w, 3, false, true, true, terms),
+      {"ffn_norm", "gemv", "gemv", "gate_terms", "swiglu", "gemv", "down_terms",
+       "mlp_direction", "ffn_add", "residual_direction", "tap"});
+  if (gates[1].shape.range != Wg || gates[2].shape.range != Wu ||
+      gates[5].shape.range != Wd)
+    throw std::runtime_error("misbound FFN projection");
+  w.ffn_gate.type = w.ffn_up.type = T::kQ8_0;
+  Check(PromptFfn(c, w, 3, Dual, rules),
+        {"q8_norm", "pair_q8_swiglu", "q8_gemm", "writer_direction", "residual",
+         "residual_direction"});
 }
 }  // namespace
 int main() {
-  Check(PassKind::kDecode, 127, false, false, false);
-  Check(PassKind::kDecode, 128);
-  Check(PassKind::kDecode, 128, true);
-  Check(PassKind::kDecode, 257, true);
-  Check(PassKind::kDecode, 257, true, true, true, 65, true);
-  Check(PassKind::kPrefill, 129);
-  Check(PassKind::kVerify, 131);
-  Check(PassKind::kPrefill, 129, true);
-  Check(PassKind::kVerify, 131, true);
-  Check(PassKind::kPrefill, 265, true, true, true, 57);
+  constexpr auto replay_names = std::to_array<std::string_view>(
+      {"StageRows", "StagedRecurrence", "Recurrence"});
+  std::array<models::QwenLayerWeights, 3> layers{};
+  layers[1].is_full_attention = true;
+  for (bool staged : {false, true}) {
+    const auto program = BuildPlan(ReplayList(layers, staged),
+                                   test::KernelTableFor(replay_names));
+    std::vector<std::size_t> seq;
+    const std::vector<std::size_t> expected =
+        staged ? std::vector<std::size_t>{0, 1, 0, 1}
+               : std::vector<std::size_t>{2, 2};
+    if (!ExecutePlan(program, &seq) || seq != expected ||
+        program.front().layer != 0 || program.back().layer != 2)
+      throw std::runtime_error("incorrect SSM replay order");
+  }
+  CheckResidentPrograms();
+  CheckSingle();
+  CheckQwenBatchPlans();
 }

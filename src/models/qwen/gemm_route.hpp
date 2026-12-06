@@ -240,4 +240,30 @@ struct QwenGemmResolution {
 
 }  // namespace gufo::models::qwen
 
+namespace gufo::hip::detail {
+/// opt-q4kxl: true for the formats that run natively through the K-quant GPU
+/// kernels -- the blocked WMMA GEMM at prefill batch, the exact shared-weight
+/// kernel at draft width, and the routing and activation-fusion gates that feed
+/// them. That is everything with a DecodeQuantSub16 implementation except Q8_0
+/// (which keeps its own untouched kernels) and Q8_K (whose row layout carries
+/// block sums the WMMA staging does not use).
+///
+/// The name says Wmma for the kernel it was introduced for; the predicate is
+/// now the general "decoded in-kernel from packed form" test.
+[[nodiscard]] constexpr bool IsNativeWmmaQuant(core::GgmlType type) noexcept {
+  switch (type) {
+    case core::GgmlType::kQ4_K:
+    case core::GgmlType::kQ5_K:
+    case core::GgmlType::kQ6_K:
+    case core::GgmlType::kQ3_K:
+    case core::GgmlType::kIQ4_NL:
+    case core::GgmlType::kIQ4_XS:
+    case core::GgmlType::kIQ3_S:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace gufo::hip::detail
 #endif  // GUFO_MODELS_QWEN_GEMM_ROUTE_HPP_

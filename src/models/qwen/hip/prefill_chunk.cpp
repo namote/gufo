@@ -7,72 +7,589 @@
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/output_head.hpp"
+#include "src/models/qwen/hip/projection_rows.hpp"
+#include "src/models/qwen/prompt_plan.hpp"
 
 namespace gufo::hip {
 namespace {
-bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
-                           std::size_t batch) {
+bool HalfPromptWeights(const models::QwenModelWeights& weights) {
   const auto& config = weights.config;
   // Large Qwen27B low-bit prefill is qualified independently from the Q8
   // target and from the small-batch decode/verification kernels.
-  if (batch < 1024 || config.hidden_size != 5120 ||
-      config.intermediate_size != 17408 || config.num_layers != 64 ||
-      config.AttentionSize() != 6144 || config.ssm_inner_size != 6144)
+  if (config.hidden_size != 5120 || config.intermediate_size != 17408 ||
+      config.num_layers != 64 || config.AttentionSize() != 6144 ||
+      config.ssm_inner_size != 6144)
     return false;
-  const auto supported = [](const models::QwenTensorRef& tensor) {
-    return tensor.type == core::GgmlType::kQ8_0 ||
-           detail::IsNativeWmmaQuant(tensor.type);
-  };
   bool low_bit_ffn = false;
   for (const auto& layer : weights.layers) {
-    if (!supported(layer.ffn_gate) || !supported(layer.ffn_up) ||
-        !supported(layer.ffn_down))
-      return false;
-    low_bit_ffn |= detail::IsNativeWmmaQuant(layer.ffn_gate.type) ||
-                   detail::IsNativeWmmaQuant(layer.ffn_up.type) ||
-                   detail::IsNativeWmmaQuant(layer.ffn_down.type);
-    if (layer.is_full_attention) {
-      if (!supported(layer.attn_q) || !supported(layer.attn_k) ||
-          !supported(layer.attn_v) || !supported(layer.attn_output))
+    using namespace models::qwen;
+    for (unsigned id = 0; id < text_matrices.size(); ++id) {
+      const bool used = layer.is_full_attention
+                            ? (id <= Wv || id == Wo || id >= Wg)
+                            : (id >= Wqkv && id != Wo);
+      if (!used)
+        continue;
+      const auto& tensor = layer.*text_matrices[id];
+      if (!PromptQuant(tensor))
         return false;
-    } else if (!supported(layer.attn_qkv) || !supported(layer.attn_gate) ||
-               !supported(layer.ssm_alpha) || !supported(layer.ssm_beta) ||
-               !supported(layer.ssm_out))
-      return false;
+      low_bit_ffn |= id >= Wg && detail::IsNativeWmmaQuant(tensor.type);
+    }
   }
   return low_bit_ffn;
 }
+using namespace models::qwen;
+using namespace core::plan;
+struct PromptCall {
+  QwenGpuArena& a;
+  const models::QwenModelWeights& weights;
+  const QwenTerms lora;
+  models::qwen::vision::DeviceInput& image;
+  const QwenAbliterationPlan& directions;
+  const float* settings;
+  const float* residual_settings;
+  unsigned pos, rows;
+  QwenRecurrentStateIo recurrent_state;
+  KvarnPassPlan kp;
+  KvarnPrefillPlan kw;
+  QwenFfnScratch workspace;
+  PromptRules rules;
+  const ModelConfig& c = weights.config;
+  const unsigned h = c.hidden_size, m = c.intermediate_size;
+  hipStream_t stream = a.stream;
+  const std::size_t total_k = a.GetAttentionKvPlaneElements();
+  unsigned l{}, first{};
+  unsigned out_rows() const { return rows - first; }
+  float* hidden() const { return a.d_hidden + std::size_t(first) * h; }
+  auto& w() const { return weights.layers[l]; }
+  unsigned attn_layer() const { return l / c.full_attention_interval; }
+  struct View {
+    const models::QwenTensorRef& weight;
+    float* x;
+    const void* packed;
+    const void* q8;
+    float* y;
+    float* residual;
+    unsigned n, first;
+  };
+  View view(const BoundLaunch& op) const {
+    auto r = static_cast<TextMatrix>(op.shape.range);
+    const auto role = r == WdPacked ? Wd : r;
+    const unsigned offset = (role == Wo || role >= Wg) ? first : 0;
+    const bool mixer = role == Wo || role == Ws;
+    float* outputs[] = {a.d_ssm_qkv,  a.d_k,         a.d_v,        a.d_ssm_qkv,
+                        a.d_ssm_gate, a.d_alpha_buf, a.d_beta_buf, a.d_attn_out,
+                        a.d_attn_out, a.d_ffn_gate,  a.d_ffn_up,   a.d_ffn_out};
+    auto* x = mixer        ? a.d_ssm_out + std::size_t{offset} * op.shape.inner
+              : role == Wd ? a.d_ffn_act
+                           : a.d_normed;
+    void* packed =
+        r == WdPacked ? static_cast<void*>(a.d_ffn_up) : a.d_scratch_bf16;
+    void* quant =
+        r == WdPacked ? static_cast<void*>(a.d_ffn_up) : a.d_scratch_q8_act;
+    return {w().*text_matrices[role],
+            x,
+            packed,
+            quant,
+            outputs[role],
+            a.d_hidden + std::size_t{offset} * h,
+            rows - offset,
+            offset};
+  }
+  float* last() const { return a.d_hidden + std::size_t(rows - 1) * h; }
+  void half_gemm(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchBatchedQuantGEMMFp16(v.weight.type, v.weight.data, v.packed, v.y, v.n,
+                               op.shape.cols, op.shape.inner, stream);
+  }
+  void half_residual(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchBatchedQuantGEMMResidualFp16(v.weight.type, v.weight.data, v.packed,
+                                       v.residual, v.n, op.shape.cols,
+                                       op.shape.inner, stream);
+  }
+  template<auto Method>
+  void projection(const BoundLaunch& op) {
+    const auto v = view(op);
+    QwenProjectionRows projection{
+        v.weight,       v.x, v.y, v.n, op.shape.cols, op.shape.inner, stream,
+        a.Exl3Scratch()};
+    (projection.*Method)();
+  }
+  void f32_gemm(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchHipblasGEMM(a.hipblas_handle, v.weight.data, false, v.x, v.y, v.n,
+                      op.shape.cols, op.shape.inner, a.d_scratch_bf16, stream);
+  }
+  void q8_gemm(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchBatchedQuantGEMMPreQuantized(v.weight.type, v.weight.data, v.q8, v.y,
+                                       v.n, op.shape.cols, op.shape.inner,
+                                       stream);
+  }
+  void quant_gemm(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchBatchedQuantGEMM(v.weight.type, v.weight.data, v.packed, v.y, v.n,
+                           op.shape.cols, op.shape.inner, stream);
+  }
+  void dequant(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchDequantizeToBf16(v.weight.type, v.weight.data, a.d_weights_bf16,
+                           std::size_t(op.shape.cols) * op.shape.inner, stream);
+  }
+  void blas_gemm(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchHipblasGEMMBF16(a.hipblas_handle, a.d_weights_bf16, v.packed, v.y,
+                          v.n, op.shape.cols, op.shape.inner, stream);
+  }
+  void lt_gemm(const BoundLaunch& op) {
+    const auto v = view(op);
+    a.hipblaslt_gemm->RunBf16OrBlas(a.hipblas_handle, a.d_weights_bf16,
+                                    v.packed, v.y, v.n, op.shape.cols,
+                                    op.shape.inner, stream);
+  }
+  void writer_terms(const BoundLaunch& op) {
+    const auto v = view(op);
+    lora.Run(op.shape.range >= Wd ? QwenSite::kDown : QwenSite::kWriter, l, v.x,
+             op.shape.inner, {{v.y, h}}, v.n, v.first);
+  }
+  void half_writer_terms(const BoundLaunch& op) {
+    const auto v = view(op);
+    lora.Run(op.shape.range >= Wd ? QwenSite::kDown : QwenSite::kWriter, l,
+             static_cast<const __half*>(v.packed), op.shape.inner,
+             {{settings ? v.y : v.residual, h}}, v.n, v.first);
+  }
+  void writer_direction(const BoundLaunch& op) {
+    const auto v = view(op);
+    directions.Run(v.y, settings, l,
+                   op.shape.range >= Wd ? adapt::AbliterationPoint::kMlp
+                                        : adapt::AbliterationPoint::kAttention,
+                   v.n, stream);
+  }
+  void residual(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchBatchedResidualAdd(v.residual, v.y, v.residual, v.n, h, stream);
+  }
+  enum class NormFormat { Bfloat, Half, Quant };
+  template<NormFormat format, bool rotated>
+  void norm(const BoundLaunch& op) {
+    const bool ff = op.shape.range;
+    const auto* x = ff ? hidden() : a.d_hidden;
+    const auto n = ff ? out_rows() : rows;
+    const auto* weight =
+        static_cast<const float*>(ff ? w().ffn_norm.data : w().attn_norm.data);
+    const auto* signs = ff ? w().rotation.ffn_in : w().rotation.attn_in;
+    if constexpr (format == NormFormat::Quant) {
+      const auto* residual = ff ? a.d_attn_out : nullptr;
+      auto* sum = ff ? a.d_hidden : nullptr;
+      if constexpr (rotated)
+        LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(x, residual, weight, sum,
+                                                    a.d_scratch_q8_act, n, h,
+                                                    1e-6F, signs, stream);
+      else
+        LaunchBatchedFusedRMSNormQuantizeQ8_1(
+            x, residual, weight, sum, a.d_scratch_q8_act, n, h, 1e-6F, stream);
+    } else if constexpr (format == NormFormat::Half) {
+      if constexpr (rotated)
+        LaunchBatchedRMSNormRotatedFp16(x, weight, a.d_scratch_bf16, n, h,
+                                        1e-6F, signs, stream);
+      else
+        LaunchBatchedRMSNormFp16(x, nullptr, weight, nullptr, a.d_scratch_bf16,
+                                 n, h, 1e-6F, stream);
+    } else if constexpr (rotated)
+      LaunchBatchedRMSNormRotated(x, weight, a.d_normed, a.d_scratch_bf16, n, h,
+                                  1e-6F, signs, stream);
+    else
+      LaunchBatchedRMSNorm(x, weight, a.d_normed, a.d_scratch_bf16, n, h, 1e-6F,
+                           stream);
+  }
+  void batch_embed() {
+    LaunchBatchedEmbeddingLookup(weights.token_embd.data,
+                                 weights.token_embd.type, a.d_prompt_tokens,
+                                 a.d_hidden, rows, h, stream);
+  }
+  void unpack() {
+    LaunchBatchedUnpackQG(a.d_ssm_qkv, a.d_q, a.d_ssm_gate, rows,
+                          c.num_attention_heads, c.head_dim, stream);
+  }
+  void qk_store() {
+    LaunchBatchedFusedQKNormRoPEKvWrite(
+        a.d_q, a.d_k, a.d_v, static_cast<const float*>(w().attn_q_norm.data),
+        static_cast<const float*>(w().attn_k_norm.data), a.d_q, a.d_k,
+        a.d_kv_cache, OffsetIfPresent(a.d_kv_cache, total_k),
+        a.d_attention_kv_f16,
+        OffsetIfPresent(static_cast<std::uint16_t*>(a.d_attention_kv_f16),
+                        total_k),
+        a.GetKvBlockTable(), attn_layer(), pos, rows, a.GetMaxContext(),
+        c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
+        c.rope_theta, 1e-6F, stream, image.rope());
+  }
+  void q_norm() {
+    LaunchBatchedPerHeadRMSNorm(
+        a.d_q, static_cast<const float*>(w().attn_q_norm.data), a.d_q, rows,
+        c.num_attention_heads, c.head_dim, 1e-6F, stream);
+  }
+  void k_norm() {
+    LaunchBatchedPerHeadRMSNorm(
+        a.d_k, static_cast<const float*>(w().attn_k_norm.data), a.d_k, rows,
+        c.num_key_value_heads, c.head_dim, 1e-6F, stream);
+  }
+  void rope() {
+    LaunchBatchedRoPE(a.d_q, a.d_k, rows, c.num_attention_heads,
+                      c.num_key_value_heads, c.head_dim, c.rotary_dim, pos,
+                      c.rope_theta, stream, image.rope());
+  }
+  void kvarn_pass() {
+    LaunchKvarnPassAttention(a.d_q, a.d_k, a.d_v, a.d_ssm_gate,
+                             a.GetKvarnView(), a.d_ssm_out, attn_layer(), pos,
+                             rows, kp, a.GetKvarnScratch(), stream);
+  }
+  void kvarn_prefill() {
+    LaunchKvarnPrefillAttention(
+        a.d_q, a.d_k, a.d_v, a.d_ssm_gate, a.GetKvarnView(), a.d_ssm_out,
+        attn_layer(), pos, static_cast<std::uint32_t>(rows), kw, workspace.gate,
+        workspace.up, a.GetKvarnStaging(), first, stream);
+  }
+  void wmma() {
+    if (!LaunchQwenWmmaAttention(
+            a.d_q, a.d_k, a.d_v, a.d_ssm_gate, a.d_kv_cache,
+            OffsetIfPresent(a.d_kv_cache, total_k), a.d_attention_kv_f16,
+            OffsetIfPresent(static_cast<std::uint16_t*>(a.d_attention_kv_f16),
+                            total_k),
+            a.GetKvBlockTable(), a.d_ssm_out, attn_layer(), pos, rows,
+            a.GetMaxContext(), c.num_attention_heads, c.num_key_value_heads,
+            c.head_dim, stream,
+            /*lse_out=*/nullptr, /*key_begin=*/0,
+            /*skip_kv_write=*/rules.fused_qk, workspace.gate, workspace.up,
+            first))
+      throw std::logic_error("bound wmma shape rejected");
+    detail::EmitAttentionDispatch("prefill_wmma", "");
+  }
+  void attention() {
+    LaunchBatchedAttention(
+        a.d_q, a.d_k, a.d_v, a.d_ssm_gate, a.d_kv_cache,
+        OffsetIfPresent(a.d_kv_cache, total_k), a.d_attention_kv_f16,
+        OffsetIfPresent(static_cast<std::uint16_t*>(a.d_attention_kv_f16),
+                        total_k),
+        a.GetKvBlockTable(), a.d_ssm_out, attn_layer(), pos, rows,
+        a.GetMaxContext(), c.num_attention_heads, c.num_key_value_heads,
+        c.head_dim, stream, rules.fused_qk);
+    if (detail::DispatchTelemetryEnabled()) {
+      const auto context = std::size_t{pos} + rows;
+      if (!detail::BatchedAttentionScoresFitLds(context))
+        detail::EmitAttentionDispatch(
+            a.d_kv_cache ? "prefill_online_fp32" : "prefill_online_fp16",
+            "prefill_baseline: score_rows_exceed_lds");
+      else
+        detail::EmitAttentionDispatch(
+            "prefill_baseline", detail::ShouldAttemptOptimizedAttention(context)
+                                    ? "prefill_tiled: rejected"
+                                    : "prefill_tiled: below_threshold");
+    }
+  }
+  void capture_ssm() {
+    if (a.IsSsmReplayCaptureActive())
+      LaunchCaptureBatchedSsmReplay(a.d_ssm_qkv, a.d_alpha_buf, a.d_beta_buf,
+                                    a.GetSsmReplayCapture(), c.SsmLayerIndex(l),
+                                    pos, rows, c.SsmQkvSize(),
+                                    c.ssm_time_step_rank, stream);
+  }
+  void row_split(const BoundLaunch& op) {
+    LaunchBatchedSSMConvRecurrenceRowSplit(
+        a.d_ssm_qkv, static_cast<const float*>(w().ssm_conv1d.data),
+        recurrent_state, a.d_conv_out, a.d_alpha_buf, a.d_beta_buf,
+        static_cast<const float*>(w().ssm_a.data),
+        static_cast<const float*>(w().ssm_dt.data),
+        static_cast<const float*>(w().ssm_norm.data), a.d_ssm_gate, a.d_ssm_out,
+        (op.shape.range & 1) ? a.d_scratch_q8_act : nullptr, a.d_ssm_kq_scales,
+        a.d_ssm_alpha_beta, c.SsmLayerIndex(l), rows, c.SsmQkvSize(),
+        c.ssm_group_count, c.ssm_time_step_rank, c.ssm_state_size,
+        c.SsmValueSize(), stream, a.GetRecurrentStateStorage(),
+        (op.shape.range & 2) ? a.d_scratch_bf16 : nullptr,
+        w().rotation.ssm_out_in);
+  }
+  void recur() {
+    LaunchBatchedSSMConvRecurrence(
+        a.d_ssm_qkv, static_cast<const float*>(w().ssm_conv1d.data),
+        recurrent_state, a.d_conv_out, a.d_alpha_buf, a.d_beta_buf,
+        static_cast<const float*>(w().ssm_a.data),
+        static_cast<const float*>(w().ssm_dt.data),
+        static_cast<const float*>(w().ssm_norm.data), a.d_ssm_gate, a.d_ssm_out,
+        c.SsmLayerIndex(l), rows, c.SsmQkvSize(), c.ssm_group_count,
+        c.ssm_time_step_rank, c.ssm_state_size, c.SsmValueSize(), stream,
+        a.GetRecurrentStateStorage());
+  }
+  void half_rotate_swiglu() {
+    LaunchBatchedSwiGLURotateFp16(a.d_ffn_gate, a.d_ffn_up, a.d_scratch_bf16,
+                                  out_rows(), m, w().rotation.ffn_down_in,
+                                  stream);
+  }
+  void half_swiglu() {
+    LaunchBatchedSwiGLUFp16(a.d_ffn_gate, a.d_ffn_up, a.d_scratch_bf16,
+                            std::size_t{out_rows()} * m, stream);
+  }
+  void half_pair() {
+    if (!TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+            w().ffn_gate.type, w().ffn_up.type, w().ffn_gate.data,
+            w().ffn_up.data, a.d_scratch_bf16, a.d_ffn_up, out_rows(), m, h,
+            stream))
+      throw std::logic_error("bound half_pair shape rejected");
+  }
+  void half_up_swiglu() {
+    LaunchBatchedQuantGEMMSwiGLUFp16(w().ffn_up.type, w().ffn_up.data,
+                                     a.d_scratch_bf16, a.d_ffn_gate, a.d_ffn_up,
+                                     out_rows(), m, h, stream);
+  }
+  void pair_q8_swiglu() {
+    LaunchBatchedDualQuantGEMMSwiGLUQuantizeQ8_1(
+        w().ffn_gate.type, w().ffn_gate.data, w().ffn_up.data,
+        a.d_scratch_q8_act, a.d_ffn_gate, a.d_ffn_up, rows, m, h, stream);
+  }
+  void pair_q8() {
+    LaunchBatchedDualQuantGEMMPreQuantized(
+        w().ffn_gate.type, w().ffn_gate.data, w().ffn_up.data,
+        a.d_scratch_q8_act, a.d_ffn_gate, a.d_ffn_up, rows, m, h, stream);
+  }
+  void rotate_q8_swiglu() {
+    LaunchBatchedFusedSwiGLURotateQuantizeQ8_1(
+        a.d_ffn_gate, a.d_ffn_up, a.d_scratch_q8_act, rows, m,
+        w().rotation.ffn_down_in, stream);
+  }
+  void q8_swiglu() {
+    LaunchBatchedFusedSwiGLUQuantizeQ8_1(a.d_ffn_gate, a.d_ffn_up,
+                                         a.d_scratch_q8_act, rows, m, stream);
+  }
+  void plain_swiglu() {
+    LaunchBatchedSwiGLUActivation(a.d_ffn_gate, a.d_ffn_up, a.d_ffn_act,
+                                  nullptr, std::size_t{rows} * m, stream);
+  }
+  void bf16_swiglu() {
+    LaunchBatchedSwiGLUActivation(a.d_ffn_gate, a.d_ffn_up, a.d_ffn_act,
+                                  a.d_scratch_bf16, std::size_t{rows} * m,
+                                  stream);
+  }
+  void rotate_down() {
+    LaunchRotateRowsFp32(a.d_ffn_act, w().rotation.ffn_down_in, rows, m,
+                         stream);
+  }
+  void bf16_down() {
+    LaunchFloatToBfloat16(a.d_ffn_act, a.d_scratch_bf16, std::size_t{rows} * m,
+                          stream);
+  }
+  void image_rows() { image.Inject(a.d_hidden, pos, rows, h, 1, stream); }
+  void quantize(const BoundLaunch& op) {
+    LaunchQuantizeActivationQ8_1(a.d_scratch_bf16, a.d_scratch_q8_act, rows,
+                                 op.shape.cols, stream);
+  }
+  template<auto Convert>
+  void convert_context(const BoundLaunch& op) {
+    const auto v = view(op);
+    Convert(v.x, a.d_scratch_bf16, std::size_t{v.n} * op.shape.inner, stream);
+  }
+  void rotate_writer(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchRotateRowsFp32(v.x,
+                         op.shape.range == Wo ? w().rotation.attn_out_in
+                                              : w().rotation.ssm_out_in,
+                         v.n, op.shape.inner, stream);
+  }
+  void q8_context(const BoundLaunch& op) {
+    const auto v = view(op);
+    LaunchQuantizeActivationQ8_1FromFp32(v.x, a.d_scratch_q8_act, v.n,
+                                         op.shape.inner, stream);
+  }
+  template<bool Half>
+  auto input() const {
+    if constexpr (Half)
+      return static_cast<const __half*>(a.d_scratch_bf16);
+    else
+      return a.d_normed;
+  }
+  template<bool Half>
+  void gate_terms() {
+    lora.Run(QwenSite::kGateUp, l, input<Half>(), h,
+             {{a.d_ffn_gate, m}, {a.d_ffn_up, m}}, out_rows(), first);
+  }
+  template<bool Half>
+  void qkv_terms() {
+    const auto kv = c.num_key_value_heads * c.head_dim;
+    lora.Run(QwenSite::kInputs, l, input<Half>(), h,
+             {{a.d_ssm_qkv, 2 * c.AttentionSize()}, {a.d_k, kv}, {a.d_v, kv}},
+             rows);
+  }
+  template<bool Half>
+  void ssm_terms() {
+    lora.Run(QwenSite::kInputs, l, input<Half>(), h,
+             {{a.d_ssm_qkv, c.SsmQkvSize()},
+              {a.d_ssm_gate, c.ssm_inner_size},
+              {a.d_alpha_buf, c.ssm_time_step_rank},
+              {a.d_beta_buf, c.ssm_time_step_rank}},
+             rows);
+  }
+  void residual_direction() {
+    directions.Run(hidden(), residual_settings, l,
+                   adapt::AbliterationPoint::kResidual, out_rows(), stream);
+  }
+  template<auto Method>
+  static constexpr auto family = FamilyKernel<PromptCall, Method>;
+  static KernelTable Kernels() {
+    using F = PromptCall;
+    return {
+        {"half_gemm", family<&F::half_gemm>},
+        {"half_residual", family<&F::half_residual>},
+        {"bf16_gemm", family<&F::projection<&QwenProjectionRows::Bf16>>},
+        {"f32_gemm", family<&F::f32_gemm>},
+        {"q8_gemm", family<&F::q8_gemm>},
+        {"quant_gemm", family<&F::quant_gemm>},
+        {"dequant", family<&F::dequant>},
+        {"blas_gemm", family<&F::blas_gemm>},
+        {"lt_gemm", family<&F::lt_gemm>},
+        {"exl3",
+         family<&F::projection<&QwenProjectionRows::Exl3<Exl3Pass::kPrefill>>>},
+        {"writer_terms", family<&F::writer_terms>},
+        {"half_writer_terms", family<&F::half_writer_terms>},
+        {"writer_direction", family<&F::writer_direction>},
+        {"residual", family<&F::residual>},
+        {"norm", family<&F::norm<NormFormat::Bfloat, false>>},
+        {"rot_norm", family<&F::norm<NormFormat::Bfloat, true>>},
+        {"half_norm", family<&F::norm<NormFormat::Half, false>>},
+        {"half_rot_norm", family<&F::norm<NormFormat::Half, true>>},
+        {"q8_norm", family<&F::norm<NormFormat::Quant, false>>},
+        {"q8_rot_norm", family<&F::norm<NormFormat::Quant, true>>},
+        {"batch_embed", family<&F::batch_embed>},
+        {"unpack", family<&F::unpack>},
+        {"qk_store", family<&F::qk_store>},
+        {"q_norm", family<&F::q_norm>},
+        {"k_norm", family<&F::k_norm>},
+        {"rope", family<&F::rope>},
+        {"kvarn_pass", family<&F::kvarn_pass>},
+        {"kvarn_prefill", family<&F::kvarn_prefill>},
+        {"wmma", family<&F::wmma>},
+        {"attention", family<&F::attention>},
+        {"capture_ssm", family<&F::capture_ssm>},
+        {"row_split", family<&F::row_split>},
+        {"recur", family<&F::recur>},
+        {"half_rotate_swiglu", family<&F::half_rotate_swiglu>},
+        {"half_swiglu", family<&F::half_swiglu>},
+        {"half_pair", family<&F::half_pair>},
+        {"half_up_swiglu", family<&F::half_up_swiglu>},
+        {"pair_q8_swiglu", family<&F::pair_q8_swiglu>},
+        {"pair_q8", family<&F::pair_q8>},
+        {"rotate_q8_swiglu", family<&F::rotate_q8_swiglu>},
+        {"q8_swiglu", family<&F::q8_swiglu>},
+        {"plain_swiglu", family<&F::plain_swiglu>},
+        {"bf16_swiglu", family<&F::bf16_swiglu>},
+        {"rotate_down", family<&F::rotate_down>},
+        {"bf16_down", family<&F::bf16_down>},
+        {"image", family<&F::image_rows>},
+        {"quantize", family<&F::quantize>},
+        {"rotate_writer", family<&F::rotate_writer>},
+        {"half_context", family<&F::convert_context<LaunchFloatToFp16>>},
+        {"q8_context", family<&F::q8_context>},
+        {"bf16_context", family<&F::convert_context<LaunchFloatToBfloat16>>},
+        {"half_gate_terms", family<&F::gate_terms<true>>},
+        {"gate_terms", family<&F::gate_terms<false>>},
+        {"half_qkv_terms", family<&F::qkv_terms<true>>},
+        {"qkv_terms", family<&F::qkv_terms<false>>},
+        {"half_ssm_terms", family<&F::ssm_terms<true>>},
+        {"ssm_terms", family<&F::ssm_terms<false>>},
+        {"residual_direction", family<&F::residual_direction>}};
+  }
+};
 }  // namespace
 
+struct QwenPassPrograms::Prompt {
+  using Cache = PlanCache<unsigned>;
+  struct Layer {
+    QwenLayerRouteResolution telemetry;
+    std::unique_ptr<Cache> mixer, ffn;
+  };
+  std::vector<Layer> layers;
+  TextProgram start, end;
+  bool half{};
+  PromptRules rules;
+};
 bool QwenGpuExecutor::UsesFp16Prefill(std::size_t batch) const {
-  return UseQwen27bFp16Prefill(weights_, batch);
+  return batch >= 1024 && programs_->prompt->half;
 }
-
+void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
+  auto p = std::make_shared<QwenPassPrograms::Prompt>();
+  p->half = HalfPromptWeights(weights_);
+  auto& r = p->rules;
+  const auto& c = weights_.config;
+  r.kvarn = arena_.UsesKvarn();
+  r.directions = model_->Abliteration() != nullptr;
+  r.fused_qk = ResolveQwenLayerRoute(policy_, QwenExecutionMode::kPrefill, true)
+                   .fuse_qk_norm_rope_kv &&
+               detail::IsFusedQkNormSupported(c.head_dim);
+  const bool f16 = arena_.d_attention_kv_f16 != nullptr;
+  r.wmma = detail::IsTiledAttentionSupported(
+      {1, 0, arena_.GetMaxContext(), c.num_attention_heads,
+       c.num_key_value_heads, c.head_dim, f16, f16});
+  r.split_ssm = detail::ShouldUseSsmRowSplitRecurrence(
+      IsDeltaNetRowSplitSupported(c.ssm_state_size, c.SsmValueSize()),
+      arena_.d_ssm_kq_scales && arena_.d_ssm_alpha_beta);
+  r.epilogue_q8 = IsFusedSSMEpilogueQuantizeQ8_1Supported(c.SsmValueSize(),
+                                                          c.ssm_inner_size);
+  r.norm_q8 = IsFusedRMSNormQuantizeQ8_1Supported(c.hidden_size);
+  r.blas_lt = arena_.hipblaslt_gemm != nullptr;
+  auto kernels = PromptCall::Kernels();
+  p->start = BuildPlan(TextEmbedding(true), kernels);
+  p->end = QwenOutputRow::Bind(weights_, true, true, model_->Terms().HasHead());
+  for (unsigned l = 0; l < c.num_layers; ++l) {
+    const auto& w = weights_.layers[l];
+    auto terms = [&](QwenSite site) {
+      return model_->Terms().Has(l + 1, site);
+    };
+    auto make = [&](unsigned mask, auto builder) {
+      return std::make_unique<QwenPassPrograms::Prompt::Cache>(
+          mask,
+          [&](unsigned key) {
+            if (key & Half)
+              key &= ~(Multi | Dual);
+            else
+              key &= ~Direction;
+            return key;
+          },
+          [&](unsigned key) {
+            return BuildPlan(builder(c, w, l, key, r), kernels);
+          });
+    };
+    const bool dequant = std::ranges::any_of(text_matrices, [&](auto member) {
+      return (w.*member).type == core::GgmlType::kQ8_K;
+    });
+    unsigned common = (dequant ? Multi : 0u) | (p->half ? Half : 0u) |
+                      (p->half && r.directions ? Direction : 0u);
+    auto& layer = p->layers.emplace_back();
+    layer.telemetry = ResolveQwenLayerRouteWithReasons(
+        policy_, QwenExecutionMode::kPrefill, w.is_full_attention);
+    layer.mixer =
+        make(common | (r.kvarn && w.is_full_attention ? KvarnShort : 0u) |
+                 (terms(QwenSite::kInputs) ? InputTerms : 0u) |
+                 (terms(QwenSite::kWriter) ? WriterTerms : 0u),
+             PromptMixer);
+    layer.ffn =
+        make(common | (w.ffn_gate.type == core::GgmlType::kQ8_0 ? Dual : 0u) |
+                 (terms(QwenSite::kGateUp) ? GateTerms : 0u) |
+                 (terms(QwenSite::kDown) ? DownTerms : 0u),
+             PromptFfn);
+  }
+  result.prompt = std::move(p);
+}
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
   CheckReset();
   const auto& config = weights_.config;
   const std::size_t hidden_size = config.hidden_size;
-  const std::size_t intermediate_size = config.intermediate_size;
   const std::size_t batch_size = prompt_tokens.size();
-  const std::size_t attention_size = config.AttentionSize();
-  const std::size_t kv_size =
-      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
-  const std::size_t q_projection_size = 2 * attention_size;
-  const std::size_t ssm_qkv_size = config.SsmQkvSize();
-  const std::size_t ssm_inner_size = config.ssm_inner_size;
-  const std::size_t time_step_rank = config.ssm_time_step_rank;
-  const float eps = 1e-6F;
-
   if (batch_size == 0) {
     return 0;
   }
@@ -90,18 +607,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   // ended before the chunk are quantized first.
   const auto kvarn_rows = static_cast<std::uint32_t>(batch_size);
   const bool kvarn_pass =
-      arena_.UsesKvarn() &&
+      programs_->prompt->rules.kvarn &&
       UseKvarnPrefillPass(kvarn_rows, KvarnPrefillHeadsPerGroup(
                                           start_pos + kvarn_rows,
                                           attention_workspace.gate.size_bytes(),
                                           attention_workspace.up.size_bytes()));
-  const auto kvarn_pass_plan =
-      kvarn_pass ? arena_.PrepareKvarnPass(start_pos, kvarn_rows, arena_.stream)
-                 : KvarnPassPlan{};
-  const auto kvarn_plan =
-      arena_.UsesKvarn() && !kvarn_pass
-          ? arena_.PrepareKvarnPrefill(start_pos, kvarn_rows, arena_.stream)
-          : KvarnPrefillPlan{};
+  QwenCarry carry{arena_, start_pos, kvarn_rows};
+  ExecutePlan(programs_->carry[!kvarn_pass], &carry);
   const std::size_t target_layer_count = arena_.GetTargetLayerCapture().size();
   const std::size_t prompt_capture_offset = h_prompt_hidden_.Size();
   if (capture_prompt_hidden_ && target_layer_count > 0) {
@@ -110,811 +622,65 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   }
 
   // 1. Copy prompt token IDs to GPU
-  std::vector<std::uint32_t> host_tokens(prompt_tokens.begin(),
-                                         prompt_tokens.end());
   HIP_CHECK(hipMemcpyAsync(scratch.decode.prompt_tokens.data(),
-                           host_tokens.data(),
+                           prompt_tokens.data(),
                            batch_size * sizeof(std::uint32_t),
                            hipMemcpyHostToDevice, arena_.stream));
 
-  // 2. Batched Embedding lookup: d_hidden [B, hidden_size]
-  LaunchBatchedEmbeddingLookup(
-      weights_.token_embd.data, weights_.token_embd.type,
-      scratch.decode.prompt_tokens.data(), scratch.decode.hidden.data(),
-      batch_size, hidden_size, arena_.stream);
-
-  vision_input_.Inject(scratch.decode.hidden.data(), start_pos, batch_size,
-                       hidden_size, 1, arena_.stream);
-
-  // ON projects the attention/GDN and MLP writer outputs before their residual
-  // add. The FP16 prefill fuses that add into its writer GEMMs; ON keeps the
-  // FP16 GEMMs and splits only the add off (see half_writer below).
-  const float* abliteration = AbliterationDeviceSettings();
-  // Nonzero residual strengths also project the post-layer residual.
-  const float* abliteration_residual = AbliterationResidualDeviceSettings();
-  const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
-    model_->RowTerms().Run(rows, abliteration, layer,
-                           mlp ? adapt::AbliterationPoint::kMlp
-                               : adapt::AbliterationPoint::kAttention,
-                           static_cast<std::uint32_t>(batch_size),
-                           arena_.stream);
+  const auto& programs = *programs_->prompt;
+  PromptCall frame{arena_,
+                   weights_,
+                   LoraPass(),
+                   vision_input_,
+                   model_->RowTerms(),
+                   AbliterationDeviceSettings(),
+                   AbliterationResidualDeviceSettings(),
+                   start_pos,
+                   static_cast<unsigned>(batch_size),
+                   arena_.BeginRecurrentWrite(),
+                   carry.pass,
+                   carry.prefill,
+                   attention_workspace,
+                   programs.rules};
+  auto run = [&](const TextProgram& program) {
+    if (!ExecutePlan(program, &frame))
+      throw std::runtime_error("prompt launch failed");
   };
-  // LoRA (inactive while OFF): the deltas after every adapted matrix, from
-  // its input rows as the route leaves them. The FP32 prefill routes
-  // materialise each matrix's F32 input and output rows. The FP16 prefill
-  // keeps inputs as F16 rows (the hooks read those) and folds the writers'
-  // residual add into the GEMM (their deltas then add to the residual rows,
-  // which is the same sum); an adapted gate or up projection takes its
-  // F32 output rows apart from the paired SwiGLU GEMM.
-  const QwenTerms lora = LoraPass();
-  const bool half_prefill = UseQwen27bFp16Prefill(weights_, batch_size);
-  // An FP16 writer GEMM (attn_output, ssm_out, ffn_down) over `rows` rows of
-  // `hidden_rows` from F16 input rows `input`, with `role`'s LoRA delta
-  // (pass rows from `first_row`). OFF adds it to the residual in the GEMM
-  // epilogue. ON stores the writer rows, adds the delta, projects them, then
-  // adds them.
-  const auto half_writer = [&](const models::QwenTensorRef& w,
-                               const void* input, float* hidden_rows,
-                               std::size_t rows, std::size_t k,
-                               std::uint32_t layer, bool mlp, QwenSite role,
-                               std::size_t first_row) {
-    const auto* x = static_cast<const __half*>(input);
-    const auto n = static_cast<std::uint32_t>(rows);
-    const auto first = static_cast<std::uint32_t>(first_row);
-    if (abliteration == nullptr) {
-      LaunchBatchedQuantGEMMResidualFp16(w.type, w.data, input, hidden_rows,
-                                         rows, hidden_size, k, arena_.stream);
-      lora.Run(role, layer, x, k, {{hidden_rows, hidden_size}}, n, first);
-      return;
-    }
-    float* const writer = mlp ? arena_.d_ffn_out : arena_.d_attn_out;
-    LaunchBatchedQuantGEMMFp16(w.type, w.data, input, writer, rows, hidden_size,
-                               k, arena_.stream);
-    lora.Run(role, layer, x, k, {{writer, hidden_size}}, n, first);
-    model_->RowTerms().Run(writer, abliteration, layer,
-                           mlp ? adapt::AbliterationPoint::kMlp
-                               : adapt::AbliterationPoint::kAttention,
-                           static_cast<std::uint32_t>(rows), arena_.stream);
-    LaunchBatchedResidualAdd(hidden_rows, writer, hidden_rows, rows,
-                             hidden_size, arena_.stream);
-  };
-  const auto gemm_weight = [&](const models::QwenTensorRef& w,
-                               const void* bf16_input, const float* fp32_input,
-                               float* output, std::size_t m, std::size_t k,
-                               const void* q8_act = nullptr) {
-    if (IsExl3(w)) {
-      // EXL3 projections read the FP32 activation (no EXL3 tensor is Q8 or
-      // FP16-prefill eligible, so every producer wrote it).
-      LaunchExl3Projection(w, fp32_input, batch_size, output,
-                           arena_.Exl3Scratch(), arena_.stream, 0, 0,
-                           Exl3Pass::kPrefill);
-      return;
-    }
-    if (half_prefill) {
-      LaunchBatchedQuantGEMMFp16(w.type, w.data, bf16_input, output, batch_size,
-                                 m, k, arena_.stream);
-      return;
-    }
-    const auto resolution = models::qwen::ResolveQwenGemmRoute(
-        {.type = w.type,
-         .batch_size = batch_size,
-         .m = m,
-         .k = k,
-         .mode = models::qwen::QwenGemmMode::kHipPrefill});
-    if (!resolution.accepted()) {
-      std::abort();
-    }
-    switch (resolution.route) {
-      case models::qwen::QwenGemmRoute::kHipPrefillBf16Fp32:
-        // Preserve FP32 activation precision and a fixed reduction order.
-        LaunchExactBf16GEMMFp32SmallBatch(w.data, fp32_input, output,
-                                          batch_size, m, k, arena_.stream);
-        return;
-      case models::qwen::QwenGemmRoute::kHipPrefillF32Blas:
-        LaunchHipblasGEMM(arena_.hipblas_handle, w.data, false, fp32_input,
-                          output, batch_size, m, k, arena_.d_scratch_bf16,
-                          arena_.stream);
-        return;
-      case models::qwen::QwenGemmRoute::kHipPrefillQuantDirect: {
-        if (w.type == core::GgmlType::kQ8_0 ||
-            detail::IsNativeWmmaQuant(w.type)) {
-          // Route Q8_0 and every K-quant/IQ format the UD-Q4_K_XL shard uses
-          // through the native W-quant x A8 WMMA matrix-core kernel with zero
-          // scratch dequantization. Without the second half of this condition
-          // the K-quants fell into the branch below, which dequantizes the
-          // whole weight matrix to a BF16 scratch buffer and then runs a BF16
-          // hipBLASLt GEMM -- paying the dequant AND giving up the 2x matrix
-          // -core throughput of the int8 path.
-          if (q8_act != nullptr) {
-            LaunchBatchedQuantGEMMPreQuantized(w.type, w.data, q8_act, output,
-                                               batch_size, m, k, arena_.stream);
-          } else {
-            LaunchBatchedQuantGEMM(w.type, w.data, bf16_input, output,
-                                   batch_size, m, k, arena_.stream);
-          }
-        } else if (batch_size > 1) {
-          LaunchDequantizeToBf16(w.type, w.data, arena_.d_weights_bf16, m * k,
-                                 arena_.stream);
-          if (arena_.hipblaslt_gemm != nullptr && m >= 1024 && k >= 1024 &&
-              arena_.hipblaslt_gemm->RunBf16(arena_.d_weights_bf16, bf16_input,
-                                             output, batch_size, m, k,
-                                             arena_.stream)) {
-            // hipBLASLt executed successfully
-          } else {
-            LaunchHipblasGEMMBF16(arena_.hipblas_handle, arena_.d_weights_bf16,
-                                  bf16_input, output, batch_size, m, k,
-                                  arena_.stream);
-          }
-        } else {
-          LaunchBatchedQuantGEMM(w.type, w.data, bf16_input, output, batch_size,
-                                 m, k, arena_.stream);
-        }
-        return;
-      }
-      default:
-        std::abort();
-    }
-  };
-
-  // 3. Layer stack. One recurrent pass per chunk.
-  const auto recurrent_state = arena_.BeginRecurrentWrite();
-  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+  run(programs.start);
+  const bool half = UsesFp16Prefill(batch_size);
+  const unsigned shape =
+      (batch_size > 1 ? Multi : 0u) | (half ? Half : 0u) |
+      (kvarn_pass ? KvarnShort : 0u) | (frame.settings ? Direction : 0u) |
+      (IsFusedSwiGluGemmEpilogueSupported(
+           core::GgmlType::kQ8_0, batch_size, config.intermediate_size,
+           batch_size * config.intermediate_size * sizeof(float))
+           ? Dual
+           : 0u);
+  for (unsigned l = 0; l < config.num_layers; ++l) {
     PrefillLayerCheckpoint(l);
-    const auto& layer = weights_.layers[l];
-    // Rotated input groups (null when unrotated). Every producer below
-    // writes the rotated row in each format its consumers read.
-    const auto& rotation = layer.rotation;
-    // Cache updates retain every row. The final layer's query/FFN outputs
-    // only feed the last token unless this layer is explicitly captured.
-    // Keep its original 256-token GEMM tile, including the original tail mask
-    // and FP16 rounding boundaries.
-    const bool final_output_tile =
-        half_prefill && l + 1 == config.num_layers &&
-        (!capture_prompt_hidden_ ||
-         (target_layer_count != 0 &&
-          !arena_.GetTargetLayerCaptureIndex(l).has_value()));
-    const std::size_t output_first_row =
-        final_output_tile ? ((batch_size - 1) / 256) * 256 : 0;
-    const std::size_t output_rows = batch_size - output_first_row;
-    float* const output_hidden =
-        arena_.d_hidden + output_first_row * hidden_size;
-    const auto route_resolution = ResolveQwenLayerRouteWithReasons(
-        policy_, QwenExecutionMode::kPrefill, layer.is_full_attention);
-    const auto& route_plan = route_resolution.plan;
-    detail::EmitQwenRouteResolution(
-        "prefill", l, layer.is_full_attention ? "attention" : "ssm",
-        route_plan.Fingerprint(),
-        static_cast<std::uint32_t>(route_resolution.rejected));
-
-    // opt-q4kxl: "reads the tiled Q8_1 activation" is the property every gate
-    // below actually cares about, and it is no longer synonymous with Q8_0.
-    // The K-quant/IQ formats in the UD-Q4_K_XL shard take the same
-    // pre-quantized WMMA route, so they must drive the same fusion decisions --
-    // a gate left at `== kQ8_0` would leave the activation buffer unwritten
-    // under a route that reads it.
-    const auto reads_q8_act = [&](const models::QwenTensorRef& w) {
-      return !half_prefill && (w.type == core::GgmlType::kQ8_0 ||
-                               detail::IsNativeWmmaQuant(w.type));
+    frame.l = l;
+    frame.first =
+        half && l + 1 == config.num_layers &&
+                (!capture_prompt_hidden_ ||
+                 (target_layer_count && !arena_.GetTargetLayerCaptureIndex(l)))
+            ? ((batch_size - 1) / 256) * 256
+            : 0;
+    auto active = [&](QwenSite site, unsigned flag) {
+      return frame.lora.Group(site, l).empty() ? 0u : flag;
     };
-    const auto is_q8 = reads_q8_act;
-    // opt-c173-norm-quant: when every projection reading a norm is Q8_0 the
-    // FP32 normed row and the BF16 staging copy are both dead, so the norm can
-    // write the tiled Q8_1 activation directly and skip two round trips.
-    // An adapted input projection reads the FP32 normed rows.
-    const bool lora_attn_in = !lora.Group(QwenSite::kInputs, l).empty();
-    const bool lora_ffn_in = !lora.Group(QwenSite::kGateUp, l).empty();
-    const bool lora_ffn_down = !lora.Group(QwenSite::kDown, l).empty();
-    const bool norm_feeds_q8_only =
-        !lora_attn_in && IsFusedRMSNormQuantizeQ8_1Supported(hidden_size) &&
-        (layer.is_full_attention
-             ? (is_q8(layer.attn_q) && is_q8(layer.attn_k) &&
-                is_q8(layer.attn_v))
-             : (is_q8(layer.attn_qkv) && is_q8(layer.attn_gate) &&
-                is_q8(layer.ssm_alpha) && is_q8(layer.ssm_beta)));
-    // Where these hold, the BF16 and FP32 buffers passed to gemm_weight below
-    // are stale: the route for a Q8_0 tensor always reads the quantized
-    // activation, and the flags are exactly the condition that every consumer
-    // is Q8_0, so no route can reach them.
-    const bool ffn_feeds_q8_only =
-        !lora_ffn_in && IsFusedRMSNormQuantizeQ8_1Supported(hidden_size) &&
-        is_q8(layer.ffn_gate) && is_q8(layer.ffn_up);
-
-    // Pre-layer RMSNorm (generates BF16 into d_scratch_bf16 directly)
-    if (half_prefill) {
-      if (rotation.attn_in != nullptr) {
-        LaunchBatchedRMSNormRotatedFp16(
-            arena_.d_hidden, static_cast<const float*>(layer.attn_norm.data),
-            arena_.d_scratch_bf16, batch_size, hidden_size, eps,
-            rotation.attn_in, arena_.stream);
-      } else {
-        LaunchBatchedRMSNormFp16(
-            arena_.d_hidden, nullptr,
-            static_cast<const float*>(layer.attn_norm.data), nullptr,
-            arena_.d_scratch_bf16, batch_size, hidden_size, eps, arena_.stream);
-      }
-    } else if (norm_feeds_q8_only) {
-      if (rotation.attn_in != nullptr) {
-        LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
-            arena_.d_hidden, /*residual=*/nullptr,
-            static_cast<const float*>(layer.attn_norm.data),
-            /*sum_out=*/nullptr, arena_.d_scratch_q8_act, batch_size,
-            hidden_size, eps, rotation.attn_in, arena_.stream);
-      } else {
-        LaunchBatchedFusedRMSNormQuantizeQ8_1(
-            arena_.d_hidden, /*residual=*/nullptr,
-            static_cast<const float*>(layer.attn_norm.data),
-            /*sum_out=*/nullptr, arena_.d_scratch_q8_act, batch_size,
-            hidden_size, eps, arena_.stream);
-      }
-    } else if (rotation.attn_in != nullptr) {
-      LaunchBatchedRMSNormRotated(
-          arena_.d_hidden, static_cast<const float*>(layer.attn_norm.data),
-          arena_.d_normed, arena_.d_scratch_bf16, batch_size, hidden_size, eps,
-          rotation.attn_in, arena_.stream);
-    } else {
-      LaunchBatchedRMSNorm(arena_.d_hidden,
-                           static_cast<const float*>(layer.attn_norm.data),
-                           arena_.d_normed, arena_.d_scratch_bf16, batch_size,
-                           hidden_size, eps, arena_.stream);
-    }
-
-    // An attention/GDN input projection's delta from the normed rows: F32
-    // rows, or the FP16 prefill's F16 rows (q/k/v, qkv, gate, alpha and beta
-    // read every row of the chunk).
-    const auto inputs =
-        [&]<std::size_t N>(const QwenTerms::Output(&outputs)[N]) {
-          if (half_prefill)
-            lora.Run(QwenSite::kInputs, l,
-                     static_cast<const __half*>(arena_.d_scratch_bf16),
-                     hidden_size, outputs, batch_size);
-          else
-            lora.Run(QwenSite::kInputs, l, arena_.d_normed, hidden_size,
-                     outputs, batch_size);
-        };
-    if (layer.is_full_attention) {
-      // The quantized activation is read only by Q8_0 projections; when q/k/v
-      // are all BF16 (as in the Q8_K_XL artifact) nothing consumes it, and when
-      // they are all Q8_0 the fused norm already wrote it.
-      if (!norm_feeds_q8_only &&
-          (reads_q8_act(layer.attn_q) || reads_q8_act(layer.attn_k) ||
-           reads_q8_act(layer.attn_v))) {
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     hidden_size, arena_.stream);
-      }
-      gemm_weight(layer.attn_q, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_ssm_qkv, q_projection_size, hidden_size,
-                  arena_.d_scratch_q8_act);
-      gemm_weight(layer.attn_k, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_k, kv_size, hidden_size, arena_.d_scratch_q8_act);
-      gemm_weight(layer.attn_v, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_v, kv_size, hidden_size, arena_.d_scratch_q8_act);
-
-      inputs({{arena_.d_ssm_qkv, q_projection_size},
-              {arena_.d_k, kv_size},
-              {arena_.d_v, kv_size}});
-      LaunchBatchedUnpackQG(arena_.d_ssm_qkv, arena_.d_q, arena_.d_ssm_gate,
-                            batch_size, config.num_attention_heads,
-                            config.head_dim, arena_.stream);
-
-      const std::size_t total_k = arena_.GetAttentionKvPlaneElements();
-      const std::uint32_t attn_layer_idx = l / config.full_attention_interval;
-
-      // QK-Norm + RoPE + KV-cache write fused into one kernel
-      // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the policy
-      // toggle as the independent reference.
-      const bool fused_qknorm_rope_kv =
-          route_plan.fuse_qk_norm_rope_kv &&
-          detail::IsFusedQkNormSupported(config.head_dim);
-      if (fused_qknorm_rope_kv) {
-        LaunchBatchedFusedQKNormRoPEKvWrite(
-            arena_.d_q, arena_.d_k, arena_.d_v,
-            static_cast<const float*>(layer.attn_q_norm.data),
-            static_cast<const float*>(layer.attn_k_norm.data), arena_.d_q,
-            arena_.d_k, arena_.d_kv_cache,
-            OffsetIfPresent(arena_.d_kv_cache, total_k),
-            arena_.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                total_k),
-            arena_.GetKvBlockTable(), attn_layer_idx, start_pos, batch_size,
-            arena_.GetMaxContext(), config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, config.rotary_dim,
-            config.rope_theta, eps, arena_.stream, vision_input_.rope());
-      } else {
-        if (!layer.attn_q_norm.empty()) {
-          LaunchBatchedPerHeadRMSNorm(
-              arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
-              arena_.d_q, batch_size, config.num_attention_heads,
-              config.head_dim, eps, arena_.stream);
-        }
-        if (!layer.attn_k_norm.empty()) {
-          LaunchBatchedPerHeadRMSNorm(
-              arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
-              arena_.d_k, batch_size, config.num_key_value_heads,
-              config.head_dim, eps, arena_.stream);
-        }
-
-        LaunchBatchedRoPE(
-            arena_.d_q, arena_.d_k, batch_size, config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, config.rotary_dim,
-            start_pos, config.rope_theta, arena_.stream, vision_input_.rope());
-      }
-
-      const std::size_t visible_context =
-          static_cast<std::size_t>(start_pos) + batch_size;
-      // One masked WMMA pass covers the visible prefix and causal diagonal.
-      // Unsupported shapes use the tiled or scalar fallback below.
-      // opt-c180-kv-resync: the fused QK-norm/RoPE kernel above already wrote
-      // this chunk's K and V into the selected canonical cache plane. Earlier
-      // chunks and all three decode paths maintain that same plane. The
-      // attention launcher's own pack pass would therefore rewrite identical
-      // bytes, and an FP16 prefix sync would reconvert a prefix that already
-      // matches -- work that grows linearly with depth. The unfused fallback
-      // below only applies RoPE in place and never touches the cache, so it
-      // still needs the pack.
-      if (kvarn_pass) {
-        // Every row, as a decode step at its position; a chunk this short
-        // has no output tile to skip (output_first_row is zero).
-        LaunchKvarnPassAttention(arena_.d_q, arena_.d_k, arena_.d_v,
-                                 arena_.d_ssm_gate, arena_.GetKvarnView(),
-                                 arena_.d_ssm_out, attn_layer_idx, start_pos,
-                                 kvarn_rows, kvarn_pass_plan,
-                                 arena_.GetKvarnScratch(), arena_.stream);
-      } else if (arena_.UsesKvarn()) {
-        // KVarN: earlier rows dequantized into the WMMA workspaces, the
-        // chunk's own rows as FP16; then the chunk is stored.
-        LaunchKvarnPrefillAttention(
-            arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-            arena_.GetKvarnView(), arena_.d_ssm_out, attn_layer_idx, start_pos,
-            static_cast<std::uint32_t>(batch_size), kvarn_plan,
-            attention_workspace.gate, attention_workspace.up,
-            arena_.GetKvarnStaging(), output_first_row, arena_.stream);
-      } else {
-        const bool kv_already_written = fused_qknorm_rope_kv;
-        const bool wmma_attention = LaunchQwenWmmaAttention(
-            arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-            arena_.d_kv_cache, OffsetIfPresent(arena_.d_kv_cache, total_k),
-            arena_.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                total_k),
-            arena_.GetKvBlockTable(), arena_.d_ssm_out, attn_layer_idx,
-            start_pos, batch_size, arena_.GetMaxContext(),
-            config.num_attention_heads, config.num_key_value_heads,
-            config.head_dim, arena_.stream,
-            /*lse_out=*/nullptr, /*key_begin=*/0,
-            /*skip_kv_write=*/kv_already_written, attention_workspace.gate,
-            attention_workspace.up, output_first_row);
-        if (wmma_attention) {
-          detail::EmitAttentionDispatch("prefill_wmma", "");
-        }
-
-        if (!wmma_attention) {
-          bool tiled_attention = false;
-          detail::DispatchPrefillAttention(
-              visible_context,
-              [&] {
-                tiled_attention = LaunchBatchedAttentionTile(
-                    arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-                    arena_.d_kv_cache,
-                    OffsetIfPresent(arena_.d_kv_cache, total_k),
-                    arena_.d_attention_kv_f16,
-                    OffsetIfPresent(
-                        static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                        total_k),
-                    arena_.GetKvBlockTable(), arena_.d_ssm_out, attn_layer_idx,
-                    start_pos, batch_size, arena_.GetMaxContext(),
-                    config.num_attention_heads, config.num_key_value_heads,
-                    config.head_dim, arena_.stream);
-                return tiled_attention;
-              },
-              [&] {
-                LaunchBatchedAttention(
-                    arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-                    arena_.d_kv_cache,
-                    OffsetIfPresent(arena_.d_kv_cache, total_k),
-                    arena_.d_attention_kv_f16,
-                    OffsetIfPresent(
-                        static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                        total_k),
-                    arena_.GetKvBlockTable(), arena_.d_ssm_out, attn_layer_idx,
-                    start_pos, batch_size, arena_.GetMaxContext(),
-                    config.num_attention_heads, config.num_key_value_heads,
-                    config.head_dim, arena_.stream, fused_qknorm_rope_kv);
-              });
-          if (tiled_attention) {
-            detail::EmitAttentionDispatch("prefill_tiled", "");
-          } else if (!detail::BatchedAttentionScoresFitLds(visible_context)) {
-            detail::EmitAttentionDispatch(
-                arena_.d_kv_cache != nullptr ? "prefill_online_fp32"
-                                             : "prefill_online_fp16",
-                "prefill_baseline: score_rows_exceed_lds");
-          } else {
-            detail::EmitAttentionDispatch(
-                "prefill_baseline",
-                detail::ShouldAttemptOptimizedAttention(visible_context)
-                    ? "prefill_tiled: rejected"
-                    : "prefill_tiled: below_threshold");
-          }
-        }
-      }
-
-      // A rotated attn_output input: rotate the FP32 attention rows in place;
-      // every conversion below then encodes the rotated row.
-      if (rotation.attn_out_in != nullptr) {
-        LaunchRotateRowsFp32(
-            arena_.d_ssm_out + output_first_row * attention_size,
-            rotation.attn_out_in, output_rows, attention_size, arena_.stream);
-      }
-
-      // opt-c172-fp32-quant: the Q8_0 route reads only the quantized
-      // activation, so the BF16 staging buffer is dead. Quantizing straight
-      // from FP32 drops one launch and one round trip (about 75 MB per layer
-      // at batch 2048) and keeps the activation's full precision going into the
-      // Q8_1 codes instead of rounding to BF16 first.
-      if (half_prefill) {
-        LaunchFloatToFp16(arena_.d_ssm_out + output_first_row * attention_size,
-                          arena_.d_scratch_bf16, output_rows * attention_size,
-                          arena_.stream);
-      } else if (reads_q8_act(layer.attn_output)) {
-        LaunchQuantizeActivationQ8_1FromFp32(
-            arena_.d_ssm_out, arena_.d_scratch_q8_act, batch_size,
-            attention_size, arena_.stream);
-      } else {
-        LaunchFloatToBfloat16(arena_.d_ssm_out, arena_.d_scratch_bf16,
-                              batch_size * attention_size, arena_.stream);
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     attention_size, arena_.stream);
-      }
-      if (half_prefill) {
-        half_writer(layer.attn_output, arena_.d_scratch_bf16, output_hidden,
-                    output_rows, attention_size, l, false, QwenSite::kWriter,
-                    output_first_row);
-      } else {
-        gemm_weight(layer.attn_output, arena_.d_scratch_bf16, arena_.d_ssm_out,
-                    arena_.d_attn_out, hidden_size, attention_size,
-                    arena_.d_scratch_q8_act);
-        lora.Run(QwenSite::kWriter, l, arena_.d_ssm_out, attention_size,
-                 {{arena_.d_attn_out, hidden_size}},
-                 static_cast<std::uint32_t>(batch_size));
-      }
-    } else {
-      if (!half_prefill && !norm_feeds_q8_only) {
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     hidden_size, arena_.stream);
-      }
-      gemm_weight(layer.attn_qkv, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_ssm_qkv, ssm_qkv_size, hidden_size,
-                  arena_.d_scratch_q8_act);
-      gemm_weight(layer.attn_gate, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_ssm_gate, ssm_inner_size, hidden_size,
-                  arena_.d_scratch_q8_act);
-      gemm_weight(layer.ssm_alpha, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_alpha_buf, time_step_rank, hidden_size,
-                  arena_.d_scratch_q8_act);
-      gemm_weight(layer.ssm_beta, arena_.d_scratch_bf16, arena_.d_normed,
-                  arena_.d_beta_buf, time_step_rank, hidden_size,
-                  arena_.d_scratch_q8_act);
-      // Before the replay capture and the recurrence read them.
-      inputs({{arena_.d_ssm_qkv, ssm_qkv_size},
-              {arena_.d_ssm_gate, ssm_inner_size},
-              {arena_.d_alpha_buf, time_step_rank},
-              {arena_.d_beta_buf, time_step_rank}});
-      if (arena_.IsSsmReplayCaptureActive()) {
-        LaunchCaptureBatchedSsmReplay(
-            arena_.d_ssm_qkv, arena_.d_alpha_buf, arena_.d_beta_buf,
-            arena_.GetSsmReplayCapture(), config.SsmLayerIndex(l), start_pos,
-            batch_size, ssm_qkv_size, time_step_rank, arena_.stream);
-      }
-
-      // The row-split recurrence parallelizes independent state rows. Its
-      // epilogue emits the activation consumed by ssm_out directly.
-      // An adapted ssm_out on the FP32 route reads the FP32 (rotated) gated
-      // rows.
-      const bool ssm_epilogue_q8 = lora.Group(QwenSite::kWriter, l).empty() &&
-                                   reads_q8_act(layer.ssm_out) &&
-                                   IsFusedSSMEpilogueQuantizeQ8_1Supported(
-                                       config.SsmValueSize(), ssm_inner_size);
-      const bool ssm_row_split = detail::ShouldUseSsmRowSplitRecurrence(
-          IsDeltaNetRowSplitSupported(config.ssm_state_size,
-                                      config.SsmValueSize()),
-          arena_.d_ssm_kq_scales != nullptr &&
-              arena_.d_ssm_alpha_beta != nullptr);
-      if (ssm_row_split) {
-        LaunchBatchedSSMConvRecurrenceRowSplit(
-            arena_.d_ssm_qkv, static_cast<const float*>(layer.ssm_conv1d.data),
-            recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf,
-            arena_.d_beta_buf, static_cast<const float*>(layer.ssm_a.data),
-            static_cast<const float*>(layer.ssm_dt.data),
-            static_cast<const float*>(layer.ssm_norm.data), arena_.d_ssm_gate,
-            arena_.d_ssm_out,
-            ssm_epilogue_q8 ? arena_.d_scratch_q8_act : nullptr,
-            arena_.d_ssm_kq_scales, arena_.d_ssm_alpha_beta,
-            config.SsmLayerIndex(l), batch_size, ssm_qkv_size,
-            config.ssm_group_count, config.ssm_time_step_rank,
-            config.ssm_state_size, config.SsmValueSize(), arena_.stream,
-            arena_.GetRecurrentStateStorage(),
-            half_prefill ? arena_.d_scratch_bf16 : nullptr,
-            rotation.ssm_out_in);
-      } else {
-        LaunchBatchedSSMConvRecurrence(
-            arena_.d_ssm_qkv, static_cast<const float*>(layer.ssm_conv1d.data),
-            recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf,
-            arena_.d_beta_buf, static_cast<const float*>(layer.ssm_a.data),
-            static_cast<const float*>(layer.ssm_dt.data),
-            static_cast<const float*>(layer.ssm_norm.data), arena_.d_ssm_gate,
-            arena_.d_ssm_out, config.SsmLayerIndex(l), batch_size, ssm_qkv_size,
-            config.ssm_group_count, config.ssm_time_step_rank,
-            config.ssm_state_size, config.SsmValueSize(), arena_.stream,
-            arena_.GetRecurrentStateStorage());
-        if (rotation.ssm_out_in != nullptr) {
-          LaunchRotateRowsFp32(arena_.d_ssm_out, rotation.ssm_out_in,
-                               batch_size, ssm_inner_size, arena_.stream);
-        }
-      }
-
-      if (half_prefill) {
-        if (!ssm_row_split) {
-          LaunchFloatToFp16(arena_.d_ssm_out, arena_.d_scratch_bf16,
-                            batch_size * ssm_inner_size, arena_.stream);
-        }
-      } else if (ssm_row_split && ssm_epilogue_q8) {
-        // The recurrence epilogue already wrote the quantized activation.
-      } else if (reads_q8_act(layer.ssm_out)) {
-        LaunchQuantizeActivationQ8_1FromFp32(
-            arena_.d_ssm_out, arena_.d_scratch_q8_act, batch_size,
-            ssm_inner_size, arena_.stream);
-      } else {
-        LaunchFloatToBfloat16(arena_.d_ssm_out, arena_.d_scratch_bf16,
-                              batch_size * ssm_inner_size, arena_.stream);
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     ssm_inner_size, arena_.stream);
-      }
-      if (half_prefill) {
-        half_writer(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_hidden,
-                    batch_size, ssm_inner_size, l, false, QwenSite::kWriter, 0);
-      } else {
-        gemm_weight(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_ssm_out,
-                    arena_.d_attn_out, hidden_size, ssm_inner_size,
-                    arena_.d_scratch_q8_act);
-        lora.Run(QwenSite::kWriter, l, arena_.d_ssm_out, ssm_inner_size,
-                 {{arena_.d_attn_out, hidden_size}},
-                 static_cast<std::uint32_t>(batch_size));
-      }
-    }
-    // Every FP32 branch below adds d_attn_out to the residual; the FP16
-    // writer above already projected and added it.
-    if (!half_prefill)
-      project(arena_.d_attn_out, l, false);
-
-    if (half_prefill) {
-      if (rotation.ffn_in != nullptr) {
-        LaunchBatchedRMSNormRotatedFp16(
-            output_hidden, static_cast<const float*>(layer.ffn_norm.data),
-            arena_.d_scratch_bf16, output_rows, hidden_size, eps,
-            rotation.ffn_in, arena_.stream);
-      } else {
-        LaunchBatchedRMSNormFp16(output_hidden, nullptr,
-                                 static_cast<const float*>(layer.ffn_norm.data),
-                                 nullptr, arena_.d_scratch_bf16, output_rows,
-                                 hidden_size, eps, arena_.stream);
-      }
-    } else if (ffn_feeds_q8_only) {
-      // The post-attention residual add folds into the norm: one pass reads the
-      // hidden state and the attention output, writes the updated hidden state
-      // for the next residual link, and emits the Q8_1 activation.
-      if (rotation.ffn_in != nullptr) {
-        LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
-            arena_.d_hidden, arena_.d_attn_out,
-            static_cast<const float*>(layer.ffn_norm.data), arena_.d_hidden,
-            arena_.d_scratch_q8_act, batch_size, hidden_size, eps,
-            rotation.ffn_in, arena_.stream);
-      } else {
-        LaunchBatchedFusedRMSNormQuantizeQ8_1(
-            arena_.d_hidden, arena_.d_attn_out,
-            static_cast<const float*>(layer.ffn_norm.data), arena_.d_hidden,
-            arena_.d_scratch_q8_act, batch_size, hidden_size, eps,
-            arena_.stream);
-      }
-    } else {
-      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,
-                               arena_.d_hidden, batch_size, hidden_size,
-                               arena_.stream);
-
-      // FFN RMSNorm (generates BF16 into d_scratch_bf16 directly)
-      if (rotation.ffn_in != nullptr) {
-        LaunchBatchedRMSNormRotated(
-            arena_.d_hidden, static_cast<const float*>(layer.ffn_norm.data),
-            arena_.d_normed, arena_.d_scratch_bf16, batch_size, hidden_size,
-            eps, rotation.ffn_in, arena_.stream);
-      } else {
-        LaunchBatchedRMSNorm(arena_.d_hidden,
-                             static_cast<const float*>(layer.ffn_norm.data),
-                             arena_.d_normed, arena_.d_scratch_bf16, batch_size,
-                             hidden_size, eps, arena_.stream);
-      }
-    }
-
-    // Which buffer holds the Q8_1 form of the SwiGLU output ffn_down consumes.
-    // The fused epilogue below moves it out of the shared activation scratch.
-    const void* ffn_down_q8_act = arena_.d_scratch_q8_act;
-    const void* ffn_down_input = arena_.d_scratch_bf16;
-
-    {
-      if (!half_prefill && !ffn_feeds_q8_only) {
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     hidden_size, arena_.stream);
-      }
-      // opt-c192-swiglu-epilogue: when ffn_down also reads the Q8_1 activation,
-      // the whole gate -> up -> SwiGLU -> quantize chain collapses into the two
-      // projections, because the up projection can apply SwiGLU against the
-      // already-written gate and emit the quantized activation from its own
-      // accumulator. The FP32 up intermediate is then dead, so its allocation
-      // is where the Q8_1 result goes -- reusing it keeps resident memory flat
-      // and avoids writing the [batch, k] activation the same kernel is
-      // reading.
-      // A rotated ffn_down input needs the whole SwiGLU row, which these
-      // GEMM epilogues never hold, so rotated layers keep SwiGLU separate.
-      const bool rotate_ffn_down = rotation.ffn_down_in != nullptr;
-      // An adapted FFN keeps the gate, up and SwiGLU rows in FP32.
-      const bool fused_dual_swiglu =
-          !lora_ffn_in && !lora_ffn_down && !rotate_ffn_down &&
-          reads_q8_act(layer.ffn_gate) && reads_q8_act(layer.ffn_up) &&
-          layer.ffn_gate.type == layer.ffn_up.type &&
-          reads_q8_act(layer.ffn_down) &&
-          IsFusedSwiGluGemmEpilogueSupported(
-              layer.ffn_gate.type, batch_size, intermediate_size,
-              batch_size * intermediate_size * sizeof(float));
-      if (half_prefill && (rotate_ffn_down || lora_ffn_in)) {
-        LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
-                                   arena_.d_scratch_bf16, arena_.d_ffn_gate,
-                                   output_rows, intermediate_size, hidden_size,
-                                   arena_.stream);
-        LaunchBatchedQuantGEMMFp16(layer.ffn_up.type, layer.ffn_up.data,
-                                   arena_.d_scratch_bf16, arena_.d_ffn_up,
-                                   output_rows, intermediate_size, hidden_size,
-                                   arena_.stream);
-        {
-          const auto* x = static_cast<const __half*>(arena_.d_scratch_bf16);
-          const auto rows = static_cast<std::uint32_t>(output_rows);
-          const auto first = static_cast<std::uint32_t>(output_first_row);
-          lora.Run(QwenSite::kGateUp, l, x, hidden_size,
-                   {{arena_.d_ffn_gate, intermediate_size},
-                    {arena_.d_ffn_up, intermediate_size}},
-                   rows, first);
-        }
-        // The FFN input in d_scratch_bf16 is dead after the up projection
-        // and its delta.
-        if (rotate_ffn_down)
-          LaunchBatchedSwiGLURotateFp16(arena_.d_ffn_gate, arena_.d_ffn_up,
-                                        arena_.d_scratch_bf16, output_rows,
-                                        intermediate_size, rotation.ffn_down_in,
-                                        arena_.stream);
-        else
-          LaunchBatchedSwiGLUFp16(
-              arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_scratch_bf16,
-              output_rows * intermediate_size, arena_.stream);
-        ffn_down_input = arena_.d_scratch_bf16;
-      } else if (half_prefill) {
-        const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
-            layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
-            layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
-            output_rows, intermediate_size, hidden_size, arena_.stream);
-        if (!paired) {
-          LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
-                                     arena_.d_scratch_bf16, arena_.d_ffn_gate,
-                                     output_rows, intermediate_size,
-                                     hidden_size, arena_.stream);
-          LaunchBatchedQuantGEMMSwiGLUFp16(
-              layer.ffn_up.type, layer.ffn_up.data, arena_.d_scratch_bf16,
-              arena_.d_ffn_gate, arena_.d_ffn_up, output_rows,
-              intermediate_size, hidden_size, arena_.stream);
-        }
-        ffn_down_input = arena_.d_ffn_up;
-      } else if (fused_dual_swiglu) {
-        LaunchBatchedDualQuantGEMMSwiGLUQuantizeQ8_1(
-            layer.ffn_gate.type, layer.ffn_gate.data, layer.ffn_up.data,
-            arena_.d_scratch_q8_act, arena_.d_ffn_gate, arena_.d_ffn_up,
-            batch_size, intermediate_size, hidden_size, arena_.stream);
-        ffn_down_q8_act = arena_.d_ffn_up;
-      } else if (reads_q8_act(layer.ffn_gate) && reads_q8_act(layer.ffn_up) &&
-                 layer.ffn_gate.type == layer.ffn_up.type) {
-        LaunchBatchedDualQuantGEMMPreQuantized(
-            layer.ffn_gate.type, layer.ffn_gate.data, layer.ffn_up.data,
-            arena_.d_scratch_q8_act, arena_.d_ffn_gate, arena_.d_ffn_up,
-            batch_size, intermediate_size, hidden_size, arena_.stream);
-      } else {
-        gemm_weight(layer.ffn_gate, arena_.d_scratch_bf16, arena_.d_normed,
-                    arena_.d_ffn_gate, intermediate_size, hidden_size,
-                    arena_.d_scratch_q8_act);
-
-        gemm_weight(layer.ffn_up, arena_.d_scratch_bf16, arena_.d_normed,
-                    arena_.d_ffn_up, intermediate_size, hidden_size,
-                    arena_.d_scratch_q8_act);
-      }
-
-      if (!half_prefill) {
-        lora.Run(QwenSite::kGateUp, l, arena_.d_normed, hidden_size,
-                 {{arena_.d_ffn_gate, intermediate_size},
-                  {arena_.d_ffn_up, intermediate_size}},
-                 static_cast<std::uint32_t>(batch_size));
-      }
-
-      // opt-c164-swiglu-quant: when ffn_down reads Q8_0 the only consumer of
-      // the activation is the quantized buffer, so SwiGLU can write it
-      // directly. That drops the FP32 activation and BF16 scratch round trips
-      // (about 500 MB per layer at batch 2048) and one kernel launch. Other
-      // ffn_down formats still need the FP32/BF16 forms, so they keep the
-      // unfused chain.
-      if (half_prefill || fused_dual_swiglu) {
-        // The up projection's epilogue (or the rotated half SwiGLU above)
-        // already wrote the activation.
-      } else if (!lora_ffn_down && reads_q8_act(layer.ffn_down) &&
-                 rotate_ffn_down) {
-        LaunchBatchedFusedSwiGLURotateQuantizeQ8_1(
-            arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_scratch_q8_act,
-            batch_size, intermediate_size, rotation.ffn_down_in, arena_.stream);
-      } else if (!lora_ffn_down && reads_q8_act(layer.ffn_down)) {
-        LaunchBatchedFusedSwiGLUQuantizeQ8_1(
-            arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_scratch_q8_act,
-            batch_size, intermediate_size, arena_.stream);
-      } else if (rotate_ffn_down) {
-        // FP32 SwiGLU, rotated in place, then the same BF16 and Q8_1 forms
-        // the unrotated branch below writes.
-        LaunchBatchedSwiGLUActivation(
-            arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_ffn_act, nullptr,
-            batch_size * intermediate_size, arena_.stream);
-        LaunchRotateRowsFp32(arena_.d_ffn_act, rotation.ffn_down_in, batch_size,
-                             intermediate_size, arena_.stream);
-        LaunchFloatToBfloat16(arena_.d_ffn_act, arena_.d_scratch_bf16,
-                              batch_size * intermediate_size, arena_.stream);
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     intermediate_size, arena_.stream);
-      } else {
-        LaunchBatchedSwiGLUActivation(arena_.d_ffn_gate, arena_.d_ffn_up,
-                                      arena_.d_ffn_act, arena_.d_scratch_bf16,
-                                      batch_size * intermediate_size,
-                                      arena_.stream);
-        LaunchQuantizeActivationQ8_1(arena_.d_scratch_bf16,
-                                     arena_.d_scratch_q8_act, batch_size,
-                                     intermediate_size, arena_.stream);
-      }
-    }
-
-    if (half_prefill) {
-      half_writer(layer.ffn_down, ffn_down_input, output_hidden, output_rows,
-                  intermediate_size, l, true, QwenSite::kDown,
-                  output_first_row);
-      model_->RowTerms().Run(output_hidden, abliteration_residual, l,
-                             adapt::AbliterationPoint::kResidual,
-                             static_cast<std::uint32_t>(output_rows),
-                             arena_.stream);
-    } else {
-      gemm_weight(layer.ffn_down, ffn_down_input, arena_.d_ffn_act,
-                  arena_.d_ffn_out, hidden_size, intermediate_size,
-                  ffn_down_q8_act);
-      lora.Run(QwenSite::kDown, l, arena_.d_ffn_act, intermediate_size,
-               {{arena_.d_ffn_out, hidden_size}},
-               static_cast<std::uint32_t>(batch_size));
-      project(arena_.d_ffn_out, l, true);
-      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
-                               arena_.d_hidden, batch_size, hidden_size,
-                               arena_.stream);
-      // The post-layer residual, before the observer, the feature tap and
-      // the next layer's norm read it.
-      model_->RowTerms().Run(arena_.d_hidden, abliteration_residual, l,
-                             adapt::AbliterationPoint::kResidual,
-                             static_cast<std::uint32_t>(batch_size),
-                             arena_.stream);
-    }
+    const auto& layer = programs.layers[l];
+    const auto& route = layer.telemetry;
+    detail::EmitQwenRouteResolution(
+        "prefill", l, route.plan.full_attention ? "attention" : "ssm",
+        route.plan.Fingerprint(), static_cast<unsigned>(route.rejected));
+    run((*layer.mixer)[shape | active(QwenSite::kInputs, InputTerms) |
+                       active(QwenSite::kWriter, WriterTerms)]
+            .launches);
+    run((*layer.ffn)[shape | active(QwenSite::kGateUp, GateTerms) |
+                     active(QwenSite::kDown, DownTerms)]
+            .launches);
     if (activation_observer_) {
-      std::vector<float> row(hidden_size);
+      auto& row = observer_row_;
       HIP_CHECK(hipMemcpyAsync(
           row.data(), arena_.d_hidden + (batch_size - 1) * hidden_size,
           hidden_size * sizeof(float), hipMemcpyDeviceToHost, arena_.stream));
@@ -961,20 +727,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   }
 
   // 4-5. Output norm and LM head on the final token
-  const float* final_hidden =
-      scratch.decode.hidden.data() + ((batch_size - 1) * hidden_size);
-  LaunchQwenOutputHead(weights_, final_hidden, scratch.decode.normed.data(),
-                       scratch.decode.logits.data(), arena_.stream,
-                       arena_.Exl3Scratch());
-  QwenHeadLora(lora, weights_, final_hidden, scratch.decode.normed.data(),
-               lora_plain_, scratch.decode.logits.data(), config.vocab_size, 1);
-
-  // 6. GPU Argmax. The sampled-token view enters its documented alias epoch
-  // only after all SSM layer uses of alpha have completed.
+  QwenOutputRow{
+      weights_,        frame.last(),  arena_.d_normed,
+      arena_.d_logits, arena_.stream, arena_.Exl3Scratch(),
+      &frame.lora,     lora_plain_,   scratch.decode.sampled_token.data()}
+      .Run(programs.end);
   auto* d_out_token = scratch.decode.sampled_token.data();
-  LaunchGPUArgmax(scratch.decode.logits.data(), d_out_token,
-                  config.GenerationVocabSize(), arena_.stream);
-
   std::uint32_t next_token_id = 0;
   HIP_CHECK(hipMemcpyAsync(&next_token_id, d_out_token, sizeof(std::uint32_t),
                            hipMemcpyDeviceToHost, arena_.stream));

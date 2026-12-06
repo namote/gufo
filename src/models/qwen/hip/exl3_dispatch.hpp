@@ -57,6 +57,13 @@ enum class Exl3Pass { kDecodeVerify, kPrefill };
   return weight.exl3 != nullptr;
 }
 
+inline Exl3FastWorkspace FastExl3Workspace(
+    const quant::exl3::ReferenceScratch& scratch) {
+  return {scratch.fast_input,      scratch.fast_input_elements,
+          scratch.fast_counters,   scratch.fast_counter_count,
+          scratch.fast_down_input, scratch.fast_down_input_elements};
+}
+
 /// y[r][0..n) = x[r][0..k) W for `rows` rows of an EXL3 projection; strides
 /// in floats (0 means dense: k and n). `scratch` is the session's workspace
 /// (QwenGpuArena::Exl3Scratch).
@@ -90,10 +97,7 @@ inline void LaunchExl3Projection(const models::QwenTensorRef& weight,
   const auto tile = pass == Exl3Pass::kDecodeVerify ? kExl3FastMaxRows : rows;
   const bool fast = scratch->fast_input && tile <= kExl3FastMaxRows &&
                     Exl3FastSupported(linear);
-  const Exl3FastWorkspace workspace{
-      scratch->fast_input,      scratch->fast_input_elements,
-      scratch->fast_counters,   scratch->fast_counter_count,
-      scratch->fast_down_input, scratch->fast_down_input_elements};
+  const auto workspace = FastExl3Workspace(*scratch);
   x_stride = x_stride ? x_stride : linear.k;
   y_stride = y_stride ? y_stride : linear.n;
   for (std::size_t first = 0; first < rows; first += tile) {
@@ -120,7 +124,7 @@ struct Exl3GroupOutput {
 /// Every output's projection of the same input rows. Decode and verify rows
 /// of a group the fast path takes run as one launch per pass of 8 rows; any
 /// other group runs projection by projection through LaunchExl3Projection.
-/// `input_rotated`: LaunchExl3NormForConsumers wrote this group's rotated
+/// `input_rotated`: the input norm wrote this group's rotated
 /// input (rows == 1); x still holds the unrotated rows for any fallback.
 inline void LaunchExl3Projections(std::span<const Exl3GroupOutput> outputs,
                                   const float* x, std::size_t rows,
@@ -143,10 +147,7 @@ inline void LaunchExl3Projections(std::span<const Exl3GroupOutput> outputs,
       targets[i] = {linear, outputs[i].y,
                     outputs[i].y_stride != 0 ? outputs[i].y_stride : linear->n};
     }
-    const Exl3FastWorkspace workspace{
-        scratch->fast_input,      scratch->fast_input_elements,
-        scratch->fast_counters,   scratch->fast_counter_count,
-        scratch->fast_down_input, scratch->fast_down_input_elements};
+    const auto workspace = FastExl3Workspace(*scratch);
     const std::span<const Exl3FastTarget> group(targets.data(), outputs.size());
     if (all_exl3 && Exl3FastGroupSupported(group, workspace)) {
       LaunchExl3FastProjections(
@@ -179,10 +180,7 @@ inline void LaunchExl3SwiGLUMlp(const models::QwenTensorRef& gate,
     throw std::logic_error("EXL3 MLP without descriptors or workspace");
   }
   if (scratch->fast_input != nullptr && rows <= kExl3FastMaxRows) {
-    const Exl3FastWorkspace workspace{
-        scratch->fast_input,      scratch->fast_input_elements,
-        scratch->fast_counters,   scratch->fast_counter_count,
-        scratch->fast_down_input, scratch->fast_down_input_elements};
+    const auto workspace = FastExl3Workspace(*scratch);
     const Exl3FastMlp mlp{gate.exl3, up.exl3, down.exl3,   gate_y,
                           up_y,      out,     down.exl3->n};
     if (Exl3FastMlpSupported(mlp, workspace)) {
@@ -198,98 +196,52 @@ inline void LaunchExl3SwiGLUMlp(const models::QwenTensorRef& gate,
   LaunchExl3Projection(down, activation, rows, out, scratch, stream);
 }
 
-/// Decode RMSNorm (one row) of `x` into `normed`, fused with the rotation of
-/// the normed row into the fast-path slabs of `consumers` (in the order of
-/// the following group or MLP call, which then passes input_rotated). Returns
-/// false, launching nothing, when the fast path does not apply; the caller
-/// then runs its usual norm.
-inline bool LaunchExl3NormForConsumers(
-    const float* x, const float* weight, float* normed, std::size_t dim,
-    float eps, std::initializer_list<const models::QwenTensorRef*> consumers,
-    const quant::exl3::ReferenceScratch* scratch, hipStream_t stream) {
-  if (scratch == nullptr || scratch->fast_input == nullptr ||
-      consumers.size() > kExl3FastMaxGroup) {
-    return false;
-  }
-  std::array<const quant::exl3::DeviceLinear*, kExl3FastMaxGroup> linears{};
-  std::size_t count = 0;
-  for (const auto* weight_ref : consumers) {
-    if (weight_ref->exl3 == nullptr) {
-      return false;
+// The norm writes one rotation slab per consumer. The following projection
+// group uses these descriptors in the same order.
+struct Exl3NormGroup {
+  std::array<const quant::exl3::DeviceLinear*, kExl3FastMaxGroup> inputs{};
+  std::size_t count{};
+  static Exl3NormGroup Bind(
+      const quant::exl3::ReferenceScratch* scratch, unsigned width,
+      std::initializer_list<const models::QwenTensorRef*> weights) {
+    Exl3NormGroup group;
+    if (!scratch || !scratch->fast_input || !weights.size() ||
+        weights.size() > group.inputs.size() ||
+        width > scratch->fast_input_elements / weights.size() /
+                    kExl3FastRotatedRows)
+      return {};
+    for (auto* w : weights) {
+      if (!w->exl3 || w->exl3->k != width || !Exl3FastSupported(*w->exl3))
+        return {};
+      group.inputs[group.count++] = w->exl3;
     }
-    linears[count++] = weight_ref->exl3;
+    return group;
   }
-  const Exl3FastWorkspace workspace{
-      scratch->fast_input,      scratch->fast_input_elements,
-      scratch->fast_counters,   scratch->fast_counter_count,
-      scratch->fast_down_input, scratch->fast_down_input_elements};
-  return LaunchExl3FastRmsNorm(x, weight, normed, dim, eps,
-                               std::span(linears.data(), count), workspace,
-                               stream);
-}
-
-/// Which shared input of a layer a group of projections reads.
-enum class Exl3LayerInput { kAttention, kFfn };
-
-/// LaunchExl3NormForConsumers for the projections of `layer` that read
-/// `input`, in the order of LaunchExl3AttentionInputs (q, k, v or qkv, z) and
-/// LaunchExl3SwiGLUMlp (gate, up). False, launching nothing, for non-EXL3
-/// layers or when the fast path does not apply.
-inline bool LaunchExl3LayerNorm(const models::QwenLayerWeights& layer,
-                                Exl3LayerInput input, const float* x,
-                                float* normed, std::size_t dim, float eps,
-                                const quant::exl3::ReferenceScratch* scratch,
-                                hipStream_t stream) {
-  if (input == Exl3LayerInput::kFfn) {
-    return LaunchExl3NormForConsumers(
-        x, static_cast<const float*>(layer.ffn_norm.data), normed, dim, eps,
-        {&layer.ffn_gate, &layer.ffn_up}, scratch, stream);
-  }
-  const auto* weight = static_cast<const float*>(layer.attn_norm.data);
-  return layer.is_full_attention
-             ? LaunchExl3NormForConsumers(
-                   x, weight, normed, dim, eps,
-                   {&layer.attn_q, &layer.attn_k, &layer.attn_v}, scratch,
-                   stream)
-             : LaunchExl3NormForConsumers(x, weight, normed, dim, eps,
-                                          {&layer.attn_qkv, &layer.attn_gate},
-                                          scratch, stream);
-}
-
-/// Destinations of a layer's attention input projections (dense rows).
-/// Full attention writes q (gate interleaved) to `qkv`, k and v; linear
-/// attention writes qkv and z (`gate`). Unused pointers may be null.
-struct Exl3AttentionInputs {
-  float* qkv;
-  float* k;
-  float* v;
-  float* gate;
 };
 
-/// The EXL3 attention input projections of `layer` as one group: q, k, v for
-/// full attention, qkv and z for linear attention (whose alpha and beta stay
-/// unquantized). `input_rotated` as in LaunchExl3Projections.
-inline void LaunchExl3AttentionInputs(
-    const models::QwenLayerWeights& layer, const float* x, std::size_t rows,
-    const Exl3AttentionInputs& out,
-    const quant::exl3::ReferenceScratch* scratch, hipStream_t stream,
-    bool input_rotated = false) {
-  if (layer.is_full_attention) {
-    const Exl3GroupOutput qkv[] = {{&layer.attn_q, out.qkv},
-                                   {&layer.attn_k, out.k},
-                                   {&layer.attn_v, out.v}};
-    LaunchExl3Projections(qkv, x, rows, scratch, stream, 0, input_rotated);
-    return;
-  }
-  const Exl3GroupOutput qkvz[] = {{&layer.attn_qkv, out.qkv},
-                                  {&layer.attn_gate, out.gate}};
-  LaunchExl3Projections(qkvz, x, rows, scratch, stream, 0, input_rotated);
-}
-
-/// Whether the attention input projections of `layer` are EXL3.
-[[nodiscard]] inline bool IsExl3AttentionInput(
-    const models::QwenLayerWeights& layer) noexcept {
-  return IsExl3(layer.is_full_attention ? layer.attn_q : layer.attn_qkv);
+enum class Exl3Group { Attention, Recurrent, GateUp };
+/// The plan selects the layer's group at load time. Single-token and batched
+/// passes have the same operand ordering and differ only in their row count.
+template<Exl3Group Group, class Scratch>
+inline void LaunchExl3Group(const models::QwenLayerWeights& layer,
+                            const Scratch& s, unsigned rows,
+                            const quant::exl3::ReferenceScratch* exl,
+                            hipStream_t stream, bool rotated = false) {
+  const auto run = [&](std::initializer_list<Exl3GroupOutput> group) {
+    LaunchExl3Projections(std::span(group.begin(), group.size()),
+                          s.decode.normed.data(), rows, exl, stream, 0,
+                          rotated);
+  };
+  if constexpr (Group == Exl3Group::Attention)
+    run({{&layer.attn_q, s.ssm.qkv.data()},
+         {&layer.attn_k, s.attention.k.data()},
+         {&layer.attn_v, s.attention.v.data()}});
+  else if constexpr (Group == Exl3Group::Recurrent)
+    run({{&layer.attn_qkv, s.ssm.qkv.data()},
+         {&layer.attn_gate, s.ssm.gate.data()}});
+  else
+    run({{&layer.ffn_gate, s.ffn.gate.data()},
+         {&layer.ffn_up, s.ffn.up.data()}});
 }
 
 /// The largest input width of the model's projections (workspace sizing).

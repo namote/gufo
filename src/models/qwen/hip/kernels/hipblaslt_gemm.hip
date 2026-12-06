@@ -406,6 +406,14 @@ bool HipblasLtGemm::RunBf16(const void* a_bf16, const void* x_bf16, float* y,
   return true;
 }
 
+void HipblasLtGemm::RunBf16OrBlas(hipblasHandle_t handle, const void* weight,
+                                  const void* x, float* y, std::size_t rows,
+                                  std::size_t m, std::size_t k,
+                                  hipStream_t stream) {
+  if (!RunBf16(weight, x, y, rows, m, k, stream))
+    LaunchHipblasGEMMBF16(handle, weight, x, y, rows, m, k, stream);
+}
+
 bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
                              std::size_t batch_size, std::size_t m,
                              std::size_t k,

@@ -38,6 +38,7 @@
 #include "src/core/hip/kv_block_session.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/lora.hpp"
+#include "src/models/qwen/hip/model_programs.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/kvarn.hpp"
@@ -199,6 +200,8 @@ private:
   QwenAbliterationPlan row_terms_;
   std::unique_ptr<const QwenLoraDevice> lora_;
   QwenTermPlans terms_;
+  friend class QwenGpuExecutor;
+  QwenModelPrograms programs_;
   sampling::TextModelPreset sampling_preset_{
       sampling::TextModelPreset::kUnspecified};
 };
@@ -876,6 +879,8 @@ public:
   /// residual row of the pass's final token (FP32, synchronous). Empty
   /// disables it. Not for serving: every layer synchronizes the stream.
   void SetActivationObserver(ActivationObserver observer) {
+    if (observer)
+      observer_row_.resize(weights_.config.hidden_size);
     activation_observer_ = std::move(observer);
   }
 
@@ -1067,6 +1072,8 @@ private:
       continuation_hooks_->BeforeExecution();
   }
   std::exception_ptr reset_failure_;
+  struct ReplayFrame;
+  void BindReplayPlans(QwenPassPrograms& plans);
   void ReplaySsmState(std::uint32_t position, std::uint32_t count = 1);
   void EnsureVerificationLogits(std::size_t batch_size);
   [[nodiscard]] GpuSamplingParameters PrepareGpuSamplingParameters(
@@ -1083,7 +1090,22 @@ private:
   std::shared_ptr<const QwenGpuModel> model_;
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
+  const QwenPassPrograms* programs_{};
+  void BindPromptPlans(QwenPassPrograms&) const;
+  void EmitDecodeRouteTelemetry() const;
+  void BindDecodePlans(QwenPassPrograms&) const;
+  void RunDecodePlan(unsigned pos, bool logits, QwenRecurrentStateIo state,
+                     unsigned groups, bool split);
   const QwenExecutionPolicy policy_;
+  struct BatchFrame;
+  struct BatchLane {
+    QwenGpuExecutor* executor;
+    unsigned offset, size, position;
+    KvarnPassPlan kvarn;
+    float* split_k;
+  };
+  std::vector<BatchLane> batch_lanes_;
+  void BindBatchPlans(QwenPassPrograms&) const;
   QwenGpuArena arena_;
   const detail::HipGraphCaptureKey graph_key_;
   detail::HipGraphDecodeExecutor graph_executor_;
@@ -1150,6 +1172,7 @@ private:
             owner.lora_t_,
             stream};
   }
+  std::vector<float> observer_row_;
   ActivationObserver activation_observer_;
 };
 

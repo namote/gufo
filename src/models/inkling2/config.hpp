@@ -59,6 +59,11 @@ struct Inkling2Config {
   }
   /// Physical layer applied at visit `v` (0 <= v < n_visits).
   [[nodiscard]] std::uint32_t PhysOfVisit(std::uint32_t v) const;
+  /// Repeated core visits own independent KV and convolution history.
+  [[nodiscard]] std::uint32_t VisitSlot(std::uint32_t v,
+                                        std::uint32_t physical) const {
+    return IsCore(physical) && v != physical ? n_phys + v - core_end : physical;
+  }
 };
 
 /// Reads and validates the metadata of `reader`. Returns false and sets

@@ -35,10 +35,6 @@ void FfnForward(const CpuModuleContext& ctx, const FfnLayerView& view,
                 std::span<const float> x, std::span<float> gate_scratch,
                 std::span<float> up_scratch, std::span<float> act_scratch,
                 std::span<float> out) noexcept;
-void FfnForward(const HipModuleContext& ctx, const FfnLayerView& view,
-                std::span<const float> x, std::span<float> gate_scratch,
-                std::span<float> up_scratch, std::span<float> act_scratch,
-                std::span<float> out) noexcept;
 
 void ResidualAdd(const CpuModuleContext& ctx, std::span<float> dst,
                  std::span<const float> src) noexcept;

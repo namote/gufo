@@ -93,11 +93,27 @@ QwenGpuExecutor::QwenGpuExecutor(
         make(QwenGpuArena::PassRows(weights_.config.context_length));
     draft_term_workspace_ = make(1);
   }
-  AllocateGpuSamplingWorkspace(
-      &sampling_workspace_, weights_.config.GenerationVocabSize(), max_context);
   if (weights_.exl3_storage != nullptr)
     arena_.AllocateExl3(MaxExl3InputWidth(weights_.config));
+  batch_lanes_.resize(arena_.GetMaxBatch());
+  const auto* exl = arena_.Exl3Scratch();
+  const QwenProgramKey key{
+      policy_.Fingerprint(),
+      exl && exl->fast_input ? exl->fast_input_elements : 0,
+      arena_.d_attention_kv_f16 != nullptr,
+      arena_.d_ssm_kq_scales && arena_.d_ssm_alpha_beta,
+      arena_.hipblaslt_gemm != nullptr};
+  programs_ = &model_->programs_.Get(key, [&] {
+    QwenPassPrograms passes;
+    BindDecodePlans(passes);
+    BindPromptPlans(passes);
+    BindBatchPlans(passes);
+    BindReplayPlans(passes);
+    return passes;
+  });
   detail::EmitQwenExecutionPolicy(policy_.Fingerprint());
+  AllocateGpuSamplingWorkspace(
+      &sampling_workspace_, weights_.config.GenerationVocabSize(), max_context);
 }
 
 QwenGpuExecutor::~QwenGpuExecutor() {
@@ -417,85 +433,95 @@ void QwenGpuExecutor::FinishVerification() {
     continuation_hooks_->AfterFinishVerification();
 }
 
-void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
-                                     std::uint32_t count) {
-  const PassScratchLease lease(*this, false);
-  const auto& config = weights_.config;
-  auto scratch = arena_.GetScratchView();
-  // The replay is one pass: it reads the restored (pinned) state and leaves it
-  // intact for a second RestoreState.
-  const auto recurrent_state = arena_.BeginRecurrentWrite();
-  for (std::uint32_t layer_idx = 0; layer_idx < config.num_layers;
-       ++layer_idx) {
-    const auto& layer = weights_.layers[layer_idx];
-    if (layer.is_full_attention) {
-      continue;
+struct QwenGpuExecutor::ReplayFrame {
+  QwenGpuArena& arena;
+  const models::QwenModelWeights& weights;
+  QwenGpuScratchView scratch;
+  QwenRecurrentStateIo recurrent_state;
+  unsigned position, count;
+  void stage(const core::plan::BoundLaunch& op) {
+    const auto& config = weights.config;
+    const std::size_t qkv = config.SsmQkvSize();
+    const std::size_t heads = config.ssm_time_step_rank;
+    for (std::uint32_t offset = 0; offset < count;) {
+      const auto start = position + offset;
+      const auto rows =
+          std::min(count - offset,
+                   static_cast<std::uint32_t>(arena.replay_rows_ -
+                                              (start % arena.replay_rows_)));
+      const auto copy = [&](float* destination, const float* source,
+                            std::size_t width) {
+        HIP_CHECK(hipMemcpyAsync(destination + offset * width, source,
+                                 rows * width * sizeof(float),
+                                 hipMemcpyDeviceToDevice, arena.stream));
+      };
+      copy(scratch.ssm.qkv.data(), arena.GetReplayQkv(op.layer, start), qkv);
+      copy(scratch.ssm.alpha.data(), arena.GetReplayAlpha(op.layer, start),
+           heads);
+      copy(scratch.ssm.beta.data(), arena.GetReplayBeta(op.layer, start),
+           heads);
+      offset += rows;
     }
-
-    // Layers have independent recorded inputs and recurrent state. Replay each
-    // layer's committed rows together, splitting only at ring/scratch bounds;
-    // a layer's later splits continue from what its first launch wrote.
-    // FP16 state rounds once per launch, and verification ran these rows in
-    // one launch: a replay that wraps the ring stages its rows contiguously
-    // so it rounds once as well, giving the verified state.
-    const bool stage =
-        arena_.GetRecurrentStateStorage() == QwenRecurrentStateStorage::kFp16 &&
-        count <= arena_.GetScratchRows() &&
-        position % arena_.replay_rows_ + count > arena_.replay_rows_;
-    if (stage) {
-      const std::size_t qkv = config.SsmQkvSize();
-      const std::size_t heads = config.ssm_time_step_rank;
-      for (std::uint32_t offset = 0; offset < count;) {
-        const auto start = position + offset;
-        const auto rows =
-            std::min(count - offset,
-                     static_cast<std::uint32_t>(arena_.replay_rows_ -
-                                                (start % arena_.replay_rows_)));
-        const auto copy = [&](float* destination, const float* source,
-                              std::size_t width) {
-          HIP_CHECK(hipMemcpyAsync(destination + offset * width, source,
-                                   rows * width * sizeof(float),
-                                   hipMemcpyDeviceToDevice, arena_.stream));
-        };
-        copy(scratch.ssm.qkv.data(), arena_.GetReplayQkv(layer_idx, start),
-             qkv);
-        copy(scratch.ssm.alpha.data(), arena_.GetReplayAlpha(layer_idx, start),
-             heads);
-        copy(scratch.ssm.beta.data(), arena_.GetReplayBeta(layer_idx, start),
-             heads);
-        offset += rows;
-      }
-    }
+  }
+  template<bool Staged>
+  void recurrence(const core::plan::BoundLaunch& op) {
+    const auto& config = weights.config;
+    const auto& layer = weights.layers[op.layer];
     auto layer_state = recurrent_state;
     for (std::uint32_t offset = 0; offset < count;) {
       const auto start = position + offset;
       const auto until_wrap = static_cast<std::uint32_t>(
-          arena_.replay_rows_ - (start % arena_.replay_rows_));
+          arena.replay_rows_ - (start % arena.replay_rows_));
       const auto rows =
-          stage
+          Staged
               ? count
               : std::min({count - offset, until_wrap,
-                          static_cast<std::uint32_t>(arena_.GetScratchRows())});
+                          static_cast<std::uint32_t>(arena.GetScratchRows())});
       LaunchSSMConvRecurrenceRows(
-          stage ? scratch.ssm.qkv.data()
-                : arena_.GetReplayQkv(layer_idx, start),
+          Staged ? scratch.ssm.qkv.data() : arena.GetReplayQkv(op.layer, start),
           static_cast<const float*>(layer.ssm_conv1d.data), layer_state,
           scratch.ssm.conv_out.data(),
-          stage ? scratch.ssm.alpha.data()
-                : arena_.GetReplayAlpha(layer_idx, start),
-          stage ? scratch.ssm.beta.data()
-                : arena_.GetReplayBeta(layer_idx, start),
+          Staged ? scratch.ssm.alpha.data()
+                 : arena.GetReplayAlpha(op.layer, start),
+          Staged ? scratch.ssm.beta.data()
+                 : arena.GetReplayBeta(op.layer, start),
           static_cast<const float*>(layer.ssm_a.data),
           static_cast<const float*>(layer.ssm_dt.data), nullptr, nullptr,
-          nullptr, config.SsmLayerIndex(layer_idx), config.SsmQkvSize(),
+          nullptr, config.SsmLayerIndex(op.layer), config.SsmQkvSize(),
           config.ssm_group_count, config.ssm_time_step_rank,
           config.ssm_state_size, config.SsmValueSize(), rows,
-          config.ssm_time_step_rank, config.ssm_inner_size, arena_.stream, {},
-          arena_.GetRecurrentStateStorage());
+          config.ssm_time_step_rank, config.ssm_inner_size, arena.stream, {},
+          arena.GetRecurrentStateStorage());
       layer_state = layer_state.Continued();
       offset += rows;
     }
   }
+};
+
+void QwenGpuExecutor::BindReplayPlans(QwenPassPrograms& plans) {
+  using namespace core::plan;
+  using F = ReplayFrame;
+  const KernelTable table{
+      {"StageRows", FamilyKernel<F, &F::stage>},
+      {"StagedRecurrence", FamilyKernel<F, &F::recurrence<true>>},
+      {"Recurrence", FamilyKernel<F, &F::recurrence<false>>}};
+  for (bool staged : {false, true})
+    plans.replay[staged] =
+        BuildPlan(models::qwen::ReplayList(weights_.layers, staged), table);
+}
+void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
+                                     std::uint32_t count) {
+  const PassScratchLease lease(*this, false);
+  // A wrapped FP16 replay stages its rows so the state is rounded once, as in
+  // verification.
+  const bool staged =
+      arena_.GetRecurrentStateStorage() == QwenRecurrentStateStorage::kFp16 &&
+      count <= arena_.GetScratchRows() &&
+      position % arena_.replay_rows_ + count > arena_.replay_rows_;
+  ReplayFrame frame{
+      arena_,   weights_, arena_.GetScratchView(), arena_.BeginRecurrentWrite(),
+      position, count};
+  core::plan::ExecutePlan(programs_->replay[staged], &frame);
 }
 
 std::span<const float> QwenGpuExecutor::CopyLastLogits() {

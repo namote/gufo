@@ -1482,51 +1482,7 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
         }
         tile.template operator()<false>();
       };
-  using gufo::core::GgmlType;
-  // Mixed pairs keep independent row strides and decoders. Qualify each
-  // pairing: a shared input alone does not guarantee a faster kernel.
-  if (gate_type != up_type) {
-    if (gate_type == GgmlType::kQ4_K && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kQ4_K, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kIQ4_XS && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kQ4_K && up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kQ4_K, GgmlType::kIQ4_XS>();
-    } else if (gate_type == GgmlType::kIQ4_XS && up_type == GgmlType::kQ4_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ4_K>();
-    } else if (gate_type == GgmlType::kQ6_K && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kQ6_K, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kIQ4_XS && up_type == GgmlType::kQ3_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ3_K>();
-    } else if (gate_type == GgmlType::kQ3_K && up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kQ3_K, GgmlType::kIQ4_XS>();
-    } else if (gate_type == GgmlType::kIQ4_NL && up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kIQ4_XS>();
-    } else if (gate_type == GgmlType::kIQ4_NL && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kQ5_K && up_type == GgmlType::kIQ4_NL) {
-      launch.template operator()<GgmlType::kQ5_K, GgmlType::kIQ4_NL>();
-    } else {
-      return false;
-    }
-    return true;
-  }
-  switch (gate_type) {
-    case GgmlType::kQ4_K:
-      launch.template operator()<GgmlType::kQ4_K>();
-      return true;
-    case GgmlType::kQ5_K:
-      launch.template operator()<GgmlType::kQ5_K>();
-      return true;
-    case GgmlType::kQ6_K:
-      launch.template operator()<GgmlType::kQ6_K>();
-      return true;
-    case GgmlType::kIQ4_XS:
-      launch.template operator()<GgmlType::kIQ4_XS>();
-      return true;
-    default:
-      return false;
-  }
+  return DispatchDualHalfGate(gate_type, up_type, launch);
 }
 
 }  // namespace gufo::hip

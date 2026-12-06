@@ -1,265 +1,294 @@
 #include "src/models/inkling2/launch_plan.hpp"
 
-#include "tests/support/launch_plan.hpp"
+#include "src/models/inkling2/dspark_injection.hpp"
+#include "src/models/inkling2/dspark_proposal_plan.hpp"
+#include "src/models/inkling2/kvarn_layout.hpp"
+#include "src/models/inkling2/tests/decode_launch_checks.hpp"
 
 namespace {
 namespace ink = gufo::models::inkling2;
-namespace fs = ink::fast;
 using namespace gufo::core::plan;
-
-// Family launcher entry points observed by Ubatch / BuildDecode. MixStates is
-// the generic kk::Mix, while Mix is the fast residual/norm family fs::Mix.
-constexpr auto names = std::to_array<std::string_view>({"EmbedRows",
-                                                        "RmsNorm",
-                                                        "ConvResid",
-                                                        "Copy",
-                                                        "Mix",
-                                                        "CtlGate",
-                                                        "CtlApplyRms",
-                                                        "Rms",
-                                                        "GemvBf16",
-                                                        "KvPrep",
-                                                        "AttnDecode",
-                                                        "AttnDecodeRows",
-                                                        "KvAttnDecode",
-                                                        "Router",
-                                                        "MoeRouteGroup",
-                                                        "MoeGemvBf16",
-                                                        "Situ",
-                                                        "MoeCombine",
-                                                        "MoeGuDown",
-                                                        "MoeQuantGrouped",
-                                                        "MoeGuGrouped",
-                                                        "MoeDownGrouped",
-                                                        "MixStates",
-                                                        "CtlPrefill",
-                                                        "SplitBf16",
-                                                        "GemmBf16WmmaMulti",
-                                                        "SkinnyPrefill",
-                                                        "AttnPrefill",
-                                                        "ConvStateUpdate",
-                                                        "GemmBf16Wmma",
-                                                        "Conv",
-                                                        "ConvAdd",
-                                                        "RouterPrefill",
-                                                        "TopkPrefill",
-                                                        "MoeRoute",
-                                                        "MoeGuBf16Wmma",
-                                                        "MoeGuPrefill",
-                                                        "MoeDownBf16Wmma",
-                                                        "MoeDownPrefill",
-                                                        "MoeTail",
-                                                        "Softcap",
-                                                        "KvarnPack",
-                                                        "KvarnQuantizeGroups",
-                                                        "KvarnStoreChunk",
-                                                        "KvarnFlushRows",
-                                                        "KvarnAttnDecode"});
-
-void Check(PassShape pass, bool half_controllers = true,
-           ink::KvType kv_type = ink::KvType::kFp16) {
-  ink::Inkling2Config c;
-  std::array<fs::LayerTypes, ink::Inkling2Config::kPhysLayers> weights{};
-  for (unsigned i = 0; i < weights.size(); ++i) {
-    auto& t = weights[i];
-    t.global = c.global_layer[i] = i % 6 == 5;
-    t.q = t.k = t.v = t.gate = t.rel = t.out = t.sink = fs::kPlanBF16;
-    if (t.global)
-      t.kconv = t.vconv = fs::kPlanBF16;
-    t.gate_up = t.down = i < 20 ? fs::kPlanNvfp4 : fs::kPlanMxfp8;
+using gufo::test::operator""_op;
+using Names = std::vector<gufo::test::TestKernel>;
+void CheckOrder(LaunchList list, const Names& expected, unsigned windows = 0) {
+  const auto program =
+      BuildPlan(std::move(list), KernelTable(expected.begin(), expected.end()));
+  gufo::test::KernelTrace trace;
+  unsigned forks = 0, joins = 0;
+  if (!ExecutePlan(
+          program, &trace,
+          [&] {
+            ++forks;
+            return true;
+          },
+          [&] {
+            ++joins;
+            return true;
+          }) ||
+      forks != windows || joins != windows ||
+      !std::ranges::equal(trace, expected, {}, std::identity{},
+                          &gufo::test::TestKernel::first))
+    throw std::logic_error("unexpected Inkling launch sequence");
+}
+void Proposal(bool bf, bool head) {
+  constexpr unsigned lanes = 2, layers = 3;
+  auto list = ink::dsp::ProposalBlock(lanes, layers, bf, head);
+  Names expected{"embed"_op};
+  for (unsigned l = 0; l < layers; ++l) {
+    const auto project = [&](ink::dsp::Projection role,
+                             gufo::test::TestKernel kernel) {
+      const auto& op = list.launches.at(expected.size());
+      if (op.layer != l || op.shape.range != static_cast<unsigned>(role))
+        throw std::logic_error("wrong proposal matrix group");
+      expected.push_back(kernel);
+    };
+    using enum ink::dsp::Projection;
+    project(Qkv, bf ? "qkv_bf16"_op : "qkv_q8"_op);
+    for (unsigned g = 0; g < lanes; ++g) {
+      for (auto stage : {"qk_rope"_op, bf ? "attn_f32"_op : "attn_f16"_op}) {
+        const auto& op = list.launches.at(expected.size());
+        if (op.layer != l || op.shape.range != g)
+          throw std::logic_error("wrong proposal session or layer");
+        expected.push_back(stage);
+      }
+    }
+    project(AttentionOut, bf ? "out_bf16"_op : "out_q8"_op);
+    expected.push_back("ffn_norm"_op);
+    project(GateUp, bf ? "gate_bf16"_op : "gate_q8"_op);
+    expected.push_back(bf ? "swiglu_f32"_op : "swiglu_f16"_op);
+    project(Down, bf ? "down_bf16"_op : "down_q8"_op);
+    expected.push_back("next_norm"_op);
   }
-  const auto plan = ink::PlanBf16Text(
-      c, fs::PlanDecode(weights, fs::kPlanBF16, 2304, 1152),
-      {.batch = 8, .draft = 16, .context = 2048}, pass,
-      gufo::test::KernelTableFor(names), kv_type, half_controllers);
-  if (pass.kind == PassKind::kVerify) {
-    std::vector<unsigned> captures(c.n_visits);
-    for (const auto& op : plan)
-      for (const Buffer& b : op.writes) {
-        if (b.slot.ends_with("_history"))
-          throw std::runtime_error("verify overwrites history");
-        if (b.slot.starts_with("verify_"))
-          ++captures.at(b.index);
+  expected.insert(expected.end(),
+                  {head ? "head_bf16"_op : "head_q8"_op, "head_delta"_op});
+  CheckOrder(std::move(list), expected);
+  CheckOrder(ink::dsp::ProposalMarkov(bf),
+             {"markov"_op, bf ? "lr_bf16"_op : "lr_q8"_op});
+  for (bool coupled : {false, true})
+    CheckOrder(ink::dsp::ProposalDraw(coupled),
+               {coupled ? "coupled"_op : "argmax"_op});
+}
+void Prefill(bool q8, bool compressed, bool terms, unsigned rows,
+             bool half = true, bool mixed = false) {
+  ink::Inkling2Weights w;
+  const auto& c = w.config;
+  Names pass{"EmbedRows"_op, "EmbeddingNorm"_op, "InputRows"_op,
+             "DenseItems"_op};
+  for (unsigned v = 0; v < c.n_visits; ++v) {
+    unsigned ip = c.PhysOfVisit(v);
+    auto& l = w.layers[ip];
+    const bool loop = c.IsCore(ip) && ip != v,
+               global = l.is_global = ip % 6 == 5;
+    l.attn_res_query.data = ip ? &c : nullptr;
+    auto slot = loop ? c.n_phys + v - c.core_end : ip;
+    if (v == c.core_start)
+      pass.push_back("SavePrelude"_op);
+    else if (loop && ip == c.core_start)
+      pass.insert(pass.end(), {"RestorePrelude"_op, "FirstMessage"_op});
+    if (slot == 5 || slot == 29 || slot == 47)
+      pass.push_back("DraftFeature"_op);
+    pass.push_back("Layer"_op);
+    if (loop && ip + 1 < c.core_end)
+      pass.insert(pass.end(), {"NextMessage"_op, "ExpertTail"_op});
+    pass.push_back("VisitEnd"_op);
+    ink::fast::LayerPlan f{};
+    f.proj = f.oproj = q8;
+    const bool generic = mixed && ip == 11;
+    f.bproj = f.boproj = !q8 && !generic;
+    f.tiny = !generic;
+    f.bmoe = ip >= 20;
+    f.moe = (f.bmoe || generic) ? -1 : ink::fast::kPlanMoeNvfp4;
+    const bool wide = half && rows >= 512;
+    const unsigned key =
+        (wide ? ink::WideCtl : 0U) |
+        (terms ? (ink::PlainKv | ink::PlainOutput | ink::ExpertDelta) : 0U);
+    std::size_t split_at;
+    auto list = ink::PrefillVisitList(w, v, f, compressed, terms, terms, key,
+                                      &split_at);
+    Names expected;
+    auto add = [&](std::initializer_list<gufo::test::TestKernel> ops) {
+      expected.insert(expected.end(), ops);
+    };
+    if (ip)
+      add({loop ? "MixStates"_op : "Mix"_op});
+    const bool fused = loop && q8 && wide && !terms;
+    if (loop)
+      add({fused ? "CtlNorm"_op : "CtlPrefill"_op});
+    if ((loop || !ip) && !fused)
+      expected.insert(expected.end(), global || loop ? 3 : 1, "RmsNorm"_op);
+    // All three K/V/relative projections share the side stream. The
+    // first consumer waits once after Q and gate on the main stream.
+    if (q8) {
+      auto offset = expected.size();
+      for (unsigned index : {2U, 3U, 4U}) {
+        const auto& op = list.launches.at(offset++);
+        if (op.shape.range != index || op.lane != Lane::kSide)
+          throw std::logic_error("wrong Q8 side projection");
       }
-    if (!std::ranges::all_of(captures, [](auto n) { return n == 4; }))
-      throw std::runtime_error("missing verification convolution captures");
-  }
-  std::vector<size_t> trace;
-  int forks = 0, joins = 0;
-  ExecutePlan(
-      plan, &trace,
-      [&] {
-        ++forks;
-        return true;
-      },
-      [&] {
-        ++joins;
-        return true;
-      });
-  if (forks != (pass.kind == PassKind::kPrefill ? 24 : 0) || forks != joins)
-    throw std::runtime_error("incorrect side-stream schedule");
-  size_t cursor = 0;
-  unsigned layer = 0;
-  const auto expect = [&](std::initializer_list<std::string_view> calls) {
-    for (auto name : calls) {
-      if (cursor >= trace.size() || names.at(trace[cursor]) != name ||
-          plan[cursor].layer != layer)
-        throw std::runtime_error("Inkling visit " + std::to_string(layer) +
-                                 " expected " + std::string(name));
-      ++cursor;
+      for (unsigned j = 0; j < (global ? 3U : 1U); ++j)
+        if (list.launches.at(offset++).lane != Lane::kSide)
+          throw std::logic_error("wrong skinny projection lane");
+      for (unsigned index : {0U, 1U}) {
+        const auto& op = list.launches.at(offset++);
+        if (op.shape.range != index || op.lane != Lane::kMain)
+          throw std::logic_error("wrong Q8 main projection");
+      }
+      if (!list.launches.at(offset).join_before)
+        throw std::logic_error("projection consumer missing join");
     }
-  };
-  expect({"EmbedRows", "RmsNorm"});
-  // 6 prelude, 12 core layers visited three times, 6 coda. KV/conv history
-  // slots distinguish repeated visits even though they share physical weights.
-  constexpr unsigned physical[] = {
-      0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
-      16, 17, 6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 6,  7,
-      8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
-  const bool pf = pass.kind == PassKind::kPrefill,
-             verify = pass.kind == PassKind::kVerify;
-  const auto message = [&] {
-    const auto& op = plan.at(cursor);
-    if (op.lane != Lane::kSide ||
-        op.writes.size() != (pass.rows >= 1024 ? 2U : 1U))
-      throw std::runtime_error("wrong message lane or inverse RMS binding");
-    expect({"MixStates"});
-  };
-  for (unsigned visit = 0; visit < std::size(physical); ++visit) {
-    layer = physical[visit];
-    const bool loop = visit >= 18 && visit < 42, global = layer % 6 == 5;
-    if (layer == 6) {
-      if (!pf)
-        expect({"ConvResid"});
-      expect({"Copy"});
-      if (loop) {
-        if (pf)
-          message();
-        else
-          expect({"Copy", "Mix"});
+    if (q8) {
+      add({"GemmDense"_op, "GemmDense"_op, "GemmDense"_op});
+      expected.insert(expected.end(), global ? 3 : 1, "SkinnyPrefill"_op);
+      add({"GemmDense"_op, "GemmDense"_op});
+    } else if (generic) {
+      for (unsigned i : {0U, 2U, 3U, 4U, 1U}) {
+        if (list.launches.at(expected.size()).shape.range != i)
+          throw std::logic_error("generic projection matrix");
+        expected.push_back("Gemm"_op);
       }
-    }
-    if (global && !pf)
-      expect({"ConvResid"});
-    if (layer == 0)
-      expect({pf ? "RmsNorm" : "Rms"});
-    else {
-      if (plan.at(cursor).join_before != (pf && loop))
-        throw std::runtime_error("unexpected message join");
-      expect({pf && loop ? "MixStates" : "Mix"});
-    }
-    if (loop) {
-      if (pf)
-        expect({"CtlPrefill", "RmsNorm", "RmsNorm", "RmsNorm"});
-      else
-        expect({"CtlGate", "CtlApplyRms"});
-    }
-    if (pf) {
-      expect({"SplitBf16"});
-      if (loop || global)
-        expect({"SplitBf16", "SplitBf16"});
-      expect({"GemmBf16WmmaMulti", "SkinnyPrefill"});
-      if (global)
-        expect({"SkinnyPrefill", "SkinnyPrefill"});
-    } else
-      expect({"GemvBf16"});
-    const bool compressed = global && ink::IsKvarn(kv_type);
-    const Buffer kv{"kv", loop ? visit + 6 : layer, Format::kF16};
-    const auto& kv_args =
-        pf && compressed ? plan.at(cursor).reads : plan.at(cursor).writes;
-    if (std::ranges::find(kv_args, kv) == kv_args.end())
-      throw std::runtime_error("incorrect KV slot");
-    if (pf) {
-      if (compressed)
-        expect({"KvarnPack"});
-      expect({"AttnPrefill"});
-      if (compressed) {
-        // 512 rows ending at 1024 cross four complete 128-row groups.
-        if (pass.rows == 512) {
-          if (plan.at(cursor).shape.rows != 4 ||
-              plan.at(cursor).shape.first_row != 4)
-            throw std::runtime_error("incorrect KVarN group extent");
-          expect({"KvarnQuantizeGroups"});
-        }
-        expect({"KvarnStoreChunk"});
-      }
-      expect(
-          {"ConvStateUpdate", "ConvStateUpdate", "SplitBf16", "GemmBf16Wmma"});
-      if (layer % 6 == 0)
-        expect({"Conv", "ConvStateUpdate"});
-      else
-        expect({"ConvAdd"});
-      expect({loop ? "MixStates" : "Mix"});
-      if (loop) {
-        expect({"CtlPrefill"});
-        if (!half_controllers || pass.rows < 512)
-          expect({"RmsNorm"});
-      }
-      expect({"RouterPrefill", "TopkPrefill", "MoeRoute"});
-      if (layer >= 20)
-        expect({"SplitBf16"});
-      if (loop && layer < 17) {
-        ++layer;
-        message();
-        --layer;
-      }
-      if (layer < 20)
-        expect({"MoeGuPrefill", "MoeDownPrefill"});
-      else
-        expect({"MoeGuBf16Wmma", "MoeDownBf16Wmma"});
-      expect({"MoeTail"});
     } else {
-      if (verify || compressed) {
-        expect({"KvPrep"});
-        if (compressed)
-          expect({"KvarnFlushRows"});
-        for (uint32_t i = 0; i < pass.rows; i += 8) {
-          const auto n = std::min(8U, pass.rows - i);
-          if (plan.at(cursor).shape.first_row != i ||
-              plan[cursor].shape.rows != n)
-            throw std::runtime_error("incorrect attention row extent");
-          expect({compressed ? "KvarnAttnDecode"
-                             : (global && pass.sessions == 1 && n > 1
-                                    ? "AttnDecodeRows"
-                                    : "AttnDecode")});
-        }
-      } else
-        expect({"KvAttnDecode"});
-      expect({"GemvBf16", "Mix"});
-      if (loop)
-        expect({"CtlGate", "CtlApplyRms"});
-      expect({"Router"});
-      if (layer >= 20)
-        expect({"MoeRouteGroup", "MoeGemvBf16", "Situ", "MoeGemvBf16",
-                "MoeCombine"});
-      else if (pass.rows >= 8 ||
-               (verify && pass.rows >= (pass.sessions == 1 ? 4U : 6U)))
-        expect({"MoeRouteGroup", "MoeQuantGrouped", "MoeGuGrouped",
-                "MoeQuantGrouped", "MoeDownGrouped"});
-      else
-        expect({"MoeGuDown"});
+      expected.insert(expected.end(), global || loop ? 3 : 1, "SplitBf16"_op);
+      add({"GemmBf16WmmaMulti"_op});
     }
+    if (terms)
+      add({"InputTerms"_op});
+    if (!q8)
+      expected.insert(expected.end(), global ? 3 : 1,
+                      generic ? "TinyGemm"_op : "SkinnyPrefill"_op);
+    if (global && compressed)
+      add({"KvarnPack"_op});
+    add({"AttnPrefill"_op});
+    if (global && compressed)
+      add({"KvarnQuantizeGroups"_op, "KvarnStoreChunk"_op});
+    add({"CaptureHistory"_op, "CaptureHistory"_op, "ConvStateUpdate"_op,
+         "ConvStateUpdate"_op});
+    if (q8 || generic)
+      add({terms || generic ? "OutputGemm"_op : "OutputDense"_op});
+    else
+      add({"OutputPlanes"_op, "OutputWmma"_op});
+    if (terms)
+      add({"OutputTerms"_op});
+    add({"CaptureHistory"_op});
+    if (ip % 6 == 0)
+      add({"Conv"_op, "ConvStateUpdate"_op, "SaveBlock"_op});
+    else
+      add({"ConvAdd"_op});
+    add({"CancelPoint"_op, loop ? "FfnMixStates"_op : "FfnMix"_op});
+    if (loop) {
+      if (wide && f.moe >= 0)
+        add({"FfnCtlNorm"_op});
+      else
+        add({"FfnCtl"_op, "FfnRms"_op});
+    }
+    add({"RouterPrefill"_op, "TopkPrefill"_op});
+    if (!terms && !generic) {
+      add({"MoeRoute"_op});
+      if (f.bmoe)
+        add({"ExpertPlanes"_op});
+    }
+    if (split_at !=
+        (loop && ip + 1 < c.core_end ? expected.size() : std::dynamic_extent))
+      throw std::logic_error("incorrect expert tail overlap");
+    if (terms || generic) {
+      if (terms)
+        add({"AdaptedExperts"_op});
+      else
+        add({"RouteBuild"_op, "MoeGate"_op, "Situ"_op, "MoeDown"_op,
+             "MoeCombine"_op});
+      add({"CaptureHistory"_op, "Conv"_op, "ConvStateUpdate"_op, "Add"_op});
+    } else
+      add({f.bmoe ? "MoeGuBf16Wmma"_op : "MoeGuPrefill"_op,
+           f.bmoe ? "MoeDownBf16Wmma"_op : "MoeDownPrefill"_op,
+           "CapturePartials"_op, "MoeTail"_op});
+    const Buffer kv{"kv", slot, Format::kF16};
+    if (std::ranges::find(list.outputs, kv) == list.outputs.end())
+      throw std::logic_error("wrong KV history slot");
+    CheckOrder(std::move(list), expected, q8);
   }
-  layer = 24;
-  expect({pf ? "MixStates" : "Mix", "RmsNorm", "GemvBf16"});
-  if (pf)
-    expect({"Softcap"});
-  if (cursor != plan.size())
-    throw std::runtime_error("unexpected trailing launches");
+  auto outer = ink::PrefillPassList(c, true, rows >= 1024);
+  for (const auto& op : outer.launches) {
+    const bool loop = op.layer >= 18 && op.layer < 42;
+    if (op.kernel == "Layer" && op.join_before != loop)
+      throw std::logic_error("incorrect message join");
+    if (op.kernel == "Layer" && !loop)
+      continue;
+    if (op.kernel != "FirstMessage" && op.kernel != "NextMessage" &&
+        op.kernel != "Layer")
+      continue;
+    const auto ping = (op.layer - 18) % 2;
+    const Buffer msg{"message", ping}, inv{"inverse_rms", ping};
+    const auto& args = op.join_before ? op.reads : op.writes;
+    if ((op.lane == Lane::kSide) != (op.kernel != "Layer") || !loop ||
+        std::ranges::find(args, msg) == args.end() ||
+        (std::ranges::find(args, inv) != args.end()) != (rows >= 1024))
+      throw std::logic_error(
+          "incorrect message double buffer or inverse RMS binding");
+  }
+  CheckOrder(std::move(outer), pass, 24);
+  CheckOrder(
+      ink::PrefillHeadList(false, true, false),
+      {"HeadMix"_op, "HeadNorm"_op, "DraftCapture"_op, "DraftInject"_op});
+  CheckOrder(ink::PrefillHeadList(true, false, terms),
+             terms ? Names{"HeadGemm"_op, "HeadTerms"_op, "Softcap"_op}
+                   : Names{"HeadGemm"_op, "Softcap"_op});
 }
 }  // namespace
-
 int main() {
-  Check({PassKind::kPrefill, 37, 1, 128});
-  Check({PassKind::kPrefill, 512, 1, 1024});
-  Check({PassKind::kPrefill, 512, 1, 1024}, false);
-  Check({PassKind::kPrefill, 1024, 1, 1024});
-  Check({PassKind::kDecode, 1, 1, 128});
-  Check({PassKind::kDecode, 3, 3, 128});
-  Check({PassKind::kVerify, 9, 1, 128});
-  Check({PassKind::kVerify, 5, 2, 128});
-  for (auto pass : {PassShape{PassKind::kPrefill, 512, 1, 1024},
-                    PassShape{PassKind::kDecode, 1, 1, 128},
-                    PassShape{PassKind::kVerify, 9, 1, 128}})
-    Check(pass, true, ink::KvType::kKvarnK6V6);
+  CheckDecodeLaunches();
+  Prefill(false, true, false, 512, true, true);
+  // Decode and verify may request argmax, a sample, both, or only logits.
+  for (bool argmax : {false, true})
+    for (bool sample : {false, true})
+      for (bool draft : {false, true}) {
+        Names expected;
+        if (argmax)
+          expected.push_back("Argmax"_op);
+        if (sample)
+          expected.push_back("Sample"_op);
+        if (draft)
+          expected.push_back("DraftInject"_op);
+        CheckOrder(ink::RowOutputList((argmax ? ink::ArgmaxRows : 0U) |
+                                      (sample ? ink::SampleRows : 0U) |
+                                      (draft ? ink::InjectDraft : 0U)),
+                   expected);
+      }
+  CheckOrder(ink::RowOutputList(ink::CommitHistory), {"CommitHistory"_op});
+  CheckOrder(ink::RowOutputList(ink::CommitHistory | ink::InjectDraft),
+             {"CommitHistory"_op, "DraftInject"_op});
+  static_assert(ink::KvarnRecordRows(512) + 1 == 4 &&
+                ink::KvarnRecordRows(1024) - ink::KvarnRecordRows(512) == 4);
+
+  for (bool bf : {false, true}) {
+    for (bool head : {false, true})
+      Proposal(bf, head);
+    for (bool batch : {false, true}) {
+      Names expected;
+      if (!batch && !bf)
+        expected.emplace_back("Items"_op);
+      expected.emplace_back("Mix"_op);
+      if (!batch)
+        expected.emplace_back("Checkpoint"_op);
+      for (unsigned l = 0; l < 3; ++l) {
+        if (bf || batch)
+          expected.emplace_back(bf ? "KVbf16"_op : "KVq8"_op);
+        else
+          expected.insert(expected.end(), {"KeyDense"_op, "ValueDense"_op});
+        expected.emplace_back("Store"_op);
+      }
+      expected.emplace_back("Markov"_op);
+      CheckOrder(ink::InjectionList(bf, batch), expected);
+    }
+    CheckOrder(ink::AdaptedExpertList(bf, true, true),
+               {bf ? "Group"_op : "Sort"_op, bf ? "BfGate"_op : "Gate"_op,
+                "GateTerms"_op, "Situ"_op, bf ? "BfDown"_op : "Down"_op,
+                "DownTerms"_op, "Combine"_op});
+  }
+  for (bool q8 : {false, true})
+    for (bool kv : {false, true})
+      for (bool terms : {false, true}) {
+        Prefill(q8, kv, terms, 37);
+        Prefill(q8, kv, terms, 512);
+        Prefill(q8, kv, terms, 512, false);
+        Prefill(q8, kv, terms, 1024);
+      }
 }

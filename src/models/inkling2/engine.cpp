@@ -24,6 +24,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/adaptation.hpp"
+#include "src/models/inkling2/decode_plan.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
@@ -31,6 +32,7 @@
 #include "src/models/inkling2/hip/kernels.hpp"
 #include "src/models/inkling2/hip/kvarn.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
+#include "src/models/inkling2/launch_plan.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -194,11 +196,6 @@ private:
   std::vector<Region> regions_;
 };
 
-struct In {
-  const float* p;
-  int ld;
-};
-
 }  // namespace
 
 struct Engine::Impl {
@@ -208,7 +205,7 @@ struct Engine::Impl {
   hipStream_t s = nullptr;
   // Prefill side stream for projections that run beside larger ones.
   hipStream_t ps = nullptr;
-  hipEvent_t ev_fork = nullptr, ev_join = nullptr, ev_bank = nullptr;
+  hipEvent_t ev_fork = nullptr, ev_join = nullptr;
   // Cancellable passes: the last two visits' ends (see MaybeYield).
   hipEvent_t ev_visit[2] = {};
   // Decode steps: dense weights are read on a side stream while the
@@ -227,31 +224,28 @@ struct Engine::Impl {
   bool decode_prefetch = false;
   hipStream_t dps = nullptr;
   hipEvent_t ev_pf = nullptr, ev_pfj = nullptr;
-  bool pf_open = false;
-  void Prefetch(const fs::TouchList& l) {
-    if (!decode_prefetch || l.n == 0)
-      return;
-    Check(hipEventRecord(ev_pf, ds), "prefetch fork");
-    Check(hipStreamWaitEvent(dps, ev_pf, 0), "prefetch fork");
-    fs::TouchN(dps, l, kPrefetchBlocks);
-    pf_open = true;
+  static bool Fence(hipStream_t producer, hipStream_t consumer,
+                    hipEvent_t event) {
+    Check(hipEventRecord(event, producer), "lane record");
+    Check(hipStreamWaitEvent(consumer, event, 0), "lane wait");
+    return true;
   }
-  void PrefetchJoin() {
-    if (!pf_open)
-      return;
-    Check(hipEventRecord(ev_pfj, dps), "prefetch join");
-    Check(hipStreamWaitEvent(ds, ev_pfj, 0), "prefetch join");
-    pf_open = false;
-  }
-  hipEvent_t ev_msg[2] = {};
   // DSpark drafter (Engine::AttachDrafter) and the target features it reads:
   // the inputs of visit slots 5, 29 and 47 and the final normed output, [row]
-  // [4][2304] (decode steps: d_feat; prefill ubatches: p_feat).
-  std::unique_ptr<Drafter> dsp;
+  // [4][2304]. Each live Forward owns its prefill rows across yields.
+  std::shared_ptr<Drafter> dsp;
   float* d_feat = nullptr;
-  float* p_feat = nullptr;
-  static int FeatureIndex(int slot_idx) {
-    return slot_idx == 5 ? 0 : slot_idx == 29 ? 1 : slot_idx == 47 ? 2 : -1;
+  std::vector<std::shared_ptr<float>> prefill_features;
+  std::shared_ptr<float> AcquireFeatures() {
+    for (const auto& rows : prefill_features)
+      if (rows.use_count() == 1)
+        return rows;
+    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+    const auto bytes =
+        static_cast<std::size_t>(U) * Drafter::kFeatureFloats * sizeof(float);
+    auto* p = static_cast<float*>(AllocDevice(bytes, "prefill draft features"));
+    return prefill_features.emplace_back(
+        std::shared_ptr<float>(p, [](float* q) { (void)hipFree(q); }));
   }
   struct UbatchCheckpoint {
     std::size_t index = 0;
@@ -339,30 +333,56 @@ struct Engine::Impl {
   // The decode kernels of a layer (fs::PlanDecode). The Q8_0/NVFP4 flags
   // are taken first; the BF16 ones (exact BF16 tier, fast_bf16.hpp) only for
   // layers without them.
-  struct LayerFast {
+  struct DenseMatrix {
+    const void* weight{};
+    int type{}, rows{}, cols{};
+    using RunFn = void (*)(const DenseMatrix&, hipStream_t, const float*, int,
+                           float*, int, int, int);
+    RunFn launch{};
+    void Run(hipStream_t st, const float* x, int ldx, float* out, int ldo,
+             int n, int count = 0) const {
+      launch(*this, st, x, ldx, out, ldo, n, count ? count : rows);
+    }
+    void Bind(const TensorRef& t, const void* data) {
+      weight = data;
+      type = static_cast<int>(t.type);
+      rows = static_cast<int>(t.ne[1]);
+      cols = static_cast<int>(t.ne[0]);
+      // Inputs are aligned device rows with stride kEmbd or kQ.
+      if (type == kk::kTBF16 && fs::Bf16SupportedK(cols))
+        launch = [](const DenseMatrix& m, hipStream_t st, const float* x,
+                    int ldx, float* y, int ldy, int n, int count) {
+          fs::Bf16Gemv g{};
+          g.k = m.cols;
+          g.x = x;
+          g.ldx = ldx;
+          g.nb = n;
+          g.m[g.n++] = {
+              .w = m.weight, .rows = count, .in = 0, .y = y, .ys = ldy};
+          fs::GemvBf16(st, g);
+        };
+      else
+        launch = [](const DenseMatrix& m, hipStream_t st, const float* x,
+                    int ldx, float* y, int ldy, int n, int count) {
+          kk::Gemm(st, m.type, m.weight, count, m.cols, x, ldx, y, ldy, n);
+        };
+    }
+  };
+  DenseMatrix head_matrix;
+  struct LayerFast : fs::LayerPlan {
+    std::array<DenseMatrix, 9> dense;
+    std::vector<core::plan::BoundLaunch> adapted_experts;
     adapt::ProjectionTerms inputs, output, expert_gate, expert_down;
     bool expert_terms() const {
       return !expert_gate.empty() || !expert_down.empty();
     }
-    bool proj = false;   // q, gate, rel, k, v are Q8_0 with K = 2304
-    bool oproj = false;  // attn_output Q8_0, K = 3072
-    bool tiny = false;   // sink / conv projections are F32 / F16 / BF16
-    int moe =
-        -1;  // fast MoE format (fs::kFmtQ8 / kFmtNvfp4) or -1 (generic kernels)
-    bool bproj = false;     // q, gate, rel, k, v BF16 (GemvBf16)
-    bool btiny = false;     // with bproj: sink / conv taps BF16, same launch
-    bool boproj = false;    // attn_output BF16
-    bool bmoe = false;      // experts BF16 or MXFP8 (MoeGemvBf16)
-    bool bmx = false;       // with bmoe: MXFP8 (E4M3 + UE8M0 exponents)
     void* bt = nullptr;     // f16 [1024][16] relative bias table
     bool tiny_pad = false;  // F32 copies (padded to 64 rows) of sink / conv
                             // projections exist
     float *sink_f = nullptr, *kconv_f = nullptr, *vconv_f = nullptr;
   };
   std::array<LayerFast, 24> lf{};
-  bool head_fast = false;
-  bool head_bf16 = false;  // BF16 LM head (GemvBf16 with the softcap)
-  bool batch_ok = false;   // fs::DecodePlan::batch_capable
+  bool batch_ok = false;  // fs::DecodePlan::batch_capable
   hipStream_t ds = nullptr;
   // prefill scratch (f16 activations, expert grouping, dense work items)
   void *p_iq16, *p_ik16, *p_iv16, *p_ob16, *p_h16, *p_act16, *p_qn16;
@@ -458,56 +478,110 @@ struct Engine::Impl {
              st == s ? lt_s : lt_ds, ldx, rows, views, map, spans, first,
              per_row);
   }
-  /// One session's `n` tokens of an adapted expert layer through the
-  /// unfused kernels (BF16 / MXFP8: the grouped BF16 GEMV; other formats:
-  /// MoeGemm), the deltas on the per-pair gate|up and down rows (words null:
-  /// that matrix unadapted), combined with the routing weights into out
-  /// [n][2304]. x [n][2304], ids and wts [n][8].
-  void ExpertProjections(hipStream_t st, const LayerWeights& L,
-                         const LayerFast& F, const float* x, const int* ids,
+  template<bool Down, bool Bf>
+  void ExpertMatrix(const LayerWeights& w, const LayerFast& f, hipStream_t s,
+                    const float* input, float* output, int n,
+                    const fs::MoeGroups& group, const int* sorted,
+                    const int* offsets) {
+    const int k = cfg->n_expert_used, experts = cfg->n_expert,
+              ff = cfg->n_ff_expert;
+    const auto& t = Down ? w.ffn_down_exps : w.ffn_gate_up_exps;
+    const auto& sc = Down ? w.ffn_down_scale : w.ffn_gate_up_scale;
+    const int rows = Down ? kEmbd : 2 * ff, cols = Down ? ff : kEmbd;
+    const auto* scale = sc ? DF(sc) : nullptr;
+    if constexpr (Bf) {
+      const auto& g = group;
+      fs::MoeGemvBf16(
+          s, D(t), rows, cols, scale, input, cols, Down ? 0 : k,
+          {g.sorted, g.ue, g.ub, g.un, g.nd}, std::min(experts, n * k), output,
+          rows, f.bmx ? D(Down ? w.ffn_down_mx : w.ffn_gate_up_mx) : nullptr);
+    } else
+      kk::MoeGemm(s, static_cast<int>(t.type), D(t), rows, cols, experts, scale,
+                  input, cols, Down ? 0 : k, sorted, offsets, output, rows,
+                  n * k);
+  }
+
+  struct ExpertChunk {
+    Impl& e;
+    hipStream_t s;
+    const LayerWeights& w;
+    const LayerFast& f;
+    const float* x;
+    const int* ids;
+    const float* wts;
+    float* out;
+    LoraPass pass;
+    unsigned first;
+    int n, k, ff, experts;
+    int pairs() const { return n * k; }
+    template<bool Grouped>
+    void route() {
+      if constexpr (Grouped)
+        fs::MoeRouteGroup(s, ids, pairs(), e.lgroups);
+      else
+        fs::RouteBuild(s, ids, pairs(), experts, e.loff, e.lsorted);
+    }
+    template<bool Down, bool Bf>
+    void matrix() {
+      e.ExpertMatrix<Down, Bf>(w, f, s, Down ? e.lact : x, Down ? e.lye : e.lgu,
+                               n, e.lgroups, e.lsorted, e.loff);
+    }
+    template<bool Down>
+    void terms() {
+      e.Project(
+          Down ? f.expert_down : f.expert_gate, s, pass, Down ? ff : kEmbd,
+          pairs(),
+          {{Down ? e.lact : x, Down ? e.lye : e.lgu, Down ? kEmbd : 2 * ff}},
+          LoraRows{.ids = ids, .x_div = Down ? 1U : static_cast<unsigned>(k)},
+          first, k);
+    }
+    void situ() {
+      kk::Situ(s, e.lgu, e.lact, ff, pairs(), e.cfg->situ_beta,
+               e.cfg->situ_linear_beta);
+    }
+    void combine() { kk::MoeCombine(s, e.lye, wts, out, kEmbd, n, k); }
+  };
+  void BindExpertChunk(LayerFast& f) {
+    using namespace core::plan;
+    using C = ExpertChunk;
+    static const KernelTable kernels{
+        {"Group", FamilyKernel<C, &C::route<true>>},
+        {"Sort", FamilyKernel<C, &C::route<false>>},
+        {"BfGate", FamilyKernel<C, &C::matrix<false, true>>},
+        {"Gate", FamilyKernel<C, &C::matrix<false, false>>},
+        {"BfDown", FamilyKernel<C, &C::matrix<true, true>>},
+        {"Down", FamilyKernel<C, &C::matrix<true, false>>},
+        {"GateTerms", FamilyKernel<C, &C::terms<false>>},
+        {"DownTerms", FamilyKernel<C, &C::terms<true>>},
+        {"Situ", FamilyKernel<C, &C::situ>},
+        {"Combine", FamilyKernel<C, &C::combine>}};
+    f.adapted_experts =
+        BuildPlan(AdaptedExpertList(f.bmoe, !f.expert_gate.empty(),
+                                    !f.expert_down.empty()),
+                  kernels);
+  }
+  void ExpertProjections(hipStream_t st, const LayerWeights& w,
+                         const LayerFast& f, const float* x, const int* ids,
                          const float* wts, int n, float* out, LoraPass pass,
                          unsigned first = 0) {
-    const int E = static_cast<int>(cfg->n_expert);
-    const int K = static_cast<int>(cfg->n_expert_used);
-    const int nff = static_cast<int>(cfg->n_ff_expert);
-    const float* gscale =
-        L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr;
-    const float* dscale = L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr;
-    for (int c0 = 0; c0 < n; c0 += kLoraExpertRows) {
-      const int cn = std::min(kLoraExpertRows, n - c0);
-      const int P = cn * K;
-      const float* xs = x + static_cast<std::size_t>(c0) * kEmbd;
-      const int* is = ids + static_cast<std::size_t>(c0) * K;
-      const float* ws = wts + static_cast<std::size_t>(c0) * K;
-      const fs::Bf16MoeGroups bg{lgroups.sorted, lgroups.ue, lgroups.ub,
-                                 lgroups.un, lgroups.nd};
-      const int slots = std::min(E, P);
-      if (F.bmoe) {
-        fs::MoeRouteGroup(st, is, P, lgroups);
-        fs::MoeGemvBf16(st, D(L.ffn_gate_up_exps), 2 * nff, kEmbd, gscale, xs,
-                        kEmbd, K, bg, slots, lgu, 2 * nff,
-                        F.bmx ? D(L.ffn_gate_up_mx) : nullptr);
-      } else {
-        fs::RouteBuild(st, is, P, E, loff, lsorted);
-        kk::MoeGemm(st, static_cast<int>(L.ffn_gate_up_exps.type),
-                    D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E, gscale, xs, kEmbd,
-                    K, lsorted, loff, lgu, 2 * nff, P);
-      }
-      Project(F.expert_gate, st, pass, kEmbd, P, {{xs, lgu, 2 * nff}},
-              LoraRows{is, static_cast<unsigned>(K)}, first + c0, K);
-      kk::Situ(st, lgu, lact, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
-      if (F.bmoe)
-        fs::MoeGemvBf16(st, D(L.ffn_down_exps), kEmbd, nff, dscale, lact, nff,
-                        0, bg, slots, lye, kEmbd,
-                        F.bmx ? D(L.ffn_down_mx) : nullptr);
-      else
-        kk::MoeGemm(st, static_cast<int>(L.ffn_down_exps.type),
-                    D(L.ffn_down_exps), kEmbd, nff, E, dscale, lact, nff, 0,
-                    lsorted, loff, lye, kEmbd, P);
-      Project(F.expert_down, st, pass, nff, P, {{lact, lye, kEmbd}},
-              LoraRows{is, 1}, first + c0, K);
-      kk::MoeCombine(st, lye, ws, out + static_cast<std::size_t>(c0) * kEmbd,
-                     kEmbd, cn, K);
+    const int k = cfg->n_expert_used;
+    for (int row = 0; row < n; row += kLoraExpertRows) {
+      const auto a = static_cast<std::size_t>(row);
+      ExpertChunk frame{*this,
+                        st,
+                        w,
+                        f,
+                        x + a * kEmbd,
+                        ids + a * k,
+                        wts + a * k,
+                        out + a * kEmbd,
+                        pass,
+                        first + row,
+                        std::min(kLoraExpertRows, n - row),
+                        k,
+                        static_cast<int>(cfg->n_ff_expert),
+                        static_cast<int>(cfg->n_expert)};
+      core::plan::ExecutePlan(f.adapted_experts, &frame);
     }
   }
   void InitLora() {
@@ -524,6 +598,8 @@ struct Engine::Impl {
       f.output.Bind(*lora, il, {R::kAttnOut});
       f.expert_gate.Bind(*lora, il, {R::kExpertGateUp});
       f.expert_down.Bind(*lora, il, {R::kExpertDown});
+      if (f.expert_terms())
+        BindExpertChunk(f);
       experts |= f.expert_terms();
     }
     if (!experts)
@@ -637,22 +713,6 @@ struct Engine::Impl {
       *d_moe, *d_rlog, *d_wts8, *d_act8, *d_ws_o, *d_ws_m, *d_ws_l;
   int decode_rows{};
   std::vector<std::int32_t> step_rows;
-  // rows a weight GEMV or attention launch takes; wider steps run as
-  // consecutive launches of at most this many rows (same per-row arithmetic)
-  static constexpr int kChunk = 8;
-  // steps of at least this many rows run the dense Q8 GEMVs through int8
-  // WMMA (same outputs; slower for fewer rows, whose tiles are half empty)
-  static constexpr int kMmaRows = kChunk + 1;
-  // The LM head and the three-input (global-layer) projections take the int8
-  // WMMA path from a full chunk: at 8 rows the head's per-row GEMV runs 4 to 7
-  // waves per SIMD and streams about 150 GB/s, WMMA about 195 GB/s (the
-  // one-input projections and the output matrix stay faster per row)
-  static constexpr int kMmaHeadRows = kChunk;
-  // verification steps from this many rows group the MoE pairs by expert
-  // (consecutive rows of a session share most of their experts; several
-  // sessions' rows share fewer)
-  static constexpr int kGroupedVerifyRows = 4;
-  static constexpr int kGroupedBatchVerifyRows = 6;
   static constexpr int kMsgInvTokens = 1024;
   // A visit of a longer ubatch also checks for cancellation between its
   // attention and expert halves: a pass then stops as soon as one of this
@@ -672,12 +732,6 @@ struct Engine::Impl {
   int nb = 1;  // tokens of the decode step being built
   float* d_blk[16];
   int nblk_alloc = 0;
-  struct Visit {
-    int ip;    // physical layer
-    bool msg;  // a later pass's core visit (loop controllers on its inputs)
-  };
-  std::vector<Visit> d_visits;  // the decode step's visits (BuildDecode)
-  int d_visit = 0;              // index of the visit DLayer builds
   int* d_ids8;
   fs::MoeGroups d_groups{};  // wide steps: pairs grouped by expert
   void* d_qa = nullptr;      // wide steps: quantized GEMV inputs
@@ -874,8 +928,7 @@ struct Engine::Impl {
       (void)hipEventDestroy(ev_fork);
     if (ev_join)
       (void)hipEventDestroy(ev_join);
-    for (hipEvent_t e :
-         {ev_bank, ev_msg[0], ev_msg[1], ev_visit[0], ev_visit[1]})
+    for (hipEvent_t e : {ev_visit[0], ev_visit[1]})
       if (e)
         (void)hipEventDestroy(e);
     for (void* p : scratch_allocs)
@@ -952,15 +1005,10 @@ struct Engine::Impl {
               "msg query copy");
     }
     InitDecode();
+    BindRowOutputs();
+    PreparePlans();
   }
 
-  static bool IsType(const TensorRef& t, int ty) {
-    return static_cast<int>(t.type) == ty;
-  }
-  static bool SmallType(const TensorRef& t) {
-    const int ty = static_cast<int>(t.type);
-    return ty == kk::kTF32 || ty == kk::kTF16 || ty == kk::kTBF16;
-  }
   static_assert(fs::kPlanMxfp8 == static_cast<int>(kMxfp8E4m3) &&
                 fs::kPlanMoeQ8 == fs::kFmtQ8 &&
                 fs::kPlanMoeNvfp4 == fs::kFmtNvfp4 &&
@@ -1074,8 +1122,7 @@ struct Engine::Impl {
     Check(hipEventCreateWithFlags(&ev_pf, hipEventDisableTiming), "event");
     Check(hipEventCreateWithFlags(&ev_pfj, hipEventDisableTiming), "event");
     Check(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "event");
-    for (hipEvent_t* e :
-         {&ev_bank, &ev_msg[0], &ev_msg[1], &ev_visit[0], &ev_visit[1]})
+    for (hipEvent_t* e : {&ev_visit[0], &ev_visit[1]})
       Check(hipEventCreateWithFlags(e, hipEventDisableTiming), "event");
     // Decode buffers are decode_rows tokens wide ([token][...]); a step of nb
     // tokens uses the first nb rows.
@@ -1100,10 +1147,10 @@ struct Engine::Impl {
     d_rlog = NewBuf(B * 128);
     d_wts8 = NewBuf(B * 8);
     d_act8 = NewBuf(B * 8 * 1152);
-    // attention split workspaces: one launch's rows (kChunk)
-    d_ws_o = NewBuf(kChunk * kMaxSplit * 8 * 12 * 128);
-    d_ws_m = NewBuf(kChunk * kMaxSplit * 8 * 12);
-    d_ws_l = NewBuf(kChunk * kMaxSplit * 8 * 12);
+    // attention split workspaces: one launch's rows
+    d_ws_o = NewBuf(kDecodeTile * kMaxSplit * 8 * 12 * 128);
+    d_ws_m = NewBuf(kDecodeTile * kMaxSplit * 8 * 12);
+    d_ws_l = NewBuf(kDecodeTile * kMaxSplit * 8 * 12);
     for (auto& b : d_blk)
       b = NewBuf(B * kEmbd);
     d_moe_part = NewBuf(B * 8 * kEmbd);
@@ -1152,15 +1199,14 @@ struct Engine::Impl {
       const LayerWeights& L = w->layers[il];
       LayerFast& f = lf[il];
       const fs::LayerPlan& lp = plan.layer[il];
-      f.proj = lp.proj;
-      f.oproj = lp.oproj;
-      f.tiny = lp.tiny;
-      f.moe = lp.moe;
-      f.bproj = lp.bproj;
-      f.btiny = lp.btiny;
-      f.boproj = lp.boproj;
-      f.bmoe = lp.bmoe;
-      f.bmx = lp.bmx;
+      static_cast<fs::LayerPlan&>(f) = lp;
+      const TensorRef* matrices[]{
+          &L.attn_q,           &L.attn_gate,        &L.attn_k,
+          &L.attn_v,           &L.attn_rel,         &L.attn_sink_proj,
+          &L.attn_k_conv_proj, &L.attn_v_conv_proj, &L.attn_output};
+      for (unsigned j = 0; j < f.dense.size(); ++j)
+        if (*matrices[j])
+          f.dense[j].Bind(*matrices[j], D(*matrices[j]));
       // relative bias table: F32 [1024][16] -> f16 on device
       f.bt = AllocDevice(1024 * 16 * 2, "bias table");
       scratch_allocs.push_back(f.bt);
@@ -1212,8 +1258,7 @@ struct Engine::Impl {
       f.tiny_pad = true;
     }
     Check(hipStreamSynchronize(s), "init decode weights");
-    head_fast = plan.head_fast;
-    head_bf16 = plan.head_bf16;
+    head_matrix.Bind(w->output, D(w->output));
     if (std::ranges::any_of(lf, [](const LayerFast& f) {
           return f.bproj || f.boproj || f.bmoe;
         })) {
@@ -1251,31 +1296,6 @@ struct Engine::Impl {
     return static_cast<const float*>(dw.Ptr(t));
   }
 
-  /// kk::Gemm, or for a BF16 matrix the exact BF16 kernel (the same bits,
-  /// its weights read once per 256 tokens instead of once per 8).
-  void Gemm(hipStream_t st, const TensorRef& wt, const float* x, int ldx,
-            float* out, int ldo, int n_tokens, int rows) {
-    const int k = static_cast<int>(wt.ne[0]);
-    if (IsType(wt, kk::kTBF16) && fs::Bf16SupportedK(k) && ldx % 4 == 0 &&
-        reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
-      fs::Bf16Gemv g{};
-      g.k = k;
-      g.x = x;
-      g.ldx = ldx;
-      g.nb = n_tokens;
-      g.m[g.n++] = {.w = D(wt), .rows = rows, .in = 0, .y = out, .ys = ldo};
-      fs::GemvBf16(st, g);
-      return;
-    }
-    kk::Gemm(st, static_cast<int>(wt.type), D(wt), rows, k, x, ldx, out, ldo,
-             n_tokens);
-  }
-  void G(const TensorRef& wt, const float* x, int ldx, float* out, int ldo,
-         int n_tokens, int rows = 0) {
-    Gemm(s, wt, x, ldx, out, ldo, n_tokens,
-         rows ? rows : static_cast<int>(wt.ne[1]));
-  }
-
   /// Attention-residual mix of the ubatch's states with `nq` queries into out
   /// [T][nq][2304].
   void FMix(const kk::MixStates& st, const float* query, int nq, float* out,
@@ -1291,435 +1311,337 @@ struct Engine::Impl {
     return st;
   }
 
-  /// Sink and (global layers) dynamic conv-tap projections from the padded
-  /// F32 copies.
-  void SkinnyProj(hipStream_t st, const LayerWeights& L, const LayerFast& F,
-                  bool is_swa, const float* iq, const float* ik,
-                  const float* iv) {
-    (void)L;
-    fs::SkinnyPrefill(st, iq, kEmbd, F.sink_f, 24, Sb, 24, T);
-    if (!is_swa) {
-      fs::SkinnyPrefill(st, ik, kEmbd, F.kconv_f, 32, dynK, 32, T);
-      fs::SkinnyPrefill(st, iv, kEmbd, F.vconv_f, 32, dynV, 32, T);
-    }
+  // Packed decode order is Q, gate, relative bias, K, V.
+  static constexpr unsigned projection_order[]{0, 1, 4, 2, 3};
+  static unsigned projection_input(unsigned j) {
+    return j == 2 ? 1 : j == 3 ? 2 : 0;
   }
+  struct VisitOperands {
+    unsigned slot{};
+    bool loop{}, global{};
+    int ni{};
+    const float* norm[3]{};
+    const float* x[5]{};
+    float* y[5]{};
+    std::array<fs::TouchList, 3> prefetch;
+    fs::ProjSpec q8{};
+    fs::Bf16Gemv bf16{};
+    fs::TinyJobs tiny{};
+    fs::CtlJobs controller[2]{};
+    fs::CtlPJobs prompt_controller[2]{};
+    fs::NormJobs norms[2]{};
+    fs::KvPrepArgs kv{};
+    fs::AttnArgs attn{};
+    fs::PrefillAttn prompt{};
+    fs::Bf16WmmaMat prompt_projection[5]{};
+  };
+  struct PrefillLayer {
+    Impl& e;
+    Session& session;
+    unsigned ip, slot;
+    const LayerWeights& L;
+    const LayerFast& F;
+    const VisitOperands& visit;
+    const float* msg;
+    bool keep_kv, half_output;
+    const LoraSpan table;
 
-  // ---- one layer visit ----
-  /// `side`: work for the side stream, enqueued beside the MoE gate/up GEMM.
-  void Layer(Session& ss, int ip, int slot_idx,
-             const float* msg /*[T][4][2304] or null*/,
-             const std::function<void()>& side = {}) {
-    const LayerWeights& L = w->layers[ip];
-    const LayerFast& F = lf[ip];
-    const bool is_swa = !L.is_global;
-    Session::Slot& slot = ss.slots_[slot_idx];
-    // The session's LoRA: its adapted k/v need the F32 window inputs and an
-    // adapted output projection the F32 attention output, which the fused
-    // routes leave in F16 only.
-    const LoraSpan lora_rows[]{SessionSpan(~0U, &ss)};
-    const LoraPass lp(lora_rows);
-    const auto layout =
-        ss.term_layout_.empty() ? Session::TermLayout{} : ss.term_layout_[ip];
-    const bool lora_kv = is_swa && layout.kv;
-    const bool lora_o = layout.output;
-    if (dsp && FeatureIndex(slot_idx) >= 0)
-      CaptureFeature(s, cur, T, FeatureIndex(slot_idx), p_feat);
-    // The producers of the projection inputs also write their F16 copies.
-    void* const in16[3] = {p_iq16, p_ik16, p_iv16};
-    bool have16 = false;
-
-    // A. attention inputs
-    In inp[3] = {{cur, kEmbd}, {cur, kEmbd}, {cur, kEmbd}};
-    bool normed =
-        false;  // the fused mix already wrote the normalised inputs into in[]
-    if (L.attn_res_query) {
-      const int nq = is_swa ? 1 : 3;
-      if (!msg) {
-        fs::MixJob mj{};
-        kk::MixStates st = States(cur);
-        for (int i = 0; i < st.n; ++i)
-          mj.st[mj.n++] = st.ptr[i];
-        mj.query = DF(L.attn_res_query);
-        mj.nq = nq;
-        mj.ntok = T;
-        for (int j = 0; j < nq; ++j) {
-          mj.outq[j] = in[j];
-          mj.outh[j] = F.proj ? in16[j] : nullptr;
-          mj.nw[j] = is_swa ? DF(L.attn_norm)
-                            : DF(j == 0   ? L.attn_q_inp_norm
-                                 : j == 1 ? L.attn_k_inp_norm
-                                          : L.attn_v_inp_norm);
-        }
-        fs::Mix(s, mj, cfg->rms_eps);
-        normed = true;
-        have16 = F.proj;
-      } else {
-        // The controllers that follow read the mixes' inverse RMS (summed as
-        // their gate prologue would) instead of re-reading the rows.
-        FMix(States(cur), DF(L.attn_res_query), nq, mixed,
-             msg ? xinv : nullptr);
-        for (int j = 0; j < 3; ++j)
-          inp[j] = {mixed + (is_swa ? 0 : j) * kEmbd, nq * kEmbd};
-      }
+    float* history() const { return session.slots_[slot].conv; }
+    unsigned input_index(unsigned j) const { return visit.ni == 3 ? j : 0; }
+    const float* input(unsigned j) const { return e.in[input_index(j)]; }
+    void* half_input(unsigned j) const {
+      void* inputs[]{e.p_iq16, e.p_ik16, e.p_iv16};
+      return inputs[input_index(j)];
     }
-    if (msg) {
-      fs::CtlPJobs cj{};
-      cj.n = 3;
-      for (int j = 0; j < 3; ++j) {
-        const LoopController& c = L.loop[kStreamQ + j];
-        cj.j[j] = {
-            inp[j].p,
-            inp[j].ld,
-            msg + j * kEmbd,
-            4 * kEmbd,
-            HW(c.down),
-            HW(c.gain),
-            HW(c.forget),
-            gate64 + static_cast<std::size_t>(j) * U * 64,
-            ctl[j],
-            msg_inv ? msg_inv + static_cast<std::size_t>(j) * T : nullptr,
-            xinv + static_cast<std::size_t>(is_swa ? 0 : j) * T,
-            ctl_half ? 1 : 0};
-      }
-      // The input norms run inside the controllers' apply (same values).
-      if (ctl_half && F.proj && T >= kFusedCtlNormTokens && !lora_kv) {
-        for (int j = 0; j < 3; ++j) {
-          cj.j[j].nw = DF(is_swa   ? L.attn_norm
-                          : j == 0 ? L.attn_q_inp_norm
-                          : j == 1 ? L.attn_k_inp_norm
-                                   : L.attn_v_inp_norm);
-          // Only the sink projection reads an F32 window-layer input (q's).
-          cj.j[j].nout = is_swa && j ? nullptr : in[j];
-          cj.j[j].nout16 = in16[j];
-          const LoopController& c = L.loop[kStreamQ + j];
-          cj.j[j].gain4 = HW4(c.gain);
-          cj.j[j].forget4 = HW4(c.forget);
-        }
-        normed = true;
-        have16 = true;
-      }
-      fs::CtlPrefill(s, cj, T, cfg->rms_eps);
-      for (int j = 0; j < 3; ++j)
-        inp[j] = {ctl[j], kEmbd};
+    fs::MixJob mix_job(const TensorRef& query) const {
+      fs::MixJob m{};
+      const auto st = e.States(e.cur);
+      for (int j = 0; j < st.n; ++j)
+        m.st[m.n++] = st.ptr[j];
+      m.ntok = e.T;
+      m.query = e.DF(query);
+      return m;
     }
-    const float* iq;
-    const float* ik;
-    const float* iv;
-    if (normed && msg) {
-      iq = in[0];
-      ik = in[1];
-      iv = in[2];
-    } else if (normed) {
-      iq = in[0];
-      ik = is_swa ? in[0] : in[1];
-      iv = is_swa ? in[0] : in[2];
-    } else if (is_swa) {
-      const float* nw = DF(L.attn_norm);
-      if (msg) {
-        // Only the sink projection reads an F32 window-layer input (q's).
-        for (int j = 0; j < 3; ++j)
-          kk::RmsNorm(s, inp[j].p, inp[j].ld, nw,
-                      F.proj && j && !lora_kv ? nullptr : in[j], kEmbd, kEmbd,
-                      T, cfg->rms_eps, F.proj ? in16[j] : nullptr);
-        have16 = F.proj;
-        iq = in[0];
-        ik = in[1];
-        iv = in[2];
-      } else {
-        kk::RmsNorm(s, inp[0].p, inp[0].ld, nw, in[0], kEmbd, kEmbd, T,
-                    cfg->rms_eps, F.proj ? in16[0] : nullptr);
-        have16 = F.proj;
-        iq = ik = iv = in[0];
+    void mix() {
+      auto m = mix_job(L.attn_res_query);
+      m.nq = L.is_global ? 3 : 1;
+      for (int j = 0; j < m.nq; ++j) {
+        m.outq[j] = e.in[j];
+        m.outh[j] = F.proj ? half_input(j) : nullptr;
+        m.nw[j] = visit.norm[j];
       }
-    } else {
-      kk::RmsNorm(s, inp[0].p, inp[0].ld, DF(L.attn_q_inp_norm), in[0], kEmbd,
-                  kEmbd, T, cfg->rms_eps, F.proj ? in16[0] : nullptr);
-      kk::RmsNorm(s, inp[1].p, inp[1].ld, DF(L.attn_k_inp_norm), in[1], kEmbd,
-                  kEmbd, T, cfg->rms_eps, F.proj ? in16[1] : nullptr);
-      kk::RmsNorm(s, inp[2].p, inp[2].ld, DF(L.attn_v_inp_norm), in[2], kEmbd,
-                  kEmbd, T, cfg->rms_eps, F.proj ? in16[2] : nullptr);
-      have16 = F.proj;
-      iq = in[0];
-      ik = in[1];
-      iv = in[2];
+      fs::Mix(e.s, m, e.cfg->rms_eps);
     }
-
-    // B. projections
-    const bool fp = F.proj;
-    if (fp) {
-      const std::size_t n = static_cast<std::size_t>(T) * kEmbd;
-      if (!have16) {
-        fs::CvtF16(s, iq, p_iq16, n);
-        if (ik != iq)
-          fs::CvtF16(s, ik, p_ik16, n);
-        if (iv != iq && iv != ik)
-          fs::CvtF16(s, iv, p_iv16, n);
-      }
-      const void* a_q = p_iq16;
-      const void* a_k = ik != iq ? p_ik16 : p_iq16;
-      const void* a_v = iv == iq ? p_iq16 : (iv == ik ? a_k : p_iv16);
-      auto mm = [&](hipStream_t st, const TensorRef& wt, const void* a,
-                    float* out) {
-        fs::GemmDense(st, D(wt), static_cast<int>(wt.ne[1]),
-                      static_cast<int>(wt.ne[0]), a, out, DenseItems());
-      };
-      // q and gate fill the GPU; k, v, rel and the skinny projections have
-      // few blocks each and run beside them on the side stream.
-      Check(hipEventRecord(ev_fork, s), "fork");
-      Check(hipStreamWaitEvent(ps, ev_fork, 0), "fork");
-      mm(ps, L.attn_k, a_k, Kb);
-      mm(ps, L.attn_v, a_v, Vb);
-      mm(ps, L.attn_rel, a_q, Rb);
-      if (F.tiny_pad)
-        SkinnyProj(ps, L, F, is_swa, iq, ik, iv);
-      Check(hipEventRecord(ev_join, ps), "join");
-      mm(s, L.attn_q, a_q, Qb);
-      mm(s, L.attn_gate, a_q, Gb);
-      Check(hipStreamWaitEvent(s, ev_join, 0), "join");
-    } else if (F.bproj) {
-      // BF16 WMMA on the split inputs, the five matrices in one launch
-      // (each reads its input's planes).
-      fs::SplitBf16(s, iq, kEmbd, T, kEmbd, pf_terms, p_bpl);
-      const void* pk = p_bpl;
-      if (ik != iq) {
-        fs::SplitBf16(s, ik, kEmbd, T, kEmbd, pf_terms, p_bpl_k);
-        pk = p_bpl_k;
-      }
-      const void* pv = iv == iq ? p_bpl : pk;
-      if (iv != iq && iv != ik) {
-        fs::SplitBf16(s, iv, kEmbd, T, kEmbd, pf_terms, p_bpl_v);
-        pv = p_bpl_v;
-      }
-      const fs::Bf16WmmaMat mats[] = {{D(L.attn_q), kQ, p_bpl, Qb, kQ},
-                                      {D(L.attn_gate), kQ, p_bpl, Gb, kQ},
-                                      {D(L.attn_rel), kRel, p_bpl, Rb, kRel},
-                                      {D(L.attn_k), kKV, pk, Kb, kKV},
-                                      {D(L.attn_v), kKV, pv, Vb, kKV}};
-      fs::GemmBf16WmmaMulti(s, mats, 5, kEmbd, pf_terms, T);
-    } else {
-      G(L.attn_q, iq, kEmbd, Qb, kQ, T);
-      G(L.attn_k, ik, kEmbd, Kb, kKV, T);
-      G(L.attn_v, iv, kEmbd, Vb, kKV, T);
-      G(L.attn_rel, iq, kEmbd, Rb, kRel, T);
-      G(L.attn_gate, iq, kEmbd, Gb, kQ, T);
+    template<bool Ffn>
+    void mix_states() {
+      e.FMix(e.States(e.cur), e.DF(Ffn ? L.ffn_res_query : L.attn_res_query),
+             Ffn || !L.is_global ? 1 : 3, Ffn ? e.mixf : e.mixed, e.xinv);
     }
-    Project(F.inputs, s, lp, kEmbd, T,
-            {{iq, Qb, kQ}, {iq, Gb, kQ}, {ik, Kb, kKV}, {iv, Vb, kKV}});
-    const float* dk = is_swa ? nullptr : dynK;
-    const float* dv = is_swa ? nullptr : dynV;
-    if (F.tiny_pad) {
-      if (!fp)
-        SkinnyProj(s, L, F, is_swa, iq, ik, iv);
-    } else {
-      G(L.attn_sink_proj, iq, kEmbd, Sb, 24, T);
-      if (!is_swa) {
-        G(L.attn_k_conv_proj, ik, kEmbd, dynK, 32, T);
-        G(L.attn_v_conv_proj, iv, kEmbd, dynV, 32, T);
-        dk = dynK;
-        dv = dynV;
-      }
-    }
-    const float conv_scale =
-        1.0f / std::sqrt(static_cast<float>((is_swa ? 1 : 2) * 4 + 1));
-    float* cs = slot.conv;
-
-    // C/D. clips, KV write, attention
-    {
-      fs::PrefillAttn pa{};
-      pa.n = T;
-      pa.pos0 = pos0;
-      pa.cap = static_cast<int>(slot.rows);
-      pa.swa = is_swa ? 1 : 0;
-      // The K/V short convolutions run inside the cache write; the histories
-      // advance after it.
-      pa.kraw = Kb;
-      pa.vraw = Vb;
-      pa.kst = cs + kConvOffK * 3;
-      pa.vst = cs + kConvOffV * 3;
-      pa.kw = DF(L.attn_k_conv);
-      pa.vw = DF(L.attn_v_conv);
-      pa.kdyn = dk;
-      pa.vdyn = dv;
-      pa.conv_scale = conv_scale;
-      pa.q = Qb;
-      pa.r = Rb;
-      pa.qscale = DF(L.attn_q_clip);
-      pa.rclip = DF(L.attn_rel_clip);
-      pa.kc = slot.k;
-      pa.vc = slot.v;
-      pa.qn = p_qn16;
-      pa.rn = p_rn;
-      pa.bt = F.bt;
-      pa.sink = Sb;
-      pa.gate = Gb;
-      pa.out = Ob;
-      pa.out16 = F.oproj && !lora_o ? p_ob16 : nullptr;
-      pa.qk_thr = cfg->qk_clip;
-      pa.r_thr = cfg->rel_clip;
-      pa.eps = cfg->rms_eps;
-      pa.tau_floor = static_cast<float>(cfg->log_scale_floor);
-      pa.tau_alpha = cfg->log_scale_alpha;
-      // KVarN (I5-DESIGN.md §3): the chunk attends to its prefix as stored,
-      // unpacked to FP16 in the workspace, and to its own rows in FP16; then
-      // the groups that end inside it are quantized and the rows the plane
-      // keeps stored.
-      const bool kvarn_visit = !is_swa && IsKvarn(eng->kv_);
-      const auto end = static_cast<unsigned>(pos0 + T);
-      if (kvarn_visit) {
-        EnsureKvarnWorkspace(end);
-        fs::KvarnPack(s, slot.k, slot.v, slot.rec, KvarnWsK(), KvarnWsV(),
-                      static_cast<unsigned>(pos0), eng->kvarn_);
-        pa.kc = KvarnWsK();
-        pa.vc = KvarnWsV();
-        pa.cap = static_cast<int>(kvarn_ws_rows);
-      }
-      fs::AttnPrefill(s, pa);
-      if (kvarn_visit) {
-        const unsigned first_group =
-            std::max(1U, static_cast<unsigned>(pos0) / 128U);
-        const unsigned end_group = end / 128U;
-        for (unsigned g = first_group; g < end_group; g += fs::kKvarnMaxJobs)
-          fs::KvarnQuantizeGroups(s, KvarnWsK(), KvarnWsV(), slot.rec, g,
-                                  std::min(fs::kKvarnMaxJobs, end_group - g),
-                                  eng->kvarn_, kvarn_staging);
-        fs::KvarnStoreChunk(s, KvarnWsK(), KvarnWsV(), slot.k, slot.v,
-                            static_cast<unsigned>(pos0), end);
-      }
-      if (ubatch_cps != nullptr) {
-        for (const auto& cp : *ubatch_cps) {
-          if (cp.conv == nullptr)
-            continue;
-          float* dst =
-              cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
-          kk::ConvStateCapture(s, Kb, cs + kConvOffK * 3, dst + kConvOffK * 3,
-                               cp.local_t, kKV);
-          kk::ConvStateCapture(s, Vb, cs + kConvOffV * 3, dst + kConvOffV * 3,
-                               cp.local_t, kKV);
+    template<bool Ffn, bool Fuse>
+    void controller() {
+      auto cj = visit.prompt_controller[Ffn];
+      for (int j = 0; j < cj.n; ++j) {
+        const int stream = Ffn ? kStreamFfn : kStreamQ + j;
+        const int source = L.is_global && !Ffn ? j : 0;
+        auto& job = cj.j[j];
+        if (!job.x)
+          job.x = e.cur;
+        job.msg = msg + stream * kEmbd;
+        job.minv = e.msg_inv
+                       ? e.msg_inv + static_cast<std::size_t>(stream) * e.T
+                       : nullptr;
+        job.xinv = e.xinv + static_cast<std::size_t>(source) * e.T;
+        if constexpr (Fuse) {
+          job.nw = Ffn ? visit.norms[1].w[0] : visit.norm[j];
+          job.nout = Ffn ? e.h : (!L.is_global && j ? nullptr : e.in[j]);
+          job.nout16 = Ffn ? e.p_h16 : half_input(j);
         }
       }
-      kk::ConvStateUpdate(s, Kb, cs + kConvOffK * 3, T, kKV);
-      kk::ConvStateUpdate(s, Vb, cs + kConvOffV * 3, T, kKV);
+      fs::CtlPrefill(e.s, cj, e.T, e.cfg->rms_eps);
     }
-    if (F.oproj && !lora_o) {
-      fs::GemmDense(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, DenseItems());
-    } else if (F.boproj) {
-      fs::SplitBf16(s, Ob, kQ, T, kQ, pf_terms, p_bpl);
-      fs::GemmBf16Wmma(s, D(L.attn_output), kEmbd, kQ, p_bpl, pf_terms, T, AOp,
-                       kEmbd);
-    } else {
-      G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
+    void rms(const core::plan::BoundLaunch& op) {
+      auto j = op.shape.range;
+      kk::RmsNorm(e.s, msg ? e.ctl[j] : e.cur, kEmbd, visit.norm[j],
+                  F.proj && j && !L.is_global && !keep_kv ? nullptr : e.in[j],
+                  kEmbd, kEmbd, e.T, e.cfg->rms_eps,
+                  F.proj ? half_input(j) : nullptr);
     }
-    Project(F.output, s, lp, kQ, T, {{Ob, AOp, kEmbd}});
-    // E. residual / block bookkeeping
-    if (ubatch_cps != nullptr) {
-      for (const auto& cp : *ubatch_cps) {
-        if (cp.conv == nullptr)
-          continue;
-        float* dst =
-            cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
-        kk::ConvStateCapture(s, AOp, cs + kConvOffAttn * 3,
-                             dst + kConvOffAttn * 3, cp.local_t, kEmbd);
-      }
+    hipStream_t stream(const core::plan::BoundLaunch& op) const {
+      return op.lane == core::plan::Lane::kSide ? e.ps : e.s;
     }
-    if (ip % cfg->attn_res_block != 0) {
-      fs::ConvAdd(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), cur, T,
-                  kEmbd, 1.0f / std::sqrt(5.0f));
-    } else {
-      kk::Conv(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), nullptr, AO,
-               T, kEmbd, 128, 1.0f / std::sqrt(5.0f));
-      kk::ConvStateUpdate(s, AOp, cs + kConvOffAttn * 3, T, kEmbd);
-      // The partial sum so far becomes a finished block; the next one starts at
-      // the attention output. Nothing before this point writes `cur`, so
-      // swapping buffers replaces two copies.
-      std::swap(cur, blocks[nblocks++]);
-      std::swap(cur, AO);
+    void dense(const core::plan::BoundLaunch& op) {
+      const auto j = op.shape.range;
+      const auto& m = F.dense[j];
+      fs::GemmDense(stream(op), m.weight, m.rows, m.cols,
+                    half_input(projection_input(j)), e.PromptOutput(j),
+                    e.DenseItems());
     }
-    // ffn_inp = cur
-    if (T > kMidVisitCancelTokens)
-      CancelPoint(run);
-
-    // F. MoE input
-    const float* hin = mixf;
-    bool h_done = false;
-    if (!msg) {
-      fs::MixJob mj{};
-      kk::MixStates st = States(cur);
-      for (int i = 0; i < st.n; ++i)
-        mj.st[mj.n++] = st.ptr[i];
-      mj.query = DF(L.ffn_res_query);
-      mj.nq = 1;
-      mj.ntok = T;
-      mj.outq[0] = h;
-      mj.outh[0] = F.moe >= 0 ? p_h16 : nullptr;
-      mj.nw[0] = DF(L.ffn_norm);
-      fs::Mix(s, mj, cfg->rms_eps);
-      h_done = true;
-    } else {
-      FMix(States(cur), DF(L.ffn_res_query), 1, mixf, msg ? xinv : nullptr);
+    void split(const core::plan::BoundLaunch& op) {
+      const auto j = op.shape.range;
+      fs::SplitBf16(e.s, input(j), kEmbd, e.T, kEmbd, pf_terms,
+                    e.PromptPlanes(input_index(j)));
     }
-    if (msg) {
-      const LoopController& c = L.loop[kStreamFfn];
-      fs::CtlPJobs cj{};
-      cj.n = 1;
-      cj.j[0] = {mixf,
-                 kEmbd,
-                 msg + 3 * kEmbd,
-                 4 * kEmbd,
-                 HW(c.down),
-                 HW(c.gain),
-                 HW(c.forget),
-                 gate64,
-                 ctl[0],
-                 msg_inv ? msg_inv + 3 * static_cast<std::size_t>(T) : nullptr,
-                 xinv,
-                 ctl_half ? 1 : 0};
-      if (ctl_half && F.moe >= 0 && T >= kFusedCtlNormTokens) {
-        cj.j[0].nw = DF(L.ffn_norm);
-        cj.j[0].nout = h;
-        cj.j[0].nout16 = p_h16;
-        cj.j[0].gain4 = HW4(c.gain);
-        cj.j[0].forget4 = HW4(c.forget);
-        h_done = true;
-      }
-      fs::CtlPrefill(s, cj, T, cfg->rms_eps);
-      hin = ctl[0];
+    void multi() {
+      fs::GemmBf16WmmaMulti(e.s, visit.prompt_projection, 5, kEmbd, pf_terms,
+                            e.T);
     }
-    if (!h_done)
-      kk::RmsNorm(s, hin, kEmbd, DF(L.ffn_norm), h, kEmbd, kEmbd, T,
-                  cfg->rms_eps, F.moe >= 0 ? p_h16 : nullptr);
-
-    // G. MoE
-    const float* moe_rows = moe;
-    if (Moe(L, F, side, lp, layout.experts, &moe_rows)) {
-      if (ubatch_cps != nullptr) {
-        for (const auto& cp : *ubatch_cps) {
-          if (cp.conv == nullptr)
-            continue;
-          float* dst =
-              cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
-          fs::MoeTailStateCapture(s, ye, cs + kConvOffFfn * 3,
-                                  dst + kConvOffFfn * 3, cp.local_t, kEmbd);
+    void gemm(const core::plan::BoundLaunch& op) {
+      auto j = op.shape.range;
+      F.dense[j].Run(e.s, input(projection_input(j)), kEmbd, e.PromptOutput(j),
+                     F.dense[j].rows, e.T);
+    }
+    template<bool Padded>
+    void tiny(const core::plan::BoundLaunch& op) {
+      auto j = op.shape.range;
+      float* y[] = {e.Sb, e.dynK, e.dynV};
+      const int rows = visit.tiny.rows[j];
+      if constexpr (Padded) {
+        const float* weight[]{F.sink_f, F.kconv_f, F.vconv_f};
+        fs::SkinnyPrefill(stream(op), input(j), kEmbd, weight[j], rows, y[j],
+                          rows, e.T);
+      } else
+        F.dense[5 + j].Run(e.s, input(j), kEmbd, y[j], rows, e.T);
+    }
+    void input_terms() {
+      e.Project(F.inputs, e.s, {&table, 1}, kEmbd, e.T,
+                {{input(0), e.Qb, kQ},
+                 {input(0), e.Gb, kQ},
+                 {input(1), e.Kb, kKV},
+                 {input(2), e.Vb, kKV}});
+    }
+    void kv_pack() {
+      auto& cache = session.slots_[slot];
+      e.EnsureKvarnWorkspace(e.pos0 + e.T);
+      fs::KvarnPack(e.s, cache.k, cache.v, cache.rec, e.KvarnWsK(),
+                    e.KvarnWsV(), e.pos0, e.eng->kvarn_);
+    }
+    void attention() {
+      auto& cache = session.slots_[slot];
+      const bool compressed = L.is_global && IsKvarn(e.eng->kv_);
+      auto pa = visit.prompt;
+      pa.n = e.T;
+      pa.pos0 = e.pos0;
+      pa.cap = static_cast<int>(compressed ? e.kvarn_ws_rows : cache.rows);
+      pa.kst = history() + kConvOffK * 3;
+      pa.vst = history() + kConvOffV * 3;
+      pa.kc = compressed ? e.KvarnWsK() : cache.k;
+      pa.vc = compressed ? e.KvarnWsV() : cache.v;
+      pa.out16 = half_output ? e.p_ob16 : nullptr;
+      fs::AttnPrefill(e.s, pa);
+    }
+    void quantize() {
+      auto first = static_cast<unsigned>(KvarnRecordRows(e.pos0)) + 1;
+      const unsigned end =
+          static_cast<unsigned>(KvarnRecordRows(e.pos0 + e.T)) + 1;
+      for (; first < end; first += fs::kKvarnMaxJobs)
+        fs::KvarnQuantizeGroups(e.s, e.KvarnWsK(), e.KvarnWsV(),
+                                session.slots_[slot].rec, first,
+                                std::min(fs::kKvarnMaxJobs, end - first),
+                                e.eng->kvarn_, e.kvarn_staging);
+    }
+    void store() {
+      auto& cache = session.slots_[slot];
+      fs::KvarnStoreChunk(e.s, e.KvarnWsK(), e.KvarnWsV(), cache.k, cache.v,
+                          e.pos0, e.pos0 + e.T);
+    }
+    const float* expert_rows{};
+    static constexpr int offsets[]{kConvOffK, kConvOffV, kConvOffAttn,
+                                   kConvOffFfn};
+    const float* history_input(unsigned j) const {
+      const float* x[]{e.Kb, e.Vb, e.AOp, expert_rows};
+      return x[j];
+    }
+    template<bool Partial>
+    void checkpoint(const core::plan::BoundLaunch& op) {
+      if (!e.ubatch_cps)
+        return;
+      const auto j = op.shape.range;
+      const int channel = offsets[j];
+      for (const auto& cp : *e.ubatch_cps)
+        if (cp.conv) {
+          auto dst =
+              cp.conv +
+              (static_cast<std::size_t>(slot) * kConvChannels + channel) * 3;
+          if constexpr (Partial)
+            fs::MoeTailStateCapture(e.s, e.ye, history() + channel * 3, dst,
+                                    cp.local_t, kEmbd);
+          else
+            kk::ConvStateCapture(e.s, history_input(j), history() + channel * 3,
+                                 dst, cp.local_t, j < 2 ? kKV : kEmbd);
         }
-      }
-      fs::MoeTail(s, ye, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), cur, T,
-                  kEmbd, 1.0f / std::sqrt(5.0f));
-    } else {
-      if (ubatch_cps != nullptr) {
-        for (const auto& cp : *ubatch_cps) {
-          if (cp.conv == nullptr)
-            continue;
-          float* dst =
-              cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
-          kk::ConvStateCapture(s, moe_rows, cs + kConvOffFfn * 3,
-                               dst + kConvOffFfn * 3, cp.local_t, kEmbd);
-        }
-      }
-      kk::Conv(s, moe_rows, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), nullptr,
-               AO, T, kEmbd, 128, 1.0f / std::sqrt(5.0f));
-      kk::ConvStateUpdate(s, moe_rows, cs + kConvOffFfn * 3, T, kEmbd);
-      kk::Add(s, cur, AO, cur, T * kEmbd);
     }
-  }
+    void update(const core::plan::BoundLaunch& op) {
+      const auto j = op.shape.range;
+      kk::ConvStateUpdate(e.s, history_input(j), history() + 3 * offsets[j],
+                          e.T, j < 2 ? kKV : kEmbd);
+    }
+    void output_dense() {
+      fs::GemmDense(e.s, F.dense[8].weight, kEmbd, kQ, e.p_ob16, e.AOp,
+                    e.DenseItems());
+    }
+    void output_planes() {
+      fs::SplitBf16(e.s, e.Ob, kQ, e.T, kQ, pf_terms, e.p_bpl);
+    }
+    void output_wmma() {
+      fs::GemmBf16Wmma(e.s, F.dense[8].weight, kEmbd, kQ, e.p_bpl, pf_terms,
+                       e.T, e.AOp, kEmbd);
+    }
+    void output_gemm() { F.dense[8].Run(e.s, e.Ob, kQ, e.AOp, kEmbd, e.T); }
+    void output_terms() {
+      e.Project(F.output, e.s, {&table, 1}, kQ, e.T, {{e.Ob, e.AOp, kEmbd}});
+    }
+    void conv(const core::plan::BoundLaunch& op) {
+      const auto ffn = op.shape.range;
+      kk::Conv(e.s, ffn ? expert_rows : e.AOp,
+               history() + 3 * (ffn ? kConvOffFfn : kConvOffAttn),
+               e.DF(ffn ? L.ffn_post_conv : L.attn_post_conv), nullptr, e.AO,
+               e.T, kEmbd, 128, 1.f / std::sqrt(5.f));
+    }
+    void save_block() {
+      std::swap(e.cur, e.blocks[e.nblocks++]);
+      std::swap(e.cur, e.AO);
+    }
+    void conv_add() {
+      fs::ConvAdd(e.s, e.AOp, history() + 3 * kConvOffAttn,
+                  e.DF(L.attn_post_conv), e.cur, e.T, kEmbd,
+                  1.f / std::sqrt(5.f));
+    }
+    void cancel() {
+      if (e.T > kMidVisitCancelTokens)
+        e.CancelPoint(e.run);
+    }
+    void ffn_mix() {
+      auto m = mix_job(L.ffn_res_query);
+      m.nq = 1;
+      m.outq[0] = e.h;
+      m.outh[0] = F.moe >= 0 ? e.p_h16 : nullptr;
+      m.nw[0] = e.DF(L.ffn_norm);
+      fs::Mix(e.s, m, e.cfg->rms_eps);
+    }
+    void ffn_rms() {
+      kk::RmsNorm(e.s, e.ctl[0], kEmbd, e.DF(L.ffn_norm), e.h, kEmbd, kEmbd,
+                  e.T, e.cfg->rms_eps, F.moe >= 0 ? e.p_h16 : nullptr);
+    }
+    int used() const { return static_cast<int>(e.cfg->n_expert_used); }
+    int experts() const { return static_cast<int>(e.cfg->n_expert); }
+    int ff() const { return static_cast<int>(e.cfg->n_ff_expert); }
+    int tile() const { return e.T >= 512 ? 128 : 32; }
+    int items() const {
+      return (e.T * used() + tile() - 1) / tile() + experts();
+    }
+    const float* scale(bool down) const {
+      const auto& t = down ? L.ffn_down_scale : L.ffn_gate_up_scale;
+      return t ? e.DF(t) : nullptr;
+    }
+    void router() {
+      fs::RouterPrefill(e.s, e.HW(L.ffn_gate_inp), e.h, e.rlog, e.T,
+                        e.ctl_half);
+    }
+    template<bool Fast>
+    void topk() {
+      if constexpr (Fast)
+        fs::TopkPrefill(e.s, e.rlog, e.DF(L.exp_probs_b), e.ids_d, e.wts, e.T,
+                        e.cfg->expert_weights_scale);
+      else
+        kk::RouterTopK(e.s, e.rlog, e.DF(L.exp_probs_b), e.ids_d, e.wts, e.T,
+                       experts(), used(), e.cfg->expert_weights_scale);
+    }
+    void adapted() {
+      e.ExpertProjections(e.s, L, F, e.h, e.ids_d, e.wts, e.T, e.lmoe,
+                          {&table, 1});
+      expert_rows = e.lmoe;
+    }
+    void route() {
+      fs::MoeRoute(e.s, e.ids_d, e.wts, e.T * used(), tile(), e.mws);
+    }
+    void expert_planes() {
+      fs::SplitBf16(e.s, e.h, kEmbd, e.T, kEmbd, pf_terms, e.p_bpl);
+    }
+    void gate() {
+      fs::MoeGuPrefill(e.s, F.moe, tile(), e.D(L.ffn_gate_up_exps),
+                       scale(false), e.p_h16, e.p_act16, e.mws, items(),
+                       e.cfg->situ_beta, e.cfg->situ_linear_beta, ff());
+    }
+    void down() {
+      fs::MoeDownPrefill(e.s, F.moe, tile(), e.D(L.ffn_down_exps), scale(true),
+                         e.p_act16, e.ye, e.mws, items(), kEmbd);
+    }
+    void bf_gate() {
+      fs::MoeGuBf16Wmma(
+          e.s, e.D(L.ffn_gate_up_exps), F.bmx ? e.D(L.ffn_gate_up_mx) : nullptr,
+          scale(false), e.p_bpl, e.T, pf_terms, e.mws, items(), tile(), e.p_apl,
+          e.U * used(), e.cfg->situ_beta, e.cfg->situ_linear_beta);
+    }
+    void bf_down() {
+      fs::MoeDownBf16Wmma(e.s, e.D(L.ffn_down_exps),
+                          F.bmx ? e.D(L.ffn_down_mx) : nullptr, scale(true),
+                          e.p_apl, e.U * used(), pf_terms, e.mws, items(),
+                          tile(), e.ye);
+    }
+    void route_build() {
+      fs::RouteBuild(e.s, e.ids_d, e.T * used(), experts(), e.off_d,
+                     e.sorted_d);
+    }
+    template<bool Down>
+    void expert_gemm() {
+      e.ExpertMatrix<Down, false>(L, F, e.s, Down ? e.act : e.h,
+                                  Down ? e.ye : e.gu, e.T, e.d_groups,
+                                  e.sorted_d, e.off_d);
+    }
+    void situ() {
+      kk::Situ(e.s, e.gu, e.act, ff(), e.T * used(), e.cfg->situ_beta,
+               e.cfg->situ_linear_beta);
+    }
+    void combine() {
+      kk::MoeCombine(e.s, e.ye, e.wts, e.moe, kEmbd, e.T, used());
+      expert_rows = e.moe;
+    }
+    void tail() {
+      fs::MoeTail(e.s, e.ye, history() + 3 * kConvOffFfn, e.DF(L.ffn_post_conv),
+                  e.cur, e.T, kEmbd, 1.f / std::sqrt(5.f));
+    }
+    void add() { kk::Add(e.s, e.cur, e.AO, e.cur, e.T * kEmbd); }
+  };
 
   /// Work items of a dense GEMM over the T tokens of the running ubatch (tiles
   /// of 64 tokens). Tokens per dense GEMM item: long ubatches use the 128-token
@@ -1754,816 +1676,771 @@ struct Engine::Impl {
           "items");
   }
 
-  /// The routed experts of the ubatch. True: the fast kernels left the per-slot
-  /// rows in `ye` (the caller fuses their sum into the tail, MoeTail); false:
-  /// the sum is in `moe`.
-  /// The ubatch's experts: true with the per-pair rows in `ye` (MoeTail),
-  /// false with the combined rows in *rows (`moe`; lmoe when expert terms need
-  /// separate projections).
-  bool Moe(const LayerWeights& L, const LayerFast& F,
-           const std::function<void()>& side, LoraPass lp, bool split_experts,
-           const float** rows) {
-    const int E = static_cast<int>(cfg->n_expert),
-              K = static_cast<int>(cfg->n_expert_used);
-    const int nff = static_cast<int>(cfg->n_ff_expert);
-    fs::RouterPrefill(s, HW(L.ffn_gate_inp), h, rlog, T, ctl_half);
-    if (K == 8 && E == 128)
-      fs::TopkPrefill(s, rlog, DF(L.exp_probs_b), ids_d, wts, T,
-                      cfg->expert_weights_scale);
-    else
-      kk::RouterTopK(s, rlog, DF(L.exp_probs_b), ids_d, wts, T, E, K,
-                     cfg->expert_weights_scale);
-    const int P = T * K;
-    if (split_experts) {
-      if (side)
-        side();
-      ExpertProjections(s, L, F, h, ids_d, wts, T, lmoe, lp);
-      *rows = lmoe;
-      return false;
-    }
-    if (F.moe >= 0) {
-      const int tile = T >= 512 ? 128 : 32;
-      const int max_items = (P + tile - 1) / tile + E;
-      fs::MoeRoute(s, ids_d, wts, P, tile, mws);  // h's F16 copy is in p_h16
-      if (side)
-        side();
-      fs::MoeGuPrefill(s, F.moe, tile, D(L.ffn_gate_up_exps),
-                       L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr,
-                       p_h16, p_act16, mws, max_items, cfg->situ_beta,
-                       cfg->situ_linear_beta, nff);
-      // per-(token, slot) outputs go to `ye`, then are summed in slot order (no
-      // f32 atomics: two identical prefills must give identical bits, which the
-      // cache and seeded sampling rely on)
-      fs::MoeDownPrefill(s, F.moe, tile, D(L.ffn_down_exps),
-                         L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr,
-                         p_act16, ye, mws, max_items, kEmbd);
-      return true;
-    }
-    if (F.bmoe) {
-      if (K != 8 || E > 128)  // the act planes and MoeRoute's 128 experts
-        throw std::runtime_error("inkling2: WMMA experts need 8 of <= 128");
-      // BF16 / MXFP8 experts through BF16 WMMA on the split inputs (the
-      // dense planes are free again), per-pair rows into `ye` as above.
-      const int tile = T >= 512 ? 128 : 32;
-      const int max_items = (P + tile - 1) / tile + E;
-      fs::MoeRoute(s, ids_d, wts, P, tile, mws);
-      fs::SplitBf16(s, h, kEmbd, T, kEmbd, pf_terms, p_bpl);
-      if (side)
-        side();
-      fs::MoeGuBf16Wmma(s, D(L.ffn_gate_up_exps),
-                        F.bmx ? D(L.ffn_gate_up_mx) : nullptr,
-                        L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr,
-                        p_bpl, T, pf_terms, mws, max_items, tile, p_apl, U * K,
-                        cfg->situ_beta, cfg->situ_linear_beta);
-      fs::MoeDownBf16Wmma(s, D(L.ffn_down_exps),
-                          F.bmx ? D(L.ffn_down_mx) : nullptr,
-                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr,
-                          p_apl, U * K, pf_terms, mws, max_items, tile, ye);
-      return true;
-    }
-    // The side work (the next layer's messages) runs on every route.
-    if (side)
-      side();
-    fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
-    kk::MoeGemm(s, static_cast<int>(L.ffn_gate_up_exps.type),
-                D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E,
-                L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr, h,
-                kEmbd, K, sorted_d, off_d, gu, 2 * nff, P);
-    kk::Situ(s, gu, act, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
-    kk::MoeGemm(s, static_cast<int>(L.ffn_down_exps.type), D(L.ffn_down_exps),
-                kEmbd, nff, E,
-                L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr, act, nff, 0,
-                sorted_d, off_d, ye, kEmbd, P);
-    kk::MoeCombine(s, ye, wts, moe, kEmbd, T, K);
-    return false;
-  }
-
   // =============================================================================================
   // Decode (T = 1): the whole 48-visit step as one HIP graph per
   // attention-split bucket. All position / token / session state is read from
   // device memory (d_step, d_tbl).
   // =============================================================================================
-  const float* DS(const TensorRef& t) const {
-    return static_cast<const float*>(dw.Ptr(t));
-  }
 
-  void GenericG(const TensorRef& wt, const float* x, float* out, int rows = 0) {
-    const int n = rows ? rows : static_cast<int>(wt.ne[1]);
-    Gemm(ds, wt, x, static_cast<int>(wt.ne[0]), out, n, 1, n);
+  // Per-visit operands over stable decode scratch. The step supplies only
+  // row extents, session tables, KV context and verification destinations.
+  struct DecodeProgram {
+    std::vector<core::plan::BoundLaunch> launches;
+    std::vector<std::vector<core::plan::BoundLaunch>> experts, adapted_experts;
+    std::vector<core::plan::BoundLaunch> head, adapted_head;
+  };
+  std::map<DecodeShape, DecodeProgram> decode_plans;
+  unsigned decode_mask{};
+  float* PromptOutput(unsigned j) const {
+    float* outputs[]{Qb, Gb, Kb, Vb, Rb};
+    return outputs[j];
   }
-
-  // the post-conv + residual of the last op is deferred so that the next mix
-  // can absorb it
-  struct Pending {
-    bool on = false;
-    fs::ConvResidArgs a{};
-  } pend;
-  void FlushPending() {
-    if (!pend.on)
-      return;
-    fs::ConvResid(ds, pend.a, nb);
-    pend.on = false;
+  void* PromptPlanes(unsigned input) const {
+    void* planes[]{p_bpl, p_bpl_k, p_bpl_v};
+    return planes[input];
   }
-
-  void DMix(const float* last, const float* query, int nq, float* out,
-            const float* const* nw = nullptr, int ostride = 0) {
-    fs::MixJob mj{};
-    mj.ntok = nb;
-    mj.ostride = ostride;
-    for (int i = 0; i < d_ns; ++i)
-      mj.st[mj.n++] = d_states[i];
-    mj.st[mj.n++] = last;
-    mj.query = query;
-    mj.out = out;
-    mj.nq = nq;
-    if (nw)
-      for (int q = 0; q < nq; ++q)
-        mj.nw[q] = nw[q];
-    if (pend.on) {
-      if (nq == 1) {
-        mj.has_cr = 1;
-        mj.cr = pend.a;
-        pend.on = false;
-      } else {
-        FlushPending();
+  VisitOperands MakeVisitOperands(unsigned visit) {
+    VisitOperands v{};
+    const auto ip = cfg->PhysOfVisit(visit);
+    const auto slot = v.slot = cfg->VisitSlot(visit, ip);
+    v.loop = slot != ip;
+    const auto& l = w->layers[ip];
+    const auto& f = lf[ip];
+    v.global = l.is_global;
+    v.ni = v.global || v.loop ? 3 : 1;
+    const int offset[]{0, kQ, 2 * kQ, 2 * kQ + kRel, 2 * kQ + kRel + kKV};
+    v.bf16.k = kEmbd;
+    v.bf16.x = d_in;
+    v.bf16.ldx = kSIn;
+    for (unsigned j = 0; j < 5; ++j) {
+      const auto projection = projection_order[j];
+      const auto& m = f.dense[projection];
+      const int in = v.ni == 3 ? projection_input(projection) : 0;
+      v.x[j] = d_in + in * kEmbd;
+      v.y[j] = d_proj + offset[j];
+      v.q8.w[j] = m.weight;
+      v.q8.m[j] = m.rows;
+      v.q8.in[j] = in;
+      v.bf16.m[v.bf16.n++] = {
+          .w = m.weight, .rows = m.rows, .in = in, .y = v.y[j], .ys = kSProj};
+      v.prompt_projection[j] = {m.weight, m.rows, PromptPlanes(in),
+                                PromptOutput(projection), m.rows};
+    }
+    v.q8.n = 5;
+    for (int j = 0; j < (v.global ? 3 : 1); ++j) {
+      const auto& m = f.dense[5 + j];
+      const int rows = j ? 32 : 24, stride = j ? 64 : 24;
+      float* y = j ? d_dyn + (j - 1) * 32 : d_sink;
+      const int in = v.ni == 3 ? j : 0;
+      v.tiny.w[j] = m.weight;
+      v.tiny.type[j] = m.type;
+      v.tiny.x[j] = d_in + in * kEmbd;
+      v.tiny.y[j] = y;
+      v.tiny.rows[j] = rows;
+      v.tiny.xs[j] = kSIn;
+      v.tiny.ys[j] = stride;
+      ++v.tiny.n;
+      if (f.tiny && (f.proj || f.btiny)) {
+        v.q8.tw[j] = m.weight;
+        v.q8.ttype[j] = v.tiny.type[j];
+        v.q8.trows[j] = rows;
+        v.q8.tin[j] = in;
+        v.q8.ty[j] = y;
+        v.q8.tys[j] = stride;
+        ++v.q8.tn;
+        v.bf16.m[v.bf16.n++] = {
+            .w = m.weight, .rows = rows, .in = in, .y = y, .ys = stride};
       }
     }
-    fs::Mix(ds, mj, cfg->rms_eps);
-  }
-
-  float* NewBlock() {
-    if (nblk_alloc >= 16)
-      throw std::runtime_error("inkling2: too many blocks");
-    return d_blk[nblk_alloc++];
-  }
-
-  void DLayer(int ip, int slot_idx, const float* msg, int bucket_ctx) {
-    const LayerWeights& L = w->layers[ip];
-    const LayerFast& F = lf[ip];
-    const bool swa = !L.is_global;
-    float* cur = d_cur;
-    const fs::SlotEntry* slot = d_tbl + slot_idx;
-    const int* pos = d_step + decode_rows;
-
-    // The visit before this one read q (and the controllers) beside its
-    // expert input; the first one reads q now.
-    const int vi = d_visit++;
-    if (F.proj || F.bproj) {
-      fs::TouchList tl;
-      tl.Add(vi == 0 ? D(L.attn_q) : D(L.attn_gate),
-             vi == 0 ? L.attn_q.size_bytes : L.attn_gate.size_bytes);
-      Prefetch(tl);
-    }
-    // A. attention inputs
-    const float* inp[3] = {cur, cur, cur};
-    const bool three = msg || !swa;  // separate q / k / v inputs
-    bool normed =
-        false;  // the mix already wrote the normalised inputs into d_in
-    if (L.attn_res_query) {
-      const int nq = swa ? 1 : 3;
-      if (!msg) {
-        const float* nwp[3];
-        for (int j = 0; j < 3; ++j)
-          nwp[j] = swa ? DS(L.attn_norm)
-                       : DS(j == 0   ? L.attn_q_inp_norm
-                            : j == 1 ? L.attn_k_inp_norm
-                                     : L.attn_v_inp_norm);
-        DMix(cur, DS(L.attn_res_query), nq, d_in, nwp, kSIn);
-        normed = true;
-      } else {
-        DMix(cur, DS(L.attn_res_query), nq, d_mixed, nullptr, kSIn);
-        for (int j = 0; j < 3; ++j)
-          inp[j] = d_mixed + (swa ? 0 : j) * kEmbd;
+    for (int j = 0; j < 3; ++j)
+      v.norm[j] = !v.global ? DF(l.attn_norm)
+                            : DF(j == 0   ? l.attn_q_inp_norm
+                                 : j == 1 ? l.attn_k_inp_norm
+                                          : l.attn_v_inp_norm);
+    for (int side = 0; side < 2; ++side) {
+      auto& nj = v.norms[side];
+      nj.n = side ? 1 : v.ni;
+      auto& cj = v.controller[side];
+      auto& pc = v.prompt_controller[side];
+      cj.n = pc.n = side ? 1 : 3;
+      for (int j = 0; j < nj.n; ++j) {
+        nj.x[j] = v.loop ? d_ctl + j * kEmbd : d_cur;
+        nj.w[j] = side ? DF(l.ffn_norm) : v.norm[j];
+        nj.out[j] = side ? d_h : d_in + j * kEmbd;
+        nj.xs[j] = v.loop ? kSCtl : kEmbd;
+        nj.os[j] = side ? kEmbd : kSIn;
       }
-    } else {
-      FlushPending();
-    }
-    // The input of this visit, now that the mix applied the previous visit's
-    // deferred residual.
-    if (dsp && FeatureIndex(slot_idx) >= 0)
-      CaptureFeature(ds, cur, nb, FeatureIndex(slot_idx), d_feat);
-    fs::CtlJobs cj{};
-    if (msg) {
-      cj.n = 3;
-      for (int j = 0; j < 3; ++j) {
-        const LoopController& c = L.loop[kStreamQ + j];
-        cj.x[j] = inp[j];
-        cj.msg[j] = msg + j * kEmbd;
-        cj.down[j] = HW(c.down);
-        cj.gain[j] = ctl_half ? HW4(c.gain) : HW(c.gain);
-        cj.forget[j] = ctl_half ? HW4(c.forget) : HW(c.forget);
-        cj.half = ctl_half;
+      if (!v.loop)
+        continue;
+      for (int j = 0; j < cj.n; ++j) {
+        const auto stream = side ? kStreamFfn : kStreamQ + j;
+        const auto& c = l.loop[stream];
+        auto& job = pc.j[j];
+        const int source = side || !v.global ? 0 : j;
+        job.x =
+            side ? mixf : (l.attn_res_query ? mixed + source * kEmbd : nullptr);
+        job.ldx = !side && l.attn_res_query && v.global ? 3 * kEmbd : kEmbd;
+        job.ldm = 4 * kEmbd;
+        job.g64 = gate64 + static_cast<std::size_t>(j) * U * 64;
+        job.out = ctl[j];
+        job.gain = HW(c.gain);
+        job.forget = HW(c.forget);
+        cj.x[j] =
+            side ? d_mixf
+                 : ((l.attn_res_query) ? d_mixed + (v.global ? j : 0) * kEmbd
+                                       : d_cur);
+        cj.msg[j] =
+            d_msgs + std::size_t{ip - cfg->core_start} * kSCtl + stream * kEmbd;
+        cj.down[j] = job.down = HW(c.down);
+        cj.gain[j] = job.gain4 = ctl_half ? HW4(c.gain) : job.gain;
+        cj.forget[j] = job.forget4 = ctl_half ? HW4(c.forget) : job.forget;
+        cj.half = job.half = ctl_half;
         cj.g64[j] = d_g64 + j * 64;
         cj.out[j] = d_ctl + j * kEmbd;
-        cj.xs[j] = kSIn;
-        cj.ms[j] = kSCtl * static_cast<int>(cfg->CoreLen());  // all core layers
+        cj.xs[j] = side ? kEmbd : kSIn;
+        cj.ms[j] = kSCtl * static_cast<int>(cfg->CoreLen());
         cj.gs[j] = 4 * 64;
         cj.os[j] = kSCtl;
-        inp[j] = cj.out[j];
-      }
-      fs::CtlGate(ds, cj, cfg->rms_eps, nb);
-    }
-    if (!normed) {
-      fs::NormJobs nj{};
-      nj.n = three ? 3 : 1;
-      for (int j = 0; j < nj.n; ++j) {
-        nj.x[j] = inp[j];
-        nj.out[j] = d_in + j * kEmbd;
-        nj.xs[j] = msg ? kSCtl : kEmbd;
-        nj.os[j] = kSIn;
-        nj.w[j] = swa ? DS(L.attn_norm)
-                      : DS(j == 0   ? L.attn_q_inp_norm
-                           : j == 1 ? L.attn_k_inp_norm
-                                    : L.attn_v_inp_norm);
-      }
-      if (msg)  // the controllers' outputs, normed in the same launch
-        fs::CtlApplyRms(ds, cj, nj, d_ccnt, cfg->rms_eps, nb);
-      else
-        fs::Rms(ds, nj, cfg->rms_eps, nb);
-    }
-    const float* iq = d_in;
-    const float* ik = three ? d_in + kEmbd : d_in;
-    const float* iv = three ? d_in + 2 * kEmbd : d_in;
-
-    // B. projections: Q [3072] | gate [3072] | rel [384] | K [1024] | V [1024]
-    float* Qb = d_proj;
-    float* Gb = d_proj + 3072;
-    float* Rb = d_proj + 6144;
-    float* Kb = d_proj + 6528;
-    float* Vb = d_proj + 7552;
-    const bool fuse_tiny =
-        F.tiny && (F.proj || F.btiny);  // sink / dynamic-tap rows ride in the
-                                        // projection launch
-    if (F.proj) {
-      fs::ProjSpec ps{};
-      const TensorRef* ws[5] = {&L.attn_q, &L.attn_gate, &L.attn_rel, &L.attn_k,
-                                &L.attn_v};
-      const int in_idx[5] = {0, 0, 0, three ? 1 : 0, three ? 2 : 0};
-      ps.n = 5;
-      for (int i = 0; i < 5; ++i) {
-        ps.w[i] = D(*ws[i]);
-        ps.m[i] = static_cast<int>(ws[i]->ne[1]);
-        ps.in[i] = in_idx[i];
-      }
-      if (fuse_tiny) {
-        auto add = [&](const TensorRef& t, int in, float* y, int rows, int ys) {
-          ps.tw[ps.tn] = D(t);
-          ps.ttype[ps.tn] = static_cast<int>(t.type);
-          ps.trows[ps.tn] = rows;
-          ps.tin[ps.tn] = in;
-          ps.ty[ps.tn] = y;
-          ps.tys[ps.tn] = ys;
-          ++ps.tn;
-        };
-        add(L.attn_sink_proj, 0, d_sink, 24, 24);
-        if (!swa) {
-          add(L.attn_k_conv_proj, three ? 1 : 0, d_dyn, 32, 64);
-          add(L.attn_v_conv_proj, three ? 2 : 0, d_dyn + 32, 32, 64);
-        }
-      }
-      const int ni = three ? 3 : 1;
-      if (nb >= (three ? kChunk : kMmaRows)) {
-        // one weight read for all rows, int8 WMMA
-        fs::QuantRows(ds, kEmbd, d_in, ni, kSIn, nb, d_qa, d_qs);
-        if (!fs::ProjMma(ds, ps, d_qa, d_qs, ni, d_proj, nb, kSIn, kSProj,
-                         d_in))
-          throw std::runtime_error("inkling2: projection layout");
-      } else
-        for (int c0 = 0; c0 < nb; c0 += kChunk) {
-          fs::ProjSpec pc = ps;
-          for (int i = 0; i < pc.tn; ++i)
-            pc.ty[i] += static_cast<std::size_t>(c0) * pc.tys[i];
-          fs::ProjMulti(ds, pc, d_in + static_cast<std::size_t>(c0) * kSIn,
-                        three ? 3 : 1,
-                        d_proj + static_cast<std::size_t>(c0) * kSProj,
-                        std::min(kChunk, nb - c0), kSIn, kSProj);
-        }
-    } else if (F.bproj) {
-      // One exact BF16 launch over the five matrices (and the sink and
-      // conv-tap rows), every row of the step; d_proj, d_sink and d_dyn as
-      // the Q8_0 launches lay them out.
-      fs::Bf16Gemv g{};
-      g.k = kEmbd;
-      g.x = d_in;
-      g.ldx = kSIn;
-      g.nb = nb;
-      const TensorRef* ws[5] = {&L.attn_q, &L.attn_gate, &L.attn_rel, &L.attn_k,
-                                &L.attn_v};
-      float* ys[5] = {Qb, Gb, Rb, Kb, Vb};
-      const int in_idx[5] = {0, 0, 0, three ? 1 : 0, three ? 2 : 0};
-      for (int i = 0; i < 5; ++i)
-        g.m[g.n++] = {.w = D(*ws[i]),
-                      .rows = static_cast<int>(ws[i]->ne[1]),
-                      .in = in_idx[i],
-                      .y = ys[i],
-                      .ys = kSProj};
-      if (fuse_tiny) {
-        g.m[g.n++] = {.w = D(L.attn_sink_proj),
-                      .rows = 24,
-                      .in = 0,
-                      .y = d_sink,
-                      .ys = 24};
-        if (!swa) {
-          g.m[g.n++] = {.w = D(L.attn_k_conv_proj),
-                        .rows = 32,
-                        .in = three ? 1 : 0,
-                        .y = d_dyn,
-                        .ys = 64};
-          g.m[g.n++] = {.w = D(L.attn_v_conv_proj),
-                        .rows = 32,
-                        .in = three ? 2 : 0,
-                        .y = d_dyn + 32,
-                        .ys = 64};
-        }
-      }
-      fs::GemvBf16(ds, g);
-    } else {
-      GenericG(L.attn_q, iq, Qb);
-      GenericG(L.attn_gate, iq, Gb);
-      GenericG(L.attn_rel, iq, Rb);
-      GenericG(L.attn_k, ik, Kb);
-      GenericG(L.attn_v, iv, Vb);
-    }
-    Project(F.inputs, ds, DPass(), kSIn, nb,
-            {{iq, Qb, kSProj},
-             {iq, Gb, kSProj},
-             {ik, Kb, kSProj},
-             {iv, Vb, kSProj}});
-    float* dynK = d_dyn;
-    float* dynV = d_dyn + 32;
-    if (fuse_tiny) {
-      // computed inside the projection launch
-    } else if (F.tiny) {
-      fs::TinyJobs tj{};
-      tj.n = 0;
-      auto add = [&](const TensorRef& t, const float* x, float* y, int rows) {
-        tj.w[tj.n] = D(t);
-        tj.type[tj.n] = static_cast<int>(t.type);
-        tj.x[tj.n] = x;
-        tj.y[tj.n] = y;
-        tj.rows[tj.n] = rows;
-        tj.xs[tj.n] = kSIn;
-        tj.ys[tj.n] = (y == d_sink) ? 24 : 64;
-        ++tj.n;
-      };
-      add(L.attn_sink_proj, iq, d_sink, 24);
-      if (!swa) {
-        add(L.attn_k_conv_proj, ik, dynK, 32);
-        add(L.attn_v_conv_proj, iv, dynV, 32);
-      }
-      fs::Tiny(ds, tj, nb);
-    } else {
-      GenericG(L.attn_sink_proj, iq, d_sink);
-      if (!swa) {
-        GenericG(L.attn_k_conv_proj, ik, dynK);
-        GenericG(L.attn_v_conv_proj, iv, dynV);
       }
     }
-
-    if ((F.oproj || F.boproj) &&
-        (swa || bucket_ctx < 8192)) {  // the output projection and
-                                       // the router, read during the
-                                       // attention (skip on deep
-                                       // global visits where KV
-                                       // traffic saturates DRAM and
-                                       // evicts MALL)
-      fs::TouchList tl;
-      tl.Add(D(L.attn_output), L.attn_output.size_bytes);
+    auto& pa = v.prompt;
+    pa.kraw = Kb;
+    pa.vraw = Vb;
+    pa.kdyn = v.global ? dynK : nullptr;
+    pa.vdyn = v.global ? dynV : nullptr;
+    pa.q = Qb;
+    pa.r = Rb;
+    pa.gate = Gb;
+    pa.sink = Sb;
+    pa.out = Ob;
+    pa.qn = p_qn16;
+    pa.rn = p_rn;
+    auto& ka = v.kv;
+    ka.k = v.y[3];
+    ka.v = v.y[4];
+    ka.dk = v.global ? d_dyn : nullptr;
+    ka.dv = v.global ? d_dyn + 32 : nullptr;
+    ka.wk = pa.kw = DF(l.attn_k_conv);
+    ka.wv = pa.vw = DF(l.attn_v_conv);
+    ka.slot = d_tbl + slot;
+    ka.conv_off_k = kConvOffK;
+    ka.conv_off_v = kConvOffV;
+    ka.pos = d_step + decode_rows;
+    ka.scale = pa.conv_scale = 1.f / std::sqrt(v.global ? 9.f : 5.f);
+    ka.qk_thr = pa.qk_thr = cfg->qk_clip;
+    ka.eps = pa.eps = cfg->rms_eps;
+    ka.ld = kSProj;
+    ka.ldd = 64;
+    auto& aa = v.attn;
+    aa.slot = ka.slot;
+    aa.pos = ka.pos;
+    aa.q = v.y[0];
+    aa.r = v.y[2];
+    aa.gate = v.y[1];
+    aa.qscale = pa.qscale = DF(l.attn_q_clip);
+    aa.rclip = pa.rclip = DF(l.attn_rel_clip);
+    aa.bt = pa.bt = f.bt;
+    aa.sink = d_sink;
+    aa.out = d_ob;
+    aa.ws_o = d_ws_o;
+    aa.ws_m = d_ws_m;
+    aa.ws_l = d_ws_l;
+    aa.swa = pa.swa = !v.global;
+    aa.qk_thr = ka.qk_thr;
+    aa.r_thr = pa.r_thr = cfg->rel_clip;
+    aa.tau_floor = pa.tau_floor = float(cfg->log_scale_floor);
+    aa.tau_alpha = pa.tau_alpha = cfg->log_scale_alpha;
+    aa.ldp = kSProj;
+    aa.ws_tok = static_cast<int>(kMaxSplit * 8 * 12);
+    if (f.proj || f.bproj) {
+      const auto& wt = visit ? l.attn_gate : l.attn_q;
+      v.prefetch[ProjectionWeight].Add(D(wt), wt.size_bytes);
+    }
+    if (f.oproj || f.boproj) {
+      v.prefetch[OutputWeight].Add(D(l.attn_output), l.attn_output.size_bytes);
       if (ctl_half)
-        tl.Add(HW(L.ffn_gate_inp), L.ffn_gate_inp.size_bytes / 2);
-      Prefetch(tl);
+        v.prefetch[OutputWeight].Add(HW(l.ffn_gate_inp),
+                                     l.ffn_gate_inp.size_bytes / 2);
     }
-    // C. conv + clip + KV write (in the attention launch for distinct
-    // sessions' rows)
-    fs::KvPrepArgs ka{};
-    {
-      ka.k = Kb;
-      ka.v = Vb;
-      ka.dk = swa ? nullptr : dynK;
-      ka.dv = swa ? nullptr : dynV;
-      ka.wk = DS(L.attn_k_conv);
-      ka.wv = DS(L.attn_v_conv);
-      ka.slot = slot;
-      ka.conv_off_k = kConvOffK;
-      ka.conv_off_v = kConvOffV;
-      ka.pos = pos;
-      ka.scale = 1.0f / std::sqrt(static_cast<float>((swa ? 1 : 2) * 4 + 1));
-      ka.qk_thr = cfg->qk_clip;
-      ka.eps = cfg->rms_eps;
-      ka.ld = kSProj;
-      ka.ldd = 64;
-      ka.cap = VCap(slot_idx);
-      ka.ri = VRows();
-      if (verify_mode)
-        fs::KvPrep(ds, ka, nb);
-    }
-
-    // D. attention + gate
-    {
-      fs::AttnArgs aa{};
-      aa.slot = slot;
-      aa.pos = pos;
-      aa.q = Qb;
-      aa.r = Rb;
-      aa.qscale = DS(L.attn_q_clip);
-      aa.rclip = DS(L.attn_rel_clip);
-      aa.bt = F.bt;
-      aa.sink = d_sink;
-      aa.gate = Gb;
-      aa.out = d_ob;
-      aa.ws_o = d_ws_o;
-      aa.ws_m = d_ws_m;
-      aa.ws_l = d_ws_l;
-      aa.swa = swa ? 1 : 0;
-      if (swa) {
-        aa.chunk = 128;
-        aa.nsplit = 8;
-      } else {
-        int chunk = std::clamp(bucket_ctx / 32, 128, 2048);
-        chunk = std::max(chunk, (bucket_ctx / 256 + 63) / 64 * 64);
-        aa.chunk = chunk;
-        aa.nsplit = (bucket_ctx + chunk - 1) / chunk;
-      }
-      aa.qk_thr = cfg->qk_clip;
-      aa.r_thr = cfg->rel_clip;
-      aa.tau_floor = static_cast<float>(cfg->log_scale_floor);
-      aa.tau_alpha = cfg->log_scale_alpha;
-      aa.ldp = kSProj;
-      aa.ws_tok = static_cast<int>(kMaxSplit * 8 * 12);
-      if (!swa && IsKvarn(eng->kv_)) {
-        // KVarN (I5-DESIGN.md §3): the rows go to the plane, a row ending a
-        // group quantizes it, then the attention over plane and records.
-        if (!verify_mode)
-          fs::KvPrep(ds, ka, nb);
-        fs::KvarnFlushRows(ds, slot, pos, nb, eng->kvarn_, kvarn_staging);
-        for (int c0 = 0; c0 < nb; c0 += kChunk) {
-          const int cn = std::min(kChunk, nb - c0);
-          const std::size_t o = static_cast<std::size_t>(c0);
-          fs::AttnArgs ac = aa;
-          ac.slot = aa.slot + o * 48;
-          ac.pos = aa.pos + o;
-          ac.q = aa.q + o * kSProj;
-          ac.r = aa.r + o * kSProj;
-          ac.gate = aa.gate + o * kSProj;
-          ac.sink = aa.sink + o * 24;
-          ac.out = aa.out + o * kQ;
-          fs::KvarnAttnDecode(ds, ac, eng->kvarn_, cn);
-        }
-      } else if (!verify_mode) {
-        fs::KvAttnDecode(ds, ka, aa, nb);
-      } else {
-        for (int c0 = 0; c0 < nb; c0 += kChunk) {
-          const int cn = std::min(kChunk, nb - c0);
-          const std::size_t o = static_cast<std::size_t>(c0);
-          fs::AttnArgs ac = aa;
-          ac.slot = aa.slot + o * 48;
-          ac.pos = aa.pos + o;
-          ac.q = aa.q + o * kSProj;
-          ac.r = aa.r + o * kSProj;
-          ac.gate = aa.gate + o * kSProj;
-          ac.sink = aa.sink + o * 24;
-          ac.out = aa.out + o * kQ;
-          if (verify_one_session && !swa && cn > 1)
-            fs::AttnDecodeRows(ds, ac, cn);
-          else
-            fs::AttnDecode(ds, ac, cn);
-        }
-      }
-    }
-    if (F.oproj)
-      if (nb >= kMmaRows) {
-        fs::QuantRows(ds, kQ, d_ob, 1, kQ, nb, d_qa, d_qs);
-        fs::GemvMma(ds, kQ, D(L.attn_output), d_qa, d_qs, d_ao, kEmbd, 0.f, nb);
-      } else
-        for (int c0 = 0; c0 < nb; c0 += kChunk)
-          fs::GemvQ8(ds, kQ, D(L.attn_output),
-                     d_ob + static_cast<std::size_t>(c0) * kQ,
-                     d_ao + static_cast<std::size_t>(c0) * kEmbd, kEmbd, 0.f,
-                     std::min(kChunk, nb - c0));
-    else if (F.boproj) {
-      fs::Bf16Gemv g{};
-      g.k = kQ;
-      g.x = d_ob;
-      g.ldx = kQ;
-      g.nb = nb;
-      g.m[g.n++] = {.w = D(L.attn_output),
-                    .rows = kEmbd,
-                    .in = 0,
-                    .y = d_ao,
-                    .ys = kEmbd};
-      fs::GemvBf16(ds, g);
-    } else
-      GenericG(L.attn_output, d_ob, d_ao);
-    Project(F.output, ds, DPass(), kQ, nb, {{d_ob, d_ao, kEmbd}});
-    {
-      fs::ConvResidArgs ca{};
-      ca.x = d_ao;
-      ca.w = DS(L.attn_post_conv);
-      ca.slot = slot;
-      ca.conv_off = kConvOffAttn;
-      ca.scale = 1.0f / std::sqrt(5.0f);
-      ca.cur = cur;
-      ca.blk = nullptr;
-      ca.cap = VCap(slot_idx);
-      ca.ri = VRows();
-      if (ip % static_cast<int>(cfg->attn_res_block) == 0) {
-        ca.blk = NewBlock();
-        d_states[d_ns++] = ca.blk;
-      }
-      pend.on = true;
-      pend.a = ca;
-    }
-
-    // The next visit's q projection and attention-input controllers, read
-    // while this visit's expert input and router run.
-    if (vi + 1 < static_cast<int>(d_visits.size()) &&
-        (lf[d_visits[vi + 1].ip].proj || lf[d_visits[vi + 1].ip].bproj)) {
-      const LayerWeights& N = w->layers[d_visits[vi + 1].ip];
-      fs::TouchList tl;
-      tl.Add(D(N.attn_q), N.attn_q.size_bytes);
-      if (ctl_half && d_visits[vi + 1].msg)
+    if (visit + 1 < cfg->n_visits) {
+      const auto ip2 = cfg->PhysOfVisit(visit + 1);
+      const auto& n = w->layers[ip2];
+      v.prefetch[NextWeight].Add(D(n.attn_q), n.attn_q.size_bytes);
+      if (ctl_half && cfg->VisitSlot(visit + 1, ip2) != ip2)
         for (int j = 0; j < 3; ++j) {
-          const LoopController& c = N.loop[kStreamQ + j];
-          tl.Add(HW(c.down), c.down.size_bytes / 2);
-          tl.Add(HW4(c.gain), c.gain.size_bytes / 2);
-          tl.Add(HW4(c.forget), c.forget.size_bytes / 2);
+          const auto& c = n.loop[kStreamQ + j];
+          v.prefetch[NextWeight].Add(HW(c.down), c.down.size_bytes / 2);
+          v.prefetch[NextWeight].Add(HW4(c.gain), c.gain.size_bytes / 2);
+          v.prefetch[NextWeight].Add(HW4(c.forget), c.forget.size_bytes / 2);
         }
-      Prefetch(tl);
     }
-    // F. MoE input
-    if (!msg) {
-      const float* nwp[1] = {DS(L.ffn_norm)};
-      DMix(cur, DS(L.ffn_res_query), 1, d_h, nwp);
-    } else {
-      DMix(cur, DS(L.ffn_res_query), 1, d_mixf);
-      fs::CtlJobs cj{};
-      cj.n = 1;
-      const LoopController& c = L.loop[kStreamFfn];
-      cj.x[0] = d_mixf;
-      cj.msg[0] = msg + 3 * kEmbd;
-      cj.down[0] = HW(c.down);
-      cj.gain[0] = ctl_half ? HW4(c.gain) : HW(c.gain);
-      cj.forget[0] = ctl_half ? HW4(c.forget) : HW(c.forget);
-      cj.half = ctl_half;
-      cj.g64[0] = d_g64;
-      cj.out[0] = d_ctl;
-      cj.xs[0] = kEmbd;
-      cj.ms[0] = kSCtl * static_cast<int>(cfg->CoreLen());
-      cj.gs[0] = 4 * 64;
-      cj.os[0] = kSCtl;
-      fs::CtlGate(ds, cj, cfg->rms_eps, nb);
-      fs::NormJobs nj{};
-      nj.n = 1;
-      nj.x[0] = d_ctl;
-      nj.w[0] = DS(L.ffn_norm);
-      nj.out[0] = d_h;
-      nj.xs[0] = kSCtl;
-      nj.os[0] = kEmbd;
-      fs::CtlApplyRms(ds, cj, nj, d_ccnt, cfg->rms_eps, nb);
-    }
-
-    // G. MoE
-    const int E = static_cast<int>(cfg->n_expert);
-    fs::Router(ds, HW(L.ffn_gate_inp), DS(L.exp_probs_b), d_h, d_rlog,
-               d_counter, d_ids8, d_wts8, cfg->expert_weights_scale, nb,
-               ctl_half);
-    auto split = [ip](const Session& ss) {
-      return !ss.term_layout_.empty() && ss.term_layout_[ip].experts;
-    };
-    const bool partials =
-        F.moe >= 0 &&
-        (decode_sessions.empty() ||
-         std::ranges::any_of(decode_sessions,
-                             [&](const Session* ss) { return !split(*ss); }));
-    VisitRows(split, [&](int begin, int n, bool adapted) {
-      DecodeExpertRows(L, F, E, begin, n, adapted, partials);
-    });
-    {
-      fs::ConvResidArgs ca{};
-      ca.x = partials ? d_moe_part : d_moe;
-      ca.nsum = partials ? 8 : 0;
-      ca.w = DS(L.ffn_post_conv);
-      ca.slot = slot;
-      ca.conv_off = kConvOffFfn;
-      ca.scale = 1.0f / std::sqrt(5.0f);
-      ca.cur = cur;
-      ca.blk = nullptr;
-      ca.cap = VCap(slot_idx);
-      ca.ri = VRows();
-      pend.on = true;
-      pend.a = ca;
-    }
+    return v;
   }
+  struct DecodeFrame {
+    using Op = core::plan::BoundLaunch;
+    Impl& e;
+    const DecodeProgram& p;
+    int ctx, begin, n;
+    int prelude_n{};
+    bool partials{};
+    fs::ConvResidArgs deferred{};
+    bool pending{};
+    const VisitOperands& V(const Op& op) const {
+      return e.prefill->visits[op.shape.range];
+    }
+    const LayerWeights& L(const Op& op) const { return e.w->layers[op.layer]; }
+    auto stream() const { return e.ds; }
+    int ff() const { return static_cast<int>(e.cfg->n_ff_expert); }
+    int experts() const { return static_cast<int>(e.cfg->n_expert); }
+    int vocab() const { return static_cast<int>(e.cfg->n_vocab_text); }
+    void Embed() {
+      kk::EmbedRows(stream(), static_cast<int>(e.w->token_embd.type),
+                    e.D(e.w->token_embd), kEmbd, e.d_step, e.nb, e.d_cur,
+                    kEmbd);
+    }
+    void EmbedNorm() {
+      kk::RmsNorm(stream(), e.d_cur, kEmbd, e.DF(e.w->token_embd_norm), e.d_cur,
+                  kEmbd, kEmbd, e.nb, e.cfg->rms_eps);
+    }
+    void Flush() {
+      fs::ConvResid(stream(), deferred, e.nb);
+      pending = false;
+    }
+    void copy(float* dst, const float* src) {
+      Check(hipMemcpyAsync(dst, src, std::size_t(e.nb) * kEmbd * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream()),
+            "decode bank");
+    }
+    void SavePrelude() {
+      copy(e.d_prelude, e.d_cur);
+      prelude_n = e.d_ns;
+    }
+    void SaveBank() { copy(e.d_bankout, e.d_cur); }
+    void RestorePrelude() { copy(e.d_cur, e.d_prelude); }
+    void Messages() {
+      fs::MixJob m{};
+      for (int j = prelude_n + 1; j < e.d_ns; ++j)
+        m.st[m.n++] = e.d_states[j];
+      m.st[m.n++] = e.d_bankout;
+      m.query = e.msgq_all;
+      m.out = e.d_msgs;
+      m.ntok = e.nb;
+      m.nq = 4 * e.cfg->CoreLen();
+      fs::Mix(stream(), m, e.cfg->rms_eps);
+      e.d_ns = prelude_n;
+    }
+    bool issued_touch{};
+    void Touch(const Op& op) {
+      if (std::exchange(issued_touch, true))
+        Fence(e.ds, e.dps, e.ev_pf);
+      fs::TouchN(e.dps, V(op).prefetch[op.shape.cols], kPrefetchBlocks);
+    }
+    void mix(const float* query, float* out, int nq, const float* const* norm,
+             int stride) {
+      fs::MixJob m{};
+      for (int j = 0; j < e.d_ns; ++j)
+        m.st[m.n++] = e.d_states[j];
+      m.st[m.n++] = e.d_cur;
+      m.query = query;
+      m.out = out;
+      m.nq = nq;
+      m.ntok = e.nb;
+      m.ostride = stride;
+      if (norm)
+        for (int j = 0; j < nq; ++j)
+          m.nw[j] = norm[j];
+      if (pending) {
+        m.has_cr = 1;
+        m.cr = deferred;
+        pending = false;
+      }
+      fs::Mix(stream(), m, e.cfg->rms_eps);
+    }
+    void MixAttention(const Op& op) {
+      const auto& v = V(op);
+      mix(e.DF(L(op).attn_res_query), v.loop ? e.d_mixed : e.d_in,
+          v.global ? 3 : 1, v.loop ? nullptr : v.norm, kSIn);
+    }
+    void CaptureVisit(const Op& op) {
+      e.CaptureFeature(stream(), e.d_cur, e.nb, DraftTap(V(op).slot), e.d_feat);
+    }
+    template<int Side>
+    void control(const Op& op) {
+      fs::CtlGate(stream(), V(op).controller[Side], e.cfg->rms_eps, e.nb);
+    }
+    template<int Side>
+    void control_norm(const Op& op) {
+      const auto& v = V(op);
+      fs::CtlApplyRms(stream(), v.controller[Side], v.norms[Side], e.d_ccnt,
+                      e.cfg->rms_eps, e.nb);
+    }
+    void AttentionNorm(const Op& op) {
+      fs::Rms(stream(), V(op).norms[0], e.cfg->rms_eps, e.nb);
+    }
+    void QuantInputs(const Op& op) {
+      fs::QuantRows(stream(), kEmbd, e.d_in, V(op).ni, kSIn, e.nb, e.d_qa,
+                    e.d_qs);
+    }
+    bool ProjectMma(const Op& op) {
+      const auto& v = V(op);
+      return fs::ProjMma(stream(), v.q8, e.d_qa, e.d_qs, v.ni, e.d_proj, e.nb,
+                         kSIn, kSProj, e.d_in);
+    }
 
-  void DecodeExpertRows(const LayerWeights& L, const LayerFast& F, int E,
-                        int begin, int n, bool adapted, bool partials) {
-    const int nff = static_cast<int>(cfg->n_ff_expert);
-    const auto offset = static_cast<std::size_t>(begin);
-    const float* x = d_h + offset * kEmbd;
-    const int* ids = d_ids8 + offset * 8;
-    const float* wts = d_wts8 + offset * 8;
-    float* out = d_moe + offset * kEmbd;
-    float* part = partials ? d_moe_part + offset * 8 * kEmbd : nullptr;
-    if (adapted) {
-      ExpertProjections(ds, L, F, x, ids, wts, n, out, DPass(), begin);
-      if (partials) {
-        // The residual tail sums eight partials, also for a split expert.
-        Check(hipMemsetAsync(part, 0,
-                             std::size_t(n) * 8 * kEmbd * sizeof(float), ds),
+    void ProjectQ8(const Op& op) {
+      const auto& v = V(op);
+      DecodeTiles(e.nb, [&](auto off, int count) {
+        auto pc = v.q8;
+        for (int j = 0; j < pc.tn; ++j)
+          pc.ty[j] += off * pc.tys[j];
+        fs::ProjMulti(stream(), pc, e.d_in + off * kSIn, v.ni,
+                      e.d_proj + off * kSProj, count, kSIn, kSProj);
+      });
+    }
+    void ProjectBf16(const Op& op) {
+      auto g = V(op).bf16;
+      g.nb = e.nb;
+      fs::GemvBf16(stream(), g);
+    }
+    void ProjectMatrix(const Op& op) {
+      const auto j = op.shape.cols;
+      const auto& v = V(op);
+      const int rows = v.q8.m[j];
+      e.lf[op.layer].dense[projection_order[j]].Run(stream(), v.x[j], kEmbd,
+                                                    v.y[j], rows, 1);
+    }
+    void InputTerms(const Op& op) {
+      const auto& v = V(op);
+      e.Project(e.lf[op.layer].inputs, stream(), e.DPass(), kSIn, e.nb,
+                {{v.x[0], v.y[0], kSProj},
+                 {v.x[1], v.y[1], kSProj},
+                 {v.x[3], v.y[3], kSProj},
+                 {v.x[4], v.y[4], kSProj}});
+    }
+    void Tiny(const Op& op) { fs::Tiny(stream(), V(op).tiny, e.nb); }
+    void TinyMatrix(const Op& op) {
+      const auto j = op.shape.cols;
+      const auto& t = V(op).tiny;
+      e.lf[op.layer].dense[5 + j].Run(stream(), t.x[j], kEmbd, t.y[j],
+                                      t.rows[j], 1);
+    }
+    fs::KvPrepArgs kv(const VisitOperands& v) const {
+      auto a = v.kv;
+      a.cap = e.VCap(v.slot);
+      a.ri = e.VRows();
+      return a;
+    }
+    fs::AttnArgs attention(const VisitOperands& v) const {
+      auto a = v.attn;
+      a.chunk = v.global ? std::max(std::clamp(ctx / 32, 128, 2048),
+                                    (ctx / 256 + 63) / 64 * 64)
+                         : 128;
+      a.nsplit = v.global ? (ctx + a.chunk - 1) / a.chunk : 8;
+      return a;
+    }
+    void PrepareKv(const Op& op) { fs::KvPrep(stream(), kv(V(op)), e.nb); }
+    void FlushKv(const Op& op) {
+      const auto& k = V(op).kv;
+      fs::KvarnFlushRows(stream(), k.slot, k.pos, e.nb, e.eng->kvarn_,
+                         e.kvarn_staging);
+    }
+    void KvAttention(const Op& op) {
+      const auto& v = V(op);
+      fs::KvAttnDecode(stream(), kv(v), attention(v), e.nb);
+    }
+    template<bool Kvarn, TileRange Range>
+    void attend(const Op& op) {
+      const auto aa = attention(V(op));
+      DecodeTiles<Range>(e.nb, [&](auto off, int count) {
+        auto a = aa;
+        a.slot += off * e.cfg->n_visits;
+        a.pos += off;
+        a.q += off * kSProj;
+        a.r += off * kSProj;
+        a.gate += off * kSProj;
+        a.sink += off * 24;
+        a.out += off * kQ;
+        if constexpr (Kvarn)
+          fs::KvarnAttnDecode(stream(), a, e.eng->kvarn_, count);
+        else if constexpr (Range == TileRange::kShared)
+          fs::AttnDecodeRows(stream(), a, count);
+        else
+          fs::AttnDecode(stream(), a, count);
+      });
+    }
+    void QuantOutput() {
+      fs::QuantRows(stream(), kQ, e.d_ob, 1, kQ, e.nb, e.d_qa, e.d_qs);
+    }
+    void OutputMma(const Op& op) {
+      fs::GemvMma(stream(), kQ, e.D(L(op).attn_output), e.d_qa, e.d_qs, e.d_ao,
+                  kEmbd, 0.f, e.nb);
+    }
+    void OutputQ8(const Op& op) {
+      DecodeTiles(e.nb, [&](auto off, int count) {
+        fs::GemvQ8(stream(), kQ, e.D(L(op).attn_output), e.d_ob + off * kQ,
+                   e.d_ao + off * kEmbd, kEmbd, 0.f, count);
+      });
+    }
+    void OutputMatrix(const Op& op) {
+      e.lf[op.layer].dense[8].Run(stream(), e.d_ob, kQ, e.d_ao, kEmbd, e.nb);
+    }
+    void OutputTerms(const Op& op) {
+      e.Project(e.lf[op.layer].output, stream(), e.DPass(), kQ, e.nb,
+                {{e.d_ob, e.d_ao, kEmbd}});
+    }
+    void residual(const Op& op, bool ffn) {
+      const auto& l = L(op);
+      const auto& v = V(op);
+      deferred = {};
+      deferred.x = ffn ? (partials ? e.d_moe_part : e.d_moe) : e.d_ao;
+      deferred.nsum = ffn && partials ? 8 : 0;
+      deferred.w = e.DF(ffn ? l.ffn_post_conv : l.attn_post_conv);
+      deferred.slot = v.kv.slot;
+      deferred.conv_off = ffn ? kConvOffFfn : kConvOffAttn;
+      deferred.scale = 1.f / std::sqrt(5.f);
+      deferred.cur = e.d_cur;
+      deferred.cap = e.VCap(v.slot);
+      deferred.ri = e.VRows();
+      if (!ffn && op.layer % e.cfg->attn_res_block == 0) {
+        if (e.nblk_alloc >= int(std::size(e.d_blk)))
+          throw std::runtime_error("inkling2: too many blocks");
+        deferred.blk = e.d_blk[e.nblk_alloc++];
+        e.d_states[e.d_ns++] = deferred.blk;
+      }
+      pending = true;
+    }
+    void MixFfn(const Op& op) {
+      residual(op, false);
+      const bool loop = V(op).loop;
+      const float* norm = e.DF(L(op).ffn_norm);
+      mix(e.DF(L(op).ffn_res_query), loop ? e.d_mixf : e.d_h, 1,
+          loop ? nullptr : &norm, 0);
+    }
+    void Router(const Op& op) {
+      const auto& l = L(op);
+      partials = e.lf[op.layer].moe >= 0;
+      fs::Router(stream(), e.HW(l.ffn_gate_inp), e.DF(l.exp_probs_b), e.d_h,
+                 e.d_rlog, e.d_counter, e.d_ids8, e.d_wts8,
+                 e.cfg->expert_weights_scale, e.nb, e.ctl_half);
+    }
+    void SaveResidual(const Op& op) { residual(op, true); }
+    const float* x() const { return e.d_h + std::size_t(begin) * kEmbd; }
+    const int* ids() const { return e.d_ids8 + std::size_t(begin) * 8; }
+    const float* weights() const { return e.d_wts8 + std::size_t(begin) * 8; }
+    float* result() const { return e.d_moe + std::size_t(begin) * kEmbd; }
+    float* partial() const {
+      return e.d_moe_part + std::size_t(begin) * 8 * kEmbd;
+    }
+    const float* scale(const TensorRef& wt) const {
+      return wt ? e.DF(wt) : nullptr;
+    }
+    int slots() const { return std::min(experts(), 8 * n); }
+    void RouteGroup() { fs::MoeRouteGroup(stream(), ids(), 8 * n, e.d_groups); }
+    void RouteBuild() {
+      fs::RouteBuild(stream(), ids(), 8 * n, experts(), e.off_d, e.sorted_d);
+    }
+    template<bool Down>
+    void quant_expert(const Op& op) {
+      fs::MoeQuantGrouped(stream(), e.lf[op.layer].moe, Down ? e.d_act8 : x(),
+                          Down ? 8 * n : n, Down ? ff() : kEmbd, e.d_groups);
+    }
+    void GroupedGate(const Op& op) {
+      const auto& l = L(op);
+      fs::MoeGuGrouped(stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
+                       scale(l.ffn_gate_up_scale), e.d_groups, slots(),
+                       e.d_act8, ff(), e.cfg->situ_beta,
+                       e.cfg->situ_linear_beta);
+    }
+    void GroupedDown(const Op& op) {
+      const auto& l = L(op);
+      fs::MoeDownGrouped(stream(), e.lf[op.layer].moe, e.D(l.ffn_down_exps),
+                         scale(l.ffn_down_scale), e.d_groups, slots(),
+                         weights(), partial(), kEmbd);
+    }
+    bool FusedExperts(const Op& op) {
+      const auto& l = L(op);
+      return fs::MoeGuDown(stream(), e.lf[op.layer].moe,
+                           e.D(l.ffn_gate_up_exps), scale(l.ffn_gate_up_scale),
+                           e.D(l.ffn_down_exps), scale(l.ffn_down_scale), x(),
+                           ids(), weights(), e.d_act8, partial(), e.d_moe_cnt,
+                           ff(), kEmbd, e.cfg->situ_beta,
+                           e.cfg->situ_linear_beta, n);
+    }
+    void ExpertGate(const Op& op) {
+      const auto& l = L(op);
+      fs::MoeGu(stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
+                scale(l.ffn_gate_up_scale), x(), ids(), e.d_act8, ff(),
+                e.cfg->situ_beta, e.cfg->situ_linear_beta, n);
+    }
+    void ExpertDown(const Op& op) {
+      const auto& l = L(op);
+      fs::MoeDownE(stream(), e.lf[op.layer].moe, e.D(l.ffn_down_exps),
+                   scale(l.ffn_down_scale), e.d_act8, ids(), weights(),
+                   partial(), kEmbd, n);
+    }
+    template<bool Down, bool Bf16>
+    void expert_matrix(const Op& op) {
+      e.ExpertMatrix<Down, Bf16>(L(op), e.lf[op.layer], stream(),
+                                 Down ? e.act : x(), Down ? e.ye : e.gu, n,
+                                 e.d_groups, e.sorted_d, e.off_d);
+    }
+    void ExpertSitu() {
+      kk::Situ(stream(), e.gu, e.act, ff(), 8 * n, e.cfg->situ_beta,
+               e.cfg->situ_linear_beta);
+    }
+    void CombineExperts() {
+      kk::MoeCombine(stream(), e.ye, weights(), result(), kEmbd, n, 8);
+    }
+    void ExpertRuns(const Op& op) {
+      auto split = [&](const Session& ss) {
+        return !ss.term_layout_.empty() && ss.term_layout_[op.layer].experts;
+      };
+      partials =
+          partials &&
+          (e.decode_sessions.empty() ||
+           std::ranges::any_of(e.decode_sessions,
+                               [&](const Session* ss) { return !split(*ss); }));
+      e.VisitRows(split, [&](int start, int count, bool adapted) {
+        begin = start;
+        n = count;
+        run(adapted ? p.adapted_experts[op.layer] : p.experts[op.layer]);
+      });
+      begin = 0;
+      n = e.nb;
+    }
+    void AdaptedExperts(const Op& op) {
+      e.ExpertProjections(stream(), L(op), e.lf[op.layer], x(), ids(),
+                          weights(), n, result(), e.DPass(), begin);
+    }
+    void ZeroPartials() {
+      if (partials)
+        Check(hipMemsetAsync(partial(), 0,
+                             std::size_t(n) * 8 * kEmbd * sizeof(float),
+                             stream()),
               "expert partials");
-        Check(hipMemcpy2DAsync(part, 8 * kEmbd * sizeof(float), out,
+    }
+    void CopyPartials() {
+      if (partials)
+        Check(hipMemcpy2DAsync(partial(), 8 * kEmbd * sizeof(float), result(),
                                kEmbd * sizeof(float), kEmbd * sizeof(float), n,
-                               hipMemcpyDeviceToDevice, ds),
+                               hipMemcpyDeviceToDevice, stream()),
               "expert partials");
-      }
-      return;
     }
-    if (F.moe >= 0 &&
-        (nb >= kChunk ||
-         (verify_mode &&
-          nb >= (verify_one_session ? kGroupedVerifyRows
-                                    : kGroupedBatchVerifyRows)))) {
-      const int slots = std::min(E, 8 * n);
-      fs::MoeRouteGroup(ds, ids, 8 * n, d_groups);
-      fs::MoeQuantGrouped(ds, F.moe, x, n, kEmbd, d_groups);
-      fs::MoeGuGrouped(ds, F.moe, D(L.ffn_gate_up_exps),
-                       L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                       d_groups, slots, d_act8, nff, cfg->situ_beta,
-                       cfg->situ_linear_beta);
-      fs::MoeQuantGrouped(ds, F.moe, d_act8, 8 * n, nff, d_groups);
-      fs::MoeDownGrouped(ds, F.moe, D(L.ffn_down_exps),
-                         L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
-                         d_groups, slots, wts, part, kEmbd);
-    } else if (F.moe >= 0 &&
-               fs::MoeGuDown(
-                   ds, F.moe, D(L.ffn_gate_up_exps),
-                   L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                   D(L.ffn_down_exps),
-                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, x, ids,
-                   wts, d_act8, part, d_moe_cnt, nff, kEmbd, cfg->situ_beta,
-                   cfg->situ_linear_beta, n)) {
-      // gate/up and down in one launch
-    } else if (F.moe >= 0) {
-      fs::MoeGu(ds, F.moe, D(L.ffn_gate_up_exps),
-                L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, x, ids,
-                d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, n);
-      fs::MoeDownE(ds, F.moe, D(L.ffn_down_exps),
-                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_act8,
-                   ids, wts, part, kEmbd, n);
-    } else if (F.bmoe) {
-      // The generic expert sequence (MoeGemm, Situ, MoeGemm, MoeCombine) for
-      // the 8 n pairs of the step, its GEMMs grouped by expert: the same bits
-      // as the generic kernels, each used expert's rows read once.
-      const int P = 8 * n;
-      fs::MoeRouteGroup(ds, ids, P, d_groups);
-      const fs::Bf16MoeGroups bg{d_groups.sorted, d_groups.ue, d_groups.ub,
-                                 d_groups.un, d_groups.nd};
-      const int slots = std::min(E, P);
-      fs::MoeGemvBf16(ds, D(L.ffn_gate_up_exps), 2 * nff, kEmbd,
-                      L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                      x, kEmbd, 8, bg, slots, gu, 2 * nff,
-                      F.bmx ? D(L.ffn_gate_up_mx) : nullptr);
-      kk::Situ(ds, gu, act, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
-      fs::MoeGemvBf16(ds, D(L.ffn_down_exps), kEmbd, nff,
-                      L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act,
-                      nff, 0, bg, slots, ye, kEmbd,
-                      F.bmx ? D(L.ffn_down_mx) : nullptr);
-      kk::MoeCombine(ds, ye, wts, out, kEmbd, n, 8);
-    } else {
-      fs::RouteBuild(ds, ids, 8, E, off_d, sorted_d);
-      kk::MoeGemm(ds, static_cast<int>(L.ffn_gate_up_exps.type),
-                  D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E,
-                  L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, x,
-                  kEmbd, 8, sorted_d, off_d, gu, 2 * nff, 8);
-      kk::Situ(ds, gu, act, nff, 8, cfg->situ_beta, cfg->situ_linear_beta);
-      kk::MoeGemm(ds, static_cast<int>(L.ffn_down_exps.type),
-                  D(L.ffn_down_exps), kEmbd, nff, E,
-                  L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act, nff,
-                  0, sorted_d, off_d, ye, kEmbd, 8);
-      kk::MoeCombine(ds, ye, wts, out, kEmbd, 1, 8);
+    void OutputMix() {
+      mix(e.DF(e.w->output_res_query), e.d_mixf, 1, nullptr, 0);
     }
-  }
-
-  /// Enqueues the whole decode step on `ds` (captured or run directly).
-  void BuildDecode(int bucket_ctx) {
-    float* cur = d_cur;
-    pend.on = false;
-    // the visits in order (DLayer prefetches the next one's weights)
-    d_visits.clear();
-    d_visit = 0;
-    const int cs = static_cast<int>(cfg->core_start),
-              ce = static_cast<int>(cfg->core_end);
-    for (int ip = 0; ip < cs; ++ip)
-      d_visits.push_back({ip, false});
-    for (int pass = 0; pass < static_cast<int>(cfg->n_passes); ++pass)
-      for (int ip = cs; ip < ce; ++ip)
-        d_visits.push_back({ip, pass > 0});
-    for (int ip = ce; ip < static_cast<int>(cfg->n_phys); ++ip)
-      d_visits.push_back({ip, false});
-    kk::EmbedRows(ds, static_cast<int>(w->token_embd.type), D(w->token_embd),
-                  kEmbd, d_step, nb, cur, kEmbd);
-    kk::RmsNorm(ds, cur, kEmbd, DS(w->token_embd_norm), cur, kEmbd, kEmbd, nb,
-                cfg->rms_eps);
-    nblk_alloc = 0;
-    d_ns = 0;
-    for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip)
-      DLayer(ip, ip, nullptr, bucket_ctx);
-    FlushPending();
-    Check(hipMemcpyAsync(d_prelude, cur, nb * kEmbd * 4,
-                         hipMemcpyDeviceToDevice, ds),
-          "prelude");
-    const int prelude_n = d_ns;
-    const int core_len = static_cast<int>(cfg->CoreLen());
-    const float* bank[16];
-    int bank_n = 0;
-    for (int pass = 0; pass < static_cast<int>(cfg->n_passes); ++pass) {
-      if (pass > 0) {
-        FlushPending();
-        bank_n = 0;
-        for (int i = prelude_n + 1; i < d_ns; ++i)
-          bank[bank_n++] = d_states[i];
-        Check(hipMemcpyAsync(d_bankout, cur, nb * kEmbd * 4,
-                             hipMemcpyDeviceToDevice, ds),
-              "bankout");
-        Check(hipMemcpyAsync(cur, d_prelude, nb * kEmbd * 4,
-                             hipMemcpyDeviceToDevice, ds),
-              "restore");
-        d_ns = prelude_n;
-      }
-      for (int ip = static_cast<int>(cfg->core_start);
-           ip < static_cast<int>(cfg->core_end); ++ip) {
-        if (pass == 0) {
-          DLayer(ip, ip, nullptr, bucket_ctx);
-        } else {
-          if (ip == static_cast<int>(cfg->core_start)) {
-            // The messages of every core layer of this pass come from the same
-            // bank (the previous pass), so one launch mixes all of them:
-            // [token][core layer][4][2304].
-            fs::MixJob mj{};
-            mj.ntok = nb;
-            for (int i = 0; i < bank_n; ++i)
-              mj.st[mj.n++] = bank[i];
-            mj.st[mj.n++] = d_bankout;
-            mj.query = msgq_all;
-            mj.out = d_msgs;
-            mj.nq = 4 * core_len;
-            fs::Mix(ds, mj, cfg->rms_eps);
-          }
-          const int slot = static_cast<int>(cfg->n_phys) +
-                           (pass - 1) * core_len +
-                           (ip - static_cast<int>(cfg->core_start));
-          DLayer(
-              ip, slot,
-              d_msgs + static_cast<std::size_t>(ip - cfg->core_start) * kSCtl,
-              bucket_ctx);
-        }
-      }
+    void OutputNorm() {
+      kk::RmsNorm(stream(), e.d_mixf, kEmbd, e.DF(e.w->output_norm), e.d_hn,
+                  kEmbd, kEmbd, e.nb, e.cfg->rms_eps);
     }
-    for (int ip = static_cast<int>(cfg->core_end);
-         ip < static_cast<int>(cfg->n_phys); ++ip)
-      DLayer(ip, ip, nullptr, bucket_ctx);
-    DMix(cur, DS(w->output_res_query), 1, d_mixf);
-    kk::RmsNorm(ds, d_mixf, kEmbd, DS(w->output_norm), d_hn, kEmbd, kEmbd, nb,
-                cfg->rms_eps);
-    if (dsp)
-      CaptureFeature(ds, d_hn, nb, 3, d_feat);
-    PrefetchJoin();
-    VisitRows(
-        [](const Session& ss) { return ss.head_term_; },
-        [&](int begin, int n, bool split) { DecodeHeadRows(begin, n, split); });
-  }
-
-  void DecodeHeadRows(int begin, int n, bool split) {
-    const int V = static_cast<int>(cfg->n_vocab_text);
-    const float* x = d_hn + static_cast<std::size_t>(begin) * kEmbd;
-    float* y = logits_d + static_cast<std::size_t>(begin) * V;
-    if (!split && head_fast) {
-      // Keep the arithmetic selected by the complete step.
-      if (nb >= kMmaHeadRows) {
-        fs::QuantRows(ds, kEmbd, x, 1, kEmbd, n, d_qa, d_qs);
-        fs::GemvMma(ds, kEmbd, D(w->output), d_qa, d_qs, y, V,
-                    cfg->logit_softcap, n);
-      } else
-        for (int c0 = 0; c0 < n; c0 += kChunk)
-          fs::GemvQ8(ds, kEmbd, D(w->output),
-                     x + static_cast<std::size_t>(c0) * kEmbd,
-                     y + static_cast<std::size_t>(c0) * V, V,
-                     cfg->logit_softcap, std::min(kChunk, n - c0));
-    } else if (!split && head_bf16) {
-      // kk::Gemm + kk::Softcap of every row in one launch (the same bits)
+    void CaptureOutput() {
+      e.CaptureFeature(stream(), e.d_hn, e.nb, 3, e.d_feat);
+    }
+    const float* hx() const { return e.d_hn + std::size_t(begin) * kEmbd; }
+    float* hy() const { return e.logits_d + std::size_t(begin) * vocab(); }
+    void QuantHead() {
+      fs::QuantRows(stream(), kEmbd, hx(), 1, kEmbd, n, e.d_qa, e.d_qs);
+    }
+    void HeadMma() {
+      fs::GemvMma(stream(), kEmbd, e.D(e.w->output), e.d_qa, e.d_qs, hy(),
+                  vocab(), e.cfg->logit_softcap, n);
+    }
+    void HeadQ8() {
+      DecodeTiles(n, [&](auto off, int count) {
+        fs::GemvQ8(stream(), kEmbd, e.D(e.w->output), hx() + off * kEmbd,
+                   hy() + off * vocab(), vocab(), e.cfg->logit_softcap, count);
+      });
+    }
+    void HeadBf16() {
       fs::Bf16Gemv g{};
       g.k = kEmbd;
-      g.x = x;
+      g.x = hx();
       g.ldx = kEmbd;
       g.nb = n;
-      g.softcap = cfg->logit_softcap;
-      g.m[g.n++] = {.w = D(w->output), .rows = V, .in = 0, .y = y, .ys = V};
-      fs::GemvBf16(ds, g);
-    } else {
-      Gemm(ds, w->output, x, kEmbd, y, V, n, V);
-      Project(head_terms, ds, DPass(), kEmbd, n, {{x, y, V, V}}, {}, begin);
-      kk::Softcap(ds, y, static_cast<std::int64_t>(n) * V, cfg->logit_softcap);
+      g.softcap = e.cfg->logit_softcap;
+      g.m[g.n++] = {.w = e.D(e.w->output),
+                    .rows = vocab(),
+                    .in = 0,
+                    .y = hy(),
+                    .ys = vocab()};
+      fs::GemvBf16(stream(), g);
     }
+    void HeadGemm() {
+      e.head_matrix.Run(stream(), hx(), kEmbd, hy(), vocab(), n, vocab());
+    }
+    void HeadSoftcap() {
+      kk::Softcap(stream(), hy(), std::int64_t(n) * vocab(),
+                  e.cfg->logit_softcap);
+    }
+    void HeadTerms() {
+      e.Project(e.head_terms, stream(), e.DPass(), kEmbd, n,
+                {{hx(), hy(), vocab(), vocab()}}, {}, begin);
+    }
+    void HeadRuns() {
+      e.VisitRows([](const Session& ss) { return ss.head_term_; },
+                  [&](int start, int count, bool split) {
+                    begin = start;
+                    n = count;
+                    run(split ? p.adapted_head : p.head);
+                  });
+    }
+    void run(std::span<const core::plan::BoundLaunch> list) {
+      if (!core::plan::ExecutePlan(list, this))
+        throw std::runtime_error(
+            "inkling2: decode family rejected its prepared geometry");
+    }
+  };
+  void PrepareDecodePlans() {
+    using namespace core::plan;
+    using F = DecodeFrame;
+    const KernelTable kernels{
+        {"AdaptedExperts", FamilyKernel<F, &F::AdaptedExperts>},
+        {"AttentionNorm", FamilyKernel<F, &F::AttentionNorm>},
+        {"Bf16ExpertDown", FamilyKernel<F, &F::expert_matrix<true, true>>},
+        {"Bf16ExpertGate", FamilyKernel<F, &F::expert_matrix<false, true>>},
+        {"CaptureOutput", FamilyKernel<F, &F::CaptureOutput>},
+        {"CaptureVisit", FamilyKernel<F, &F::CaptureVisit>},
+        {"CombineExperts", FamilyKernel<F, &F::CombineExperts>},
+        {"ControllerAttention", FamilyKernel<F, &F::control<0>>},
+        {"ControllerAttentionNorm", FamilyKernel<F, &F::control_norm<0>>},
+        {"ControllerFfn", FamilyKernel<F, &F::control<1>>},
+        {"ControllerFfnNorm", FamilyKernel<F, &F::control_norm<1>>},
+        {"CopyPartials", FamilyKernel<F, &F::CopyPartials>},
+        {"Embed", FamilyKernel<F, &F::Embed>},
+        {"EmbedNorm", FamilyKernel<F, &F::EmbedNorm>},
+        {"ExpertDown", FamilyKernel<F, &F::ExpertDown>},
+        {"ExpertGate", FamilyKernel<F, &F::ExpertGate>},
+        {"ExpertRuns", FamilyKernel<F, &F::ExpertRuns>},
+        {"ExpertSitu", FamilyKernel<F, &F::ExpertSitu>},
+        {"Flush", FamilyKernel<F, &F::Flush>},
+        {"FlushKv", FamilyKernel<F, &F::FlushKv>},
+        {"FusedExperts", FamilyKernel<F, &F::FusedExperts>},
+        {"GenericExpertDown", FamilyKernel<F, &F::expert_matrix<true, false>>},
+        {"GenericExpertGate", FamilyKernel<F, &F::expert_matrix<false, false>>},
+        {"GroupedDown", FamilyKernel<F, &F::GroupedDown>},
+        {"GroupedGate", FamilyKernel<F, &F::GroupedGate>},
+        {"HeadBf16", FamilyKernel<F, &F::HeadBf16>},
+        {"HeadGemm", FamilyKernel<F, &F::HeadGemm>},
+        {"HeadMma", FamilyKernel<F, &F::HeadMma>},
+        {"HeadQ8", FamilyKernel<F, &F::HeadQ8>},
+        {"HeadRuns", FamilyKernel<F, &F::HeadRuns>},
+        {"HeadSoftcap", FamilyKernel<F, &F::HeadSoftcap>},
+        {"HeadTerms", FamilyKernel<F, &F::HeadTerms>},
+        {"InputTerms", FamilyKernel<F, &F::InputTerms>},
+        {"KvAttention", FamilyKernel<F, &F::KvAttention>},
+        {"KvarnAttention", FamilyKernel<F, &F::attend<true, TileRange::kAll>>},
+        {"Messages", FamilyKernel<F, &F::Messages>},
+        {"MixAttention", FamilyKernel<F, &F::MixAttention>},
+        {"MixFfn", FamilyKernel<F, &F::MixFfn>},
+        {"OutputBf16", FamilyKernel<F, &F::OutputMatrix>},
+        {"OutputMatrix", FamilyKernel<F, &F::OutputMatrix>},
+        {"OutputMix", FamilyKernel<F, &F::OutputMix>},
+        {"OutputMma", FamilyKernel<F, &F::OutputMma>},
+        {"OutputNorm", FamilyKernel<F, &F::OutputNorm>},
+        {"OutputQ8", FamilyKernel<F, &F::OutputQ8>},
+        {"OutputTerms", FamilyKernel<F, &F::OutputTerms>},
+        {"PrepareKv", FamilyKernel<F, &F::PrepareKv>},
+        {"ProjectBf16", FamilyKernel<F, &F::ProjectBf16>},
+        {"ProjectMatrix", FamilyKernel<F, &F::ProjectMatrix>},
+        {"ProjectMma", FamilyKernel<F, &F::ProjectMma>},
+        {"ProjectQ8", FamilyKernel<F, &F::ProjectQ8>},
+        {"QuantExpertActivation", FamilyKernel<F, &F::quant_expert<true>>},
+        {"QuantExpertInput", FamilyKernel<F, &F::quant_expert<false>>},
+        {"QuantHead", FamilyKernel<F, &F::QuantHead>},
+        {"QuantInputs", FamilyKernel<F, &F::QuantInputs>},
+        {"QuantOutput", FamilyKernel<F, &F::QuantOutput>},
+        {"RestorePrelude", FamilyKernel<F, &F::RestorePrelude>},
+        {"RouteBuild", FamilyKernel<F, &F::RouteBuild>},
+        {"RouteGroup", FamilyKernel<F, &F::RouteGroup>},
+        {"Router", FamilyKernel<F, &F::Router>},
+        {"SaveBank", FamilyKernel<F, &F::SaveBank>},
+        {"SavePrelude", FamilyKernel<F, &F::SavePrelude>},
+        {"SaveResidual", FamilyKernel<F, &F::SaveResidual>},
+        {"Tiny", FamilyKernel<F, &F::Tiny>},
+        {"TinyMatrix", FamilyKernel<F, &F::TinyMatrix>},
+        {"TouchNext", FamilyKernel<F, &F::Touch>},
+        {"TouchOutput", FamilyKernel<F, &F::Touch>},
+        {"TouchProjection", FamilyKernel<F, &F::Touch>},
+        {"VerifyAttention",
+         FamilyKernel<F, &F::attend<false, TileRange::kAll>>},
+        {"VerifyAttentionRows",
+         FamilyKernel<F, &F::attend<false, TileRange::kShared>>},
+        {"VerifyAttentionTail",
+         FamilyKernel<F, &F::attend<false, TileRange::kTail>>},
+        {"ZeroPartials", FamilyKernel<F, &F::ZeroPartials>},
+    };
+    const auto format = PlanOf(*w);
+    const auto mask = DecodeShape::Mask(*cfg, format, IsKvarn(eng->kv_));
+    std::vector<DecodeSites> sites;
+    for (unsigned i = 0; i < cfg->n_phys; ++i)
+      sites.push_back({bool(w->layers[i].attn_res_query), !lf[i].inputs.empty(),
+                       !lf[i].output.empty(), lf[i].expert_terms()});
+    decltype(decode_plans) plans;
+    for (int width = 1; width <= std::min(decode_rows, int(kDecodeTile) + 1);
+         ++width)
+      for (int pass = 0; pass < 3; ++pass)
+        for (int pf = 0; pf < 3; ++pf) {
+          const auto key = DecodeShape::Of(width, pass != 0, pass == 1, pf != 0,
+                                           pf == 2 ? 8192 : 2048, mask);
+          auto [it, added] = plans.try_emplace(key);
+          if (!added)
+            continue;
+          auto& program = it->second;
+          program.launches = BuildPlan(
+              DecodeLaunchList(*cfg, format, sites, key, IsKvarn(eng->kv_),
+                               bool(dsp), !head_terms.empty()),
+              kernels);
+          auto bind = [&](unsigned layer, auto emit) {
+            LaunchList list;
+            emit([&](std::string_view name) {
+              list.launches.push_back({name, Shape::PassRows(), {}, {}, layer});
+            });
+            return BuildPlan(std::move(list), kernels);
+          };
+          program.experts.resize(sites.size());
+          program.adapted_experts.resize(sites.size());
+          for (unsigned i = 0; i < sites.size(); ++i)
+            if (sites[i].experts) {
+              program.experts[i] = bind(i, [&](auto add) {
+                DecodeExperts(format.layer[i], key,
+                              [&](auto name, auto&&, auto&&) { add(name); });
+              });
+              program.adapted_experts[i] = bind(i, [&](auto add) {
+                add("AdaptedExperts");
+                if (format.layer[i].moe >= 0) {
+                  add("ZeroPartials");
+                  add("CopyPartials");
+                }
+              });
+            }
+          if (!head_terms.empty()) {
+            program.head = bind(cfg->n_phys, [&](auto add) {
+              DecodeHead(format, key,
+                         [&](auto name, auto&&, auto&&) { add(name); });
+            });
+            program.adapted_head = bind(cfg->n_phys, [&](auto add) {
+              add("HeadGemm");
+              add("HeadTerms");
+              add("HeadSoftcap");
+            });
+          }
+        }
+    decode_plans.swap(plans);
+    decode_mask = mask;
+  }
+  // Graph capture and eager decode enqueue exactly the same bound launches.
+  void RunDecodePlan(int bucket_ctx) {
+    const auto& p = decode_plans.at(
+        DecodeShape::Of(nb, verify_mode, verify_one_session, decode_prefetch,
+                        bucket_ctx, decode_mask));
+    DecodeFrame frame{*this, p, bucket_ctx, 0, nb};
+    nblk_alloc = 0;
+    d_ns = 0;
+    if (!core::plan::ExecutePlan(
+            p.launches, &frame, [&] { return Fence(ds, dps, ev_pf); },
+            [&] { return Fence(dps, ds, ev_pfj); }))
+      throw std::runtime_error(
+          "inkling2: decode family rejected its prepared geometry");
   }
 
   static int BucketCtx(int pos) {
@@ -2597,7 +2474,7 @@ struct Engine::Impl {
     }
     bool ok = true;
     try {
-      BuildDecode(ctx);
+      RunDecodePlan(ctx);
     } catch (const std::exception&) {
       ok = false;
     }
@@ -2695,49 +2572,124 @@ struct Engine::Impl {
     LoraStep& operator=(const LoraStep&) = delete;
   };
 
-  /// One decode step of `n` (<= decode_rows) distinct sessions, one token each,
-  /// as one graph launch: the weights are read once for all tokens.
+  int DispatchRows(Session* const* sessions, const int* tokens,
+                   const int* counts, int groups) {
+    const bool verifying = counts != nullptr;
+    int n = 0, maxpos = 0;
+    Check(hipStreamSynchronize(s), "pre-step sync");
+    for (int g = 0; g < groups; ++g) {
+      const int pos = static_cast<int>(sessions[g]->pos_),
+                count = verifying ? counts[g] : 1;
+      if (verifying && BucketCtx(pos + count - 1) != BucketCtx(pos))
+        throw std::runtime_error("inkling2: verification crosses a bucket");
+      maxpos = std::max(maxpos, pos + count - 1);
+      for (int j = 0; j < count; ++j, ++n) {
+        step_rows[n] = tokens[n];
+        step_rows[decode_rows + n] = pos + j;
+        if (verifying)
+          step_rows[2 * decode_rows + n] = j;
+        Check(hipMemcpyAsync(d_tbl + n * 48, sessions[g]->tbl_,
+                             48 * sizeof(fs::SlotEntry),
+                             hipMemcpyDeviceToDevice, ds),
+              "slot table");
+      }
+    }
+    nb = n;
+    Check(hipMemcpyAsync(d_step, step_rows.data(),
+                         ((1 + int(verifying)) * decode_rows + n) * sizeof(int),
+                         hipMemcpyHostToDevice, ds),
+          "step");
+    verify_mode = verifying;
+    verify_one_session = groups == 1;
+    struct Reset {
+      Impl& e;
+      ~Reset() {
+        e.verify_mode = false;
+        e.verify_one_session = true;
+      }
+    } reset{*this};
+    const LoraStep rows(*this, sessions, counts, groups);
+    const auto ctx = BucketCtx(maxpos);
+    const GraphKey key{ctx, n, verifying, verifying && groups > 1,
+                       decode_prefetch};
+    auto& cache = verifying ? vgraphs : graphs;
+    auto it = cache.end();
+    if (decode_sessions.empty()) {
+      it = cache.find(key);
+      if (it == cache.end() && !failed_graphs.contains(key))
+        it = CaptureGraph(ctx, key);
+    }
+    if (it == cache.end())
+      RunDecodePlan(ctx);
+    else
+      Check(hipGraphLaunch(it->second, ds), "graph launch");
+    return n;
+  }
+  struct RowOutput {
+    Impl& e;
+    Session* const* sessions;
+    int n;
+    const int* keep{};
+    const int* first{};
+    std::span<const Engine::LinearSample> linear{};
+    void argmax() {
+      fs::RowsArgmax(e.ds, e.logits_d, n, static_cast<int>(e.cfg->n_vocab_text),
+                     e.d_amax_ws, e.d_amax);
+      Check(hipMemcpyAsync(e.h_amax, e.d_amax, n * sizeof(int),
+                           hipMemcpyDeviceToHost, e.ds),
+            "argmax copy");
+    }
+    void draw() { e.LaunchLinearSample(linear, n); }
+    void commit() {
+      for (int g = 0; g < n; ++g)
+        fs::CommitVerifyConv(
+            e.ds, static_cast<const fs::SlotEntry*>(sessions[g]->tbl_),
+            e.d_vcap, keep[g], first[g]);
+    }
+    void inject() {
+      auto rows = std::span(e.draft_rows).first(n);
+      for (int g = 0; g < n; ++g)
+        rows[g] = {&sessions[g]->draft_,
+                   e.d_feat + static_cast<std::size_t>(first ? first[g] : g) *
+                                  Drafter::kFeatureFloats,
+                   sessions[g]->pos_, keep ? keep[g] : 1};
+      e.dsp->InjectRows(e.ds, rows);
+    }
+  };
+  std::vector<Drafter::Rows> draft_rows;
+  std::array<std::vector<core::plan::BoundLaunch>, 16> row_outputs;
+  void BindRowOutputs() {
+    using namespace core::plan;
+    using F = RowOutput;
+    const KernelTable kernels{{"Argmax", FamilyKernel<F, &F::argmax>},
+                              {"Sample", FamilyKernel<F, &F::draw>},
+                              {"CommitHistory", FamilyKernel<F, &F::commit>},
+                              {"DraftInject", FamilyKernel<F, &F::inject>}};
+    for (unsigned key = 0; key < row_outputs.size(); ++key)
+      row_outputs[key] = BuildPlan(RowOutputList(key), kernels);
+    draft_rows.resize(decode_rows);
+  }
+  void FinishRows(RowOutput frame, int* best, int* sampled, bool inject) {
+    const unsigned key = (best ? ArgmaxRows : 0U) |
+                         (sampled && !frame.linear.empty() ? SampleRows : 0U) |
+                         (frame.keep ? CommitHistory : 0U) |
+                         (inject && dsp ? InjectDraft : 0U);
+    core::plan::ExecutePlan(row_outputs[key], &frame);
+    Check(hipStreamSynchronize(ds), "row sync");
+    if (best)
+      std::memcpy(best, h_amax, frame.n * sizeof(int));
+    if (key & SampleRows)
+      std::memcpy(sampled, h_ls_out, frame.n * sizeof(int));
+    nb = 1;
+  }
+
   void DecodeN(Session* const* sess, const std::int32_t* tokens,
                std::vector<float>* const* outs, int n,
                std::int32_t* step_argmax = nullptr,
                const bool* pinned = nullptr,
                std::span<const Engine::LinearSample> linear = {},
                std::int32_t* step_sampled = nullptr) {
-    nb = n;
-    int maxpos = 0;
-    auto* step = step_rows.data();
-    for (int b = 0; b < n; ++b) {
-      const int pos = static_cast<int>(sess[b]->pos_);
-      maxpos = std::max(maxpos, pos);
-      step[b] = tokens[b];
-      step[decode_rows + b] = pos;
-    }
-    const int ctx = BucketCtx(maxpos);
-    // M2: the cache adapter writes state on the default stream; `ds` is
-    // non-blocking, so order it.
-    Check(hipStreamSynchronize(s), "pre-decode sync");
-    Check(hipMemcpyAsync(d_step, step, (decode_rows + n) * sizeof(*step),
-                         hipMemcpyHostToDevice, ds),
-          "step");
-    for (int b = 0; b < n; ++b)
-      Check(hipMemcpyAsync(d_tbl + b * 48, sess[b]->tbl_,
-                           48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice,
-                           ds),
-            "slot table");
-    const LoraStep lora_step(*this, sess, nullptr, n);
-    const GraphKey key{ctx, n, false, false, decode_prefetch};
-    auto it = graphs.end();
-    if (decode_sessions.empty()) {
-      it = graphs.find(key);
-      if (it == graphs.end() && failed_graphs.count(key) == 0)
-        it = CaptureGraph(ctx, key);
-    }
-    if (it != graphs.end()) {
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
-    } else {
-      BuildDecode(ctx);  // capture was invalidated (see CaptureGraph): run this
-                         // step eagerly; a failed key is not retried
-    }
+    DispatchRows(sess, tokens, nullptr, n);
     const std::size_t V = cfg->n_vocab_text;
     for (int b = 0; b < n; ++b) {
       if (outs[b] == nullptr) {  // device logits (Engine::Step)
@@ -2757,32 +2709,10 @@ struct Engine::Impl {
             "logits copy");
       sess[b]->logits_stale_ = false;
     }
-    if (step_argmax != nullptr) {
-      fs::RowsArgmax(ds, logits_d, n, static_cast<int>(V), d_amax_ws, d_amax);
-      Check(hipMemcpyAsync(h_amax, d_amax, static_cast<std::size_t>(n) * 4,
-                           hipMemcpyDeviceToHost, ds),
-            "argmax copy");
-    }
-    if (!linear.empty() && step_sampled != nullptr)
-      LaunchLinearSample(linear, n);
-    if (dsp) {
-      std::vector<Drafter::Rows> rows(n);
-      for (int b = 0; b < n; ++b)
-        rows[b] = {.st = &sess[b]->draft_,
-                   .feats = d_feat + static_cast<std::size_t>(b) *
-                                         Drafter::kFeatureFloats,
-                   .pos0 = sess[b]->pos_,
-                   .n = 1};
-      dsp->InjectRows(ds, rows);
-    }
-    Check(hipStreamSynchronize(ds), "decode sync");
-    if (step_argmax != nullptr)
-      std::memcpy(step_argmax, h_amax, static_cast<std::size_t>(n) * 4);
-    if (!linear.empty() && step_sampled != nullptr)
-      std::memcpy(step_sampled, h_ls_out, static_cast<std::size_t>(n) * 4);
+    FinishRows({*this, sess, n, nullptr, nullptr, linear}, step_argmax,
+               step_sampled, true);
     for (int b = 0; b < n; ++b)
       sess[b]->pos_ += 1;
-    nb = 1;
   }
 
   /// One verification step: for each of `ng` distinct sessions, counts[g]
@@ -2796,56 +2726,7 @@ struct Engine::Impl {
                std::int32_t* argmax,
                std::span<const Engine::LinearSample> linear = {},
                std::int32_t* sampled = nullptr) {
-    int n = 0;
-    auto* step = step_rows.data();
-    int maxpos = 0;
-    for (int g = 0; g < ng; ++g) {
-      const int pos = static_cast<int>(sess[g]->pos_);
-      if (BucketCtx(pos + counts[g] - 1) != BucketCtx(pos))
-        throw std::runtime_error("inkling2: verification crosses a bucket");
-      for (int j = 0; j < counts[g]; ++j, ++n) {
-        step[n] = tokens[n];
-        step[decode_rows + n] = pos + j;
-        step[2 * decode_rows + n] = j;
-      }
-      maxpos = std::max(maxpos, pos + counts[g] - 1);
-    }
-    nb = n;
-    const int ctx = BucketCtx(maxpos);
-    Check(hipStreamSynchronize(s), "pre-verify sync");
-    Check(hipMemcpyAsync(d_step, step, (2 * decode_rows + n) * sizeof(*step),
-                         hipMemcpyHostToDevice, ds),
-          "step");
-    for (int g = 0, b = 0; g < ng; ++g)
-      for (int j = 0; j < counts[g]; ++j, ++b)
-        Check(hipMemcpyAsync(d_tbl + b * 48, sess[g]->tbl_,
-                             48 * sizeof(fs::SlotEntry),
-                             hipMemcpyDeviceToDevice, ds),
-              "slot table");
-    verify_mode = true;
-    verify_one_session = ng == 1;
-    struct Off {
-      bool* f;
-      bool* one;
-      ~Off() {
-        *f = false;
-        *one = true;
-      }
-    } off{&verify_mode, &verify_one_session};
-    // Several sessions take the per-row attention kernel: their own graphs.
-    const GraphKey key{ctx, n, true, ng > 1, decode_prefetch};
-    const LoraStep lora_step(*this, sess, counts, ng);
-    auto it = vgraphs.end();
-    if (decode_sessions.empty()) {
-      it = vgraphs.find(key);
-      if (it == vgraphs.end() && failed_graphs.count(key) == 0) {
-        it = CaptureGraph(ctx, key);
-      }
-    }
-    if (it != vgraphs.end())
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
-    else
-      BuildDecode(ctx);
+    const auto n = DispatchRows(sess, tokens, counts, ng);
     const std::size_t V = cfg->n_vocab_text;
     if (out != nullptr) {
       Check(
@@ -2854,20 +2735,8 @@ struct Engine::Impl {
           "logits copy");
       *out = {h_rows, static_cast<std::size_t>(n) * V};
     }
-    if (argmax != nullptr) {
-      fs::RowsArgmax(ds, logits_d, n, static_cast<int>(V), d_amax_ws, d_amax);
-      Check(hipMemcpyAsync(h_amax, d_amax, static_cast<std::size_t>(n) * 4,
-                           hipMemcpyDeviceToHost, ds),
-            "argmax copy");
-    }
-    if (!linear.empty() && sampled != nullptr)
-      LaunchLinearSample(linear, n);
-    Check(hipStreamSynchronize(ds), "verify sync");
-    if (argmax != nullptr)
-      std::memcpy(argmax, h_amax, static_cast<std::size_t>(n) * 4);
-    if (!linear.empty() && sampled != nullptr)
-      std::memcpy(sampled, h_ls_out, static_cast<std::size_t>(n) * 4);
-    nb = 1;
+    FinishRows({*this, sess, n, nullptr, nullptr, linear}, argmax, sampled,
+               false);
   }
 
   /// Keeps the first `keep` rows of the session's verification rows, which
@@ -2876,20 +2745,7 @@ struct Engine::Impl {
   /// start at step row row0[g].
   void CommitVerify(Session* const* ss, const int* keep, const int* row0,
                     int ng) {
-    std::vector<Drafter::Rows> rows(dsp ? ng : 0);
-    for (int g = 0; g < ng; ++g) {
-      fs::CommitVerifyConv(ds, static_cast<const fs::SlotEntry*>(ss[g]->tbl_),
-                           d_vcap, keep[g], row0[g]);
-      if (dsp)
-        rows[g] = {.st = &ss[g]->draft_,
-                   .feats = d_feat + static_cast<std::size_t>(row0[g]) *
-                                         Drafter::kFeatureFloats,
-                   .pos0 = ss[g]->pos_,
-                   .n = keep[g]};
-    }
-    if (dsp)
-      dsp->InjectRows(ds, rows);
-    Check(hipStreamSynchronize(ds), "commit sync");
+    FinishRows({*this, ss, ng, keep, row0}, nullptr, nullptr, true);
     for (int g = 0; g < ng; ++g)
       ss[g]->pos_ += static_cast<std::size_t>(keep[g]);
   }
@@ -2904,8 +2760,302 @@ struct Engine::Impl {
     eng->tap_(visit, what, row);
   }
 
+  using BoundList = std::vector<core::plan::BoundLaunch>;
+  struct VisitProgram {
+    BoundList ops;
+    std::size_t expert_start;
+  };
+  using PrefillCache = core::plan::PlanCache<unsigned, VisitProgram>;
+  struct PrefillPrograms {
+    std::vector<std::unique_ptr<PrefillCache>> layers;
+    std::array<BoundList, 2> trunk;
+    BoundList head_input, head_output;
+    std::vector<VisitOperands> visits;
+    std::shared_ptr<Drafter> drafter;
+  };
+  std::shared_ptr<const PrefillPrograms> prefill;
+  struct PrefillInputs {
+    std::shared_ptr<void> words;
+    std::shared_ptr<float> features;
+    std::array<Session::TermLayout, Inkling2Config::kPhysLayers> layout{};
+    LoraSpan table() const {
+      return {~0U, static_cast<const LoraWord*>(words.get())};
+    }
+  };
+  void PrefillMessage(unsigned ip, int bank_size, bool inverse) {
+    const auto b = (ip - cfg->core_start) & 1;
+    kk::MixStates st{};
+    for (int i = 0; i < bank_size; ++i)
+      st.ptr[st.n++] = bank[i];
+    st.ptr[st.n++] = bankout;
+    kk::Mix(ps, st, msgq[ip], 4, kEmbd, T, b ? msgs_next : msgs, cfg->rms_eps,
+            inverse ? minv[b] : nullptr);
+  }
+  struct PrefillPass {
+    Impl& e;
+    Session& ss;
+    const PrefillPrograms& programs;
+    const PrefillInputs& inputs;
+    int first;
+    int prelude_count{}, bank_size{};
+    std::optional<PrefillLayer> frame;
+    std::span<const core::plan::BoundLaunch> tail;
+    bool fork() { return Fence(e.s, e.ps, e.ev_fork); }
+    bool join() { return Fence(e.ps, e.s, e.ev_join); }
+
+    void embed() {
+      kk::EmbedRows(e.s, static_cast<int>(e.w->token_embd.type),
+                    e.D(e.w->token_embd), kEmbd, e.tok_d, e.T, e.cur, kEmbd);
+    }
+    void norm() {
+      kk::RmsNorm(e.s, e.cur, kEmbd, e.DF(e.w->token_embd_norm), e.cur, kEmbd,
+                  kEmbd, e.T, e.cfg->rms_eps);
+    }
+    void images() {
+      for (const InputRows& r : e.input_rows) {
+        const auto lo = std::max<std::size_t>(r.first, first);
+        const auto hi = std::min<std::size_t>(r.first + r.count, first + e.T);
+        if (lo < hi)
+          Check(hipMemcpyAsync(e.cur + (lo - first) * kEmbd,
+                               r.device + (lo - r.first) * kEmbd,
+                               (hi - lo) * kEmbd * sizeof(float),
+                               hipMemcpyDeviceToDevice, e.s),
+                "input rows copy");
+      }
+    }
+    void items() { e.UploadDenseItems(); }
+    void save() {
+      kk::Copy(e.s, e.cur, e.prelude, e.T * kEmbd);
+      prelude_count = e.nblocks;
+    }
+    void restore() {
+      bank_size = 0;
+      for (int i = prelude_count + 1; i < e.nblocks; ++i)
+        std::swap(e.blocks[i], e.bank[bank_size++]);
+      std::swap(e.cur, e.bankout);
+      kk::Copy(e.s, e.prelude, e.cur, e.T * kEmbd);
+      e.nblocks = prelude_count;
+    }
+    void message(const core::plan::BoundLaunch& op) {
+      e.PrefillMessage(e.cfg->PhysOfVisit(op.layer), bank_size,
+                       op.writes.size() == 2);
+    }
+    void capture(const core::plan::BoundLaunch& op) {
+      const auto ip = e.cfg->PhysOfVisit(op.layer);
+      e.CaptureFeature(e.s, e.cur, e.T,
+                       DraftTap(e.cfg->VisitSlot(op.layer, ip)),
+                       inputs.features.get());
+    }
+    void layer(const core::plan::BoundLaunch& op) {
+      const auto v = op.layer, ip = e.cfg->PhysOfVisit(v),
+                 idx = e.cfg->VisitSlot(v, ip);
+      const float* msg = nullptr;
+      if (idx != ip) {
+        const auto b = (ip - e.cfg->core_start) & 1;
+        e.msg_inv = e.T >= kMsgInvTokens ? e.minv[b] : nullptr;
+        msg = b ? e.msgs_next : e.msgs;
+      }
+      const auto terms = inputs.layout[ip];
+      const unsigned key = (e.T >= kFusedCtlNormTokens ? WideCtl : 0U) |
+                           (terms.kv ? PlainKv : 0U) |
+                           (terms.output ? PlainOutput : 0U) |
+                           (terms.experts ? ExpertDelta : 0U);
+      const auto& f = e.lf[ip];
+      frame.emplace(e, ss, ip, idx, e.w->layers[ip], f, programs.visits[idx],
+                    msg, terms.kv, f.oproj && !terms.output, inputs.table());
+      const auto& program = (*programs.layers[v])[key].launches;
+      auto ops = std::span(program.ops);
+      const auto cut = std::min(program.expert_start, ops.size());
+      tail = ops.subspan(cut);
+      core::plan::ExecutePlan(
+          ops.first(cut), &frame.value(), [&] { return fork(); },
+          [&] { return join(); });
+    }
+    void experts() { core::plan::ExecutePlan(tail, &frame.value()); }
+    void end(const core::plan::BoundLaunch& op) {
+      e.Tap(op.layer, "l_out");
+      const auto ip = e.cfg->PhysOfVisit(op.layer);
+      if (op.layer + 1 < e.cfg->n_visits && e.MaybeYield(e.run, true) &&
+          e.cfg->VisitSlot(op.layer, ip) != ip && ip + 1 < e.cfg->core_end) {
+        fork();
+        e.PrefillMessage(ip + 1, bank_size, e.T >= kMsgInvTokens);
+      }
+    }
+  };
+  struct PrefillHead {
+    Impl& e;
+    Session& ss;
+    Drafter* drafter;
+    const PrefillInputs& inputs;
+    const float* x;
+    int n;
+    std::size_t offset;
+    bool interior;
+    void mix() {
+      auto st = e.States(e.cur);
+      for (int i = 0; i < st.n; ++i)
+        st.ptr[i] += offset;
+      kk::Mix(e.s, st, e.DF(e.w->output_res_query), 1, kEmbd, n, e.mixf,
+              e.cfg->rms_eps, nullptr);
+    }
+    void norm() {
+      kk::RmsNorm(e.s, e.mixf, kEmbd, e.DF(e.w->output_norm), e.hn, kEmbd,
+                  kEmbd, n, e.cfg->rms_eps);
+    }
+    void capture() {
+      e.CaptureFeature(e.s, e.hn, e.T, 3, inputs.features.get());
+    }
+    void inject() {
+      std::vector<Drafter::InjectCapture> checkpoints;
+      if (interior)
+        for (const auto& cp : *e.ubatch_cps)
+          if (cp.draft_f)
+            checkpoints.push_back({cp.local_t - 1, cp.draft_f});
+      drafter->Inject(e.s, ss.draft_, inputs.features.get(), e.pos0, e.T,
+                      checkpoints);
+    }
+    int vocab() const { return static_cast<int>(e.cfg->n_vocab_text); }
+    void project() {
+      e.head_matrix.Run(e.s, x, kEmbd, e.logits_d, vocab(), n, vocab());
+    }
+    void terms() {
+      const auto table = inputs.table();
+      e.Project(e.head_terms, e.s, {&table, 1}, kEmbd, n,
+                {{x, e.logits_d, vocab(), vocab()}});
+    }
+    void softcap() {
+      kk::Softcap(e.s, e.logits_d, static_cast<std::int64_t>(n) * vocab(),
+                  e.cfg->logit_softcap);
+    }
+  };
+  void PreparePlans() {
+    auto next = std::make_shared<PrefillPrograms>(MakePrefillPlans());
+    PrepareDecodePlans();
+    prefill = std::move(next);
+  }
+  PrefillPrograms MakePrefillPlans() {
+    using namespace core::plan;
+    using L = PrefillLayer;
+    using P = PrefillPass;
+    using H = PrefillHead;
+    static const KernelTable visit_kernels{
+        {"Mix", FamilyKernel<L, &L::mix>},
+        {"MixStates", FamilyKernel<L, &L::mix_states<false>>},
+        {"CtlNorm", FamilyKernel<L, &L::controller<false, true>>},
+        {"CtlPrefill", FamilyKernel<L, &L::controller<false, false>>},
+        {"RmsNorm", FamilyKernel<L, &L::rms>},
+        {"GemmDense", FamilyKernel<L, &L::dense>},
+        {"SplitBf16", FamilyKernel<L, &L::split>},
+        {"GemmBf16WmmaMulti", FamilyKernel<L, &L::multi>},
+        {"Gemm", FamilyKernel<L, &L::gemm>},
+        {"SkinnyPrefill", FamilyKernel<L, &L::tiny<true>>},
+        {"TinyGemm", FamilyKernel<L, &L::tiny<false>>},
+        {"InputTerms", FamilyKernel<L, &L::input_terms>},
+        {"KvarnPack", FamilyKernel<L, &L::kv_pack>},
+        {"AttnPrefill", FamilyKernel<L, &L::attention>},
+        {"KvarnQuantizeGroups", FamilyKernel<L, &L::quantize>},
+        {"KvarnStoreChunk", FamilyKernel<L, &L::store>},
+        {"CaptureHistory", FamilyKernel<L, &L::checkpoint<false>>},
+        {"CapturePartials", FamilyKernel<L, &L::checkpoint<true>>},
+        {"ConvStateUpdate", FamilyKernel<L, &L::update>},
+        {"OutputDense", FamilyKernel<L, &L::output_dense>},
+        {"OutputPlanes", FamilyKernel<L, &L::output_planes>},
+        {"OutputWmma", FamilyKernel<L, &L::output_wmma>},
+        {"OutputGemm", FamilyKernel<L, &L::output_gemm>},
+        {"OutputTerms", FamilyKernel<L, &L::output_terms>},
+        {"Conv", FamilyKernel<L, &L::conv>},
+        {"SaveBlock", FamilyKernel<L, &L::save_block>},
+        {"ConvAdd", FamilyKernel<L, &L::conv_add>},
+        {"CancelPoint", FamilyKernel<L, &L::cancel>},
+        {"FfnMixStates", FamilyKernel<L, &L::mix_states<true>>},
+        {"FfnMix", FamilyKernel<L, &L::ffn_mix>},
+        {"FfnCtlNorm", FamilyKernel<L, &L::controller<true, true>>},
+        {"FfnCtl", FamilyKernel<L, &L::controller<true, false>>},
+        {"FfnRms", FamilyKernel<L, &L::ffn_rms>},
+        {"RouterPrefill", FamilyKernel<L, &L::router>},
+        {"TopkPrefill", FamilyKernel<L, &L::topk<true>>},
+        {"RouterTopK", FamilyKernel<L, &L::topk<false>>},
+        {"AdaptedExperts", FamilyKernel<L, &L::adapted>},
+        {"MoeRoute", FamilyKernel<L, &L::route>},
+        {"ExpertPlanes", FamilyKernel<L, &L::expert_planes>},
+
+        {"MoeGuBf16Wmma", FamilyKernel<L, &L::bf_gate>},
+        {"MoeGuPrefill", FamilyKernel<L, &L::gate>},
+        {"MoeDownBf16Wmma", FamilyKernel<L, &L::bf_down>},
+        {"MoeDownPrefill", FamilyKernel<L, &L::down>},
+        {"RouteBuild", FamilyKernel<L, &L::route_build>},
+        {"MoeGate", FamilyKernel<L, &L::expert_gemm<false>>},
+        {"MoeDown", FamilyKernel<L, &L::expert_gemm<true>>},
+        {"Situ", FamilyKernel<L, &L::situ>},
+        {"MoeCombine", FamilyKernel<L, &L::combine>},
+        {"MoeTail", FamilyKernel<L, &L::tail>},
+        {"Add", FamilyKernel<L, &L::add>},
+    };
+    static const KernelTable pass_kernels{
+        {"EmbedRows", FamilyKernel<P, &P::embed>},
+        {"EmbeddingNorm", FamilyKernel<P, &P::norm>},
+        {"InputRows", FamilyKernel<P, &P::images>},
+        {"DenseItems", FamilyKernel<P, &P::items>},
+        {"SavePrelude", FamilyKernel<P, &P::save>},
+        {"RestorePrelude", FamilyKernel<P, &P::restore>},
+        {"FirstMessage", FamilyKernel<P, &P::message>},
+        {"NextMessage", FamilyKernel<P, &P::message>},
+        {"ExpertTail", FamilyKernel<P, &P::experts>},
+        {"DraftFeature", FamilyKernel<P, &P::capture>},
+        {"Layer", FamilyKernel<P, &P::layer>},
+        {"VisitEnd", FamilyKernel<P, &P::end>},
+    };
+    static const KernelTable head_kernels{
+        {"HeadGemm", FamilyKernel<H, &H::project>},
+        {"HeadTerms", FamilyKernel<H, &H::terms>},
+        {"Softcap", FamilyKernel<H, &H::softcap>},
+        {"HeadMix", FamilyKernel<H, &H::mix>},
+        {"HeadNorm", FamilyKernel<H, &H::norm>},
+        {"DraftCapture", FamilyKernel<H, &H::capture>},
+        {"DraftInject", FamilyKernel<H, &H::inject>},
+    };
+    std::array<BoundList, 2> pass;
+    for (unsigned i = 0; i < pass.size(); ++i)
+      pass[i] =
+          BuildPlan(PrefillPassList(*cfg, bool(dsp), i != 0), pass_kernels);
+    auto input =
+        BuildPlan(PrefillHeadList(false, bool(dsp), false), head_kernels);
+    auto output = BuildPlan(PrefillHeadList(true, false, !head_terms.empty()),
+                            head_kernels);
+    std::vector<VisitOperands> visits(cfg->n_visits);
+    for (unsigned i = 0; i < cfg->n_visits; ++i) {
+      auto v = MakeVisitOperands(i);
+      visits[v.slot] = v;
+    }
+    decltype(PrefillPrograms::layers) layers;
+    for (unsigned v = 0; v < cfg->n_visits; ++v) {
+      const auto ip = cfg->PhysOfVisit(v);
+      const auto& f = lf[ip];
+      const bool loop = cfg->VisitSlot(v, ip) != ip;
+      const unsigned mask =
+          (ctl_half && loop && (f.proj || f.moe >= 0) ? WideCtl : 0U) |
+          (loop && f.proj && !w->layers[ip].is_global && !f.inputs.empty()
+               ? PlainKv
+               : 0U) |
+          (f.oproj && !f.output.empty() ? PlainOutput : 0U) |
+          (f.expert_terms() ? ExpertDelta : 0U);
+      layers.push_back(std::make_unique<PrefillCache>(
+          mask, [](unsigned key) { return key; },
+          [&](unsigned key) {
+            std::size_t cut;
+            auto list =
+                PrefillVisitList(*w, v, f, IsKvarn(eng->kv_), !f.inputs.empty(),
+                                 !f.output.empty(), key, &cut);
+            return VisitProgram{BuildPlan(std::move(list), visit_kernels), cut};
+          }));
+    }
+    return {std::move(layers), std::move(pass),   std::move(input),
+            std::move(output), std::move(visits), dsp};
+  }
+
   // ---- one ubatch ----
-  void Ubatch(Session& ss, std::span<const std::int32_t> tok, int first_idx,
+  void Ubatch(const PrefillPrograms& programs, const PrefillInputs& inputs,
+              Session& ss, std::span<const std::int32_t> tok, int first_idx,
               bool last_ubatch, const LogitsSink& sink,
               YieldRun* yr = nullptr) {
     T = static_cast<int>(tok.size());
@@ -2914,98 +3064,11 @@ struct Engine::Impl {
     Check(hipMemcpyAsync(tok_d, tok.data(), tok.size() * 4,
                          hipMemcpyHostToDevice, s),
           "token copy");
-    kk::EmbedRows(s, static_cast<int>(w->token_embd.type), D(w->token_embd),
-                  kEmbd, tok_d, T, cur, kEmbd);
-    kk::RmsNorm(s, cur, kEmbd, DF(w->token_embd_norm), cur, kEmbd, kEmbd, T,
-                cfg->rms_eps);
-    for (const InputRows& r :
-         input_rows) {  // image rows replace the (normed) embeddings
-      const std::size_t lo = std::max<std::size_t>(r.first, first_idx);
-      const std::size_t hi = std::min<std::size_t>(
-          r.first + r.count, first_idx + static_cast<std::size_t>(T));
-      if (lo >= hi)
-        continue;
-      Check(hipMemcpyAsync(cur + (lo - first_idx) * kEmbd,
-                           r.device + (lo - r.first) * kEmbd,
-                           (hi - lo) * kEmbd * sizeof(float),
-                           hipMemcpyDeviceToDevice, s),
-            "input rows copy");
-    }
     nblocks = 0;
-    UploadDenseItems();
-    int visit = 0;
-    for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) {
-      Layer(ss, ip, ip, nullptr);
-      Tap(visit++, "l_out");
-      MaybeYield(yr, true);
-    }
-    kk::Copy(s, cur, prelude, T * kEmbd);
-    const int prelude_n = nblocks;
-    const int core_len = static_cast<int>(cfg->CoreLen());
-    for (int pass = 0; pass < static_cast<int>(cfg->n_passes); ++pass) {
-      int bank_n = 0;
-      if (pass > 0) {
-        // The previous pass's core blocks and end state become the message bank
-        // (buffer swaps).
-        for (int i = prelude_n + 1; i < nblocks; ++i)
-          std::swap(blocks[i], bank[bank_n++]);
-        std::swap(cur, bankout);
-        kk::Copy(s, prelude, cur, T * kEmbd);
-        nblocks = prelude_n;
-      }
-      // A layer's messages depend only on the bank: the next layer's are
-      // mixed on the side stream while this layer runs (two buffers).
-      float* mbuf[2] = {msgs, msgs_next};
-      auto launch_msgs = [&](int il) {
-        const int b = (il - static_cast<int>(cfg->core_start)) & 1;
-        Check(hipEventRecord(ev_bank, s), "msgs");
-        Check(hipStreamWaitEvent(ps, ev_bank, 0), "msgs");
-        kk::MixStates st{};
-        for (int i = 0; i < bank_n; ++i)
-          st.ptr[st.n++] = bank[i];
-        st.ptr[st.n++] = bankout;
-        // Long ubatches also take the messages' inverse RMS from the mix
-        // (the controllers' gates then skip that half of their prologue); on
-        // short ones the longer side-stream chain would delay the next layer.
-        kk::Mix(ps, st, msgq[il], 4, kEmbd, T, mbuf[b], cfg->rms_eps,
-                T >= kMsgInvTokens ? minv[b] : nullptr);
-        Check(hipEventRecord(ev_msg[b], ps), "msgs");
-      };
-      if (pass > 0)
-        launch_msgs(static_cast<int>(cfg->core_start));
-      for (int ip = static_cast<int>(cfg->core_start);
-           ip < static_cast<int>(cfg->core_end); ++ip) {
-        const int b = (ip - static_cast<int>(cfg->core_start)) & 1;
-        const bool more = ip + 1 < static_cast<int>(cfg->core_end);
-        if (pass == 0) {
-          Layer(ss, ip, ip, nullptr);
-        } else {
-          Check(hipStreamWaitEvent(s, ev_msg[b], 0), "msgs");
-          // The other buffer was read by the previous layer, which is queued
-          // on `s` before this point.
-          const int slot = static_cast<int>(cfg->n_phys) +
-                           (pass - 1) * core_len +
-                           (ip - static_cast<int>(cfg->core_start));
-          msg_inv = T >= kMsgInvTokens ? minv[b] : nullptr;
-          Layer(ss, ip, slot, mbuf[b], [&] {
-            if (more)
-              launch_msgs(ip + 1);
-          });
-        }
-        Tap(visit++, "l_out");
-        // A yield lets other sessions reuse the message buffers.
-        if (MaybeYield(yr, true) && pass > 0 && more)
-          launch_msgs(ip + 1);
-      }
-    }
-    for (int ip = static_cast<int>(cfg->core_end);
-         ip < static_cast<int>(cfg->n_phys); ++ip) {
-      Layer(ss, ip, ip, nullptr);
-      Tap(visit++, "l_out");
-      if (visit < 48)
-        MaybeYield(yr,
-                   true);  // (the last visit is followed by the head)
-    }
+    PrefillPass pass{*this, ss, programs, inputs, first_idx};
+    core::plan::ExecutePlan(
+        programs.trunk[T >= kMsgInvTokens], &pass, [&] { return pass.fork(); },
+        [&] { return pass.join(); });
     ss.pos_ += T;
     const bool has_cps = ubatch_cps != nullptr && !ubatch_cps->empty();
     bool has_interior = false, has_at_end = false;
@@ -3017,43 +3080,25 @@ struct Engine::Impl {
           has_at_end = true;
       }
     }
-    if (!last_ubatch && !sink && !dsp && !has_cps)
+    if (!last_ubatch && !sink && !programs.drafter && !has_cps)
       return;
 
     // output: attention-residual mix, norm, lm head, soft cap, crop
-    const bool need_all = dsp || sink || has_interior;
+    const bool need_all = programs.drafter || sink || has_interior;
     const int out_n = need_all ? T : 1;
     const std::size_t out_off =
         need_all ? 0 : static_cast<std::size_t>(T - 1) * kEmbd;
-    {
-      kk::MixStates st = States(cur);
-      for (int i = 0; i < st.n; ++i)
-        st.ptr[i] += out_off;
-      kk::Mix(s, st, DF(w->output_res_query), 1, kEmbd, out_n, mixf,
-              cfg->rms_eps, nullptr);
-    }
-    kk::RmsNorm(s, mixf, kEmbd, DF(w->output_norm), hn, kEmbd, kEmbd, out_n,
-                cfg->rms_eps);
-    if (dsp) {
-      CaptureFeature(s, hn, T, 3, p_feat);
-      std::vector<Drafter::InjectCapture> dcaps;
-      if (has_interior) {
-        for (const auto& cp : *ubatch_cps)
-          if (cp.draft_f != nullptr)
-            dcaps.push_back({cp.local_t - 1, cp.draft_f});
-      }
-      dsp->Inject(s, ss.draft_, p_feat, static_cast<std::size_t>(pos0), T,
-                  dcaps);
-      if (!last_ubatch && !sink && !has_cps)
-        return;
-    }
+    PrefillHead head{*this,   ss,          programs.drafter.get(),
+                     inputs,  hn,          out_n,
+                     out_off, has_interior};
+    core::plan::ExecutePlan(programs.head_input, &head);
+    if (!last_ubatch && !sink && !has_cps)
+      return;
     const int V = static_cast<int>(cfg->n_vocab_text);
-    const LoraSpan lora_rows[]{SessionSpan(~0U, &ss)};
     auto chunk = [&](const float* src_hn, int n, std::vector<float>* host) {
-      G(w->output, src_hn, kEmbd, logits_d, V, n, V);
-      Project(head_terms, s, lora_rows, kEmbd, n, {{src_hn, logits_d, V, V}});
-      kk::Softcap(s, logits_d, static_cast<std::int64_t>(n) * V,
-                  cfg->logit_softcap);
+      head.x = src_hn;
+      head.n = n;
+      core::plan::ExecutePlan(programs.head_output, &head);
       host->resize(static_cast<std::size_t>(n) * V);
       Check(hipMemcpyAsync(host->data(), logits_d, host->size() * 4,
                            hipMemcpyDeviceToHost, s),
@@ -3672,20 +3717,30 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
     return false;
   {
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    if (I.p_feat == nullptr)
-      I.p_feat =
-          I.NewBuf(static_cast<std::size_t>(ubatch_) * Drafter::kFeatureFloats);
     if (I.cp_draft_f == nullptr)
       I.cp_draft_f = I.NewBuf(kMaxPassCheckpoints * kEmbd);
   }
+  if (I.prefill_features.empty())
+    (void)I.AcquireFeatures();
   // the decode graphs gain the feature copies: capture them again
   I.DropGraphs();
+  auto old_drafter = std::move(I.dsp);
+  I.dsp = std::move(d);
+  try {
+    I.ShareDraftHeadLora();
+    I.PreparePlans();
+  } catch (const std::exception& ex) {
+    I.dsp = std::move(old_drafter);
+    if (error)
+      *error = ex.what();
+    return false;
+  }
   capacities_.draft = requested;
   capacities_.batch =
       std::min<std::size_t>(capacities_.batch, dsp::kHeadSessions);
-  I.dsp = std::move(d);
+  if (old_drafter)
+    weight_bytes_ -= old_drafter->weight_bytes();
   weight_bytes_ += I.dsp->weight_bytes();
-  I.ShareDraftHeadLora();
   return true;
 }
 
@@ -3721,6 +3776,7 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
     try {
       I.InitLora();
       I.ShareDraftHeadLora();
+      I.PreparePlans();
     } catch (...) {
       for (auto& f : I.lf) {
         f.inputs = {};
@@ -3728,6 +3784,8 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
         f.expert_gate = {};
         f.expert_down = {};
       }
+      if (I.dsp)
+        I.dsp->SetHeadDelta({});
       I.head_terms = {};
       I.main_terms = {};
       I.decode_terms = {};
@@ -3787,15 +3845,18 @@ void Engine::ConfigureLora(Session& s,
   // Earlier passes may still read the old words.
   Check(hipStreamSynchronize(I.s), "lora words");
   Check(hipStreamSynchronize(I.ds), "lora words");
-  if (!s.lora_words_) {
+  std::shared_ptr<void> buffer;
+  if (s.lora_words_.use_count() == 1) {
+    buffer = s.lora_words_;
+  } else {
     void* p = nullptr;
     Check(hipMalloc(&p, std::max<std::size_t>(bytes, sizeof(LoraWord))),
           "lora words");
-    s.lora_words_ = std::shared_ptr<void>(p, [](void* q) { (void)hipFree(q); });
+    buffer = std::shared_ptr<void>(p, [](void* q) { (void)hipFree(q); });
   }
-  Check(hipMemcpy(s.lora_words_.get(), words.data(), bytes,
-                  hipMemcpyHostToDevice),
+  Check(hipMemcpy(buffer.get(), words.data(), bytes, hipMemcpyHostToDevice),
         "lora words");
+  s.lora_words_ = std::move(buffer);
   s.term_layout_ = std::move(layout);
   s.head_term_ = I.head_terms.Active(mask);
   s.lora_ = std::move(loras);
@@ -3965,6 +4026,12 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     }
   } rows_scope{impl_.get(), impl_->input_rows, impl_->ubatch_cps};
   impl_->input_rows = rows;
+  // A yielded pass may resume after another thread attaches adapters or a
+  // drafter.
+  const auto programs = impl_->prefill;
+  Impl::PrefillInputs inputs{
+      s.lora_words_, programs->drafter ? impl_->AcquireFeatures() : nullptr};
+  std::ranges::copy(s.term_layout_, inputs.layout.begin());
   std::size_t done = 0;
   std::size_t next_cp = 0;
   while (done < tokens.size()) {
@@ -4004,13 +4071,13 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     constexpr std::size_t kConvFloats = Impl::kCpConvFloats;
     if (n_interior > 0) {
       float* conv = impl_->cp_conv;
-      float* draft_f = impl_->dsp ? impl_->cp_draft_f : nullptr;
+      float* draft_f = programs->drafter ? impl_->cp_draft_f : nullptr;
       if (impl_->cp_busy) {  // a prefill inside another's yield
         const std::shared_lock<std::shared_mutex> gate(CaptureGate());
         Check(hipMalloc(reinterpret_cast<void**>(&cp_dev.conv),
                         n_interior * kConvFloats * sizeof(float)),
               "cp conv alloc");
-        if (impl_->dsp)
+        if (programs->drafter)
           Check(hipMalloc(reinterpret_cast<void**>(&cp_dev.draft_f),
                           n_interior * kEmbd * sizeof(float)),
                 "cp draft_f alloc");
@@ -4035,13 +4102,14 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     s.BackRows(s.pos_, s.pos_ + n, true);
     // Record drafter first position after gap-restart check for this ubatch.
     const std::size_t draft_first =
-        impl_->dsp ? ((u_start > s.draft_.valid || u_start < s.draft_.first)
-                          ? u_start
-                          : s.draft_.first)
-                   : 0;
+        programs->drafter
+            ? ((u_start > s.draft_.valid || u_start < s.draft_.first)
+                   ? u_start
+                   : s.draft_.first)
+            : 0;
     impl_->ubatch_cps = u_cps.empty() ? nullptr : &u_cps;
-    impl_->Ubatch(s, tokens.subspan(done, n), static_cast<int>(done),
-                  done + n == tokens.size(), sink, yr);
+    impl_->Ubatch(*programs, inputs, s, tokens.subspan(done, n),
+                  static_cast<int>(done), done + n == tokens.size(), sink, yr);
     impl_->ubatch_cps = nullptr;
     done += n;
     if (!u_cps.empty()) {
@@ -4053,7 +4121,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
         pub.conv = cp.conv;
         pub.logits = cp.logits;
         pub.draft_f = cp.draft_f;
-        if (impl_->dsp) {
+        if (programs->drafter) {
           pub.draft_first = draft_first;
           pub.draft_valid = cp.position;
           pub.draft_f_pos = cp.position - 1;

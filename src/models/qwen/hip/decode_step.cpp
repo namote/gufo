@@ -5,468 +5,507 @@
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/output_head.hpp"
-#include "src/models/qwen/modules/modules.hpp"
+#include "src/models/qwen/hip/projection_rows.hpp"
+#include "src/models/qwen/launch_plan.hpp"
 
 namespace gufo::hip {
 
-void LaunchQwenOutputHead(const models::QwenModelWeights& weights,
-                          const float* hidden, float* normed, float* logits,
-                          hipStream_t stream,
-                          const quant::exl3::ReferenceScratch* exl3) {
-  const std::size_t hidden_size = weights.config.hidden_size;
-  const auto* norm = static_cast<const float*>(weights.output_norm.data);
-  if (weights.head_in_rotation != nullptr) {
-    LaunchRMSNormRotated(hidden, norm, normed, hidden_size, 1e-6F,
-                         weights.head_in_rotation, stream);
-  } else {
-    LaunchRMSNorm(hidden, norm, normed, hidden_size, 1e-6F, stream);
+namespace {
+struct HeadCall : QwenOutputRow {
+  const auto& c() const { return weights.config; }
+  template<bool rotated>
+  void Norm() {
+    const auto* w = static_cast<const float*>(weights.output_norm.data);
+    if constexpr (rotated)
+      LaunchRMSNormRotated(hidden, w, normed, c().hidden_size, 1e-6F,
+                           weights.head_in_rotation, stream);
+    else
+      LaunchRMSNorm(hidden, w, normed, c().hidden_size, 1e-6F, stream);
   }
-  if (IsExl3(weights.output)) {
+  void Dense() {
+    LaunchGEMV(weights.output.data, weights.output.type, normed, logits,
+               c().vocab_size, c().hidden_size, stream);
+  }
+  void Exl3() {
     LaunchExl3Projection(weights.output, normed, 1, logits, exl3, stream);
-    return;
   }
-  LaunchGEMV(weights.output.data, weights.output.type, normed, logits,
-             weights.config.vocab_size, hidden_size, stream);
+  void Terms() {
+    QwenHeadLora(*terms, weights, hidden, normed, plain, logits, c().vocab_size,
+                 1);
+  }
+  void DecodeSample() {
+    LaunchBatchedGPUArgmax(logits, sampled, 1, c().GenerationVocabSize(),
+                           scratch, stream);
+  }
+  void PromptSample() {
+    LaunchGPUArgmax(logits, sampled, c().GenerationVocabSize(), stream);
+  }
+};
+}  // namespace
+models::qwen::TextProgram QwenOutputRow::Bind(const models::QwenModelWeights& w,
+                                              bool prefill, bool sample,
+                                              bool adapted) {
+  using namespace core::plan;
+  using H = HeadCall;
+  return BuildPlan(models::qwen::TextHead(w, prefill, sample, adapted),
+                   {{"head_norm", FamilyKernel<H, &H::Norm<false>>},
+                    {"head_rotated", FamilyKernel<H, &H::Norm<true>>},
+                    {"head", FamilyKernel<H, &H::Dense>},
+                    {"head_exl3", FamilyKernel<H, &H::Exl3>},
+                    {"head_terms", FamilyKernel<H, &H::Terms>},
+                    {"argmax", FamilyKernel<H, &H::DecodeSample>},
+                    {"prompt_argmax", FamilyKernel<H, &H::PromptSample>}});
 }
-
-void EmitDecodeRouteTelemetry(const models::QwenModelWeights& weights,
-                              const QwenExecutionPolicy& policy) {
-  if (!detail::DispatchTelemetryEnabled()) {
-    return;
+void QwenOutputRow::Run(const models::qwen::TextProgram& program) const {
+  HeadCall f{*this};
+  core::plan::ExecutePlan(program, &f);
+}
+namespace {
+using namespace core::plan;
+using Program = models::qwen::TextProgram;
+struct DecodeCall {
+  QwenGpuArena& arena;
+  const models::QwenModelWeights& weights;
+  QwenGpuScratchView s;
+  const QwenTerms& lora;
+  QwenRecurrentStateIo recurrent_state;
+  models::qwen::vision::DeviceInput& vision;
+  const float* settings;
+  const QwenAbliterationPlan& directions;
+  bool residual;
+  unsigned pos, groups;
+  const models::qwen::ModelConfig& c = weights.config;
+  unsigned l{};
+  bool fused{};
+  const Exl3NormGroup *attn_rotated{}, *ffn_rotated{};
+  hipStream_t stream = arena.stream;
+  const quant::exl3::ReferenceScratch* exl3 = arena.Exl3Scratch();
+  const std::size_t h = c.hidden_size, a = c.AttentionSize(),
+                    kv_width = std::size_t(c.num_key_value_heads) * c.head_dim,
+                    intermediate = c.intermediate_size;
+  const unsigned* position = s.decode.prompt_tokens.data() + 1;
+  const std::size_t total_k = arena.GetAttentionKvPlaneElements();
+  const auto& w() const { return weights.layers[l]; }
+  unsigned attn_layer() const { return l / c.full_attention_interval; }
+  float* x() const { return s.decode.normed.data(); }
+  float* ctx() const { return s.ssm.out.data(); }
+  float* y() const { return s.attention.output.data(); }
+  decltype(models::QwenLayerRotation::attn_out_in) writer_rotation{};
+  unsigned width{};
+  void embed() {
+    LaunchEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
+                          s.decode.prompt_tokens.data(), s.decode.hidden.data(),
+                          h, stream);
   }
-  for (std::uint32_t layer_index = 0; layer_index < weights.config.num_layers;
-       ++layer_index) {
-    const auto& layer = weights.layers[layer_index];
-    const auto resolution = ResolveQwenLayerRouteWithReasons(
-        policy, QwenExecutionMode::kDecode, layer.is_full_attention);
+  void image() { vision.Inject(s.decode.hidden.data(), pos, 1, h, 1, stream); }
+  void input_norm() {
+    LaunchRMSNorm(s.decode.hidden.data(),
+                  static_cast<const float*>(w().attn_norm.data),
+                  s.decode.normed.data(), h, 1e-6F, stream);
+  }
+  void input_norm_rotated() {
+    LaunchRMSNormRotated(
+        s.decode.hidden.data(), static_cast<const float*>(w().attn_norm.data),
+        s.decode.normed.data(), h, 1e-6F, w().rotation.attn_in, stream);
+  }
+  template<bool Ffn>
+  void norm_exl3() {
+    const auto* group = Ffn ? ffn_rotated : attn_rotated;
+    const auto* gamma =
+        static_cast<const float*>((Ffn ? w().ffn_norm : w().attn_norm).data);
+    if (!LaunchExl3FastRmsNorm(s.decode.hidden.data(), gamma,
+                               s.decode.normed.data(), h, 1e-6F,
+                               std::span(group->inputs).first(group->count),
+                               FastExl3Workspace(*exl3), stream))
+      throw std::logic_error("bound EXL3 norm rejected");
+  }
+  void ffn_norm() {
+    LaunchRMSNorm(s.decode.hidden.data(),
+                  static_cast<const float*>(w().ffn_norm.data),
+                  s.decode.normed.data(), h, 1e-6F, stream);
+  }
+  void ffn_norm_rotated() {
+    LaunchRMSNormRotated(
+        s.decode.hidden.data(), static_cast<const float*>(w().ffn_norm.data),
+        s.decode.normed.data(), h, 1e-6F, w().rotation.ffn_in, stream);
+  }
+  template<Exl3Group Group>
+  void exl_group() {
+    LaunchExl3Group<Group>(w(), s, 1, exl3, stream,
+                           Group != Exl3Group::GateUp && attn_rotated);
+  }
+  void qkv() {
+    LaunchFusedQKVProjections(w().attn_q.data, w().attn_q.type, w().attn_k.data,
+                              w().attn_k.type, w().attn_v.data, w().attn_v.type,
+                              s.decode.normed.data(), s.ssm.qkv.data(),
+                              s.attention.k.data(), s.attention.v.data(), 2 * a,
+                              kv_width, h, stream);
+  }
+  void unpack() {
+    LaunchUnpackQG(s.ssm.qkv.data(), s.attention.q.data(), s.ssm.gate.data(),
+                   c.num_attention_heads, c.head_dim, stream);
+  }
+  void qk_rope_store() {
+    LaunchFusedQKNormRoPEKvWrite(
+        s.attention.q.data(), s.attention.k.data(), s.attention.v.data(),
+        static_cast<const float*>(w().attn_q_norm.data),
+        static_cast<const float*>(w().attn_k_norm.data), s.attention.q.data(),
+        s.attention.k.data(), arena.d_kv_cache,
+        OffsetIfPresent(arena.d_kv_cache, total_k), arena.d_attention_kv_f16,
+        OffsetIfPresent(static_cast<std::uint16_t*>(arena.d_attention_kv_f16),
+                        total_k),
+        arena.GetKvBlockTable(), attn_layer(), position, arena.GetMaxContext(),
+        c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
+        c.rope_theta, 1e-6F, stream, vision.rope());
+  }
+  void q_norm() {
+    LaunchPerHeadRMSNorm(
+        s.attention.q.data(), static_cast<const float*>(w().attn_q_norm.data),
+        s.attention.q.data(), c.num_attention_heads, c.head_dim, 1e-6F, stream);
+  }
+  void k_norm() {
+    LaunchPerHeadRMSNorm(
+        s.attention.k.data(), static_cast<const float*>(w().attn_k_norm.data),
+        s.attention.k.data(), c.num_key_value_heads, c.head_dim, 1e-6F, stream);
+  }
+  void rope() {
+    LaunchRoPE(s.attention.q.data(), s.attention.k.data(),
+               c.num_attention_heads, c.num_key_value_heads, c.head_dim,
+               c.rotary_dim, position, c.rope_theta, stream, vision.rope());
+  }
+  void tail_write() {
+    LaunchKvarnWriteRows(s.attention.k.data(), s.attention.v.data(),
+                         arena.GetKvarnView(), attn_layer(), position, 0, 1,
+                         stream);
+  }
+  void kvarn_attention() {
+    LaunchKvarnDecodeAttention(s.attention.q.data(), s.ssm.gate.data(),
+                               arena.GetKvarnView(), s.ssm.out.data(),
+                               attn_layer(), position, pos, 1, groups, 0,
+                               arena.GetKvarnScratch(), stream);
+  }
+  void split_attention() {
+    LaunchAttention(
+        s.attention.q.data(), s.attention.k.data(), s.attention.v.data(),
+        s.ssm.gate.data(), arena.d_kv_cache,
+        OffsetIfPresent(arena.d_kv_cache, total_k), arena.d_attention_kv_f16,
+        OffsetIfPresent(static_cast<std::uint16_t*>(arena.d_attention_kv_f16),
+                        total_k),
+        arena.GetKvBlockTable(), s.ssm.out.data(), attn_layer(), pos,
+        arena.GetMaxContext(), c.num_attention_heads, c.num_key_value_heads,
+        c.head_dim, stream, s.attention.split_k.data(), fused);
+  }
+  void attention() {
+    LaunchAttention(
+        s.attention.q.data(), s.attention.k.data(), s.attention.v.data(),
+        s.ssm.gate.data(), arena.d_kv_cache,
+        OffsetIfPresent(arena.d_kv_cache, total_k), arena.d_attention_kv_f16,
+        OffsetIfPresent(static_cast<std::uint16_t*>(arena.d_attention_kv_f16),
+                        total_k),
+        arena.GetKvBlockTable(), s.ssm.out.data(), attn_layer(), position,
+        arena.GetMaxContext(), c.num_attention_heads, c.num_key_value_heads,
+        c.head_dim, stream, fused);
+  }
+  void ssm_inputs() {
+    LaunchFusedSSMInputProjections(
+        w().attn_qkv.data, w().attn_qkv.type, w().attn_gate.data,
+        w().attn_gate.type, w().ssm_alpha.data, w().ssm_alpha.type,
+        w().ssm_beta.data, w().ssm_beta.type, s.decode.normed.data(),
+        s.ssm.qkv.data(), s.ssm.gate.data(), s.ssm.alpha.data(),
+        s.ssm.beta.data(), h, c.SsmQkvSize(), c.ssm_inner_size,
+        c.ssm_time_step_rank, stream);
+  }
+  void recurrence() {
+    LaunchSSMConvRecurrence(
+        s.ssm.qkv.data(), static_cast<const float*>(w().ssm_conv1d.data),
+        recurrent_state, s.ssm.conv_out.data(), s.ssm.alpha.data(),
+        s.ssm.beta.data(), static_cast<const float*>(w().ssm_a.data),
+        static_cast<const float*>(w().ssm_dt.data),
+        static_cast<const float*>(w().ssm_norm.data), s.ssm.gate.data(),
+        s.ssm.out.data(), c.SsmLayerIndex(l), c.SsmQkvSize(), c.ssm_group_count,
+        c.ssm_time_step_rank, c.ssm_state_size, c.SsmValueSize(), stream,
+        arena.GetSsmReplayCapture(), arena.GetRecurrentStateStorage());
+  }
+  void qkv_terms() {
+    lora.Run(QwenSite::kInputs, l, s.decode.normed.data(), h,
+             {{s.ssm.qkv.data(), 2 * a},
+              {s.attention.k.data(), kv_width},
+              {s.attention.v.data(), kv_width}},
+             1);
+  }
+  void ssm_terms() {
+    lora.Run(QwenSite::kInputs, l, x(), h,
+             {{s.ssm.qkv.data(), c.SsmQkvSize()},
+              {s.ssm.gate.data(), c.ssm_inner_size},
+              {s.ssm.alpha.data(), c.ssm_time_step_rank},
+              {s.ssm.beta.data(), c.ssm_time_step_rank}},
+             1);
+  }
+  void gate_terms() {
+    lora.Run(
+        QwenSite::kGateUp, l, x(), h,
+        {{s.ffn.gate.data(), intermediate}, {s.ffn.up.data(), intermediate}},
+        1);
+  }
+  void down_terms() {
+    lora.Run(QwenSite::kDown, l, s.ffn.activation.data(), intermediate,
+             {{s.ffn.out.data(), h}}, 1);
+  }
+  template<auto Method>
+  void projection(const BoundLaunch& op) {
+    using namespace models::qwen;
+    const auto r = static_cast<TextMatrix>(op.shape.range);
+    const auto& weight = w().*text_matrices[r];
+    float* outputs[] = {
+        s.ssm.alpha.data(), s.ssm.beta.data(), y(), y(), s.ffn.gate.data(),
+        s.ffn.up.data(),    s.ffn.out.data()};
+    const auto* input = r == Wo || r == Ws ? ctx()
+                        : r == Wd          ? s.ffn.activation.data()
+                                           : x();
+    QwenProjectionRows rows{weight, input,         outputs[r - Wa],
+                            1,      op.shape.cols, op.shape.inner,
+                            stream, exl3};
+    (rows.*Method)();
+  }
+  void swiglu() {
+    LaunchBatchedSwiGLUActivation(s.ffn.gate.data(), s.ffn.up.data(),
+                                  s.ffn.activation.data(), nullptr,
+                                  intermediate, stream);
+  }
+  void exl3_mlp() {
+    LaunchExl3SwiGLUMlp(w().ffn_gate, w().ffn_up, w().ffn_down,
+                        s.decode.normed.data(), 1, s.ffn.gate.data(),
+                        s.ffn.up.data(), s.ffn.activation.data(),
+                        s.ffn.out.data(), exl3, stream, ffn_rotated);
+  }
+  void gate_swiglu() {
+    LaunchFusedSwiGLUGEMV(w().ffn_gate.data, w().ffn_gate.type, w().ffn_up.data,
+                          w().ffn_up.type, s.decode.normed.data(),
+                          s.ffn.activation.data(), intermediate, h, stream);
+  }
+  void rotate_down() {
+    LaunchRotateRowsFp32(s.ffn.activation.data(), w().rotation.ffn_down_in, 1,
+                         intermediate, stream);
+  }
+
+  void rotate_writer() {
+    LaunchRotateRowsFp32(ctx(), writer_rotation, 1, width, stream);
+  }
+  void writer_terms() {
+    lora.Run(QwenSite::kWriter, l, ctx(), width, {{y(), h}}, 1);
+  }
+  void writer_direction() {
+    directions.Run(y(), settings, l, adapt::AbliterationPoint::kAttention, 1,
+                   stream);
+  }
+  void mlp_direction() {
+    directions.Run(s.ffn.out.data(), settings, l,
+                   adapt::AbliterationPoint::kMlp, 1, stream);
+  }
+  void residual_direction() {
+    if (residual)
+      directions.Run(s.decode.hidden.data(), settings, l,
+                     adapt::AbliterationPoint::kResidual, 1, stream);
+  }
+  void writer_add() {
+    LaunchResidualAdd(s.decode.hidden.data(), y(), s.decode.hidden.data(), h,
+                      stream);
+  }
+  void ffn_add() {
+    LaunchResidualAdd(s.decode.hidden.data(), s.ffn.out.data(),
+                      s.decode.hidden.data(), h, stream);
+  }
+  void tap() {
+    if (auto j = arena.GetTargetLayerCaptureIndex(l))
+      HIP_CHECK(hipMemcpyAsync(arena.d_target_layer_features + *j * h,
+                               s.decode.hidden.data(), h * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream));
+  }
+  template<auto Method>
+  static constexpr auto family = FamilyKernel<DecodeCall, Method>;
+  static KernelTable Kernels() {
+    using F = DecodeCall;
+    return {{"embed", family<&F::embed>},
+            {"image", family<&F::image>},
+            {"input_norm", family<&F::input_norm>},
+            {"input_norm_rotated", family<&F::input_norm_rotated>},
+            {"input_norm_exl3", family<&F::norm_exl3<false>>},
+            {"ffn_norm", family<&F::ffn_norm>},
+            {"ffn_norm_rotated", family<&F::ffn_norm_rotated>},
+            {"ffn_norm_exl3", family<&F::norm_exl3<true>>},
+            {"exl3_qkv", family<&F::exl_group<Exl3Group::Attention>>},
+            {"exl3_qkvz", family<&F::exl_group<Exl3Group::Recurrent>>},
+            {"qkv", family<&F::qkv>},
+            {"unpack", family<&F::unpack>},
+            {"qk_rope_store", family<&F::qk_rope_store>},
+            {"q_norm", family<&F::q_norm>},
+            {"k_norm", family<&F::k_norm>},
+            {"rope", family<&F::rope>},
+            {"tail_write", family<&F::tail_write>},
+            {"kvarn_attention", family<&F::kvarn_attention>},
+            {"split_attention", family<&F::split_attention>},
+            {"attention", family<&F::attention>},
+            {"ssm_inputs", family<&F::ssm_inputs>},
+            {"recurrence", family<&F::recurrence>},
+            {"qkv_terms", family<&F::qkv_terms>},
+            {"ssm_terms", family<&F::ssm_terms>},
+            {"gate_terms", family<&F::gate_terms>},
+            {"down_terms", family<&F::down_terms>},
+            {"gemv", family<&F::projection<&QwenProjectionRows::Gemv>>},
+            {"swiglu", family<&F::swiglu>},
+            {"exl3_mlp", family<&F::exl3_mlp>},
+            {"gate_swiglu", family<&F::gate_swiglu>},
+            {"rotate_down", family<&F::rotate_down>},
+            {"exl3_gate_up", family<&F::exl_group<Exl3Group::GateUp>>},
+            {"rotate_writer", family<&F::rotate_writer>},
+            {"exl3", family<&F::projection<
+                         &QwenProjectionRows::Exl3<Exl3Pass::kDecodeVerify>>>},
+            {"writer_terms", family<&F::writer_terms>},
+            {"writer_direction", family<&F::writer_direction>},
+            {"mlp_direction", family<&F::mlp_direction>},
+            {"residual_direction", family<&F::residual_direction>},
+            {"writer_add", family<&F::writer_add>},
+            {"ffn_add", family<&F::ffn_add>},
+            {"tap", family<&F::tap>}};
+  }
+};
+}  // namespace
+struct QwenPassPrograms::Decode {
+  struct Layer {
+    Program mixer[2], ffn[4];
+    QwenLayerRouteResolution telemetry;
+    unsigned mixer_mask, ffn_mask;
+    decltype(models::QwenLayerRotation::attn_out_in) rotation;
+    unsigned width;
+    bool fused;
+    Exl3NormGroup attn_rotated, ffn_rotated;
+  };
+  std::vector<Layer> layers;
+  Program start, end;
+};
+void QwenGpuExecutor::EmitDecodeRouteTelemetry() const {
+  if (!detail::DispatchTelemetryEnabled())
+    return;
+  for (unsigned i = 0; i < programs_->decode->layers.size(); ++i) {
+    const auto& r = programs_->decode->layers[i].telemetry;
     detail::EmitQwenRouteResolution(
-        "decode", layer_index, layer.is_full_attention ? "attention" : "ssm",
-        resolution.plan.Fingerprint(),
-        static_cast<std::uint32_t>(resolution.rejected));
+        "decode", i, r.plan.full_attention ? "attention" : "ssm",
+        r.plan.Fingerprint(), static_cast<unsigned>(r.rejected));
   }
 }
-
-void ExecuteDecodeStep(
-    QwenGpuArena& arena, const models::QwenModelWeights& weights,
-    const QwenExecutionPolicy& policy, tokenization::TokenId token_id,
-    std::uint32_t pos, bool compute_logits,
-    QwenRecurrentStateIo recurrent_state,
-    models::qwen::vision::DeviceInput* image_input, std::uint32_t kvarn_groups,
-    const float* abliteration_settings, const QwenAbliterationPlan* row_terms,
-    bool abliteration_residual, const QwenTerms* lora_pass, float* lora_plain) {
-  const QwenTerms inactive;
-  const QwenTerms& lora = lora_pass != nullptr ? *lora_pass : inactive;
-  const auto* rope = image_input != nullptr ? image_input->rope() : nullptr;
-  (void)token_id;
-  const auto& config = weights.config;
-  const std::size_t hidden_size = config.hidden_size;
-  const std::size_t attention_size = config.AttentionSize();
-  const std::size_t kv_size =
-      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
-  const std::size_t q_projection_size = 2 * attention_size;
-  const std::size_t ssm_qkv_size = config.SsmQkvSize();
-  const std::size_t ssm_inner_size = config.ssm_inner_size;
-  const std::size_t time_step_rank = config.ssm_time_step_rank;
-  auto scratch = arena.GetScratchView();
-  const auto* exl3 = arena.Exl3Scratch();
-  auto& decode_scratch = scratch.decode;
-  auto& attention_scratch = scratch.attention;
-  auto& ssm_scratch = scratch.ssm;
-  auto& ffn_scratch = scratch.ffn;
-  const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
-  const bool use_split_k_decode = detail::IsSplitKDecodeAttentionSupported(
-      sequence_length, config.num_attention_heads, config.num_key_value_heads,
-      config.head_dim);
-
-  // GPU parameter buffers
-  const std::uint32_t* d_in_token = decode_scratch.prompt_tokens.data();
-  const std::uint32_t* d_in_pos = decode_scratch.prompt_tokens.data() + 1;
-  auto* d_out_token = decode_scratch.sampled_token.data();
-
-  // 1. Embedding lookup
-  LaunchEmbeddingLookup(weights.token_embd.data, weights.token_embd.type,
-                        d_in_token, decode_scratch.hidden.data(), hidden_size,
-                        arena.stream);
-
-  if (image_input != nullptr)
-    image_input->Inject(decode_scratch.hidden.data(), pos, 1, hidden_size, 1,
-                        arena.stream);
-
-  // 2. Layer stack
-  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
-    const auto& layer = weights.layers[l];
-    const auto route_plan = ResolveQwenLayerRoute(
-        policy, QwenExecutionMode::kDecode, layer.is_full_attention);
-    const gufo::models::qwen::HipModuleContext module_ctx(
-        static_cast<void*>(arena.stream), l, pos);
-
-    const auto& rotation = layer.rotation;
-    // EXL3 layers norm and rotate the row for their input group in one
-    // launch (false: the usual norm below).
-    const bool attn_rotated = LaunchExl3LayerNorm(
-        layer, Exl3LayerInput::kAttention, decode_scratch.hidden.data(),
-        decode_scratch.normed.data(), hidden_size, 1e-6F, exl3, arena.stream);
-    const Exl3AttentionInputs exl3_inputs{
-        ssm_scratch.qkv.data(), attention_scratch.k.data(),
-        attention_scratch.v.data(), ssm_scratch.gate.data()};
-    if (attn_rotated) {
-      // Normed and rotated above.
-    } else if (rotation.attn_in != nullptr) {
-      LaunchRMSNormRotated(decode_scratch.hidden.data(),
-                           static_cast<const float*>(layer.attn_norm.data),
-                           decode_scratch.normed.data(), hidden_size, 1e-6F,
-                           rotation.attn_in, arena.stream);
-    } else {
-      // Pre-RMSNorm, routed through the norm module (HIP backend). Same
-      // kernel, same args, same arena slices (d_hidden in, d_normed out);
-      // behavior identical to the former inline `LaunchRMSNorm` call.
-      const auto norm_view =
-          gufo::models::qwen::MakeAttnNormView(layer, config);
-      gufo::models::qwen::NormForward(
-          module_ctx, norm_view, decode_scratch.hidden, decode_scratch.normed);
-    }
-
-    if (layer.is_full_attention) {
-      // Full attention path
-      const std::size_t total_k = arena.GetAttentionKvPlaneElements();
-      const std::uint32_t attn_layer_idx = l / config.full_attention_interval;
-
-      if (IsExl3AttentionInput(layer)) {
-        LaunchExl3AttentionInputs(layer, decode_scratch.normed.data(), 1,
-                                  exl3_inputs, exl3, arena.stream,
-                                  attn_rotated);
-      } else {
-        LaunchFusedQKVProjections(
-            layer.attn_q.data, layer.attn_q.type, layer.attn_k.data,
-            layer.attn_k.type, layer.attn_v.data, layer.attn_v.type,
-            decode_scratch.normed.data(), ssm_scratch.qkv.data(),
-            attention_scratch.k.data(), attention_scratch.v.data(),
-            q_projection_size, kv_size, hidden_size, arena.stream);
-      }
-      // Raw q (with its gate), k and v rows, before the unpack.
-      lora.Run(QwenSite::kInputs, l, decode_scratch.normed.data(), hidden_size,
-               {{ssm_scratch.qkv.data(), q_projection_size},
-                {attention_scratch.k.data(), kv_size},
-                {attention_scratch.v.data(), kv_size}},
-               1);
-      // De-interleave Q and Gate from attn_q projection
-      LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
-                     ssm_scratch.gate.data(), config.num_attention_heads,
-                     config.head_dim, arena.stream);
-
-      // QK-Norm + RoPE + KV-cache write fused into one kernel
-      // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the
-      // policy toggle as the independent reference.
-      const bool fused_qknorm_rope_kv =
-          route_plan.fuse_qk_norm_rope_kv &&
-          detail::IsFusedQkNormSupported(config.head_dim);
-      if (fused_qknorm_rope_kv) {
-        LaunchFusedQKNormRoPEKvWrite(
-            attention_scratch.q.data(), attention_scratch.k.data(),
-            attention_scratch.v.data(),
-            static_cast<const float*>(layer.attn_q_norm.data),
-            static_cast<const float*>(layer.attn_k_norm.data),
-            attention_scratch.q.data(), attention_scratch.k.data(),
-            arena.d_kv_cache, OffsetIfPresent(arena.d_kv_cache, total_k),
-            arena.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena.d_attention_kv_f16), total_k),
-            arena.GetKvBlockTable(), attn_layer_idx, d_in_pos,
-            arena.GetMaxContext(), config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, config.rotary_dim,
-            config.rope_theta, 1e-6F, arena.stream, rope);
-      } else {
-        if (!layer.attn_q_norm.empty()) {
-          LaunchPerHeadRMSNorm(
-              attention_scratch.q.data(),
-              static_cast<const float*>(layer.attn_q_norm.data),
-              attention_scratch.q.data(), config.num_attention_heads,
-              config.head_dim, 1e-6F, arena.stream);
-        }
-        if (!layer.attn_k_norm.empty()) {
-          LaunchPerHeadRMSNorm(
-              attention_scratch.k.data(),
-              static_cast<const float*>(layer.attn_k_norm.data),
-              attention_scratch.k.data(), config.num_key_value_heads,
-              config.head_dim, 1e-6F, arena.stream);
-        }
-
-        // RoPE (using device pos pointer for graph capture invariance)
-        LaunchRoPE(attention_scratch.q.data(), attention_scratch.k.data(),
-                   config.num_attention_heads, config.num_key_value_heads,
-                   config.head_dim, config.rotary_dim, d_in_pos,
-                   config.rope_theta, arena.stream, rope);
-      }
-
-      // Softmax Attention + Gating
-      if (arena.UsesKvarn()) {
-        // KVarN: the norm/RoPE step wrote no cache; rotate the rows into the
-        // FP16 tail and attend over sink, quantized groups and tail. The
-        // position comes from the device, so graph capture stays valid.
-        const auto kv = arena.GetKvarnView();
-        LaunchKvarnWriteRows(attention_scratch.k.data(),
-                             attention_scratch.v.data(), kv, attn_layer_idx,
-                             d_in_pos, 0, 1, arena.stream);
-        LaunchKvarnDecodeAttention(
-            attention_scratch.q.data(), ssm_scratch.gate.data(), kv,
-            ssm_scratch.out.data(), attn_layer_idx, d_in_pos, pos, 1,
-            kvarn_groups, 0, arena.GetKvarnScratch(), arena.stream);
-      } else if (use_split_k_decode) {
-        LaunchAttention(
-            attention_scratch.q.data(), attention_scratch.k.data(),
-            attention_scratch.v.data(), ssm_scratch.gate.data(),
-            arena.d_kv_cache, OffsetIfPresent(arena.d_kv_cache, total_k),
-            arena.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena.d_attention_kv_f16), total_k),
-            arena.GetKvBlockTable(), ssm_scratch.out.data(), attn_layer_idx,
-            pos, arena.GetMaxContext(), config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, arena.stream,
-            attention_scratch.split_k.data(), fused_qknorm_rope_kv);
-      } else {
-        LaunchAttention(
-            attention_scratch.q.data(), attention_scratch.k.data(),
-            attention_scratch.v.data(), ssm_scratch.gate.data(),
-            arena.d_kv_cache, OffsetIfPresent(arena.d_kv_cache, total_k),
-            arena.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena.d_attention_kv_f16), total_k),
-            arena.GetKvBlockTable(), ssm_scratch.out.data(), attn_layer_idx,
-            d_in_pos, arena.GetMaxContext(), config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, arena.stream,
-            fused_qknorm_rope_kv);
-      }
-
-      if (rotation.attn_out_in != nullptr) {
-        LaunchRotateRowsFp32(ssm_scratch.out.data(), rotation.attn_out_in, 1,
-                             attention_size, arena.stream);
-      }
-      // Output projection, routed through the quant_gemm module (HIP
-      // backend). Same kernel, same args, same arena slices (d_ssm_out in,
-      // d_attn_out out); behavior-identical to the former inline `LaunchGEMV`.
-      if (IsExl3(layer.attn_output)) {
-        LaunchExl3Projection(layer.attn_output, ssm_scratch.out.data(), 1,
-                             attention_scratch.output.data(), exl3,
-                             arena.stream);
-      } else {
-        gufo::models::qwen::QuantGemm(module_ctx, layer.attn_output,
-                                      ssm_scratch.out.first(attention_size),
-                                      hidden_size, attention_size,
-                                      attention_scratch.output);
-      }
-      lora.Run(QwenSite::kWriter, l, ssm_scratch.out.data(), attention_size,
-               {{attention_scratch.output.data(), hidden_size}}, 1);
-    } else {
-      // SSM path
-
-      if (IsExl3AttentionInput(layer)) {
-        // EXL3 qkv and z; alpha and beta stay unquantized GGUF tensors.
-        LaunchExl3AttentionInputs(layer, decode_scratch.normed.data(), 1,
-                                  exl3_inputs, exl3, arena.stream,
-                                  attn_rotated);
-        LaunchGEMV(layer.ssm_alpha.data, layer.ssm_alpha.type,
-                   decode_scratch.normed.data(), ssm_scratch.alpha.data(),
-                   time_step_rank, hidden_size, arena.stream);
-        LaunchGEMV(layer.ssm_beta.data, layer.ssm_beta.type,
-                   decode_scratch.normed.data(), ssm_scratch.beta.data(),
-                   time_step_rank, hidden_size, arena.stream);
-      } else {
-        LaunchFusedSSMInputProjections(
-            layer.attn_qkv.data, layer.attn_qkv.type, layer.attn_gate.data,
-            layer.attn_gate.type, layer.ssm_alpha.data, layer.ssm_alpha.type,
-            layer.ssm_beta.data, layer.ssm_beta.type,
-            decode_scratch.normed.data(), ssm_scratch.qkv.data(),
-            ssm_scratch.gate.data(), ssm_scratch.alpha.data(),
-            ssm_scratch.beta.data(), hidden_size, ssm_qkv_size, ssm_inner_size,
-            time_step_rank, arena.stream);
-      }
-      // Before the recurrence (and its replay capture) reads them.
-      const float* normed = decode_scratch.normed.data();
-      lora.Run(QwenSite::kInputs, l, normed, hidden_size,
-               {{ssm_scratch.qkv.data(), ssm_qkv_size},
-                {ssm_scratch.gate.data(), ssm_inner_size},
-                {ssm_scratch.alpha.data(), time_step_rank},
-                {ssm_scratch.beta.data(), time_step_rank}},
-               1);
-      LaunchSSMConvRecurrence(
-          ssm_scratch.qkv.data(),
-          static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
-          ssm_scratch.conv_out.data(), ssm_scratch.alpha.data(),
-          ssm_scratch.beta.data(), static_cast<const float*>(layer.ssm_a.data),
-          static_cast<const float*>(layer.ssm_dt.data),
-          static_cast<const float*>(layer.ssm_norm.data),
-          ssm_scratch.gate.data(), ssm_scratch.out.data(),
-          config.SsmLayerIndex(l), ssm_qkv_size, config.ssm_group_count,
-          config.ssm_time_step_rank, config.ssm_state_size,
-          config.SsmValueSize(), arena.stream, arena.GetSsmReplayCapture(),
-          arena.GetRecurrentStateStorage());
-
-      if (rotation.ssm_out_in != nullptr) {
-        LaunchRotateRowsFp32(ssm_scratch.out.data(), rotation.ssm_out_in, 1,
-                             ssm_inner_size, arena.stream);
-      }
-      if (IsExl3(layer.ssm_out)) {
-        LaunchExl3Projection(layer.ssm_out, ssm_scratch.out.data(), 1,
-                             attention_scratch.output.data(), exl3,
-                             arena.stream);
-      } else {
-        LaunchGEMV(layer.ssm_out.data, layer.ssm_out.type,
-                   ssm_scratch.out.data(), attention_scratch.output.data(),
-                   hidden_size, ssm_inner_size, arena.stream);
-      }
-      lora.Run(QwenSite::kWriter, l, ssm_scratch.out.data(), ssm_inner_size,
-               {{attention_scratch.output.data(), hidden_size}}, 1);
-    }
-
-    bool ffn_rotated = false;
-    {
-      if (row_terms)
-        row_terms->Run(attention_scratch.output.data(), abliteration_settings,
-                       l, adapt::AbliterationPoint::kAttention, 1,
-                       arena.stream);
-      gufo::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
-                                      attention_scratch.output);
-
-      {
-        // FFN Pre-RMSNorm (EXL3: fused with the gate/up input rotation).
-        ffn_rotated = LaunchExl3LayerNorm(
-            layer, Exl3LayerInput::kFfn, decode_scratch.hidden.data(),
-            decode_scratch.normed.data(), hidden_size, 1e-6F, exl3,
-            arena.stream);
-        if (ffn_rotated) {
-          // Normed and rotated above.
-        } else if (rotation.ffn_in != nullptr) {
-          LaunchRMSNormRotated(decode_scratch.hidden.data(),
-                               static_cast<const float*>(layer.ffn_norm.data),
-                               decode_scratch.normed.data(), hidden_size, 1e-6F,
-                               rotation.ffn_in, arena.stream);
-        } else {
-          LaunchRMSNorm(decode_scratch.hidden.data(),
-                        static_cast<const float*>(layer.ffn_norm.data),
-                        decode_scratch.normed.data(), hidden_size, 1e-6F,
-                        arena.stream);
-        }
-      }
-    }
-
-    // Fused SwiGLU FFN. An adapted FFN takes the unfused route, whose gate,
-    // up, activation and down rows each exist in FP32 (the fused EXL3 MLP and
-    // the fused SwiGLU GEMV hold the gate and up rows only in registers).
-    const bool lora_ffn_in = !lora.Group(QwenSite::kGateUp, l).empty();
-    const bool lora_ffn =
-        lora_ffn_in || !lora.Group(QwenSite::kDown, l).empty();
-    const std::size_t intermediate = config.intermediate_size;
-    if (lora_ffn && (IsExl3(layer.ffn_gate) || lora_ffn_in)) {
-      const float* normed = decode_scratch.normed.data();
-      if (IsExl3(layer.ffn_gate)) {
-        // The plain normed row: no input_rotated slab is used.
-        const Exl3GroupOutput gate_up[] = {
-            {&layer.ffn_gate, ffn_scratch.gate.data()},
-            {&layer.ffn_up, ffn_scratch.up.data()}};
-        LaunchExl3Projections(gate_up, normed, 1, exl3, arena.stream);
-      } else {
-        LaunchGEMV(layer.ffn_gate.data, layer.ffn_gate.type, normed,
-                   ffn_scratch.gate.data(), intermediate, hidden_size,
-                   arena.stream);
-        LaunchGEMV(layer.ffn_up.data, layer.ffn_up.type, normed,
-                   ffn_scratch.up.data(), intermediate, hidden_size,
-                   arena.stream);
-      }
-      lora.Run(QwenSite::kGateUp, l, normed, hidden_size,
-               {{ffn_scratch.gate.data(), intermediate},
-                {ffn_scratch.up.data(), intermediate}},
-               1);
-      LaunchBatchedSwiGLUActivation(
-          ffn_scratch.gate.data(), ffn_scratch.up.data(),
-          ffn_scratch.activation.data(), nullptr, intermediate, arena.stream);
-      if (rotation.ffn_down_in != nullptr)
-        LaunchRotateRowsFp32(ffn_scratch.activation.data(),
-                             rotation.ffn_down_in, 1, intermediate,
-                             arena.stream);
-      if (IsExl3(layer.ffn_down)) {
-        LaunchExl3Projection(layer.ffn_down, ffn_scratch.activation.data(), 1,
-                             ffn_scratch.out.data(), exl3, arena.stream);
-      } else {
-        LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
-                   ffn_scratch.activation.data(), ffn_scratch.out.data(),
-                   hidden_size, intermediate, arena.stream);
-      }
-    } else if (IsExl3(layer.ffn_gate)) {
-      LaunchExl3SwiGLUMlp(layer.ffn_gate, layer.ffn_up, layer.ffn_down,
-                          decode_scratch.normed.data(), 1,
-                          ffn_scratch.gate.data(), ffn_scratch.up.data(),
-                          ffn_scratch.activation.data(), ffn_scratch.out.data(),
-                          exl3, arena.stream, ffn_rotated);
-    } else if (rotation.ffn_down_in != nullptr) {
-      // The module's two launches with the SwiGLU row rotated in between.
-      const std::size_t intermediate_size = config.intermediate_size;
-      LaunchFusedSwiGLUGEMV(layer.ffn_gate.data, layer.ffn_gate.type,
-                            layer.ffn_up.data, layer.ffn_up.type,
-                            decode_scratch.normed.data(),
-                            ffn_scratch.activation.data(), intermediate_size,
-                            hidden_size, arena.stream);
-      LaunchRotateRowsFp32(ffn_scratch.activation.data(), rotation.ffn_down_in,
-                           1, intermediate_size, arena.stream);
-      LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
-                 ffn_scratch.activation.data(), ffn_scratch.out.data(),
-                 hidden_size, intermediate_size, arena.stream);
-    } else {
-      // Non-fused FFN, routed through the module. Same fused SwiGLU kernel +
-      // same down GEMV as the former inline calls; behavior identical. The
-      // module reads the arena device spans (x = d_normed, act_scratch =
-      // d_ffn_act, out = d_ffn_out) directly.
-      const auto ffn_view = gufo::models::qwen::MakeFfnView(layer, config);
-      gufo::models::qwen::FfnForward(
-          module_ctx, ffn_view, decode_scratch.normed, ffn_scratch.activation,
-          ffn_scratch.activation, ffn_scratch.activation, ffn_scratch.out);
-    }
-    // Every route above leaves the (rotated) SwiGLU row in FP32 when the
-    // down projection is adapted.
-    lora.Run(QwenSite::kDown, l, ffn_scratch.activation.data(), intermediate,
-             {{ffn_scratch.out.data(), hidden_size}}, 1);
-
-    // Residual Add
-    if (row_terms)
-      row_terms->Run(ffn_scratch.out.data(), abliteration_settings, l,
-                     adapt::AbliterationPoint::kMlp, 1, arena.stream);
-    gufo::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
-                                    ffn_scratch.out);
-    // The post-layer residual: where the collector reads the directions and
-    // what the next layer, the feature tap and the head read.
-    if (row_terms && abliteration_residual)
-      row_terms->Run(decode_scratch.hidden.data(), abliteration_settings, l,
-                     adapt::AbliterationPoint::kResidual, 1, arena.stream);
-
-    if (const auto tap_index = arena.GetTargetLayerCaptureIndex(l);
-        tap_index.has_value()) {
-      HIP_CHECK(hipMemcpyAsync(
-          arena.d_target_layer_features + (*tap_index * hidden_size),
-          decode_scratch.hidden.data(), hidden_size * sizeof(float),
-          hipMemcpyDeviceToDevice, arena.stream));
-    }
-  }
-
-  if (compute_logits) {
-    // 3-4. Final output norm and LM head GEMV
-    LaunchQwenOutputHead(weights, decode_scratch.hidden.data(),
-                         decode_scratch.normed.data(),
-                         decode_scratch.logits.data(), arena.stream, exl3);
-    QwenHeadLora(lora, weights, decode_scratch.hidden.data(),
-                 decode_scratch.normed.data(), lora_plain,
-                 decode_scratch.logits.data(), config.vocab_size, 1);
-
-    // 5. Parallel GPU Argmax
-    LaunchBatchedGPUArgmax(decode_scratch.logits.data(), d_out_token, 1,
-                           config.GenerationVocabSize(), ffn_scratch.out,
-                           arena.stream);
-  }
+void QwenCarry::Pass() {
+  pass = arena.PrepareKvarnPass(start, rows, arena.stream);
 }
-
+void QwenCarry::Prefill() {
+  prefill = arena.PrepareKvarnPrefill(start, rows, arena.stream);
+}
+void QwenGpuExecutor::BindDecodePlans(QwenPassPrograms& result) const {
+  auto plans = std::make_shared<QwenPassPrograms::Decode>();
+  const auto kernels = DecodeCall::Kernels();
+  const auto& c = weights_.config;
+  result.split_k_threshold = detail::SplitKDecodeThreshold(
+      c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+  const KernelTable carry{
+      {"prepare_kvarn_pass", FamilyKernel<QwenCarry, &QwenCarry::Pass>},
+      {"prepare_kvarn_prefill", FamilyKernel<QwenCarry, &QwenCarry::Prefill>}};
+  for (bool packed : {false, true})
+    result.carry[packed] =
+        BuildPlan(models::qwen::TextCarry(c.FullAttentionLayerCount(),
+                                          arena_.UsesKvarn(), packed),
+                  carry);
+  plans->start = BuildPlan(models::qwen::TextEmbedding(false), kernels);
+  plans->end =
+      QwenOutputRow::Bind(weights_, false, true, model_->Terms().HasHead());
+  for (unsigned l = 0; l < weights_.layers.size(); ++l) {
+    const auto& w = weights_.layers[l];
+    const bool attn = w.is_full_attention;
+    auto& b = plans->layers.emplace_back();
+    b.rotation = attn ? w.rotation.attn_out_in : w.rotation.ssm_out_in;
+    b.width = attn ? c.AttentionSize() : c.ssm_inner_size;
+    b.telemetry = ResolveQwenLayerRouteWithReasons(
+        policy_, QwenExecutionMode::kDecode, attn);
+    b.fused = b.telemetry.plan.fuse_qk_norm_rope_kv &&
+              detail::IsFusedQkNormSupported(c.head_dim);
+    const auto* scratch = arena_.Exl3Scratch();
+    b.attn_rotated =
+        attn ? Exl3NormGroup::Bind(scratch, c.hidden_size,
+                                   {&w.attn_q, &w.attn_k, &w.attn_v})
+             : Exl3NormGroup::Bind(scratch, c.hidden_size,
+                                   {&w.attn_qkv, &w.attn_gate});
+    b.ffn_rotated =
+        Exl3NormGroup::Bind(scratch, c.hidden_size, {&w.ffn_gate, &w.ffn_up});
+    const auto& sites = model_->Terms();
+    auto present = [&](QwenSite site) { return sites.Has(l + 1, site); };
+    const models::qwen::TextTerms t{
+        present(QwenSite::kInputs), present(QwenSite::kWriter),
+        present(QwenSite::kGateUp), present(QwenSite::kDown),
+        model_->Abliteration() != nullptr};
+    b.mixer_mask =
+        attn && !arena_.UsesKvarn() &&
+        result.split_k_threshold == detail::kSplitKDecodeAttentionMinContext;
+    b.ffn_mask = unsigned(t.gate) | 2 * unsigned(t.down && w.ffn_gate.exl3);
+    for (unsigned i = 0; i <= b.mixer_mask; ++i)
+      b.mixer[i] = BuildPlan(
+          models::qwen::DecodeMixer(c, w, l, b.fused, arena_.UsesKvarn(), i,
+                                    b.attn_rotated.count != 0, t),
+          kernels);
+    for (unsigned i = b.ffn_mask;; i = (i - 1) & b.ffn_mask) {
+      b.ffn[i] =
+          BuildPlan(models::qwen::DecodeFfn(c, w, l, b.ffn_rotated.count != 0,
+                                            i & 1, i & 2, t),
+                    kernels);
+      if (!i)
+        break;
+    }
+  }
+  result.decode = std::move(plans);
+}
+void QwenGpuExecutor::RunDecodePlan(unsigned pos, bool logits,
+                                    QwenRecurrentStateIo state, unsigned groups,
+                                    bool split) {
+  const auto lora = LoraPass();
+  DecodeCall f{arena_,
+               weights_,
+               arena_.GetScratchView(),
+               lora,
+               state,
+               vision_input_,
+               AbliterationDeviceSettings(),
+               model_->RowTerms(),
+               AbliterationResidualDeviceSettings() != nullptr,
+               pos,
+               groups};
+  auto run = [&](const Program& p) { ExecutePlan(p, &f); };
+  run(programs_->decode->start);
+  for (const auto& layer : programs_->decode->layers) {
+    f.fused = layer.fused;
+    f.width = layer.width;
+    f.writer_rotation = layer.rotation;
+    f.attn_rotated = layer.attn_rotated.count ? &layer.attn_rotated : nullptr;
+    f.ffn_rotated = layer.ffn_rotated.count ? &layer.ffn_rotated : nullptr;
+    run(layer.mixer[split & layer.mixer_mask]);
+    const auto key = unsigned(!lora.Group(QwenSite::kGateUp, f.l).empty()) +
+                     2 * unsigned(!lora.Group(QwenSite::kDown, f.l).empty());
+    run(layer.ffn[key & layer.ffn_mask]);
+    ++f.l;
+  }
+  if (logits)
+    QwenOutputRow{weights_,
+                  f.s.decode.hidden.data(),
+                  f.s.decode.normed.data(),
+                  f.s.decode.logits.data(),
+                  f.stream,
+                  f.exl3,
+                  &lora,
+                  lora_plain_,
+                  f.s.decode.sampled_token.data(),
+                  f.s.ffn.out}
+        .Run(programs_->decode->end);
+}
 }  // namespace gufo::hip
-#endif  // defined(ENGINE_ENABLE_HIP)
+#endif

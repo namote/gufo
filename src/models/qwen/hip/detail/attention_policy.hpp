@@ -3,7 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <utility>
+#include <limits>
 
 #include "src/models/qwen/hip/execution_policy.hpp"
 
@@ -66,12 +66,18 @@ struct AttentionSupportParams {
   return head_dim != 0 && head_dim <= kFusedQkNormMaxHeadDim;
 }
 
+[[nodiscard]] constexpr std::size_t SplitKDecodeThreshold(
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim) noexcept {
+  return heads && kv_heads && heads % kv_heads == 0 && dim == 256
+             ? kSplitKDecodeAttentionMinContext
+             : std::numeric_limits<std::size_t>::max();
+}
+
 [[nodiscard]] constexpr bool IsSplitKDecodeAttentionSupported(
     std::size_t sequence_length, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim) noexcept {
-  return SelectDecodeAttentionSplitCount(sequence_length) > 1 &&
-         num_heads != 0 && num_kv_heads != 0 &&
-         (num_heads % num_kv_heads) == 0 && head_dim == 256;
+  return sequence_length >=
+         SplitKDecodeThreshold(num_heads, num_kv_heads, head_dim);
 }
 
 [[nodiscard]] constexpr std::size_t DecodeAttentionScratchElements(
@@ -96,20 +102,6 @@ struct AttentionSupportParams {
 [[nodiscard]] constexpr bool ShouldUseSsmRowSplitRecurrence(
     bool shape_supported, bool scratch_ready) noexcept {
   return shape_supported && scratch_ready;
-}
-
-/// Executes the existing prefill attention fallback chain without virtual
-/// dispatch: tiled, then the baseline implementation.
-template<typename TiledLauncher, typename BaselineLauncher>
-inline void DispatchPrefillAttention(std::size_t visible_context,
-                                     TiledLauncher&& launch_tiled,
-                                     BaselineLauncher&& launch_baseline) {
-  if (ShouldAttemptOptimizedAttention(visible_context)) {
-    if (std::forward<TiledLauncher>(launch_tiled)()) {
-      return;
-    }
-  }
-  std::forward<BaselineLauncher>(launch_baseline)();
 }
 
 }  // namespace gufo::hip::detail

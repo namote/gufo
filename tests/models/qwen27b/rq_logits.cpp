@@ -10,7 +10,7 @@
 // Paths (every one starts each window from a reset executor):
 //   prefill  ForwardPromptBatch over the window with prompt hidden capture;
 //            each row's logits use the production head
-//            (LaunchQwenOutputHead: RMSNorm, the head-input rotation of a
+//            (QwenOutputRow: RMSNorm, the head-input rotation of a
 //            rotated GGUF, the output GEMV), as prefill does for its last
 //            row. The last row is checked bit for bit against
 //            CopyLastLogits.
@@ -329,9 +329,10 @@ public:
         hipMemcpyAsync(d_hidden_, hidden_row.data(), hidden_ * sizeof(float),
                        hipMemcpyHostToDevice, stream_),
         "upload hidden");
-    gufo::hip::LaunchQwenOutputHead(weights_, d_hidden_, d_normed_, d_logits_,
-                                    stream_,
-                                    exl3_.weight != nullptr ? &exl3_ : nullptr);
+    gufo::hip::QwenOutputRow{
+        weights_,  d_hidden_, d_normed_,
+        d_logits_, stream_,   exl3_.weight != nullptr ? &exl3_ : nullptr}
+        .Run(head_);
     HipCheck(hipMemcpyAsync(logits_.data(), d_logits_, vocab_ * sizeof(float),
                             hipMemcpyDeviceToHost, stream_),
              "download logits");
@@ -341,6 +342,8 @@ public:
 
 private:
   const gufo::models::QwenModelWeights& weights_;
+  gufo::models::qwen::TextProgram head_ =
+      gufo::hip::QwenOutputRow::Bind(weights_, false, false, false);
   std::size_t hidden_, vocab_;
   std::vector<float> logits_;
   hipStream_t stream_{nullptr};

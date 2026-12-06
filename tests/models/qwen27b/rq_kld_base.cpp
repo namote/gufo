@@ -8,7 +8,7 @@
 // Chunks: chunk c takes --n-ctx tokens of corpus window (c % windows) starting
 // at n_ctx * (c / windows); each chunk starts from a reset executor, as
 // llama.cpp clears its KV cache per chunk. Logits come from the production
-// prefill head on captured hidden rows (LaunchQwenOutputHead, as
+// prefill head on captured hidden rows (QwenOutputRow, as
 // qwen27b_rq_logits --path prefill), for positions n_ctx/2 .. n_ctx-2. Qwen3.8
 // adds no BOS, so tokens are written unchanged.
 //
@@ -239,6 +239,8 @@ int main(int argc, char** argv) {
                          exl3.fast_down_input_elements * sizeof(std::uint16_t)),
                "hipMalloc");
     }
+    const auto head = gufo::hip::QwenOutputRow::Bind(model->GetWeights(), false,
+                                                     false, false);
     std::vector<float> logits(n_vocab);
     std::vector<std::uint16_t> row(RowWidth(n_vocab));
 
@@ -271,9 +273,13 @@ int main(int argc, char** argv) {
                                 hidden * sizeof(float), hipMemcpyHostToDevice,
                                 stream),
                  "upload hidden");
-        gufo::hip::LaunchQwenOutputHead(
-            model->GetWeights(), d_hidden, d_normed, d_logits, stream,
-            exl3.weight != nullptr ? &exl3 : nullptr);
+        gufo::hip::QwenOutputRow{model->GetWeights(),
+                                 d_hidden,
+                                 d_normed,
+                                 d_logits,
+                                 stream,
+                                 exl3.weight != nullptr ? &exl3 : nullptr}
+            .Run(head);
         HipCheck(
             hipMemcpyAsync(logits.data(), d_logits, n_vocab * sizeof(float),
                            hipMemcpyDeviceToHost, stream),
