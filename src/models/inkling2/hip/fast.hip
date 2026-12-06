@@ -4655,7 +4655,7 @@ void HalfGemm(hipStream_t stream, q8::HalfItems items, Rows output, int cols,
     throw std::runtime_error("Q8 rows require full blocks of 32 weights");
   if (cols > 0 && max_items > 0)
     q8::IndexedQ8HalfGemm<<<max_items*((cols + 63) / 64), 256, 0, stream>>>(
-        items, output, cols, k);
+        items, output, cols, k, q8::IndexedQ8Weights{});
 }
 }  // namespace
 

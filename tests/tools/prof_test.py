@@ -44,6 +44,9 @@ for symbol, expected in (
     ("qfn_mmq::mul_mat_vec_q_moe<(qfn_mmq::ggml_type)12, 2>",
      "moe: quantized vectors"),
     ("qfn_mmq::mul_mat_vec_q8<7, true>", "dense: quantized vectors"),
+    ("MappedRows<(core::GgmlType)12, DirectRows<float>>", "ggml: indexed projections"),
+    ("SplitQ8Gemm<4, ExpertTiles<(core::GgmlType)12>>", "moe: int8 projections"),
+    ("IndexedQ8HalfGemm<2, 2, Items>", "moe: f16 projections"),
     ("SelectMarkKernel", "attention: exact selection"),
 ):
     assert prof.stage_of(symbol, prof.STAGE_MAPS["qwen-flash"]) == expected

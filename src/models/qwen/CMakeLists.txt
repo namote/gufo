@@ -48,9 +48,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_embed.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_gemm.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_wave64.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/small_batch_wave64.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/small_batch_quant16_wave64.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_norm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_residual.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_rope.hip
@@ -65,7 +62,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/sample.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/norm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv_quant.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/fused.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/qkv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm.hip
@@ -104,28 +100,9 @@ if (ENGINE_ENABLE_HIP)
   # HIP helpers must share the kernel's wave size, so compile this unit
   # separately while the other Qwen kernels retain wave32.
   set_source_files_properties(
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/small_batch_wave64.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_wave64.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_decode_verify_wave64.hip
     TARGET_DIRECTORY gufo_core
     PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
-  # Iterative ILP improves Q4/Q5 groups of sixteen without changing arithmetic.
-  # Keep it isolated: other widths regress. Line tables retain source profiling
-  # while avoiding an LLVM register-pressure crash with full debug information.
-  set_source_files_properties(
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/small_batch_quant16_wave64.hip
-    TARGET_DIRECTORY gufo_core
-    PROPERTIES COMPILE_OPTIONS
-    "-mwavefrontsize64;-gline-tables-only;-Xarch_device;-mllvm=-amdgpu-sched-strategy=iterative-ilp")
-  # SLP vectorization puts the K-quant scales and offsets of the blocked
-  # prefill GEMMs into wide register tuples. With clang 23, the Q3_K and Q6_K
-  # 128x128 tiles then spill. Disable SLP for the two units on all compilers.
-  set_property(
-    SOURCE
-      ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_gemm.hip
-      ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_wave64.hip
-    TARGET_DIRECTORY gufo_core
-    APPEND PROPERTY COMPILE_OPTIONS -fno-slp-vectorize)
 endif()
 
 if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)

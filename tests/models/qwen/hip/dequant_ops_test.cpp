@@ -18,6 +18,7 @@
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/kernels/rocm/ggml/prefill.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/modules/ffn.hpp"
@@ -71,7 +72,8 @@ void TestDequantizeQ8KToBf16Equivalence() {
   HIP_CHECK(hipMemcpy(d_w, h_w.data(), num_blocks * sizeof(Q8KBlockTest),
                       hipMemcpyHostToDevice));
 
-  gufo::hip::LaunchDequantizeQ8KToBf16(d_w, d_out, n_elems, nullptr);
+  gufo::hip::LaunchDequantizeToBf16(gufo::core::GgmlType::kQ8_K, d_w, d_out,
+                                    n_elems, nullptr);
   HIP_CHECK(hipDeviceSynchronize());
 
   std::vector<hip_bfloat16> h_gpu(n_elems);

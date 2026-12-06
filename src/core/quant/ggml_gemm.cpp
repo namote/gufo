@@ -8,30 +8,9 @@
 #include "src/core/quant/host_convert.hpp"
 
 namespace gufo::quant {
-namespace {
-
-bool IsQuantized(core::GgmlType type) noexcept {
-  switch (type) {
-    case core::GgmlType::kQ3_K:
-    case core::GgmlType::kQ4_K:
-    case core::GgmlType::kQ5_K:
-    case core::GgmlType::kQ6_K:
-    case core::GgmlType::kQ8_K:
-    case core::GgmlType::kQ8_0:
-    case core::GgmlType::kIQ4_NL:
-    case core::GgmlType::kIQ4_XS:
-    case core::GgmlType::kIQ3_S:
-      return true;
-    default:
-      return false;
-  }
-}
-
-}  // namespace
-
 bool IsSupported(core::GgmlType type) noexcept {
   return type == core::GgmlType::kF32 || type == core::GgmlType::kF16 ||
-         type == core::GgmlType::kBF16 || IsQuantized(type);
+         type == core::GgmlType::kBF16 || SupportsBlockDot(type);
 }
 
 void Dequantize(core::GgmlType type, const void* src, float* dst,
@@ -54,6 +33,10 @@ void Dequantize(core::GgmlType type, const void* src, float* dst,
       }
       return;
     }
+    case core::GgmlType::kQ5_0:
+    case core::GgmlType::kQ5_1:
+      DequantizeQ5(type, src, dst, k);
+      return;
     case core::GgmlType::kQ3_K:
       DequantizeQ3_K(src, dst, k);
       return;
@@ -114,6 +97,9 @@ float Dot(core::GgmlType type, const void* row, std::span<const float> x,
       }
       return sum;
     }
+    case core::GgmlType::kQ5_0:
+    case core::GgmlType::kQ5_1:
+      return DotProductQ5(type, row, x, k);
     case core::GgmlType::kQ3_K:
       return DotProductQ3_K(row, x, k);
     case core::GgmlType::kQ4_K:

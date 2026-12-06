@@ -97,8 +97,8 @@ int main() {
     ExpectInvalid("RouterTopKTiles 1025 experts", [&] {
       q::RouterTopKTiles(f, 1026, i, f, 1, 1025, 8, nullptr, u, u, 8, nullptr);
     });
-    ExpectInvalid("RoutedCompact 1025 experts", [&] {
-      q::RoutedCompact(i, u, i, i, i, i, 1, 8, 1025, nullptr);
+    ExpectInvalid("RoutedCompact unrepresentable slot offsets", [&] {
+      q::RoutedCompact(i, u, i, i, i, i, ~0U, 8, 1025, nullptr);
     });
     ExpectInvalid("MoeEpilogueVec4F16 dim 2046", [&] {
       q::MoeEpilogueVec4F16(h, f, f, f, 9, f, 1, 8, 2046, nullptr);

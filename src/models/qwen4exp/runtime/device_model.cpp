@@ -20,7 +20,6 @@
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen4exp/profiles.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 

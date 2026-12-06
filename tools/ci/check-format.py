@@ -11,9 +11,6 @@ def main() -> int:
     parser.add_argument("--fix", action="store_true", help="format files in place")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    excluded = (
-        "src/models/qwen4exp/kernels/rocm/mmq/",
-    )
     files = sorted(
         str(path.relative_to(root))
         for directory in ("src", "tests")
@@ -21,7 +18,6 @@ def main() -> int:
         if path.is_file()
         and path.suffix in {".cpp", ".h", ".hpp"}
         and not {"fixtures", "vendor"}.intersection(path.relative_to(root).parts)
-        and not path.relative_to(root).as_posix().startswith(excluded)
     )
     flags = ["-i"] if args.fix else ["--dry-run", "--Werror"]
     result = subprocess.run(["clang-format", *flags, *files], cwd=root)

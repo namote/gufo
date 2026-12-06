@@ -4,15 +4,7 @@
 #include <cstddef>
 
 #include "src/core/gguf_reader.hpp"
-
-namespace gufo::hip {
-inline constexpr bool PackedQuantSwiGLURows(std::size_t n) {
-  return n == 14 || (n >= 16 && n <= 64 && n % 16 == 0);
-}
-inline constexpr bool PackedQuantSwiGLUShape(std::size_t ff, std::size_t h) {
-  return ff == 17408 && h == 5120;
-}
-}  // namespace gufo::hip
+#include "src/kernels/rocm/ggml/grouped.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>

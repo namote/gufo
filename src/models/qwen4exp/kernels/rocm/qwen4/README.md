@@ -1,30 +1,6 @@
 # Qwen4 profile kernels
 
-This directory is frozen. It holds the kernels that were imported from
-upstream gufo's `src/models/qwen4_35b_a3b/` package for the Qwen4-35B-A3B
-profile. Add nothing here: no new profile directory and no new imported
-kernel. [docs/ARCHITECTURE.md](../../../../../../docs/ARCHITECTURE.md)
-(section 11, external-derived code) replaces these files with shape-ruled
-instances of the shared kernels. What is here, for whoever replaces it:
-
-| File | Upstream source | Replaces, for Qwen4 shapes |
-| --- | --- | --- |
-| `kernels.hpp` | | Launchers; each takes the arguments of the shared launcher it replaces |
-| `routed_down.hip.cpp` | `RoutedDownF16Kernel<kQ5_K>` | mmq routed experts of the Q5_K-down layers (route::RoutedDown::kQ5K) |
-
-Upstream paths are under `src/models/qwen4_35b_a3b/kernels/rocm/` at
-`816c2f8a`; each file's header names what it took.
-
-The one upstream kernel imported before this directory
-existed, the native Q6_K output-head GEMV (`mul_mat_vec_q6k_dense` and
-`qfn_mmq_q6_K_dense_vec_preq`, from
-`src/models/qwen4_35b_a3b/kernels/rocm/mmq/mmvq.hip.cpp@816c2f8a` and
-`.../mmq/q4n_mmq.hip.cpp@816c2f8a`), stays in `../mmq/mmvq.hip.cpp` and
-`../mmq/qfn_mmq.hip.cpp`. It is built from the vendored llama.cpp headers that
-the `gufo_qwen4exp_mmq` library compiles with its own flags (`get_int_b2`,
-`warp_reduce_sum`, `ggml_hip_dp4a`, the `block_q6_K` and `block_q8_1`
-layouts). It serves any profile whose output head is
-Q6_K (`route::UploadEncoding::kNativeQ6K`), not Qwen4 alone. The host
-re-encoding of IQ4_NL and Q6_K (`../../../host_reencode.*`) follows upstream's
-upload rules but is host code rewritten here, so it is not a kernel import
-either.
+The 16-head attention launcher is declared in [kernels.hpp](kernels.hpp).
+Its implementation in [wmma_heads16.hip.cpp](../wmma_heads16.hip.cpp)
+records its upstream revision. GGML expert projections and the Q6_K
+output head use the [shared GGML kernels](../../../../../kernels/rocm/ggml/).

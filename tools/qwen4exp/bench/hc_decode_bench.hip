@@ -31,9 +31,9 @@
 #include <span>
 #include <vector>
 
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace q = gufo::models::qwen4exp::rocm;
 
@@ -141,12 +141,14 @@ int main() {
     v = float(int(Next(&seed) % 2001) - 1000) * 5e-4F;
   float *d_xn, *lo, *lo_f, *gate, *mixed;
   void *xq, *lo_q8, *lo_q8_f, *mixed_q8;
-  const std::size_t lo_bytes = qfn_mmq_q8_1_bytes(kMaxRows, kRank);
-  const std::size_t lo_row = qfn_mmq_q8_1_bytes(1, kRank);
+  const std::size_t lo_bytes =
+      ::gufo::hip::ggml::PackedRowsBytes(kMaxRows, kRank);
+  const std::size_t lo_row = ::gufo::hip::ggml::PackedRowsBytes(1, kRank);
   const auto lo_cols = static_cast<std::uint32_t>(lo_row / 36 * 32);
   Ck(hipMalloc(&d_xn, xn.size() * 4), "malloc");
   Ck(hipMemcpy(d_xn, xn.data(), xn.size() * 4, hipMemcpyHostToDevice), "up");
-  Ck(hipMalloc(&xq, qfn_mmq_q8_1_bytes(kMaxRows, kHcDim)), "malloc");
+  Ck(hipMalloc(&xq, ::gufo::hip::ggml::PackedRowsBytes(kMaxRows, kHcDim)),
+     "malloc");
   Ck(hipMalloc(&lo, std::size_t{kMaxRows} * kRank * 4), "malloc");
   Ck(hipMalloc(&lo_f, std::size_t{kMaxRows} * kRank * 4), "malloc");
   Ck(hipMalloc(&lo_q8, lo_bytes), "malloc");
@@ -155,9 +157,12 @@ int main() {
   Ck(hipMemset(lo_q8_f, 0, lo_bytes), "memset");
   Ck(hipMalloc(&gate, std::size_t{kMaxRows} * kHcDim * 4), "malloc");
   Ck(hipMalloc(&mixed, std::size_t{kMaxRows} * kHidden * 4), "malloc");
-  Ck(hipMalloc(&mixed_q8, qfn_mmq_q8_1_bytes(kMaxRows, kHidden)), "malloc");
-  std::vector<std::uint8_t> host_xq(qfn_mmq_q8_1_bytes(kMaxRows, kHcDim));
-  Require(qfn_mmq_quantize_q8_1(d_xn, xq, kMaxRows, kHcDim, stream) == 0,
+  Ck(hipMalloc(&mixed_q8,
+               ::gufo::hip::ggml::PackedRowsBytes(kMaxRows, kHidden)),
+     "malloc");
+  std::vector<std::uint8_t> host_xq(
+      ::gufo::hip::ggml::PackedRowsBytes(kMaxRows, kHcDim));
+  Require(::gufo::hip::ggml::PackRows(d_xn, xq, kMaxRows, kHcDim, stream) == 0,
           "quantize reference input");
   Ck(hipStreamSynchronize(stream), "reference input");
   Ck(hipMemcpy(host_xq.data(), xq, host_xq.size(), hipMemcpyDeviceToHost),
@@ -191,11 +196,12 @@ int main() {
       "R  down+silu split  fused down  (GB/s split/fused)  up GEMV  mix  "
       "chain split  chain fused  [us/call]\n");
   for (int rows = 1; rows <= kMaxRows; ++rows) {
-    Require(qfn_mmq_quantize_q8_1(d_xn, xq, rows, kHcDim, stream) == 0,
+    Require(::gufo::hip::ggml::PackRows(d_xn, xq, rows, kHcDim, stream) == 0,
             "quantize");
     const auto down_split = [&](int c, hipStream_t s) {
-      Require(qfn_mmq_q8_0_dense_vec_preq(down[c], nullptr, xq, lo, kRank, rows,
-                                          kHcDim, s) == 0 &&
+      Require(::gufo::hip::ggml::ProjectPacked(::gufo::core::GgmlType::kQ8_0,
+                                               down[c], nullptr, xq, lo, kRank,
+                                               rows, kHcDim, s) &&
                   q::SiluScaleQ8_1(lo, scale, rows, kRank, lo_cols, lo_q8, s),
               "split down");
     };
@@ -205,8 +211,9 @@ int main() {
               "fused down");
     };
     const auto up_gemv = [&](int c, hipStream_t s) {
-      Require(qfn_mmq_q8_0_dense_vec_preq(up[c], nullptr, lo_q8, gate, kHcDim,
-                                          rows, kRank, s) == 0,
+      Require(::gufo::hip::ggml::ProjectPacked(::gufo::core::GgmlType::kQ8_0,
+                                               up[c], nullptr, lo_q8, gate,
+                                               kHcDim, rows, kRank, s),
               "up GEMV");
     };
     const auto mix = [&](int, hipStream_t s) {
@@ -289,8 +296,9 @@ int main() {
     const double t_chain_fused = TimeGraph(stream, [&](int c, hipStream_t s) {
       down_fused(c, s);
       // The up GEMV reads the fused launch's lo Q8_1 in production.
-      Require(qfn_mmq_q8_0_dense_vec_preq(up[c], nullptr, lo_q8_f, gate, kHcDim,
-                                          rows, kRank, s) == 0,
+      Require(::gufo::hip::ggml::ProjectPacked(::gufo::core::GgmlType::kQ8_0,
+                                               up[c], nullptr, lo_q8_f, gate,
+                                               kHcDim, rows, kRank, s),
               "up GEMV");
       mix(c, s);
     });

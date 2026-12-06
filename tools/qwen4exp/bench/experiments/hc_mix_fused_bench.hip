@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-#include "qfn_mmq.h"
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm::candidate {
@@ -719,8 +719,8 @@ int main(int argc, char** argv) {
       up[i] = Q8Weights(std::size_t{kDim} * kRank / 32, 0x2000U + i);
     }
     const std::uint32_t parts = q::HcInjectParts(kHidden);
-    const auto lo_cols =
-        static_cast<std::uint32_t>(qfn_mmq_q8_1_bytes(1, kRank) / 36 * 32);
+    const auto lo_cols = static_cast<std::uint32_t>(
+        ::gufo::hip::ggml::PackedRowsBytes(1, kRank) / 36 * 32);
     const auto res0 = Host(std::size_t{kMaxTokens} * kDim, 1, 1.0F);
     const auto block0 = Host(std::size_t{kMaxTokens} * kHidden, 2, 0.01F);
     const auto inject0 =
@@ -733,12 +733,12 @@ int main(int argc, char** argv) {
           Upload(block0),
           Upload(inject0),
           static_cast<float*>(Device(sizeof(float) * kMaxTokens * kDim)),
-          Device(qfn_mmq_q8_1_bytes(kMaxTokens, kDim)),
+          Device(::gufo::hip::ggml::PackedRowsBytes(kMaxTokens, kDim)),
           static_cast<float*>(Device(sizeof(float) * kMaxTokens * kRank)),
-          Device(qfn_mmq_q8_1_bytes(kMaxTokens, kRank)),
+          Device(::gufo::hip::ggml::PackedRowsBytes(kMaxTokens, kRank)),
           static_cast<float*>(Device(sizeof(float) * kMaxTokens * kDim)),
           static_cast<float*>(Device(sizeof(float) * kMaxTokens * kHidden)),
-          Device(qfn_mmq_q8_1_bytes(kMaxTokens, kHidden))};
+          Device(::gufo::hip::ggml::PackedRowsBytes(kMaxTokens, kHidden))};
     };
     const auto reset = [&](const Buffers& b) {
       CheckHip(hipMemcpy(b.res, res0.data(), res0.size() * sizeof(float),
@@ -758,9 +758,9 @@ int main(int argc, char** argv) {
                             stream) ||
           !q::HcDownSiluQ8_1(down[c], prod.xn_q8, prod.lo, 1.0F / kStreams, n,
                              lo_cols, prod.lo_q8, stream, kDim, kRank) ||
-          qfn_mmq_q8_0_dense_vec_preq(up[c], nullptr, prod.lo_q8, prod.gate,
-                                      kDim, static_cast<int>(n), kRank,
-                                      stream) != 0)
+          !::gufo::hip::ggml::ProjectPacked(
+              ::gufo::core::GgmlType::kQ8_0, up[c], nullptr, prod.lo_q8,
+              prod.gate, kDim, static_cast<int>(n), kRank, stream))
         throw std::runtime_error("production mixer rejected");
       // HcMixEpilogue always launches; its result only reports whether it
       // also rotated `mixed` into EXL3 input slabs, which this bench omits.
@@ -808,11 +808,13 @@ int main(int argc, char** argv) {
       const bool equal =
           same(prod.res, fused.res, sizeof(float) * n * kDim) &&
           same(prod.xn, fused.xn, sizeof(float) * n * kDim) &&
-          same(prod.xn_q8, fused.xn_q8, qfn_mmq_q8_1_bytes(n, kDim)) &&
+          same(prod.xn_q8, fused.xn_q8,
+               ::gufo::hip::ggml::PackedRowsBytes(n, kDim)) &&
           same(prod.lo_q8, fused.lo_q8, std::size_t{n} * lo_cols / 32 * 36) &&
           same(prod.lo, fused.lo, sizeof(float) * n * kRank) &&
           same(prod.mixed, fused.mixed, sizeof(float) * n * kHidden) &&
-          same(prod.mixed_q8, fused.mixed_q8, qfn_mmq_q8_1_bytes(n, kHidden)) &&
+          same(prod.mixed_q8, fused.mixed_q8,
+               ::gufo::hip::ggml::PackedRowsBytes(n, kHidden)) &&
           same(prod.inject, fused.inject, sizeof(float) * n * kStreams * parts);
       // The eager pair's differences, before the graph chains move the
       // buffers on.

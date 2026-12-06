@@ -373,8 +373,7 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
   // (PackBlockMatrix), so they must take a quant-aware route. The dense
   // LaunchBatchedGEMM below reads its operand as F32 or BF16 and would walk far
   // past the end of a 0.56 byte-per-element Q4_K row.
-  if (weight.type == core::GgmlType::kQ8_0 ||
-      detail::IsNativeWmmaQuant(weight.type)) {
+  if (quant::SupportsBlockDot(weight.type)) {
     // The FP32-activation route streams each quantized weight row once for the
     // whole block and needs no BF16 activation round trip. It also beat the
     // matrix-core W8A8 route once the shared kernel read activations as float4
@@ -421,8 +420,7 @@ void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
   // Sixteen rows amortize the large BF16 feature projection best; quantized
   // projections and tails use the existing kernels for up to eight rows.
   const bool is_bf16 = weight.type == core::GgmlType::kBF16;
-  const bool is_packed_quant = weight.type == core::GgmlType::kQ8_0 ||
-                               detail::IsNativeWmmaQuant(weight.type);
+  const bool is_packed_quant = quant::SupportsBlockDot(weight.type);
   if (!is_bf16 && !is_packed_quant) {
     LaunchBatchedGEMM(weight.data, is_bf16, input, output, num_tokens,
                       output_size, input_size, stream_);

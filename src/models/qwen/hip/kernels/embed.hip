@@ -7,8 +7,8 @@
 #include <cstdint>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 

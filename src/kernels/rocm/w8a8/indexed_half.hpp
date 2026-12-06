@@ -32,15 +32,24 @@ struct HalfItems {
   }
 };
 
+struct IndexedQ8Weights {
+  __device__ HalfFragment operator()(const void* base, unsigned channels,
+                                     unsigned col, unsigned k, unsigned b,
+                                     unsigned h, unsigned product) const {
+    const auto* weights = static_cast<const Q8_0Block*>(base);
+    return Q8HalfWeights<16>(
+        weights[(std::size_t(product) * channels + col) * (k / 32) + b],
+        h * 16);
+  }
+};
+
 // Eight wave32s cover 64 output channels and up to 128 input rows per item.
 // Each wave reuses two weight fragments across two 16-token tiles. Both K16
 // halves use the same stored Q8 scale. The half conversion precedes WMMA.
 template<unsigned ColumnGroups = 2, unsigned TokenTiles = 2, class Items,
-         class Output>
-__global__ __launch_bounds__(256) void IndexedQ8HalfGemm(Items items,
-                                                         Output out,
-                                                         unsigned channels,
-                                                         unsigned k) {
+         class Output, class Weights = IndexedQ8Weights>
+__global__ __launch_bounds__(256) void IndexedQ8HalfGemm(
+    Items items, Output out, unsigned channels, unsigned k, Weights load) {
   static_assert(8 % ColumnGroups == 0 && (TokenTiles == 1 || TokenTiles == 2));
   constexpr unsigned tile_cols = ColumnGroups * 32, wave_rows = TokenTiles * 16;
   const unsigned tiles = (channels + tile_cols - 1) / tile_cols,
@@ -49,9 +58,8 @@ __global__ __launch_bounds__(256) void IndexedQ8HalfGemm(Items items,
   for (unsigned item = blockIdx.y * (gridDim.x / tiles) + blockIdx.x / tiles;
        item < items.Size(); item += gridDim.y * (gridDim.x / tiles)) {
     const auto [expert, first, count] = items(item);
-    const auto* weights = reinterpret_cast<const Q8_0Block*>(
-        static_cast<const std::uint8_t*>(items.weights) +
-        expert * items.expert_stride);
+    const auto* weights = static_cast<const std::uint8_t*>(items.weights) +
+                          expert * items.expert_stride;
     const unsigned col0 = (blockIdx.x % tiles) * tile_cols +
                           (wave % ColumnGroups) * 32 + lane % 16;
     for (unsigned row0 = (wave / ColumnGroups) * wave_rows; row0 < count;
@@ -80,9 +88,7 @@ __global__ __launch_bounds__(256) void IndexedQ8HalfGemm(Items items,
             const unsigned col = min(col0 + c * 16, channels - 1);
 #pragma unroll
             for (unsigned p = 0; p < Output::kProducts; ++p) {
-              const auto w = Q8HalfWeights<16>(
-                  weights[(std::size_t{p} * channels + col) * blocks + b],
-                  h * 16);
+              const auto w = load(weights, channels, col, k, b, h, p);
 #pragma unroll
               for (unsigned t = 0; t < TokenTiles; ++t)
                 sums[p][c][t] = ::gufo::hip::gemm::Accumulate<false>(

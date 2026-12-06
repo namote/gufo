@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
@@ -295,46 +295,7 @@ std::vector<T> DownloadRaw(const T* source, std::size_t count) {
   return values;
 }
 
-// Check the active Q8_1 scale, sum and nearest code against the float row.
-std::vector<float> CheckPacked(std::span<const float> values,
-                               std::span<const std::uint8_t> packed,
-                               std::size_t width, std::size_t stride,
-                               std::uint8_t poison) {
-  std::vector<float> decoded(values.size());
-  for (std::size_t t = 0; t < values.size() / width; ++t) {
-    for (std::size_t col = 0; col < width; col += 32) {
-      const auto* b = packed.data() + t * stride + col / 32 * 36;
-      __half header[2];
-      std::memcpy(header, b, sizeof(header));
-      float peak = 0;
-      int sum = 0;
-      for (std::size_t j = 0; j < 32; ++j) {
-        const float v = values[t * width + col + j];
-        if (!std::isfinite(v))
-          throw std::runtime_error("nonfinite HC activation");
-        peak = std::max(peak, std::abs(v));
-        sum += static_cast<std::int8_t>(b[4 + j]);
-      }
-      const float step = peak / 127;
-      if (__half2float(header[0]) != __half2float(__float2half(step)) ||
-          __half2float(header[1]) != __half2float(__float2half(sum * step)))
-        throw std::runtime_error("incorrect HC Q8_1 scale or sum");
-      for (std::size_t j = 0; j < 32; ++j) {
-        const auto code = static_cast<std::int8_t>(b[4 + j]);
-        if (std::abs(values[t * width + col + j] - code * step) >
-            step * 0.50002F)
-          throw std::runtime_error("incorrect HC Q8_1 code");
-        decoded[t * width + col + j] = __half2float(header[0]) * code;
-      }
-    }
-    auto padding =
-        packed.subspan(t * stride + width / 32 * 36, stride - width / 32 * 36);
-    if (std::ranges::any_of(padding,
-                            [poison](auto value) { return value != poison; }))
-      throw std::runtime_error("HC overwrote Q8_1 padding");
-  }
-  return decoded;
-}
+using gufo::tests::q8_projection::CheckPacked;
 
 void CheckDecodeMix(
     std::span<const float> xn, std::span<const float> gate,
@@ -396,10 +357,12 @@ void CheckDecodeHcSplitInvariance(bool with_inject, std::uint32_t slab_count) {
     const __half v = __float2half(NextRandom(&seed) & 1U ? 1.0F : -1.0F);
     std::memcpy(&h, &v, 2);
   }
-  const std::size_t xq_bytes = qfn_mmq_q8_1_bytes(kRows, kHcDim);
-  const std::size_t lo_bytes = qfn_mmq_q8_1_bytes(kRows, kRank);
-  const std::size_t mixed_bytes = qfn_mmq_q8_1_bytes(kRows, kHidden);
-  const std::size_t lo_row_bytes = qfn_mmq_q8_1_bytes(1, kRank);
+  const std::size_t xq_bytes =
+      ::gufo::hip::ggml::PackedRowsBytes(kRows, kHcDim);
+  const std::size_t lo_bytes = ::gufo::hip::ggml::PackedRowsBytes(kRows, kRank);
+  const std::size_t mixed_bytes =
+      ::gufo::hip::ggml::PackedRowsBytes(kRows, kHidden);
+  const std::size_t lo_row_bytes = ::gufo::hip::ggml::PackedRowsBytes(1, kRank);
   const std::size_t mixed_row_bytes = std::size_t{kHidden} / 32 * 36;
   const std::uint32_t lo_cols =
       static_cast<std::uint32_t>(lo_row_bytes / 36 * 32);
@@ -434,8 +397,8 @@ void CheckDecodeHcSplitInvariance(bool with_inject, std::uint32_t slab_count) {
   const float scale = 1.0F / kStreams;
   const float* inject_w_ptr = with_inject ? d_inject_w.get() : nullptr;
   for (std::uint32_t rows = 1; rows <= kRows; ++rows) {
-    if (qfn_mmq_quantize_q8_1(d_xn.get(), d_xq, static_cast<int>(rows),
-                              static_cast<int>(kHcDim), nullptr) != 0)
+    if (::gufo::hip::ggml::PackRows(d_xn.get(), d_xq, static_cast<int>(rows),
+                                    static_cast<int>(kHcDim), nullptr) != 0)
       throw std::runtime_error("quantize_q8_1 failed");
     // Poison every output so a launch that writes nothing cannot pass with
     // the previous width's row 0.
@@ -455,14 +418,16 @@ void CheckDecodeHcSplitInvariance(bool with_inject, std::uint32_t slab_count) {
     s.count = slab_count;
     s.pass_rows = rows;
     s.k = kHidden;
-    if (qfn_mmq_q8_0_dense_vec_preq(
-            d_down, nullptr, d_xq, lo.get(), static_cast<int>(kRank),
-            static_cast<int>(rows), static_cast<int>(kHcDim), nullptr) != 0 ||
+    if (!::gufo::hip::ggml::ProjectPacked(
+            ::gufo::core::GgmlType::kQ8_0, d_down, nullptr, d_xq, lo.get(),
+            static_cast<int>(kRank), static_cast<int>(rows),
+            static_cast<int>(kHcDim), nullptr) ||
         !q::SiluScaleQ8_1(lo.get(), scale, rows, kRank, lo_cols, lo_q8.get(),
                           nullptr) ||
-        qfn_mmq_q8_0_dense_vec_preq(
-            d_up, nullptr, lo_q8.get(), gate.get(), static_cast<int>(kHcDim),
-            static_cast<int>(rows), static_cast<int>(kRank), nullptr) != 0)
+        !::gufo::hip::ggml::ProjectPacked(
+            ::gufo::core::GgmlType::kQ8_0, d_up, nullptr, lo_q8.get(),
+            gate.get(), static_cast<int>(kHcDim), static_cast<int>(rows),
+            static_cast<int>(kRank), nullptr))
       throw std::runtime_error("decode HC projections failed");
     const bool rotated = q::HcMixEpilogue(
         d_xn.get(), gate.get(), inject_w_ptr, mixed.get(), inject.get(), rows,
@@ -530,8 +495,8 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   // The combine reads `parts` partials per logit: the previous mixer's
   // HcInjectParts, or one (a mixer without F32 inject weights before it).
   const std::uint32_t parts = one_part ? 1 : q::HcInjectParts(hidden);
-  const std::uint32_t lo_cols =
-      static_cast<std::uint32_t>(qfn_mmq_q8_1_bytes(1, kRank) / 36 * 32);
+  const std::uint32_t lo_cols = static_cast<std::uint32_t>(
+      ::gufo::hip::ggml::PackedRowsBytes(1, kRank) / 36 * 32);
   const std::size_t rows = std::size_t{tokens} * kDim;
   const std::size_t mixed_count = std::size_t{tokens} * hidden;
   const std::size_t inject_count = std::size_t{tokens} * kStreams * parts;
@@ -604,12 +569,14 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
             std::uint32_t low_rank)
         : res(std::size_t{n} * kStreams * width),
           xn(std::size_t{n} * kStreams * width),
-          xn_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n),
-                                   static_cast<int>(kStreams * width))),
+          xn_q8(::gufo::hip::ggml::PackedRowsBytes(
+              static_cast<int>(n), static_cast<int>(kStreams * width))),
           lo(std::size_t{n} * low_rank),
-          lo_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n), lo_q8_cols)),
+          lo_q8(::gufo::hip::ggml::PackedRowsBytes(static_cast<int>(n),
+                                                   lo_q8_cols)),
           mixed(std::size_t{n} * width),
-          mixed_q8(qfn_mmq_q8_1_bytes(static_cast<int>(n), width)),
+          mixed_q8(
+              ::gufo::hip::ggml::PackedRowsBytes(static_cast<int>(n), width)),
           inject(std::size_t{n} * kStreams * q::HcInjectParts(width)) {}
     HipBuffer<float> res, xn;
     HipBuffer<std::uint8_t> xn_q8;
@@ -642,14 +609,14 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   if (!q::HcCombineQ8_1(ref.res.get(), d_block_out.get(), d_inject.get(), parts,
                         d_gamma.get(), ref.xn.get(), ref.xn_q8.get(), tokens,
                         hidden, kStreams, kEps, nullptr) ||
-      qfn_mmq_q8_0_dense_vec_preq(d_down.get(), nullptr, ref.xn_q8.get(),
-                                  ref.lo.get(), kRank, static_cast<int>(tokens),
-                                  kDim, nullptr) != 0 ||
+      !::gufo::hip::ggml::ProjectPacked(
+          ::gufo::core::GgmlType::kQ8_0, d_down.get(), nullptr, ref.xn_q8.get(),
+          ref.lo.get(), kRank, static_cast<int>(tokens), kDim, nullptr) ||
       !q::SiluScaleQ8_1(ref.lo.get(), 1.0F / kStreams, tokens, kRank, lo_cols,
                         ref.lo_q8.get(), nullptr) ||
-      qfn_mmq_q8_0_dense_vec_preq(d_up.get(), nullptr, ref.lo_q8.get(),
-                                  d_gate.get(), kDim, static_cast<int>(tokens),
-                                  kRank, nullptr) != 0)
+      !::gufo::hip::ggml::ProjectPacked(
+          ::gufo::core::GgmlType::kQ8_0, d_up.get(), nullptr, ref.lo_q8.get(),
+          d_gate.get(), kDim, static_cast<int>(tokens), kRank, nullptr))
     throw std::runtime_error("decode mixer reference rejected");
   q::HcMixEpilogue(ref.xn.get(), d_gate.get(), w_inject, ref.mixed.get(),
                    with_inject ? ref.inject.get() : nullptr, tokens, hidden,

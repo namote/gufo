@@ -8,6 +8,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/ggml_gemm.hpp"
 
 namespace gufo::models::qwen {
 
@@ -53,6 +54,12 @@ struct QwenGemmFormatCapabilities {
 /// logical block alignment required before a route can be selected.
 [[nodiscard]] constexpr QwenGemmFormatCapabilities DescribeQwenGemmFormat(
     core::GgmlType type) noexcept {
+  if (quant::SupportsBlockDot(type))
+    return {.quantized = true,
+            .block_elements = quant::QuantizedBlockElements(type),
+            .cpu_direct = true,
+            .hip_decode_direct = true,
+            .hip_prefill_direct = true};
   switch (type) {
     case core::GgmlType::kI32:
       return {};
@@ -64,32 +71,7 @@ struct QwenGemmFormatCapabilities {
               .hip_prefill_direct = true};
     case core::GgmlType::kF16:
       return {.dense = true, .cpu_direct = true};
-    // Every quantized format below has an in-kernel decoder
-    // (src/kernels/rocm/quant/quant_ops.hpp DecodeQuantSub16) and is therefore
-    // direct on the CPU and on both GPU paths. opt-q4kxl added Q3_K, Q4_K,
-    // IQ4_NL, IQ4_XS and IQ3_S to this set so the mixed low-bit UD-Q4_K_XL
-    // shard runs packed instead of being pre-expanded to BF16.
-    case core::GgmlType::kQ8_0:
-    case core::GgmlType::kQ3_K:
-    case core::GgmlType::kQ4_K:
-    case core::GgmlType::kIQ4_NL:
-    case core::GgmlType::kIQ4_XS:
-    case core::GgmlType::kIQ3_S:
-    case core::GgmlType::kQ5_K:
-    case core::GgmlType::kQ6_K:
-    case core::GgmlType::kQ8_K:
-      return {.quantized = true,
-              .block_elements = ::gufo::quant::QuantizedBlockElements(type),
-              .cpu_direct = true,
-              .hip_decode_direct = true,
-              .hip_prefill_direct = true};
-    case core::GgmlType::kQ4_0:
-    case core::GgmlType::kQ4_1:
-    case core::GgmlType::kQ5_0:
-    case core::GgmlType::kQ5_1:
-    case core::GgmlType::kQ8_1:
-    case core::GgmlType::kQ2_K:
-    case core::GgmlType::kIQ2_XXS:
+    default:
       return {.quantized = true};
   }
   return {};
@@ -224,16 +206,8 @@ struct QwenGemmResolution {
 }  // namespace gufo::models::qwen
 
 namespace gufo::hip::detail {
-/// opt-q4kxl: true for the formats that run natively through the K-quant GPU
-/// kernels -- the blocked WMMA GEMM at prefill batch, the exact shared-weight
-/// kernel at draft width, and the routing and activation-fusion gates that feed
-/// them. That is everything with a DecodeQuantSub16 implementation except Q8_0
-/// (which keeps its own untouched kernels) and Q8_K (whose row layout carries
-/// block sums the WMMA staging does not use).
-///
-/// The name says Wmma for the kernel it was introduced for; the predicate is
-/// now the general "decoded in-kernel from packed form" test.
-[[nodiscard]] constexpr bool IsNativeWmmaQuant(core::GgmlType type) noexcept {
+/// Low-bit weight formats supported by the shared FP16 activation WMMA path.
+[[nodiscard]] constexpr bool IsHalfPrefillLowBit(core::GgmlType type) noexcept {
   switch (type) {
     case core::GgmlType::kQ4_K:
     case core::GgmlType::kQ5_K:

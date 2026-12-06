@@ -171,29 +171,8 @@ inline constexpr std::array<WmmaPrefillInstance, 2> kWmmaPrefills = {{
 
 // Projections of the hidden row and the routed experts.
 
-/// Expert FF widths (the routed down projection's K) where that projection
-/// takes the by-expert slot route (expert-ordered Q8_1 rows, four or eight
-/// rows per wave; any K in whole blocks). Measured: K 640 (Flash-Next) and
-/// K 512 (Qwen4-35B-A3B, from upstream gufo qwen4_35b_a3b mmq@816c2f8a with
-/// its Q5_K banks; MTP tg128 +0.5-1 %). The vendored mmq (qfn_mmq.hip.cpp,
-/// mmvq.hip.cpp) tests these values itself. Fallback: the default
-/// launch_moe.
-inline constexpr std::array<std::uint32_t, 2> kRoutedDownByExpertK = {640, 512};
-
-[[nodiscard]] constexpr bool RoutedDownByExpert(std::uint32_t k) noexcept {
-  for (const std::uint32_t t : kRoutedDownByExpertK)
-    if (k == t)
-      return true;
-  return false;
-}
-
-/// Down projection of the routed experts on the F16 WMMA route
-/// (executor_moe.cpp MoeExperts), by the bank's stored format. kShared:
-/// RoutedF16Gemm at every tile height (Q5_1, Q8_0). kQ5K: RoutedF16Gemm at
-/// 16 and 48 rows, the 128-row tiles of prefill on
-/// qwen4/routed_down.hip.cpp RoutedDownQ5KF16Gemm. kNone: the layer's
-/// experts take the mmq route (GatedExperts, Experts).
-enum class RoutedDown : std::uint8_t { kNone, kShared, kQ5K };
+/// Formats accepted by the routed half-input projection.
+enum class RoutedDown : std::uint8_t { kNone, kShared };
 
 [[nodiscard]] constexpr RoutedDown RoutedWmmaDown(
     core::GgmlType down) noexcept {
@@ -201,9 +180,8 @@ enum class RoutedDown : std::uint8_t { kNone, kShared, kQ5K };
   switch (down) {
     case GgmlType::kQ5_1:
     case GgmlType::kQ8_0:
-      return RoutedDown::kShared;
     case GgmlType::kQ5_K:
-      return RoutedDown::kQ5K;
+      return RoutedDown::kShared;
     default:
       return RoutedDown::kNone;
   }
@@ -351,9 +329,6 @@ struct RoutePolicy {
   bool hc_projection{};
   WmmaPrefill wmma_prefill{WmmaPrefill::kNone};
   std::uint32_t wmma_context_limit{0};
-  /// The vendored mmq by-expert routed down route (RoutedDownByExpert at the
-  /// expert FF width).
-  bool routed_down_by_expert{false};
 };
 
 [[nodiscard]] inline RoutePolicy RoutePolicyFor(const Config& c) noexcept {
@@ -365,7 +340,6 @@ struct RoutePolicy {
                                      c.compress_ratio);
   p.wmma_context_limit = WmmaPrefillContextLimit(c.num_heads, c.num_kv_heads,
                                                  c.head_dim, c.compress_ratio);
-  p.routed_down_by_expert = RoutedDownByExpert(c.expert_ff);
   return p;
 }
 

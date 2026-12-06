@@ -160,10 +160,6 @@ route::WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,
   return route::WmmaPrefill::kNone;
 }
 
-bool RoutedDownByExpert(std::uint32_t k) {
-  return k == 640 || k == 512;
-}
-
 }  // namespace legacy
 
 /// The weight shapes (rows x K) a Config's dense, HC and expert matrices
@@ -261,8 +257,6 @@ void CheckPinned(const qfn::Config& c, const char* name) {
   Require(p.wmma_context_limit ==
               (p.wmma_prefill != route::WmmaPrefill::kNone ? 262144U : 0U),
           tag + "WMMA limit");
-  Require(p.routed_down_by_expert == legacy::RoutedDownByExpert(c.expert_ff),
-          tag + "routed down by expert");
 
   // Launch-site predicates at every tensor shape and pass width.
   for (const MatrixShape s : TensorShapes(c)) {
@@ -284,9 +278,6 @@ void CheckPinned(const qfn::Config& c, const char* name) {
   // with), and the launchers' own questions.
   Require(route::HcDownF16Tiles(r, hc_dim) == legacy::HcDownF16Tiles(r, hc_dim),
           tag + "HcDownF16Tiles");
-  for (const std::uint32_t k : {c.expert_ff, h, c.shared_expert_ff})
-    Require(route::RoutedDownByExpert(k) == legacy::RoutedDownByExpert(k),
-            tag + "routed down K");
 }
 
 // The measured tables keep their former shapes exactly, at any shape.
@@ -327,7 +318,6 @@ void CheckFlashNext() {
   Require(p.wmma_prefill == route::WmmaPrefill::kHeads24 &&
               p.wmma_context_limit == 262144,
           "Flash-Next WMMA 24-head kernel, 262144 tokens");
-  Require(p.routed_down_by_expert, "Flash-Next routed down K == 640");
 }
 
 void CheckQwen4() {
@@ -357,7 +347,6 @@ void CheckQwen4() {
               !PreferTiledProjection(40, 77),
           "prepared 16-bit backend follows K16 alignment and projection aspect "
           "ratio");
-  Require(p.routed_down_by_expert, "Qwen4 routed down K == 512 by expert");
 }
 
 // A geometry without a profile gets every route whose kernel is written for
@@ -403,7 +392,6 @@ void CheckSynthetic() {
     Require(p.wmma_prefill == route::WmmaPrefill::kNone &&
                 p.wmma_context_limit == 0,
             "no 32-head WMMA prefill instance");
-    Require(!p.routed_down_by_expert, "unmeasured routed shape");
     Require(sr.w8a8_wave64_out_projection,
             "3072 x 8192 has the alignment and reduction depth for wave64");
   }
@@ -1071,7 +1059,6 @@ void CheckMoePlan() {
                                                       "wide_map",
                                                       "wide_gate",
                                                       "wmma_gate",
-                                                      "wide_down_q5",
                                                       "wmma_down",
                                                       "adapted_wmma_gate",
                                                       "adapted_wmma_down",
@@ -1146,7 +1133,6 @@ void CheckMoePlan() {
                          .gated_vector = true,
                          .wmma = true,
                          .wmma_adapted = true,
-                         .wide_down_q5 = true,
                          .defer_vec = true};
   Require(run(gguf, FuseRouter | DecodeOverlap | InputQ8 | DeferredResult) ==
               V{"fused_router", "fork", "shared_gate", "shared_down",
@@ -1155,14 +1141,14 @@ void CheckMoePlan() {
   Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
                         FitsMoe | InputHalf | HalfResult) ==
               V{"router", "topk", "expert_counts", "fork", "shared_gate",
-                "shared_half", "wide_map", "compact", "wide_gate",
-                "wide_down_q5", "join", "return_half"},
+                "shared_half", "wide_map", "compact", "wide_gate", "wmma_down",
+                "join", "return_half"},
           "padded WMMA consumes the producer's half rows");
   Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
                         FitsMoe | HalfResult) ==
               V{"half_input", "router", "topk", "expert_counts", "fork",
                 "shared_gate", "shared_half", "wide_map", "compact",
-                "wide_gate", "wide_down_q5", "join", "return_half"},
+                "wide_gate", "wmma_down", "join", "return_half"},
           "router publishes narrowed rows before the shared side lane");
   auto adapted = gguf;
   adapted.gate_terms = adapted.down_terms = true;
@@ -1403,9 +1389,9 @@ static void CheckDenseAndCombine() {
   using namespace route;
   using namespace decoder;
   constexpr auto dense_names = std::to_array<std::string_view>(
-      {"head_q6", "exl3", "exl3_prefill", "stable", "plain_prefill", "small",
-       "sgemm", "hgemm", "bgemm", "vec", "half_gemm", "tiled_gemm", "pack_rows",
-       "pack_batch", "half", "bfloat", "tile"});
+      {"head_q6_tiled", "head_q6", "exl3", "exl3_prefill", "stable",
+       "plain_prefill", "small", "sgemm", "hgemm", "bgemm", "vec", "half_gemm",
+       "tiled_gemm", "pack_rows", "pack_batch", "half", "bfloat", "tile"});
   auto kernels = gufo::test::KernelTableFor(dense_names);
   auto trace = [&](const auto& launches, auto& names) {
     std::vector<std::size_t> observed;
@@ -1450,6 +1436,11 @@ static void CheckDenseAndCombine() {
               trace(head[DenseBatch | DenseQ8].launches, dense_names) ==
                   Names{"head_q6"},
           "resident families");
+  Require(trace(head[DensePrefill | DenseWideHead].launches, dense_names) ==
+                  Names{"tile", "head_q6_tiled"} &&
+              trace(head[DenseWideHead | DenseTiled].launches, dense_names) ==
+                  Names{"head_q6_tiled"},
+          "wide Q6_K prompt projection uses its tiled activation");
   constexpr auto hc_names = std::to_array<std::string_view>(
       {"settle_residual", "sum_half", "sum_vector", "sum_exl3", "ablate",
        "hc_moe_half", "next_mixer", "hc_wide", "hc_q8", "hc"});

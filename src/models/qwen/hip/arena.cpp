@@ -1124,8 +1124,6 @@ QwenGpuArena::QwenGpuArena(
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
-    hipblaslt_gemm = std::make_unique<HipblasLtGemm>(
-        HipblasLtGemmOptions{.workspace_stream = stream});
 
     const std::size_t hidden_size = config_.hidden_size;
     const std::size_t vocab_size = config_.vocab_size;
@@ -1619,7 +1617,6 @@ void QwenGpuArena::TakeFrom(QwenGpuArena& other) noexcept {
       std::exchange(other.d_target_layer_features, nullptr);
   stream = std::exchange(other.stream, nullptr);
   hipblas_handle = std::exchange(other.hipblas_handle, nullptr);
-  hipblaslt_gemm = std::move(other.hipblaslt_gemm);
   d_split_k_attention = std::exchange(other.d_split_k_attention, nullptr);
   d_ssm_conv_buffers_ = std::exchange(other.d_ssm_conv_buffers_, {});
   d_ssm_deltanet_buffers_ = std::exchange(other.d_ssm_deltanet_buffers_, {});
@@ -1749,7 +1746,6 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_ssm_replay_enabled_));
   if (hipblas_handle != nullptr)
     LogCleanupError(hipblasDestroy(hipblas_handle));
-  hipblaslt_gemm.reset();
   if (stream != nullptr)
     LogCleanupError(hipStreamDestroy(stream));
 

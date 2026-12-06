@@ -9,7 +9,7 @@
 #include <limits>
 #include <stdexcept>
 
-#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 
@@ -736,7 +736,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
     const float* projected_hidden, const hip_bfloat16* predecessor_codebook,
     const hip_bfloat16* successor_codebook, uint32_t* tokens,
     float* confidences, const float* uniforms, uint32_t* candidate_ids,
-    float* candidate_probabilities, const DFlashSelectorSequence* sequences, DFlashSelectorSequence single, uint32_t partial_count,
+    float* candidate_probabilities, const DFlashSelectorSequence* sequences,
+    DFlashSelectorSequence single, uint32_t partial_count,
     uint32_t selector_rank, uint32_t selector_top_k) {
   const auto sequence = sequences ? sequences[blockIdx.x] : single;
   const auto token_offset = sequence.row_offset + blockIdx.x;
@@ -928,33 +929,37 @@ void LaunchDFlashSelectorBatch(
     std::uint32_t* tokens, float* confidences, float* partial_scores,
     std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    std::span<const DFlashSelectorSequence> sequences, DFlashSelectorSequence* device_sequences, std::uint32_t vocab_size,
+    std::span<const DFlashSelectorSequence> sequences,
+    DFlashSelectorSequence* device_sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream, std::uint32_t row_stride) {
   if (!row_stride)
     row_stride = vocab_size;
-  if (row_stride < vocab_size || sequences.empty() || (sequences.size() > 1 && !device_sequences) ||
-      logits == nullptr || projected_hidden == nullptr ||
-      predecessor_codebook_bf16 == nullptr ||
+  if (row_stride < vocab_size || sequences.empty() ||
+      (sequences.size() > 1 && !device_sequences) || logits == nullptr ||
+      projected_hidden == nullptr || predecessor_codebook_bf16 == nullptr ||
       successor_codebook_bf16 == nullptr || tokens == nullptr ||
       partial_scores == nullptr || partial_ids == nullptr || vocab_size == 0 ||
       selector_rank == 0 || selector_top_k == 0 ||
       selector_top_k > kMaxSelectorTopK || selector_top_k > vocab_size)
     throw std::invalid_argument("invalid DFlash selector batch or scratch");
   if (sequences.size() > std::numeric_limits<std::uint32_t>::max())
-    throw std::length_error("DFlash selector batch exceeds token address range");
+    throw std::length_error(
+        "DFlash selector batch exceeds token address range");
   std::uint32_t rows = 0;
   for (std::size_t index = 0; index < sequences.size(); ++index) {
     const auto sequence = sequences[index];
     if (sequence.row_offset != rows || sequence.count == 0 ||
-        sequence.count >
-            std::numeric_limits<std::uint32_t>::max() - sequences.size() - rows ||
+        sequence.count > std::numeric_limits<std::uint32_t>::max() -
+                             sequences.size() - rows ||
         !std::isfinite(sequence.temperature) || sequence.temperature < 0.0F ||
         (sequence.temperature > 0.0F && uniforms == nullptr))
       throw std::invalid_argument("invalid DFlash selector sequence");
     rows += sequence.count;
   }
-  if (device_sequences && hipMemcpyAsync(device_sequences, sequences.data(), sequences.size_bytes(), hipMemcpyHostToDevice, stream) != hipSuccess)
+  if (device_sequences &&
+      hipMemcpyAsync(device_sequences, sequences.data(), sequences.size_bytes(),
+                     hipMemcpyHostToDevice, stream) != hipSuccess)
     throw std::runtime_error("DFlash selector sequence upload failed");
   const auto partial_count = static_cast<std::uint32_t>(
       (static_cast<std::uint64_t>(vocab_size) + kSelectorTokensPerBlock - 1U) /
@@ -968,8 +973,9 @@ void LaunchDFlashSelectorBatch(
       partial_scores, partial_ids, projected_hidden,
       static_cast<const hip_bfloat16*>(predecessor_codebook_bf16),
       static_cast<const hip_bfloat16*>(successor_codebook_bf16), tokens,
-      confidences, uniforms, candidate_ids, candidate_probabilities, device_sequences, sequences.front(),
-      partial_count, selector_rank, selector_top_k);
+      confidences, uniforms, candidate_ids, candidate_probabilities,
+      device_sequences, sequences.front(), partial_count, selector_rank,
+      selector_top_k);
 }
 
 }  // namespace gufo::hip::kernels

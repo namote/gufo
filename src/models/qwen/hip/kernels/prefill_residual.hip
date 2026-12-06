@@ -8,8 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 

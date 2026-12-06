@@ -59,26 +59,22 @@ for t in "${targets[@]}"; do
   compile=(hipcc "${math_flags[@]}" --offload-arch=gfx1151 -std=c++20
     -I. "${inc[@]}" -Rpass-analysis=kernel-resource-usage)
   native_sources=()
+  wave32_sources=()
+  cpu_sources=()
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ||
         "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ]]; then
     native_sources+=(src/kernels/rocm/w8a8/direct_wave64.hip)
-    native_sources+=(src/models/qwen/hip/kernels/small_batch_wave64.hip)
-    native_sources+=(src/models/qwen/hip/kernels/small_batch_quant16_wave64.hip)
-  fi
-  if [[ "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ||
-        "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
-    native_sources+=(src/models/qwen/hip/kernels/prefill_quant_wave64.hip src/kernels/rocm/w8a8/wave64.hip)
-  fi
-  wave32_sources=()
-  if [[ "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ||
-        "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
+    native_sources+=(src/kernels/rocm/ggml/grouped_wave64.hip)
+    native_sources+=(src/kernels/rocm/ggml/prefill_wave64.hip src/kernels/rocm/w8a8/wave64.hip)
     wave32_sources+=(src/kernels/rocm/w8a8/gemm.hip src/kernels/rocm/w8a8/direct_gemm.hip)
+    wave32_sources+=(src/kernels/rocm/ggml/prefill.hip src/kernels/rocm/ggml/projection.hip)
+    wave32_sources+=(src/models/qwen/hip/kernels/prefill_quant_gemm.hip)
+    cpu_sources+=(src/core/quant/ggml_dequant.cpp src/core/quant/ggml_gemm.cpp)
   fi
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
     native_sources+=(src/kernels/rocm/gemm/staged_wave64.hip)
     wave32_sources+=(src/kernels/rocm/gemm/fp32_projection.hip)
-    # The production dispatcher, with its CMake source options.
-    wave32_sources+=(src/models/qwen/hip/kernels/prefill_quant_gemm.hip)
+    wave32_sources+=(src/models/qwen/hip/kernels/swiglu.hip)
     wave32_sources+=(src/models/qwen/hip/kernels/prefill_swiglu.hip)
   fi
   if [[ "$src" -ef tools/qwen27b/attention_bench.hip ||
@@ -96,8 +92,8 @@ for t in "${targets[@]}"; do
       for unit in "${native_sources[@]}"; do
         object="$objects/$(basename "$unit").o"
         native_extra=()
-        if [[ "$unit" == src/models/qwen/hip/kernels/small_batch_quant16_wave64.hip ]]; then
-          native_extra+=(-Xarch_device -mllvm=-amdgpu-sched-strategy=iterative-ilp)
+        if [[ "$unit" == src/kernels/rocm/ggml/prefill_wave64.hip ]]; then
+          native_extra+=(-fno-slp-vectorize)
         fi
         "${compile[@]}" -DENGINE_ENABLE_HIP=1 -mwavefrontsize64 \
           "${native_extra[@]}" \
@@ -107,19 +103,18 @@ for t in "${targets[@]}"; do
       for unit in "${wave32_sources[@]}"; do
         object="$objects/$(basename "$unit").o"
         unit_extra=()
-        if [[ "$unit" == src/models/qwen/hip/kernels/prefill_quant_gemm.hip ]]; then
+        if [[ "$unit" == src/kernels/rocm/ggml/prefill.hip ]]; then
           unit_extra+=(-fno-slp-vectorize)
         fi
         "${compile[@]}" -DENGINE_ENABLE_HIP=1 "${unit_extra[@]}" \
           -c "$unit" -o "$object" || exit 1
         native_objects+=("$object")
       done
-      if [[ "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ||
-            "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
-        "${compile[@]}" -c src/core/quant/ggml_dequant.cpp \
-          -o "$objects/quant.o" || exit 1
-        native_objects+=("$objects/quant.o")
-      fi
+      for unit in "${cpu_sources[@]}"; do
+        object="$objects/$(basename "$unit").o"
+        "${compile[@]}" -c "$unit" -o "$object" || exit 1
+        native_objects+=("$object")
+      done
       hipcc --offload-arch=gfx1151 "${lib[@]}" \
         "$objects/main.o" "${native_objects[@]}" "${extra[@]}" -o "$out"
     ) 2>"/tmp/${t}.build.log" ||

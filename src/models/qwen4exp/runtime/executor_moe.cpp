@@ -5,30 +5,11 @@
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace decoder = gufo::families::decoder;
+namespace ggml = gufo::hip::ggml;
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 using decoder::MoeFeatures;
 using decoder::MoeLayout;
-using RawExpert = decltype(&qfn_mmq_q4_K_moe_raw);
-
-RawExpert RawProjection(GgmlType type) {
-  switch (type) {
-    case GgmlType::kQ4_K:
-      return qfn_mmq_q4_K_moe_raw;
-    case GgmlType::kQ5_K:
-      return qfn_mmq_q5_K_moe_raw;
-    case GgmlType::kQ5_1:
-      return qfn_mmq_q5_1_moe_raw;
-    case GgmlType::kQ8_0:
-      return qfn_mmq_q8_0_moe_raw;
-    default:
-      return nullptr;
-  }
-}
-struct ExpertProjection {
-  int type;
-  RawExpert tiled;
-};
 }  // namespace
 
 bool Executor::WmmaExpertShape(const DeviceLayer& l, const Config& c) {
@@ -48,7 +29,6 @@ struct Executor::MoePrograms {
     TermWeight down_terms, shared_terms;
     std::vector<core::plan::BoundLaunch> exl3_chunk;
     bool wmma{}, exl3{}, defer_wmma{}, half_mix{};
-    ExpertProjection raw_gate{}, raw_up{}, raw_down{};
     RouterFusedLaunch router{};
     WeightType gate{}, down{};
   };
@@ -80,8 +60,8 @@ struct Executor::MoeRun {
       .rotated_input_elements = e.exl3_.rotated_input_elements};
   const unsigned used = c.num_experts_used;
   unsigned slots = rows * used;
-  std::uint32_t max_rows{}, tiles{}, tile_rows{};
-  int tile_cols{};
+  std::uint32_t tiles{}, tile_rows{};
+  bool grouped{};
   std::optional<Scratch> original;
   std::optional<LoraRowScope> tail_scope;
   std::optional<PrefillPhase> tail_phase;
@@ -186,73 +166,65 @@ struct Executor::MoeRun {
     if (!Check(hipEventSynchronize(e.counts_ready_), "expert counts", error))
       return false;
     tile_rows = Wide ? 128 : RoutedTileRows(slots, c);
-    max_rows = 1;
     for (unsigned i = 0; i < c.num_experts; ++i) {
-      max_rows = std::max(max_rows, e.counts_host_[i]);
       for (unsigned j = 0; j < (e.counts_host_[i] + tile_rows - 1) / tile_rows;
            ++j)
         e.tiles_host_[tiles++] = static_cast<int>(i | (j << 16));
     }
-    tile_cols = qfn_mmq_routed_tile_cols_for_counts(
-        e.counts_host_, static_cast<int>(c.num_experts));
     return !tiles || Check(hipMemcpyAsync(s.routed_tiles, e.tiles_host_,
                                           tiles * sizeof(int),
                                           hipMemcpyHostToDevice, e.stream_),
                            "routed tile map upload", error);
   }
-  void set_hints(const DeviceTensor& w) const {
-    qfn_mmq_set_routed_max_expert_rows(
-        static_cast<int>(max_rows ? max_rows : rows));
-    qfn_mmq_set_routed_tile_cols(
-        max_rows ? tile_cols : RoutedTileCols(rows, used, w.experts));
+  template<bool Tiled, bool Down = false>
+  bool indexed(const DeviceTensor& w, const void* other, const void* input,
+               float* output, float* second,
+               ggml::Input format = ggml::Input::kF32) {
+    ggml::Rows map = ggml::ExpertRows(rows, w.experts, used, s.ids, !Tiled);
+    if constexpr (Down)
+      map.input_divisor = 1;
+    if constexpr (Tiled) {
+      if (!grouped) {
+        if (!Check(ggml::GroupRows(s.ids, s.rows_token, s.rows_slot,
+                                   s.routed_bounds, rows, w.experts, used, used,
+                                   1, 1, e.stream_),
+                   "group expert rows", error))
+          return false;
+        grouped = true;
+      }
+      map.source = Down ? s.rows_slot : s.rows_token;
+      map.destination = s.rows_slot;
+      map.offsets = s.routed_bounds;
+      if (!Check(ggml::PackTiles(static_cast<const float*>(input), s.routed_q8t,
+                                 Down ? slots : rows, w.cols, e.stream_),
+                 "quantize routed activations", error))
+        return false;
+      input = s.routed_q8t;
+      format = ggml::Input::kTiledQ8;
+    }
+    return check(
+        ggml::ProjectIndexed(w.type, w.data, other, input, output, second,
+                             w.rows, w.cols, map, format, e.stream_),
+        "expert projection failed");
   }
   template<bool Preq>
   bool gated_vec() {
-    const auto& w = l.ffn_gate_exps;
-    if constexpr (Preq)
-      return check(!qfn_mmq_moe_gated_vec_preq(
-                       layer.raw_gate.type, w.data, l.ffn_up_exps.data,
-                       converted.q8, s.ids, s.gate_e, w.rows, w.cols, rows,
-                       w.experts, used, e.stream_),
-                   "gated expert vector projection failed");
-    return check(
-        !qfn_mmq_moe_gated_vec(layer.raw_gate.type, w.data, l.ffn_up_exps.data,
-                               x, s.ids, s.gate_e, w.rows, w.cols, rows,
-                               w.experts, used, e.stream_),
-        "gated expert vector projection failed");
+    return indexed<false>(l.ffn_gate_exps, l.ffn_up_exps.data,
+                          Preq ? converted.q8 : x, s.gate_e, nullptr,
+                          Preq ? ggml::Input::kPackedQ8 : ggml::Input::kF32);
   }
   bool pair_vec() {
-    const auto& w = l.ffn_gate_exps;
-    return check(!qfn_mmq_moe_vec(layer.raw_gate.type, w.data, x, s.ids,
-                                  s.gate_e, w.rows, w.cols, rows, w.experts,
-                                  used, e.stream_, l.ffn_up_exps.data, s.up_e),
-                 "expert vector pair GEMM failed");
+    return indexed<false>(l.ffn_gate_exps, l.ffn_up_exps.data, x, s.gate_e,
+                          s.up_e);
   }
   bool pair_q4() {
-    const auto& w = l.ffn_gate_exps;
-    set_hints(w);
-    return check(!qfn_mmq_q4_K_moe_pair_unique(
-                     w.data, l.ffn_up_exps.data, x, s.ids, s.gate_e, s.up_e,
-                     w.rows, w.cols, rows, w.experts, used, e.stream_),
-                 "expert pair GEMM failed");
+    return indexed<true>(l.ffn_gate_exps, l.ffn_up_exps.data, x, s.gate_e,
+                         s.up_e);
   }
-  template<auto Weight, auto Output, auto Raw, bool Tiled, bool Down = false>
+  template<auto Weight, auto Output, bool Tiled, bool Down = false>
   bool project() {
-    const auto& w = l.*Weight;
-    auto* y = s.*Output;
-    const auto* input = Down ? s.gate_e : x;
-    const auto n = Down ? slots : rows, top = Down ? 1U : used;
-    int rc;
-    if constexpr (Tiled) {
-      set_hints(w);
-      auto launch = (layer.*Raw).tiled;
-      rc = launch ? launch(w.data, input, s.ids, y, w.rows, w.cols, n,
-                           w.experts, top, e.stream_)
-                  : -1;
-    } else
-      rc = qfn_mmq_moe_vec((layer.*Raw).type, w.data, input, s.ids, y, w.rows,
-                           w.cols, n, w.experts, top, e.stream_);
-    return check(!rc, "expert GEMM failed");
+    return indexed<Tiled, Down>(l.*Weight, nullptr, Down ? s.gate_e : x,
+                                s.*Output, nullptr);
   }
   bool routed_down_terms() {
     return e.ExpertTerms(layer.down_terms, s.gate_e, s.down_e, slots, s.ids, 1,
@@ -295,16 +267,9 @@ struct Executor::MoeRun {
                           c.expert_ff, c.hidden_size, e.stream_),
         "routed F16 gate/up GEMM failed");
   }
-  template<bool WideQ5>
   bool wmma_down() {
     const auto* act = reinterpret_cast<const __half*>(s.up_e);
     auto* down = reinterpret_cast<__half*>(s.down_e);
-    if constexpr (WideQ5)
-      return check(qwen4::RoutedDownQ5KF16Gemm(
-                       l.ffn_down_exps.data, act, s.routed_tiles, tiles,
-                       s.routed_bounds, s.rows_slot, s.rows_slot, down,
-                       c.hidden_size, c.expert_ff, e.stream_),
-                   "routed F16 down GEMM failed");
     return check(
         RoutedF16Gemm(l.ffn_down_exps.data, layer.down, act, s.routed_tiles,
                       tiles, tile_rows, s.routed_bounds, s.rows_slot,
@@ -474,7 +439,6 @@ struct Executor::MoeRun {
   }
   static core::plan::KernelTable Kernels() {
     using R = MoeRun;
-    using L = MoePrograms::Layer;
     using core::plan::FamilyKernel;
     return {
         {"router", FamilyKernel<&R::router>},
@@ -501,8 +465,7 @@ struct Executor::MoeRun {
         {"half_input", FamilyKernel<&R::half_input>},
         {"wmma_gate", FamilyKernel<&R::wmma_gate<false>>},
         {"wide_gate", FamilyKernel<&R::wmma_gate<true>>},
-        {"wmma_down", FamilyKernel<&R::wmma_down<false>>},
-        {"wide_down_q5", FamilyKernel<&R::wmma_down<true>>},
+        {"wmma_down", FamilyKernel<&R::wmma_down>},
         {"adapted_wmma_gate", FamilyKernel<&R::adapted_wmma_gate>},
         {"half_gate_terms", FamilyKernel<&R::half_gate_terms>},
         {"adapted_wmma_down", FamilyKernel<&R::adapted_wmma_down>},
@@ -521,24 +484,18 @@ struct Executor::MoeRun {
         {"return_vec", FamilyKernel<&R::publish<MoeOutput::kVector>>},
         {"return_half", FamilyKernel<&R::publish<MoeOutput::kHalf>>},
         {"return_exl3", FamilyKernel<&R::publish<MoeOutput::kExl3>>},
-        {"gate_raw",
-         FamilyKernel<&R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
-                                  &L::raw_gate, true, false>>},
-        {"gate_vec",
-         FamilyKernel<&R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
-                                  &L::raw_gate, false, false>>},
-        {"up_raw",
-         FamilyKernel<&R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
-                                  &L::raw_up, true, false>>},
-        {"up_vec",
-         FamilyKernel<&R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
-                                  &L::raw_up, false, false>>},
-        {"down_raw",
-         FamilyKernel<&R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
-                                  &L::raw_down, true, true>>},
-        {"down_vec",
-         FamilyKernel<&R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
-                                  &L::raw_down, false, true>>},
+        {"gate_raw", FamilyKernel<&R::project<&DeviceLayer::ffn_gate_exps,
+                                              &Scratch::gate_e, true, false>>},
+        {"gate_vec", FamilyKernel<&R::project<&DeviceLayer::ffn_gate_exps,
+                                              &Scratch::gate_e, false, false>>},
+        {"up_raw", FamilyKernel<&R::project<&DeviceLayer::ffn_up_exps,
+                                            &Scratch::up_e, true, false>>},
+        {"up_vec", FamilyKernel<&R::project<&DeviceLayer::ffn_up_exps,
+                                            &Scratch::up_e, false, false>>},
+        {"down_raw", FamilyKernel<&R::project<&DeviceLayer::ffn_down_exps,
+                                              &Scratch::down_e, true, true>>},
+        {"down_vec", FamilyKernel<&R::project<&DeviceLayer::ffn_down_exps,
+                                              &Scratch::down_e, false, true>>},
     };
   }
   bool execute(unsigned mode) {
@@ -603,12 +560,6 @@ void Executor::PrepareMoePlans() {
     layer.down_terms = BindTermWeight(d);
     layer.shared_terms = BindTermWeight(sd);
     layer.wmma = WmmaExpertShape(l, c);
-    const auto projection = [](GgmlType t) {
-      return ExpertProjection{static_cast<int>(t), RawProjection(t)};
-    };
-    layer.raw_gate = projection(a.type);
-    layer.raw_up = projection(b.type);
-    layer.raw_down = projection(d.type);
     layer.gate =
         a.type == GgmlType::kQ5_K ? WeightType::kQ5_K : WeightType::kQ4_K;
     layer.down = d.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
@@ -672,7 +623,6 @@ void Executor::PrepareMoePlans() {
              a.type == GgmlType::kQ8_0),
         .wmma = layer.wmma,
         .wmma_adapted = c.expert_ff <= c.hidden_size,
-        .wide_down_q5 = RoutedWmmaDown(d.type) == RoutedDown::kQ5K,
         .defer_vec = c.num_experts_used <= kFusedMoeEpilogueSlots,
         .shared_gate_terms = bool(roles & kSharedGateTerms),
         .shared_down_terms = bool(roles & RoleBit(R::kSharedDown)),

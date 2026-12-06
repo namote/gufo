@@ -14,7 +14,7 @@ translation unit holds one stage:
 | `small_gemm.hip.cpp` | Small-batch GGUF GEMMs and the stable HC down route |
 | `w8a8.hip.cpp`, `w8a8_wave64.hip.cpp` | Q8_0 x Q8 activation GEMMs (wave32 and the wave64 variant), activation tiling |
 | `dense_gemm.hip.cpp` (shared GEMM with model epilogues in `dense_gemm.hpp`) | Dense F16/BF16 WMMA GEMM and its fused epilogues (QKV + norm + RoPE, HC up/mix, SSM projection, EXL3 plain prefill) |
-| `routed_f16.hip.cpp` (+ `routed_down.hpp`, the wide down kernel shared with `qwen4/routed_down.hip.cpp`) | Routed expert GEMMs over GGUF weights |
+| `routed_f16.hip.cpp` | Assignment compaction and launchers for shared expert projections |
 | `exl3_moe.hip.cpp` (+ `exl3_moe.hpp`, `exl3_prefill_combine.hpp`) | EXL3 routed expert decode GEMVs and prefill buckets, MoE combine |
 | `moe_glue.hip.cpp` | Router top-k, expert counts, expert-output epilogues |
 | `recurrent.hip.cpp` | Gated DeltaNet, SSM convolution, PLE gate/conv/inject, rolling history |
@@ -24,7 +24,7 @@ translation unit holds one stage:
 | `attention.hip.cpp` | Selected-block decode attention and WMMA causal prefill attention |
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
 | `kernels_internal.hpp` | Private device helpers shared by the TUs above |
-| `mmq/` | Quantized GEMMs adapted from llama.cpp ([VENDOR.md](mmq/VENDOR.md)), and the native Q6_K output-head GEMV imported from upstream gufo |
+| [Shared GGML projections](../../../../kernels/rocm/ggml/) | Block-quantized matrix products and the Q6_K output head |
 | `wmma_attention.hpp` | The WMMA causal prefill attention body, instantiated per head count by `attention.hip.cpp` (24) and `wmma_heads16.hip.cpp` (16) |
 | `code_objects.hpp`, `code_object_routes.hpp` | Code-object anchors and the route-keyed choice of the units a model loads |
 | [`qwen4/`](qwen4/README.md) | Kernels of the Qwen4 profile imported from upstream gufo, each with its `path@commit` provenance |

@@ -9,6 +9,7 @@
 #include <span>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/ggml_gemm.hpp"
 
 namespace gufo::test {
 // Decode both K16 payload halves, the scale and the sum sidecar independently.
@@ -69,10 +70,7 @@ struct Q8Reference {
 inline Q8Reference Q8CpuDot(core::GgmlType type, const void* weight_row,
                             std::span<const float> x,
                             std::span<float> decoded) {
-  if (type == core::GgmlType::kQ8_0)
-    quant::DequantizeQ8_0(weight_row, decoded.data(), x.size());
-  else
-    quant::DequantizeQ8_K(weight_row, decoded.data(), x.size());
+  quant::Dequantize(type, weight_row, decoded.data(), x.size());
   float ref = 0;
   double magnitude = 0;
   for (std::size_t first = 0; first < x.size(); first += 32) {

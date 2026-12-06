@@ -12,8 +12,8 @@ struct MoeFeatures {
   bool exl3{}, tile_router{}, fused_router{}, half_router{}, shared_exl3{},
       shared_fast{}, shared_prefill{}, group_gate{}, can_fork{}, shared_q8{},
       down_half{}, down_tiled{}, stage_down{}, trim_final{}, pair{}, pair_q4{},
-      gated_vector{}, wmma{}, wmma_adapted{}, wide_down_q5{}, defer_vec{},
-      shared_gate_terms{}, shared_down_terms{}, gate_terms{}, down_terms{};
+      gated_vector{}, wmma{}, wmma_adapted{}, defer_vec{}, shared_gate_terms{},
+      shared_down_terms{}, gate_terms{}, down_terms{};
   auto operator<=>(const MoeFeatures&) const = default;
 };
 enum MoeBit : unsigned {
@@ -129,7 +129,7 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
       : deferred && f.defer_vec ? MoeFinish::kReturnVec
                                 : MoeFinish::kVec;
   const bool dense = shared == SharedMlp::kDense;
-  const bool hints = !f.exl3 && expert_matrix;
+  const bool hints = wmma;
   // Publish the router's conversion before the side fork. The shared Q8
   // projections can read those same half rows while the routed GEMMs run.
   const bool produce_half = !only && f.half_router && f.shared_q8 && matrix &&
@@ -310,9 +310,7 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       } else {
         experts.gate = op(m.wide_map ? "wide_gate" : "wmma_gate",
                           {half, map, bucket}, {ah});
-        experts.down =
-            op(m.wide_map && f.wide_down_q5 ? "wide_down_q5" : "wmma_down",
-               {ah, map, bucket}, {dh});
+        experts.down = op("wmma_down", {ah, map, bucket}, {dh});
       }
       dots = dh;
       break;

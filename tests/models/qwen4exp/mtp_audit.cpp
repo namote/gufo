@@ -15,10 +15,10 @@
 #include <vector>
 
 #include "src/families/qwen/tokenizer.hpp"
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen4exp/reference.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
 
@@ -186,8 +186,8 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
   auto* input = arena.Make<float>(c.HcDim());
   auto* head_input = arena.Make<float>(c.hidden_size);
   auto* logits = arena.Make<float>(c.vocab_size);
-  auto* quantized =
-      arena.Make<std::uint8_t>(qfn_mmq_q8_1_bytes(1, c.hidden_size));
+  auto* quantized = arena.Make<std::uint8_t>(
+      ::gufo::hip::ggml::PackedRowsBytes(1, c.hidden_size));
   q::rocm::Exl3Scratch head_scratch;
   if (device.output().exl3 != nullptr) {
     const auto& head = *device.output().exl3;
@@ -313,11 +313,12 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       } else {
         Require(device.output().type == gufo::core::GgmlType::kQ8_0,
                 "full vocabulary oracle requires Q8_0 or EXL3 weights");
-        Require(qfn_mmq_quantize_q8_1(head_input, quantized, 1, c.hidden_size,
-                                      stream) == 0 &&
-                    qfn_mmq_q8_0_dense_vec_preq(device.output().data, nullptr,
-                                                quantized, logits, c.vocab_size,
-                                                1, c.hidden_size, stream) == 0,
+        Require(::gufo::hip::ggml::PackRows(head_input, quantized, 1,
+                                            c.hidden_size, stream) == 0 &&
+                    ::gufo::hip::ggml::ProjectPacked(
+                        ::gufo::core::GgmlType::kQ8_0, device.output().data,
+                        nullptr, quantized, logits, c.vocab_size, 1,
+                        c.hidden_size, stream),
                 "full Q8 oracle projection failed");
       }
       Hip(hipMemcpyAsync(all_logits.data(), logits,

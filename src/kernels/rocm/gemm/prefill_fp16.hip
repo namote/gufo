@@ -8,7 +8,7 @@
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 namespace gufo::hip {
 namespace {
 __device__ __forceinline__ __half

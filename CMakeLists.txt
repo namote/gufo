@@ -359,6 +359,10 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/w8a8/direct_gemm.hip
     src/kernels/rocm/w8a8/direct_wave64.hip
     src/core/hip/snapshot_copy.hip
+    src/kernels/rocm/ggml/indexed_half.hip
+    src/kernels/rocm/ggml/projection.hip
+    src/kernels/rocm/ggml/rows.hip
+    src/kernels/rocm/ggml/sketch.hip
     src/core/quant/exl3/gemv.hip
     src/core/adapt/lora_device.cpp
     src/kernels/rocm/w8a8/gemm.hip
@@ -366,6 +370,9 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/gemm/prefill_fp16.hip
     src/kernels/rocm/gemm/fp32_projection.hip
     src/kernels/rocm/gemm/staged_wave64.hip
+    src/kernels/rocm/ggml/prefill.hip
+    src/kernels/rocm/ggml/prefill_wave64.hip
+    src/kernels/rocm/ggml/grouped_wave64.hip
     src/kernels/rocm/gemm/hipblaslt.hip
     src/kernels/rocm/adapt/lora.hip
     src/kernels/rocm/sampling/argmax.hip
@@ -374,6 +381,11 @@ if (ENGINE_ENABLE_HIP)
   )
   set_source_files_properties(src/kernels/rocm/gemm/staged_wave64.hip src/kernels/rocm/w8a8/direct_wave64.hip
     PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
+  set_source_files_properties(src/kernels/rocm/ggml/prefill_wave64.hip
+    src/kernels/rocm/ggml/grouped_wave64.hip PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
+  # Avoid wide scale/offset SLP tuples which spill Q3_K/Q6_K 128x128 tiles.
+  set_property(SOURCE src/kernels/rocm/ggml/prefill.hip src/kernels/rocm/ggml/prefill_wave64.hip
+    APPEND PROPERTY COMPILE_OPTIONS -fno-slp-vectorize)
   target_compile_definitions(gufo_core PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(gufo_core SYSTEM PRIVATE
     ${HIPCUB_INCLUDE_DIR}
@@ -1510,6 +1522,11 @@ if (BUILD_TESTING)
     target_link_libraries(hip_weight_upload_test PRIVATE gufo_core)
     add_test(NAME hip_weight_upload_test COMMAND hip_weight_upload_test)
     set_tests_properties(hip_weight_upload_test PROPERTIES LABELS "hip;gpu;gfx1151")
+
+    add_executable(ggml_indexed_test tests/kernels/ggml_indexed_test.cpp)
+    target_link_libraries(ggml_indexed_test PRIVATE gufo_core hip::host)
+    add_test(NAME ggml_indexed_test COMMAND ggml_indexed_test)
+    set_tests_properties(ggml_indexed_test PROPERTIES LABELS "gpu;hip;gfx1151;quant")
 
     add_executable(hipblaslt_runtime_cache_test
       tests/kernels/hipblaslt_runtime_cache_test.cpp)

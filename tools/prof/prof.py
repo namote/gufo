@@ -127,6 +127,9 @@ STAGE_MAPS: dict[str, list[tuple[str, str]]] = {
         ("copyBuffer", "runtime: copy"),
     ],
     "qwen-flash": [
+        ("MappedRows", "ggml: indexed projections"),
+        ("ExpertTiles", "moe: int8 projections"),
+        ("IndexedQ8HalfGemm", "moe: f16 projections"),
         ("mul_mat_q8_decode_batch", "dense: quantized vectors"),
         ("RoutedF16", "moe: f16 projections"),
         ("mul_mat_vec_moe_batch", "moe: grouped gate/up"),

@@ -18,7 +18,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip {
@@ -54,8 +54,9 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
                                         std::size_t k) {
   constexpr bool PerHalfScale =
       WType == core::GgmlType::kQ6_K || WType == core::GgmlType::kQ3_K;
-  constexpr bool HasOffset =
-      WType == core::GgmlType::kQ4_K || WType == core::GgmlType::kQ5_K;
+  constexpr bool HasOffset = WType == core::GgmlType::kQ4_K ||
+                             WType == core::GgmlType::kQ5_K ||
+                             WType == core::GgmlType::kQ5_1;
 
   static_assert(WaveSize == 32 || WaveSize == 64);
   static_assert((WaveSize == 32 && WM * WN == 8) ||

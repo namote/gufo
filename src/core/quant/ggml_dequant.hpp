@@ -14,11 +14,23 @@ namespace gufo::quant {
 // layouts for the dequant/dot paths. Relocated verbatim from the internal
 // definitions in ggml_dequant.cpp so the header is the single source of
 // truth; field order and byte sizes match the HIP path
-// (src/kernels/rocm/quant/quant_ops.hpp) and the historical per-file copies
+// (src/kernels/rocm/ggml/decode.hpp) and the historical per-file copies
 // (models/qwen/state.hpp, tests/). Do NOT redefine block_* locally. Sizes are
 // static_asserted; this is the layout contract (see the parity test that
 // proves field order against the byte-level spec).
 #pragma pack(push, 1)
+struct block_q5_0 {
+  std::uint16_t d;
+  std::uint32_t high;
+  std::uint8_t low[16];
+};
+struct block_q5_1 {
+  std::uint16_t d;
+  std::uint16_t minimum;
+  std::uint32_t high;
+  std::uint8_t low[16];
+};
+
 struct block_q4_K {
   std::uint16_t d;
   std::uint16_t dmin;
@@ -90,6 +102,8 @@ struct block_iq3_s {
 };
 #pragma pack(pop)
 
+static_assert(sizeof(block_q5_0) == 22);
+static_assert(sizeof(block_q5_1) == 24);
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
 static_assert(sizeof(block_q5_K) == 176, "block_q5_K must be 176 bytes");
 static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be 210 bytes");
@@ -144,6 +158,12 @@ inline constexpr std::int8_t kValuesIq4Nl[16] = {
 
 // Standard 16-bit float helper
 float Fp16ToFloat(std::uint16_t h) noexcept;
+
+// Q5_0 has signed codes; Q5_1 adds a stored minimum to unsigned codes.
+void DequantizeQ5(core::GgmlType type, const void* row, float* dst,
+                  std::size_t k);
+float DotProductQ5(core::GgmlType type, const void* row,
+                   std::span<const float> x, std::size_t k);
 
 // Dequantize row of Q4_K to float
 void DequantizeQ4_K(const void* src, float* dst, std::size_t k);

@@ -59,6 +59,47 @@ void CheckRows(std::span<const std::uint8_t> weights,
                              " exceeds F32 projection budget");
 }
 
+// Check the active Q8_1 scale, sum and nearest code against the float row.
+inline std::vector<float> CheckPacked(std::span<const float> values,
+                                      std::span<const std::uint8_t> packed,
+                                      std::size_t width, std::size_t stride,
+                                      std::uint8_t poison) {
+  std::vector<float> decoded(values.size());
+  for (std::size_t t = 0; t < values.size() / width; ++t) {
+    for (std::size_t col = 0; col < width; col += 32) {
+      const auto* b = packed.data() + t * stride + col / 32 * 36;
+      __half header[2];
+      std::memcpy(header, b, sizeof(header));
+      float peak = 0;
+      int sum = 0;
+      for (std::size_t j = 0; j < 32; ++j) {
+        const float v = values[t * width + col + j];
+        if (!std::isfinite(v))
+          throw std::runtime_error("nonfinite Q8 activation");
+        peak = std::max(peak, std::abs(v));
+        sum += static_cast<std::int8_t>(b[4 + j]);
+      }
+      const float step = peak / 127;
+      if (__half2float(header[0]) != __half2float(__float2half(step)) ||
+          __half2float(header[1]) != __half2float(__float2half(sum * step)))
+        throw std::runtime_error("incorrect Q8_1 scale or sum");
+      for (std::size_t j = 0; j < 32; ++j) {
+        const auto code = static_cast<std::int8_t>(b[4 + j]);
+        if ((step == 0 && code != 0) || std::abs(values[t * width + col + j] -
+                                                 code * step) > step * 0.50002F)
+          throw std::runtime_error("incorrect Q8_1 code");
+        decoded[t * width + col + j] = __half2float(header[0]) * code;
+      }
+    }
+    auto padding =
+        packed.subspan(t * stride + width / 32 * 36, stride - width / 32 * 36);
+    if (std::ranges::any_of(padding,
+                            [poison](auto value) { return value != poison; }))
+      throw std::runtime_error("overwrote Q8_1 padding");
+  }
+  return decoded;
+}
+
 inline void CheckInject(std::span<const __half> norm,
                         std::span<const float> inject_weights,
                         std::size_t hidden, std::span<const float> inject) {

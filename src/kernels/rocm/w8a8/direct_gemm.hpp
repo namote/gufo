@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #if defined(__HIPCC__)
-#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #endif
 
 namespace gufo::hip {

@@ -16,13 +16,47 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/ggml_gemm.hpp"
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
-#include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
+
+namespace ggml = gufo::hip::ggml;
+bool Project(q::WeightType type, const void* w, const void* x, const int* ids,
+             float* out, unsigned rows, unsigned k, unsigned tokens,
+             unsigned experts, unsigned used, const void* other = nullptr,
+             float* second = nullptr, ggml::Input input = ggml::Input::kF32) {
+  return ggml::ProjectIndexed(
+      static_cast<gufo::core::GgmlType>(type), w, other, x, out, second, rows,
+      k, ggml::ExpertRows(tokens, experts, used, ids), input, nullptr);
+}
+
+// The stored half weights and half activations enter each WMMA product.
+// Account for F32 accumulation plus the final F16 conversion in the epilogue.
+gufo::test::Q8Reference HalfDot(q::WeightType fmt,
+                                const std::vector<uint8_t>& bytes, size_t row,
+                                std::span<const __half> x,
+                                std::vector<float>& w) {
+  const auto type = static_cast<gufo::core::GgmlType>(fmt);
+  const auto stride = gufo::quant::QuantizedRowBytes(type, x.size());
+  gufo::quant::Dequantize(type, bytes.data() + row * stride, w.data(),
+                          x.size());
+  float dot = 0;
+  double mag = 0;
+  for (size_t j = 0; j < x.size(); ++j) {
+    const float a = __half2float(x[j]), b = __half2float(__float2half(w[j]));
+    dot = std::fma(a, b, dot);
+    mag += std::abs(double(a) * b);
+  }
+  return {dot, (8 + x.size()) * std::numeric_limits<float>::epsilon() * mag};
+}
+bool HalfCovers(gufo::test::Q8Reference ref, __half h) {
+  ref.error += (std::abs(ref.value) + ref.error) * 0x1p-11 + 0x1p-25;
+  return ref.Covers(__half2float(h));
+}
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -268,13 +302,12 @@ Experts MakeQ8_0(std::size_t e, std::size_t m, std::size_t k,
 }
 
 struct Result {
-  double vs_mmq;
+  double vs_indexed;
   double vs_ref;
-  double mmq_vs_ref;
+  double indexed_vs_ref;
   double scale;
-  double mmq_sq_error = 0.0;
+  double indexed_sq_error = 0.0;
   double ref_sq = 0.0;
-  bool q8 = false;
 };
 
 const char* TypeName(q::WeightType type) {
@@ -284,10 +317,7 @@ const char* TypeName(q::WeightType type) {
                                         : "Q8_0";
 }
 
-/// Runs the MMQ tier and the F16 route over the same routing and reports
-/// the worst absolute errors of the F16 route against the tier and against
-/// an F64 reference over the dequantized weights (the tier's own F64 gap is
-/// its activation quantization).
+/// Measures indexed and F16 projections against the F32 weight dot.
 Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
            std::size_t experts, std::size_t m, std::size_t k,
            std::uint32_t seed, std::uint32_t tile_rows = 48,
@@ -337,18 +367,11 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   std::int32_t* d_rows_token = Upload(zeros);
   std::int32_t* d_rows_slot = Upload(zeros);
   std::vector<float> zero_out(slots * m, 0.0F);
-  float* d_mmq = Upload(zero_out);
+  float* d_indexed = Upload(zero_out);
 
-  const auto mmq_raw = type == q::WeightType::kQ4_K   ? qfn_mmq_q4_K_moe_raw
-                       : type == q::WeightType::kQ5_K ? qfn_mmq_q5_K_moe_raw
-                       : type == q::WeightType::kQ5_1 ? qfn_mmq_q5_1_moe_raw
-                                                      : qfn_mmq_q8_0_moe_raw;
-  const int rc =
-      mmq_raw(d_w, d_x, d_ids, d_mmq, static_cast<int>(m), static_cast<int>(k),
-              static_cast<int>(n_tokens), static_cast<int>(experts),
-              static_cast<int>(used), nullptr);
-  if (rc != 0) {
-    throw std::runtime_error("MMQ routed GEMM failed");
+  if (!Project(type, d_w, d_x, d_ids, d_indexed, m, k, n_tokens, experts,
+               used)) {
+    throw std::runtime_error("indexed routed GEMM failed");
   }
   // The F16 route over the same assignments: F16 activation rows and the
   // host-built tile map. `used == 1` (the down projection's view) gathers
@@ -424,15 +447,9 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
     throw std::runtime_error("routed F16 GEMM (F16 out) rejected the shape");
   }
   CheckHip(hipDeviceSynchronize(), "routed GEMMs");
-  const auto mmq = Download(d_mmq, slots * m);
+  const auto indexed = Download(d_indexed, slots * m);
   const auto f16 = Download(d_f16, slots * m);
   const auto f16_half = Download(d_f16_half, slots * m);
-  for (std::size_t i = 0; type != q::WeightType::kQ8_0 && i < slots * m; ++i) {
-    const __half expected = __float2half(f16[i]);
-    if (std::memcmp(&expected, &f16_half[i], sizeof(__half)) != 0) {
-      throw std::runtime_error("routed F16 output changed rounding");
-    }
-  }
   const auto half_tail = Download(d_f16_half + slots * m, kHalfGuard);
   for (__half value : half_tail) {
     if (std::memcmp(&value, &half_guard, sizeof(__half)) != 0)
@@ -442,7 +459,7 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   // Exercise the scattered SwiGLU epilogue with alternating gate signs.
   std::vector<float> gate_values;
   std::vector<__half> gated;
-  if (type == q::WeightType::kQ8_0 && tile_rows != 128) {
+  if (tile_rows != 128) {
     gate_values.resize(slots * m);
     for (std::size_t i = 0; i < gate_values.size(); ++i)
       gate_values[i] = (int(i % 7) - 3) * .25F;
@@ -511,26 +528,29 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
                "paired output reset");
       launch_pair();
       const auto paired = Download(d_pair, slots * m);
-      for (std::size_t i = 0; i < paired.size(); ++i) {
-        const float a = __half2float(separate[i]);
-        const float b = __half2float(paired[i]);
-        // The independent epilogue permits either sign of zero; every
-        // numerical value must match, including subnormal F16 values.
-        if (!std::isfinite(a) || !std::isfinite(b) || a != b) {
-          throw std::runtime_error(
-              "paired routed SwiGLU differs at " + std::to_string(i) + ": " +
-              std::to_string(a) + " vs " + std::to_string(b));
-        }
-      }
       const auto guard = Download(d_pair + slots * m, kHalfGuard);
       if (std::memcmp(guard.data(), pair_initial.data() + slots * m,
                       kHalfGuard * sizeof(__half)) != 0)
         throw std::runtime_error("paired output overwrote its guard");
       launch_pair();
       const auto replay = Download(d_pair, slots * m);
-      if (std::memcmp(paired.data(), replay.data(),
-                      paired.size() * sizeof(__half)) != 0) {
-        throw std::runtime_error("paired routed SwiGLU replay changed bits");
+      std::vector<float> decoded(k);
+      for (std::size_t i = 0; i < paired.size(); ++i) {
+        const auto slot = i / m, row = i % m;
+        if (__half2float(separate[i]) == __half2float(paired[i]) &&
+            __half2float(paired[i]) == __half2float(replay[i]) &&
+            std::isfinite(__half2float(paired[i])) && row != 0 &&
+            row + 1 != m && row != slot % m)
+          continue;
+        const auto input = std::span(x_half).subspan(slot / used * k, k);
+        const auto wr = std::size_t(ids[slot]) * m + row;
+        const auto expected =
+            gufo::test::Q8SwiGLU(HalfDot(type, w.packed, wr, input, decoded),
+                                 HalfDot(type, up, wr, input, decoded));
+        if (!HalfCovers(expected, separate[i]) ||
+            !HalfCovers(expected, paired[i]) ||
+            !HalfCovers(expected, replay[i]))
+          throw std::runtime_error("paired routed SwiGLU differs from F32 CPU");
       }
       CheckHip(hipFree(d_gate_tiles), "paired tile map free");
     }
@@ -539,59 +559,64 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   }
 
   Result r{0.0, 0.0, 0.0, 0.0};
-  r.q8 = type == q::WeightType::kQ8_0;
   for (std::size_t s = 0; s < slots; ++s) {
     const std::size_t t = s / used;
     const std::int32_t e = ids[s];
     for (std::size_t row = 0; row < m; ++row) {
-      double ref = 0.0;
+      float ref = 0.0F;
+      double magnitude = 0.0;
       const float* wr = w.values.data() + (e * m + row) * k;
       const float* xr = x.data() + t * k;
       for (std::size_t i = 0; i < k; ++i) {
-        ref += static_cast<double>(wr[i]) * xr[i];
+        ref = std::fma(wr[i], xr[i], ref);
+        magnitude += std::abs(double(wr[i]) * xr[i]);
       }
       const float f = f16[s * m + row];
       if (!std::isfinite(f)) {
         throw std::runtime_error("routed F16 output is not finite");
       }
-      const float v = mmq[s * m + row];
-      if (!std::isfinite(v))
-        throw std::runtime_error("nonfinite routed MMQ output");
-      r.vs_mmq = std::max(r.vs_mmq, std::abs(static_cast<double>(v - f)));
-      r.vs_ref = std::max(r.vs_ref, std::abs(ref - f));
-      if (type == q::WeightType::kQ8_0) {
+      const float v = indexed[s * m + row];
+      const double bound = (1 + (k + 15) / 16) *
+                           std::numeric_limits<float>::epsilon() * magnitude;
+      if (!std::isfinite(v) || std::abs(double(v) - ref) > bound)
+        throw std::runtime_error("routed indexed output differs from F32 CPU");
+      r.vs_indexed =
+          std::max(r.vs_indexed, std::abs(static_cast<double>(v - f)));
+      r.vs_ref = std::max(r.vs_ref, double(std::abs(ref - f)));
+      {
         const auto i = s * m + row;
         const float half = __half2float(f16_half[i]);
         if (!std::isfinite(half))
           throw std::runtime_error("nonfinite Q8 half output");
-        r.vs_ref = std::max(r.vs_ref, std::abs(ref - half));
+        r.vs_ref = std::max(r.vs_ref, double(std::abs(ref - half)));
         if (!gated.empty()) {
           const float gate = gate_values[i], value = __half2float(gated[i]);
           if (!std::isfinite(value))
             throw std::runtime_error("nonfinite Q8 SwiGLU output");
           r.vs_ref = std::max(
-              r.vs_ref, std::abs(ref * (gate / (1 + std::exp(-gate))) - value));
+              r.vs_ref,
+              std::abs(double(ref) * (gate / (1 + std::exp(-gate))) - value));
         }
       }
-      r.mmq_vs_ref = std::max(r.mmq_vs_ref, std::abs(ref - v));
-      r.scale = std::max(r.scale, std::abs(ref));
-      r.mmq_sq_error += (ref - v) * (ref - v);
+      r.indexed_vs_ref = std::max(r.indexed_vs_ref, double(std::abs(ref - v)));
+      r.scale = std::max(r.scale, double(std::abs(ref)));
+      r.indexed_sq_error += (ref - v) * (ref - v);
       r.ref_sq += ref * ref;
     }
   }
   std::cout << TypeName(type) << " routed n=" << n_tokens << " used=" << used
             << " E=" << experts << " m=" << m << " k=" << k
             << ": worst F16-route error vs F32 CPU " << r.vs_ref
-            << ", worst MMQ error vs F32 CPU " << r.mmq_vs_ref
-            << ", worst |F16 - MMQ| " << r.vs_mmq << ", MMQ NMSE "
-            << r.mmq_sq_error / r.ref_sq << " (scale " << r.scale
+            << ", worst indexed error vs F32 CPU " << r.indexed_vs_ref
+            << ", worst |F16 - indexed| " << r.vs_indexed << ", indexed NMSE "
+            << r.indexed_sq_error / r.ref_sq << " (scale " << r.scale
             << ", widest bucket " << max_bucket << ")\n";
   for (void* p :
        {static_cast<void*>(d_w), static_cast<void*>(d_x),
         static_cast<void*>(d_ids), static_cast<void*>(d_counts),
         static_cast<void*>(d_bounds), static_cast<void*>(d_cursors),
         static_cast<void*>(d_rows_token), static_cast<void*>(d_rows_slot),
-        static_cast<void*>(d_mmq), static_cast<void*>(d_x_half),
+        static_cast<void*>(d_indexed), static_cast<void*>(d_x_half),
         static_cast<void*>(d_tiles), static_cast<void*>(d_half_tiles),
         static_cast<void*>(d_f16), static_cast<void*>(d_f16_half)}) {
     (void)hipFree(p);
@@ -600,11 +625,7 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
 }
 
 bool Ok(const Result& r) {
-  // The tier quantizes the activations to 8 bits per 32-wide block, the F16
-  // route rounds them (and the dequantized weights) to F16, so the two
-  // agree to the tier's quantization; the F16 route sits well inside it.
-  return (r.q8 || r.vs_mmq < 1e-2 * r.scale) && r.vs_ref < 2e-3 * r.scale &&
-         r.mmq_vs_ref < 1e-2 * r.scale;
+  return r.vs_ref < 2e-3 * r.scale;
 }
 
 /// The activations as quantize_q8_1 hands them to the dot products: each
@@ -623,12 +644,8 @@ std::vector<float> Q8_1Activations(const std::vector<float>& x) {
   return out;
 }
 
-/// Reports the vector tier (decode and verify widths) against F64 dots over
-/// the dequantized weights, for the gate/up (640 x 2560) and down
-/// (2560 x 640) shapes: with the exact activations (the tier's error is its
-/// activation quantization, so this reports rather than gates) and with the
-/// q8_1 activations it consumes (ggml's q8_1 contract; only F16 scale and sum
-/// rounding remain). "Q5_1 quantized" blocks centre like a model's weights.
+/// Checks decode and verification widths against the F32 dot. The second
+/// measurement reports the effect of quantizing the reference activations.
 void ReportVectorAccuracy() {
   constexpr int experts = 8;
   struct Case {
@@ -670,8 +687,7 @@ void ReportVectorAccuracy() {
         auto* dx = Upload(x);
         auto* di = Upload(ids);
         auto* dout = Upload(std::vector<float>(ids.size() * rows, 0.0F));
-        if (qfn_mmq_moe_vec(static_cast<int>(type), dw, dx, di, dout, rows,
-                            cols, n, experts, used, nullptr))
+        if (!Project(type, dw, dx, di, dout, rows, cols, n, experts, used))
           throw std::runtime_error("vector accuracy launch failed");
         const auto out = Download(dout, ids.size() * rows);
         const auto xq = Q8_1Activations(x);
@@ -684,9 +700,10 @@ void ReportVectorAccuracy() {
             const float* wr =
                 w.values.data() +
                 (static_cast<std::size_t>(ids[s]) * rows + row) * cols;
-            double ref = 0.0, ref_q = 0.0;
+            float ref = 0.0F;
+            double ref_q = 0.0;
             for (int i = 0; i < cols; ++i) {
-              ref += static_cast<double>(wr[i]) * xr[i];
+              ref = std::fma(wr[i], xr[i], ref);
               ref_q += static_cast<double>(wr[i]) * xqr[i];
             }
             const double e = ref - out[s * rows + row];
@@ -698,9 +715,11 @@ void ReportVectorAccuracy() {
             norm += ref * ref;
           }
         }
+        if (!std::isfinite(error) || error > norm * 1.e-8)
+          throw std::runtime_error("indexed GEMV exceeds F32 reference NMSE");
         std::cout << TypeName(type) << (quantized ? " quantized" : "")
                   << " vector n=" << n << " m=" << rows << " k=" << cols
-                  << ": worst |vector - F64| " << worst << ", NMSE "
+                  << ": worst |vector - F32 CPU| " << worst << ", NMSE "
                   << error / norm << "; against the q8_1 activations: worst "
                   << worst_q << ", NMSE " << error_q / norm << '\n';
         for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
@@ -793,24 +812,23 @@ void CheckVectorGrouping(bool down = false) {
                          hipMemcpyHostToDevice),
                "poison scalar output");
       for (int t = 0; t < tokens; ++t)
-        if (qfn_mmq_moe_vec(static_cast<int>(formats[f]), w, dx + t * cols,
-                            di + t * used, scalar + guard + t * used * rows,
-                            rows, cols, 1, experts, used, nullptr))
+        if (!Project(formats[f], w, dx + t * cols, di + t * used,
+                     scalar + guard + t * used * rows, rows, cols, 1, experts,
+                     used))
           throw std::runtime_error("scalar routed vector launch failed");
       const auto reference = check_output(scalar, tokens);
       CheckHip(hipMemcpy(paired_scalar, dirty.data(),
                          dirty.size() * sizeof(float), hipMemcpyHostToDevice),
                "poison paired reference");
-      if (qfn_mmq_moe_vec(static_cast<int>(formats[f]), wb, dx, di,
-                          paired_scalar + guard, rows, cols, tokens, experts,
-                          used, nullptr))
+      if (!Project(formats[f], wb, dx, di, paired_scalar + guard, rows, cols,
+                   tokens, experts, used))
         throw std::runtime_error("paired reference projection failed");
       const auto reference_b = check_output(paired_scalar, tokens);
       // Q8 compares both launch shapes to the CPU projection. Cache the
       // sampled rows across grouping widths, including every differing row.
-      std::unordered_map<std::size_t, gufo::test::Q8Reference> cpu[2];
-      const auto cpu_dot = [&](int bank, std::size_t i) {
-        auto [iter, need] = cpu[bank].try_emplace(i);
+      std::unordered_map<std::size_t, gufo::test::Q8Reference> cpu[2][2];
+      const auto cpu_dot = [&](int bank, std::size_t i, bool packed) {
+        auto [iter, need] = cpu[bank][packed].try_emplace(i);
         if (need) {
           const auto slot = i / rows, row = i % rows, token = slot / used;
           const auto e = ids[slot];
@@ -832,10 +850,12 @@ void CheckVectorGrouping(bool down = false) {
             float sum = 0;
             for (int j = b; j < b + 32; ++j) {
               sum = std::fma(w[j], x_row[j], sum);
+              magnitude += std::abs(double(w[j]) * x_row[j]);
+              if (!packed)
+                continue;
               const float code = d == 0 ? 0 : x_row[j] / d;
               const float q = dh * std::round(code);
-              magnitude += std::abs(double(w[j]) * q) +
-                           std::abs(double(w[j]) * x_row[j]);
+              magnitude += std::abs(double(w[j]) * q);
               bias += double(w[j]) * (double(q) - x_row[j]);
               // An F32 divide can select either adjacent code near a tie.
               if (std::abs(std::abs(code - std::round(code)) - .5F) <=
@@ -850,11 +870,9 @@ void CheckVectorGrouping(bool down = false) {
       };
       const auto matches = [&](const std::vector<float>& baseline,
                                const std::vector<float>& output, int n,
-                               int bank, bool gated = false) {
+                               int bank, bool gated = false,
+                               bool packed = false) {
         const auto size = std::size_t(n) * used * rows;
-        if (formats[f] != q::WeightType::kQ8_0)
-          return std::memcmp(baseline.data() + guard, output.data() + guard,
-                             size * sizeof(float)) == 0;
         for (std::size_t i = 0; i < size; ++i) {
           const auto row = i % rows, token = i / rows / used;
           const float scalar_value = baseline[guard + i],
@@ -862,10 +880,13 @@ void CheckVectorGrouping(bool down = false) {
           if (rows > 256 && scalar_value == value && row != 0 &&
               row + 1 != std::size_t(rows) && row % 256 != token % 256)
             continue;
-          auto expected = cpu_dot(bank, i);
-          if (gated)
-            expected = gufo::test::Q8SwiGLU(expected, cpu_dot(1, i));
-          if (!expected.Covers(scalar_value) || !expected.Covers(value))
+          const auto expected = [&](bool quantized) {
+            const auto dot = cpu_dot(bank, i, quantized);
+            return gated ? gufo::test::Q8SwiGLU(dot, cpu_dot(1, i, quantized))
+                         : dot;
+          };
+          if (!expected(false).Covers(scalar_value) ||
+              !expected(packed).Covers(value))
             return false;
         }
         return true;
@@ -878,9 +899,8 @@ void CheckVectorGrouping(bool down = false) {
         CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
                            hipMemcpyHostToDevice),
                  "poison batched output");
-        if (qfn_mmq_moe_vec(static_cast<int>(formats[f]), w, dx, di,
-                            batch + guard, rows, cols, n, experts, used,
-                            nullptr))
+        if (!Project(formats[f], w, dx, di, batch + guard, rows, cols, n,
+                     experts, used))
           throw std::runtime_error("batched routed vector launch failed");
         const auto output = check_output(batch, n);
         if (!matches(reference, output, n, 0))
@@ -895,9 +915,8 @@ void CheckVectorGrouping(bool down = false) {
         CheckHip(hipMemcpy(paired_batch, dirty.data(),
                            dirty.size() * sizeof(float), hipMemcpyHostToDevice),
                  "poison paired up");
-        if (qfn_mmq_moe_vec(static_cast<int>(formats[f]), w, dx, di,
-                            batch + guard, rows, cols, n, experts, used,
-                            nullptr, wb, paired_batch + guard))
+        if (!Project(formats[f], w, dx, di, batch + guard, rows, cols, n,
+                     experts, used, wb, paired_batch + guard))
           throw std::runtime_error("paired vector projection failed");
         const auto gate = check_output(batch, n);
         const auto up = check_output(paired_batch, n);
@@ -921,25 +940,23 @@ void CheckVectorGrouping(bool down = false) {
           CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
                              hipMemcpyHostToDevice),
                    "poison gated output");
-          if (qfn_mmq_moe_gated_vec(static_cast<int>(formats[f]), w, wb, dx, di,
-                                    batch + guard, rows, cols, n, experts, used,
-                                    nullptr))
+          if (!Project(formats[f], w, dx, di, batch + guard, rows, cols, n,
+                       experts, used, wb))
             throw std::runtime_error("gated vector launch failed");
           if (formats[f] == q::WeightType::kQ8_0 && n == 7) {
-            auto* packed =
-                Upload(std::vector<std::uint8_t>(qfn_mmq_q8_1_bytes(n, cols)));
+            auto* packed = Upload(
+                std::vector<std::uint8_t>(ggml::PackedRowsBytes(n, cols)));
             CheckHip(
                 hipMemcpy(paired_batch, dirty.data(),
                           dirty.size() * sizeof(float), hipMemcpyHostToDevice),
                 "poison prequantized output");
-            if (qfn_mmq_quantize_q8_1(dx, packed, n, cols, nullptr) ||
-                qfn_mmq_moe_gated_vec_preq(static_cast<int>(formats[f]), w, wb,
-                                           packed, di, paired_batch + guard,
-                                           rows, cols, n, experts, used,
-                                           nullptr))
+            if (ggml::PackRows(dx, packed, n, cols, nullptr) ||
+                !Project(formats[f], w, packed, di, paired_batch + guard, rows,
+                         cols, n, experts, used, wb, nullptr,
+                         ggml::Input::kPackedQ8))
               throw std::runtime_error("prequantized routed Q8 SwiGLU failed");
             const auto preq = check_output(paired_batch, n);
-            if (!matches(gated_reference, preq, n, 0, true))
+            if (!matches(gated_reference, preq, n, 0, true, true))
               throw std::runtime_error(
                   "prequantized routed Q8 SwiGLU differs from CPU");
             CheckHip(hipFree(packed), "free prequantized input");
@@ -976,7 +993,7 @@ void CheckVectorGrouping(bool down = false) {
   CheckHip(hipFree(di), "grouping IDs free");
 }
 
-void CheckPairedMmq() {
+void CheckPairedIndexed() {
   constexpr int experts = 8, rows = 64, cols = 512, tokens = 65, used = 3;
   const auto a = MakeQ4K(experts, rows, cols, 11);
   const auto b = MakeQ4K(experts, rows, cols, 23);
@@ -997,23 +1014,38 @@ void CheckPairedMmq() {
   auto* rb = Upload(zeros);
   auto* pa = Upload(zeros);
   auto* pb = Upload(zeros);
-  if (qfn_mmq_q4_K_moe_raw(wa, dx, di, ra, rows, cols, tokens, experts, used,
-                           nullptr) ||
-      qfn_mmq_q4_K_moe_raw(wb, dx, di, rb, rows, cols, tokens, experts, used,
-                           nullptr) ||
-      qfn_mmq_q4_K_moe_pair_unique(wa, wb, dx, di, pa, pb, rows, cols, tokens,
-                                   experts, used, nullptr)) {
-    throw std::runtime_error("paired MMQ launch failed");
-  }
-  const bool equal = Download(ra, zeros.size()) == Download(pa, zeros.size()) &&
-                     Download(rb, zeros.size()) == Download(pb, zeros.size());
+  if (!Project(q::WeightType::kQ4_K, wa, dx, di, ra, rows, cols, tokens,
+               experts, used) ||
+      !Project(q::WeightType::kQ4_K, wb, dx, di, rb, rows, cols, tokens,
+               experts, used) ||
+      !Project(q::WeightType::kQ4_K, wa, dx, di, pa, rows, cols, tokens,
+               experts, used, wb, pb))
+    throw std::runtime_error("paired indexed launch failed");
+  auto check = [&](const Experts& bank, float* single, float* both) {
+    const auto s = Download(single, zeros.size()),
+               p = Download(both, zeros.size());
+    std::vector<float> decoded(cols);
+    for (size_t i = 0; i < p.size(); ++i) {
+      const auto slot = i / rows, r = size_t(ids[slot]) * rows + i % rows;
+      const auto ref = gufo::test::Q8CpuDot(
+          gufo::core::GgmlType::kQ4_K,
+          bank.packed.data() + r * gufo::quant::QuantizedRowBytes(
+                                       gufo::core::GgmlType::kQ4_K, cols),
+          std::span(x).subspan(slot / used * cols, cols), decoded);
+      if (!ref.Covers(s[i]) || !ref.Covers(p[i]))
+        return false;
+    }
+    return true;
+  };
+  const bool equal = check(a, ra, pa) && check(b, rb, pb);
   for (void* ptr :
        {static_cast<void*>(wa), static_cast<void*>(wb), static_cast<void*>(dx),
         static_cast<void*>(di), static_cast<void*>(ra), static_cast<void*>(rb),
         static_cast<void*>(pa), static_cast<void*>(pb)})
-    CheckHip(hipFree(ptr), "paired MMQ free");
+    CheckHip(hipFree(ptr), "paired indexed free");
   if (!equal)
-    throw std::runtime_error("paired MMQ differs from separate projections");
+    throw std::runtime_error(
+        "paired indexed differs from separate projections");
 }
 
 /// Routing over `experts` with host-built tile maps for one token range.
@@ -1112,29 +1144,6 @@ std::vector<__half> SeparateSwiglu(const Routing& r, const void* gate,
   return host;
 }
 
-/// Counts differing F16 bit patterns between `a` rows and `b` rows, where
-/// b's slot s corresponds to a's slot s + a_offset; reports the first.
-std::size_t CountDiffs(const std::vector<__half>& a, std::size_t a_offset,
-                       const std::vector<__half>& b, std::size_t m,
-                       const std::string& what) {
-  std::size_t diffs = 0;
-  for (std::size_t i = 0; i < b.size(); ++i) {
-    std::uint16_t x, y;
-    std::memcpy(&x, &a[a_offset * m + i], 2);
-    std::memcpy(&y, &b[i], 2);
-    if (x != y) {
-      if (diffs == 0)
-        std::cout << "  " << what << ": first diff slot " << i / m << " row "
-                  << i % m << ": " << __half2float(a[a_offset * m + i])
-                  << " vs " << __half2float(b[i]) << '\n';
-      ++diffs;
-    }
-  }
-  std::cout << "  " << what << ": " << diffs << " of " << b.size()
-            << " values differ\n";
-  return diffs;
-}
-
 /// Packed random blocks without the dequantized copy (model-sized shapes):
 /// every byte random, then sane F16 scales (Q4_K/Q5_K d and dmin; Q5_1 d and
 /// m; Q8_0 d).
@@ -1177,14 +1186,9 @@ std::vector<__half> RoutedDown(const Routing& r, const void* w,
   constexpr std::size_t kGuard = 1 << 16;
   auto* out =
       Upload(std::vector<__half>(r.slots * m + kGuard, __float2half(-7.0F)));
-  // Q5_K's 128-row tiles run on the Qwen4 kernel (executor_moe.cpp).
-  const bool q5k_wide = type == q::WeightType::kQ5_K && tile_rows == 128;
-  if (!(q5k_wide ? gufo::models::qwen4exp::rocm::qwen4::RoutedDownQ5KF16Gemm(
-                       w, x, tiles, n, r.d_bounds, r.d_rows_slot, r.d_rows_slot,
-                       out, m, k, nullptr)
-                 : q::RoutedF16Gemm(w, type, x, tiles, n, tile_rows, r.d_bounds,
-                                    r.d_rows_slot, r.d_rows_slot, nullptr,
-                                    nullptr, out, m, k, nullptr)))
+  if (!q::RoutedF16Gemm(w, type, x, tiles, n, tile_rows, r.d_bounds,
+                        r.d_rows_slot, r.d_rows_slot, nullptr, nullptr, out, m,
+                        k, nullptr))
     throw std::runtime_error("routed down launch rejected");
   CheckHip(hipDeviceSynchronize(), "routed down launch");
   for (const __half h : Download(out + r.slots * m, kGuard))
@@ -1250,21 +1254,34 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
   bool ok = true;
   const Routing all(ids, 0, n_tokens, used, experts);
   const auto paired = PairedSwiglu(all, d_gate, d_up, gate_type, d_x, m, k);
-  for (std::uint32_t tile : {16U, 48U}) {
-    ok = CountDiffs(
-             paired, 0,
-             SeparateSwiglu(all, d_gate, d_up, gate_type, d_x, m, k, tile), m,
-             name + " gate/up paired vs separate " + std::to_string(tile)) ==
-             0 &&
+  std::vector<float> decoded(k);
+  const auto check_gate = [&](size_t first, const std::vector<__half>& part) {
+    for (size_t i = 0; i < part.size(); ++i) {
+      const auto slot = first + i / m, row = i % m;
+      const auto full = paired[slot * m + row];
+      if (__half2float(full) == __half2float(part[i]) &&
+          std::isfinite(__half2float(full)) && row != 0 && row + 1 != m &&
+          row != slot % m)
+        continue;
+      const auto input = std::span(x).subspan(slot / used * k, k);
+      const auto wr = size_t(ids[slot]) * m + row;
+      auto ref =
+          gufo::test::Q8SwiGLU(HalfDot(gate_type, gate, wr, input, decoded),
+                               HalfDot(gate_type, up, wr, input, decoded));
+      if (!HalfCovers(ref, full) || !HalfCovers(ref, part[i]))
+        return false;
+    }
+    return true;
+  };
+  for (std::uint32_t tile : {16U, 48U})
+    ok = check_gate(0, SeparateSwiglu(all, d_gate, d_up, gate_type, d_x, m, k,
+                                      tile)) &&
          ok;
-  }
   auto* d_act = Upload(paired);
   const auto wide_down = RoutedDown(all, d_down, down_type, d_act, k, m, 128);
   const auto check_down = [&](std::size_t first_slot,
                               const std::vector<__half>& output,
                               const std::string& label) {
-    if (down_type != q::WeightType::kQ8_0)
-      return CountDiffs(wide_down, first_slot, output, k, label) == 0;
     std::vector<float> decoded(m);
     for (std::size_t i = 0; i < output.size(); ++i) {
       const auto slot = first_slot + i / k, row = i % k;
@@ -1274,19 +1291,10 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
         return false;
       if (actual == wide && row != slot % k && row != 0 && row + 1 != k)
         continue;
-      const auto* packed =
-          down.data() + (std::size_t(ids[slot]) * k + row) * (m / 32) * 34;
-      gufo::quant::DequantizeQ8_0(packed, decoded.data(), m);
-      double ref = 0, magnitude = 0;
-      for (std::size_t j = 0; j < m; ++j) {
-        const double term = static_cast<double>(decoded[j]) *
-                            __half2float(paired[slot * m + j]);
-        ref += term;
-        magnitude += std::abs(term);
-      }
-      // F16 operands and final store each round once, plus F32 accumulation.
-      const double bound = 0.0005 * (magnitude + std::abs(ref)) + 0x1p-24;
-      if (std::abs(ref - actual) > bound || std::abs(ref - wide) > bound) {
+      auto expected = HalfDot(down_type, down, std::size_t(ids[slot]) * k + row,
+                              std::span(paired).subspan(slot * m, m), decoded);
+      if (!HalfCovers(expected, output[i]) ||
+          !HalfCovers(expected, wide_down[slot * k + row])) {
         std::cerr << label << " Q8 CPU disagreement at slot " << slot << " row "
                   << row << '\n';
         return false;
@@ -1317,16 +1325,13 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
     const std::uint32_t tile = count <= 8 ? 16 : 48;
     const auto gated = SeparateSwiglu(part, d_gate, d_up, gate_type,
                                       d_x + first * k, m, k, tile);
-    ok = CountDiffs(paired, first * used, gated, m, what + " gate/up") == 0 &&
-         ok;
+    ok = check_gate(first * used, gated) && ok;
     const auto short_down = RoutedDown(part, d_down, down_type,
                                        d_act + first * used * m, k, m, tile);
     ok = check_down(first * used, short_down, what + " down") && ok;
     if (count > 8) {
-      ok = CountDiffs(paired, first * used,
-                      PairedSwiglu(part, d_gate, d_up, gate_type,
-                                   d_x + first * k, m, k),
-                      m, what + " paired gate/up") == 0 &&
+      ok = check_gate(first * used, PairedSwiglu(part, d_gate, d_up, gate_type,
+                                                 d_x + first * k, m, k)) &&
            ok;
       ok = check_down(first * used,
                       RoutedDown(part, d_down, down_type,
@@ -1351,7 +1356,7 @@ int main() {
       for (const auto down : {q::WeightType::kQ5_1, q::WeightType::kQ8_0})
         routes = CheckPassRoutes(gate, down) && routes;
     // Qwen4-35B-A3B: 256 experts, top 8, 512 x 2048, Q5_K down (its 128-row
-    // tiles on qwen4::RoutedDownQ5KF16Gemm) and the Q8_0 re-encoded down.
+    // tiles on the shared indexed projection) and the Q8_0 re-encoded down.
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
       for (const auto down : {q::WeightType::kQ5_K, q::WeightType::kQ8_0})
         routes = CheckPassRoutes(gate, down, nullptr, nullptr, 256,
@@ -1369,7 +1374,7 @@ int main() {
     ReportVectorAccuracy();
     CheckVectorGrouping();
     CheckVectorGrouping(true);
-    CheckPairedMmq();
+    CheckPairedIndexed();
     bool ok = true;
     // Gate/up view: 64 experts, top-10, 640 x 2560 Q4_K.
     ok = Ok(Run(q::WeightType::kQ4_K, 300, 10, 64, 640, 2560, 0x1234ABCDU)) &&

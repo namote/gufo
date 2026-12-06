@@ -33,57 +33,6 @@ void LaunchQ8KBlockGEMV(const void* A, core::GgmlType type, const float* x,
                         float* y, std::size_t M, std::size_t K,
                         hipStream_t stream = nullptr);
 
-/// Dequantizes a block_q8_K weight region ({ float d; int8_t qs[256]; int16_t
-/// bsums[16]; }, QK=256) into a BF16 scratch buffer for the prefill hipblas
-/// GEMM path (opt-c162-q8k-prefill-dequant). hipBLAS cannot consume Q8_K
-/// blocks, so prefill dequantizes to BF16 and runs the GF16 GEMM on the
-/// scratch. out[b*256 + j] = (hip_bfloat16)(d * qs[j]) per block, matching the
-/// CPU DequantizeQ8_K oracle. Requires n_elems % 256 == 0.
-void LaunchDequantizeQ8KToBf16(const void* w, hip_bfloat16* out,
-                               std::size_t n_elems,
-                               hipStream_t stream = nullptr);
-
-/// Type-dispatched dequantize-to-BF16 for the prefill hipblas GEMM path
-/// (opt-c162-q8k-prefill-dequant). Converts a quantized weight region
-/// (block_q8_0, block_q5_K, block_q6_K, block_q8_K) into a BF16 scratch
-/// buffer. out[b*qk + j] = (hip_bfloat16)(per_value_dequant(block[b], j)) per
-/// block, matching the CPU DequantizeQ8_0/Q5_K/Q6_K/Q8_K oracles. Q8_0 uses
-/// QK=32, Q5_K/Q6_K/Q8_K use QK=256; requires n_elems to be a whole number of
-/// blocks. Unsupported types are a no-op.
-namespace detail {
-
-/// Launches the exact wave64 kernel for measured Qwen27B verification shapes.
-/// Returns false without launching for other widths, shapes and formats.
-[[nodiscard]] bool TryLaunchKQuantSmallBatchWave64(
-    core::GgmlType type, const void* w, const float* x, float* y,
-    std::size_t batch, std::size_t m, std::size_t k, hipStream_t stream,
-    std::size_t groups = 1);
-
-/// Exact wave64 projection of 9–64 rows in one launch: groups of `width`
-/// (9–16) rows share each weight row and only the final group may be partial.
-/// Returns false without launching for other formats, widths and bounds.
-[[nodiscard]] bool TryLaunchKQuantGroupedWave64(core::GgmlType type,
-                                                const void* w, const float* x,
-                                                float* y, std::size_t rows,
-                                                std::size_t width,
-                                                std::size_t m, std::size_t k,
-                                                hipStream_t stream);
-
-}  // namespace detail
-
-void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
-                            hip_bfloat16* out, std::size_t n_elems,
-                            hipStream_t stream = nullptr);
-
-/// Directly computes Y[B, M] = X_bf16[B, K] * W_quant[M, K]^T on quantized
-/// weights (block_q8_0 / block_q8_K / block_q5_K / block_q6_K) with NO
-/// dequantize-to-BF16 and NO BF16 GEMM (opt-c162-prefill-quant-direct). Each
-/// output row is computed by one warp reading the quant blocks directly.
-void LaunchBatchedQuantGEMM(core::GgmlType type, const void* w,
-                            const void* bf16_x, float* y, std::size_t batch,
-                            std::size_t m, std::size_t k,
-                            hipStream_t stream = nullptr);
-
 /// Directly computes Y[B, M] = X_bf16[B, K] * W_quant[M, K]^T without
 /// quantizing the activation. The Q8_0 small-batch route shares each weight
 /// load across up to eight verification rows.
@@ -96,7 +45,7 @@ void LaunchBatchedQuantGEMMBf16(core::GgmlType type, const void* w,
 /// quant-block dot product and FP32 activation precision as decode. Intended
 /// for short verification batches where exact target-path numerics matter.
 /// Groups of up to sixteen rows share weight loads while preserving the
-/// isolated production GEMV arithmetic order.
+/// precision of the stored input.
 void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                 const float* fp32_x, float* y,
                                 std::size_t batch, std::size_t m, std::size_t k,

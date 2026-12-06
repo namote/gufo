@@ -380,9 +380,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/qwen4exp/kernels/rocm/mmq/` (about 13k lines: GGUF quant GEMM/GEMV, routed experts) | llama.cpp `ggml-cuda` at `5c0e946`, with changes carried from `antirez/ds4` and `DS4-GB10` | Stage 5, `gemm/` and `gemv/` GGUF-quant families |
-| Native Q6_K output-head GEMV in `mmq/mmvq.hip.cpp`, `mmq/qfn_mmq.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, `gemv/` |
-| `src/models/qwen4exp/kernels/rocm/qwen4/` (`routed_down` instances), and the existing 16-head host entry in `rocm/wmma_heads16.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
+| The 16-head host entry in `src/models/qwen4exp/kernels/rocm/wmma_heads16.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
 | `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
 | ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
 

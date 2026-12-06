@@ -12,6 +12,7 @@
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
 #include "src/kernels/rocm/exl3/prefill_gemm.hpp"
+#include "src/kernels/rocm/ggml/sketch.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -440,7 +441,7 @@ std::uint32_t HcInjectParts(std::uint32_t hidden);
 std::uint32_t HcInjectPartsVec4(std::uint32_t hidden);
 /// A non-null `mixed_q8` (hidden % 32 == 0) also receives mixed as the
 /// small-batch projections' Q8_1 rows, byte-identical to
-/// qfn_mmq_quantize_q8_1.
+/// ::gufo::hip::ggml::PackRows.
 /// Non-empty `slabs` (four streams, hidden % 256 == 0, k == hidden) also
 /// receive mixed rotated for the next EXL3 decode projections; returns
 /// whether they were written (false launches the plain epilogue).
@@ -513,7 +514,7 @@ void HcMixEpilogueVec4FromRes(const float* res, const float* gamma,
 // any_width: the four-lane kernel at every token count (no 16-row
 // threshold), so a route fixed by phase never depends on the chunk width.
 /// The one-block-per-stream HcCombine that also writes xn's Q8_1 rows (as
-/// qfn_mmq_quantize_q8_1 would) to `xn_q8` for a small-batch mixer down
+/// ::gufo::hip::ggml::PackRows would) to `xn_q8` for a small-batch mixer down
 /// projection. False, with nothing launched, without `gamma` or unless
 /// hidden % 32 == 0.
 bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
@@ -618,7 +619,7 @@ bool HcCombineMoeF16(
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
 /// SiluScale over `rows` rows of `k` that also writes x's Q8_1 rows, each
-/// `k_padded` wide, to `x_q8` as qfn_mmq_quantize_q8_1 would (the padding
+/// `k_padded` wide, to `x_q8` as ::gufo::hip::ggml::PackRows would (the padding
 /// blocks are left as they are). False, with nothing launched, unless k and
 /// k_padded >= k are multiples of 32.
 bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
@@ -652,7 +653,7 @@ bool SigmoidMulRotate(float* x, const float* g, std::uint32_t rows,
                       std::uint32_t width, const Exl3InputSlabs& slabs,
                       hipStream_t stream);
 /// SigmoidMul that also writes x's Q8_1 rows to `x_q8` as
-/// qfn_mmq_quantize_q8_1 would for unpadded rows. False, with nothing
+/// ::gufo::hip::ggml::PackRows would for unpadded rows. False, with nothing
 /// launched, unless count is a multiple of 32.
 bool SigmoidMulQ8_1(float* x, const float* g, std::size_t count, void* x_q8,
                     hipStream_t stream);
@@ -697,9 +698,7 @@ void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
 /// 16 h + 4 s + b is bits 8 b + 2 s of words[h], so (word >> 2 s) &
 /// 0x03030303 holds the codes of four consecutive weights in the byte order
 /// of their Q8_1 inputs. Code c stands for (c - 1.5) times the group's scale.
-struct DraftSketchGroup {
-  std::uint32_t words[2];
-};
+using DraftSketchGroup = ::gufo::hip::ggml::SketchGroup;
 /// A two-bit sketch of Q4_K rows (cols % 256 == 0, at most 256 groups of
 /// 32): per group one DraftSketchGroup and one byte e, the group's scale
 /// being row_scales[row] * 2^(-e / 16). Throws std::runtime_error on a
@@ -911,7 +910,7 @@ std::size_t GdnFusedStateBytes();
 /// (K = v_heads * d) instead of `out`. With null `out_q8`, a non-null
 /// `out_half` receives F16 rows instead of `out`. With both null, a non-null
 /// `out_q8_1` also receives the rows' unpadded Q8_1 rows (as
-/// qfn_mmq_quantize_q8_1 writes them; d == 128). The epilogue, the reader
+/// ::gufo::hip::ggml::PackRows writes them; d == 128). The epilogue, the reader
 /// of `z`, waits for `z_ready` when it is set. Returns false when that wait
 /// cannot be queued. `convolved`
 /// consumes convolution rows already in conv_scratch; it requires null

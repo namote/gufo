@@ -13,8 +13,9 @@ using core::GgmlType;
 /// ggml type 40. Gufo core does not know it (the reader reports such tensors
 /// as unsized), so the extension sizes it itself.
 inline constexpr GgmlType kNvfp4 = static_cast<GgmlType>(40);
-/// One NVFP4 block (ggml-common.h `block_nvfp4`): 4 sub-blocks of 16 e2m1
-/// values, each with its own E4M3 scale: 4 scale bytes + 32 bytes of nibbles.
+/// One NVFP4 block (the ggml block format definitions `block_nvfp4`): 4
+/// sub-blocks of 16 e2m1 values, each with its own E4M3 scale: 4 scale bytes +
+/// 32 bytes of nibbles.
 inline constexpr std::uint64_t kNvfp4BlockElements = 64;
 inline constexpr std::uint64_t kNvfp4BlockBytes = 4 + kNvfp4BlockElements / 2;
 static_assert(kNvfp4BlockBytes == 36);

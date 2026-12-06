@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_HIP_KERNELS_SMALL_BATCH_GEMM_HPP_
-#define GUFO_MODELS_QWEN_HIP_KERNELS_SMALL_BATCH_GEMM_HPP_
+#ifndef GUFO_KERNELS_ROCM_GGML_GROUPED_KERNEL_HPP_
+#define GUFO_KERNELS_ROCM_GGML_GROUPED_KERNEL_HPP_
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -20,7 +20,7 @@ constexpr bool FitsSmallBatch32BitIndices(std::size_t batch, std::size_t m,
                                           std::size_t k,
                                           std::size_t row_bytes) noexcept {
   constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
-  return batch >= 2 && batch <= 8 && m != 0 && k != 0 && row_bytes != 0 &&
+  return batch >= 2 && m != 0 && k != 0 && row_bytes != 0 &&
          m <= limit / batch && k <= limit / batch && m <= limit / row_bytes;
 }
 
@@ -57,16 +57,19 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
   using Index = std::conditional_t<NarrowIndex, std::uint32_t, std::size_t>;
   const Index m = static_cast<Index>(wide_m);
   const Index k = static_cast<Index>(wide_k);
-  x += (blockIdx.x % TokenGroups) * Batch * k;
+  Index token_group = blockIdx.y, row_tile = blockIdx.x;
+  if constexpr (TokenGroups != 0) {
+    token_group = row_tile % TokenGroups;
+    row_tile /= TokenGroups;
+  }
+  x += token_group * Batch * k;
   const Index output_rows = FusedSwiGLU ? m / 2 : m;
-  y += (blockIdx.x % TokenGroups) * Batch * output_rows;
+  y += token_group * Batch * output_rows;
   // A ragged launch masks the final group's missing token rows: their staged
   // inputs are zero and their outputs are never stored. Every live row keeps
   // the same per-lane accumulation and reduction order as a complete group.
   const Index live_tokens =
-      Ragged ? static_cast<Index>(valid_rows) -
-                   static_cast<Index>(blockIdx.x % TokenGroups) * Batch
-             : Batch;
+      Ragged ? static_cast<Index>(valid_rows) - token_group * Batch : Batch;
   constexpr Index kSubElems = 16;
   constexpr Index kPhases = 32 / LogicalLanes;
   constexpr Index kSubsPerTile = LogicalLanes * TilesPerStage;
@@ -89,8 +92,7 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
   const Index lane = threadIdx.x % LogicalLanes;
   const Index warp_id = threadIdx.x / LogicalLanes;
   const Index row_base =
-      (((blockIdx.x / TokenGroups) * WavesPerBlock * kPhases) + warp_id) *
-      RowsPerWave;
+      ((row_tile * WavesPerBlock * kPhases) + warp_id) * RowsPerWave;
   const Index num_sub = k / kSubElems;
   const Index row_bytes = QuantRowBytes(WType, k);
   float sums[kPhases][RowsPerWave][Batch] = {};
@@ -332,4 +334,4 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
 
 }  // namespace gufo::hip
 
-#endif  // GUFO_MODELS_QWEN_HIP_KERNELS_SMALL_BATCH_GEMM_HPP_
+#endif  // GUFO_KERNELS_ROCM_GGML_GROUPED_KERNEL_HPP_

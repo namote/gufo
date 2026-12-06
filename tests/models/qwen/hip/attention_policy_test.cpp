@@ -31,8 +31,7 @@ void TestBoundPromptAttention() {
       const bool wmma = hip::detail::IsTiledAttentionSupported(
           {length, 0, 4096, c.num_attention_heads, c.num_key_value_heads,
            c.head_dim, f16, f16});
-      const auto list = models::qwen::PromptMixer(c, w, 3, models::qwen::Multi,
-                                                  {.wmma = wmma});
+      const auto list = models::qwen::PromptMixer(c, w, 3, 0, {.wmma = wmma});
       auto count = [&](std::string_view family) {
         return std::ranges::count(list.launches, family,
                                   &core::plan::Launch::kernel);

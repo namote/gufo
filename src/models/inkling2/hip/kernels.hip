@@ -1,5 +1,5 @@
 // Simple HIP kernels for Inkling 2 Mini. See kernels.hpp.
-// MIT. Dequantisation follows llama.cpp ggml-quants.c / ggml-common.h (MIT).
+// MIT. Dequantisation follows llama.cpp ggml-quants.c / the ggml block format definitions (MIT).
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -10,11 +10,13 @@
 #include <string>
 
 #include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/ggml/projection.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2::hip {
 namespace {
+namespace ggml = ::gufo::hip::ggml;
 
 constexpr int kWave = 32;      // gfx11 runs wave32
 constexpr int kGemmWaves = 8;  // one weight row per wave
@@ -786,7 +788,7 @@ void Gemm(hipStream_t s, int type, const void* w, int n, int k, const float* x,
           std::conditional_t<T == kTBF16, hip_bfloat16, float>>;
       ::gufo::hip::gemm::LaunchRows(static_cast<const W*>(w), x, out, t_count,
                                     n, k, ldx, ldo, s);
-    } else {
+    } else if constexpr (T == kTNVFP4) {
       const dim3 block(kGemmWaves * kWave);
       if (t_count == 1) {
         const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, 1);
@@ -797,6 +799,9 @@ void Gemm(hipStream_t s, int type, const void* w, int n, int k, const float* x,
         gemm_k<T, 8><<<grid, block, 0, s>>>(static_cast<const uint8_t*>(w), rb,
                                             n, k, x, ldx, out, ldo, t_count);
       }
+    } else if (!ggml::ProjectRows(static_cast<core::GgmlType>(T), w, x, out,
+                                  t_count, n, k, ldx, ldo, s)) {
+      throw std::runtime_error("inkling2: GGML projection failed");
     }
   });
   Check(hipGetLastError(), "gemm");
@@ -815,7 +820,7 @@ void MoeGemm(hipStream_t s, int type, const void* w, int n, int k, int n_expert,
       ::gufo::hip::LaunchIndexedQ8BlockGemm(w, x, out, n_expert, n, k, ldx, ldo,
                                             gather_div, sorted_pairs, offsets,
                                             scale, s);
-    } else {
+    } else if constexpr (T == kTNVFP4 || T == kTF16 || T == kTBF16 || T == kTF32) {
       const dim3 block(kGemmWaves * kWave);
       const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, n_expert);
       if (n_pairs <= 8) {
@@ -827,6 +832,19 @@ void MoeGemm(hipStream_t s, int type, const void* w, int n, int k, int n_expert,
             static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
             sorted_pairs, offsets, out, ldo);
       }
+    } else {
+      ggml::Rows rows{};
+      rows.pairs = n_pairs;
+      rows.experts = n_expert;
+      rows.input_divisor = gather_div ? gather_div : 1;
+      rows.ldx = ldx;
+      rows.ldy = ldo;
+      rows.destination = sorted_pairs;
+      rows.offsets = offsets;
+      rows.scale = scale;
+      if (!ggml::ProjectIndexed(static_cast<core::GgmlType>(T), w, nullptr, x,
+                                out, nullptr, n, k, rows, ggml::Input::kF32, s))
+        throw std::runtime_error("inkling2: GGML expert projection failed");
     }
   });
   Check(hipGetLastError(), "moe_gemm");

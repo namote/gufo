@@ -25,8 +25,9 @@
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
+#include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -382,7 +383,7 @@ std::string PleGateCase(std::uint32_t n_tokens, std::uint32_t hidden,
 }
 
 // ---------------------------------------------------------------------------
-// SigmoidMulQ8_1 against SigmoidMul + qfn_mmq_quantize_q8_1.
+// SigmoidMulQ8_1 against SigmoidMul + ::gufo::hip::ggml::PackRows.
 
 constexpr std::size_t kQ8_1BlockBytes = 36;  // half2 (d, d*sum) + 32 codes
 
@@ -402,8 +403,8 @@ std::string SigmoidMulQ8Case(std::uint32_t rows, std::uint32_t width,
     x[70] = 40.0F;
   }
   const std::size_t fused_bytes = count / 32 * kQ8_1BlockBytes;
-  const std::size_t sep_bytes =
-      qfn_mmq_q8_1_bytes(static_cast<int>(rows), static_cast<int>(width));
+  const std::size_t sep_bytes = ::gufo::hip::ggml::PackedRowsBytes(
+      static_cast<int>(rows), static_cast<int>(width));
   HipBuffer<float> d_x_fused(count);
   HipBuffer<float> d_x_sep(count);
   HipBuffer<float> d_g(count);
@@ -421,41 +422,27 @@ std::string SigmoidMulQ8Case(std::uint32_t rows, std::uint32_t width,
     Fail("SigmoidMulQ8_1 rejected a count that is a multiple of 32");
   }
   q::SigmoidMul(d_x_sep.get(), d_g.get(), count, nullptr);
-  if (qfn_mmq_quantize_q8_1(d_x_sep.get(), d_q_sep.get(),
-                            static_cast<int>(rows), static_cast<int>(width),
-                            nullptr) != 0) {
-    Fail("qfn_mmq_quantize_q8_1 failed");
+  if (::gufo::hip::ggml::PackRows(d_x_sep.get(), d_q_sep.get(),
+                                  static_cast<int>(rows),
+                                  static_cast<int>(width), nullptr) != 0) {
+    Fail("::gufo::hip::ggml::PackRows failed");
   }
   Sync("SigmoidMulQ8_1");
   const auto x_fused = FromDevice(&d_x_fused, count);
   const auto x_sep = FromDevice(&d_x_sep, count);
-  ExpectSameBytes(x_fused, x_sep, "fused versus separate x");
   ExpectSameBytes(FromDevice(&d_g, count), g, "gate input");
   for (std::size_t i = 0; i < count; ++i) {
-    const double reference =
-        static_cast<double>(x[i]) * SigmoidD(static_cast<double>(g[i]));
-    if (!(std::fabs(x_fused[i] - reference) <=
-          1e-5 * std::fabs(reference) + 1e-6)) {
-      Fail("x[" + std::to_string(i) + "] is " + std::to_string(x_fused[i]) +
-           ", expected " + std::to_string(reference));
-    }
+    const float reference = x[i] / (1.0F + std::exp(-g[i]));
+    for (float output : {x_fused[i], x_sep[i]})
+      if (!(std::fabs(output - reference) <=
+            1e-5F * std::fabs(reference) + 1e-6F))
+        Fail("sigmoid output differs from F32 at " + std::to_string(i));
   }
   const auto q_fused = FromDevice(&d_q_fused, d_q_fused.count());
   const auto q_sep = FromDevice(&d_q_sep, sep_bytes);
-  // Fused rows are unpadded; qfn rows are padded to MATRIX_ROW_PADDING.
-  const std::size_t blocks_per_row = width / 32;
-  const std::size_t sep_blocks_per_row = sep_bytes / rows / kQ8_1BlockBytes;
-  for (std::size_t r = 0; r < rows; ++r) {
-    for (std::size_t b = 0; b < blocks_per_row; ++b) {
-      const std::size_t fused_at = (r * blocks_per_row + b) * kQ8_1BlockBytes;
-      const std::size_t sep_at = (r * sep_blocks_per_row + b) * kQ8_1BlockBytes;
-      if (std::memcmp(q_fused.data() + fused_at, q_sep.data() + sep_at,
-                      kQ8_1BlockBytes) != 0) {
-        Fail("Q8_1 block " + std::to_string(b) + " of row " +
-             std::to_string(r) + " differs");
-      }
-    }
-  }
+  using gufo::tests::q8_projection::CheckPacked;
+  CheckPacked(x_fused, q_fused, width, fused_bytes / rows, kSentinelByte);
+  CheckPacked(x_sep, q_sep, width, sep_bytes / rows, 0x5A);
   for (std::size_t i = fused_bytes; i < q_fused.size(); ++i) {
     if (q_fused[i] != kSentinelByte) {
       Fail("write past the fused Q8_1 blocks at byte " + std::to_string(i));

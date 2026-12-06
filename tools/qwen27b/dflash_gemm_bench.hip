@@ -22,15 +22,11 @@
 #include <vector>
 
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
-#include "src/models/qwen/hip/kernels/small_batch_gemm.hpp"
+#include "src/kernels/rocm/ggml/grouped.hpp"
+#include "src/kernels/rocm/ggml/grouped_kernel.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "tests/core/quant/q8_reference.hpp"
-// Embed the scalar implementation so ablations use its actual templates and
-// arithmetic without linking the complete model runtime.
-#include "src/models/qwen/hip/kernels/gemv_quant.hip"
-#include "src/models/qwen/hip/kernels/swiglu.hip"
-
 namespace {
 
 void Check(hipError_t error) {
@@ -148,13 +144,11 @@ __global__ void InitValues(T* data, std::size_t size) {
 
 __global__ void Compare(const float* expected, const float* actual,
                         std::size_t count, unsigned* mismatches,
-                        const float* errors = nullptr) {
+                        const float* errors) {
   const auto index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < count &&
       (!isfinite(actual[index]) ||
-       (errors ? fabsf(expected[index] - actual[index]) > errors[index]
-               : __float_as_uint(expected[index]) !=
-                     __float_as_uint(actual[index])))) {
+       fabsf(expected[index] - actual[index]) > errors[index])) {
     atomicAdd(mismatches, 1U);
   }
 }
@@ -192,6 +186,26 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
     if (type == "bf16")
       throw std::invalid_argument("scalar ablations require q8|q4|q5|iq4|q6");
   }
+  const auto format = [](const std::string& label) {
+    using T = core::GgmlType;
+    if (label == "q4")
+      return T::kQ4_K;
+    if (label == "q5")
+      return T::kQ5_K;
+    if (label == "q6")
+      return T::kQ6_K;
+    if (label == "q8")
+      return T::kQ8_0;
+    if (label == "iq4")
+      return T::kIQ4_XS;
+    if (label == "q3")
+      return T::kQ3_K;
+    if (label == "iq4-nl")
+      return T::kIQ4_NL;
+    return T::kBF16;
+  };
+  const auto quant_type = format(type),
+             up_format = up_type.empty() ? quant_type : format(up_type);
   const bool mixed = !up_type.empty() && up_type != type;
   if (mixed && (!fused || Batch != 1 ||
                 !((type == "q4" && (up_type == "q5" || up_type == "iq4")) ||
@@ -263,54 +277,17 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
                                                      batch * columns);
   std::vector<Geometry> geometries;
   if constexpr (Batch == 1) {
-    const auto scalar = [&]<core::GgmlType Type,
-                            core::GgmlType UpType = Type>() {
-      const auto launch = [&]<core::GgmlType StaticType,
-                              core::GgmlType StaticUpType = StaticType>(
-                              const void* w) {
-        if (fused) {
-          Wave32FusedQuantSwiGLUGEMVKernel_2Rows<4, StaticType, StaticUpType>
-              <<<(rows + 7) / 8, 128>>>(
-                  w, Type, static_cast<const unsigned char*>(w) + matrix_bytes,
-                  UpType, input.Get(), output.Get(), rows, columns);
-        } else {
-          Q8KBlockGEMVKernel_2Rows<4, StaticType><<<(rows + 7) / 8, 128>>>(
-              w, Type, input.Get(), output.Get(), rows, columns);
-        }
-      };
-      geometries = {{"generic",
-                     [&, launch](const void* w) {
-                       launch.template operator()<core::GgmlType::kF32>(w);
-                     }},
-                    {"typed", [&, launch](const void* w) {
-                       launch.template operator()<Type, UpType>(w);
-                     }}};
-    };
-    if (type == "q8") {
-      scalar.template operator()<core::GgmlType::kQ8_0>();
-    } else if (type == "q4") {
-      if (up_type == "q5")
-        scalar.template
-        operator()<core::GgmlType::kQ4_K, core::GgmlType::kQ5_K>();
-      else if (up_type == "iq4")
-        scalar.template
-        operator()<core::GgmlType::kQ4_K, core::GgmlType::kIQ4_XS>();
-      else
-        scalar.template operator()<core::GgmlType::kQ4_K>();
-    } else if (type == "q5") {
-      scalar.template operator()<core::GgmlType::kQ5_K>();
-    } else if (type == "iq4") {
-      if (up_type == "q4")
-        scalar.template
-        operator()<core::GgmlType::kIQ4_XS, core::GgmlType::kQ4_K>();
-      else if (up_type == "q5")
-        scalar.template
-        operator()<core::GgmlType::kIQ4_XS, core::GgmlType::kQ5_K>();
-      else
-        scalar.template operator()<core::GgmlType::kIQ4_XS>();
-    } else {
-      scalar.template operator()<core::GgmlType::kQ6_K>();
-    }
+    geometries.push_back(
+        {"production", [&](const void* w) {
+           if (fused)
+             LaunchFusedSwiGLUGEMV(
+                 w, quant_type,
+                 static_cast<const unsigned char*>(w) + matrix_bytes, up_format,
+                 input.Get(), output.Get(), rows, columns);
+           else
+             LaunchQ8KBlockGEMV(w, quant_type, input.Get(), output.Get(), rows,
+                                columns);
+         }});
   } else if (type == "bf16") {
     geometries = {{"shared", [&](const void* w) {
                      gemm::ProjectFp32(core::GgmlType::kBF16, w, input.Get(),
@@ -562,20 +539,13 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
     }
   }
   MappedWeights mapped_weights(weights.Get(), physical);
-  const auto quant_type = type == "q4"       ? core::GgmlType::kQ4_K
-                          : type == "q5"     ? core::GgmlType::kQ5_K
-                          : type == "iq4"    ? core::GgmlType::kIQ4_XS
-                          : type == "q6"     ? core::GgmlType::kQ6_K
-                          : type == "q3"     ? core::GgmlType::kQ3_K
-                          : type == "iq4-nl" ? core::GgmlType::kIQ4_NL
-                                             : core::GgmlType::kF32;
   const auto launch_native = [&](const void* w) {
     return type == "q8" ? detail::TryLaunchQ8SmallBatchWave64(
                               w, input.Get(), output.Get(), batch, rows,
                               columns, nullptr)
-                        : detail::TryLaunchKQuantSmallBatchWave64(
-                              quant_type, w, input.Get(), output.Get(), batch,
-                              rows, columns, nullptr);
+                        : ggml::TryProjectGrouped(quant_type, w, input.Get(),
+                                                  output.Get(), batch, rows,
+                                                  columns, nullptr);
   };
   if (!fused && launch_native(mapped_weights.Get())) {
     geometries.push_back({"production_wave64", [&](const void* w) {
@@ -584,9 +554,8 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
                                   "wave64 shape changed during benchmark");
                           }});
   }
-  const bool cpu_reference = type == "q8" || type == "bf16";
-  Buffer<float> errors(cpu_reference ? batch * rows : 1);
-  if (cpu_reference) {
+  Buffer<float> errors(batch * rows);
+  {
     std::vector<float> inputs(batch * columns), decoded(columns),
         values(batch * rows), bounds(batch * rows);
     Check(hipMemcpy(inputs.data(), input.Get(), inputs.size() * sizeof(float),
@@ -610,12 +579,14 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
           result.error = (8.0 + columns / 32.0) *
                          std::numeric_limits<float>::epsilon() * magnitude;
         } else {
-          result = test::Q8CpuDot(core::GgmlType::kQ8_0, w, x, decoded);
+          result = test::Q8CpuDot(quant_type, w, x, decoded);
         }
         if (fused)
           result = test::Q8SwiGLU(
-              result, test::Q8CpuDot(core::GgmlType::kQ8_0, w + matrix_bytes, x,
-                                     decoded));
+              result, test::Q8CpuDot(up_format,
+                                     mapped_weights.Host() + matrix_bytes +
+                                         row * (up_matrix_bytes / rows),
+                                     x, decoded));
         const auto i = token * rows + row;
         values[i] = static_cast<float>(result.value);
         bounds[i] = static_cast<float>(result.error +
@@ -626,10 +597,6 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
                     values.size() * sizeof(float), hipMemcpyHostToDevice));
     Check(hipMemcpy(errors.Get(), bounds.data(), bounds.size() * sizeof(float),
                     hipMemcpyHostToDevice));
-  } else {
-    geometries.front().launch(mapped_weights.Get());
-    Check(hipMemcpy(reference.Get(), output.Get(), batch * rows * sizeof(float),
-                    hipMemcpyDeviceToDevice));
   }
   Event start, stop;
   const std::string label = mixed ? type + "/" + up_type : type;
@@ -644,7 +611,7 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
       Check(hipGetLastError());
       Compare<<<(batch * rows + 255) / 256, 256>>>(
           reference.Get(), output.Get(), batch * rows, mismatch.Get(),
-          cpu_reference ? errors.Get() : nullptr);
+          errors.Get());
       unsigned bad = 0;
       Check(
           hipMemcpy(&bad, mismatch.Get(), sizeof(bad), hipMemcpyDeviceToHost));
@@ -668,8 +635,8 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
 }
 
 // Verification widths 9–64 through the production dispatcher, against
-// independently launched single-row decode results. Candidates must match the
-// decode bits before their timings count.
+// independently launched single-row decode results. Candidates are scored
+// against the F32 CPU projection.
 void RunDispatch(const std::string& type, std::size_t rows, std::size_t columns,
                  int iterations, const std::vector<std::size_t>& widths,
                  bool swiglu, bool every_width = false) {
@@ -709,19 +676,35 @@ void RunDispatch(const std::string& type, std::size_t rows, std::size_t columns,
   Check(hipDeviceSynchronize());
   MappedWeights mapped_weights(weights.Get(), physical);
   const unsigned char* base = mapped_weights.Get();
-  // Single-row decode: the result autoregressive generation would produce.
-  for (std::size_t row = 0; row < kMaxRows; ++row) {
-    if (swiglu) {
-      LaunchFusedSwiGLUGEMV(base, quant_type, base + bytes / 2, quant_type,
-                            input.Get() + row * columns,
-                            reference.Get() + row * rows, rows, columns,
-                            nullptr);
-    } else {
-      LaunchQ8KBlockGEMV(base, quant_type, input.Get() + row * columns,
-                         reference.Get() + row * rows, rows, columns, nullptr);
+  std::vector<float> x(kMaxRows * columns), values(kMaxRows * rows),
+      bounds(values.size()), decoded(columns);
+  Buffer<float> errors(bounds.size());
+  Check(hipMemcpy(x.data(), input.Get(), x.size() * sizeof(float),
+                  hipMemcpyDeviceToHost));
+  if (widths.empty())
+    throw std::invalid_argument("expected verification widths");
+  const std::size_t row_bytes = bytes / projected;
+  for (std::size_t t = 0; t < *std::max_element(widths.begin(), widths.end());
+       ++t) {
+    if (t >= kMaxRows)
+      throw std::invalid_argument("rows exceed allocated inputs");
+    const auto input = std::span(x).subspan(t * columns, columns);
+    for (std::size_t r = 0; r < rows; ++r) {
+      const auto* row = mapped_weights.Host() + r * row_bytes;
+      auto ref = test::Q8CpuDot(quant_type, row, input, decoded);
+      if (swiglu)
+        ref = test::Q8SwiGLU(
+            ref,
+            test::Q8CpuDot(quant_type, row + rows * row_bytes, input, decoded));
+      values[t * rows + r] = static_cast<float>(ref.value);
+      bounds[t * rows + r] =
+          ref.error + std::abs(values[t * rows + r] - ref.value);
     }
   }
-  Check(hipDeviceSynchronize());
+  Check(hipMemcpy(reference.Get(), values.data(), values.size() * sizeof(float),
+                  hipMemcpyHostToDevice));
+  Check(hipMemcpy(errors.Get(), bounds.data(), bounds.size() * sizeof(float),
+                  hipMemcpyHostToDevice));
   const auto project = [&](const void* w, std::size_t n,
                            const std::function<bool(const void*)>& gemm) {
     if (!swiglu)
@@ -776,9 +759,13 @@ void RunDispatch(const std::string& type, std::size_t rows, std::size_t columns,
       geometries.push_back(
           {names.back().c_str(), [&, n, width](const void* w) {
              if (!project(w, n, [&](const void* weights) {
-                   return detail::TryLaunchKQuantGroupedWave64(
-                       quant_type, weights, input.Get(), gemm_output, n, width,
-                       projected, columns, nullptr);
+                   for (std::size_t first = 0; first < n; first += width)
+                     LaunchBatchedQuantGEMMFp32(quant_type, weights,
+                                                input.Get() + first * columns,
+                                                gemm_output + first * projected,
+                                                std::min(width, n - first),
+                                                projected, columns, nullptr);
+                   return true;
                  }))
                throw std::runtime_error("grouped shape rejected");
            }});
@@ -793,7 +780,8 @@ void RunDispatch(const std::string& type, std::size_t rows, std::size_t columns,
         geometry.launch(base);
         Check(hipGetLastError());
         Compare<<<(n * rows + 255) / 256, 256>>>(reference.Get(), output.Get(),
-                                                 n * rows, mismatch.Get());
+                                                 n * rows, mismatch.Get(),
+                                                 errors.Get());
         unsigned bad = 0;
         Check(hipMemcpy(&bad, mismatch.Get(), sizeof(bad),
                         hipMemcpyDeviceToHost));

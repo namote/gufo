@@ -35,8 +35,7 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | llama.cpp / ggml | Adapted quantization, attention and model-private HIP kernels | `MIT` | `5c0e9468378eba6bf3cc1989ff5d62fbbe4d9e3a`; attention `e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0` | [llama.cpp](https://github.com/ggml-org/llama.cpp) |
 | mikealanni/gufo | Adapted Flash-Next GDN row reuse and SSM stride optimization | `MIT` | `f450218743bcaf77e3e1f8fab78f4cd4e4aafae3` | [gufo fork](https://github.com/mikealanni/gufo/tree/f450218743bcaf77e3e1f8fab78f4cd4e4aafae3) |
 | Qwen chat templates | Reference Jinja and adapted renderer behavior | `Apache-2.0` | `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` (27B), `de4b8e4d43b917e7706784d8bb445c9af86a3540` (Flash-Next) | [Qwen](https://huggingface.co/Qwen/Qwen3.8-27B) |
-| DS4 | Adapted HIP MMQ changes in the Flash-Next quantized tier (`ds4:` comments) and the pinned `gufo eval` capability cases; the DeepSeek V4 Flash runtime adapted from it was removed on 2026-12-05 | `MIT` | `84cc882352757baf628a1776badf7cc54d584e28` | [antirez/ds4](https://github.com/antirez/ds4) |
-| DS4 GB10/GX10 fork | Adapted paired MoE launch code, now HIP, carried into the Flash-Next quantized tier | `MIT` | `910501e` | [xangel82/DS4](https://github.com/xangel82/DS4-GB10-GX10-DSpark-CUDA) |
+| DS4 | The pinned `gufo eval` capability cases; the DeepSeek V4 Flash runtime adapted from it was removed on 2026-12-05 | `MIT` | `84cc882352757baf628a1776badf7cc54d584e28` | [antirez/ds4](https://github.com/antirez/ds4) |
 | h3.c | Adapted H3 geometry, scheduling and sampler; implementation reference | `MIT` | `8974cc055ea9c02fcd14cc27dfda3e1027c05153` | [antirez/h3.c](https://github.com/antirez/h3.c) |
 | ccv TensorOps ancestry | Attribution retained through h3.c | `BSD-3-Clause` | h3.c pin above | [liuliu/ccv](https://github.com/liuliu/ccv) |
 
@@ -45,7 +44,6 @@ and [src/models/inkling2/LICENSE.inkling2](src/models/inkling2/LICENSE.inkling2)
 CMake installs these with `LICENSE`, `NOTICE` and this inventory under
 `share/licenses/gufo`. Preserve embedded copyright notices when modifying
 adapted code. Model-private changes and import boundaries are recorded in the
-[Flash-Next HIP import](src/models/qwen4exp/kernels/rocm/mmq/VENDOR.md),
 [Inkling 2 Mini import](src/models/inkling2/THIRD_PARTY.md)
 and [H3 quality record](docs/models/minimax-h3/QUALITY.md).
 

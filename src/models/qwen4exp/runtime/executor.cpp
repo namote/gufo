@@ -6,6 +6,8 @@
 #include <bit>
 #include <iterator>
 
+#include "src/kernels/rocm/ggml/indexed_half.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_object_routes.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor_snapshot.hpp"
@@ -886,7 +888,6 @@ Executor::~Executor() {
   if (chain_stream_ != nullptr)
     (void)hipStreamDestroy(chain_stream_);
   if (stream_ != nullptr) {
-    qfn_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
   }
 }
@@ -924,19 +925,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Wide prompt passes run on a second set of the row buffers, reserved as
   // address space now and mapped only while AcquireWidePasses() holds them
   // (upstream #1265). Without virtual memory every pass is narrow.
-  // GGUF experts outside the WMMA route take the MMQ routed GEMMs, whose
-  // stack pool only grows: a wide pass would keep a larger block for the
-  // process's life. Such models stay narrow.
-  const bool mmq_experts = std::any_of(
-      model.layers().begin(), model.layers().end(), [&](const auto& layer) {
-        return !layer.ffn_gate_exps.empty() &&
-               layer.ffn_gate_exps.exl3 == nullptr &&
-               !(ExpertMatrixRows(options.wide_batch) &&
-                 WmmaExpertShape(layer, model.config()));
-      });
-  if (options.wide_batch > e->options_.max_batch && mmq_experts) {
-    e->wide_unavailable_ = "mmq_routed_experts";
-  } else if (options.wide_batch > e->options_.max_batch) {
+  if (options.wide_batch > e->options_.max_batch) {
     std::string reason;
     if (auto pages = hip::VmmScratchPages(device, &reason)) {
       e->scratch_arena_ = hip::ScratchArena::Reserve(
@@ -958,22 +947,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_logit_rows, 1, e->options_.max_batch);
   e->options_.max_speculative = std::clamp<std::uint32_t>(
       options.max_speculative, 1, e->options_.max_logit_rows);
-  if (qfn_mmq_init(0) != 0) {
-    AssignError(error_msg, "quantized GEMM tier initialization failed");
-    return nullptr;
-  }
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  const auto q5k_down = [](const auto& layer) {
-    return route::RoutedWmmaDown(layer.ffn_down_exps.type) ==
-           route::RoutedDown::kQ5K;
-  };
-  const bool routed_down_q5k =
-      std::any_of(model.layers().begin(), model.layers().end(), q5k_down) ||
-      (model.has_mtp() && q5k_down(model.mtp()));
-  if (!Check(LoadCodeObjects(CodeObjectNeedsFor(
-                 e->routes_, e->format_.exl3_weights, routed_down_q5k)),
+  if (!Check(LoadCodeObjects(
+                 CodeObjectNeedsFor(e->routes_, e->format_.exl3_weights)),
              "kernel code object load", error_msg))
+    return nullptr;
+  if (!Check(gufo::hip::ggml::PrepareProjection(), "GGML projection module",
+             error_msg) ||
+      !Check(gufo::hip::ggml::PrepareHalfTiles(), "GGML half-input tile module",
+             error_msg) ||
+      !Check(gufo::hip::ggml::PrepareRows(), "GGML row module", error_msg) ||
+      (model.draft_sketch().codes && !Check(gufo::hip::ggml::PrepareSketch(),
+                                            "GGML sketch module", error_msg)))
     return nullptr;
   if (!Check(PrepareHcDecodeKernels(), "HC decode kernel preparation",
              error_msg))
@@ -1131,13 +1117,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a,
-        qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                           static_cast<int>(model.max_q8_cols())),
+        ::gufo::hip::ggml::PackedRowsBytes(
+            static_cast<int>(kVecBatch), static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
   const auto q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
-        a, qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
+        a,
+        ::gufo::hip::ggml::PackedRowsBytes(static_cast<int>(kVecBatch),
+                                           static_cast<int>(k)),
         error_msg);
   };
   s.xn_q8_1 = q8_1(hc_dim);
@@ -1257,9 +1245,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->verifies_drafts()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     s.mtp_token = Alloc<std::int32_t>(a, 1, error_msg);
-    s.draft_head_ids =
-        Alloc<std::int32_t>(a, Scratch::kDraftHeadRows, error_msg);
-    s.draft_sketch_counters = Alloc<std::uint32_t>(a, 2, error_msg);
+    s.draft_sketch_maximum = Alloc<std::uint32_t>(a, 1, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
@@ -1488,6 +1474,14 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   s.router = f32(T * (c.num_experts + 1));
   s.ids = i32(slots);
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
+  const auto ggml_experts = [](const DeviceLayer& layer) {
+    return !layer.ffn_gate_exps.empty() && !layer.ffn_gate_exps.exl3;
+  };
+  if ((model.has_mtp() && ggml_experts(model.mtp())) ||
+      std::any_of(model.layers().begin(), model.layers().end(), ggml_experts))
+    s.routed_q8t =
+        bytes(std::max(gufo::hip::Q8ActTiledBytes(T, hidden),
+                       gufo::hip::Q8ActTiledBytes(slots, c.expert_ff)));
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
   s.routed_tiles = i32(3 * RoutedTileCapacity(slots, c));
@@ -2334,9 +2328,6 @@ void Executor::ResetFusedCounters() const {
                          stream_);
   if (hc_fused_state_ != nullptr)
     (void)hipMemsetAsync(hc_fused_state_, 0, HcMixQ8FusedStateBytes(), stream_);
-  if (s_.draft_sketch_counters != nullptr)
-    (void)hipMemsetAsync(s_.draft_sketch_counters, 0, 2 * sizeof(std::uint32_t),
-                         stream_);
 }
 
 void Executor::JoinWeightPrefetch() {

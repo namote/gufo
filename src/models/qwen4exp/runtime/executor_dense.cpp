@@ -7,25 +7,12 @@
 #include "src/families/decoder/projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/gemm/projection_bands.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
-
-/// Column-tile width for the routed expert GEMMs: the tile at or above twice
-/// the mean bucket, so most experts fit one tile with little padding.
-int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
-                   std::uint32_t n_experts) {
-  const std::uint32_t mean =
-      std::max<std::uint32_t>(1, n_tokens * n_used / std::max(n_experts, 1u));
-  for (int cols = 16; cols < 80; cols += 16) {
-    if (static_cast<std::uint32_t>(cols) >= 2 * mean) {
-      return cols;
-    }
-  }
-  return 80;
-}
 
 bool Executor::Quantize(hipStream_t stream, const float* x,
                         std::uint32_t n_tokens, std::uint32_t k, Q8Input* q,
@@ -39,8 +26,8 @@ bool Executor::Quantize(hipStream_t stream, const float* x,
     return true;
   }
   void* slot = s_.x_q8[stream == side_stream_];
-  if (qfn_mmq_quantize_q8_1(x, slot, static_cast<int>(n_tokens),
-                            static_cast<int>(k), stream) != 0) {
+  if (::gufo::hip::ggml::PackRows(x, slot, static_cast<int>(n_tokens),
+                                  static_cast<int>(k), stream) != 0) {
     AssignError(error_msg, "activation quantization failed");
     return false;
   }
@@ -87,10 +74,21 @@ struct Executor::DenseRun {
 
   bool head() {
     const auto& head = e.model_->output_q6k();
-    if (qfn_mmq_q6_K_dense_vec_preq(head.data, launch.input.q8, out, head.rows,
-                                    rows, head.cols, launch.stream) == 0)
+    if (::gufo::hip::ggml::ProjectPacked(
+            ::gufo::core::GgmlType::kQ6_K, head.data, nullptr, launch.input.q8,
+            out, head.rows, rows, head.cols, launch.stream))
       return true;
     AssignError(error, "Q6_K output head projection failed");
+    return false;
+  }
+  bool tiled_head() {
+    const auto& head = e.model_->output_q6k();
+    if (gufo::hip::ggml::ProjectIndexed(
+            GgmlType::kQ6_K, head.data, nullptr, launch.input.tiled, out,
+            nullptr, head.rows, head.cols, {.pairs = rows},
+            gufo::hip::ggml::Input::kTiledQ8, launch.stream))
+      return true;
+    AssignError(error, "tiled Q6_K head projection failed");
     return false;
   }
   bool exl3_prefill() {
@@ -216,8 +214,9 @@ struct Executor::DenseRun {
     return true;
   }
   bool vec() {
-    if (qfn_mmq_q8_0_dense_vec_preq(w.data, nullptr, launch.input.q8, out,
-                                    w.rows, rows, w.cols, launch.stream) == 0)
+    if (::gufo::hip::ggml::ProjectPacked(::gufo::core::GgmlType::kQ8_0, w.data,
+                                         nullptr, launch.input.q8, out, w.rows,
+                                         rows, w.cols, launch.stream))
       return true;
     AssignError(error, "Q8_0 GEMV failed");
     return false;
@@ -226,6 +225,7 @@ struct Executor::DenseRun {
     using D = DenseRun;
     using core::plan::FamilyKernel;
     return {{"head_q6", FamilyKernel<&D::head>},
+            {"head_q6_tiled", FamilyKernel<&D::tiled_head>},
             {"exl3", FamilyKernel<&D::exl3>},
             {"exl3_prefill", FamilyKernel<&D::exl3_prefill>},
             {"stable", FamilyKernel<&D::stable>},
@@ -273,8 +273,9 @@ struct Executor::GatedCall {
     if (!e.Quantize(launch.stream, x, rows, up.cols, &q, error,
                     launch.input.q8))
       return false;
-    if (qfn_mmq_q8_0_dense_vec_preq(up.data, gate.data, q.data, out, up.rows,
-                                    rows, up.cols, launch.stream) == 0)
+    if (::gufo::hip::ggml::ProjectPacked(::gufo::core::GgmlType::kQ8_0, up.data,
+                                         gate.data, q.data, out, up.rows, rows,
+                                         up.cols, launch.stream))
       return true;
     AssignError(error, "gated Q8_0 GEMV failed");
     return false;
@@ -800,7 +801,10 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
       (batch && rows > kDecodeRows) * decoder::DenseBatch |
       (launch.stream == side_stream_) * DenseSide |
       bool(launch.input.half) * DenseHalf |
-      bool(launch.input.tiled) * DenseTiled | bool(launch.input.q8) * DenseQ8;
+      bool(launch.input.tiled) * DenseTiled | bool(launch.input.q8) * DenseQ8 |
+      (prefill_phase && rows >= gufo::hip::kQ8ActTileTokens &&
+       (launch.input.tiled || (q.x && !launch.input.q8))) *
+          DenseWideHead;
   const auto& p = (*weight.plans)[key];
   const auto family = p.layout.family;
   if (q.data && q.k != w.cols && family == DenseFamily::kVec) {
@@ -810,7 +814,8 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
   const std::array widths{rows, std::max(1U, scratch_rows_), kDecodeRows};
   const auto piece = widths[static_cast<unsigned>(p.layout.pieces)];
   if (diagnostics_active_ && prefill_phase && format_.exl3_weights &&
-      family != DenseFamily::kExl3Prefill && family != DenseFamily::kHead)
+      family != DenseFamily::kExl3Prefill && family != DenseFamily::kHead &&
+      family != DenseFamily::kTiledHead)
     cycle_diagnostics_.prefill_plain_rows += rows;
   for (unsigned first = 0; first < rows; first += piece) {
     const auto& compressed = weight.decode[&launch.scratch == &exl3_side_];
@@ -833,7 +838,7 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
       run.launch.input.half += std::size_t{first} * w.cols;
     if (first && launch.input.q8)
       run.launch.input.q8 = static_cast<const std::uint8_t*>(launch.input.q8) +
-                            qfn_mmq_q8_1_bytes(first, w.cols);
+                            ::gufo::hip::ggml::PackedRowsBytes(first, w.cols);
     if (!RunLayerPlan(p.launches, &run, error))
       return false;
   }

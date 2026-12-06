@@ -56,19 +56,9 @@ void ReadMatrixRow(const models::QwenTensorRef& tensor, std::size_t row,
   if (source == nullptr) {
     throw std::runtime_error("unsupported DFlash matrix quantization");
   }
-  switch (tensor.type) {
-    case core::GgmlType::kQ8_0:
-      quant::DequantizeQ8_0(source, output, columns);
-      return;
-    case core::GgmlType::kQ4_K:
-      quant::DequantizeQ4_K(source, output, columns);
-      return;
-    case core::GgmlType::kQ6_K:
-      quant::DequantizeQ6_K(source, output, columns);
-      return;
-    default:
-      throw std::runtime_error("unsupported DFlash tensor format for packing");
-  }
+  if (!quant::SupportsBlockDot(tensor.type))
+    throw std::runtime_error("unsupported DFlash tensor format for packing");
+  quant::Dequantize(tensor.type, source, output, columns);
 }
 
 void CopyToDevice(void* destination, const void* source, std::size_t bytes) {
@@ -157,10 +147,7 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
                                       std::size_t& packed_bytes) {
   // Keep the quantized formats accepted by the DFlash loader packed: draft
   // matrices are read on every speculation step.
-  const bool native_block = source.type == core::GgmlType::kQ8_0 ||
-                            source.type == core::GgmlType::kQ4_K ||
-                            source.type == core::GgmlType::kQ6_K;
-  if (!native_block) {
+  if (!quant::SupportsBlockDot(source.type)) {
     return PackMatrixBf16(source, rows, columns, allocations, packed_bytes);
   }
 

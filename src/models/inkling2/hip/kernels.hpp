@@ -2,7 +2,7 @@
 // One kernel per operation, F32 activations,
 // dequantize-on-the-fly weights in their native formats. No performance work:
 // see ext/lab for the optimised kernels. MIT. Quantization block layouts follow
-// llama.cpp ggml-common.h (see THIRD_PARTY.md).
+// the llama.cpp GGML block definitions (see THIRD_PARTY.md).
 #pragma once
 
 #include <hip/hip_runtime.h>

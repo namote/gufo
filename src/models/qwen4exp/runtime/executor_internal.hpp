@@ -24,13 +24,13 @@
 #include <utility>
 #include <vector>
 
-#include "qfn_mmq.h"
 #include "src/core/hip/kv_block_layout.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/platform/pages.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/text/launch_plan.hpp"
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
@@ -188,11 +188,9 @@ inline bool WidePrefill(std::uint32_t rows) {
   return prefill_phase && rows > kVecBatch;
 }
 
-/// Whether mmq's Q8_1 rows of width k carry no padding, so a producer's
-/// contiguous element order is the layout.
+/// A tight serialized row occupies whole Q8_1 blocks.
 inline bool UnpaddedQ8(std::uint32_t k) {
-  return k % 32 == 0 &&
-         qfn_mmq_q8_1_bytes(1, static_cast<int>(k)) == k / 32 * 36;
+  return k % 32 == 0;
 }
 
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
@@ -280,10 +278,6 @@ inline std::size_t KvarnFp16Elements(const Config& c) {
 /// Bytes of a weight in its stored layout (0 for an unhandled type): an
 /// EXL3 weight's trellis, else its GGML blocks (executor.cpp).
 std::size_t WeightBytes(const DeviceTensor& w);
-
-/// Column-tile width for the routed expert GEMMs (executor_dense.cpp).
-int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
-                   std::uint32_t n_experts);
 
 // The attention and recurrent projection families bind the same input
 // formats. A loaded kernel fixes both the weight and its destination slot.

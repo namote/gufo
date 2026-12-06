@@ -75,9 +75,7 @@ constexpr auto names = std::to_array<std::string_view>({"embed",
                                                         "q8_norm",
                                                         "pair_q8_swiglu",
                                                         "q8_context",
-                                                        "quant_gemm",
-                                                        "dequant",
-                                                        "prepared_bf16"});
+                                                        "pair_q8"});
 const auto table = test::KernelTableFor(names);
 TextProgram Check(LaunchList list,
                   std::initializer_list<std::string_view> sequence) {
@@ -185,7 +183,7 @@ void CheckSingle() {
                 {"input_norm", "ssm_inputs", "ssm_terms", "recurrence", "gemv",
                  "writer_terms", "writer_direction", "writer_add"});
       auto prompt =
-          Check(PromptMixer(c, w, l, Multi, rules),
+          Check(PromptMixer(c, w, l, 0, rules),
                 {"norm", "quantize", "bf16_gemm", "bf16_gemm", "bf16_gemm",
                  "bf16_gemm", "capture_ssm", "row_split", "bf16_context",
                  "quantize", "bf16_gemm", "writer_direction"});
@@ -233,7 +231,7 @@ void CheckSingle() {
     Check(DecodeFfn(c, w, l, false, false, false, terms),
           {"ffn_norm", "gate_swiglu", "gemv", "down_terms", "mlp_direction",
            "ffn_add", "residual_direction", "tap"});
-    Check(PromptFfn(c, w, l, Multi, rules),
+    Check(PromptFfn(c, w, l, 0, rules),
           {"residual", "norm", "quantize", "bf16_gemm", "bf16_gemm",
            "bf16_swiglu", "quantize", "bf16_gemm", "writer_direction",
            "residual", "residual_direction"});
@@ -251,29 +249,17 @@ void CheckSingle() {
          "unpack", "qk_store", "wmma", "bf16_context", "quantize", "bf16_gemm",
          "writer_direction"});
   w.attn_q.type = T::kQ8_K;
-  Check(PromptMixer(c, w, 3, 0, rules),
-        {"norm", "quant_gemm", "bf16_gemm", "f32_gemm", "unpack", "qk_store",
-         "wmma", "bf16_context", "quantize", "bf16_gemm", "writer_direction"});
-  {
-    const auto plan =
-        Check(PromptMixer(c, w, 3, Multi, rules),
-              {"norm", "dequant", "prepared_bf16", "bf16_gemm", "f32_gemm",
-               "unpack", "qk_store", "wmma", "bf16_context", "quantize",
-               "bf16_gemm", "writer_direction"});
-    if (plan[1].writes.front() != plan[2].reads.back())
-      throw std::runtime_error("Q8_K projection lost its unpacked weight slot");
-  }
-  // Gate and up dequantize into the same scratch. Each GEMM must consume
-  // its own conversion before the following matrix can overwrite it.
+  const auto prompt =
+      Check(PromptMixer(c, w, 3, 0, rules),
+            {"norm", "quantize", "q8_gemm", "bf16_gemm", "f32_gemm", "unpack",
+             "qk_store", "wmma", "bf16_context", "quantize", "bf16_gemm",
+             "writer_direction"});
+  if (prompt[2].shape.range != Wq)
+    throw std::runtime_error("Q8_K projection bound the wrong weight");
   w.ffn_gate.type = w.ffn_up.type = T::kQ8_K;
-  const auto unpacked =
-      Check(PromptFfn(c, w, 3, Multi, rules),
-            {"residual", "norm", "quantize", "dequant", "prepared_bf16",
-             "dequant", "prepared_bf16", "bf16_swiglu", "quantize", "bf16_gemm",
-             "writer_direction", "residual", "residual_direction"});
-  if (unpacked[3].shape.range != Wg || unpacked[4].shape.range != Wg ||
-      unpacked[5].shape.range != Wu || unpacked[6].shape.range != Wu)
-    throw std::runtime_error("gate/up dequantized into the wrong projection");
+  Check(PromptFfn(c, w, 3, 0, rules),
+        {"q8_norm", "pair_q8", "bf16_swiglu", "quantize", "bf16_gemm",
+         "writer_direction", "residual", "residual_direction"});
   w.ffn_gate.type = T::kQ4_K;
   w.ffn_up.type = T::kQ5_K;
   w.ffn_down.type = T::kQ8_0;

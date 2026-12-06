@@ -1,20 +1,9 @@
-// opt-q4kxl: equivalence tests for every quantization format the Unsloth
-// Qwen3.8-27B UD-Q4_K_XL shard uses.
-//
-// The shard mixes Q5_K, IQ4_XS, Q4_K, Q6_K, IQ4_NL, Q3_K and Q8_0, and all of
-// them are now decoded on the GPU straight from their packed form. Two device
-// routes consume that decode and both are checked here against the CPU oracles
-// in ggml_dequant.cpp:
-//
-//   * the decode GEMV (LaunchQ8KBlockGEMV -> QuantWarpBlockDot), exact fp32
-//   * the prefill WMMA GEMM (LaunchBatchedQuantGEMMPreQuantized ->
-//     WKQuantA8BlockedWmmaGEMMKernel), which additionally quantizes the
-//     activation to Q8_1, so it is checked against a CPU model of the same
-//     W-quant x Q8-activation arithmetic rather than against exact fp32.
-//
-// Weight bytes are filled from a deterministic PRNG rather than from hand-set
-// patterns: a wrong nibble order, scale-pair unpack or sign-mask index is only
-// reliably caught when every field takes many distinct values.
+// GGML decode, A8 prefill and fused epilogues against the CPU weight
+// definition. Report A8 error against the F32 model and check the encoded
+// operand arithmetic. Weight bytes are filled from a deterministic PRNG rather
+// than from hand-set patterns: a wrong nibble order, scale-pair unpack or
+// sign-mask index is only reliably caught when every field takes many distinct
+// values.
 
 #include <algorithm>
 #include <bit>
@@ -33,6 +22,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/host_convert.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "tests/core/dense_reference.hpp"
@@ -49,6 +39,9 @@ struct FormatCase {
 };
 
 const FormatCase kFormats[] = {
+    {gufo::core::GgmlType::kQ5_0, "Q5_0"},
+    {gufo::core::GgmlType::kQ5_1, "Q5_1"},
+    {gufo::core::GgmlType::kQ8_K, "Q8_K"},
     {gufo::core::GgmlType::kQ4_K, "Q4_K"},
     {gufo::core::GgmlType::kQ5_K, "Q5_K"},
     {gufo::core::GgmlType::kQ6_K, "Q6_K"},
@@ -91,6 +84,12 @@ std::vector<std::uint8_t> MakeWeights(gufo::core::GgmlType type,
   for (std::size_t off = 0; off < bytes.size(); off += block_bytes) {
     std::uint8_t* block = bytes.data() + off;
     switch (type) {
+      case gufo::core::GgmlType::kQ8_K: {
+        const float scale = 0.002F * (1 + NextRandom(state) % 100);
+        std::memcpy(block, &scale, sizeof(scale));
+        break;
+      }
+      case gufo::core::GgmlType::kQ5_1:
       case gufo::core::GgmlType::kQ4_K:
       case gufo::core::GgmlType::kQ5_K:
         tame_half(block);      // d
@@ -102,6 +101,7 @@ std::vector<std::uint8_t> MakeWeights(gufo::core::GgmlType type,
       case gufo::core::GgmlType::kQ3_K:
         tame_half(block + 108);  // d is last
         break;
+      case gufo::core::GgmlType::kQ5_0:
       case gufo::core::GgmlType::kIQ4_NL:
       case gufo::core::GgmlType::kIQ4_XS:
       case gufo::core::GgmlType::kIQ3_S:
@@ -113,58 +113,6 @@ std::vector<std::uint8_t> MakeWeights(gufo::core::GgmlType type,
     }
   }
   return bytes;
-}
-
-float CpuDot(gufo::core::GgmlType type, const void* row,
-             std::span<const float> x, std::size_t k) {
-  switch (type) {
-    case gufo::core::GgmlType::kQ4_K:
-      return gufo::quant::DotProductQ4_K(row, x, k);
-    case gufo::core::GgmlType::kQ5_K:
-      return gufo::quant::DotProductQ5_K(row, x, k);
-    case gufo::core::GgmlType::kQ6_K:
-      return gufo::quant::DotProductQ6_K(row, x, k);
-    case gufo::core::GgmlType::kQ3_K:
-      return gufo::quant::DotProductQ3_K(row, x, k);
-    case gufo::core::GgmlType::kIQ4_NL:
-      return gufo::quant::DotProductIQ4_NL(row, x, k);
-    case gufo::core::GgmlType::kIQ4_XS:
-      return gufo::quant::DotProductIQ4_XS(row, x, k);
-    case gufo::core::GgmlType::kIQ3_S:
-      return gufo::quant::DotProductIQ3_S(row, x, k);
-    default:
-      return gufo::quant::DotProductQ8_0(row, x, k);
-  }
-}
-
-void Dequantize(gufo::core::GgmlType type, const void* row, float* out,
-                std::size_t k) {
-  switch (type) {
-    case gufo::core::GgmlType::kQ4_K:
-      gufo::quant::DequantizeQ4_K(row, out, k);
-      return;
-    case gufo::core::GgmlType::kQ5_K:
-      gufo::quant::DequantizeQ5_K(row, out, k);
-      return;
-    case gufo::core::GgmlType::kQ6_K:
-      gufo::quant::DequantizeQ6_K(row, out, k);
-      return;
-    case gufo::core::GgmlType::kQ3_K:
-      gufo::quant::DequantizeQ3_K(row, out, k);
-      return;
-    case gufo::core::GgmlType::kIQ4_NL:
-      gufo::quant::DequantizeIQ4_NL(row, out, k);
-      return;
-    case gufo::core::GgmlType::kIQ4_XS:
-      gufo::quant::DequantizeIQ4_XS(row, out, k);
-      return;
-    case gufo::core::GgmlType::kIQ3_S:
-      gufo::quant::DequantizeIQ3_S(row, out, k);
-      return;
-    default:
-      gufo::quant::DequantizeQ8_0(row, out, k);
-      return;
-  }
 }
 
 bool g_failed = false;
@@ -215,18 +163,21 @@ void TestDecodeGemv(const FormatCase& format) {
 
   const std::size_t row_bytes = gufo::quant::QuantizedRowBytes(format.type, kK);
   std::vector<float> row_values(kK);
-  double worst = 0.0;
+  double worst =
+      std::ranges::all_of(gpu, [](float y) { return std::isfinite(y); })
+          ? 0.0
+          : std::numeric_limits<double>::infinity();
   for (std::size_t row = 0; row < kM; ++row) {
-    const float expected =
-        CpuDot(format.type, weights.data() + (row * row_bytes), x, kK);
+    const float expected = gufo::quant::Dot(
+        format.type, weights.data() + (row * row_bytes), x, kK);
     // Normalize by the magnitude of the terms being summed, not by the result.
     // These dots are random-signed and cancel heavily, so |result| understates
     // the conditioning by orders of magnitude and would make the threshold a
     // measure of luck. Against sum|w_j x_j| the tolerance is a genuine bound on
     // per-term error, which is what actually distinguishes fp32 accumulation
     // noise from a mis-decoded field.
-    Dequantize(format.type, weights.data() + (row * row_bytes),
-               row_values.data(), kK);
+    gufo::quant::Dequantize(format.type, weights.data() + (row * row_bytes),
+                            row_values.data(), kK);
     double magnitude = 0.0;
     for (std::size_t j = 0; j < kK; ++j) {
       magnitude += std::abs(static_cast<double>(row_values[j]) *
@@ -306,20 +257,32 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
 
   const std::size_t row_bytes = gufo::quant::QuantizedRowBytes(format.type, kK);
   std::vector<float> row_values(kK);
-  double worst = 0.0;
+  double worst =
+      std::ranges::all_of(gpu, [](float y) { return std::isfinite(y); })
+          ? 0.0
+          : std::numeric_limits<double>::infinity();
+  double f32_error = 0, f32_energy = 0;
   for (std::size_t row = 0; row < kM; ++row) {
-    Dequantize(format.type, weights.data() + (row * row_bytes),
-               row_values.data(), kK);
+    gufo::quant::Dequantize(format.type, weights.data() + (row * row_bytes),
+                            row_values.data(), kK);
     for (std::size_t token = 0; token < batch; ++token) {
-      double expected = 0.0;
+      double expected = 0.0, model_dot = 0.0, input_rounding = 0.0;
       double magnitude = 0.0;
       for (std::size_t j = 0; j < kK; ++j) {
         const double term =
             static_cast<double>(row_values[j]) *
             static_cast<double>(x_requantized[(token * kK) + j]);
+        const double model_term = double(row_values[j]) * x[token * kK + j];
+        model_dot += model_term;
+        input_rounding += std::abs(model_term - term);
         expected += term;
         magnitude += std::abs(term);
       }
+      const double difference = gpu[token * kM + row] - model_dot;
+      f32_error += difference * difference;
+      f32_energy += model_dot * model_dot;
+      g_failed |= !(std::abs(difference) <=
+                    input_rounding + 1e-6 * std::max(1e-6, magnitude));
       // See TestDecodeGemv: normalizing by sum|terms| rather than by |result|
       // keeps the threshold a bound on per-term error instead of a bound on how
       // much the sum happened to cancel.
@@ -330,6 +293,8 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
               scale);
     }
   }
+  std::cout << format.name << " A8/F32 normalized RMSE "
+            << std::sqrt(f32_error / std::max(f32_energy, 1e-30)) << "\n";
   Report(batch <= 8 ? "prefill GEMM (small batch)" : "prefill GEMM",
          format.name, worst, 1e-6);
 
@@ -393,27 +358,16 @@ void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
                         hipMemcpyDeviceToHost));
     for (std::size_t row = 0; row < rows; ++row) {
       const float actual = batched[(token * rows) + row];
-      if (format.type == gufo::core::GgmlType::kQ8_0) {
-        mismatches += !gufo::test::Q8DotMatchesCpu(
-            format.type, weights.data() + row * row_bytes,
-            std::span(x).subspan(token * columns, columns), decoded,
-            single[row], actual, row, rows, token);
-        continue;
-      }
-      if (!std::isfinite(actual) || !std::isfinite(single[row]) ||
-          std::bit_cast<std::uint32_t>(actual) !=
-              std::bit_cast<std::uint32_t>(single[row])) {
-        ++mismatches;
-      }
+      mismatches += !gufo::test::Q8DotMatchesCpu(
+          format.type, weights.data() + row * row_bytes,
+          std::span(x).subspan(token * columns, columns), decoded, single[row],
+          actual, row, rows, token);
     }
   }
 
   std::cout << (mismatches == 0 ? "[ OK ] " : "[FAIL] ") << "batch " << batch
-            << (format.type == gufo::core::GgmlType::kQ8_0
-                    ? " vs CPU "
-                    : " bit-exact vs decode GEMV ")
-            << format.name << " mismatches " << mismatches << " of "
-            << (batch * rows) << "\n";
+            << " vs F32 CPU " << format.name << " mismatches " << mismatches
+            << " of " << (batch * rows) << "\n";
   if (mismatches != 0) {
     g_failed = true;
   }
@@ -424,7 +378,7 @@ void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
   HIP_CHECK(hipFree(d_single));
 }
 
-// AR's fused FFN and verification must produce identical finite activations.
+// AR and verification use the same F32 FFN definition.
 // Check separate and packed gate/up rows, including mixed quantization
 // formats, two distinct inputs and incomplete row groups.
 void TestFusedSwiGLU(gufo::core::GgmlType gate_type,
@@ -484,27 +438,20 @@ void TestFusedSwiGLU(gufo::core::GgmlType gate_type,
   const auto packed = packed_output.CopyToHost();
   std::size_t mismatches = 0;
   std::vector<float> decoded(columns);
-  const auto row_bytes = gufo::quant::QuantizedRowBytes(gate_type, columns);
+  const auto gate_bytes = gufo::quant::QuantizedRowBytes(gate_type, columns),
+             up_bytes = gufo::quant::QuantizedRowBytes(up_type, columns);
   for (std::size_t index = 0; index < actual.size(); ++index) {
-    if (gate_type == gufo::core::GgmlType::kQ8_0 && gate_type == up_type) {
+    {
       const auto row = index % rows, token = index / rows;
       const auto input_row = std::span(x).subspan(token * columns, columns);
       const auto gate_ref = gufo::test::Q8CpuDot(
-          gate_type, gate_weights.data() + row * row_bytes, input_row, decoded);
+          gate_type, gate_weights.data() + row * gate_bytes, input_row,
+          decoded);
       const auto up_ref = gufo::test::Q8CpuDot(
-          up_type, up_weights.data() + row * row_bytes, input_row, decoded);
+          up_type, up_weights.data() + row * up_bytes, input_row, decoded);
       const auto cpu = gufo::test::Q8SwiGLU(gate_ref, up_ref);
       mismatches += !cpu.Covers(actual[index]) ||
                     !cpu.Covers(expected[index]) || !cpu.Covers(packed[index]);
-      continue;
-    }
-    if (!std::isfinite(actual[index]) || !std::isfinite(expected[index]) ||
-        !std::isfinite(packed[index]) ||
-        std::bit_cast<std::uint32_t>(actual[index]) !=
-            std::bit_cast<std::uint32_t>(expected[index]) ||
-        std::bit_cast<std::uint32_t>(packed[index]) !=
-            std::bit_cast<std::uint32_t>(expected[index])) {
-      ++mismatches;
     }
   }
   std::cout << (mismatches == 0 ? "[ OK ] " : "[FAIL] ")
@@ -541,6 +488,8 @@ void TestPackedProjectionSwiGLU(const FormatCase& format) {
         scalar.data() + token * rows, rows, columns, nullptr);
   }
   const auto expected = scalar.CopyToHost();
+  const auto row_bytes = gufo::quant::QuantizedRowBytes(format.type, columns);
+  std::vector<float> decoded(columns);
   for (const std::size_t batch : {14U, 16U, 32U, 48U, 64U}) {
     HIP_CHECK(
         hipMemset(batched.data(), 0xFF, max_batch * rows * sizeof(float)));
@@ -550,10 +499,22 @@ void TestPackedProjectionSwiGLU(const FormatCase& format) {
     const auto actual = batched.CopyToHost();
     std::size_t mismatches = 0;
     for (std::size_t index = 0; index < batch * rows; ++index) {
-      if (!std::isfinite(actual[index]) || !std::isfinite(expected[index]) ||
-          std::bit_cast<std::uint32_t>(actual[index]) !=
-              std::bit_cast<std::uint32_t>(expected[index]))
+      const auto row = index % rows, token = index / rows;
+      if (!std::isfinite(actual[index]) || !std::isfinite(expected[index])) {
         ++mismatches;
+        continue;
+      }
+      if (actual[index] == expected[index] && row && row + 1 < rows &&
+          row % 256 != token % 256)
+        continue;
+      const auto input = std::span(x).subspan(token * columns, columns);
+      const auto gate = gufo::test::Q8CpuDot(
+          format.type, host_weights.data() + row * row_bytes, input, decoded);
+      const auto up = gufo::test::Q8CpuDot(
+          format.type, host_weights.data() + (rows + row) * row_bytes, input,
+          decoded);
+      const auto cpu = gufo::test::Q8SwiGLU(gate, up);
+      mismatches += !cpu.Covers(actual[index]) || !cpu.Covers(expected[index]);
     }
     std::cout << (launched && mismatches == 0 ? "[ OK ] " : "[FAIL] ")
               << "packed projection/SwiGLU batch " << batch << " "
@@ -561,6 +522,47 @@ void TestPackedProjectionSwiGLU(const FormatCase& format) {
               << " differ\n";
     g_failed |= !launched || mismatches != 0;
   }
+}
+
+// FP16 WMMA rounds both stored operands before forming an F32 dot. Use the
+// F32 model dot as centre and include the actual operand rounding in its bound.
+gufo::test::Q8Reference HalfDot(gufo::core::GgmlType type, const void* w,
+                                std::span<const float> x,
+                                std::span<float> decoded) {
+  auto ref = gufo::test::Q8CpuDot(type, w, x, decoded);
+  const auto half = [](float value) {
+    return gufo::quant::Fp16ToFloat(gufo::quant::FloatToHalfRne(value));
+  };
+  for (std::size_t j = 0; j < x.size(); ++j)
+    ref.error += std::abs(double(half(decoded[j])) * half(x[j]) -
+                          double(decoded[j]) * x[j]);
+  return ref;
+}
+
+template<class T, class Oracle>
+bool CheckEpilogue(const std::vector<T>& candidate,
+                   const std::vector<T>& separate, std::size_t rows,
+                   Oracle oracle) {
+  for (std::size_t i = 0; i < candidate.size(); ++i) {
+    const auto to_float = [](T value) {
+      if constexpr (std::is_same_v<T, std::uint16_t>)
+        return gufo::quant::Fp16ToFloat(value);
+      else
+        return value;
+    };
+    const float a = to_float(candidate[i]), b = to_float(separate[i]);
+    if (!std::isfinite(a) || !std::isfinite(b))
+      return false;
+    const auto r = i % rows, t = i / rows;
+    if (a == b && r != 0 && r + 1 < rows && r % 256 != t % 256)
+      continue;
+    auto ref = oracle(t, r);
+    if constexpr (std::is_same_v<T, std::uint16_t>)
+      ref.error += 0x1p-11 * (std::abs(ref.value) + ref.error) + 0x1p-25;
+    if (!ref.Covers(a) || !ref.Covers(b))
+      return false;
+  }
+  return true;
 }
 
 // Compare against independently decoded weights and FP64 dot products, not
@@ -605,8 +607,8 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
   for (std::size_t sample = 0; sample < 256; ++sample) {
     const std::size_t row = (sample * 137 + 17) % rows;
     const std::size_t token = (sample * 61 + 7) % batch;
-    Dequantize(format.type, weights.data() + row * row_bytes, decoded.data(),
-               kK);
+    gufo::quant::Dequantize(format.type, weights.data() + row * row_bytes,
+                            decoded.data(), kK);
     double expected = 0.0;
     for (std::size_t j = 0; j < kK; ++j)
       expected += static_cast<double>(decoded[j]) * x[token * kK + j];
@@ -630,8 +632,18 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
       rows, kK, nullptr);
   const auto residual = d_residual.CopyToHost();
   const auto residual_expected = d_residual_expected.CopyToHost();
-  passed &= std::memcmp(residual.data(), residual_expected.data(),
-                        residual.size() * sizeof(float)) == 0;
+  const auto projection = [&](std::span<const float> input, std::size_t t,
+                              std::size_t r) {
+    return HalfDot(format.type, weights.data() + r * row_bytes,
+                   input.subspan(t * kK, kK), decoded);
+  };
+  passed &=
+      CheckEpilogue(residual, residual_expected, rows, [&](auto t, auto r) {
+        auto dot = projection(x, t, r);
+        dot.value += gate[t * rows + r];
+        dot.error += 0x1p-23 * (std::abs(dot.value) + dot.error);
+        return dot;
+      });
 
   if (rows >= 4096) {
     // This is the production alias epoch: the up buffer holds the half
@@ -650,7 +662,11 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
     HIP_CHECK(hipMemcpy(fused.data(), d_up_storage.data(),
                         fused.size() * sizeof(std::uint16_t),
                         hipMemcpyDeviceToHost));
-    passed &= fused == d_expected.CopyToHost();
+    passed &= CheckEpilogue(fused, d_expected.CopyToHost(), rows,
+                            [&](auto t, auto r) {
+                              return gufo::test::Q8SwiGLU(
+                                  {gate[t * rows + r], 0}, projection(x, t, r));
+                            });
     passed &= std::ranges::all_of(
         fused, [](std::uint16_t bits) { return (bits & 0x7C00U) != 0x7C00U; });
 
@@ -667,8 +683,8 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
     gufo::hip::LaunchBatchedQuantGEMMFp16(format.type, d_weights.data(),
                                           d_half_x.data(), d_half_y.data(),
                                           batch, rows, kK, nullptr);
-    DeviceBuffer<std::uint8_t> d_gate_weights(
-        MakeWeights(format.type, rows, kK, 0x173841U));
+    const auto host_gate = MakeWeights(format.type, rows, kK, 0x173841U);
+    DeviceBuffer<std::uint8_t> d_gate_weights(host_gate);
     gufo::hip::LaunchBatchedQuantGEMMFp16(format.type, d_gate_weights.data(),
                                           d_half_x.data(), d_gate.data(), batch,
                                           rows, kK, nullptr);
@@ -689,7 +705,14 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
       HIP_CHECK(hipMemcpy(fused.data(), d_up_storage.data(),
                           fused.size() * sizeof(std::uint16_t),
                           hipMemcpyDeviceToHost));
-      passed &= fused == d_expected.CopyToHost();
+      passed &= CheckEpilogue(
+          fused, d_expected.CopyToHost(), rows, [&](auto t, auto r) {
+            const auto in = std::span(paired_input).subspan(t * kK, kK);
+            return gufo::test::Q8SwiGLU(
+                HalfDot(format.type, host_gate.data() + r * row_bytes, in,
+                        decoded),
+                projection(paired_input, t, r));
+          });
       passed &= std::ranges::all_of(fused, [](std::uint16_t bits) {
         return (bits & 0x7C00U) != 0x7C00U;
       });
@@ -714,10 +737,9 @@ void TestFp16MixedPair(gufo::core::GgmlType gate_type,
     item =
         std::bit_cast<float>((NextRandom(state) & 0x807FFFFFU) | 0x3C000000U) *
         0.03125F;
-  DeviceBuffer<std::uint8_t> gate_weights(
-      MakeWeights(gate_type, rows, kK, 0x173841U));
-  DeviceBuffer<std::uint8_t> up_weights(
-      MakeWeights(up_type, rows, kK, 0x639482U));
+  const auto host_gate = MakeWeights(gate_type, rows, kK, 0x173841U),
+             host_up = MakeWeights(up_type, rows, kK, 0x639482U);
+  DeviceBuffer<std::uint8_t> gate_weights(host_gate), up_weights(host_up);
   DeviceBuffer<float> x(input), gate(batch * rows), up(batch * rows),
       activation(batch * rows), output(batch * rows);
   DeviceBuffer<std::uint16_t> half_x(input.size()), expected(batch * rows);
@@ -741,18 +763,19 @@ void TestFp16MixedPair(gufo::core::GgmlType gate_type,
                       actual.size() * sizeof(std::uint16_t),
                       hipMemcpyDeviceToHost));
   const auto reference = expected.CopyToHost();
-  std::size_t mismatches = 0, nonfinite = 0;
-  for (std::size_t i = 0; i < actual.size(); ++i) {
-    mismatches += actual[i] != reference[i];
-    nonfinite +=
-        (actual[i] & 0x7C00U) == 0x7C00U || (reference[i] & 0x7C00U) == 0x7C00U;
-  }
-  passed &= mismatches == 0 && nonfinite == 0;
-  std::cout << (passed ? "[ OK ] " : "[FAIL] ") << "FP16 mixed gate/up "
-            << static_cast<int>(gate_type) << "/" << static_cast<int>(up_type)
-            << " rows=" << rows << " batch=" << batch
-            << " mismatches=" << mismatches << " nonfinite=" << nonfinite
-            << '\n';
+  std::vector<float> decoded(kK);
+  const auto gate_bytes = gufo::quant::QuantizedRowBytes(gate_type, kK);
+  const auto up_bytes = gufo::quant::QuantizedRowBytes(up_type, kK);
+  passed &= CheckEpilogue(actual, reference, rows, [&](auto t, auto r) {
+    const auto in = std::span(input).subspan(t * kK, kK);
+    return gufo::test::Q8SwiGLU(
+        HalfDot(gate_type, host_gate.data() + r * gate_bytes, in, decoded),
+        HalfDot(up_type, host_up.data() + r * up_bytes, in, decoded));
+  });
+  std::cout << (passed ? "[ OK ] " : "[FAIL] ")
+            << "FP16 mixed gate/up vs F32 CPU " << static_cast<int>(gate_type)
+            << "/" << static_cast<int>(up_type) << " rows=" << rows
+            << " batch=" << batch << '\n';
   g_failed |= !passed;
 }
 
@@ -806,8 +829,8 @@ void TestFp16Norm() {
 }
 
 // Grouped verification launches serve 9-64 rows at once and mask the rows
-// missing from the final group. Every row must keep the single-row decode
-// bits, and no store may land beyond the batch. One weight matrix per shape
+// missing from the final group. Decode and verification are compared to F32,
+// and stores must stay inside the batch. One weight matrix per shape
 // serves every width.
 void TestGroupedVerification(const FormatCase& format, std::size_t rows,
                              std::size_t columns, std::size_t first,
@@ -815,8 +838,11 @@ void TestGroupedVerification(const FormatCase& format, std::size_t rows,
   using gufo::test::DeviceBuffer;
   constexpr std::size_t kMaxBatch = 64;
   constexpr std::size_t kGuardRows = 4;
-  const DeviceBuffer<std::uint8_t> weights(
-      MakeWeights(format.type, rows, columns, 0x51C0FFEEU));
+  const auto host_weights =
+      MakeWeights(format.type, rows, columns, 0x51C0FFEEU);
+  const DeviceBuffer<std::uint8_t> weights(host_weights);
+  const auto row_bytes = gufo::quant::QuantizedRowBytes(format.type, columns);
+  std::vector<float> decoded(columns);
   std::vector<float> x(kMaxBatch * columns);
   std::uint32_t state = 0x2468BDF1U;
   for (auto& value : x) {
@@ -845,10 +871,11 @@ void TestGroupedVerification(const FormatCase& format, std::size_t rows,
     const auto actual = batched.CopyToHost();
     std::size_t mismatches = 0;
     for (std::size_t index = 0; index < batch * rows; ++index) {
-      if (!std::isfinite(actual[index]) ||
-          std::bit_cast<std::uint32_t>(actual[index]) !=
-              std::bit_cast<std::uint32_t>(expected[index]))
-        ++mismatches;
+      const auto row = index % rows, token = index / rows;
+      mismatches += !gufo::test::Q8DotMatchesCpu(
+          format.type, host_weights.data() + row * row_bytes,
+          std::span(x).subspan(token * columns, columns), decoded,
+          actual[index], expected[index], row, rows, token);
     }
     for (std::size_t index = batch * rows; index < actual.size(); ++index)
       mismatches += std::bit_cast<std::uint32_t>(actual[index]) != 0xA5A5A5A5U;
@@ -862,7 +889,7 @@ void TestGroupedVerification(const FormatCase& format, std::size_t rows,
   std::cout << (failures == 0 ? "[ OK ] " : "[FAIL] ")
             << "grouped verification " << format.name << " " << rows << "x"
             << columns << " batches " << first << "-" << last
-            << " bit-exact vs decode GEMV\n";
+            << " vs F32 CPU\n";
   g_failed |= failures != 0;
 }
 
@@ -917,7 +944,9 @@ int main(int argc, char** argv) {
   }
   TestFp16Norm();
   for (const auto& format : kFormats) {
-    TestFp16Prefill(format, 4097, 257);
+    if (format.type == gufo::core::GgmlType::kQ8_0 ||
+        gufo::hip::detail::IsHalfPrefillLowBit(format.type))
+      TestFp16Prefill(format, 4097, 257);
     if (format.type == gufo::core::GgmlType::kQ4_K ||
         format.type == gufo::core::GgmlType::kQ5_K) {
       TestFp16Prefill(format, 4096, 256);

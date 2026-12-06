@@ -18,7 +18,8 @@ enum DenseKey : unsigned {
   DenseSide = 8,
   DenseHalf = 16,
   DenseTiled = 32,
-  DenseQ8 = 64
+  DenseQ8 = 64,
+  DenseWideHead = 128
 };
 enum class DenseFamily {
   kHead,
@@ -32,7 +33,8 @@ enum class DenseFamily {
   kBgemm,
   kVec,
   kHalfGemm,
-  kTiledGemm
+  kTiledGemm,
+  kTiledHead
 };
 enum class DenseConvert { kNone, kRows, kBatchRows, kHalf, kBfloat, kTiled };
 enum class DensePieces { kPass, kScratch, kHead };
@@ -47,6 +49,11 @@ inline DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
   using F = DenseFamily;
   using C = DenseConvert;
   const bool mat = key & DenseMatrix, prefill = key & DensePrefill;
+  if (g.weight == W::kQ6Head && (key & DenseWideHead))
+    return {.family = F::kTiledHead,
+            .convert = key & DenseTiled ? C::kNone : C::kTiled,
+            .pieces =
+                key & DenseTiled ? DensePieces::kPass : DensePieces::kScratch};
   if (g.weight == W::kQ6Head)
     return {.family = F::kHead,
             .convert = key & DenseQ8 ? C::kNone : C::kRows,
@@ -94,10 +101,10 @@ inline auto BuildDensePlan(DenseLayout layout,
   using namespace core::plan;
   using C = DenseConvert;
   using F = DenseFamily;
-  constexpr std::string_view names[]{"head_q6", "exl3",          "exl3_prefill",
-                                     "stable",  "plain_prefill", "small",
-                                     "sgemm",   "hgemm",         "bgemm",
-                                     "vec",     "half_gemm",     "tiled_gemm"};
+  constexpr std::string_view names[]{
+      "head_q6",   "exl3",       "exl3_prefill", "stable", "plain_prefill",
+      "small",     "sgemm",      "hgemm",        "bgemm",  "vec",
+      "half_gemm", "tiled_gemm", "head_q6_tiled"};
   const Buffer x{"x"}, weight{"weight", 0, Format::kBytes}, y{"out"};
   Buffer input = x;
   switch (layout.family) {
@@ -113,6 +120,7 @@ inline auto BuildDensePlan(DenseLayout layout,
     case F::kVec:
       input = {"x.q8_rows", 0, Format::kQ8};
       break;
+    case F::kTiledHead:
     case F::kTiledGemm:
       input = {"x.q8_tiled", 0, Format::kQ8};
       break;
@@ -141,7 +149,9 @@ class DensePlans : public core::plan::PlanCache<DenseLayout> {
 public:
   DensePlans(DenseGeometry g, const core::plan::KernelTable& kernels)
       : PlanCache(
-            DenseQ8 * 2 - 1, [&](unsigned key) { return SelectDense(g, key); },
+            (g.weight == DenseWeight::kQ6Head ? DenseWideHead : DenseQ8) * 2 -
+                1,
+            [&](unsigned key) { return SelectDense(g, key); },
             [&](DenseLayout l) { return BuildDensePlan(l, kernels); }) {}
 };
 

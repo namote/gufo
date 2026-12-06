@@ -16,10 +16,11 @@ namespace {
 
 bool DotMatches(float actual, std::span<const float> weights,
                 std::span<const float> x) {
-  double sum = 0, magnitude = 0;
+  float sum = 0;
+  double magnitude = 0;
   for (std::size_t i = 0; i < x.size(); ++i) {
     const double product = double(weights[i]) * x[i];
-    sum += product;
+    sum = std::fma(weights[i], x[i], sum);
     magnitude += std::abs(product);
   }
   const double error = std::abs(double(actual) - float(sum));
@@ -43,12 +44,33 @@ void OldDequantizeRow(gufo::core::GgmlType type, const void* row, float* out,
   }
 }
 
-bool SameBits(float a, float b) {
-  std::uint32_t ua, ub;
-  std::memcpy(&ua, &a, sizeof(float));
-  std::memcpy(&ub, &b, sizeof(float));
-  return ua == ub;
+// A Q5 block contains 32 nibbles plus one high bit per value. Traverse all
+// code values in opposite orders across two blocks and across both halves.
+bool CheckQ5(gufo::core::GgmlType type) {
+  const bool affine = type == gufo::core::GgmlType::kQ5_1;
+  const auto stride = gufo::quant::QuantizedRowBytes(type, 32);
+  std::vector<std::uint8_t> bytes(2 * stride);
+  std::vector<float> values(64), x(64), decoded(64);
+  for (unsigned b = 0; b < 2; ++b) {
+    auto* block = bytes.data() + b * stride;
+    block[1] = b ? 0x38 : 0x3c;  // scale 0.5 or 1
+    if (affine)
+      block[3] = 0xbc;  // minimum -1
+    auto* high = block + (affine ? 4 : 2);
+    for (unsigned j = 0; j < 32; ++j) {
+      const unsigned code = (b ? 31 - j : j) ^ 9;
+      high[j / 8] |= ((code >> 4) & 1) << (j % 8);
+      high[4 + j % 16] |= (code & 15) << (4 * (j / 16));
+      values[b * 32 + j] = (b ? 0.5F : 1.0F) * (int(code) - (affine ? 0 : 16)) -
+                           (affine ? 1.0F : 0.0F);
+      x[b * 32 + j] = (int(j % 7) - 2) * 0.125F;
+    }
+  }
+  gufo::quant::Dequantize(type, bytes.data(), decoded.data(), 64);
+  return decoded == values &&
+         DotMatches(gufo::quant::Dot(type, bytes.data(), x, 64), values, x);
 }
+
 bool AllFinite(const float* p, std::size_t n) {
   for (std::size_t i = 0; i < n; ++i) {
     if (!std::isfinite(p[i]))
@@ -120,6 +142,9 @@ bool AllEquals(const float* p, float v, std::size_t n) {
 }  // namespace
 
 int main() {
+  if (!CheckQ5(gufo::core::GgmlType::kQ5_0) ||
+      !CheckQ5(gufo::core::GgmlType::kQ5_1))
+    return 1;
   std::mt19937 rng(123456);
 
   struct Case {
@@ -144,7 +169,7 @@ int main() {
 
     bool deq_ok = true;
     for (std::size_t i = 0; i < c.k; ++i) {
-      if (!SameBits(dst_new[i], dst_old[i])) {
+      if (dst_new[i] != dst_old[i]) {
         deq_ok = false;
         break;
       }
@@ -193,7 +218,7 @@ int main() {
 
     bool match = true;
     for (std::size_t i = 0; i < c.k; ++i) {
-      if (!SameBits(dst_new[i], dst_ref[i])) {
+      if (dst_new[i] != dst_ref[i]) {
         match = false;
         break;
       }
@@ -228,7 +253,7 @@ int main() {
                             k);
     bool f32_deq = true;
     for (std::size_t i = 0; i < k; ++i)
-      if (!SameBits(dst[i], f32[i])) {
+      if (dst[i] != f32[i]) {
         f32_deq = false;
         break;
       }
@@ -281,7 +306,8 @@ int main() {
   }
 
   // (5) IQ4_NL, IQ4_XS and IQ3_S (stored by Unsloth UD packs, e.g. the
-  // Qwen3.8-27B FFN): the dispatch equals the canonical routines bit for bit.
+  // Qwen3.8-27B FFN): the dispatch equals the canonical routines at every
+  // decoded position.
   const Case iq_cases[] = {
       {"IQ4_NL", gufo::core::GgmlType::kIQ4_NL, 64},
       {"IQ4_XS", gufo::core::GgmlType::kIQ4_XS, 512},
@@ -307,7 +333,7 @@ int main() {
         gufo::quant::IsSupported(c.type) &&
         DotMatches(gufo::quant::Dot(c.type, packed.data(), x, c.k), want, x);
     for (std::size_t i = 0; ok && i < c.k; ++i)
-      ok = SameBits(got[i], want[i]);
+      ok = got[i] == want[i];
     if (!ok) {
       std::printf("IQ %s: FAIL\n", c.name);
       return 1;

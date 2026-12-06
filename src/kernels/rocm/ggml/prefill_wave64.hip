@@ -1,7 +1,8 @@
 #if defined(ENGINE_ENABLE_HIP)
-#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
+#include "src/kernels/rocm/ggml/prefill.hpp"
+#include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 
-namespace gufo::hip::detail {
+namespace gufo::hip::ggml::detail {
 
 bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
                                  const void* x, float* y, std::size_t batch,
@@ -39,5 +40,5 @@ bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
   }
 }
 
-}  // namespace gufo::hip::detail
+}  // namespace gufo::hip::ggml::detail
 #endif

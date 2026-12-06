@@ -29,17 +29,6 @@ bool WmmaCausalAttention16(
     const std::uint32_t* kv_blocks = nullptr,
     const KvarnReadView* kvarn = nullptr, std::uint32_t gate_stride = 0);
 
-/// RoutedF16Gemm's 128-token down route (../kernels.hpp, tile_rows 128) for
-/// Q5_K weights: F16 rows in and out, k % 256 == 0. Each row keeps
-/// RoutedF16Gemm's Q5_K values at 16 and 48 rows (the same F16 weights and
-/// K16 product chain).
-bool RoutedDownQ5KF16Gemm(const void* w, const __half* x,
-                          const std::int32_t* tiles, std::uint32_t n_tiles,
-                          const std::int32_t* pad_bounds,
-                          const std::int32_t* rows_in,
-                          const std::int32_t* rows_out, __half* out,
-                          std::size_t m, std::size_t k, hipStream_t stream);
-
 }  // namespace gufo::models::qwen4exp::rocm::qwen4
 
 #endif  // GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_QWEN4_KERNELS_HPP_

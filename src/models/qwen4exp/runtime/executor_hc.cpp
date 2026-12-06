@@ -159,8 +159,9 @@ bool Executor::CombineCall::next_mixer() {
       s.xn_q8_1,
       s.lo,
       s.lo_q8_1,
-      static_cast<std::uint32_t>(
-          qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 * 32),
+      static_cast<std::uint32_t>(::gufo::hip::ggml::PackedRowsBytes(
+                                     1, static_cast<int>(c.hc_low_rank)) /
+                                 36 * 32),
       fused_inject ? m.inject.f32() : nullptr,
       s.mixed,
       s.mixed_q8_1,
@@ -359,13 +360,14 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
       if (!Quantize(stream_, xn, n_tokens, m.down_q8.cols, &q, error_msg,
                     xn_input.q8))
         return false;
-      if (!HcDownSiluQ8_1(
-              m.down_q8.data, q.data, s_.lo,
-              1.0F / static_cast<float>(c.hc_count), n_tokens,
-              static_cast<std::uint32_t>(
-                  qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 *
-                  32),
-              s_.lo_q8_1, stream_, m.down_q8.cols, m.down_q8.rows)) {
+      if (!HcDownSiluQ8_1(m.down_q8.data, q.data, s_.lo,
+                          1.0F / static_cast<float>(c.hc_count), n_tokens,
+                          static_cast<std::uint32_t>(
+                              ::gufo::hip::ggml::PackedRowsBytes(
+                                  1, static_cast<int>(c.hc_low_rank)) /
+                              36 * 32),
+                          s_.lo_q8_1, stream_, m.down_q8.cols,
+                          m.down_q8.rows)) {
         AssignError(error_msg, "fused HC down projection failed");
         return false;
       }
@@ -382,7 +384,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
     }
     const float scale = 1.0F / static_cast<float>(c.hc_count);
     const std::uint32_t lo_q8_cols = static_cast<std::uint32_t>(
-        qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 * 32);
+        ::gufo::hip::ggml::PackedRowsBytes(1, static_cast<int>(c.hc_low_rank)) /
+        36 * 32);
     if (q8_decode_silu ||
         (!MatrixRows(n_tokens) && m.up.type == GgmlType::kQ8_0 &&
          m.up.cols == c.hc_low_rank &&

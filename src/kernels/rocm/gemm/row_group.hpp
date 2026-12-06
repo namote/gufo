@@ -1,6 +1,6 @@
 #pragma once
 #include "src/kernels/rocm/gemm/row_dot.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 namespace gufo::hip::gemm {
 struct RowMatrix {
   const void* weight;

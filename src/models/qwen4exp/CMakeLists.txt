@@ -31,32 +31,6 @@ set_source_files_properties(cpu_ops.cpp reference.cpp
 if (ENGINE_ENABLE_HIP)
   set(QFN_ROCM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rocm")
   set(QFN_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/runtime")
-  set(QFN_MMQ_DIR "${QFN_ROCM_DIR}/mmq")
-
-  # HIP quantized matrix kernels adapted from llama.cpp, isolated in the
-  # qfn_mmq namespace. The adapter retains its C++17 dialect.
-  set(QFN_MMQ_SOURCES
-    ${QFN_ROCM_DIR}/packed_projection.hip.cpp
-    ${QFN_MMQ_DIR}/qfn_ggml_stubs.hip.cpp
-    ${QFN_MMQ_DIR}/qfn_mmq.hip.cpp
-    ${QFN_MMQ_DIR}/mmid.hip.cpp
-    ${QFN_MMQ_DIR}/mmvq.hip.cpp
-    ${QFN_MMQ_DIR}/moe_wave32.hip.cpp
-    ${QFN_MMQ_DIR}/quantize.hip.cpp)
-
-  add_library(gufo_qwen4exp_mmq STATIC ${QFN_MMQ_SOURCES})
-  set_source_files_properties(${QFN_MMQ_SOURCES} PROPERTIES LANGUAGE HIP)
-  set_target_properties(gufo_qwen4exp_mmq PROPERTIES
-    HIP_STANDARD 17
-    HIP_STANDARD_REQUIRED ON
-    POSITION_INDEPENDENT_CODE ON)
-  target_compile_definitions(gufo_qwen4exp_mmq PRIVATE
-    GGML_HIP_NO_VMM ENGINE_ENABLE_HIP=1)
-  target_compile_options(gufo_qwen4exp_mmq PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value;-Wno-unused-command-line-argument>)
-  target_include_directories(gufo_qwen4exp_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
-  target_link_libraries(gufo_qwen4exp_mmq PUBLIC gufo_core hip::host roc::hipblas)
-
   # Model kernels by stage, sharing the private kernels_internal.hpp;
   # kernels.hpp declares their launchers.
   set(QFN_KERNEL_SOURCES
@@ -76,8 +50,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/wmma_heads16.hip.cpp
     ${QFN_ROCM_DIR}/moe_glue.hip.cpp
     ${QFN_ROCM_DIR}/mtp.hip.cpp
-    ${QFN_ROCM_DIR}/draft_head.hip.cpp
-    ${QFN_ROCM_DIR}/qwen4/routed_down.hip.cpp)
+    ${QFN_ROCM_DIR}/draft_head.hip.cpp)
   # Host runtime: the device-resident model, the executor by stage and the
   # batched multi-session decode.
   set(QFN_RUNTIME_SOURCES
@@ -114,7 +87,7 @@ if (ENGINE_ENABLE_HIP)
     ${ROCWMMA_INCLUDE_DIR})
   target_link_libraries(gufo_qwen4exp PUBLIC
     gufo_cache_hip
-    gufo_qwen4exp_mmq hip::host roc::hipblas roc::hipblaslt)
+    hip::host roc::hipblas roc::hipblaslt)
 
   # Tool builds without tests still get the continuation probe, which
   # tests/models/qwen4exp declares when testing is on.

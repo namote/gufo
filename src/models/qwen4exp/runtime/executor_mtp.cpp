@@ -101,11 +101,11 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
     // The 4-bit prefix copy, or for a sketched greedy draft its rows near
     // the argmax (the rest -infinity); then the table rows from the head.
     if (sketched) {
-      if (qfn_mmq_q4_K_sketch_vec(
-              sk.codes, sk.scales, sk.row_scales, prefix.data, x, logits,
-              s_.draft_sketch_counters, static_cast<int>(prefix.rows),
-              static_cast<int>(prefix.cols), kDraftSketchMargin,
-              stream_) != 0) {
+      if (::gufo::hip::ggml::SketchRows(
+              static_cast<const DraftSketchGroup*>(sk.codes), sk.scales,
+              sk.row_scales, prefix.data, x, logits, s_.draft_sketch_maximum,
+              static_cast<int>(prefix.rows), static_cast<int>(prefix.cols),
+              kDraftSketchMargin, stream_) != 0) {
         AssignError(error_msg, "Q4_K draft head sketch failed");
         return false;
       }
@@ -159,15 +159,10 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
 bool Executor::DraftPrefixQ4K(const float* x, float* logits,
                               std::string* error_msg,
                               std::uint32_t rows) const {
-  // One routed expert per row: each row's logits are the same in any batch
-  // (one wave per row and output pair, the row's own Q8_1 input).
   const auto& prefix = model_->draft_output();
-  if (s_.draft_head_ids == nullptr || rows == 0 ||
-      rows > Scratch::kDraftHeadRows ||
-      qfn_mmq_moe_vec(static_cast<int>(core::GgmlType::kQ4_K), prefix.data, x,
-                      s_.draft_head_ids, logits, static_cast<int>(prefix.rows),
-                      static_cast<int>(prefix.cols), static_cast<int>(rows), 1,
-                      1, stream_) != 0) {
+  if (!gufo::hip::ggml::ProjectRows(core::GgmlType::kQ4_K, prefix.data, x,
+                                    logits, rows, prefix.rows, prefix.cols,
+                                    prefix.cols, prefix.rows, stream_)) {
     AssignError(error_msg, "Q4_K draft head projection failed");
     return false;
   }

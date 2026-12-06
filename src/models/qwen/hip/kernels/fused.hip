@@ -11,8 +11,8 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/models/qwen/hip/ops.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 namespace {

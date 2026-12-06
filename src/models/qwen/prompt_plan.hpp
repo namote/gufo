@@ -10,11 +10,9 @@ inline const auto& PromptWeight(const QwenLayerWeights& w, TextMatrix m) {
   return w.*text_matrices[m == WdPacked ? Wd : m];
 }
 inline bool PromptQuant(const QwenTensorRef& w) {
-  return w.type == core::GgmlType::kQ8_0 ||
-         hip::detail::IsNativeWmmaQuant(w.type);
+  return quant::SupportsBlockDot(w.type);
 }
 enum PromptShape : unsigned {
-  Multi = 1,
   Half = 2,
   Dual = 4,
   KvarnShort = 8,
@@ -37,8 +35,7 @@ struct PromptFragment : Fragment {
   static constexpr std::string_view slots[] = {"qg", "k",     "v",    "qkv",
                                                "z",  "alpha", "beta", "ao",
                                                "so", "gate",  "up",   "down"};
-  core::plan::Launch Matrix(TextMatrix r, unsigned m, unsigned k,
-                            core::plan::Launch& convert) {
+  core::plan::Launch Matrix(TextMatrix r, unsigned m, unsigned k) {
     const auto& weight = PromptWeight(w, r);
     const bool input = r <= Wb || r == Wg || r == Wu;
     const auto x = core::plan::Buffer{input                ? "normed"
@@ -64,21 +61,14 @@ struct PromptFragment : Fragment {
       case QwenGemmRoute::kHipPrefillF32Blas:
         return op("f32_gemm");
       case QwenGemmRoute::kHipPrefillQuantDirect:
-        if (PromptQuant(weight))
-          return op("q8_gemm");
-        if (!(key & Multi))
-          return op("quant_gemm");
-        convert = Op("dequant", {resident}, {{"unpacked_weight"}}, m, k, r);
-        return Op("prepared_bf16", {x, {"unpacked_weight"}}, {y}, m, k, r);
+        return op("q8_gemm");
       default:
         throw std::invalid_argument("unsupported Qwen prompt matrix");
     }
   }
   void MatrixOp(TextMatrix role, unsigned m, unsigned k) {
-    core::plan::Launch convert{};
-    auto matrix = Matrix(role, m, k, convert);
-    families::decoder::AppendProjection(list, std::move(matrix), {},
-                                        std::move(convert));
+    auto matrix = Matrix(role, m, k);
+    families::decoder::AppendProjection(list, std::move(matrix));
   }
   void Norm(bool ffn, bool quant) {
     bool rotated = ffn ? w.rotation.ffn_in : w.rotation.attn_in;
@@ -93,16 +83,15 @@ struct PromptFragment : Fragment {
                y = core::plan::Buffer{slots[r == WdPacked ? Wd : r]};
     const bool folded = half() && !(key & Direction);
     const auto target = folded ? core::plan::Buffer{"hidden"} : y;
-    core::plan::Launch convert{};
     auto matrix = folded ? Op("half_residual", {x, {"hidden"}}, {target},
                               c.hidden_size, k, r)
-                         : Matrix(r, c.hidden_size, k, convert);
+                         : Matrix(r, c.hidden_size, k);
     core::plan::Launch term{};
     if (key & (mlp ? DownTerms : WriterTerms))
       term = Op(half() ? "half_writer_terms" : "writer_terms", {x, target},
                 {target}, c.hidden_size, k, r);
     families::decoder::AppendProjection(list, std::move(matrix),
-                                        std::move(term), std::move(convert));
+                                        std::move(term));
     if (!folded) {
       auto direction =
           Op(rules.directions ? "writer_direction" : "", {y}, {y}, 0, 0, r);
@@ -231,15 +220,15 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
   const Buffer in{"normed"}, gate{"gate"}, up{"up"}, act{"activation"};
   families::decoder::Mlp mlp{};
   bool packed = false, convert_activation = false;
-  const auto matrix = [&](TextMatrix role, core::plan::Launch& convert) {
-    return f.Matrix(role, c.intermediate_size, c.hidden_size, convert);
+  const auto matrix = [&](TextMatrix role) {
+    return f.Matrix(role, c.intermediate_size, c.hidden_size);
   };
   if (f.half() && !(rotated || (key & GateTerms))) {
     packed = true;
     if (hip::SupportsDualHalfGate(w.ffn_gate.type, w.ffn_up.type))
       mlp.gate = f.Op("half_pair", {in}, {act});
     else {
-      mlp.gate = matrix(Wg, mlp.convert);
+      mlp.gate = matrix(Wg);
       mlp.up = f.Op("half_up_swiglu", {gate, in}, {act});
     }
   } else if (!f.half() && paired && w.ffn_gate.type == core::GgmlType::kQ8_0 &&
@@ -251,8 +240,8 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
     if (!f.half() && paired)
       mlp.gate = f.Op("pair_q8", {in}, {gate, up});
     else {
-      mlp.gate = matrix(Wg, mlp.convert);
-      mlp.up = matrix(Wu, mlp.up_input);
+      mlp.gate = matrix(Wg);
+      mlp.up = matrix(Wu);
     }
     if (key & GateTerms)
       mlp.gate_term = f.Op(f.half() ? "half_gate_terms" : "gate_terms",

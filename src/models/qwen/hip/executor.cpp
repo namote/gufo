@@ -110,7 +110,6 @@ QwenGpuExecutor::QwenGpuExecutor(
     BindReplayPlans(passes);
     return passes;
   });
-  PreparePromptGemms();
   detail::EmitQwenExecutionPolicy(policy_.Fingerprint());
   AllocateGpuSamplingWorkspace(
       &sampling_workspace_, weights_.config.GenerationVocabSize(), max_context);

@@ -1,9 +1,9 @@
 // Bind the shared Q8 projection operators to the executor code objects.
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/kernels/rocm/w8a8/gemm.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace gufo::models::qwen4exp::rocm {
 namespace q8 = ::gufo::hip::w8a8;
@@ -12,7 +12,8 @@ bool HcDownSiluQ8_1(const void* w, const void* x, float* lo, float scale,
                     std::uint32_t tokens, std::uint32_t padded, void* quantized,
                     hipStream_t stream, std::uint32_t k,
                     std::uint32_t channels) {
-  const auto stride = qfn_mmq_q8_1_bytes(1, k) / sizeof(Q8_1Block);
+  const auto stride =
+      ::gufo::hip::ggml::PackedRowsBytes(1, k) / sizeof(Q8_1Block);
   return q8::PackedGemm(w, nullptr, x, lo, tokens, channels, k, stride, stream,
                         quantized, padded, scale);
 }

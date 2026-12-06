@@ -16,6 +16,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/ggml_gemm.hpp"
 #include "src/models/qwen/model_config.hpp"
 
 namespace gufo::models {
@@ -101,39 +102,14 @@ struct QwenTensorRef {
       return gufo::quant::Fp16ToFloat(block->d) *
              static_cast<float>(block->qs[pos]);
     }
-    if (type == core::GgmlType::kQ3_K || type == core::GgmlType::kQ4_K ||
-        type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K) {
-      // QK=256 block-packed matmul weights. Dequantize the containing block via
-      // the canonical (parity-tested) full-row dequant helpers, then index into
-      // it. Previously this fell through to a silent 0.0F.
-      constexpr std::size_t kBlockSize = 256;
-      const std::size_t block_idx = index / kBlockSize;
-      const std::size_t pos = index % kBlockSize;
-      const std::size_t block_bytes =
-          type == core::GgmlType::kQ3_K   ? sizeof(gufo::quant::block_q3_K)
-          : type == core::GgmlType::kQ4_K ? sizeof(gufo::quant::block_q4_K)
-          : type == core::GgmlType::kQ5_K ? sizeof(gufo::quant::block_q5_K)
-                                          : sizeof(gufo::quant::block_q6_K);
-      const auto* block_ptr =
-          static_cast<const std::uint8_t*>(data) + block_idx * block_bytes;
-      float block_buf[kBlockSize];
-      switch (type) {
-        case core::GgmlType::kQ3_K:
-          gufo::quant::DequantizeQ3_K(block_ptr, block_buf, kBlockSize);
-          break;
-        case core::GgmlType::kQ4_K:
-          gufo::quant::DequantizeQ4_K(block_ptr, block_buf, kBlockSize);
-          break;
-        case core::GgmlType::kQ5_K:
-          gufo::quant::DequantizeQ5_K(block_ptr, block_buf, kBlockSize);
-          break;
-        case core::GgmlType::kQ6_K:
-          gufo::quant::DequantizeQ6_K(block_ptr, block_buf, kBlockSize);
-          break;
-        default:
-          break;
-      }
-      return block_buf[pos];
+    if (quant::SupportsBlockDot(type)) {
+      const auto block = quant::QuantizedBlockElements(type);
+      float values[256];
+      const auto* bytes =
+          static_cast<const std::uint8_t*>(data) +
+          (index / block) * quant::QuantizedRowBytes(type, block);
+      quant::Dequantize(type, bytes, values, block);
+      return values[index % block];
     }
     // Unsupported (or non-block-aligned) type: fail loudly instead of silently
     // returning 0.0F.

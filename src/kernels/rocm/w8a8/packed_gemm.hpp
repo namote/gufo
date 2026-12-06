@@ -1,5 +1,5 @@
 #pragma once
-#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "src/kernels/rocm/w8a8/projection.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"

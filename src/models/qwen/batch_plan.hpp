@@ -97,7 +97,7 @@ struct LayerShape {
                        std::size_t{c.ssm_time_step_rank} * c.hidden_size);
     const auto t = l.ffn_gate.type;
     fused = t == T::kQ4_K || t == T::kQ5_K || t == T::kIQ4_XS;
-    packed = hip::PackedQuantSwiGLUShape(c.intermediate_size, c.hidden_size) &&
+    packed = hip::ggml::PackedSwiGluShape(c.intermediate_size, c.hidden_size) &&
              (fused || t == T::kQ6_K || t == T::kQ8_0) &&
              Adjacent(l.ffn_gate, l.ffn_up,
                       std::size_t{c.intermediate_size} * c.hidden_size);

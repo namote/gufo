@@ -11,8 +11,9 @@
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 #include "src/kernels/rocm/w8a8/q8_gemm.hpp"
-#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hip"
+#include "src/models/qwen/hip/ops/gemm.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 
@@ -48,15 +49,6 @@ __global__ void FillValues(float* values, std::size_t count) {
     values[i] = (static_cast<int>(Hash(i) % 20001) - 10000) * 0.00027F;
 }
 
-__global__ void Compare(const float* reference, const float* candidate,
-                        std::size_t count, unsigned* mismatches) {
-  const std::size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count &&
-      (!isfinite(reference[i]) || !isfinite(candidate[i]) ||
-       __float_as_uint(reference[i]) != __float_as_uint(candidate[i])))
-    atomicAdd(mismatches, 1U);
-}
-
 // Reconstruct the W8A8 activation solely from the source F32 row.
 std::vector<float> QuantizeCpuRow(std::span<const float> input) {
   std::vector<float> x(input.begin(), input.end());
@@ -74,6 +66,7 @@ std::vector<float> QuantizeCpuRow(std::span<const float> input) {
 // Check boundary and interior token/row tiles outside the timing window.
 template<class CheckBlock>
 void CheckCpuProjections(const DeviceBuffer<unsigned char>& weights,
+                         gufo::core::GgmlType type,
                          const DeviceBuffer<float>& input, std::size_t batch,
                          std::size_t m, std::size_t k, CheckBlock check) {
   const auto w = weights.CopyToHost();
@@ -85,9 +78,10 @@ void CheckCpuProjections(const DeviceBuffer<unsigned char>& weights,
       std::array<gufo::test::Q8Reference, 32> dots{};
       const auto count = std::min<std::size_t>(32, m - block * 32);
       for (unsigned j = 0; j < count; ++j) {
-        const auto* row = w.data() + (block * 32 + j) * (k / 32) * 34;
-        dots[j] =
-            gufo::test::Q8CpuDot(gufo::core::GgmlType::kQ8_0, row, x, decoded);
+        const auto* row =
+            w.data() +
+            (block * 32 + j) * gufo::quant::QuantizedRowBytes(type, k);
+        dots[j] = gufo::test::Q8CpuDot(type, row, x, decoded);
       }
       check(t, block, std::span(dots).first(count));
     }
@@ -126,7 +120,6 @@ void RunQuant(std::size_t m, std::size_t k, std::size_t batch,
       act(Q8ActTiledBytes(batch, k) + Q8ActSumBytes(batch, k));
   DeviceBuffer<float> input(batch * k), reference(batch * m),
       candidate(batch * m);
-  DeviceBuffer<unsigned> mismatches(1);
   FillWeights<<<(weight_bytes / block_bytes + 255) / 256, 256>>>(
       weights.data(), weight_bytes, block_bytes,
       Type == GgmlType::kQ6_K ? 208 : 0, affine);
@@ -148,11 +141,11 @@ void RunQuant(std::size_t m, std::size_t k, std::size_t batch,
   };
   control();
   production();
-  if constexpr (Type == GgmlType::kQ8_0) {
+  {
     const auto baseline = reference.CopyToHost(),
                selected = candidate.CopyToHost();
     CheckCpuProjections(
-        weights, input, batch, m, k, [&](auto t, auto b, auto dots) {
+        weights, Type, input, batch, m, k, [&](auto t, auto b, auto dots) {
           for (std::size_t j = 0; j < dots.size(); ++j) {
             const auto i = t * m + b * 32 + j;
             if (!dots[j].Covers(baseline[i]) || !dots[j].Covers(selected[i]))
@@ -160,14 +153,6 @@ void RunQuant(std::size_t m, std::size_t k, std::size_t batch,
                   "prefill Q8 projection differs from CPU");
           }
         });
-  } else {
-    HIP_CHECK(hipMemset(mismatches.data(), 0, sizeof(unsigned)));
-    Compare<<<(reference.size() + 255) / 256, 256>>>(
-        reference.data(), candidate.data(), reference.size(),
-        mismatches.data());
-    if (mismatches.CopyToHost()[0] != 0)
-      throw std::runtime_error(
-          "production prefill differs from wave32 control");
   }
   Event begin, end;
   const auto time = [&](auto launch) {
@@ -240,7 +225,7 @@ void RunEpilogue(std::size_t batch, unsigned iterations) {
   const auto baseline = reference.CopyToHost(),
              selected = candidate.CopyToHost();
   CheckCpuProjections(
-      weights, input, batch, m, k, [&](auto t, auto b, auto dots) {
+      weights, type, input, batch, m, k, [&](auto t, auto b, auto dots) {
         std::array<float, 32> values;
         for (unsigned j = 0; j < 32; ++j)
           values[j] =

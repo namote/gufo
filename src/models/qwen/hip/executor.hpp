@@ -459,7 +459,6 @@ public:
 
   hipStream_t stream{nullptr};
   hipblasHandle_t hipblas_handle{nullptr};
-  std::unique_ptr<HipblasLtGemm> hipblaslt_gemm;
   float* d_split_k_attention{nullptr};
 
   /// EXL3 projection workspace of this session (X2a reference path), or
@@ -1067,7 +1066,6 @@ private:
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenPassPrograms* programs_{};
-  void PreparePromptGemms();
   void BindPromptPlans(QwenPassPrograms&) const;
   void EmitDecodeRouteTelemetry() const;
   void BindDecodePlans(QwenPassPrograms&) const;

@@ -1,7 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <cstdlib>
-#include <set>
 #include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
@@ -23,13 +22,6 @@
 namespace gufo::hip {
 namespace {
 bool HalfPromptWeights(const models::QwenModelWeights& weights) {
-  const auto& config = weights.config;
-  // Large Qwen27B low-bit prefill is qualified independently from the Q8
-  // target and from the small-batch decode/verification kernels.
-  if (config.hidden_size != 5120 || config.intermediate_size != 17408 ||
-      config.num_layers != 64 || config.AttentionSize() != 6144 ||
-      config.ssm_inner_size != 6144)
-    return false;
   bool low_bit_ffn = false;
   for (const auto& layer : weights.layers) {
     using namespace models::qwen;
@@ -40,9 +32,10 @@ bool HalfPromptWeights(const models::QwenModelWeights& weights) {
       if (!used)
         continue;
       const auto& tensor = layer.*text_matrices[id];
-      if (!PromptQuant(tensor))
+      if (!(tensor.type == core::GgmlType::kQ8_0 ||
+            detail::IsHalfPrefillLowBit(tensor.type)))
         return false;
-      low_bit_ffn |= id >= Wg && detail::IsNativeWmmaQuant(tensor.type);
+      low_bit_ffn |= id >= Wg && detail::IsHalfPrefillLowBit(tensor.type);
     }
   }
   return low_bit_ffn;
@@ -126,21 +119,6 @@ struct PromptCall {
     LaunchBatchedQuantGEMMPreQuantized(v.weight.type, v.weight.data, v.q8, v.y,
                                        v.n, op.shape.cols, op.shape.inner,
                                        stream);
-  }
-  void quant_gemm(const BoundLaunch& op) {
-    const auto v = view(op);
-    LaunchBatchedQuantGEMM(v.weight.type, v.weight.data, v.packed, v.y, v.n,
-                           op.shape.cols, op.shape.inner, stream);
-  }
-  void dequant(const BoundLaunch& op) {
-    const auto v = view(op);
-    LaunchDequantizeToBf16(v.weight.type, v.weight.data, a.d_weights_bf16,
-                           std::size_t(op.shape.cols) * op.shape.inner, stream);
-  }
-  void prepared_bf16(const BoundLaunch& op) {
-    const auto v = view(op);
-    a.hipblaslt_gemm->RunPreparedBf16(a.d_weights_bf16, v.packed, v.y, v.n,
-                                      op.shape.cols, op.shape.inner, stream);
   }
   void writer_terms(const BoundLaunch& op) {
     const auto v = view(op);
@@ -403,9 +381,6 @@ struct PromptCall {
          core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Bf16>},
         {"f32_gemm", FamilyKernel<&F::f32_gemm>},
         {"q8_gemm", FamilyKernel<&F::q8_gemm>},
-        {"quant_gemm", FamilyKernel<&F::quant_gemm>},
-        {"dequant", FamilyKernel<&F::dequant>},
-        {"prepared_bf16", FamilyKernel<&F::prepared_bf16>},
         {"exl3",
          core::plan::ViewKernel<&F::projection,
                                 &QwenProjectionRows::Exl3<Exl3Pass::kPrefill>>},
@@ -472,7 +447,6 @@ struct QwenPassPrograms::Prompt {
   std::vector<Layer> layers;
   TextProgram start, end;
   bool half{};
-  std::set<std::pair<unsigned, unsigned>> bf16_shapes;
   PromptRules rules;
 };
 bool QwenGpuExecutor::UsesFp16Prefill(std::size_t batch) const {
@@ -511,24 +485,18 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
           mask,
           [&](unsigned key) {
             if (key & Half)
-              key &= ~(Multi | Dual);
+              key &= ~Dual;
             else
               key &= ~Direction;
             return key;
           },
           [&](unsigned key) {
             auto graph = builder(c, w, l, key, r);
-            for (const auto& op : graph.launches)
-              if (op.kernel == "prepared_bf16")
-                p->bf16_shapes.emplace(op.shape.cols, op.shape.inner);
             return BuildPlan(std::move(graph), kernels);
           });
     };
-    const bool dequant = std::ranges::any_of(text_matrices, [&](auto member) {
-      return (w.*member).type == core::GgmlType::kQ8_K;
-    });
-    unsigned common = (dequant ? Multi : 0u) | (p->half ? Half : 0u) |
-                      (p->half && r.directions ? Direction : 0u);
+    unsigned common =
+        (p->half ? Half : 0u) | (p->half && r.directions ? Direction : 0u);
     auto& layer = p->layers.emplace_back();
     layer.telemetry = ResolveQwenLayerRouteWithReasons(
         policy_, QwenExecutionMode::kPrefill, w.is_full_attention);
@@ -545,11 +513,6 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
   }
   result.prompt = std::move(p);
 }
-void QwenGpuExecutor::PreparePromptGemms() {
-  for (const auto& [m, k] : programs_->prompt->bf16_shapes)
-    arena_.hipblaslt_gemm->PrepareBf16Range(arena_.GetMaxBatch(), m, k);
-}
-
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
@@ -617,8 +580,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   run(programs.start);
   const bool half = UsesFp16Prefill(batch_size);
   const unsigned shape =
-      (batch_size > 1 ? Multi : 0u) | (half ? Half : 0u) |
-      (kvarn_pass ? KvarnShort : 0u) | (frame.settings ? Direction : 0u) |
+      (half ? Half : 0u) | (kvarn_pass ? KvarnShort : 0u) |
+      (frame.settings ? Direction : 0u) |
       (IsFusedSwiGluGemmEpilogueSupported(
            core::GgmlType::kQ8_0, batch_size, config.intermediate_size,
            batch_size * config.intermediate_size * sizeof(float))

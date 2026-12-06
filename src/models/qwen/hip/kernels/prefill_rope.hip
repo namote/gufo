@@ -8,9 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 

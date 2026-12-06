@@ -22,8 +22,8 @@ Everything here is in `gufo::models::qwen4exp`; the GPU code is in its
 | `host_reencode.*` | Host re-encoding of IQ4_NL, Q6_K and Q5_K to Q8_0 on upload |
 | `reference.*`, `cpu_ops.*` | Scalar F32 reference model (`gufo_qwen4exp_reference`, built only by validation targets) |
 | [`kernels/rocm/`](kernels/rocm/) | HIP device code. `kernels.hpp` declares the model kernel launchers, `exl3_moe.hpp` the EXL3 routed expert launchers and `exl3_prefill_combine.hpp` the EXL3 prefill MoE combine. The `*.hip.cpp` files hold one stage each: `embed_norm`, `hc`, `activation`, `small_gemm`, `w8a8`, `routed_f16`, `dense_gemm`, `recurrent` (GDN, SSM convolution, PLE), `attention_prep`, `kvarn_quantize`, `attention_select` (indexer), `attention` (decode and WMMA prefill), `moe_glue` and `mtp`. They share the private `kernels_internal.hpp`. `exl3_moe.hip.cpp` holds the EXL3 routed expert GEMMs, and `w8a8_wave64.hip.cpp` the wave64 W8A8 GEMM |
-| `kernels/rocm/mmq/` | Quantized GEMM kernels adapted from llama.cpp in the `qfn_mmq` namespace; see its [VENDOR.md](kernels/rocm/mmq/VENDOR.md) |
-| [`kernels/rocm/qwen4/`](kernels/rocm/qwen4/README.md) | Profile-specific kernels imported from upstream gufo, each with its `path@commit` provenance; why the native Q6_K head stays in `mmq/` |
+| [Shared GGML projections](../../kernels/rocm/ggml/) | Block-quantized decode, prefill and expert projections |
+| [`kernels/rocm/qwen4/`](kernels/rocm/qwen4/README.md) | Profile-specific kernels imported from upstream gufo, each with its `path@commit` provenance |
 | [`runtime/`](runtime/) | Host runtime. `device_model.*` uploads the model and `blaslt.*` wraps hipBLASLt. `executor.hpp` is the executor. Its stages are split into `executor.cpp` (lifetime, sessions, K/V rows), `executor_snapshot.cpp`, `executor_dense.cpp`, `executor_moe.cpp`, `executor_hc.cpp`, `executor_ple.cpp`, `executor_gdn.cpp`, `executor_attention.cpp`, `executor_forward.cpp`, `executor_mtp.cpp` and `executor_batch.cpp` (batched multi-session decode). They share the private `executor_internal.hpp` and `executor_snapshot.hpp` |
 
 Tests are in [tests/models/qwen4exp/](../../../tests/models/qwen4exp/README.md).

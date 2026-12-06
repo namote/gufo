@@ -8,8 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 
@@ -49,9 +49,9 @@ void LaunchBatchedSwiGLUActivation(const float* gate, const float* up,
 }
 
 void LaunchPackedSwiGLUActivation(const float* gate_up, float* out,
-                                   std::size_t batch_size,
-                                   std::size_t intermediate_size,
-                                   hipStream_t stream) {
+                                  std::size_t batch_size,
+                                  std::size_t intermediate_size,
+                                  hipStream_t stream) {
   if (batch_size == 0 || intermediate_size == 0) {
     return;
   }

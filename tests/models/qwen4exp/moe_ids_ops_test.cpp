@@ -14,8 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace {
 
@@ -67,9 +67,7 @@ struct Maps {
   std::vector<std::int32_t> bounds;
 };
 
-/// llama.cpp's mm_ids_helper contract on the host: rows sorted by expert
-/// then assignment order; a negative id is counted below expert 0 and its
-/// slot left zero; an id past the experts is dropped.
+/// Stable expert-major buckets omit inactive and invalid assignments.
 Maps Reference(const std::vector<std::int32_t>& ids, int n_tokens, int n_used,
                int si1, int sis1) {
   Maps m;
@@ -78,18 +76,15 @@ Maps Reference(const std::vector<std::int32_t>& ids, int n_tokens, int n_used,
   m.dst.assign(rows, 0);
   m.bounds.assign(kExperts + 1, 0);
   std::vector<int> counts(kExperts, 0);
-  int negatives = 0;
   for (int t = 0; t < n_tokens; ++t) {
     for (int i = 0; i < n_used; ++i) {
       const std::int32_t e = ids[static_cast<std::size_t>(t) * si1 + i];
-      if (e < 0) {
-        ++negatives;
-      } else if (e < kExperts) {
+      if (e >= 0 && e < kExperts) {
         ++counts[e];
       }
     }
   }
-  int running = negatives;
+  int running = 0;
   for (int e = 0; e < kExperts; ++e) {
     m.bounds[e] = running;
     running += counts[e];
@@ -103,7 +98,7 @@ Maps Reference(const std::vector<std::int32_t>& ids, int n_tokens, int n_used,
         continue;
       }
       const int pos = cursor[e]++;
-      m.src1[pos] = t * sis1 + i % 1;
+      m.src1[pos] = t * sis1;
       m.dst[pos] = t * n_used + i;
     }
   }
@@ -125,8 +120,9 @@ Maps Build(const std::vector<std::int32_t>& ids, int n_tokens, int n_used,
            "upload");
   CheckHip(hipMemset(d_src1, 0, rows * 4), "memset");
   CheckHip(hipMemset(d_dst, 0, rows * 4), "memset");
-  if (qfn_mmq_build_ids_maps(d_ids, d_src1, d_dst, d_bounds, kExperts, n_tokens,
-                             n_used, 1, si1, sis1, nullptr) != 0) {
+  if (gufo::hip::ggml::GroupRows(d_ids, d_src1, d_dst, d_bounds, n_tokens,
+                                 kExperts, n_used, si1, sis1, 1,
+                                 nullptr) != hipSuccess) {
     throw std::runtime_error("id map build failed");
   }
   CheckHip(hipDeviceSynchronize(), "id maps");

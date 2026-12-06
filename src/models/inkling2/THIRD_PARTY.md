@@ -13,8 +13,8 @@ is vendored; images are decoded by Gufo's own image decoder.
 Code copied or adapted from other projects:
 
 - `kFp4` and `kIq4nl` (lookup tables in `hip/kernels.hip`): copied data from
-  ggml's `kvalues_fp4` and `kvalues_iq4nl` tables (`ggml-common.h`, llama.cpp
-  `e412c6f`). The same e2m1 values also appear as packed byte constants in
+  the `kvalues_fp4` and `kvalues_iq4nl` tables in llama.cpp
+  `e412c6f`. The same e2m1 values also appear as packed byte constants in
   `hip/fast.hip`.
 - `scale_min_k4` in `hip/kernels.hip` mirrors ggml's `get_scale_min_k4`
   (`ggml-quants.c`, `e412c6f`).
@@ -27,7 +27,7 @@ these projects. They are cited, not copied.
 
 | Source | Revision | License | What it informed |
 | --- | --- | --- | --- |
-| llama.cpp (`ggml/src/ggml-common.h`, `ggml/src/ggml.c`) | `e412c6f` | MIT | NVFP4 block layout: 64 values per block, `block_nvfp4` is 36 bytes (4 E4M3 scales + 32 bytes of e2m1 pairs); ggml type id 40 |
+| llama.cpp (block definitions in `ggml/src/`, `ggml/src/ggml.c`) | `e412c6f` | MIT | NVFP4 block layout: 64 values per block, `block_nvfp4` is 36 bytes (4 E4M3 scales + 32 bytes of e2m1 pairs); ggml type id 40 |
 | llama.cpp (`src/models/inkling2-loop.cpp`, `src/llama-arch.cpp`, `conversion/inkling2.py`) | `29b52d3` | MIT | `inkling2_loop` metadata keys, tensor names, message-query packing |
 | llama.cpp PR #32218 | `94f3af3d0` | MIT | the DSpark drafter's layout and arithmetic (`dspark.cpp`, `hip/dspark.hip`) |
 
@@ -58,7 +58,7 @@ SOFTWARE.
 ```
 
 ## hip/kernels.hip, engine.cpp (forward pass)
-- Dequantisation of NVFP4, Q8_0, Q5_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS blocks, the `kvalues_fp4` / `kvalues_iq4nl` tables, `ggml_ue4m3_to_fp32` and `get_scale_min_k4` are re-implemented as HIP device functions from `ggml/src/ggml-quants.c`, `ggml-common.h` and `ggml-impl.h` (llama.cpp e412c6f, MIT). The `kvalues_fp4` / `kvalues_iq4nl` tables are copied data and `scale_min_k4` mirrors `get_scale_min_k4` (see above); the rest is written out in our own structure (item-wise dequantisation into registers).
+- Dequantisation of NVFP4, Q8_0, Q5_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS blocks, the `kvalues_fp4` / `kvalues_iq4nl` tables, `ggml_ue4m3_to_fp32` and `get_scale_min_k4` are re-implemented as HIP device functions from `ggml/src/ggml-quants.c`, the ggml block format definitions and `ggml-impl.h` (llama.cpp e412c6f, MIT). The `kvalues_fp4` / `kvalues_iq4nl` tables are copied data and `scale_min_k4` mirrors `get_scale_min_k4` (see above); the rest is written out in our own structure (item-wise dequantisation into registers).
 - The forward pass (block attention residual `mix`, `control`, `convolve`, `clip`, relative-bias attention with sink, SITU MoE, loop schedule and slot layout) follows `src/models/inkling2.cpp` and `src/models/inkling2-loop.cpp` (llama.cpp e412c6f + 29b52d3, MIT) as described in `docs/internal/models/inkling-2-mini/FORWARD.md`; no source was copied.
 - `tests/oracle/llama_dump.cpp` links libllama (llama.cpp e412c6f + the PR #32704 cherry-pick, MIT) as the numerical oracle.
 

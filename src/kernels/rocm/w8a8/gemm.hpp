@@ -24,18 +24,6 @@ bool PackedGemm(const void* weights, const void* gate, const void* input,
                 std::size_t input_blocks, hipStream_t stream,
                 void* packed_output = nullptr, unsigned padded = 0,
                 float scale = 1.0F);
-// Routed weights are [experts][rows][k/32]. Explicit Q8_1 inputs use
-// their caller's padded block stride. Negative slots write zero.
-bool RoutedPackedGemm(const void* weights, const void* other, const void* x,
-                      const int32_t* ids, float* out, float* other_out,
-                      int tokens, int experts, int used, int rows, int k,
-                      size_t stride, hipStream_t stream);
-// Permutation maps contain token and destination slot per entry of the
-// expert's [bounds[e],bounds[e+1]) row range.
-void RoutedTiledGemm(const void* w, const void* tiled, float* out,
-                     const int32_t* source, const int32_t* dest,
-                     const int32_t* bounds, int tokens, int experts, int used,
-                     int rows, int k, hipStream_t stream);
 hipError_t PreparePacked();
 using Anchor = void (*)();
 Anchor Wave64Anchor();

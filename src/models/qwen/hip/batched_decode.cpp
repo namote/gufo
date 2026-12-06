@@ -79,7 +79,7 @@ struct QwenGpuExecutor::BatchFrame {
       unsigned(rows >= 2 && std::size_t{rows} * 2 * ff * sizeof(float) <=
                                 s.decode.weight_bf16.size_bytes()) *
           PackedRows |
-      unsigned(PackedQuantSwiGLURows(rows)) * FusedRows |
+      unsigned(ggml::PackedSwiGluRows(rows)) * FusedRows |
       unsigned(std::size_t{rows} * 2 * stride * sizeof(float) <=
                s.decode.weight_bf16.size_bytes()) *
           ControlRows;

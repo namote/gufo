@@ -29,6 +29,32 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Shared GGML projections (2026-12-07)
+
+Decode streams packed weight rows and applies each block's scale and affine
+minimum in registers. The design target for a contiguous, DRAM-resident GEMV
+is 204 GB/s of packed weights (85% of the 240 GB/s read calibration). For
+large prefill, sixteen tokens share the activation tile. WMMA takes signed
+8-bit weights and activations, with integer partials scaled at the format's
+K16 or K32 boundaries. The compute-bound target is 25.8 TOPS of useful matrix
+products (45% of 57.30 TOPS). Count two operations per multiply-accumulate.
+Neither target is a measurement of these kernels. Report routed batches
+separately because bucket occupancy changes the fraction of useful products.
+
+Compiler resource check on the locked gfx1151 build, in bytes of scratch per
+work item. For grouped IQ4_XS, a 16-lane group with four output rows used
+60 B for eight tokens, 948 B for sixteen and 1008 B for sixteen with SwiGLU.
+Using 32 logical lanes for these widths reduced that to 0, 88 and 100 B.
+With two output rows for the sixteen-token tile, all three compiled with
+zero scratch. The final seven GGML objects have zero scratch in all 128
+kernel entries. These are code-object resource counts.
+
+| Operation | Former comparison | Definition used for qualification |
+| --- | --- | --- |
+| Grouped or paired GGML projection, half-input expert tiles and replay | Equal output bytes across launch shapes or comparison to the imported GPU implementation | Compare each route with a CPU dot of the decoded weight row and the selected input. Include Q8 input quantization or F16 operand and output rounding where used. Propagate the two projection errors through SiLU(gate) × up. Check scatter guards and session isolation independently. |
+| Direct F32 indexed expert dot | Peak error below 1% of the largest reference output | Per output, absolute error within (1 + ceil(K/16)) × F32 epsilon × sum of absolute products. Preserve the 0.2% peak check for the half-input route. |
+| Draft sketch rescoring | Identity with the former projected logits | Check rescored rows against the Q4_K CPU dot. Check the greedy token and excluded-row mask separately. |
+
 ## Shared Q8 projection qualification (2026-12-07)
 
 The r2 calibration below measured 240.0 GB/s of DRAM reads and 57.30 TOPS

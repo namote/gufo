@@ -1668,7 +1668,7 @@ private:
                        std::string* error_msg, bool q4k_prefix,
                        bool sketch = false, ConvertedRows input = {});
   /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
-  /// for `rows` (1..Scratch::kDraftHeadRows) rows `x`, [rows][prefix]. Each
+  /// for `rows` input rows `x`, [rows][prefix]. Each
   /// row's logits are the same at any `rows`.
   bool DraftPrefixQ4K(const float* x, float* logits, std::string* error_msg,
                       std::uint32_t rows = 1) const;
@@ -1841,9 +1841,11 @@ private:
     void* xn_q8_1;
     void* lo_q8_1;
     void* mixed_q8_1;
-    void* gdn_q8_1;  ///< by the GDN epilogue (ssm_out's input)
-    void* ctx_q8_1;  ///< by the attention output gate (attn_out's input)
-    void* x_q8t;     ///< tiled Q8 activations of a wide batch (W8A8 route)
+    void* gdn_q8_1;    ///< by the GDN epilogue (ssm_out's input)
+    void* ctx_q8_1;    ///< by the attention output gate (attn_out's input)
+    void* routed_q8t;  ///< private quantized activations for routed gate/up and
+                       ///< down
+    void* x_q8t;       ///< tiled Q8 activations of a wide batch (W8A8 route)
     float* res;
     float* xn;
     __half* xn_half;  ///< xn as F16 on the F16 mixer input route
@@ -1919,13 +1921,8 @@ private:
     float* mtp_res;
     ArgmaxCandidate* mtp_argmax;
     std::int32_t* mtp_token;
-    /// Expert IDs (all zero) of the Q4_K draft head prefix's rows, one per
-    /// batched draft row.
-    static constexpr std::uint32_t kDraftHeadRows = 8;
-    std::int32_t* draft_head_ids;
-    /// The draft head sketch's two counters (qfn_mmq_q4_K_sketch_vec):
-    /// zero between launches.
-    std::uint32_t* draft_sketch_counters;
+    /// Ordered maximum of the draft head sketch.
+    std::uint32_t* draft_sketch_maximum;
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;

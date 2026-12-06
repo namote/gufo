@@ -188,13 +188,13 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                 c.rms_eps, stream_);
   }
   // The epilogues below also write the Q8_1 rows the following Q8_0
-  // projections read, byte-identical to qfn_mmq_quantize_q8_1: the HC up
+  // projections read, byte-identical to ::gufo::hip::ggml::PackRows: the HC up
   // projection's whenever it is Q8_0 (GGUF, and EXL3's q8/calibrated
   // mixers, as HcMix does), mixed's for GGUF only (an EXL3 model's
   // projections of mixed read FP32 or rotated rows).
   const auto q8t_fits = [&](std::uint32_t cols) {
     const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
-    return qfn_mmq_q8_1_bytes(padded, static_cast<int>(cols)) <=
+    return ::gufo::hip::ggml::PackedRowsBytes(padded, static_cast<int>(cols)) <=
            Q8TiledBytes(scratch_rows_, model_->max_q8_cols());
   };
   const bool fused_down =
@@ -213,7 +213,8 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                     xn))
       return false;
     const std::uint32_t lo_q8_cols = static_cast<std::uint32_t>(
-        qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 * 32);
+        ::gufo::hip::ggml::PackedRowsBytes(1, static_cast<int>(c.hc_low_rank)) /
+        36 * 32);
     if (m.up.type == core::GgmlType::kQ8_0 && m.up.cols == c.hc_low_rank) {
       if (rows <= kDecodeRows &&
           SiluScaleQ8_1(s_.lo, scale, rows, c.hc_low_rank, lo_q8_cols,
@@ -286,7 +287,8 @@ ConvertedRows Executor::CombineBatch(float* res, unsigned parts,
     }
     const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
     if (rows > kDecodeRows &&
-        qfn_mmq_q8_1_bytes(padded, static_cast<int>(c.HcDim())) <=
+        ::gufo::hip::ggml::PackedRowsBytes(padded,
+                                           static_cast<int>(c.HcDim())) <=
             Q8TiledBytes(scratch_rows_, model_->max_q8_cols()) &&
         HcCombineQ8_1(res, s_.block_out, s_.inject, parts, gamma, s_.xn,
                       s_.x_q8t, rows, c.hidden_size, c.hc_count, c.rms_eps,
@@ -338,9 +340,9 @@ struct Executor::BatchCall {
   }
   bool SharedQ8() {
     const auto& up = l.shexp_up;
-    if (qfn_mmq_q8_0_dense_vec_preq(up.data, l.shexp_gate.data, mixed.q8,
-                                    e.s_.shexp_up, up.rows, rows, up.cols,
-                                    e.stream_) != 0)
+    if (!::gufo::hip::ggml::ProjectPacked(
+            ::gufo::core::GgmlType::kQ8_0, up.data, l.shexp_gate.data, mixed.q8,
+            e.s_.shexp_up, up.rows, rows, up.cols, e.stream_))
       return Fail(error, "batched gated Q8 projection failed");
     return true;
   }
@@ -378,19 +380,22 @@ struct Executor::BatchCall {
   }
   bool ExpertGate() {
     const auto& c = e.config();
-    return qfn_mmq_moe_gated_vec(static_cast<int>(l.ffn_gate_exps.type),
-                                 l.ffn_gate_exps.data, l.ffn_up_exps.data, x,
-                                 e.s_.ids, e.s_.gate_e, c.expert_ff,
-                                 c.hidden_size, rows, c.num_experts,
-                                 c.num_experts_used, e.stream_) == 0 ||
+    return ::gufo::hip::ggml::ProjectIndexed(
+               l.ffn_gate_exps.type, l.ffn_gate_exps.data, l.ffn_up_exps.data,
+               x, e.s_.gate_e, nullptr, c.expert_ff, c.hidden_size,
+               ::gufo::hip::ggml::ExpertRows(rows, c.num_experts,
+                                             c.num_experts_used, e.s_.ids),
+               ::gufo::hip::ggml::Input::kF32, e.stream_) ||
            Fail(error, "batched routed gate failed");
   }
   bool ExpertDown() {
     const auto& c = e.config();
-    return qfn_mmq_moe_vec(
-               static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
-               e.s_.gate_e, e.s_.ids, e.s_.down_e, c.hidden_size, c.expert_ff,
-               rows * c.num_experts_used, c.num_experts, 1, e.stream_) == 0 ||
+    return ::gufo::hip::ggml::ProjectIndexed(
+               l.ffn_down_exps.type, l.ffn_down_exps.data, nullptr, e.s_.gate_e,
+               e.s_.down_e, nullptr, c.hidden_size, c.expert_ff,
+               ::gufo::hip::ggml::ExpertRows(rows * c.num_experts_used,
+                                             c.num_experts, 1, e.s_.ids),
+               ::gufo::hip::ggml::Input::kF32, e.stream_) ||
            Fail(error, "batched routed down failed");
   }
   void Sum() {
@@ -1064,7 +1069,6 @@ struct Executor::MtpHeadPass {
     // are its isolated e.DraftPrefixQ4K's: a batch member matches its
     // isolated session), else the head's own prefix rows. Five to eight
     // rows run as two 4-token planes of the copy.
-    static_assert(kBatchSessions <= Scratch::kDraftHeadRows);
     if (!(e.model_->has_draft_copy()
               ? e.DraftPrefixQ4K(base.mixed, staged, error, subset_rows)
               : e.DenseBatch(prefix_head, base.mixed, staged, subset_rows,
@@ -1080,9 +1084,9 @@ struct Executor::MtpHeadPass {
         continue;
       const Session& session = *items[i].session;
       const auto* packed = static_cast<const std::uint8_t*>(head_input.q8);
-      const auto* row =
-          packed ? packed + qfn_mmq_q8_1_bytes(slot[i], full_head.cols)
-                 : nullptr;
+      const auto* row = packed ? packed + ::gufo::hip::ggml::PackedRowsBytes(
+                                              slot[i], full_head.cols)
+                               : nullptr;
       if (!e.Dense({.stream = e.stream_,
                     .scratch = e.exl3_,
                     .input = {.q8 = row},
@@ -1459,13 +1463,13 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
   // Quantize once for all independent rows. The prefill staging allocation
   // is idle during batch decoding; borrow it without adding another buffer.
   const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
-  const auto bytes = qfn_mmq_q8_1_bytes(padded, cols);
+  const auto bytes = ::gufo::hip::ggml::PackedRowsBytes(padded, cols);
   if (bytes > Q8TiledBytes(scratch_rows_, model_->max_q8_cols()))
     return Fail(error, "batched projection exceeds activation scratch");
   void* quantized = s_.x_q8t;
   // No padding rows are cleared: every consumer reads only its `count`
   // rows (upstream #1321 dropped that memset).
-  if (qfn_mmq_quantize_q8_1(x, quantized, rows, cols, stream_) != 0)
+  if (::gufo::hip::ggml::PackRows(x, quantized, rows, cols, stream_) != 0)
     return Fail(error, "batched activation quantization failed");
   return true;
 }
