@@ -186,7 +186,7 @@ std::string PresentName(const core::GgufReader& reader,
   return {};
 }
 
-// Qwen 27B input groups (plan/archive/rotated-quant/PLAN.md, "27B 입력 그룹");
+// Qwen 27B input groups;
 // the converter's tools/qwen27b/rotquant_groups.py defines the same groups.
 // Only layers of the main stack are listed, so a folded weight of an embedded
 // MTP (nextn) layer is refused and never counts toward "rotated in some layers

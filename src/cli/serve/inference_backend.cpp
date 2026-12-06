@@ -3980,7 +3980,7 @@ bool InferenceBackend::LoadInkling2(
     models::inkling2::DensePrecision dense_precision,
     const std::vector<adapt::LoraSpec>& lora) {
   // --kv-cache-type was resolved for inkling2_loop (kvarn-k6v6 by default;
-  // KVarN compresses the global visits, plan/inkling2/I5-DESIGN.md).
+  // KVarN compresses the global visits).
   const auto kv = models::inkling2::ParseKvType(cli::KvCacheTypeName(
       kv_cache_type.value_or(cli::KvCacheType::kKvarnK6V6)));
   if (!kv) {
@@ -4019,7 +4019,7 @@ bool InferenceBackend::LoadInkling2(
     SetError(error, "Unsupported Inkling 2 Mini GGUF: " + why);
     return false;
   }
-  // Session K/V rows are demand-mapped (plan/inkling2/I6A-DESIGN.md §5):
+  // Session K/V rows are demand-mapped:
   // without --context the default is the native context when the host holds
   // one session's full context above its floor after the weights and every
   // session's fixed state, else a smaller one (262,144 when state is
@@ -4118,9 +4118,8 @@ bool InferenceBackend::LoadInkling2(
     new_state->sampling_defaults.model = sampling::TextModelPreset::kInkling2;
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = !vision_model_path.empty();
-    // Sampled DSpark verification applies typical acceptance
-    // (plan/inkling2/I7B-DESIGN.md §3); without batched verification the
-    // runner decodes plainly and never relaxes.
+    // Sampled DSpark verification applies typical acceptance; without
+    // batched verification the runner decodes plainly and never relaxes.
     new_state->supports_typical_acceptance =
         use_dspark && runner->Descriptor().capabilities.multi_token_decode;
     new_state->model_id = runner->Descriptor().model_id;

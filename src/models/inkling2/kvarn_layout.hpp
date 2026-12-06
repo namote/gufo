@@ -1,4 +1,4 @@
-// KVarN storage of Inkling 2 Mini's global K/V (plan/inkling2/I5-DESIGN.md).
+// KVarN storage of Inkling 2 Mini's global K/V.
 //
 // The shared KVarN format (src/core/hip/kvarn_layout.hpp) is unchanged: one
 // record holds a 256-channel tile, here a pair of 128-wide KV heads (heads

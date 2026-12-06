@@ -107,7 +107,7 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(qwen4exp_hc_prefill_bench PRIVATE
     gufo_qwen4exp)
 
-  # EXL3 prefill GEMM ceiling screen (tools/qwen4exp/bench, plan/exl3/archive/B7-CEILING-BRIEF.md):
+  # EXL3 prefill GEMM ceiling screen (tools/qwen4exp/bench):
   # production launchers against no-decode/WMMA-only/decode-only/warp-
   # specialized variants. No extra options: the kernel copies keep the
   # production prefill_fp16.hip flags, so their outputs compare bit for bit.
@@ -236,7 +236,7 @@ if (ENGINE_ENABLE_HIP)
     continuation_probe.cpp)
   target_link_libraries(qwen4exp_continuation_probe PRIVATE
     gufo_qwen4exp)
-  # KVarN K0 accuracy study (plan/exl3/archive/F1-DESIGN.md 3.2); needs the model.
+  # KVarN K0 accuracy study; needs the model.
   add_executable(qwen4exp_kvarn_k0_probe EXCLUDE_FROM_ALL kvarn_k0_probe.cpp)
   target_link_libraries(qwen4exp_kvarn_k0_probe PRIVATE
     gufo_qwen4exp_reference)

@@ -1,5 +1,4 @@
-// KVarN store operators of Qwen3.8 Flash-Next
-// (plan/exl3/archive/F1-KVARN-DESIGN.md 3, stage K1b) against the CPU reference
+// KVarN store operators of Qwen3.8 Flash-Next against the CPU reference
 // tests/support/kvarn_fake_quant.hpp:
 //   * K/V writers given kKvarnFp16RowTag store position p at the FP16 sink
 //     and tail ring row hip::KvarnFp16Row(p), the same bytes the contiguous
@@ -9,8 +8,8 @@
 //     scrambled block table, equal to the reference codes and FP16 scales
 //     or within the tolerance below. Balancing reaches float-precision ties
 //     and rounding boundaries where the GPU's float-float sums and the
-//     reference's double sums may choose differently (plan/exl3/
-//     F1-RESULTS.md, K1T diagnosis): uniform rows, and with k4v4
+//     reference's double sums may choose differently (the K1T
+//     diagnosis): uniform rows, and with k4v4
 //     token-major values also Qwen3.8-27B-style rows (Gaussian keys with
 //     per-channel gains, offsets and outlier channels, Gaussian values; the
 //     second K1T window). There a tile must match a tied reference step.

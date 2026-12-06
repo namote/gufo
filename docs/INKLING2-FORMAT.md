@@ -1,6 +1,6 @@
 # Inkling 2 Mini: official numerics and the GGUF layout
 
-Status: I0 deliverable, 2026-11-29. The formulas below are taken from code
+Format specification, written 2026-11-29. The formulas below are taken from code
 and checked against the data. Every claim gives the file and line it comes
 from.
 
@@ -8,7 +8,7 @@ from.
 
 | Short name | What | Version |
 | --- | --- | --- |
-| **ckpt** | `thinkingmachines/Inkling-2-Mini`, `~/projects/models/llm/inkling-2-mini-official/` | `model-00001-of-00001.safetensors` sha256 `65e60f51…3539d1` (19,526,019,168 B), `mtp.safetensors` `7c3b6513…a1d2`; full list in [I1-RESULTS.md](I1-RESULTS.md) |
+| **ckpt** | `thinkingmachines/Inkling-2-Mini`, `~/projects/models/llm/inkling-2-mini-official/` | `model-00001-of-00001.safetensors` sha256 `65e60f51…3539d1` (19,526,019,168 B), `mtp.safetensors` `7c3b6513…a1d2`; full list in `archive/plan/inkling2/I1-RESULTS.md` |
 | **HF** | transformers `models/inkling2_loop/modeling_inkling2_loop.py` | 5.24.1 (PyPI), venv `~/.local/share/inkling2-ref/venv` |
 | **HF-load** | transformers `core_model_loading.py`, `conversion_mapping.py` | 5.24.1 |
 | **4/6** | `fouroversix` PyTorch reference, `src/fouroversix/quantize/pytorch/reference.py`, `utils.py` | 1.0.5 sdist (MIT, read only, not installed) |

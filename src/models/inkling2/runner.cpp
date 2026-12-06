@@ -3,7 +3,7 @@
 // per-session memory claims, batched decode across sessions.
 //
 // This fork: ported from upstream's ext::TextModelRunner to the server's
-// TextModelRunner (plan/inkling2/I2-DESIGN.md §3.4 and §4). Reasoning streams
+// TextModelRunner. Reasoning streams
 // in its control tokens' spelling, which the HTTP splitter ends at
 // (framing.hpp); tools and response formats use the native dialect (D1).
 // Speculative decoding: DSpark (--dspark-model), verified exactly (see

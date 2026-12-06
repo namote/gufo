@@ -233,7 +233,7 @@ void TestPolicy() {
 }
 
 // Inkling 2 Mini: KVarN k6v6 by default (I8 D-I5-1), fp16, k4v2 and k4v4 on
-// request for its global visits (plan/inkling2/I5-DESIGN.md).
+// request for its global visits.
 void TestInkling2() {
   Expect(
       gufo::cli::DefaultKvCacheType("inkling2_loop") == KvCacheType::kKvarnK6V6,

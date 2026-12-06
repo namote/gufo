@@ -1,6 +1,6 @@
 // Host arithmetic of Inkling's demand-mapped session state: the row blocks
 // the runner reports to row admission, the pages a request reserves, and the
-// default context (plan/inkling2/I6A-DESIGN.md §3.3, §5).
+// default context.
 #pragma once
 
 #include <cstddef>

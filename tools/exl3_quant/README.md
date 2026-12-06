@@ -139,11 +139,8 @@ All receipts stay in the retired tree. The paths written in them start with
 | Vision | `VISION-BF16-USER-DECISION.json` |
 | Assembly and validation | `mtp-final-assembly*/`, `final-validation/`, `FINAL-QUALIFICATION.json` (NLL 2.1627 against reference 2.1728, top-1 0.908) |
 
-The plans behind these settings are archived:
-[F3-QUANT-BIT-ALLOCATION](../../plan/exl3/archive/F3-QUANT-BIT-ALLOCATION.md),
-[F3-LONG-CALIBRATION](../../plan/exl3/archive/F3-LONG-CALIBRATION.md),
-[F3-MTP-CALIBRATION](../../plan/exl3/archive/F3-MTP-CALIBRATION.md) and
-[F3-CONVERSION-WATCH](../../plan/exl3/archive/F3-CONVERSION-WATCH.md).
+The measured results behind these settings are in
+[docs/GFX1151-KNOWHOW.md](../../docs/GFX1151-KNOWHOW.md).
 
 ## Known gaps
 
@@ -162,7 +159,6 @@ The plans behind these settings are archived:
   `flash_next/native/capture-gram.so` before a run, because `/task` is mounted
   read-only.
 - The follow-up messages in `prefix_replay_job.py`, `mtp_calibration_boundary.py`
-  and the capture jobs still name the old ai.tools receipt paths and the
-  pre-archive plan path `plan/exl3/F3-CONVERSION-WATCH.md`. They are message
-  text only; the files they name are now under `_ai.tools/` and
-  `plan/exl3/archive/`.
+  and the capture jobs still name the old ai.tools receipt paths and a plan
+  document that was retired from the repository. They are message text only;
+  the receipts they name are now under `_ai.tools/`.

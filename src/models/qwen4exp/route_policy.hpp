@@ -826,7 +826,7 @@ inline constexpr std::uint32_t kDenseF16MaxCols = 2560;
 }
 
 // ---------------------------------------------------------------------------
-// Per-session LoRA (plan/shared/survey/host.md 3.2.5). The after-matrix hook
+// Per-session LoRA. The after-matrix hook
 // (Executor::LoraAfter) adds a matrix's delta to its F32 output rows from its
 // plain F32 input rows, so an adapted matrix must take a route that
 // materialises both. Each fused route below names the matrix roles whose

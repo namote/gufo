@@ -13,7 +13,7 @@
 #include <vector>
 
 // Runtime abliteration (directional projection and steering) of the
-// per-session additive layer (plan/shared/survey/host.md section 3.2):
+// per-session additive layer:
 // profiles, per-request settings, their identities and continuation
 // records. Model-agnostic; each model applies the settings at its own
 // placement (src/models/qwen, src/models/qwen4exp).

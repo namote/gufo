@@ -1,9 +1,8 @@
-// LoRA adapters of the per-session additive layer (plan/shared/survey/host.md
-// section 3.2): device residency of every loaded adapter, a session's device
-// words, and the after-matrix hooks (adapt::AfterMatrix): the output head
-// (AR head, MTP draft head, draft vocabulary prefix and table columns) and
-// the layer matrices of the trunk and the MTP block (LoraAfter,
-// LoraAfterExperts) over the rows of a LoraPassScope.
+// LoRA adapters of the per-session additive layer: device residency of every
+// loaded adapter, a session's device words, and the after-matrix hooks
+// (adapt::AfterMatrix): the output head (AR head, MTP draft head, draft
+// vocabulary prefix and table columns) and the layer matrices of the trunk and
+// the MTP block (LoraAfter, LoraAfterExperts) over the rows of a LoraPassScope.
 
 #include <algorithm>
 #include <cmath>

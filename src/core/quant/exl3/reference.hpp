@@ -1,8 +1,8 @@
 #ifndef GUFO_CORE_QUANT_EXL3_REFERENCE_HPP_
 #define GUFO_CORE_QUANT_EXL3_REFERENCE_HPP_
 
-// X2a reference GPU path for EXL3 projections (plan/exl3/archive/XA-RESULTS.md
-// "X2a 설계 메모" section 4): simple kernels, correctness only. For a
+// X2a reference GPU path for EXL3 projections: simple kernels, correctness
+// only. For a
 // projection y = x W (docs/EXL3-FORMAT.md):
 //
 //   x' = H_k(suh * x)              FP32 per row

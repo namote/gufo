@@ -223,7 +223,7 @@ __device__ __forceinline__ gufo::hip::QuantSub16 DecodeRaw(
 enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
 
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
-// TrellisBits > 0 (EXL3, plan/exl3/archive/X3-DESIGN.md) replaces the GGUF
+// TrellisBits > 0 (EXL3) replaces the GGUF
 // weight producer by the trellis decode (TrellisBits the trellis code
 // exl3::TrellisCode: codebook and rate, the rate K or kHalfRate + K for
 // K + 0.5; a mul1 code is its rate code): w is the trellis

@@ -1,4 +1,4 @@
-// Inkling 2 Mini KVarN host checks (plan/inkling2/I5-DESIGN.md §7): record
+// Inkling 2 Mini KVarN host checks: record
 // geometry on demand-mapped pages, the record rows and tails of passes, the
 // plane rows a checkpoint holds, the component layout, the --kv-cache-type
 // names, and encode/decode of a group against the CPU oracle

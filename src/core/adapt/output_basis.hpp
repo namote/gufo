@@ -1,8 +1,8 @@
 #ifndef GUFO_CORE_ADAPT_OUTPUT_BASIS_HPP_
 #define GUFO_CORE_ADAPT_OUTPUT_BASIS_HPP_
 
-// LoRA B folded into a route's output basis (plan/shared/survey/host.md
-// section 3.2.4, the output side of "rotated inputs folded into A"). An EXL3
+// LoRA B folded into a route's output basis (the output side of "rotated
+// inputs folded into A"). An EXL3
 // projection's kernel leaves raw dots t and restores y = svh * H(t) per
 // 128-element block (H the orthonormal natural-order Sylvester Hadamard,
 // symmetric, so H H = I). A hook that can only reach t adds the delta d as

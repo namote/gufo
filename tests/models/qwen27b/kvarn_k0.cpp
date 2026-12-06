@@ -1,4 +1,4 @@
-// KVarN K0 accuracy study (plan/archive/gufo-upstream-port/KVARN.md): prefills
+// KVarN K0 accuracy study: prefills
 // a chat prompt with FP16 KV, records the FP16 greedy continuation and its
 // logits, then for each configuration restores the prefilled state with
 // fake-quantized attention K/V rows and measures, per decode step, the KL

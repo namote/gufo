@@ -8,8 +8,6 @@ endpoints in [docs/SERVER.md](../../docs/SERVER.md):
 - activation collection jobs (`--collect-dir`);
 - Chat Completions.
 
-Design: [plan/research/STEERING-API-DESIGN.md](../../plan/research/STEERING-API-DESIGN.md) (C, C+ and Jobs).
-
 | Path | Role |
 | --- | --- |
 | `__main__.py`, `cli.py` | Command line (`python3 -I tools/steer COMMAND`); every command runs as a job through the same code as the service |

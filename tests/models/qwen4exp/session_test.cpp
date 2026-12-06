@@ -214,8 +214,8 @@ struct ExecutorTestAccess {
 };
 }  // namespace gufo::models::qwen4exp::rocm
 
-/// Every reader of the recurrent states while a decode chain is pending
-/// (plan/serving/FN-F-NOTES.md item 6): session A decodes chained, B with
+/// Every reader of the recurrent states while a decode chain is pending:
+/// session A decodes chained, B with
 /// chaining off, from the same prompt, and each reader must see the same
 /// bytes or logits. A reader that forgot to store the chain would read A's
 /// stale states. Readers: snapshot payloads (also restored into a chained

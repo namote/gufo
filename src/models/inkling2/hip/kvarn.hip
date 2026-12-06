@@ -1,6 +1,5 @@
-// KVarN kernels of Inkling 2 Mini's global visits (hip/kvarn.hpp,
-// plan/inkling2/I5-DESIGN.md §3-4). Correct first: SIMT attention, the
-// shared quantizer tile; the faster forms are the design's kernel plan.
+// KVarN kernels of Inkling 2 Mini's global visits (hip/kvarn.hpp). Correct
+// first: SIMT attention, the shared quantizer tile.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 

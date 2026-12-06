@@ -14,8 +14,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 namespace gufo::hip {
-// EXL3 trellis-decode WMMA GEMM (plan/exl3/archive/X3-DESIGN.md;
-// model-independent API: plan/exl3/archive/F3-PLAN.md "F3-API"). x is the FP16
+// EXL3 trellis-decode WMMA GEMM (model-independent API). x is the FP16
 // rotated input [rows][k] (H(suh * x) per 128 elements, row-major,
 // LaunchExl3RotateRows); y [rows][n] FP32 receives svh * H(x W') (residual:
 // added to y). The FP16 WMMA accumulation bound is (k / 16) * 2^-23 relative L2

@@ -26,7 +26,8 @@ Usage::
     python convert.py dspark [--out .../dspark-inkling-2-mini-official.gguf]
     python convert.py mmproj [--out .../mmproj-inkling-2-mini-official.gguf]
 
-The exact formulas are in plan/inkling2/FORMAT.md.
+The exact formulas are in official.py (dequantization) and reference.py
+(forward pass) beside this file.
 """
 
 from __future__ import annotations

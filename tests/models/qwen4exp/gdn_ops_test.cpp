@@ -1691,7 +1691,7 @@ void CheckFusedDecode(std::uint32_t n, q::GdnStateFormat format,
       throw std::runtime_error("fused decode GDN left its counters set");
 }
 
-// Chained recurrent state (GdnChainWords, plan/serving/FN-F-NOTES.md item 6).
+// Chained recurrent state (GdnChainWords).
 
 std::size_t ChainRowFloats() {
   return q::GdnRollbackRecordFloats(kKHeads, kVHeads, kDim);

@@ -5,8 +5,7 @@
 // Ported in part from upstream Gufo #1251 (map session state on demand),
 // #1308 (keep session pages for checkpoints, restore them by mapping) and
 // #1311 (clear pages before publishing them), MIT, gufo-org/gufo 71440da3.
-// What this fork takes, and what it leaves, is in
-// plan/inkling2/I6A-DESIGN.md. In short:
+// What this fork takes, and what it leaves, in short:
 //
 // - Every kContext buffer of one segment is a Region: address space for its
 //   whole size, backed by 2 MiB pages as rows are written (Ensure).

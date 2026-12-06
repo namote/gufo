@@ -1,5 +1,5 @@
-// KVarN kernels of Inkling 2 Mini's global visits
-// (plan/inkling2/I5-DESIGN.md §3-4): the group quantizer (the shared
+// KVarN kernels of Inkling 2 Mini's global visits: the group quantizer (the
+// shared
 // kvarn_detail::KvarnQuantizeTile on a rotated KV-head pair), the prefill
 // workspace pack and chunk store, and the decode/verification attention over
 // the FP16 plane and the records. The record layout is

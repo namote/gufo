@@ -5,7 +5,7 @@ or a conversion touches the 19.5 GB file without growing the process RSS by
 the file size. Page-cache pages are dropped again with ``posix_fadvise``.
 
 The expert dequantization follows transformers 5.24.1
-``core_model_loading.Inkling2LoopDequantizeExperts`` (see FORMAT.md):
+``core_model_loading.Inkling2LoopDequantizeExperts``:
 
 * NVFP4: ``w = (e2m1(nibble) * f32(e4m3 block scale)) * f32(amax[e] / denom)``
   with the even column in the low nibble, one scale per 16 columns.

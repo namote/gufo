@@ -4,7 +4,7 @@
 //                       [--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
 //                       [--inkling-dense-precision stored|q8_0]
 //
-// With KVarN (plan/inkling2/I5-DESIGN.md §9), a prefill depends on its
+// With KVarN, a prefill depends on its
 // split (a later chunk reads an earlier chunk's groups quantized), so step 0
 // compares each restore with an uninterrupted run split at the same
 // boundary; every other step is unchanged (the same chunks on both sides).
@@ -575,7 +575,7 @@ int main(int argc, char** argv) {
             "slot not empty after Invalidate");
   }
 
-  // ---- 1b. demand-mapped pages (plan/inkling2/I6A-DESIGN.md §8) ----
+  // ---- 1b. demand-mapped pages ----
   // Rows retained as the session's pages (RetainRows), as a rewind point
   // keeps them: a restore into another slot maps them, a restore into the
   // same slot keeps them, and neither the restores nor the writes after

@@ -342,8 +342,8 @@ void CheckSlotReuse(const std::shared_ptr<qfn::Model>& model, bool mtp) {
   std::cout << (mtp ? "MTP" : "AR")
             << ",slot_reuse,sampled/greedy/cancellation/reset,PASS\n";
 }
-/// Captures and restores around a pending decode chain (GdnChainWords,
-/// plan/serving/FN-F-NOTES.md item 6): the source has chained rows its
+/// Captures and restores around a pending decode chain (GdnChainWords): the
+/// source has chained rows its
 /// states in memory lack (captures must store them first) and the
 /// destination has its own chain from an earlier request (the restore must
 /// drop it). The restored slot must continue exactly as the source.

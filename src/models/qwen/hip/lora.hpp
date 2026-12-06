@@ -1,14 +1,13 @@
 #ifndef GUFO_MODELS_QWEN_HIP_LORA_HPP_
 #define GUFO_MODELS_QWEN_HIP_LORA_HPP_
 
-// Per-session multi-LoRA of the Qwen 27B runtime (plan/shared/survey/host.md
-// section 3.2): device residency of every loaded adapter (QwenLoraDevice,
-// shared by every session of a model), and the after-matrix hooks of one
-// forward pass (QwenLoraPass) over the rows of its sessions. Each session
-// owns its device words ([matrix][kMaxSessionLoras] slot and scale), which
-// the shrink/expand kernels read at run time, so a captured decode graph
-// follows changes of adapters and scales; only a change of the set of
-// adapted matrices changes the launched kernels (and the graph key).
+// Per-session multi-LoRA of the Qwen 27B runtime: device residency of every
+// loaded adapter (QwenLoraDevice, shared by every session of a model), and the
+// after-matrix hooks of one forward pass (QwenLoraPass) over the rows of its
+// sessions. Each session owns its device words ([matrix][kMaxSessionLoras] slot
+// and scale), which the shrink/expand kernels read at run time, so a captured
+// decode graph follows changes of adapters and scales; only a change of the set
+// of adapted matrices changes the launched kernels (and the graph key).
 //
 // Inputs: every hook reads the matrix input as its route leaves it. For a
 // prism-rotated input group (QwenLayerRotation) that is the rotated row, so

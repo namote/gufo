@@ -3,8 +3,10 @@
 The code in this directory was imported from `headbouyJB/inkling2-gufo` at
 `8bb6cd5` (MIT, see `LICENSE.inkling2`) and has been changed in Gufo since.
 This fork (`namote/gufo`) took it from upstream Gufo (`gufo-org/gufo`
-`71440da3`) and adapted it to its own server, cache and core; the boundary is
-recorded in `plan/inkling2/I2-DESIGN.md`.
+`71440da3`) and adapted it to its own server, cache and core: upstream's
+`include/gufo/ext/` headers the engine needs are forwarding headers into this
+tree (`src/ext/`, `src/cache/`, `src/core/`), and the runner implements this
+fork's `server::TextModelRunner`.
 Paths below are relative to `src/models/inkling2/`. No third-party source file
 is vendored; images are decoded by Gufo's own image decoder.
 

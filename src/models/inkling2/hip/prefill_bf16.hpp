@@ -1,6 +1,6 @@
 // BF16 WMMA prefill for Inkling 2 Mini's BF16 matrices (dense projections of
-// the official checkpoint) and its BF16 or MXFP8 experts (layers 20-23),
-// plan/inkling2/I9-DESIGN.md. MIT.
+// the official checkpoint) and its BF16 or MXFP8 experts (layers 20-23).
+// MIT.
 //
 // The F32 activations are split into `nt` BF16 terms (x = t0 + t1 + t2;
 // every term but the last truncated, the last rounded to nearest even, so

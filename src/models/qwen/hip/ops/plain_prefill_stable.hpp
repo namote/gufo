@@ -5,7 +5,7 @@
 // activations whose every output is byte-equal to Flash-Next's
 // SmallGemmStable (src/models/qwen4exp/kernels/rocm/
 // small_gemm.hip.cpp, SmallGemmKernel<..., stable = true>) for any row count,
-// tiling or position (plan/exl3/archive/F3-PLAN.md "F3-API").
+// tiling or position.
 
 #include <cstdint>
 

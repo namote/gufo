@@ -267,7 +267,7 @@ struct Engine::Impl {
   float* cp_draft_f = nullptr;
   bool cp_busy = false;
 
-  // ---- KVarN global visits (plan/inkling2/I5-DESIGN.md §3) ----
+  // ---- KVarN global visits ----
   // Rotated rows of the groups a launch quantizes (decode rows or a prompt
   // chunk's groups; the prefill stream and the decode stream never run at
   // once: each step synchronizes the other first).
@@ -3199,7 +3199,7 @@ std::unique_ptr<Engine> Engine::Create(
       throw std::runtime_error("inkling2: wave32 device required");
     {
       // Session state: demand-mapped pages where the device has virtual
-      // memory management (plan/inkling2/I6A-DESIGN.md), whole otherwise.
+      // memory management, whole otherwise.
       std::string reason;
       e->pages_ = mem::StatePages::Create(
           mem::CreateHipPageBackend(dev, true, &CaptureGate(), &reason));
