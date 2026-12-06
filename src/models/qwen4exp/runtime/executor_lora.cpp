@@ -19,8 +19,12 @@ namespace {
 
 namespace lora = kernels::rocm::adapt;
 
-/// Rows per shrink/expand launch pair; the delta scratch holds this many.
-constexpr std::uint32_t kLoraChunkRows = 64;
+/// Bytes of each stream's delta scratch: its rows ([kMaxSessionLoras x
+/// t_rank] floats each) are the rows of one shrink/expand launch pair, so a
+/// whole prompt chunk or its routed assignments usually take one pair.
+constexpr std::size_t kLoraScratchBytes = std::size_t{8} << 20;
+/// Rows of the scratch at least (the largest row map's x_div fits).
+constexpr std::uint32_t kLoraMinChunkRows = 64;
 
 static_assert(lora::kMaxSessionLoras == adapt::kMaxSessionLoras);
 static_assert(lora::kMaxRank == adapt::kMaxLoraRank);
@@ -45,9 +49,12 @@ struct Executor::LoraDevice {
   std::vector<void*> allocations;
   LoraSlot* slots{nullptr};
   /// The delta scratch of the main and the side stream (hooks run on both
-  /// in overlapped passes), [kLoraChunkRows][kTRowFloats] each.
+  /// in overlapped passes), [t_rows][kMaxSessionLoras * t_rank] each;
+  /// t_rank covers every uploaded adapter's rank (lora::LoraTRank).
   float* t{nullptr};
   float* t_side{nullptr};
+  std::uint32_t t_rank{lora::kMaxRank};
+  std::uint32_t t_rows{kLoraMinChunkRows};
   int head{-1};
   /// Each adapted matrix's layer index (num_layers: the MTP block) and
   /// role, and whether it has a layer hook (the head has its own).
@@ -212,16 +219,22 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
   }
   if (!BindLoraHooks(*device, error))
     return false;
+  std::uint32_t max_rank = 0;
+  for (const auto& slot : slots)
+    max_rank = std::max(max_rank, slot.rank);
+  device->t_rank = lora::LoraTRank(max_rank);
+  const std::size_t t_floats =
+      std::size_t{lora::kMaxSessionLoras} * device->t_rank;
+  device->t_rows = static_cast<std::uint32_t>(std::max<std::size_t>(
+      kLoraMinChunkRows, kLoraScratchBytes / (t_floats * sizeof(float))));
   device->slots = Alloc<LoraSlot>(device->allocations, slots.size(), error);
-  device->t =
-      Alloc<float>(device->allocations,
-                   std::size_t{kLoraChunkRows} * lora::kTRowFloats, error);
+  device->t = Alloc<float>(device->allocations,
+                           std::size_t{device->t_rows} * t_floats, error);
   device->t_side =
       device->t == nullptr
           ? nullptr
           : Alloc<float>(device->allocations,
-                         std::size_t{kLoraChunkRows} * lora::kTRowFloats,
-                         error);
+                         std::size_t{device->t_rows} * t_floats, error);
   if (device->slots == nullptr || device->t_side == nullptr ||
       !Check(hipMemcpy(device->slots, slots.data(),
                        slots.size() * sizeof(LoraSlot), hipMemcpyHostToDevice),
@@ -441,10 +454,10 @@ Executor::LoraPassScope::~LoraPassScope() {
   executor_.lora_pass_matrices_.swap(saved_matrices_);
 }
 
-bool Executor::PassLora(int matrix, const float* x, std::uint32_t ldx,
+bool Executor::PassLora(int matrix, LoraInput x, std::uint32_t ldx,
                         std::uint32_t rows, std::uint32_t per_row,
                         const LoraColumns& columns, LoraRows row_map,
-                        std::string* error) const {
+                        std::string* error, std::uint32_t list_rows) const {
   const auto& pass = lora_pass_;
   if (!pass.active || rows == 0)
     return true;
@@ -455,11 +468,24 @@ bool Executor::PassLora(int matrix, const float* x, std::uint32_t ldx,
   const std::uint32_t x_div = row_map.x_div > 1 ? row_map.x_div : 1;
   const std::uint32_t first = pass.row_offset;
   const std::uint32_t tokens = rows / per_row;
-  // Groups of at most kMaxSpans sessions, each over its own rows.
+  // A row list (LoraRows::list) reaches any source row from any launch row:
+  // spans keep source rows counted from the call's row 0, a leading span
+  // without words covers the rows before the group, and x, y and the ids
+  // stay at the call's row 0.
+  const bool listed = row_map.list != nullptr;
+  if (listed && list_rows == 0) {
+    AssignError(error, "LoRA row list without its length");
+    return false;
+  }
+  const std::size_t group = listed ? lora::kMaxSpans - 1 : lora::kMaxSpans;
+  // Groups of sessions, each over its own rows.
   std::uint32_t start = 0;
   for (std::size_t i = 0; i < pass.count && start < tokens;) {
-    const auto k = std::min<std::size_t>(lora::kMaxSpans, pass.count - i);
+    const auto k = std::min<std::size_t>(group, pass.count - i);
     std::array<LoraSpan, lora::kMaxSpans> local{};
+    std::size_t n = 0;
+    if (listed)
+      local[n++] = {start * per_row, nullptr};
     std::uint32_t end = start;
     bool words = false;
     for (std::size_t j = 0; j < k; ++j) {
@@ -468,19 +494,32 @@ bool Executor::PassLora(int matrix, const float* x, std::uint32_t ldx,
       end = std::max(end, rel);
       const auto* w = session ? LoraWords(*session, matrix) : nullptr;
       words = words || (w != nullptr && rel > start);
-      local[j] = {(rel <= start ? 0U : rel - start) * per_row, w};
+      if (listed)
+        local[n++] = {std::max(rel, start) * per_row, w};
+      else
+        local[n++] = {(rel <= start ? 0U : rel - start) * per_row, w};
     }
     if (end > start && words) {
-      const std::uint32_t row = start * per_row;
-      LoraColumns col = columns;
-      col.y += std::size_t{row} * col.ldy;
-      LoraRows map = row_map;
-      if (map.ids != nullptr)
-        map.ids += row;
-      if (!AfterMatrix(matrix, std::span(local.data(), k),
-                       x + std::size_t{row / x_div} * ldx, ldx,
-                       (end - start) * per_row, std::span(&col, 1), error, map))
-        return false;
+      const auto spans = std::span(local.data(), n);
+      if (listed) {
+        if (!AfterMatrix(matrix, spans, x, ldx, list_rows,
+                         std::span(&columns, 1), error, row_map))
+          return false;
+      } else {
+        const std::uint32_t row = start * per_row;
+        LoraColumns col = columns;
+        if (col.y_half != nullptr)
+          col.y_half += std::size_t{row} * col.ldy;
+        else
+          col.y += std::size_t{row} * col.ldy;
+        LoraRows map = row_map;
+        if (map.ids != nullptr)
+          map.ids += row;
+        if (!AfterMatrix(
+                matrix, spans, x.Offset(std::size_t{row / x_div} * ldx), ldx,
+                (end - start) * per_row, std::span(&col, 1), error, map))
+          return false;
+      }
     }
     start = end;
     i += k;
@@ -507,7 +546,8 @@ bool Executor::LoraAfter(const LoraNest& nest, const DeviceTensor& w,
       continue;
     const LoraColumns col{y + (part.offset - first_col), ldy, part.cols,
                           nullptr, 0};
-    if (!PassLora(part.matrix, x, w.cols, rows, part.per_row, col, {}, error))
+    if (!PassLora(part.matrix, LoraInput{x, nullptr}, w.cols, rows,
+                  part.per_row, col, {}, error))
       return false;
   }
   return true;
@@ -517,6 +557,16 @@ bool Executor::LoraAfterExperts(const DeviceTensor& w, const float* x, float* y,
                                 std::uint32_t assignments,
                                 const std::int32_t* ids, std::uint32_t x_div,
                                 std::uint32_t used, std::string* error) const {
+  return LoraAfterExperts(
+      w, LoraInput{x, nullptr}, LoraColumns{y, w.rows, w.rows, nullptr, 0},
+      assignments, LoraRows{ids, x_div, nullptr, nullptr, 0}, used, error);
+}
+
+bool Executor::LoraAfterExperts(const DeviceTensor& w, LoraInput x,
+                                LoraColumns y, std::uint32_t assignments,
+                                LoraRows row_map, std::uint32_t used,
+                                std::string* error,
+                                std::uint32_t list_rows) const {
   if (!lora_pass_.active || assignments == 0)
     return true;
   const auto it = lora_->hooks.find(&w);
@@ -525,9 +575,11 @@ bool Executor::LoraAfterExperts(const DeviceTensor& w, const float* x, float* y,
   for (const auto& part : it->second) {
     if (!lora_pass_matrices_[part.matrix])
       continue;
-    const LoraColumns col{y, w.rows, w.rows, nullptr, 0};
-    if (!PassLora(part.matrix, x, w.cols, assignments, used, col,
-                  LoraRows{ids, x_div}, error))
+    LoraColumns col = y;
+    col.ldy = w.rows;
+    col.cols = w.rows;
+    if (!PassLora(part.matrix, x, w.cols, assignments, used, col, row_map,
+                  error, list_rows))
       return false;
   }
   return true;
@@ -552,6 +604,14 @@ bool Executor::AfterMatrix(int matrix, std::span<const LoraSpan> spans,
                            std::uint32_t rows,
                            std::span<const LoraColumns> columns,
                            std::string* error, LoraRows row_map) const {
+  return AfterMatrix(matrix, spans, LoraInput{x, nullptr}, ldx, rows, columns,
+                     error, row_map);
+}
+
+bool Executor::AfterMatrix(int matrix, std::span<const LoraSpan> spans,
+                           LoraInput x, std::uint32_t ldx, std::uint32_t rows,
+                           std::span<const LoraColumns> columns,
+                           std::string* error, LoraRows row_map) const {
   if (!lora_ || matrix < 0 || rows == 0)
     return true;
   if (spans.size() > lora::kMaxSpans) {
@@ -560,32 +620,54 @@ bool Executor::AfterMatrix(int matrix, std::span<const LoraSpan> spans,
   }
   if (!AnyWords(spans))
     return true;
-  // Chunks start at whole x rows of the row map.
-  const std::uint32_t x_div = row_map.x_div > 1 ? row_map.x_div : 1;
-  if (x_div > kLoraChunkRows) {
+  // Chunks start at whole x rows of the row map. A row list keeps source
+  // rows, x, y and the ids where they are and moves through the list.
+  const bool listed = row_map.list != nullptr;
+  const std::uint32_t x_div =
+      listed ? 1 : (row_map.x_div > 1 ? row_map.x_div : 1);
+  if (x_div > lora_->t_rows) {
     AssignError(error, "LoRA row map exceeds the delta scratch");
     return false;
   }
-  const std::uint32_t chunk = kLoraChunkRows / x_div * x_div;
+  const std::uint32_t chunk = lora_->t_rows / x_div * x_div;
+  const std::uint32_t t_rank = lora_->t_rank;
   // Overlapped passes run hooks on the side stream too: each stream has
   // its own delta rows.
   float* const t = stream_ == side_stream_ ? lora_->t_side : lora_->t;
   std::array<LoraSpan, lora::kMaxSpans> local{};
   for (std::uint32_t first = 0; first < rows; first += chunk) {
     const auto n = std::min(chunk, rows - first);
-    for (std::size_t i = 0; i < spans.size(); ++i) {
-      const auto end = spans[i].end_row;
-      local[i] = {end <= first ? 0U : std::min(end - first, n), spans[i].words};
+    LoraRows map = row_map;
+    LoraInput in = x;
+    if (listed) {
+      for (std::size_t i = 0; i < spans.size(); ++i)
+        local[i] = spans[i];
+      map.list_first += first;
+    } else {
+      for (std::size_t i = 0; i < spans.size(); ++i) {
+        const auto end = spans[i].end_row;
+        local[i] = {end <= first ? 0U : std::min(end - first, n),
+                    spans[i].words};
+      }
+      if (map.ids != nullptr)
+        map.ids += first;
+      in = x.Offset(std::size_t{first / x_div} * ldx);
     }
     const auto part = std::span(local.data(), spans.size());
-    LoraRows map = row_map;
-    if (map.ids != nullptr)
-      map.ids += first;
-    LoraShrink(x + std::size_t{first / x_div} * ldx, ldx, lora_->slots, part, t,
-               n, stream_, map);
-    for (const auto& col : columns)
-      LoraExpand(col.y + std::size_t{first} * col.ldy, col.ldy, col.cols,
-                 col.map, col.col_base, lora_->slots, part, t, n, stream_, map);
+    if (in.f16 != nullptr)
+      LoraShrink(in.f16, ldx, lora_->slots, part, t, n, stream_, map, t_rank);
+    else
+      LoraShrink(in.f32, ldx, lora_->slots, part, t, n, stream_, map, t_rank);
+    for (const auto& col : columns) {
+      const std::size_t y_offset = listed ? 0 : std::size_t{first} * col.ldy;
+      if (col.y_half != nullptr)
+        LoraExpand(col.y_half + y_offset, col.ldy, col.cols, col.map,
+                   col.col_base, lora_->slots, part, t, n, stream_, map,
+                   t_rank);
+      else
+        LoraExpand(col.y + y_offset, col.ldy, col.cols, col.map, col.col_base,
+                   lora_->slots, part, t, n, stream_, map, t_rank);
+    }
   }
   return true;
 }

@@ -20,8 +20,8 @@ void Executor::RoutedHints(const DeviceTensor& w,
       RoutedTileCols(n_tokens, config().num_experts_used, w.experts));
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool wide) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -57,7 +57,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
       }
     }
   };
-  if (WidePrefill(n_tokens)) {
+  if (wide && WidePrefill(n_tokens)) {
     // Prefill batches: one map of 128-token tiles serves the paired gate/up
     // and the down projections.
     append(128);
@@ -125,10 +125,13 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                             const float* x, const std::int32_t* ids, float* out,
                             std::uint32_t n_tokens, std::uint32_t n_used,
                             std::string* error_msg, bool fused) const {
-  // Unfused: the paired routes below fall to Experts per projection.
-  const bool same_shape = fused && a.type == b.type && a.rows == b.rows &&
+  // Unfused (an adapted pass): the gated vector route, which never
+  // materialises gate or up, is skipped; the paired routes below write both
+  // and take their deltas before the activation.
+  const bool same_shape = a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
-  if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
+  const std::uint32_t slots = n_tokens * n_used;
+  if (fused && !MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
        a.type == GgmlType::kQ8_0)) {
     // The shared expert quantized the same rows (or their producer did).
@@ -170,15 +173,15 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
       return false;
     }
   } else {
-    // Gate and up materialise per (token, slot): each takes its LoRA delta
-    // before the activation.
-    const std::uint32_t slots = n_tokens * n_used;
     if (!Experts(a, x, ids, out, n_tokens, n_used, n_tokens, error_msg) ||
-        !LoraAfterExperts(a, x, out, slots, ids, n_used, n_used, error_msg) ||
-        !Experts(b, x, ids, s_.up_e, n_tokens, n_used, n_tokens, error_msg) ||
-        !LoraAfterExperts(b, x, s_.up_e, slots, ids, n_used, n_used, error_msg))
+        !Experts(b, x, ids, s_.up_e, n_tokens, n_used, n_tokens, error_msg))
       return false;
   }
+  // Gate and up materialise per (token, slot): each takes its LoRA delta
+  // before the activation (nothing without an adapted pass).
+  if (!LoraAfterExperts(a, x, out, slots, ids, n_used, n_used, error_msg) ||
+      !LoraAfterExperts(b, x, s_.up_e, slots, ids, n_used, n_used, error_msg))
+    return false;
   Swiglu(out, s_.up_e, static_cast<std::size_t>(n_tokens) * n_used * a.rows,
          stream_);
   return true;
@@ -510,8 +513,11 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
+  // An adapted pass takes the split WMMA route (WmmaAdaptedExperts): the up
+  // rows stage in the down rows' F32 scratch.
   return ExpertMatrixRows(n_tokens) &&
-         LoraAllows(route::LoraFusedRoute::kRoutedFused, l) &&
+         (LoraAllows(route::LoraFusedRoute::kRoutedFused, l) ||
+          c.expert_ff <= c.hidden_size) &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
@@ -528,7 +534,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const std::uint32_t slots = n_tokens * used;
   if (l.ffn_gate_exps.exl3 != nullptr)
     return Exl3Experts(l, x, out, n_tokens, error_msg);
-  if (!RouteHints(n_tokens, error_msg)) {
+  // An adapted pass keeps the WMMA route with gate and up apart (the paired
+  // gate/up tiles never materialise either), so it takes the narrow map.
+  const bool adapted = !LoraAllows(route::LoraFusedRoute::kRoutedFused, l);
+  if (!RouteHints(n_tokens, error_msg, !adapted)) {
     return false;
   }
   // Tiled batches take the WMMA route: assignments compacted by expert
@@ -558,52 +567,57 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const WeightType gate_type = l.ffn_gate_exps.type == GgmlType::kQ5_K
                                      ? WeightType::kQ5_K
                                      : WeightType::kQ4_K;
-    const bool gated_ok =
-        routed_wide_tiles_ != 0
-            ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                                 gate_type, x_half, s_.routed_tiles,
-                                 routed_wide_tiles_, s_.routed_bounds,
-                                 s_.rows_token, s_.rows_slot, up_half,
-                                 c.expert_ff, c.hidden_size, stream_)
-            : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
-                             s_.routed_tiles, routed_n_tiles_,
-                             routed_tile_rows_, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                             c.expert_ff, c.hidden_size, stream_) &&
-               RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
-                             s_.routed_tiles, routed_n_tiles_,
-                             routed_tile_rows_, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, s_.gate_e, nullptr, up_half,
-                             c.expert_ff, c.hidden_size, stream_));
-    if (!gated_ok) {
-      AssignError(error_msg, "routed F16 gate/up GEMM failed");
-      return false;
-    }
-    const auto down_route = route::RoutedWmmaDown(l.ffn_down_exps.type);
-    const WeightType down_type =
-        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-                                                  : WeightType::kQ5_1;
-    // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
-    // rows' weights once for up to 128 tokens.
-    const bool wide_down = routed_wide_tiles_ != 0;
-    // The down projection's rows are F16 too: the epilogue reads half the
-    // bytes of the largest routed intermediate.
-    if (!(wide_down && down_route == route::RoutedDown::kQ5K
-              ? qwen4::RoutedDownQ5KF16Gemm(
-                    l.ffn_down_exps.data, up_half, s_.routed_tiles,
-                    routed_wide_tiles_, s_.routed_bounds, s_.rows_slot,
-                    s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
-                    c.hidden_size, c.expert_ff, stream_)
-              : RoutedF16Gemm(
-                    l.ffn_down_exps.data, down_type, up_half, s_.routed_tiles,
-                    wide_down ? routed_wide_tiles_ : routed_n_tiles_,
-                    wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
-                    s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-                    reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                    c.expert_ff, stream_))) {
-      AssignError(error_msg, "routed F16 down GEMM failed");
-      return false;
+    if (adapted) {
+      if (!WmmaAdaptedExperts(l, x_half, gate_type, n_tokens, error_msg))
+        return false;
+    } else {
+      const bool gated_ok =
+          routed_wide_tiles_ != 0
+              ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                   gate_type, x_half, s_.routed_tiles,
+                                   routed_wide_tiles_, s_.routed_bounds,
+                                   s_.rows_token, s_.rows_slot, up_half,
+                                   c.expert_ff, c.hidden_size, stream_)
+              : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
+                               s_.routed_tiles, routed_n_tiles_,
+                               routed_tile_rows_, s_.routed_bounds,
+                               s_.rows_token, s_.rows_slot, nullptr, s_.gate_e,
+                               nullptr, c.expert_ff, c.hidden_size, stream_) &&
+                 RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
+                               s_.routed_tiles, routed_n_tiles_,
+                               routed_tile_rows_, s_.routed_bounds,
+                               s_.rows_token, s_.rows_slot, s_.gate_e, nullptr,
+                               up_half, c.expert_ff, c.hidden_size, stream_));
+      if (!gated_ok) {
+        AssignError(error_msg, "routed F16 gate/up GEMM failed");
+        return false;
+      }
+      const auto down_route = route::RoutedWmmaDown(l.ffn_down_exps.type);
+      const WeightType down_type =
+          l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+          : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                    : WeightType::kQ5_1;
+      // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
+      // rows' weights once for up to 128 tokens.
+      const bool wide_down = routed_wide_tiles_ != 0;
+      // The down projection's rows are F16 too: the epilogue reads half the
+      // bytes of the largest routed intermediate.
+      if (!(wide_down && down_route == route::RoutedDown::kQ5K
+                ? qwen4::RoutedDownQ5KF16Gemm(
+                      l.ffn_down_exps.data, up_half, s_.routed_tiles,
+                      routed_wide_tiles_, s_.routed_bounds, s_.rows_slot,
+                      s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
+                      c.hidden_size, c.expert_ff, stream_)
+                : RoutedF16Gemm(
+                      l.ffn_down_exps.data, down_type, up_half, s_.routed_tiles,
+                      wide_down ? routed_wide_tiles_ : routed_n_tiles_,
+                      wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
+                      s_.rows_slot, s_.rows_slot, nullptr, nullptr,
+                      reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                      c.expert_ff, stream_))) {
+        AssignError(error_msg, "routed F16 down GEMM failed");
+        return false;
+      }
     }
   } else {
     if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
@@ -648,6 +662,66 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                 c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
   }
   return true;
+}
+
+bool Executor::WmmaAdaptedExperts(const DeviceLayer& l, const __half* x_half,
+                                  WeightType gate_type, std::uint32_t n_tokens,
+                                  std::string* error) const {
+  const Config& c = config();
+  const std::uint32_t used = c.num_experts_used;
+  const std::uint32_t slots = n_tokens * used;
+  // The compacted rows (sorted by expert) are the LoRA row list: each
+  // expert's rows of a hook block read its A and B once. Rows past the
+  // padded bucket end are skipped on the device.
+  const auto list_rows =
+      static_cast<std::uint32_t>(RoutedCompactRows(slots, c.num_experts));
+  const LoraRows gate_rows{s_.ids, used, s_.rows_slot,
+                           s_.routed_bounds + c.num_experts, 0};
+  const LoraRows down_rows{s_.ids, 1, s_.rows_slot,
+                           s_.routed_bounds + c.num_experts, 0};
+  // Gate into s_.gate_e and up into s_.down_e (F32 rows by assignment; the
+  // down rows are free until the down GEMM, WmmaExperts requires expert_ff
+  // <= hidden), each with its delta, then SwiGLU into the F16 rows the down
+  // GEMM reads. The narrow map's tiles (routed_n_tiles_) serve all three.
+  float* const up = s_.down_e;
+  auto* const act = reinterpret_cast<__half*>(s_.up_e);
+  const LoraInput tokens{nullptr, x_half};
+  if (!RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half, s_.routed_tiles,
+                     routed_n_tiles_, routed_tile_rows_, s_.routed_bounds,
+                     s_.rows_token, s_.rows_slot, nullptr, s_.gate_e, nullptr,
+                     c.expert_ff, c.hidden_size, stream_) ||
+      !RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half, s_.routed_tiles,
+                     routed_n_tiles_, routed_tile_rows_, s_.routed_bounds,
+                     s_.rows_token, s_.rows_slot, nullptr, up, nullptr,
+                     c.expert_ff, c.hidden_size, stream_)) {
+    AssignError(error, "routed F16 gate/up GEMM failed");
+    return false;
+  }
+  if (!LoraAfterExperts(l.ffn_gate_exps, tokens,
+                        LoraColumns{s_.gate_e, 0, 0, nullptr, 0}, slots,
+                        gate_rows, used, error, list_rows) ||
+      !LoraAfterExperts(l.ffn_up_exps, tokens,
+                        LoraColumns{up, 0, 0, nullptr, 0}, slots, gate_rows,
+                        used, error, list_rows))
+    return false;
+  SwigluHalf(s_.gate_e, up, act, std::size_t{slots} * c.expert_ff, stream_);
+  const WeightType down_type =
+      l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+      : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                : WeightType::kQ5_1;
+  auto* const down = reinterpret_cast<__half*>(s_.down_e);
+  if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, act, s_.routed_tiles,
+                     routed_n_tiles_, routed_tile_rows_, s_.routed_bounds,
+                     s_.rows_slot, s_.rows_slot, nullptr, nullptr, down,
+                     c.hidden_size, c.expert_ff, stream_)) {
+    AssignError(error, "routed F16 down GEMM failed");
+    return false;
+  }
+  // The down delta reads the F16 SwiGLU rows and adds to the F16 down rows
+  // the epilogue weights.
+  return LoraAfterExperts(l.ffn_down_exps, LoraInput{nullptr, act},
+                          LoraColumns{nullptr, 0, 0, nullptr, 0, down}, slots,
+                          down_rows, used, error, list_rows);
 }
 
 bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,

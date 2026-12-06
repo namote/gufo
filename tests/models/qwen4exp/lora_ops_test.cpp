@@ -495,6 +495,108 @@ void Experts(std::mt19937& rng) {
   }
 }
 
+// Routed experts through a row list sorted by expert, as the WMMA route's
+// compacted rows (RoutedCompact): 16-row padded buckets (-1 padding), F16
+// x and F16 y rows, a compact delta row (LoraTRank of the largest rank)
+// and launches in chunks that move through the list. Entries at or past
+// the device end count are stale and must be ignored. Two sessions by
+// assignment: one adapter, then two stacked.
+void SortedList(std::mt19937& rng) {
+  constexpr std::uint32_t in = 64;
+  constexpr std::uint32_t out = 96;
+  constexpr std::uint32_t experts = 5;
+  constexpr std::uint32_t used = 4;
+  constexpr std::uint32_t tokens = 23;
+  constexpr std::uint32_t rows = tokens * used;
+  const auto first = ExpertTarget(8, in, out, experts, 1.0f, rng);
+  const auto second = ExpertTarget(24, in, out, experts, 2.0f, rng);
+  const std::vector<DeviceSlot> slots{UploadSlot(first), UploadSlot(second)};
+  std::vector<std::int32_t> ids(rows);
+  std::uniform_int_distribution<std::int32_t> pick(0, experts - 1);
+  for (auto& id : ids)
+    id = pick(rng);
+  ids[5] = -1;  // a dropped assignment: in no bucket
+  // Buckets by expert, padded to 16 rows; then stale entries past the end.
+  std::vector<std::int32_t> list;
+  for (std::uint32_t e = 0; e < experts; ++e) {
+    for (std::uint32_t r = 0; r < rows; ++r)
+      if (ids[r] == static_cast<std::int32_t>(e))
+        list.push_back(static_cast<std::int32_t>(r));
+    while (list.size() % 16 != 0)
+      list.push_back(-1);
+  }
+  const auto end = static_cast<std::int32_t>(list.size());
+  for (std::uint32_t r = 0; r < 40; ++r)
+    list.push_back(static_cast<std::int32_t>(r % rows));
+  const auto list_rows = static_cast<std::uint32_t>(list.size());
+  const auto x = HalfValues(std::size_t{tokens} * in, rng, 1.0f);
+  const auto y0 = HalfValues(std::size_t{rows} * out, rng, 1.0f);
+  const std::uint32_t split = 9 * used;
+  const auto s0 = MakeWords({{0, 1.0f}});
+  const auto s1 = MakeWords({{1, 0.5f}, {0, -1.0f}});
+  std::vector<__half> x_half(x.size());
+  for (std::size_t i = 0; i < x.size(); ++i)
+    x_half[i] = __float2half(x[i]);
+  std::vector<__half> y_half(y0.size());
+  for (std::size_t i = 0; i < y0.size(); ++i)
+    y_half[i] = __float2half(y0[i]);
+  std::vector<ka::LoraSlot> table;
+  for (const auto& slot : slots)
+    table.push_back(slot.slot);
+  auto* d_slots = Upload(table);
+  auto* d_w0 = Upload(std::vector<ka::LoraWord>(s0.begin(), s0.end()));
+  auto* d_w1 = Upload(std::vector<ka::LoraWord>(s1.begin(), s1.end()));
+  const std::vector<ka::LoraSpan> spans{{split, d_w0}, {rows, d_w1}};
+  auto* d_x = Upload(x_half);
+  auto* d_y = Upload(y_half);
+  auto* d_ids = Upload(ids);
+  auto* d_list = Upload(list);
+  auto* d_end = Upload(std::vector<std::int32_t>{end});
+  const std::uint32_t t_rank = ka::LoraTRank(24);
+  constexpr std::uint32_t chunk = 40;  // not a multiple of the block rows
+  float* d_t = nullptr;
+  Check(hipMalloc(&d_t, std::size_t{chunk} * ka::kMaxSessionLoras * t_rank *
+                            sizeof(float)));
+  for (std::uint32_t at = 0; at < list_rows; at += chunk) {
+    const auto n = std::min(chunk, list_rows - at);
+    const ka::LoraRows map{d_ids, used, d_list, d_end, at};
+    q::LoraShrink(d_x, in, d_slots, spans, d_t, n, nullptr, map, t_rank);
+    q::LoraExpand(d_y, out, out, nullptr, 0, d_slots, spans, d_t, n, nullptr,
+                  map, t_rank);
+  }
+  Check(hipGetLastError());
+  Check(hipDeviceSynchronize());
+  const auto got_half = Download(d_y, y_half.size());
+  std::vector<float> got(got_half.size());
+  for (std::size_t i = 0; i < got.size(); ++i)
+    got[i] = __half2float(got_half[i]);
+  for (void* p : std::initializer_list<void*>{d_slots, d_w0, d_w1, d_x, d_y,
+                                              d_ids, d_list, d_end, d_t})
+    Check(hipFree(p));
+  auto want = y0;
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    if (ids[r] < 0)
+      continue;
+    const auto e = static_cast<std::uint32_t>(ids[r]);
+    const auto xs = std::span(x).subspan(std::size_t{r / used} * in, in);
+    const auto ys = std::span(want).subspan(std::size_t{r} * out, out);
+    if (r < split) {
+      gufo::adapt::LoraDeltaRows(first, 1.0f, xs, ys, 1, e);
+    } else {
+      gufo::adapt::LoraDeltaRows(second, 0.5f, xs, ys, 1, e);
+      gufo::adapt::LoraDeltaRows(first, -1.0f, xs, ys, 1, e);
+    }
+  }
+  // One F16 rounding of each sum.
+  Expect(Close(got, want, 4e-3f, "sorted list"),
+         "routed experts through a sorted row list (F16 x and y)");
+  bool kept = true;
+  for (std::uint32_t c = 0; c < out; ++c)
+    kept = kept && got[std::size_t{5} * out + c] ==
+                       __half2float(y_half[std::size_t{5} * out + c]);
+  Expect(kept, "sorted list: a dropped assignment keeps its bits");
+}
+
 }  // namespace
 
 int main() {
@@ -517,6 +619,7 @@ int main() {
     NoAdapter(rng);
     ManyRows(rng);
     Experts(rng);
+    SortedList(rng);
     DraftMap(rng);
     MaskedAdds(rng);
   } catch (const std::exception& e) {

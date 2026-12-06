@@ -52,6 +52,10 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
 }
 }  // namespace
 
+bool QwenGpuExecutor::UsesFp16Prefill(std::size_t batch) const {
+  return UseQwen27bFp16Prefill(weights_, batch);
+}
+
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
@@ -135,29 +139,39 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           config.num_layers, static_cast<std::uint32_t>(batch_size),
           static_cast<std::uint32_t>(hidden_size), arena_.stream);
   };
-  // LoRA (inactive while OFF): the deltas after every adapted matrix. An
-  // adapted layer matrix takes the FP32 prefill routes, which materialise
-  // each matrix's input and output rows; the FP16 prefill fuses the writers'
-  // residual add and keeps inputs only as FP16.
+  // LoRA (inactive while OFF): the deltas after every adapted matrix, from
+  // its input rows as the route leaves them. The FP32 prefill routes
+  // materialise each matrix's F32 input and output rows. The FP16 prefill
+  // keeps inputs as F16 rows (the hooks read those) and folds the writers'
+  // residual add into the GEMM (their deltas then add to the residual rows,
+  // which is the same sum); an adapted gate or up projection takes its
+  // F32 output rows apart from the paired SwiGLU GEMM.
   using R = adapt::MatrixRole;
   const QwenLoraPass lora = LoraPass();
-  const bool half_prefill =
-      UseQwen27bFp16Prefill(weights_, batch_size) && !lora.AdaptsLayers();
+  const bool half_prefill = UseQwen27bFp16Prefill(weights_, batch_size);
   // An FP16 writer GEMM (attn_output, ssm_out, ffn_down) over `rows` rows of
-  // `hidden_rows`. OFF adds it to the residual in the GEMM epilogue. ON
-  // stores the writer rows, projects them, then adds them.
+  // `hidden_rows` from F16 input rows `input`, with `role`'s LoRA delta
+  // (pass rows from `first_row`). OFF adds it to the residual in the GEMM
+  // epilogue. ON stores the writer rows, adds the delta, projects them, then
+  // adds them.
   const auto half_writer = [&](const models::QwenTensorRef& w,
                                const void* input, float* hidden_rows,
                                std::size_t rows, std::size_t k,
-                               std::uint32_t layer, bool mlp) {
+                               std::uint32_t layer, bool mlp, R role,
+                               std::size_t first_row) {
+    const auto* x = static_cast<const __half*>(input);
+    const auto n = static_cast<std::uint32_t>(rows);
+    const auto first = static_cast<std::uint32_t>(first_row);
     if (abliteration == nullptr) {
       LaunchBatchedQuantGEMMResidualFp16(w.type, w.data, input, hidden_rows,
                                          rows, hidden_size, k, arena_.stream);
+      lora.After(role, layer, x, k, hidden_rows, hidden_size, n, first);
       return;
     }
     float* const writer = mlp ? arena_.d_ffn_out : arena_.d_attn_out;
     LaunchBatchedQuantGEMMFp16(w.type, w.data, input, writer, rows, hidden_size,
                                k, arena_.stream);
+    lora.After(role, layer, x, k, writer, hidden_size, n, first);
     LaunchQwenAbliterateRows(
         writer, model_->AbliterationDirections(), abliteration, layer, mlp,
         config.num_layers, static_cast<std::uint32_t>(rows),
@@ -348,6 +362,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                            hidden_size, eps, arena_.stream);
     }
 
+    // An attention/GDN input projection's delta from the normed rows: F32
+    // rows, or the FP16 prefill's F16 rows (q/k/v, qkv, gate, alpha and beta
+    // read every row of the chunk).
+    const auto attn_in_lora = [&](R role, float* y, std::size_t ldy) {
+      const auto rows = static_cast<std::uint32_t>(batch_size);
+      if (half_prefill)
+        lora.After(role, l, static_cast<const __half*>(arena_.d_scratch_bf16),
+                   hidden_size, y, ldy, rows);
+      else
+        lora.After(role, l, arena_.d_normed, hidden_size, y, ldy, rows);
+    };
     if (layer.is_full_attention) {
       // The quantized activation is read only by Q8_0 projections; when q/k/v
       // are all BF16 (as in the Q8_K_XL artifact) nothing consumes it, and when
@@ -367,12 +392,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       gemm_weight(layer.attn_v, arena_.d_scratch_bf16, arena_.d_normed,
                   arena_.d_v, kv_size, hidden_size, arena_.d_scratch_q8_act);
 
-      lora.After(R::kAttnQ, l, arena_.d_normed, hidden_size, arena_.d_ssm_qkv,
-                 q_projection_size, static_cast<std::uint32_t>(batch_size));
-      lora.After(R::kAttnK, l, arena_.d_normed, hidden_size, arena_.d_k,
-                 kv_size, static_cast<std::uint32_t>(batch_size));
-      lora.After(R::kAttnV, l, arena_.d_normed, hidden_size, arena_.d_v,
-                 kv_size, static_cast<std::uint32_t>(batch_size));
+      attn_in_lora(R::kAttnQ, arena_.d_ssm_qkv, q_projection_size);
+      attn_in_lora(R::kAttnK, arena_.d_k, kv_size);
+      attn_in_lora(R::kAttnV, arena_.d_v, kv_size);
       LaunchBatchedUnpackQG(arena_.d_ssm_qkv, arena_.d_q, arena_.d_ssm_gate,
                             batch_size, config.num_attention_heads,
                             config.head_dim, arena_.stream);
@@ -550,7 +572,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       }
       if (half_prefill) {
         half_writer(layer.attn_output, arena_.d_scratch_bf16, output_hidden,
-                    output_rows, attention_size, l, false);
+                    output_rows, attention_size, l, false, R::kAttnOut,
+                    output_first_row);
       } else {
         gemm_weight(layer.attn_output, arena_.d_scratch_bf16, arena_.d_ssm_out,
                     arena_.d_attn_out, hidden_size, attention_size,
@@ -578,17 +601,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                   arena_.d_beta_buf, time_step_rank, hidden_size,
                   arena_.d_scratch_q8_act);
       // Before the replay capture and the recurrence read them.
-      {
-        const auto rows = static_cast<std::uint32_t>(batch_size);
-        lora.After(R::kAttnQkv, l, arena_.d_normed, hidden_size,
-                   arena_.d_ssm_qkv, ssm_qkv_size, rows);
-        lora.After(R::kAttnGate, l, arena_.d_normed, hidden_size,
-                   arena_.d_ssm_gate, ssm_inner_size, rows);
-        lora.After(R::kSsmAlpha, l, arena_.d_normed, hidden_size,
-                   arena_.d_alpha_buf, time_step_rank, rows);
-        lora.After(R::kSsmBeta, l, arena_.d_normed, hidden_size,
-                   arena_.d_beta_buf, time_step_rank, rows);
-      }
+      attn_in_lora(R::kAttnQkv, arena_.d_ssm_qkv, ssm_qkv_size);
+      attn_in_lora(R::kAttnGate, arena_.d_ssm_gate, ssm_inner_size);
+      attn_in_lora(R::kSsmAlpha, arena_.d_alpha_buf, time_step_rank);
+      attn_in_lora(R::kSsmBeta, arena_.d_beta_buf, time_step_rank);
       if (arena_.IsSsmReplayCaptureActive()) {
         LaunchCaptureBatchedSsmReplay(
             arena_.d_ssm_qkv, arena_.d_alpha_buf, arena_.d_beta_buf,
@@ -598,7 +614,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
 
       // The row-split recurrence parallelizes independent state rows. Its
       // epilogue emits the activation consumed by ssm_out directly.
-      // An adapted ssm_out reads the FP32 (rotated) gated rows.
+      // An adapted ssm_out on the FP32 route reads the FP32 (rotated) gated
+      // rows.
       const bool ssm_epilogue_q8 = !lora.Adapts(R::kSsmOut, l) &&
                                    reads_q8_act(layer.ssm_out) &&
                                    IsFusedSSMEpilogueQuantizeQ8_1Supported(
@@ -661,7 +678,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       }
       if (half_prefill) {
         half_writer(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_hidden,
-                    batch_size, ssm_inner_size, l, false);
+                    batch_size, ssm_inner_size, l, false, R::kSsmOut, 0);
       } else {
         gemm_weight(layer.ssm_out, arena_.d_scratch_bf16, arena_.d_ssm_out,
                     arena_.d_attn_out, hidden_size, ssm_inner_size,
@@ -755,7 +772,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           IsFusedSwiGluGemmEpilogueSupported(
               layer.ffn_gate.type, batch_size, intermediate_size,
               batch_size * intermediate_size * sizeof(float));
-      if (half_prefill && rotate_ffn_down) {
+      if (half_prefill && (rotate_ffn_down || lora_ffn_in)) {
         LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
                                    arena_.d_scratch_bf16, arena_.d_ffn_gate,
                                    output_rows, intermediate_size, hidden_size,
@@ -764,11 +781,26 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                    arena_.d_scratch_bf16, arena_.d_ffn_up,
                                    output_rows, intermediate_size, hidden_size,
                                    arena_.stream);
-        // The FFN input in d_scratch_bf16 is dead after the up projection.
-        LaunchBatchedSwiGLURotateFp16(arena_.d_ffn_gate, arena_.d_ffn_up,
-                                      arena_.d_scratch_bf16, output_rows,
-                                      intermediate_size, rotation.ffn_down_in,
-                                      arena_.stream);
+        {
+          const auto* x = static_cast<const __half*>(arena_.d_scratch_bf16);
+          const auto rows = static_cast<std::uint32_t>(output_rows);
+          const auto first = static_cast<std::uint32_t>(output_first_row);
+          lora.After(R::kFfnGate, l, x, hidden_size, arena_.d_ffn_gate,
+                     intermediate_size, rows, first);
+          lora.After(R::kFfnUp, l, x, hidden_size, arena_.d_ffn_up,
+                     intermediate_size, rows, first);
+        }
+        // The FFN input in d_scratch_bf16 is dead after the up projection
+        // and its delta.
+        if (rotate_ffn_down)
+          LaunchBatchedSwiGLURotateFp16(arena_.d_ffn_gate, arena_.d_ffn_up,
+                                        arena_.d_scratch_bf16, output_rows,
+                                        intermediate_size, rotation.ffn_down_in,
+                                        arena_.stream);
+        else
+          LaunchBatchedSwiGLUFp16(
+              arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_scratch_bf16,
+              output_rows * intermediate_size, arena_.stream);
         ffn_down_input = arena_.d_scratch_bf16;
       } else if (half_prefill) {
         const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
@@ -808,11 +840,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                     arena_.d_scratch_q8_act);
       }
 
-      lora.After(R::kFfnGate, l, arena_.d_normed, hidden_size,
-                 arena_.d_ffn_gate, intermediate_size,
-                 static_cast<std::uint32_t>(batch_size));
-      lora.After(R::kFfnUp, l, arena_.d_normed, hidden_size, arena_.d_ffn_up,
-                 intermediate_size, static_cast<std::uint32_t>(batch_size));
+      if (!half_prefill) {
+        lora.After(R::kFfnGate, l, arena_.d_normed, hidden_size,
+                   arena_.d_ffn_gate, intermediate_size,
+                   static_cast<std::uint32_t>(batch_size));
+        lora.After(R::kFfnUp, l, arena_.d_normed, hidden_size, arena_.d_ffn_up,
+                   intermediate_size, static_cast<std::uint32_t>(batch_size));
+      }
 
       // opt-c164-swiglu-quant: when ffn_down reads Q8_0 the only consumer of
       // the activation is the quantized buffer, so SwiGLU can write it
@@ -858,7 +892,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
 
     if (half_prefill) {
       half_writer(layer.ffn_down, ffn_down_input, output_hidden, output_rows,
-                  intermediate_size, l, true);
+                  intermediate_size, l, true, R::kFfnDown, output_first_row);
       if (abliteration_residual != nullptr)
         LaunchQwenAbliterateResidualRows(
             output_hidden, model_->AbliterationDirections(),

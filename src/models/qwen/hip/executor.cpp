@@ -250,8 +250,7 @@ void QwenGpuExecutor::ConfigureLora(
         throw std::runtime_error("LoRA scratch allocation failed");
       *target = static_cast<std::remove_reference_t<decltype(**target)>*>(data);
     };
-    const std::size_t t_floats =
-        std::size_t{kQwenLoraChunkRows} * kernels::rocm::adapt::kTRowFloats;
+    const std::size_t t_floats = device->ScratchFloats();
     allocate(&lora_words_, words.size());
     allocate(&lora_t_, t_floats);
     allocate(&lora_t_draft_, t_floats);

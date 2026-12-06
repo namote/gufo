@@ -43,20 +43,37 @@ struct LoraSpans {
   std::uint32_t count;
 };
 
-/// How a launch's rows read x and pick an expert's pair. Row r reads x row
-/// r / x_div (x_div 0 counts as 1); with `ids`, an expert slot (experts > 0)
-/// uses pair ids[r], and a row whose id is outside [0, experts) is skipped.
-/// Without `ids` every slot uses pair 0 (dense matrices). Routed experts:
-/// the gate/up projections read token row r / used (x_div = used), the down
-/// projection its own assignment row (x_div = 1).
+/// How a launch's rows read x and pick an expert's pair. Launch row i
+/// stands for source row r: r = i, or with a `list`, r = list[list_first +
+/// i] (rows at or past *list_end, or with a negative entry, are skipped).
+/// Source row r reads x row r / x_div (x_div 0 counts as 1), the words of
+/// the span holding r, and writes y row r; t row i holds its delta. With
+/// `ids`, an expert slot (experts > 0) uses pair ids[r], and a row whose id
+/// is outside [0, experts) is skipped. Without `ids` every slot uses pair 0
+/// (dense matrices). Routed experts: the gate/up projections read token row
+/// r / used (x_div = used), the down projection its own assignment row
+/// (x_div = 1). A list sorted by expert (the routed GEMMs' compacted rows)
+/// lets neighbouring launch rows share one expert's A and B reads.
 struct LoraRows {
   const std::int32_t* ids;
   std::uint32_t x_div;
+  const std::int32_t* list;
+  const std::int32_t* list_end;
+  std::uint32_t list_first;
 };
 
-/// Per row: kMaxSessionLoras x kMaxRank FP32 values.
+/// Per row: kMaxSessionLoras x kMaxRank FP32 values at most. A delta
+/// scratch may use a smaller row of kMaxSessionLoras x t_rank values
+/// (LoraTRank), t_rank at least every loaded adapter's rank.
 inline constexpr std::size_t kTRowFloats =
     std::size_t{kMaxSessionLoras} * kMaxRank;
+
+/// The t_rank of a delta scratch for adapters of rank at most `max_rank`:
+/// whole shrink chunks of eight ranks, at most kMaxRank.
+constexpr std::uint32_t LoraTRank(std::uint32_t max_rank) noexcept {
+  const std::uint32_t r = (max_rank + 7U) / 8U * 8U;
+  return r == 0 ? 8U : (r > kMaxRank ? kMaxRank : r);
+}
 
 }  // namespace gufo::kernels::rocm::adapt
 

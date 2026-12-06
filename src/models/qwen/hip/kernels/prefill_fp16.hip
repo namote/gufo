@@ -569,8 +569,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       // Supported EXL3 K is a multiple of 128: stages dividing eight K16
       // steps have no K tail. This does not make token rows complete.
       if (idx < BN * BK &&
-          (Complete || (Batching == 3 && 8 % BK == 0) ||
-           kk < ksteps)) {
+          (Complete || (Batching == 3 && 8 % BK == 0) || kk < ksteps)) {
         const short* src = x_row[p] + static_cast<std::size_t>(kk) * 16;
         rb[p][0] = *reinterpret_cast<const uint4*>(src);
         rb[p][1] = *reinterpret_cast<const uint4*>(src + 8);
@@ -623,12 +622,10 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           const unsigned shift = (row ^ (row >> 2)) & 1;
           auto* pairs = reinterpret_cast<exl3::Half2*>(
               &s_a[ks][placed / 16][placed % 16][0]);
-          pairs[((0 ^ shift) * 8 + r0) / 2] =
-              exl3::DecodePair<kTrellisCb>(hashed[4 * half],
-                                           hashed[4 * half + 1]);
-          pairs[((1 ^ shift) * 8 + r0) / 2] =
-              exl3::DecodePair<kTrellisCb>(hashed[4 * half + 2],
-                                           hashed[4 * half + 3]);
+          pairs[((0 ^ shift) * 8 + r0) / 2] = exl3::DecodePair<kTrellisCb>(
+              hashed[4 * half], hashed[4 * half + 1]);
+          pairs[((1 ^ shift) * 8 + r0) / 2] = exl3::DecodePair<kTrellisCb>(
+              hashed[4 * half + 2], hashed[4 * half + 3]);
         }
       }
     } else {
@@ -1064,6 +1061,16 @@ __global__ void HalfCast(const float* x, __half* y, std::size_t n) {
   if (i < n)
     y[i] = __float2half_rn(x[i]);
 }
+
+__global__ void SwiGLUFp16(const float* gate, const float* up, __half* out,
+                           std::size_t n) {
+  const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  const float g = gate[i];
+  const float sig = 1.0F / (1.0F + expf(-g));
+  out[i] = __float2half_rn(__fmul_rn(g * sig, up[i]));
+}
 }  // namespace
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
                               const float* weight, float* sum_out, void* out,
@@ -1107,6 +1114,13 @@ void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
 void LaunchFloatToFp16(const float* x, void* y, std::size_t n,
                        hipStream_t stream) {
   HalfCast<<<(n + 255) / 256, 256, 0, stream>>>(x, static_cast<__half*>(y), n);
+}
+void LaunchBatchedSwiGLUFp16(const float* gate, const float* up, void* out,
+                             std::size_t n, hipStream_t stream) {
+  if (n == 0)
+    return;
+  SwiGLUFp16<<<(n + 255) / 256, 256, 0, stream>>>(gate, up,
+                                                  static_cast<__half*>(out), n);
 }
 template<HalfEpilogue Epilogue>
 void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
@@ -1283,11 +1297,10 @@ void LaunchExl3PrefillGemmGrouped(const Exl3GemmProblem* problems,
                                   std::size_t count, std::size_t max_rows,
                                   std::uint32_t k, std::uint32_t n,
                                   quant::exl3::BitRate rate,
-                                  quant::exl3::Codebook codebook,
-                                  bool residual, hipStream_t stream,
-                                  bool strided_trellis) {
-  if (!Exl3GemmShapeSupported(k, n, rate, codebook) ||
-      count == 0 || count > 65535) {
+                                  quant::exl3::Codebook codebook, bool residual,
+                                  hipStream_t stream, bool strided_trellis) {
+  if (!Exl3GemmShapeSupported(k, n, rate, codebook) || count == 0 ||
+      count > 65535) {
     throw std::invalid_argument("EXL3 grouped GEMM: unsupported problem set");
   }
   if (max_rows == 0)
@@ -1338,7 +1351,8 @@ void LaunchBucketTiles(const quant::exl3::DeviceLinear* device_bank,
     // Eight waves (8 x 1), each one 16-row strip over the 64 tokens and four
     // decoded tiles per stage: 7-12 % less time than 2 x 2 at Flash-Next's
     // 2560 -> 640 and 640 -> 2560 expert shapes, uniform and skewed routing
-    // (97-106 VGPRs, no scratch; tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip),
+    // (97-106 VGPRs, no scratch;
+    // tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip),
     // bit-identical (the same K order per output).
     args(HalfPrefillGemmKernel<128, 64, 8, 1, GgmlType::kQ8_0, kStore, false,
                                GgmlType::kQ8_0, Bits, Mode>,
@@ -1378,16 +1392,13 @@ void LaunchExl3PrefillBucketInnerHalf(
   HIP_CHECK(hipGetLastError());
 }
 
-void LaunchExl3PrefillBucketInner(const quant::exl3::DeviceLinear* device_bank,
-                                  const Exl3PrefillBucket* device_buckets,
-                                  const std::uint32_t* device_bucket_count,
-                                  std::uint32_t max_buckets,
-                                  std::uint32_t tile_rows,
-                                  const std::uint16_t* input, float* inner,
-                                  std::uint32_t k, std::uint32_t n,
-                                  quant::exl3::BitRate rate,
-                                  quant::exl3::Codebook codebook,
-                                  hipStream_t stream) {
+void LaunchExl3PrefillBucketInner(
+    const quant::exl3::DeviceLinear* device_bank,
+    const Exl3PrefillBucket* device_buckets,
+    const std::uint32_t* device_bucket_count, std::uint32_t max_buckets,
+    std::uint32_t tile_rows, const std::uint16_t* input, float* inner,
+    std::uint32_t k, std::uint32_t n, quant::exl3::BitRate rate,
+    quant::exl3::Codebook codebook, hipStream_t stream) {
   if (!Exl3GemmShapeSupported(k, n, rate, codebook) || tile_rows == 0 ||
       tile_rows > 64 || max_buckets > 65535 || device_bank == nullptr ||
       device_buckets == nullptr || device_bucket_count == nullptr ||
@@ -1414,7 +1425,8 @@ void LaunchPlainF16PrefillGemm(const void* w, const void* x, float* y,
     return;
   // 128 weight rows x 64 tokens, eight waves: the fastest tile for the
   // Flash-Next HC projections (10240 -> 320: 0.76 ms, 320 -> 10240:
-  // 0.59 ms at 2,048 tokens; tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip). Every
+  // 0.59 ms at 2,048 tokens;
+  // tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip). Every
   // output is one WMMA chain in K order, whatever the tile or row count.
   using gufo::core::GgmlType;
   HalfPrefillGemmKernel<128, 64, 4, 2, GgmlType::kF16, HalfEpilogue::kStore>

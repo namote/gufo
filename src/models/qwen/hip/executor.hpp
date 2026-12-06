@@ -909,6 +909,9 @@ public:
   /// Copies the logits produced by the most recent forward pass to host memory.
   [[nodiscard]] std::span<const float> CopyLastLogits();
 
+  /// Whether one prompt chunk of `batch` rows takes the FP16 prefill route.
+  [[nodiscard]] bool UsesFp16Prefill(std::size_t batch) const;
+
   /// Samples the most recent device-resident logit row and transfers one token.
   [[nodiscard]] tokenization::TokenId SampleLastLogits(
       sampling::SamplerState& sampler);

@@ -113,6 +113,10 @@ std::unique_ptr<const QwenLoraDevice> QwenLoraDevice::Upload(
       slots.push_back({da, db, t.rank, t.in, t.out, 0, t.scale});
     }
   }
+  std::uint32_t max_rank = 0;
+  for (const auto& slot : slots)
+    max_rank = std::max(max_rank, slot.rank);
+  device->t_rank_ = lora::LoraTRank(max_rank);
   void* table = nullptr;
   if (hipMalloc(&table, std::max<std::size_t>(1, slots.size()) *
                             sizeof(QwenLoraSlot)) != hipSuccess) {
@@ -131,6 +135,16 @@ std::unique_ptr<const QwenLoraDevice> QwenLoraDevice::Upload(
     return nullptr;
   }
   return device;
+}
+
+std::uint32_t QwenLoraDevice::ChunkRows() const noexcept {
+  const std::size_t row = std::size_t{lora::kMaxSessionLoras} * t_rank_;
+  return static_cast<std::uint32_t>(
+      std::max<std::size_t>(64, kQwenLoraScratchBytes / (row * sizeof(float))));
+}
+
+std::size_t QwenLoraDevice::ScratchFloats() const noexcept {
+  return std::size_t{ChunkRows()} * lora::kMaxSessionLoras * t_rank_;
 }
 
 QwenLoraDevice::~QwenLoraDevice() {
@@ -216,6 +230,20 @@ bool QwenLoraPass::AdaptsAny(std::initializer_list<MatrixRole> roles,
 void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const float* x,
                          std::size_t ldx, float* y, std::size_t ldy,
                          std::uint32_t rows, std::uint32_t first_row) const {
+  AfterRows(role, layer, x, ldx, y, ldy, rows, first_row);
+}
+
+void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const __half* x,
+                         std::size_t ldx, float* y, std::size_t ldy,
+                         std::uint32_t rows, std::uint32_t first_row) const {
+  AfterRows(role, layer, x, ldx, y, ldy, rows, first_row);
+}
+
+template<typename X>
+void QwenLoraPass::AfterRows(MatrixRole role, std::uint32_t layer, const X* x,
+                             std::size_t ldx, float* y, std::size_t ldy,
+                             std::uint32_t rows,
+                             std::uint32_t first_row) const {
   if (!active_ || rows == 0)
     return;
   const int m = device_->Matrix(role, layer);
@@ -229,9 +257,11 @@ void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const float* x,
     return r.words + static_cast<std::size_t>(m) * lora::kMaxSessionLoras;
   };
   const std::uint32_t cols = device_->Out(m);
+  const std::uint32_t chunk = device_->ChunkRows();
+  const std::uint32_t t_rank = device_->TRank();
   std::array<QwenLoraSpan, lora::kMaxSpans> local{};
-  for (std::uint32_t done = 0; done < rows; done += kQwenLoraChunkRows) {
-    const std::uint32_t n = std::min(kQwenLoraChunkRows, rows - done);
+  for (std::uint32_t done = 0; done < rows; done += chunk) {
+    const std::uint32_t n = std::min(chunk, rows - done);
     const std::uint32_t first = first_row + done;
     bool any = false;
     std::uint32_t previous = 0;
@@ -248,10 +278,10 @@ void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const float* x,
     const auto spans = std::span<const QwenLoraSpan>(local.data(), count_);
     LaunchQwenLoraShrink(x + std::size_t{done} * ldx,
                          static_cast<std::uint32_t>(ldx), device_->slots(),
-                         spans, t_, n, stream_);
+                         spans, t_, n, stream_, t_rank);
     LaunchQwenLoraExpand(y + std::size_t{done} * ldy,
                          static_cast<std::uint32_t>(ldy), cols,
-                         device_->slots(), spans, t_, n, stream_);
+                         device_->slots(), spans, t_, n, stream_, t_rank);
   }
 }
 
