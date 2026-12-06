@@ -24,6 +24,8 @@
 #include "src/core/hip/detail/kvarn_device.hpp"
 #include "src/core/hip/kv_block_table.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
@@ -137,37 +139,7 @@ __device__ __forceinline__ float Materialize(float v) {
   return v;
 }
 
-/// Lane i receives lane (i ^ offset)'s value, as __shfl_xor(v, offset) does
-/// across a wave32. On gfx1151 it is a DPP row_xmask (offsets below 16) or
-/// v_permlanex16 (16): a register move instead of an LDS crossbar round trip
-/// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
-/// every lane must be active, as the shuffle's callers already require.
-__device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
-  switch (offset) {
-    case 1:
-      return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
-    case 2:
-      return __builtin_amdgcn_update_dpp(0, v, 0x162, 0xF, 0xF, false);
-    case 4:
-      return __builtin_amdgcn_update_dpp(0, v, 0x164, 0xF, 0xF, false);
-    case 8:
-      return __builtin_amdgcn_update_dpp(0, v, 0x168, 0xF, 0xF, false);
-    case 16:
-      return __builtin_amdgcn_permlanex16(v, v, 0x76543210, 0xfedcba98, false,
-                                          false);
-  }
-#endif
-  return __shfl_xor(v, offset);
-}
-
-__device__ __forceinline__ unsigned XorLane(unsigned v, int offset) {
-  return static_cast<unsigned>(XorLane(static_cast<int>(v), offset));
-}
-
-__device__ __forceinline__ float XorLane(float v, int offset) {
-  return __builtin_bit_cast(float, XorLane(__builtin_bit_cast(int, v), offset));
-}
+using ::gufo::hip::XorLane;
 
 /// mmq's quantize_q8_1 for element `i` of contiguous rows (row width a
 /// multiple of 32), byte for byte: lane i % 32 of an aligned 32-lane group
@@ -302,19 +274,10 @@ __device__ __forceinline__ float4 Load4(const __half* p) {
   return float4{lo.x, lo.y, hi.x, hi.y};
 }
 
-/// The W8A8 GEMM's activation tiles: 16 tokens x one 32-wide K block,
-/// codes in fragment order (two 256-byte halves of 16 tokens x 16 codes)
-/// followed by the sixteen per-token scales.
-constexpr std::size_t kQ8ActTileTokens = 16;
-constexpr std::size_t kQ8ActTileBytes = 576;
-constexpr std::size_t kQ8ActScaleOffset = 512;
-__device__ __forceinline__ std::int8_t* Q8ActTile(void* base,
-                                                  std::size_t num_blocks,
-                                                  std::size_t tt,
-                                                  std::size_t kb) {
-  return static_cast<std::int8_t*>(base) +
-         (((tt * num_blocks) + kb) * kQ8ActTileBytes);
-}
+using ::gufo::hip::kQ8ActScaleOffset;
+using ::gufo::hip::kQ8ActTileBytes;
+using ::gufo::hip::kQ8ActTileTokens;
+using ::gufo::hip::Q8ActTile;
 
 /// SsmConvKernel with one thread per (channel, kTokensPerThread tokens) for
 /// the 4-tap kernel: the taps stay in one float4 and the window slides in
@@ -571,22 +534,7 @@ __device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
   asm volatile("" ::: "memory");
 }
 
-// W8A8 int8 WMMA GEMM over the GGUF Q8_0 weights, ported from the Qwen 27B
-// route (src/models/qwen/hip/kernels/prefill_quant_gemm.hip,
-// opt-c163-blocked-w8a8 with the opt-c179 addressing). Weights stay in their
-// row-major 34-byte block_q8_0 layout; activations are quantized per 32-wide
-// block into WMMA B-fragment order:
-//
-//   tile(tt, kb) = [b0: 16 tokens x 16 bytes]   offset   0
-//                  [b1: 16 tokens x 16 bytes]   offset 256
-//                  [16 fp32 token scales    ]   offset 512
-//
-// with tt = token / 16 and kb the 32-element K block, 576 bytes per tile.
-struct Q8_0Block {
-  __half d;
-  std::int8_t qs[32];
-};
-static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
+using ::gufo::hip::Q8_0Block;
 
 // Routed F16 WMMA expert GEMM. The int8 kernel above pays a float epilogue
 // and an activation-sum correction every K block because the per-32 scales

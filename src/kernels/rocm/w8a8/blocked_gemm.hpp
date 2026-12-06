@@ -19,105 +19,12 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip {
 
 using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
-
-// Tiled Q8_1 activation layout (opt-c163-blocked-w8a8).
-//
-// Activations are written straight into WMMA B-fragment order so both the LDS
-// staging copy and the fragment reads are contiguous:
-//
-//   tile(tt, kb) = [b0: 16 tokens x 16 bytes]   offset   0
-//                  [b1: 16 tokens x 16 bytes]   offset 256
-//                  [16 fp32 token scales    ]   offset 512
-//
-// with tt = token / 16 and kb the 32-element K block. The 576-byte stride keeps
-// every fragment and scale vector 16-byte aligned. For a token count that is a
-// multiple of 16 this is exactly the same total size as the previous row-major
-// block_q8_1 payload (36 bytes per 32 elements), followed by the sum sidecar.
-constexpr std::size_t kQ8ActTileTokens = 16;
-constexpr std::size_t kQ8ActTileBytes = 576;
-constexpr std::size_t kQ8ActScaleOffset = 512;
-constexpr std::size_t kQ8ActSumTileBytes = kQ8ActTileTokens * sizeof(float);
-
-/// Byte size of the tiled Q8_1 activation buffer for a [batch, k] tensor.
-__host__ __device__ inline std::size_t Q8ActTiledBytes(std::size_t batch,
-                                                       std::size_t k) {
-  const std::size_t tiles = (batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens;
-  return tiles * (k / 32) * kQ8ActTileBytes;
-}
-
-/// Byte size of the per-token activation-sum sidecar. Keeping it
-/// after the tiled payload leaves the Q8_1 layout and every Q8 kernel
-/// unchanged.
-__host__ __device__ inline std::size_t Q8ActSumBytes(std::size_t batch,
-                                                     std::size_t k) {
-  const std::size_t tiles = (batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens;
-  return tiles * (k / 32) * kQ8ActSumTileBytes;
-}
-
-__device__ __forceinline__ float* Q8ActSumSidecar(void* base, std::size_t batch,
-                                                  std::size_t k) {
-  return reinterpret_cast<float*>(static_cast<std::uint8_t*>(base) +
-                                  Q8ActTiledBytes(batch, k));
-}
-
-__device__ __forceinline__ const float* Q8ActSumSidecar(const void* base,
-                                                        std::size_t batch,
-                                                        std::size_t k) {
-  return reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(base) +
-                                        Q8ActTiledBytes(batch, k));
-}
-
-__device__ __forceinline__ std::int8_t* Q8ActTile(void* base,
-                                                  std::size_t num_blocks,
-                                                  std::size_t tt,
-                                                  std::size_t kb) {
-  return static_cast<std::int8_t*>(base) +
-         (((tt * num_blocks) + kb) * kQ8ActTileBytes);
-}
-
-__device__ __forceinline__ const std::int8_t* Q8ActTile(const void* base,
-                                                        std::size_t num_blocks,
-                                                        std::size_t tt,
-                                                        std::size_t kb) {
-  return static_cast<const std::int8_t*>(base) +
-         (((tt * num_blocks) + kb) * kQ8ActTileBytes);
-}
-
-/// Writes one lane's quantized byte and (lane 0) the block scale into the tiled
-/// layout. `lane_id` is the element index inside the 32-element block.
-template<bool StoreActivationSum>
-__device__ __forceinline__ void StoreQ8ActLane(void* y, std::size_t batch,
-                                               std::size_t num_blocks,
-                                               std::size_t tok, std::size_t blk,
-                                               std::size_t lane_id, float d,
-                                               std::int8_t q) {
-  const std::size_t tt = tok / kQ8ActTileTokens;
-  const std::size_t tl = tok % kQ8ActTileTokens;
-  std::int8_t* tile = Q8ActTile(y, num_blocks, tt, blk);
-  const std::size_t half = lane_id >> 4u;
-  const std::size_t pos = lane_id & 15u;
-  tile[(half * 256) + (tl * 16) + pos] = q;
-  if (lane_id == 0) {
-    *reinterpret_cast<float*>(tile + kQ8ActScaleOffset + (tl * sizeof(float))) =
-        d;
-  }
-  if constexpr (StoreActivationSum) {
-    int qsum = static_cast<int>(q);
-    for (int off = 16; off > 0; off >>= 1) {
-      qsum += __shfl_xor(qsum, off);
-    }
-    if (lane_id == 0) {
-      float* sums = Q8ActSumSidecar(y, batch, num_blocks * 32);
-      sums[(((tt * num_blocks) + blk) * kQ8ActTileTokens) + tl] =
-          d * static_cast<float>(qsum);
-    }
-  }
-}
 
 template<int WaveSize>
 using WmmaQuantAccumulator =

@@ -677,26 +677,13 @@ __global__ void GdnEpilogueKernel(const float* raw, const float* z,
   const std::size_t tok = row / v_heads;
   const std::size_t head = row % v_heads;
   const std::size_t num_blocks = (static_cast<std::size_t>(v_heads) * d) / 32;
-  const std::size_t tl = tok % kQ8ActTileTokens;
 #pragma unroll
   for (std::uint32_t r = 0; r < per_lane; ++r) {
     const std::uint32_t i = r * warpSize + lane;
     const float n = v[r] * scale * norm_w[i] * SigmoidF(zrow[i]);
-    float max_abs = fabsf(n);
-    for (int off = 16; off > 0; off >>= 1) {
-      max_abs = fmaxf(max_abs, XorLane(max_abs, off));
-    }
-    const float dq = max_abs / 127.0F;
-    const float id = (dq != 0.0F) ? (1.0F / dq) : 0.0F;
-    const auto q = static_cast<std::int8_t>(roundf(n * id));
     const std::size_t kb = ((head * d) + (r * warpSize)) / 32;
-    std::int8_t* tile =
-        Q8ActTile(out_q8, num_blocks, tok / kQ8ActTileTokens, kb);
-    tile[((lane >> 4u) * 256) + (tl * 16) + (lane & 15u)] = q;
-    if (lane == 0) {
-      *reinterpret_cast<float*>(tile + kQ8ActScaleOffset +
-                                (tl * sizeof(float))) = dq;
-    }
+    ::gufo::hip::StoreQ8PayloadLane(out_q8, num_blocks, tok, kb, lane,
+                                    ::gufo::hip::QuantizeQ8WaveLane(n));
   }
 }
 
@@ -746,25 +733,12 @@ __device__ __forceinline__ void GdnEpilogueRow(
   const std::size_t tok = row / v_heads;
   const std::size_t head = row % v_heads;
   const std::size_t num_blocks = (static_cast<std::size_t>(v_heads) * d) / 32;
-  const std::size_t tl = tok % kQ8ActTileTokens;
 #pragma unroll
   for (std::uint32_t r = 0; r < per_lane; ++r) {
     const float n = normed(r);
-    float max_abs = fabsf(n);
-    for (int off = 16; off > 0; off >>= 1) {
-      max_abs = fmaxf(max_abs, XorLane(max_abs, off));
-    }
-    const float dq = max_abs / 127.0F;
-    const float id = (dq != 0.0F) ? (1.0F / dq) : 0.0F;
-    const auto q = static_cast<std::int8_t>(roundf(n * id));
     const std::size_t kb = ((head * d) + (r * warpSize)) / 32;
-    std::int8_t* tile =
-        Q8ActTile(out_q8, num_blocks, tok / kQ8ActTileTokens, kb);
-    tile[((lane >> 4u) * 256) + (tl * 16) + (lane & 15u)] = q;
-    if (lane == 0) {
-      *reinterpret_cast<float*>(tile + kQ8ActScaleOffset +
-                                (tl * sizeof(float))) = dq;
-    }
+    ::gufo::hip::StoreQ8PayloadLane(out_q8, num_blocks, tok, kb, lane,
+                                    ::gufo::hip::QuantizeQ8WaveLane(n));
   }
 }
 

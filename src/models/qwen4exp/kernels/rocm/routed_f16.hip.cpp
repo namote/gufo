@@ -16,13 +16,7 @@ namespace {
 // output row or -1 for padding.
 constexpr std::size_t kRoutedTileTokens = 16;
 
-struct Q4KBlock {
-  __half d;
-  __half dmin;
-  std::uint8_t scales[12];
-  std::uint8_t qs[128];
-};
-static_assert(sizeof(Q4KBlock) == 144, "block_q4_K must be 144 bytes");
+using ::gufo::hip::Q4KBlock;
 
 struct Q5_1Block {
   __half d;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <numeric>
@@ -15,8 +16,44 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace {
+
+// Two token tiles and two K blocks exercise each fragment half and the row
+// stride.
+void TestTiledQ8Activation() {
+  constexpr std::size_t rows = 17, blocks = 2;
+  std::array<std::int8_t, 4 * 576> payload{}, expected{};
+  for (std::size_t token = 0; token < rows; ++token) {
+    for (std::size_t block = 0; block < blocks; ++block) {
+      const float scale =
+          token + block == 0 ? 0.0F : std::ldexp(1.0F, (token + block) % 5);
+      const auto tile = (token / 16 * blocks + block) * 576;
+      const auto row = token % 16;
+      std::memcpy(expected.data() + tile + 512 + row * sizeof(float), &scale,
+                  sizeof(float));
+      for (std::size_t lane = 0; lane < 32; ++lane) {
+        float value =
+            static_cast<float>((lane + 3 * token + 7 * block) % 63) - 31.5F;
+        if (lane == 0)
+          value = -127.0F;
+        if (lane == 31)
+          value = 127.0F;
+        const auto sample =
+            gufo::hip::QuantizeQ8Value(value * scale, 127.0F * scale);
+        gufo::hip::StoreQ8PayloadLane(payload.data(), blocks, token, block,
+                                      lane, sample);
+        expected[tile + lane / 16 * 256 + row * 16 + lane % 16] =
+            scale == 0 ? 0 : static_cast<std::int8_t>(std::lround(value));
+      }
+    }
+  }
+  if (payload != expected) {
+    std::cerr << "Tiled Q8 bytes differ from the FP32 reference\n";
+    std::exit(1);
+  }
+}
 
 constexpr std::size_t kBlockElements = 256;
 
@@ -450,6 +487,7 @@ void TestModelRows(const std::filesystem::path& model_path) {
 }  // namespace
 
 int main() {
+  TestTiledQ8Activation();
   TestQ4();
   TestQ6();
   TestQ3();

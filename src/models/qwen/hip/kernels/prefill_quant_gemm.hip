@@ -8,39 +8,6 @@
 
 namespace gufo::hip {
 
-template<bool StoreActivationSum, typename T>
-__global__ void QuantizeActivationToQ8_1Kernel(const T* __restrict__ x,
-                                               void* __restrict__ y,
-                                               std::size_t batch,
-                                               std::size_t k) {
-  const std::size_t num_blocks = k / 32;
-  const std::size_t b_idx =
-      (blockIdx.x * (blockDim.x >> 5u)) + (threadIdx.x >> 5u);
-  const std::size_t lane_id = threadIdx.x & 31u;
-
-  const std::size_t total_blocks = batch * num_blocks;
-  if (b_idx >= total_blocks) {
-    return;
-  }
-
-  const std::size_t tok = b_idx / num_blocks;
-  const std::size_t blk = b_idx % num_blocks;
-  const std::size_t elem_idx = (tok * k) + (blk * 32) + lane_id;
-
-  const float val = static_cast<float>(x[elem_idx]);
-  float max_abs = fabsf(val);
-  for (int off = 16; off > 0; off >>= 1) {
-    max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off));
-  }
-
-  const float d = max_abs / 127.0F;
-  const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-  const int8_t q = static_cast<int8_t>(roundf(val * id));
-
-  StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, blk, lane_id, d,
-                                     q);
-}
-
 // opt-c173-norm-quant: optional residual add, RMSNorm, and the tiled Q8_1
 // quantization in one pass.
 //

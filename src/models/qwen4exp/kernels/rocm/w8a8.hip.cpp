@@ -159,40 +159,6 @@ __global__ void QuantizeQ8TiledVec4Kernel(const float* __restrict__ x,
   }
 }
 
-/// One wave per (token, 32-wide K block): per-block absmax scale, codes
-/// written straight into the fragment order the GEMM stages from.
-__global__ void QuantizeQ8TiledKernel(const float* __restrict__ x,
-                                      void* __restrict__ y, std::size_t batch,
-                                      std::size_t k) {
-  const std::size_t num_blocks = k / 32;
-  const std::size_t b_idx =
-      (blockIdx.x * (blockDim.x >> 5u)) + (threadIdx.x >> 5u);
-  const std::size_t lane_id = threadIdx.x & 31u;
-  if (b_idx >= batch * num_blocks) {
-    return;
-  }
-  const std::size_t tok = b_idx / num_blocks;
-  const std::size_t blk = b_idx % num_blocks;
-  const float val = x[(tok * k) + (blk * 32) + lane_id];
-  float max_abs = fabsf(val);
-  for (int off = 16; off > 0; off >>= 1) {
-    max_abs = fmaxf(max_abs, XorLane(max_abs, off));
-  }
-  const float d = max_abs / 127.0F;
-  const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-  const auto q = static_cast<std::int8_t>(roundf(val * id));
-  const std::size_t tt = tok / kQ8ActTileTokens;
-  const std::size_t tl = tok % kQ8ActTileTokens;
-  std::int8_t* tile = Q8ActTile(y, num_blocks, tt, blk);
-  const std::size_t half = lane_id >> 4u;
-  const std::size_t pos = lane_id & 15u;
-  tile[(half * 256) + (tl * 16) + pos] = q;
-  if (lane_id == 0) {
-    *reinterpret_cast<float*>(tile + kQ8ActScaleOffset + (tl * sizeof(float))) =
-        d;
-  }
-}
-
 // Preserve the separate scale/SiLU kernel's F32 intermediates before narrowing.
 // Without these compiler boundaries, fused F16 output can round differently.
 __device__ __forceinline__ float HcScaledSilu(float value) {
@@ -536,7 +502,7 @@ std::size_t Q8TiledBytes(std::size_t batch, std::size_t k) {
   constexpr std::size_t kMacroTokens = 128;
   const std::size_t padded =
       (batch + kMacroTokens - 1) / kMacroTokens * kMacroTokens;
-  return (padded / kQ8ActTileTokens) * (k / 32) * kQ8ActTileBytes;
+  return ::gufo::hip::Q8ActTiledBytes(padded, k);
 }
 
 void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
@@ -553,8 +519,10 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
     return;
   }
   const std::size_t waves = kThreads / 32;
-  hipLaunchKernelGGL(QuantizeQ8TiledKernel, dim3((blocks + waves - 1) / waves),
-                     dim3(kThreads), 0, stream, x, out, batch, k);
+  hipLaunchKernelGGL(
+      (::gufo::hip::QuantizeActivationToQ8_1Kernel<false, float>),
+      dim3((blocks + waves - 1) / waves), dim3(kThreads), 0, stream, x, out,
+      batch, k);
 }
 
 /// Tokens [first, batch) of a W8A8 GEMM with W8A8BlockedWmmaGEMMKernel's
