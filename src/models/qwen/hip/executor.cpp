@@ -127,15 +127,15 @@ void QwenGpuExecutor::EnsureVerificationLogits(std::size_t batch_size) {
 
 QwenGpuMemoryUsage QwenGpuExecutor::EstimateMemoryUsage(
     const models::qwen::ModelConfig& config, std::uint32_t max_context,
-    QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv) {
+    QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv,
+    std::size_t verification_rows, std::size_t capture_layers) {
   auto usage = QwenGpuArena::EstimateMemoryUsage(config, max_context, policy,
                                                  shared_scratch, shared_kv);
   usage.temporary_scratch_bytes += EstimateGpuSamplingWorkspaceBytes(
       config.GenerationVocabSize(), max_context);
-  // Reserve the bounded fallback for eight requests with eight rows each.
-  // Large arenas reuse FFN scratch and normally retain fewer rows.
-  const std::size_t rows = std::min<std::size_t>(max_context, 64);
-  const std::size_t features = rows * 5 * config.hidden_size;
+  const auto rows = std::min<std::size_t>(verification_rows,
+                                          QwenGpuArena::PassRows(max_context));
+  const std::size_t features = rows * capture_layers * config.hidden_size;
   const std::size_t feature_rows =
       (features + config.vocab_size - 1) / config.vocab_size;
   usage.temporary_scratch_bytes +=

@@ -74,10 +74,9 @@ std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader>,
     throw std::logic_error("fake inkling2 engine: use CreateFakeEngine");
   auto e = std::unique_ptr<Engine>(new Engine());
   e->impl_ = std::make_unique<Impl>();
-  e->max_context_ = max_context;
   e->ubatch_ = g_create->ubatch;
-  e->capacities_ =
-      core::Capacities::FromRows(sessions.value_or(kMaxVerifyRows), e->ubatch_);
+  e->capacities_ = core::Capacities::FromRows(sessions.value_or(kMaxVerifyRows),
+                                              e->ubatch_, 0, max_context);
   e->kv_ = kv;
   e->kvarn_ = KvarnFormatOf(kv);
   auto state = g_create->state;
@@ -98,16 +97,16 @@ std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader>,
 
 std::size_t Engine::session_bytes() const {
   return inkling2::StateLayout(config(), ring_rows(), false, kv_)
-      .SessionBytes(max_context_);
+      .SessionBytes(capacities_.context);
 }
 
 std::size_t Engine::demand_mapped_bytes() const {
   if (!demand_mapped())
     return 0;
   if (IsKvarn(kv_))
-    return context_regions() * KvarnRegionSubRows(kvarn_, max_context_) *
+    return context_regions() * KvarnRegionSubRows(kvarn_, capacities_.context) *
            kKvarnSubRowBytes;
-  return context_regions() * std::size_t{max_context_} * kKvRowBytes;
+  return context_regions() * std::size_t{capacities_.context} * kKvRowBytes;
 }
 
 bool Engine::demand_mapped() const {
@@ -125,9 +124,9 @@ std::size_t Engine::context_regions() const {
 std::size_t Engine::context_pages() const {
   if (IsKvarn(kv_))
     return context_regions() *
-           KvarnRecordPages(kvarn_, KvarnRecordRows(max_context_));
+           KvarnRecordPages(kvarn_, KvarnRecordRows(capacities_.context));
   const std::size_t rows = mem::kPageBytes / kKvRowBytes;
-  return context_regions() * ((max_context_ + rows - 1) / rows);
+  return context_regions() * ((capacities_.context + rows - 1) / rows);
 }
 
 std::size_t Engine::block_rows() const {
@@ -158,13 +157,13 @@ std::unique_ptr<Session> Engine::NewSession() {
       if (kvarn) {
         k[i] = declaration.Context(
             {.row_bytes = kKvarnSubRowBytes,
-             .rows = KvarnRegionSubRows(kvarn_, max_context_)});
+             .rows = KvarnRegionSubRows(kvarn_, capacities_.context)});
         continue;
       }
-      k[i] =
-          declaration.Context({.row_bytes = kKvRowBytes, .rows = max_context_});
-      v[i] =
-          declaration.Context({.row_bytes = kKvRowBytes, .rows = max_context_});
+      k[i] = declaration.Context(
+          {.row_bytes = kKvRowBytes, .rows = capacities_.context});
+      v[i] = declaration.Context(
+          {.row_bytes = kKvRowBytes, .rows = capacities_.context});
     }
   std::string error;
   s->state_ = mem::SessionState::Create(declaration, pages_, &error);
@@ -191,7 +190,7 @@ std::unique_ptr<Session> Engine::NewSession() {
       sl.rows = kKvarnPlaneRows;
       continue;
     }
-    const std::size_t rows = global ? max_context_ : ring_rows();
+    const std::size_t rows = global ? capacities_.context : ring_rows();
     if (global) {
       sl.k = s->state_->data(k[i]);
       sl.v = s->state_->data(v[i]);
@@ -257,7 +256,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
                      std::span<const std::size_t> checkpoints,
                      const PrefillCheckpointConsumer& on_checkpoint) {
   std::unique_lock<std::mutex> lock(mutex_);
-  if (s.pos_ + tokens.size() > max_context_)
+  if (s.pos_ + tokens.size() > capacities_.context)
     throw std::runtime_error("inkling2 fake: context exhausted");
   if (!checkpoints.empty()) {
     if (!on_checkpoint || checkpoints.size() > kMaxPassCheckpoints)

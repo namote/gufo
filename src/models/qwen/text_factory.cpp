@@ -504,7 +504,10 @@ public:
             session_count, pass_scratch_->rows(),
             dflash_model_ ? dflash_model_->ProposalCapacity(
                                 speculative_options_.max_draft_tokens)
-                          : 0U)) {
+                          : 0U,
+            max_context)) {
+    if (auto* bank = model_->LoraDevice())
+      bank->DescribeCapacity(capacities_);
     hip::CheckQwenBatchShape(*model_, capacities_.batch);
     Logger::Info("loader",
                  "event=shared_pass_scratch rows=" +
@@ -514,6 +517,11 @@ public:
     const auto recurrent = execution_policy_.recurrent_state_storage;
     const auto abi = QwenStateAbi(dflash_model_ != nullptr, kv, recurrent);
     const bool mtp = !speculative_options_.local_mtp_path.empty();
+    if (mtp)
+      capacities_.draft =
+          core::Capacities::FromRows(1, pass_scratch_->rows(),
+                                     speculative_options_.max_draft_tokens)
+              .draft;
     std::optional<DraftIdentity> draft;
     std::vector<IdentityField> layout{
         {"state_abi", abi},
@@ -693,16 +701,21 @@ public:
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
     // Sessions claim no FP16 KV: the shared pool, allocated at construction,
     // holds it for all of them and is already out of the free figure below.
+    const auto proposal_rows = std::size_t{capacities_.draft} + 1;
+    const auto verifier_rows = dflash_model_
+                                   ? capacities_.batch * proposal_rows
+                                   : std::max(capacities_.batch, proposal_rows);
     auto usage = hip::QwenGpuExecutor::EstimateMemoryUsage(
         model_->GetConfig(), max_context_, execution_policy_, true,
-        kv_pool_ != nullptr);
+        kv_pool_ != nullptr, verifier_rows,
+        dflash_model_ ? dflash_model_->GetDFlashConfig().target_layer_ids.size()
+                      : 0);
     usage.request_state_bytes += hip::QwenGpuArena::RecurrentStateBytes(
         model_->GetConfig(), execution_policy_);
-    if (capacities_.draft || !speculative_options_.local_mtp_path.empty())
+    if (capacities_.draft)
       usage.request_state_bytes += hip::QwenGpuArena::ReplayBytes(
           model_->GetConfig(),
-          std::max(hip::kDefaultSsmReplayRows,
-                   std::size_t{speculative_options_.max_draft_tokens} + 1));
+          std::max(hip::kDefaultSsmReplayRows, proposal_rows));
     if (const auto* bank = model_->LoraDevice()) {
       usage.request_state_bytes +=
           bank->MatrixCount() * bank->StackStride() * sizeof(hip::QwenLoraWord);
@@ -1099,7 +1112,7 @@ private:
   // FP16 attention rows of every session, taken in blocks as they write;
   // null for the FP32 reference policy.
   std::shared_ptr<hip::KvBlockPool> kv_pool_;
-  const core::Capacities capacities_;
+  core::Capacities capacities_;
 
   // `bytes` zero: every session at the full context, the memory each would
   // otherwise hold. An explicit size is used as given.

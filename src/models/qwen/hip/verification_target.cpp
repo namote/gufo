@@ -206,6 +206,9 @@ core::speculative::LoadedDraft QwenGpuExecutor::LoadDraft(
   if (path.empty())
     throw std::invalid_argument(mtp ? "MTP requires --mtp-model"
                                     : "DFlash2 requires --dflash-model");
+  if (!minimum_width || minimum_width > width || width >= GetMaxPromptBatch())
+    throw std::invalid_argument(
+        "draft width is outside the target verification workspace");
   const auto draft_policy = mtp ? speculative::DFlashDraftPolicy::kAdaptive
                                 : speculative::ParseDFlashDraftPolicy(policy);
   std::string error;
@@ -235,12 +238,11 @@ core::speculative::LoadedDraft QwenGpuExecutor::LoadDraft(
         QwenDFlashGpuModel::Create(std::move(reader), GetSharedModel(), &error);
     if (!weights)
       throw std::runtime_error(error);
+    binding.options.max_draft_tokens = weights->ProposalCapacity(width);
     binding.make_session = DraftSessions<QwenDFlashGpuDraftBackend>(
         *this, std::move(weights),
         QwenDFlashGpuDraftConfig{GetMaxContext(), width, draft_policy});
   }
-  if (width >= GetMaxPromptBatch())
-    throw std::invalid_argument("draft exceeds target verification workspace");
   arena_.SetDraftWidth(width);
   return binding;
 }

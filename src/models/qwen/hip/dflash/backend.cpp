@@ -208,8 +208,7 @@ QwenDFlashGpuDraftBackend::QwenDFlashGpuDraftBackend(
 std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     std::shared_ptr<const QwenDFlashGpuModel> model,
     QwenDFlashGpuDraftConfig config, std::string* error_msg) {
-  if (model == nullptr || config.max_draft_tokens == 0 ||
-      config.max_draft_tokens >= model->GetDFlashConfig().block_size) {
+  if (model == nullptr || !model->SupportsProposal(config.max_draft_tokens)) {
     if (error_msg != nullptr) {
       *error_msg = "DFlash GPU draft configuration is invalid";
     }

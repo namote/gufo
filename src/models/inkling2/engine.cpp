@@ -3234,7 +3234,7 @@ std::unique_ptr<Engine> Engine::Create(
     auto e = std::unique_ptr<Engine>(new Engine());
     e->configured_batch_ = sessions.has_value();
     e->capacities_ = core::Capacities::FromRows(
-        sessions.value_or(kMaxVerifyRows), e->ubatch_);
+        sessions.value_or(kMaxVerifyRows), e->ubatch_, 0, max_context);
     e->kv_ = kv;
     e->kvarn_ = KvarnFormatOf(kv);
     std::string why;
@@ -3248,7 +3248,6 @@ std::unique_ptr<Engine> Engine::Create(
     if (dense == DensePrecision::kQ8_0)
       e->dense_q8_tensors_ = RetypeDenseToQ8_0(e->weights_);
     e->reader_ = std::move(reader);
-    e->max_context_ = max_context;
     int dev = 0;
     Check(hipGetDevice(&dev), "device");
     hipDeviceProp_t prop{};
@@ -3346,13 +3345,15 @@ Engine::StateLayout Engine::DeclareState() const {
       // in 1 KiB sub-rows as groups end (kvarn_layout.hpp).
       layout.k[i] = state.Fixed(kKvarnPlaneBytes);
       layout.v[i] = state.Fixed(kKvarnPlaneBytes);
-      layout.rec[i] =
-          state.Context({.row_bytes = kKvarnSubRowBytes,
-                         .rows = KvarnRegionSubRows(kvarn_, max_context_)});
+      layout.rec[i] = state.Context(
+          {.row_bytes = kKvarnSubRowBytes,
+           .rows = KvarnRegionSubRows(kvarn_, capacities_.context)});
     } else if (weights_.config.global_layer[phys]) {
       // Global visits keep every position: rows backed as they are written.
-      layout.k[i] = state.Context({.row_bytes = kv_row, .rows = max_context_});
-      layout.v[i] = state.Context({.row_bytes = kv_row, .rows = max_context_});
+      layout.k[i] =
+          state.Context({.row_bytes = kv_row, .rows = capacities_.context});
+      layout.v[i] =
+          state.Context({.row_bytes = kv_row, .rows = capacities_.context});
     } else {
       // Window visits keep a ring of window + one ubatch rows.
       layout.k[i] = state.Fixed(kv_row * ring);
@@ -3371,9 +3372,9 @@ Engine::StateLayout Engine::DeclareState() const {
         layout.dv[l] = state.Fixed(kv_row * ring);
       } else {
         layout.dk[l] =
-            state.Context({.row_bytes = kv_row, .rows = max_context_});
+            state.Context({.row_bytes = kv_row, .rows = capacities_.context});
         layout.dv[l] =
-            state.Context({.row_bytes = kv_row, .rows = max_context_});
+            state.Context({.row_bytes = kv_row, .rows = capacities_.context});
       }
     }
     layout.df = state.Fixed(2304 * 4);
@@ -3443,7 +3444,7 @@ std::unique_ptr<Session> Engine::NewSession() {
     const int phys = i < 24 ? i : 6 + (i - 24) % 12;
     auto& sl = s->slots_[i];
     sl.global = weights_.config.global_layer[phys];
-    sl.rows = sl.global ? max_context_ : ring;
+    sl.rows = sl.global ? capacities_.context : ring;
     sl.k = state.data(layout.k[i]);
     sl.v = state.data(layout.v[i]);
     sl.conv = state.data<float>(layout.conv[i]);
@@ -3471,7 +3472,7 @@ std::unique_ptr<Session> Engine::NewSession() {
     for (int l = 0; l < 3; ++l) {
       s->draft_.k[l] = state.data(layout.dk[l]);
       s->draft_.v[l] = state.data(layout.dv[l]);
-      s->draft_.cap[l] = Drafter::WindowLayer(l) ? ring : max_context_;
+      s->draft_.cap[l] = Drafter::WindowLayer(l) ? ring : capacities_.context;
       if (!Drafter::WindowLayer(l)) {
         s->regions_.push_back(state.region(layout.dk[l]));
         s->regions_.push_back(state.region(layout.dv[l]));
@@ -3519,7 +3520,7 @@ void Engine::DecodeBatch(std::span<Session* const> sessions,
     for (std::size_t j = 0; j < i; ++j)
       if (sessions[j] == &s)
         throw std::runtime_error("inkling2: duplicate session in decode batch");
-    if (s.pos_ + 1 > max_context_)
+    if (s.pos_ + 1 > capacities_.context)
       throw std::runtime_error("inkling2: context exhausted");
     if (tokens[i] < 0 ||
         static_cast<std::uint32_t>(tokens[i]) >= weights_.config.n_vocab_text)
@@ -3560,7 +3561,7 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
     for (std::size_t j = 0; j < i; ++j)
       if (sessions[j] == &s)
         throw std::runtime_error("inkling2: duplicate session in decode batch");
-    if (s.pos_ + 1 > max_context_)
+    if (s.pos_ + 1 > capacities_.context)
       throw std::runtime_error("inkling2: context exhausted");
     if (tokens[i] < 0 ||
         static_cast<std::uint32_t>(tokens[i]) >= weights_.config.n_vocab_text)
@@ -3590,7 +3591,7 @@ std::size_t Engine::VerifyRows(const Session& s) const {
     return c;
   };
   std::size_t n = 1;
-  while (n < kMaxVerifyRows && s.pos_ + n < max_context_ &&
+  while (n < kMaxVerifyRows && s.pos_ + n < capacities_.context &&
          bucket(s.pos_ + n) == bucket(s.pos_))
     ++n;
   return n;
@@ -3799,6 +3800,7 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
       return false;
     }
     I.dpass.resize(I.decode_rows);
+    device->DescribeCapacity(capacities_);
     I.lora = std::move(device);
     I.InitLora();
     I.ShareDraftHeadLora();
@@ -3911,7 +3913,7 @@ void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
 
 void Engine::Step(Session& s, std::int32_t token, std::int32_t* argmax) {
   const std::lock_guard lock(mutex_);
-  if (s.pos_ + 1 > max_context_)
+  if (s.pos_ + 1 > capacities_.context)
     throw std::runtime_error("inkling2: context exhausted");
   if (token < 0 ||
       static_cast<std::uint32_t>(token) >= weights_.config.n_vocab_text)
@@ -3926,7 +3928,7 @@ void Engine::Step(Session& s, std::int32_t token, std::int32_t* argmax) {
 
 void Engine::Decode(Session& s, std::int32_t token) {
   const std::lock_guard lock(mutex_);
-  if (s.pos_ + 1 > max_context_)
+  if (s.pos_ + 1 > capacities_.context)
     throw std::runtime_error("inkling2: context exhausted");
   if (token < 0 ||
       static_cast<std::uint32_t>(token) >= weights_.config.n_vocab_text)
@@ -3979,7 +3981,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
                      std::span<const std::size_t> checkpoints,
                      const PrefillCheckpointConsumer& on_checkpoint) {
   std::unique_lock<std::mutex> lock(mutex_);
-  if (s.pos_ + tokens.size() > max_context_)
+  if (s.pos_ + tokens.size() > capacities_.context)
     throw std::runtime_error("inkling2: context exhausted");
   for (auto t : tokens)
     if (t < 0 || static_cast<std::uint32_t>(t) >= weights_.config.n_vocab_text)

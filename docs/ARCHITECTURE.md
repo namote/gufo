@@ -52,10 +52,8 @@ layer and `src/cli/serve` stays serving; code moves only when its stage
 `src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
 below (`src/models/inkling2/{descriptor,runner}.hpp`, `src/ext/text.hpp`,
 `src/core/quant/exl3/coverage.cpp`); models including each other (`qwen4exp`
-and `inkling2` include `src/models/qwen/...`;
-`src/kernels/rocm/session/abliteration_row.hpp` includes
-`src/models/qwen/abliteration.hpp`). `src/models/qwen` splits into the family
-(`src/families/qwen`: control tokens, chat templates, tokenizer, shared
+and `inkling2` include `src/models/qwen/...`). `src/models/qwen` splits into
+the family (`src/families/qwen`: control tokens, chat templates, tokenizer, shared
 blocks) and the 27B model.
 
 Upstream gufo reorganized along a similar layer direction after the fork
@@ -304,11 +302,7 @@ tests, the `UsesComponentCache` virtual and the old snapshot virtuals.
   EXPERIMENTS.md until measured.
 
 **Replaces:** `kBatchSessions` (`qwen4exp/runtime/executor.hpp`, 40
-references), `kMaxDecodeBatch` (`qwen/hip/batched_decode.cpp`,
-`inkling2/engine.hpp`), `kDFlashMaxSharedBatch`,
-`inkling2::DSpark::kMaxSessions`. `kMaxSessionLoras`, `kMaxRank` and
-`kMaxSpans` (`kernels/rocm/adapt/lora_types.hpp`, repeated in
-`core/adapt`) become one shape rule of the add-term kernel.
+references) and the small-matrix dispatch threshold `kDFlashMaxSharedBatch`.
 
 ## 10. Numerics policy
 

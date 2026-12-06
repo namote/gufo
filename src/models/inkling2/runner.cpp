@@ -384,15 +384,14 @@ public:
   using MakeResources = decltype(Inkling2RunnerOptions::make_cache_resources);
   Inkling2Runner(std::shared_ptr<Engine> engine,
                  std::unique_ptr<::inkling2::text::Tokenizer> tok,
-                 std::uint32_t max_context, cache::Identity identity,
-                 bool durable, MakeResources make_resources,
+                 cache::Identity identity, bool durable,
+                 MakeResources make_resources,
                  std::unique_ptr<vision::VisionEncoder> vision = nullptr,
                  std::string vision_identity = {})
       : make_resources_(std::move(make_resources)),
         engine_(std::move(engine)),
         ppb_(engine_->pages_per_block()),
         tok_(std::move(tok)),
-        max_context_(max_context),
         identity_(std::move(identity)),
         durable_(durable),
         vision_(std::move(vision)),
@@ -428,7 +427,7 @@ public:
     // Sampling defaults (the official generation config) are the server's
     // kInkling2 preset (text_sampling_defaults.hpp); passes are unsplit.
     return Inkling2Descriptor(
-        max_context_, engine_->batch_capable(), capacities_.batch,
+        capacities_.context, engine_->batch_capable(), capacities_.batch,
         durable_ ? identity_ : cache::Identity{}, engine_->kv_type());
   }
   [[nodiscard]] g::TextRunnerResourceClaim ResourceClaim() const override {
@@ -494,9 +493,9 @@ public:
     if (memory == nullptr)
       return;
     const auto ppb = ppb_;
-    const auto want = PagesToReserve(rows, max_context_, Session::kKvMarginRows,
-                                     session.mapped_pages(), ppb,
-                                     kRowBlockMargin, engine_->block_rows());
+    const auto want = PagesToReserve(
+        rows, capacities_.context, Session::kKvMarginRows,
+        session.mapped_pages(), ppb, kRowBlockMargin, engine_->block_rows());
     if (!memory->ReserveTo(want))
       throw std::length_error(
           "inkling2: state memory: " + std::to_string(want) + " pages for " +
@@ -541,7 +540,7 @@ public:
 
   [[nodiscard]] std::vector<g::TextExecutionPlan> SupportedPlans()
       const override {
-    // Batched decode: one weight pass for up to Engine kMaxDecodeBatch
+    // Batched decode: one weight pass for the loaded number of
     // sessions (AdvanceBatch).
     std::vector<g::TextExecutionPlan> plans{
         {.kind = g::TextExecutionPlanKind::kSerial, .physical_width = 1}};
@@ -1052,7 +1051,7 @@ public:
       return sel;
     }
     const auto& raw = st.session().logits();
-    if (raw.empty() && st.session().position() < max_context_)
+    if (raw.empty() && st.session().position() < capacities_.context)
       throw std::runtime_error("Inkling 2 Mini token selection has no logits");
     return Select(st, sampler, raw, st.session().position());
   }
@@ -1138,7 +1137,7 @@ public:
                                               sampling::SamplerState& sampler,
                                               std::span<const float> raw,
                                               std::size_t position) const {
-    if (position >= max_context_)
+    if (position >= capacities_.context)
       return {.stop = true, .piece = {}};
     if (sampler.ForcedToken() && st.block == Block::kThinking)
       st.budget_closed = true;
@@ -1348,7 +1347,7 @@ public:
       anchor = std::move(*st.pending);
       st.pending.reset();
     } else {
-      if (ss.logits().empty() && ss.position() < max_context_)
+      if (ss.logits().empty() && ss.position() < capacities_.context)
         throw std::runtime_error(
             "Inkling 2 Mini token selection has no logits");
       anchor = Select(st, working, ss.logits(), ss.position());
@@ -1383,7 +1382,7 @@ public:
         !cfg.reasoning_budget && !cfg.penalties_enabled() && cfg.top_k == 0 &&
         cfg.top_p == 1 && cfg.min_p == 0 && !st.budget_closed &&
         !st.call_required &&
-        pos + static_cast<std::size_t>(width) + 1 < max_context_;
+        pos + static_cast<std::size_t>(width) + 1 < capacities_.context;
     std::array<std::uint64_t, Engine::kMaxVerifyRows + 1> draws{};
     std::array<g::TextRunnerToken, Engine::kMaxVerifyRows> sampled{};
     if (parallel) {
@@ -1410,7 +1409,7 @@ public:
     const auto select_row = [&](int j) {
       const std::size_t at = pos + static_cast<std::size_t>(j) + 1;
       g::TextDecodeSelection sel;
-      if (gpu_sampled != nullptr && at < max_context_) {
+      if (gpu_sampled != nullptr && at < capacities_.context) {
         if (gpu_sampled[j] < 0)
           throw std::runtime_error("target logits contain no finite values");
         const auto tk = static_cast<g::TextRunnerToken>(gpu_sampled[j]);
@@ -1434,12 +1433,12 @@ public:
           if (st.block == Block::kThinking)
             st.budget_closed = true;
           const auto tk = static_cast<g::TextRunnerToken>(*forced);
-          const bool stop =
-              at >= max_context_ || (st.stop_at_eos() && tok_->IsStop(tk));
+          const bool stop = at >= capacities_.context ||
+                            (st.stop_at_eos() && tok_->IsStop(tk));
           sel = {.stop = stop,
                  .token = tk,
                  .piece = stop ? std::string{} : Piece(st, tk)};
-        } else if (at >= max_context_) {
+        } else if (at >= capacities_.context) {
           sel = {.stop = true, .piece = {}};
         } else if (amax[j] < 0) {
           throw std::runtime_error("target logits contain no finite values");
@@ -1819,7 +1818,7 @@ public:
     const std::size_t pos = ss.position();
     const bool use_gpu_linear =
         mode.gpu_linear &&
-        pos + static_cast<std::size_t>(draft.width) + 1 < max_context_;
+        pos + static_cast<std::size_t>(draft.width) + 1 < capacities_.context;
     std::array<Engine::LinearSample, Engine::kMaxVerifyRows> ls{};
     if (use_gpu_linear) {
       auto ahead = working;
@@ -1966,7 +1965,7 @@ public:
           for (std::size_t k = 0; k < lanes.size(); ++k) {
             modes[k] = ModeOf(*lanes[k].st, working[lanes[k].i]);
             gpu_lin[k] = modes[k].gpu_linear &&
-                         lanes[k].ss->position() + 1 < max_context_;
+                         lanes[k].ss->position() + 1 < capacities_.context;
             host[k] = !modes[k].greedy && !gpu_lin[k];
             any_greedy = any_greedy || modes[k].greedy;
             any_gpu_lin = any_gpu_lin || gpu_lin[k];
@@ -2001,7 +2000,7 @@ public:
           const auto& l = lanes[k];
           try {
             const std::size_t at = l.ss->position();
-            if (gpu_lin[k] && at >= max_context_) {
+            if (gpu_lin[k] && at >= capacities_.context) {
               l.st->pending = g::TextDecodeSelection{.stop = true, .piece = {}};
             } else if (gpu_lin[k]) {
               if (gpu_samp[k] < 0)
@@ -2020,13 +2019,13 @@ public:
                 if (l.st->block == Block::kThinking)
                   l.st->budget_closed = true;
                 const auto tk = static_cast<g::TextRunnerToken>(*forced);
-                const bool stop = at >= max_context_ ||
+                const bool stop = at >= capacities_.context ||
                                   (l.st->stop_at_eos() && tok_->IsStop(tk));
                 l.st->pending = g::TextDecodeSelection{
                     .stop = stop,
                     .token = tk,
                     .piece = stop ? std::string{} : Piece(*l.st, tk)};
-              } else if (at >= max_context_) {
+              } else if (at >= capacities_.context) {
                 l.st->pending =
                     g::TextDecodeSelection{.stop = true, .piece = {}};
               } else if (amax[k] < 0) {
@@ -2089,7 +2088,7 @@ public:
         l.pos = l.ss->position();
         use_gpu_lin[k] =
             l.mode.gpu_linear &&
-            l.pos + static_cast<std::size_t>(l.width) + 1 < max_context_;
+            l.pos + static_cast<std::size_t>(l.width) + 1 < capacities_.context;
         if (use_gpu_lin[k]) {
           auto ahead = working[l.i];
           const auto& scfg = ahead.config();
@@ -2392,7 +2391,6 @@ private:
   // Growing regions per session (pages per row block), fixed after load.
   std::size_t ppb_;
   std::unique_ptr<::inkling2::text::Tokenizer> tok_;
-  std::uint32_t max_context_;
   cache::Identity identity_;
   bool durable_;
   std::unique_ptr<vision::VisionEncoder> vision_;
@@ -2673,8 +2671,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
       return nullptr;
     }
     return std::make_shared<Inkling2Runner>(
-        std::shared_ptr<Engine>(std::move(engine)), std::move(tok), max_context,
-        identity, durable, options.make_cache_resources, std::move(vision),
+        std::shared_ptr<Engine>(std::move(engine)), std::move(tok), identity,
+        durable, options.make_cache_resources, std::move(vision),
         std::move(vision_identity));
   } catch (const std::exception& e) {
     if (error)

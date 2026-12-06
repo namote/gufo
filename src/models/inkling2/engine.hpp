@@ -256,7 +256,9 @@ public:
   /// rings grow with it. Prefill is bit-identical for any split.
   static constexpr std::uint32_t kUbatch = 4096;
   [[nodiscard]] std::uint32_t ubatch() const { return ubatch_; }
-  [[nodiscard]] std::uint32_t max_context() const { return max_context_; }
+  [[nodiscard]] std::uint32_t max_context() const {
+    return capacities_.context;
+  }
   /// Rows of one sliding-window ring (window + ubatch); the cache layer
   /// sizes against it.
   [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }
@@ -488,7 +490,6 @@ private:
   std::size_t dense_q8_tensors_ = 0;
   core::Capacities capacities_{};
   bool configured_batch_{};
-  std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
   KvType kv_ = KvType::kFp16;
   KvarnFormat kvarn_{};

@@ -56,6 +56,11 @@ public:
     return matrices_[m]->out;
   }
   [[nodiscard]] int Matrix(MatrixRole role, std::uint32_t layer) const noexcept;
+  void DescribeCapacity(core::Capacities& limits) const noexcept {
+    limits.lora_rank = capacities_.lora_rank;
+    limits.lora_stack = capacities_.lora_stack;
+    limits.lora_spans = capacities_.lora_spans;
+  }
   [[nodiscard]] std::uint32_t StackStride() const noexcept {
     return capacities_.lora_stack;
   }

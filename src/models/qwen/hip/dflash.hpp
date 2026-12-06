@@ -142,8 +142,11 @@ public:
       const noexcept {
     return weights_.dflash_config;
   }
+  [[nodiscard]] bool SupportsProposal(std::uint32_t requested) const noexcept {
+    return requested && requested < GetDFlashConfig().block_size;
+  }
   [[nodiscard]] std::uint32_t ProposalCapacity(std::uint32_t requested) const {
-    if (requested >= GetDFlashConfig().block_size)
+    if (!SupportsProposal(requested))
       throw std::invalid_argument(
           "DFlash draft count exceeds the loaded proposal block");
     return requested;

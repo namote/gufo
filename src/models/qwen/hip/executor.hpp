@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -990,7 +991,9 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const models::qwen::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
-      bool shared_scratch = false, bool shared_kv = false);
+      bool shared_scratch = false, bool shared_kv = false,
+      std::size_t verification_rows = std::numeric_limits<std::size_t>::max(),
+      std::size_t capture_layers = 0);
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   void SetCancellationCheck(std::function<bool()> check) {
     cancellation_check_ = std::move(check);

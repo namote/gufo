@@ -50,7 +50,8 @@ inline std::vector<server::IdentityField> Inkling2KvFields(KvType kv) {
 }
 
 /// `batch_capable`: Engine::batch_capable(); `max_batch`:
-/// Engine::kMaxDecodeBatch. `identity` empty: no persistence (no disk cache).
+/// the loaded engine batch capacity. `identity` empty: no persistence (no disk
+/// cache).
 [[nodiscard]] inline server::TextRunnerDescriptor Inkling2Descriptor(
     std::uint32_t max_context, bool batch_capable, std::size_t max_batch,
     std::vector<std::uint8_t> identity, KvType kv = KvType::kFp16) {

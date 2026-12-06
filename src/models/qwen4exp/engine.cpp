@@ -213,7 +213,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
   if (!options.mtp_model_path.empty() &&
       options.max_draft_tokens > kProposalRows) {
-    AssignError(error_msg, "qwen4exp MTP supports at most seven draft tokens");
+    AssignError(error_msg,
+                "qwen4exp MTP draft width exceeds its recurrent tile");
     return nullptr;
   }
   if (!options.dflash_model_path.empty() && !options.mtp_model_path.empty()) {
@@ -651,7 +652,7 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   if (!dflash_)
     return false;
   if (options_.max_draft_tokens >= rocm::kRecurrentTileRows ||
-      options_.max_draft_tokens >= dflash_->GetDFlashConfig().block_size) {
+      !dflash_->SupportsProposal(options_.max_draft_tokens)) {
     AssignError(
         error_msg,
         "DFlash capacity exceeds the draft block or target recurrent tile");
