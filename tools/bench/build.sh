@@ -75,7 +75,7 @@ for t in "${targets[@]}"; do
     native_sources+=(src/kernels/rocm/gemm/staged_wave64.hip)
     wave32_sources+=(src/kernels/rocm/gemm/fp32_projection.hip)
     wave32_sources+=(src/models/qwen/hip/kernels/swiglu.hip)
-    wave32_sources+=(src/models/qwen/hip/kernels/prefill_swiglu.hip)
+    wave32_sources+=(src/models/qwen/hip/kernels/prefill_swiglu.hip src/kernels/rocm/activation/swiglu.hip)
   fi
   if [[ "$src" -ef tools/qwen27b/prefill_deltanet_bench.hip ]]; then
     wave32_sources+=(src/kernels/rocm/recurrent/delta_rows.hip src/kernels/rocm/recurrent/epilogue.hip)
@@ -98,6 +98,8 @@ for t in "${targets[@]}"; do
       if [[ "$relative_src" == "$experiments/moe_combine_bench.hip" ]]; then
         wave32_sources+=(src/kernels/rocm/moe/route.hip)
       fi ;;
+    "$experiments/hc_combine_bench.hip")
+      compile+=(-DENGINE_ENABLE_HIP=1) ;;
     "$experiments/prefill_tile_variants_bench.hip"|"$experiments/dense_decode_verify_bench.hip")
       compile+=(-DENGINE_ENABLE_HIP=1)
       cpu_sources+=(src/core/quant/exl3/format.cpp) ;;
@@ -113,7 +115,7 @@ for t in "${targets[@]}"; do
       "${compile[@]}" "${math_flags[@]}" -c "$src" -o "$objects/main.o" || exit 1
       native_objects=()
       for unit in "${native_sources[@]}"; do
-        object="$objects/$(basename "$unit").o"
+        object="$objects/${unit//\//_}.o"
         native_extra=()
         if [[ "$unit" == src/kernels/rocm/ggml/prefill_wave64.hip ]]; then
           native_extra+=(-fno-slp-vectorize)
@@ -124,7 +126,7 @@ for t in "${targets[@]}"; do
         native_objects+=("$object")
       done
       for unit in "${wave32_sources[@]}"; do
-        object="$objects/$(basename "$unit").o"
+        object="$objects/${unit//\//_}.o"
         unit_extra=()
         if [[ "$unit" == src/kernels/rocm/ggml/prefill.hip ]]; then
           unit_extra+=(-fno-slp-vectorize)
@@ -136,7 +138,7 @@ for t in "${targets[@]}"; do
         native_objects+=("$object")
       done
       for unit in "${cpu_sources[@]}"; do
-        object="$objects/$(basename "$unit").o"
+        object="$objects/${unit//\//_}.o"
         "${compile[@]}" "${math_flags[@]}" -c "$unit" -o "$object" || exit 1
         native_objects+=("$object")
       done

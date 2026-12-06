@@ -2,6 +2,7 @@
 
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 
 namespace gufo::quant::exl3::bucket {
 namespace arithmetic = gufo::hip::exl3;
@@ -58,7 +59,7 @@ __device__ __forceinline__ void RotateActivation(
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
     const float g = result[j];
-    result[j] = (g / (1.F + expf(-g))) * other[j];
+    result[j] = ::gufo::hip::activation::GatedValue(g, g) * other[j];
     if (activation)
       activation[j] = result[j];
   }

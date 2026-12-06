@@ -2,6 +2,7 @@
 
 #include <hip/hip_bfloat16.h>
 
+#include "src/kernels/rocm/activation/swiglu.hpp"
 #include "src/kernels/rocm/attention/per_query.hpp"
 #include "src/kernels/rocm/attention/selected.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
@@ -11,9 +12,7 @@
 namespace gufo::hip::attention {
 
 constexpr unsigned kThreads = 256;
-__device__ __forceinline__ float SigmoidF(float x) {
-  return 1.0f / (1.0f + __expf(-x));
-}
+using activation::SigmoidF;
 
 /// Block-wide sum over kThreads threads; every thread receives the total.
 __device__ inline float BlockSum(float v, float* shared) {
@@ -52,33 +51,6 @@ __device__ inline float BlockMax(float v, float* shared) {
     total = fmaxf(total, shared[w]);
   }
   return total;
-}
-
-// YarnRope travels to the kernels by value as a plain 20-byte argument.
-// Every rope kernel is instantiated with and without YaRN (`kYarn`) and the
-// launcher picks one on the host: a runtime branch in the default kernel let
-// fast-math contract its rotation differently, so the default instantiation
-// keeps the original code and only the YaRN one carries the extra work.
-static_assert(std::is_trivially_copyable_v<YarnRope> && sizeof(YarnRope) == 20);
-
-// YaRN frequency. The product is kept opaque so every rope site rounds the
-// angle identically: fast-math may otherwise reassociate position * freq *
-// multiplier differently per kernel and break cross-site byte identity.
-__device__ __forceinline__ float YarnFrequency(float freq, std::uint32_t pair,
-                                               const YarnRope& yarn) {
-  float scaled = freq * YarnPairMultiplier(yarn, pair);
-  asm volatile("" : "+v"(scaled));
-  return scaled;
-}
-
-// YaRN attention factor on cos and sin, opaque for the same reason: the
-// sites rotate with different expressions (explicit FMA or fast-math
-// contraction), which must all see the same rounded scaled values.
-__device__ __forceinline__ void YarnScale(float& sine, float& cosine,
-                                          const YarnRope& yarn) {
-  sine *= yarn.mscale;
-  cosine *= yarn.mscale;
-  asm volatile("" : "+v"(sine), "+v"(cosine));
 }
 
 inline unsigned Blocks(std::size_t count) {

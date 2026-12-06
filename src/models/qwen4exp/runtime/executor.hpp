@@ -36,7 +36,7 @@
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/kernels/rocm/kv/kvarn_layout.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/kernels/rocm/sampling/sample.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
@@ -81,7 +81,6 @@ struct HcNorm {
 
 class Executor;
 class SnapshotAllocator;
-struct ArgmaxCandidate;
 struct AbliterationSpan;
 struct AbliterationAddSpan;
 struct SnapshotHeader;

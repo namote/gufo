@@ -65,10 +65,6 @@ struct MixStates {
 void Mix(hipStream_t s, const MixStates& states, const float* query, int nq,
          int dim, int t_count, float* out, float eps, float* inv_out = nullptr);
 
-/// tau[t] = 1 + alpha * ln(max(1, (pos0 + t + 1) / floor)).
-void LogScale(hipStream_t s, float* tau, int pos0, int t_count, float floor_,
-              float alpha);
-
 /// Short causal depthwise convolution (kernel 4). state is [C][3] (oldest
 /// first). out = (x_t + sum_i w[c][i] x_{t-3+i} + dynamic) * scale; dyn is
 /// [t][C/hd*4] or null.

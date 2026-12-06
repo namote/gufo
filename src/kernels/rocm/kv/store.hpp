@@ -14,6 +14,11 @@ void ConvertKvPrefix(const float* k, const float* v, void* kh, void* vh,
                      KvBlockTable table, unsigned layer, unsigned rows,
                      unsigned capacity, unsigned heads, unsigned width,
                      hipStream_t stream);
+void NormalizeRotaryQK(float* q, float* k, const float* q_gamma,
+                       const float* k_gamma, const unsigned* position,
+                       unsigned rows, unsigned heads, unsigned kv_heads,
+                       unsigned width, float theta, float eps,
+                       hipStream_t stream);
 void WriteRopeRingKv(const float* k, const float* v, const float* k_gamma,
                      __half* kc, __half* vc, unsigned k_stride,
                      unsigned v_stride, unsigned start, unsigned capacity,

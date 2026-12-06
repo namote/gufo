@@ -1,5 +1,6 @@
 #include "src/kernels/rocm/moe/mx_weight.hpp"
 #include "src/kernels/rocm/moe/plain.hpp"
+#include "src/kernels/rocm/sampling/softcap.hpp"
 // Exact BF16 kernels for Inkling 2 Mini. See fast_bf16.hpp. MIT.
 #include <hip/hip_runtime.h>
 
@@ -42,31 +43,10 @@ struct Bf16Banks {
       for (unsigned i = 0; i < count; ++i) {
         const float v = sums[i], cap = banks.softcap;
         bank.y[(size_t(token) + i) * bank.ys + row] =
-            cap > 0 ? cap * tanhf(v / cap) : v;
+            ::gufo::hip::logits::Softcap(v, cap);
       }
   }
 };
-
-__global__ void __launch_bounds__(256)
-    k_check_mx8(const uint32_t* __restrict__ q, size_t nq4,
-                const uint8_t* __restrict__ e, size_t ne,
-                unsigned* __restrict__ bad) {
-  unsigned f = 0;
-  const size_t stride = (size_t)gridDim.x * 256;
-  for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < nq4;
-       i += stride) {
-    const uint32_t w = q[i] & 0x7F7F7F7Fu;
-    // a byte equal to 0x7F: (w ^ 0x7F7F7F7F) has a zero byte
-    const uint32_t z = w ^ 0x7F7F7F7Fu;
-    if ((z - 0x01010101u) & ~z & 0x80808080u)
-      f |= 1u;
-  }
-  for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < ne; i += stride)
-    if (e[i] < kMx8MinExponent || e[i] > kMx8MaxExponent)
-      f |= 2u;
-  if (f)
-    atomicOr(bad, f);
-}
 
 }  // namespace
 
@@ -74,8 +54,9 @@ void CheckMx8(hipStream_t s, const void* codes, std::size_t n, const void* exps,
               std::size_t ne, unsigned* bad) {
   if (n % 4 || reinterpret_cast<std::uintptr_t>(codes) % 4)
     throw std::runtime_error("inkling2: mxfp8 check shape");
-  k_check_mx8<<<1024, 256, 0, s>>>(static_cast<const uint32_t*>(codes), n / 4,
-                                   static_cast<const uint8_t*>(exps), ne, bad);
+  ::gufo::hip::moe::CheckMxBytes<<<1024, 256, 0, s>>>(
+      static_cast<const uint32_t*>(codes), n / 4,
+      static_cast<const uint8_t*>(exps), ne, bad);
   Chk("mxfp8 check");
 }
 

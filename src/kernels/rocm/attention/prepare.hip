@@ -5,15 +5,17 @@
 
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/attention/device.hpp"
+#include "src/kernels/rocm/attention/rotate_heads.hpp"
 #include "src/kernels/rocm/kv/kv_read.hpp"
 #include "src/kernels/rocm/kv/rotation.hpp"
+#include "src/kernels/rocm/norm/rms.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 
 namespace gufo::hip::attention {
 
 namespace {
 
-__global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
+__global__ void UnpackQGateKernel(const float* qg, std::size_t qg_stride,
                                   float* q, float* gate, float* k, float* v,
                                   std::uint32_t heads, std::uint32_t d,
                                   std::uint32_t kv_width) {
@@ -90,7 +92,7 @@ __global__ void PrepareAttentionKernel(
     float total = 0.0f;
     for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w)
       total += partial[j][w];
-    const float scale = rsqrtf(total / static_cast<float>(d) + eps);
+    const float scale = ::gufo::hip::norm::ScaleFromEnergy(total, d, eps);
     const float* gamma = query ? q_gamma : k_gamma;
     if (tid < d) {
       norm[j][tid] = values[j] * scale * (gamma != nullptr ? gamma[tid] : 1.0f);
@@ -105,16 +107,10 @@ __global__ void PrepareAttentionKernel(
   }
   __syncthreads();
   const std::uint32_t half = rotary / 2;
-  float sine = 0.0f, cosine = 0.0f;
-  if (tid < half) {
-    float freq = powf(
-        theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary));
-    if constexpr (kYarn)
-      freq = YarnFrequency(freq, tid, yarn);
-    sincosf(RopePosition(rope, *start_pos + t, tid) * freq, &sine, &cosine);
-    if constexpr (kYarn)
-      YarnScale(sine, cosine, yarn);
-  }
+  RotaryPhase phase{};
+  if (tid < half)
+    phase = HeadPhase(theta, rotary, tid, *start_pos + t, rope,
+                      kYarn ? &yarn : nullptr);
 #pragma unroll
   for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
     if (j >= live)
@@ -124,14 +120,14 @@ __global__ void PrepareAttentionKernel(
     const std::uint32_t head = query ? h : h - heads;
     if (tid < half) {
       const float a = norm[j][tid], b = norm[j][tid + half];
-      const float lo = __fmaf_rn(a, cosine, -__fmul_rn(b, sine)),
-                  hi = __fmaf_rn(a, sine, __fmul_rn(b, cosine));
+      const auto pair = phase.Rotate(a, b);
       if (query) {
-        q[std::size_t(t) * width + head * d + tid] = lo;
-        q[std::size_t(t) * width + head * d + tid + half] = hi;
+        q[std::size_t(t) * width + head * d + tid] = pair.x;
+        q[std::size_t(t) * width + head * d + tid + half] = pair.y;
       } else {
-        k_cache[kv_row * kv_width + head * d + tid] = __float2half(lo);
-        k_cache[kv_row * kv_width + head * d + tid + half] = __float2half(hi);
+        k_cache[kv_row * kv_width + head * d + tid] = __float2half(pair.x);
+        k_cache[kv_row * kv_width + head * d + tid + half] =
+            __float2half(pair.y);
       }
     }
     if (tid >= rotary && tid < d) {
@@ -140,41 +136,6 @@ __global__ void PrepareAttentionKernel(
       else
         k_cache[kv_row * kv_width + head * d + tid] =
             __float2half(norm[j][tid]);
-    }
-  }
-}
-
-template<bool kYarn>
-__global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
-                           std::uint32_t rotary_dim,
-                           const std::uint32_t* start_pos, float theta,
-                           const DeviceRope* rope,
-                           [[maybe_unused]] YarnRope yarn) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t half = rotary_dim / 2;
-  for (std::uint32_t idx = threadIdx.x; idx < heads * half; idx += blockDim.x) {
-    const std::uint32_t h = idx / half;
-    const std::uint32_t i = idx % half;
-    float* v = x + (static_cast<std::size_t>(t) * heads + h) * d;
-    float freq = powf(
-        theta, -2.0f * static_cast<float>(i) / static_cast<float>(rotary_dim));
-    if constexpr (kYarn)
-      freq = YarnFrequency(freq, i, yarn);
-    float s = 0.0f;
-    float c = 0.0f;
-    sincosf(RopePosition(rope, *start_pos + t, i) * freq, &s, &c);
-    if constexpr (kYarn)
-      YarnScale(s, c, yarn);
-    const float a = v[i];
-    const float b = v[i + half];
-    if constexpr (kYarn) {
-      // Explicit rounding, as in PrepareAttention and the GEMM epilogue:
-      // fast-math may otherwise contract a * s + b * c either way round.
-      v[i] = __fmaf_rn(a, c, -__fmul_rn(b, s));
-      v[i + half] = __fmaf_rn(a, s, __fmul_rn(b, c));
-    } else {
-      v[i] = a * c - b * s;
-      v[i + half] = a * s + b * c;
     }
   }
 }
@@ -193,8 +154,8 @@ struct PlaneRotation {
 
 }  // namespace
 
-void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
-                 float* gate, float* k, float* v, std::uint32_t n_tokens,
+void UnpackQGate(const float* qg, std::size_t qg_stride, float* q, float* gate,
+                 float* k, float* v, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t d, std::uint32_t kv_width,
                  hipStream_t stream) {
   hipLaunchKernelGGL(UnpackQGateKernel, dim3(n_tokens), dim3(kThreads), 0,
@@ -264,14 +225,8 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
           std::uint32_t d, std::uint32_t rotary_dim,
           const std::uint32_t* start_pos, float theta, hipStream_t stream,
           const DeviceRope* rope, const YarnRope& yarn) {
-  if (yarn.enabled != 0)
-    hipLaunchKernelGGL(RopeKernel<true>, dim3(n_tokens), dim3(kThreads), 0,
-                       stream, x, heads, d, rotary_dim, start_pos, theta, rope,
-                       yarn);
-  else
-    hipLaunchKernelGGL(RopeKernel<false>, dim3(n_tokens), dim3(kThreads), 0,
-                       stream, x, heads, d, rotary_dim, start_pos, theta, rope,
-                       yarn);
+  RotateHeads(x, nullptr, n_tokens, heads, 0, d, rotary_dim, 0, start_pos,
+              theta, stream, rope, yarn);
 }
 
 void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
@@ -308,29 +263,19 @@ __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
   const float x = src[i];
   // The square stays its own rounding: fast-math would otherwise fold the
   // first lane exchange into an FMA with the partner's square.
-  const float ss = BlockSum(w8a8::Materialize(x * x), shared);
-  const float scale = rsqrtf(ss / static_cast<float>(d) + eps);
+  const float scale =
+      ::gufo::hip::norm::InverseRms(w8a8::Materialize(x * x), d, eps, shared);
   // RmsNormKernel's (x * scale) * gamma.
   s_row[i] = w8a8::Materialize(w8a8::Materialize(x * scale) * gamma[i]);
   __syncthreads();
   // RopeKernel's pair (i, i + half).
   const std::uint32_t half = rotary_dim / 2;
   if (i < half) {
-    float freq = powf(
-        theta, -2.0f * static_cast<float>(i) / static_cast<float>(rotary_dim));
-    if constexpr (kYarn)
-      freq = YarnFrequency(freq, i, yarn);
-    float s = 0.0f;
-    float c = 0.0f;
-    sincosf(RopePosition(rope, *start_pos + t, i) * freq, &s, &c);
-    if constexpr (kYarn)
-      YarnScale(s, c, yarn);
-    const float a = s_row[i];
-    const float b = s_row[i + half];
-    // RopeKernel's compiled form in both variants: fma(a, c, -(b s)) and
-    // fma(a, s, b c).
-    s_row[i] = __fmaf_rn(a, c, -__fmul_rn(b, s));
-    s_row[i + half] = __fmaf_rn(a, s, __fmul_rn(b, c));
+    const auto phase = HeadPhase(theta, rotary_dim, i, *start_pos + t, rope,
+                                 kYarn ? &yarn : nullptr);
+    const auto pair = phase.Rotate(s_row[i], s_row[i + half]);
+    s_row[i] = pair.x;
+    s_row[i + half] = pair.y;
   }
   __syncthreads();
   float* dst = q + (row * d);

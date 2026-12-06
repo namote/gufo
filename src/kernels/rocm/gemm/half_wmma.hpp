@@ -5,6 +5,7 @@
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/exl3/wmma_operand.hpp"
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
@@ -660,7 +661,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   const auto store = [&](std::size_t index, float value) {
     if constexpr (Epilogue == HalfEpilogue::kSwiGLU) {
       const float g = gate[index];
-      const float sig = 1.0F / (1.0F + expf(-g));
+      const float sig = activation::GatedValue(1.0F, g);
       reinterpret_cast<__half*>(y)[index] =
           RoundActivation(__fmul_rn(g * sig, value));
     } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
@@ -784,7 +785,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           const int token = t0 + 2 * l + hi;
           if (Complete || (row < m && token < batch)) {
             const float g = acc[i][j][l], u = acc[i + 1][j][l];
-            const float sig = 1.0F / (1.0F + expf(-g));
+            const float sig = activation::GatedValue(1.0F, g);
             reinterpret_cast<__half*>(y)[std::size_t(token) * m + row] =
                 RoundActivation(__fmul_rn(g * sig, u));
           }

@@ -22,6 +22,7 @@
 #include "src/families/qwen/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "src/kernels/rocm/sampling/scores.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/config.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
@@ -56,7 +57,7 @@ class Executor;
 class Session;
 class SnapshotState;
 struct PrefillCheckpoint;
-struct ArgmaxCandidate;
+using hip::ArgmaxCandidate;
 struct ExecutorTestAccess;  // GPU tests (session_test)
 }  // namespace rocm
 

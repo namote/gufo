@@ -1,4 +1,7 @@
 #include <array>
+
+#include "src/kernels/rocm/attention/rotary_phase.hpp"
+#include "src/kernels/rocm/norm/rms.hpp"
 // Sparse-attention indexer: its key-row stores, pooled key blocks and
 // per-query block selection.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
@@ -52,8 +55,8 @@ __device__ void PoolRow(const float* raw, const float* gamma, __half* blocks,
     }
     mean /= static_cast<float>(ratio);
   }
-  const float ss = BlockSum(i < dim ? mean * mean : 0.0f, shared);
-  const float scale = rsqrtf(ss / static_cast<float>(dim) + eps);
+  const float scale =
+      norm::InverseRms(i < dim ? mean * mean : 0.F, dim, eps, shared);
   if (i < dim) {
     v[i] = mean * scale * gamma[i];
   }
@@ -62,18 +65,10 @@ __device__ void PoolRow(const float* raw, const float* gamma, __half* blocks,
   float outv = i < dim ? v[i] : 0.0f;
   if (i < rotary_dim) {
     const std::uint32_t p = i < half ? i : i - half;
-    float freq = powf(
-        theta, -2.0f * static_cast<float>(p) / static_cast<float>(rotary_dim));
-    if constexpr (kYarn)
-      freq = YarnFrequency(freq, p, yarn);
-    float s = 0.0f;
-    float c = 0.0f;
-    sincosf(RopePosition(rope, b * ratio, p) * freq, &s, &c);
-    if constexpr (kYarn)
-      YarnScale(s, c, yarn);
-    const float a = v[p];
-    const float bb = v[p + half];
-    outv = i < half ? a * c - bb * s : a * s + bb * c;
+    const auto phase = HeadPhase(theta, rotary_dim, p, b * ratio, rope,
+                                 kYarn ? &yarn : nullptr);
+    const auto pair = phase.Rotate(v[p], v[p + half]);
+    outv = i < half ? pair.x : pair.y;
   }
   if (i < dim) {
     blocks[PooledRow(kv_blocks, b) * dim + i] = __float2half_rn(outv);
@@ -508,32 +503,18 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
     for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
       ss += row[i] * row[i];
     }
-    ss = BlockSum(ss, shared);
-    const float scale = rsqrtf(ss / static_cast<float>(d) + eps);
+    const float scale = norm::InverseRms(ss, d, eps, shared);
     for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
       row[i] = row[i] * scale * q_gamma[i];
     }
     __syncthreads();
     const std::uint32_t half = rotary_dim / 2;
     for (std::uint32_t i = threadIdx.x; i < half; i += blockDim.x) {
-      float freq = powf(theta, -2.0f * static_cast<float>(i) /
-                                   static_cast<float>(rotary_dim));
-      if constexpr (kYarn)
-        freq = YarnFrequency(freq, i, yarn);
-      float sn = 0.0f;
-      float cs = 0.0f;
-      sincosf(RopePosition(rope, *start_pos + t, i) * freq, &sn, &cs);
-      if constexpr (kYarn)
-        YarnScale(sn, cs, yarn);
-      const float a = row[i];
-      const float b = row[i + half];
-      if constexpr (kYarn) {
-        row[i] = __fmaf_rn(a, cs, -__fmul_rn(b, sn));
-        row[i + half] = __fmaf_rn(a, sn, __fmul_rn(b, cs));
-      } else {
-        row[i] = a * cs - b * sn;
-        row[i + half] = a * sn + b * cs;
-      }
+      const auto phase = HeadPhase(theta, rotary_dim, i, *start_pos + t, rope,
+                                   kYarn ? &yarn : nullptr);
+      const auto pair = phase.Rotate(row[i], row[i + half]);
+      row[i] = pair.x;
+      row[i + half] = pair.y;
     }
   } else {
     // PoolBlocksKernel.

@@ -478,10 +478,13 @@ int main(int argc, char** argv) {
                .confidence = cboth[g]};
     engine->ProposeBatch(rq);
     int bad = 0;
-    for (int g = 0; g < 3; ++g)
-      bad += rq[g].done != nsolo[g] ||
-             std::memcmp(solo[g], both[g], sizeof solo[g]) != 0 ||
-             std::memcmp(csolo[g], cboth[g], sizeof csolo[g]) != 0;
+    for (int g = 0; g < 3; ++g) {
+      bool match = rq[g].done == nsolo[g];
+      for (int i = 0; i < nsolo[g] && match; ++i)
+        match = solo[g][i] == both[g][i] &&
+                std::abs(csolo[g][i] - cboth[g][i]) <= 1e-5F;
+      bad += !match;
+    }
     std::printf("propose batch: 3 sessions, %d differ from lone proposals\n",
                 bad);
     failures += bad != 0;

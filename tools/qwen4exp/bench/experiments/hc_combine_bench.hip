@@ -1,10 +1,10 @@
 // Flash-Next HC combine at prefill width (W3): the per-stream
 // HcCombineKernel<float> (the EXL3 route) against HcCombineVec4Kernel<float>.
-#include "src/models/qwen4exp/kernels/rocm/hc.hip.cpp"
-
 #include <cstdio>
 
-namespace fnr = gufo::models::qwen4exp::rocm;
+#include "src/kernels/rocm/residual/hc.hpp"
+
+namespace hc = gufo::hip::residual;
 
 namespace {
 void Check(hipError_t e) {
@@ -55,22 +55,23 @@ int main(int argc, char** argv) {
     hipLaunchKernelGGL(FillF, dim3(1024), dim3(256), 0, 0, p, n, 1U);
   const float scalar = TimeIt(
       [&] {
-        hipLaunchKernelGGL(fnr::HcCombineKernel<float>, dim3(tokens, streams),
-                           dim3(fnr::kThreads), 0, nullptr, res, out, inject,
+        hipLaunchKernelGGL(hc::HcCombineKernel<float>, dim3(tokens, streams),
+                           dim3(hc::kThreads), 0, nullptr, res, out, inject,
                            parts, gamma, xn, nullptr, hidden, streams, 1e-6F,
                            nullptr);
       },
       20);
   const float vec4 = TimeIt(
       [&] {
-        hipLaunchKernelGGL(fnr::HcCombineVec4Kernel<float>, dim3(tokens),
-                           dim3(fnr::kThreads), 0, nullptr, res, out, inject,
+        hipLaunchKernelGGL(hc::HcCombineVec4Kernel<float>, dim3(tokens),
+                           dim3(hc::kThreads), 0, nullptr, res, out, inject,
                            parts, gamma, xn, nullptr, hidden, 1e-6F, nullptr);
       },
       20);
   const double bytes = double(tokens) * hidden * 4 * (streams * 3 + 1);
-  std::printf("HC combine %u tokens: per-stream %.1f us (%.0f GB/s) | vec4 "
-              "%.1f us (%.0f GB/s)\n",
-              tokens, scalar, bytes / scalar / 1e3, vec4, bytes / vec4 / 1e3);
+  std::printf(
+      "HC combine %u tokens: per-stream %.1f us (%.0f GB/s) | vec4 "
+      "%.1f us (%.0f GB/s)\n",
+      tokens, scalar, bytes / scalar / 1e3, vec4, bytes / vec4 / 1e3);
   return 0;
 }

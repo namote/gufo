@@ -1,4 +1,5 @@
 #pragma once
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "src/kernels/rocm/w8a8/projection.hpp"
@@ -92,10 +93,10 @@ __global__ __launch_bounds__(256) void PackedRows(
         float v = value[t];
         if constexpr (Output == PackedOutput::kSwiGlu) {
           const float g = gate_value[t];
-          v *= g / (1.0F + __expf(-g));
+          v *= activation::GatedValue<true>(g, g);
         } else if constexpr (Output == PackedOutput::kSiluQ8) {
           const float z = scale * v;
-          v = z / (1.0F + __expf(-z));
+          v = activation::GatedValue<true>(z, z);
           group[t][sub] = v;
         }
         out[std::size_t{first + t} * m + row] = v;

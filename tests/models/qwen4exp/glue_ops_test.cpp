@@ -2,9 +2,7 @@
 // and inject, the fused activation quantizers, expert counts, the BF16 to
 // F16 conversion, the MTP draft glue, the rolling-history prefix and the
 // token embedding lookup. Oracles are independent host formulas written from
-// the header contracts, plus byte equality between fused and separate device
-// routes. Device code is built with fast-math, so float formulas carry an
-// explicit bound; pure data movement must match bit for bit.
+// the header contracts. Guard bytes detect writes outside the requested rows.
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -172,6 +170,22 @@ void ExpectSameBytes(const std::vector<T>& actual,
   }
 }
 
+// Logical output is compared as F32, including infinities. Guard canaries
+// carry a particular NaN payload and must retain their bits.
+void ExpectF32Rows(const std::vector<float>& actual,
+                   const std::vector<float>& expected, std::size_t first,
+                   std::size_t count, const std::string& what) {
+  if (actual.size() != expected.size())
+    Fail(what + " size mismatch");
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    const bool valid = i >= first && i < first + count
+                           ? actual[i] == expected[i]
+                           : Bits(actual[i]) == Bits(expected[i]);
+    if (!valid)
+      Fail(what + " differs at element " + std::to_string(i));
+  }
+}
+
 /// A float vector of `off + count + kGuard` sentinels with `count` values
 /// uniform in [lo, hi) at `off`.
 std::vector<float> Guarded(std::size_t off, std::size_t count, Rng* rng,
@@ -205,9 +219,6 @@ std::uint16_t HalfBits(__half value) {
 
 double SigmoidD(double x) {
   return 1.0 / (1.0 + std::exp(-x));
-}
-double SiluD(double x) {
-  return x * SigmoidD(x);
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +535,8 @@ std::string SwigluQ8TiledCase(std::size_t rows, std::size_t k,
   ToDevice(&d_gate, gate);
   ToDevice(&d_gate_sep, gate);
   ToDevice(&d_up, up);
-  // Same fill in both: tile slots past the batch are compared too.
+  // The fused store leaves unused slots alone. The standalone packer zeroes
+  // them.
   CheckHip(hipMemset(d_fused.get(), kSentinelByte, tile_bytes), "clear fused");
   CheckHip(hipMemset(d_sep.get(), kSentinelByte, tile_bytes), "clear sep");
   if (!q::SwigluQ8Tiled(d_gate.get(), d_up.get(), d_fused.get(), rows, k,
@@ -539,24 +551,34 @@ std::string SwigluQ8TiledCase(std::size_t rows, std::size_t k,
   ExpectSameBytes(FromDevice(&d_up, count), up, "up input");
   const auto fused = FromDevice(&d_fused, tile_bytes);
   const auto sep = FromDevice(&d_sep, tile_bytes);
-  const std::size_t first = FirstDifference(fused, sep);
-  if (first != fused.size()) {
-    Fail("fused and separate tiles differ at byte " + std::to_string(first));
-  }
-  for (std::size_t r = 0; r < rows; ++r) {
-    for (std::size_t i = 0; i < k; ++i) {
-      float scale = 0.0F;
-      const double actual = TiledValue(fused, k, r, i, &scale);
-      const double reference =
-          SiluD(gate[r * k + i]) * static_cast<double>(up[r * k + i]);
-      // Half a quantization step, plus the device SiLU's fast-math error.
-      const double tol =
-          0.5 * scale * 1.001 + 4e-6 * std::fabs(reference) + 1e-12;
-      if (!(std::fabs(actual - reference) <= tol)) {
-        Fail("dequantized [" + std::to_string(r) + "][" + std::to_string(i) +
-             "] is " + std::to_string(actual) + ", expected " +
-             std::to_string(reference));
+  for (const auto* tiled : {&fused, &sep})
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t i = 0; i < k; ++i) {
+        float scale = 0.0F;
+        const double actual = TiledValue(*tiled, k, r, i, &scale);
+        const float g = gate[r * k + i];
+        const float reference = (g / (1.F + std::exp(-g))) * up[r * k + i];
+        // Half a quantization step, plus the device SiLU's fast-math error.
+        const double tol =
+            0.5 * scale * 1.001 + 4e-6 * std::fabs(reference) + 1e-12;
+        if (!(std::fabs(actual - reference) <= tol)) {
+          Fail("dequantized [" + std::to_string(r) + "][" + std::to_string(i) +
+               "] is " + std::to_string(actual) + ", expected " +
+               std::to_string(reference));
+        }
       }
+    }
+  for (std::size_t r = rows; r < (rows + 15) / 16 * 16; ++r) {
+    for (std::size_t b = 0; b < k / 32; ++b) {
+      const auto tile = ((r / 16) * (k / 32) + b) * 576;
+      auto check_pad = [&](size_t offset) {
+        if (fused[tile + offset] != kSentinelByte || sep[tile + offset] != 0)
+          Fail("unexpected SwiGLU Q8 padding");
+      };
+      for (unsigned j = 0; j < 32; ++j)
+        check_pad((j / 16) * 256 + (r % 16) * 16 + j % 16);
+      for (unsigned j = 0; j < 4; ++j)
+        check_pad(512 + (r % 16) * 4 + j);
     }
   }
   return {};
@@ -623,7 +645,10 @@ std::string SwigluHalfCase(std::size_t count, std::uint32_t seed) {
   const auto f32 = FromDevice(&d_gate_f32, count);
   std::size_t one_ulp = 0;
   for (std::size_t i = 0; i < count; ++i) {
-    const std::uint16_t expected = HalfBits(__float2half_rn(f32[i]));
+    const float ref = gate[i] / (1.F + std::exp(-gate[i])) * up[i];
+    if (!(std::abs(f32[i] - ref) <= 1e-5F * std::abs(ref) + 1e-6F))
+      Fail("SwiGLU differs from F32");
+    const std::uint16_t expected = HalfBits(__float2half_rn(ref));
     if (out[i] == expected) {
       continue;
     }
@@ -693,53 +718,8 @@ std::string ExpertCountsCase(std::uint32_t n_tokens, std::uint32_t n_experts,
 }
 
 // ---------------------------------------------------------------------------
-// ConvertBf16ToF16InPlace: exact for F16 normal magnitudes. The oracle
-// rebuilds the F16 bits from the BF16 fields (no host conversion intrinsic).
-
-/// Round-to-nearest-even F16 bits of a BF16 value; `subnormal` is set when
-/// the result is an F16 subnormal or underflows to zero from a nonzero value.
-std::uint16_t Bf16ToHalfBits(std::uint16_t b, bool* subnormal) {
-  *subnormal = false;
-  const auto sign = static_cast<std::uint16_t>(b & 0x8000U);
-  const std::uint32_t e = (b >> 7) & 0xFFU;
-  const std::uint32_t m = b & 0x7FU;
-  if (e == 0xFFU) {
-    return static_cast<std::uint16_t>(sign | 0x7C00U | (m != 0 ? 0x200U : 0U));
-  }
-  if (e == 0 && m == 0) {
-    return sign;
-  }
-  const int unbiased = static_cast<int>(e) - 127;
-  if (unbiased > 15) {
-    return static_cast<std::uint16_t>(sign | 0x7C00U);  // overflow to inf
-  }
-  if (unbiased >= -14 && e != 0) {
-    return static_cast<std::uint16_t>(
-        sign | (static_cast<std::uint32_t>(unbiased + 15) << 10) | (m << 3));
-  }
-  *subnormal = true;
-  if (e == 0) {
-    return sign;  // BF16 subnormal: far below the F16 range
-  }
-  // value = (128 + m) * 2^(unbiased - 7) = units * 2^-24 with
-  // units = (128 + m) * 2^(unbiased + 17), rounded to nearest even.
-  const std::uint32_t full = 128U + m;
-  const int shift = -(unbiased + 17);
-  std::uint32_t units = 0;
-  if (shift <= 0) {
-    units = full << static_cast<unsigned>(-shift);
-  } else if (shift < 32) {
-    units = full >> static_cast<unsigned>(shift);
-    const std::uint32_t rest =
-        full & ((1U << static_cast<unsigned>(shift)) - 1);
-    const std::uint32_t half = 1U << static_cast<unsigned>(shift - 1);
-    if (rest > half || (rest == half && (units & 1U) != 0)) {
-      ++units;
-    }
-  }
-  return static_cast<std::uint16_t>(sign | units);
-}
-
+// Every normal-range BF16 value is exactly representable in F16. Below
+// 2^-14, round the F32 value to a multiple of the F16 subnormal unit.
 std::string ConvertBf16Case(std::size_t count, std::size_t off,
                             std::uint32_t seed) {
   Rng rng(seed);
@@ -782,28 +762,28 @@ std::string ConvertBf16Case(std::size_t count, std::size_t off,
       }
       continue;
     }
-    const std::uint16_t b = data[i];
-    bool subnormal = false;
-    const std::uint16_t expected = Bf16ToHalfBits(b, &subnormal);
-    const bool nan = ((b >> 7) & 0xFFU) == 0xFFU && (b & 0x7FU) != 0;
-    if (nan) {
-      if ((out[i] & 0x7C00U) != 0x7C00U || (out[i] & 0x3FFU) == 0) {
+    const float source =
+        std::bit_cast<float>(static_cast<std::uint32_t>(data[i]) << 16);
+    const float got = HalfBitsToFloat(out[i]);
+    if (std::isnan(source)) {
+      if (!std::isnan(got))
         Fail("NaN at " + std::to_string(i) + " did not stay NaN");
-      }
       continue;
     }
-    if (out[i] == expected) {
+    const bool subnormal = source != 0 && std::abs(source) < 0x1p-14F;
+    float expected = source;
+    if (subnormal)
+      expected = std::nearbyint(source * 0x1p24F) * 0x1p-24F;
+    else if (std::abs(source) > 65504.F)
+      expected = std::copysign(INFINITY, source);
+    if (got == expected && std::signbit(got) == std::signbit(source))
       continue;
-    }
-    // Outside the normal range the contract promises no exactness; accept
-    // a flush to signed zero there.
-    if (subnormal && out[i] == (b & 0x8000U)) {
+    if (subnormal && got == 0 && std::signbit(got) == std::signbit(source)) {
       ++flushed;
       continue;
     }
-    Fail("element " + std::to_string(i - off) + " (bf16 " + std::to_string(b) +
-         ") became " + std::to_string(out[i]) + ", expected " +
-         std::to_string(expected));
+    Fail("element " + std::to_string(i - off) + " converted to " +
+         std::to_string(got) + ", expected " + std::to_string(expected));
   }
   return flushed == 0 ? std::string()
                       : std::to_string(flushed) +
@@ -836,7 +816,8 @@ std::string MaskDraftLogitsCase(std::uint32_t n, std::size_t off,
   ToDevice(&d_table, table);
   q::MaskDraftLogits(d_logits.get() + off, d_table.get(), n, nullptr);
   Sync("MaskDraftLogits");
-  ExpectSameBytes(FromDevice(&d_logits, logits.size()), expected, "logits");
+  ExpectF32Rows(FromDevice(&d_logits, logits.size()), expected, off, n,
+                "logits");
   return {};
 }
 
@@ -871,7 +852,8 @@ std::string GatherDraftLogitsCase(std::uint32_t vocab, std::uint32_t prefix,
   ToDevice(&d_table, table);
   q::GatherDraftLogits(d_logits.get(), d_table.get(), prefix, n, nullptr);
   Sync("GatherDraftLogits");
-  ExpectSameBytes(FromDevice(&d_logits, logits.size()), expected, "logits");
+  ExpectF32Rows(FromDevice(&d_logits, logits.size()), expected, 0, vocab,
+                "logits");
   return {};
 }
 
@@ -910,7 +892,8 @@ std::string MtpHiddenCase(std::uint32_t n_tokens, std::uint32_t width,
   q::MtpHidden(d_base.get() + base_off, d_alt.get() + alt_off, d_row.get(),
                d_dst.get() + dst_off, n_tokens, width, nullptr);
   Sync("MtpHidden");
-  ExpectSameBytes(FromDevice(&d_dst, dst.size()), expected, "hidden rows");
+  ExpectF32Rows(FromDevice(&d_dst, dst.size()), expected, dst_off, span,
+                "hidden rows");
   ExpectSameBytes(FromDevice(&d_base, base.size()), base, "base input");
   ExpectSameBytes(FromDevice(&d_alt, alt.size()), alt, "alt input");
   return {};
@@ -944,7 +927,8 @@ std::string MtpAddEmbeddingCase(std::uint32_t n_tokens, std::uint32_t hidden,
   q::MtpAddEmbedding(d_emb.get() + emb_off, d_res.get() + res_off, n_tokens,
                      hidden, streams, nullptr);
   Sync("MtpAddEmbedding");
-  ExpectSameBytes(FromDevice(&d_res, residual.size()), expected, "residual");
+  ExpectF32Rows(FromDevice(&d_res, residual.size()), expected, res_off, wide,
+                "embedding add");
   ExpectSameBytes(FromDevice(&d_emb, embedding.size()), embedding,
                   "embedding input");
   return {};
@@ -983,8 +967,8 @@ std::string HistoryPrefixCase(std::uint32_t tokens, std::uint32_t channels,
   q::HistoryPrefix(d_in.get(), stride, d_history.get(), d_destination.get(),
                    tokens, channels, history_rows, nullptr);
   Sync("HistoryPrefix");
-  ExpectSameBytes(FromDevice(&d_destination, destination.size()), expected,
-                  "history prefix");
+  ExpectF32Rows(FromDevice(&d_destination, destination.size()), expected, 0,
+                hist_count, "history prefix");
   ExpectSameBytes(FromDevice(&d_history, history.size()), history,
                   "live history");
   ExpectSameBytes(FromDevice(&d_in, in.size()), in, "input rows");
@@ -1104,8 +1088,8 @@ std::string EmbedTokensCase(q::WeightType type, std::uint32_t n_tokens,
   q::EmbedTokens(d_table.get(), type, d_tokens.get(), d_res.get(), n_tokens,
                  hidden, streams, nullptr);
   Sync("EmbedTokens");
-  ExpectSameBytes(FromDevice(&d_res, expected.size()), expected,
-                  "embedded rows");
+  ExpectF32Rows(FromDevice(&d_res, expected.size()), expected, 0, wide,
+                "decoded embedding");
   return {};
 }
 

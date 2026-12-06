@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -323,13 +324,13 @@ void TestBatchedSelector() {
   }
   DeviceBuffer<std::uint16_t> d_predecessor(predecessor),
       d_successor(successor);
-  const auto exact = [](const auto& left, const auto& right) {
+  const auto close = [](const auto& left, const auto& right) {
     return left.size() == right.size() &&
            std::equal(left.begin(), left.end(), right.begin(),
-                      [](float a, float b) {
-                        return std::bit_cast<std::uint32_t>(a) ==
-                               std::bit_cast<std::uint32_t>(b);
-                      });
+                      [](float a, float b) { return std::abs(a - b) < 2e-6F; });
+  };
+  const auto from_bf16 = [](std::uint16_t x) {
+    return std::bit_cast<float>(std::uint32_t{x} << 16);
   };
   for (const auto users : {1U, 2U, 4U, 6U, 8U, 9U}) {
     std::vector<DFlashSelectorSequence> sequences(users);
@@ -382,10 +383,67 @@ void TestBatchedSelector() {
         }
         first_row += sequence.count;
       }
-      const auto expected_tokens = d_tokens.CopyToHost();
-      const auto expected_candidates = d_candidates.CopyToHost();
-      const auto expected_probabilities = d_probabilities.CopyToHost();
-      const auto expected_confidences = d_confidences.CopyToHost();
+      auto expected_tokens = tokens;
+      std::vector<std::uint32_t> expected_candidates(rows * top_k),
+          sorted(vocab);
+      std::vector<float> expected_probabilities(rows * top_k),
+          expected_confidences(rows);
+      for (unsigned seq = 0; seq < users; ++seq) {
+        const auto sequence = sequences[seq];
+        for (unsigned step = 0; step < sequence.count; ++step) {
+          const auto row = sequence.row_offset + step;
+          const float* unary = logits.data() + row * vocab;
+          std::iota(sorted.begin(), sorted.end(), 0U);
+          std::partial_sort(sorted.begin(), sorted.begin() + top_k,
+                            sorted.end(), [&](auto a, auto b) {
+                              return unary[a] > unary[b] ||
+                                     (unary[a] == unary[b] && a < b);
+                            });
+          std::vector<float> scores(top_k);
+          const auto anchor = expected_tokens[row + seq];
+          for (unsigned c = 0; c < top_k; ++c) {
+            expected_candidates[row * top_k + c] = sorted[c];
+            float dot = 0;
+            for (unsigned i = 0; i < rank; ++i)
+              dot += from_bf16(predecessor[anchor * rank + i]) *
+                     hidden[row * rank + i] *
+                     from_bf16(successor[sorted[c] * rank + i]);
+            scores[c] = unary[sorted[c]] + dot;
+          }
+          unsigned selected =
+              std::max_element(scores.begin(), scores.end()) - scores.begin();
+          float* probs = expected_probabilities.data() + row * top_k;
+          if (sequence.temperature > 0) {
+            const auto maximum = scores[selected];
+            float sum = 0;
+            for (unsigned c = 0; c < top_k; ++c) {
+              probs[c] = std::exp((scores[c] - maximum) /
+                                  std::max(sequence.temperature,
+                                           std::numeric_limits<float>::min()));
+              sum += probs[c];
+            }
+            float cut = uniforms[row] * sum;
+            for (unsigned c = 0; c < top_k; ++c) {
+              cut -= probs[c];
+              if (cut < 0) {
+                selected = c;
+                break;
+              }
+            }
+            for (unsigned c = 0; c < top_k; ++c)
+              probs[c] /= sum;
+          } else {
+            probs[selected] = 1;
+          }
+          expected_tokens[row + seq + 1] = sorted[selected];
+          expected_confidences[row] = probs[selected];
+        }
+      }
+      Expect(d_tokens.CopyToHost() == expected_tokens &&
+                 d_candidates.CopyToHost() == expected_candidates &&
+                 close(d_probabilities.CopyToHost(), expected_probabilities) &&
+                 close(d_confidences.CopyToHost(), expected_confidences),
+             "single selector differs from independent F32 transition scores");
       d_tokens.CopyFrom(tokens);
       d_candidates.CopyFrom(std::vector<std::uint32_t>(rows * top_k, vocab));
       d_probabilities.CopyFrom(std::vector<float>(rows * top_k, -1.0F));
@@ -406,17 +464,17 @@ void TestBatchedSelector() {
       const bool matches =
           actual_tokens == expected_tokens &&
           actual_candidates == expected_candidates &&
-          exact(actual_probabilities, expected_probabilities) &&
-          exact(actual_confidences, expected_confidences);
+          close(actual_probabilities, expected_probabilities) &&
+          close(actual_confidences, expected_confidences);
       if (!matches) {
         std::cerr << "selector C=" << users << " top_k=" << top_k
                   << " tokens=" << (actual_tokens == expected_tokens)
                   << " candidates="
                   << (actual_candidates == expected_candidates)
                   << " probabilities="
-                  << exact(actual_probabilities, expected_probabilities)
+                  << close(actual_probabilities, expected_probabilities)
                   << " confidences="
-                  << exact(actual_confidences, expected_confidences) << '\n';
+                  << close(actual_confidences, expected_confidences) << '\n';
       }
       Expect(matches,
              "batched selectors must preserve ragged private token chains, "

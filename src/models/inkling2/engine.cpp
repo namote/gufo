@@ -739,7 +739,6 @@ struct Engine::Impl {
   float* d_qs = nullptr;
   int* d_step;  // {token, position, row within its session}
   unsigned* d_counter;
-  unsigned* d_ccnt;  // fused controller apply + norm: [decode_rows][4]
   fs::SlotEntry* d_tbl;
   const float* d_states[16];
   int d_ns = 0;
@@ -1190,8 +1189,6 @@ struct Engine::Impl {
     Check(host_pinned.Allocate(&h_ls_out, B * sizeof(int)), "pinned");
     d_counter = reinterpret_cast<unsigned*>(NewInts(B));
     Check(hipMemset(d_counter, 0, B * 4), "counter");
-    d_ccnt = reinterpret_cast<unsigned*>(NewInts(B * 4));
-    Check(hipMemset(d_ccnt, 0, B * 4 * 4), "controller counters");
     d_tbl = static_cast<fs::SlotEntry*>(
         AllocDevice(B * 48 * sizeof(fs::SlotEntry), "slot table"));
     scratch_allocs.push_back(d_tbl);
@@ -1974,7 +1971,7 @@ struct Engine::Impl {
     template<int Side>
     void control_norm(const Op& op) {
       const auto& v = V(op);
-      fs::CtlApplyRms(stream(), v.controller[Side], v.norms[Side], e.d_ccnt,
+      fs::CtlApplyRms(stream(), v.controller[Side], v.norms[Side],
                       e.cfg->rms_eps, e.nb);
     }
     void AttentionNorm(const Op& op) {

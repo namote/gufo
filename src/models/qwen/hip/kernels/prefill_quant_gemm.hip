@@ -2,189 +2,16 @@
 #include <stdexcept>
 
 #include "src/core/hip/detail/hadamard.hpp"
+#include "src/kernels/rocm/activation/tiled.hpp"
 #include "src/kernels/rocm/ggml/prefill.hpp"
 #include "src/kernels/rocm/ggml/projection.hpp"
+#include "src/kernels/rocm/norm/rows.hpp"
 #include "src/kernels/rocm/w8a8/gemm.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 
 namespace gufo::hip {
-
-// opt-c173-norm-quant: optional residual add, RMSNorm, and the tiled Q8_1
-// quantization in one pass.
-//
-// Every projection reading the SSM pre-norm and the FFN norm is Q8_0, so the
-// FP32 normed row and the BF16 staging copy the old chain produced were both
-// dead: RMSNorm wrote 42 MB + 21 MB per layer at batch 2048 and the quantizer
-// read the 21 MB straight back. Staging the row in LDS removes the rest of the
-// traffic -- the reduction and the normalization share one global read, and
-// with `residual` the preceding ResidualAdd pass disappears as well. Per norm
-// at batch 2048 that is 221 MB of round trips down to 137 MB.
-//
-// The sum-of-squares reduction is the same loop and the same tree as
-// BatchedRMSNormKernel, and folding the residual in registers gives the same
-// FP32 value the separate add would have stored, so `inv_rms` and every normed
-// value are bit-identical to the unfused chain. Only the quantization input
-// changes, from BF16 to the FP32 value it was rounded from, which strictly
-// narrows the quantization error -- the same trade `opt-c164-swiglu-quant` and
-// `opt-c172-fp32-quant` made.
-//
-// With Rotate the staged normed row is rotated in LDS (x' = H·D·x per
-// 128-element segment) before the unchanged quantization loop.
-template<bool StoreActivationSum, bool Rotate = false>
-__global__ void BatchedFusedRMSNormQuantizeQ8_1Kernel(
-    const float* __restrict__ x, const float* __restrict__ residual,
-    const float* __restrict__ weight, float* __restrict__ sum_out,
-    void* __restrict__ q8_out, std::size_t batch_size, std::size_t dim,
-    float eps, const std::uint32_t* __restrict__ signs) {
-  extern __shared__ float s_row[];
-  const std::size_t b = blockIdx.x;
-  if (b >= batch_size) {
-    return;
-  }
-
-  const std::size_t tid = threadIdx.x;
-  const std::size_t block_size = blockDim.x;
-  const float* in_row = x + (b * dim);
-  const float* res_row = (residual != nullptr) ? residual + (b * dim) : nullptr;
-  float* sum_row = (sum_out != nullptr) ? sum_out + (b * dim) : nullptr;
-
-  // Single pass over global memory: the row is staged in LDS so neither the
-  // reduction nor the normalization re-reads it.
-  float sum_sq = 0.0F;
-  for (std::size_t i = tid; i < dim; i += block_size) {
-    float val = in_row[i];
-    if (res_row != nullptr) {
-      val += res_row[i];
-      if (sum_row != nullptr) {
-        sum_row[i] = val;
-      }
-    }
-    s_row[i] = val;
-    sum_sq += val * val;
-  }
-
-  __shared__ float s_sum[256];
-  s_sum[tid] = sum_sq;
-  __syncthreads();
-  for (std::size_t stride = block_size / 2; stride > 0; stride /= 2) {
-    if (tid < stride) {
-      s_sum[tid] += s_sum[tid + stride];
-    }
-    __syncthreads();
-  }
-
-  const float mean_sq = s_sum[0] / static_cast<float>(dim);
-  const float inv_rms = rsqrtf(mean_sq + eps);
-
-  for (std::size_t i = tid; i < dim; i += block_size) {
-    const float w = (weight != nullptr) ? weight[i] : 1.0F;
-    s_row[i] = (s_row[i] * inv_rms) * w;
-  }
-  __syncthreads();
-  if constexpr (Rotate) {
-    hadamard::RotateRowSegments<32>(s_row, dim, signs,
-                                    static_cast<unsigned>(tid),
-                                    static_cast<unsigned>(block_size));
-    __syncthreads();
-  }
-
-  // One wave per 32-element quantization block, matching
-  // the tiled activation layout's per-block scale and rounding exactly.
-  const std::size_t num_blocks = dim / 32;
-  const std::size_t lane_id = tid & 31u;
-  const std::size_t wave_id = tid >> 5u;
-  const std::size_t waves = block_size >> 5u;
-  for (std::size_t blk = wave_id; blk < num_blocks; blk += waves) {
-    const float val = s_row[(blk * 32) + lane_id];
-    const auto sample = QuantizeQ8WaveLane(val);
-    StoreQ8ActLane<StoreActivationSum>(q8_out, batch_size, num_blocks, b, blk,
-                                       lane_id, sample.scale, sample.code);
-  }
-}
-
-template<bool StoreActivationSum>
-__global__ void BatchedFusedSwiGLUQuantizeQ8_1Kernel(
-    const float* __restrict__ gate, const float* __restrict__ up,
-    void* __restrict__ y, std::size_t batch, std::size_t k) {
-  const std::size_t num_blocks = k / 32;
-  const std::size_t b_idx =
-      (blockIdx.x * (blockDim.x >> 5u)) + (threadIdx.x >> 5u);
-  const std::size_t lane_id = threadIdx.x & 31u;
-
-  const std::size_t total_blocks = batch * num_blocks;
-  if (b_idx >= total_blocks) {
-    return;
-  }
-
-  const std::size_t tok = b_idx / num_blocks;
-  const std::size_t blk = b_idx % num_blocks;
-  const std::size_t elem_idx = (tok * k) + (blk * 32) + lane_id;
-
-  const float g = gate[elem_idx];
-  const float u = up[elem_idx];
-  const float silu_g = g / (1.0F + expf(-g));
-  const float val = silu_g * u;
-
-  const auto sample = QuantizeQ8WaveLane(val);
-  StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, blk, lane_id,
-                                     sample.scale, sample.code);
-}
-
-// SwiGLU, rotation and tiled Q8_1 quantization for a rotated ffn_down input.
-// One wave owns one 128-element segment: lane l computes SwiGLU for elements
-// 4l..4l+3 with BatchedFusedSwiGLUQuantizeQ8_1Kernel's arithmetic, the wave
-// rotates the segment, stages it in LDS and then quantizes its four
-// 32-element blocks with the unrotated kernel's per-block code.
-template<bool StoreActivationSum>
-__launch_bounds__(256) __global__
-    void BatchedFusedSwiGLURotateQuantizeQ8_1Kernel(
-        const float* __restrict__ gate, const float* __restrict__ up,
-        void* __restrict__ y, std::size_t batch, std::size_t k,
-        const std::uint32_t* __restrict__ signs) {
-  __shared__ float s_segment[8][hadamard::kSegment];
-  const std::size_t row_segments = k / hadamard::kSegment;
-  const std::size_t wave = threadIdx.x >> 5u;
-  const std::size_t segment = (blockIdx.x * (blockDim.x >> 5u)) + wave;
-  const std::size_t lane_id = threadIdx.x & 31u;
-  // Waves past the end stay for the barrier below.
-  const bool active = segment < batch * row_segments;
-  const std::size_t tok = segment / row_segments;
-  const std::size_t seg = segment % row_segments;
-  const std::size_t base = (tok * k) + (seg * hadamard::kSegment);
-  float* staged = s_segment[wave];
-  if (active) {
-    float v[4];
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-      const std::size_t elem_idx = base + (lane_id * 4) + j;
-      const float g = gate[elem_idx];
-      const float u = up[elem_idx];
-      const float silu_g = g / (1.0F + expf(-g));
-      v[j] = silu_g * u;
-    }
-    hadamard::RotateSegmentLanes<4>(
-        v, signs + seg * hadamard::kSignWordsPerSegment,
-        static_cast<unsigned>(lane_id));
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-      staged[(lane_id * 4) + j] = v[j];
-    }
-  }
-  __syncthreads();
-  if (!active) {
-    return;
-  }
-  const std::size_t num_blocks = k / 32;
-#pragma unroll
-  for (unsigned b = 0; b < 4; ++b) {
-    const float val = staged[(b * 32) + lane_id];
-    const auto sample = QuantizeQ8WaveLane(val);
-    StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, (seg * 4) + b,
-                                       lane_id, sample.scale, sample.code);
-  }
-}
 
 void LaunchQuantizeActivationQ8_1(const void* bf16_x, void* q8_1_out,
                                   std::size_t batch, std::size_t k,
@@ -205,29 +32,16 @@ void LaunchBatchedFusedRMSNormQuantizeQ8_1(
     const float* x, const float* residual, const float* weight, float* sum_out,
     void* q8_1_out, std::size_t batch_size, std::size_t dim, float eps,
     hipStream_t stream) {
-  if (batch_size == 0 || dim == 0) {
-    return;
-  }
-  const unsigned int lds_bytes = static_cast<unsigned int>(dim * sizeof(float));
-  BatchedFusedRMSNormQuantizeQ8_1Kernel<true>
-      <<<static_cast<unsigned int>(batch_size), 256, lds_bytes, stream>>>(
-          x, residual, weight, sum_out, q8_1_out, batch_size, dim, eps,
-          nullptr);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch_size, dim, stream);
+  norm::RmsRowsQ8<true>(x, residual, weight, sum_out, q8_1_out, batch_size, dim,
+                        eps, nullptr, stream);
 }
 
 void LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
     const float* x, const float* residual, const float* weight, float* sum_out,
     void* q8_1_out, std::size_t batch_size, std::size_t dim, float eps,
     const std::uint32_t* signs, hipStream_t stream) {
-  if (batch_size == 0 || dim == 0) {
-    return;
-  }
-  const unsigned int lds_bytes = static_cast<unsigned int>(dim * sizeof(float));
-  BatchedFusedRMSNormQuantizeQ8_1Kernel<true, true>
-      <<<static_cast<unsigned int>(batch_size), 256, lds_bytes, stream>>>(
-          x, residual, weight, sum_out, q8_1_out, batch_size, dim, eps, signs);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch_size, dim, stream);
+  norm::RmsRowsQ8<true>(x, residual, weight, sum_out, q8_1_out, batch_size, dim,
+                        eps, signs, stream);
 }
 
 void LaunchQuantizeActivationQ8_1FromFp32(const float* fp32_x, void* q8_1_out,
@@ -240,35 +54,13 @@ void LaunchQuantizeActivationQ8_1FromFp32(const float* fp32_x, void* q8_1_out,
 void LaunchBatchedFusedSwiGLUQuantizeQ8_1(const float* gate, const float* up,
                                           void* q8_1_out, std::size_t batch,
                                           std::size_t k, hipStream_t stream) {
-  if (batch == 0 || k == 0) {
-    return;
-  }
-  const std::size_t num_blocks = k / 32;
-  const std::size_t total_x_blocks = batch * num_blocks;
-  constexpr unsigned int quant_threads = 256;
-  constexpr unsigned int warps_per_tb = quant_threads / 32;
-  const std::size_t quant_grid =
-      (total_x_blocks + warps_per_tb - 1) / warps_per_tb;
-  BatchedFusedSwiGLUQuantizeQ8_1Kernel<true>
-      <<<static_cast<unsigned int>(quant_grid), quant_threads, 0, stream>>>(
-          gate, up, q8_1_out, batch, k);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch, k, stream);
+  activation::SwiGluTiled<true>(gate, up, q8_1_out, batch, k, stream);
 }
 
 void LaunchBatchedFusedSwiGLURotateQuantizeQ8_1(
     const float* gate, const float* up, void* q8_1_out, std::size_t batch,
     std::size_t k, const std::uint32_t* signs, hipStream_t stream) {
-  if (batch == 0 || k == 0) {
-    return;
-  }
-  const std::size_t segments = batch * (k / hadamard::kSegment);
-  constexpr unsigned int quant_threads = 256;
-  constexpr unsigned int waves_per_tb = quant_threads / 32;
-  BatchedFusedSwiGLURotateQuantizeQ8_1Kernel<true>
-      <<<static_cast<unsigned int>((segments + waves_per_tb - 1) /
-                                   waves_per_tb),
-         quant_threads, 0, stream>>>(gate, up, q8_1_out, batch, k, signs);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch, k, stream);
+  activation::SwiGluRotatedTiled(gate, up, q8_1_out, batch, k, signs, stream);
 }
 
 std::size_t QuantizedActivationBytes(std::size_t batch, std::size_t k) {

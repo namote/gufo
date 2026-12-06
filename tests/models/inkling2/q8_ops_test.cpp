@@ -390,6 +390,96 @@ bool SigmoidRouting(int experts) {
   }
   return true;
 }
+// Check the controller's two independent normalizations, the projected
+// gain/forget gates, the materialized decode row and the normalized output.
+// Sparse, dyadic weights keep the CPU products short and exactly representable.
+bool ControllerRows(int rows) {
+  constexpr int width = 2304, rank = 64;
+  constexpr float eps = 1.e-5F;
+  std::vector<float> x(rows * width), message(x.size()),
+      down(size_t(rank) * 2 * width), gain(size_t(width) * rank),
+      forget(gain.size()), weight(width), gate(rows * rank), raw(x.size()),
+      normalized(x.size());
+  for (int c = 0; c < width; ++c) {
+    gain[size_t(c) * rank + c % rank] = .5F;
+    forget[size_t(c) * rank + (c + 1) % rank] = -.25F;
+    weight[c] = .5F + float(c % 5) / 16.F;
+  }
+  for (int k = 0; k < rank; ++k) {
+    down[size_t(k) * 2 * width + k] = .25F;
+    down[size_t(k) * 2 * width + width + 2 * k] = -.5F;
+  }
+  for (int t = 0; t < rows; ++t) {
+    float xx = 0, mm = 0;
+    for (int c = 0; c < width; ++c) {
+      const size_t i = size_t(t) * width + c;
+      x[i] = float((5 * c + t) % 31 - 15) / 16.F;
+      message[i] = float((c + 11 * t) % 15 - 7) / 8.F;
+      xx = std::fma(x[i], x[i], xx);
+      mm = std::fma(message[i], message[i], mm);
+    }
+    for (int k = 0; k < rank; ++k)
+      gate[t * rank + k] =
+          .25F * x[t * width + k] / std::sqrt(xx / width + eps) -
+          .5F * message[t * width + 2 * k] / std::sqrt(mm / width + eps);
+    float ss = 0;
+    for (int c = 0; c < width; ++c) {
+      const auto i = t * width + c;
+      raw[i] =
+          x[i] * (1.F - std::tanh(-.25F * gate[t * rank + (c + 1) % rank])) +
+          message[i] * std::tanh(.5F * gate[t * rank + c % rank]);
+      ss = std::fma(raw[i], raw[i], ss);
+    }
+    for (int c = 0; c < width; ++c)
+      normalized[t * width + c] =
+          raw[t * width + c] * weight[c] / std::sqrt(ss / width + eps);
+  }
+  DeviceBuffer<float> dx(x), dm(message), dd(down), dg(gain), df(forget),
+      dw(weight), g(gate.size()), y(raw.size()), h(raw.size());
+  fs::CtlJobs decode{};
+  decode.n = 1;
+  decode.x[0] = dx.data();
+  decode.msg[0] = dm.data();
+  decode.down[0] = dd.data();
+  decode.gain[0] = dg.data();
+  decode.forget[0] = df.data();
+  decode.g64[0] = g.data();
+  decode.out[0] = y.data();
+  decode.xs[0] = decode.ms[0] = decode.os[0] = width;
+  decode.gs[0] = rank;
+  fs::NormJobs norm{};
+  norm.n = 1;
+  norm.x[0] = y.data();
+  norm.w[0] = dw.data();
+  norm.out[0] = h.data();
+  norm.xs[0] = norm.os[0] = width;
+  const auto close = [](const auto& got, const auto& expected) {
+    for (size_t i = 0; i < got.size(); ++i)
+      if (!(std::abs(got[i] - expected[i]) <= 2.e-5F))
+        return false;
+    return true;
+  };
+  fs::CtlGate(nullptr, decode, eps, rows);
+  fs::CtlApplyRms(nullptr, decode, norm, eps, rows);
+  if (!close(g.CopyToHost(), gate) || !close(y.CopyToHost(), raw) ||
+      !close(h.CopyToHost(), normalized))
+    return false;
+  fs::CtlPJobs prompt{};
+  prompt.n = 1;
+  prompt.j[0] = {.x = dx.data(),
+                 .ldx = width,
+                 .msg = dm.data(),
+                 .ldm = width,
+                 .down = dd.data(),
+                 .gain = dg.data(),
+                 .forget = df.data(),
+                 .g64 = g.data(),
+                 .out = y.data(),
+                 .nw = dw.data(),
+                 .nout = h.data()};
+  fs::CtlPrefill(nullptr, prompt, rows, eps);
+  return close(g.CopyToHost(), gate) && close(h.CopyToHost(), normalized);
+}
 }  // namespace
 
 int main() {
@@ -401,7 +491,8 @@ int main() {
         !Routed(gate, 3, 2, gate ? 96 : 160))
       return 1;
   }
-  return Nvfp4Rows() && SigmoidRouting(37) && SigmoidRouting(192) &&
+  return ControllerRows(2) && ControllerRows(7) && Nvfp4Rows() &&
+                 SigmoidRouting(37) && SigmoidRouting(192) &&
                  SigmoidRouting(1031) && HalfItems() && Drafter()
              ? 0
              : 1;

@@ -3,6 +3,7 @@
 
 #include "src/kernels/rocm/attention/per_query.hpp"
 #include "src/kernels/rocm/kv/kvarn_layout.hpp"
+#include "src/kernels/rocm/recurrent/residual_conv.hpp"
 
 namespace gufo::hip::kv {
 
@@ -56,23 +57,12 @@ struct ConvCache {
           update = nullptr;
         }
       }
-      float hist[4], acc = 0.f;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int lag = 3 - i;
-        hist[i] = lag <= lookback ? x[size_t(t - lag) * stride + c]
-                                  : previous[i + lookback];
-        acc += weight[size_t(c) * 4 + i] * hist[i];
-      }
-      if (dyn)
-#pragma unroll
-        for (int lag = 0; lag < 4; ++lag)
-          acc += dyn[lag] * hist[3 - lag];
-      if (update)
-#pragma unroll
-        for (int i = 0; i < 3; ++i)
-          update[i] = hist[i + 1];
-      return (hist[3] + acc) * scale;
+      const auto input = [&](int lag) {
+        return x[size_t(t - lag) * stride + c];
+      };
+      return recurrent::ResidualConv4(input, previous, lookback,
+                                      weight + size_t(c) * 4, dyn, update,
+                                      scale);
     }
   }
   template<bool Key>

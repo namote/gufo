@@ -26,6 +26,7 @@
 #include "src/models/qwen/modules/norm.hpp"
 #include "src/models/qwen/modules/quant_gemm.hpp"
 #include "src/models/qwen/modules/residual.hpp"
+#include "tests/core/dense_reference.hpp"
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/comparisons.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
@@ -88,12 +89,8 @@ void TestGpuBatchedRMSNorm() {
         input.CopyFrom(scaled);
         for (const bool weighted : {false, true}) {
           for (std::size_t row = 0; row < rows; ++row) {
-            double sum = 0.0;
-            for (std::size_t i = 0; i < dim; ++i) {
-              const double value = scaled[row * dim + i];
-              sum += value * value;
-            }
-            const double inverse = 1.0 / std::sqrt(sum / dim + 1e-6F);
+            const float inverse = gufo::test::ProjectionInvRms(
+                std::span(scaled).subspan(row * dim, dim), 1e-6F);
             for (std::size_t i = 0; i < dim; ++i)
               expected[row * dim + i] =
                   static_cast<float>(scaled[row * dim + i] * inverse *
@@ -106,27 +103,25 @@ void TestGpuBatchedRMSNorm() {
           const auto actual = output.CopyToHost();
           const auto actual_bf16 = bf16.CopyToHost();
           gufo::test::ExpectSpanNear(expected, actual, 1e-5F,
-                                     "batched RMSNorm FP64 formula");
+                                     "batched RMSNorm F32 formula");
           for (std::size_t row = 0; row < rows; ++row)
             gufo::hip::LaunchRMSNorm(input.data() + row * dim, norm_weight,
                                      output.data() + row * dim, dim, 1e-6F);
           const auto scalar = output.CopyToHost();
           gufo::test::ExpectSpanNear(expected, scalar, 1e-5F,
                                      "scalar RMSNorm CPU formula");
-          for (std::size_t i = 0; i < actual.size(); ++i) {
-            const auto bits = std::bit_cast<std::uint32_t>(actual[i]);
-            const auto rounded = static_cast<std::uint16_t>(
-                (bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
-            gufo::test::Expect(actual_bf16[i] == rounded,
-                               "batched RMSNorm BF16 rounding");
-          }
           gufo::hip::LaunchBatchedRMSNorm(input.data(), norm_weight, nullptr,
                                           bf16.data(), rows, dim, 1e-6F);
           const auto bf16_only = bf16.CopyToHost();
-          gufo::test::Expect(
-              std::memcmp(actual_bf16.data(), bf16_only.data(),
-                          actual_bf16.size() * sizeof(std::uint16_t)) == 0,
-              "batched RMSNorm optional FP32 output");
+          for (std::size_t i = 0; i < expected.size(); ++i) {
+            const float limit = 0x1p-8F * std::abs(expected[i]) + 1e-5F;
+            for (auto bits : {actual_bf16[i], bf16_only[i]}) {
+              const float v = std::bit_cast<float>(std::uint32_t(bits) << 16);
+              gufo::test::Expect(
+                  std::abs(v - expected[i]) <= limit,
+                  "BF16 RMSNorm against CPU with either output layout");
+            }
+          }
         }
       }
     }

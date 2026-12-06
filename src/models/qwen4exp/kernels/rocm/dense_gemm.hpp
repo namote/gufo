@@ -1,5 +1,7 @@
 #pragma once
+#include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/gemm/q8_half.hpp"
+#include "src/kernels/rocm/norm/rms.hpp"
 #include "src/kernels/rocm/recurrent/conv.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
@@ -65,23 +67,17 @@ struct AttentionEpilogue : ProjectedTile<16, 256> {
           squares += WaveSum(v[j] * v[j]);
       }
       if (q || key) {
-        const auto scale = rsqrtf(squares / 256.0F + out.eps);
+        const auto scale = hip::norm::ScaleFromEnergy(squares, 256, out.eps);
         const auto* gamma = q ? out.q_gamma : out.k_gamma;
 #pragma unroll
         for (unsigned j = 0; j < 8; ++j)
           v[j] = (v[j] * scale) * gamma[j * 32 + lane];
-        float freq = powf(out.theta, -2.F * lane / 64.F);
-        if (out.yarn.enabled)
-          freq = YarnFrequency(freq, lane, out.yarn);
-        float sn, cs;
-        sincosf(qwen::vision::RopePosition(out.rope, *out.position + t, lane) *
-                    freq,
-                &sn, &cs);
-        if (out.yarn.enabled)
-          YarnScale(sn, cs, out.yarn);
-        const float lo = __fmaf_rn(v[0], cs, -__fmul_rn(v[1], sn));
-        v[1] = __fmaf_rn(v[0], sn, __fmul_rn(v[1], cs));
-        v[0] = lo;
+        const auto phase = hip::attention::HeadPhase(
+            out.theta, 64, lane, *out.position + t, out.rope,
+            out.yarn.enabled ? &out.yarn : nullptr);
+        const auto pair = phase.Rotate(v[0], v[1]);
+        v[0] = pair.x;
+        v[1] = pair.y;
       }
       const auto offset =
           (q || g ? size_t(t) * heads

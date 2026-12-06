@@ -1,4 +1,5 @@
 #pragma once
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 
 namespace gufo::hip {
@@ -54,8 +55,8 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
       float v_lo = 0.0F;
       float v_hi = 0.0F;
       if (live) {
-        v_lo = (g_lo[s] / (1.0F + expf(-g_lo[s]))) * scratch_lo[flat];
-        v_hi = (g_hi[s] / (1.0F + expf(-g_hi[s]))) * scratch_hi[flat];
+        v_lo = activation::GatedValue(g_lo[s], g_lo[s]) * scratch_lo[flat];
+        v_hi = activation::GatedValue(g_hi[s], g_hi[s]) * scratch_hi[flat];
       }
       float max_abs = fmaxf(fabsf(v_lo), fabsf(v_hi));
 #pragma unroll
@@ -325,7 +326,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
   const auto output = [=](float v) {
     if constexpr (SiluHalf) {
       const float scaled = scale * v;
-      return __float2half_rn(scaled * (1.0F / (1.0F + __expf(-scaled))));
+      return __float2half_rn(activation::SiluF(scaled));
     } else {
       return v;
     }

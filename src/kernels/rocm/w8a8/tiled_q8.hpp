@@ -80,11 +80,14 @@ struct Q8Sample {
   std::int8_t code;
 };
 
+template<bool NearestEven = false>
 GUFO_TILED_HD inline Q8Sample QuantizeQ8Value(float value, float block_absmax) {
   const float d = block_absmax / 127.0F;
   const float inverse = d != 0.0F ? 1.0F / d : 0.0F;
   const float code = std::isfinite(inverse) ? value * inverse
                                             : (value / block_absmax) * 127.0F;
+  if constexpr (NearestEven)
+    return {d, static_cast<std::int8_t>(nearbyintf(code))};
   return {d, static_cast<std::int8_t>(roundf(code))};
 }
 
@@ -146,6 +149,28 @@ __device__ __forceinline__ Q8Sample QuantizeQ8WaveLane(float value) {
   for (int offset = 16; offset > 0; offset >>= 1)
     maximum = fmaxf(maximum, XorLane(maximum, offset));
   return QuantizeQ8Value(value, maximum);
+}
+
+// Eight adjacent lanes own a full K32 block; each lane stores four codes.
+__device__ inline void StoreQ8Four(float4 v, void* dst, size_t row, unsigned i,
+                                   size_t blocks) {
+  float peak =
+      fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  for (int off = 4; off; off >>= 1)
+    peak = fmaxf(peak, XorLane(peak, off));
+  const auto first = QuantizeQ8Value(v.x, peak);
+  const auto bits = [](int8_t q) { return unsigned(static_cast<uint8_t>(q)); };
+  const auto codes = bits(first.code) |
+                     (bits(QuantizeQ8Value(v.y, peak).code) << 8) |
+                     (bits(QuantizeQ8Value(v.z, peak).code) << 16) |
+                     (bits(QuantizeQ8Value(v.w, peak).code) << 24);
+  auto* tile = Q8ActTile(dst, blocks, row / kQ8ActTileTokens, i / 32);
+  const auto slot = row % kQ8ActTileTokens;
+  __builtin_memcpy(tile + (i % 32 / 16) * 256 + slot * 16 + i % 16, &codes,
+                   sizeof(codes));
+  if (i % 32 == 0)
+    __builtin_memcpy(tile + kQ8ActScaleOffset + slot * sizeof(float),
+                     &first.scale, sizeof(float));
 }
 
 /// Writes one lane's quantized byte and (lane 0) the block scale into the tiled

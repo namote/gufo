@@ -8,6 +8,9 @@ namespace gufo::hip::ggml {
 struct SketchGroup {
   std::uint32_t words[2];
 };
+hipError_t EncodeSketch(const void* weights, SketchGroup* codes,
+                        std::uint8_t* scales, float* row_scales,
+                        std::size_t rows, unsigned k, hipStream_t stream);
 // A 2-bit K32 row sketch screens candidates; surviving Q4_K rows are
 // projected against the original activation. Other rows receive -infinity.
 hipError_t SketchRows(const SketchGroup* codes, const std::uint8_t* scales,

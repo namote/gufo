@@ -82,6 +82,43 @@ int main() {
               f->confidence[1] == 0.f && f->confidence[2] == 0.f,
           "draft confidence");
   }
+  // Independent F32 CDF, including a min-p cutoff after the softcap.
+  for (int i = 0; i < kVocab; ++i)
+    f->logits[0][i] = float((17 * i) % 37 - 18) * .125F;
+  for (float u : {0.037F, 0.451F, 0.957F}) {
+    constexpr float cap = 2.75F, temp = .68F, min_p = .21F;
+    std::array<float, kVocab> weights{};
+    float max_score = -INFINITY;
+    for (int i = 0; i < kVocab; ++i) {
+      weights[i] = cap * std::tanh(f->logits[0][i] / cap);
+      max_score = std::max(max_score, weights[i]);
+    }
+    float total = 0.F;
+    for (auto& w : weights) {
+      w = std::exp((w - max_score) / temp);
+      if (w < min_p)
+        w = 0.F;
+      total += w;
+    }
+    float run = 0.F;
+    int expected = -1;
+    for (int i = 0; i < kVocab; ++i) {
+      run += weights[i];
+      if (run > u * total) {
+        expected = i;
+        break;
+      }
+    }
+    dsp::CoupledSample(nullptr, f->logits[0], kVocab, f->map, cap, temp, min_p,
+                       u, f->draft_ws, f->proposal, 0, &f->previous,
+                       f->confidence);
+    HIP_CHECK(hipDeviceSynchronize());
+    Check(expected >= 0 && f->proposal[0] == f->map[expected] &&
+              f->previous == f->proposal[0],
+          "coupled token disagrees with F32 CDF");
+    Check(std::abs(f->confidence[0] - weights[expected] / total) < 1.e-5F,
+          "coupled probability disagrees with F32 softmax");
+  }
   HIP_CHECK(hipFree(f));
   std::puts("Inkling 2 target and draft finite-logit selection passed");
 }

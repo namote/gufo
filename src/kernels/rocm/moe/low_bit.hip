@@ -7,6 +7,7 @@
 #include "src/kernels/rocm/moe/half_product.hpp"
 #include "src/kernels/rocm/moe/low_bit.hpp"
 #include "src/kernels/rocm/moe/nv_weight.hpp"
+#include "src/kernels/rocm/recurrent/residual_conv.hpp"
 #include "src/kernels/rocm/w8a8/residual_gemv.hpp"
 
 namespace gufo::hip::moe {
@@ -177,9 +178,9 @@ __global__ void CaptureHistory(const float* pairs, const float* old,
                                unsigned used) {
   const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c < channels)
-    for (int j = 0; j < 3; ++j)
-      state[size_t(c) * 3 + j] =
-          CombinedInput(pairs, old, int64_t(tokens) + j - 3, c, channels, used);
+    recurrent::KeepHistory(
+        [&](int r) { return CombinedInput(pairs, old, r, c, channels, used); },
+        old ? old + size_t(c) * 3 : nullptr, state + size_t(c) * 3, tokens);
 }
 }  // namespace
 void ResidualExperts(hipStream_t s, LowBit fmt, bool gate, const void* w,

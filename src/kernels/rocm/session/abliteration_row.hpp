@@ -37,15 +37,13 @@ using AbliterationRowPartial = float[::gufo::adapt::kAbliterationMaxDirections +
                                      2][kAbliterationRowThreads];
 using AbliterationRowSingle = float[kAbliterationRowThreads];
 
-__device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
-                                       AbliterationRowSingle& single,
-                                       float* __restrict__ row,
-                                       const float* __restrict__ directions,
-                                       const float* __restrict__ settings,
-                                       std::uint32_t weight_index,
-                                       std::uint32_t hidden) {
+__device__ inline void AbliterateRowIn(
+    AbliterationRowPartial& partial, AbliterationRowSingle& single,
+    float* __restrict__ row, const float* __restrict__ directions,
+    const float* __restrict__ settings, std::uint32_t weight_index,
+    std::uint32_t hidden, const float* weights = nullptr) {
   constexpr unsigned kMax = ::gufo::adapt::kAbliterationMaxDirections;
-  const float weight = settings[weight_index];
+  const float weight = weights ? 1.0F : settings[weight_index];
   if (weight == 0)
     return;
   const std::uint32_t word = __float_as_uint(settings[0]);
@@ -69,6 +67,13 @@ __device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
   }
   const unsigned count =
       ((word >> ::gufo::adapt::kAbliterationCountShift) & (kMax - 1)) + 1;
+  if (weights) {
+    bool active = false;
+    for (unsigned j = 0; j < count; ++j)
+      active |= weights[j] != 0.0F;
+    if (!active)
+      return;
+  }
   const bool preserve =
       (word & ::gufo::adapt::kAbliterationPreserveNormBit) != 0;
   const float* direction =
@@ -109,7 +114,8 @@ __device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
   float amounts[kMax];
 #pragma unroll
   for (unsigned j = 0; j < kMax; ++j)
-    amounts[j] = j < count ? weight * partial[j][0] : 0.0F;
+    amounts[j] =
+        j < count ? (weights ? weights[j] : weight) * partial[j][0] : 0.0F;
   float after = 0;
   for (std::uint32_t i = t; i < hidden; i += blockDim.x) {
     float y = row[i];
@@ -142,16 +148,100 @@ __device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
     row[i] *= scale;
 }
 
-/// AbliterateRowIn with its own block-shared scratch.
-__device__ inline void AbliterateRow(float* __restrict__ row,
-                                     const float* __restrict__ directions,
-                                     const float* __restrict__ settings,
-                                     std::uint32_t weight_index,
-                                     std::uint32_t hidden) {
+__device__ inline void AddDirection(float* row, const float* directions,
+                                    const float* settings,
+                                    unsigned weight_index, unsigned layer,
+                                    unsigned hidden) {
+  const std::uint32_t word = __float_as_uint(settings[0]);
+  const float weight = settings[weight_index];
+  if (weight == 0)
+    return;
+  const std::uint32_t stride =
+      ((word >> ::gufo::adapt::kAbliterationCountShift) & 7U) + 1;
+  const float* direction =
+      directions + std::size_t{(word & ::gufo::adapt::kAbliterationRowMask) +
+                               layer * stride} *
+                       hidden;
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x)
+    row[i] += weight * direction[i];
+}
+template<bool Extended, typename Rows>
+__launch_bounds__(kAbliterationRowThreads) __global__
+    void Project(float* output, const float* directions, Rows rows,
+                 unsigned weight_index, unsigned layer, unsigned hidden,
+                 unsigned streams) {
+  const float* settings = rows(blockIdx.x / streams);
+  if (!settings)
+    return;
+  float* row = output + size_t(blockIdx.x) * hidden;
+  const float* weights = nullptr;
+  if constexpr (Extended) {
+    const unsigned bits = __float_as_uint(settings[0]);
+    if (bits & adapt::kAbliterationWeightedBit)
+      weights =
+          settings + 1 + (weight_index - 1) * adapt::kAbliterationMaxDirections;
+    else if (bits & adapt::kAbliterationAddBit) {
+      AddDirection(row, directions, settings, weight_index, layer, hidden);
+      return;
+    }
+  }
   __shared__ AbliterationRowPartial partial;
   __shared__ AbliterationRowSingle single;
   AbliterateRowIn(partial, single, row, directions, settings, weight_index,
-                  hidden);
+                  hidden, weights);
+}
+
+template<unsigned Blocks, typename Rows>
+__global__ void AddMasked(float* output, const float* directions, Rows rows,
+                          std::uint32_t weight_index, std::uint32_t layer,
+                          std::uint32_t hidden, std::uint32_t streams,
+                          std::uint32_t block_words) {
+  const unsigned token = blockIdx.x / streams;
+  const float* adds = nullptr;
+  std::uint32_t mask = 0;
+  for (unsigned i = 0; i < rows.count; ++i)
+    if (token < rows.spans[i].end_row) {
+      adds = rows.spans[i].adds;
+      mask = rows.spans[i].mask;
+      break;
+    }
+  if (adds == nullptr)
+    return;
+  float* row = output + std::size_t{blockIdx.x} * hidden;
+  for (unsigned a = 0; a < Blocks && mask; ++a, mask >>= 1) {
+    if (!(mask & 1U))
+      continue;
+    const float* settings = adds + std::size_t{a} * block_words;
+    AddDirection(row, directions, settings, weight_index, layer, hidden);
+  }
+}
+template<typename List>
+__global__ void DetectorScores(const float* __restrict__ res,
+                               const float* __restrict__ directions, List list,
+                               float* __restrict__ scores, std::uint32_t stride,
+                               std::uint32_t hidden, std::uint32_t streams) {
+  constexpr unsigned kThreads =
+      ::gufo::kernels::rocm::session::kAbliterationRowThreads;
+  __shared__ float partial[kThreads];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t which = blockIdx.y;
+  const float* direction =
+      directions + std::size_t{list.detector[which]} * hidden;
+  const float* x = res + std::size_t{row} * streams * hidden;
+  float sum = 0;
+  for (std::uint32_t s = 0; s < streams; ++s)
+    for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads)
+      sum += x[std::size_t{s} * hidden + i] * direction[i];
+  partial[threadIdx.x] = sum;
+  __syncthreads();
+  for (unsigned step = kThreads / 2; step; step >>= 1) {
+    if (threadIdx.x < step)
+      partial[threadIdx.x] += partial[threadIdx.x + step];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    scores[std::size_t{row} * stride + list.column[which]] =
+        partial[0] / static_cast<float>(streams);
 }
 
 }  // namespace gufo::kernels::rocm::session

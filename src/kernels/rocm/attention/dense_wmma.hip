@@ -67,6 +67,7 @@
 #include <type_traits>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/attention/kvarn.hpp"
 #include "src/kernels/rocm/attention/paged.hpp"
 #include "src/kernels/rocm/attention/paged_shape.hpp"
@@ -558,7 +559,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
                                 std::size_t{query_head} * (2 * kHeadDim) +
                                 dim_tile * 16 + sub
                           : offset;
-          value *= 1.0F / (1.0F + __expf(-gate[gate_offset]));
+          value *= activation::SigmoidF(gate[gate_offset]);
         }
         out_context[offset] = value;
       }

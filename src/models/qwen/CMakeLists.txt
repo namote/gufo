@@ -43,21 +43,14 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/device_input.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/abliteration.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_embed.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_gemm.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_norm.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_residual.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_rope.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_ssm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_swiglu.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_unpack.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/embed.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/residual.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/rotation.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/unpack.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/rope.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/sample.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/norm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/qkv.hip

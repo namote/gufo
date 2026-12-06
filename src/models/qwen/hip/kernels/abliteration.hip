@@ -15,38 +15,29 @@ namespace {
 constexpr unsigned kAbliterationThreads =
     ::gufo::kernels::rocm::session::kAbliterationRowThreads;
 
-// One block per row: the session's direction(s) projected out in place
-// (AbliterateRow). No intermediate tensor. The direction rows,
-// count, norm preservation and strength are read from the session's device
-// settings at run time.
-__launch_bounds__(kAbliterationThreads) __global__
-    void AbliterateRowsKernel(float* __restrict__ rows,
-                              const float* __restrict__ directions,
-                              QwenAbliterationBatch batch, bool residual,
-                              std::uint32_t weight_index,
-                              std::uint32_t hidden) {
-  const float* settings = blockIdx.x < batch.count ? batch.uniform : nullptr;
-  if (batch.sequences) {
-    unsigned first = 0, last = batch.count;
-    while (first < last) {
-      const auto mid = first + (last - first) / 2;
-      const auto& seq = batch.sequences[mid];
-      if (blockIdx.x >= seq.row_offset + seq.rows)
-        first = mid + 1;
-      else
-        last = mid;
+struct SequenceSettings {
+  QwenAbliterationBatch batch;
+  bool residual;
+  __device__ const float* operator()(unsigned row) const {
+    const float* settings = row < batch.count ? batch.uniform : nullptr;
+    if (batch.sequences) {
+      unsigned first = 0, last = batch.count;
+      while (first < last) {
+        const auto mid = first + (last - first) / 2;
+        const auto& seq = batch.sequences[mid];
+        if (row >= seq.row_offset + seq.rows)
+          first = mid + 1;
+        else
+          last = mid;
+      }
+      if (first < batch.count) {
+        const auto& seq = batch.sequences[first];
+        settings = residual ? seq.residual_settings : seq.writer_settings;
+      }
     }
-    if (first < batch.count) {
-      const auto& seq = batch.sequences[first];
-      settings = residual ? seq.residual_settings : seq.writer_settings;
-    }
+    return settings;
   }
-  if (settings == nullptr)
-    return;
-  ::gufo::kernels::rocm::session::AbliterateRow(
-      rows + std::size_t{blockIdx.x} * hidden, directions, settings,
-      weight_index, hidden);
-}
+};
 
 struct Projection {
   float* y;
@@ -56,8 +47,10 @@ struct Projection {
   unsigned weight, rows, hidden;
   hipStream_t stream;
   bool run() {
-    AbliterateRowsKernel<<<rows, kAbliterationThreads, 0, stream>>>(
-        y, directions, batch, residual, weight, hidden);
+    ::gufo::kernels::rocm::session::Project<false>
+        <<<rows, kAbliterationThreads, 0, stream>>>(
+            y, directions, SequenceSettings{batch, residual}, weight, 0, hidden,
+            1);
     return true;
   }
 };

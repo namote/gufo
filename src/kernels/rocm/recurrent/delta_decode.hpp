@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/recurrent/gates.hpp"
 #include "src/kernels/rocm/recurrent/rule.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
@@ -340,7 +341,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
       float val = o_h[j] * rms * w;
       if (row_gate != nullptr) {
         const float g = row_gate[h * val_dim + j];
-        const float sig = 1.0F / (1.0F + expf(-g));
+        const float sig = activation::GatedValue(1.0F, g);
         val *= (g * sig);  // SiLU gating
       }
       o_h[j] = val;

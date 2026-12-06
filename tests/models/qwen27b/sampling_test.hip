@@ -792,11 +792,10 @@ void TestExactCandidatePrefix() {
         CheckHip(hipMemcpy(ids.data(), workspace.sorted_token_ids,
                            keep * sizeof(std::uint32_t), hipMemcpyDeviceToHost),
                  "bounded ids");
-        Expect(std::memcmp(actual.data(), reference.data(),
-                           keep * sizeof(float)) == 0 &&
-                   std::equal(ids.begin(), ids.begin() + keep,
-                              reference_ids.begin()),
-               "bounded candidates must retain exact scores and tie order");
+        for (std::size_t i = 0; i < keep; ++i)
+          Expect(ids[i] == expected[i] && actual[i] == finite(expected[i]) &&
+                     reference[i] == finite(expected[i]),
+                 "candidate scores or tie order differ from CPU sort");
       }
     }
     gufo::hip::FreeGpuSamplingWorkspace(&workspace);
@@ -887,8 +886,8 @@ void TestDraftSamplingControls() {
         rows, config.temperature, controls}};
     hip::kernels::LaunchDFlashSelectorBatch(
         d_logits, hidden, codebook, codebook, tokens, nullptr, partial,
-        partial_ids, draws, candidates, probabilities, sequences, nullptr, vocab, rank,
-        count, nullptr, stride);
+        partial_ids, draws, candidates, probabilities, sequences, nullptr,
+        vocab, rank, count, nullptr, stride);
     std::array<std::uint32_t, rows + 1> actual{};
     std::array<std::uint32_t, rows * count> actual_ids{};
     std::array<float, rows * count> actual_probabilities{};

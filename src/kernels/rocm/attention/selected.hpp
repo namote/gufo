@@ -66,8 +66,8 @@ bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
 /// Splits the interleaved [q|gate] projection (rows `qg_stride` apart) into
 /// q [t][heads][d] and gate [t][heads*d]. With non-null `k`, the row
 /// continues with k and v (`kv_width` each), copied out contiguously.
-void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
-                 float* gate, float* k, float* v, std::uint32_t n_tokens,
+void UnpackQGate(const float* qg, std::size_t qg_stride, float* q, float* gate,
+                 float* k, float* v, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t d, std::uint32_t kv_width,
                  hipStream_t stream);
 

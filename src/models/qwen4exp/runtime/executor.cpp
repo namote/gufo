@@ -1115,8 +1115,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
   e->indexer_side_fused_state_ =
       Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
-  e->hc_fused_state_ =
-      Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
+  e->hc_fused_state_ = Alloc<std::uint8_t>(
+      a, HcMixQ8FusedStateBytes(c.hidden_size, c.hc_low_rank), error_msg);
   if (c.ple_layer >= 0) {
     // The quantizer reads each n-gram row once. On this UMA target it can
     // consume the coherent reader buffer directly, without another device
@@ -2214,10 +2214,10 @@ void Executor::PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
     // more, so an unaligned start is skipped rather than read.
     if (reinterpret_cast<std::uintptr_t>(w->data) % 16 != 0)
       continue;
-    ranges.data[ranges.count] = w->data;
-    ranges.bytes[ranges.count++] = bytes;
+    ranges.p[ranges.n] = w->data;
+    ranges.bytes[ranges.n++] = bytes;
   }
-  if (ranges.count == 0)
+  if (ranges.n == 0)
     return;
   if (hipEventRecord(weight_prefetch_fork_, stream_) != hipSuccess ||
       hipStreamWaitEvent(weight_prefetch_stream_, weight_prefetch_fork_, 0) !=
@@ -2245,7 +2245,10 @@ void Executor::ResetFusedCounters() const {
     (void)hipMemsetAsync(indexer_side_fused_state_, 0, IndexerFusedStateBytes(),
                          stream_);
   if (hc_fused_state_ != nullptr)
-    (void)hipMemsetAsync(hc_fused_state_, 0, HcMixQ8FusedStateBytes(), stream_);
+    (void)hipMemsetAsync(
+        hc_fused_state_, 0,
+        HcMixQ8FusedStateBytes(config().hidden_size, config().hc_low_rank),
+        stream_);
 }
 
 void Executor::JoinWeightPrefetch() {

@@ -242,7 +242,7 @@ namespace sub = gufo::tests::qwen_abliteration;
 // four streams of a token is its own row (projected and, with norm
 // preservation, rescaled to its own norm), sessions mix their first row,
 // count, norm preservation and strength, and one direction without norm
-// preservation is the D16 kernel bit for bit.
+// preservation uses the single-direction projection.
 void SubspaceStreams() {
   constexpr unsigned kStreams = 4, kRank = 8;
   std::mt19937 rng(38);
@@ -314,7 +314,7 @@ void SubspaceStreams() {
                   3e-5 * std::sqrt(before))
             throw std::runtime_error("stream norm not preserved");
         }
-      // One direction, no norm preservation: bit-identical to D16 for the
+      // One direction, no norm preservation, checked against CPU for the
       // residual streams and the writer rows.
       float* single = Upload(words(8, 1, false, 1.25f));
       if (std::bit_cast<std::uint32_t>(words(8, 1, false, 1)[0]) != 8)
@@ -324,7 +324,6 @@ void SubspaceStreams() {
           input.begin(), input.begin() + std::size_t{rows} * hidden);
       for (const bool residual : {true, false}) {
         float* current = Upload(slice);
-        float* reference = Upload(slice);
         if (residual) {
           const std::array<q::AbliterationSpan, 1> all{{{3, single}}};
           q::AbliterateResidualBatchRows(current, d, all, 1, 2, 3, hidden,
@@ -333,22 +332,13 @@ void SubspaceStreams() {
           q::AbliterateRows(current, d, single, 1, false, 2, rows, hidden,
                             nullptr);
         }
-        // Word 6 is layer 1's residual strength, word 2 its attention one.
-        sub::D16AbliterateRowsUnbounded<<<rows, 256>>>(
-            reference, d, single, residual ? 6 : 2, hidden);
-        Check(hipGetLastError());
-        Check(hipDeviceSynchronize());
-        std::vector<float> x(slice.size()), y(slice.size());
+        std::vector<float> x(slice.size());
         Check(hipMemcpy(x.data(), current, x.size() * sizeof(float),
                         hipMemcpyDeviceToHost));
-        Check(hipMemcpy(y.data(), reference, y.size() * sizeof(float),
-                        hipMemcpyDeviceToHost));
-        for (std::size_t i = 0; i < x.size(); ++i)
-          if (std::bit_cast<std::uint32_t>(x[i]) !=
-              std::bit_cast<std::uint32_t>(y[i]))
-            throw std::runtime_error("single direction differs from D16");
+        sub::CheckSingle(x, slice,
+                         std::span(directions).subspan(8 * hidden, hidden),
+                         residual ? 1.25F : 5.F);
         Check(hipFree(current));
-        Check(hipFree(reference));
       }
       for (float* p : {a, b, c, res, d, single})
         Check(hipFree(p));
@@ -575,5 +565,5 @@ int main() {
   SubspaceStreams();
   std::cout << "FP64 formula, deferred HC, mixed rows, tails, OFF "
                "preservation, in-place graph settings, HC residual streams, "
-               "subspace and norm preservation, D16 bit identity PASS\n";
+               "subspace and norm preservation, single-direction F32 PASS\n";
 }

@@ -1,6 +1,8 @@
+#include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/kv/cell.hpp"
 #include "src/kernels/rocm/kv/kvarn_view.hpp"
 #include "src/kernels/rocm/kv/store.hpp"
+#include "src/kernels/rocm/norm/rms.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -82,15 +84,8 @@ __launch_bounds__(256, 4) __global__
   float square = 0;
   for (unsigned d = tid; d < width; d += blockDim.x)
     square += input[d] * input[d];
-  __shared__ float sums[256];
-  sums[tid] = square;
-  __syncthreads();
-  for (unsigned step = blockDim.x / 2; step; step >>= 1) {
-    if (tid < step)
-      sums[tid] += sums[tid + step];
-    __syncthreads();
-  }
-  const float scale = rsqrtf(sums[0] / float(width) + rows.eps);
+  __shared__ float waves[8];
+  const float scale = norm::InverseRms(square, width, rows.eps, waves);
   const auto pos = (rows.device_pos ? *rows.device_pos : rows.start) + token;
   const auto plain = dst.HeadIndex(pos, head);
   const auto packed =
@@ -107,11 +102,11 @@ __launch_bounds__(256, 4) __global__
   const unsigned half = rows.rotary_dim / 2;
   for (unsigned d = tid; d < half; d += blockDim.x) {
     const float a = normalized(d), b = normalized(d + half);
-    const float freq = 1.F / powf(rows.theta, float(2 * d) / rows.rotary_dim);
-    float sn, cs;
-    sincosf(attention::RopePosition(rows.rope, pos, d) * freq, &sn, &cs);
-    write(d, a * cs - b * sn);
-    write(d + half, a * sn + b * cs);
+    const auto phase =
+        attention::HeadPhase(rows.theta, rows.rotary_dim, d, pos, rows.rope);
+    const auto pair = phase.Rotate(a, b);
+    write(d, pair.x);
+    write(d + half, pair.y);
   }
   for (unsigned d = rows.rotary_dim + tid; d < width; d += blockDim.x)
     write(d, normalized(d));
@@ -164,6 +159,17 @@ void StoreKv(const float* src, __half* cache, unsigned rows, unsigned width,
                 blocks);
 }
 }  // namespace kv
+void NormalizeRotaryQK(float* q, float* k, const float* q_gamma,
+                       const float* k_gamma, const unsigned* position,
+                       unsigned rows, unsigned heads, unsigned kv_heads,
+                       unsigned width, float theta, float eps,
+                       hipStream_t stream) {
+  const unsigned stride = kv_heads * width;
+  NormalizeRows({q, k, nullptr, q_gamma, k_gamma, q, k, heads, stride, 0, 0,
+                 width, position, theta, eps, nullptr, false},
+                {nullptr, nullptr, nullptr, nullptr, {}, 0, 0, kv_heads, width},
+                rows, stream);
+}
 void WriteRopeRingKv(const float* k, const float* v, const float* gamma,
                      __half* kc, __half* vc, unsigned k_stride,
                      unsigned v_stride, unsigned start, unsigned capacity,

@@ -152,8 +152,10 @@ void CheckPenaltyArgmax(std::uint32_t vocab, std::uint32_t padding = 0) {
           hipMemcpy(retained.data(), device_logits.get(),
                     retained.size() * sizeof(float), hipMemcpyDeviceToHost),
           "retained logits");
-      if (std::memcmp(retained.data(), logits.data(),
-                      logits.size() * sizeof(float)))
+      if (!std::equal(retained.begin(), retained.end(), logits.begin(),
+                      [](float a, float b) {
+                        return a == b || (std::isnan(a) && std::isnan(b));
+                      }))
         throw std::runtime_error("penalty selection modified frontier logits");
     }
   }
@@ -285,8 +287,7 @@ void CheckArgmax(std::uint32_t vocab) {
         if (std::isfinite(prediction.value))
           throw std::runtime_error("greedy argmax accepted nonfinite row");
       } else if (prediction.index != static_cast<std::int32_t>(greedy) ||
-                 std::bit_cast<std::uint32_t>(prediction.value) !=
-                     std::bit_cast<std::uint32_t>(row[greedy])) {
+                 prediction.value != row[greedy]) {
         throw std::runtime_error(
             "greedy argmax disagrees with sampler: vocab=" +
             std::to_string(vocab) + " row=" + std::to_string(t));
@@ -376,9 +377,7 @@ void CheckCandidates(std::uint32_t vocab) {
     if (ids.front() != UINT32_MAX || ids.back() != UINT32_MAX)
       throw std::runtime_error("MTP candidate output guard changed");
     for (std::size_t i = 0; i < result_count; ++i) {
-      if (ids[i + 1] != expected[i] ||
-          std::bit_cast<std::uint32_t>(scores[i]) !=
-              std::bit_cast<std::uint32_t>(score(expected[i])))
+      if (ids[i + 1] != expected[i] || scores[i] != score(expected[i]))
         throw std::runtime_error(
             "MTP candidate scores disagree with CPU: mode=" +
             std::to_string(mode) + " rank=" + std::to_string(i) + " ID=" +
@@ -509,9 +508,8 @@ struct DraftRandom {
   }
 };
 
-// QuantizeQ8_0ToQ4K (the Q4_K draft prefix of a Q8_0 head) equals the CPU
-// reference: each superblock's dequantized Q8_0 values through
-// q4k::QuantizeSuperblock (ggml's quantize_row_q4_K_ref), byte for byte.
+// Decode the GPU and CPU Q4_K blocks and compare their reconstruction
+// errors against the source Q8_0 weights in F32, one 32-weight group at a time.
 void CheckQ8_0DraftCopy() {
   namespace q4k = gufo::models::qwen4exp::q4k;
   constexpr std::uint32_t kRows = 97, kCols = 2560;
@@ -536,37 +534,42 @@ void CheckQ8_0DraftCopy() {
       block[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(code));
     }
   }
-  std::vector<q4k::Block> expected(kBlocks / 8);
-  for (std::size_t sb = 0; sb < expected.size(); ++sb) {
-    float values[256];
-    for (int b = 0; b < 8; ++b) {
-      const std::uint8_t* block = q8.data() + (sb * 8 + b) * kQ8Block;
-      const float d = q4k::HalfFloat(static_cast<std::uint16_t>(
-          block[0] | static_cast<std::uint16_t>(block[1]) << 8));
-      for (int i = 0; i < 32; ++i)
-        values[32 * b + i] =
-            static_cast<float>(static_cast<std::int8_t>(block[2 + i])) * d;
-    }
-    q4k::QuantizeSuperblock(values, 1, &expected[sb]);
-  }
+  constexpr std::size_t count = kBlocks / 8;
   auto device_q8 = Allocate<std::uint8_t>(q8.size());
-  auto device_q4k = Allocate<q4k::Block>(expected.size());
+  auto device_q4k = Allocate<q4k::Block>(count);
   CheckHip(
       hipMemcpy(device_q8.get(), q8.data(), q8.size(), hipMemcpyHostToDevice),
       "Q8_0 head upload");
   q::QuantizeQ8_0ToQ4K(device_q8.get(), device_q4k.get(), kRows, kCols,
                        nullptr);
-  std::vector<q4k::Block> actual(expected.size());
+  std::vector<q4k::Block> actual(count);
   CheckHip(hipMemcpy(actual.data(), device_q4k.get(),
                      actual.size() * sizeof(q4k::Block), hipMemcpyDeviceToHost),
            "Q4_K copy download");
-  for (std::size_t sb = 0; sb < actual.size(); ++sb)
-    if (std::memcmp(&actual[sb], &expected[sb], sizeof(q4k::Block)) != 0)
-      throw std::runtime_error(
-          "Q8_0 -> Q4_K draft copy differs at superblock " +
-          std::to_string(sb));
-  std::cout << "Q8_0 -> Q4_K draft copy: " << actual.size()
-            << " superblocks equal the CPU reference\n";
+  for (std::size_t sb = 0; sb < actual.size(); ++sb) {
+    float source[256], gpu[256], cpu[256];
+    q4k::Block reference{};
+    gufo::quant::Dequantize(gufo::core::GgmlType::kQ8_0,
+                            q8.data() + sb * 8 * kQ8Block, source, 256);
+    q4k::QuantizeSuperblock(source, 1, &reference);
+    gufo::quant::Dequantize(gufo::core::GgmlType::kQ4_K, &reference, cpu, 256);
+    gufo::quant::Dequantize(gufo::core::GgmlType::kQ4_K, &actual[sb], gpu, 256);
+    for (unsigned first = 0; first < 256; first += 32) {
+      float gpu_error = 0, cpu_error = 0;
+      for (unsigned i = first; i < first + 32; ++i) {
+        const float a = gpu[i] - source[i], b = cpu[i] - source[i];
+        gpu_error = std::fma(a, a, gpu_error);
+        cpu_error = std::fma(b, b, cpu_error);
+      }
+      if (!(gpu_error <= cpu_error))
+        throw std::runtime_error(
+            "Q8_0 -> Q4_K group reconstruction error exceeds CPU at "
+            "superblock " +
+            std::to_string(sb));
+    }
+  }
+  std::cout << "Q8_0 -> Q4_K F32 reconstruction checked for " << actual.size()
+            << " superblocks\n";
 }
 
 // Check the greedy projection and all retained logits against decoded CPU

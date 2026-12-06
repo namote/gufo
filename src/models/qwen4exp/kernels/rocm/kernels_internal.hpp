@@ -40,79 +40,21 @@ using hip::attention::SigmoidF;
 __device__ __forceinline__ float SoftplusF(float x) {
   return x > 20.0f ? x : log1pf(__expf(x));
 }
-__device__ __forceinline__ float SiluF(float x) {
-  return x * SigmoidF(x);
-}
 using ::gufo::hip::XorLane;
 using ::gufo::hip::w8a8::Materialize;
 using ::gufo::hip::w8a8::Q8_1Block;
 using ::gufo::hip::w8a8::QuantizeQ8_1Lane;
-
-__device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
-  return __uint_as_float(static_cast<std::uint32_t>(h) << 16);
-}
-
-/// Reads element i of a Q8_0 / F32 / BF16 / F16 row.
-__device__ __forceinline__ float RowElement(const void* row, WeightType type,
-                                            std::uint32_t i) {
-  switch (type) {
-    case WeightType::kF32:
-      return static_cast<const float*>(row)[i];
-    case WeightType::kBF16:
-      return Bf16ToF32(static_cast<const std::uint16_t*>(row)[i]);
-    case WeightType::kF16:
-      return __half2float(static_cast<const __half*>(row)[i]);
-    case WeightType::kQ8_0: {
-      const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 32) * 34;
-      const __half d = *reinterpret_cast<const __half*>(blk);
-      const auto q = static_cast<const std::int8_t*>(
-          static_cast<const void*>(blk + 2))[i % 32];
-      return __half2float(d) * static_cast<float>(q);
-    }
-  }
-  return 0.0f;
-}
-
-__device__ __forceinline__ std::size_t RowBytes(WeightType type,
-                                                std::uint32_t k) {
-  switch (type) {
-    case WeightType::kF32:
-      return static_cast<std::size_t>(k) * 4;
-    case WeightType::kBF16:
-    case WeightType::kF16:
-      return static_cast<std::size_t>(k) * 2;
-    case WeightType::kQ8_0:
-      return static_cast<std::size_t>(k / 32) * 34;
-  }
-  return 0;
-}
+using hip::activation::SiluF;
 
 using hip::attention::WaveSum;
 
 using hip::attention::BlockMax;
 using hip::attention::BlockSum;
 
-/// Four adjacent hidden lanes per thread. This keeps the stream arithmetic in
-/// registers while cutting the number of blocks and inject partials by almost
-/// four for the model's 2,560-wide, four-stream rows.
-__device__ __forceinline__ float4 Load4(const float* p) {
-  return *reinterpret_cast<const float4*>(p);
-}
-__device__ __forceinline__ float4 Load4(const __half* p) {
-  const auto packed = *reinterpret_cast<const __half2*>(p);
-  const auto packed_hi = *reinterpret_cast<const __half2*>(p + 2);
-  const float2 lo = __half22float2(packed);
-  const float2 hi = __half22float2(packed_hi);
-  return float4{lo.x, lo.y, hi.x, hi.y};
-}
-
 using ::gufo::hip::kQ8ActScaleOffset;
 using ::gufo::hip::kQ8ActTileBytes;
 using ::gufo::hip::kQ8ActTileTokens;
 using ::gufo::hip::Q8ActTile;
-
-using hip::attention::YarnFrequency;
-using hip::attention::YarnScale;
 
 // F16 WMMA fragments (wave32): sixteen halves per lane, eight F32
 // accumulators per lane.

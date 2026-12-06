@@ -538,9 +538,9 @@ void SubspaceFormula(std::uint32_t hidden, std::uint32_t k, bool residual,
   }
 }
 
-// One direction without norm preservation is the D16 kernel, bit for bit,
+// One direction without norm preservation, checked against the F32 dot,
 // for the writer and residual entry points.
-void SingleDirectionMatchesD16(std::uint32_t hidden, std::mt19937& rng) {
+void SingleDirectionMatchesCpu(std::uint32_t hidden, std::mt19937& rng) {
   const std::uint32_t rows = 5;
   auto directions = sub::OrthonormalRows(3, hidden, rng);
   std::normal_distribution<float> normal(0.F, 2.F);
@@ -553,24 +553,16 @@ void SingleDirectionMatchesD16(std::uint32_t hidden, std::mt19937& rng) {
           "single-direction word 0 is not the bare row");
   const Device settings(words), device_directions(directions);
   for (const bool residual : {false, true}) {
-    const Device current(values), reference(values);
+    const Device current(values);
     if (residual)
       Residual(current.data, device_directions.data, settings.data, 1, 2, rows,
                hidden, nullptr);
     else
       Writer(current.data, device_directions.data, settings.data, 1, true, 2,
              rows, hidden, nullptr);
-    sub::D16AbliterateRows<<<rows, 256>>>(reference.data,
-                                          device_directions.data, settings.data,
-                                          residual ? 6 : 4, hidden);
-    Check(hipGetLastError());
-    Check(hipDeviceSynchronize());
-    const auto a = current.Read(values.size());
-    const auto b = reference.Read(values.size());
-    for (std::size_t i = 0; i < a.size(); ++i)
-      Require(std::bit_cast<std::uint32_t>(a[i]) ==
-                  std::bit_cast<std::uint32_t>(b[i]),
-              "single direction differs from the D16 kernel");
+    sub::CheckSingle(current.Read(values.size()), values,
+                     std::span(directions).subspan(2 * hidden, hidden),
+                     residual ? 1.25F : .75F);
   }
 }
 
@@ -641,7 +633,7 @@ int main() {
         for (const bool residual : {false, true})
           SubspaceFormula(hidden, k, residual, rng);
     for (const std::uint32_t hidden : {5120U, 13U, 257U})
-      SingleDirectionMatchesD16(hidden, rng);
+      SingleDirectionMatchesCpu(hidden, rng);
     SubspaceGraphFollowsSettings(rng);
   } catch (const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << '\n';

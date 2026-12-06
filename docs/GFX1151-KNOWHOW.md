@@ -6418,3 +6418,20 @@ and tiny normalized Q8 blocks at the 128- and 3072-channel boundaries.
 | EXL3 router and routed WMMA | Fused router matched the split router's IDs and some rows' weight bits. Routed WMMA already scored sampled matches and every changed row against decoded F32 products. | Require the CPU top-k IDs with stable tie order and the existing 1e-5 relative-L2 softmax weight budget. Retain the WMMA product and storage error bounds and report the failing CPU product directly. |
 | Inkling NVFP4/Q8 expert prefill and sigmoid routing | NVFP4 compared bytes with a frozen I12 implementation. The Q8 bench reported finite sampled dot errors. | Score gate/up SITU and weighted down against per-format F32 products at 0.003 relative L2, including per-expert scales and route weights. A one-hot down projection covers all 16 E2M1 nibbles and 128 unsigned E4M3 scale codes of the 64-channel block at 1e-5 relative L2. The biased sigmoid router checks exact stable IDs and checks the unbiased normalized weights against F32 at 1e-5. |
 | Inkling BF16/MXFP8 expert projection | Expanded MX weights used the production decoder and end-to-end expert WMMA compared with F64. | Expand each E4M3 code and shared exponent independently on CPU. Evaluate gate, up, SITU, down and route weight in F32 with the existing split-term error bound. Every differing output and interior samples of equal outputs are scored. |
+
+### Shared text operators (stage 8j)
+
+The source control is `644247c92`. No matched GPU speed, model quality or
+loss rate was measured in this stage.
+
+| Operation | Previous criterion | Current criterion and reason |
+| --- | --- | --- |
+| HC chunking, deferred residual and normalization | Eager, chunked and deferred outputs had to match each other's bytes. | Each schedule scores its residual and normalization against the host sigmoid-weighted update and per-stream F32 RMS at relative L2 ≤ 1e-5. FP16 storage uses 2^-10. Scalar and four-value Q8 stores use the same overflow-safe code calculation, including a subnormal scale. |
+| SwiGLU, rotated RMS and tiled Q8 | Fused stores matched separately launched device kernels. | Check independently computed F32 activations after decoding each Q8 block, including its scale, optional sum and defined padding. Quantization allows half a code step plus F32 roundoff. |
+| Sampling and draft selection | Several batched winners, copied logits and probabilities had to match another path's floating-point representation. | Require CPU token IDs and support, and score each route against its input logits, categorical distribution or F32 codebook dot product. The DFlash selector retains its 2e-6 numerical budget. DSpark verifies finite proposal confidence within 1e-5, with an independent softcap, min-p and CDF fixture and exact token IDs. |
+
+The shared standalone SwiGLU row uses the fast F32 reciprocal and multiply.
+The 27B row and DFlash paths previously used `expf`. Tiled SwiGLU uses a
+direct F32 division with `expf`, which preserves the previous 27B packer's
+order and changes the Flash-Next packer's rounding. Quantizer ties and FP16
+outputs near a rounding boundary can change.

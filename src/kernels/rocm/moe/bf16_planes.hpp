@@ -23,4 +23,25 @@ __device__ __forceinline__ void split_terms(float x, uint32_t (&t)[NT]) {
   }
 }
 
+template<int Terms>
+__global__ void SplitPlanes(const float* x, unsigned stride, unsigned rows,
+                            unsigned width, uint16_t* out) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= size_t(rows) * (width / 4))
+    return;
+  const size_t r = i / (width / 4), c = i % (width / 4) * 4;
+  float v[4];
+  __builtin_memcpy(v, x + r * stride + c, sizeof(v));
+  uint16_t packed[Terms][4];
+#pragma unroll
+  for (unsigned j = 0; j < 4; ++j) {
+    uint32_t terms[Terms];
+    split_terms<Terms>(v[j], terms);
+    for (unsigned s = 0; s < Terms; ++s)
+      packed[s][j] = terms[s];
+  }
+  for (unsigned s = 0; s < Terms; ++s)
+    __builtin_memcpy(out + (s * size_t(rows) + r) * width + c, packed[s],
+                     sizeof(packed[s]));
+}
 }  // namespace gufo::hip::moe

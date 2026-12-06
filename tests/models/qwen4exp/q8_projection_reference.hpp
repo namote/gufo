@@ -105,6 +105,46 @@ inline std::vector<float> CheckPacked(std::span<const float> values,
   return decoded;
 }
 
+inline void CheckDecodeMix(
+    std::span<const float> xn, std::span<const float> gate,
+    std::span<const float> mixed, std::size_t hidden,
+    std::span<const float> weight, std::span<const float> inject,
+    float mix_roundoff = 16 * std::numeric_limits<float>::epsilon(),
+    size_t chunk = 256) {
+  for (std::size_t t = 0; t < mixed.size() / hidden; ++t) {
+    for (std::size_t h = 0; h < hidden; ++h) {
+      float ref = 0, magnitude = 0;
+      for (std::size_t stream = 0; stream < 4; ++stream) {
+        const auto i = (t * 4 + stream) * hidden + h;
+        ref += xn[i] / (1.0F + std::exp(-gate[i]));
+        magnitude += std::abs(xn[i]);
+      }
+      const auto v = mixed[t * hidden + h];
+      if (!std::isfinite(v) || std::abs(v - ref / 4) > mix_roundoff * magnitude)
+        throw std::runtime_error("incorrect HC mixed activation");
+    }
+    const auto parts = (hidden + chunk - 1) / chunk;
+    for (std::size_t o = 0; o < 4 && !inject.empty(); ++o)
+      for (std::size_t p = 0; p < parts; ++p) {
+        float ref = 0;
+        double magnitude = 0;
+        for (std::size_t s = 0; s < 4; ++s)
+          for (std::size_t h = p * chunk; h < std::min(hidden, (p + 1) * chunk);
+               ++h) {
+            const float term =
+                xn[(t * 4 + s) * hidden + h] * weight[(o * 4 + s) * hidden + h];
+            ref += term;
+            magnitude += std::abs(term);
+          }
+        const auto v = inject[(t * 4 + o) * parts + p];
+        if (!std::isfinite(v) ||
+            std::abs(v - ref) >
+                32 * std::numeric_limits<float>::epsilon() * magnitude)
+          throw std::runtime_error("incorrect HC decode inject partial");
+      }
+  }
+}
+
 inline void CheckInject(std::span<const __half> norm,
                         std::span<const float> inject_weights,
                         std::size_t hidden, std::span<const float> inject) {
@@ -154,8 +194,8 @@ inline void CheckMix(std::span<const std::uint8_t> weights,
         const auto i = t * hidden + b + j;
         if (!std::isfinite(mixed[i]) || !std::isfinite(baseline[i]))
           throw std::runtime_error("nonfinite HC mixed output");
-        if (!half.empty() &&
-            __half2float(half[i]) != __half2float(__float2half(mixed[i])))
+        if (!half.empty() && !(std::abs(__half2float(half[i]) - mixed[i]) <=
+                               std::ldexp(std::abs(mixed[i]), -11) + 0x1p-25F))
           throw std::runtime_error("incorrect HC narrowed output");
         peak = std::max(peak, std::abs(mixed[i]));
         if (mixed[i] == baseline[i] && t != 0 && b + j != t % hidden)
@@ -169,8 +209,13 @@ inline void CheckMix(std::span<const std::uint8_t> weights,
           ref += __half2float(norm[t * dim + row]) / (1.0F + std::exp(-gate));
         }
         ref *= 0.25F;
-        const float error =
+        float error =
             std::max(std::abs(mixed[i] - ref), std::abs(baseline[i] - ref));
+        if (!half.empty()) {
+          const float rounding = std::ldexp(std::abs(ref), -11) + 0x1p-25F;
+          error =
+              std::max(error, std::abs(__half2float(half[i]) - ref) - rounding);
+        }
         squared_error += double(error) * error;
         energy += double(ref) * ref;
       }

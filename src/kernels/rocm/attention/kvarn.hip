@@ -1,3 +1,4 @@
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/kv/block_address.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 // KVarN attention KV kernels (kvarn_layout.hpp): the
@@ -258,7 +259,7 @@ __device__ __forceinline__ void CombineRow(const float* scratch,
   for (unsigned k = 0; k < 8; ++k) {
     r[k] = y[k] * 0.0625F;
     if (gate != nullptr)
-      r[k] *= 1.0F / (1.0F + expf(-gate[index + k]));
+      r[k] *= activation::GatedValue(1.0F, gate[index + k]);
   }
   reinterpret_cast<float4*>(out + index)[0] = float4{r[0], r[1], r[2], r[3]};
   reinterpret_cast<float4*>(out + index)[1] = float4{r[4], r[5], r[6], r[7]};
@@ -864,7 +865,7 @@ struct NarrowRows {
     }
     __device__ void Store(unsigned d, float value, float, float sum) const {
       const float gate =
-          map.gate ? 1.F / (1.F + expf(-map.gate[offset + d])) : 1.F;
+          map.gate ? activation::GatedValue(1.F, map.gate[offset + d]) : 1.F;
       map.output[offset + d] = sum ? value / sum * gate : 0.F;
     }
   };

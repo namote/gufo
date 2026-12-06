@@ -228,10 +228,10 @@ struct CtlJobs {  // loop controllers of up to 4 streams
       os[4];  // token strides of x, msg, g64, out (decode batches)
 };
 void CtlGate(hipStream_t s, const CtlJobs& j, float eps, int nb = 1);
-/// The Ctl apply step, then Rms of norm job i on stream i's output
-/// (nj.n == j.n) in the same launch. cnt: [nb][4] zero, self-resetting.
-void CtlApplyRms(hipStream_t s, const CtlJobs& j, const NormJobs& nj,
-                 unsigned* cnt, float eps, int nb = 1);
+/// Controller gain/forget update, with the requested rows normalized in the
+/// same launch.
+void CtlApplyRms(hipStream_t s, const CtlJobs& j, const NormJobs& nj, float eps,
+                 int nb = 1);
 
 struct TinyJobs {  // y = W x for matrices with 32..64 rows of K = 2304, F32 /
                    // F16 / BF16

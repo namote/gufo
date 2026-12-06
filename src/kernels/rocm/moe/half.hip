@@ -1,5 +1,6 @@
 #include <stdexcept>
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
@@ -73,9 +74,9 @@ struct Output {
     }
     float value = first;
     if constexpr (Products == 2)
-      value = first / (1.f + __expf(-first)) * up;
+      value = activation::GatedValue<true>(first, first) * up;
     else if (gate)
-      value *= gate[i] / (1.f + __expf(-gate[i]));
+      value *= activation::GatedValue<true>(gate[i], gate[i]);
     half[i] = __float2half(value);
   }
 };

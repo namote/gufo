@@ -73,12 +73,15 @@ inline std::vector<float> Residual(std::vector<float> res,
 
 inline std::vector<float> Normalize(std::vector<float> res,
                                     std::span<const float> gamma,
-                                    unsigned width) {
+                                    unsigned width,
+                                    std::span<float> scales = {}) {
   for (unsigned r = 0; r < res.size() / width; ++r) {
     auto row = std::span(res).subspan(r * width, width);
     const float ss =
         std::inner_product(row.begin(), row.end(), row.begin(), 0.F);
     const float inv = 1.F / std::sqrt(ss / width + 1.e-6F);
+    if (!scales.empty())
+      scales[r] = inv;
     for (unsigned c = 0; c < width; ++c)
       row[c] *= inv * gamma[(r * width + c) % gamma.size()];
   }

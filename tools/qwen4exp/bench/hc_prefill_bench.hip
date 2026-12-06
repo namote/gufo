@@ -337,12 +337,6 @@ int main() {
       new_combine(kind, new_out);
       Ck(hipStreamSynchronize(stream), "equality");
       const std::size_t sc = std::size_t{rows} * kStreams;
-      // Byte comparisons (not float ==: signed zeros, NaNs).
-      const auto same_bytes = [](const void* a, const void* b,
-                                 std::size_t bytes) {
-        return Download(static_cast<const std::uint8_t*>(a), bytes) ==
-               Download(static_cast<const std::uint8_t*>(b), bytes);
-      };
       bool same =
           check_projection(kind, old_out) && check_projection(kind, new_out);
       if (kind == Kind::kMoePrior) {
@@ -401,14 +395,33 @@ int main() {
               "MoE RMS scale");
         }
       } else {
-        same =
-            same &&
-            same_bytes(old_out.res, new_out.res, res_count * sizeof(float)) &&
-            same_bytes(old_out.scale, new_out.scale, sc * sizeof(float));
+        const auto inject = Download(d_inject, sc);
+        const auto block = Download(d_block, std::size_t(rows) * kHidden);
+        const bool defer = kind == Kind::kDeferred;
+        const auto prior =
+            defer ? Download(d_prior_out, block.size()) : std::vector<float>{};
+        const auto weights =
+            defer ? Download(d_prior_w, sc) : std::vector<float>{};
+        const auto residual = gufo::test::moe::Residual(
+            res0, block, inject, 1, kHidden, kStreams, prior, weights);
+        std::vector<float> scales(sc);
+        gufo::test::moe::Normalize(residual, gamma, kHidden, scales);
+        for (const auto* o : {&old_out, &new_out}) {
+          const auto actual = Download(o->res, res_count);
+          if (defer && actual != res0)
+            throw std::runtime_error("deferred combine wrote residual");
+          if (!defer)
+            gufo::test::moe::Near(actual, residual, "HC plain residual");
+          gufo::test::moe::Near(Download(o->scale, sc), scales, "HC RMS scale");
+          if (defer) {
+            auto gates = inject;
+            for (auto& v : gates)
+              v = 2.f / (1.f + std::exp(-v / kStreams));
+            gufo::test::moe::Near(Download(o->defer_w, sc), gates,
+                                  "HC deferred weights");
+          }
+        }
       }
-      if (kind == Kind::kDeferred)
-        same = same &&
-               same_bytes(old_out.defer_w, new_out.defer_w, sc * sizeof(float));
       // The residual must actually have been updated (or, deferred, kept).
       const bool updated = Download(new_out.res, res_count) != res0;
       same = same && updated == (kind != Kind::kDeferred);

@@ -1,6 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/moe/rows.hpp"
 namespace gufo::hip::moe {
 struct Pair {
@@ -108,8 +109,9 @@ __global__ __launch_bounds__(256) void MappedRows(
         next = FiniteOrZero(next);
       }
       const auto off = std::size_t(pair.output) * map.ldy + r;
-      y[off] =
-          other && !second ? (first / (1.F + __expf(-first))) * next : first;
+      y[off] = other && !second
+                   ? activation::GatedValue<true>(first, first) * next
+                   : first;
       if (second)
         second[off] = next;
     }

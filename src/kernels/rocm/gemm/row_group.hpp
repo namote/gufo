@@ -1,4 +1,5 @@
 #pragma once
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 namespace gufo::hip::gemm {
@@ -63,7 +64,7 @@ struct SwiGluRows {
     gate.Dots(input, row, 1, k, g);
     up.Dots(input, row, 1, k, u);
     if (threadIdx.x % 32 == 0)
-      output[row] = (g[0] / (1.0F + expf(-g[0]))) * u[0];
+      output[row] = activation::GatedValue(g[0], g[0]) * u[0];
   }
 };
 }  // namespace gufo::hip::gemm

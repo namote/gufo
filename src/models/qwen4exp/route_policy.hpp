@@ -12,6 +12,7 @@
 #include "src/core/adapt/schema.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/kernels/rocm/attention/selected_shape.hpp"
+#include "src/kernels/rocm/residual/shape.hpp"
 #include "src/kernels/rocm/w8a8/shape.hpp"
 #include "src/models/qwen4exp/config.hpp"
 
@@ -19,40 +20,7 @@ namespace gufo::models::qwen4exp::route {
 
 // The HC mixer.
 
-/// Hidden size and HC rank of a mixer.
-struct HcGeometry {
-  std::uint32_t hidden;
-  std::uint32_t rank;
-};
-
-/// Compiled geometries of the four-stream decode mixer.
-enum class FusedHcMixerKernel : std::uint8_t {
-  kNone,
-  kHidden2560Rank320,
-  kHidden2048Rank256,
-};
-
-struct FusedHcMixerInstance {
-  HcGeometry dims;
-  FusedHcMixerKernel kernel;
-};
-
-/// The compiled fused decode mixers (four HC streams each).
-inline constexpr std::array<FusedHcMixerInstance, 2> kFusedHcMixers = {{
-    {{2560, 320}, FusedHcMixerKernel::kHidden2560Rank320},
-    {{2048, 256}, FusedHcMixerKernel::kHidden2048Rank256},
-}};
-
-[[nodiscard]] constexpr FusedHcMixerKernel FusedHcMixer(
-    std::uint32_t hc_count, std::uint32_t hidden, std::uint32_t rank) noexcept {
-  if (hc_count != 4)
-    return FusedHcMixerKernel::kNone;
-  for (const FusedHcMixerInstance& i : kFusedHcMixers)
-    if (hidden == i.dims.hidden && rank == i.dims.rank)
-      return i.kernel;
-  return FusedHcMixerKernel::kNone;
-}
-
+using hip::residual::FusedHcMixer;
 /// HcDownF16Gemm (w8a8.hip.cpp): W8A8BlockedWmmaGEMMKernel's F16 SiLU
 /// epilogue over 32-row (narrow) or 64-row tiles of the actual rows and K.
 /// The grid takes rows / 32 and rows / 64 without a remainder; stores are
@@ -277,7 +245,7 @@ enum class UploadEncoding : std::uint8_t {
 /// Executor::Create. Shape-level predicates stay calls at their launch sites
 /// (route_policy_test.cpp evaluates them on every bound tensor shape).
 struct RoutePolicy {
-  FusedHcMixerKernel fused_hc_mixer{FusedHcMixerKernel::kNone};
+  bool fused_hc_mixer{};
   bool hc_projection{};
   WmmaPrefill wmma_prefill{WmmaPrefill::kNone};
   std::uint32_t wmma_context_limit{0};
@@ -309,21 +277,8 @@ struct RoutePolicy {
 //   DenseF16Shape        executor_dense.cpp DenseF16Route
 // ===========================================================================
 
-/// HcCombine's four-lane kernel: four streams, 128-wide lanes and the hidden
-/// row held in registers (at most 2560). Only it fuses a deferred residual
-/// or an EXL3 MoE down epilogue into the combine.
-[[nodiscard]] constexpr bool HcFourLaneCombine(std::uint32_t hc_count,
-                                               std::uint32_t hidden) noexcept {
-  return hc_count == 4 && hidden % 128 == 0 && hidden <= 2560;
-}
-
-/// Three float4 input fragments per lane are reused across four HC streams.
-inline constexpr unsigned kHcHalfExpertChunks = 12;
-constexpr bool HcHalfExpertCombine(unsigned streams, unsigned hidden) {
-  return streams == 4 && hidden > 0 && hidden % 128 == 0 &&
-         hidden <= kHcHalfExpertChunks * 256;
-}
-
+using hip::residual::HcFourLaneCombine;
+using hip::residual::HcHalfExpertCombine;
 /// The vectorized four-stream HC epilogues read and write float4 rows.
 [[nodiscard]] constexpr bool HcVec4Epilogue(std::uint32_t hc_count,
                                             std::uint32_t hidden) noexcept {

@@ -4,9 +4,8 @@
 // Shared GPU-test support for the Qwen runtime abliteration projection
 // (Qwen3.8-27B and Qwen3.8-Flash-Next): orthonormal direction blocks, the
 // device word 0 layout written independently, an FP64 reference of the
-// subspace projection with norm preservation, and a verbatim copy of the
-// single-direction (D16) kernel the new kernel must match bit for bit.
-// Include from HIP sources only.
+// subspace projection with norm preservation, and a single-direction F32
+// oracle. Include from HIP sources only.
 
 #include <hip/hip_runtime.h>
 
@@ -14,7 +13,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <random>
+#include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace gufo::tests::qwen_abliteration {
@@ -91,53 +93,29 @@ inline std::vector<double> ReferenceRow(const float* y, const float* directions,
   return result;
 }
 
-/// The single-direction kernel body before subspaces existed, verbatim: one
-/// 256-thread block per row, `settings` shared by every row.
-__device__ inline void D16AbliterateRow(float* __restrict__ rows,
-                                        const float* __restrict__ directions,
-                                        const float* __restrict__ settings,
-                                        std::uint32_t weight_index,
-                                        std::uint32_t hidden) {
-  const float weight = settings[weight_index];
-  if (weight == 0)
-    return;
-  const float* direction =
-      directions + std::size_t{__float_as_uint(settings[0])} * hidden;
-  __shared__ float partial[256];
-  float* row = rows + std::size_t{blockIdx.x} * hidden;
-  float sum = 0;
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x)
-    sum += row[i] * direction[i];
-  partial[threadIdx.x] = sum;
-  __syncthreads();
-  for (unsigned step = 128; step; step >>= 1) {
-    if (threadIdx.x < step)
-      partial[threadIdx.x] += partial[threadIdx.x + step];
-    __syncthreads();
+inline void CheckSingle(std::span<const float> actual,
+                        std::span<const float> input,
+                        std::span<const float> direction, float weight) {
+  for (size_t base = 0; base < input.size(); base += direction.size()) {
+    float dot = 0;
+    double magnitude = 0;
+    for (size_t i = 0; i < direction.size(); ++i) {
+      const float term = input[base + i] * direction[i];
+      dot += term;
+      magnitude += std::abs(term);
+    }
+    for (size_t i = 0; i < direction.size(); ++i) {
+      const float ref = input[base + i] - weight * dot * direction[i];
+      const double error = 32 * std::numeric_limits<float>::epsilon() *
+                           (std::abs(input[base + i]) +
+                            std::abs(weight * direction[i]) * magnitude);
+      if (!std::isfinite(actual[base + i]) ||
+          std::abs(actual[base + i] - ref) > error)
+        throw std::runtime_error(
+            "single-direction projection differs from F32 dot");
+    }
   }
-  const float amount = weight * partial[0];
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x)
-    row[i] -= amount * direction[i];
 }
-
-/// Qwen3.8-27B declared 256-thread launch bounds.
-__launch_bounds__(256) __global__
-    void D16AbliterateRows(float* __restrict__ rows,
-                           const float* __restrict__ directions,
-                           const float* __restrict__ settings,
-                           std::uint32_t weight_index, std::uint32_t hidden) {
-  D16AbliterateRow(rows, directions, settings, weight_index, hidden);
-}
-
-/// Qwen3.8-Flash-Next declared no launch bound.
-__global__ void D16AbliterateRowsUnbounded(float* __restrict__ rows,
-                                           const float* __restrict__ directions,
-                                           const float* __restrict__ settings,
-                                           std::uint32_t weight_index,
-                                           std::uint32_t hidden) {
-  D16AbliterateRow(rows, directions, settings, weight_index, hidden);
-}
-
 }  // namespace gufo::tests::qwen_abliteration
 
 #endif  // GUFO_TESTS_MODELS_QWEN_SUPPORT_ABLITERATION_SUBSPACE_HPP_

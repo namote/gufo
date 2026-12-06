@@ -128,17 +128,6 @@ qfn::Config SyntheticQwen4Heads() {
 // verbatim in substance: the exact Flash-Next / Qwen4 dimension tests.
 namespace legacy {
 
-route::FusedHcMixerKernel FusedHcMixer(std::uint32_t hc, std::uint32_t hidden,
-                                       std::uint32_t rank) {
-  if (hc != 4)
-    return route::FusedHcMixerKernel::kNone;
-  if (hidden == 2560 && rank == 320)
-    return route::FusedHcMixerKernel::kHidden2560Rank320;
-  if (hidden == 2048 && rank == 256)
-    return route::FusedHcMixerKernel::kHidden2048Rank256;
-  return route::FusedHcMixerKernel::kNone;
-}
-
 bool HcDownF16Tiles(std::uint32_t rows, std::uint32_t cols) {
   return (rows == 320 && cols == 10240) || (rows == 256 && cols == 8192);
 }
@@ -238,8 +227,7 @@ void CheckPinned(const qfn::Config& c, const char* name) {
   const std::uint32_t hc_dim = c.HcDim();
   const std::uint32_t qkv = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
   // Config-level fields, as the former RoutePolicyFor computed them.
-  Require(p.fused_hc_mixer == legacy::FusedHcMixer(c.hc_count, h, r),
-          tag + "fused HC mixer");
+  Require(p.fused_hc_mixer, tag + "fused HC mixer");
   Require(p.hc_projection && sr.hc_down_deep_f16,
           tag + "four-stream HC projections");
   Require(sr.hc_down_silu_q8 ==
@@ -306,8 +294,7 @@ void CheckFlashNext() {
               2 * c.AttentionQDim() + 2 * c.AttentionKvDim() == 13312 &&
               c.SsmConvChannels() + c.SsmValueDim() == 16384,
           "Flash-Next tensor shapes");
-  Require(p.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2560Rank320,
-          "Flash-Next fused HC mixer (2560/320)");
+  Require(p.fused_hc_mixer, "Flash-Next fused HC mixer (2560/320)");
   Require(p.hc_projection, "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
   Require(sr.hc_down_deep_f16 && sr.hc_down_silu_q8,
           "Flash-Next 320 x 10240 decode HC down kernels");
@@ -330,8 +317,7 @@ void CheckQwen4() {
               c.SsmConvChannels() + c.SsmValueDim() == 12288 &&
               c.SsmValueDim() == 4096,
           "Qwen4 tensor shapes");
-  Require(p.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2048Rank256,
-          "Qwen4 fused HC mixer (2048/256)");
+  Require(p.fused_hc_mixer, "Qwen4 fused HC mixer (2048/256)");
   Require(p.hc_projection, "Qwen4 fused HC projection with the 32-tile mixer");
   Require(sr.hc_down_deep_f16 && sr.hc_down_silu_q8,
           "256 x 8192 uses the shared Q8 epilogue");
@@ -384,8 +370,7 @@ void CheckSynthetic() {
             "3072-row SSM out: twelve tiles in groups of four");
 
     // Fixed-dimension instances: none for these dimensions.
-    Require(p.fused_hc_mixer == route::FusedHcMixerKernel::kNone,
-            "no fused decode mixer for 3072 / 384");
+    Require(!p.fused_hc_mixer, "no fused decode mixer for 3072 / 384");
     Require(sr.hc_down_deep_f16 && sr.hc_down_silu_q8,
             "aligned 384 x 12288 uses the shared Q8 epilogue");
     Require(sr.attention_qkv_epilogue, "32-head QKV epilogue");
@@ -409,9 +394,13 @@ void CheckSynthetic() {
             "16-head WMMA prefill at hidden 3072");
     Require(p.hc_projection && sr.ssm_out_half,
             "generic HC pair and SSM out at hidden 3072");
-    Require(p.fused_hc_mixer == route::FusedHcMixerKernel::kNone,
-            "the fused decode mixer is compiled for 2048 / 256 only");
+    Require(!p.fused_hc_mixer, "fused decode mixer exceeds its register row");
   }
+  Require(route::FusedHcMixer(4, 1536, 224) &&
+              !route::FusedHcMixer(4, 1535, 224) &&
+              !route::FusedHcMixer(3, 1536, 224) &&
+              !route::FusedHcMixer(4, 1536, 223),
+          "HC row and rank tile alignment");
   // Legality edges of the rules.
   Require(!route::HcDownF16Tiles(352, 10240) &&
               !route::HcDownF16Tiles(320, 10248) &&

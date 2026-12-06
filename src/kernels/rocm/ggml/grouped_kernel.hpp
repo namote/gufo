@@ -9,6 +9,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm_kernel.hpp"
 
 namespace gufo::hip {
@@ -289,7 +290,7 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
           if (row < output_rows) {
             const float gate = final[2 * r];
             const float up = final[2 * r + 1];
-            const float sigmoid = 1.0F / (1.0F + expf(-gate));
+            const float sigmoid = activation::GatedValue(1.0F, gate);
             y[token * output_rows + row] = (gate * sigmoid) * up;
           }
         }

@@ -11,91 +11,28 @@
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/kernels/rocm/sampling/candidates.hpp"
+#include "src/kernels/rocm/sampling/linear.hpp"
+#include "src/kernels/rocm/sampling/penalty.hpp"
+#include "src/kernels/rocm/sampling/sample.hpp"
 
 namespace gufo::hip {
 namespace {
 
 constexpr std::size_t kSamplingThreads = 256;
-constexpr std::size_t kCandidateTile = 1024;
-
-// As in Flash-Next, a token outside its tile's top Keep cannot enter the
-// global top Keep. Reduce bounded tile winners instead of sorting the whole
-// vocabulary. The ordered float bits and original ID preserve radix ordering,
-// lowest-ID ties and signed-zero equivalence, including after penalties.
-template<unsigned Keep>
-__global__ void SamplingCandidateTileKernel(const float* logits,
-                                            const std::uint32_t* input,
-                                            std::uint32_t* output,
-                                            float* scores, std::size_t size,
-                                            std::size_t vocab_size) {
-  using Sort = hipcub::BlockRadixSort<std::uint64_t, kSamplingThreads, 4>;
-  __shared__ typename Sort::TempStorage scratch;
-  std::uint64_t keys[4];
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    const auto index = blockIdx.x * kCandidateTile + threadIdx.x * 4 + j;
-    const auto id = index < size ? (input ? input[index] : index) : UINT32_MAX;
-    keys[j] = 0;
-    if (id < vocab_size) {
-      const float value = logits[id];
-      const auto bits = __float_as_uint(value == 0.0F ? 0.0F : value);
-      const auto ordered = bits & 0x80000000U ? ~bits : bits ^ 0x80000000U;
-      keys[j] = (static_cast<std::uint64_t>(ordered) << 32) |
-                (UINT32_MAX - static_cast<std::uint32_t>(id));
-    }
-  }
-  Sort(scratch).SortDescending(keys);
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    const auto rank = threadIdx.x * 4 + j;
-    if (rank < min(std::size_t{Keep}, size)) {
-      const auto id = UINT32_MAX - static_cast<std::uint32_t>(keys[j]);
-      output[blockIdx.x * Keep + rank] = id;
-      if (scores)
-        scores[rank] = id < vocab_size ? logits[id] : -INFINITY;
-    }
-  }
-}
-
-template<unsigned Keep>
-void SelectSamplingCandidates(GpuSamplingWorkspace* workspace,
-                              hipStream_t stream) {
-  const auto tiles = [](std::size_t size) {
-    return (size + kCandidateTile - 1) / kCandidateTile;
-  };
-  unsigned passes = 1;
-  for (auto size = workspace->vocab_size; size > kCandidateTile;
-       size = tiles(size) * Keep)
-    ++passes;
-  auto* destination =
-      passes % 2 != 0 ? workspace->sorted_token_ids : workspace->token_ids;
-  const std::uint32_t* source = nullptr;
-  auto size = workspace->vocab_size;
-  for (;;) {
-    const auto blocks = tiles(size);
-    SamplingCandidateTileKernel<Keep>
-        <<<static_cast<unsigned>(blocks), kSamplingThreads, 0, stream>>>(
-            workspace->adjusted_logits, source, destination,
-            blocks == 1 ? workspace->sorted_logits : nullptr, size,
-            workspace->vocab_size);
-    if (blocks == 1)
-      break;
-    size = blocks * Keep;
-    source = destination;
-    destination = destination == workspace->sorted_token_ids
-                      ? workspace->token_ids
-                      : workspace->sorted_token_ids;
-  }
-}
-
 void SortSamplingLogits(GpuSamplingWorkspace* workspace, std::size_t keep,
                         hipStream_t stream) {
   if (keep > 0 && keep <= 64 && workspace->vocab_size > kCandidateTile) {
     if (keep <= 32)
-      SelectSamplingCandidates<32>(workspace, stream);
+      SelectCandidates<32>(workspace->adjusted_logits,
+                           workspace->sorted_token_ids, workspace->token_ids,
+                           workspace->sorted_logits, workspace->vocab_size,
+                           stream);
     else
-      SelectSamplingCandidates<64>(workspace, stream);
+      SelectCandidates<64>(workspace->adjusted_logits,
+                           workspace->sorted_token_ids, workspace->token_ids,
+                           workspace->sorted_logits, workspace->vocab_size,
+                           stream);
     return;
   }
   HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(
@@ -152,17 +89,6 @@ __global__ void PrepareSamplingKernel(const float* __restrict__ logits,
   token_ids[index] = static_cast<std::uint32_t>(index);
 }
 
-__global__ void PrepareCandidateLogitsKernel(const float* logits, float* scores,
-                                             std::uint32_t* ids,
-                                             std::size_t size) {
-  const std::size_t i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < size) {
-    scores[i] = isfinite(logits[i]) ? logits[i] : -INFINITY;
-    ids[i] = static_cast<std::uint32_t>(i);
-  }
-}
-
 __global__ void TokenSetBiasKernel(float* __restrict__ logits,
                                    const std::uint32_t* __restrict__ tokens,
                                    float bias, std::size_t vocab_size) {
@@ -196,15 +122,9 @@ __global__ void ApplySparsePenaltiesKernel(
   if (token >= vocab_size) {
     return;
   }
-  float adjusted = logits[token];
-  if (penalty.repeated && repeat_penalty != 1.0F) {
-    adjusted = adjusted <= 0.0F ? adjusted * repeat_penalty
-                                : adjusted / repeat_penalty;
-  }
-  adjusted -= frequency_penalty * static_cast<float>(penalty.generated_count);
-  if (penalty.generated_count != 0)
-    adjusted -= presence_penalty;
-  logits[token] = adjusted;
+  logits[token] =
+      AdjustPenalty(logits[token], penalty.repeated, penalty.generated_count,
+                    repeat_penalty, frequency_penalty, presence_penalty);
 }
 
 __global__ void LinearSamplingKernel(const float* __restrict__ logits,
@@ -244,16 +164,11 @@ __global__ void LinearSamplingKernel(const float* __restrict__ logits,
     }
     return;
   }
-  const float min_p_threshold =
-      min_p > 0.0F ? maximum + temperature * logf(min_p) : -INFINITY;
-  const float inverse_temperature = 1.0F / fmaxf(temperature, FLT_MIN);
+  const linear_sampling::LinearWeights<float> weight(maximum, temperature,
+                                                     min_p, FLT_MIN);
   float local_sum = 0.0F;
-  for (std::size_t index = begin; index < end; ++index) {
-    const float value = logits[index];
-    if (isfinite(value) && value >= min_p_threshold) {
-      local_sum += expf((value - maximum) * inverse_temperature);
-    }
-  }
+  for (std::size_t index = begin; index < end; ++index)
+    local_sum += weight(logits[index]);
   segment_sums[tid] = local_sum;
   __syncthreads();
 
@@ -280,11 +195,10 @@ __global__ void LinearSamplingKernel(const float* __restrict__ logits,
     std::uint32_t selected =
         static_cast<std::uint32_t>(end > begin ? end - 1U : 0U);
     for (std::size_t index = begin; index < end; ++index) {
-      const float value = logits[index];
-      if (!isfinite(value) || value < min_p_threshold) {
+      const float mass = weight(logits[index]);
+      if (mass == 0.0F)
         continue;
-      }
-      threshold -= expf((value - maximum) * inverse_temperature);
+      threshold -= mass;
       selected = static_cast<std::uint32_t>(index);
       if (threshold < 0.0F) {
         break;
@@ -294,35 +208,24 @@ __global__ void LinearSamplingKernel(const float* __restrict__ logits,
   }
 }
 
-__global__ void SortedSamplingKernel(
-    const float* __restrict__ sorted_logits,
-    const std::uint32_t* __restrict__ sorted_token_ids,
-    std::uint32_t* __restrict__ out_token, std::size_t vocab_size,
-    float temperature, std::int32_t top_k, float top_p, float min_p,
-    std::size_t min_keep, double uniform) {
-  const std::size_t tid = threadIdx.x;
+__device__ std::size_t SortedKeep(const float* sorted_logits,
+                                  std::size_t vocab_size, float temperature,
+                                  float inverse_temperature, std::int32_t top_k,
+                                  float top_p, float min_p,
+                                  std::size_t min_keep, float* segment_sums,
+                                  float* segment_prefix) {
+  const auto tid = threadIdx.x;
+  const float maximum = sorted_logits[0];
+  __shared__ std::size_t top_p_keep, final_keep;
+  __shared__ std::uint32_t selected_segment;
+  __shared__ double selected_threshold;
   const std::size_t minimum = min(vocab_size, max(min_keep, std::size_t{1}));
   const std::size_t initial_count =
       top_k > 0 ? min(vocab_size, max(static_cast<std::size_t>(top_k), minimum))
                 : vocab_size;
 
-  __shared__ float segment_sums[kSamplingThreads];
-  __shared__ float segment_prefix[kSamplingThreads];
-  __shared__ std::size_t top_p_keep;
-  __shared__ std::size_t final_keep;
-  __shared__ std::uint32_t selected_segment;
-  __shared__ double selected_threshold;
-
   const std::size_t top_p_begin = (initial_count * tid) / blockDim.x;
   const std::size_t top_p_end = (initial_count * (tid + 1U)) / blockDim.x;
-  const float maximum = sorted_logits[0];
-  if (!isfinite(maximum)) {
-    if (tid == 0) {
-      *out_token = kInvalidSampleToken;
-    }
-    return;
-  }
-  const float inverse_temperature = 1.0F / fmaxf(temperature, FLT_MIN);
   float local_sum = 0.0F;
   for (std::size_t index = top_p_begin; index < top_p_end; ++index) {
     local_sum += expf((sorted_logits[index] - maximum) * inverse_temperature);
@@ -382,18 +285,42 @@ __global__ void SortedSamplingKernel(
       }
       final_keep = min(final_keep, max(low, minimum));
     }
-    if (temperature <= 0.0F || final_keep == 1U) {
-      *out_token = sorted_token_ids[0];
-    }
   }
   __syncthreads();
-  if (temperature <= 0.0F || final_keep == 1U) {
+  return final_keep;
+}
+
+__global__ void SortedSamplingKernel(
+    const float* __restrict__ sorted_logits,
+    const std::uint32_t* __restrict__ sorted_token_ids,
+    std::uint32_t* __restrict__ out_token, std::size_t vocab_size,
+    float temperature, std::int32_t top_k, float top_p, float min_p,
+    std::size_t min_keep, double uniform) {
+  const std::size_t tid = threadIdx.x;
+  __shared__ float segment_sums[kSamplingThreads];
+  __shared__ float segment_prefix[kSamplingThreads];
+  __shared__ std::uint32_t selected_segment;
+  __shared__ double selected_threshold;
+
+  const float maximum = sorted_logits[0];
+  if (!isfinite(maximum)) {
+    if (tid == 0) {
+      *out_token = kInvalidSampleToken;
+    }
     return;
   }
-
+  const float inverse_temperature = 1.0F / fmaxf(temperature, FLT_MIN);
+  const auto final_keep =
+      SortedKeep(sorted_logits, vocab_size, temperature, inverse_temperature,
+                 top_k, top_p, min_p, min_keep, segment_sums, segment_prefix);
+  if (temperature <= 0.0F || final_keep == 1U) {
+    if (tid == 0)
+      *out_token = sorted_token_ids[0];
+    return;
+  }
   const std::size_t sample_begin = (final_keep * tid) / blockDim.x;
   const std::size_t sample_end = (final_keep * (tid + 1U)) / blockDim.x;
-  local_sum = 0.0F;
+  float local_sum = 0.0F;
   for (std::size_t index = sample_begin; index < sample_end; ++index) {
     local_sum += expf((sorted_logits[index] - maximum) * inverse_temperature);
   }
@@ -822,24 +749,15 @@ __global__ void SortedSpeculativeSamplingKernel(
     const float* __restrict__ draft_probabilities, double acceptance_uniform,
     double residual_uniform) {
   const std::size_t tid = threadIdx.x;
-  const std::size_t minimum = min(vocab_size, max(min_keep, std::size_t{1}));
-  const std::size_t initial_count =
-      top_k > 0 ? min(vocab_size, max(static_cast<std::size_t>(top_k), minimum))
-                : vocab_size;
-
   __shared__ float segment_sums[kSamplingThreads];
   __shared__ float segment_prefix[kSamplingThreads];
   __shared__ float draft_weights[kSamplingThreads];
-  __shared__ std::size_t top_p_keep;
-  __shared__ std::size_t final_keep;
   __shared__ float target_total;
   __shared__ bool accepted;
   __shared__ bool use_residual;
   __shared__ std::uint32_t selected_segment;
   __shared__ double selected_threshold;
 
-  const std::size_t top_p_begin = (initial_count * tid) / blockDim.x;
-  const std::size_t top_p_end = (initial_count * (tid + 1U)) / blockDim.x;
   const float maximum = sorted_logits[0];
   if (!isfinite(maximum)) {
     if (tid == 0) {
@@ -849,71 +767,12 @@ __global__ void SortedSpeculativeSamplingKernel(
     return;
   }
   const float inverse_temperature = 1.0F / fmaxf(temperature, FLT_MIN);
-  float local_sum = 0.0F;
-  for (std::size_t index = top_p_begin; index < top_p_end; ++index) {
-    local_sum += expf((sorted_logits[index] - maximum) * inverse_temperature);
-  }
-  segment_sums[tid] = local_sum;
-  __syncthreads();
-
-  if (tid == 0) {
-    float total = 0.0F;
-    for (std::size_t segment = 0; segment < blockDim.x; ++segment) {
-      segment_prefix[segment] = total;
-      total += segment_sums[segment];
-    }
-    top_p_keep = initial_count;
-    if (top_p < 1.0F) {
-      const float target = top_p * total;
-      selected_segment = static_cast<std::uint32_t>(blockDim.x - 1U);
-      for (std::size_t segment = 0; segment < blockDim.x; ++segment) {
-        if (target <= segment_prefix[segment] + segment_sums[segment]) {
-          selected_segment = static_cast<std::uint32_t>(segment);
-          break;
-        }
-      }
-      selected_threshold = target - segment_prefix[selected_segment];
-      top_p_keep = 0;
-    }
-  }
-  __syncthreads();
-
-  if (top_p < 1.0F && tid == selected_segment) {
-    double threshold = selected_threshold;
-    std::size_t keep = top_p_end;
-    for (std::size_t index = top_p_begin; index < top_p_end; ++index) {
-      threshold -= expf((sorted_logits[index] - maximum) * inverse_temperature);
-      if (threshold <= 0.0F) {
-        keep = index + 1U;
-        break;
-      }
-    }
-    top_p_keep = max(keep, minimum);
-  }
-  __syncthreads();
-
-  if (tid == 0) {
-    final_keep = top_p_keep;
-    if (min_p > 0.0F && final_keep > 1U) {
-      const float threshold = maximum + temperature * logf(min_p);
-      std::size_t low = 0;
-      std::size_t high = final_keep;
-      while (low < high) {
-        const std::size_t middle = low + ((high - low) / 2U);
-        if (sorted_logits[middle] >= threshold) {
-          low = middle + 1U;
-        } else {
-          high = middle;
-        }
-      }
-      final_keep = min(final_keep, max(low, minimum));
-    }
-  }
-  __syncthreads();
-
+  const auto final_keep =
+      SortedKeep(sorted_logits, vocab_size, temperature, inverse_temperature,
+                 top_k, top_p, min_p, min_keep, segment_sums, segment_prefix);
   const std::size_t sample_begin = (final_keep * tid) / blockDim.x;
   const std::size_t sample_end = (final_keep * (tid + 1U)) / blockDim.x;
-  local_sum = 0.0F;
+  float local_sum = 0.0F;
   float local_draft_weight = 0.0F;
   for (std::size_t index = sample_begin; index < sample_end; ++index) {
     const float weight =
@@ -1111,10 +970,10 @@ void LaunchGPUSortLogits(const float* logits, GpuSamplingWorkspace* workspace,
   const auto size = workspace->vocab_size;
   if (keep > size)
     throw std::invalid_argument("candidate count exceeds vocabulary");
-  PrepareCandidateLogitsKernel<<<
-      static_cast<unsigned>((size + kSamplingThreads - 1) / kSamplingThreads),
-      kSamplingThreads, 0, stream>>>(logits, workspace->adjusted_logits,
-                                     workspace->token_ids, size);
+  PrepareSamplingKernel<<<static_cast<unsigned>((size + kSamplingThreads - 1) /
+                                                kSamplingThreads),
+                          kSamplingThreads, 0, stream>>>(
+      logits, workspace->adjusted_logits, workspace->token_ids, size);
   SortSamplingLogits(workspace, keep, stream);
 }
 
@@ -1238,30 +1097,24 @@ void LaunchDenseLogitBias(float* logits, const float* bias,
                                                         vocab_size);
 }
 
-void LaunchGPUSampling(const float* logits, std::uint32_t* out_token,
-                       std::size_t vocab_size,
-                       const GpuSamplingParameters& parameters,
-                       const sampling::TokenPenalty* penalties,
-                       std::size_t penalty_count,
-                       GpuSamplingWorkspace* workspace, hipStream_t stream) {
-  if (!std::isfinite(parameters.uniform) || parameters.uniform < 0 ||
-      parameters.uniform >= 1)
-    throw std::invalid_argument("sampling draw must be in [0, 1)");
-  if (logits == nullptr || out_token == nullptr || workspace == nullptr ||
-      vocab_size == 0 || workspace->vocab_size != vocab_size ||
-      penalty_count > workspace->penalty_capacity) {
-    throw std::invalid_argument("invalid GPU sampling launch");
-  }
+namespace {
+bool NeedsOrdering(const GpuSamplingParameters& parameters) {
+  return parameters.top_k > 0 || parameters.top_p < 1.0F ||
+         (parameters.min_p > 0.0F && parameters.min_keep > 1);
+}
 
+const float* PrepareLogits(const float* logits, std::size_t vocab_size,
+                           const GpuSamplingParameters& parameters,
+                           const sampling::TokenPenalty* penalties,
+                           std::size_t penalty_count,
+                           GpuSamplingWorkspace* workspace,
+                           hipStream_t stream) {
   const bool has_penalties = penalty_count > 0;
   const bool has_han =
       parameters.han_bias != 0.0F && parameters.han_tokens != nullptr;
   const bool has_bias = parameters.logit_bias != nullptr;
-  const bool needs_ordering =
-      parameters.top_k > 0 || parameters.top_p < 1.0F ||
-      (parameters.min_p > 0.0F && parameters.min_keep > 1);
   const float* sampling_logits = logits;
-  if (has_penalties || has_han || has_bias || needs_ordering) {
+  if (has_penalties || has_han || has_bias || NeedsOrdering(parameters)) {
     const std::size_t blocks =
         (vocab_size + kSamplingThreads - 1U) / kSamplingThreads;
     PrepareSamplingKernel<<<static_cast<unsigned int>(blocks), kSamplingThreads,
@@ -1288,6 +1141,29 @@ void LaunchGPUSampling(const float* logits, std::uint32_t* out_token,
   if (has_bias)
     LaunchDenseLogitBias(workspace->adjusted_logits, parameters.logit_bias,
                          vocab_size, stream);
+  return sampling_logits;
+}
+}  // namespace
+
+void LaunchGPUSampling(const float* logits, std::uint32_t* out_token,
+                       std::size_t vocab_size,
+                       const GpuSamplingParameters& parameters,
+                       const sampling::TokenPenalty* penalties,
+                       std::size_t penalty_count,
+                       GpuSamplingWorkspace* workspace, hipStream_t stream) {
+  if (!std::isfinite(parameters.uniform) || parameters.uniform < 0 ||
+      parameters.uniform >= 1)
+    throw std::invalid_argument("sampling draw must be in [0, 1)");
+  if (logits == nullptr || out_token == nullptr || workspace == nullptr ||
+      vocab_size == 0 || workspace->vocab_size != vocab_size ||
+      penalty_count > workspace->penalty_capacity) {
+    throw std::invalid_argument("invalid GPU sampling launch");
+  }
+
+  const bool needs_ordering = NeedsOrdering(parameters);
+  const float* sampling_logits =
+      PrepareLogits(logits, vocab_size, parameters, penalties, penalty_count,
+                    workspace, stream);
 
   if (parameters.temperature <= 0.0F) {
     LaunchGPUArgmax(sampling_logits, out_token, vocab_size, stream);
@@ -1346,41 +1222,10 @@ void LaunchGPUSpeculativeSampling(
       workspace->draft_candidate_probabilities, draft_candidate_probabilities,
       draft_candidate_count * sizeof(float), hipMemcpyHostToDevice, stream));
 
-  const bool has_penalties = penalty_count > 0;
-  const bool has_han =
-      parameters.han_bias != 0.0F && parameters.han_tokens != nullptr;
-  const bool has_bias = parameters.logit_bias != nullptr;
-  const bool needs_ordering =
-      parameters.top_k > 0 || parameters.top_p < 1.0F ||
-      (parameters.min_p > 0.0F && parameters.min_keep > 1);
-  const float* sampling_logits = logits;
-  if (has_penalties || has_han || has_bias || needs_ordering) {
-    const std::size_t blocks =
-        (vocab_size + kSamplingThreads - 1U) / kSamplingThreads;
-    PrepareSamplingKernel<<<static_cast<unsigned int>(blocks), kSamplingThreads,
-                            0, stream>>>(logits, workspace->adjusted_logits,
-                                         workspace->token_ids, vocab_size);
-    sampling_logits = workspace->adjusted_logits;
-  }
-  if (has_penalties) {
-    HIP_CHECK(hipMemcpyAsync(workspace->penalties, penalties,
-                             penalty_count * sizeof(sampling::TokenPenalty),
-                             hipMemcpyHostToDevice, stream));
-    const std::size_t blocks =
-        (penalty_count + kSamplingThreads - 1U) / kSamplingThreads;
-    ApplySparsePenaltiesKernel<<<static_cast<unsigned int>(blocks),
-                                 kSamplingThreads, 0, stream>>>(
-        workspace->adjusted_logits, workspace->penalties, penalty_count,
-        vocab_size, parameters.repeat_penalty, parameters.frequency_penalty,
-        parameters.presence_penalty);
-  }
-  // After the penalties, as SamplerState: repeat penalty reads the raw sign.
-  if (has_han)
-    LaunchTokenSetBias(workspace->adjusted_logits, parameters.han_tokens,
-                       parameters.han_bias, vocab_size, stream);
-  if (has_bias)
-    LaunchDenseLogitBias(workspace->adjusted_logits, parameters.logit_bias,
-                         vocab_size, stream);
+  const bool needs_ordering = NeedsOrdering(parameters);
+  const float* sampling_logits =
+      PrepareLogits(logits, vocab_size, parameters, penalties, penalty_count,
+                    workspace, stream);
 
   if (needs_ordering) {
     SortSamplingLogits(workspace, SamplingTopCount(parameters, vocab_size),

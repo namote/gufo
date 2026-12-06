@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/attention/merge.hpp"
 #include "src/kernels/rocm/attention/row_geometry.hpp"
 #include "src/kernels/rocm/attention/wmma_rows.hpp"
@@ -11,6 +12,48 @@ struct RelativeShape {
   unsigned heads, kv_heads, extent, slot_stride, split_head_stride;
 };
 
+// Both the attention row reader and the materialized prefill buffers use
+// the same scaled, clipped query and relative features.
+template<unsigned Width, unsigned Features>
+__device__ float2 RelativeScales(const float* q, const float* rel,
+                                 const float* qw, const float* rw, int pos,
+                                 bool windowed, float q_threshold,
+                                 float r_threshold, float floor, float alpha) {
+  static_assert(Features <= 32);
+  const unsigned lane = threadIdx.x % 32;
+  float ss = 0;
+  for (unsigned d = lane; d < Width; d += 32) {
+    const float v = q[d] * qw[d];
+    ss = fmaf(v, v, ss);
+  }
+  const float feature = lane < Features ? rel[lane] * rw[lane] : 0.F;
+  const float tau =
+      windowed ? 1.F : 1.F + alpha * logf(fmaxf(1.F, (pos + 1.F) / floor));
+  return {
+      fminf(1.F, q_threshold / (sqrtf(WaveSum(ss)) + 1e-6F)) * tau *
+          rsqrtf(float(Width)),
+      fminf(1.F, r_threshold / (sqrtf(WaveSum(feature * feature)) + 1e-6F)) *
+          tau};
+}
+template<unsigned Width, unsigned Features, class Args>
+__global__ void PrepareRelativeRows(Args a, unsigned heads) {
+  const unsigned group = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const unsigned t = group / heads, h = group % heads, lane = threadIdx.x % 32;
+  if (t >= unsigned(a.n))
+    return;
+  const auto* q = a.q + size_t(group) * Width;
+  const auto* r = a.r + size_t(group) * Features;
+  const auto* qw = a.qscale + h * Width;
+  const auto* rw = a.rclip + h * Features;
+  const float2 s =
+      RelativeScales<Width, Features>(q, r, qw, rw, a.pos0 + t, a.swa, a.qk_thr,
+                                      a.r_thr, a.tau_floor, a.tau_alpha);
+  for (unsigned d = lane; d < Width; d += 32)
+    static_cast<_Float16*>(a.qn)[size_t(group) * Width + d] =
+        _Float16(q[d] * qw[d] * s.x);
+  if (lane < Features)
+    a.rn[size_t(group) * Features + lane] = r[lane] * rw[lane] * s.y;
+}
 template<unsigned Width, unsigned Features, class Args, bool Prepared>
 struct RelativeMap {
   static constexpr unsigned head_width = Width;
@@ -98,7 +141,7 @@ struct RelativeMap {
         const auto i = PackedIndex() * Width + d;
         value = sum ? value / sum : 0.F;
         if (a.gate)
-          value /= 1.F + expf(-a.gate[i]);
+          value = activation::GatedValue(value, a.gate[i]);
         if (a.out16)
           static_cast<_Float16*>(a.out16)[i] = _Float16(value);
         else
@@ -120,25 +163,13 @@ struct RelativeMap {
       r.capacity = slot.cap;
       r.keys = static_cast<const _Float16*>(slot.k);
       r.values = static_cast<const _Float16*>(slot.v);
-      const unsigned lane = threadIdx.x % 32;
-      float qs = 0.F;
       const size_t base = size_t(t) * a.ldp;
-#pragma unroll
-      for (unsigned d = lane; d < Width; d += 32) {
-        const float q = a.q[base + h * Width + d] * a.qscale[h * Width + d];
-        qs = fmaf(q, q, qs);
-      }
-      const float rel = lane < Features ? a.r[base + h * Features + lane] *
-                                              a.rclip[h * Features + lane]
-                                        : 0.F;
-      const float tau =
-          a.swa ? 1.F
-                : 1.F + a.tau_alpha *
-                            logf(fmaxf(1.F, (r.position + 1.F) / a.tau_floor));
-      r.query_scale = fminf(1.F, a.qk_thr / (sqrtf(WaveSum(qs)) + 1e-6F)) *
-                      tau * rsqrtf(float(Width));
-      r.relative_scale =
-          fminf(1.F, a.r_thr / (sqrtf(WaveSum(rel * rel)) + 1e-6F)) * tau;
+      const float2 scales = RelativeScales<Width, Features>(
+          a.q + base + h * Width, a.r + base + h * Features,
+          a.qscale + h * Width, a.rclip + h * Features, r.position, a.swa,
+          a.qk_thr, a.r_thr, a.tau_floor, a.tau_alpha);
+      r.query_scale = scales.x;
+      r.relative_scale = scales.y;
     }
     r.first = WindowBegin(r.position + 1, a.swa ? shape.extent : 0);
     r.last = r.position + 1;
@@ -173,7 +204,8 @@ struct RelativePartials {
     __device__ void Store(unsigned d, float value) const {
       const auto& a = map.args;
       if (a.gate)
-        value /= 1.F + expf(-a.gate[size_t(token) * a.ldp + head * Width + d]);
+        value = activation::GatedValue(
+            value, a.gate[size_t(token) * a.ldp + head * Width + d]);
       a.out[(size_t(token) * map.shape.heads + head) * Width + d] = value;
     }
   };

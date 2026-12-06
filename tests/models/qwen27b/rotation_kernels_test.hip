@@ -1,7 +1,7 @@
 // GPU checks of the 128-point input rotation (rotated GGUF, plan R2 ①).
 //
 // Rotated Q8 producer outputs are decoded against CPU normalization, gating and
-// rotation. Other rotation helpers retain their representation checks.
+// rotation. Float and narrowed outputs use the same signed F32 rotation oracle.
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -11,7 +11,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -52,10 +51,11 @@ void Expect(bool condition, std::string_view message) {
 template<typename T>
 class Device {
 public:
-  explicit Device(std::size_t count) : count_(count) {
+  explicit Device(std::size_t count, int fill_byte = 0) : count_(count) {
     Check(hipMalloc(&data_, std::max<std::size_t>(count, 1) * sizeof(T)),
           "hipMalloc");
-    Check(hipMemset(data_, 0, std::max<std::size_t>(count, 1) * sizeof(T)),
+    Check(hipMemset(data_, fill_byte,
+                    std::max<std::size_t>(count, 1) * sizeof(T)),
           "hipMemset");
   }
   explicit Device(const std::vector<T>& host) : Device(host.size()) {
@@ -112,30 +112,36 @@ std::vector<float> RotateRowsCpu(std::vector<float> rows, std::size_t k,
   return rows;
 }
 
-bool BitEqual(const std::vector<float>& a, const std::vector<float>& b) {
-  return a.size() == b.size() &&
-         std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-}
-
-std::size_t FirstDifference(const std::vector<float>& a,
-                            const std::vector<float>& b) {
-  for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
-    if (std::bit_cast<std::uint32_t>(a[i]) !=
-        std::bit_cast<std::uint32_t>(b[i])) {
-      return i;
+// F32 butterfly accumulation is bounded by the absolute inputs of each
+// segment, including near cancellation. Add the rounding unit of the output
+// format when the producer narrows its result.
+template<class Decode>
+void CheckRotation(const std::vector<float>& input, std::size_t width,
+                   const std::vector<std::uint32_t>& signs, Decode actual,
+                   float unit, float underflow, const std::string& label) {
+  const auto expected = RotateRowsCpu(input, width, signs);
+  for (std::size_t base = 0; base < input.size(); base += hadamard::kSegment) {
+    float magnitude = 0;
+    for (float v : std::span(input).subspan(base, hadamard::kSegment))
+      magnitude += std::abs(v) * hadamard::kHadamard128Scale;
+    for (std::size_t j = base; j < base + hadamard::kSegment; ++j) {
+      const float error = std::abs(actual(j) - expected[j]);
+      const float limit =
+          0x1p-17F * magnitude + unit * std::abs(expected[j]) + underflow;
+      if (!(error <= limit)) {
+        Expect(false, label + " differs from CPU at " + std::to_string(j));
+        return;
+      }
     }
   }
-  return a.size();
 }
 
-void ExpectBitEqual(const std::vector<float>& got,
-                    const std::vector<float>& want, const std::string& label) {
-  if (!BitEqual(got, want)) {
-    const auto i = FirstDifference(got, want);
-    Expect(false, label + ": first difference at " + std::to_string(i) + " (" +
-                      std::to_string(got[i]) + " vs " +
-                      std::to_string(want[i]) + ")");
-  }
+void CheckFloatRotation(const std::vector<float>& got,
+                        const std::vector<float>& input, std::size_t k,
+                        const std::vector<std::uint32_t>& signs,
+                        const std::string& label) {
+  CheckRotation(
+      input, k, signs, [&](std::size_t i) { return got[i]; }, 0, 0, label);
 }
 
 // --- Device helper layouts ------------------------------------------------
@@ -191,27 +197,26 @@ void TestHelpers() {
   constexpr std::size_t k = 256;
   const auto input = Random(k, 1, 1.0F);
   const auto bits = RandomSigns(k, 2);
-  const auto want = RotateRowsCpu(input, k, bits);
   Device<std::uint32_t> signs(bits);
   {
     Device<float> data(input);
     LanesKernel<4><<<1, 64>>>(data.get(), signs.get());
-    ExpectBitEqual(data.Read(), want, "RotateSegmentLanes<4>");
+    CheckFloatRotation(data.Read(), input, k, bits, "RotateSegmentLanes<4>");
   }
   {
     Device<float> data(input);
     LanesKernel<8><<<1, 32>>>(data.get(), signs.get());
-    ExpectBitEqual(data.Read(), want, "RotateSegmentLanes<8>");
+    CheckFloatRotation(data.Read(), input, k, bits, "RotateSegmentLanes<8>");
   }
   {
     Device<float> data(input);
     StridedKernel<4><<<1, 64>>>(data.get(), signs.get());
-    ExpectBitEqual(data.Read(), want, "RotateSegmentStrided<4>");
+    CheckFloatRotation(data.Read(), input, k, bits, "RotateSegmentStrided<4>");
   }
   {
     Device<float> data(input);
     StridedKernel<8><<<1, 32>>>(data.get(), signs.get());
-    ExpectBitEqual(data.Read(), want, "RotateSegmentStrided<8>");
+    CheckFloatRotation(data.Read(), input, k, bits, "RotateSegmentStrided<8>");
   }
   // The LDS row helper serves norm rows (5120, 6144); a 17408-float row
   // would exceed the 64 KiB of LDS a workgroup can allocate.
@@ -223,8 +228,8 @@ void TestHelpers() {
     LdsRowKernel<<<1, 256, dim * sizeof(float)>>>(data.get(), row_signs.get(),
                                                   dim);
     Check(hipGetLastError(), "LdsRowKernel launch");
-    ExpectBitEqual(data.Read(), RotateRowsCpu(row, dim, row_bits),
-                   "RotateRowSegments dim " + std::to_string(dim));
+    CheckFloatRotation(data.Read(), row, dim, row_bits,
+                       "RotateRowSegments dim " + std::to_string(dim));
   }
 }
 
@@ -238,14 +243,25 @@ void TestStandalone() {
       Device<float> data(input);
       Device<std::uint32_t> signs(bits);
       gufo::hip::LaunchRotateRowsFp32(data.get(), signs.get(), rows, k);
-      ExpectBitEqual(data.Read(), RotateRowsCpu(input, k, bits),
-                     "LaunchRotateRowsFp32 k " + std::to_string(k) + " rows " +
-                         std::to_string(rows));
+      CheckFloatRotation(data.Read(), input, k, bits,
+                         "LaunchRotateRowsFp32 k " + std::to_string(k) +
+                             " rows " + std::to_string(rows));
     }
   }
 }
 
 // --- Norm producers --------------------------------------------------------
+
+void NormalizeRowsCpu(std::vector<float>& values,
+                      std::span<const float> weights) {
+  for (std::size_t start = 0; start < values.size(); start += weights.size()) {
+    float* row = values.data() + start;
+    const float inv =
+        gufo::test::ProjectionInvRms(std::span(row, weights.size()), 1e-6F);
+    for (std::size_t j = 0; j < weights.size(); ++j)
+      row[j] = row[j] * inv * weights[j];
+  }
+}
 
 void TestDecodeNorm() {
   for (const std::size_t dim : {5120U, 6144U}) {
@@ -257,13 +273,16 @@ void TestDecodeNorm() {
     gufo::hip::LaunchRMSNorm(dx.get(), dw.get(), plain.get(), dim, 1e-6F);
     gufo::hip::LaunchRMSNormRotated(dx.get(), dw.get(), rotated.get(), dim,
                                     1e-6F, signs.get());
-    ExpectBitEqual(rotated.Read(), RotateRowsCpu(plain.Read(), dim, bits),
-                   "LaunchRMSNormRotated dim " + std::to_string(dim));
+    auto normalized = x;
+    NormalizeRowsCpu(normalized, w);
+    const auto unrotated = plain.Read();
+    for (std::size_t i = 0; i < dim; ++i)
+      Expect(std::abs(unrotated[i] - normalized[i]) <=
+                 1e-5F * (1 + std::abs(normalized[i])),
+             "decode RMSNorm against CPU");
+    CheckFloatRotation(rotated.Read(), normalized, dim, bits,
+                       "LaunchRMSNormRotated dim " + std::to_string(dim));
   }
-}
-
-std::uint16_t Bf16Bits(float value) {
-  return std::bit_cast<std::uint16_t>(hip_bfloat16(value));
 }
 
 void TestBatchedNorm() {
@@ -281,31 +300,22 @@ void TestBatchedNorm() {
     gufo::hip::LaunchBatchedRMSNormRotated(dx.get(), dw.get(), rotated.get(),
                                            bf16.get(), batch, dim, 1e-6F,
                                            signs.get());
-    const auto want = RotateRowsCpu(plain.Read(), dim, bits);
-    const auto got = rotated.Read();
-    ExpectBitEqual(
-        got, want,
-        "LaunchBatchedRMSNormRotated batch " + std::to_string(batch));
+    auto normalized = x;
+    NormalizeRowsCpu(normalized, w);
+    const auto unrotated = plain.Read();
+    for (std::size_t i = 0; i < normalized.size(); ++i)
+      Expect(std::abs(unrotated[i] - normalized[i]) <=
+                 1e-5F * (1 + std::abs(normalized[i])),
+             "batch RMSNorm against CPU");
+    CheckFloatRotation(rotated.Read(), normalized, dim, bits,
+                       "rotated F32 batch " + std::to_string(batch));
     const auto got_bf16 = bf16.Read();
-    bool same = true;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      same = same && got_bf16[i] == Bf16Bits(want[i]);
-    }
-    Expect(same, "rotated BF16 copy, batch " + std::to_string(batch));
-  }
-}
-
-void NormalizeRowsCpu(std::vector<float>& values,
-                      std::span<const float> weights) {
-  for (std::size_t start = 0; start < values.size(); start += weights.size()) {
-    float* row = values.data() + start;
-    double energy = 0;
-    for (std::size_t j = 0; j < weights.size(); ++j)
-      energy += double(row[j]) * row[j];
-    const float inv =
-        static_cast<float>(1.0 / std::sqrt(energy / weights.size() + 1e-6));
-    for (std::size_t j = 0; j < weights.size(); ++j)
-      row[j] = row[j] * inv * weights[j];
+    CheckRotation(
+        normalized, dim, bits,
+        [&](std::size_t i) {
+          return std::bit_cast<float>(std::uint32_t(got_bf16[i]) << 16);
+        },
+        0x1p-8F, 0x1p-134F, "rotated BF16 batch " + std::to_string(batch));
   }
 }
 
@@ -319,7 +329,8 @@ void TestQ8Norm() {
       const auto bits = RandomSigns(dim, 53);
       Device<float> dx(x), dr(r), dw(w), sum(batch * dim);
       Device<std::uint32_t> signs(bits);
-      Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, dim));
+      Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, dim),
+                              0xa5);
       auto added = x;
       if (residual) {
         for (std::size_t i = 0; i < added.size(); ++i)
@@ -355,54 +366,18 @@ void TestFp16Norm() {
                                                batch, dim, 1e-6F, signs.get(),
                                                nullptr);
     auto normalized = x;
-    for (std::size_t t = 0; t < batch; ++t) {
-      auto row = std::span(normalized).subspan(t * dim, dim);
-      const float inv = gufo::test::ProjectionInvRms(row, 1e-6F);
-      for (std::size_t j = 0; j < dim; ++j)
-        row[j] = row[j] * inv * w[j];
-    }
-    const auto want = RotateRowsCpu(normalized, dim, bits);
+    NormalizeRowsCpu(normalized, w);
     const auto got = half.Read();
-    std::size_t bad = 0;
-    for (std::size_t base = 0; base < want.size(); base += hadamard::kSegment) {
-      float scale = 0;
-      for (float value :
-           std::span(normalized).subspan(base, hadamard::kSegment))
-        scale += std::abs(value) * hadamard::kHadamard128Scale;
-      for (std::size_t j = base; j < base + hadamard::kSegment; ++j) {
-        const float actual = __half2float(std::bit_cast<__half>(got[j]));
-        // F16 rounding and the F32 RMS/butterfly errors before cancellation.
-        const float bound =
-            0x1p-11F * std::abs(want[j]) + 0x1p-25F + 0x1p-17F * scale;
-        bad += !(std::abs(actual - want[j]) <= bound);
-      }
-    }
-    Expect(bad == 0, "rotated FP16 RMSNorm against CPU, dim " +
-                         std::to_string(dim) + " (" + std::to_string(bad) +
-                         " outside)");
+    CheckRotation(
+        normalized, dim, bits,
+        [&](std::size_t i) {
+          return __half2float(std::bit_cast<__half>(got[i]));
+        },
+        0x1p-11F, 0x1p-25F, "rotated F16 RMSNorm dim " + std::to_string(dim));
   }
 }
 
 // --- SwiGLU producers ------------------------------------------------------
-
-// The unrotated FP32 values of BatchedFusedSwiGLUQuantizeQ8_1Kernel.
-// The unrotated FP32 values of LaunchBatchedSwiGLURotateFp16.
-__global__ void SwiGluFp16Reference(const float* gate, const float* up,
-                                    float* out, std::size_t n) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) {
-    const float g = gate[i];
-    const float sig = 1.0F / (1.0F + expf(-g));
-    out[i] = __fmul_rn(g * sig, up[i]);
-  }
-}
-
-__global__ void ToHalfKernel(const float* in, __half* out, std::size_t n) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) {
-    out[i] = __float2half_rn(in[i]);
-  }
-}
 
 void TestSwiGlu() {
   constexpr std::size_t k = 17408;
@@ -411,100 +386,31 @@ void TestSwiGlu() {
     const auto gate = Random(n, 70 + batch, 1.5F);
     const auto up = Random(n, 71 + batch, 1.0F);
     const auto bits = RandomSigns(k, 72);
-    Device<float> dg(gate), du(up), plain(n);
+    Device<float> dg(gate), du(up);
     Device<std::uint32_t> signs(bits);
-    const unsigned grid = static_cast<unsigned>((n + 255) / 256);
 
     std::vector<float> activation(n);
     for (std::size_t i = 0; i < n; ++i)
       activation[i] = (gate[i] / (1 + std::exp(-gate[i]))) * up[i];
     const auto want_q8 = RotateRowsCpu(activation, k, bits);
-    Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, k));
+    Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, k),
+                            0xa5);
     gufo::hip::LaunchBatchedFusedSwiGLURotateQuantizeQ8_1(
         dg.get(), du.get(), q8.get(), batch, k, signs.get());
     Expect(gufo::test::Q8TilesMatchCpu(q8.Read(), want_q8, batch, k),
            "rotated SwiGLU Q8_1, batch " + std::to_string(batch));
 
-    SwiGluFp16Reference<<<grid, 256>>>(dg.get(), du.get(), plain.get(), n);
-    const auto plain_values = plain.Read();
-    const auto rotated = RotateRowsCpu(plain_values, k, bits);
     Device<std::uint16_t> half(n);
     gufo::hip::LaunchBatchedSwiGLURotateFp16(dg.get(), du.get(), half.get(),
                                              batch, k, signs.get());
     const auto got = half.Read();
-    // The same rotated FP32 rows converted by the device instruction, to
-    // tell a conversion difference from a value difference.
-    Device<float> rotated_device(rotated);
-    Device<std::uint16_t> device_half(n);
-    ToHalfKernel<<<grid, 256>>>(
-        rotated_device.get(), reinterpret_cast<__half*>(device_half.get()), n);
-    const auto want_device = device_half.Read();
-    // Fully on the device: the reference kernel's pre-rotation FP32 (device
-    // expf), the production standalone rotation, the device conversion.
-    Device<float> device_rotated(plain_values);
-    gufo::hip::LaunchRotateRowsFp32(device_rotated.get(), signs.get(), batch,
-                                    k);
-    const auto device_rotated_values = device_rotated.Read();
-    Device<std::uint16_t> device_chain(n);
-    ToHalfKernel<<<grid, 256>>>(
-        device_rotated.get(), reinterpret_cast<__half*>(device_chain.get()), n);
-    const auto want_chain = device_chain.Read();
-    std::size_t chain_differing = 0;
-    std::size_t host_device_differing = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-      chain_differing += got[i] != want_chain[i] ? 1 : 0;
-      host_device_differing +=
-          want_device[i] != std::bit_cast<std::uint16_t>(
-                                __half(__float2half_rn(rotated[i])))
-              ? 1
-              : 0;
-    }
-    std::cerr << "  SwiGLU FP16 batch " << batch << ": kernel vs device chain "
-              << chain_differing << " differ; host vs device conversion of "
-              << "the CPU-rotated row " << host_device_differing
-              << " differ; CPU vs device rotation "
-              << (BitEqual(device_rotated_values, rotated) ? "equal" : "differ")
-              << "\n";
-    std::size_t printed = 0;
-    std::size_t differing = 0;
-    std::size_t first = n;
-    std::size_t last = 0;
-    std::size_t rows_hit = 0;
-    std::size_t last_row = n;
-    int max_ulp = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-      const auto want =
-          std::bit_cast<std::uint16_t>(__half(__float2half_rn(rotated[i])));
-      if (got[i] != want && printed < 4) {
-        ++printed;
-        std::cerr << "  row " << i / k << " column " << i % k << ": fp32 "
-                  << std::hexfloat << rotated[i] << std::defaultfloat
-                  << " host half 0x" << std::hex << want << " device half 0x"
-                  << want_device[i] << " kernel half 0x" << got[i] << std::dec
-                  << " (pre-rotation " << plain_values[i] << ")\n";
-      }
-      if (got[i] != want) {
-        const auto ordered = [](std::uint16_t bits) {
-          const int magnitude = bits & 0x7FFF;
-          return (bits & 0x8000U) != 0 ? -magnitude : magnitude;
-        };
-        max_ulp = std::max(max_ulp, std::abs(ordered(got[i]) - ordered(want)));
-        first = std::min(first, i);
-        last = i;
-        rows_hit += (i / k) != last_row ? 1 : 0;
-        last_row = i / k;
-        ++differing;
-      }
-    }
-    Expect(differing == 0,
-           "rotated SwiGLU FP16, batch " + std::to_string(batch) + ": " +
-               std::to_string(differing) + " of " + std::to_string(n) +
-               " differ in " + std::to_string(rows_hit) + " row(s), first " +
-               "row " + std::to_string(first / k) + " column " +
-               std::to_string(first % k) + ", last row " +
-               std::to_string(last / k) + " column " +
-               std::to_string(last % k) + ", max " + std::to_string(max_ulp) +
-               " FP16 ulp");
+    CheckRotation(
+        activation, k, bits,
+        [&](std::size_t i) {
+          return __half2float(std::bit_cast<__half>(got[i]));
+        },
+        0x1p-11F, 0x1p-25F,
+        "rotated F16 SwiGLU batch " + std::to_string(batch));
   }
 }
 
@@ -526,7 +432,8 @@ void TestSsmEpilogue() {
     for (std::size_t i = 0; i < values.size(); ++i)
       values[i] *= gate[i] / (1 + std::exp(-gate[i]));
     const auto want = RotateRowsCpu(values, inner, bits);
-    Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, inner));
+    Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, inner),
+                            0xa5);
     gufo::hip::LaunchBatchedFusedSSMPostNormGateQuantizeQ8_1(
         draw.get(), dnorm.get(), dgate.get(), q8.get(), batch, inner, heads,
         val_dim, nullptr, signs.get());

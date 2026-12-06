@@ -168,13 +168,16 @@ is created when its first kernel moves in:
 | `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
 | `attention/` | Masked, windowed and bidirectional attention for text and vision. Per-query, tiled WMMA and paged split-K implementations share GQA and KV reads. Sparse indexing and gated output are plan operations. |
-| `norm/` | RMSNorm and its fused forms |
-| `rope/` | RoPE, YaRN scaling |
+| `norm/` | Row RMSNorm with optional residual, weights, type conversion, signed rotation and tiled Q8 output |
+| `attention/` (rotary preparation) | Shared half-split pair transform, mRoPE axis selection and YaRN phase in standalone and fused Q/K preparation |
+| `embedding/` | Strided lookup from floating-point or GGML tables, with optional stream broadcast |
+| `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, row addition, conversion, gather and transpose |
+| `residual/` | Gated residual streams, HC projection, combine, normalization and injection |
 | `moe/` | Softmax and biased sigmoid top-k, expert buckets, row-mapped projections and weighted combine. EXL3 restores its tiles through the same combine as GGML, Q8 and floating-point experts. |
 | `recurrent/` | Gated DeltaNet state update and replay, causal depthwise convolution, prefix history and gated head output |
 | `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
-| `epilogue/` | The add-term (section 5), activations, residual and mixer epilogues |
-| `sampling/` | Argmax, log-softmax, candidate selection |
+| `epilogue/` | The add-term (section 5) |
+| `sampling/` | Argmax, penalties, candidate ranking, categorical and speculative sampling |
 
 - **One kernel per piece of math.** Head count, hidden size, rank and channel
   count are run-time arguments by default. A compile-time instance is one
@@ -193,11 +196,9 @@ is created when its first kernel moves in:
   model and at ragged ones, against the generic route or an independent
   formula, with a bound stated before measuring.
 
-**Replaces:** `__global__` kernels per model (qwen4exp 159, qwen 136,
-inkling2 116) for RMSNorm, RoPE and argmax, and
-the exact-dimension tables `kFusedHcMixers` and `kMaxHidden`
-in the remaining model paths. Consolidation continues one family per step. The winner of each pair is
-decided by net gain (section 10); the other is deleted.
+**Replaces:** media-model kernels that implement the same shared operations.
+The DSpark Markov state update and low-rank score projection stay with their
+only consumer until another family needs those operations.
 ## 5. One add-term contract
 
 LoRA, steering and abliteration all change a row `y` through a few
@@ -378,7 +379,6 @@ deleted; nothing new is added to it.
 | Code | Origin | Replaced in |
 | --- | --- | --- |
 | `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
-| ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived

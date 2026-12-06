@@ -16,6 +16,8 @@
 #include "src/kernels/rocm/kv/quantize_groups.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/moe/route.hpp"
+#include "src/kernels/rocm/residual/types.hpp"
+#include "src/kernels/rocm/sampling/scores.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -124,14 +126,8 @@ void AbliterationDetectorScores(const float* res, const float* directions,
 
 using quant::exl3::Exl3RouteTile;
 
-/// A four-lane combine's residual update left out of res (HcCombine
-/// defer_w): res[t][s][i] + block_out[t][i] * w[t * 4 + s].
-struct DeferredResidual {
-  const float* block_out{nullptr};
-  const float* w{nullptr};
-};
-
 using ::gufo::hip::exl3::Exl3InputSlabs;
+using hip::residual::DeferredResidual;
 
 using hip::attention::kKvPooledRatio;
 
@@ -188,9 +184,9 @@ using hip::recurrent::RollbackRows;
 /// reads them so that their later reads hit the last-level cache (MALL).
 struct PrefetchRanges {
   static constexpr int kMax = 4;
-  const void* data[kMax]{};
+  const void* p[kMax]{};
   std::size_t bytes[kMax]{};  ///< multiples of 16
-  int count{0};
+  int n{0};
 };
 /// Reads every range of `ranges` with `blocks` blocks of 256 threads; the
 /// values are discarded. Only the cache state changes (upstream #1433).
@@ -304,54 +300,12 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
                    std::uint32_t inject_parts, const float* gamma, float* xn,
                    void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                    std::uint32_t streams, float eps, hipStream_t stream);
-/// Operands of HcMixQ8Fused: the decode combine HcCombineQ8_1 would run
-/// (res, block_out, inject, gamma, xn, xn_q8), the next mixer's Q8_0
-/// projections with its SiluScaleQ8_1 rows (lo, lo_q8 of `lo_q8_cols`), and
-/// HcMixEpilogue's outputs; a null `inject_w` writes no inject partials.
-struct HcFusedMix {
-  const void* down;  ///< Q8_0 [rank][streams * hidden]
-  const void* up;    ///< Q8_0 [streams * hidden][rank]
-  float* res;
-  const float* block_out;
-  const float* inject;
-  std::uint32_t inject_parts;
-  const float* gamma;
-  float* xn;
-  void* xn_q8;
-  float* lo;
-  void* lo_q8;
-  std::uint32_t lo_q8_cols;
-  const float* inject_w;
-  float* mixed;
-  void* mixed_q8;     ///< optional Q8_1 rows of mixed
-  float* inject_out;  ///< HcInjectParts(hidden) partials per logit
-  std::uint32_t hidden;
-  std::uint32_t streams;
-  std::uint32_t rank;
-  float eps;
-  float scale;  ///< the SiLU input scale, 1 / streams
-  /// Optional: the first `next_bytes` (a multiple of 16) of the weights the
-  /// next kernel reads, loaded into the cache by blocks left idle.
-  const void* next{nullptr};
-  std::size_t next_bytes{0};
-  /// Optional: MoeEpilogue's operands. With `moe_out`, the launch first runs
-  /// MoeEpilogueKernel (1 to 16 slots) into `moe_block_out`, which must be
-  /// `block_out`, and the combine waits for it.
-  const float* moe_out{nullptr};  ///< F32 slot rows [t][k][hidden]
-  float* moe_block_out{nullptr};
-  const float* moe_weights{nullptr};
-  const float* moe_shared{nullptr};
-  const float* moe_gate{nullptr};  ///< per token, at moe_gate_stride
-  std::uint32_t moe_gate_stride{0};
-  std::uint32_t moe_k{0};
-};
-/// Most routed slots HcMixQ8Fused's MoE epilogue sums (MoeEpilogueKernel's
-/// unrolled route).
-inline constexpr std::uint32_t kHcMixFusedMoeSlots = 16;
+using hip::residual::HcFusedMix;
+using hip::residual::kHcMixFusedMoeSlots;
 /// Device bytes of HcMixQ8Fused's counters and intermediates. Allocate them
 /// zeroed once; every launch leaves its counters zero again, so captured
 /// graphs replay it. Launches sharing one state must be stream-ordered.
-std::size_t HcMixQ8FusedStateBytes();
+std::size_t HcMixQ8FusedStateBytes(unsigned hidden, unsigned rank);
 /// Run combine, Q8 down/SiLU, Q8 up and the mixer epilogue in one launch
 /// for a compiled four-stream geometry. Optionally consumes MoE outputs.
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
@@ -645,12 +599,7 @@ void MtpAddEmbedding(const float* embedding, float* residual,
                      std::uint32_t streams, hipStream_t stream);
 
 /// One teacher-forced row's raw log-softmax at its target token.
-struct ScoredLogprob {
-  double logprob;
-  /// The row holds NaN or +inf, has no finite value, or the target is out of
-  /// range (sampling::CollectLogprobs refuses such rows); logprob is then 0.
-  std::uint32_t nonfinite;
-};
+using hip::ScoredLogprob;
 /// out[r] = logits[r][targets[r]] - max_r - log(sum exp(logits[r] - max_r)):
 /// sampling::CollectLogprobs' selected value with the sum of FP32
 /// exponentials accumulated in FP64. Expected difference from that FP64
@@ -660,11 +609,8 @@ void ScoreLogprobs(const float* logits, const std::int32_t* targets,
                    ScoredLogprob* out, std::uint32_t rows, std::uint32_t vocab,
                    hipStream_t stream);
 
-inline constexpr std::uint32_t kArgmaxParts = 64;
-struct ArgmaxCandidate {
-  float value;
-  std::int32_t index;
-};
+using hip::ArgmaxCandidate;
+using hip::kArgmaxParts;
 /// Full-vocabulary argmax into out[t], with the lowest index winning ties.
 /// Matches std::max_element, including NaNs. Scratch holds
 /// n_tokens * kArgmaxParts candidates.
@@ -689,10 +635,7 @@ struct GreedyPenaltyRows {
   /// argmax); null skips it.
   const float* logit_bias[kTileDrafts]{};
 };
-struct PenaltyArgmaxCandidate {
-  double value;
-  std::int32_t index;
-};
+using hip::PenaltyArgmaxCandidate;
 void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
                      float repeat, float frequency, float presence,
                      PenaltyArgmaxCandidate* partial, ArgmaxCandidate* out,

@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/attention/paged.hpp"
 #include "src/kernels/rocm/attention/paged_shape.hpp"
 #include "src/kernels/rocm/attention/per_query.hpp"
@@ -66,7 +67,7 @@ struct CacheRows {
           map.lse[std::size_t{head} * map.rows + token] =
               maximum + logf(weight);
       } else if (map.gate)
-        value *= 1.F / (1.F + expf(-map.gate[input + d]));
+        value *= activation::GatedValue(1.F, map.gate[input + d]);
       map.output[input + d] = value;
       if (map.narrow)
         map.narrow[input + d] = hip_bfloat16(value);
@@ -379,10 +380,10 @@ __launch_bounds__(32) __global__
     result.w *= inverse_sum;
     if (gate_values != nullptr) {
       const float4 gate_value = gate_values[lane + (vector * 32)];
-      result.x *= 1.0F / (1.0F + expf(-gate_value.x));
-      result.y *= 1.0F / (1.0F + expf(-gate_value.y));
-      result.z *= 1.0F / (1.0F + expf(-gate_value.z));
-      result.w *= 1.0F / (1.0F + expf(-gate_value.w));
+      result.x *= activation::GatedValue(1.0F, gate_value.x);
+      result.y *= activation::GatedValue(1.0F, gate_value.y);
+      result.z *= activation::GatedValue(1.0F, gate_value.z);
+      result.w *= activation::GatedValue(1.0F, gate_value.w);
     }
     output[lane + (vector * 32)] = result;
   }

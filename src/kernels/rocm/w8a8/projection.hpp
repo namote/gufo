@@ -1,6 +1,7 @@
 #pragma once
 #include <type_traits>
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/w8a8/split_gemm.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
@@ -42,7 +43,7 @@ struct Projection {
   __device__ void Store(unsigned token, unsigned row, float value) const {
     if constexpr (std::is_same_v<Output, __half>) {
       const float scaled = value * scale;
-      value = scaled * (1.0F / (1.0F + __expf(-scaled)));
+      value = activation::SiluF(scaled);
     }
     out[std::size_t{token} * stride + row] = static_cast<Output>(value);
   }

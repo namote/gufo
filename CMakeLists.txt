@@ -380,6 +380,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/adapt/lora_device.cpp
     src/kernels/rocm/w8a8/gemm.hip
     src/kernels/rocm/w8a8/wave64.hip
+    src/kernels/rocm/activation/swiglu.hip
     src/kernels/rocm/gemm/prefill_fp16.hip
     src/kernels/rocm/gemm/fp32_projection.hip
     src/kernels/rocm/gemm/staged_wave64.hip
@@ -396,6 +397,7 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/attention/selection.hip
     src/kernels/rocm/attention/prepare.hip
     src/kernels/rocm/adapt/lora.hip
+    src/kernels/rocm/sampling/sample.hip
     src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip
     src/core/hip/weight_upload.cpp

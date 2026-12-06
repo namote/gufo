@@ -105,9 +105,6 @@ void MarkovStep(hipStream_t s, const MarkovArgs& a);
 /// the block, once per draft), pt = (W_U W_o)^T [256][n] as an int8 table with
 /// one scale per row (n % 4 == 0, as QuantPt makes from the F32 table) and
 /// cb = W_U b_o precomputed.
-void LrLogits8(hipStream_t s, const int8_t* pt, const float* ps,
-               const float* cb, const float* base, const float* lat,
-               float* logits, int n);
 /// Batched LrLogits8 for `count` (1..8) sessions sharing one read of `pt`,
 /// `ps` and `cb`.
 struct LrBatch {
@@ -122,7 +119,6 @@ void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
 /// (n % 4 == 0): out = base + pt^T lat + cb.
 void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
                        const LrBatch& batch, int n);
-void QuantPt(hipStream_t s, const float* src, int n, int8_t* q, float* scale);
 /// Row-wise squared L2 norms of BF16 [rows][256] into `out` [rows].
 void RowNormSqBf16(hipStream_t s, const uint16_t* src, int rows, float* out);
 /// Quantizes and transposes row-major BF16 [n][256] into int8 [256][n] + [n]

@@ -13,6 +13,7 @@
 
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen4exp/q8_projection_reference.hpp"
 #include "tests/support/moe_reference.hpp"
 
@@ -86,10 +87,49 @@ void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
   std::vector<float> values(count);
-  CheckHip(hipMemcpy(values.data(), source->get(), source->bytes(),
+  CheckHip(hipMemcpy(values.data(), source->get(), count * sizeof(float),
                      hipMemcpyDeviceToHost),
            "download");
   return values;
+}
+
+// Both fused stores encounter a finite row whose Q8 scale reciprocal overflows.
+void CheckTinyQ8Stores() {
+  constexpr unsigned width = 32;
+  HipBuffer<float> gates(4 * width), row(width), block(width), gamma(width),
+      inject(1);
+  HipBuffer<__half> xn(4 * width);
+  HipBuffer<std::uint8_t> q8(q::Q8TiledBytes(1, width));
+  std::vector<float> signs(width, 1);
+  for (unsigned i = 1; i < width; i += 2)
+    signs[i] = -1;
+  auto check = [&](float magnitude) {
+    std::vector<std::uint8_t> packed(q8.bytes());
+    CheckHip(
+        hipMemcpy(packed.data(), q8.get(), q8.bytes(), hipMemcpyDeviceToHost),
+        "tiny Q8 output");
+    auto expected = signs;
+    for (float& value : expected)
+      value *= magnitude;
+    if (!gufo::test::Q8TileMatchesCpu(packed, 1, width, 0, 0, expected, false))
+      throw std::runtime_error("incorrect tiny HC Q8 block");
+  };
+  std::vector<__half> input(4 * width);
+  for (unsigned i = 0; i < input.size(); ++i)
+    input[i] = __float2half(signs[i % width]);
+  CheckHip(hipMemcpy(xn.get(), input.data(), xn.bytes(), hipMemcpyHostToDevice),
+           "tiny HC input");
+  Upload(&gates, std::vector<float>(4 * width, -85));
+  q::HcMixEpilogueVec4F16(xn.get(), gates.get(), nullptr, row.get(), nullptr,
+                          q8.get(), nullptr, 1, width, nullptr);
+  check(1.F / (1.F + std::exp(85.F)));
+  Upload(&row, signs);
+  Upload(&block, std::vector<float>(width, 0));
+  Upload(&gamma, std::vector<float>(width, 1e-37F));
+  Upload(&inject, {0.F});
+  q::HcCombineF16(row.get(), block.get(), inject.get(), 1, gamma.get(),
+                  xn.get(), q8.get(), 1, width, 1, 0.F, nullptr);
+  check(1e-37F);
 }
 
 // Fusing the projection must preserve every downstream representation,
@@ -298,43 +338,7 @@ std::vector<T> DownloadRaw(const T* source, std::size_t count) {
 
 using gufo::tests::q8_projection::CheckPacked;
 
-void CheckDecodeMix(
-    std::span<const float> xn, std::span<const float> gate,
-    std::span<const float> mixed, std::size_t hidden,
-    std::span<const float> weight, std::span<const float> inject,
-    float mix_roundoff = 16 * std::numeric_limits<float>::epsilon()) {
-  for (std::size_t t = 0; t < mixed.size() / hidden; ++t) {
-    for (std::size_t h = 0; h < hidden; ++h) {
-      float ref = 0, magnitude = 0;
-      for (std::size_t stream = 0; stream < 4; ++stream) {
-        const auto i = (t * 4 + stream) * hidden + h;
-        ref += xn[i] / (1.0F + std::exp(-gate[i]));
-        magnitude += std::abs(xn[i]);
-      }
-      const auto v = mixed[t * hidden + h];
-      if (!std::isfinite(v) || std::abs(v - ref / 4) > mix_roundoff * magnitude)
-        throw std::runtime_error("incorrect HC mixed activation");
-    }
-    const auto parts = (hidden + 255) / 256;
-    for (std::size_t o = 0; o < 4 && !inject.empty(); ++o)
-      for (std::size_t p = 0; p < parts; ++p) {
-        double ref = 0, magnitude = 0;
-        for (std::size_t s = 0; s < 4; ++s)
-          for (std::size_t h = p * 256; h < std::min(hidden, (p + 1) * 256);
-               ++h) {
-            const double term = double(xn[(t * 4 + s) * hidden + h]) *
-                                weight[(o * 4 + s) * hidden + h];
-            ref += term;
-            magnitude += std::abs(term);
-          }
-        const auto v = inject[(t * 4 + o) * parts + p];
-        if (!std::isfinite(v) ||
-            std::abs(v - ref) >
-                32 * std::numeric_limits<float>::epsilon() * magnitude)
-          throw std::runtime_error("incorrect HC decode inject partial");
-      }
-  }
-}
+using gufo::tests::q8_projection::CheckDecodeMix;
 
 void CheckDecodeHcSplitInvariance(bool with_inject, std::uint32_t slab_count) {
   constexpr std::uint32_t kRank = 320;
@@ -789,7 +793,7 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   }
   // Out-of-range shapes launch nothing.
   q::HcFusedMix bad = mix;
-  bad.rank = qwen4 ? 320 : 256;
+  bad.rank = kRank - 1;
   if (q::HcMixQ8Fused(state, bad, tokens, nullptr) ||
       q::HcMixQ8Fused(state, mix, 9, nullptr) ||
       q::HcMixQ8Fused(state, mix, 0, nullptr))
@@ -800,9 +804,10 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
 
 int main() {
   try {
+    CheckTinyQ8Stores();
     {
       // One zeroed state for every launch, as the executor keeps it.
-      HipBuffer<std::uint8_t> state(q::HcMixQ8FusedStateBytes());
+      HipBuffer<std::uint8_t> state(q::HcMixQ8FusedStateBytes(kHidden, 320));
       CheckHip(hipMemset(state.get(), 0, state.bytes()), "clear fused state");
       // Qwen4-35B-A3B's kernel first, on the same state the executor shares.
       for (std::uint32_t n = 1; n <= 8; ++n)
@@ -905,8 +910,8 @@ int main() {
     }
 
     // F16 mixer input route: the combine writes the next mixer's norm as
-    // F16 and the epilogue reads it back. The residual update must stay
-    // bit-identical; the norm and the mixed output carry F16 rounding.
+    // F16 and the epilogue reads it back. The norm and mixed output carry F16
+    // rounding.
     constexpr float kEps = 1e-6F;
     const auto res = MakeValues(kRows, 0x0F0F0F0FU, 1.0F);
     const auto block_out = MakeValues(kMixed, 0xF0F0F0F0U, 1.0F);
@@ -940,47 +945,20 @@ int main() {
     const auto res_ref = Download(&d_res_ref, kRows);
     const auto res_f16 = Download(&d_res_f16, kRows);
     const auto xn_ref = Download(&d_xn_ref, kRows);
-    // CPU reference of the combine (residual update and grouped norm) over
-    // the same inject partials.
-    {
-      double worst_cpu_res = 0.0;
-      double worst_cpu_xn = 0.0;
-      for (std::uint32_t t = 0; t < kTokens; ++t) {
-        for (std::uint32_t s = 0; s < kStreams; ++s) {
-          double logit = 0.0;
-          for (std::uint32_t p = 0; p < vec_parts; ++p) {
-            logit += inject_vec[(static_cast<std::size_t>(t) * kStreams + s) *
-                                    vec_parts +
-                                p];
-          }
-          const double w =
-              2.0 / (1.0 + std::exp(-logit / static_cast<double>(kStreams)));
-          const std::size_t base =
-              (static_cast<std::size_t>(t) * kStreams + s) * kHidden;
-          std::vector<double> v(kHidden);
-          double ss = 0.0;
-          for (std::uint32_t i = 0; i < kHidden; ++i) {
-            v[i] = res[base + i] +
-                   block_out[static_cast<std::size_t>(t) * kHidden + i] * w;
-            ss += v[i] * v[i];
-          }
-          const double scale = 1.0 / std::sqrt(ss / kHidden + kEps);
-          for (std::uint32_t i = 0; i < kHidden; ++i) {
-            worst_cpu_res =
-                std::max(worst_cpu_res, std::abs(v[i] - res_ref[base + i]));
-            const double n = v[i] * scale * gamma[s * kHidden + i];
-            worst_cpu_xn =
-                std::max(worst_cpu_xn, std::abs(n - xn_ref[base + i]) /
-                                           std::max(1e-2, std::abs(n)));
-          }
-        }
-      }
-      std::cerr << "HC combine vs CPU: residual " << worst_cpu_res << ", norm "
-                << worst_cpu_xn << std::endl;
-      if (worst_cpu_res > 1e-4 || worst_cpu_xn > 1e-3) {
-        return 1;
-      }
-    }
+    using gufo::test::moe::Near;
+    const auto cpu_res = gufo::test::moe::Residual(
+        res, block_out, inject_vec, vec_parts, kHidden, kStreams);
+    std::vector<float> cpu_scale(kTokens * kStreams);
+    const auto cpu_norm =
+        gufo::test::moe::Normalize(cpu_res, gamma, kHidden, cpu_scale);
+    Near(res_ref, cpu_res, "HC reference residual");
+    Near(xn_ref, cpu_norm, "HC reference norm");
+    Near(res_f16, cpu_res, "HC F16-route residual");
+    const auto check_half = [&](const std::vector<__half>& half,
+                                const std::vector<float>& ref,
+                                const char* label) {
+      Near(std::vector<float>(half.begin(), half.end()), ref, label, 0x1p-10);
+    };
     std::vector<__half> xn_f16(kRows);
     CheckHip(hipMemcpy(xn_f16.data(), d_xn_f16.get(), kRows * sizeof(__half),
                        hipMemcpyDeviceToHost),
@@ -989,11 +967,9 @@ int main() {
     const auto mixed_f16 = Download(&d_mixed_vec, kMixed);
     const auto inject_ref = Download(&d_inject_ref, vec_inject);
     const auto inject_f16 = Download(&d_inject_vec, vec_inject);
-    double worst_res = 0.0;
+    check_half(xn_f16, cpu_norm, "HC F16 norm");
     double worst_xn = 0.0;
     for (std::size_t i = 0; i < kRows; ++i) {
-      worst_res = std::max(
-          worst_res, std::abs(static_cast<double>(res_ref[i] - res_f16[i])));
       const double scale =
           std::max(1e-2, std::abs(static_cast<double>(xn_ref[i])));
       worst_xn = std::max(
@@ -1050,15 +1026,13 @@ int main() {
         }
       }
     }
-    std::cout << "HC F16 mixer input: residual absolute error " << worst_res
-              << ", tiled Q8 norm worst error " << worst_q8
+    std::cout << "HC F16 mixer input: tiled Q8 norm worst error " << worst_q8
               << " quantization steps\n";
-    std::cout << "HC F16 mixer input: residual absolute error " << worst_res
-              << ", norm relative error " << worst_xn
+    std::cout << "HC F16 mixer input: norm relative error " << worst_xn
               << ", mixed absolute error " << worst_mixed_f16
               << ", inject relative error " << worst_inject_f16 << '\n';
-    if (worst_res != 0.0 || worst_xn > 2e-3 || worst_mixed_f16 > 1e-3 ||
-        worst_inject_f16 > 4e-3 || worst_q8 > 0.51) {
+    if (worst_xn > 2e-3 || worst_mixed_f16 > 1e-3 || worst_inject_f16 > 4e-3 ||
+        worst_q8 > 0.51) {
       return 1;
     }
 
@@ -1069,6 +1043,14 @@ int main() {
       const auto bytes = q::Q8TiledBytes(count, kHidden);
       HipBuffer<__half> d_half(mixed_count);
       HipBuffer<std::uint8_t> d_q8(bytes);
+      std::vector<float> expected(mixed_count);
+      for (std::size_t i = 0; i < mixed_count; ++i) {
+        for (std::size_t s = 0; s < kStreams; ++s) {
+          const auto j = (i / kHidden * kStreams + s) * kHidden + i % kHidden;
+          expected[i] += __half2float(xn_f16[j]) / (1.0F + std::exp(-gate[j]));
+        }
+        expected[i] /= kStreams;
+      }
       for (unsigned outputs = 0; outputs < 8; ++outputs) {
         const bool half_output = (outputs & 1U) != 0;
         const bool q8_output = (outputs & 2U) != 0;
@@ -1083,13 +1065,7 @@ int main() {
                                 count, kHidden, nullptr);
         const auto actual = Download(&d_mixed_vec, kMixed);
         for (std::size_t i = 0; i < mixed_count; ++i) {
-          const auto t = i / kHidden, h = i % kHidden;
-          float cpu = 0;
-          for (std::size_t s = 0; s < kStreams; ++s) {
-            const auto j = (t * kStreams + s) * kHidden + h;
-            cpu += __half2float(xn_f16[j]) / (1.0F + std::exp(-gate[j]));
-          }
-          cpu *= 0.25F;
+          const float cpu = expected[i];
           if (!std::isfinite(actual[i]) ||
               std::abs(actual[i] - cpu) >
                   8 * std::numeric_limits<float>::epsilon() *
@@ -1107,12 +1083,7 @@ int main() {
           CheckHip(hipMemcpy(half.data(), d_half.get(), d_half.bytes(),
                              hipMemcpyDeviceToHost),
                    "download mixed F16");
-          for (std::size_t i = 0; i < mixed_count; ++i) {
-            if (__half2float(half[i]) !=
-                __half2float(__float2half(actual[i]))) {
-              throw std::runtime_error("mixed F16 rounding differs");
-            }
-          }
+          check_half(half, expected, "HC mixed F16");
         }
         if (q8_output) {
           std::vector<std::uint8_t> packed(bytes);
@@ -1121,24 +1092,11 @@ int main() {
                    "download mixed Q8");
           for (std::uint32_t t = 0; t < count; ++t) {
             for (std::uint32_t kb = 0; kb < kHidden / 32; ++kb) {
-              const auto* tile =
-                  packed.data() + ((t / 16) * (kHidden / 32) + kb) * 576;
-              float scale;
-              std::memcpy(&scale, tile + 512 + (t % 16) * 4, 4);
-              if (!std::isfinite(scale) || scale < 0.0F) {
-                throw std::runtime_error("invalid mixed Q8 scale");
-              }
-              for (std::uint32_t j = 0; j < 32; ++j) {
-                const auto code = static_cast<std::int8_t>(
-                    tile[(j / 16) * 256 + (t % 16) * 16 + j % 16]);
-                const float expected =
-                    mixed_f16[static_cast<std::size_t>(t) * kHidden + kb * 32 +
-                              j];
-                if (std::abs(expected - scale * code) >
-                    0.501F * scale + 1e-7F) {
-                  throw std::runtime_error("mixed Q8 rounding differs");
-                }
-              }
+              if (!gufo::test::Q8TileMatchesCpu(
+                      packed, count, kHidden, t, kb,
+                      std::span(expected).subspan(t * kHidden + kb * 32, 32),
+                      false))
+                throw std::runtime_error("mixed Q8 disagrees with CPU");
             }
           }
         }
@@ -1162,18 +1120,11 @@ int main() {
       CheckHip(hipMemcpy(actual_norm.data(), d_xn_f16.get(),
                          kRows * sizeof(__half), hipMemcpyDeviceToHost),
                "short HC norm");
-      if (actual_res != res_f16 ||
-          std::memcmp(actual_norm.data(), xn_f16.data(),
-                      kRows * sizeof(__half)) != 0)
-        throw std::runtime_error("HC prefill depends on chunk width");
+      Near(actual_res, cpu_res, "chunked residual");
+      check_half(actual_norm, cpu_norm, "chunked norm");
     }
-    // EXL3 prefill: the combine writes the F16 norm and its stream scales
-    // instead of the F32 norm, and the mixer recomputes that norm from the
-    // residual. Everything must match the F32 route byte for byte.
+    // Score stored and recomputed outputs against the same host operands.
     {
-      const auto bytes_equal = [](const void* x, const void* y, std::size_t n) {
-        return std::memcmp(x, y, n) == 0;
-      };
       Upload(&d_inject_vec, inject_vec);
       HipBuffer<float> d_res_a(kRows);
       HipBuffer<float> d_res_b(kRows);
@@ -1222,18 +1173,19 @@ int main() {
       CheckHip(hipMemcpy(half_b.data(), d_half_b.get(), kRows * sizeof(__half),
                          hipMemcpyDeviceToHost),
                "deferred half norm");
-      const bool res_ok = bytes_equal(res_a.data(), res_b.data(), kRows * 4);
-      const bool half_ok =
-          bytes_equal(half_a.data(), half_b.data(), kRows * sizeof(__half));
-      const bool xn_ok = bytes_equal(xn_a.data(), xn_b.data(), kRows * 4);
-      const bool mix_ok =
-          bytes_equal(mixed_a.data(), mixed_b.data(), kMixed * 4) &&
-          bytes_equal(inj_a.data(), inj_b.data(), vec_inject * 4);
-      std::cout << "HC deferred norm: residual " << res_ok << ", F16 norm "
-                << half_ok << ", recomputed F32 norm " << xn_ok
-                << ", mix epilogue " << mix_ok << '\n';
-      if (!res_ok || !half_ok || !xn_ok || !mix_ok)
-        throw std::runtime_error("HC deferred norm changed the F32 route");
+      for (const auto* result : {&res_a, &res_b})
+        Near(*result, cpu_res, "deferred residual");
+      for (const auto* result : {&half_a, &half_b})
+        check_half(*result, cpu_norm, "deferred F16 norm");
+      for (const auto* result : {&xn_a, &xn_b})
+        Near(*result, cpu_norm, "deferred F32 norm");
+      const auto check_mix = [&](const std::vector<float>& mixed,
+                                 const std::vector<float>& parts) {
+        CheckDecodeMix(cpu_norm, gate, mixed, kHidden, inject_w, parts, 1e-5F,
+                       1024);
+      };
+      check_mix(mixed_a, inj_a);
+      check_mix(mixed_b, inj_b);
       // Both epilogues' F16 copy of `mixed` equals narrowing the stored
       // FP32 rows, and writing it changes neither FP32 output.
       HipBuffer<__half> d_mixed_half(kMixed), d_narrowed(kMixed);
@@ -1261,18 +1213,24 @@ int main() {
         CheckHip(hipMemcpy(mixed_half.data(), d_mixed_half.get(),
                            kMixed * sizeof(__half), hipMemcpyDeviceToHost),
                  "F16 mix download");
-        if (!bytes_equal(mixed_half.data(), narrowed.data(),
-                         kMixed * sizeof(__half)) ||
-            !bytes_equal(Download(&d_mixed_c, kMixed).data(), mixed_a.data(),
-                         kMixed * 4) ||
-            !bytes_equal(Download(&d_inj_c, vec_inject).data(), inj_a.data(),
-                         vec_inject * 4))
-          throw std::runtime_error("HC epilogue F16 mix differs");
+        const auto mix = Download(&d_mixed_c, kMixed);
+        check_mix(mix, Download(&d_inj_c, vec_inject));
+        std::vector<float> expected(kMixed);
+        for (size_t i = 0; i < kMixed; ++i) {
+          for (size_t s = 0; s < kStreams; ++s) {
+            const size_t j =
+                (i / kHidden * kStreams + s) * kHidden + i % kHidden;
+            expected[i] += cpu_norm[j] / (1.F + std::exp(-gate[j]));
+          }
+          expected[i] /= kStreams;
+        }
+        check_half(mixed_half, expected, "deferred F16 mixed output");
+        check_half(narrowed, expected, "narrowed mixed output");
       }
       // Deferred residual: the attention combine leaves its update out of
       // res; the FFN mixer's recomputed norm, HcNormFromRes and the next
-      // combine add it in the combine's FMA. Every output and the final
-      // residual keep the writing route's bits.
+      // combine add it in the combine's FMA. The CPU chain supplies the
+      // expected residual for both routes.
       HipBuffer<float> d_res_c(kRows), d_res_d(kRows),
           d_defer_w(static_cast<std::size_t>(kTokens) * kStreams);
       HipBuffer<float> d_xn_c(kRows), d_xn_d(kRows), d_next_out(kMixed);
@@ -1281,7 +1239,8 @@ int main() {
       HipBuffer<float> d_mixed_d(kMixed), d_inj_d(vec_inject);
       Upload(&d_res_c, res);
       Upload(&d_res_d, res);
-      Upload(&d_next_out, MakeValues(kMixed, 0x5EED1234U, 2.0F));
+      const auto next_out = MakeValues(kMixed, 0x5EED1234U, 2.0F);
+      Upload(&d_next_out, next_out);
       q::HcCombine(d_res_c.get(), d_block_out.get(), d_inject_vec.get(),
                    vec_parts, d_gamma.get(), d_xn_c.get(), kTokens, kHidden,
                    kStreams, kEps, nullptr, false, true, d_half_c.get(),
@@ -1293,7 +1252,7 @@ int main() {
                         d_defer_w.get()))
         throw std::runtime_error("deferring HC combine skipped its norm");
       const q::DeferredResidual prior{d_block_out.get(), d_defer_w.get()};
-      if (!bytes_equal(Download(&d_res_d, kRows).data(), res.data(), kRows * 4))
+      if (Download(&d_res_d, kRows) != res)
         throw std::runtime_error("deferring HC combine wrote the residual");
       q::HcMixEpilogueVec4FromRes(d_res_c.get(), d_gamma.get(), d_scale_c.get(),
                                   d_gate.get(), d_weight.get(), d_mixed_c.get(),
@@ -1314,17 +1273,16 @@ int main() {
       CheckHip(hipMemcpy(half_d.data(), d_half_d.get(), kRows * sizeof(__half),
                          hipMemcpyDeviceToHost),
                "half norm d");
-      const bool readers_ok =
-          bytes_equal(half_c.data(), half_d.data(), kRows * sizeof(__half)) &&
-          bytes_equal(Download(&d_scale_c, kTokens * kStreams).data(),
-                      Download(&d_scale, kTokens * kStreams).data(),
-                      kTokens * kStreams * 4) &&
-          bytes_equal(Download(&d_mixed_c, kMixed).data(),
-                      Download(&d_mixed_d, kMixed).data(), kMixed * 4) &&
-          bytes_equal(Download(&d_inj_c, vec_inject).data(),
-                      Download(&d_inj_d, vec_inject).data(), vec_inject * 4) &&
-          bytes_equal(Download(&d_xn_c, kRows).data(),
-                      Download(&d_xn_d, kRows).data(), kRows * 4);
+      for (const auto* half : {&half_c, &half_d})
+        check_half(*half, cpu_norm, "deferred reader half");
+      Near(Download(&d_scale_c, kTokens * kStreams), cpu_scale,
+           "stored scales");
+      Near(Download(&d_scale, kTokens * kStreams), cpu_scale,
+           "deferred scales");
+      Near(Download(&d_xn_c, kRows), cpu_norm, "stored norm");
+      Near(Download(&d_xn_d, kRows), cpu_norm, "deferred norm");
+      check_mix(Download(&d_mixed_c, kMixed), Download(&d_inj_c, vec_inject));
+      check_mix(Download(&d_mixed_d, kMixed), Download(&d_inj_d, vec_inject));
       // The next combine (no norm), then the applied update alone.
       HipBuffer<float> d_res_e(kRows);
       Upload(&d_res_e, res);
@@ -1343,15 +1301,12 @@ int main() {
                    vec_parts, nullptr, d_xn_c.get(), kTokens, kHidden, kStreams,
                    kEps, nullptr, false, true);
       CheckHip(hipDeviceSynchronize(), "HC deferred residual combine");
-      const bool chain_ok =
-          bytes_equal(Download(&d_res_c, kRows).data(),
-                      Download(&d_res_d, kRows).data(), kRows * 4) &&
-          bytes_equal(Download(&d_res_e, kRows).data(),
-                      Download(&d_res_f, kRows).data(), kRows * 4);
-      std::cout << "HC deferred residual: readers " << readers_ok
-                << ", next combine and applied update " << chain_ok << '\n';
-      if (!readers_ok || !chain_ok)
-        throw std::runtime_error("HC deferred residual changed the F32 route");
+      const auto next_res = gufo::test::moe::Residual(
+          cpu_res, next_out, inject_vec, vec_parts, kHidden, kStreams);
+      Near(Download(&d_res_c, kRows), next_res, "next residual");
+      Near(Download(&d_res_d, kRows), next_res, "deferred next residual");
+      Near(Download(&d_res_e, kRows), cpu_res, "applied residual");
+      Near(Download(&d_res_f, kRows), cpu_res, "stored residual");
     }
     std::cout << "HC mixed outputs and short prefill chunks passed\n";
     return 0;

@@ -21,46 +21,6 @@ void Chk(const char* what) {
                              hipGetErrorString(e));
 }
 
-using ::gufo::hip::moe::split_terms;
-__global__ void __launch_bounds__(256)
-    k_split(const float* __restrict__ x, int ldx, int n, int k, int nt,
-            uint16_t* __restrict__ planes) {
-  const int k4 = k / 4;
-  const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
-  if (i >= (size_t)n * k4)
-    return;
-  const int row = (int)(i / k4), c = (int)(i % k4) * 4;
-  const float4 v = *reinterpret_cast<const float4*>(x + (size_t)row * ldx + c);
-  const float xs[4] = {v.x, v.y, v.z, v.w};
-  uint32_t t[4][3];
-#pragma unroll
-  for (int q = 0; q < 4; ++q) {
-    if (nt == 1) {
-      uint32_t a[1];
-      split_terms<1>(xs[q], a);
-      t[q][0] = a[0];
-    } else if (nt == 2) {
-      uint32_t a[2];
-      split_terms<2>(xs[q], a);
-      t[q][0] = a[0];
-      t[q][1] = a[1];
-    } else {
-      uint32_t a[3];
-      split_terms<3>(xs[q], a);
-      t[q][0] = a[0];
-      t[q][1] = a[1];
-      t[q][2] = a[2];
-    }
-  }
-  const size_t ps = (size_t)n * k;
-  for (int j = 0; j < nt; ++j) {
-    uint2 o;
-    o.x = t[0][j] | t[1][j] << 16;
-    o.y = t[2][j] | t[3][j] << 16;
-    *reinterpret_cast<uint2*>(planes + j * ps + (size_t)row * k + c) = o;
-  }
-}
-
 void CheckTerms(int nt) {
   if (!PrefillTermsOk(nt))
     throw std::runtime_error("inkling2: bf16 prefill terms");
@@ -75,8 +35,16 @@ void SplitBf16(hipStream_t s, const float* x, int ldx, int n, int k, int nt,
   if (k % 4 || ldx % 4 || reinterpret_cast<std::uintptr_t>(x) % 16)
     throw std::runtime_error("inkling2: bf16 split shape");
   const size_t total = (size_t)n * (k / 4);
-  k_split<<<dim3((unsigned)((total + 255) / 256)), 256, 0, s>>>(
-      x, ldx, n, k, nt, static_cast<uint16_t*>(planes));
+  const auto launch = [&]<int Terms>() {
+    ::gufo::hip::moe::SplitPlanes<Terms><<<(total + 255) / 256, 256, 0, s>>>(
+        x, ldx, n, k, static_cast<uint16_t*>(planes));
+  };
+  if (nt == 1)
+    launch.template operator()<1>();
+  else if (nt == 2)
+    launch.template operator()<2>();
+  else
+    launch.template operator()<3>();
   Chk("bf16 split");
 }
 

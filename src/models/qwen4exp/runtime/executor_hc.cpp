@@ -222,14 +222,13 @@ void Executor::PrepareCombinePlans() {
       binding.warm = warm.data;
       binding.warm_bytes = std::min(kMixNextBytes, WeightBytes(warm)) / 16 * 16;
     }
-    binding.fused =
-        hc_fused_state_ && format_.fused_decode_kernels &&
-        routes_.fused_hc_mixer != route::FusedHcMixerKernel::kNone &&
-        UnpaddedQ8(c.HcDim()) && UnpaddedQ8(c.hidden_size) && !m.down.exl3 &&
-        m.down.type == GgmlType::kQ8_0 && m.down.rows == c.hc_low_rank &&
-        m.down.cols == c.HcDim() && !m.up.exl3 &&
-        m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
-        m.up.cols == c.hc_low_rank;
+    binding.fused = hc_fused_state_ && format_.fused_decode_kernels &&
+                    routes_.fused_hc_mixer && UnpaddedQ8(c.HcDim()) &&
+                    UnpaddedQ8(c.hidden_size) && !m.down.exl3 &&
+                    m.down.type == GgmlType::kQ8_0 &&
+                    m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
+                    !m.up.exl3 && m.up.type == GgmlType::kQ8_0 &&
+                    m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
   };
   for (const auto& l : model_->layers()) {
     add(l.hc_attn, l.linear ? (l.ssm_in.empty() ? l.ssm_qkv : l.ssm_in)
