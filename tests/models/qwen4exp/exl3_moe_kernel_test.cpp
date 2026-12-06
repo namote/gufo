@@ -2430,8 +2430,7 @@ void RoutedLora(unsigned rows, int bits) {
     const auto span = [&](int m) {
       return ka::LoraSpan{assignments, d_words + m * ka::kDefaultStackStride};
     };
-    gpu::Exl3RoutedHooks hooks;
-    hooks.gate_up = [&](float* gate_y, float* up_y) {
+    const auto gate_up_terms = [&](float* gate_y, float* up_y) {
       const ka::LoraRows map{di, used};
       for (int m = 0; m < 2; ++m) {
         const auto sp = span(m);
@@ -2441,7 +2440,7 @@ void RoutedLora(unsigned rows, int bits) {
                        ka::LoraSpans::Single(sp), t, assignments, nullptr, map);
       }
     };
-    hooks.down = [&](const float* activation, float* out) {
+    const auto down_terms = [&](const float* activation, float* out) {
       const ka::LoraRows map{di, 1};
       const auto sp = span(2);
       ka::LoraShrink(activation, ff, d_slots, ka::LoraSpans::Single(sp), t,
@@ -2449,8 +2448,15 @@ void RoutedLora(unsigned rows, int bits) {
       ka::LoraExpand(out, k, k, nullptr, 0, d_slots, ka::LoraSpans::Single(sp),
                      t, assignments, nullptr, map);
     };
-    gpu::Exl3RoutedMlp(layer, dx, di, g, u, y, rows, used, s, nullptr, nullptr,
-                       false, false, hooked ? &hooks : nullptr);
+    gpu::Exl3RoutedGate(layer, dx, di, g, u, rows, used, s, nullptr, nullptr,
+                        false);
+    if (hooked)
+      gate_up_terms(g, u);
+    gpu::Exl3RoutedDown(layer, di, g, u, y, rows, used, s, nullptr, nullptr,
+                        hooked);
+    if (hooked)
+      down_terms(g, y);
+    gpu::Exl3RestoreRows(layer, di, y, rows * used, s, nullptr);
     Check(hipDeviceSynchronize());
     return Read(y, std::size_t{assignments} * k);
   };

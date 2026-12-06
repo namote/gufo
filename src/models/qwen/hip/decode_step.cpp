@@ -58,12 +58,10 @@ void ExecuteDecodeStep(
     std::uint32_t pos, bool compute_logits,
     QwenRecurrentStateIo recurrent_state,
     models::qwen::vision::DeviceInput* image_input, std::uint32_t kvarn_groups,
-    const float* abliteration_settings, const float* abliteration_directions,
-    bool abliteration_residual, const QwenLoraPass* lora_pass,
-    float* lora_plain) {
-  using R = adapt::MatrixRole;
-  const QwenLoraPass inactive;
-  const QwenLoraPass& lora = lora_pass != nullptr ? *lora_pass : inactive;
+    const float* abliteration_settings, const QwenAbliterationPlan* row_terms,
+    bool abliteration_residual, const QwenTerms* lora_pass, float* lora_plain) {
+  const QwenTerms inactive;
+  const QwenTerms& lora = lora_pass != nullptr ? *lora_pass : inactive;
   const auto* rope = image_input != nullptr ? image_input->rope() : nullptr;
   (void)token_id;
   const auto& config = weights.config;
@@ -152,10 +150,11 @@ void ExecuteDecodeStep(
             q_projection_size, kv_size, hidden_size, arena.stream);
       }
       // Raw q (with its gate), k and v rows, before the unpack.
-      lora.AfterGroup(l, decode_scratch.normed.data(), hidden_size, 1,
-                      {{R::kAttnQ, ssm_scratch.qkv.data(), q_projection_size},
-                       {R::kAttnK, attention_scratch.k.data(), kv_size},
-                       {R::kAttnV, attention_scratch.v.data(), kv_size}});
+      lora.Run(QwenSite::kInputs, l, decode_scratch.normed.data(), hidden_size,
+               {{ssm_scratch.qkv.data(), q_projection_size},
+                {attention_scratch.k.data(), kv_size},
+                {attention_scratch.v.data(), kv_size}},
+               1);
       // De-interleave Q and Gate from attn_q projection
       LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
                      ssm_scratch.gate.data(), config.num_attention_heads,
@@ -261,8 +260,8 @@ void ExecuteDecodeStep(
                                       hidden_size, attention_size,
                                       attention_scratch.output);
       }
-      lora.After(R::kAttnOut, l, ssm_scratch.out.data(), attention_size,
-                 attention_scratch.output.data(), hidden_size, 1);
+      lora.Run(QwenSite::kWriter, l, ssm_scratch.out.data(), attention_size,
+               {{attention_scratch.output.data(), hidden_size}}, 1);
     } else {
       // SSM path
 
@@ -289,11 +288,12 @@ void ExecuteDecodeStep(
       }
       // Before the recurrence (and its replay capture) reads them.
       const float* normed = decode_scratch.normed.data();
-      lora.AfterGroup(l, normed, hidden_size, 1,
-                      {{R::kAttnQkv, ssm_scratch.qkv.data(), ssm_qkv_size},
-                       {R::kAttnGate, ssm_scratch.gate.data(), ssm_inner_size},
-                       {R::kSsmAlpha, ssm_scratch.alpha.data(), time_step_rank},
-                       {R::kSsmBeta, ssm_scratch.beta.data(), time_step_rank}});
+      lora.Run(QwenSite::kInputs, l, normed, hidden_size,
+               {{ssm_scratch.qkv.data(), ssm_qkv_size},
+                {ssm_scratch.gate.data(), ssm_inner_size},
+                {ssm_scratch.alpha.data(), time_step_rank},
+                {ssm_scratch.beta.data(), time_step_rank}},
+               1);
       LaunchSSMConvRecurrence(
           ssm_scratch.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
@@ -320,17 +320,16 @@ void ExecuteDecodeStep(
                    ssm_scratch.out.data(), attention_scratch.output.data(),
                    hidden_size, ssm_inner_size, arena.stream);
       }
-      lora.After(R::kSsmOut, l, ssm_scratch.out.data(), ssm_inner_size,
-                 attention_scratch.output.data(), hidden_size, 1);
+      lora.Run(QwenSite::kWriter, l, ssm_scratch.out.data(), ssm_inner_size,
+               {{attention_scratch.output.data(), hidden_size}}, 1);
     }
 
     bool ffn_rotated = false;
     {
-      if (abliteration_settings != nullptr)
-        LaunchQwenAbliterateRows(
-            attention_scratch.output.data(), abliteration_directions,
-            abliteration_settings, l, false, config.num_layers, 1,
-            static_cast<std::uint32_t>(hidden_size), arena.stream);
+      if (row_terms)
+        row_terms->Run(attention_scratch.output.data(), abliteration_settings,
+                       l, adapt::AbliterationPoint::kAttention, 1,
+                       arena.stream);
       gufo::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
                                       attention_scratch.output);
 
@@ -359,8 +358,9 @@ void ExecuteDecodeStep(
     // Fused SwiGLU FFN. An adapted FFN takes the unfused route, whose gate,
     // up, activation and down rows each exist in FP32 (the fused EXL3 MLP and
     // the fused SwiGLU GEMV hold the gate and up rows only in registers).
-    const bool lora_ffn_in = lora.AdaptsAny({R::kFfnGate, R::kFfnUp}, l);
-    const bool lora_ffn = lora_ffn_in || lora.Adapts(R::kFfnDown, l);
+    const bool lora_ffn_in = !lora.Group(QwenSite::kGateUp, l).empty();
+    const bool lora_ffn =
+        lora_ffn_in || !lora.Group(QwenSite::kDown, l).empty();
     const std::size_t intermediate = config.intermediate_size;
     if (lora_ffn && (IsExl3(layer.ffn_gate) || lora_ffn_in)) {
       const float* normed = decode_scratch.normed.data();
@@ -378,9 +378,10 @@ void ExecuteDecodeStep(
                    ffn_scratch.up.data(), intermediate, hidden_size,
                    arena.stream);
       }
-      lora.AfterGroup(l, normed, hidden_size, 1,
-                      {{R::kFfnGate, ffn_scratch.gate.data(), intermediate},
-                       {R::kFfnUp, ffn_scratch.up.data(), intermediate}});
+      lora.Run(QwenSite::kGateUp, l, normed, hidden_size,
+               {{ffn_scratch.gate.data(), intermediate},
+                {ffn_scratch.up.data(), intermediate}},
+               1);
       LaunchBatchedSwiGLUActivation(
           ffn_scratch.gate.data(), ffn_scratch.up.data(),
           ffn_scratch.activation.data(), nullptr, intermediate, arena.stream);
@@ -427,24 +428,20 @@ void ExecuteDecodeStep(
     }
     // Every route above leaves the (rotated) SwiGLU row in FP32 when the
     // down projection is adapted.
-    lora.After(R::kFfnDown, l, ffn_scratch.activation.data(), intermediate,
-               ffn_scratch.out.data(), hidden_size, 1);
+    lora.Run(QwenSite::kDown, l, ffn_scratch.activation.data(), intermediate,
+             {{ffn_scratch.out.data(), hidden_size}}, 1);
 
     // Residual Add
-    if (abliteration_settings != nullptr)
-      LaunchQwenAbliterateRows(
-          ffn_scratch.out.data(), abliteration_directions,
-          abliteration_settings, l, true, config.num_layers, 1,
-          static_cast<std::uint32_t>(hidden_size), arena.stream);
+    if (row_terms)
+      row_terms->Run(ffn_scratch.out.data(), abliteration_settings, l,
+                     adapt::AbliterationPoint::kMlp, 1, arena.stream);
     gufo::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
                                     ffn_scratch.out);
     // The post-layer residual: where the collector reads the directions and
     // what the next layer, the feature tap and the head read.
-    if (abliteration_settings != nullptr && abliteration_residual)
-      LaunchQwenAbliterateResidualRows(
-          decode_scratch.hidden.data(), abliteration_directions,
-          abliteration_settings, l, config.num_layers, 1,
-          static_cast<std::uint32_t>(hidden_size), arena.stream);
+    if (row_terms && abliteration_residual)
+      row_terms->Run(decode_scratch.hidden.data(), abliteration_settings, l,
+                     adapt::AbliterationPoint::kResidual, 1, arena.stream);
 
     if (const auto tap_index = arena.GetTargetLayerCaptureIndex(l);
         tap_index.has_value()) {

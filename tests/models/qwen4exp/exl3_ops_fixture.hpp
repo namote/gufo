@@ -164,17 +164,12 @@ struct ExecutorTestAccess {
     struct Restore {
       Executor& exec;
       Exl3Scratch side;
-      decltype(exec.attention_plans_) attention;
-      decltype(exec.gdn_programs_) gdn;
-      decltype(exec.moe_programs_) moe;
+      Executor::LayerPlans plans;
       ~Restore() {
         exec.exl3_side_ = side;
-        exec.attention_plans_ = std::move(attention);
-        exec.gdn_programs_ = std::move(gdn);
-        exec.moe_programs_ = std::move(moe);
+        exec.plans_ = std::move(plans);
       }
-    } restore{exec, exec.exl3_side_, std::move(exec.attention_plans_),
-              std::move(exec.gdn_programs_), std::move(exec.moe_programs_)};
+    } restore{exec, exec.exl3_side_, exec.plans_};
     exec.exl3_side_ = {};
     exec.PrepareAttentionPlans();
     exec.PrepareGdnPlans();

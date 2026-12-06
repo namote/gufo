@@ -1251,51 +1251,36 @@ void CheckAttentionSchedule() {
       "format");
 }
 
-// LoRA pass rules: a fused route survives exactly when the layer adapts
-// none of the projections it hides, and a hooked role is hidden only by
-// routes that have a materialising fallback.
 void CheckLoraRoutes() {
   using R = gufo::adapt::MatrixRole;
-  using F = route::LoraFusedRoute;
-  constexpr F kAll[] = {
-      F::kQkvEpilogue,   F::kIndexerDecode,    F::kSsmConvGemm,
-      F::kSsmHalfMixer,  F::kAlphaBetaInGdn,   F::kSsmOutStaged,
-      F::kRouterFused,   F::kSharedGatedQ8,    F::kSharedDownStaged,
-      F::kSharedExl3Mlp, F::kSharedSideStream, F::kFfnHalfMix,
-      F::kRoutedFused,   F::kExl3Routed};
-  for (const auto fused : kAll) {
-    Require(route::LoraAllows(fused, 0), "an unadapted pass keeps a route");
-    Require(route::LoraHiddenRoles(fused) != 0, "a route hides some role");
-    Require(!route::LoraAllows(fused, route::LoraHiddenRoles(fused)),
-            "a pass adapting a hidden role leaves the route");
-    // The output head has its own delta and no route hides it.
-    Require(route::LoraAllows(fused, route::RoleBit(R::kOutputHead)),
-            "the head never blocks a route");
-    Require(
-        (route::LoraHiddenRoles(fused) & route::RoleBit(R::kOutputHead)) == 0,
-        "no route hides the head");
-  }
-  Require(!route::LoraAllows(F::kQkvEpilogue, route::RoleBit(R::kAttnV)),
-          "an adapted v leaves the QKV epilogue");
-  Require(route::LoraAllows(F::kQkvEpilogue, route::RoleBit(R::kAttnOut)),
-          "an adapted o keeps the QKV epilogue");
-  Require(!route::LoraAllows(F::kRoutedFused, route::RoleBit(R::kExpertDown)),
-          "an adapted expert down leaves the fused experts");
-  Require(!route::LoraAllows(F::kExl3Routed, route::RoleBit(R::kExpertGate)) &&
-              route::LoraAllows(F::kExl3Routed, route::RoleBit(R::kSharedUp)),
-          "only an adapted routed expert leaves the EXL3 expert route");
-  Require(route::LoraAllows(F::kSharedDownStaged, route::RoleBit(R::kSharedUp)),
-          "an adapted shared up keeps the staged shared down");
-  // Hooks: every hidden role is one a pass can adapt (else the rule could
-  // never fire), on GGUF and EXL3.
-  for (const auto fused : kAll) {
-    for (unsigned r = 0; r < static_cast<unsigned>(R::kCount); ++r) {
-      const auto role = static_cast<R>(r);
-      if ((route::LoraHiddenRoles(fused) & route::RoleBit(role)) != 0)
+  const std::array groups{route::kQkvTerms,
+                          route::kIndexTerms,
+                          route::kSsmInputTerms,
+                          route::kAlphaTerms,
+                          route::kSharedGateTerms,
+                          route::kExpertTerms,
+                          route::RoleBit(R::kRouter),
+                          route::RoleBit(R::kSsmOut),
+                          route::RoleBit(R::kSharedDown)};
+  for (auto roles : groups) {
+    Require(roles && !(roles & route::RoleBit(R::kOutputHead)),
+            "head has its own term site");
+    for (unsigned i = 0; i < unsigned(R::kCount); ++i) {
+      const auto role = static_cast<R>(i);
+      if (roles & route::RoleBit(role))
         Require(qfn::LoraHooked(role, false) && qfn::LoraHooked(role, true),
-                "a hidden role is hooked");
+                "planned projection accepts GGUF and EXL3 terms");
     }
   }
+  Require((route::kQkvTerms & route::RoleBit(R::kAttnV)) &&
+              !(route::kQkvTerms & route::RoleBit(R::kAttnOut)),
+          "QKV terms require unmodified V but exclude O");
+  Require((route::kExpertTerms & route::RoleBit(R::kExpertDown)) &&
+              (route::kExpertTerms & route::RoleBit(R::kExpertGate)) &&
+              !(route::kExpertTerms & route::RoleBit(R::kSharedUp)),
+          "routed expert intermediates are independent of shared up");
+  Require(!(route::kSharedGateTerms & route::RoleBit(R::kSharedDown)),
+          "shared down can keep its input format with a gate/up term");
   Require(qfn::LoraHooked(R::kExpertDown, false) &&
               qfn::LoraHooked(R::kExpertDown, true),
           "routed experts hook on GGUF and EXL3");
@@ -1313,30 +1298,57 @@ void CheckMoePlan() {
   using namespace route;
   using namespace gufo::core::plan;
   // CPU recorders stand in for the same family entries as the resident layer.
-  const auto names =
-      std::to_array<std::string_view>({"router",         "topk",
-                                       "fused_router",   "topk_tiles",
-                                       "expert_counts",  "shared_gate",
-                                       "shared_down",    "shared_half",
-                                       "shared_tiled",   "shared_narrow_half",
-                                       "shared_prefill", "shared_fast",
-                                       "half_input",     "compact",
-                                       "tile_map",       "wide_map",
-                                       "wide_gate",      "wmma_gate",
-                                       "wide_down_q5",   "wmma_down",
-                                       "adapted_wmma",   "gated_vec",
-                                       "gated_preq",     "gate_vec",
-                                       "up_vec",         "gate_raw",
-                                       "up_raw",         "pair_vec",
-                                       "pair_q4",        "expert_swiglu",
-                                       "down_vec",       "down_raw",
-                                       "exl3_prefill",   "exl3_decode",
-                                       "exl3_adapted",   "settle",
-                                       "final_row",      "return_vec",
-                                       "return_half",    "return_exl3",
-                                       "exl3_combine",   "exl3_prefill_combine",
-                                       "epilogue_vec",   "epilogue_vec4",
-                                       "epilogue_half"});
+  const auto names = std::to_array<std::string_view>({"router",
+                                                      "topk",
+                                                      "fused_router",
+                                                      "topk_tiles",
+                                                      "expert_counts",
+                                                      "shared_gate",
+                                                      "shared_down",
+                                                      "shared_half",
+                                                      "shared_tiled",
+                                                      "shared_narrow_half",
+                                                      "shared_prefill",
+                                                      "shared_fast",
+                                                      "half_input",
+                                                      "compact",
+                                                      "tile_map",
+                                                      "wide_map",
+                                                      "wide_gate",
+                                                      "wmma_gate",
+                                                      "wide_down_q5",
+                                                      "wmma_down",
+                                                      "adapted_wmma_gate",
+                                                      "adapted_wmma_down",
+                                                      "half_gate_terms",
+                                                      "half_down_terms",
+                                                      "shared_down_terms",
+                                                      "routed_gate_terms",
+                                                      "routed_down_terms",
+                                                      "gated_vec",
+                                                      "gated_preq",
+                                                      "gate_vec",
+                                                      "up_vec",
+                                                      "gate_raw",
+                                                      "up_raw",
+                                                      "pair_vec",
+                                                      "pair_q4",
+                                                      "expert_swiglu",
+                                                      "down_vec",
+                                                      "down_raw",
+                                                      "exl3_prefill",
+                                                      "exl3_decode",
+                                                      "exl3_adapted",
+                                                      "settle",
+                                                      "final_row",
+                                                      "return_vec",
+                                                      "return_half",
+                                                      "return_exl3",
+                                                      "exl3_combine",
+                                                      "exl3_prefill_combine",
+                                                      "epilogue_vec",
+                                                      "epilogue_vec4",
+                                                      "epilogue_half"});
   const auto kernels = gufo::test::KernelTableFor(names);
   std::map<MoeFeatures, PlanCache<MoeLayout>> plans;
   const auto run = [&](const MoeFeatures& f, unsigned key) {
@@ -1398,9 +1410,21 @@ void CheckMoePlan() {
                 "shared_gate", "shared_half", "wide_map", "compact",
                 "wide_gate", "wide_down_q5", "join", "return_half"},
           "router publishes narrowed rows before the shared side lane");
-  Require(run(gguf, RoutedOnly | AdaptRouted) ==
-              V{"pair_vec", "expert_swiglu", "down_vec", "epilogue_vec"},
+  auto adapted = gguf;
+  adapted.gate_terms = adapted.down_terms = true;
+  Require(run(adapted, RoutedOnly) == V{"pair_vec", "routed_gate_terms",
+                                        "expert_swiglu", "down_vec",
+                                        "routed_down_terms", "epilogue_vec"},
           "adapted batch experts consume existing shared and router rows");
+  Require(run(adapted, RoutedOnly | PrefillMoe) ==
+              V{"tile_map", "compact", "half_input", "adapted_wmma_gate",
+                "half_gate_terms", "adapted_wmma_down", "half_down_terms",
+                "epilogue_half"},
+          "compacted expert terms bracket the F16 SwiGLU and down GEMM");
+  adapted.gate_terms = false;
+  Require(run(adapted, RoutedOnly) == V{"pair_vec", "expert_swiglu", "down_vec",
+                                        "routed_down_terms", "epilogue_vec"},
+          "a down-only adapter leaves the gate projection free of terms");
   const MoeFeatures ex{.exl3 = true,
                        .tile_router = true,
                        .shared_exl3 = true,

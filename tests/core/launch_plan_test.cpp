@@ -2,13 +2,69 @@
 
 #include <stdexcept>
 
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
 #include "tests/support/launch_plan.hpp"
 
 using namespace gufo::core;
 using namespace gufo::core::plan;
 
+namespace {
+void CheckTermOperands() {
+  using namespace gufo::adapt;
+  struct Binding {
+    unsigned matrix, input;
+  };
+  constexpr Binding bindings[]{{3, 0}, {3, 0}, {4, 1}};
+  const std::span<const Binding> all{bindings};
+  const auto same_input = [](Binding a, Binding b) {
+    return a.input == b.input;
+  };
+  const auto first = FirstTermGroup(all, 1, same_input);
+  const auto next = FirstTermGroup(all.subspan(first.size()), 1, same_input);
+  if (first.size() != 1 || next.size() != 1 ||
+      first[0].matrix != next[0].matrix || first.data() != bindings ||
+      next.data() != bindings + 1 ||
+      FirstTermGroup(all, 3, same_input).size() != 2)
+    throw std::runtime_error(
+        "repeated matrix slices exceeded the projection workspace");
+
+  // The pass starts at token 4 and emits two assignment rows per token.
+  // Its final session is clipped while its middle session has no adapter.
+  const int a = 7, b = 13;
+  struct Span {
+    unsigned end_row;
+    const int* words;
+  };
+  const Span tables[]{{2, &b}, {5, &a}, {7, nullptr}, {20, &b}};
+  std::array<Span, 3> scratch{};
+  const auto row_at = [&](unsigned i) {
+    return Span{TermEndRow(tables[i].end_row, 4, 9, 2), tables[i].words};
+  };
+  auto packed =
+      PackTermRows(std::span<Span>(scratch), std::size(tables), row_at);
+  if (!packed || packed->size() != 3 || packed->front().words != &a ||
+      (*packed)[1].words != nullptr || packed->back().words != &b ||
+      PackTermRows(std::span(scratch).first(2), std::size(tables), row_at))
+    throw std::runtime_error(
+        "term descriptors exceed or ignore the loaded buffer");
+  std::array<const int*, 9> rows{};
+  unsigned begin = 0;
+  for (auto span : tables) {
+    const auto end = TermEndRow(span.end_row, 4, rows.size(), 2);
+    std::fill(rows.begin() + begin, rows.begin() + end, span.words);
+    begin = end;
+  }
+  const decltype(rows) expected{&a,      &a, nullptr, nullptr, nullptr,
+                                nullptr, &b, &b,      &b};
+  if (rows != expected || TermEndRow(~0U, 3, 7, 8) != 7)
+    throw std::runtime_error(
+        "projection spans assigned another session's rows");
+}
+}  // namespace
+
 int main() {
+  CheckTermOperands();
   const Buffer x{"x"}, rotated{"rotated"}, packed{"packed", 0, Format::kBytes};
   const Shape shape{2, gufo::hip::kKvarnHeadDim};
   LaunchList graph{{x},
@@ -26,6 +82,44 @@ int main() {
          return Launch{"rotate_pack", ops[0].shape, ops[0].reads,
                        ops[1].writes};
        }}};
+  {
+    using namespace gufo::adapt;
+    const Buffer y{"output"};
+    LaunchList terms{{x, y}, {y}, {}};
+    AppendAddTerm(terms, AddTerm::kLora,
+                  {"group", Shape::PassRows(), {x, y}, {y}});
+    AppendAddTerm(terms, AddTerm::kAbliteration,
+                  {"remove", Shape::PassRows(), {y}, {y}});
+    AppendAddTerm(terms, AddTerm::kSteering,
+                  {"steer", Shape::PassRows(), {y}, {y}});
+    const std::array<std::string_view, 3> ops{"group", "remove", "steer"};
+    const auto kernels = gufo::test::KernelTableFor(ops);
+    const auto bound = BuildPlan(terms, kernels);
+    std::vector<std::size_t> trace;
+    if (!RunAddTerm(bound, &trace) ||
+        trace != std::vector<std::size_t>{0, 1, 2})
+      throw std::runtime_error("wrong row term order");
+    for (unsigned i = 0; i < bound.size(); ++i)
+      if (bound[i].reads.back() != Buffer{"term_settings", i, Format::kBytes})
+        throw std::runtime_error("missing term descriptor");
+    struct Row {
+      int scale, output;
+    } row{};
+    auto kernel = [](void* context, const BoundLaunch&) {
+      auto& r = *static_cast<Row*>(context);
+      r.output += r.scale;
+      return true;
+    };
+    auto installed = BindAddTerm(true, AddTerm::kLora, kernel);
+    for (int scale : {0, 2, -1}) {
+      row.scale = scale;
+      RunAddTerm(installed, &row);
+    }
+    RunAddTerm(BindAddTerm(false, AddTerm::kLora, kernel), &row);
+    if (row.output != 1)
+      throw std::runtime_error(
+          "bound term did not follow the session descriptor");
+  }
   Capacities cap{2, 2, 100};
   PassShape pass{PassKind::kPrefill, 2, 1, 10};
   constexpr std::array<std::string_view, 5> names{

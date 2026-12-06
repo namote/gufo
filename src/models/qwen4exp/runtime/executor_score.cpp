@@ -189,7 +189,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   const auto mixer_block = [&](std::size_t i, std::uint32_t il) {
     auto& session = *items[i].session;
     // The segment's projections are this session's rows only.
-    const LoraSessionScope lora_session(*this, session);
+    const LoraPassScope lora_session(*this, session);
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
     const DeviceLayer& l = layers[il];
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, false, error_msg, true))
@@ -226,10 +226,11 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   for (std::size_t i = 0; i < items.size(); ++i)
     lora_spans[i] = {
         offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-        items[i].session};
+        items[i].session->lora_words_.get()};
   const auto body = [&]() -> bool {
     const LoraPassScope lora_scope(*this,
-                                   std::span(lora_spans.data(), items.size()));
+                                   std::span(lora_spans.data(), items.size()),
+                                   BatchHasBodyTerms(items));
     for (std::size_t i = 0; i < items.size(); ++i)
       if (!Check(hipMemcpyAsync(items[i].session->control_, score_controls_ + i,
                                 sizeof(Session::Control), hipMemcpyHostToDevice,
@@ -294,12 +295,11 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                "scoring target upload", error_msg))
       return false;
     // Each session's head rows take its LoRA delta (HeadLoraRows).
-    std::array<std::pair<std::uint32_t, const Session*>, kScorePackSessions>
-        lora_rows{};
+    std::array<LoraSpan, kScorePackSessions> lora_rows{};
     for (std::size_t i = 0; i < items.size(); ++i)
       lora_rows[i] = {logit_offsets[i] +
                           static_cast<std::uint32_t>(items[i].targets.size()),
-                      items[i].session};
+                      items[i].session->lora_words_.get()};
     for (std::uint32_t first = 0; first < logit_rows;) {
       const auto count = std::min(max_score_rows(), logit_rows - first);
       UseScratch(base);

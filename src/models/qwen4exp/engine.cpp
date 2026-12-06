@@ -431,9 +431,7 @@ std::unique_ptr<Session> Model::CreateSession(
                   error.empty() ? "DFlash-2 head delta on another stream"
                                 : error);
           },
-          [executor = executor_.get(), target = native.get()] {
-            return executor->AdaptsHead(*target);
-          });
+          [target = native.get()] { return target->HasHeadTerms(); });
     }
   }
   if (vision_) {
@@ -1908,7 +1906,11 @@ void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
   for (std::size_t begin = 0; begin < packable.size();) {
     std::size_t end = begin;
     std::size_t rows = 0;
+    const auto body_terms =
+        packable[begin].request->session->session_->HasBodyTerms();
     while (end < packable.size() &&
+           packable[end].request->session->session_->HasBodyTerms() ==
+               body_terms &&
            end - begin < rocm::Executor::kScorePackSessions &&
            rows + packable[end].plan.fed.size() <= exec.max_batch())
       rows += packable[end++].plan.fed.size();
@@ -2971,16 +2973,33 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
     copy.outcome = &outcome;
     active.push_back(copy);
   }
-  std::string shared_error;
-  try {
-    if (!active.empty()) {
+  // A plain trunk keeps its original base arithmetic beside an adapted
+  // trunk. Head-only adapters use the plain trunk and still batch together.
+  std::span<const Request> pending = active;
+  while (!pending.empty()) {
+    const bool body_terms = pending.front().session->session_->HasBodyTerms();
+    const auto end = std::ranges::find_if(pending, [&](const Request& r) {
+      return r.session->session_->HasBodyTerms() != body_terms;
+    });
+    const auto group = pending.first(end - pending.begin());
+    pending = pending.subspan(group.size());
+    std::string shared_error;
+    try {
       if constexpr (std::is_same_v<Request, DecodeRequest>)
-        (void)DecodeBatchImpl(active, &shared_error, cohort);
+        (void)DecodeBatchImpl(group, &shared_error, cohort);
       else
-        (void)EvaluateBatchImpl(active, &shared_error);
+        (void)EvaluateBatchImpl(group, &shared_error);
+    } catch (const std::exception& exception) {
+      shared_error = exception.what();
     }
-  } catch (const std::exception& exception) {
-    shared_error = exception.what();
+    if (!shared_error.empty())
+      for (const auto& r : group) {
+        const auto index =
+            static_cast<std::size_t>(r.outcome - outcomes.data());
+        if (!r.outcome->completed && r.outcome->error.empty() &&
+            r.session->session_->MutationEpoch() != epochs[index])
+          r.outcome->error = shared_error;
+      }
   }
   bool success = true;
   for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -3009,8 +3028,7 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
           outcome.error = exception.what();
         }
       } else {
-        outcome.error =
-            shared_error.empty() ? "batch execution failed" : shared_error;
+        outcome.error = "batch execution failed";
       }
     }
     if (!outcome.completed) {

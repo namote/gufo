@@ -49,19 +49,6 @@
 //     RoutedWmmaDown                     executor_moe.cpp (WMMA experts)
 //     BlasLtOwnsHiddenK, BlasLtOwnsBf16  blaslt.cpp
 //   route_policy_test.cpp evaluates each on the tensors the loader binds.
-// * Pass-level: LoraAllows(route, adapted roles of the layer) is false when
-//   a fused route hides a projection a running session's LoRA adapts; the
-//   call site then takes its materialising fallback (executor_lora.cpp).
-//   Unadapted passes keep every route. Sites: executor_attention.cpp,
-//   executor_gdn.cpp, executor_dense.cpp, executor_moe.cpp,
-//   executor_batch.cpp, executor_forward.cpp.
-//   The vendored mmq kernels (C++17, outside this header) test their own
-//   conditions: M == 320 && K == 10240 (kHcDownDecodeShapes) and
-//   K == 640 || 512 (kRoutedDownByExpertK); the tables here record them,
-//   and RoutePolicy stores both decisions for the mmq launch glue.
-//
-// Profile-level facts (precision, MTP costs, kernels qualified) are not
-// routes: they live in profiles.hpp.
 
 #include <array>
 #include <cstdint>
@@ -838,119 +825,24 @@ inline constexpr std::uint32_t kDenseF16MaxCols = 2560;
 }
 
 // ---------------------------------------------------------------------------
-// Per-session LoRA. The after-matrix hook
-// (Executor::LoraAfter) adds a matrix's delta to its F32 output rows from its
-// plain F32 input rows, so an adapted matrix must take a route that
-// materialises both. Each fused route below names the matrix roles whose
-// input or output it does not materialise; a pass whose sessions adapt one
-// of them in that layer takes the route's fallback (named beside it), which
-// materialises them. With no adapted role every rule allows the route:
-// unadapted passes launch today's kernels.
-
-/// The matrix roles a pass adapts in one layer, one bit per
-/// adapt::MatrixRole.
+// Roles whose projection outputs the resident adapter bank consumes.
 using AdaptedRoles = std::uint32_t;
 static_assert(static_cast<unsigned>(adapt::MatrixRole::kCount) <= 32);
 [[nodiscard]] constexpr AdaptedRoles RoleBit(adapt::MatrixRole role) noexcept {
   return AdaptedRoles{1} << static_cast<unsigned>(role);
 }
 
-enum class LoraFusedRoute : std::uint8_t {
-  /// AttentionF16Gemm: the stacked q|gate, k, v leave the GEMM normed,
-  /// rotated and stored. Fallback: Dense(attn_qkv) + PrepareAttention.
-  kQkvEpilogue,
-  /// IndexerDecodeFused with its projections. Fallback: Dense indexer_k and
-  /// indexer_q, then the unfused tail.
-  kIndexerDecode,
-  /// DenseF16SsmGemm: q|k|v convolved inside the GEMM tile.
-  /// Fallback: Dense(ssm_in) and the separate convolution.
-  kSsmConvGemm,
-  /// HalfOnlyMixer: the attention mixer writes the linear layer's input as
-  /// F16 rows only. Fallback: the F32 mix.
-  kSsmHalfMixer,
-  /// GatedDeltaNet projects alpha/beta in its own launch.
-  /// Fallback: Dense(ssm_alpha_beta).
-  kAlphaBetaInGdn,
-  /// GatedDeltaNet leaves ssm_out's input only staged (F16, tiled Q8, Q8_1
-  /// rows or rotated slabs). Fallback: its F32 rows and Dense(ssm_out).
-  kSsmOutStaged,
-  /// RouterFused: router GEMV and top-k in one launch.
-  /// Fallback: Dense(router) + RouterTopK.
-  kRouterFused,
-  /// The gated Q8_0 GEMV (gate and up into SwiGLU in one launch, single or
-  /// batched). Fallback: Dense gate, Dense up, Swiglu.
-  kSharedGatedQ8,
-  /// SwiGLU written only as the shared down projection's staged input (F16
-  /// or tiled Q8). Fallback: F32 Swiglu + Dense(shexp_down).
-  kSharedDownStaged,
-  /// Exl3SharedMlp: gate, up and down in fused EXL3 launches.
-  /// Fallback: GatedDense + Dense.
-  kSharedExl3Mlp,
-  /// The EXL3 prefill shared expert on the side stream with its own
-  /// workspace. Fallback: the in-order shared expert.
-  kSharedSideStream,
-  /// no_f32: the FFN mixer writes the MoE input as F16 and tiled Q8 rows
-  /// only. Fallback: the F32 mix.
-  kFfnHalfMix,
-  /// Routed experts with SwiGLU inside the gate/up launch (the gated vector
-  /// GEMV, the paired 128-row WMMA tiles). Fallback: the routes that write
-  /// gate and up rows (the vector and Q4_K pairs, Experts per projection,
-  /// or WmmaAdaptedExperts on the narrow WMMA map), each with its delta,
-  /// then SwiGLU and the down projection with its delta.
-  kRoutedFused,
-  /// EXL3 routed experts (Exl3Experts): the X3 prefill buckets keep gate/up
-  /// as FP16 raw dots in bucket order, and the decode route folds the down
-  /// scaling into the restore, leaving no activation rows. Fallback:
-  /// Exl3AdaptedExperts (the routed GEMV route with the deltas added to the
-  /// raw dots between its stages, the activation stored).
-  kExl3Routed,
-};
-
-/// The roles whose input or output `route` does not materialise.
-[[nodiscard]] constexpr AdaptedRoles LoraHiddenRoles(
-    LoraFusedRoute route) noexcept {
-  using R = adapt::MatrixRole;
-  switch (route) {
-    case LoraFusedRoute::kQkvEpilogue:
-      return RoleBit(R::kAttnQ) | RoleBit(R::kAttnK) | RoleBit(R::kAttnV);
-    case LoraFusedRoute::kIndexerDecode:
-      return RoleBit(R::kIndexerQ) | RoleBit(R::kIndexerK);
-    case LoraFusedRoute::kSsmConvGemm:
-      return RoleBit(R::kAttnQkv) | RoleBit(R::kAttnGate);
-    case LoraFusedRoute::kSsmHalfMixer:
-      return RoleBit(R::kAttnQkv) | RoleBit(R::kAttnGate) |
-             RoleBit(R::kSsmAlpha) | RoleBit(R::kSsmBeta);
-    case LoraFusedRoute::kAlphaBetaInGdn:
-      return RoleBit(R::kSsmAlpha) | RoleBit(R::kSsmBeta);
-    case LoraFusedRoute::kSsmOutStaged:
-      return RoleBit(R::kSsmOut);
-    case LoraFusedRoute::kRouterFused:
-      return RoleBit(R::kRouter);
-    case LoraFusedRoute::kSharedGatedQ8:
-      return RoleBit(R::kSharedGate) | RoleBit(R::kSharedUp);
-    case LoraFusedRoute::kSharedDownStaged:
-      return RoleBit(R::kSharedDown);
-    case LoraFusedRoute::kSharedExl3Mlp:
-    case LoraFusedRoute::kSharedSideStream:
-      return RoleBit(R::kSharedGate) | RoleBit(R::kSharedUp) |
-             RoleBit(R::kSharedDown);
-    case LoraFusedRoute::kFfnHalfMix:
-      return RoleBit(R::kRouter) | RoleBit(R::kExpertGate) |
-             RoleBit(R::kExpertUp) | RoleBit(R::kSharedGate) |
-             RoleBit(R::kSharedUp);
-    case LoraFusedRoute::kRoutedFused:
-    case LoraFusedRoute::kExl3Routed:
-      return RoleBit(R::kExpertGate) | RoleBit(R::kExpertUp) |
-             RoleBit(R::kExpertDown);
-  }
-  return ~AdaptedRoles{0};
-}
-
-/// Whether a pass adapting `adapted` in the layer may take `route`.
-[[nodiscard]] constexpr bool LoraAllows(LoraFusedRoute route,
-                                        AdaptedRoles adapted) noexcept {
-  return (LoraHiddenRoles(route) & adapted) == 0;
-}
+using R = adapt::MatrixRole;
+constexpr auto kQkvTerms =
+    RoleBit(R::kAttnQ) | RoleBit(R::kAttnK) | RoleBit(R::kAttnV);
+constexpr auto kIndexTerms = RoleBit(R::kIndexerK) | RoleBit(R::kIndexerQ);
+constexpr auto kSsmInputTerms = RoleBit(R::kAttnQkv) | RoleBit(R::kAttnGate);
+constexpr auto kAlphaTerms = RoleBit(R::kSsmAlpha) | RoleBit(R::kSsmBeta);
+constexpr auto kSharedGateTerms =
+    RoleBit(R::kSharedGate) | RoleBit(R::kSharedUp);
+constexpr auto kExpertGateTerms =
+    RoleBit(R::kExpertGate) | RoleBit(R::kExpertUp);
+constexpr auto kExpertTerms = kExpertGateTerms | RoleBit(R::kExpertDown);
 
 }  // namespace gufo::models::qwen4exp::route
 

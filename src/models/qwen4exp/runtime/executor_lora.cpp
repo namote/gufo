@@ -1,22 +1,16 @@
-// LoRA adapters of the per-session additive layer: device residency of every
-// loaded adapter, a session's device words, and the after-matrix hooks
-// (adapt::AfterMatrix): the output head (AR head, MTP draft head, draft
-// vocabulary prefix and table columns) and the layer matrices of the trunk and
-// the MTP block (LoraAfter, LoraAfterExperts) over the rows of a LoraPassScope.
+// Resident adapter operands and per-session device words for the launch plans.
 
 #include <algorithm>
-#include <cmath>
-#include <functional>
+#include <array>
 #include <limits>
 #include <stdexcept>
 
 #include "src/core/adapt/output_basis.hpp"
+#include "src/core/adapt/projection_terms.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
-
-namespace lora = kernels::rocm::adapt;
 
 /// Bytes of each stream's delta scratch: its rows ([stack stride x
 /// t_rank] floats each) are the rows of one shrink/expand launch pair, so a
@@ -26,22 +20,17 @@ constexpr std::size_t kLoraScratchBytes = std::size_t{8} << 20;
 }  // namespace
 
 struct Executor::LoraDevice {
+  LayerPlans plain;
   std::unique_ptr<const adapt::LoraDevice> bank;
   std::vector<void*> allocations;
   float* t{nullptr};
   float* t_side{nullptr};
-  int head{-1};
-  std::vector<bool> hooked;
+  adapt::ProjectionTerms head, draft_head;
+  std::vector<route::AdaptedRoles> roles;
+  adapt::LoraDevice::Workspace workspace[2];
   /// The adapted matrices each device tensor computes: output columns
   /// [offset, offset + cols) of the tensor are the matrix's rows.
-  struct HookPart {
-    int matrix;
-    std::uint32_t offset;
-    std::uint32_t cols;
-    /// Call rows per pass row (eh_proj's hidden half: one per HC stream).
-    std::uint32_t per_row{1};
-  };
-  std::unordered_map<const DeviceTensor*, std::vector<HookPart>> hooks;
+  std::unordered_map<const DeviceTensor*, std::vector<TermPart>> hooks;
 
   LoraDevice() = default;
   LoraDevice(const LoraDevice&) = delete;
@@ -121,7 +110,9 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
       std::max(options_.max_batch, options_.wide_batch));
   if (!device->bank || !BindLoraHooks(*device, error))
     return false;
-  device->head = device->bank->Matrix(R::kOutputHead, adapt::kGlobalLayer);
+  device->head.Bind(*device->bank, adapt::kGlobalLayer, {R::kOutputHead});
+  device->draft_head.Bind(*device->bank, adapt::kGlobalLayer,
+                          {R::kOutputHead, R::kOutputHead});
   device->t =
       Alloc<float>(device->allocations, device->bank->ScratchFloats(), error);
   if (!device->t)
@@ -130,7 +121,27 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
       Alloc<float>(device->allocations, device->bank->ScratchFloats(), error);
   if (!device->t_side)
     return false;
+  for (auto& ws : device->workspace)
+    ws = device->bank->MakeWorkspace();
+  // The registry changes only at upload. Publish its bindings and every
+  // dependent plan together. A failed load restores the preceding plans.
+  device->plain = std::move(plans_);
   lora_ = std::move(device);
+  try {
+    const PrefillPhase decode(false);
+    if (!lora_->hooks.empty()) {
+      PrepareBatchPlans();
+      PrepareAttentionPlans();
+      PrepareGdnPlans();
+      PrepareMoePlans();
+    }
+  } catch (const std::exception& ex) {
+    plans_ = std::move(lora_->plain);
+    lora_.reset();
+    AssignError(error, ex.what());
+    return false;
+  }
+  lora_pass_.plans = &lora_->plain;
   return true;
 }
 
@@ -138,7 +149,8 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
   const Config& c = config();
   const auto& schema = *device.bank->registry()->schema();
   const auto count = device.bank->MatrixCount();
-  device.hooked.assign(count, false);
+  std::vector<bool> hooked(count, false);
+  device.roles.resize(c.num_layers + 1);
   using R = adapt::MatrixRole;
   struct Part {
     R role;
@@ -176,7 +188,8 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
         return false;
       }
       device.hooks[&w].push_back({m, part.offset, part.cols, part.per_row});
-      device.hooked[m] = true;
+      hooked[m] = true;
+      device.roles[il] |= route::RoleBit(part.role);
     }
     return true;
   };
@@ -246,7 +259,7 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
     const bool head = device.bank->Id(m).role == R::kOutputHead;
     const bool mtp =
         device.bank->Id(m).layer == c.num_layers && !model_->has_mtp();
-    if (!head && !mtp && !device.hooked[m]) {
+    if (!head && !mtp && !hooked[m]) {
       const auto* matrix = schema.Find(device.bank->Id(m));
       AssignError(error, "LoRA target " +
                              (matrix ? matrix->tensor : std::string("?")) +
@@ -257,72 +270,41 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
   return true;
 }
 
-route::AdaptedRoles Executor::LoraRoles(
+route::AdaptedRoles Executor::ResidentTerms(
     const DeviceLayer& layer) const noexcept {
-  const auto index = LayerIndex(layer);
-  return index < lora_pass_roles_.size() ? lora_pass_roles_[index] : 0;
+  const auto i = LayerIndex(layer);
+  return lora_ && i < lora_->roles.size() ? lora_->roles[i] : 0;
 }
 
-bool Executor::LoraAdapts(const DeviceTensor& w) const noexcept {
-  if (!lora_pass_.active)
-    return false;
-  const auto it = lora_->hooks.find(&w);
-  if (it == lora_->hooks.end())
-    return false;
-  return std::ranges::any_of(it->second, [&](const LoraDevice::HookPart& p) {
-    return lora_pass_matrices_[p.matrix];
-  });
+Executor::TermWeight Executor::BindTermWeight(
+    const DeviceTensor& w) const noexcept {
+  if (lora_) {
+    const auto entry = lora_->hooks.find(&w);
+    if (entry != lora_->hooks.end())
+      return {entry->second, w.rows, w.cols};
+  }
+  return {{}, w.rows, w.cols};
 }
 
 Executor::LoraPassScope::LoraPassScope(const Executor& executor,
-                                       std::span<const LoraPassSpan> spans)
+                                       std::span<const LoraPassSpan> spans,
+                                       bool body)
     : executor_(executor), saved_(executor.lora_pass_) {
-  // Checked before any state changes: a throwing constructor runs no
-  // destructor.
-  if (spans.size() > kMaxLoraPassSpans)
-    throw std::logic_error("LoRA pass exceeds its session spans");
-  auto& pass = executor.lora_pass_;
-  pass = {};
-  saved_roles_.swap(executor.lora_pass_roles_);
-  saved_matrices_.swap(executor.lora_pass_matrices_);
-  const auto* device = executor.lora_.get();
-  if (device == nullptr || device->hooks.empty())
-    return;
-  const auto count = device->bank->MatrixCount();
-  auto& roles = executor.lora_pass_roles_;
-  auto& matrices = executor.lora_pass_matrices_;
-  roles.assign(std::size_t{executor.config().num_layers} + 1, 0);
-  matrices.assign(count, false);
-  for (std::size_t i = 0; i < spans.size(); ++i) {
-    pass.spans[i] = spans[i];
-    const Session* session = spans[i].second;
-    if (session == nullptr || !session->lora_)
-      continue;
-    for (std::size_t m = 0; m < count; ++m) {
-      if (!device->hooked[m] || m >= session->lora_matrices_.size() ||
-          !session->lora_matrices_[m])
-        continue;
-      matrices[m] = true;
-      pass.active = true;
-      const auto id = device->bank->Id(m);
-      if (id.layer < roles.size())
-        roles[id.layer] |= route::RoleBit(id.role);
-    }
-  }
-  pass.count = static_cast<std::uint32_t>(spans.size());
+  executor.lora_pass_ = {
+      spans, 0, body,
+      body || !executor.lora_ ? &executor.plans_ : &executor.lora_->plain};
 }
 
 Executor::LoraPassScope::LoraPassScope(const Executor& executor,
                                        const Session& session)
-    : LoraPassScope(
-          executor,
-          std::span<const LoraPassSpan>(std::array<LoraPassSpan, 1>{
-              {{std::numeric_limits<std::uint32_t>::max(), &session}}})) {}
+    : LoraPassScope(executor, {}, session.HasBodyTerms()) {
+  single_ = {std::numeric_limits<std::uint32_t>::max(),
+             session.lora_words_.get()};
+  executor.lora_pass_.spans = std::span(&single_, 1);
+}
 
 Executor::LoraPassScope::~LoraPassScope() {
   executor_.lora_pass_ = saved_;
-  executor_.lora_pass_roles_.swap(saved_roles_);
-  executor_.lora_pass_matrices_.swap(saved_matrices_);
 }
 
 bool Executor::PassLora(hipStream_t stream,
@@ -338,105 +320,77 @@ bool Executor::PassLora(hipStream_t stream,
     return false;
   }
   const auto first = pass.row_offset;
-  const auto tokens = rows / per_row;
   if (row_map.list && !list_rows) {
     AssignError(error, "LoRA row list without its length");
     return false;
   }
-  std::vector<adapt::LoraDevice::ProjectionView> projections;
-  for (const auto& target : targets) {
-    std::vector<LoraSpan> spans;
-    bool active = false;
-    std::uint32_t previous = 0;
-    for (std::size_t i = 0; i < pass.count && previous < tokens; ++i) {
-      const auto [absolute, session] = pass.spans[i];
-      const auto end =
-          absolute <= first ? 0U : std::min(absolute - first, tokens);
-      if (end <= previous)
-        continue;
-      const auto* words =
-          session ? LoraWords(*session, target.matrix) : nullptr;
-      active |= words != nullptr;
-      spans.push_back({end * per_row, words});
-      previous = end;
-    }
-    if (active)
-      projections.push_back(
-          adapt::LoraDevice::Projection(spans, target.columns));
-  }
-  return projections.empty() ||
-         lora_->bank->ApplyGroup(
-             stream, stream == side_stream_ ? lora_->t_side : lora_->t, x, ldx,
-             row_map.list ? list_rows : rows, projections, row_map, error);
+  const auto lane = stream == side_stream_;
+  return lora_->bank->Run(
+      lora_->workspace[lane], stream, lane ? lora_->t_side : lora_->t, x, ldx,
+      row_map.list ? list_rows : rows, targets, row_map, pass.spans.size(),
+      [&](std::size_t i) -> LoraSpan {
+        const auto& [absolute, words] = pass.spans[i];
+        return {adapt::TermEndRow(absolute, first, rows, per_row), words};
+      },
+      error);
 }
 
-bool Executor::LoraAfter(hipStream_t stream, const LoraNest& nest,
-                         const DeviceTensor& w, const float* x, float* y,
-                         std::uint32_t rows, std::string* error,
-                         std::uint32_t ldy, std::uint32_t first_col,
-                         std::uint32_t cols) const {
-  return !nest.outer || LoraAfterGroup(stream, {&w}, {y}, x, rows, error, {}, 0,
-                                       ldy, first_col, cols);
-}
-
-bool Executor::LoraAfterGroup(
-    hipStream_t stream, std::initializer_list<const DeviceTensor*> weights,
+bool Executor::ProjectionTerms(
+    hipStream_t stream, std::span<const TermWeight> weights,
     std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
     std::string* error, LoraRows map, std::uint32_t per_row, std::uint32_t ldy,
     std::uint32_t first_col, std::uint32_t cols) const {
   if (!lora_pass_.active || rows == 0)
     return true;
-  std::vector<LoraTargetView> targets;
+  auto& targets = lora_->workspace[stream == side_stream_].targets;
+  std::size_t n = 0;
   const auto count = std::min(weights.size(), outputs.size());
   std::uint32_t width = 0, repeat = 0;
   for (std::size_t i = 0; i < count; ++i) {
-    const auto& w = *weights.begin()[i];
+    const auto& w = weights[i];
     auto* y = outputs.begin()[i];
-    const auto it = lora_->hooks.find(&w);
-    if (!y || it == lora_->hooks.end())
+    if (!y)
       continue;
-    for (const auto& part : it->second) {
-      if (!lora_pass_matrices_[part.matrix] || part.offset < first_col ||
+    for (const auto& part : w.parts) {
+      if (part.offset < first_col ||
           part.offset + part.cols > (cols ? first_col + cols : w.rows))
         continue;
       const auto copies = per_row ? per_row : part.per_row;
-      if (!targets.empty() && (width != w.cols || repeat != copies)) {
+      if (n && (width != w.cols || repeat != copies)) {
         AssignError(error, "incompatible LoRA projection group");
         return false;
       }
       width = w.cols;
       repeat = copies;
-      targets.push_back({part.matrix,
-                         {y + (part.offset - first_col), ldy ? ldy : w.rows,
-                          part.cols, nullptr, 0}});
+      if (n == targets.size()) {
+        AssignError(error, "too many grouped adapter views");
+        return false;
+      }
+      targets[n++] = {part.matrix,
+                      {y + (part.offset - first_col), ldy ? ldy : w.rows,
+                       part.cols, nullptr, 0}};
     }
   }
-  return targets.empty() || PassLora(stream, targets, {x, nullptr}, width, rows,
-                                     repeat, map, error);
+  return !n || PassLora(stream, std::span(targets).first(n), {x, nullptr},
+                        width, rows, repeat, map, error);
 }
 
-bool Executor::LoraAfterExperts(const DeviceTensor& w, const float* x, float* y,
-                                std::uint32_t assignments,
-                                const std::int32_t* ids, std::uint32_t x_div,
-                                std::uint32_t used, std::string* error) const {
-  return LoraAfterExperts(
-      w, LoraInput{x, nullptr}, LoraColumns{y, w.rows, w.rows, nullptr, 0},
-      assignments, LoraRows{ids, x_div, nullptr, nullptr, 0}, used, error);
+bool Executor::ExpertTerms(TermWeight w, const float* x, float* y,
+                           std::uint32_t assignments, const std::int32_t* ids,
+                           std::uint32_t x_div, std::uint32_t used,
+                           std::string* error) const {
+  return ExpertTerms(w, LoraInput{x, nullptr},
+                     LoraColumns{y, w.rows, w.rows, nullptr, 0}, assignments,
+                     LoraRows{ids, x_div, nullptr, nullptr, 0}, used, error);
 }
 
-bool Executor::LoraAfterExperts(const DeviceTensor& w, LoraInput x,
-                                LoraColumns y, std::uint32_t assignments,
-                                LoraRows row_map, std::uint32_t used,
-                                std::string* error,
-                                std::uint32_t list_rows) const {
+bool Executor::ExpertTerms(TermWeight w, LoraInput x, LoraColumns y,
+                           std::uint32_t assignments, LoraRows row_map,
+                           std::uint32_t used, std::string* error,
+                           std::uint32_t list_rows) const {
   if (!lora_pass_.active || assignments == 0)
     return true;
-  const auto it = lora_->hooks.find(&w);
-  if (it == lora_->hooks.end())
-    return true;
-  for (const auto& part : it->second) {
-    if (!lora_pass_matrices_[part.matrix])
-      continue;
+  for (const auto& part : w.parts) {
     LoraColumns col = y;
     col.ldy = w.rows;
     col.cols = w.rows;
@@ -452,83 +406,49 @@ const adapt::LoraRegistry* Executor::Loras() const noexcept {
   return lora_ ? lora_->bank->registry().get() : nullptr;
 }
 
-const LoraWord* Executor::LoraWords(const Session& session,
-                                    int matrix) const noexcept {
-  if (!lora_ || matrix < 0 || !session.lora_ ||
-      static_cast<std::size_t>(matrix) >= session.lora_matrices_.size() ||
-      !session.lora_matrices_[matrix])
-    return nullptr;
-  return session.lora_words_.get() +
-         static_cast<std::size_t>(matrix) * lora_->bank->StackStride();
-}
-
-bool Executor::ApplyHead(std::span<const LoraSpan> spans, const float* x,
-                         std::uint32_t rows,
-                         std::span<const LoraColumns> columns,
-                         std::string* error) const {
-  if (!std::ranges::any_of(spans,
-                           [](const LoraSpan& span) { return span.words; }))
-    return true;
-  std::vector<adapt::LoraDevice::ProjectionView> views;
-  views.reserve(columns.size());
-  for (const auto& col : columns)
-    views.push_back(adapt::LoraDevice::Projection(spans, col));
-  return lora_->bank->ApplyGroup(
-      stream_, stream_ == side_stream_ ? lora_->t_side : lora_->t, {x, nullptr},
-      config().hidden_size, rows, views, {}, error);
-}
-
-bool Executor::AdaptsHead(const Session& session) const noexcept {
-  return lora_ && LoraWords(session, lora_->head) != nullptr;
-}
-
 bool Executor::HeadLora(const Session& session, const float* x, float* logits,
                         std::uint32_t rows, std::string* error) const {
-  const auto* words = lora_ ? LoraWords(session, lora_->head) : nullptr;
-  if (words == nullptr)
-    return true;
-  const auto vocab = config().vocab_size;
-  const LoraSpan span{rows, words};
-  const LoraColumns columns{logits, vocab, vocab, nullptr, 0};
-  return ApplyHead(std::span(&span, 1), x, rows, std::span(&columns, 1), error);
+  const LoraSpan table{rows, session.lora_words_.get()};
+  return HeadLoraRows(std::span(&table, 1), 0, x, logits, rows, error);
 }
-
-bool Executor::HeadLoraRows(
-    std::span<const std::pair<std::uint32_t, const Session*>> spans,
-    std::uint32_t first_row, const float* x, float* logits, std::uint32_t rows,
-    std::string* error) const {
-  if (!lora_ || lora_->head < 0)
-    return true;
-  const auto hidden = config().hidden_size;
+bool Executor::HeadLoraRows(std::span<const LoraSpan> spans,
+                            std::uint32_t first, const float* x, float* logits,
+                            std::uint32_t rows, std::string* error) const {
   const auto vocab = config().vocab_size;
-  std::vector<LoraSpan> local;
-  std::uint32_t end = 0;
-  for (const auto& [absolute, session] : spans) {
-    if (absolute <= first_row || end == rows)
-      continue;
-    const auto next = std::min(absolute - first_row, rows);
-    if (next > end) {
-      local.push_back({next, LoraWords(*session, lora_->head)});
-      end = next;
-    }
-  }
   const LoraColumns columns{logits, vocab, vocab, nullptr, 0};
-  return !end || ApplyHead(local, x, end, std::span(&columns, 1), error);
+  return HeadTerms(spans, first, x, rows, std::span(&columns, 1), error);
 }
-
 bool Executor::DraftHeadLora(const Session& session, const float* x,
                              float* logits, std::string* error) const {
-  const auto* words = lora_ ? LoraWords(session, lora_->head) : nullptr;
-  if (words == nullptr)
+  const auto prefix = model_->draft_output().rows,
+             width = prefix + kMtpDraftExtraRows;
+  const LoraSpan table{1, session.lora_words_.get()};
+  const LoraColumns columns[] = {
+      {logits, width, prefix, nullptr, 0},
+      {logits + prefix, width, kMtpDraftExtraRows, session.mtp_.draft_ids, 0}};
+  return HeadTerms(std::span(&table, 1), 0, x, 1,
+                   std::span(columns).subspan(!prefix), error);
+}
+bool Executor::HeadTerms(std::span<const LoraSpan> tables, std::uint32_t first,
+                         const float* x, std::uint32_t rows,
+                         std::span<const LoraColumns> columns,
+                         std::string* error) const {
+  if (!lora_)
     return true;
-  const auto prefix = model_->draft_output().rows;
-  const auto width = prefix + kMtpDraftExtraRows;
-  const LoraSpan span{1, words};
-  const std::array<LoraColumns, 2> columns = {
-      LoraColumns{logits, width, prefix, nullptr, 0},
-      LoraColumns{logits + prefix, width, kMtpDraftExtraRows,
-                  session.mtp_.draft_ids, 0}};
-  return ApplyHead(std::span(&span, 1), x, 1, columns, error);
+  std::array<adapt::TermOperand, 2> operands{};
+  for (std::size_t i = 0; i < columns.size(); ++i)
+    operands[i] = {{x, nullptr}, columns[i]};
+  const auto& plan = columns.size() == 1 ? lora_->head : lora_->draft_head;
+  const bool side = stream_ == side_stream_;
+  try {
+    plan.Run(lora_->bank.get(), lora_->workspace[side], stream_,
+             side ? lora_->t_side : lora_->t, config().hidden_size, rows,
+             std::span(operands).first(columns.size()), {}, tables, first);
+    return true;
+  } catch (const std::exception& ex) {
+    AssignError(error, ex.what());
+    return false;
+  }
 }
 
 void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
@@ -537,40 +457,46 @@ void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
   const auto* device = owner_->lora_.get();
   if (loras && !device)
     throw std::invalid_argument("no LoRA adapters are loaded");
-  if (!loras && !lora_)
+  if (!device || (lora_words_ && !loras && !lora_))
     return;
   if (loras && lora_ && loras->identity == lora_->identity)
     return;
-  const std::size_t matrices = device ? device->bank->MatrixCount() : 0;
-  std::vector<bool> mask(matrices, false);
-  if (loras) {
-    const auto words = device->bank->Words(*loras, &mask);
-    if (!lora_words_) {
-      void* data = nullptr;
-      if (hip::AllocateDevice(&data, std::max<std::size_t>(1, words.size()) *
-                                         sizeof(LoraWord)) != hipSuccess)
-        throw std::runtime_error("LoRA words allocation failed");
-      lora_words_.reset(static_cast<LoraWord*>(data),
-                        [](LoraWord* p) { (void)hipFree(p); });
+  const adapt::SessionLoras none;
+  std::vector<bool> mask;
+  const auto words = device->bank->Words(loras ? *loras : none, &mask);
+  bool body = false, head = false;
+  for (std::size_t i = 0; i < mask.size(); ++i) {
+    if (mask[i]) {
+      const auto id = device->bank->Id(i);
+      if (id.role == adapt::MatrixRole::kOutputHead)
+        head = true;
+      else if (id.layer < owner_->config().num_layers ||
+               owner_->model_->has_mtp())
+        body = true;
     }
-    // In place, after every queued pass (as ConfigureAbliteration).
-    if (hipMemcpyAsync(lora_words_.get(), words.data(),
-                       words.size() * sizeof(LoraWord), hipMemcpyHostToDevice,
-                       owner_->stream()) != hipSuccess ||
-        hipStreamSynchronize(owner_->stream()) != hipSuccess)
-      throw std::runtime_error("LoRA words upload failed");
   }
-  const std::vector<bool> previous =
-      lora_ ? lora_matrices_ : std::vector<bool>(matrices, false);
-  if (mask != previous) {
-    // The adapted matrices decide which kernels a pass launches.
+  if (!lora_words_) {
+    void* data = nullptr;
+    if (hip::AllocateDevice(&data, words.size() * sizeof(LoraWord)) !=
+        hipSuccess)
+      throw std::runtime_error("LoRA words allocation failed");
+    lora_words_.reset(static_cast<LoraWord*>(data),
+                      [](LoraWord* p) { (void)hipFree(p); });
+  }
+  if (hipMemcpyAsync(lora_words_.get(), words.data(),
+                     words.size() * sizeof(LoraWord), hipMemcpyHostToDevice,
+                     owner_->stream()) != hipSuccess ||
+      hipStreamSynchronize(owner_->stream()) != hipSuccess)
+    throw std::runtime_error("LoRA words upload failed");
+  if (body_terms_ != body) {
     for (const auto& [key, graph] : graphs_)
       (void)hipGraphExecDestroy(graph);
     graphs_.clear();
     warmed_.clear();
   }
+  body_terms_ = body;
+  head_terms_ = head;
   lora_ = std::move(loras);
-  lora_matrices_ = lora_ ? std::move(mask) : std::vector<bool>{};
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

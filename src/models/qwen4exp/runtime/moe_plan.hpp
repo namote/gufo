@@ -3,7 +3,7 @@
 #include <array>
 #include <compare>
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/core/adapt/add_term_plan.hpp"
 
 namespace gufo::models::qwen4exp::route {
 
@@ -12,7 +12,8 @@ struct MoeFeatures {
   bool exl3{}, tile_router{}, fused_router{}, half_router{}, shared_exl3{},
       shared_fast{}, shared_prefill{}, group_gate{}, can_fork{}, shared_q8{},
       down_half{}, down_tiled{}, stage_down{}, trim_final{}, pair{}, pair_q4{},
-      gated_vector{}, wmma{}, wmma_adapted{}, wide_down_q5{}, defer_vec{};
+      gated_vector{}, wmma{}, wmma_adapted{}, wide_down_q5{}, defer_vec{},
+      shared_gate_terms{}, shared_down_terms{}, gate_terms{}, down_terms{};
   auto operator<=>(const MoeFeatures&) const = default;
 };
 enum MoeBit : unsigned {
@@ -27,9 +28,6 @@ enum MoeBit : unsigned {
   TilesReady = 256,
   DecodeOverlap = 512,
   RoutedOnly = 1024,
-  AdaptSharedGate = 2048,
-  AdaptSharedDown = 4096,
-  AdaptRouted = 8192,
   BlockOutput = 16384,
   HalfResult = 32768,
   DeferredResult = 65536,
@@ -76,8 +74,8 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
   const bool prefill = key & PrefillMoe, wide = key & WideRows,
              matrix = prefill || wide, only = key & RoutedOnly,
              last = key & FinalRow, fits = key & FitsMoe,
-             terms = key & AdaptRouted,
-             shared_terms = key & (AdaptSharedGate | AdaptSharedDown);
+             terms = f.gate_terms || f.down_terms,
+             shared_terms = f.shared_gate_terms || f.shared_down_terms;
   const bool trim = !only && last && f.trim_final;
   const bool expert_matrix = trim || prefill || (wide && (key & MatrixExperts));
   const bool wide_map = !trim && wide && prefill && !terms;
@@ -100,7 +98,7 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
        (f.shared_q8 && (expert_matrix || (!matrix && (key & DecodeOverlap)))));
   const bool private_half = f.down_half && matrix && fits;
   const bool staged =
-      !(key & AdaptSharedDown) && f.stage_down && !(prefill && f.group_gate);
+      !f.shared_down_terms && f.stage_down && !(prefill && f.group_gate);
   const auto down =
       private_half ? (staged ? SharedDown::kHalf : SharedDown::kNarrowHalf)
       : staged && matrix && fits && f.down_tiled ? SharedDown::kTiled
@@ -148,7 +146,7 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
           hints,
           hints && wide_map,
           trim,
-          dense && !(key & AdaptSharedGate),
+          dense && !f.shared_gate_terms,
           dense && staged,
           routed == RoutedMlp::kSeparate && expert_matrix,
           dot_vec && (trim || prefill || (wide && (key & MatrixSlots))),
@@ -161,9 +159,8 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
 }
 
 inline unsigned MoeShapeMask(const MoeFeatures& f) {
-  unsigned mask = PrefillMoe | WideRows | RoutedOnly | FinalRow |
-                  AdaptSharedGate | AdaptSharedDown | AdaptRouted |
-                  DeferredResult;
+  unsigned mask =
+      PrefillMoe | WideRows | RoutedOnly | FinalRow | DeferredResult;
   if (f.exl3)
     mask |= BlockOutput;
   if (!f.exl3 || f.shared_q8)
@@ -207,6 +204,12 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     graph.launches.push_back(
         {name, Shape::PassRows(), reads, writes, 0, lane, join});
   };
+  auto term = [&](std::string_view name, std::initializer_list<Buffer> reads,
+                  std::initializer_list<Buffer> writes,
+                  Lane lane = Lane::kMain) {
+    adapt::AppendAddTerm(graph, adapt::AddTerm::kLora,
+                         {name, Shape::PassRows(), reads, writes, 0, lane});
+  };
   const Lane lane = m.side ? Lane::kSide : Lane::kMain;
   if (m.shared == SharedMlp::kDedicated)
     add("shared_prefill", {x}, {shared}, lane);
@@ -244,6 +247,8 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
           : m.shared_down == SharedDown::kTiled      ? "shared_tiled"
                                                      : "shared_down";
       add(name, {product}, {shared}, lane);
+      if (f.shared_down_terms && m.shared_down == SharedDown::kNarrowHalf)
+        term("shared_down_terms", {product, shared}, {shared}, lane);
     }
   }
   if (m.trim)
@@ -272,6 +277,8 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       } else
         add(m.routed == RoutedMlp::kPairVec ? "pair_vec" : "pair_q4", {x, ids},
             {gate, up});
+      if (f.gate_terms)
+        term("routed_gate_terms", {x, ids, gate, up}, {gate, up});
       add("expert_swiglu", {x, ids, gate, up}, {act});
       break;
     case RoutedMlp::kWmma:
@@ -282,9 +289,15 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
         graph.inputs.push_back(half);
       else if (!m.half_input)
         add("half_input", {x}, {half});
-      if (m.routed == RoutedMlp::kAdaptedWmma)
-        add("adapted_wmma", {half, map, bucket}, {dh});
-      else {
+      if (m.routed == RoutedMlp::kAdaptedWmma) {
+        const Buffer ah{"activation", 0, Format::kF16};
+        add("adapted_wmma_gate", {half, map, bucket}, {gate, up});
+        if (f.gate_terms)
+          term("half_gate_terms", {half, bucket, ids, gate, up}, {gate, up});
+        add("adapted_wmma_down", {gate, up, map, bucket}, {ah, dh});
+        if (f.down_terms)
+          term("half_down_terms", {ah, bucket, ids, dh}, {dh});
+      } else {
         const Buffer ah{"activation", 0, Format::kF16};
         add(m.wide_map ? "wide_gate" : "wmma_gate", {half, map, bucket}, {ah});
         add(m.wide_map && f.wide_down_q5 ? "wide_down_q5" : "wmma_down",
@@ -306,8 +319,11 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       break;
     }
   }
-  if (dots == df)
+  if (dots == df) {
     add(m.tiled_down ? "down_raw" : "down_vec", {act, ids}, {df});
+    if (f.down_terms)
+      term("routed_down_terms", {act, ids, df}, {df});
+  }
   constexpr std::array finishes{
       "epilogue_vec",         "epilogue_vec4", "epilogue_half", "exl3_combine",
       "exl3_prefill_combine", "return_vec",    "return_half",   "return_exl3"};

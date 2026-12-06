@@ -28,6 +28,24 @@
 
 namespace {
 namespace hip = gufo::hip;
+template<class Settings>
+void Writer(float* y, const float* directions, const Settings& settings,
+            unsigned layer, bool mlp, unsigned layers, unsigned rows,
+            unsigned hidden, hipStream_t stream) {
+  hip::QwenAbliterationPlan(directions, layers, hidden)
+      .Run(y, settings, layer,
+           mlp ? gufo::adapt::AbliterationPoint::kMlp
+               : gufo::adapt::AbliterationPoint::kAttention,
+           rows, stream);
+}
+template<class Settings>
+void Residual(float* y, const float* directions, const Settings& settings,
+              unsigned layer, unsigned layers, unsigned rows, unsigned hidden,
+              hipStream_t stream) {
+  hip::QwenAbliterationPlan(directions, layers, hidden)
+      .Run(y, settings, layer, gufo::adapt::AbliterationPoint::kResidual, rows,
+           stream);
+}
 
 void Check(hipError_t status) {
   if (status != hipSuccess)
@@ -126,9 +144,9 @@ std::vector<double> Reference(const std::vector<float>& rows,
 void CheckClose(const std::vector<float>& actual,
                 const std::vector<double>& expected, const char* message) {
   for (std::size_t i = 0; i < actual.size(); ++i)
-    Require(std::abs(actual[i] - expected[i]) <=
-                2e-5 * (1 + std::abs(expected[i])),
-            message);
+    Require(
+        std::abs(actual[i] - expected[i]) <= 2e-5 * (1 + std::abs(expected[i])),
+        message);
 }
 
 void Formula(std::uint32_t hidden, std::mt19937& rng) {
@@ -152,8 +170,8 @@ void Formula(std::uint32_t hidden, std::mt19937& rng) {
   for (auto& x : values)
     x = normal(rng);
   const Device device_rows(values), device_directions(directions);
-  hip::LaunchQwenAbliterateRows(device_rows.data, device_directions.data, spans,
-                                1, true, 2, rows, hidden, nullptr);
+  Writer(device_rows.data, device_directions.data, spans, 1, true, 2, rows,
+         hidden, nullptr);
   Check(hipDeviceSynchronize());
   const auto actual = device_rows.Read(values.size());
   CheckClose(actual, Reference(values, direction, row_weights, hidden),
@@ -176,11 +194,9 @@ void OffLaunchesNothing(std::mt19937& rng) {
   std::vector<float> values(2 * hidden, 1.25F);
   const Device device_rows(values), device_direction(direction);
   // A null direction would fault if any launch read it.
-  hip::LaunchQwenAbliterateRows(device_rows.data, nullptr, nullptr, 0, false, 1,
-                                2, hidden, nullptr);
+  Writer(device_rows.data, nullptr, nullptr, 0, false, 1, 2, hidden, nullptr);
   const TestBatch spans({{1, nullptr}, {2, nullptr}});
-  hip::LaunchQwenAbliterateRows(device_rows.data, nullptr, spans, 0, false, 1,
-                                2, hidden, nullptr);
+  Writer(device_rows.data, nullptr, spans, 0, false, 1, 2, hidden, nullptr);
   Check(hipDeviceSynchronize());
   Require(device_rows.Read(values.size()) == values, "OFF changed rows");
   const Device settings(Settings(0, 1, 1));
@@ -195,8 +211,8 @@ void OffLaunchesNothing(std::mt19937& rng) {
                         {9, settings.data}});
   const std::vector<float> wide(9 * hidden, 1.25F);
   const Device result(wide);
-  hip::LaunchQwenAbliterateRows(result.data, device_direction.data, nine, 0,
-                                false, 1, 9, hidden, nullptr);
+  Writer(result.data, device_direction.data, nine, 0, false, 1, 9, hidden,
+         nullptr);
   Check(hipDeviceSynchronize());
   CheckClose(result.Read(wide.size()),
              Reference(wide, direction, {0, 0, 0, 0, 0, 0, 0, 0, 1}, hidden),
@@ -222,8 +238,8 @@ void GraphFollowsSettings(std::mt19937& rng) {
   hipGraph_t graph = nullptr;
   hipGraphExec_t exec = nullptr;
   Check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-  hip::LaunchQwenAbliterateRows(rows.data, device_directions.data,
-                                settings.data, 0, false, 1, 1, hidden, stream);
+  Writer(rows.data, device_directions.data, settings.data, 0, false, 1, 1,
+         hidden, stream);
   Check(hipStreamEndCapture(stream, &graph));
   Check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   const auto run = [&](const std::vector<float>& words) {
@@ -259,9 +275,8 @@ void ProductionOrder(std::mt19937& rng) {
     x = normal(rng);
   const Device device_residual(residual), device_writer(writer),
       device_direction(direction), settings(Settings(0, 0.75F, 0));
-  hip::LaunchQwenAbliterateRows(device_writer.data, device_direction.data,
-                                settings.data, 0, false, 1, rows, hidden,
-                                nullptr);
+  Writer(device_writer.data, device_direction.data, settings.data, 0, false, 1,
+         rows, hidden, nullptr);
   hip::LaunchBatchedResidualAdd(device_residual.data, device_writer.data,
                                 device_residual.data, rows, hidden, nullptr);
   Check(hipDeviceSynchronize());
@@ -308,9 +323,8 @@ void ResidualFormula(std::uint32_t hidden, std::mt19937& rng) {
   for (auto& x : values)
     x = normal(rng);
   const Device device_rows(values), device_directions(directions);
-  hip::LaunchQwenAbliterateResidualRows(device_rows.data,
-                                        device_directions.data, spans, 1, 2,
-                                        rows, hidden, nullptr);
+  Residual(device_rows.data, device_directions.data, spans, 1, 2, rows, hidden,
+           nullptr);
   Check(hipDeviceSynchronize());
   const auto actual = device_rows.Read(values.size());
   CheckClose(actual, Reference(values, direction, row_weights, hidden),
@@ -328,8 +342,7 @@ void ResidualFormula(std::uint32_t hidden, std::mt19937& rng) {
   }
   // No residual session: nothing launches (a null direction would fault).
   const TestBatch off({{rows, full.data, nullptr}}, true);
-  hip::LaunchQwenAbliterateResidualRows(device_rows.data, nullptr, off, 1, 2,
-                                        rows, hidden, nullptr);
+  Residual(device_rows.data, nullptr, off, 1, 2, rows, hidden, nullptr);
   Check(hipDeviceSynchronize());
   Require(device_rows.Read(values.size()) == actual,
           "OFF residual launch changed rows");
@@ -353,8 +366,8 @@ void ResidualGraphFollowsSettings(std::mt19937& rng) {
   hipGraph_t graph = nullptr;
   hipGraphExec_t exec = nullptr;
   Check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-  hip::LaunchQwenAbliterateResidualRows(rows.data, device_directions.data,
-                                        settings.data, 0, 1, 1, hidden, stream);
+  Residual(rows.data, device_directions.data, settings.data, 0, 1, 1, hidden,
+           stream);
   Check(hipStreamEndCapture(stream, &graph));
   Check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   const auto run = [&](const std::vector<float>& words) {
@@ -394,14 +407,12 @@ void ResidualProductionOrder(std::mt19937& rng) {
     x = normal(rng);
   const Device device_residual(residual), device_writer(writer),
       device_direction(direction), settings(Settings3(0, 0, 0.5F, 1));
-  hip::LaunchQwenAbliterateRows(device_writer.data, device_direction.data,
-                                settings.data, 0, true, 1, rows, hidden,
-                                nullptr);
+  Writer(device_writer.data, device_direction.data, settings.data, 0, true, 1,
+         rows, hidden, nullptr);
   hip::LaunchBatchedResidualAdd(device_residual.data, device_writer.data,
                                 device_residual.data, rows, hidden, nullptr);
-  hip::LaunchQwenAbliterateResidualRows(device_residual.data,
-                                        device_direction.data, settings.data,
-                                        0, 1, rows, hidden, nullptr);
+  Residual(device_residual.data, device_direction.data, settings.data, 0, 1,
+           rows, hidden, nullptr);
   Check(hipDeviceSynchronize());
   const auto projected =
       Reference(writer, direction, std::vector<float>(rows, .5F), hidden);
@@ -467,9 +478,9 @@ void SubspaceFormula(std::uint32_t hidden, std::uint32_t k, bool residual,
     bool preserve;
   };
   const std::vector<Row> expected_rows{
-      {8, k, 1, false},  {8, k, 1, false},        {0, 1, 0, false},
-      {8, k, .5, true},  {8, k, .5, true},        {16, other_k, 2, false},
-      {16, k, 0, true},  {0, 1, 0, false}};
+      {8, k, 1, false}, {8, k, 1, false}, {0, 1, 0, false},
+      {8, k, .5, true}, {8, k, .5, true}, {16, other_k, 2, false},
+      {16, k, 0, true}, {0, 1, 0, false}};
   const auto rows = static_cast<std::uint32_t>(expected_rows.size());
   std::normal_distribution<float> normal(0.F, 3.F);
   std::vector<float> values(std::size_t{rows} * hidden);
@@ -480,16 +491,15 @@ void SubspaceFormula(std::uint32_t hidden, std::uint32_t k, bool residual,
     for (std::uint32_t j = 0; j < expected_rows[r].count; ++j)
       for (std::uint32_t i = 0; i < hidden; ++i)
         values[std::size_t{r} * hidden + i] +=
-            4 * directions[(std::size_t{expected_rows[r].first} + j) * hidden +
-                           i];
+            4 *
+            directions[(std::size_t{expected_rows[r].first} + j) * hidden + i];
   const Device device_rows(values), device_directions(directions);
   if (residual)
-    hip::LaunchQwenAbliterateResidualRows(device_rows.data,
-                                          device_directions.data, spans, 1, 2,
-                                          rows, hidden, nullptr);
+    Residual(device_rows.data, device_directions.data, spans, 1, 2, rows,
+             hidden, nullptr);
   else
-    hip::LaunchQwenAbliterateRows(device_rows.data, device_directions.data,
-                                  spans, 1, true, 2, rows, hidden, nullptr);
+    Writer(device_rows.data, device_directions.data, spans, 1, true, 2, rows,
+           hidden, nullptr);
   Check(hipDeviceSynchronize());
   const auto actual = device_rows.Read(values.size());
   for (std::uint32_t r = 0; r < rows; ++r) {
@@ -503,10 +513,9 @@ void SubspaceFormula(std::uint32_t hidden, std::uint32_t k, bool residual,
       continue;
     }
     CheckRows(got,
-              sub::ReferenceRow(y,
-                                directions.data() +
-                                    std::size_t{row.first} * hidden,
-                                row.count, row.weight, row.preserve, hidden),
+              sub::ReferenceRow(
+                  y, directions.data() + std::size_t{row.first} * hidden,
+                  row.count, row.weight, row.preserve, hidden),
               5e-5, "subspace projection differs from the FP64 formula");
     double before = 0, after = 0;
     for (std::uint32_t i = 0; i < hidden; ++i) {
@@ -546,18 +555,14 @@ void SingleDirectionMatchesD16(std::uint32_t hidden, std::mt19937& rng) {
   for (const bool residual : {false, true}) {
     const Device current(values), reference(values);
     if (residual)
-      hip::LaunchQwenAbliterateResidualRows(current.data,
-                                            device_directions.data,
-                                            settings.data, 1, 2, rows, hidden,
-                                            nullptr);
+      Residual(current.data, device_directions.data, settings.data, 1, 2, rows,
+               hidden, nullptr);
     else
-      hip::LaunchQwenAbliterateRows(current.data, device_directions.data,
-                                    settings.data, 1, true, 2, rows, hidden,
-                                    nullptr);
+      Writer(current.data, device_directions.data, settings.data, 1, true, 2,
+             rows, hidden, nullptr);
     sub::D16AbliterateRows<<<rows, 256>>>(reference.data,
-                                          device_directions.data,
-                                          settings.data, residual ? 6 : 4,
-                                          hidden);
+                                          device_directions.data, settings.data,
+                                          residual ? 6 : 4, hidden);
     Check(hipGetLastError());
     Check(hipDeviceSynchronize());
     const auto a = current.Read(values.size());
@@ -585,9 +590,8 @@ void SubspaceGraphFollowsSettings(std::mt19937& rng) {
   hipGraph_t graph = nullptr;
   hipGraphExec_t exec = nullptr;
   Check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-  hip::LaunchQwenAbliterateResidualRows(rows.data, device_directions.data,
-                                        settings.data, 1, 2, 1, hidden,
-                                        stream);
+  Residual(rows.data, device_directions.data, settings.data, 1, 2, 1, hidden,
+           stream);
   Check(hipStreamEndCapture(stream, &graph));
   Check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   const auto run = [&](const std::vector<float>& words) {
@@ -601,13 +605,13 @@ void SubspaceGraphFollowsSettings(std::mt19937& rng) {
   };
   Require(run(PackedSettings(0, 4, true, 0, 0)) == values,
           "zero strength changed a row");
-  CheckRows(run(PackedSettings(0, 4, false, 0, 1)),
-            sub::ReferenceRow(values.data(), directions.data(), 4, 1, false,
-                              hidden),
-            5e-5, "graph ignored an in-place direction count");
+  CheckRows(
+      run(PackedSettings(0, 4, false, 0, 1)),
+      sub::ReferenceRow(values.data(), directions.data(), 4, 1, false, hidden),
+      5e-5, "graph ignored an in-place direction count");
   CheckRows(run(PackedSettings(2, 6, true, 0, .5F)),
-            sub::ReferenceRow(values.data(), directions.data() + 2 * hidden,
-                              6, .5, true, hidden),
+            sub::ReferenceRow(values.data(), directions.data() + 2 * hidden, 6,
+                              .5, true, hidden),
             5e-5, "graph ignored in-place norm preservation");
   Check(hipGraphExecDestroy(exec));
   Check(hipGraphDestroy(graph));

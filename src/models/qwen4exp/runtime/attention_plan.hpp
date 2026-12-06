@@ -6,7 +6,7 @@
 #include <compare>
 #include <cstdint>
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -300,7 +300,14 @@ inline std::vector<core::plan::BoundLaunch> BuildAttentionPlan(
     project(2, "project_k", "project_q8_k", k);
     project(4, "project_v", "project_q8_v", v);
     if (a.terms)
-      op("qkv_terms", {x, qg, k, v}, {qg, k, v});
+      adapt::AppendAddTerm(graph, adapt::AddTerm::kLora,
+                           {"qkv_terms",
+                            Shape::PassRows(w.packed),
+                            {x, qg, k, v},
+                            {qg, k, v},
+                            0,
+                            lane,
+                            join});
   }
   if (a.queries) {
     if (a.packed_gate)

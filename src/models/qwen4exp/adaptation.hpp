@@ -12,7 +12,7 @@
 
 namespace gufo::models::qwen4exp {
 
-/// Roles the executor adds a LoRA delta after (Executor::LoraAfter and the
+/// Roles the executor adds a LoRA delta after (the projection plan and the
 /// head hooks) for a GGUF (`exl3` false) or EXL3 model: the output head
 /// (AR, MTP draft head, draft-vocabulary prefix), attention q/k/v/o and the
 /// indexer, the linear-attention projections, the router, the shared and

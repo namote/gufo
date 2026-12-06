@@ -2,7 +2,7 @@
 
 #include <compare>
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -162,7 +162,9 @@ inline std::vector<core::plan::BoundLaunch> BuildGdnPlan(
       operands.push_back(ab);
     auto reads = operands;
     reads.push_back(mixed);
-    add("terms", std::move(reads), std::move(operands), g.hidden);
+    adapt::AppendAddTerm(graph, adapt::AddTerm::kLora,
+                         {"terms", Shape::PassRows(g.hidden), std::move(reads),
+                          std::move(operands)});
   }
   if (recipe.alpha == GdnAlpha::kFused)
     add("alpha", {mixed}, {ab}, g.alpha_rows, g.hidden);

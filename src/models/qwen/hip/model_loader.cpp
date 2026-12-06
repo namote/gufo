@@ -435,7 +435,10 @@ QwenGpuModel::QwenGpuModel(
       exl3_bytes_(exl3_bytes),
       abliteration_(std::move(abliteration)),
       abliteration_directions_(abliteration_directions),
+      row_terms_(abliteration_directions, weights_.config.num_layers,
+                 weights_.config.hidden_size),
       lora_(std::move(lora)),
+      terms_(weights_, lora_.get()),
       sampling_preset_(sampling_preset) {}
 
 std::shared_ptr<const adapt::SessionLoras> QwenGpuModel::AllLoras() const {

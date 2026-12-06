@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN_HIP_EXECUTOR_HPP_
 #define GUFO_MODELS_QWEN_HIP_EXECUTOR_HPP_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -37,6 +38,7 @@
 #include "src/core/hip/kv_block_session.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/lora.hpp"
+#include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/kvarn.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
@@ -140,6 +142,7 @@ public:
   [[nodiscard]] const QwenLoraDevice* LoraDevice() const noexcept {
     return lora_.get();
   }
+  const QwenTermPlans& Terms() const { return terms_; }
   /// Every loaded adapter stacked in load order at its `--lora` scale (the
   /// CLI's prompt and bench); null without any. Throws
   /// std::invalid_argument for unknown or repeated adapter names.
@@ -150,10 +153,9 @@ public:
       const noexcept {
     return abliteration_.get();
   }
-  /// Device copy of every Abliteration()->directions row; null without a
-  /// profile.
-  [[nodiscard]] const float* AbliterationDirections() const noexcept {
-    return abliteration_directions_;
+  /// Writer and residual projections bound to the loaded direction table.
+  [[nodiscard]] const QwenAbliterationPlan& RowTerms() const noexcept {
+    return row_terms_;
   }
 
   [[nodiscard]] const std::shared_ptr<models::qwen::vision::Encoder>&
@@ -194,7 +196,9 @@ private:
   std::size_t exl3_bytes_{0};
   std::shared_ptr<const models::qwen::AbliterationProfile> abliteration_;
   float* abliteration_directions_{nullptr};
+  QwenAbliterationPlan row_terms_;
   std::unique_ptr<const QwenLoraDevice> lora_;
+  QwenTermPlans terms_;
   sampling::TextModelPreset sampling_preset_{
       sampling::TextModelPreset::kUnspecified};
 };
@@ -858,7 +862,7 @@ public:
   }
   /// The LoRA hooks of a pass of this session alone over `rows` rows
   /// (inactive while OFF), on `stream` (default: the session's own).
-  [[nodiscard]] QwenLoraPass LoraPass(hipStream_t stream = nullptr) const;
+  [[nodiscard]] QwenTerms LoraPass(hipStream_t stream = nullptr) const;
   /// Whether this session adapts the output head.
   [[nodiscard]] bool AdaptsHead() const noexcept;
   /// The head delta of the DFlash drafter's proposal rows (plain normed rows
@@ -1109,23 +1113,43 @@ private:
   /// drafter's head, and the plain head rows. Allocated when first turned ON
   /// and kept until destruction (a captured graph points at them).
   std::shared_ptr<const adapt::SessionLoras> lora_;
-  std::vector<bool> lora_mask_;
+  std::vector<QwenBoundLayer> term_selection_;
+  std::unique_ptr<QwenTermScratch> term_workspace_, draft_term_workspace_;
   std::uint64_t lora_mask_identity_{0};
   QwenLoraWord* lora_words_{nullptr};
   float* lora_t_{nullptr};
   float* lora_t_draft_{nullptr};
   float* lora_plain_{nullptr};
-  /// This session's rows of a batched pass ending at `end_row`.
-  [[nodiscard]] QwenLoraRows LoraRows(std::uint32_t end_row) const noexcept {
-    return {end_row, lora_ ? lora_words_ : nullptr,
-            lora_ ? &lora_mask_ : nullptr};
+  template<class Items, class End>
+  static QwenTerms BatchTerms(const Items& items, End end, hipStream_t stream,
+                              float** plain) {
+    const auto active = std::ranges::find_if(
+        items, [](const auto& item) { return bool(item.executor->lora_); });
+    if (active == items.end())
+      return {};
+    const auto& owner = *active->executor;
+    auto& scratch = *owner.term_workspace_;
+    if (items.size() > scratch.spans.size())
+      throw std::length_error("LoRA batch exceeds pass capacity");
+    std::copy(owner.term_selection_.begin(), owner.term_selection_.end(),
+              scratch.selected.begin());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto& e = *items[i].executor;
+      scratch.spans[i] = {end(i), e.lora_ ? e.lora_words_ : nullptr};
+      if (e.lora_ && &e != &owner)
+        for (std::size_t j = 0; j < scratch.selected.size(); ++j)
+          for (std::size_t k = 0; k < scratch.selected[j].size(); ++k)
+            if (!e.term_selection_[j][k]->empty())
+              scratch.selected[j][k] = e.term_selection_[j][k];
+    }
+    *plain = owner.lora_plain_;
+    return {owner.model_->LoraDevice(),
+            &scratch,
+            scratch.selected,
+            std::span(scratch.spans).first(items.size()),
+            owner.lora_t_,
+            stream};
   }
-  /// A batched pass's LoRA hooks over `rows` (one per session) on `stream`;
-  /// inactive unless some session adapts a matrix.
-  [[nodiscard]] static QwenLoraPass BatchLoraPass(
-      std::span<QwenGpuExecutor* const> executors,
-      std::span<const std::uint32_t> end_rows, hipStream_t stream,
-      float** plain);
   ActivationObserver activation_observer_;
 };
 

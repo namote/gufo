@@ -138,11 +138,14 @@ __global__ void Project(float* output, const float* directions,
       settings, weight_index, hidden);
 }
 
-void Launch(float* output, const float* directions,
-            std::span<const AbliterationSpan> spans, std::uint32_t layer,
-            qwen::AbliterationPoint point, std::uint32_t layers,
-            std::uint32_t tokens, std::uint32_t hidden, std::uint32_t streams,
-            hipStream_t stream) {
+}  // namespace
+
+void AbliterateSiteRows(float* output, const float* directions,
+                        std::span<const AbliterationSpan> spans,
+                        std::uint32_t layer, qwen::AbliterationPoint point,
+                        std::uint32_t layers, std::uint32_t tokens,
+                        std::uint32_t hidden, std::uint32_t streams,
+                        hipStream_t stream) {
   if (spans.size() > 8)
     throw std::invalid_argument("abliteration batch exceeds eight sessions");
   if (layer >= layers)
@@ -163,14 +166,13 @@ void Launch(float* output, const float* directions,
       qwen::AbliterationWeightIndex(layers, layer, point), layer, hidden,
       streams);
 }
-}  // namespace
 
 void AbliterateBatchRows(float* output, const float* directions,
                          std::span<const AbliterationSpan> spans,
                          std::uint32_t layer, bool mlp, std::uint32_t layers,
                          std::uint32_t rows, std::uint32_t hidden,
                          hipStream_t stream) {
-  Launch(
+  AbliterateSiteRows(
       output, directions, spans, layer,
       mlp ? qwen::AbliterationPoint::kMlp : qwen::AbliterationPoint::kAttention,
       layers, rows, hidden, 1, stream);
@@ -320,8 +322,9 @@ void AbliterateResidualBatchRows(float* res, const float* directions,
                                  std::uint32_t layer, std::uint32_t layers,
                                  std::uint32_t tokens, std::uint32_t hidden,
                                  std::uint32_t streams, hipStream_t stream) {
-  Launch(res, directions, spans, layer, qwen::AbliterationPoint::kResidual,
-         layers, tokens, hidden, streams, stream);
+  AbliterateSiteRows(res, directions, spans, layer,
+                     qwen::AbliterationPoint::kResidual, layers, tokens, hidden,
+                     streams, stream);
 }
 
 // Loaded at executor creation (code_objects.hpp).

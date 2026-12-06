@@ -1,20 +1,6 @@
 #ifndef GUFO_MODELS_QWEN_HIP_LORA_HPP_
 #define GUFO_MODELS_QWEN_HIP_LORA_HPP_
 
-// Per-session multi-LoRA of the Qwen 27B runtime: device residency of every
-// loaded adapter (QwenLoraDevice, shared by every session of a model), and the
-// after-matrix hooks of one forward pass (QwenLoraPass) over the rows of its
-// sessions. Each session owns its device words ([matrix][stack stride] slot
-// and scale), which the shrink/expand kernels read at run time, so a captured
-// decode graph follows changes of adapters and scales; only a change of the set
-// of adapted matrices changes the launched kernels (and the graph key).
-//
-// Inputs: every hook reads the matrix input as its route leaves it. For a
-// prism-rotated input group (QwenLayerRotation) that is the rotated row, so
-// Upload folds the group's rotation into A (A' = A·D·H, as the loader folds
-// ssm_alpha/ssm_beta). The head reads plain normed rows on every route
-// (QwenHeadLora), the same rows the DFlash drafter hands its head delta.
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "src/core/adapt/lora_registry.hpp"
@@ -31,7 +18,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/adapt/lora_device.hpp"
+#include "src/core/adapt/projection_terms.hpp"
 
 namespace gufo::hip {
 
@@ -46,86 +33,69 @@ std::unique_ptr<const QwenLoraDevice> UploadQwenLoras(
     std::shared_ptr<const adapt::LoraRegistry> registry,
     const models::QwenModelWeights& weights, std::string* error);
 
-/// One session's rows of a pass: rows [previous end_row, end_row) read
-/// `words` ([matrix][stack stride], null for a session without LoRA)
-/// where `mask` (one bit per QwenLoraDevice matrix) is set.
-struct QwenLoraRows {
-  std::uint32_t end_row{0};
-  const QwenLoraWord* words{nullptr};
-  const std::vector<bool>* mask{nullptr};
+// Full-attention and SSM layers bind different matrices at their input and
+// writer.
+enum class QwenSite { kInputs, kWriter, kGateUp, kDown, kHead, kCount };
+using QwenBoundLayer = std::array<const adapt::ProjectionTerms*,
+                                  static_cast<unsigned>(QwenSite::kCount)>;
+using QwenLayerTerms =
+    std::array<adapt::ProjectionTerms, static_cast<unsigned>(QwenSite::kCount)>;
+struct QwenTermPlans {
+  QwenTermPlans(const models::QwenModelWeights&, const QwenLoraDevice*);
+  std::vector<QwenLayerTerms> layers;  // head at zero; layer l at l+1
+  inline static const adapt::ProjectionTerms empty{};
+  std::vector<QwenBoundLayer> Selection(
+      const std::vector<bool>& matrix_mask) const;
 };
-
-/// The after-matrix hooks of one forward pass. A default pass, or one whose
-/// sessions adapt nothing, is inactive: every query answers false and every
-/// hook launches nothing, so unadapted passes keep their routes and kernels.
-class QwenLoraPass {
-public:
-  QwenLoraPass() = default;
-  /// `rows` (end rows
-  /// ascending), the pass's delta scratch `t` (ScratchFloats() of the
-  /// device) and the stream every hook launches on. Throws
-  /// std::invalid_argument for too many sessions.
-  QwenLoraPass(const QwenLoraDevice* device, std::span<const QwenLoraRows> rows,
-               float* t, hipStream_t stream);
-
-  [[nodiscard]] bool active() const noexcept { return active_; }
-  /// Whether some session of the pass adapts (role, layer).
-  [[nodiscard]] bool Adapts(adapt::MatrixRole role,
-                            std::uint32_t layer) const noexcept;
-  [[nodiscard]] bool AdaptsAny(std::initializer_list<adapt::MatrixRole> roles,
-                               std::uint32_t layer) const noexcept;
-  /// Whether some session adapts any layer matrix (not the head).
-  [[nodiscard]] bool AdaptsLayers() const noexcept { return layers_; }
-  [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
-
-  /// y[row][c] += the stacked deltas of (role, layer) for pass rows
-  /// [first_row, first_row + rows): x rows [rows][ldx] are the matrix input,
-  /// y rows [rows][ldy] its output columns [0, out). Launches nothing when
-  /// no session of those rows adapts the matrix.
-  void After(adapt::MatrixRole role, std::uint32_t layer, const float* x,
-             std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
-             std::uint32_t first_row = 0) const;
-  /// The same from F16 input rows (the FP16 prefill's staged rows).
-  void After(adapt::MatrixRole role, std::uint32_t layer, const __half* x,
-             std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
-             std::uint32_t first_row = 0) const;
-
-  struct Output {
-    adapt::MatrixRole role;
-    float* y;
-    std::size_t ldy;
-  };
-
-  template<std::size_t N>
-  void AfterGroup(std::uint32_t layer, const float* x, std::size_t ldx,
-                  std::uint32_t rows, const Output (&outputs)[N]) const {
-    if (!active_)
-      return;
-    std::array<adapt::LoraDevice::ProjectionView, N> projections;
-    AfterOutputs(layer, {x, nullptr}, ldx, rows, 0, outputs, projections);
+struct QwenTermScratch {
+  adapt::LoraDevice::Workspace workspace;
+  std::vector<adapt::LoraDevice::Span> spans;
+  std::vector<QwenBoundLayer> selected;
+};
+struct QwenTerms {
+  const QwenLoraDevice* device{};
+  QwenTermScratch* scratch{};
+  std::span<const QwenBoundLayer> selected;
+  std::span<const adapt::LoraDevice::Span> spans;
+  float* t{};
+  hipStream_t stream{};
+  bool active() const { return device != nullptr; }
+  const adapt::ProjectionTerms& Group(QwenSite site, unsigned layer) const {
+    return device ? *selected[layer == adapt::kGlobalLayer ? 0 : 1 + layer]
+                             [static_cast<unsigned>(site)]
+                  : QwenTermPlans::empty;
   }
-
-private:
-  void AfterOutputs(
-      std::uint32_t layer, adapt::LoraInput input, std::size_t ldx,
-      std::uint32_t rows, std::uint32_t first_row,
-      std::span<const Output> outputs,
-      std::span<adapt::LoraDevice::ProjectionView> projections) const;
-  const QwenLoraDevice* device_{nullptr};
-  std::vector<QwenLoraRows> rows_;
-  std::vector<bool> union_;  ///< per device matrix: some session adapts it
-  float* t_{nullptr};
-  hipStream_t stream_{nullptr};
-  bool active_{false};
-  bool layers_{false};
+  struct Output {
+    float* y;
+    std::size_t stride;
+  };
+  template<class T, std::size_t N>
+  void Run(QwenSite site, unsigned layer, const T* x, std::size_t ldx,
+           const Output (&outputs)[N], unsigned rows,
+           unsigned first = 0) const {
+    if (!device)
+      return;
+    std::array<adapt::TermOperand, N> operands{};
+    for (std::size_t i = 0; i < N; ++i) {
+      if constexpr (std::is_same_v<T, float>)
+        operands[i].input.f32 = x;
+      else
+        operands[i].input.f16 = x;
+      operands[i].columns = {outputs[i].y,
+                             static_cast<unsigned>(outputs[i].stride), 0,
+                             nullptr, 0};
+    }
+    Group(site, layer)
+        .Run(device, scratch->workspace, stream, t, ldx, rows, operands, {},
+             spans, first);
+  }
 };
-
 /// The head's delta for `rows` pass rows from `first_row`: x is the plain
 /// normed rows; with a rotated head (weights.head_in_rotation) the caller's
 /// normed rows are rotated, so the plain rows are normed again from
 /// `hidden` ([rows][hidden]) into `plain` ([kQwenLoraHeadRows][hidden]).
 /// `logits` rows have `ldl` floats.
-void QwenHeadLora(const QwenLoraPass& pass,
+void QwenHeadLora(const QwenTerms& pass,
                   const models::QwenModelWeights& weights, const float* hidden,
                   const float* normed, float* plain, float* logits,
                   std::size_t ldl, std::uint32_t rows,

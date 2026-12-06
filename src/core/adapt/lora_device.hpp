@@ -2,6 +2,7 @@
 
 #include <functional>
 
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/text/capacities.hpp"
@@ -65,26 +66,48 @@ public:
     return capacities_.lora_stack;
   }
   [[nodiscard]] std::size_t ScratchFloats() const noexcept;
-  [[nodiscard]] std::vector<Word> Words(const SessionLoras& loras,
-                                        std::vector<bool>* mask) const;
-  using ProjectionView =
-      kernels::rocm::adapt::LoraProjection<std::vector<Span>>;
-  static ProjectionView Projection(std::span<const Span> spans,
-                                   const LoraColumns& col);
-  bool ApplyGroup(hipStream_t stream, float* t, LoraInput x, std::uint32_t ldx,
-                  std::uint32_t rows,
-                  std::span<const ProjectionView> projections, Rows map,
-                  std::string* error) const;
-  void Apply(hipStream_t stream, float* t, std::span<const Span> spans,
-             const float* x, std::size_t ldx, float* y, std::size_t ldy,
-             std::uint32_t cols, std::uint32_t rows, Rows map = {},
-             const std::int32_t* colmap = nullptr) const;
+  [[nodiscard]] std::vector<Word> Words(
+      const SessionLoras& loras, std::vector<bool>* mask = nullptr) const;
+  using ProjectionView = kernels::rocm::adapt::LoraDecodeProjection;
+  struct Target {
+    int matrix;
+    LoraColumns columns;
+  };
+  struct Workspace {
+    std::vector<Target> targets;
+    std::vector<Span> spans;
+    std::vector<ProjectionView> views;
+  };
+  [[nodiscard]] Workspace MakeWorkspace() const;
+  /// Each span names a session's entire [matrix][stack] device table. Outputs
+  /// share one row map; matrix offsets and scales are consumed on the device.
+  template<class SpanAt>
+  bool Run(Workspace& workspace, hipStream_t stream, float* t, LoraInput x,
+           std::uint32_t ldx, std::uint32_t rows,
+           std::span<const Target> targets, Rows map, std::size_t span_count,
+           SpanAt span_at, std::string* error) const {
+    if (!rows || targets.empty())
+      return true;
+    auto spans = PackTermRows(std::span(workspace.spans), span_count, span_at);
+    if (!spans) {
+      if (error)
+        *error = "LoRA pass exceeds loaded span capacity";
+      return false;
+    }
+    if (spans->empty() || (spans->size() == 1 && !spans->front().words))
+      return true;
+    return RunTargets(workspace, stream, t, x, ldx, rows, targets, map, *spans,
+                      error);
+  }
 
 private:
-  bool ApplyRows(hipStream_t stream, float* t, const ProjectionView& col,
-                 kernels::rocm::adapt::LoraSpans part, LoraInput x,
-                 std::uint32_t ldx, std::uint32_t rows, Rows map,
-                 std::string* error) const;
+  bool RunTargets(Workspace&, hipStream_t, float*, LoraInput, std::uint32_t,
+                  std::uint32_t, std::span<const Target>, Rows,
+                  std::span<const Span>, std::string*) const;
+  kernels::rocm::adapt::LoraSpans StoreRows(hipStream_t stream, float* t,
+                                            std::span<const Span> rows) const;
+  bool ApplyGroup(hipStream_t, float*, LoraInput, std::uint32_t, std::uint32_t,
+                  std::span<const ProjectionView>, Rows, std::string*) const;
   std::size_t delta_floats_{};
   core::Capacities capacities_{};
   LoraDevice() = default;

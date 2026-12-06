@@ -344,8 +344,9 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   view.abliteration_add_sites_ = source.abliteration_add_sites_;
   view.abliteration_add_first_ = source.abliteration_add_first_;
   view.lora_ = source.lora_;
+  view.body_terms_ = source.body_terms_;
+  view.head_terms_ = source.head_terms_;
   view.lora_words_ = source.lora_words_;
-  view.lora_matrices_ = source.lora_matrices_;
   view.attention_ = source.attention_;
   view.linear_.resize(source.linear_.size());
   view.blocks_ = PooledBlocksAt(c, view.position_, source.blocks_).after;

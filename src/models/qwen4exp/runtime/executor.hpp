@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/core/adapt/lora_device.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/host_allocations.hpp"
@@ -67,6 +68,8 @@ struct ConvertedRows {
 class Executor;
 class SnapshotAllocator;
 struct ArgmaxCandidate;
+struct AbliterationSpan;
+struct AbliterationAddSpan;
 struct SnapshotHeader;
 struct SnapshotRegistry;
 struct SnapshotLineage;
@@ -219,13 +222,15 @@ public:
   /// Stacked LoRA adapters (Executor::UploadLoras) for the passes that
   /// follow; null or empty turns them OFF. Indices and scales are written in
   /// place to this session's device words, which captured graphs read at run
-  /// time; a change of the set of adapted matrices drops recorded graphs.
+  /// time. A change between the base and adapted body drops recorded graphs.
   /// Throws std::invalid_argument for an adapter the executor did not upload.
   void ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras);
   /// The session's stacked adapters while ON, else null.
   [[nodiscard]] const adapt::SessionLoras* Lora() const noexcept {
     return lora_.get();
   }
+  [[nodiscard]] bool HasBodyTerms() const noexcept { return body_terms_; }
+  [[nodiscard]] bool HasHeadTerms() const noexcept { return head_terms_; }
   /// The session's effective settings while ON, else null.
   [[nodiscard]] const qwen::AbliterationSettings* Abliteration() const {
     return abliteration_.get();
@@ -414,13 +419,11 @@ private:
   /// site's suppression block.
   std::vector<std::uint8_t> abliteration_add_sites_;
   std::uint32_t abliteration_add_first_{0};
-  /// ConfigureLora: the stacked adapters while ON, their device words
-  /// ([adapted matrices][stack stride] LoraWord, allocated when first
-  /// turned ON and kept: graph arguments point at it; shared with checkpoint
-  /// views) and which adapted matrices any of them adapts.
+  /// Session adapter words [matrix][stack] keep a stable device address
+  /// from session creation, including when all rows are disabled.
   std::shared_ptr<const adapt::SessionLoras> lora_;
   std::shared_ptr<LoraWord> lora_words_;
-  std::vector<bool> lora_matrices_;
+  bool body_terms_{}, head_terms_{};
   /// SetDetection and the last scored pass (DetectorPass).
   bool detect_{false};
   std::vector<float> detect_scores_;
@@ -649,13 +652,11 @@ public:
   /// `session`'s output-head LoRA delta on `rows` full-vocabulary logit
   /// rows ([rows][vocab]) from their head input rows x ([rows][hidden]) on
   /// stream(): the DFlash-2 drafter scores with this model's head. Nothing
-  /// is launched when the session adapts no head.
+  /// is launched when the registry has no head weights.
   bool AddHeadLora(const Session& session, const float* x, float* logits,
                    std::uint32_t rows, std::string* error) const {
     return HeadLora(session, x, logits, rows, error);
   }
-  /// Whether `session` adapts the output head (AddHeadLora launches).
-  [[nodiscard]] bool AdaptsHead(const Session& session) const noexcept;
   Executor(const Executor&) = delete;
   Executor& operator=(const Executor&) = delete;
 
@@ -1147,6 +1148,19 @@ private:
   void KeepDetectorScores(Session& session, std::uint32_t first_row,
                           std::uint32_t rows, std::uint32_t first_position,
                           bool prefill) const;
+  struct BatchPlans;
+  struct DensePrograms;
+  struct GdnPrograms;
+  struct AttentionLayer;
+  struct MoePrograms;
+  struct LayerPlans {
+    std::shared_ptr<const BatchPlans> batch;
+    std::shared_ptr<const DensePrograms> dense;
+    std::shared_ptr<const GdnPrograms> gdn;
+    std::vector<std::shared_ptr<const AttentionLayer>> attention;
+    std::shared_ptr<const MoePrograms> moe;
+  };
+  LayerPlans plans_;
   /// The uploaded LoRA adapters (UploadLoras); null without any.
   struct LoraDevice;
   std::shared_ptr<LoraDevice> lora_;
@@ -1154,15 +1168,8 @@ private:
   /// from the uploaded layers; fails when an adapted matrix has no device
   /// tensor of its geometry.
   bool BindLoraHooks(LoraDevice& device, std::string* error) const;
-  /// `session`'s words for adapted matrix `matrix` (LoraDevice::matrices
-  /// index), or null when the session does not adapt it.
-  [[nodiscard]] const LoraWord* LoraWords(const Session& session,
-                                          int matrix) const noexcept;
   using LoraColumns = adapt::LoraColumns;
   using LoraInput = adapt::LoraInput;
-  bool ApplyHead(std::span<const LoraSpan> spans, const float* x,
-                 std::uint32_t rows, std::span<const LoraColumns> columns,
-                 std::string* error) const;
   /// The output head's delta on `rows` full-vocabulary logit rows
   /// ([rows][vocab]) of `session` from its head input rows `x`.
   bool HeadLora(const Session& session, const float* x, float* logits,
@@ -1171,49 +1178,36 @@ private:
   /// several sessions: `spans` holds each session's end row counted from
   /// the pass's row 0 (any number of sessions); x and logits point at
   /// first_row.
-  bool HeadLoraRows(
-      std::span<const std::pair<std::uint32_t, const Session*>> spans,
-      std::uint32_t first_row, const float* x, float* logits,
-      std::uint32_t rows, std::string* error) const;
+  bool HeadLoraRows(std::span<const LoraSpan> spans, std::uint32_t first_row,
+                    const float* x, float* logits, std::uint32_t rows,
+                    std::string* error) const;
   /// A small-head draft row ([prefix][kMtpDraftExtraRows], DraftLogits):
   /// the prefix columns read B rows 0.., the table columns the session's
   /// draft IDs (empty slots skipped).
   bool DraftHeadLora(const Session& session, const float* x, float* logits,
                      std::string* error) const;
+  bool HeadTerms(std::span<const LoraSpan> tables, std::uint32_t first,
+                 const float* x, std::uint32_t rows,
+                 std::span<const LoraColumns> columns,
+                 std::string* error) const;
 
-  // The after-matrix hooks of the layer matrices (host.md 3.2.4). A pass
-  // names its sessions' rows (LoraPassScope); the outermost projection call
-  // (Dense, DenseBatch, Exl3Group, Exl3DensePrefill, DenseSharedSlices) then
-  // adds the deltas of every adapted matrix it computed from its plain F32
-  // input rows, and the routed experts add theirs per assignment
-  // (LoraAfterExperts). The route rules (route::LoraAllows through
-  // LoraAllows below) keep fused routes from hiding an adapted matrix's
-  // input or output. Without a scope, or when no session of the pass adapts
-  // a layer matrix, nothing is launched and every rule allows its route.
-  using LoraPassSpan = std::pair<std::uint32_t, const Session*>;
-  static constexpr std::size_t kMaxLoraPassSpans = kScorePackSessions;
+  using LoraPassSpan = LoraSpan;
   struct LoraPassRows {
-    /// Each session's end row, counted from the pass's row 0.
-    std::array<LoraPassSpan, kMaxLoraPassSpans> spans{};
-    std::uint32_t count{0};
-    /// The pass row of the current projection's row 0 (LoraRowScope).
-    std::uint32_t row_offset{0};
-    /// Whether any session of the pass adapts a layer matrix.
-    bool active{false};
+    std::span<const LoraPassSpan> spans;
+    std::uint32_t row_offset{};
+    bool active{};
+    const LayerPlans* plans;
   };
-  mutable LoraPassRows lora_pass_;
-  /// The union of the pass's adapted roles per layer ([num_layers + 1], the
-  /// MTP block last), and of its adapted matrices (LoraDevice::matrices order).
-  mutable std::vector<route::AdaptedRoles> lora_pass_roles_;
-  mutable std::vector<bool> lora_pass_matrices_;
-  /// Nesting depth of the hooked projection calls (LoraNest).
-  mutable int lora_depth_{0};
-  /// Opens a pass over `spans` (any number up to kMaxLoraPassSpans) and
-  /// restores the enclosing one on destruction.
+  mutable LoraPassRows lora_pass_{.plans = &plans_};
+  template<class Item>
+  static bool BatchHasBodyTerms(std::span<const Item> items) {
+    return std::ranges::any_of(
+        items, [](const auto& item) { return item.session->HasBodyTerms(); });
+  }
   class LoraPassScope {
   public:
-    LoraPassScope(const Executor& executor,
-                  std::span<const LoraPassSpan> spans);
+    LoraPassScope(const Executor& executor, std::span<const LoraPassSpan> spans,
+                  bool body);
     /// One session's pass over all of its rows.
     LoraPassScope(const Executor& executor, const Session& session);
     ~LoraPassScope();
@@ -1223,20 +1217,7 @@ private:
   private:
     const Executor& executor_;
     LoraPassRows saved_;
-    std::vector<route::AdaptedRoles> saved_roles_;
-    std::vector<bool> saved_matrices_;
-  };
-  /// Within an open pass: the hooks and the route rules see only
-  /// `session` (every row of the call belongs to it), so an unadapted
-  /// session's stretch keeps every route. For the per-session stretches of
-  /// a batch.
-  class LoraSessionScope {
-  public:
-    LoraSessionScope(const Executor& executor, const Session& session)
-        : scope_(executor, session) {}
-
-  private:
-    LoraPassScope scope_;
+    LoraPassSpan single_;
   };
   /// Within an open pass: the current projection's row 0 is `rows` rows
   /// further into the pass (a chunk loop over the pass's rows).
@@ -1254,69 +1235,46 @@ private:
     const Executor& executor_;
     std::uint32_t saved_;
   };
-  /// Counts a hooked projection call: only the outermost one hooks.
-  struct LoraNest {
-    const Executor& executor;
-    bool outer;
-    explicit LoraNest(const Executor& e) noexcept
-        : executor(e), outer(e.lora_depth_++ == 0) {}
-    ~LoraNest() { --executor.lora_depth_; }
-    LoraNest(const LoraNest&) = delete;
-    LoraNest& operator=(const LoraNest&) = delete;
-  };
-  /// Trunk ordinal, followed by the MTP block. A foreign layer has no slot.
   [[nodiscard]] std::size_t LayerIndex(const DeviceLayer& layer) const noexcept;
-  /// The pass's adapted roles in `layer` (a model layer or the MTP block).
-  [[nodiscard]] route::AdaptedRoles LoraRoles(
-      const DeviceLayer& layer) const noexcept;
-  /// route::LoraAllows for the pass's adapted roles in `layer`.
-  [[nodiscard]] bool LoraAllows(route::LoraFusedRoute route,
-                                const DeviceLayer& layer) const noexcept {
-    return !lora_pass_.active || route::LoraAllows(route, LoraRoles(layer));
-  }
-  /// Whether the pass adapts any matrix that `w` computes.
-  [[nodiscard]] bool LoraAdapts(const DeviceTensor& w) const noexcept;
-  /// Adds the deltas of the adapted matrices `w` computes to its output
-  /// rows: x [rows][w.cols] plain input, y the output columns [first_col,
-  /// first_col + cols) of w ([rows][ldy]); cols 0 means all of w's rows.
-  /// Only the matrices that lie wholly in that view. A no-op unless `nest`
-  /// is the outermost hooked call.
-  bool LoraAfter(hipStream_t stream, const LoraNest& nest,
-                 const DeviceTensor& w, const float* x, float* y,
-                 std::uint32_t rows, std::string* error, std::uint32_t ldy = 0,
-                 std::uint32_t first_col = 0, std::uint32_t cols = 0) const;
-  bool LoraAfterGroup(hipStream_t stream,
-                      std::initializer_list<const DeviceTensor*> weights,
-                      std::initializer_list<float*> outputs, const float* x,
-                      std::uint32_t rows, std::string* error, LoraRows map = {},
-                      std::uint32_t per_row = 0, std::uint32_t ldy = 0,
-                      std::uint32_t first_col = 0,
-                      std::uint32_t cols = 0) const;
+  [[nodiscard]] route::AdaptedRoles ResidentTerms(
+      const DeviceLayer&) const noexcept;
+  struct TermPart {
+    int matrix;
+    std::uint32_t offset, cols, per_row;
+  };
+  struct TermWeight {
+    std::span<const TermPart> parts;
+    std::uint32_t rows{}, cols{};
+  };
+  [[nodiscard]] TermWeight BindTermWeight(const DeviceTensor&) const noexcept;
+  bool ProjectionTerms(hipStream_t stream, std::span<const TermWeight> weights,
+                       std::initializer_list<float*> outputs, const float* x,
+                       std::uint32_t rows, std::string* error,
+                       LoraRows map = {}, std::uint32_t per_row = 0,
+                       std::uint32_t ldy = 0, std::uint32_t first_col = 0,
+                       std::uint32_t cols = 0) const;
   /// The routed experts' deltas over `assignments` = tokens * used rows of
   /// y ([assignments][w.rows]) in token-major order: assignment r reads
   /// expert ids[r] and x row r / x_div ([.][w.cols]); x_div = used for the
   /// gate/up projections, 1 for the down projection.
-  bool LoraAfterExperts(const DeviceTensor& w, const float* x, float* y,
-                        std::uint32_t assignments, const std::int32_t* ids,
-                        std::uint32_t x_div, std::uint32_t used,
-                        std::string* error) const;
+  bool ExpertTerms(TermWeight w, const float* x, float* y,
+                   std::uint32_t assignments, const std::int32_t* ids,
+                   std::uint32_t x_div, std::uint32_t used,
+                   std::string* error) const;
   /// The same with any input and destination rows (y's ldy and cols are
   /// w's) and row map: a list sorted by expert (LoraRows::list, source rows
   /// are assignments, `list_rows` entries at most) groups each expert's
   /// rows.
-  bool LoraAfterExperts(const DeviceTensor& w, LoraInput x, LoraColumns y,
-                        std::uint32_t assignments, LoraRows row_map,
-                        std::uint32_t used, std::string* error,
-                        std::uint32_t list_rows = 0) const;
+  bool ExpertTerms(TermWeight w, LoraInput x, LoraColumns y,
+                   std::uint32_t assignments, LoraRows row_map,
+                   std::uint32_t used, std::string* error,
+                   std::uint32_t list_rows = 0) const;
   /// The pass's rows [row_offset, row_offset + rows / per_row) of adapted
   /// matrix `matrix`, each pass row covering `per_row` call rows:
   /// AfterMatrix over the pass row spans.
   /// With a row list (LoraRows::list), every group launches over its
   /// `list_rows` entries.
-  struct LoraTargetView {
-    int matrix;
-    LoraColumns columns;
-  };
+  using LoraTargetView = adapt::LoraDevice::Target;
   bool PassLora(hipStream_t stream, std::span<const LoraTargetView> targets,
                 LoraInput x, std::uint32_t ldx, std::uint32_t rows,
                 std::uint32_t per_row, LoraRows row_map, std::string* error,
@@ -1369,6 +1327,12 @@ private:
     const auto [adds, mask] = SiteAdds(session, site);
     return {SiteAbliteration(session, site), layer, mlp, adds, mask};
   }
+  struct RowTerms;
+  std::vector<core::plan::BoundLaunch> row_terms_;
+  void ApplyRowTerms(float* output, unsigned layer,
+                     adapt::AbliterationPoint point, unsigned rows,
+                     std::span<const AbliterationSpan> projection,
+                     std::span<const AbliterationAddSpan> addition) const;
   void ProjectAbliteration(float* output, std::uint32_t rows,
                            AbliterationSite site) const;
   /// The session's device settings while ON with a nonzero residual strength
@@ -1407,20 +1371,10 @@ private:
   /// `layer`, every HC stream: one session's whole residual site.
   void ProjectResidual(float* res, const Session& session, std::uint32_t layer,
                        std::uint32_t rows) const;
-  /// A batched block output's abliteration (the attention/mixer output
-  /// before the FFN combine, or the FFN output with `ffn`) and its additive
-  /// sites, per session's rows.
-  void AbliterateBatchOutput(std::span<const BatchItem> items,
-                             std::span<const std::uint32_t> offsets,
-                             float* output, std::uint32_t il, bool ffn,
-                             std::uint32_t rows) const;
-  /// A decode batch's additive profiles (R5) at `site` (writer or residual
-  /// rows of `layer`), after its projection: one launch per additive slot
-  /// any session uses. Returns which sessions added.
-  std::array<bool, kBatchSessions> AddBatchSites(
-      std::span<const BatchItem> items, std::span<const std::uint32_t> offsets,
-      float* output, std::uint32_t layer, std::uint32_t site,
-      std::uint32_t rows, bool residual) const;
+  std::array<bool, kBatchSessions> BatchRowTerms(
+      std::span<const BatchItem> items, std::span<const unsigned> offsets,
+      float* output, unsigned layer, adapt::AbliterationPoint point,
+      unsigned rows) const;
   friend struct ExecutorTestAccess;
   // Session::ConfigureLora reads the adapters' device slots.
   friend class Session;
@@ -1474,18 +1428,16 @@ private:
   struct DenseGroup;
   struct GatedCall;
   struct DenseRun;
-  struct DensePrograms;
-  std::shared_ptr<const DensePrograms> dense_programs_;
+  struct ProjectionCall;
   DeviceTensor draft_table_basis_;
   void PrepareDensePlans(const DeviceTensor* packed_kv);
   bool RunDense(ProjectionLaunch launch, const DeviceTensor& weight,
                 const Q8Input& input, float* out, std::string* error,
-                bool batch = false) const;
+                bool batch = false, bool terms = false) const;
   bool Dense(ProjectionLaunch launch, const DeviceTensor& w, const Q8Input& q,
              float* out, std::string* error_msg) const;
   bool DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
                  const Q8Input& q, float* out, std::string* error_msg) const;
-  /// Hooked (LoraAfter) when outermost; the *Impl bodies project only.
   bool Dense(ProjectionLaunch launch, const DeviceTensor& w, const float* x,
              float* out, std::uint32_t n_tokens, std::string* error_msg) const;
   bool DenseImpl(ProjectionLaunch launch, const DeviceTensor& w, const float* x,
@@ -1500,10 +1452,6 @@ private:
                          float* out_a, const DeviceTensor& b, float* out_b,
                          const float* x, std::uint32_t n_tokens,
                          std::string* error_msg) const;
-  bool DenseSharedSlicesImpl(ProjectionLaunch launch, const DeviceTensor& a,
-                             float* out_a, const DeviceTensor& b, float* out_b,
-                             const float* x, std::uint32_t n_tokens,
-                             std::string* error_msg) const;
   /// Cache-only MTP uses the packed GGUF slice or the separate EXL3 K/V
   /// group. Separate outputs retain the full attention path's arithmetic.
   bool MtpKvProjection(const DeviceLayer& layer, std::uint32_t rows,
@@ -1523,8 +1471,7 @@ private:
   /// leaves only that projection's staged input form (F16 rows in
   /// s_.x_half or the tiled Q8 layout in s_.x_q8t, registered in the input
   /// cache); `out` then holds the gate projection, not the result.
-  /// `fused` false (route::LoraFusedRoute::kSharedGatedQ8) keeps the gated
-  /// Q8_0 GEMV off: gate and up materialise for their LoRA hooks.
+  /// Fused projections require an unmodified gate and up.
   enum class GatedRows { kFailed, kF32, kF16, kTiledQ8 };
   GatedRows GatedDense(ProjectionLaunch launch, const DeviceTensor& up,
                        const DeviceTensor& gate, const float* x, float* out,
@@ -1629,8 +1576,6 @@ private:
            bool embeddings_ready = false,
            PrefillCheckpoint* checkpoint = nullptr) const;
   struct GdnRun;
-  struct GdnPrograms;
-  std::shared_ptr<const GdnPrograms> gdn_programs_;
   void PrepareGdnPlans();
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                        const float* x, float* out, std::uint32_t n_tokens,
@@ -1642,10 +1587,8 @@ private:
                        ConvertedRows mixed = {}) const;
   /// `pos`/`first_block` are device values; `start_pos` and `pool_grid`
   /// are their host-side counterparts for the eager-only decisions.
-  struct AttentionLayer;
   struct AttentionCall;
   void PrepareAttentionPlans();
-  std::vector<std::shared_ptr<const AttentionLayer>> attention_plans_;
   bool Attention(const DeviceLayer& l, Session::AttentionState& s,
                  const float* x, float* out, std::uint32_t n_tokens,
                  const std::uint32_t* pos, const std::uint32_t* first_block,
@@ -1688,8 +1631,6 @@ private:
                     void* context, std::string* error) const;
   [[nodiscard]] bool SideBranchAvailable() const noexcept;
   struct MoeRun;
-  struct MoePrograms;
-  std::shared_ptr<const MoePrograms> moe_programs_;
   void PrepareMoePlans();
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
@@ -2013,7 +1954,8 @@ private:
                         std::uint32_t rows, std::string* error,
                         const Exl3DenseWorkspace* workspace = nullptr,
                         hipStream_t launch_stream = nullptr,
-                        const std::uint16_t* rotated_input = nullptr) const;
+                        const std::uint16_t* rotated_input = nullptr,
+                        bool terms = true) const;
   std::shared_ptr<const DenseGroup> PrepareDenseGroup(
       std::initializer_list<const DeviceTensor*> weights) const;
   Exl3InputSlabs CompileExl3Slabs(
@@ -2092,10 +2034,9 @@ private:
                   ConvertedRows input = {}) const;
   bool DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
                       std::uint32_t rows, std::string* error_msg,
-                      ConvertedRows input = {}) const;
+                      ConvertedRows input = {}, bool terms = false) const;
   struct BatchCall;
-  struct BatchPlans;
-  std::shared_ptr<const BatchPlans> batch_plans_;
+  std::span<const TermWeight> InputTermWeights(const DeviceLayer&) const;
   void PrepareBatchPlans();
   /// Batched GDN, attention or cache-only projections into the active row view.
   bool ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,

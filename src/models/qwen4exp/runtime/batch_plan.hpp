@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/core/adapt/add_term_plan.hpp"
 
 namespace gufo::models::qwen4exp::route {
 
@@ -35,7 +35,8 @@ inline core::plan::LaunchList BatchInputs(bool packed, bool grouped,
   if (terms) {
     auto reads = list.outputs;
     reads.push_back(mixed);
-    list.launches.push_back(
+    adapt::AppendAddTerm(
+        list, adapt::AddTerm::kLora,
         {"terms", Shape::PassRows(), std::move(reads), list.outputs});
   }
   return list;

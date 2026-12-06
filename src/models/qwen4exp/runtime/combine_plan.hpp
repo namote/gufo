@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/core/adapt/add_term_plan.hpp"
 
 namespace gufo::models::qwen4exp::route {
 
@@ -85,7 +85,8 @@ inline auto BuildCombinePlan(CombineLayout layout,
     add(name, {expert, shared, weights}, {block});
   }
   if (layout.project)
-    add("ablate", {block}, {block});
+    adapt::AppendAddTerm(list, adapt::AddTerm::kAbliteration,
+                         {"ablate", Shape::PassRows(), {block}, {block}});
   const std::string_view name =
       layout.fused && layout.rows == MoeRows::kHalf ? "hc_moe_half"
       : layout.norm == CombineNorm::kMixer          ? "next_mixer"

@@ -17,6 +17,7 @@ struct Executor::AttentionLayer {
   std::array<WmmaLaunch, 2> wmma;
   std::array<PerQueryLaunch, route::kPerQueryClasses> query;
   KvarnQuantizers quantizers;
+  unsigned term_key{};
   bool stacked{};
   std::uint32_t stride{};
 };
@@ -95,7 +96,6 @@ struct Executor::AttentionCall {
   }
   template<auto Weight, auto Destination, bool Quantized>
   bool project() {
-    const LoraNest nest(exec);
     if constexpr (Quantized)
       return exec.DenseImpl(main, l.*Weight, xq, b.*Destination, error_msg);
     return exec.DenseImpl(main, l.*Weight, x, b.*Destination, n_tokens,
@@ -216,8 +216,8 @@ struct Executor::AttentionCall {
                          error_msg, mixed.q8);
   }
   bool add_qkv_terms(const BoundLaunch&) {
-    return exec.LoraAfterGroup(exec.stream_, {&l.attn_q, &l.attn_k, &l.attn_v},
-                               {b.qg, b.k, b.v}, x, n_tokens, error_msg);
+    return exec.ProjectionTerms(exec.stream_, exec.InputTermWeights(l),
+                                {b.qg, b.k, b.v}, x, n_tokens, error_msg);
   }
   bool prepare_queries(const BoundLaunch&) {
     return AttentionQueryRows(b.qg, stride, l.attn_q_norm.f32(), b.q,
@@ -547,7 +547,7 @@ void Executor::PrepareAttentionPlans() {
   std::map<route::AttentionFeatures,
            std::shared_ptr<const route::AttentionPrograms>>
       profiles;
-  attention_plans_.resize(model_->layers().size() + model_->has_mtp());
+  plans_.attention.resize(model_->layers().size() + model_->has_mtp());
   const auto prepare = [&](const DeviceLayer& l) {
     if (l.linear)
       return;
@@ -603,6 +603,10 @@ void Executor::PrepareAttentionPlans() {
     a.project = false;
     const bool tail = SupportsIndexerDecode(a);
     a.project = true;
+    const auto terms = ResidentTerms(l);
+    f.term_key =
+        (terms & route::kQkvTerms ? route::AdaptQkv | route::Terms : 0U) |
+        (terms & route::kIndexTerms ? route::AdaptIndex : 0U);
     route::AttentionFeatures features{
         .stacked = f.stacked,
         .exl3 = bool(l.attn_q.exl3),
@@ -652,7 +656,7 @@ void Executor::PrepareAttentionPlans() {
     if (!programs)
       programs = std::make_shared<route::AttentionPrograms>(features, kernels);
     f.programs = programs;
-    attention_plans_[LayerIndex(l)] = std::move(loaded);
+    plans_.attention[LayerIndex(l)] = std::move(loaded);
   };
   for (const auto& l : model_->layers())
     prepare(l);
@@ -669,8 +673,7 @@ bool Executor::Attention(
     bool project_output, std::uint32_t checkpoint_tokens,
     const std::uint16_t* mixed_rotated, ConvertedRows mixed) const {
   using namespace route;
-  const auto& layer = *attention_plans_[LayerIndex(l)];
-  const auto roles = lora_pass_.active ? LoraRoles(l) : 0;
+  const auto& layer = *lora_pass_.plans->attention[LayerIndex(l)];
   const bool staged = s.kvarn_pass && s.kvarn_pass->prefill;
   const bool split_checkpoint =
       checkpoint_tokens && checkpoint_tokens < n_tokens;
@@ -681,10 +684,7 @@ bool Executor::Attention(
       prefill_phase * Prefill | (n_tokens > kVecBatch) * Wide |
       (n_tokens <= 2) * Pair | staged * Staged | sparse * Sparse | mask_extent |
       split_checkpoint * Checkpoint | last_only * Last |
-      projections_ready * Ready | project_output * Output |
-      (!route::LoraAllows(LoraFusedRoute::kQkvEpilogue, roles)) * AdaptQkv |
-      (!route::LoraAllows(LoraFusedRoute::kIndexerDecode, roles)) * AdaptIndex |
-      (lora_depth_ == 0 && lora_pass_.active) * Terms |
+      projections_ready * Ready | project_output * Output | layer.term_key |
       bool(s.index_k) * IndexRing | (n_tokens <= scratch_rows_) * FitsWorkspace;
   const auto& program = (*layer.programs)[key];
   if (s.kvarn_pass && checkpoint_tokens) {

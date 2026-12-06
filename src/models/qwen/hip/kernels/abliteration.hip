@@ -4,8 +4,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/kernels/rocm/session/abliteration_row.hpp"
-#include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 
@@ -48,25 +48,19 @@ __launch_bounds__(kAbliterationThreads) __global__
       weight_index, hidden);
 }
 
-void Launch(float* rows, const float* directions, QwenAbliterationBatch batch,
-            std::uint32_t layer, models::qwen::AbliterationPoint point,
-            std::uint32_t layers, std::uint32_t row_count, std::uint32_t hidden,
-            hipStream_t stream) {
-  if (layer >= layers)
-    throw std::invalid_argument("abliteration layer out of range");
-  if (!row_count || !batch.count)
-    return;
-  AbliterateRowsKernel<<<row_count, kAbliterationThreads, 0, stream>>>(
-      rows, directions, batch,
-      point == models::qwen::AbliterationPoint::kResidual,
-      models::qwen::AbliterationWeightIndex(layers, layer, point), hidden);
-}
-
-models::qwen::AbliterationPoint Writer(bool mlp) {
-  return mlp ? models::qwen::AbliterationPoint::kMlp
-             : models::qwen::AbliterationPoint::kAttention;
-}
-
+struct Projection {
+  float* y;
+  const float* directions;
+  QwenAbliterationBatch batch;
+  bool residual;
+  unsigned weight, rows, hidden;
+  hipStream_t stream;
+  bool run() {
+    AbliterateRowsKernel<<<rows, kAbliterationThreads, 0, stream>>>(
+        y, directions, batch, residual, weight, hidden);
+    return true;
+  }
+};
 }  // namespace
 
 QwenAbliterationBatch QwenAbliterationBatch::From(
@@ -82,48 +76,30 @@ QwenAbliterationBatch QwenAbliterationBatch::From(
   return {device, nullptr, static_cast<std::uint32_t>(host.size())};
 }
 
-void LaunchQwenAbliterateRows(float* rows, const float* directions,
-                              QwenAbliterationBatch batch, std::uint32_t layer,
-                              bool mlp, std::uint32_t layers,
-                              std::uint32_t row_count, std::uint32_t hidden,
-                              hipStream_t stream) {
-  Launch(rows, directions, batch, layer, Writer(mlp), layers, row_count, hidden,
-         stream);
+QwenAbliterationPlan::QwenAbliterationPlan(const float* directions,
+                                           unsigned layers, unsigned hidden)
+    : directions_(directions),
+      layers_(layers),
+      hidden_(hidden),
+      program_(adapt::BindAddTerm(
+          directions != nullptr, adapt::AddTerm::kAbliteration,
+          core::plan::FamilyKernel<Projection, &Projection::run>)) {}
+void QwenAbliterationPlan::Run(float* y, QwenAbliterationBatch batch,
+                               unsigned layer, adapt::AbliterationPoint point,
+                               unsigned rows, hipStream_t stream) const {
+  if (layer >= layers_)
+    throw std::invalid_argument("abliteration layer out of range");
+  if (!rows || !batch.count)
+    return;
+  Projection call{y,
+                  directions_,
+                  batch,
+                  point == adapt::AbliterationPoint::kResidual,
+                  adapt::AbliterationWeightIndex(layers_, layer, point),
+                  rows,
+                  hidden_,
+                  stream};
+  adapt::RunAddTerm(program_, &call);
 }
-
-void LaunchQwenAbliterateRows(float* rows, const float* directions,
-                              const float* settings, std::uint32_t layer,
-                              bool mlp, std::uint32_t layers,
-                              std::uint32_t row_count, std::uint32_t hidden,
-                              hipStream_t stream) {
-  const QwenAbliterationBatch batch{nullptr, settings,
-                                    settings ? row_count : 0};
-  Launch(rows, directions, batch, layer, Writer(mlp), layers, row_count, hidden,
-         stream);
-}
-
-void LaunchQwenAbliterateResidualRows(float* rows, const float* directions,
-                                      QwenAbliterationBatch batch,
-                                      std::uint32_t layer, std::uint32_t layers,
-                                      std::uint32_t row_count,
-                                      std::uint32_t hidden,
-                                      hipStream_t stream) {
-  Launch(rows, directions, batch, layer,
-         models::qwen::AbliterationPoint::kResidual, layers, row_count, hidden,
-         stream);
-}
-
-void LaunchQwenAbliterateResidualRows(float* rows, const float* directions,
-                                      const float* settings,
-                                      std::uint32_t layer, std::uint32_t layers,
-                                      std::uint32_t row_count,
-                                      std::uint32_t hidden,
-                                      hipStream_t stream) {
-  const QwenAbliterationBatch batch{nullptr, settings,
-                                    settings ? row_count : 0};
-  LaunchQwenAbliterateResidualRows(rows, directions, batch, layer, layers,
-                                   row_count, hidden, stream);
-}
-
 }  // namespace gufo::hip
 #endif  // defined(ENGINE_ENABLE_HIP)

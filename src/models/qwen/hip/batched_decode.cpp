@@ -41,7 +41,6 @@ private:
   int exceptions_{std::uncaught_exceptions()};
 };
 
-using R = adapt::MatrixRole;
 // Batched RMSNorm; a rotated input group gets the rotated row instead.
 void LaunchGroupNorm(const float* hidden, const float* weight, float* normed,
                      std::size_t rows, std::size_t hidden_size,
@@ -103,10 +102,10 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                          std::size_t batch_size, std::size_t intermediate_size,
                          std::size_t hidden_size, hipStream_t stream,
                          const quant::exl3::ReferenceScratch* exl3,
-                         const QwenLoraPass& lora, std::uint32_t layer_index) {
+                         const QwenTerms& lora, std::uint32_t layer_index) {
   const auto& gate = layer.ffn_gate;
   const auto& up = layer.ffn_up;
-  const bool lora_in = lora.AdaptsAny({R::kFfnGate, R::kFfnUp}, layer_index);
+  const bool lora_in = !lora.Group(QwenSite::kGateUp, layer_index).empty();
   const bool packed_format = gate.type == core::GgmlType::kQ4_K ||
                              gate.type == core::GgmlType::kQ5_K ||
                              gate.type == core::GgmlType::kQ6_K ||
@@ -145,9 +144,11 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
   LaunchProjection(up, scratch.decode.normed.data(), scratch.ffn.up.data(),
                    batch_size, intermediate_size, hidden_size, stream, exl3);
   const auto rows = static_cast<std::uint32_t>(batch_size);
-  lora.AfterGroup(layer_index, scratch.decode.normed.data(), hidden_size, rows,
-                  {{R::kFfnGate, scratch.ffn.gate.data(), intermediate_size},
-                   {R::kFfnUp, scratch.ffn.up.data(), intermediate_size}});
+  lora.Run(QwenSite::kGateUp, layer_index, scratch.decode.normed.data(),
+           hidden_size,
+           {{scratch.ffn.gate.data(), intermediate_size},
+            {scratch.ffn.up.data(), intermediate_size}},
+           rows);
   LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(), scratch.ffn.up.data(),
                                 scratch.ffn.activation.data(), nullptr,
                                 batch_size * intermediate_size, stream);
@@ -162,8 +163,7 @@ void LaunchAttentionInputs(const models::QwenLayerWeights& layer,
                            const QwenGpuScratchView& scratch,
                            std::size_t batch_size, hipStream_t stream,
                            const quant::exl3::ReferenceScratch* exl3,
-                           const QwenLoraPass& lora,
-                           std::uint32_t layer_index) {
+                           const QwenTerms& lora, std::uint32_t layer_index) {
   const float* const normed = scratch.decode.normed.data();
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t kv_size =
@@ -187,15 +187,13 @@ void LaunchAttentionInputs(const models::QwenLayerWeights& layer,
     LaunchProjection(layer.attn_gate, normed, scratch.ssm.gate.data(),
                      batch_size, config.ssm_inner_size, hidden_size, stream);
   }
-  if (!lora.active())
-    return;
   const auto rows = static_cast<std::uint32_t>(batch_size);
   if (layer.is_full_attention) {
-    lora.AfterGroup(
-        layer_index, normed, hidden_size, rows,
-        {{R::kAttnQ, scratch.ssm.qkv.data(), 2 * config.AttentionSize()},
-         {R::kAttnK, scratch.attention.k.data(), kv_size},
-         {R::kAttnV, scratch.attention.v.data(), kv_size}});
+    lora.Run(QwenSite::kInputs, layer_index, normed, hidden_size,
+             {{scratch.ssm.qkv.data(), 2 * config.AttentionSize()},
+              {scratch.attention.k.data(), kv_size},
+              {scratch.attention.v.data(), kv_size}},
+             rows);
   }
 }
 
@@ -206,28 +204,30 @@ void LaunchFfn(const models::QwenLayerWeights& layer,
                const models::qwen::ModelConfig& config,
                const QwenGpuScratchView& scratch, std::size_t batch_size,
                hipStream_t stream, const quant::exl3::ReferenceScratch* exl3,
-               const QwenLoraPass& lora, std::uint32_t layer_index) {
+               const QwenTerms& lora, std::uint32_t layer_index) {
   const std::size_t intermediate_size = config.intermediate_size;
   const std::size_t hidden_size = config.hidden_size;
   const auto rows = static_cast<std::uint32_t>(batch_size);
   if (IsExl3(layer.ffn_gate) &&
-      lora.AdaptsAny({R::kFfnGate, R::kFfnUp, R::kFfnDown}, layer_index)) {
+      (!lora.Group(QwenSite::kGateUp, layer_index).empty() ||
+       !lora.Group(QwenSite::kDown, layer_index).empty())) {
     const float* normed = scratch.decode.normed.data();
     const Exl3GroupOutput gate_up[] = {
         {&layer.ffn_gate, scratch.ffn.gate.data()},
         {&layer.ffn_up, scratch.ffn.up.data()}};
     LaunchExl3Projections(gate_up, normed, batch_size, exl3, stream);
-    lora.AfterGroup(layer_index, normed, hidden_size, rows,
-                    {{R::kFfnGate, scratch.ffn.gate.data(), intermediate_size},
-                     {R::kFfnUp, scratch.ffn.up.data(), intermediate_size}});
+    lora.Run(QwenSite::kGateUp, layer_index, normed, hidden_size,
+             {{scratch.ffn.gate.data(), intermediate_size},
+              {scratch.ffn.up.data(), intermediate_size}},
+             rows);
     LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
                                   scratch.ffn.up.data(),
                                   scratch.ffn.activation.data(), nullptr,
                                   batch_size * intermediate_size, stream);
     LaunchExl3Projection(layer.ffn_down, scratch.ffn.activation.data(),
                          batch_size, scratch.ffn.out.data(), exl3, stream);
-    lora.After(R::kFfnDown, layer_index, scratch.ffn.activation.data(),
-               intermediate_size, scratch.ffn.out.data(), hidden_size, rows);
+    lora.Run(QwenSite::kDown, layer_index, scratch.ffn.activation.data(),
+             intermediate_size, {{scratch.ffn.out.data(), hidden_size}}, rows);
     return;
   }
   if (IsExl3(layer.ffn_gate)) {
@@ -245,8 +245,8 @@ void LaunchFfn(const models::QwenLayerWeights& layer,
   LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
                    scratch.ffn.out.data(), batch_size, hidden_size,
                    intermediate_size, stream, exl3);
-  lora.After(R::kFfnDown, layer_index, scratch.ffn.activation.data(),
-             intermediate_size, scratch.ffn.out.data(), hidden_size, rows);
+  lora.Run(QwenSite::kDown, layer_index, scratch.ffn.activation.data(),
+           intermediate_size, {{scratch.ffn.out.data(), hidden_size}}, rows);
 }
 
 struct SsmControls {
@@ -260,18 +260,19 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
                               const models::qwen::ModelConfig& config,
                               const QwenGpuScratchView& scratch,
                               std::size_t batch_size, hipStream_t stream,
-                              const QwenLoraPass& lora,
+                              const QwenTerms& lora,
                               std::uint32_t layer_index) {
   const std::size_t time_step_rank = config.ssm_time_step_rank;
   const std::size_t hidden_size = config.hidden_size;
   const auto rows = static_cast<std::uint32_t>(batch_size);
   const auto finish = [&](SsmControls controls) {
-    lora.AfterGroup(
-        layer_index, scratch.decode.normed.data(), hidden_size, rows,
-        {{R::kAttnQkv, scratch.ssm.qkv.data(), config.SsmQkvSize()},
-         {R::kAttnGate, scratch.ssm.gate.data(), config.ssm_inner_size},
-         {R::kSsmAlpha, controls.alpha, controls.row_stride},
-         {R::kSsmBeta, controls.beta, controls.row_stride}});
+    lora.Run(QwenSite::kInputs, layer_index, scratch.decode.normed.data(),
+             hidden_size,
+             {{scratch.ssm.qkv.data(), config.SsmQkvSize()},
+              {scratch.ssm.gate.data(), config.ssm_inner_size},
+              {controls.alpha, controls.row_stride},
+              {controls.beta, controls.row_stride}},
+             rows);
     return controls;
   };
   const auto& alpha = layer.ssm_alpha;
@@ -433,33 +434,25 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   // Each session's rows take its own LoRA adapters (inactive while every
   // session is OFF).
   float* lora_plain = nullptr;
-  std::vector<QwenGpuExecutor*> lora_executors(items.size());
-  std::vector<std::uint32_t> lora_ends(items.size());
-  for (std::size_t row = 0; row < batch_size; ++row) {
-    lora_executors[row] = items[row].executor;
-    lora_ends[row] = static_cast<std::uint32_t>(row + 1);
-  }
-  const QwenLoraPass lora = BatchLoraPass(
-      std::span(lora_executors.data(), batch_size),
-      std::span(lora_ends.data(), batch_size), arena.stream, &lora_plain);
+  const auto lora = BatchTerms(
+      items, [](std::size_t i) { return static_cast<unsigned>(i + 1); },
+      arena.stream, &lora_plain);
   // Each session's row takes its own mode; nothing launches without a loaded
   // profile or while every session is OFF.
-  const float* directions = coordinator->model_->AbliterationDirections();
+  const auto& terms = coordinator->model_->RowTerms();
   const auto writer = QwenAbliterationBatch::From(
       ssm_sequences, scratch.ssm.device_sequences, false);
   const auto residual = QwenAbliterationBatch::From(
       ssm_sequences, scratch.ssm.device_sequences, true);
   const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
-    if (writer.count)
-      LaunchQwenAbliterateRows(rows, directions, writer, layer, mlp,
-                               config.num_layers, batch_size, hidden_size,
-                               arena.stream);
+    terms.Run(rows, writer, layer,
+              mlp ? adapt::AbliterationPoint::kMlp
+                  : adapt::AbliterationPoint::kAttention,
+              batch_size, arena.stream);
   };
   const auto project_residual = [&](float* rows, std::uint32_t layer) {
-    if (residual.count)
-      LaunchQwenAbliterateResidualRows(rows, directions, residual, layer,
-                                       config.num_layers, batch_size,
-                                       hidden_size, arena.stream);
+    terms.Run(rows, residual, layer, adapt::AbliterationPoint::kResidual,
+              batch_size, arena.stream);
   };
   EmitDecodeRouteTelemetry(weights, coordinator->policy_);
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
@@ -539,9 +532,9 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
       LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
                        scratch.attention.output.data(), batch_size, hidden_size,
                        attention_size, arena.stream, arena.Exl3Scratch());
-      lora.After(R::kAttnOut, layer_index, scratch.ssm.out.data(),
-                 attention_size, scratch.attention.output.data(), hidden_size,
-                 static_cast<std::uint32_t>(batch_size));
+      lora.Run(QwenSite::kWriter, layer_index, scratch.ssm.out.data(),
+               attention_size, {{scratch.attention.output.data(), hidden_size}},
+               static_cast<std::uint32_t>(batch_size));
     } else {
       LaunchAttentionInputs(layer, config, scratch, batch_size, arena.stream,
                             arena.Exl3Scratch(), lora, layer_index);
@@ -567,9 +560,9 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
       LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
                        scratch.attention.output.data(), batch_size, hidden_size,
                        ssm_inner_size, arena.stream, arena.Exl3Scratch());
-      lora.After(R::kSsmOut, layer_index, scratch.ssm.out.data(),
-                 ssm_inner_size, scratch.attention.output.data(), hidden_size,
-                 static_cast<std::uint32_t>(batch_size));
+      lora.Run(QwenSite::kWriter, layer_index, scratch.ssm.out.data(),
+               ssm_inner_size, {{scratch.attention.output.data(), hidden_size}},
+               static_cast<std::uint32_t>(batch_size));
     }
 
     project(scratch.attention.output.data(), layer_index, false);
@@ -813,35 +806,29 @@ QwenGpuExecutor::ForwardVerificationBatch(
   // Each session's rows take its own LoRA adapters (inactive while every
   // session is OFF).
   float* lora_plain = nullptr;
-  std::vector<QwenGpuExecutor*> lora_executors(items.size());
-  std::vector<std::uint32_t> lora_ends(items.size());
-  for (std::size_t index = 0; index < items.size(); ++index) {
-    lora_executors[index] = items[index].executor;
-    lora_ends[index] =
-        static_cast<std::uint32_t>(offsets[index] + items[index].tokens.size());
-  }
-  const QwenLoraPass lora = BatchLoraPass(
-      std::span(lora_executors.data(), items.size()),
-      std::span(lora_ends.data(), items.size()), arena_.stream, &lora_plain);
+  const auto lora = BatchTerms(
+      items,
+      [&](std::size_t i) {
+        return static_cast<unsigned>(offsets[i] + items[i].tokens.size());
+      },
+      arena_.stream, &lora_plain);
   // Each session's rows take its own mode, so target verification uses the
   // intervention (drafts stay unmodified); nothing launches without a loaded
   // profile or while every session is OFF.
-  const float* directions = coordinator.model_->AbliterationDirections();
+  const auto& terms = coordinator.model_->RowTerms();
   const auto writer = QwenAbliterationBatch::From(
       ssm_sequences, scratch.ssm.device_sequences, false);
   const auto residual = QwenAbliterationBatch::From(
       ssm_sequences, scratch.ssm.device_sequences, true);
   const auto project = [&](float* rows, std::uint32_t layer, bool mlp) {
-    if (writer.count)
-      LaunchQwenAbliterateRows(rows, directions, writer, layer, mlp,
-                               config.num_layers, batch_size, hidden_size,
-                               arena_.stream);
+    terms.Run(rows, writer, layer,
+              mlp ? adapt::AbliterationPoint::kMlp
+                  : adapt::AbliterationPoint::kAttention,
+              batch_size, arena_.stream);
   };
   const auto project_residual = [&](float* rows, std::uint32_t layer) {
-    if (residual.count)
-      LaunchQwenAbliterateResidualRows(rows, directions, residual, layer,
-                                       config.num_layers, batch_size,
-                                       hidden_size, arena_.stream);
+    terms.Run(rows, residual, layer, adapt::AbliterationPoint::kResidual,
+              batch_size, arena_.stream);
   };
   EmitDecodeRouteTelemetry(weights_, coordinator.policy_);
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
@@ -1006,9 +993,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
       LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
                        scratch.attention.output.data(), batch_size, hidden_size,
                        attention_size, arena_.stream, arena_.Exl3Scratch());
-      lora.After(R::kAttnOut, layer_index, scratch.ssm.out.data(),
-                 attention_size, scratch.attention.output.data(), hidden_size,
-                 static_cast<std::uint32_t>(batch_size));
+      lora.Run(QwenSite::kWriter, layer_index, scratch.ssm.out.data(),
+               attention_size, {{scratch.attention.output.data(), hidden_size}},
+               static_cast<std::uint32_t>(batch_size));
     } else {
       LaunchAttentionInputs(layer, config, scratch, batch_size, arena_.stream,
                             arena_.Exl3Scratch(), lora, layer_index);
@@ -1033,9 +1020,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
       LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
                        scratch.attention.output.data(), batch_size, hidden_size,
                        ssm_inner_size, arena_.stream, arena_.Exl3Scratch());
-      lora.After(R::kSsmOut, layer_index, scratch.ssm.out.data(),
-                 ssm_inner_size, scratch.attention.output.data(), hidden_size,
-                 static_cast<std::uint32_t>(batch_size));
+      lora.Run(QwenSite::kWriter, layer_index, scratch.ssm.out.data(),
+               ssm_inner_size, {{scratch.attention.output.data(), hidden_size}},
+               static_cast<std::uint32_t>(batch_size));
     }
 
     project(scratch.attention.output.data(), layer_index, false);

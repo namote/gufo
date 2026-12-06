@@ -369,6 +369,56 @@ struct AbliterationLease {
 };
 }  // namespace
 
+struct Executor::RowTerms {
+  const Executor& e;
+  float* output;
+  unsigned layer;
+  adapt::AbliterationPoint point;
+  unsigned rows, streams;
+  std::span<const AbliterationSpan> projection;
+  std::span<const AbliterationAddSpan> addition;
+  bool remove() {
+    AbliterateSiteRows(output, e.abliteration_directions_, projection, layer,
+                       point, e.config().num_layers, rows,
+                       e.config().hidden_size, streams, e.stream_);
+    return true;
+  }
+  bool add() {
+    AbliterationAddBatchRows(output, e.abliteration_directions_, addition,
+                             layer, point, e.config().num_layers, rows,
+                             e.config().hidden_size, streams, e.stream_);
+    return true;
+  }
+  static auto Plan() {
+    using namespace core::plan;
+    const Buffer y{"rows"};
+    LaunchList list{{y}, {y}, {}};
+    adapt::AppendAddTerm(list, adapt::AddTerm::kAbliteration,
+                         {"remove", Shape::PassRows(), {y}, {y}});
+    adapt::AppendAddTerm(list, adapt::AddTerm::kSteering,
+                         {"add", Shape::PassRows(), {y}, {y}});
+    return BuildPlan(std::move(list),
+                     {{"remove", FamilyKernel<RowTerms, &RowTerms::remove>},
+                      {"add", FamilyKernel<RowTerms, &RowTerms::add>}});
+  }
+};
+
+void Executor::ApplyRowTerms(
+    float* output, unsigned layer, adapt::AbliterationPoint point,
+    unsigned rows, std::span<const AbliterationSpan> projection,
+    std::span<const AbliterationAddSpan> addition) const {
+  RowTerms call{
+      *this,
+      output,
+      layer,
+      point,
+      rows,
+      point == adapt::AbliterationPoint::kResidual ? config().hc_count : 1U,
+      projection,
+      addition};
+  (void)adapt::RunAddTerm(row_terms_, &call);
+}
+
 bool Executor::ReserveAbliteration(std::size_t profile_rows, bool unions,
                                    bool detectors, std::string* error) {
   if (abliteration_directions_ != nullptr) {
@@ -392,6 +442,7 @@ bool Executor::ReserveAbliteration(std::size_t profile_rows, bool unions,
   allocations_.push_back(data);
   if (!Check(hipMemset(data, 0, bytes), "abliteration directions", error))
     return false;
+  row_terms_ = RowTerms::Plan();
   abliteration_directions_ = static_cast<float*>(data);
   union_first_ = static_cast<std::uint32_t>(profile_rows);
   union_used_.assign(combo, false);
@@ -727,35 +778,24 @@ void Executor::ReleaseUnion(const std::string& key) const noexcept {
 
 void Executor::ProjectAbliteration(float* output, std::uint32_t rows,
                                    AbliterationSite site) const {
-  if (site.settings != nullptr)
-    AbliterateRows(output, abliteration_directions_, site.settings, site.layer,
-                   site.mlp, config().num_layers, rows, config().hidden_size,
-                   stream_);
-  // A combination's additive profiles add after the suppression, in one
-  // masked launch.
+  const AbliterationSpan remove{rows, site.settings};
   const AbliterationAddSpan add{rows, site.adds, site.add_mask};
-  AbliterationAddBatchRows(
-      output, abliteration_directions_, std::span(&add, 1), site.layer,
-      site.mlp ? qwen::AbliterationPoint::kMlp
-               : qwen::AbliterationPoint::kAttention,
-      config().num_layers, rows, config().hidden_size, 1, stream_);
+  ApplyRowTerms(output, site.layer,
+                site.mlp ? adapt::AbliterationPoint::kMlp
+                         : adapt::AbliterationPoint::kAttention,
+                rows, {&remove, 1}, {&add, 1});
 }
 
 void Executor::ProjectResidual(float* res, const Session& session,
                                std::uint32_t layer, std::uint32_t rows) const {
-  const Config& c = config();
-  const AbliterationSpan span{rows, ResidualAbliterationAt(session, layer)};
-  AbliterateResidualBatchRows(res, abliteration_directions_,
-                              std::span(&span, 1), layer, c.num_layers, rows,
-                              c.hidden_size, c.hc_count, stream_);
   if (!ResidualAbliteration(session))
     return;
-  const auto [adds, mask] = SiteAdds(session, 2 * c.num_layers + layer);
-  const AbliterationAddSpan add{rows, adds, mask};
-  AbliterationAddBatchRows(res, abliteration_directions_, std::span(&add, 1),
-                           layer, qwen::AbliterationPoint::kResidual,
-                           c.num_layers, rows, c.hidden_size, c.hc_count,
-                           stream_);
+  const AbliterationSpan remove{rows, ResidualAbliterationAt(session, layer)};
+  const auto [settings, mask] =
+      SiteAdds(session, 2 * config().num_layers + layer);
+  const AbliterationAddSpan add{rows, settings, mask};
+  ApplyRowTerms(res, layer, adapt::AbliterationPoint::kResidual, rows,
+                {&remove, 1}, {&add, 1});
 }
 
 void Session::DropGdnChain() const noexcept {
@@ -1649,6 +1689,14 @@ std::unique_ptr<Session> Executor::CreateSession(
     std::shared_ptr<hip::KvBlockPool> pool) const {
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
+  if (lora_) {
+    try {
+      s->ConfigureLora(nullptr);
+    } catch (const std::exception& ex) {
+      AssignError(error_msg, ex.what());
+      return nullptr;
+    }
+  }
   // A speculative session drafts with the MTP predictor, or with a DFlash-2
   // drafter outside the executor (its passes capture the taps).
   s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();

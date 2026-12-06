@@ -2056,26 +2056,25 @@ bool Exl3SharedMlp(const DeviceLayer& l, const float* x, float* gate, float* up,
   return true;
 }
 
-void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
-                   const std::int32_t* ids, float* gate, float* up, float* out,
-                   std::uint32_t rows, std::uint32_t used, const Exl3Scratch& s,
-                   hipStream_t stream, const Exl3RoutedTrace* trace,
-                   bool tiles_ready, bool raw_down,
-                   const Exl3RoutedHooks* hooks) {
+static void SnapshotRows(void* destination, const void* source,
+                         std::size_t bytes, hipStream_t stream) {
+  if (destination != nullptr &&
+      hipMemcpyAsync(destination, source, bytes, hipMemcpyDeviceToDevice,
+                     stream) != hipSuccess)
+    throw std::runtime_error("EXL3 routed trace copy failed");
+}
+
+void Exl3RoutedGate(const DeviceLayer& l, const float* x,
+                    const std::int32_t* ids, float* gate, float* up,
+                    unsigned rows, unsigned used, const Exl3Scratch& s,
+                    hipStream_t stream, const Exl3RoutedTrace* trace,
+                    bool tiles_ready) {
   const unsigned assignments = rows * used;
   if (assignments == 0)
     return;
   const unsigned tile_rows = TileRows(rows);
   const auto& g = l.ffn_gate_exps;
   const auto& u = l.ffn_up_exps;
-  const auto& d = l.ffn_down_exps;
-  const auto snapshot = [&](void* destination, const void* source,
-                            std::size_t bytes) {
-    if (destination != nullptr &&
-        hipMemcpyAsync(destination, source, bytes, hipMemcpyDeviceToDevice,
-                       stream) != hipSuccess)
-      throw std::runtime_error("EXL3 routed trace copy failed");
-  };
   if (!tiles_ready) {
     if (hipMemsetAsync(s.tile_count, 0, sizeof(unsigned), stream) != hipSuccess)
       throw std::runtime_error("EXL3 route counter reset failed");
@@ -2089,8 +2088,9 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
                      dim3(32), 0, stream, g.device_exl3, u.device_exl3, ids, x,
                      s.routed_input, used, g.cols, assignments);
   if (trace != nullptr)
-    snapshot(trace->gate_up_input, s.routed_input,
-             std::size_t{2} * assignments * g.cols * sizeof(std::uint16_t));
+    SnapshotRows(trace->gate_up_input, s.routed_input,
+                 std::size_t{2} * assignments * g.cols * sizeof(std::uint16_t),
+                 stream);
   if (BankRate(g) == BankRate(u) && BankCodebook(g) == BankCodebook(u)) {
     LaunchRouted<false>(g.device_exl3, u.device_exl3, s.routed_input, gate, up,
                         g.cols, g.rows, assignments, 2, tile_rows, s, stream,
@@ -2105,19 +2105,29 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
                         stream, BankRate(u), BankCodebook(u));
   }
   if (trace != nullptr) {
-    snapshot(trace->gate_inner, gate,
-             std::size_t{assignments} * g.rows * sizeof(float));
-    snapshot(trace->up_inner, up,
-             std::size_t{assignments} * g.rows * sizeof(float));
+    SnapshotRows(trace->gate_inner, gate,
+                 std::size_t{assignments} * g.rows * sizeof(float), stream);
+    SnapshotRows(trace->up_inner, up,
+                 std::size_t{assignments} * g.rows * sizeof(float), stream);
   }
-  if (hooks != nullptr && hooks->gate_up)
-    hooks->gate_up(gate, up);
-  // A down hook reads the FP32 activation, which only the unfused restore
-  // (RestoreActivateRotate) stores.
-  const bool down_hook = hooks != nullptr && static_cast<bool>(hooks->down);
+  Check();
+}
+
+void Exl3RoutedDown(const DeviceLayer& l, const std::int32_t* ids, float* gate,
+                    float* up, float* out, unsigned rows, unsigned used,
+                    const Exl3Scratch& s, hipStream_t stream,
+                    const Exl3RoutedTrace* trace, bool activation) {
+  const unsigned assignments = rows * used;
+  if (!assignments)
+    return;
+  const auto tile_rows = TileRows(rows),
+             grid_rows = RoutedGridRows(assignments, s);
+  const auto& g = l.ffn_gate_exps;
+  const auto& u = l.ffn_up_exps;
+  const auto& d = l.ffn_down_exps;
   // Without a trace the down rows' power-of-two scaling joins the restore
   // (RestoreActivateScale); RoutedDown then skips ScaleDownRows.
-  const bool prescaled = trace == nullptr && !down_hook &&
+  const bool prescaled = trace == nullptr && !activation &&
                          s.down_exponents != nullptr && g.rows == d.cols &&
                          d.cols % 128 == 0 && d.cols <= 4096;
   if (prescaled)
@@ -2131,11 +2141,12 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
                        d.device_exl3, ids, gate, up, s.routed_input, g.rows,
                        assignments);
   if (trace != nullptr)
-    snapshot(trace->activation, gate,
-             std::size_t{assignments} * g.rows * sizeof(float));
+    SnapshotRows(trace->activation, gate,
+                 std::size_t{assignments} * g.rows * sizeof(float), stream);
   if (trace != nullptr)
-    snapshot(trace->down_input, s.routed_input,
-             std::size_t{assignments} * d.cols * sizeof(std::uint16_t));
+    SnapshotRows(trace->down_input, s.routed_input,
+                 std::size_t{assignments} * d.cols * sizeof(std::uint16_t),
+                 stream);
   if (trace != nullptr && trace->down_packed_inner != nullptr) {
     LaunchRouted<false>(d.device_exl3, d.device_exl3, s.routed_input,
                         trace->down_packed_inner, trace->down_packed_inner,
@@ -2150,15 +2161,34 @@ void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
   RoutedDown(d, s.routed_input, out, assignments, tile_rows, s, stream,
              prescaled);
   if (trace != nullptr)
-    snapshot(trace->down_inner, out,
-             std::size_t{assignments} * d.rows * sizeof(float));
-  if (down_hook)
-    hooks->down(gate, out);
-  if (!raw_down)
-    hipLaunchKernelGGL(RestoreDownAssignments, dim3(d.rows / 128, grid_rows),
-                       dim3(32), 0, stream, d.device_exl3, ids, out, d.rows,
-                       assignments);
+    SnapshotRows(trace->down_inner, out,
+                 std::size_t{assignments} * d.rows * sizeof(float), stream);
   Check();
+}
+
+void Exl3RestoreRows(const DeviceLayer& l, const std::int32_t* ids, float* out,
+                     unsigned assignments, const Exl3Scratch& s,
+                     hipStream_t stream) {
+  if (!assignments)
+    return;
+  const auto& d = l.ffn_down_exps;
+  hipLaunchKernelGGL(RestoreDownAssignments,
+                     dim3(d.rows / 128, RoutedGridRows(assignments, s)),
+                     dim3(32), 0, stream, d.device_exl3, ids, out, d.rows,
+                     assignments);
+  Check();
+}
+
+void Exl3RoutedMlp(const DeviceLayer& l, const float* x,
+                   const std::int32_t* ids, float* gate, float* up, float* out,
+                   std::uint32_t rows, std::uint32_t used, const Exl3Scratch& s,
+                   hipStream_t stream, const Exl3RoutedTrace* trace,
+                   bool tiles_ready, bool raw_down) {
+  Exl3RoutedGate(l, x, ids, gate, up, rows, used, s, stream, trace,
+                 tiles_ready);
+  Exl3RoutedDown(l, ids, gate, up, out, rows, used, s, stream, trace, false);
+  if (!raw_down)
+    Exl3RestoreRows(l, ids, out, rows * used, s, stream);
 }
 
 namespace {

@@ -83,6 +83,16 @@ QwenGpuExecutor::QwenGpuExecutor(
              std::move(kv_pool)),
       graph_key_(BuildGraphCaptureKey(weights_, policy_, max_context)),
       h_logits_(weights_.config.vocab_size, 0.0F) {
+  if (const auto* bank = model_->LoraDevice()) {
+    const auto make = [&](std::size_t count) {
+      return std::make_unique<QwenTermScratch>(QwenTermScratch{
+          bank->MakeWorkspace(), std::vector<adapt::LoraDevice::Span>(count),
+          std::vector<QwenBoundLayer>(model_->Terms().layers.size())});
+    };
+    term_workspace_ =
+        make(QwenGpuArena::PassRows(weights_.config.context_length));
+    draft_term_workspace_ = make(1);
+  }
   AllocateGpuSamplingWorkspace(
       &sampling_workspace_, weights_.config.GenerationVocabSize(), max_context);
   if (weights_.exl3_storage != nullptr)
@@ -250,6 +260,7 @@ void QwenGpuExecutor::ConfigureLora(
   std::vector<QwenLoraWord> words;
   if (loras)
     words = device->Words(*loras, &mask);
+  auto selected = model_->Terms().Selection(mask);
   // A failed reset is rethrown by the next operation (CheckReset).
   if (!state_reset)
     Reset();
@@ -280,74 +291,43 @@ void QwenGpuExecutor::ConfigureLora(
         hipStreamSynchronize(arena_.stream) != hipSuccess)
       throw std::runtime_error("LoRA words upload failed");
   }
-  // The adapted matrices decide which kernels a pass launches (the graph key
-  // carries them too).
-  std::uint64_t identity = 0;
-  if (loras) {
-    identity = 0xcbf29ce484222325ULL;
-    for (std::size_t m = 0; m < mask.size(); ++m)
-      identity = (identity ^ (mask[m] ? 2 * m + 1 : 2 * m)) * 0x100000001b3ULL;
-    identity |= 1;
-  }
-  if (identity != lora_mask_identity_)
+  if (selected != term_selection_ || bool(loras) != bool(lora_)) {
+    ++lora_mask_identity_;
     graph_executor_.Reset();
+  }
   lora_ = std::move(loras);
-  lora_mask_ = std::move(mask);
-  lora_mask_identity_ = identity;
+  term_selection_ = std::move(selected);
 }
 
-QwenLoraPass QwenGpuExecutor::LoraPass(hipStream_t stream) const {
+QwenTerms QwenGpuExecutor::LoraPass(hipStream_t stream) const {
   if (!lora_)
     return {};
-  const QwenLoraRows rows = LoraRows(std::numeric_limits<std::uint32_t>::max());
-  return QwenLoraPass(model_->LoraDevice(), std::span(&rows, 1), lora_t_,
-                      stream != nullptr ? stream : arena_.stream);
+  auto& scratch = *term_workspace_;
+  scratch.spans.front() = {std::numeric_limits<std::uint32_t>::max(),
+                           lora_words_};
+  return {model_->LoraDevice(),
+          &scratch,
+          term_selection_,
+          std::span(scratch.spans).first(1),
+          lora_t_,
+          stream ? stream : arena_.stream};
 }
-
 bool QwenGpuExecutor::AdaptsHead() const noexcept {
-  const auto* device = model_->LoraDevice();
-  if (!lora_ || device == nullptr)
-    return false;
-  const int m =
-      device->Matrix(adapt::MatrixRole::kOutputHead, adapt::kGlobalLayer);
-  return m >= 0 && static_cast<std::size_t>(m) < lora_mask_.size() &&
-         lora_mask_[static_cast<std::size_t>(m)];
+  return lora_ &&
+         !term_selection_[0][static_cast<unsigned>(QwenSite::kHead)]->empty();
 }
-
 void QwenGpuExecutor::AddDraftHeadLora(const float* x, float* logits,
-                                       std::uint32_t rows,
+                                       unsigned rows,
                                        hipStream_t stream) const {
-  if (!AdaptsHead() || rows == 0)
+  if (!AdaptsHead() || !rows)
     return;
-  const QwenLoraRows session =
-      LoraRows(std::numeric_limits<std::uint32_t>::max());
-  const QwenLoraPass pass(model_->LoraDevice(), std::span(&session, 1),
-                          lora_t_draft_, stream);
-  pass.After(adapt::MatrixRole::kOutputHead, adapt::kGlobalLayer, x,
-             weights_.config.hidden_size, logits, weights_.config.vocab_size,
-             rows);
-}
-
-QwenLoraPass QwenGpuExecutor::BatchLoraPass(
-    std::span<QwenGpuExecutor* const> executors,
-    std::span<const std::uint32_t> end_rows, hipStream_t stream,
-    float** plain) {
-  *plain = nullptr;
-  const auto active = std::ranges::find_if(
-      executors, [](const auto* e) { return bool(e->lora_); });
-  if (active == executors.end())
-    return {};
-  const auto* adapted = *active;
-  if (executors.size() != end_rows.size())
-    throw std::invalid_argument("LoRA pass needs an end row per session");
-  std::vector<QwenLoraRows> rows(executors.size());
-  for (std::size_t i = 0; i < executors.size(); ++i)
-    rows[i] = executors[i]->LoraRows(end_rows[i]);
-  // The scratch of a session of the pass: it runs nothing else meanwhile.
-  *plain = adapted->lora_plain_;
-  return QwenLoraPass(adapted->model_->LoraDevice(),
-                      std::span(rows.data(), executors.size()),
-                      adapted->lora_t_, stream);
+  auto& scratch = *draft_term_workspace_;
+  scratch.spans.front() = {rows, lora_words_};
+  const QwenTerms pass{model_->LoraDevice(), &scratch,
+                       term_selection_,      std::span(scratch.spans).first(1),
+                       lora_t_draft_,        stream};
+  pass.Run(QwenSite::kHead, adapt::kGlobalLayer, x, weights_.config.hidden_size,
+           {{logits, weights_.config.vocab_size}}, rows);
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(

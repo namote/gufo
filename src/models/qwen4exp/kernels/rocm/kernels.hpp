@@ -44,6 +44,12 @@ struct AbliterationSpan {
 /// without norm preservation is the single-direction projection, bit for
 /// bit. Launches nothing when every span is OFF; an ON span launches even at
 /// strength 0, so settings updates never change a captured graph.
+void AbliterateSiteRows(float* output, const float* directions,
+                        std::span<const AbliterationSpan> spans,
+                        std::uint32_t layer, adapt::AbliterationPoint point,
+                        std::uint32_t layers, std::uint32_t rows,
+                        std::uint32_t hidden, std::uint32_t streams,
+                        hipStream_t stream);
 void AbliterateBatchRows(float* output, const float* directions,
                          std::span<const AbliterationSpan> spans,
                          std::uint32_t layer, bool mlp, std::uint32_t layers,

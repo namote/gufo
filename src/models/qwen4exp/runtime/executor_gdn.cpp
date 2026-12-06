@@ -7,6 +7,7 @@ namespace gufo::models::qwen4exp::rocm {
 
 struct Executor::GdnPrograms {
   struct Layer {
+    unsigned term_key{};
     const GdnPlanSet* plans{};
     bool packed{};
     Exl3InputSlabs decode_slab{};
@@ -74,11 +75,9 @@ struct Executor::GdnRun {
     return true;
   }
   bool packed_projection() {
-    const LoraNest nest(e);
     return e.DenseImpl(main(), l.ssm_in, x, e.s_.qkvz, n_tokens, error_msg);
   }
   bool grouped() {
-    const LoraNest nest(e);
     return e.Exl3GroupImpl({&l.ssm_qkv, &l.ssm_gate}, {e.s_.qkv, e.s_.z}, x,
                            n_tokens, error_msg, 0, mixed_rotated);
   }
@@ -88,7 +87,6 @@ struct Executor::GdnRun {
   }
   template<auto W, auto Y, bool Quantized>
   bool project_input() {
-    const LoraNest nest(e);
     if constexpr (Quantized)
       return e.DenseImpl(main(), l.*W, xq, e.s_.*Y, error_msg);
     return e.DenseImpl(main(), l.*W, x, e.s_.*Y, n_tokens, error_msg);
@@ -99,13 +97,12 @@ struct Executor::GdnRun {
     return true;
   }
   bool alpha_main() {
-    const LoraNest nest(e);
     return e.DenseImpl(main(), l.ssm_alpha_beta, x, e.s_.alpha_beta, n_tokens,
                        error_msg);
   }
   bool terms() {
-    return e.LoraAfterGroup(
-        e.stream_, {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &l.ssm_alpha_beta},
+    return e.ProjectionTerms(
+        e.stream_, e.InputTermWeights(l),
         {layer.packed && recipe.input != GdnInput::kConvolved ? e.s_.qkvz
                                                               : nullptr,
          layer.packed ? nullptr : e.s_.qkv, layer.packed ? nullptr : e.s_.z,
@@ -241,6 +238,12 @@ void Executor::PrepareGdnPlans() {
     const auto& ab = l.ssm_alpha_beta;
     const auto& w = l.ssm_out;
     const auto output = w.exl3;
+    const auto terms = ResidentTerms(l);
+    loaded.term_key =
+        (terms & route::kSsmInputTerms ? kGdnAdaptInput | kGdnTerms : 0U) |
+        (terms & route::kAlphaTerms ? kGdnAdaptAlpha | kGdnTerms : 0U) |
+        (terms & route::RoleBit(adapt::MatrixRole::kSsmOut) ? kGdnAdaptOutput
+                                                            : 0U);
     loaded.packed = !l.ssm_in.empty();
     const DeviceTensor* const consumer[]{&w};
     loaded.decode_slab = Exl3Slabs(consumer, 1);
@@ -307,7 +310,7 @@ void Executor::PrepareGdnPlans() {
     loaded.plans = &programs->shapes.try_emplace(geometry, geometry, kernels)
                         .first->second;
   }
-  gdn_programs_ = std::move(programs);
+  plans_.gdn = std::move(programs);
 }
 
 bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
@@ -318,10 +321,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                GdnChain chain,
                                const std::uint16_t* mixed_rotated,
                                ConvertedRows mixed) const {
-  const auto& layer = gdn_programs_->layers[LayerIndex(l)];
+  const auto& layer = lora_pass_.plans->gdn->layers[LayerIndex(l)];
   const auto [slab, capacity] = Exl3DenseRotationSlab();
-  const auto roles = lora_pass_.active ? LoraRoles(l) : 0;
-  using F = route::LoraFusedRoute;
   const unsigned key =
       (prefill_phase ? kGdnPrefill : 0U) |
       (n_tokens > kVecBatch ? kGdnWide : 0U) |
@@ -333,11 +334,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                std::uint64_t{n_tokens} * config().SsmValueDim() <= capacity
            ? kGdnRotationSpace
            : 0U) |
-      (lora_depth_ == 0 && lora_pass_.active ? kGdnTerms : 0U) |
-      (roles & route::LoraHiddenRoles(F::kSsmConvGemm) ? kGdnAdaptInput : 0U) |
-      (roles & route::LoraHiddenRoles(F::kAlphaBetaInGdn) ? kGdnAdaptAlpha
-                                                          : 0U) |
-      (roles & route::LoraHiddenRoles(F::kSsmOutStaged) ? kGdnAdaptOutput : 0U);
+      layer.term_key;
   const auto& [recipe, launches] = (*layer.plans)[key];
   GdnRun run{*this,         l,        s,           layer,     recipe,     x,
              out,           n_tokens, speculative, error_msg, checkpoint, chain,

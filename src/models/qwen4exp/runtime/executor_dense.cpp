@@ -3,6 +3,7 @@
 
 #include <tuple>
 
+#include "src/core/adapt/add_term_plan.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/runtime/dense_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -44,6 +45,29 @@ bool Executor::Quantize(hipStream_t stream, const float* x,
   return true;
 }
 
+// Bound once for a resident weight or a group with one shared input. Run
+// after all pieces of the projection so session row spans remain intact.
+struct Executor::ProjectionCall {
+  const Executor& e;
+  hipStream_t stream;
+  std::span<const TermWeight> weights;
+  std::initializer_list<float*> outputs;
+  const float* x;
+  unsigned rows;
+  std::string* error;
+  bool apply() {
+    return e.ProjectionTerms(stream, weights, outputs, x, rows, error);
+  }
+  static auto Bind(bool present) {
+    return adapt::BindAddTerm(
+        present, adapt::AddTerm::kLora,
+        core::plan::FamilyKernel<ProjectionCall, &ProjectionCall::apply>);
+  }
+  bool run(std::span<const core::plan::BoundLaunch> plan) {
+    return adapt::RunAddTerm(plan, this);
+  }
+};
+
 struct Executor::DenseRun {
   const Executor& e;
   ProjectionLaunch launch;
@@ -68,7 +92,7 @@ struct Executor::DenseRun {
   }
   bool exl3_prefill() {
     return e.Exl3DensePrefill({&w}, {out}, x, rows, error, nullptr,
-                              launch.stream, launch.rotated_input);
+                              launch.stream, launch.rotated_input, false);
   }
   bool exl3() {
     try {
@@ -222,18 +246,19 @@ struct Executor::GatedCall {
   float* out;
   unsigned rows;
   std::string* error;
+  std::span<const TermWeight> bindings;
   GatedRows result{GatedRows::kF32};
   bool pair() {
-    const LoraNest nest(e);
     return e.DenseImpl(launch, gate, x, out, rows, error) &&
-           e.DenseImpl(launch, up, x, e.s_.shexp_gate, rows, error) &&
-           (!nest.outer ||
-            e.LoraAfterGroup(launch.stream, {&gate, &up},
-                             {out, e.s_.shexp_gate}, x, rows, error));
+           e.DenseImpl(launch, up, x, e.s_.shexp_gate, rows, error);
+  }
+  bool terms() {
+    return e.ProjectionTerms(launch.stream, bindings, {out, e.s_.shexp_gate}, x,
+                             rows, error);
   }
   bool group() {
     return e.Exl3DensePrefill({&gate, &up}, {out, e.s_.shexp_gate}, x, rows,
-                              error, nullptr, launch.stream);
+                              error, nullptr, launch.stream, nullptr, false);
   }
   bool fused() {
     Q8Input q;
@@ -263,11 +288,12 @@ struct Executor::GatedCall {
   }
   enum class Route { kPair, kGroup, kFused, kHalf, kTiled };
   using Cache = core::plan::PlanCache<Route>;
-  static auto Plan(Route r) {
+  static auto Plan(Route r, bool terms) {
     using namespace core::plan;
     using G = GatedCall;
     const KernelTable kernels{{"pair", FamilyKernel<G, &G::pair>},
                               {"group", FamilyKernel<G, &G::group>},
+                              {"terms", FamilyKernel<G, &G::terms>},
                               {"fused", FamilyKernel<G, &G::fused>},
                               {"swiglu", FamilyKernel<G, &G::swiglu>},
                               {"swiglu_half", FamilyKernel<G, &G::half>},
@@ -284,6 +310,9 @@ struct Executor::GatedCall {
     else {
       list.launches.push_back(
           {r == Route::kGroup ? "group" : "pair", shape, {x}, {a, b}});
+      if (terms)
+        adapt::AppendAddTerm(list, adapt::AddTerm::kLora,
+                             {"terms", shape, {x, a, b}, {a, b}});
       list.launches.push_back({r == Route::kHalf    ? "swiglu_half"
                                : r == Route::kTiled ? "swiglu_tiled"
                                                     : "swiglu",
@@ -308,12 +337,14 @@ GroupKey GroupOf(std::span<const DeviceTensor* const> weights) {
 
 struct Executor::DenseGroup {
   GroupKey weights;
+  std::array<TermWeight, std::tuple_size_v<GroupKey>> bindings{};
   std::array<unsigned, 3> order{0, 1, 2}, end{};
   unsigned outputs{}, count{};
   bool sliced{}, direct{}, fast{}, prefill{};
   Exl3InputSlabs slab{};
   using Program = std::vector<core::plan::BoundLaunch>;
   std::array<Program, 2> prefill_plans, decode_plans;
+  Program terms;
 };
 
 struct Executor::GroupRun {
@@ -412,8 +443,8 @@ struct Executor::GroupRun {
   }
   bool separate() {
     for (unsigned i = 0; i < g.outputs; ++i)
-      if (!e.Dense({stream, e.exl3_}, *g.weights[i], x, outputs[i], rows,
-                   error))
+      if (!e.DenseImpl({stream, e.exl3_}, *g.weights[i], x, outputs[i], rows,
+                       error))
         return false;
     return true;
   }
@@ -433,9 +464,17 @@ struct Executor::GroupRun {
 struct Executor::DensePrograms {
   std::vector<bool> mixer_half;
   std::map<GroupKey, std::shared_ptr<const DenseGroup>> groups;
-  std::map<const DeviceTensor*, GatedCall::Cache> gated;
+  struct Gated {
+    Gated(std::array<TermWeight, 2> operands, auto classify, auto build)
+        : plans(15, classify, build), bindings(operands) {}
+    GatedCall::Cache plans;
+    std::array<TermWeight, 2> bindings;
+  };
+  std::map<const DeviceTensor*, Gated> gated;
   struct Weight {
     const route::DensePlans* plans;
+    TermWeight binding;
+    DenseGroup::Program terms;
     PlainPrefillLaunch plain;
     SmallGemmLaunch small;
     bool half_route;
@@ -452,6 +491,10 @@ struct Executor::DensePrograms {
 std::shared_ptr<const Executor::DenseGroup> Executor::PrepareDenseGroup(
     std::initializer_list<const DeviceTensor*> weights) const {
   auto g = std::make_shared<DenseGroup>();
+  std::ranges::transform(weights, g->bindings.begin(),
+                         [&](auto* w) { return BindTermWeight(*w); });
+  g->terms = ProjectionCall::Bind(std::ranges::any_of(
+      g->bindings, [](const auto& w) { return !w.parts.empty(); }));
   g->weights = GroupOf(weights);
   g->outputs = weights.size();
   g->count = g->outputs;
@@ -654,10 +697,11 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
     if (w.exl3)
       decode = {ResolveExl3Decode(w, exl3_, true),
                 ResolveExl3Decode(w, exl3_side_, true)};
+    const auto binding = BindTermWeight(slot);
     cache->weights.emplace(
         &slot,
         DensePrograms::Weight{
-            &it->second,
+            &it->second, binding, ProjectionCall::Bind(!binding.parts.empty()),
             plain ? ResolvePlainPrefill(type, w.rows, w.cols) : nullptr,
             plain ? ResolveSmallGemm(type, format_.stable_projections)
                   : nullptr,
@@ -684,13 +728,17 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
       const bool packed = down.cols == up.rows && down.type == GgmlType::kQ8_0;
       const bool half = packed && route::DenseF16Shape(down.rows, down.cols) &&
                         down.cols <= model_->max_half_cols();
+      const auto bindings =
+          std::array{BindTermWeight(gate), BindTermWeight(up)};
+      const bool terms =
+          !bindings[0].parts.empty() || !bindings[1].parts.empty();
       cache->gated.try_emplace(
-          &up, 15,
+          &up, bindings,
           [=](unsigned key) {
             using R = GatedCall::Route;
             if (group && (key & 1))
               return R::kGroup;
-            if (fused && !(key & 2) && (key & 4))
+            if (fused && !terms && !(key & 2) && (key & 4))
               return R::kFused;
             if (packed && (key & 2) && (key & 8)) {
               if (half)
@@ -700,7 +748,7 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
             }
             return R::kPair;
           },
-          GatedCall::Plan);
+          [terms](auto r) { return GatedCall::Plan(r, terms); });
     }
     mixer(l.hc_attn);
     mixer(l.hc_ffn);
@@ -727,10 +775,11 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
                           &l.nextn_fc_hidden})
       bind(*w, *w);
     const auto in = cache->weights.find(&l.ssm_in);
-    cache->mixer_half.push_back(l.linear && in != cache->weights.end() &&
-                                in->second.half_route &&
-                                l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                                l.ssm_alpha_beta.cols == l.ssm_in.cols);
+    cache->mixer_half.push_back(
+        !(ResidentTerms(l) & (route::kSsmInputTerms | route::kAlphaTerms)) &&
+        l.linear && in != cache->weights.end() && in->second.half_route &&
+        l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols);
   };
   for (const auto& l : model_->layers())
     layer(l);
@@ -750,15 +799,15 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
   }
   if (packed_kv)
     bind(*packed_kv, *packed_kv);
-  dense_programs_ = std::move(cache);
+  plans_.dense = std::move(cache);
 }
 
 bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
                         const Q8Input& q, float* out, std::string* error,
-                        bool batch) const {
+                        bool batch, bool terms) const {
   using namespace route;
   const auto& weight =
-      dense_programs_->weights.at(launch.basis ? launch.basis : &w);
+      lora_pass_.plans->dense->weights.at(launch.basis ? launch.basis : &w);
   if (q.data)
     launch.input.q8 = q.data;
   const auto rows = q.n;
@@ -807,7 +856,10 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
     if (!RunLayerPlan(p.launches, &run, error))
       return false;
   }
-  return true;
+  return !terms ||
+         ProjectionCall{*this, launch.stream, {&weight.binding, 1}, {out}, q.x,
+                        rows,  error}
+             .run(weight.terms);
 }
 
 bool Executor::DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
@@ -823,8 +875,10 @@ Executor::GatedRows Executor::GatedDense(
   const unsigned key =
       unsigned(prefill_phase) | unsigned(MatrixRows(n_tokens)) * 2 |
       unsigned(fused) * 4 | unsigned(down && n_tokens <= scratch_rows_) * 8;
-  const auto& program = dense_programs_->gated.at(&up)[key];
-  GatedCall call{*this, launch, up, gate, x, out, n_tokens, error_msg};
+  const auto& gated = lora_pass_.plans->dense->gated.at(&up);
+  const auto& program = gated.plans[key];
+  GatedCall call{*this, launch,   up,        gate,          x,
+                 out,   n_tokens, error_msg, gated.bindings};
   return RunLayerPlan(program.launches, &call, error_msg) ? call.result
                                                           : GatedRows::kFailed;
 }
@@ -837,8 +891,8 @@ void Executor::PrepareHalfInput(hipStream_t stream, const float* x,
 
 bool Executor::HalfOnlyMixer(const DeviceLayer& l,
                              std::uint32_t n_tokens) const {
-  return WidePrefill(n_tokens) && dense_programs_->mixer_half[LayerIndex(l)] &&
-         LoraAllows(route::LoraFusedRoute::kSsmHalfMixer, l);
+  return WidePrefill(n_tokens) &&
+         lora_pass_.plans->dense->mixer_half[LayerIndex(l)];
 }
 
 Executor::MixerRotate Executor::MixerRotateOf(const DeviceLayer& l) {
@@ -857,7 +911,8 @@ const float* Executor::NextMixerNorm(std::uint32_t il,
 
 bool Executor::DenseF16Route(const DeviceTensor& w,
                              std::uint32_t n_tokens) const {
-  return MatrixRows(n_tokens) && dense_programs_->weights.at(&w).half_route;
+  return MatrixRows(n_tokens) &&
+         lora_pass_.plans->dense->weights.at(&w).half_route;
 }
 
 std::pair<std::uint16_t*, std::size_t> Executor::Exl3DenseRotationSlab()
@@ -904,8 +959,8 @@ Exl3InputSlabs Executor::Exl3Slabs(
   if (prefill_phase || !rows || rows > gufo::hip::kExl3FastRotatedRows ||
       consumers.empty())
     return {};
-  const auto it = dense_programs_->groups.find(GroupOf(consumers));
-  if (it == dense_programs_->groups.end())
+  const auto it = lora_pass_.plans->dense->groups.find(GroupOf(consumers));
+  if (it == lora_pass_.plans->dense->groups.end())
     return {};
   auto slab = it->second->slab;
   slab.pass_rows = gufo::hip::Exl3FastPassRows(rows);
@@ -917,7 +972,7 @@ bool Executor::Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
                              const float* x, std::uint32_t rows,
                              std::string* error, std::size_t shape_basis_n,
                              const std::uint16_t* rotated) const {
-  const auto& g = *dense_programs_->groups.at(GroupOf(weights));
+  const auto& g = *lora_pass_.plans->dense->groups.at(GroupOf(weights));
   return RunDenseGroup(g, outputs, x, rows, error, nullptr, stream_, rotated,
                        prefill_phase, shape_basis_n);
 }
@@ -969,13 +1024,13 @@ bool Executor::SharedSlices(const DeviceTensor& a,
          view(b);
 }
 
-bool Executor::DenseSharedSlicesImpl(ProjectionLaunch launch,
-                                     const DeviceTensor& a, float* out_a,
-                                     const DeviceTensor& b, float* out_b,
-                                     const float* x, std::uint32_t n_tokens,
-                                     std::string* error_msg) const {
+bool Executor::DenseSharedSlices(ProjectionLaunch launch, const DeviceTensor& a,
+                                 float* out_a, const DeviceTensor& b,
+                                 float* out_b, const float* x,
+                                 std::uint32_t n_tokens,
+                                 std::string* error_msg) const {
   try {
-    const auto decode = dense_programs_->weights.at(&a)
+    const auto decode = lora_pass_.plans->dense->weights.at(&a)
                             .decode[&launch.scratch == &exl3_side_][0];
     const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
     for (std::uint32_t first = 0; first < n_tokens; first += piece) {
@@ -984,81 +1039,47 @@ bool Executor::DenseSharedSlicesImpl(ProjectionLaunch launch,
              out_a + std::size_t{first} * a.rows, count, launch.scratch,
              launch.stream, nullptr, &b, out_b + std::size_t{first} * b.rows);
     }
-    return true;
+    const auto& group =
+        *lora_pass_.plans->dense->groups.at(GroupOf(std::array{&b, &a}));
+    return ProjectionCall{*this, launch.stream, group.bindings, {out_b, out_a},
+                          x,     n_tokens,      error_msg}
+        .run(group.terms);
   } catch (const std::exception& error) {
     AssignError(error_msg, error.what());
     return false;
   }
 }
 
-// The hooked projections: the outermost call adds the LoRA deltas of the
-// adapted matrices it computed (LoraAfter); nested calls (an Impl reaching
-// another hooked projection) leave them to it.
-
 bool Executor::Dense(ProjectionLaunch launch, const DeviceTensor& w,
-                     const Q8Input& q, float* out,
-                     std::string* error_msg) const {
-  const LoraNest nest(*this);
-  return DenseImpl(launch, w, q, out, error_msg) &&
-         LoraAfter(launch.stream, nest, w, q.x, out, q.n, error_msg);
+                     const Q8Input& q, float* out, std::string* error) const {
+  return RunDense(launch, w, q, out, error, false, true);
 }
-
 bool Executor::Dense(ProjectionLaunch launch, const DeviceTensor& w,
-                     const float* x, float* out, std::uint32_t n_tokens,
-                     std::string* error_msg) const {
-  const LoraNest nest(*this);
-  return DenseImpl(launch, w, x, out, n_tokens, error_msg) &&
-         LoraAfter(launch.stream, nest, w, x, out, n_tokens, error_msg);
+                     const float* x, float* out, unsigned rows,
+                     std::string* error) const {
+  return Dense(launch, w, Q8Input{x, nullptr, rows, w.cols}, out, error);
 }
-
-bool Executor::DenseSharedSlices(ProjectionLaunch launch, const DeviceTensor& a,
-                                 float* out_a, const DeviceTensor& b,
-                                 float* out_b, const float* x,
-                                 std::uint32_t n_tokens,
-                                 std::string* error_msg) const {
-  const LoraNest nest(*this);
-  return DenseSharedSlicesImpl(launch, a, out_a, b, out_b, x, n_tokens,
-                               error_msg) &&
-         (!nest.outer || LoraAfterGroup(launch.stream, {&a, &b}, {out_a, out_b},
-                                        x, n_tokens, error_msg));
-}
-
 bool Executor::Exl3DensePrefill(
     std::initializer_list<const DeviceTensor*> weights,
-    std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
-    std::string* error, const Exl3DenseWorkspace* workspace,
-    hipStream_t launch_stream, const std::uint16_t* rotated_input) const {
-  const LoraNest nest(*this);
-  if (!RunDenseGroup(*dense_programs_->groups.at(GroupOf(weights)), outputs, x,
-                     rows, error, workspace, launch_stream, rotated_input, true,
-                     0))
-    return false;
-  auto output = outputs.begin();
-  for (const auto* weight : weights) {
-    float* y = output == outputs.end() ? nullptr : *output++;
-    if (y == nullptr || !LoraAdapts(*weight))
-      continue;
-    // The hooks run on stream_ (route::LoraFusedRoute::kSharedSideStream
-    // keeps adapted matrices off the explicit stream).
-    if (launch_stream != nullptr && launch_stream != stream_) {
-      AssignError(error, "LoRA hook on an explicit projection stream");
-      return false;
-    }
-  }
-  return !nest.outer ||
-         LoraAfterGroup(stream_, weights, outputs, x, rows, error);
+    std::initializer_list<float*> outputs, const float* x, unsigned rows,
+    std::string* error, const Exl3DenseWorkspace* workspace, hipStream_t stream,
+    const std::uint16_t* rotated, bool terms) const {
+  const auto& group = *lora_pass_.plans->dense->groups.at(GroupOf(weights));
+  return RunDenseGroup(group, outputs, x, rows, error, workspace, stream,
+                       rotated, true, 0) &&
+         (!terms || ProjectionCall{*this, stream ? stream : stream_,
+                                   group.bindings, outputs, x, rows, error}
+                        .run(group.terms));
 }
-
 bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
                          std::initializer_list<float*> outputs, const float* x,
-                         std::uint32_t rows, std::string* error,
-                         std::size_t shape_basis_n,
+                         unsigned rows, std::string* error, std::size_t basis,
                          const std::uint16_t* rotated) const {
-  const LoraNest nest(*this);
-  if (!Exl3GroupImpl(weights, outputs, x, rows, error, shape_basis_n, rotated))
-    return false;
-  return !nest.outer ||
-         LoraAfterGroup(stream_, weights, outputs, x, rows, error);
+  const auto& group = *lora_pass_.plans->dense->groups.at(GroupOf(weights));
+  return RunDenseGroup(group, outputs, x, rows, error, nullptr, stream_,
+                       rotated, prefill_phase, basis) &&
+         ProjectionCall{*this, stream_, group.bindings, outputs, x, rows, error}
+             .run(group.terms);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -45,6 +45,7 @@ struct LoraSpans {
   std::uint32_t count{};
   LoraSpan single{};
   std::uint32_t first_row{};
+  std::size_t word_offset{};  ///< Matrix row in each session's device words.
 
   static LoraSpans Single(LoraSpan span) { return {nullptr, 1, span}; }
 };

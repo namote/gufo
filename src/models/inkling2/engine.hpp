@@ -199,11 +199,14 @@ private:
   hip::KvarnTail kvarn_tail_ = KvarnResetTail();
   /// The record regions (also in regions_), backed in sub-rows.
   std::vector<std::shared_ptr<mem::Region>> kvarn_regions_;
-  /// Per-session LoRA (Engine::ConfigureLora): the selection, the adapted
-  /// matrices (one bit per adapt::LoraDevice matrix) and the device
-  /// words ([matrix][stack stride] LoraWord); null without any.
+  /// Installed programs are shared. A session selects the materialized base
+  /// outputs at configuration time and supplies its own [matrix][stack] words.
+  struct TermLayout {
+    bool kv{}, output{}, experts{};
+  };
+  std::vector<TermLayout> term_layout_;
+  bool head_term_{};
   std::shared_ptr<const adapt::SessionLoras> lora_;
-  std::vector<bool> lora_mask_;
   std::shared_ptr<void> lora_words_;
 };
 

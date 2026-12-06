@@ -140,8 +140,8 @@ half rows directly to its consumers. The shared expert and routed experts
 join before the MoE epilogue.
 
 **Replaces:** remaining route negotiation in `qwen4exp/runtime/executor.hpp`,
-including HC residual and normalization state in `PassHandoff`, `LoraFusedRoute`/`LoraAllows` (14 kinds, 26 call
-sites), the `!ablation.on()` checks; then the same in the 27B and Inkling
+including HC residual and normalization state in `PassHandoff` and the
+`!ablation.on()` checks; then the same in the 27B and Inkling
 executors as their kernels are consolidated. The unmerged `lora-fused` branch
 is not merged.
 ## 4. Kernel library
@@ -220,9 +220,11 @@ y += U t         then, optionally, rescale y to its norm before the step
   standalone launch until a real adapter is measured slow there. Only one
   real adapter exists today (head only, rank 24).
 
-**Replaces:** `LoraFusedRoute` and per-model LoRA glue
-(`qwen4exp/runtime/executor_lora.cpp`, `qwen/hip/lora.*`,
-`inkling2/hip/lora.hpp`); the per-model abliteration launchers
+The three executors bind projection terms with the shared rule in
+`src/core/adapt/add_term_plan.hpp`. A launch reads the session's device
+word table and uses workspace reserved with its adapter bank.
+
+**Replaces:** the remaining per-model abliteration launchers
 (`qwen4exp/kernels/rocm/abliteration.hip.cpp`,
 `qwen/hip/{ops/abliteration.hpp,kernels/abliteration.hip}`) and the
 `qwen/abliteration.hpp` alias. Kept as the starting implementation:

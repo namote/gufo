@@ -55,10 +55,10 @@ WeightType EmbeddingType(core::GgmlType type) {
 struct Executor::BatchPlans {
   using Program = std::vector<core::plan::BoundLaunch>;
   struct Layer {
-    Program inputs[2], finish[2];  // adapter terms; active batched recurrence
-    Program
-        moe[16];  // wide, adapted shared/routed projections, supplied Q8 rows
-    bool nest{};
+    std::vector<TermWeight> input_terms;
+    Program inputs, finish[2];  // adapter terms; active batched recurrence
+    Program moe[4];             // wide and supplied Q8 rows
+    bool shared_gate{};
     std::uint32_t query_stride{}, qkv_stride{}, z_stride{}, z_offset{};
     float* Scratch::* qkv{};
     float* Scratch::* z{};
@@ -68,6 +68,7 @@ struct Executor::BatchPlans {
   Program mtp_tail[2], mtp_single_tail, segment[2];
   decltype(KvarnQuantizers::groups) quantize_groups{};
   DeviceTensor kv_view;
+  TermWeight kv_terms;
   std::size_t kv_basis{};
   bool mtp_cache_supported{}, gdn_supported{};
 };
@@ -164,7 +165,7 @@ bool Executor::AllocateBatch(std::string* error) const {
       std::construct_at(batch_candidates_host_ + i);
   }
   // Mapped GDN descriptors of a multi-session batch (ForwardBatchImpl).
-  if (batch_plans_->gdn_supported) {
+  if (lora_pass_.plans->batch->gdn_supported) {
     const std::size_t bytes =
         std::size_t{c.num_layers} * kBatchSessions * sizeof(GdnBatchItem);
     if ((batch_gdn_host_ == nullptr &&
@@ -431,8 +432,8 @@ struct Executor::BatchCall {
     return e.DenseBatch(l.*W, e.s_.mixed, e.s_.*Y, rows, error, mixed);
   }
   bool GroupGdn() {
-    return e.Exl3Group({&l.ssm_qkv, &l.ssm_gate}, {e.s_.qkv, e.s_.z},
-                       e.s_.mixed, rows, error);
+    return e.Exl3GroupImpl({&l.ssm_qkv, &l.ssm_gate}, {e.s_.qkv, e.s_.z},
+                           e.s_.mixed, rows, error, 0, nullptr);
   }
   bool GroupAttention() {
     return e.Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v},
@@ -440,32 +441,32 @@ struct Executor::BatchCall {
   }
   template<bool Packed>
   bool GdnTerms() {
-    return e.LoraAfterGroup(
-        e.stream_, {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &l.ssm_alpha_beta},
+    return e.ProjectionTerms(
+        e.stream_, e.InputTermWeights(l),
         {Packed ? e.s_.qkvz : nullptr, Packed ? nullptr : e.s_.qkv,
          Packed ? nullptr : e.s_.z, e.s_.alpha_beta},
         e.s_.mixed, rows, error);
   }
   bool AttentionTerms() {
-    return e.LoraAfterGroup(e.stream_, {&l.attn_q, &l.attn_k, &l.attn_v},
-                            {e.s_.qg, e.s_.k, e.s_.v}, e.s_.mixed, rows, error);
+    return e.ProjectionTerms(e.stream_, e.InputTermWeights(l),
+                             {e.s_.qg, e.s_.k, e.s_.v}, e.s_.mixed, rows,
+                             error);
   }
 
   bool ProjectKvView() {
-    const LoraNest nest(
-        e);  // The packed view's hook runs on the source weight below.
-    return e.DenseBatchImpl(e.batch_plans_->kv_view, e.s_.mixed, e.s_.qg, rows,
-                            error, mixed);
+    return e.DenseBatchImpl(e.lora_pass_.plans->batch->kv_view, e.s_.mixed,
+                            e.s_.qg, rows, error, mixed);
   }
   bool KvTerms() {
-    const LoraNest nest(e);
-    const auto width = e.batch_plans_->kv_view.rows;
-    return e.LoraAfter(e.stream_, nest, l.attn_qkv, e.s_.mixed, e.s_.qg, rows,
-                       error, width, 2 * e.config().AttentionQDim(), width);
+    const auto width = e.lora_pass_.plans->batch->kv_view.rows;
+    return e.ProjectionTerms(e.stream_,
+                             {&e.lora_pass_.plans->batch->kv_terms, 1},
+                             {e.s_.qg}, e.s_.mixed, rows, error, {}, 0, width,
+                             2 * e.config().AttentionQDim(), width);
   }
   bool GroupKv() {
     return e.Exl3Group({&l.attn_k, &l.attn_v}, {e.s_.k, e.s_.v}, e.s_.mixed,
-                       rows, error, e.batch_plans_->kv_basis);
+                       rows, error, e.lora_pass_.plans->batch->kv_basis);
   }
   template<auto W, auto Y>
   bool ProjectOne() {
@@ -544,7 +545,7 @@ struct Executor::BatchCall {
   }
   bool FinishGroup() {
     const auto& attention = session->attention_[layer];
-    e.batch_plans_->quantize_groups(
+    e.lora_pass_.plans->batch->quantize_groups(
         attention.kvarn_k, attention.kvarn_v, 0, attention.kvarn_records, 0,
         attention.kv_blocks, e.config().num_kv_heads, 1,
         ((start + rows) >> hip::kKvarnGroupShift) - 1, 1, e.stream_,
@@ -553,7 +554,7 @@ struct Executor::BatchCall {
   }
   bool Recurrence() {
     const Config& c = e.config();
-    const auto& layout = e.batch_plans_->layers[layer];
+    const auto& layout = e.lora_pass_.plans->batch->layers[layer];
     return GatedDeltaNetBatch(
                e.batch_gdn_ + layer * kBatchSessions, sessions, max_tokens,
                active, layout.qkv_stride, layout.z_stride, l.ssm_conv1d.f32(),
@@ -569,6 +570,11 @@ struct Executor::BatchCall {
   }
 };
 
+std::span<const Executor::TermWeight> Executor::InputTermWeights(
+    const DeviceLayer& l) const {
+  return lora_pass_.plans->batch->layers[LayerIndex(l)].input_terms;
+}
+
 void Executor::PrepareBatchPlans() {
   using namespace core::plan;
   using B = BatchCall;
@@ -582,7 +588,15 @@ void Executor::PrepareBatchPlans() {
     const bool packed = !(linear ? l.ssm_in : l.attn_qkv).empty();
     const bool grouped = (linear ? l.ssm_qkv : l.attn_q).exl3 != nullptr;
     BatchPlans::Layer plans;
-    plans.nest = linear || (!packed && !grouped);
+    if (linear)
+      plans.input_terms = {BindTermWeight(l.ssm_in), BindTermWeight(l.ssm_qkv),
+                           BindTermWeight(l.ssm_gate),
+                           BindTermWeight(l.ssm_alpha_beta)};
+    else
+      plans.input_terms = {BindTermWeight(l.attn_q), BindTermWeight(l.attn_k),
+                           BindTermWeight(l.attn_v)};
+    const auto terms = ResidentTerms(l);
+    plans.shared_gate = !(terms & route::kSharedGateTerms);
     plans.query_stride =
         2 * c.AttentionQDim() + (linear || packed ? 2 * c.AttentionKvDim() : 0);
     if (linear) {
@@ -595,8 +609,8 @@ void Executor::PrepareBatchPlans() {
     const KernelTable table{
         {"packed",
          linear
-             ? FamilyKernel<
-                   B, &B::ProjectHooked<&DeviceLayer::ssm_in, &Scratch::qkvz>>
+             ? FamilyKernel<B,
+                            &B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>
              : FamilyKernel<
                    B, &B::ProjectHooked<&DeviceLayer::attn_qkv, &Scratch::qg>>},
         {"grouped", linear ? FamilyKernel<B, &B::GroupGdn>
@@ -625,10 +639,12 @@ void Executor::PrepareBatchPlans() {
                 : FamilyKernel<B, &B::ProjectOutput<&DeviceLayer::attn_out,
                                                     &Scratch::ctx>>}};
     const Buffer input{linear ? "gdn" : "ctx"}, output{"block_out"};
+    const bool grouped_terms =
+        linear ? terms & (route::kSsmInputTerms | route::kAlphaTerms)
+               : !packed && !grouped && (terms & route::kQkvTerms);
+    plans.inputs = BuildPlan(
+        route::BatchInputs(packed, grouped, linear, grouped_terms), table);
     for (bool flag : {false, true}) {
-      plans.inputs[flag] = BuildPlan(
-          route::BatchInputs(packed, grouped, linear, flag && plans.nest),
-          table);
       LaunchList finish{{input}, {output}, {}};
       if (flag && linear) {
         finish.inputs = {{"gdn_items", 0, Format::kBytes}};
@@ -660,10 +676,11 @@ void Executor::PrepareBatchPlans() {
     const bool router_q8 = !l.router.exl3 && l.router.type == GgmlType::kQ8_0;
     for (unsigned key = 0; key < std::size(plans.moe); ++key) {
       const bool serial = l.ffn_gate_exps.exl3 || !(key & 1);
-      const bool gated = pair && (key & 2);
+      const bool gated = pair && plans.shared_gate;
       plans.moe[key] =
           BuildPlan(route::BatchMoe(serial, gated || router_q8, gated,
-                                    q4 && (key & 4), key & 8, router_q8),
+                                    q4 && !(terms & route::kExpertTerms),
+                                    key & 2, router_q8),
                     moe_kernels);
     }
     cache->layers.push_back(std::move(plans));
@@ -690,6 +707,7 @@ void Executor::PrepareBatchPlans() {
     const bool packed = !l.attn_qkv.empty();
     cache->mtp_cache_supported = packed || (l.attn_k.exl3 && l.attn_v.exl3);
     if (packed) {
+      cache->kv_terms = BindTermWeight(l.attn_qkv);
       auto& kv_view = cache->kv_view;
       kv_view = l.attn_qkv;
       const TensorRef layout{.type = kv_view.type, .cols = kv_view.cols};
@@ -732,8 +750,10 @@ void Executor::PrepareBatchPlans() {
         if (packed) {
           list.launches.push_back(
               {"kv_view", Shape::PassRows(), {mixed}, {stack}});
-          list.launches.push_back(
-              {"kv_terms", Shape::PassRows(), {mixed, stack}, {stack}});
+          if (!cache->kv_terms.parts.empty())
+            adapt::AppendAddTerm(
+                list, adapt::AddTerm::kLora,
+                {"kv_terms", Shape::PassRows(), {mixed, stack}, {stack}});
         } else if (!phase && split) {
           list.launches.push_back({"key", Shape::PassRows(), {mixed}, {k}});
           list.launches.push_back({"value", Shape::PassRows(), {mixed}, {v}});
@@ -765,11 +785,11 @@ void Executor::PrepareBatchPlans() {
         table);
   }
   PrepareDensePlans(&cache->kv_view);
-  batch_plans_ = std::move(cache);
+  plans_.batch = std::move(cache);
 }
 
 bool Executor::MtpCacheSupported() const {
-  return batch_plans_->mtp_cache_supported;
+  return lora_pass_.plans->batch->mtp_cache_supported;
 }
 
 bool Executor::MtpKvProjection(const DeviceLayer& l, std::uint32_t rows,
@@ -777,8 +797,9 @@ bool Executor::MtpKvProjection(const DeviceLayer& l, std::uint32_t rows,
                                ConvertedRows mixed) const {
   BatchCall call{*this, l, rows, error};
   call.mixed = mixed;
-  return RunLayerPlan(batch_plans_->mtp_kv[prefill_phase][project_index], &call,
-                      error);
+  return RunLayerPlan(
+      lora_pass_.plans->batch->mtp_kv[prefill_phase][project_index], &call,
+      error);
 }
 
 bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
@@ -789,7 +810,7 @@ bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
   call.session = &session;
   call.pool = pool;
   return RunLayerPlan(
-      batch_plans_
+      lora_pass_.plans->batch
           ->mtp_store[project_index][pos + rows > config().indexer_top_k],
       &call, error);
 }
@@ -797,7 +818,7 @@ bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
 bool Executor::ProjectMtpTail(const DeviceLayer& l, std::uint32_t rows,
                               std::string* error) const {
   BatchCall call{*this, l, rows, error};
-  return RunLayerPlan(batch_plans_->mtp_single_tail, &call, error);
+  return RunLayerPlan(lora_pass_.plans->batch->mtp_single_tail, &call, error);
 }
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
@@ -843,6 +864,15 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   }
   if (rows > scratch_rows_)
     return Fail(error, "MTP body batch exceeds executor capacity");
+  const bool adapted = items.front().session->HasBodyTerms();
+  const auto next = std::ranges::find_if(items, [&](const auto& item) {
+    return item.session->HasBodyTerms() != adapted;
+  });
+  if (next != items.end()) {
+    const auto count = static_cast<std::size_t>(next - items.begin());
+    return MtpForwardBatch(items.first(count), error) &&
+           MtpForwardBatch(items.subspan(count), error);
+  }
   const auto& l = model_->mtp();
   const bool kv_route = MtpCacheSupported();
   const auto kv_only_items = static_cast<std::size_t>(std::ranges::count_if(
@@ -911,9 +941,10 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     for (std::size_t i = 0; i < items.size(); ++i)
       lora_spans[i] = {
           offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-          items[i].session};
+          items[i].session->lora_words_.get()};
     const LoraPassScope lora_scope(*this,
-                                   std::span(lora_spans.data(), items.size()));
+                                   std::span(lora_spans.data(), items.size()),
+                                   BatchHasBodyTerms(items));
     if (!Check(hipMemcpyAsync(base.tokens, tokens_host_,
                               rows * sizeof(std::int32_t),
                               hipMemcpyHostToDevice, stream_),
@@ -983,8 +1014,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       auto view = RowScratch(base, offsets[i]);
-      view.qg = base.qg + std::size_t{offsets[i]} *
-                              batch_plans_->layers.back().query_stride;
+      view.qg =
+          base.qg + std::size_t{offsets[i]} *
+                        lora_pass_.plans->batch->layers.back().query_stride;
       UseScratch(view);
       if (!session.CheckCancellation(nullptr)) {
         if (!Check(hipMemsetAsync(
@@ -997,7 +1029,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       }
       ++session.mutation_epoch_;
       session.mtp_.residual_valid = false;
-      const LoraSessionScope lora_session(*this, session);
+      const LoraPassScope lora_session(*this, session);
       Session::AttentionState attention;
       attention.rope = session.vision_input_.rope();
       attention.k_cache = session.mtp_.k_cache;
@@ -1029,14 +1061,16 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       tail.mtp_res = base.res;
       tail.ctx = base.qg;
       for (std::size_t i = 0; i < items.size(); ++i)
-        lora_spans[i].first = static_cast<std::uint32_t>(i + 1);
-      lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()));
+        lora_spans[i].end_row = static_cast<std::uint32_t>(i + 1);
+      lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()),
+                        BatchHasBodyTerms(items));
     }
     BatchCall call{*this, l, tail_rows, error};
     call.base = &base;
     call.tail = &tail;
     call.final_rows = std::span(final_rows).first(items.size());
-    if (!RunLayerPlan(batch_plans_->mtp_tail[compact_tail], &call, error))
+    if (!RunLayerPlan(lora_pass_.plans->batch->mtp_tail[compact_tail], &call,
+                      error))
       return false;
     auto xn_input = CombineBatch(tail.mtp_res, l.hc_ffn.norm.f32(), tail_rows);
     if (!HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
@@ -1364,19 +1398,17 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error,
                           ConvertedRows input) const {
-  const LoraNest nest(*this);
-  return DenseBatchImpl(w, x, out, rows, error, input) &&
-         LoraAfter(stream_, nest, w, x, out, rows, error);
+  return DenseBatchImpl(w, x, out, rows, error, input, true);
 }
 
 bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
                               std::uint32_t rows, std::string* error,
-                              ConvertedRows input) const {
+                              ConvertedRows input, bool terms) const {
   // Short prefill slabs retain the matrix arithmetic of the scalar executor.
   if (rows <= kDecodeRows && prefill_phase)
     input.q8 = nullptr;
   return RunDense({stream_, exl3_, nullptr, input}, w,
-                  {x, input.q8, rows, w.cols}, out, error, true);
+                  {x, input.q8, rows, w.cols}, out, error, true, terms);
 }
 
 bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
@@ -1384,71 +1416,54 @@ bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
                                   ConvertedRows mixed) const {
   if (cache_only)
     return MtpKvProjection(l, rows, true, error, mixed);
-  const auto& plans = batch_plans_->layers[LayerIndex(l)];
-  std::optional<LoraNest> nest;
-  if (plans.nest)
-    nest.emplace(*this);
+  const auto& plans = lora_pass_.plans->batch->layers[LayerIndex(l)];
   BatchCall call{*this, l, rows, error};
   call.mixed = mixed;
-  return RunLayerPlan(plans.inputs[nest && nest->outer && lora_pass_.active],
-                      &call, error);
+  return RunLayerPlan(plans.inputs, &call, error);
 }
 
 bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                         unsigned rows, std::string* error,
                         ConvertedRows mixed) const {
-  const bool shared = LoraAllows(route::LoraFusedRoute::kSharedGatedQ8, l);
-  const bool routed = LoraAllows(route::LoraFusedRoute::kRoutedFused, l);
-  const unsigned key = unsigned(rows > kDecodeRows) | unsigned(shared) * 2 |
-                       unsigned(routed) * 4 | unsigned(mixed.q8 != nullptr) * 8;
+  const auto& plan = lora_pass_.plans->batch->layers[LayerIndex(l)];
+  const unsigned key =
+      unsigned(rows > kDecodeRows) | unsigned(mixed.q8 != nullptr) * 2;
   BatchCall call{*this, l, rows, error};
   call.x = x;
   call.out = out;
   call.mixed = mixed;
-  call.shared_fused = shared;
-  return RunLayerPlan(batch_plans_->layers[LayerIndex(l)].moe[key], &call,
-                      error);
+  call.shared_fused = plan.shared_gate;
+  return RunLayerPlan(plan.moe[key], &call, error);
 }
 
-void Executor::AbliterateBatchOutput(std::span<const BatchItem> items,
-                                     std::span<const std::uint32_t> offsets,
-                                     float* output, std::uint32_t il, bool ffn,
-                                     std::uint32_t rows) const {
-  const Config& c = config();
-  std::array<AbliterationSpan, kBatchSessions> spans{};
-  for (std::size_t i = 0; i < items.size(); ++i)
-    spans[i] = {offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-                AbliterationAt(*items[i].session, il, ffn).settings};
-  AbliterateBatchRows(output, abliteration_directions_,
-                      std::span(spans.data(), items.size()), il, ffn,
-                      c.num_layers, rows, c.hidden_size, stream_);
-  (void)AddBatchSites(items, offsets, output, il, (ffn ? c.num_layers : 0) + il,
-                      rows, false);
-}
-
-std::array<bool, kBatchSessions> Executor::AddBatchSites(
-    std::span<const BatchItem> items, std::span<const std::uint32_t> offsets,
-    float* output, std::uint32_t layer, std::uint32_t site, std::uint32_t rows,
-    bool residual) const {
-  const Config& c = config();
-  std::array<bool, kBatchSessions> added{};
-  // One masked launch for every session's additive blocks at this site.
+std::array<bool, kBatchSessions> Executor::BatchRowTerms(
+    std::span<const BatchItem> items, std::span<const unsigned> offsets,
+    float* output, unsigned layer, adapt::AbliterationPoint point,
+    unsigned rows) const {
   static_assert(kMaxAdditiveProfiles <= kMaxAdditiveBlocks);
-  std::array<AbliterationAddSpan, kBatchSessions> spans{};
+  using P = adapt::AbliterationPoint;
+  const bool residual = point == P::kResidual;
+  const unsigned site = (residual           ? 2U
+                         : point == P::kMlp ? 1U
+                                            : 0U) *
+                            config().num_layers +
+                        layer;
+  std::array<AbliterationSpan, kBatchSessions> remove{};
+  std::array<AbliterationAddSpan, kBatchSessions> add{};
+  std::array<bool, kBatchSessions> changed{};
   for (std::size_t i = 0; i < items.size(); ++i) {
-    const auto [adds, mask] = SiteAdds(*items[i].session, site);
-    spans[i] = {offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-                mask != 0 ? adds : nullptr, mask};
-    added[i] = mask != 0;
+    const auto& session = *items[i].session;
+    const auto end = offsets[i] + static_cast<unsigned>(items[i].tokens.size());
+    const auto [settings, mask] = SiteAdds(session, site);
+    remove[i] = {end, residual ? ResidualAbliterationAt(session, layer)
+                               : SiteAbliteration(session, site)};
+    add[i] = {end, settings, mask};
+    changed[i] = remove[i].settings || mask;
   }
-  AbliterationAddBatchRows(
-      output, abliteration_directions_, std::span(spans.data(), items.size()),
-      layer,
-      residual               ? qwen::AbliterationPoint::kResidual
-      : site >= c.num_layers ? qwen::AbliterationPoint::kMlp
-                             : qwen::AbliterationPoint::kAttention,
-      c.num_layers, rows, c.hidden_size, residual ? c.hc_count : 1, stream_);
-  return added;
+  ApplyRowTerms(output, layer, point, rows,
+                std::span(remove).first(items.size()),
+                std::span(add).first(items.size()));
+  return changed;
 }
 
 bool Executor::ForwardBatch(std::span<const BatchItem> items,
@@ -1567,9 +1582,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   for (std::size_t i = 0; i < items.size(); ++i)
     lora_spans[i] = {
         offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-        items[i].session};
+        items[i].session->lora_words_.get()};
   const LoraPassScope lora_scope(*this,
-                                 std::span(lora_spans.data(), items.size()));
+                                 std::span(lora_spans.data(), items.size()),
+                                 BatchHasBodyTerms(items));
   for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled()) {
@@ -1674,7 +1690,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   if (!AllocateBatch(error)) {
     return false;
   }
-  const bool batch_gdn = items.size() > 1 && batch_plans_->gdn_supported;
+  const bool batch_gdn =
+      items.size() > 1 && lora_pass_.plans->batch->gdn_supported;
   if (ple_pending_ && !WaitPle(error)) {
     return false;
   }
@@ -1852,12 +1869,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         auto& session = *item.session;
         const auto n = static_cast<std::uint32_t>(item.tokens.size());
         auto view = RowScratch(base, offsets[i]);
-        const auto& layout = batch_plans_->layers[il];
+        const auto& layout = lora_pass_.plans->batch->layers[il];
         view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
         UseScratch(view);
         // Attention's own projections (the indexer) cover this session's
         // rows only.
-        const LoraSessionScope lora_session(*this, session);
+        const LoraPassScope lora_session(*this, session);
         if (!session.CheckCancellation(nullptr)) {
           auto* output = l.linear ? s_.gdn_out : s_.ctx;
           const auto width = l.linear ? c.SsmValueDim() : c.AttentionQDim();
@@ -1955,7 +1972,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
             // Finish this group before the next verification segment reads it.
             const bool finish = attention.kvarn_k && s + 1 < count &&
                                 KvarnEndsGroup(seg.start + seg.count);
-            if (!RunLayerPlan(batch_plans_->segment[finish], &call, error))
+            if (!RunLayerPlan(lora_pass_.plans->batch->segment[finish], &call,
+                              error))
               return false;
           }
         }
@@ -1966,11 +1984,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       call.sessions = items.size();
       call.max_tokens = max_tokens;
       call.active = gdn_active;
-      if (!RunLayerPlan(batch_plans_->layers[il].finish[gdn_active != 0], &call,
-                        error))
+      if (!RunLayerPlan(
+              lora_pass_.plans->batch->layers[il].finish[gdn_active != 0],
+              &call, error))
         return false;
       if (abliteration_directions_ != nullptr)
-        AbliterateBatchOutput(items, offsets, base.block_out, il, false, rows);
+        BatchRowTerms(items, offsets, base.block_out, il,
+                      adapt::AbliterationPoint::kAttention, rows);
       xn_input = CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
                       error, xn_input, &mixed))
@@ -1984,7 +2004,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
               : model_->hc_head().norm.f32();
       UseScratch(base);
       if (abliteration_directions_ != nullptr)
-        AbliterateBatchOutput(items, offsets, base.block_out, il, true, rows);
+        BatchRowTerms(items, offsets, base.block_out, il,
+                      adapt::AbliterationPoint::kMlp, rows);
       xn_input = CombineBatch(base.res, next_norm, rows);
       normed = next_norm != nullptr;
       if (abliteration_directions_ != nullptr) {
@@ -1992,28 +2013,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         // residual rows (every HC stream), then renormalize exactly those
         // rows for the next mixer; every other session keeps the norm the
         // combine wrote.
-        std::array<AbliterationSpan, kBatchSessions> spans{};
-        bool any = false;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-          spans[i] = {
-              offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-              ResidualAbliterationAt(*items[i].session, il)};
-          any = any || spans[i].settings != nullptr;
-        }
-        if (any)
-          AbliterateResidualBatchRows(base.res, abliteration_directions_,
-                                      std::span(spans.data(), items.size()), il,
-                                      c.num_layers, rows, c.hidden_size,
-                                      c.hc_count, stream_);
-        // Additive profiles (R5) add after the projection.
-        const auto added = AddBatchSites(items, offsets, base.res, il,
-                                         2 * c.num_layers + il, rows, true);
-        std::array<bool, kBatchSessions> changed{};
-        for (std::size_t i = 0; i < items.size(); ++i) {
-          changed[i] = spans[i].settings != nullptr || added[i];
-          any = any || changed[i];
-        }
-        if (any) {
+        const auto changed =
+            BatchRowTerms(items, offsets, base.res, il,
+                          adapt::AbliterationPoint::kResidual, rows);
+        if (std::ranges::find(changed, true) != changed.end()) {
           // The head normalizes the residual itself (unnormed HcMixBatch).
           const bool renorm = normed && il + 1 < c.num_layers;
           for (std::size_t i = 0; renorm && i < items.size(); ++i)
@@ -2055,17 +2058,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       }
     }
     UseScratch(base);
-    std::array<std::pair<std::uint32_t, const Session*>, kBatchSessions>
-        lora_rows{};
-    for (std::size_t i = 0; i < items.size(); ++i)
-      lora_rows[i] = {
-          offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-          items[i].session};
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error, {}, &mixed) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error,
                       mixed) &&
-           HeadLoraRows(std::span(lora_rows.data(), items.size()), 0,
+           HeadLoraRows(std::span(lora_spans.data(), items.size()), 0,
                         base.mixed, batch_logits_, rows, error) &&
            (!detect || DownloadDetectorScores(rows, error));
   };

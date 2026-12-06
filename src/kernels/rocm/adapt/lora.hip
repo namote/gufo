@@ -33,7 +33,6 @@
 #include <stdexcept>
 
 #include "src/kernels/rocm/adapt/lora.hpp"
-#include "src/kernels/rocm/descriptor_table.hpp"
 
 namespace gufo::kernels::rocm::adapt {
 
@@ -51,12 +50,10 @@ constexpr unsigned kExpandRankChunk = 8;  // B halves held in registers
 __device__ __forceinline__ const LoraWord* RowWords(const LoraSpans& spans,
                                                     std::uint32_t row) {
   row += spans.first_row;
-  if (!spans.table)
-    return spans.count && row < spans.single.end_row ? spans.single.words
-                                                     : nullptr;
+  const auto* table = spans.table ? spans.table : &spans.single;
   for (std::uint32_t i = 0; i < spans.count; ++i)
-    if (row < spans.table[i].end_row)
-      return spans.table[i].words;
+    if (row < table[i].end_row)
+      return table[i].words ? table[i].words + spans.word_offset : nullptr;
   return nullptr;
 }
 
@@ -491,6 +488,34 @@ __global__ void __launch_bounds__(kExpandThreads)
   }
 }
 
+// One wave installs a packet. The host may reuse its storage as soon as the
+// launch returns, including during capture and replay on another stream.
+template<class T>
+struct DescriptorPacket {
+  T entries[kWave];
+};
+template<class T>
+__global__ void StoreDescriptors(T* destination, DescriptorPacket<T> packet,
+                                 unsigned count) {
+  if (threadIdx.x < count)
+    destination[threadIdx.x] = packet.entries[threadIdx.x];
+}
+template<class T>
+void StoreTable(T* destination, std::span<const T> entries,
+                hipStream_t stream) {
+  while (!entries.empty()) {
+    DescriptorPacket<T> packet{};
+    const auto n = std::min<std::size_t>(entries.size(), kWave);
+    std::copy_n(entries.begin(), n, packet.entries);
+    hipLaunchKernelGGL((StoreDescriptors<T>), dim3(1), dim3(kWave), 0, stream,
+                       destination, packet, static_cast<unsigned>(n));
+    if (const auto status = hipGetLastError(); status != hipSuccess)
+      throw std::runtime_error(hipGetErrorString(status));
+    entries = entries.subspan(n);
+    destination += n;
+  }
+}
+
 }  // namespace
 
 void LoraShrink(const float* x, std::uint32_t ldx, const LoraSlot* slots,
@@ -521,6 +546,11 @@ void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
                 std::uint32_t t_rank) {
   LaunchLoraExpand(y, ldy, cols, map, col_base, slots, spans, t, rows, stream,
                    row_map, t_rank);
+}
+
+void StoreLoraSpans(LoraSpan* device, std::span<const LoraSpan> entries,
+                    hipStream_t stream) {
+  StoreTable(device, entries, stream);
 }
 
 bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
@@ -565,7 +595,7 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
     group.single = projections.front();
   else {
     group.projections = device_projections.data();
-    UploadDescriptorTable(device_projections.data(), projections, stream);
+    StoreTable(device_projections.data(), projections, stream);
   }
   group.g = {x,
              x_half,
@@ -589,6 +619,8 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
 
 hipError_t LoadLoraCodeObject() noexcept {
   const void* const kernels[] = {
+      reinterpret_cast<const void*>(StoreDescriptors<LoraSpan>),
+      reinterpret_cast<const void*>(StoreDescriptors<LoraDecodeProjection>),
       reinterpret_cast<const void*>(LoraDecodeShrinkKernel),
       reinterpret_cast<const void*>(LoraDecodeExpandKernel),
       reinterpret_cast<const void*>(LoraShrinkKernel<float>),

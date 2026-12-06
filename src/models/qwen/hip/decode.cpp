@@ -76,8 +76,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   // The kernels read the session's settings on the device, so strength and
   // direction changes keep the captured graph.
   const float* abliteration = AbliterationDeviceSettings();
-  const float* abliteration_directions =
-      abliteration != nullptr ? model_->AbliterationDirections() : nullptr;
   // Nonzero residual strengths add the post-layer residual projections: a
   // second mode bit. Writer-only ON keeps its key and launches.
   const bool abliteration_residual =
@@ -85,11 +83,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   if (abliteration != nullptr)
     graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
         graph_key.workload_identity, abliteration_residual ? 3 : 1);
-  // LoRA ON captures the hooks of the session's adapted matrices and their
-  // routes; OFF keeps the original key and launches. The kernels read the
-  // session's words on the device, so adapter and scale changes keep the
-  // captured graph.
-  const QwenLoraPass lora = LoraPass();
+  // Row materialization determines the captured schedule. The grouped
+  // projection kernels read adapter IDs and scales from device words.
+  const QwenTerms lora = LoraPass();
   if (lora.active())
     graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
         graph_key.workload_identity, lora_mask_identity_);
@@ -120,24 +116,23 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
           graph_executor_.TryCapture(arena_.stream, graph_key, [&]() {
             ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
                               compute_logits, recurrent_state, &vision_input_,
-                              kvarn_groups, abliteration,
-                              abliteration_directions, abliteration_residual,
-                              &lora, lora_plain_);
+                              kvarn_groups, abliteration, &model_->RowTerms(),
+                              abliteration_residual, &lora, lora_plain_);
           });
       if (ok) {
         launch_captured_graph();
       } else {
         ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
                           compute_logits, recurrent_state, &vision_input_,
-                          kvarn_groups, abliteration, abliteration_directions,
+                          kvarn_groups, abliteration, &model_->RowTerms(),
                           abliteration_residual, &lora, lora_plain_);
       }
     }
   } else {
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
                       recurrent_state, &vision_input_, kvarn_groups,
-                      abliteration, abliteration_directions,
-                      abliteration_residual, &lora, lora_plain_);
+                      abliteration, &model_->RowTerms(), abliteration_residual,
+                      &lora, lora_plain_);
   }
 
   if (!compute_logits) {

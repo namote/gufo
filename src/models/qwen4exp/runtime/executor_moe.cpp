@@ -42,6 +42,9 @@ struct Executor::MoePrograms {
   using Cache = core::plan::PlanCache<MoeLayout>;
   struct Layer {
     const Cache* cache{};
+    std::array<TermWeight, 2> gates;
+    TermWeight down_terms, shared_terms;
+    std::vector<core::plan::BoundLaunch> exl3_chunk;
     bool wmma{}, exl3{}, defer_wmma{}, half_mix{};
     ExpertProjection raw_gate{}, raw_up{}, raw_down{};
     RouterFusedLaunch router{};
@@ -150,18 +153,16 @@ struct Executor::MoeRun {
   template<bool Narrow>
   bool shared_half(const core::plan::BoundLaunch& op) {
     const auto h = stream(op);
-    const LoraNest nest(e);
     if constexpr (Narrow)
       NarrowActivations(s.shexp_up, s.shexp_half, false,
                         std::size_t{rows} * l.shexp_down.cols, h);
-    if (!check(DenseF16Gemm(l.shexp_down.data, s.shexp_half, s.shexp_out, rows,
-                            l.shexp_down.rows, l.shexp_down.cols, h),
-               "shared expert F16 GEMM failed"))
-      return false;
-    if constexpr (Narrow)
-      return e.LoraAfter(h, nest, l.shexp_down, s.shexp_up, s.shexp_out, rows,
-                         error);
-    return true;
+    return check(DenseF16Gemm(l.shexp_down.data, s.shexp_half, s.shexp_out,
+                              rows, l.shexp_down.rows, l.shexp_down.cols, h),
+                 "shared expert F16 GEMM failed");
+  }
+  bool shared_down_terms(const core::plan::BoundLaunch& op) {
+    return e.ProjectionTerms(stream(op), {&layer.shared_terms, 1},
+                             {s.shexp_out}, s.shexp_up, rows, error);
   }
   template<bool Tiled>
   bool shared_down(const core::plan::BoundLaunch& op) {
@@ -253,17 +254,17 @@ struct Executor::MoeRun {
     } else
       rc = qfn_mmq_moe_vec((layer.*Raw).type, w.data, input, s.ids, y, w.rows,
                            w.cols, n, w.experts, top, e.stream_);
-    if (!check(!rc, "expert GEMM failed"))
-      return false;
-    if constexpr (Down)
-      return e.LoraAfterExperts(w, input, y, slots, s.ids, 1, used, error);
-    return true;
+    return check(!rc, "expert GEMM failed");
+  }
+  bool routed_down_terms() {
+    return e.ExpertTerms(layer.down_terms, s.gate_e, s.down_e, slots, s.ids, 1,
+                         used, error);
+  }
+  bool routed_gate_terms() {
+    return e.ProjectionTerms(e.stream_, layer.gates, {s.gate_e, s.up_e}, x,
+                             slots, error, {s.ids, used}, used);
   }
   bool expert_swiglu() {
-    if (!e.LoraAfterGroup(e.stream_, {&l.ffn_gate_exps, &l.ffn_up_exps},
-                          {s.gate_e, s.up_e}, x, slots, error, {s.ids, used},
-                          used))
-      return false;
     Swiglu(s.gate_e, s.up_e, std::size_t{slots} * c.expert_ff, e.stream_);
     return true;
   }
@@ -316,56 +317,45 @@ struct Executor::MoeRun {
                       c.expert_ff, e.stream_),
         "routed F16 down GEMM failed");
   }
-  bool adapted_wmma() {
-    // The compacted rows (sorted by expert) are the LoRA row list: each
-    // expert's rows of a hook block read its A and B once. Rows past the
-    // padded bucket end are skipped on the device.
-    const auto list_rows =
-        static_cast<std::uint32_t>(RoutedCompactRows(slots, c.num_experts));
-    const LoraRows gate_rows{s.ids, used, s.rows_slot,
-                             s.routed_bounds + c.num_experts, 0};
-    const LoraRows down_rows{s.ids, 1, s.rows_slot,
-                             s.routed_bounds + c.num_experts, 0};
-    // Gate into s.gate_e and up into s.down_e (F32 rows by assignment; the
-    // down rows are free until the down GEMM, the adapted WMMA route requires
-    // expert_ff
-    // <= hidden), each with its delta, then SwiGLU into the F16 rows the down
-    // GEMM reads. The narrow map's tiles (tiles) serve all three.
-    float* const up = s.down_e;
-    auto* const act = reinterpret_cast<__half*>(s.up_e);
-    const LoraInput tokens{nullptr, converted.half};
-    if (!RoutedF16Gemm(l.ffn_gate_exps.data, layer.gate, converted.half,
-                       s.routed_tiles, tiles, tile_rows, s.routed_bounds,
-                       s.rows_token, s.rows_slot, nullptr, s.gate_e, nullptr,
-                       c.expert_ff, c.hidden_size, e.stream_) ||
-        !RoutedF16Gemm(l.ffn_up_exps.data, layer.gate, converted.half,
-                       s.routed_tiles, tiles, tile_rows, s.routed_bounds,
-                       s.rows_token, s.rows_slot, nullptr, up, nullptr,
-                       c.expert_ff, c.hidden_size, e.stream_)) {
-      AssignError(error, "routed F16 gate/up GEMM failed");
-      return false;
-    }
-    if (!e.LoraAfterExperts(l.ffn_gate_exps, tokens,
-                            LoraColumns{s.gate_e, 0, 0, nullptr, 0}, slots,
-                            gate_rows, used, error, list_rows) ||
-        !e.LoraAfterExperts(l.ffn_up_exps, tokens,
-                            LoraColumns{up, 0, 0, nullptr, 0}, slots, gate_rows,
-                            used, error, list_rows))
-      return false;
-    SwigluHalf(s.gate_e, up, act, std::size_t{slots} * c.expert_ff, e.stream_);
-    auto* const down = reinterpret_cast<__half*>(s.down_e);
-    if (!RoutedF16Gemm(l.ffn_down_exps.data, layer.down, act, s.routed_tiles,
-                       tiles, tile_rows, s.routed_bounds, s.rows_slot,
-                       s.rows_slot, nullptr, nullptr, down, c.hidden_size,
-                       c.expert_ff, e.stream_)) {
-      AssignError(error, "routed F16 down GEMM failed");
-      return false;
-    }
-    // The down delta reads the F16 SwiGLU rows and adds to the F16 down rows
-    // the epilogue weights.
-    return e.LoraAfterExperts(l.ffn_down_exps, LoraInput{nullptr, act},
-                              LoraColumns{nullptr, 0, 0, nullptr, 0, down},
-                              slots, down_rows, used, error, list_rows);
+  bool adapted_wmma_gate() {
+    // The up dots occupy the not-yet-written down rows (expert_ff <= hidden).
+    const auto project = [&](const DeviceTensor& w, float* dst) {
+      return RoutedF16Gemm(w.data, layer.gate, converted.half, s.routed_tiles,
+                           tiles, tile_rows, s.routed_bounds, s.rows_token,
+                           s.rows_slot, nullptr, dst, nullptr, c.expert_ff,
+                           c.hidden_size, e.stream_);
+    };
+    return check(
+        project(l.ffn_gate_exps, s.gate_e) && project(l.ffn_up_exps, s.down_e),
+        "routed F16 gate/up GEMM failed");
+  }
+  bool half_gate_terms() {
+    const auto term = [&](const TermWeight& w, float* dst) {
+      return e.ExpertTerms(
+          w, {nullptr, converted.half}, {dst, 0, 0, nullptr, 0}, slots,
+          {s.ids, used, s.rows_slot, s.routed_bounds + c.num_experts, 0}, used,
+          error, RoutedCompactRows(slots, c.num_experts));
+    };
+    return term(layer.gates[0], s.gate_e) && term(layer.gates[1], s.down_e);
+  }
+  bool adapted_wmma_down() {
+    auto* act = reinterpret_cast<__half*>(s.up_e);
+    SwigluHalf(s.gate_e, s.down_e, act, std::size_t{slots} * c.expert_ff,
+               e.stream_);
+    return check(
+        RoutedF16Gemm(l.ffn_down_exps.data, layer.down, act, s.routed_tiles,
+                      tiles, tile_rows, s.routed_bounds, s.rows_slot,
+                      s.rows_slot, nullptr, nullptr,
+                      reinterpret_cast<__half*>(s.down_e), c.hidden_size,
+                      c.expert_ff, e.stream_),
+        "routed F16 down GEMM failed");
+  }
+  bool half_down_terms() {
+    return e.ExpertTerms(
+        layer.down_terms, {nullptr, reinterpret_cast<__half*>(s.up_e)},
+        {nullptr, 0, 0, nullptr, 0, reinterpret_cast<__half*>(s.down_e)}, slots,
+        {s.ids, 1, s.rows_slot, s.routed_bounds + c.num_experts, 0}, used,
+        error, RoutedCompactRows(slots, c.num_experts));
   }
 
   bool exl3_decode() {
@@ -407,38 +397,64 @@ struct Executor::MoeRun {
     }
     return true;
   }
+  struct Chunk {
+    MoeRun& r;
+    const float* x;
+    const std::int32_t* ids;
+    float* down;
+    unsigned n;
+    bool gate() {
+      Exl3RoutedGate(r.l, x, ids, r.s.gate_e, r.s.up_e, n, r.used, r.e.exl3_,
+                     r.e.stream_, nullptr, r.layout->tiles);
+      return true;
+    }
+    bool gate_terms() {
+      return r.e.ProjectionTerms(r.e.stream_, r.layer.gates,
+                                 {r.s.gate_e, r.s.up_e}, x, n * r.used, r.error,
+                                 {ids, r.used}, r.used);
+    }
+    bool project() {
+      Exl3RoutedDown(r.l, ids, r.s.gate_e, r.s.up_e, down, n, r.used, r.e.exl3_,
+                     r.e.stream_, nullptr, true);
+      return true;
+    }
+    bool down_terms() {
+      return r.e.ExpertTerms(r.layer.down_terms, r.s.gate_e, down, n * r.used,
+                             ids, 1, r.used, r.error);
+    }
+    static auto Plan(const MoeFeatures& f) {
+      using namespace core::plan;
+      const Buffer x{"mix"}, ids{"ids", 0, Format::kI32}, gate{"gate"},
+          up{"up"}, act{"activation"}, out{"down"};
+      LaunchList list{
+          {x, ids}, {out}, {{"gate", Shape::PassRows(), {x, ids}, {gate, up}}}};
+      if (f.gate_terms)
+        adapt::AppendAddTerm(
+            list, adapt::AddTerm::kLora,
+            {"gate_terms", Shape::PassRows(), {x, ids, gate, up}, {gate, up}});
+      list.launches.push_back(
+          {"down", Shape::PassRows(), {ids, gate, up}, {act, out}});
+      if (f.down_terms)
+        adapt::AppendAddTerm(
+            list, adapt::AddTerm::kLora,
+            {"down_terms", Shape::PassRows(), {act, ids, out}, {out}});
+      return BuildPlan(
+          std::move(list),
+          {{"gate", FamilyKernel<Chunk, &Chunk::gate>},
+           {"gate_terms", FamilyKernel<Chunk, &Chunk::gate_terms>},
+           {"down", FamilyKernel<Chunk, &Chunk::project>},
+           {"down_terms", FamilyKernel<Chunk, &Chunk::down_terms>}});
+    }
+  };
   bool exl3_adapted() {
-    // The decode route in every phase: one routed GEMV reduction for every
-    // row of an adapted layer, whatever the pass width or prefill boundary.
-    for (std::uint32_t first = 0; first < rows; first += 64) {
-      const auto count = std::min(64U, rows - first);
-      const auto assignment = std::size_t{first} * used;
-      const std::uint32_t assignments = count * used;
-      const float* chunk_x = x + std::size_t{first} * c.hidden_size;
-      const std::int32_t* chunk_ids = s.ids + assignment;
-      const LoraRowScope lora_rows(e, first);
-      bool ok = true;
-      std::string hook_error;
-      Exl3RoutedHooks hooks;
-      hooks.gate_up = [&](float* gate, float* up) {
-        ok = ok &&
-             e.LoraAfterGroup(e.stream_, {&l.ffn_gate_exps, &l.ffn_up_exps},
-                              {gate, up}, chunk_x, assignments, &hook_error,
-                              {chunk_ids, used}, used);
-      };
-      hooks.down = [&](const float* activation, float* down) {
-        ok = ok &&
-             e.LoraAfterExperts(l.ffn_down_exps, activation, down, assignments,
-                                chunk_ids, 1, used, &hook_error);
-      };
-      // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
-      Exl3RoutedMlp(l, chunk_x, chunk_ids, s.gate_e, s.up_e,
-                    s.down_e + assignment * c.hidden_size, count, used, e.exl3_,
-                    e.stream_, nullptr, layout->tiles, true, &hooks);
-      if (!ok) {
-        AssignError(error, hook_error);
+    for (unsigned first = 0; first < rows; first += 64) {
+      const auto offset = std::size_t{first} * used;
+      const LoraRowScope scope(e, first);
+      Chunk chunk{*this, x + std::size_t{first} * c.hidden_size, s.ids + offset,
+                  s.down_e + offset * c.hidden_size,
+                  std::min(64U, rows - first)};
+      if (!e.RunLayerPlan(layer.exl3_chunk, &chunk, error))
         return false;
-      }
     }
     return true;
   }
@@ -506,7 +522,13 @@ struct Executor::MoeRun {
         {"wide_gate", FamilyKernel<R, &R::wmma_gate<true>>},
         {"wmma_down", FamilyKernel<R, &R::wmma_down<false>>},
         {"wide_down_q5", FamilyKernel<R, &R::wmma_down<true>>},
-        {"adapted_wmma", FamilyKernel<R, &R::adapted_wmma>},
+        {"adapted_wmma_gate", FamilyKernel<R, &R::adapted_wmma_gate>},
+        {"half_gate_terms", FamilyKernel<R, &R::half_gate_terms>},
+        {"adapted_wmma_down", FamilyKernel<R, &R::adapted_wmma_down>},
+        {"half_down_terms", FamilyKernel<R, &R::half_down_terms>},
+        {"routed_gate_terms", FamilyKernel<R, &R::routed_gate_terms>},
+        {"routed_down_terms", FamilyKernel<R, &R::routed_down_terms>},
+        {"shared_down_terms", FamilyKernel<R, &R::shared_down_terms>},
         {"exl3_decode", FamilyKernel<R, &R::exl3_decode>},
         {"exl3_prefill", FamilyKernel<R, &R::exl3_prefill>},
         {"exl3_adapted", FamilyKernel<R, &R::exl3_adapted>},
@@ -545,8 +567,6 @@ struct Executor::MoeRun {
   }
   bool execute(unsigned mode) {
     using namespace route;
-    using F = LoraFusedRoute;
-    const auto roles = e.lora_pass_.active ? e.LoraRoles(l) : 0;
     const unsigned key =
         mode | (prefill_phase ? PrefillMoe : 0U) |
         (rows > kVecBatch ? WideRows : 0U) |
@@ -560,15 +580,11 @@ struct Executor::MoeRun {
              ? EarlyShared
              : 0U) |
         (e.stream_ != e.side_stream_ &&
-                 (reinterpret_cast<std::uintptr_t>(x) % 16) == 0 &&
-                 route::LoraAllows(F::kRouterFused, roles)
+                 (reinterpret_cast<std::uintptr_t>(x) % 16) == 0
              ? FuseRouter
              : 0U) |
         (rows <= 64 && slots <= kExl3FusedTileAssignments ? TilesReady : 0U) |
         (e.decode_overlap_ ? DecodeOverlap : 0U) |
-        (LoraHiddenRoles(F::kSharedGatedQ8) & roles ? AdaptSharedGate : 0U) |
-        (LoraHiddenRoles(F::kSharedDownStaged) & roles ? AdaptSharedDown : 0U) |
-        (LoraHiddenRoles(F::kRoutedFused) & roles ? AdaptRouted : 0U) |
         (out == s.block_out ? BlockOutput : 0U) |
         (converted.q8 ? InputQ8 : 0U) | (converted.half ? InputHalf : 0U);
     const auto& program = (*layer.cache)[key];
@@ -584,16 +600,10 @@ struct Executor::MoeRun {
 
 Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
                                            const DeviceMixer* next) const {
-  const auto& layer = moe_programs_->layers[LayerIndex(l)];
-  const auto roles = lora_pass_.active ? LoraRoles(l) : 0;
-  using F = route::LoraFusedRoute;
-  const bool defer = layer.defer_wmma && ExpertMatrixRows(rows) &&
-                     (route::LoraAllows(F::kRoutedFused, roles) ||
-                      config().expert_ff <= config().hidden_size);
-  const bool half = defer && layer.half_mix && prefill_phase &&
-                    rows <= scratch_rows_ &&
-                    route::LoraAllows(F::kFfnHalfMix, roles) &&
-                    route::LoraAllows(F::kSharedDownStaged, roles);
+  const auto& layer = lora_pass_.plans->moe->layers[LayerIndex(l)];
+  const bool defer = layer.defer_wmma && ExpertMatrixRows(rows);
+  const bool half =
+      defer && layer.half_mix && prefill_phase && rows <= scratch_rows_;
   return {defer, half, layer.exl3,
           layer.exl3 ? prefill_phase : next && FusedMixer(*next, rows)};
 }
@@ -608,7 +618,11 @@ void Executor::PrepareMoePlans() {
     const auto& b = l.ffn_up_exps;
     const auto& d = l.ffn_down_exps;
     const auto& sd = l.shexp_down;
+    const auto roles = ResidentTerms(l);
     MoePrograms::Layer layer;
+    layer.gates = {BindTermWeight(a), BindTermWeight(b)};
+    layer.down_terms = BindTermWeight(d);
+    layer.shared_terms = BindTermWeight(sd);
     layer.wmma = WmmaExpertShape(l, c);
     const auto projection = [](GgmlType t) {
       return ExpertProjection{static_cast<int>(t), RawProjection(t)};
@@ -645,7 +659,8 @@ void Executor::PrepareMoePlans() {
         .exl3 = a.exl3 != nullptr,
         .tile_router = a.exl3 && exl3_.route_arrivals,
         .fused_router =
-            plain && format_.fused_decode_kernels &&
+            plain && !(roles & RoleBit(R::kRouter)) &&
+            format_.fused_decode_kernels &&
             l.router.rows == c.num_experts + 1 &&
             RouterFusedShape(l.router.data, s_.mixed, 1, l.router.rows,
                              l.router.cols, c.num_experts, c.num_experts_used,
@@ -679,12 +694,20 @@ void Executor::PrepareMoePlans() {
         .wmma = layer.wmma,
         .wmma_adapted = c.expert_ff <= c.hidden_size,
         .wide_down_q5 = RoutedWmmaDown(d.type) == RoutedDown::kQ5K,
-        .defer_vec = c.num_experts_used <= kFusedMoeEpilogueSlots};
+        .defer_vec = c.num_experts_used <= kFusedMoeEpilogueSlots,
+        .shared_gate_terms = bool(roles & kSharedGateTerms),
+        .shared_down_terms = bool(roles & RoleBit(R::kSharedDown)),
+        .gate_terms = bool(roles & kExpertGateTerms),
+        .down_terms = bool(roles & RoleBit(R::kExpertDown))};
+    if (f.exl3 && (f.gate_terms || f.down_terms))
+      layer.exl3_chunk = MoeRun::Chunk::Plan(f);
     layer.exl3 = f.exl3;
     layer.defer_wmma =
-        !f.exl3 && f.wmma &&
+        !f.exl3 && f.wmma && (!(roles & kExpertTerms) || f.wmma_adapted) &&
         (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
-    layer.half_mix = f.half_router && f.shared_q8 && !l.shexp_gate.exl3 &&
+    layer.half_mix = !(roles & (RoleBit(R::kRouter) | kSharedGateTerms |
+                                RoleBit(R::kSharedDown) | kExpertGateTerms)) &&
+                     f.half_router && f.shared_q8 && !l.shexp_gate.exl3 &&
                      !l.shexp_up.exl3 && !sd.exl3 && f.stage_down &&
                      (f.down_half || f.down_tiled);
     layer.cache = &programs->shapes
@@ -695,13 +718,13 @@ void Executor::PrepareMoePlans() {
                              return BuildMoePlan(f, recipe, kernels);
                            })
                        .first->second;
-    programs->layers.push_back(layer);
+    programs->layers.push_back(std::move(layer));
   };
   for (const auto& l : model_->layers())
     prepare(l);
   if (model_->has_mtp())
     prepare(model_->mtp());
-  moe_programs_ = std::move(programs);
+  plans_.moe = std::move(programs);
 }
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t rows, std::string* error, bool last,
@@ -711,7 +734,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (produced)
     *produced = {};
   const bool result = produced && out == s_.block_out;
-  MoeRun run{*this,   l,         moe_programs_->layers[LayerIndex(l)],
+  MoeRun run{*this,   l,         lora_pass_.plans->moe->layers[LayerIndex(l)],
              x,       out,       rows,
              error,   converted, rotated,
              produced};
@@ -720,7 +743,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 }
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                           unsigned rows, std::string* error) const {
-  MoeRun run{*this, l, moe_programs_->layers[LayerIndex(l)], x, out, rows,
+  MoeRun run{*this, l,   lora_pass_.plans->moe->layers[LayerIndex(l)],
+             x,     out, rows,
              error, {}};
   return run.execute(route::RoutedOnly);
 }

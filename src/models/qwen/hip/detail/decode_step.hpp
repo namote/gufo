@@ -14,7 +14,8 @@ struct QwenModelWeights;
 namespace gufo::hip {
 
 class QwenGpuArena;
-class QwenLoraPass;
+struct QwenTerms;
+class QwenAbliterationPlan;
 struct QwenExecutionPolicy;
 
 /// Emits pure decode route decisions before entering graph capture. This must
@@ -45,9 +46,9 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                        models::qwen::vision::DeviceInput* image_input = nullptr,
                        std::uint32_t kvarn_groups = 0,
                        const float* abliteration_settings = nullptr,
-                       const float* abliteration_directions = nullptr,
+                       const QwenAbliterationPlan* row_terms = nullptr,
                        bool abliteration_residual = false,
-                       const QwenLoraPass* lora = nullptr,
+                       const QwenTerms* lora = nullptr,
                        float* lora_plain = nullptr);
 
 }  // namespace gufo::hip

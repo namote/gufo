@@ -50,6 +50,11 @@ struct LoraProjection {
 
 using LoraDecodeProjection = LoraProjection<LoraSpans>;
 
+/// Store the row table in stream order. HIP captures the descriptor values
+/// in the launch arguments, independently of the submitting host workspace.
+void StoreLoraSpans(LoraSpan* device, std::span<const LoraSpan> rows,
+                    hipStream_t stream);
+
 /// Two math launches per group. Returns false before launching when the row
 /// geometry, argument packet or supplied scratch requires the general path.
 /// `compute_units` is the device's multiProcessorCount, queried at upload.
