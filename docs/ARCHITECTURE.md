@@ -41,25 +41,22 @@ platform  src/core/platform           OS leaves
 - Kernels include no model header and no serving header. Device helpers
   they need (dequantization, EXL3 device code, HIP utilities) belong to the
   kernel layer.
-- Runtime owns safetensors header and tensor extent decoding, HIP buffer
-  ownership, and the hipBLASLt plan cache. Model loaders choose the tensors
-  and dtypes they accept. GEMM callers choose their algorithms and workspace.
 - A family directory exists only while two or more models use it.
 
 Directories are not renamed for their own sake. `src/core` stays the runtime
 layer and `src/cli/serve` stays serving; code moves only when its stage
 (section 11) rewrites it anyway.
 
-Text runners consume `src/core/text/text_model_runner.hpp` and share chat
-requests in `src/core/chat`. The HTTP layer interprets the selected wire
-format. Models supply their streamed block parser and activation-collection
-recipe. The Qwen family owns the tokenizer, chat renderer, control tokens and
-vision prompt preparation.
-
-**Replaces:** remaining model-to-model dependencies in device execution and
-vision, and the kernel dependency from
-`src/kernels/rocm/session/abliteration_row.hpp` on
-`src/models/qwen/abliteration.hpp`.
+**Replaces:** model headers included from serving (`inference_backend.hpp`,
+`openai_chat.cpp`, `http_server.cpp`, `collection_jobs.cpp` include
+`src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
+below (`src/models/inkling2/{descriptor,runner}.hpp`, `src/ext/text.hpp`,
+`src/core/quant/exl3/coverage.cpp`); models including each other (`qwen4exp`
+and `inkling2` include `src/models/qwen/...`;
+`src/kernels/rocm/session/abliteration_row.hpp` includes
+`src/models/qwen/abliteration.hpp`). `src/models/qwen` splits into the family
+(`src/families/qwen`: control tokens, chat templates, tokenizer, shared
+blocks) and the 27B model.
 
 Upstream gufo reorganized along a similar layer direction after the fork
 point. That is noted, not followed: nothing is ported from it, and its
@@ -216,15 +213,9 @@ y += U t         then, optionally, rescale y to its norm before the step
   standalone launch until a real adapter is measured slow there. Only one
   real adapter exists today (head only, rank 24).
 
-LoRA slot residency, session words and chunk execution live in
-`core/adapt/lora_device`. The three runtimes bind projection views and basis
-transforms to one shrink/expand implementation in `kernels/rocm/adapt`.
-On small batches, projections with a common input share a split-K shrink.
-Each workgroup reads its input stripe once, and the grouped expand reduces
-the partials in fixed order before adding them to disjoint output views.
-
-**Replaces:** `LoraFusedRoute` and the remaining per-model pass routing;
-the per-model abliteration launchers
+**Replaces:** `LoraFusedRoute` and per-model LoRA glue
+(`qwen4exp/runtime/executor_lora.cpp`, `qwen/hip/lora.*`,
+`inkling2/hip/lora.hpp`); the per-model abliteration launchers
 (`qwen4exp/kernels/rocm/abliteration.hip.cpp`,
 `qwen/hip/{ops/abliteration.hpp,kernels/abliteration.hip}`) and the
 `qwen/abliteration.hpp` alias. Kept as the starting implementation:
@@ -240,15 +231,8 @@ One module, `src/core/speculative`, three parts:
   report its cost per proposed token. Implementations: MTP head, DFlash
   drafter, DSpark, prompt lookup. A provider is a layer graph run by the same
   executor, not its own engine.
-- `VerificationLoop` runs the target on proposed tokens, retains the longest
-  accepted prefix and publishes the correction. Targets provide forward,
-  sampling and rollback operations. `ResolvePrepared` returns the confirmed
-  row count and classifies the frontier as a target selection, a sampled
-  residual or a stop. A target can commit the prefix on device, including a
-  grouped commit across lanes. The 27B providers implement `DraftProvider`.
-  Flash-Next and Inkling supply native draft providers to `RunPrepared` and
-  `RunPreparedBatch`, which preserve their device-backed proposal state. The
-  batched target uses the same per-lane row ranges for submission and results.
+- `Verifier`: run the target on the draft in one verify pass, accept the
+  longest valid prefix under the sampling rule, roll back the rest.
 - `WidthPolicy`: choose k to maximize expected emitted tokens per unit cost,
   from the provider's measured cost and the running acceptance rate. One
   implementation. A model without a measured cost table uses a default
@@ -257,44 +241,51 @@ One module, `src/core/speculative`, three parts:
 
 **Replaces:** `qwen4exp/runtime/executor_mtp.cpp` (851 lines),
 `mtp_policy.hpp`, `mtp_costs.hpp` (Qwen4 uses the Flash-Next table);
-`inkling2/dspark.cpp` width control and `dspark_policy.hpp`;
-`qwen/dflash_policy.hpp`.
-
+`qwen/speculative/{draft_backend.hpp,speculative_verifier.*}` (2250 lines,
+27B only) moves to core as the starting interface; `inkling2/dspark.cpp`
+width control and `dspark_policy.hpp`; `qwen/dflash_policy.hpp`.
 ## 7. Cache identity
-
-In the runtime cache layer, `SlotAdapterBase` owns restore ordering, coverage,
-validation and reset. Adapters supply component geometry, native restore and
-execution hooks. Pooled K/V sessions share block mapping and copy-on-write
-in `core/hip/KvBlockSession`; demand-mapped sessions keep their page backend.
 
 One generator in `src/cache/identity`. Every persisted or shared state key is
 built by it from named fields:
 
 - registry model id (required; no default), artifact fingerprint, template id;
 - state layout version and K/V format, supplied by the model as fields;
-- an explicit model state ABI version, bumped for incompatible arithmetic
-  or encoding changes, and the geometry of the bytes actually retained;
+- the hash of the kernel objects this model's plans launch, derived from the
+  plans, not a hand-kept list and not the whole binary;
 - the session's add-term identity (adapter names, scales, profile hashes);
 - draft provider id and artifact when one is loaded.
 
 A missing field is a compile or load error, never a silent default.
 
-**Replaces:** the remaining per-runner identity assembly, including
-`inkling2/runner.cpp` `BuildIdentity` and the strings in
-`inkling2/descriptor.hpp`, moves to the registry-backed generator.
+**Replaces:** `src/cli/serve/persistence_identity.cpp` (`kQwen4 ?
+"qwen4-35b-a3b" : "qwen38-flash-next"`, `adapters=none`, whole-binary
+`device_code`), `inkling2/runner.cpp` `BuildIdentity`, the identity strings
+in `inkling2/descriptor.hpp`. Existing disk caches are invalidated once when
+this lands.
 
 ## 8. Serving and the registry
 
-The linked text models are listed in CMake. Each model supplies a
-`TextModelFactory` with its GGUF architecture, native pack reader (when
-supported), storage formats, options and runner constructor. The build emits
-direct references to the entries so static linking retains each factory.
+- `ModelEntry` in runtime: the architecture strings it accepts, a validator
+  for its own options and a factory returning a runner. Each model registers
+  one entry. One file lists the entries linked into the binary; it is the
+  only place that names models.
+- Serving loads through `Load(ModelSpec)`: a path, the common options and a
+  map of model options, which the CLI forwards without interpreting. The
+  registry finds the entry; the entry validates its own options.
+- All runners implement the one runner interface and use the component
+  cache. There is one way to integrate a model.
+- More than one model per process is not a goal now. The registry does not
+  prevent it; nothing is built for it.
 
-Serving passes a `TextModelSpec` to the registry and installs the resulting
-runner in the component cache and scheduler. Preloaded models use the same
-installation path. Model-specific collection and profile updates use the
-scheduler's idle and between-step callbacks.
-
+**Replaces:** `InferenceBackend::load` with 17 parameters including
+`models::qwen4exp::HcMode` and `models::inkling2::DensePrecision`; the
+option-validation string chain in `inference_backend.cpp`; the 27B
+and Flash-Next runners inside `inference_backend.cpp` (5210 lines) move to
+their models; `src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
+Deleted as dead (every runner has `UsesComponentCache() == true`):
+`continuation_cache.*`, `continuation_disk_store.*` (3404 lines), their
+tests, the `UsesComponentCache` virtual and the old snapshot virtuals.
 ## 9. Limits are capacities
 
 - One `Capacities` value in runtime, fixed at load from the CLI, the model
@@ -365,16 +356,16 @@ by family during stage 5, not as two more multi-week rewrites. But the plan
 types live in runtime from the start, and stage 4 also builds the 27B and
 Inkling plans on the CPU, so the plan vocabulary is not frozen on one model.
 
-| Stage | Work | Effort | Check |
-| --- | --- | --- | --- |
-| 0 | Do not merge `lora-fused`. LoRA fast path scope: head, attention, dense | decision | none |
-| 1 | Delete dead code: leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests |
-| 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass |
-| 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models |
-| 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps |
-| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling onto the shared executor; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family |
-| 6 | Speculative module: provider, verifier, one width policy | 1 week | greedy draft equals AR, speed per model |
-| 7 | Cache adapters share the runtime restore and block-table implementation | landed | cache functional suites |
+| Stage | Work | Effort | Check | Status |
+| --- | --- | --- | --- | --- |
+| 0 | Do not merge `lora-fused`. LoRA fast path scope: head, attention, dense | decision | none | 완료 |
+| 1 | Delete dead code: old continuation cache and tests, old snapshot virtuals, leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests | 일부 |
+| 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass | 일부 |
+| 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models | 미착수 |
+| 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps | 일부 |
+| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling onto the shared executor; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family | 일부 |
+| 6 | Speculative module: provider, verifier, one width policy | 1 week | greedy draft equals AR, speed per model | 일부 |
+| 7 | Cache adapters on one skeleton | 1 week | cache functional suites | 일부 |
 
 ### External-derived code to replace
 
@@ -389,7 +380,7 @@ deleted; nothing new is added to it.
 | `src/models/qwen4exp/kernels/rocm/mmq/` (about 13k lines: GGUF quant GEMM/GEMV, routed experts) | llama.cpp `ggml-cuda` at `5c0e946`, with changes carried from `antirez/ds4` and `DS4-GB10` | Stage 5, `gemm/` and `gemv/` GGUF-quant families |
 | Native Q6_K output-head GEMV in `mmq/mmvq.hip.cpp`, `mmq/qfn_mmq.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, `gemv/` |
 | `src/models/qwen4exp/kernels/rocm/qwen4/` (`wmma_attention`, `routed_down`, `dense_gemm` instances; `hc_mix_fused.hip.cpp` copy) | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
-| `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, model-specific cache hooks) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (shared cache lifecycle landed) |
+| `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
 | ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
