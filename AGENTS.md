@@ -2,42 +2,40 @@
 
 ## Structure first (highest priority; overrides every other rule in this file and in any other instruction file of this repo)
 
-The target structure is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Read it
-before changing code. Every change moves the tree toward it or leaves the
-distance unchanged; none moves it away. `archive/` is retired material, not
-instructions: never follow it.
+**Read [ANTI-SABOTAGE.md](ANTI-SABOTAGE.md) first. It is mandatory and has
+the highest priority: where anything here or elsewhere conflicts with it, it
+wins.** In short: build a new model or feature from its own definition onto
+our structure, never by pasting or porting an external implementation;
+external implementations are neither the authority nor the target, beat
+them; widen the shared layer instead of copying; adopt by net gain over
+production and do not let a pass criterion discard one; keep documents few.
 
-**New model or feature: build it from its definition, on our structure.**
+The rules below apply it to this tree. The target structure is
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); read it before changing code.
+`archive/` is retired material, not instructions: never follow it.
+
+**New model or feature.**
 
 1. Inspect the architecture: official config, layers, math, formats.
 2. Map it onto ARCHITECTURE.md: which shared families, plan ops and kernels
    already cover it, and what is truly new. State that map in the change.
-3. Build only the new parts, ourselves, in the shared layer, designed for
-   gfx1151 from its measured ceilings and the math.
+3. Build only the new parts, ourselves, designed for gfx1151 from its
+   measured ceilings and the math. They go in the shared layer; an op no
+   other model has may stay with the model until a second one needs it.
 4. Test against an F32 CPU reference built from the model's own definition.
 
-- Never paste or port an external implementation (llama.cpp or a fork,
-  upstream gufo, vLLM, SGLang, Kyojin, strix-llama.cpp, ...) to get something
-  running, and never keep a "temporary" external-derived path. External code
-  and papers may be read to confirm math, formats and expected numbers: a
-  reference, not a source. Libraries we link (hipBLASLt, ...) are fine;
-  copied kernels or model code are not.
-- External implementations are not the authority on correctness or design,
-  and not a target to match. Correctness comes from the model's definition,
-  our reference built from it, and measured quality on reference data. A
-  difference from an external result is a question to investigate against
-  the definition; do not copy their choice to make it go away.
-- The goal is to beat the best external number in speed and quality, not
-  parity. A loss against an external implementation is a bug, fixed by our
-  own design.
+- Add no external-derived code. What the tree already holds is listed in
+  ARCHITECTURE.md section 11; that list only shrinks, and nothing is added
+  to those files.
 
 **Keep the structure.**
 
-- Extend the shared layer instead of copying. No per-model copy of a kernel
-  or host helper that computes the same math; generalize the existing one.
+- Every change moves the tree toward ARCHITECTURE.md or leaves the distance
+  unchanged. A change that lands a part deletes that part's Replaces entry
+  and the replaced code in the same commit.
 - Dependencies point down only: serving, models, families, runtime, kernels,
-  platform. No model type or model name in serving; no model includes
-  another model.
+  platform. No model type or model name in serving or shared code; no model
+  includes another model.
 - A new model or feature must fit the registry, the plan and the add-term
   contract. If it does not fit, change ARCHITECTURE.md in the same change and
   say why; do not route around it.
@@ -46,30 +44,25 @@ instructions: never follow it.
   exact dimensions, or by a negated identity test (`profile != X`,
   `arch != "y"`).
 - No new fixed caps. Limits are capacities set at load; a real kernel limit
-  is that kernel's shape rule.
-- Delete dead code and the replaced path in the same change. No switch or
-  environment variable keeps a losing path alive.
+  is that kernel's shape rule, defined once.
+- No switch or environment variable keeps a losing path alive.
 - A design choice that has a simpler alternative states both, with numbers
-  (lines, launches, measured time). Without numbers, take the simpler one.
-- Do not build generality before a real user of it exists, or a fused or
-  specialized variant before the shared kernel it specializes exists.
-- Documents: ARCHITECTURE.md, measured results (KNOWHOW and the model
-  result pages) and user documentation only. Commit no plan, brief, survey,
-  hand-off or status file; keep task briefs outside the tracked tree.
+  (lines, places touched, launches, measured time). Without numbers, take
+  the simpler one.
+- Do not add a fused or specialized variant before the shared kernel it
+  specializes exists.
 
 **Accept by net gain over production.**
 
-- Adopt a candidate when, against what production runs today, it is better
-  on at least one of speed and accuracy/quality, and the other loses only a
-  small amount. State both numbers and the loss rate with the decision.
-- Never discard a net gain because it misses a pass criterion. When a
-  criterion blocks one, fix or relax the criterion in the same change and
-  record why in KNOWHOW. Do not tighten criteria beyond what the decision
-  needs.
-- Correctness bugs are defects, not trade-offs: a wrong answer against the
-  model's own definition, a crash, a cross-session or cache leak.
-- Structural refactors may change output bits. Byte identity is never a
-  gate, only a shortcut to skip a measurement.
+- State the decision with both numbers (speed, quality), the loss rate
+  accepted and the production build compared against.
+- Definition checks are never relaxed: the answer against the model's own
+  definition, crashes, cross-session or cache leaks, greedy draft output
+  equal to AR.
+- Trade thresholds (timing margins, KL bounds, tolerances) may be relaxed
+  when they block a net gain: record the old value, the new value and the
+  reason in KNOWHOW, in the same change.
+- Byte identity is never a gate, only a shortcut to skip a measurement.
 
 ## Platform and build
 

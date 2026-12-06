@@ -2,7 +2,8 @@
 
 This is the target structure of gufo and the order in which the code moves to
 it. It is the only design document in the repository. The rules that keep it
-true are the "Structure first" section of [AGENTS.md](../AGENTS.md).
+true are [ANTI-SABOTAGE.md](../ANTI-SABOTAGE.md) and the "Structure first"
+section of [AGENTS.md](../AGENTS.md).
 
 Status, 2026-12-06: the code does not have this shape yet. Each part below
 ends with **Replaces**: the existing code that goes away. A change that lands
