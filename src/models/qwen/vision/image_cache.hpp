@@ -9,8 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/chat/message.hpp"
 #include "src/core/image.hpp"
-#include "src/models/qwen/chat_template.hpp"
 
 namespace gufo::models::qwen::vision {
 

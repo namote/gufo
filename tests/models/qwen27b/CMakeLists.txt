@@ -121,6 +121,8 @@ if (ENGINE_ENABLE_HIP)
   add_qwen27b_test(qwen_mtp_gpu_test mtp_test.cpp "gpu;hip;mtp;external-model")
   add_qwen27b_test(qwen_dflash_gpu_test dflash_test.cpp
     "gpu;hip;dflash;dflash2;external-model")
+  target_link_libraries(qwen_dflash_gpu_test PRIVATE gufo_verification)
+  target_link_libraries(qwen27b_kvarn_decode_test PRIVATE gufo_verification)
   add_qwen27b_test(qwen_dflash_upload_lifetime_test
     dflash_upload_lifetime_test.cpp "gpu;hip;dflash2;external-model")
   target_link_libraries(qwen_dflash_upload_lifetime_test PRIVATE hip::host)
@@ -139,7 +141,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/persistence_identity.cpp)
   target_link_libraries(qwen_serving_test_support PUBLIC gufo_logging gufo_model_artifact
-    gufo_core gufo_kv_cache_type gufo_qwen4exp gufo_cache_hip
+    gufo_verification gufo_kv_cache_type gufo_qwen4exp gufo_cache_hip
     gufo_inkling2_runner hip::host)
   add_executable(inference_backend_gpu_test serving_test.cpp)
   target_link_libraries(inference_backend_gpu_test PRIVATE qwen_serving_test_support)
