@@ -28,7 +28,7 @@ set(gufo_pr_targets
   component_text_cache_test text_model_runner_test
   bench_cli_test prompt_cli_test kv_cache_type_test eval_http_client_test
   qwen_tokenizer_test qwen_chat_template_test qwen_chat_template_qwen4_test
-  qwen27b_continuation_layout_test
+  qwen27b_continuation_layout_test qwen27b_launch_plan_test inkling2_launch_plan_test
   qwen4exp_config_test qwen4exp_mtp_sampling_test
   qwen4exp_rope_scaling_test qwen4exp_hc_mode_test
   qwen4exp_continuation_layout_test

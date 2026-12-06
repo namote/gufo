@@ -113,10 +113,13 @@ kernel they select; table order decides, first match wins. A feature that a fuse
 does not support makes its rule not match; the unfused launches are then the
 plan. Nobody writes a fallback by hand.
 
-**Execute.** The executor walks the list: bind slots, launch, sync where the
-plan says. It holds no route decisions and no flags describing what an
-earlier launch left behind. Graph capture and replay key on the plan, not on
-buffer addresses.
+**Execute.** Planning binds each surviving kernel name to its family's launch
+function. The executor calls that function directly. A launch names its main
+or side lane. The first side launch forks after preceding main work, and a
+marked main launch joins before using the side results. The planner rejects
+conflicting slot accesses across an open fork. The executor holds no flags
+describing what an earlier launch left behind. Graph capture and replay key
+on the plan, not on buffer addresses.
 
 **CPU-testable.** Plans are data. Tests build the plan for every model
 config, pass kind, ragged row count and add-term combination without a GPU

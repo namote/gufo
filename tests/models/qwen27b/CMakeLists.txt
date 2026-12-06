@@ -15,6 +15,7 @@ function(add_qwen27b_test target source labels)
     SKIP_RETURN_CODE 77)
 endfunction()
 
+add_qwen27b_test(qwen27b_launch_plan_test launch_plan_test.cpp "cpu;plan")
 add_qwen27b_test(qwen27b_vision_test vision_test.cpp "cpu;vision;correctness")
 add_qwen27b_test(qwen27b_continuation_layout_test continuation_layout_test.cpp
   "cpu;correctness")

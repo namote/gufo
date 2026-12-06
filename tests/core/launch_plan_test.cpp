@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
+#include "tests/support/launch_plan.hpp"
 
 using namespace gufo::core;
 using namespace gufo::core::plan;
@@ -27,12 +28,16 @@ int main() {
        }}};
   Capacities cap{2, 2, 100};
   PassShape pass{PassKind::kPrefill, 2, 1, 10};
-  auto check = [&](std::initializer_list<std::string_view> kernels) {
-    const auto plan = BuildPlan(graph, cap, pass, rules);
-    if (!std::ranges::equal(plan, kernels, {}, &Launch::kernel) ||
+  constexpr std::array<std::string_view, 5> names{
+      "rotate", "pack", "rotate_pack", "observer", "replace"};
+  auto kernels = gufo::test::KernelTableFor(names);
+  auto check = [&](std::initializer_list<std::string_view> expected) {
+    const auto plan = BuildPlan(graph, cap, pass, kernels, rules);
+    if (!std::ranges::equal(plan, expected, {}, &BoundLaunch::kernel,
+                            [&](auto name) { return kernels.at(name); }) ||
         plan.front().reads != graph.launches.front().reads ||
         plan.front().shape.rows != shape.rows ||
-        (plan.front().kernel == "rotate_pack" &&
+        (plan.front().kernel == kernels.at("rotate_pack") &&
          plan.front().writes != graph.launches[1].writes))
       throw std::runtime_error("unexpected launch plan");
   };
@@ -53,7 +58,7 @@ int main() {
   graph.launches.back().reads.front().format = Format::kBF16;
   auto rejects = [&] {
     try {
-      (void)BuildPlan(graph, cap, pass, rules);
+      (void)BuildPlan(graph, cap, pass, kernels, rules);
     } catch (const std::invalid_argument&) {
       return;
     }
@@ -74,4 +79,70 @@ int main() {
   rejects();
   pass = {PassKind::kDecode, 3, 3, 10};
   rejects();
+
+  pass = {PassKind::kPrefill, 2, 1, 10};
+  // Rewrites keep the lane and join. A main consumer needs an explicit
+  // join even when linear launch order happens to put its producer first.
+  const auto side = Lane::kSide;
+  graph.launches[0].lane = side;
+  rejects();
+  graph.launches[1].join_before = true;
+  check({"rotate", "pack"});
+  graph.launches[1].lane = side;
+  rejects();
+  graph.launches[1].join_before = false;
+  rejects();
+  graph.launches.push_back({"observer", shape, {x}, {}, 0, Lane::kMain});
+  graph.launches.push_back(
+      {"replace", shape, {packed}, {x}, 0, Lane::kMain, true});
+  check({"rotate_pack", "observer", "replace"});
+  graph.launches[2].writes = {x};  // side reads x
+  rejects();
+  graph.launches[2].writes = {packed};  // side writes packed
+  rejects();
+  graph.launches[2].writes.clear();
+
+  const auto bound = BuildPlan(graph, cap, pass, kernels, rules);
+  kernels.erase("rotate_pack");
+  rejects();
+  kernels["rotate_pack"] = nullptr;
+  rejects();
+  kernels.clear();
+  std::vector<std::size_t> trace;
+  for (int pass_index = 0; pass_index < 2; ++pass_index) {
+    trace.clear();
+    ExecutePlan(
+        bound, &trace, [&] { trace.push_back(5); },
+        [&] { trace.push_back(6); });
+    if (trace != std::vector<std::size_t>{5, 2, 3, 6, 4})
+      throw std::runtime_error("unexpected fork, launch or join");
+  }
+
+  // Failure before the join still drains the side lane; a failing join
+  // itself is issued exactly once.
+  auto failing = bound;
+  failing[1].kernel = [](void*, const BoundLaunch&) {
+    throw std::domain_error("kernel");
+  };
+  std::size_t joins = 0;
+  try {
+    ExecutePlan(failing, &trace, [] {}, [&] { ++joins; });
+    throw std::runtime_error("kernel failure was suppressed");
+  } catch (const std::domain_error&) {
+  }
+  if (joins != 1)
+    throw std::runtime_error("side lane not drained");
+  joins = 0;
+  try {
+    ExecutePlan(
+        bound, &trace, [] {},
+        [&] {
+          ++joins;
+          throw std::domain_error("join");
+        });
+    throw std::runtime_error("join failure was suppressed");
+  } catch (const std::domain_error&) {
+  }
+  if (joins != 1)
+    throw std::runtime_error("double join");
 }

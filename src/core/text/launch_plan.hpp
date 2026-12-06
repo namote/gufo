@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -28,14 +29,26 @@ struct Buffer {
   bool operator==(const Buffer&) const = default;
 };
 struct Shape {
-  std::uint32_t rows{}, cols{}, inner{};
+  std::uint32_t rows{}, cols{}, inner{}, first_row{};
 };
-struct Launch {
-  std::string_view kernel;
+enum class Lane { kMain, kSide };
+
+template<class KernelId>
+struct LaunchOp {
+  KernelId kernel;
   Shape shape;
   std::vector<Buffer> reads, writes;
   std::uint32_t layer{};
+  Lane lane{Lane::kMain};
+  bool join_before{};  // Main waits for the open side window before this op.
 };
+
+using Launch = LaunchOp<std::string_view>;
+struct BoundLaunch;
+using Kernel = void (*)(void*, const BoundLaunch&);
+struct BoundLaunch : LaunchOp<Kernel> {};
+using KernelTable = std::map<std::string_view, Kernel>;
+
 // The model supplies its unfused launches in execution order.
 struct LaunchList {
   std::vector<Buffer> inputs, outputs;
@@ -107,9 +120,45 @@ inline bool PreservesUses(std::span<const Launch> pattern, const Launch& fused,
       outputs, [&](Buffer b) { return produced.contains(SlotOf(b)); });
 }
 
-inline std::vector<Launch> BuildPlan(LaunchList graph,
-                                     const Capacities& capacity, PassShape pass,
-                                     std::span<const Rewrite> rules = {}) {
+// The first side launch forks after the preceding main work. Between that
+// fork and the join, lanes may share inputs but cannot modify each other's
+// inputs or outputs. Successive launches on one lane are already ordered.
+inline void ValidateLanes(std::span<const Launch> launches) {
+  std::map<Slot, bool> main, side;  // true if written since the fork
+  bool open = false;
+  for (const Launch& op : launches) {
+    const bool on_side = op.lane == Lane::kSide;
+    if (op.join_before) {
+      if (!open || on_side)
+        throw std::invalid_argument(
+            "join requires an open side lane and a main launch");
+      main.clear();
+      side.clear();
+      open = false;
+    }
+    open |= on_side;
+    if (!open)
+      continue;
+    auto& own = on_side ? side : main;
+    const auto& other = on_side ? main : side;
+    auto access = [&](Buffer b, bool write) {
+      const auto slot = SlotOf(b);
+      auto it = other.find(slot);
+      if (it != other.end() && (write || it->second))
+        throw std::invalid_argument(
+            "conflicting launch slots across open lanes");
+      own[slot] |= write;
+    };
+    for (Buffer b : op.reads)
+      access(b, false);
+    for (Buffer b : op.writes)
+      access(b, true);
+  }
+  if (open)
+    throw std::invalid_argument("pass ends before its side lane joins");
+}
+
+inline void ValidatePassShape(const Capacities& capacity, PassShape pass) {
   if (!pass.sessions || pass.sessions > capacity.batch ||
       pass.rows < pass.sessions || pass.context > capacity.context ||
       (pass.kind == PassKind::kDecode && pass.rows != pass.sessions) ||
@@ -117,6 +166,14 @@ inline std::vector<Launch> BuildPlan(LaunchList graph,
        pass.rows >
            std::uint64_t{pass.sessions} * (std::uint64_t{capacity.draft} + 1)))
     throw std::invalid_argument("pass shape exceeds capacity");
+}
+
+inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
+                                          const Capacities& capacity,
+                                          PassShape pass,
+                                          const KernelTable& kernels,
+                                          std::span<const Rewrite> rules = {}) {
+  ValidatePassShape(capacity, pass);
   Slots available = Bindings(graph.inputs);
   auto validate = [](const Launch& op) {
     if (op.kernel.empty() || !op.shape.rows)
@@ -131,13 +188,22 @@ inline std::vector<Launch> BuildPlan(LaunchList graph,
   }
   for (Buffer b : graph.outputs)
     Require(available, b);
-  if (rules.empty())
-    return std::move(graph.launches);
+  ValidateLanes(graph.launches);
   for (auto rule : rules)
     if (rule.pattern.empty() || !rule.fuse)
       throw std::invalid_argument("invalid rewrite");
 
-  std::vector<Launch> result;
+  std::vector<BoundLaunch> result;
+  result.reserve(graph.launches.size());
+  auto bind = [&](Launch& op) {
+    const auto it = kernels.find(op.kernel);
+    if (it == kernels.end() || !it->second)
+      throw std::invalid_argument("unbound launch kernel: " +
+                                  std::string(op.kernel));
+    result.push_back(
+        {{it->second, op.shape, std::move(op.reads), std::move(op.writes),
+          op.layer, op.lane, op.join_before}});
+  };
   auto remaining = std::span(graph.launches);
   while (!remaining.empty()) {
     std::size_t matched = 0;
@@ -147,22 +213,53 @@ inline std::vector<Launch> BuildPlan(LaunchList graph,
       auto prefix = remaining.first(rule.pattern.size());
       if (!std::ranges::equal(prefix, rule.pattern, {}, &Launch::kernel))
         continue;
+      const auto lane = prefix.front().lane;
+      if (std::ranges::any_of(prefix.subspan(1), [lane](const Launch& op) {
+            return op.join_before || op.lane != lane;
+          }))
+        continue;
       auto fused = rule.fuse(prefix);
       if (!fused ||
           !PreservesUses(prefix, *fused, remaining.subspan(prefix.size()),
                          graph.outputs))
         continue;
       validate(*fused);
-      result.push_back(std::move(*fused));
+      fused->lane = lane;
+      fused->join_before = prefix.front().join_before;
+      bind(*fused);
       matched = prefix.size();
       break;
     }
     if (!matched) {
-      result.push_back(std::move(remaining.front()));
+      bind(remaining.front());
       matched = 1;
     }
     remaining = remaining.subspan(matched);
   }
   return result;
+}
+// fork orders the side lane after main. join orders main after side and
+// owns its backend's recovery if that ordering fails.
+template<class Fork, class Join>
+void ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
+                 Join join) {
+  bool side_open = false;
+  try {
+    for (const auto& op : plan) {
+      if (op.join_before) {
+        side_open = false;
+        join();
+      }
+      if (op.lane == Lane::kSide && !side_open) {
+        fork();
+        side_open = true;
+      }
+      op.kernel(context, op);
+    }
+  } catch (...) {
+    if (side_open)
+      join();
+    throw;
+  }
 }
 }  // namespace gufo::core::plan
