@@ -131,9 +131,12 @@ lists pin the main passes; they are not kept per combination.
 Kept simple on purpose: the plan is a flat list, not a graph IR; there is no
 scheduler, cost model or autotuner in it. A rule either matches or does not.
 
-**Replaces:** `Executor` route negotiation in
-`qwen4exp/runtime/executor.hpp` (2500 lines, 103 `mutable`): `PassHandoff`
-(about 16 flags), `StagingCache` (pointer-keyed), `Executor::Combine`
+qwen4exp attention and GDN bind their family functions and buffer views for
+each layer invocation. The host walks that flat list through `ExecutePlan`.
+Each projection receives its producer’s rotated EXL3 buffer as an operand.
+
+**Replaces:** remaining route negotiation in `qwen4exp/runtime/executor.hpp`,
+including HC and MoE `PassHandoff`, dense input `StagingCache`, `Executor::Combine`
 (route from 8-9 booleans), `LoraFusedRoute`/`LoraAllows` (14 kinds, 26 call
 sites), the `!ablation.on()` checks; then the same in the 27B and Inkling
 executors as their kernels are consolidated. The unmerged `lora-fused` branch

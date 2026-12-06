@@ -30,6 +30,7 @@
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/platform/pages.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
+#include "src/core/text/launch_plan.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
@@ -276,32 +277,30 @@ inline std::size_t KvarnFp16Elements(const Config& c) {
 
 }  // namespace
 
+template<class... F>
+bool Executor::RunMainPlan(std::uint32_t rows, std::string* error,
+                           F&&... launch) const {
+  const std::array steps{core::plan::Step::Bind(launch, {rows})...};
+  return RunLayerPlan(steps, error);
+}
+
 template<class Enqueue>
 bool Executor::ForkSide(Enqueue&& enqueue, std::string* error) const {
-  if (!Check(hipEventRecord(side_start_, stream_), "side branch fork", error) ||
-      !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
-             "side branch wait", error))
+  if (!BeginSide(error))
     return false;
-  struct Completion {
-    const Executor& executor;
-    hipError_t Record() const noexcept {
-      const auto status =
-          hipEventRecord(executor.side_done_, executor.side_stream_);
-      if (status == hipSuccess)
-        executor.side_pending_ = true;
-      else if (!executor.SideCapturing())
-        (void)hipStreamSynchronize(executor.side_stream_);
-      return status;
-    }
-  } completion{*this};
+  const auto record = [&] {
+    const auto status = RecordSide();
+    side_pending_ = status == hipSuccess;
+    return status;
+  };
   bool ok;
   try {
     ok = enqueue(side_stream_);
   } catch (...) {
-    (void)completion.Record();
+    (void)record();
     throw;
   }
-  return Check(completion.Record(), "side branch join", error) && ok;
+  return Check(record(), "side branch join", error) && ok;
 }
 
 /// Bytes of a weight in its stored layout (0 for an unhandled type): an

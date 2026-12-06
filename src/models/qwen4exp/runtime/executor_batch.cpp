@@ -4,22 +4,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include "qfn_mmq.h"
-#include "src/core/hip/managed_alloc.hpp"
-#include "src/models/qwen4exp/draft_vocab.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
-#include "src/models/qwen4exp/route_policy.hpp"
-#include "src/models/qwen4exp/runtime/executor.hpp"
+#include "src/models/qwen4exp/runtime/attention_plan.hpp"
+#include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
-/// Whether mmq's Q8_1 rows of width k carry no padding, so a producer's
-/// contiguous element order is the layout (executor_internal.hpp).
-bool UnpaddedQ8(std::uint32_t k) {
-  return k % 32 == 0 &&
-         qfn_mmq_q8_1_bytes(1, static_cast<int>(k)) == k / 32 * 36;
-}
 
 bool Fail(std::string* error, const std::string& message) {
   if (error != nullptr) {
@@ -198,7 +188,6 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   // The batched route rewrites mixed (and xn unless CombineBatch normed it,
   // leaving its Q8_1 rows ready) unfused (upstream #1321).
   staging_.mixed_q8_ready = {};
-  staging_.exl3_rotated = {};
   // xn's Q8_1 rows are this xn's only when this pass's CombineBatch wrote
   // them and nothing rewrote xn since (handoff_.xn_q8_combined).
   const bool combined = std::exchange(handoff_.xn_q8_combined, false);
@@ -482,13 +471,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     if (!HcMixBatch(l.hc_attn, base.mtp_res, false, base.mixed,
                     cache_only ? nullptr : base.inject, rows, error))
       return false;
+    if (!ProjectBatchInputs(l, rows, error, cache_only))
+      return false;
     if (cache_only) {
-      // A copy or ordinary target step needs only predictor KV. Batch the
-      // same invariant projections, then stop before queries, attention,
-      // the output projection and FFN whose residual would be discarded.
-      if (!MtpKvProjection(l, base.mixed, rows, error) ||
-          !DenseBatch(l.indexer_k, base.mixed, base.ik, rows, error))
-        return false;
       for (std::size_t i = 0; i < items.size(); ++i) {
         auto& session = *items[i].session;
         if (!session.CheckCancellation(nullptr))
@@ -503,18 +488,15 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         // scratch; separate EXL3 K/V already use RowScratch's strides.
         view.qg = base.qg + std::size_t{offsets[i]} * 2 * c.AttentionKvDim();
         UseScratch(view);
-        if (!StoreMtpKv(l, session, n, yarn_, error))
-          return false;
         const auto pos = session.mtp_.position;
-        StoreMtpIndexerRows(
-            l, session, base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
-            n, pos, PooledBlocksAt(c, pos + n, session.mtp_.blocks).pool);
+        if (!StoreMtpCacheRows(
+                l, session, n, pos,
+                PooledBlocksAt(c, pos + n, session.mtp_.blocks).pool, false,
+                error))
+          return false;
       }
       return true;
     }
-    if (!AttentionProjectionsBatch(l, base.mixed, base.qg, base.k, base.v, rows,
-                                   error))
-      return false;
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
@@ -558,19 +540,24 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     // in the original eight-row projection has different scalar rounding.
     const bool compact_tail = rows > kDecodeRows && rows % kDecodeRows != 1;
     Scratch tail = base;
+    const auto tail_rows =
+        compact_tail ? static_cast<std::uint32_t>(items.size()) : rows;
+    std::optional<LoraPassScope> lora_tail;
     if (compact_tail) {
       tail.mtp_res = base.res;
       tail.ctx = base.qg;
-      // Inject rows move down within their own buffer (rows only move to
-      // lower indices, so the in-order copies never overwrite a pending
-      // source). base.mtp_h aliases s_.xn, which the FFN combine writes
-      // while its blocks still read the inject partials.
-      tail.inject = base.inject;
+      for (std::size_t i = 0; i < items.size(); ++i)
+        lora_spans[i].first = static_cast<std::uint32_t>(i + 1);
+      lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()));
+    }
+    auto compact = [&] {
+      // Inject rows move down within their own buffer; the final source of
+      // a later session is always above the current destination.
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto r = final_rows[i];
         const auto copy = [&](float* dst, const float* src, std::size_t width) {
           if (dst + i * width == src + r * width)
-            return true;  // the row is already in place
+            return true;
           return Check(hipMemcpyAsync(dst + i * width, src + r * width,
                                       width * sizeof(float),
                                       hipMemcpyDeviceToDevice, stream_),
@@ -581,18 +568,14 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
             !copy(tail.inject, base.inject, c.hc_count * handoff_.inject_parts))
           return false;
       }
-    }
-    const auto tail_rows =
-        compact_tail ? static_cast<std::uint32_t>(items.size()) : rows;
-    // The compacted tail holds one row per session.
-    std::optional<LoraPassScope> lora_tail;
-    if (compact_tail) {
-      for (std::size_t i = 0; i < items.size(); ++i)
-        lora_spans[i].first = static_cast<std::uint32_t>(i + 1);
-      lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()));
-    }
-    UseScratch(tail);
-    if (!DenseBatch(l.attn_out, tail.ctx, tail.block_out, tail_rows, error))
+      return true;
+    };
+    auto project = [&] {
+      UseScratch(tail);
+      return DenseBatch(l.attn_out, tail.ctx, tail.block_out, tail_rows, error);
+    };
+    if (!(compact_tail ? RunMainPlan(tail_rows, error, compact, project)
+                       : RunMainPlan(tail_rows, error, project)))
       return false;
     CombineBatch(tail.mtp_res, l.hc_ffn.norm.f32(), tail_rows);
     if (!HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
@@ -967,24 +950,58 @@ bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
   return true;
 }
 
-bool Executor::AttentionProjectionsBatch(const DeviceLayer& l, const float* x,
-                                         float* qg, float* k, float* v,
-                                         std::uint32_t rows,
-                                         std::string* error) const {
-  if (!l.attn_qkv.empty())
-    return DenseBatch(l.attn_qkv, x, qg, rows, error);
-  if (l.attn_q.exl3 != nullptr)
-    return Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v}, {qg, k, v}, x, rows,
-                     error);
-  // Separate Q/gate has a shorter row stride than the stacked buffer; the
-  // caller's views account for it.
-  const LoraNest nest(*this);
-  return DenseBatchImpl(l.attn_q, x, qg, rows, error) &&
-         DenseBatchImpl(l.attn_k, x, k, rows, error) &&
-         DenseBatchImpl(l.attn_v, x, v, rows, error) &&
-         (!nest.outer ||
-          LoraAfterGroup(stream_, {&l.attn_q, &l.attn_k, &l.attn_v}, {qg, k, v},
-                         x, rows, error));
+bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
+                                  std::string* error, bool cache_only) const {
+  const auto* x = s_.mixed;
+  if (cache_only)
+    return RunMainPlan(
+        rows, error, [&] { return MtpKvProjection(l, x, rows, error); },
+        [&] { return DenseBatch(l.indexer_k, x, s_.ik, rows, error); });
+  const auto& packed_weight = l.linear ? l.ssm_in : l.attn_qkv;
+  const auto& w1 = l.linear ? l.ssm_qkv : l.attn_q;
+  const auto& w2 = l.linear ? l.ssm_gate : l.attn_k;
+  float* y1 = l.linear ? s_.qkv : s_.qg;
+  float* y2 = l.linear ? s_.z : s_.k;
+  const bool packed = !packed_weight.empty();
+  const bool grouped = w1.exl3 != nullptr;
+  // Only the ungrouped attention projections and the GDN set (which adds
+  // alpha/beta) share a hook; stacked and EXL3 attention hook internally.
+  std::optional<LoraNest> nest;
+  if (l.linear || (!packed && !grouped))
+    nest.emplace(*this);
+  auto stack = [&] {
+    return DenseBatch(packed_weight, x, l.linear ? s_.qkvz : s_.qg, rows,
+                      error);
+  };
+  auto group = [&] {
+    return l.linear ? Exl3Group({&w1, &w2}, {y1, y2}, x, rows, error)
+                    : Exl3Group({&w1, &w2, &l.attn_v}, {y1, y2, s_.v}, x, rows,
+                                error);
+  };
+  const auto dense = [&](const DeviceTensor& w, float* y) {
+    return [&, y] { return DenseBatchImpl(w, x, y, rows, error); };
+  };
+  auto first = dense(w1, y1), second = dense(w2, y2),
+       value = dense(l.attn_v, s_.v),
+       alpha_beta = dense(l.ssm_alpha_beta, s_.alpha_beta);
+  auto adapt = [&] {
+    if (!l.linear)
+      return LoraAfterGroup(stream_, {&w1, &w2, &l.attn_v}, {y1, y2, s_.v}, x,
+                            rows, error);
+    return LoraAfterGroup(stream_, {&l.ssm_in, &w1, &w2, &l.ssm_alpha_beta},
+                          {packed ? s_.qkvz : nullptr, packed ? nullptr : y1,
+                           packed ? nullptr : y2, s_.alpha_beta},
+                          x, rows, error);
+  };
+  using core::plan::Step;
+  const auto bind = [&](auto& op) { return Step::Bind(op, {rows}); };
+  std::array<Step, 4> steps;
+  std::size_t count = 0;
+  route::ScheduleBatchInputs(
+      packed, grouped, l.linear, nest && nest->outer && lora_pass_.active,
+      bind(stack), bind(group), bind(first), bind(second), bind(value),
+      bind(alpha_beta), bind(adapt), [&](Step op) { steps[count++] = op; });
+  return RunLayerPlan(std::span(steps).first(count), error);
 }
 
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
@@ -1121,7 +1138,7 @@ std::array<bool, kBatchSessions> Executor::AddBatchSites(
 
 bool Executor::ForwardBatch(std::span<const BatchItem> items,
                             std::string* error) const {
-  return ForwardBatchImpl(items, false, error);
+  return ForwardBatchImpl(items, nullptr, error);
 }
 
 bool Executor::ForwardWide(Session& session,
@@ -1136,27 +1153,25 @@ bool Executor::ForwardWide(Session& session,
   // untouched) and the session refuses commits and rollbacks until a reset
   // or restore (DropGdnChain).
   session.wide_pass_undone_ = false;
-  wide_gdn_written_ = false;
-  wide_bases_taken_ = false;
-  wide_hidden_written_ = false;
+  WideProgress progress;
   const std::uint64_t epoch = session.mutation_epoch_;
   const NgramHistory ngram = session.ngram_;
   const auto undo = [&](std::string* undo_error) {
     // Nothing of this pass touched the session before its batch began
     // (mutation_epoch_): what ran before (a pending batch's commit) stays.
     if (session.mutation_epoch_ == epoch ||
-        UndoWidePass(session, ngram, undo_error)) {
+        UndoWidePass(session, ngram, progress, undo_error)) {
       session.wide_pass_undone_ = true;
       return;
     }
-    if (wide_gdn_written_) {
+    if (progress.gdn_written) {
       const std::lock_guard lock(session.gdn_chain_mutex_);
       session.chain_broken_ = true;
     }
   };
   bool ok = false;
   try {
-    ok = ForwardBatchImpl(std::span(&item, 1), true, error);
+    ok = ForwardBatchImpl(std::span(&item, 1), &progress, error);
   } catch (...) {
     undo(nullptr);
     throw;
@@ -1173,8 +1188,8 @@ bool Executor::ForwardWide(Session& session,
   return false;
 }
 
-bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
-                                std::string* error) const {
+bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
+                                WideProgress* wide, std::string* error) const {
   static_assert(kWideSegmentRows == kDecodeRows);
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
   selected_logits_ = nullptr;
@@ -1436,7 +1451,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                  hipMemcpyDeviceToDevice, stream_),
                   error)))
         return false;
-      wide_bases_taken_ = true;
+      wide->bases_taken = true;
       // Later segments read their own positions; their controls stage in
       // the batch slots a single-session pass leaves unused.
       const auto [segs, count] = segments_of(0);
@@ -1528,34 +1543,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
-      if (l.linear) {
-        const LoraNest nest(*this);
-        const bool packed = !l.ssm_in.empty();
-        if (packed) {
-          if (!DenseBatchImpl(l.ssm_in, base.mixed, base.qkvz, rows, error))
-            return false;
-        } else if (l.ssm_qkv.exl3) {
-          if (!Exl3Group({&l.ssm_qkv, &l.ssm_gate}, {base.qkv, base.z},
-                         base.mixed, rows, error))
-            return false;
-        } else if (!DenseBatchImpl(l.ssm_qkv, base.mixed, base.qkv, rows,
-                                   error) ||
-                   !DenseBatchImpl(l.ssm_gate, base.mixed, base.z, rows, error))
-          return false;
-        if (!DenseBatchImpl(l.ssm_alpha_beta, base.mixed, base.alpha_beta, rows,
-                            error) ||
-            (nest.outer &&
-             !LoraAfterGroup(
-                 stream_,
-                 {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &l.ssm_alpha_beta},
-                 {packed ? base.qkvz : nullptr, packed ? nullptr : base.qkv,
-                  packed ? nullptr : base.z, base.alpha_beta},
-                 base.mixed, rows, error)))
-          return false;
-      } else if (!AttentionProjectionsBatch(l, base.mixed, base.qg, base.k,
-                                            base.v, rows, error)) {
+      if (!ProjectBatchInputs(l, rows, error))
         return false;
-      }
       std::uint32_t gdn_active = 0;
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
@@ -1612,21 +1601,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
               state.state_snapshots = seg.state[il];
               state.conv_snapshots = seg.conv[il];
             }
-            struct StoreScope {
-              const Executor& executor;
-              ~StoreScope() {
-                executor.gdn_store_records_ = false;
-                executor.gdn_store_to_ = nullptr;
-              }
-            } store_scope{*this};
-            wide_gdn_written_ = true;
-            gdn_store_records_ = count > 1;
-            gdn_store_to_ = count == 1      ? nullptr
-                            : s == 0        ? wide_state_[il]
-                            : s + 1 < count ? nullptr
-                                            : live.state;
+            wide->gdn_written = true;
+            const GdnChain chain{.store = count > 1,
+                                 .store_to = count == 1      ? nullptr
+                                             : s == 0        ? wide_state_[il]
+                                             : s + 1 < count ? nullptr
+                                                             : live.state};
             if (!LinearAttention(l, state, s_.mixed, s_.block_out,
-                                 segs[s].count, true, error, true, false))
+                                 segs[s].count, true, error, true, false, {},
+                                 chain))
               return false;
           }
         } else if (l.linear) {
@@ -1649,65 +1632,68 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                       true, false)) {
             return false;
           }
-        } else if (wide) {
+        } else {
           const auto [segs, count] = segments_of(i);
-          const auto& attention = session.attention_[il];
+          auto& attention = session.attention_[il];
           for (std::size_t s = 0; s < count; ++s) {
             const auto& seg = segs[s];
-            auto seg_view = RowScratch(base, seg.offset);
-            if (l.attn_qkv.empty()) {
-              seg_view.qg = base.qg + static_cast<std::size_t>(seg.offset) * 2 *
-                                          c.AttentionQDim();
+            if (wide) {
+              auto seg_view = RowScratch(base, seg.offset);
+              if (l.attn_qkv.empty())
+                seg_view.qg = base.qg + static_cast<std::size_t>(seg.offset) *
+                                            2 * c.AttentionQDim();
+              UseScratch(seg_view);
             }
-            UseScratch(seg_view);
             const auto pool = seg.sparse && seg.complete > seg.blocks
                                   ? seg.complete - seg.blocks
                                   : 0;
-            if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
-                           seg.count, seg.position, seg.first_block, seg.start,
-                           pool, session.max_context_, seg.sparse, error, false,
-                           true, false))
-              return false;
-            // A verification ending at a KVarN group end quantizes that
-            // group before the next one reads it (FinishKvarn). Inside a
-            // wide pass, do so for this layer before its next segment.
+            auto attend = [&] {
+              return Attention(l, attention, s_.mixed, s_.block_out, seg.count,
+                               seg.position, seg.first_block, seg.start, pool,
+                               session.max_context_, seg.sparse, error, false,
+                               true, false);
+            };
+            // Finish this group before the next verification segment reads it.
             const auto end = seg.start + seg.count;
-            if (attention.kvarn_k != nullptr && s + 1 < count &&
-                KvarnEndsGroup(end))
+            auto quantize = [&] {
               KvarnQuantizeGroups(attention.kvarn_k, attention.kvarn_v, 0,
                                   attention.kvarn_records, 0,
                                   attention.kv_blocks, c.num_kv_heads, 1,
                                   (end >> hip::kKvarnGroupShift) - 1, 1,
                                   stream_, kKvarnRingRows, options_.kvarn_bits);
-          }
-        } else {
-          const auto pool = sparse[i] && complete[i] > session.blocks_
-                                ? complete[i] - session.blocks_
-                                : 0;
-          if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                         &session.control_->position, &session.control_->blocks,
-                         session.position_, pool, session.max_context_,
-                         sparse[i], error, false, true, false)) {
-            return false;
+              return true;
+            };
+            if (attention.kvarn_k && s + 1 < count && KvarnEndsGroup(end)) {
+              if (!RunMainPlan(seg.count, error, attend, quantize))
+                return false;
+            } else if (!attend()) {
+              return false;
+            }
           }
         }
       }
-      if (l.linear && batch_gdn && gdn_active != 0) {
-        const auto offset = il * kBatchSessions;
-        if (!GatedDeltaNetBatch(
-                batch_gdn_ + offset, items.size(), max_tokens, gdn_active,
-                l.ssm_in.empty() ? c.SsmConvChannels() : l.ssm_in.rows,
-                l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows,
-                l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
-                l.ssm_norm.f32(), c.ssm_num_k_heads, c.ssm_num_v_heads,
-                c.rms_eps, stream_, format_.stable_conv,
-                options_.recurrent_state))
-          return Fail(error, "batched GatedDeltaNet launch failed");
-      }
-      UseScratch(base);
-      if (!DenseBatch(l.linear ? l.ssm_out : l.attn_out,
-                      l.linear ? base.gdn_out : base.ctx, base.block_out, rows,
-                      error)) {
+      auto recurrent = [&] {
+        return GatedDeltaNetBatch(
+                   batch_gdn_ + il * kBatchSessions, items.size(), max_tokens,
+                   gdn_active,
+                   l.ssm_in.empty() ? c.SsmConvChannels() : l.ssm_in.rows,
+                   l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows,
+                   l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
+                   l.ssm_norm.f32(), c.ssm_num_k_heads, c.ssm_num_v_heads,
+                   c.rms_eps, stream_, format_.stable_conv,
+                   options_.recurrent_state) ||
+               Fail(error, "batched GatedDeltaNet launch failed");
+      };
+      auto project_output = [&] {
+        UseScratch(base);
+        return DenseBatch(l.linear ? l.ssm_out : l.attn_out,
+                          l.linear ? base.gdn_out : base.ctx, base.block_out,
+                          rows, error);
+      };
+      if (gdn_active) {
+        if (!RunMainPlan(rows, error, recurrent, project_output))
+          return false;
+      } else if (!RunMainPlan(rows, error, project_output)) {
         return false;
       }
       if (abliteration_directions_ != nullptr)
@@ -1788,7 +1774,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         continue;
       // No base keeps these rows: past here a failed wide pass cannot be
       // undone (UndoWidePass).
-      wide_hidden_written_ = wide_hidden_written_ || wide;
+      if (wide)
+        wide->hidden_written = true;
       if (!Check(hipMemcpyAsync(
                      items[i].session->mtp_.target_hidden, s_.res,
                      static_cast<std::size_t>(n) * c.HcDim() * sizeof(float),

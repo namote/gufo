@@ -1,4 +1,5 @@
-#include "src/models/inkling2_plan.hpp"
+#include "src/models/inkling2/launch_plan.hpp"
+
 #include "tests/support/launch_plan.hpp"
 
 namespace {

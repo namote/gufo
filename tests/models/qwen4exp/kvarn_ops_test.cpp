@@ -591,7 +591,7 @@ void CheckRotateHeadRows() {
 }
 
 /// One layer's KVarN state driven the way the executor drives it
-/// (Executor::PlanKvarn, Attention, KvarnAttention and FinishKvarn), each
+/// (Executor::PlanKvarn, Attention and FinishKvarn), each
 /// attention checked against the contiguous cache its view rule names.
 class ReadPathCheck {
 public:
@@ -822,8 +822,8 @@ private:
       }
       CheckHip(hipDeviceSynchronize(), "attention");
     };
-    // A prompt chunk launches per cell run, as KvarnAttention: the queries
-    // of a fused tile then share their record range.
+    // A prompt chunk launches per cell run so the queries of a fused tile
+    // share their record range.
     for (std::uint32_t first = 0; first < n;) {
       const std::uint32_t last =
           prefill ? std::min(n, first + q::kKvarnCellTokens -

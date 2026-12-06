@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "src/models/qwen4exp/mtp_policy.hpp"
+#include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -167,56 +168,40 @@ bool Executor::DraftPrefixQ4K(const float* x, float* logits,
 bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
                                std::uint32_t rows,
                                std::string* error_msg) const {
-  if (l.attn_qkv.empty() && format_.exl3_weights) {
-    // Full MTP execution projects Q/K/V as one fast group only when the
-    // three share rate and codebook (Exl3Group); otherwise each alone, as
-    // here (c03 stores Q at 6 bits, K and V at 8).
-    if (!prefill_phase && !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v}))
-      return Dense({stream_, exl3_}, l.attn_k, x, s_.k, rows, error_msg) &&
-             Dense({stream_, exl3_}, l.attn_v, x, s_.v, rows, error_msg);
-    // Omit Q while retaining the full group's W/TN launch geometry and
-    // therefore exactly the K/V reduction used by full MTP execution.
-    const auto basis =
-        std::size_t{l.attn_q.rows} + l.attn_k.rows + l.attn_v.rows;
-    return Exl3Group({&l.attn_k, &l.attn_v}, {s_.k, s_.v}, x, rows, error_msg,
-                     basis);
+  if (l.attn_qkv.empty()) {
+    // When the full EXL3 group would split, retain each individual
+    // reduction. Otherwise omitting Q preserves the full group's geometry.
+    if (format_.exl3_weights && !prefill_phase &&
+        !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v}))
+      return RunMainPlan(
+          rows, error_msg,
+          [&] {
+            return Dense({stream_, exl3_}, l.attn_k, x, s_.k, rows, error_msg);
+          },
+          [&] {
+            return Dense({stream_, exl3_}, l.attn_v, x, s_.v, rows, error_msg);
+          });
+    const auto basis = format_.exl3_weights ? std::size_t{l.attn_q.rows} +
+                                                  l.attn_k.rows + l.attn_v.rows
+                                            : 0;
+    return RunMainPlan(rows, error_msg, [&] {
+      return Exl3Group({&l.attn_k, &l.attn_v}, {s_.k, s_.v}, x, rows, error_msg,
+                       basis);
+    });
   }
-  if (l.attn_qkv.empty())
-    return Exl3Group({&l.attn_k, &l.attn_v}, {s_.k, s_.v}, x, rows, error_msg);
-  // A view of the stacked tensor: its K and V columns take their LoRA
-  // deltas here (the view itself has no hook).
   const LoraNest nest(*this);
   auto kv = l.attn_qkv;
   const TensorRef layout{.type = kv.type, .cols = kv.cols};
   kv.data = static_cast<std::uint8_t*>(kv.data) +
             std::size_t{2} * config().AttentionQDim() * layout.RowBytes();
   kv.rows = 2 * config().AttentionKvDim();
-  return DenseBatch(kv, x, s_.qg, rows, error_msg) &&
-         LoraAfter(stream_, nest, l.attn_qkv, x, s_.qg, rows, error_msg,
-                   kv.rows, 2 * config().AttentionQDim(), kv.rows);
-}
-
-bool Executor::StoreMtpKv(const DeviceLayer& l, const Session& session,
-                          std::uint32_t rows, const YarnRope& yarn,
-                          std::string* error_msg) const {
-  const auto& c = config();
-  if (l.attn_qkv.empty()) {
-    PrepareAttentionKv(
-        s_.k, s_.v, l.attn_k_norm.f32(), session.mtp_.k_cache,
-        session.mtp_.v_cache, rows, c.num_kv_heads, c.head_dim, c.rotary_dim,
-        &session.control_->mtp_position, c.rope_theta, c.rms_eps, stream_,
-        session.vision_input_.rope(), yarn, session.mtp_.kv_blocks);
-    return true;
-  }
-  if (PrepareAttention(
-          s_.qg, 2 * c.AttentionKvDim(), nullptr, l.attn_k_norm.f32(), nullptr,
-          nullptr, session.mtp_.k_cache, session.mtp_.v_cache, rows, 0,
-          c.num_kv_heads, c.head_dim, c.rotary_dim,
-          &session.control_->mtp_position, c.rope_theta, c.rms_eps, stream_,
-          session.vision_input_.rope(), false, yarn, session.mtp_.kv_blocks))
-    return true;
-  AssignError(error_msg, "MTP cache projection failed");
-  return false;
+  return RunMainPlan(
+      rows, error_msg,
+      [&] { return DenseBatch(kv, x, s_.qg, rows, error_msg); },
+      [&] {
+        return LoraAfter(stream_, nest, l.attn_qkv, x, s_.qg, rows, error_msg,
+                         kv.rows, 2 * config().AttentionQDim(), kv.rows);
+      });
 }
 
 bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
@@ -625,22 +610,57 @@ bool Executor::MtpForward(Session& session,
   return true;
 }
 
-void Executor::StoreMtpIndexerRows(const DeviceLayer& l, Session& session,
-                                   const float* ik, std::uint32_t n,
-                                   std::uint32_t pos,
-                                   std::uint32_t pool) const {
+bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
+                                 std::uint32_t n, std::uint32_t pos,
+                                 std::uint32_t pool, bool project_index,
+                                 std::string* error) const {
   const Config& c = config();
-  const auto capacity = session.index_capacity_;
-  StoreRows(ik, session.mtp_.index_k, n, c.indexer_head_dim,
-            &session.control_->mtp_position, capacity, stream_);
-  if (pos + n > c.indexer_top_k) {
+  auto separate = [&] {
+    PrepareAttentionKv(
+        s_.k, s_.v, l.attn_k_norm.f32(), session.mtp_.k_cache,
+        session.mtp_.v_cache, n, c.num_kv_heads, c.head_dim, c.rotary_dim,
+        &session.control_->mtp_position, c.rope_theta, c.rms_eps, stream_,
+        session.vision_input_.rope(), yarn_, session.mtp_.kv_blocks);
+    return true;
+  };
+  auto packed = [&] {
+    if (PrepareAttention(
+            s_.qg, 2 * c.AttentionKvDim(), nullptr, l.attn_k_norm.f32(),
+            nullptr, nullptr, session.mtp_.k_cache, session.mtp_.v_cache, n, 0,
+            c.num_kv_heads, c.head_dim, c.rotary_dim,
+            &session.control_->mtp_position, c.rope_theta, c.rms_eps, stream_,
+            session.vision_input_.rope(), false, yarn_, session.mtp_.kv_blocks))
+      return true;
+    AssignError(error, "MTP cache projection failed");
+    return false;
+  };
+  auto project = [&] {
+    return DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error);
+  };
+  auto store = [&] {
+    StoreRows(s_.ik, session.mtp_.index_k, n, c.indexer_head_dim,
+              &session.control_->mtp_position, session.index_capacity_,
+              stream_);
+    return true;
+  };
+  auto compress = [&] {
     PoolIndexerBlocks(
         session.mtp_.index_k, l.indexer_k_norm.f32(), session.mtp_.block_k,
         &session.control_->mtp_blocks, &session.control_->mtp_position, n, pool,
         c.compress_ratio, c.indexer_head_dim, c.rotary_dim, c.rope_theta,
-        c.rms_eps, capacity, stream_, session.vision_input_.rope(), yarn_,
-        session.mtp_.kv_blocks);
-  }
+        c.rms_eps, session.index_capacity_, stream_,
+        session.vision_input_.rope(), yarn_, session.mtp_.kv_blocks);
+    return true;
+  };
+  using core::plan::Step;
+  const auto bind = [&](auto& op) { return Step::Bind(op, {n}); };
+  const auto kv = l.attn_qkv.empty() ? bind(separate) : bind(packed);
+  std::array<Step, 4> steps;
+  std::size_t count = 0;
+  route::ScheduleMtpCache(project_index, pos + n > c.indexer_top_k, kv,
+                          bind(project), bind(store), bind(compress),
+                          [&](Step op) { steps[count++] = op; });
+  return RunLayerPlan(std::span(steps).first(count), error);
 }
 
 bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
@@ -747,16 +767,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       cycle_diagnostics_.cache_only_rows += n;
     // Known trunk rows replace the predictor residual on the next forward.
     // Only K/V and pooled indexer keys survive this catch-up.
-    if (!MtpKvProjection(l, s_.mixed, n, error_msg) ||
-        !StoreMtpKv(l, session, n, yarn_, error_msg)) {
-      return false;
-    }
-    if (!DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg))
-      return false;
-    StoreMtpIndexerRows(l, session, s_.ik, n, pos, pool_grid);
-    return true;
+    return MtpKvProjection(l, s_.mixed, n, error_msg) &&
+           StoreMtpCacheRows(l, session, n, pos, pool_grid, true, error_msg);
   }
-  if (!AttentionProjectionsBatch(l, s_.mixed, s_.qg, s_.k, s_.v, n, error_msg))
+  if (!ProjectBatchInputs(l, n, error_msg))
     return false;
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
@@ -783,8 +797,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
                                   handoff_.inject_parts;
     UseScratch(tail);
-    if (!Dense({stream_, exl3_}, l.attn_out, s_.ctx, s_.block_out, tail_rows,
-               error_msg))
+    if (!RunMainPlan(tail_rows, error_msg, [&] {
+          return Dense({stream_, exl3_}, l.attn_out, s_.ctx, s_.block_out,
+                       tail_rows, error_msg);
+        }))
       return false;
   }
   // A trace reads the residual before the mixer: only then is the combine
@@ -796,9 +812,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (!session.CheckCancellation(error_msg))
     return false;
   const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
+  const std::uint16_t* shared_rotated = nullptr;
   const bool mixed_ok =
       HcMix(l.hc_ffn, s_.mtp_res, true, s_.mixed, s_.inject, tail_rows,
-            error_msg, false, false, shared_rotate, &l.router);
+            error_msg, false, false, shared_rotate, &l.router, &shared_rotated);
   if (!mixed_ok ||
       (trace && !copy_trace(s_.mixed + static_cast<std::size_t>(tail_rows - 1) *
                                            c.hidden_size,
@@ -807,7 +824,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   if (skipped != 0 && tail_rows == 2)
     // Row 0 is rewritten below; its slab row is stale.
-    staging_.exl3_rotated = {};
+    shared_rotated = nullptr;
   if (skipped != 0 && tail_rows == 2 &&
       !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
                             c.hidden_size * sizeof(float),
@@ -817,7 +834,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   // The discarded padding row shares the final row's routed experts, so
   // preserving multi-row arithmetic does not reread another expert set.
-  if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only)) {
+  if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only, false,
+           shared_rotated)) {
     return false;
   }
   Combine(s_.mtp_res, nullptr, tail_rows);

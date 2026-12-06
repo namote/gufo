@@ -279,12 +279,6 @@ using ::gufo::hip::kQ8ActTileBytes;
 using ::gufo::hip::kQ8ActTileTokens;
 using ::gufo::hip::Q8ActTile;
 
-/// SsmConvKernel with one thread per (channel, kTokensPerThread tokens) for
-/// the 4-tap kernel: the taps stay in one float4 and the window slides in
-/// registers, so a token costs one load and one store instead of eight
-/// loads. Lanes run along channels, so every access is a contiguous row.
-constexpr std::uint32_t kSsmConvTaps = 4;
-
 // YarnRope travels to the kernels by value as a plain 20-byte argument.
 // Every rope kernel is instantiated with and without YaRN (`kYarn`) and the
 // launcher picks one on the host: a runtime branch in the default kernel let

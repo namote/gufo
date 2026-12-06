@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -238,28 +239,86 @@ inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
   }
   return result;
 }
-// fork orders the side lane after main. join orders main after side and
-// owns its backend's recovery if that ordering fails.
-template<class Fork, class Join>
-void ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
-                 Join join) {
+// A host-bound family launch. The callable binds its actual buffer views and
+// must outlive this synchronous traversal (device work may queue normally).
+struct Step {
+  const void* buffers{};
+  bool (*kernel)(const void*, const Shape&){};
+  Shape shape{};
+  Lane lane{Lane::kMain};
+  bool join_before{};
+
+  template<class F>
+  static Step Bind(F& call, Shape shape, Lane lane = Lane::kMain,
+                   bool join_before = false) {
+    return {&call,
+            [](const void* ptr, const Shape& s) {
+              const auto& f = *static_cast<const F*>(ptr);
+              if constexpr (std::is_invocable_v<const F&, const Shape&>)
+                return f(s);
+              else
+                return f();
+            },
+            shape, lane, join_before};
+  }
+};
+
+// Fork orders side after main. Join orders main after side and owns backend
+// recovery if ordering fails. On a failed launch the tail never executes.
+template<class Op, class Run, class Fork, class Join>
+bool ExecuteSteps(std::span<const Op> plan, Run run, Fork fork, Join join) {
   bool side_open = false;
   try {
     for (const auto& op : plan) {
       if (op.join_before) {
         side_open = false;
-        join();
+        if (!join())
+          return false;
       }
       if (op.lane == Lane::kSide && !side_open) {
-        fork();
+        if (!fork())
+          return false;
         side_open = true;
       }
-      op.kernel(context, op);
+      if (!run(op)) {
+        if (side_open) {
+          side_open = false;
+          join();
+        }
+        return false;
+      }
     }
   } catch (...) {
     if (side_open)
       join();
     throw;
   }
+  return !side_open || join();
+}
+
+template<class Fork, class Join>
+bool ExecutePlan(std::span<const Step> steps, Fork fork, Join join) {
+  return ExecuteSteps(
+      steps, [](const Step& op) { return op.kernel(op.buffers, op.shape); },
+      fork, join);
+}
+
+template<class Fork, class Join>
+void ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
+                 Join join) {
+  ExecuteSteps(
+      plan,
+      [&](const BoundLaunch& op) {
+        op.kernel(context, op);
+        return true;
+      },
+      [&] {
+        fork();
+        return true;
+      },
+      [&] {
+        join();
+        return true;
+      });
 }
 }  // namespace gufo::core::plan

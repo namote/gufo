@@ -145,4 +145,37 @@ int main() {
   }
   if (joins != 1)
     throw std::runtime_error("double join");
+
+  // A bound buffer and tile survive side overlap. Rejecting a launch or
+  // fork prevents the consumer from reading the unwritten rows.
+  int value = 0;
+  const auto side_write = [&](const Shape& tile) {
+    value += tile.first_row;
+    return true;
+  };
+  bool accepted = false;
+  const auto main_work = [&] { return accepted; };
+  const auto consume = [&] {
+    value *= 2;
+    return true;
+  };
+  const std::array steps{Step::Bind(side_write, {1, 1, 1, 3}, Lane::kSide),
+                         Step::Bind(main_work, {1}),
+                         Step::Bind(consume, {1}, Lane::kMain, true)};
+  for (bool fork_ok : {false, true}) {
+    joins = 0;
+    if (ExecutePlan(
+            steps, [&] { return fork_ok; },
+            [&] {
+              ++joins;
+              return true;
+            }) ||
+        joins != static_cast<unsigned>(fork_ok) || value != (fork_ok ? 3 : 0))
+      throw std::runtime_error("failed bound step ran its consumer");
+  }
+  accepted = true;
+  if (!ExecutePlan(
+          steps, [] { return true; }, [] { return true; }) ||
+      value != 12)
+    throw std::runtime_error("bound step lost its tile or buffer");
 }

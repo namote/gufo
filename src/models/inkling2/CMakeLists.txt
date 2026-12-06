@@ -73,6 +73,11 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY.md"
   RENAME inkling2-THIRD_PARTY.md)
 
 if (BUILD_TESTING)
+  add_executable(inkling2_launch_plan_test tests/launch_plan_test.cpp)
+  target_link_libraries(inkling2_launch_plan_test PRIVATE gufo_inkling2)
+  add_test(NAME inkling2_launch_plan_test COMMAND inkling2_launch_plan_test)
+  set_tests_properties(inkling2_launch_plan_test PROPERTIES LABELS "cpu;inkling2;plan")
+
   # CPU tests.
   add_executable(inkling2_probe_test tests/probe_test.cpp)
   target_link_libraries(inkling2_probe_test PRIVATE gufo_inkling2)

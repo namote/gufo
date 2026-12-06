@@ -575,10 +575,6 @@ if (BUILD_TESTING)
 
   add_subdirectory(tests/models/qwen)
   add_subdirectory(tests/models/qwen27b)
-  add_executable(inkling2_launch_plan_test tests/models/inkling2_launch_plan_test.cpp)
-  target_link_libraries(inkling2_launch_plan_test PRIVATE gufo_inkling2)
-  add_test(NAME inkling2_launch_plan_test COMMAND inkling2_launch_plan_test)
-  set_tests_properties(inkling2_launch_plan_test PROPERTIES LABELS "cpu;inkling2;plan")
   gufo_qwen3_asr_register_tests()
   gufo_qwen_image_21_register_tests()
 

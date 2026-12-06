@@ -250,6 +250,14 @@ void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
                      stream, qg, qg_stride, q, gate, k, v, heads, d, kv_width);
 }
 
+bool SupportsAttentionPrep(std::uint32_t stride, std::uint32_t heads,
+                           std::uint32_t kv_heads, std::uint32_t d,
+                           std::uint32_t rotary_dim, bool split) {
+  return d > 0 && d <= 256 && rotary_dim > 0 && rotary_dim <= d &&
+         rotary_dim % 2 == 0 && kv_heads > 0 &&
+         stride >= std::size_t{2} * (heads + (split ? 0 : kv_heads)) * d;
+}
+
 bool PrepareAttention(const float* packed, std::uint32_t stride,
                       const float* q_gamma, const float* k_gamma, float* q,
                       float* gate, __half* k_cache, __half* v_cache,
@@ -261,11 +269,8 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       const YarnRope& yarn, const std::uint32_t* kv_blocks,
                       const float* k_src, const float* v_src) {
   const bool split = k_src != nullptr || v_src != nullptr;
-  if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
-      rotary_dim % 2 != 0 || kv_heads == 0 ||
-      (split && (k_src == nullptr || v_src == nullptr)) ||
-      stride <
-          static_cast<std::size_t>(2) * (heads + (split ? 0 : kv_heads)) * d) {
+  if ((split && (k_src == nullptr || v_src == nullptr)) ||
+      !SupportsAttentionPrep(stride, heads, kv_heads, d, rotary_dim, split)) {
     return false;
   }
   if (n_tokens == 0)
@@ -420,6 +425,12 @@ __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
   }
 }
 
+bool SupportsAttentionQuery(const float* gamma, std::uint32_t rows,
+                            std::uint32_t d, std::uint32_t rotary_dim) {
+  return hip::KvarnSupportsHeadDim(d) && rotary_dim <= d &&
+         rotary_dim % 2 == 0 && gamma != nullptr && rows != 0;
+}
+
 bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
                         const float* gamma, float* q, float* gate,
                         std::uint32_t n_tokens, std::uint32_t heads,
@@ -428,8 +439,7 @@ bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
                         bool rotate, hipStream_t stream,
                         const qwen::vision::DeviceRope* rope,
                         const YarnRope& yarn) {
-  if (!hip::KvarnSupportsHeadDim(d) || rotary_dim > d || rotary_dim % 2 != 0 ||
-      gamma == nullptr || n_tokens == 0)
+  if (!SupportsAttentionQuery(gamma, n_tokens, d, rotary_dim))
     return false;
   const auto launch = [&](auto kernel) {
     hipLaunchKernelGGL(kernel, dim3(n_tokens * heads), dim3(256), 0, stream, qg,

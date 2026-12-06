@@ -1,6 +1,7 @@
 // Gated DeltaNet (linear attention) layers and their state commit.
 
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
+#include "src/models/qwen4exp/runtime/gdn_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -8,145 +9,48 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                const float* x, float* out,
                                std::uint32_t n_tokens, bool speculative,
                                std::string* error_msg, bool projections_ready,
-                               bool project_output,
-                               GdnCheckpoint checkpoint) const {
+                               bool project_output, GdnCheckpoint checkpoint,
+                               GdnChain chain,
+                               const std::uint16_t* mixed_rotated) const {
+  using core::plan::Lane;
+  using core::plan::Shape;
+  using core::plan::Step;
   const Config& c = config();
-  const std::uint32_t channels = c.SsmConvChannels();
-  const float* qkv = s_.qkv;
-  const float* z = s_.z;
-  std::uint32_t qkv_stride = channels;
-  std::uint32_t z_stride = c.SsmValueDim();
-  bool convolved = false;
-  hipEvent_t z_ready = nullptr;
-  // Until GatedDeltaNet queues its wait for the Z rows, every exit orders
-  // the main stream after them: the side stream still writes s_.qkvz.
-  struct ZJoin {
-    hipStream_t stream;
-    hipEvent_t event = nullptr;
-    ~ZJoin() {
-      if (event != nullptr)
-        (void)hipStreamWaitEvent(stream, event, 0);
-    }
-  } z_join{stream_};
-  // EXL3 decode/verify: the alpha/beta projection reads only x, so a side
-  // branch runs it beside the qkv+z GEMV; GatedDeltaNet joins it first.
-  struct JoinGuard {
-    const Executor* executor;
-    ~JoinGuard() { (void)executor->JoinSide(nullptr); }
-  } join_guard{this};
-  const bool side_alpha_beta = !projections_ready && l.ssm_in.empty() &&
-                               l.ssm_qkv.exl3 != nullptr &&
-                               l.ssm_alpha_beta.exl3 == nullptr &&
-                               n_tokens <= kVecBatch && SideBranchAvailable();
-  if (side_alpha_beta) {
-    if (!ForkSide(
-            [&](hipStream_t stream) {
-              ++side_branches_;
-              return Dense({stream, exl3_side_}, l.ssm_alpha_beta, x,
-                           s_.alpha_beta, n_tokens, error_msg);
-            },
-            error_msg))
-      return false;
-  }
-  // A GGUF decode pass projects alpha/beta inside GatedDeltaNet's fused
-  // launch (the SmallGemm rows Dense would launch here).
+  const auto channels = c.SsmConvChannels();
+  const auto value_dim = c.SsmValueDim();
+  const bool packed = !l.ssm_in.empty();
+  const auto conv_kernel =
+      route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels);
+  const bool convolved =
+      !projections_ready && packed && !speculative && WidePrefill(n_tokens) &&
+      n_tokens <= scratch_rows_ && DenseF16Route(l.ssm_in, n_tokens) &&
+      LoraAllows(route::LoraFusedRoute::kSsmConvGemm, l) &&
+      conv_kernel != route::SsmConv::kNone && c.ssm_conv_kernel == kSsmConvTaps;
+  const auto input = projections_ready ? GdnInput::kReady
+                     : convolved       ? GdnInput::kConvolved
+                     : packed          ? GdnInput::kPacked
+                     : l.ssm_qkv.exl3  ? GdnInput::kGroup
+                                       : GdnInput::kSeparate;
   const auto& ab = l.ssm_alpha_beta;
-  const bool ab_in_gdn =
-      !projections_ready && !side_alpha_beta && ab.exl3 == nullptr &&
+  const bool side_alpha = input == GdnInput::kGroup && ab.exl3 == nullptr &&
+                          n_tokens <= kVecBatch && SideBranchAvailable();
+  const bool fused_alpha =
+      !projections_ready && !side_alpha && ab.exl3 == nullptr &&
       format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
       LoraAllows(route::LoraFusedRoute::kAlphaBetaInGdn, l) &&
       ab.rows == 2 * c.ssm_num_v_heads &&
       (ab.type == GgmlType::kF32 || ab.type == GgmlType::kF16 ||
        ab.type == GgmlType::kBF16);
-  {
-    const LoraNest nest(*this);
-    if (!l.ssm_in.empty()) {
-      // Wide prefill convolves QKV in the projection's LDS tile. The raw
-      // boundary rows remain available for the rolling history update.
-      if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-          n_tokens <= scratch_rows_ && DenseF16Route(l.ssm_in, n_tokens) &&
-          LoraAllows(route::LoraFusedRoute::kSsmConvGemm, l) &&
-          route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels) !=
-              route::SsmConv::kNone) {
-        PrepareHalfInput(stream_, x, n_tokens, l.ssm_in.cols);
-        // The Z rows feed only the output norm: the side stream computes them
-        // beside the convolution boundary and the alpha/beta GEMM. The fused
-        // prefill kernel reads z from its first token, so GatedDeltaNet waits
-        // for them before that launch (the recurrence no longer overlaps
-        // them). Historical, before the fused kernel, when the recurrence
-        // also overlapped: pp512 1,287 -> 1,330 tok/s, pp2048 and pp4096
-        // within 1 % (shared-expert overlap on ROCm 10.1).
-        // DenseF16SsmGemm (10240 channels) or qwen4::DenseF16SsmGemm8192:
-        // the same arguments.
-        const auto ssm_gemm =
-            route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels) ==
-                    route::SsmConv::kQwen4
-                ? qwen4::DenseF16SsmGemm8192
-                : DenseF16SsmGemm;
-        convolved = ssm_gemm(
-            l.ssm_in.data, static_cast<const __half*>(s_.x_half),
-            l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch,
-            n_tokens, l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel,
-            stream_, checkpoint.tokens, side_stream_, side_start_);
-        if (convolved) {
-          if (!Check(hipEventRecord(side_done_, side_stream_),
-                     "side stream join", error_msg)) {
-            (void)hipStreamSynchronize(side_stream_);
-            return false;
-          }
-          z_ready = side_done_;
-          z_join.event = side_done_;
-        }
-      }
-      if (!projections_ready && !convolved &&
-          !DenseImpl({stream_, exl3_}, l.ssm_in, x, s_.qkvz, n_tokens,
-                     error_msg)) {
-        return false;
-      }
-      qkv = s_.qkvz;
-      z = s_.qkvz + channels;
-      qkv_stride = z_stride = l.ssm_in.rows;
-    } else if (!projections_ready && l.ssm_qkv.exl3 != nullptr) {
-      if (!Exl3Group({&l.ssm_qkv, &l.ssm_gate}, {s_.qkv, s_.z}, x, n_tokens,
-                     error_msg))
-        return false;
-    } else if (!projections_ready) {
-      Q8Input xq;
-      if (!Quantize(stream_, x, n_tokens, c.hidden_size, &xq, error_msg) ||
-          !DenseImpl({stream_, exl3_}, l.ssm_qkv, xq, s_.qkv, error_msg) ||
-          !DenseImpl({stream_, exl3_}, l.ssm_gate, xq, s_.z, error_msg)) {
-        return false;
-      }
-    }
-    // The output projection and the FFN mixer's down projection follow the
-    // recurrence (upstream #1433).
-    if (project_output)
-      PrefetchWeights(n_tokens, &DecodeMixerDown(l.hc_ffn), kPrefetchMixerBytes,
-                      &l.ssm_out, kPrefetchOutputBytes);
-    if (!projections_ready && !side_alpha_beta && !ab_in_gdn &&
-        !DenseImpl({stream_, exl3_}, ab, x, s_.alpha_beta, n_tokens,
-                   error_msg)) {
-      return false;
-    }
-    if (nest.outer && !projections_ready && lora_pass_.active) {
-      const bool packed = !l.ssm_in.empty();
-      if (!LoraAfterGroup(
-              stream_, {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &ab},
-              {packed && !convolved ? s_.qkvz : nullptr,
-               packed ? nullptr : s_.qkv, packed ? nullptr : s_.z,
-               (side_alpha_beta || ab_in_gdn) ? nullptr : s_.alpha_beta},
-              x, n_tokens, error_msg))
-        return false;
-    }
-  }
-  if (side_alpha_beta && !JoinSide(error_msg))
-    return false;
+  const auto alpha = projections_ready ? GdnAlpha::kReady
+                     : side_alpha      ? GdnAlpha::kSide
+                     : fused_alpha     ? GdnAlpha::kFused
+                                       : GdnAlpha::kMain;
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
   // projection to Q8 for a short tail changes every subsequent layer.
   // An adapted ssm_out reads GatedDeltaNet's F32 rows: no staged input.
   const bool out_staged = LoraAllows(route::LoraFusedRoute::kSsmOutStaged, l);
-  const bool tiled = out_staged && MatrixRows(n_tokens) &&
+  const bool tiled = project_output && out_staged && MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= scratch_rows_;
   const auto out_f16 = route::SsmOutF16Kernel(l.ssm_out.rows, l.ssm_out.cols);
@@ -158,16 +62,22 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   const std::uint32_t half_stride =
       half_output && n_tokens >= 1024 ? l.ssm_out.cols + 32 : 0;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
-  const std::uint32_t value_dim = c.SsmValueDim();
   const bool out_q8_1 = out_staged && project_output && !tiled &&
                         !MatrixRows(n_tokens) && c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
+  const auto* qkv_rows = packed ? s_.qkvz : s_.qkv;
+  const auto qkv_stride = packed ? l.ssm_in.rows : channels;
+  const auto* z_rows = packed ? s_.qkvz + channels : s_.z;
+  const auto z_stride = packed ? l.ssm_in.rows : value_dim;
+  const bool row_split = MatrixRows(n_tokens) && !speculative;
   // EXL3 decode: the epilogue also rotates its rows for ssm_out.
   const DeviceTensor* const out_consumer[] = {&l.ssm_out};
   auto out_slabs = out_staged && project_output && !tiled
                        ? Exl3Slabs(out_consumer, n_tokens)
                        : Exl3InputSlabs{};
+  if (out_slabs.k != value_dim)
+    out_slabs = {};
   // EXL3 prefill: the epilogue rotates its rows into the dense prefill slab
   // the fused ssm_out projection reads (Exl3DensePrefill skips its own
   // rotation): the same FP16 rows, one pass over them fewer.
@@ -177,7 +87,11 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       l.ssm_out.experts == 1 && l.ssm_out.output_begin == 0 &&
       l.ssm_out.rows == out_linear->n && l.ssm_out.cols == out_linear->k &&
       out_linear->k == value_dim &&
-      gufo::hip::Exl3PrefillSupported(*out_linear)) {
+      gufo::hip::Exl3PrefillSupported(*out_linear) &&
+      SelectGdnPrefill(row_split, false, format_.stable_conv, convolved,
+                       c.ssm_conv_kernel, false, !out_q8_1, qkv_rows,
+                       qkv_stride, z_rows, z_stride, s_.conv_scratch,
+                       channels) == GdnPrefillRoute::kDecode) {
     const auto [slab, capacity] = Exl3DenseRotationSlab();
     const auto piece =
         std::min<std::size_t>(scratch_rows_, capacity / value_dim);
@@ -191,89 +105,171 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       out_slabs.row_major = 1;
     }
   }
-  // A chained Forward (gdn_chain_ set) chains the state: its rows go to the
-  // ring, not to the records; the history rows stay (Rollback copies them).
-  // Every other caller (batch, wide segments, score packs) passes none; a
-  // wide verification's inner segment asks for its end state as well.
-  const GdnChain chain =
-      gdn_chain_ != nullptr && s.ring != nullptr
-          ? GdnChain{gdn_chain_, s.ring}
-          : GdnChain{.store = speculative && gdn_store_records_,
-                     .store_to = speculative && gdn_store_records_
-                                     ? gdn_store_to_
-                                     : nullptr};
-  // The tiled route writes x_q8t: no cached entry may name it after this.
-  if (tiled && !half_output)
-    staging_.q8 = {};
-  if (!GatedDeltaNet(
-          qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
-          l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
-          s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-          tiled && !half_output ? s_.x_q8t : nullptr,
-          speculative && chain.ring == nullptr ? s.state_snapshots
-                                               : RollbackRows{},
-          speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
-          c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
-          c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
-          c.rms_eps, stream_, out_half, checkpoint, half_stride,
-          out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready, format_.stable_conv,
-          out_slabs.count != 0 ? &out_slabs : nullptr, options_.recurrent_state,
-          // One counter block: the fused launch runs on the main
-          // stream only.
-          stream_ != side_stream_ ? gdn_fused_state_ : nullptr,
-          ab_in_gdn ? GdnAlphaBeta{ab.data, SmallType(ab.type), x, ab.cols,
-                                   s_.alpha_beta}
-                    : GdnAlphaBeta{},
-          nullptr, chain)) {
-    AssignError(error_msg, "DeltaNet launch failed");
+  struct ZJoin {
+    hipStream_t stream;
+    hipEvent_t event{};
+    ~ZJoin() {
+      if (event)
+        (void)hipStreamWaitEvent(stream, event, 0);
+    }
+  } z_join{stream_};  // Also order scratch reuse on an error before recurrence.
+  const ProjectionLaunch main{stream_, exl3_};
+  Q8Input xq;
+  auto alpha_side = [&] {
+    return Dense({side_stream_, exl3_side_}, ab, x, s_.alpha_beta, n_tokens,
+                 error_msg);
+  };
+  auto half_input = [&] {
+    PrepareHalfInput(stream_, x, n_tokens, l.ssm_in.cols);
+    return true;
+  };
+  const auto conv_gemm = conv_kernel == route::SsmConv::kQwen4
+                             ? qwen4::DenseF16SsmGemm8192
+                             : DenseF16SsmGemm;
+  auto convolve = [&] {
+    if (!conv_gemm(l.ssm_in.data, static_cast<const __half*>(s_.x_half),
+                   l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch,
+                   n_tokens, l.ssm_in.rows, l.ssm_in.cols, channels,
+                   c.ssm_conv_kernel, stream_, checkpoint.tokens, side_stream_,
+                   side_start_)) {
+      AssignError(error_msg, "fused SSM convolution launch failed");
+      return false;
+    }
+    if (!Check(hipEventRecord(side_done_, side_stream_), "side stream join",
+               error_msg)) {
+      (void)hipStreamSynchronize(side_stream_);
+      return false;
+    }
+    z_join.event = side_done_;
+    return true;
+  };
+  auto packed_projection = [&] {
+    const LoraNest nest(*this);
+    return DenseImpl(main, l.ssm_in, x, s_.qkvz, n_tokens, error_msg);
+  };
+  auto grouped = [&] {
+    const LoraNest nest(*this);
+    return Exl3GroupImpl({&l.ssm_qkv, &l.ssm_gate}, {s_.qkv, s_.z}, x, n_tokens,
+                         error_msg, 0, mixed_rotated);
+  };
+  auto quantize = [&] {
+    return Quantize(stream_, x, n_tokens, c.hidden_size, &xq, error_msg);
+  };
+  auto qkv = [&] {
+    const LoraNest nest(*this);
+    return DenseImpl(main, l.ssm_qkv, xq, s_.qkv, error_msg);
+  };
+  auto gate = [&] {
+    const LoraNest nest(*this);
+    return DenseImpl(main, l.ssm_gate, xq, s_.z, error_msg);
+  };
+  auto prefetch = [&] {
+    PrefetchWeights(n_tokens, &DecodeMixerDown(l.hc_ffn), kPrefetchMixerBytes,
+                    &l.ssm_out, kPrefetchOutputBytes);
+    return true;
+  };
+  auto alpha_main = [&] {
+    const LoraNest nest(*this);
+    return DenseImpl(main, ab, x, s_.alpha_beta, n_tokens, error_msg);
+  };
+  auto terms = [&] {
+    return LoraAfterGroup(stream_, {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &ab},
+                          {packed && !convolved ? s_.qkvz : nullptr,
+                           packed ? nullptr : s_.qkv, packed ? nullptr : s_.z,
+                           alpha == GdnAlpha::kMain ? s_.alpha_beta : nullptr},
+                          x, n_tokens, error_msg);
+  };
+  auto recurrence = [&] {
+    // The tiled route writes x_q8t: no cached entry may name it after this.
+    if (tiled && !half_output)
+      staging_.q8 = {};
+    if (!GatedDeltaNet(
+            qkv_rows, qkv_stride, z_rows, z_stride, s_.alpha_beta,
+            l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
+            s.conv_state, s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state,
+            s_.gdn_out, tiled && !half_output ? s_.x_q8t : nullptr,
+            speculative && chain.ring == nullptr ? s.state_snapshots
+                                                 : RollbackRows{},
+            speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
+            c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
+            c.ssm_conv_kernel, row_split, convolved, c.rms_eps, stream_,
+            out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
+            z_join.event, format_.stable_conv,
+            out_slabs.count != 0 ? &out_slabs : nullptr,
+            options_.recurrent_state,
+            // One counter block: the fused launch runs on the main
+            // stream only.
+            stream_ != side_stream_ ? gdn_fused_state_ : nullptr,
+            fused_alpha ? GdnAlphaBeta{ab.data, SmallType(ab.type), x, ab.cols,
+                                       s_.alpha_beta}
+                        : GdnAlphaBeta{},
+            nullptr, chain)) {
+      AssignError(error_msg, "DeltaNet launch failed");
+      return false;
+    }
+    z_join.event = nullptr;
+    return true;
+  };
+  const auto half_gemm = out_f16 == route::SsmOutF16::kRowGroup4 && half_stride
+                             ? qwen4::SsmOutF16Gemm
+                             : DenseF16Gemm;
+  auto project_half = [&] {
+    if (half_gemm(l.ssm_out.data, out_half, out, n_tokens, l.ssm_out.rows,
+                  l.ssm_out.cols, stream_, half_stride))
+      return true;
+    AssignError(error_msg, "SSM output F16 GEMM failed");
     return false;
-  }
-  if (out_slabs.row_major != 0) {
-    staging_.exl3_prefill_rotated = {};
-    if (out_slabs.count != 0)
-      staging_.exl3_prefill_rotated = {s_.gdn_out, n_tokens, out_linear};
-  } else {
-    NoteExl3Rotated(out_slabs, s_.gdn_out, n_tokens, out_consumer);
-  }
-  z_join.event = nullptr;  // GatedDeltaNet waited for the Z rows
-  if (!project_output) {
-    return true;
-  }
-  if (half_output) {
-    // Padded rows of Qwen4's [2048, 4096] take its four-row-tile kernel;
-    // every other case DenseF16Gemm.
-    const bool four_tiles =
-        out_f16 == route::SsmOutF16::kRowGroup4 && half_stride != 0;
-    if (!(four_tiles ? qwen4::SsmOutF16Gemm(
-                           l.ssm_out.data, out_half, out, n_tokens,
-                           l.ssm_out.rows, l.ssm_out.cols, stream_, half_stride)
-                     : DenseF16Gemm(l.ssm_out.data, out_half, out, n_tokens,
-                                    l.ssm_out.rows, l.ssm_out.cols, stream_,
-                                    half_stride))) {
-      AssignError(error_msg, "SSM output F16 GEMM failed");
-      return false;
-    }
-    return true;
-  }
-  if (tiled) {
-    staging_.q8 = {};
-    if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
-                  l.ssm_out.cols, stream_)) {
-      AssignError(error_msg, "W8A8 GEMM failed");
-      return false;
-    }
-    return true;
-  }
-  if (out_q8_1) {
-    return Dense({stream_, exl3_}, l.ssm_out,
+  };
+  auto project_tiled = [&] {
+    if (W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
+                 l.ssm_out.cols, stream_))
+      return true;
+    AssignError(error_msg, "W8A8 GEMM failed");
+    return false;
+  };
+  auto project_q8 = [&] {
+    return Dense(main, l.ssm_out,
                  Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
                  error_msg);
-  }
-  const bool projected =
-      Dense({stream_, exl3_}, l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
-  // Consumed by that call or no longer valid.
-  staging_.exl3_prefill_rotated = {};
-  return projected;
+  };
+  auto project_float = [&] {
+    return Dense({stream_, exl3_, out_slabs.count ? out_slabs.out : nullptr},
+                 l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+  };
+  auto bind = [&](auto& op, std::uint32_t cols, std::uint32_t inner = 0) {
+    return Step::Bind(op, Shape{n_tokens, cols, inner});
+  };
+  const auto output = [&](auto& op) {
+    return bind(op, l.ssm_out.rows, l.ssm_out.cols);
+  };
+  const GdnKernels<Step> kernels{
+      .alpha_side = bind(alpha_side, ab.rows, ab.cols),
+      .half_input = bind(half_input, l.ssm_in.cols),
+      .convolve = bind(convolve, l.ssm_in.rows, l.ssm_in.cols),
+      .packed = bind(packed_projection, l.ssm_in.rows, l.ssm_in.cols),
+      .grouped = bind(grouped, l.ssm_qkv.rows + l.ssm_gate.rows, c.hidden_size),
+      .quantize = bind(quantize, c.hidden_size),
+      .qkv = bind(qkv, l.ssm_qkv.rows, l.ssm_qkv.cols),
+      .gate = bind(gate, l.ssm_gate.rows, l.ssm_gate.cols),
+      .prefetch = bind(prefetch, c.hidden_size),
+      .alpha_main = bind(alpha_main, ab.rows, ab.cols),
+      .input_terms = bind(terms, c.hidden_size),
+      .recurrence = bind(recurrence, value_dim, channels),
+      .output = half_output ? output(project_half)
+                : tiled     ? output(project_tiled)
+                : out_q8_1  ? output(project_q8)
+                            : output(project_float)};
+  // Each bound stage occurs at most once in a layer's schedule.
+  std::array<Step, sizeof(kernels) / sizeof(Step)> steps;
+  std::size_t count = 0;
+  BuildGdnPlan(input, alpha, lora_depth_ == 0 && lora_pass_.active,
+               project_output, kernels,
+               [&](Step op, Lane lane = Lane::kMain, bool join = false) {
+                 op.lane = lane;
+                 op.join_before = join;
+                 steps[count++] = op;
+               });
+  return RunLayerPlan(std::span(steps).first(count), error_msg);
 }
 
 bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
@@ -428,13 +424,14 @@ bool Executor::RollbackWide(Session& session, std::uint32_t keep,
 }
 
 bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
+                            const WideProgress& progress,
                             std::string* error_msg) const {
   // Positions, pooled blocks and the MTP frontier advance only when the pass
   // succeeds; KV rows past the position are unread. What the pass may have
   // advanced in place: the recurrent states (each layer's last segment),
   // the convolution and PLE histories, and the host n-gram history.
   // Nothing changes when the undo is refused.
-  if (wide_hidden_written_) {
+  if (progress.hidden_written) {
     AssignError(error_msg,
                 "the pass already overwrote the MTP target hidden rows");
     return false;
@@ -461,7 +458,7 @@ bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
                                                   << hip::kKvarnGroupShift);
   }
   const Config& c = config();
-  if (wide_bases_taken_) {
+  if (progress.bases_taken) {
     // Every linear layer, reached or not: an unreached one copies its own
     // value back. One launch when it fits.
     const std::size_t conv_elems = c.ConvHistoryElements();
@@ -489,7 +486,6 @@ bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
   session.spec_tokens_ = 0;
   if (wide_owner_ == &session)
     wide_owner_ = nullptr;
-  wide_bases_taken_ = false;
   return true;
 }
 

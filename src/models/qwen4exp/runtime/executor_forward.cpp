@@ -327,11 +327,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   } else {
     control_host_->gdn_chain = {};
   }
-  struct ChainScope {
-    const GdnChainWords*& words;
-    ~ChainScope() { words = nullptr; }
-  } chain_scope{gdn_chain_};
-  gdn_chain_ = chain ? &session.control_->gdn_chain : nullptr;
+  const auto* chain_words = chain ? &session.control_->gdn_chain : nullptr;
   // A chained pass that fails or throws may have flushed or appended in
   // some layers only: the session refuses chained passes and readers until
   // a reset or restore drops the chain.
@@ -373,7 +369,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (first_layer > 0) {
     const auto prefix = [&] {
       return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
-                         graph_pool_grid, 0, first_layer, error_msg);
+                         graph_pool_grid, 0, first_layer, chain_words,
+                         error_msg);
     };
     constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
     if (!Run(session, key | kPrefixKey, graph, prefix, error_msg, false)) {
@@ -383,7 +380,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const auto body = [&] {
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg, checkpoint, graph);
+                       first_layer, c.num_layers, chain_words, error_msg,
+                       checkpoint, graph);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -554,6 +552,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool speculative, bool sparse,
                            std::uint32_t start_pos, std::uint32_t pool_grid,
                            std::uint32_t first_layer, std::uint32_t end_layer,
+                           const GdnChainWords* chain_words,
                            std::string* error_msg,
                            PrefillCheckpoint* checkpoint,
                            bool embeddings_ready) const {
@@ -605,13 +604,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const bool half_only = n <= scratch_rows_ && HalfOnlyMixer(l, n);
     // The mixer's EXL3 decode projections of `mixed`.
     const auto mixer_rotate = MixerRotateOf(l);
+    const std::uint16_t* mixed_rotated = nullptr;
     // The fused decode mixer warms the first projection that reads `mixed`.
     const auto* next_weight =
         l.linear ? (l.ssm_in.empty() ? &l.ssm_qkv : &l.ssm_in)
                  : (l.attn_qkv.empty() ? &l.attn_q : &l.attn_qkv);
-    const bool mixed_ok =
-        HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-              half_only, false, mixer_rotate.span(), next_weight);
+    const bool mixed_ok = HcMix(
+        l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg, half_only,
+        false, mixer_rotate.span(), next_weight, &mixed_rotated);
     if (!mixed_ok)
       return false;
     // The last target layer's query outputs have no later cache consumer.
@@ -628,8 +628,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                      checkpoint->state->linear_[il].conv_state,
                                      checkpoint->tokens}
                      : GdnCheckpoint{};
+      const auto& state = session.linear_[il];
+      const GdnChain chain = chain_words && state.ring
+                                 ? GdnChain{chain_words, state.ring}
+                                 : GdnChain{};
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
-                           speculative, error_msg, false, true, capture)) {
+                           speculative, error_msg, false, true, capture, chain,
+                           mixed_rotated)) {
         return false;
       }
     } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
@@ -637,7 +642,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
                           last_attention, false, true,
-                          checkpoint ? checkpoint->tokens : 0)) {
+                          checkpoint ? checkpoint->tokens : 0, mixed_rotated)) {
       return false;
     }
 
@@ -691,9 +696,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
               AbliterationAt(session, il, false), &l.hc_ffn,
               defer_wmma_residual);
       const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
+      const std::uint16_t* shared_rotated = nullptr;
       const bool mixed_ok =
           HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                false, no_f32, shared_rotate, &l.router);
+                false, no_f32, shared_rotate, &l.router, &shared_rotated);
       if (!mixed_ok)
         return false;
       // Only the combine below reads this MoE output: EXL3 prefill folds the
@@ -704,7 +710,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
               ? prefill_phase
               : (next_mixer != nullptr && FusedMixer(*next_mixer, rows));
       if (!Moe(l, s_.mixed, s_.block_out, rows, error_msg, false,
-               defer_epilogue))
+               defer_epilogue, shared_rotated))
         return false;
       // The next layer's attention mixer follows the MoE epilogue (upstream
       // #1433).

@@ -2027,24 +2027,13 @@ bool GatedDeltaNet(
   // prefill producer rotation of the GDN output) is declined below
   // (count = 0) and the caller rotates the stored rows itself.
   const bool prefill_route = row_split && state_snapshots.At(0) == nullptr;
-  const auto aligned = [](const float* p, std::uint32_t stride,
-                          std::uint32_t floats) {
-    return stride % floats == 0 &&
-           reinterpret_cast<std::uintptr_t>(p) % (floats * sizeof(float)) == 0;
-  };
-  // EXL3 prefill with F32 rows: the prefill kernel also convolves its
-  // channels (GdnPrefillConvKernel). It reads channel pairs of qkv and z as
-  // float2, so their rows must be 8-byte aligned.
-  const bool fused_conv =
-      prefill_route && stable_conv && !convolved && kernel == kSsmConvTaps &&
-      conv_snapshots.At(0) == nullptr && out_q8 == nullptr &&
-      out_half == nullptr && out_q8_1_rows == nullptr &&
-      aligned(qkv, qkv_stride, 2) && aligned(z, z_stride, 2);
-  // GdnPrefillKernel reads the convolved rows and z as float4, so their rows
-  // must be 16-byte aligned; otherwise the decode kernels run.
-  const bool fused_prefill = prefill_route && !fused_conv &&
-                             aligned(conv_scratch, channels, 4) &&
-                             aligned(z, z_stride, 4);
+  const auto prefill =
+      SelectGdnPrefill(row_split, state_snapshots.At(0) != nullptr, stable_conv,
+                       convolved, kernel, conv_snapshots.At(0) != nullptr,
+                       !out_q8 && !out_half && !out_q8_1_rows, qkv, qkv_stride,
+                       z, z_stride, conv_scratch, channels);
+  const bool fused_conv = prefill == GdnPrefillRoute::kConvolve;
+  const bool fused_prefill = prefill == GdnPrefillRoute::kPrefill;
   // Only the decode kernels' epilogue rotates into EXL3 slabs.
   const bool rotate = out_slabs != nullptr && out_slabs->count == 1 &&
                       !fused_conv && !fused_prefill && out_q8 == nullptr &&

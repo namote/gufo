@@ -189,7 +189,8 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t n_tokens, std::string* error_msg,
-                   bool last_only, bool defer_epilogue) const {
+                   bool last_only, bool defer_epilogue,
+                   const std::uint16_t* shared_rotated) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   // This guard must precede the early shared fork: router failures must
@@ -306,14 +307,12 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                         !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
                         l.shexp_up.type == GgmlType::kQ8_0 &&
                         l.shexp_down.type == GgmlType::kQ8_0);
-  const DeviceTensor* const shared_inputs[] = {&l.shexp_gate, &l.shexp_up};
   const auto shared_expert = [&](hipStream_t stream) {
     const ProjectionLaunch launch{stream, exl3_};
     if (l.shexp_gate.exl3 != nullptr && !prefill_phase &&
         LoraAllows(route::LoraFusedRoute::kSharedExl3Mlp, l) &&
         Exl3SharedMlp(l, x, s_.shexp_gate, s_.shexp_up, s_.shexp_out, n_tokens,
-                      exl3_, stream,
-                      TakeExl3Rotated(x, n_tokens, shared_inputs)))
+                      exl3_, stream, shared_rotated))
       return true;
     // An adapted shared down reads the F32 SwiGLU rows, not a staged copy.
     const auto gated = GatedDense(

@@ -608,25 +608,32 @@ std::size_t IndexerFusedStateBytes() {
   return sizeof(IndexerFusedState);
 }
 
-bool IndexerDecodeFused(const IndexerFusedArgs& a, hipStream_t stream) {
+bool SupportsIndexerDecode(const IndexerFusedArgs& a) {
   if (a.state == nullptr || a.heads != kIndexerHeads || a.dim != kIndexerDim ||
       a.rotary_dim > kIndexerDim || a.n_tokens == 0 || a.n_tokens > 8 ||
       (a.capacity & (a.capacity - 1)) != 0 || a.q_gamma == nullptr ||
       a.k_gamma == nullptr)
     return false;
-  if (!a.project) {
-    // The tail alone reads no weights; one instantiation serves every type.
-    IndexerFusedForType<WeightType::kF32, false>(a, stream);
+  if (!a.project)
     return true;
-  }
   // SmallGemmKernel's whole-pass rows need 16-byte rows of whole passes.
   const bool aligned = (reinterpret_cast<std::uintptr_t>(a.wk) |
                         reinterpret_cast<std::uintptr_t>(a.wq) |
                         reinterpret_cast<std::uintptr_t>(a.x)) %
                            16 ==
                        0;
-  if (!aligned || a.k % (32 * 4 * 4) != 0)
+  return aligned && a.k % (32 * 4 * 4) == 0 &&
+         (a.type == WeightType::kF32 || a.type == WeightType::kF16 ||
+          a.type == WeightType::kBF16);
+}
+
+bool IndexerDecodeFused(const IndexerFusedArgs& a, hipStream_t stream) {
+  if (!SupportsIndexerDecode(a))
     return false;
+  if (!a.project) {
+    IndexerFusedForType<WeightType::kF32, false>(a, stream);
+    return true;
+  }
   switch (a.type) {
     case WeightType::kBF16:
       IndexerFusedForType<WeightType::kBF16>(a, stream);

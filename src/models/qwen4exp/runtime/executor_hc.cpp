@@ -307,10 +307,12 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      float* mixed, float* inject, std::uint32_t n_tokens,
                      std::string* error_msg, bool half_only, bool no_f32,
                      std::span<const DeviceTensor* const> rotate_for,
-                     const DeviceTensor* next_weight) const {
+                     const DeviceTensor* next_weight,
+                     const std::uint16_t** rotated) const {
   const Config& c = config();
   staging_.mixed_q8_ready = {};  // `mixed` is rewritten below
-  staging_.exl3_rotated = {};
+  if (rotated)
+    *rotated = nullptr;
   if (handoff_.pending_combine.mixer != nullptr) {
     const PendingCombine p = handoff_.pending_combine;
     if (normed && p.mixer == &m && p.res == res && p.n == n_tokens &&
@@ -566,11 +568,12 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     // EXL3 decode: the epilogue also rotates mixed for the projections that
     // read it next (GDN qkv/z, attention q/k/v or the shared MLP), removing
     // their separate rotation launch; the same rounded FP16 values.
-    const auto slabs = Exl3Slabs(rotate_for, n_tokens);
+    const auto slabs =
+        rotated ? Exl3Slabs(rotate_for, n_tokens) : Exl3InputSlabs{};
     if (HcMixEpilogue(xn, s_.hc_gate, fused_inject ? m.inject.f32() : nullptr,
                       mixed, inject, n_tokens, c.hidden_size, c.hc_count,
                       stream_, q8 ? s_.mixed_q8_1 : nullptr, slabs))
-      NoteExl3Rotated(slabs, mixed, n_tokens, rotate_for);
+      *rotated = slabs.out;
     if (q8) {
       staging_.mixed_q8_ready = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
     }

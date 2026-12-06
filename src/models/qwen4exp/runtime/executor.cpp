@@ -1510,7 +1510,6 @@ void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
   // Producer-readiness caches match by address. The wide set keeps its
   // addresses across unmap and remap but not its contents, so a stale match
   // would skip staging: forget them when the set changes.
-  staging_.exl3_rotated = {};
   staging_.xn_q8_ready = {};
   staging_.mixed_q8_ready = {};
 }
@@ -2337,14 +2336,45 @@ void Executor::JoinWeightPrefetch() const {
     (void)hipStreamSynchronize(weight_prefetch_stream_);
 }
 
-bool Executor::JoinSide(std::string* error_msg) const {
-  if (!side_pending_)
-    return true;
+bool Executor::BeginSide(std::string* error) const {
+  return Check(hipEventRecord(side_start_, stream_), "side branch fork",
+               error) &&
+         Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
+               "side branch wait", error);
+}
+
+hipError_t Executor::RecordSide() const noexcept {
+  const auto status = hipEventRecord(side_done_, side_stream_);
+  if (status != hipSuccess && !SideCapturing())
+    (void)hipStreamSynchronize(side_stream_);
+  return status;
+}
+
+bool Executor::WaitSide(std::string* error) const {
   const auto status = hipStreamWaitEvent(stream_, side_done_, 0);
   if (status != hipSuccess && !SideCapturing())
     (void)hipStreamSynchronize(side_stream_);
-  side_pending_ = false;
-  return Check(status, "side stream join wait", error_msg);
+  return Check(status, "side stream join wait", error);
+}
+
+bool Executor::JoinSide(std::string* error) const {
+  return !std::exchange(side_pending_, false) || WaitSide(error);
+}
+
+bool Executor::RunLayerPlan(std::span<const core::plan::Step> steps,
+                            std::string* error) const {
+  return core::plan::ExecutePlan(
+      steps,
+      [&] {
+        if (!BeginSide(error))
+          return false;
+        ++side_branches_;
+        return true;
+      },
+      [&] {
+        return Check(RecordSide(), "side branch join", error) &&
+               WaitSide(error);
+      });
 }
 
 Exl3PrefillScratch Executor::Exl3PrefillView() const {

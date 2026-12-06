@@ -19,6 +19,9 @@
 
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
+#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
+#include "src/models/qwen4exp/runtime/attention_plan.hpp"
+#include "src/models/qwen4exp/runtime/gdn_plan.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 namespace route = qfn::route;
@@ -1010,6 +1013,95 @@ void CheckDenseF16Unmeasured() {
           "them or update the TEMPORARY(unmeasured) list");
 }
 
+void CheckAttentionTiles() {
+  using route::AttentionTile;
+  const auto plan = [](bool kvarn, bool last, unsigned checkpoint,
+                       unsigned words = 32) {
+    return route::PlanAttention(route::WmmaPrefill::kHeads16, 2040, 32, 2060, 4,
+                                words, true, true, kvarn, kvarn, last,
+                                checkpoint);
+  };
+  const auto tiles = [](const route::AttentionPass& pass) {
+    std::vector<AttentionTile> calls;
+    Require(pass.wmma, "WMMA attention tile plan");
+    pass.VisitTiles([&](AttentionTile tile) { calls.push_back(tile); });
+    return calls;
+  };
+  Require(tiles(plan(false, false, 12)) ==
+              std::vector<AttentionTile>{{0, 12, false, false},
+                                         {20, 12, true, false},
+                                         {12, 8, false, false}},
+          "checkpoint splits before the sparse threshold");
+  Require(tiles(plan(true, false, 0)) ==
+              std::vector<AttentionTile>{{0, 8, false, false},
+                                         {8, 12, false, false},
+                                         {20, 12, true, false}},
+          "KVarN staging cell and sparse threshold");
+  Require(tiles(plan(true, true, 0)) ==
+              std::vector<AttentionTile>{{20, 12, true, true}},
+          "only final KVarN segment required");
+  Require(!plan(false, true, 0, 16).wmma && !plan(false, true, 0, 16).last_only,
+          "out-of-extent sparse mask requires all rows");
+}
+
+void CheckAttentionSchedule() {
+  using gufo::core::plan::Lane;
+  struct Kernel {
+    const char* kernel{};
+  };
+  route::AttentionFamilies<Kernel> kernels{};
+  kernels.index_slices = {"index slices"};
+  kernels.index_fused = {"index tail"};
+  kernels.select = {"select"};
+  kernels.project_qkv = {"qkv"};
+  kernels.prepare = {"prepare"};
+  kernels.rotate_kv = {"rotate kv"};
+  kernels.quant_boundary = {"quantize boundary"};
+  kernels.rotate_q = {"rotate q"};
+  kernels.per_query = {"attention"};
+  kernels.rotate_ctx = {"rotate context"};
+  kernels.gate = {"gate"};
+  kernels.output = {"out"};
+  const auto pass =
+      route::PlanAttention(route::WmmaPrefill::kHeads24, 4096, 1, 2048, 4, 64,
+                           true, false, true, false, false, 0);
+  for (bool side : {true, false}) {
+    std::vector<std::string> calls;
+    route::ScheduleAttention(
+        kernels, pass, side,
+        [&](Kernel k, Lane lane, bool join, route::AttentionTile tile) {
+          Require(tile.rows == 1 && tile.first == 0,
+                  "one decode row per family");
+          if (join)
+            calls.push_back("join");
+          calls.push_back(std::string(lane == Lane::kSide ? "side " : "") +
+                          k.kernel);
+        });
+    const std::vector<std::string> expected =
+        side ? std::vector<std::string>{"side index slices",
+                                        "side index tail",
+                                        "side select",
+                                        "qkv",
+                                        "prepare",
+                                        "rotate kv",
+                                        "quantize boundary",
+                                        "join",
+                                        "rotate q",
+                                        "attention",
+                                        "rotate context",
+                                        "gate",
+                                        "out"}
+             : std::vector<std::string>{"qkv",          "prepare",
+                                        "rotate kv",    "quantize boundary",
+                                        "index slices", "index tail",
+                                        "select",       "rotate q",
+                                        "attention",    "rotate context",
+                                        "gate",         "out"};
+    Require(calls == expected,
+            "decode indexer order and join before KVarN scores");
+  }
+}
+
 // LoRA pass rules: a fused route survives exactly when the layer adapts
 // none of the projections it hides, and a hooked role is hidden only by
 // routes that have a materialising fallback.
@@ -1068,9 +1160,95 @@ void CheckLoraRoutes() {
           "MTP eh_proj hooks; the embedding has no hook");
 }
 
+void CheckGdnPlan() {
+  using gufo::core::plan::Lane;
+  using qfn::GdnAlpha;
+  using qfn::GdnInput;
+  using qfn::rocm::GdnPrefillRoute;
+  alignas(16) float storage[4]{};
+  auto prefill = [&](bool split, bool stable, unsigned taps, float* z) {
+    return qfn::rocm::SelectGdnPrefill(split, false, stable, false, taps, false,
+                                       true, storage, 4, z, 4, storage, 4);
+  };
+  Require(prefill(true, true, 4, storage) == GdnPrefillRoute::kConvolve &&
+              prefill(true, false, 4, storage) == GdnPrefillRoute::kPrefill,
+          "both fused prefill kernels require the output projection to rotate");
+  Require(prefill(false, true, 4, storage) == GdnPrefillRoute::kDecode &&
+              prefill(true, true, 3, storage + 2) == GdnPrefillRoute::kDecode,
+          "split alignment and tap legality decide the rotating epilogue");
+  const qfn::GdnKernels<char> kernels{.alpha_side = 's',
+                                      .half_input = 'h',
+                                      .convolve = 'c',
+                                      .packed = 'p',
+                                      .grouped = 'g',
+                                      .quantize = 'Q',
+                                      .qkv = 'q',
+                                      .gate = 'z',
+                                      .prefetch = 'f',
+                                      .alpha_main = 'a',
+                                      .input_terms = '+',
+                                      .recurrence = 'r',
+                                      .output = 'o'};
+  auto schedule = [&](GdnInput input, GdnAlpha alpha, bool terms, bool output) {
+    std::string trace;
+    BuildGdnPlan(input, alpha, terms, output, kernels,
+                 [&](char op, Lane lane = Lane::kMain, bool join = false) {
+                   if (lane == Lane::kSide)
+                     trace += '(';
+                   if (join)
+                     trace += ')';
+                   trace += op;
+                 });
+    return trace;
+  };
+  Require(schedule(GdnInput::kPacked, GdnAlpha::kFused, false, true) == "pfro",
+          "decode folds alpha/beta into recurrence");
+  Require(
+      schedule(GdnInput::kSeparate, GdnAlpha::kMain, true, true) == "Qqzfa+ro",
+      "separate projections share the quantized input");
+  Require(schedule(GdnInput::kGroup, GdnAlpha::kSide, true, true) == "(sgf+)ro",
+          "recurrence joins the side alpha/beta after input terms");
+  Require(
+      schedule(GdnInput::kConvolved, GdnAlpha::kMain, false, true) == "hcfaro",
+      "wide prefill consumes the fused convolution");
+  Require(schedule(GdnInput::kReady, GdnAlpha::kReady, true, false) == "r",
+          "preprojected batch executes only recurrence");
+}
+
+void CheckBatchPlans() {
+  const auto inputs = [](bool packed, bool grouped, bool linear, bool terms) {
+    std::string trace;
+    route::ScheduleBatchInputs(packed, grouped, linear, terms, 'p', 'g', '1',
+                               '2', 'v', 'a', '+',
+                               [&](char op) { trace += op; });
+    return trace;
+  };
+  Require(inputs(true, false, true, true) == "pa+" &&
+              inputs(false, true, true, false) == "ga" &&
+              inputs(false, false, true, true) == "12a+",
+          "GDN batch projects all rows before applying input terms");
+  Require(inputs(true, false, false, false) == "p" &&
+              inputs(false, true, false, false) == "g" &&
+              inputs(false, false, false, true) == "12v+",
+          "batched attention preserves packed, grouped and separate weights");
+  const auto cache = [](bool project, bool sparse) {
+    std::string trace;
+    route::ScheduleMtpCache(project, sparse, 'K', 'p', 's', 'c',
+                            [&](char op) { trace += op; });
+    return trace;
+  };
+  Require(cache(true, false) == "Kps" && cache(true, true) == "Kpsc" &&
+              cache(false, false) == "Ks" && cache(false, true) == "Ksc",
+          "single and preprojected MTP store keys before pooling");
+}
+
 int main() {
   try {
+    CheckGdnPlan();
+    CheckBatchPlans();
     CheckLoraRoutes();
+    CheckAttentionTiles();
+    CheckAttentionSchedule();
     CheckProfileTable();
     CheckPinned(FlashNext(), "Flash-Next");
     CheckPinned(Qwen4(), "Qwen4");

@@ -195,6 +195,8 @@ void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream);
 /// the separate kernel's arithmetic: q[t][h] from the packed [q | gate] head
 /// pairs of qg. Non-null `gate` also receives the gate half. Returns false
 /// (launching nothing) unless d == 256 and rotary_dim <= 256.
+bool SupportsAttentionQuery(const float* gamma, std::uint32_t rows,
+                            std::uint32_t d, std::uint32_t rotary_dim);
 bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
                         const float* gamma, float* q, float* gate,
                         std::uint32_t n_tokens, std::uint32_t heads,
@@ -1031,6 +1033,9 @@ void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
 /// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
 /// Non-null `k_src` and `v_src` ([t][kv_heads * d] rows, both or neither)
 /// supply K/V from split projections; packed then holds only [q|gate].
+bool SupportsAttentionPrep(std::uint32_t stride, std::uint32_t heads,
+                           std::uint32_t kv_heads, std::uint32_t d,
+                           std::uint32_t rotary_dim, bool split);
 bool PrepareAttention(
     const float* packed, std::uint32_t stride, const float* q_gamma,
     const float* k_gamma, float* q, float* gate, __half* k_cache,
@@ -1131,6 +1136,7 @@ struct IndexerFusedArgs {
 /// launching for a shape it does not cover. Blocks of a range wait on the
 /// previous range's counter and assume in-order block dispatch, as
 /// RouterFused does.
+bool SupportsIndexerDecode(const IndexerFusedArgs& args);
 bool IndexerDecodeFused(const IndexerFusedArgs& args, hipStream_t stream);
 
 /// Per query t (position *start_pos + first_token + t): scores every

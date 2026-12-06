@@ -195,7 +195,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, false, error_msg, true))
       return false;
     if (!HcMix(l.hc_attn, s_.res, normed[i], s_.mixed, s_.inject, n, error_msg,
-               HalfOnlyMixer(l, n), false, MixerRotateOf(l).span()))
+               HalfOnlyMixer(l, n)))
       return false;
     if (l.linear) {
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
@@ -214,9 +214,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     Combine(s_.res, l.hc_ffn.norm.f32(), n, InjectWeights(l.hc_ffn), false,
             AbliterationAt(session, il, false));
     ApplyPendingResidual();
-    const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
-    return HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, n, error_msg,
-                 false, false, shared_rotate);
+    return HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, n, error_msg);
   };
   // Each session's LoRA hooks over its rows (the shared MoE spans them all).
   std::array<LoraPassSpan, kScorePackSessions> lora_spans{};

@@ -35,7 +35,6 @@ void Executor::DropReadyQ8() const {
   staging_.xn_q8_ready = {};
   handoff_.xn_q8_combined = false;
   staging_.mixed_q8_ready = {};
-  staging_.exl3_rotated = {};  // also producer-rotated rows
 }
 
 bool Executor::Quantize(hipStream_t stream, const float* x,
@@ -246,20 +245,7 @@ bool Executor::Exl3DensePrefillImpl(
     std::initializer_list<const DeviceTensor*> weights,
     std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
     std::string* error, const Exl3DenseWorkspace* workspace,
-    hipStream_t launch_stream) const {
-  // A producer's pre-rotation applies to this call only.
-  const Exl3PrefillRotated pre =
-      std::exchange(staging_.exl3_prefill_rotated, {});
-  return Exl3DensePrefillFused(std::span(weights.begin(), weights.size()),
-                               std::span(outputs.begin(), outputs.size()), x,
-                               rows, error, workspace, launch_stream, pre);
-}
-
-bool Executor::Exl3DensePrefillFused(
-    std::span<const DeviceTensor* const> weights,
-    std::span<float* const> outputs, const float* x, std::uint32_t rows,
-    std::string* error, const Exl3DenseWorkspace* workspace,
-    hipStream_t launch_stream, Exl3PrefillRotated pre) const {
+    hipStream_t launch_stream, const std::uint16_t* rotated_input) const {
   const auto execution = launch_stream != nullptr ? launch_stream : stream_;
   auto* rotations = exl3_dense_rotations_;
   auto* gemms = exl3_dense_gemms_;
@@ -326,10 +312,8 @@ bool Executor::Exl3DensePrefillFused(
       throw std::runtime_error("EXL3 dense prefill exceeds rotation scratch");
     // The producer of x already rotated all of it into this slab for this
     // one projection (the GDN output norm, LinearAttention).
-    const bool prerotated = workspace == nullptr && count == 1 && !sliced &&
-                            rows <= piece && pre.x == x && pre.rows == rows &&
-                            pre.linear == targets[0].weight->exl3 &&
-                            rotated == Exl3DenseRotationSlab().first;
+    const bool prerotated =
+        rotated_input == rotated && count == 1 && !sliced && rows <= piece;
     for (std::uint32_t first = 0; first < rows; first += piece) {
       const auto n = std::min(piece, rows - first);
       std::array<Exl3DensePrefillProblem, 3> problems{};
@@ -428,38 +412,11 @@ Exl3InputSlabs Executor::Exl3Slabs(
   return slabs;
 }
 
-void Executor::NoteExl3Rotated(
-    const Exl3InputSlabs& slabs, const float* x, std::uint32_t rows,
-    std::span<const DeviceTensor* const> consumers) const {
-  staging_.exl3_rotated = {};
-  if (slabs.count == 0 || slabs.count != consumers.size())
-    return;
-  staging_.exl3_rotated.x = x;
-  staging_.exl3_rotated.rows = rows;
-  staging_.exl3_rotated.count = slabs.count;
-  for (std::size_t c = 0; c < consumers.size(); ++c)
-    staging_.exl3_rotated.consumers[c] = consumers[c]->exl3;
-}
-
-const std::uint16_t* Executor::TakeExl3Rotated(
-    const float* x, std::uint32_t rows,
-    std::span<const DeviceTensor* const> consumers) const {
-  const auto& r = staging_.exl3_rotated;
-  if (r.x == nullptr || r.x != x || r.rows != rows ||
-      r.count != consumers.size())
-    return nullptr;
-  for (std::size_t c = 0; c < consumers.size(); ++c)
-    if (r.consumers[c] != consumers[c]->exl3)
-      return nullptr;
-  staging_.exl3_rotated = {};
-  return exl3_.rotated_input;
-}
-
 bool Executor::Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
                              std::initializer_list<float*> outputs,
                              const float* x, std::uint32_t rows,
-                             std::string* error,
-                             std::size_t shape_basis_n) const {
+                             std::string* error, std::size_t shape_basis_n,
+                             const std::uint16_t* rotated) const {
   if (prefill_phase)
     return Exl3DensePrefill(weights, outputs, x, rows, error);
   try {
@@ -483,8 +440,7 @@ bool Executor::Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
                                                            count);
     if (!prefill_phase && gufo::hip::Exl3FastGroupSupported(group, ws)) {
       // A producer epilogue may already have rotated x for this group.
-      if (const auto* rotated = TakeExl3Rotated(
-              x, rows, std::span(weights.begin(), weights.size()))) {
+      if (rotated != nullptr) {
         const gufo::hip::Exl3FastWorkspace pre{
             const_cast<std::uint16_t*>(rotated),
             exl3_.rotated_input_elements,
@@ -573,7 +529,7 @@ bool Executor::DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
     return HeadQ6K(launch.stream, x, out, n_tokens, error_msg);
   if (prefill_phase && w.exl3 != nullptr)
     return Exl3DensePrefill({&w}, {out}, x, n_tokens, error_msg, nullptr,
-                            launch.stream);
+                            launch.stream, launch.rotated_input);
   if (diagnostics_active_ && prefill_phase && format_.exl3_weights)
     cycle_diagnostics_.prefill_plain_rows += n_tokens;
   // Prefill plain operands use the accepted FP16 activation boundary
@@ -588,13 +544,7 @@ bool Executor::DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
            w.type == GgmlType::kF32))
         return PlainDensePrefill(launch.stream, w, x, out, n_tokens, error_msg);
       const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
-      const DeviceTensor* const consumer[] = {&w};
-      // A side branch (ForkSide) never takes the main stream's hand-off.
-      const auto* rotated = w.exl3 != nullptr && !prefill_phase &&
-                                    n_tokens <= piece &&
-                                    &launch.scratch == &exl3_
-                                ? TakeExl3Rotated(x, n_tokens, consumer)
-                                : nullptr;
+      const auto* rotated = n_tokens <= piece ? launch.rotated_input : nullptr;
       for (std::uint32_t first = 0; first < n_tokens; first += piece) {
         const auto count = std::min(piece, n_tokens - first);
         Exl3Projection(w, x + std::size_t{first} * w.cols,
@@ -709,14 +659,6 @@ bool Executor::DenseSharedSlicesImpl(ProjectionLaunch launch,
     if (!SharedSlices(a, b))
       throw std::logic_error("shared EXL3 slices require two decode views");
     const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
-    // Dense(a) and Dense(b) each consume a matching main-stream hand-off;
-    // a view's projection never reads it, but keep its state transitions.
-    if (n_tokens <= piece && &launch.scratch == &exl3_) {
-      const DeviceTensor* const view_a[] = {&a};
-      const DeviceTensor* const view_b[] = {&b};
-      (void)TakeExl3Rotated(x, n_tokens, view_a);
-      (void)TakeExl3Rotated(x, n_tokens, view_b);
-    }
     for (std::uint32_t first = 0; first < n_tokens; first += piece) {
       const auto count = std::min(piece, n_tokens - first);
       Exl3ProjectionSlices(a, out_a + std::size_t{first} * a.rows, b,
@@ -767,10 +709,10 @@ bool Executor::Exl3DensePrefill(
     std::initializer_list<const DeviceTensor*> weights,
     std::initializer_list<float*> outputs, const float* x, std::uint32_t rows,
     std::string* error, const Exl3DenseWorkspace* workspace,
-    hipStream_t launch_stream) const {
+    hipStream_t launch_stream, const std::uint16_t* rotated_input) const {
   const LoraNest nest(*this);
   if (!Exl3DensePrefillImpl(weights, outputs, x, rows, error, workspace,
-                            launch_stream))
+                            launch_stream, rotated_input))
     return false;
   auto output = outputs.begin();
   for (const auto* weight : weights) {
@@ -791,9 +733,10 @@ bool Executor::Exl3DensePrefill(
 bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
                          std::initializer_list<float*> outputs, const float* x,
                          std::uint32_t rows, std::string* error,
-                         std::size_t shape_basis_n) const {
+                         std::size_t shape_basis_n,
+                         const std::uint16_t* rotated) const {
   const LoraNest nest(*this);
-  if (!Exl3GroupImpl(weights, outputs, x, rows, error, shape_basis_n))
+  if (!Exl3GroupImpl(weights, outputs, x, rows, error, shape_basis_n, rotated))
     return false;
   return !nest.outer ||
          LoraAfterGroup(stream_, weights, outputs, x, rows, error);
