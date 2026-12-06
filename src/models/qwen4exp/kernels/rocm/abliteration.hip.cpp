@@ -14,26 +14,27 @@ struct RowSettings {
   std::array<AbliterationSpan, 8> spans;
   unsigned count;
 };
-// One block per row (qwen::hip_detail::AbliterateRow): the session's
-// direction(s) projected out in place, no intermediate tensor. Each row reads
-// its session's device settings at run time (direction rows, count, norm
-// preservation and this site's strength), so captured graphs follow in-place
-// updates. Spans count tokens; each token owns `streams` consecutive rows (1
-// for writer outputs, the HC streams for the residual), each projected and
-// norm-preserved on its own.
-// A combination's block (qwen::kAbliterationWeightedBit): count orthonormal
-// rows from the packed row, each with its own strength at this site,
+// One block per row (::gufo::kernels::rocm::session::AbliterateRow): the
+// session's direction(s) projected out in place, no intermediate tensor. Each
+// row reads its session's device settings at run time (direction rows, count,
+// norm preservation and this site's strength), so captured graphs follow
+// in-place updates. Spans count tokens; each token owns `streams` consecutive
+// rows (1 for writer outputs, the HC streams for the residual), each projected
+// and norm-preserved on its own. A combination's block
+// (qwen::kAbliterationWeightedBit): count orthonormal rows from the packed row,
+// each with its own strength at this site,
 //   y -= sum_j w_j * d_j * dot(d_j, y),
 // every dot from the unprojected row (FP32 per-thread sums, fixed tree
 // reduction), then the norm restored when the block preserves norms.
 // `partial` is the kernel's one row scratch, shared with AbliterateRowIn so
 // the single-profile kernel keeps its LDS.
-__device__ void WeightedRow(qwen::hip_detail::AbliterationRowPartial& partial,
-                            float* __restrict__ row,
-                            const float* __restrict__ directions,
-                            const float* __restrict__ settings,
-                            std::uint32_t weight_index, std::uint32_t hidden) {
-  constexpr unsigned kThreads = qwen::hip_detail::kAbliterationRowThreads;
+__device__ void WeightedRow(
+    ::gufo::kernels::rocm::session::AbliterationRowPartial& partial,
+    float* __restrict__ row, const float* __restrict__ directions,
+    const float* __restrict__ settings, std::uint32_t weight_index,
+    std::uint32_t hidden) {
+  constexpr unsigned kThreads =
+      ::gufo::kernels::rocm::session::kAbliterationRowThreads;
   constexpr unsigned kMax = qwen::kAbliterationMaxDirections;
   const std::uint32_t word = __float_as_uint(settings[0]);
   const std::uint32_t first = word & qwen::kAbliterationRowMask;
@@ -108,8 +109,8 @@ __global__ void Project(float* output, const float* directions,
   if (settings == nullptr)
     return;
   // One scratch for every row path (AbliterateRowIn, WeightedRow).
-  __shared__ qwen::hip_detail::AbliterationRowPartial partial;
-  __shared__ qwen::hip_detail::AbliterationRowSingle single;
+  __shared__ ::gufo::kernels::rocm::session::AbliterationRowPartial partial;
+  __shared__ ::gufo::kernels::rocm::session::AbliterationRowSingle single;
   if (__float_as_uint(settings[0]) & qwen::kAbliterationWeightedBit) {
     WeightedRow(partial, output + std::size_t{blockIdx.x} * hidden, directions,
                 settings, weight_index, hidden);
@@ -132,9 +133,9 @@ __global__ void Project(float* output, const float* directions,
       row[i] += weight * direction[i];
     return;
   }
-  qwen::hip_detail::AbliterateRowIn(partial, single,
-                                    output + std::size_t{blockIdx.x} * hidden,
-                                    directions, settings, weight_index, hidden);
+  ::gufo::kernels::rocm::session::AbliterateRowIn(
+      partial, single, output + std::size_t{blockIdx.x} * hidden, directions,
+      settings, weight_index, hidden);
 }
 
 void Launch(float* output, const float* directions,
@@ -155,11 +156,12 @@ void Launch(float* output, const float* directions,
   RowSettings settings{};
   settings.count = spans.size();
   std::copy(spans.begin(), spans.end(), settings.spans.begin());
-  hipLaunchKernelGGL(Project, dim3(tokens * streams),
-                     dim3(qwen::hip_detail::kAbliterationRowThreads), 0, stream,
-                     output, directions, settings,
-                     qwen::AbliterationWeightIndex(layers, layer, point), layer,
-                     hidden, streams);
+  hipLaunchKernelGGL(
+      Project, dim3(tokens * streams),
+      dim3(::gufo::kernels::rocm::session::kAbliterationRowThreads), 0, stream,
+      output, directions, settings,
+      qwen::AbliterationWeightIndex(layers, layer, point), layer, hidden,
+      streams);
 }
 }  // namespace
 
@@ -248,9 +250,10 @@ void AbliterationAddBatchRows(float* output, const float* directions,
   std::copy(spans.begin(), spans.end(), settings.spans.begin());
   hipLaunchKernelGGL(
       AddMasked, dim3(tokens * streams),
-      dim3(qwen::hip_detail::kAbliterationRowThreads), 0, stream, output,
-      directions, settings, qwen::AbliterationWeightIndex(layers, layer, point),
-      layer, hidden, streams,
+      dim3(::gufo::kernels::rocm::session::kAbliterationRowThreads), 0, stream,
+      output, directions, settings,
+      qwen::AbliterationWeightIndex(layers, layer, point), layer, hidden,
+      streams,
       static_cast<std::uint32_t>(qwen::AbliterationWeightedWords(layers)));
 }
 
@@ -267,7 +270,8 @@ __global__ void DetectorScores(const float* __restrict__ res,
                                DetectorList list, float* __restrict__ scores,
                                std::uint32_t stride, std::uint32_t hidden,
                                std::uint32_t streams) {
-  constexpr unsigned kThreads = qwen::hip_detail::kAbliterationRowThreads;
+  constexpr unsigned kThreads =
+      ::gufo::kernels::rocm::session::kAbliterationRowThreads;
   __shared__ float partial[kThreads];
   const std::uint32_t row = blockIdx.x;
   const std::uint32_t which = blockIdx.y;
@@ -305,10 +309,10 @@ void AbliterationDetectorScores(const float* res, const float* directions,
   DetectorList list{};
   std::ranges::copy(detectors, list.detector.begin());
   std::ranges::copy(columns, list.column.begin());
-  hipLaunchKernelGGL(DetectorScores,
-                     dim3(rows, static_cast<unsigned>(detectors.size())),
-                     dim3(qwen::hip_detail::kAbliterationRowThreads), 0, stream,
-                     res, directions, list, scores, stride, hidden, streams);
+  hipLaunchKernelGGL(
+      DetectorScores, dim3(rows, static_cast<unsigned>(detectors.size())),
+      dim3(::gufo::kernels::rocm::session::kAbliterationRowThreads), 0, stream,
+      res, directions, list, scores, stride, hidden, streams);
 }
 
 void AbliterateResidualBatchRows(float* res, const float* directions,

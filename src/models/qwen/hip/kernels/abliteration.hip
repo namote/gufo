@@ -13,7 +13,7 @@ namespace gufo::hip {
 namespace {
 
 constexpr unsigned kAbliterationThreads =
-    models::qwen::hip_detail::kAbliterationRowThreads;
+    ::gufo::kernels::rocm::session::kAbliterationRowThreads;
 
 struct RowSettings {
   std::array<QwenAbliterationSpan, kQwenAbliterationMaxSpans> spans;
@@ -21,7 +21,7 @@ struct RowSettings {
 };
 
 // One block per row: the session's direction(s) projected out in place
-// (hip_detail::AbliterateRow). No intermediate tensor. The direction rows,
+// (AbliterateRow). No intermediate tensor. The direction rows,
 // count, norm preservation and strength are read from the session's device
 // settings at run time.
 __launch_bounds__(kAbliterationThreads) __global__
@@ -37,7 +37,7 @@ __launch_bounds__(kAbliterationThreads) __global__
     }
   if (settings == nullptr)
     return;
-  models::qwen::hip_detail::AbliterateRow(
+  ::gufo::kernels::rocm::session::AbliterateRow(
       rows + std::size_t{blockIdx.x} * hidden, directions, settings,
       weight_index, hidden);
 }

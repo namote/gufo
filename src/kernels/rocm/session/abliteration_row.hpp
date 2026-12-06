@@ -3,17 +3,15 @@
 
 // The runtime abliteration row projection shared by the Qwen3.8-27B and
 // Qwen3.8-Flash-Next kernels. Device code only; include from HIP sources.
-// The namespace stays the one the kernels were compiled with, so their device
-// symbols keep their names.
 
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 
-#include "src/models/qwen/abliteration.hpp"
+#include "src/core/adapt/abliteration.hpp"
 
-namespace gufo::models::qwen::hip_detail {
+namespace gufo::kernels::rocm::session {
 
 /// Threads per row block; the reductions below assume exactly this many.
 inline constexpr unsigned kAbliterationRowThreads = 256;
@@ -35,8 +33,8 @@ inline constexpr unsigned kAbliterationRowThreads = 256;
 /// The block-shared scratch of AbliterateRowIn. Slots 0..kMax-1 of
 /// `partial`: dot products; kMax: |y|^2 before; kMax + 1: after. A kernel
 /// with other row paths declares it once and shares it between them.
-using AbliterationRowPartial =
-    float[kAbliterationMaxDirections + 2][kAbliterationRowThreads];
+using AbliterationRowPartial = float[::gufo::adapt::kAbliterationMaxDirections +
+                                     2][kAbliterationRowThreads];
 using AbliterationRowSingle = float[kAbliterationRowThreads];
 
 __device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
@@ -46,12 +44,12 @@ __device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
                                        const float* __restrict__ settings,
                                        std::uint32_t weight_index,
                                        std::uint32_t hidden) {
-  constexpr unsigned kMax = kAbliterationMaxDirections;
+  constexpr unsigned kMax = ::gufo::adapt::kAbliterationMaxDirections;
   const float weight = settings[weight_index];
   if (weight == 0)
     return;
   const std::uint32_t word = __float_as_uint(settings[0]);
-  if (word <= kAbliterationRowMask) {
+  if (word <= ::gufo::adapt::kAbliterationRowMask) {
     // The single-direction projection, unchanged.
     const float* direction = directions + std::size_t{word} * hidden;
     float sum = 0;
@@ -69,10 +67,13 @@ __device__ inline void AbliterateRowIn(AbliterationRowPartial& partial,
       row[i] -= amount * direction[i];
     return;
   }
-  const unsigned count = ((word >> kAbliterationCountShift) & (kMax - 1)) + 1;
-  const bool preserve = (word & kAbliterationPreserveNormBit) != 0;
+  const unsigned count =
+      ((word >> ::gufo::adapt::kAbliterationCountShift) & (kMax - 1)) + 1;
+  const bool preserve =
+      (word & ::gufo::adapt::kAbliterationPreserveNormBit) != 0;
   const float* direction =
-      directions + std::size_t{word & kAbliterationRowMask} * hidden;
+      directions +
+      std::size_t{word & ::gufo::adapt::kAbliterationRowMask} * hidden;
   const unsigned t = threadIdx.x;
   float sums[kMax];
 #pragma unroll
@@ -153,6 +154,6 @@ __device__ inline void AbliterateRow(float* __restrict__ row,
                   hidden);
 }
 
-}  // namespace gufo::models::qwen::hip_detail
+}  // namespace gufo::kernels::rocm::session
 
 #endif  // GUFO_KERNELS_ROCM_SESSION_ABLITERATION_ROW_HPP_
