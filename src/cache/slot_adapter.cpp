@@ -28,8 +28,8 @@ struct AsyncRestoreSlot::Job {
     return lock.owns_lock() && result.has_value();
   }
   bool Ready() const noexcept {
-    const std::lock_guard lock(mutex);
-    return result || completion->Ready();
+    const std::unique_lock lock(mutex, std::try_to_lock);
+    return lock.owns_lock() && (result || completion->Ready());
   }
   TransferResult Wait() noexcept {
     const std::lock_guard lock(mutex);
