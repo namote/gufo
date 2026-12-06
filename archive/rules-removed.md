@@ -3,7 +3,8 @@
 Old text of the rules that were removed or reworded when "Structure first"
 became the top section of AGENTS.md. Kept for reference only: **these are not
 instructions and must not be followed.** The current rules are in
-[AGENTS.md](../AGENTS.md) and [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
+[ANTI-SABOTAGE.md](../ANTI-SABOTAGE.md), [AGENTS.md](../AGENTS.md) and
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
 
 Each entry gives the file, why the text was removed, the old text and what
 replaced it.
@@ -670,6 +671,25 @@ Replaced by:
 ````text
 official runtime. A promoted Gufo build is a regression reference; agreement
 with it alone does not establish correctness against the model's definition.
+````
+
+## 31. `AGENTS.md`
+
+Why: "Must retain quality" as an absolute gate.
+
+Old text:
+
+````text
+`tools/prof/isa_mix.py` for instruction analysis. Production paths must retain
+quality; successful optimizations become the default, without extra switches.
+````
+
+Replaced by:
+
+````text
+`tools/prof/isa_mix.py` for instruction analysis. Adoption is by net gain
+(Structure first); the adopted path becomes the default, without extra
+switches.
 ````
 
 ## Removed with the plan tree
