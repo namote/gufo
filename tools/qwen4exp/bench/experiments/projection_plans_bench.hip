@@ -34,8 +34,8 @@ int main() {
   hipblasLtHandle_t handle;
   Check(hipblasLtCreate(&handle));
   puts(
-      "m,n,k,rank,algo,us,max_reference_error,max_first_difference,repeat_"
-      "exact");
+      "m,n,k,rank,algo,us,max_reference_error,max_first_difference,repeat_max_"
+      "error");
   for (int m : {96, 513})
     for (int n : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}) {
       int k = 2560;
@@ -111,16 +111,16 @@ int main() {
         bool valid = true;
         const auto score = [&](size_t slot) {
           const auto row = slot / m, col = slot % m;
-          double expected = 0, mag = 0;
+          float expected = 0;
+          double mag = 0;
           for (int j = 0; j < k; ++j) {
-            const double product = double(__half2float(a[col * k + j])) *
-                                   __half2float(b[row * k + j]);
-            expected += product;
-            mag += std::abs(product);
+            const float w = __half2float(a[col * k + j]);
+            const float x = __half2float(b[row * k + j]);
+            expected = std::fma(w, x, expected);
+            mag += std::abs(double(w) * x);
           }
-          const double e =
-              std::max(std::abs(double(actual[slot]) - float(expected)),
-                       std::abs(double(repeat[slot]) - float(expected)));
+          const double e = std::max(std::abs(double(actual[slot]) - expected),
+                                    std::abs(double(repeat[slot]) - expected));
           valid &= std::isfinite(actual[slot]) && std::isfinite(repeat[slot]) &&
                    e <= (k + 1) * std::ldexp(1., -23) * mag;
           error = std::max(error, e);
@@ -130,11 +130,13 @@ int main() {
             score(x);
         for (int s = 0; s < 32; ++s)
           score(size_t((s * 79) % n) * m + (s * 127) % m);
-        printf("%d,%d,%d,%d,%d,%.3f,%.8g,%.8g,%d\n", m, n, k, i,
+        double replay_error = 0;
+        for (std::size_t j = 0; j < repeat.size(); ++j)
+          replay_error =
+              std::max(replay_error, std::abs(double(actual[j]) - repeat[j]));
+        printf("%d,%d,%d,%d,%d,%.3f,%.8g,%.8g,%.8g\n", m, n, k, i,
                hipblaslt_ext::getIndexFromAlgo(choice.algo), ms * 1000 / 3,
-               error, diff,
-               std::memcmp(actual.data(), repeat.data(),
-                           actual.size() * sizeof(float)) == 0);
+               error, diff, replay_error);
         if (!valid)
           return 3;
       }

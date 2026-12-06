@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/models/qwen/hip/ops/plain_prefill_stable.hpp"
+#include "src/kernels/rocm/gemm/fp32_projection.hpp"
 
 namespace {
 
@@ -92,10 +92,11 @@ void TestShape(GgmlType type, std::uint32_t n, std::uint32_t k,
       magnitude(expected.size());
   for (std::size_t r = 0; r < kMaxRows; ++r) {
     for (std::size_t j = 0; j < n; ++j) {
-      double dot = 0.0, mag = 0.0;
+      float dot = 0.0F;
+      double mag = 0.0;
       for (std::size_t i = 0; i < k; ++i) {
         const double product = double(weights[j * k + i]) * x[r * k + i];
-        dot += product;
+        dot = std::fma(weights[j * k + i], x[r * k + i], dot);
         mag += std::abs(product);
       }
       expected[r * n + j] = static_cast<float>(dot);
@@ -112,8 +113,7 @@ void TestShape(GgmlType type, std::uint32_t n, std::uint32_t k,
         continue;
       const float* xs = d_x + std::size_t(offset) * k;
       Check(hipMemset(d_got, 0xff, std::size_t(kMaxRows) * n * 4));
-      gufo::hip::LaunchPlainPrefillStable(type, d_w, xs, d_got, rows, n, k,
-                                          nullptr);
+      gufo::hip::gemm::ProjectFp32(type, d_w, xs, d_got, rows, n, k, nullptr);
       Check(hipDeviceSynchronize());
       std::vector<float> got(std::size_t(kMaxRows) * n);
       Check(
@@ -163,8 +163,8 @@ void TestNegativeZero() {
   Check(hipMemcpy(d_w, w.data(), w.size() * 4, hipMemcpyHostToDevice));
   Check(hipMemcpy(d_x, x.data(), x.size() * 4, hipMemcpyHostToDevice));
   Check(hipMemset(d_got, 0xff, rows * n * 4));
-  gufo::hip::LaunchPlainPrefillStable(GgmlType::kF32, d_w, d_x, d_got, rows, n,
-                                      k, nullptr);
+  gufo::hip::gemm::ProjectFp32(GgmlType::kF32, d_w, d_x, d_got, rows, n, k,
+                               nullptr);
   Check(hipDeviceSynchronize());
   std::vector<float> got(rows * n);
   Check(hipMemcpy(got.data(), d_got, got.size() * 4, hipMemcpyDeviceToHost));

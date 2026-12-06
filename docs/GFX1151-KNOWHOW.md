@@ -6284,3 +6284,23 @@ historical measurements above.
 | Functional comparisons and text logits | Generated text hash or a repeatedly slower phase could reject a candidate | Record different text for paired F32 evaluation. A confirmed slower phase or changed output awaits paired evidence in the advisory report. For paired logit dumps declare allowed mean grouped-KL increase and throughput loss, then require at least one gain. Tool arguments, termination, cache work and functional assertions still have to pass. |
 
 Removed the frozen 27B small-GEMM and Flash-Next routed GEMV test kernels. The routed gate, up, scaled and widened down products use the test bank’s decoded CPU dots and its existing 1e-5 relative-L2 limit.
+
+### Stage 8c dense F16 and BF16 projections
+
+The design uses the measured 240.0 GB/s read bandwidth and 55.30/55.29
+TFLOPS FP16/BF16 WMMA ceilings above. Single-token projections reuse aligned
+row loads across lanes. Wide panels reuse weights across token waves. BF16
+keeps the measured K64 partial accumulation and F32 addition for split inputs.
+EXL3 grouped prefill chooses compact or weight-reuse tiles from the number
+of workgroups, CU count, format and reduction depth. Shape selection and
+operator tests were reviewed against 5aa6a842f. There is no GPU timing, KL
+or accepted performance loss for this change yet.
+
+| Operator | Previous criterion | Current criterion and reason |
+| --- | --- | --- |
+| Plain F16/BF16 projection, replay and split | Equal output bytes across splits or instances and 0.002 absolute against sampled F64 dots | Compare F32 dots of the stored operands. Check finite outputs, all disagreements and deterministic samples of matches. The bound is (1 + ceil(K/16)) × 2^-23 × sum of absolute products. |
+| BF16 small-batch decode and split-activation WMMA | Sequential GPU decode bits or F64 dot | F32 products cover both the single-token and grouped results. The grouped BF16/F32 decode bound is (8 + K/32) × 2^-23 × sum of absolute products. The split-precision error budget is unchanged. |
+| F16 RMSNorm input to projections, with residual or rotation | Device FP16 replay bits or one FP16 ULP against a second device reduction | Independent F32 RMS and optional signed Hadamard, with a budget of 2^-11 times the output magnitude plus 2^-25 and 2^-17 times the reduction scale. Residual sums are checked exactly. |
+| QKV, HC and GDN projection epilogues | Compare fused output buffers to unfused GPU buffers or per-profile kernels | Score the projection and the RMS/RoPE, residual mixer or recurrence against independent host formulas. QKV/GDN reuse the 1% peak-scaled projection budget. The HC injector allows 32 F32 epsilons times the sum of absolute products and the four-stream mixer 8 epsilons times (1 + absolute CPU output). Cache addresses, overwritten histories and unwritten guards keep their structural checks. |
+| Indexer and router | Fused and standalone output bits match | Check F32 keys, queries and pooled outputs within 1% of their peak signal, live ring rows within 0.1%, logits within 2e-5 of signal peak and probabilities within 2e-5 absolute. The CPU top-k IDs and unwritten rows remain exact. |
+| EXL3 grouped indexer at the dense tile boundary | Identical grouped and 64-token outputs | F32 projection and output Hadamard, relative L2 at most (K/16) × 2^-23, the existing X3 budget. |

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
 #include "src/models/inkling2/mxfp8.hpp"
@@ -149,8 +150,7 @@ struct BWArgs {
   const uint16_t* planes;  // activation planes [nt][..][K]
   size_t pstride;          // elements per activation plane
   const int* actrow;       // MoE gate/up: token of each sorted position
-  int n;                   // dense: tokens
-  const int* nitems;       // MoE work items (null: dense)
+  const int* nitems;       // MoE work items
   const int* item_e;
   const int* item_start;
   const int* item_n;
@@ -161,18 +161,10 @@ struct BWArgs {
   const int* pair;
   const float* posw;
   const float* escale;  // optional per-expert scale (after the matmul)
-  // dense only: up to kMaxWmmaMats matrices of one launch, matrix i owning
-  // row blocks [mrb[i], mrb[i + 1]) (nm 0: the single matrix above)
-  int nm;
-  const uint8_t* mw[kMaxWmmaMats];
-  const uint16_t* mplanes[kMaxWmmaMats];
-  float* mout[kMaxWmmaMats];
-  int mldo[kMaxWmmaMats];
-  int mrb[kMaxWmmaMats + 1];
 };
 
 // Block: 8 waves, BM = 128 weight rows x BN = 16 TW WT tokens; wave (rg, tg)
-// of RW x TW takes WR 16-row tiles x WT 16-token tiles. EPI 0: out[t][row];
+// of RW x TW takes WR 16-row tiles x WT 16-token tiles.
 // 1: gate/up + SITU into the act planes (the block's 128 rows are 64 gate
 // and the same 64 up rows, row tiles pair as (gate, up)); 2: the weighted
 // pair rows of an expert down projection. The weight tile of a 64-k step is
@@ -188,37 +180,16 @@ __global__ void __launch_bounds__(256) k_bwmma(BWArgs p) {
   int rb = blockIdx.x;
   const uint8_t* W = p.W;
   const uint16_t* planes = p.planes;
-  float* out = p.out;
-  int ldo = p.ldo;
-  if constexpr (EPI == 0) {
-    if (p.nm > 0) {
-      int m = 0;
-#pragma unroll
-      for (int i = 1; i < kMaxWmmaMats; ++i)
-        if (i < p.nm && rb >= p.mrb[i])
-          m = i;
-      rb -= p.mrb[m];
-      W = p.mw[m];
-      planes = p.mplanes[m];
-      out = p.mout[m];
-      ldo = p.mldo[m];
-    }
-  }
   int e = 0, start, n;
   float esc = 1.f;
-  if (p.nitems != nullptr) {
-    const int item = blockIdx.y;
-    if (item >= *p.nitems)
-      return;
-    e = p.item_e[item];
-    if (p.escale)
-      esc = p.escale[e];
-    start = p.item_start[item];
-    n = p.item_n[item];
-  } else {
-    start = blockIdx.y * BN;
-    n = min(BN, p.n - start);
-  }
+  const int item = blockIdx.y;
+  if (item >= *p.nitems)
+    return;
+  e = p.item_e[item];
+  if (p.escale)
+    esc = p.escale[e];
+  start = p.item_start[item];
+  n = p.item_n[item];
   // global weight row of LDS row lr
   auto grow = [&](int lr) {
     if constexpr (EPI == 1) {
@@ -292,8 +263,10 @@ __global__ void __launch_bounds__(256) k_bwmma(BWArgs p) {
         for (int j = 0; j < NT; ++j)
 #pragma unroll
           for (int r = 0; r < WR; ++r)
-            part[r] =
-                __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[j], b[r], part[r]);
+            part[r] = ::gufo::hip::gemm::Accumulate<true>(
+                __builtin_bit_cast(::gufo::hip::gemm::HalfFragment, a[j]),
+                __builtin_bit_cast(::gufo::hip::gemm::HalfFragment, b[r]),
+                part[r]);
       }
 #pragma unroll
       for (int r = 0; r < WR; ++r)
@@ -318,11 +291,7 @@ __global__ void __launch_bounds__(256) k_bwmma(BWArgs p) {
       if (tok >= n)
         continue;
       const int pd = start + tok;
-      if constexpr (EPI == 0) {
-#pragma unroll
-        for (int r = 0; r < WR; ++r)
-          out[(size_t)pd * ldo + grow((rg * WR + r) * 16 + ln)] = acc[t][r][i];
-      } else if constexpr (EPI == 1) {
+      if constexpr (EPI == 1) {
 #pragma unroll
         for (int r = 0; r < WR; r += 2) {
           const int j = rb * 64 + ((rg * WR + r) >> 1) * 16 + ln;
@@ -391,36 +360,59 @@ void GemmBf16Wmma(hipStream_t s, const void* w, int rows, int k,
   GemmBf16WmmaMulti(s, &m, 1, k, nt, n);
 }
 
+namespace {
+struct DenseBf16Banks {
+  Bf16WmmaMat matrix[kMaxWmmaMats];
+  unsigned start[kMaxWmmaMats];
+  unsigned n, k, nm;
+  __device__ auto Get(unsigned index, unsigned row_tile) const {
+    unsigned m = 0;
+    while (m + 1 < nm && index >= start[m + 1])
+      ++m;
+    const auto& bank = matrix[m];
+    return ::gufo::hip::gemm::LinearTile<true, hip_bfloat16, hip_bfloat16>{
+        static_cast<const hip_bfloat16*>(bank.w),
+        static_cast<const hip_bfloat16*>(bank.planes),
+        k,
+        k,
+        size_t(n) * k,
+        n,
+        unsigned(bank.rows),
+        (index - start[m]) * row_tile,
+        {bank.out, size_t(bank.ldo)}};
+  }
+};
+}  // namespace
 void GemmBf16WmmaMulti(hipStream_t s, const Bf16WmmaMat* m, int nm, int k,
                        int nt, int n) {
   CheckTerms(nt);
   if (n < 1)
     return;
-  if (nm < 1 || nm > kMaxWmmaMats || (k != 2304 && k != 3072))
+  if (nm < 1 || nm > kMaxWmmaMats || k <= 0)
     throw std::runtime_error("inkling2: bf16 wmma gemm shape");
-  BWArgs a{};
-  a.pstride = (size_t)n * k;
-  a.n = n;
-  a.nm = nm;
-  int blocks = 0;
+  DenseBf16Banks banks{};
+  banks.n = n;
+  banks.k = k;
+  banks.nm = nm;
+  unsigned blocks = 0;
   for (int i = 0; i < nm; ++i) {
-    if (m[i].rows < 128 || m[i].rows % 128 || m[i].ldo < m[i].rows ||
-        m[i].w == nullptr ||
-        m[i].planes == nullptr || m[i].out == nullptr)
+    if (m[i].rows <= 0 || m[i].ldo < m[i].rows || !m[i].w || !m[i].planes ||
+        !m[i].out)
       throw std::runtime_error("inkling2: bf16 wmma gemm shape");
-    a.mw[i] = static_cast<const uint8_t*>(m[i].w);
-    a.mplanes[i] = static_cast<const uint16_t*>(m[i].planes);
-    a.mout[i] = m[i].out;
-    a.mldo[i] = m[i].ldo;
-    a.mrb[i] = blocks;
-    blocks += m[i].rows / 128;
+    banks.matrix[i] = m[i];
+    banks.start[i] = blocks;
+    blocks += (unsigned(m[i].rows) + 127) / 128;
   }
-  a.mrb[nm] = blocks;
   const dim3 grid(blocks, (n + 127) / 128);
-  if (k == 2304)
-    Launch<2304, 0, false, 128>(s, grid, nt, a);
+  if (nt == 1)
+    ::gufo::hip::gemm::TiledGemm<true, 128, 128, 4, 2, 1>
+        <<<grid, 256, 0, s>>>(banks, k);
+  else if (nt == 2)
+    ::gufo::hip::gemm::TiledGemm<true, 128, 128, 4, 2, 2>
+        <<<grid, 256, 0, s>>>(banks, k);
   else
-    Launch<3072, 0, false, 128>(s, grid, nt, a);
+    ::gufo::hip::gemm::TiledGemm<true, 128, 128, 4, 2, 3>
+        <<<grid, 256, 0, s>>>(banks, k);
   Chk("bf16 wmma gemm");
 }
 

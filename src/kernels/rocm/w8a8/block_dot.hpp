@@ -14,6 +14,17 @@ struct Q8_0Block {
 };
 static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 
+// Eight values stage one dense-panel strip. Sixteen fill a routed WMMA operand.
+template<int Width>
+__device__ inline auto Q8HalfWeights(const Q8_0Block& block, unsigned offset) {
+  using Codes = std::int8_t __attribute__((ext_vector_type(Width)));
+  using Halves = _Float16 __attribute__((ext_vector_type(Width)));
+  Codes codes;
+  __builtin_memcpy(&codes, block.qs + offset, sizeof(codes));
+  return __builtin_convertvector(codes, Halves) *
+         static_cast<_Float16>(__half2float(block.d));
+}
+
 constexpr std::size_t kQ8KBlockSize = 256;
 
 struct Q8KBlock {

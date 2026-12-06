@@ -1,5 +1,5 @@
 // Flash-Next EXL3 prefill microbenchmarks at the production shapes (W3): plain HC operand (PlainPrefillGemm FP16 WMMA
-// vs LaunchPlainPrefillStable), X3 trellis WMMA (LaunchExl3PrefillGemm) vs
+// vs ProjectFp32), X3 trellis WMMA (LaunchExl3PrefillGemm) vs
 // reconstruct-once to FP16 + the Flash-Next FP16 WMMA GEMM. Linked against
 // the build's libraries (tools/qwen4exp/bench/experiments/prefill_shapes_bench.sh).
 #include <hip/hip_fp16.h>
@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "src/core/hip/detail/exl3_gemv.hpp"
-#include "src/models/qwen/hip/ops/plain_prefill_stable.hpp"
+#include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
     const double flop = 2.0 * rows * k * n;
     const float stable = TimeIt(
         [&] {
-          gufo::hip::LaunchPlainPrefillStable(gufo::core::GgmlType::kF16, w, x,
+          gufo::hip::gemm::ProjectFp32(gufo::core::GgmlType::kF16, w, x,
                                               y, rows, n, k, nullptr);
         },
         reps);

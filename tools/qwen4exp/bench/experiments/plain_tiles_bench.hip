@@ -1,14 +1,12 @@
-// Flash-Next plain prefill FP16 WMMA tile variants (W3): dense_gemm.hip.cpp
-// compiled in, DenseF16GEMMKernel<..., kPlainPrefill> at the HC shapes with
-// other tiles. Each output keeps its two K16 chains, so the variants must be
-// bit-identical; the bench checks that.
-#include "src/models/qwen4exp/kernels/rocm/dense_gemm.hip.cpp"
-
+// Compare shared dense tile geometries at the HC and indexer shapes.
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-namespace fnr = gufo::models::qwen4exp::rocm;
+#include "src/kernels/rocm/gemm/tiled.hpp"
+#include "tests/core/dense_reference.hpp"
+
+namespace gemm = gufo::hip::gemm;
 
 namespace {
 void Check(hipError_t e) {
@@ -41,15 +39,21 @@ float TimeIt(const auto& fn, int reps) {
   Check(hipEventElapsedTime(&ms, a, b));
   return ms / static_cast<float>(reps);
 }
-template<int BM, int BN, int BK, int WM, int WN>
+template<int BM, int BN, int WM, int WN>
 void Plain(const void* w, const __half* x, float* y, std::size_t batch,
            std::size_t m, std::size_t k) {
-  hipLaunchKernelGGL(
-      (fnr::DenseF16GEMMKernel<BM, BN, BK, WM, WN, 1, false, false, false,
-                               true, false, false, false,
-                               fnr::WeightType::kF16, true>),
-      dim3((batch + BN - 1) / BN, (m + BM - 1) / BM), dim3(256), 0, nullptr,
-      w, x, y, batch, m, k);
+  gemm::LinearTile<false, __half, __half> tile{static_cast<const __half*>(w),
+                                               x,
+                                               k,
+                                               k,
+                                               0,
+                                               unsigned(batch),
+                                               unsigned(m),
+                                               0,
+                                               {y, m}};
+  gemm::TiledGemm<false, BM, BN, WM, WN>
+      <<<dim3((m + BM - 1) / BM, (batch + BN - 1) / BN), 32 * WM * WN>>>(tile,
+                                                                         k);
 }
 }  // namespace
 
@@ -68,30 +72,40 @@ int main(int argc, char** argv) {
     hipLaunchKernelGGL(FillHalfB, dim3(1024), dim3(256), 0, 0, x,
                        std::size_t(rows) * k, 2U);
     const auto* xh = reinterpret_cast<const __half*>(x);
-    Plain<128, 128, 2, 2, 4>(w, xh, y0, rows, n, k);
+    Plain<128, 128, 2, 4>(w, xh, y0, rows, n, k);
     Check(hipDeviceSynchronize());
     std::vector<float> ref(std::size_t(rows) * n), got(ref.size());
     Check(hipMemcpy(ref.data(), y0, ref.size() * 4, hipMemcpyDeviceToHost));
+    std::vector<__half> weights(std::size_t(n) * k),
+        inputs(std::size_t(rows) * k);
+    Check(hipMemcpy(weights.data(), w, weights.size() * 2,
+                    hipMemcpyDeviceToHost));
+    Check(
+        hipMemcpy(inputs.data(), x, inputs.size() * 2, hipMemcpyDeviceToHost));
     const double flop = 2.0 * rows * k * n;
     const auto run = [&](const char* tile, auto launch) {
       Check(hipMemset(y, 0, ref.size() * 4));
       launch();
       Check(hipDeviceSynchronize());
       Check(hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
-      const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+      const auto error = gufo::test::CheckDenseProjection(
+          ref, got, n, k,
+          [&](size_t r, size_t c) { return __half2float(weights[r * k + c]); },
+          [&](size_t t, size_t c) { return __half2float(inputs[t * k + c]); },
+          "dense tile");
       const float ms = TimeIt(launch, 10);
-      std::printf("  plain %5u->%-5u %-16s %.3f ms %.2f TFLOPS %s\n", k, n,
-                  tile, ms, flop / ms / 1e9, same ? "bit-identical" : "DIFFERS");
+      std::printf(
+          "  plain %5u->%-5u %-16s %.3f ms %.2f TFLOPS F32 error/product sum "
+          "%.3g\n",
+          k, n, tile, ms, flop / ms / 1e9, error);
     };
-    run("128x128 bk2 2x4", [&] { Plain<128, 128, 2, 2, 4>(w, xh, y, rows, n, k); });
-    run("64x64 bk2 2x4", [&] { Plain<64, 64, 2, 2, 4>(w, xh, y, rows, n, k); });
-    run("64x128 bk2 2x4", [&] { Plain<64, 128, 2, 2, 4>(w, xh, y, rows, n, k); });
-    run("128x64 bk2 4x2", [&] { Plain<128, 64, 2, 4, 2>(w, xh, y, rows, n, k); });
-    run("128x128 bk4 2x4", [&] { Plain<128, 128, 4, 2, 4>(w, xh, y, rows, n, k); });
-    run("64x64 bk4 2x4", [&] { Plain<64, 64, 4, 2, 4>(w, xh, y, rows, n, k); });
+    run("128x128 2x4", [&] { Plain<128, 128, 2, 4>(w, xh, y, rows, n, k); });
+    run("64x64 2x4", [&] { Plain<64, 64, 2, 4>(w, xh, y, rows, n, k); });
+    run("64x128 2x4", [&] { Plain<64, 128, 2, 4>(w, xh, y, rows, n, k); });
+    run("128x64 4x2", [&] { Plain<128, 64, 4, 2>(w, xh, y, rows, n, k); });
     if (n == 320) {
-      run("320x64 bk2 2x4", [&] { Plain<320, 64, 2, 2, 4>(w, xh, y, rows, n, k); });
-      run("320x128 bk2 2x4", [&] { Plain<320, 128, 2, 2, 4>(w, xh, y, rows, n, k); });
+      run("320x64 2x4", [&] { Plain<320, 64, 2, 4>(w, xh, y, rows, n, k); });
+      run("320x128 2x4", [&] { Plain<320, 128, 2, 4>(w, xh, y, rows, n, k); });
     }
     for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
                     static_cast<void*>(y), static_cast<void*>(y0)})

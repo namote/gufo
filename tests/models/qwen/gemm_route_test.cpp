@@ -124,35 +124,35 @@ void TestCpuRoutes() {
 
 void TestDecodeAndMtpRoutes() {
   Check(Route(GgmlType::kBF16, 1, 31, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Baseline256,
-        "BF16 unaligned K baseline");
+            QwenGemmRoute::kHipDenseRow,
+        "BF16 unaligned K row dot");
   Check(Route(GgmlType::kBF16, 1, 32, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Wave32Single,
+            QwenGemmRoute::kHipDenseRow,
         "BF16 aligned K wave32");
   Check(Route(GgmlType::kBF16, 255, 4096, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Wave32Single,
+            QwenGemmRoute::kHipDenseRow,
         "BF16 M=255 remains wave32 single-row");
   Check(Route(GgmlType::kBF16, 256, 4096, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Wave32Single,
+            QwenGemmRoute::kHipDenseRow,
         "BF16 M=256 remains wave32 single-row");
   Check(Route(GgmlType::kBF16, 1, 8191, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Baseline256,
-        "BF16 K=8191 baseline");
+            QwenGemmRoute::kHipDenseRow,
+        "BF16 K=8191 row dot");
   Check(Route(GgmlType::kBF16, 1, 8192, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Baseline256,
-        "BF16 K=8192 baseline");
+            QwenGemmRoute::kHipDenseRow,
+        "BF16 K=8192 row dot");
   Check(Route(GgmlType::kBF16, 1, 16383, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Baseline256,
-        "BF16 K=16383 baseline256");
+            QwenGemmRoute::kHipDenseRow,
+        "BF16 K=16383 row dot");
   Check(Route(GgmlType::kBF16, 1, 16384, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipBf16Baseline512,
-        "BF16 K=16384 baseline512");
+            QwenGemmRoute::kHipDenseRow,
+        "BF16 K=16384 row dot");
   Check(Route(GgmlType::kF32, 1, 16383, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipF32Baseline256,
-        "F32 K=16383 baseline256");
+            QwenGemmRoute::kHipDenseRow,
+        "F32 K=16383 row dot");
   Check(Route(GgmlType::kF32, 1, 16384, QwenGemmMode::kHipDecode) ==
-            QwenGemmRoute::kHipF32Baseline512,
-        "F32 K=16384 baseline512");
+            QwenGemmRoute::kHipDenseRow,
+        "F32 K=16384 row dot");
   Check(Route(GgmlType::kQ8_0, 1, 32, QwenGemmMode::kHipDecode) ==
             QwenGemmRoute::kHipQuantDirect,
         "decode Q8_0 direct route");
@@ -160,7 +160,7 @@ void TestDecodeAndMtpRoutes() {
             QwenGemmRoute::kHipQuantDirect,
         "MTP quantized output route");
   Check(Route(GgmlType::kBF16, 256, 4096, QwenGemmMode::kHipMtp) ==
-            QwenGemmRoute::kHipBf16Wave32Single,
+            QwenGemmRoute::kHipDenseRow,
         "MTP packed BF16 route");
 }
 

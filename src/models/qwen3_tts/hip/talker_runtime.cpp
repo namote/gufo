@@ -30,6 +30,7 @@
 
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/device_region.hpp"
+#include "src/kernels/rocm/gemm/blas.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen3_tts/hip/talker_ops.hpp"
 #include "src/models/qwen3_tts/loader.hpp"
@@ -442,8 +443,8 @@ struct TalkerHipRuntime::Impl {
                            columns, stream)) {
       return;
     }
-    gufo::hip::LaunchHipblasGEMMBF16(blas, weights, inputs_bfloat16, output,
-                                     batch, rows, columns, stream);
+    gufo::hip::gemm::BlasProjection(blas, HIP_R_16BF, weights, inputs_bfloat16,
+                                    output, batch, rows, columns, stream);
   }
 
   /// Runs projections that share one input. The grouped GEMV produces the same

@@ -14,7 +14,6 @@ struct Executor::AttentionLayer {
   std::shared_ptr<const route::AttentionPrograms> programs;
   Exl3InputSlabs decode_slabs;
   IndexerFusedArgs index_args;
-  decltype(&AttentionF16Gemm) qkv_gemm;
   std::array<WmmaLaunch, 2> wmma;
   std::array<PerQueryLaunch, route::kPerQueryClasses> query;
   KvarnQuantizers quantizers;
@@ -186,11 +185,11 @@ struct Executor::AttentionCall {
     }
   }
   bool fused_qkv(const BoundLaunch&) {
-    if (layer.qkv_gemm(l.attn_qkv.data, mixed.half, l.attn_q_norm.f32(),
-                       l.attn_k_norm.f32(), b.q, b.attn_gate, write_k, write_v,
-                       n_tokens, pos, c.rope_theta, c.rms_eps, exec.stream_,
-                       s.rope, exec.yarn_, write_rows, c.num_heads,
-                       c.num_kv_heads, l.attn_qkv.cols))
+    if (AttentionF16Gemm(l.attn_qkv.data, mixed.half, l.attn_q_norm.f32(),
+                         l.attn_k_norm.f32(), b.q, b.attn_gate, write_k,
+                         write_v, n_tokens, pos, c.rope_theta, c.rms_eps,
+                         exec.stream_, s.rope, exec.yarn_, write_rows,
+                         c.num_heads, c.num_kv_heads, l.attn_qkv.cols))
       return true;
     AssignError(error_msg, "fused attention projection failed");
     return false;
@@ -484,12 +483,9 @@ void Executor::PrepareAttentionPlans() {
     auto loaded = std::make_shared<AttentionLayer>();
     auto& f = *loaded;
     f.stacked = !l.attn_qkv.empty();
-    const auto epilogue = route::AttentionQkvEpilogueKernel(
+    const auto epilogue = route::AttentionQkvEpilogueSupported(
         l.attn_qkv.rows, l.attn_qkv.cols, c.num_heads, c.num_kv_heads,
         c.head_dim, c.rotary_dim);
-    f.qkv_gemm = epilogue == route::QkvEpilogue::kHeads16
-                     ? qwen4::AttentionF16Gemm16
-                     : AttentionF16Gemm;
     const bool kvarn = options_.kvarn && &l != &model_->mtp();
     const int bits = kvarn ? options_.kvarn_bits : 0;
     if (kvarn)
@@ -540,8 +536,8 @@ void Executor::PrepareAttentionPlans() {
     route::AttentionFeatures features{
         .stacked = f.stacked,
         .exl3 = bool(l.attn_q.exl3),
-        .fused_qkv = f.stacked && epilogue != route::QkvEpilogue::kNone &&
-                     DenseF16Route(l.attn_qkv, kVecBatch + 1),
+        .fused_qkv =
+            f.stacked && epilogue && DenseF16Route(l.attn_qkv, kVecBatch + 1),
         .query_rows = format_.fixed_width_prefill &&
                       SupportsAttentionQuery(l.attn_q_norm.f32(), 1, c.head_dim,
                                              c.rotary_dim),

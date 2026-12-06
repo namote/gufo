@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,9 +23,10 @@
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/runtime/blaslt.hpp"
+#include "tests/core/dense_reference.hpp"
 
 namespace {
 
@@ -343,16 +345,11 @@ int main(int argc, char** argv) try {
   }
 
   // BF16 indexer projections (query 512 x 2560, key 128 x 2560, and a TP2
-  // rank's halves): the library kernel against BlasLt::Gemm's own kernel,
-  // which sums every token in K order. Timed at the requested tokens; the two
-  // agree to rounding, and the own kernel's rows must not depend on where a
-  // token sits in the batch.
+  // rank's halves). Time the prepared library and native WMMA projections
+  // at the requested width, then compare their outputs to CPU F32 dots.
   {
-    std::string error;
     constexpr int k = 2560;
-    auto blas = q::BlasLt::Create(nullptr, &error, k);
-    if (!blas)
-      throw std::runtime_error(error);
+    gufo::hip::HipblasLtGemm blas({.ignore_environment = true});
     const auto bf16 = [](std::size_t count, std::uint32_t seed, float scale) {
       std::vector<std::uint16_t> v(count);
       for (auto& e : v) {
@@ -374,62 +371,69 @@ int main(int argc, char** argv) try {
       return h;
     };
     for (const int m : {512, 128, 256, 64}) {
-      auto* w = Upload(bf16(std::size_t{512} * k, 51U + m, 0.05F));
-      auto* x = Upload(bf16(std::size_t{tokens} * k, 52U, 3.0F));
+      const auto weights = bf16(std::size_t{512} * k, 51U + m, 0.05F);
+      const auto inputs = bf16(std::size_t{tokens} * k, 52U, 3.0F);
+      auto* w = Upload(weights);
+      auto* x = Upload(inputs);
       const std::size_t bytes = std::size_t{tokens} * m * sizeof(float);
       auto* y_lib = static_cast<float*>(Zeros(bytes));
       auto* y_own = static_cast<float*>(Zeros(bytes));
-      const auto lib = [&](int n) {
-        if (!blas->LibraryGemm(w, x, y_lib, HIP_R_16BF, m, n, k, &error))
-          throw std::runtime_error(error);
-      };
+      auto* plan = blas.PrepareExact(HIP_R_16BF, tokens, m, k);
+      if (!plan)
+        throw std::runtime_error("missing BF16 workspace-free benchmark plan");
+      const auto lib = [&] { blas.RunExact(*plan, w, x, y_lib, nullptr); };
       const auto own = [&](int n) {
-        if (!blas->Gemm(w, x, y_own, HIP_R_16BF, m, n, k, &error))
-          throw std::runtime_error(error);
+        if (!q::DenseBf16Gemm(w, x, y_own, n, m, k, nullptr))
+          throw std::runtime_error("native BF16 projection failed");
       };
       const int t = static_cast<int>(tokens);
       char name[16];
       std::snprintf(name, sizeof(name), "bf%d", m);
       std::printf("%s-lib", name);
-      report("", MedianMs([&] { lib(t); }, reps), 2.0 * tokens * m * k,
-             Hash(y_lib, bytes));
+      report("", MedianMs(lib, reps), 2.0 * tokens * m * k, Hash(y_lib, bytes));
       std::printf("%s-own", name);
       report("", MedianMs([&] { own(t); }, reps), 2.0 * tokens * m * k,
              Hash(y_own, bytes));
-      if (!q::BlasLt::UsesOwnKernel(HIP_R_16BF, m, k, k))
-        throw std::runtime_error(std::string(name) + " runs the library");
-      lib(t);
+      lib();
       own(t);
       CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
       const std::size_t count = std::size_t{static_cast<unsigned>(t)} * m;
       const auto library = host(y_lib, count);
       const auto whole = host(y_own, count);
-      double worst = 0.0;
-      for (std::size_t i = 0; i < count; ++i)
-        worst = std::max(worst, std::abs(double{library[i]} - whole[i]));
-      // The same rows at other offsets and batch widths.
-      int moved = 0;
+      const auto compare = [&](std::span<const float> a,
+                               std::span<const float> b, std::size_t off) {
+        const auto value = [](std::uint16_t v) {
+          return std::bit_cast<float>(std::uint32_t{v} << 16);
+        };
+        return gufo::test::CheckDenseProjection(
+            a, b, m, k,
+            [&](std::size_t r, std::size_t j) {
+              return value(weights[r * k + j]);
+            },
+            [&](std::size_t row, std::size_t j) {
+              return value(inputs[(off + row) * k + j]);
+            },
+            name);
+      };
+      double worst = compare(library, whole, 0);
       for (const int offset : {1, 31, 37, 128, 777}) {
         if (offset >= t)
           continue;
         const int n = t - offset;
-        if (!blas->Gemm(
-                w, static_cast<std::uint16_t*>(x) + std::size_t(offset) * k,
-                y_own, HIP_R_16BF, m, n, k, &error))
-          throw std::runtime_error(error);
+        if (!q::DenseBf16Gemm(w, x + std::size_t(offset) * k, y_own, n, m, k,
+                              nullptr))
+          throw std::runtime_error("native BF16 offset projection failed");
         CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
         const auto part =
             host(y_own, std::size_t{static_cast<unsigned>(n)} * m);
-        if (std::memcmp(part.data(), whole.data() + std::size_t(offset) * m,
-                        part.size() * 4) != 0) {
-          ++moved;
-          std::printf("%s offset %d DIFF\n", name, offset);
-        }
+        worst = std::max(
+            worst,
+            compare(part, std::span(whole).subspan(std::size_t(offset) * m),
+                    offset));
       }
       std::printf(
-          "%s n %d: max |own - library| %.3g; rows changed with their "
-          "batch offset at %d of 5 offsets\n",
-          name, t, worst, moved);
+          "%s n %d: largest F32 dot error / sum of absolute products %.6g\n",
+          name, t, worst);
       for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
                       static_cast<void*>(y_lib), static_cast<void*>(y_own)})
         CheckHip(hipFree(p), "hipFree");

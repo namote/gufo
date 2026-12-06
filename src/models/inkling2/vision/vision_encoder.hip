@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "mmproj_gguf.hpp"
+#include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/gemm/tiled.hpp"
+#include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "vision_encoder.hpp"
 
 namespace gufo::models::inkling2::vision {
@@ -48,24 +51,6 @@ __device__ __forceinline__ _Float16 mul_to_h(float a, float b) {
   uint32_t r;
   asm("v_fma_mixlo_f16 %0, %1, %2, neg(0)" : "=v"(r) : "v"(a), "v"(b));
   return __builtin_bit_cast(_Float16, uint16_t(r));
-}
-
-__device__ __forceinline__ float bf16_to_f(uint16_t u) {
-  return __uint_as_float(uint32_t(u) << 16);
-}
-
-// One weight element (row = pointer to the start of the output row).
-template<int WT>
-__device__ __forceinline__ float load_w1(const uint8_t* row, int k) {
-  if (WT == kT_F32)
-    return reinterpret_cast<const float*>(row)[k];
-  if (WT == kT_F16)
-    return __half2float(reinterpret_cast<const __half*>(row)[k]);
-  if (WT == kT_BF16)
-    return bf16_to_f(reinterpret_cast<const uint16_t*>(row)[k]);
-  const uint8_t* b = row + (k >> 5) * 34;
-  return __half2float(*reinterpret_cast<const __half*>(b)) *
-         float(reinterpret_cast<const int8_t*>(b + 2)[k & 31]);
 }
 
 __device__ __forceinline__ void epilogue(float v, int m, int n, int ldc,
@@ -106,14 +91,7 @@ ld16h(const _Float16* p) {  // p must be 16-byte aligned
   return r;
 }
 
-// ---- WMMA GEMM: C[m][n] = epi( sum_k A[m][k] * W[n][k] + bias[n] ), A and W
-// f16 rows (row strides multiples of 8 halves), FP32 accumulation by
-// v_wmma_f32_16x16x16_f16 in ascending K16 order from zero. Block tile BM x BN
-// staged through LDS in K32 steps (next step prefetched into registers);
-// waves form a WM x WN grid, each owning (BM / WM) x (BN / WN) outputs. N must
-// be a multiple of BN, K of 32; A rows past M read row M - 1 and are not
-// stored. Fragments: A lane -> row ln, 16 consecutive k; B lane -> weight row
-// ln; C: acc[i] = (row 2i + hi, col ln).
+// Vision epilogues for the shared GEMM's F32 output fragments.
 enum FastEpi { kFStore = 0, kFResScale = 1, kFGeluH = 2, kFQkv = 3 };
 
 struct FastEpiArgs {
@@ -170,8 +148,9 @@ __device__ __forceinline__ void qkv_epilogue(const v8f (&acc)[TN], int mrow,
       const int m = mrow + 2 * i + hi;
       const float x = acc[tn][i] + bn;
       const float px = __shfl_xor(x, 1);
-      const int pw = m == 0 ? 0 : (m - 1) % e.gw + 1,
-                ph = m == 0 ? 0 : (m - 1) / e.gw + 1;
+      const int pos = min(m, M - 1);
+      const int pw = pos == 0 ? 0 : (pos - 1) % e.gw + 1,
+                ph = pos == 0 ? 0 : (pos - 1) / e.gw + 1;
       const float2 cs = e.rope[(half == 0 ? pw : ph) * 16 + i2];
       // k_rope's contraction: x0 cs - x1 sn = fma(x0, cs, -(x1 sn)),
       // x0 sn + x1 cs = fma(x1, cs, x0 sn)
@@ -187,174 +166,57 @@ __device__ __forceinline__ void qkv_epilogue(const v8f (&acc)[TN], int mrow,
   }
 }
 
-template<int BM, int BN, int WM, int WN, int EPI>
-__global__ void __launch_bounds__(WM * WN * 32)
-    k_gemm_t(const _Float16* __restrict__ A, int lda,
-             const _Float16* __restrict__ W, int ldw, int M, int K,
-             FastEpiArgs ep) {
-  constexpr int NT = WM * WN * 32, BK = 32, LDK = BK + 8, SEG = BK / 8;
-  constexpr int TM = BM / WM / 16, TN = BN / WN / 16;
-  constexpr int CA = BM * SEG / NT, CB = BN * SEG / NT;
-  static_assert(CA * NT == BM * SEG && CB * NT == BN * SEG);
-  __shared__ _Float16 sA[BM * LDK], sB[BN * LDK];
-  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, ln = lane & 15;
-  const int wm = wave / WN, wn = wave % WN;
-  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
-  // this thread's 16-byte chunks: rows tid / SEG + c * (NT / SEG), segment
-  // tid % SEG
-  const int lr = tid / SEG, lseg = (tid % SEG) * 8;
-  const _Float16* ga = A + size_t(min(m0 + lr, M - 1)) * lda + lseg;
-  const _Float16* gb = W + size_t(n0 + lr) * ldw + lseg;
-  constexpr int RS = NT / SEG;  // rows per chunk step
-  size_t astep[CA];
-#pragma unroll
-  for (int c = 0; c < CA; c++)
-    astep[c] = size_t(min(m0 + lr + c * RS, M - 1) - min(m0 + lr, M - 1)) * lda;
-  _Float16* sa = sA + lr * LDK + lseg;
-  _Float16* sb = sB + lr * LDK + lseg;
-  v4u ra[CA], rb[CB];
-#pragma unroll
-  for (int c = 0; c < CA; c++)
-    ra[c] = *reinterpret_cast<const v4u*>(ga + astep[c]);
-#pragma unroll
-  for (int c = 0; c < CB; c++)
-    rb[c] = *reinterpret_cast<const v4u*>(gb + size_t(c * RS) * ldw);
-  v8f acc[TM][TN];
-#pragma unroll
-  for (int t = 0; t < TM; t++)
-#pragma unroll
-    for (int r = 0; r < TN; r++)
-      acc[t][r] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-  const _Float16* fa = sA + ((wm * TM) * 16 + ln) * LDK;
-  const _Float16* fb = sB + ((wn * TN) * 16 + ln) * LDK;
-  for (int k0 = 0; k0 < K; k0 += BK) {
-#pragma unroll
-    for (int c = 0; c < CA; c++)
-      *reinterpret_cast<v4u*>(sa + c * RS * LDK) = ra[c];
-#pragma unroll
-    for (int c = 0; c < CB; c++)
-      *reinterpret_cast<v4u*>(sb + c * RS * LDK) = rb[c];
-    __syncthreads();
-    if (k0 + BK < K) {
-#pragma unroll
-      for (int c = 0; c < CA; c++)
-        ra[c] = *reinterpret_cast<const v4u*>(ga + astep[c] + k0 + BK);
-#pragma unroll
-      for (int c = 0; c < CB; c++)
-        rb[c] =
-            *reinterpret_cast<const v4u*>(gb + size_t(c * RS) * ldw + k0 + BK);
-    }
-#pragma unroll
-    for (int kk = 0; kk < BK; kk += 16) {
-      // A struct per fragment: clang 24 (ROCm 10.1) promotes a plain
-      // two-fragment array to one <32 x half> vector and extracts each
-      // fragment through i256, 16 extra VALU instructions per fragment.
-      struct {
-        v16h v;
-      } b[TN];
-#pragma unroll
-      for (int r = 0; r < TN; r++)
-        b[r].v = ld16h(fb + r * 16 * LDK + kk);
-#pragma unroll
-      for (int t = 0; t < TM; t++) {
-        const v16h a = ld16h(fa + t * 16 * LDK + kk);
-#pragma unroll
-        for (int r = 0; r < TN; r++)
-          acc[t][r] =
-              __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[r].v, acc[t][r]);
-      }
-    }
-    __syncthreads();
-  }
-  const int ncol = n0 + wn * TN * 16;
-  if constexpr (EPI == kFQkv) {
-#pragma unroll
-    for (int t = 0; t < TM; t++)
-      qkv_epilogue<TN>(acc[t], m0 + (wm * TM + t) * 16, ncol, M, lane, ep);
-  } else {
-    // per-column bias / layer scale, loaded once
-    float bn[TN], sn[TN];
-#pragma unroll
-    for (int r = 0; r < TN; r++) {
-      bn[r] = ep.bias ? ep.bias[ncol + 16 * r + ln] : 0.f;
-      sn[r] = EPI == kFResScale ? ep.ls[ncol + 16 * r + ln] : 0.f;
-    }
-    const bool has_bias = ep.bias != nullptr;
-    const int hi = lane >> 4;
-#pragma unroll
-    for (int t = 0; t < TM; t++)
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        const int m = m0 + (wm * TM + t) * 16 + 2 * i + hi;
-        if (m >= M)
+template<int Epi>
+struct VisionOutput {
+  FastEpiArgs ep;
+  __device__ void Write(v8f acc, unsigned t, unsigned r, unsigned tokens,
+                        unsigned rows) const {
+    const unsigned lane = threadIdx.x % 32, col = r + lane % 16;
+    if constexpr (Epi == kFQkv) {
+      const v8f fragment[]{acc};
+      qkv_epilogue(fragment, t, r, tokens, lane, ep);
+    } else {
+      if (col >= rows)
+        return;
+      const float bias = ep.bias ? ep.bias[col] : 0;
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned token = t + 2 * i + lane / 16;
+        if (token >= tokens)
           continue;
-#pragma unroll
-        for (int r = 0; r < TN; r++) {
-          const int n = ncol + 16 * r + ln;
-          float v = acc[t][r][i];
-          if (has_bias)
-            v += bn[r];
-          if constexpr (EPI == kFGeluH) {
-            v = gelu_erf(v);
-            ep.H[size_t(m) * ep.ldc + n] = to_h(v);
-          } else if constexpr (EPI == kFResScale) {
-            float* c = ep.C + size_t(m) * ep.ldc + n;
-            *c += sn[r] * v;
-          } else {
-            ep.C[size_t(m) * ep.ldc + n] = v;
-          }
-        }
+        const float v = acc[i] + bias;
+        const auto off = size_t(token) * ep.ldc + col;
+        if constexpr (Epi == kFGeluH)
+          ep.H[off] = to_h(gelu_erf(v));
+        else if constexpr (Epi == kFResScale)
+          ep.C[off] += ep.ls[col] * v;
+        else
+          ep.C[off] = v;
       }
+    }
   }
-}
-
-// ---- exact FP32 GEMM (64x64 tile, 16x16 threads, 4x4 each); any K, N, M
-// ---------------------
-template<int WT, int EPI>
-__global__ void __launch_bounds__(256)
-    k_gemm_ref(const float* __restrict__ A, int lda,
-               const uint8_t* __restrict__ W, size_t rowbytes, int M, int N,
-               int K, const float* __restrict__ bias,
-               const float* __restrict__ ls, float* C, int ldc) {
-  __shared__ float As[16][65], Ws[16][65];
-  const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
-  const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
-  float acc[4][4] = {};
-  for (int k0 = 0; k0 < K; k0 += 16) {
-    for (int q = 0; q < 4; q++) {
-      const int idx = threadIdx.x + 256 * q, r = idx >> 4, kk = idx & 15,
-                k = k0 + kk;
-      As[kk][r] = (m0 + r < M && k < K) ? A[size_t(m0 + r) * lda + k] : 0.f;
-      Ws[kk][r] = (n0 + r < N && k < K)
-                      ? load_w1<WT>(W + size_t(n0 + r) * rowbytes, k)
-                      : 0.f;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int kk = 0; kk < 16; kk++) {
-      float a[4], b[4];
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        a[i] = As[kk][ty + 16 * i];
-        b[i] = Ws[kk][tx + 16 * i];
-      }
-#pragma unroll
-      for (int i = 0; i < 4; i++)
-#pragma unroll
-        for (int j = 0; j < 4; j++)
-          acc[i][j] += a[i] * b[j];
-    }
-    __syncthreads();
+};
+template<class W>
+struct VisionRefRows {
+  const W* weights;
+  const float *x, *bias, *scale;
+  float* y;
+  int ldw, ldx, ldy, epi;
+  template<unsigned Tokens>
+  __device__ void Project(unsigned r, unsigned t, unsigned n,
+                          unsigned k) const {
+    float sums[Tokens];
+    const auto* w = weights + size_t(r) * ldw;
+    if constexpr (std::is_same_v<W, ::gufo::hip::Q8_0Block>) {
+      for (unsigned j = 0; j < n; ++j)
+        sums[j] = ::gufo::hip::Q8BlockLaneDot(w, 0, x + (size_t(t) + j) * ldx,
+                                              k, threadIdx.x % 32);
+    } else
+      ::gufo::hip::gemm::RowDots(w, x + size_t(t) * ldx, k, ldx, n, sums);
+    if (threadIdx.x % 32 == 0)
+      for (unsigned j = 0; j < n; ++j)
+        epilogue(sums[j], t + j, r, ldy, bias, scale, y, epi);
   }
-#pragma unroll
-  for (int i = 0; i < 4; i++)
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int m = m0 + ty + 16 * i, n = n0 + tx + 16 * j;
-      if (m < M && n < N)
-        epilogue(acc[i][j], m, n, ldc, bias, ls, C, EPI);
-    }
-}
+};
 
 // ---- elementwise / small kernels
 // ------------------------------------------------------------
@@ -1133,24 +995,6 @@ struct VisionEncoder::Impl {
     return true;
   }
 
-  template<int WT, int EPI>
-  void RefT(hipStream_t s, const DevLinear& L, const float* A, int lda, int M,
-            float* C, int ldc, const float* bias, const float* ls) {
-    dim3 g((L.n + 63) / 64, (M + 63) / 64);
-    k_gemm_ref<WT, EPI><<<g, 256, 0, s>>>(A, lda, L.w, L.rowbytes, M, L.n, L.k,
-                                          bias, ls, C, ldc);
-  }
-  template<int WT>
-  void RefW(hipStream_t s, const DevLinear& L, const float* A, int lda, int M,
-            float* C, int ldc, const float* bias, const float* ls, int epi) {
-    if (epi == kEpiStore)
-      RefT<WT, kEpiStore>(s, L, A, lda, M, C, ldc, bias, ls);
-    else if (epi == kEpiGelu)
-      RefT<WT, kEpiGelu>(s, L, A, lda, M, C, ldc, bias, ls);
-    else
-      RefT<WT, kEpiResScale>(s, L, A, lda, M, C, ldc, bias, ls);
-  }
-
   // Exact mode: C = epi(A W^T + bias) with the file's weight types, FP32.
   void Gemm(hipStream_t s, const DevLinear& L, const float* A, int lda, int M,
             float* C, int ldc, const float* bias, const float* ls, int epi) {
@@ -1159,19 +1003,25 @@ struct VisionEncoder::Impl {
       k_q8_roundtrip<<<unsigned((nb + 255) / 256), 256, 0, s>>>(A, QA.p, nb);
       A = QA.p;
     }
+    const auto dense = [&](const auto* weights) {
+      using W = std::remove_cv_t<std::remove_pointer_t<decltype(weights)>>;
+      ::gufo::hip::gemm::LaunchRowMap(
+          VisionRefRows<W>{weights, A, bias, ls, C, int(L.rowbytes / sizeof(W)),
+                           lda, ldc, epi},
+          M, L.n, L.k, s);
+    };
     switch (L.type) {
       case kT_F32:
-        RefW<kT_F32>(s, L, A, lda, M, C, ldc, bias, ls, epi);
+        dense(reinterpret_cast<const float*>(L.w));
         break;
       case kT_F16:
-        RefW<kT_F16>(s, L, A, lda, M, C, ldc, bias, ls, epi);
+        dense(reinterpret_cast<const __half*>(L.w));
         break;
       case kT_BF16:
-        RefW<kT_BF16>(s, L, A, lda, M, C, ldc, bias, ls, epi);
+        dense(reinterpret_cast<const hip_bfloat16*>(L.w));
         break;
       default:
-        RefW<kT_Q8>(s, L, A, lda, M, C, ldc, bias, ls, epi);
-        break;
+        dense(reinterpret_cast<const ::gufo::hip::Q8_0Block*>(L.w));
     }
   }
 
@@ -1181,9 +1031,12 @@ struct VisionEncoder::Impl {
                 int M, const FastEpiArgs& ep) {
     const _Float16* W = reinterpret_cast<const _Float16*>(L.w);
     const int ldw = int(L.rowbytes / 2);
-    k_gemm_t<128, 128, 2, 4, EPI>
-        <<<dim3(L.n / 128, (M + 127) / 128), 256, 0, s>>>(A, lda, W, ldw, M,
-                                                          L.k, ep);
+    const ::gufo::hip::gemm::LinearTile<false, _Float16, _Float16,
+                                        VisionOutput<EPI>>
+        tile{W, A,   size_t(ldw), size_t(lda), 0, unsigned(M), unsigned(L.n),
+             0, {ep}};
+    ::gufo::hip::gemm::TiledGemm<false, 128, 128, 4, 2>
+        <<<dim3((L.n + 127) / 128, (M + 127) / 128), 256, 0, s>>>(tile, L.k);
   }
   bool EncodeFast(hipStream_t s, int iw, int ih, const ImagePlan& plan,
                   std::string* err);
@@ -1530,7 +1383,7 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
 
   k_patchify<<<blocks(size_t(np) * kPatchElems, 256), 256, 0, s>>>(
       m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.PF.p);
-  RefW<kT_F32>(s, m.patch, m.PF.p, kPatchElems, np, m.EF.p, kEmbd, nullptr,
+  Gemm(s, m.patch, m.PF.p, kPatchElems, np, m.EF.p, kEmbd, nullptr,
                nullptr, kEpiStore);
   k_embed<<<blocks(size_t(n_pos) * kEmbd, 256), 256, 0, s>>>(
       m.EF.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);

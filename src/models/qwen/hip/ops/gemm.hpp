@@ -14,84 +14,9 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
+
 namespace gufo::hip {
-
-struct HipblasLtDispatchInfo {
-  int algorithm_id{-1};
-  std::string solution_name;
-  std::string kernel_name;
-  std::string plan_source{"heuristic"};
-  std::string persistent_cache_status{"disabled"};
-  std::size_t workspace_bytes{0};
-  double plan_resolution_us{0.0};
-  bool plan_cache_hit{false};
-};
-
-struct HipblasLtGemmOptions {
-  std::string plan_database_path;
-  std::size_t tuning_workspace_bytes{0};
-  bool ignore_environment{false};
-};
-
-struct HipblasLtTuningOptions {
-  std::uint32_t warmup{2};
-  std::uint32_t repetitions{5};
-  std::size_t max_algorithms{64};
-};
-
-struct HipblasLtTuningResult {
-  int algorithm_id{-1};
-  int heuristic_algorithm_id{-1};
-  std::string solution_name;
-  std::string kernel_name;
-  std::size_t workspace_bytes{0};
-  double median_us{0.0};
-  double heuristic_median_us{0.0};
-  double verified_speedup{1.0};
-  std::size_t supported_algorithms{0};
-  std::size_t measured_algorithms{0};
-  bool retained_tuned_algorithm{false};
-};
-
-/// Cached hipBLASLt BF16 GEMM plans for prompt-processing projections.
-class HipblasLtGemm {
-public:
-  explicit HipblasLtGemm(HipblasLtGemmOptions options = {});
-  ~HipblasLtGemm();
-
-  HipblasLtGemm(const HipblasLtGemm&) = delete;
-  HipblasLtGemm& operator=(const HipblasLtGemm&) = delete;
-  HipblasLtGemm(HipblasLtGemm&&) noexcept;
-  HipblasLtGemm& operator=(HipblasLtGemm&&) noexcept;
-
-  /// Computes Y[B, M] = X_bf16[B, K] * A_bf16[M, K]^T.
-  /// Returns false when hipBLASLt cannot provide a supported plan.
-  [[nodiscard]] bool RunBf16(const void* a_bf16, const void* x_bf16, float* y,
-                             std::size_t batch_size, std::size_t m,
-                             std::size_t k, hipStream_t stream = nullptr,
-                             HipblasLtDispatchInfo* dispatch_info = nullptr);
-
-  void RunBf16OrBlas(hipblasHandle_t handle, const void* weight, const void* x,
-                     float* y, std::size_t rows, std::size_t m, std::size_t k,
-                     hipStream_t stream);
-
-  /// Benchmarks supported algorithms, installs the fastest plan, and retains
-  /// it for SavePlans(). Buffers must use the same layout as RunBf16().
-  [[nodiscard]] bool TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
-                              std::size_t batch_size, std::size_t m,
-                              std::size_t k,
-                              const HipblasLtTuningOptions& options,
-                              HipblasLtTuningResult* result,
-                              hipStream_t stream = nullptr);
-
-  /// Atomically writes all resolved plans using the current hardware/ROCm key.
-  [[nodiscard]] bool SavePlans(const std::string& path,
-                               std::string* error = nullptr) const;
-
-private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
-};
 
 /// Computes Matrix-Vector Multiplication: y = A * x
 /// Supports both F32 and BF16 weights A
@@ -143,13 +68,6 @@ namespace detail {
                                                 std::size_t width,
                                                 std::size_t m, std::size_t k,
                                                 hipStream_t stream);
-
-/// Exact BF16 projection for selected shared widths; the caller selects shapes.
-[[nodiscard]] bool TryLaunchBf16SmallBatchWave64(const void* w, const float* x,
-                                                 float* y, std::size_t batch,
-                                                 std::size_t m, std::size_t k,
-                                                 hipStream_t stream,
-                                                 std::size_t groups = 1);
 
 }  // namespace detail
 
@@ -279,9 +197,7 @@ void LaunchBatchedGEMM(const void* A, bool is_bf16, const float* X, float* Y,
                        std::size_t batch_size, std::size_t M, std::size_t K,
                        hipStream_t stream = nullptr);
 
-/// Exact BF16-weight GEMM with FP32 activations, grouped into at most sixteen
-/// rows. The per-output accumulation order matches the decode GEMV and does
-/// not depend on the batch width.
+/// BF16 weights and FP32 activation rows, accumulated to FP32.
 void LaunchExactBf16GEMMFp32SmallBatch(const void* A, const float* X, float* Y,
                                        std::size_t batch_size, std::size_t M,
                                        std::size_t K,
@@ -289,20 +205,6 @@ void LaunchExactBf16GEMMFp32SmallBatch(const void* A, const float* X, float* Y,
 
 /// Converts float buffer to bfloat16 buffer on GPU
 void LaunchFloatToBfloat16(const float* in, void* out, std::size_t num_elements,
-                           hipStream_t stream = nullptr);
-
-/// Hardware-accelerated Batched GEMM: Y[B, M] = X[B, K] * A[M, K]^T using
-/// hipBLAS
-void LaunchHipblasGEMM(hipblasHandle_t handle, const void* A, bool is_bf16,
-                       const float* X, float* Y, std::size_t batch_size,
-                       std::size_t M, std::size_t K, void* d_x_bf16_buf,
-                       hipStream_t stream = nullptr);
-
-/// Direct BF16 GEMM without input conversion: Y[B, M] = X_bf16[B, K] *
-/// A_bf16[M, K]^T
-void LaunchHipblasGEMMBF16(hipblasHandle_t handle, const void* A_bf16,
-                           const void* d_x_bf16, float* Y,
-                           std::size_t batch_size, std::size_t M, std::size_t K,
                            hipStream_t stream = nullptr);
 
 }  // namespace gufo::hip

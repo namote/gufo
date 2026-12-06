@@ -1,19 +1,13 @@
 // Exact BF16 kernels for Inkling 2 Mini decode, verification, batched decode,
 // the DSpark drafter and the dense prefill GEMMs (I7A-DESIGN.md). MIT.
 //
-// Every output is bit for bit the generic kernels' (kernels.hpp Gemm,
-// MoeGemm, Softcap): one weight row per wave, lane l takes the 8-element
-// chunks l, l + 32, ...; per chunk s = fma(w7, x7, ... fma(w0, x0, 0)),
-// acc += s, then the xor butterfly 16..1. BF16 widens exactly to F32 and the
-// activations stay F32 (no int8 or F16 rounding), so a row's arithmetic does
-// not depend on the other rows of the step: a verification row equals a
-// one-token decode, and a batched row a lone one. The weights are loaded once
-// into registers and every token of the launch (up to kBf16TokenGroup per
-// grid row) reads them there.
+// The dense path widens BF16 weights exactly and preserves its F32
+// activations. Each wave streams a weight row across a group of tokens.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 // The HIP stream type, declared as hip_runtime.h does (the plan test reads
 // this header without HIP).
@@ -36,31 +30,21 @@ struct Bf16Gemv {
   static constexpr int kMaxMats = 8;
   Bf16Mat m[kMaxMats];
   int n = 0;
-  int k = 2304;              // 1152, 2304, 3072 or 9216
-  const float* x = nullptr;  // 16-byte aligned; ldx and in * k multiples of 4
-  int ldx = 0;               // token stride of x (floats)
-  int nb = 1;                // tokens
-  float softcap = 0.f;       // > 0: y = softcap * tanh(. / softcap)
+  int k = 2304;
+  const float* x = nullptr;
+  int ldx = 0;          // token stride of x (floats)
+  int nb = 1;           // tokens
+  float softcap = 0.f;  // > 0: y = softcap * tanh(. / softcap)
 };
 
 /// Waves per block; rows a wave takes (one tile); tokens per grid row.
 inline constexpr int kBf16Waves = 8;
-inline constexpr int kBf16TokenGroup = 256;
+inline constexpr int kBf16TokenGroup = 4;
 [[nodiscard]] constexpr bool Bf16SupportedK(int k) {
-  return k == 1152 || k == 2304 || k == 3072 || k == 9216;
+  return k > 0;
 }
-/// Rows a wave takes: 2 for K <= 2304 (the register budget of the widened
-/// weights), 1 for wider rows and for launches of several tokens (twice the
-/// waves, whose token loops then overlap other waves' weight loads; the same
-/// per-row arithmetic).
-[[nodiscard]] constexpr int Bf16RowsPerWave(int k, int nb = 1) {
-  return k > 2304 || nb > 1 ? 1 : 2;
-}
-
-/// The launch geometry of a GemvBf16: matrix i owns tiles [tile[i], tile[i +
-/// 1]) (a tile is Bf16RowsPerWave(k, nb) rows of one matrix, so no wave
-/// straddles two matrices), blocks of kBf16Waves tiles, token groups of
-/// kBf16TokenGroup.
+/// In the shared dense launch, each wave owns one row of one matrix.
+/// Matrix i owns rows [tile[i], tile[i+1]) in the grid.
 struct Bf16Plan {
   bool ok = false;
   int tile[Bf16Gemv::kMaxMats + 1] = {};
@@ -71,18 +55,19 @@ struct Bf16Plan {
 [[nodiscard]] constexpr Bf16Plan PlanBf16(const Bf16Gemv& g) {
   Bf16Plan p{};
   if (!Bf16SupportedK(g.k) || g.n < 1 || g.n > Bf16Gemv::kMaxMats || g.nb < 1 ||
-      g.ldx % 4 != 0 || (g.nb > 1 && g.ldx <= 0))
+      g.ldx < 0 || (g.nb > 1 && g.ldx == 0))
     return p;
-  const int r = Bf16RowsPerWave(g.k, g.nb);
   for (int i = 0; i < g.n; ++i) {
-    if (g.m[i].rows < 1 || g.m[i].in < 0 || (g.nb > 1 && g.m[i].ys <= 0))
+    if (g.m[i].rows < 1 ||
+        g.m[i].rows > std::numeric_limits<int>::max() - p.tiles ||
+        g.m[i].in < 0 || (g.nb > 1 && g.m[i].ys <= 0))
       return p;
     p.tile[i] = p.tiles;
-    p.tiles += (g.m[i].rows + r - 1) / r;
+    p.tiles += g.m[i].rows;
   }
   p.tile[g.n] = p.tiles;
-  p.blocks = (p.tiles + kBf16Waves - 1) / kBf16Waves;
-  p.groups = (g.nb + kBf16TokenGroup - 1) / kBf16TokenGroup;
+  p.blocks = 1 + (p.tiles - 1) / kBf16Waves;
+  p.groups = 1 + (g.nb - 1) / kBf16TokenGroup;
   p.ok = true;
   return p;
 }

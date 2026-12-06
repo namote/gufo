@@ -1498,15 +1498,14 @@ struct GdnFusedState {
 /// kernel's lane mapping, products, FMA operands and reductions (the
 /// recurrence maps two of GdnKernel's 128-thread blocks to one block; the
 /// convolution takes SsmConv4Value, the separate kernel's rounding order).
-/// With `ab_tokens` rows, the launch starts with SmallGemmKernel's whole-pass
-/// rows of the alpha/beta projection (eight per block), which the recurrence
-/// waits for as well. The state rows are stored non-temporally (upstream
-/// #1459): they leave the cache as they are written rather than as dirty
-/// evictions during the next layer's expert reads. With a chained state
-/// (GdnChain) the recurrence blocks first replay the chain's rows (before
-/// waiting for the norms, so the replay overlaps the convolution), store
-/// the state only when the host flushes, write their update rows to the
-/// ring and store no state after the pass.
+/// With `ab_tokens` rows, the launch starts with the alpha/beta projection
+/// (eight per block), which the recurrence waits for as well. The state rows
+/// are stored non-temporally (upstream #1459): they leave the cache as they are
+/// written rather than as dirty evictions during the next layer's expert reads.
+/// With a chained state (GdnChain) the recurrence blocks first replay the
+/// chain's rows (before waiting for the norms, so the replay overlaps the
+/// convolution), store the state only when the host flushes, write their update
+/// rows to the ring and store no state after the pass.
 template<WeightType ab_type, unsigned ab_tokens, typename StateT>
 __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     const void* ab_w, const float* ab_x, std::uint32_t ab_k, float* ab_out,
@@ -1534,8 +1533,8 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     if (block < ab_blocks) {
       const std::uint32_t row = block * kWaves + threadIdx.x / warpSize;
       if (row < 2 * v_heads) {
-        SmallGemmRow<ab_type, ab_tokens, true>(
-            ab_w, ab_x, ab_out, 2 * v_heads, ab_k, row, threadIdx.x % warpSize);
+        ProjectRow<ab_type, ab_tokens>(ab_w, ab_x, ab_out, 2 * v_heads, ab_k,
+                                       row, threadIdx.x % warpSize);
       }
       FusedDone(&st->ab_done);
       return;
@@ -2056,17 +2055,11 @@ bool GatedDeltaNet(
       !prefill_route && channels % kThreads == 0 && out_q8 == nullptr &&
       out_half == nullptr && !rotate && checkpoint.state == nullptr &&
       checkpoint.history == nullptr;
-  // The fused launch projects alpha/beta too, for the shapes LaunchSmallGemm
-  // gives its whole-pass rows. Its recurrence reads them from `alpha_beta`.
+  // The recurrence reads the fused alpha/beta projections from `alpha_beta`.
   assert(projection.w == nullptr || projection.out == alpha_beta);
   const bool fused_projection =
       fused_decode && projection.w != nullptr && projection.out == alpha_beta &&
-      projection.type != WeightType::kQ8_0 &&
-      projection.k % (32 * 4 * 4) == 0 &&
-      (reinterpret_cast<std::uintptr_t>(projection.w) |
-       reinterpret_cast<std::uintptr_t>(projection.x)) %
-              16 ==
-          0;
+      projection.type != WeightType::kQ8_0 && projection.x && projection.k;
   if (projection.w != nullptr && !fused_projection)
     SmallGemm(projection.w, projection.type, projection.x, projection.out,
               n_tokens, 2 * v_heads, projection.k, stream);

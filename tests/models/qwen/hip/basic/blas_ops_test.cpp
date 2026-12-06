@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/kernels/rocm/gemm/blas.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/modules/ffn.hpp"
@@ -228,10 +230,31 @@ void TestExactBf16SmallBatchGEMM(std::size_t batch, std::size_t M = 65,
   HIP_CHECK(hipMemcpy(h_sequential.data(), d_sequential,
                       h_sequential.size() * sizeof(float),
                       hipMemcpyDeviceToHost));
-  gufo::test::Expect(
-      std::memcmp(h_batched.data(), h_sequential.data(),
-                  h_batched.size() * sizeof(float)) == 0,
-      "exact BF16 small-batch GEMM differs from sequential decode");
+  // The fixture repeats weight values every 29 elements and inputs every 37.
+  // Reuse each distinct CPU dot over all rows, including the largest width.
+  using Dot = std::pair<float, double>;
+  std::vector<Dot> dots(29 * 37);
+  for (std::size_t t = 0; t < std::min(batch, std::size_t{37}); ++t)
+    for (std::size_t r = 0; r < std::min(M, std::size_t{29}); ++r) {
+      auto& [ref, magnitude] = dots[t * 29 + r];
+      for (std::size_t c = 0; c < K; ++c) {
+        const float w =
+            std::bit_cast<float>(std::uint32_t(h_A[r * K + c]) << 16);
+        const float x = h_X[t * K + c];
+        ref = std::fma(w, x, ref);
+        magnitude += std::abs(double(w) * x);
+      }
+    }
+  for (std::size_t t = 0; t < batch; ++t)
+    for (std::size_t r = 0; r < M; ++r) {
+      const auto [ref, magnitude] = dots[(t % 37) * 29 + r % 29];
+      const auto bound =
+          (8. + K / 32.) * std::numeric_limits<float>::epsilon() * magnitude;
+      for (float result : {h_batched[t * M + r], h_sequential[t * M + r]})
+        gufo::test::Expect(
+            std::isfinite(result) && std::abs(result - ref) <= bound,
+            "BF16 dense projection differs from CPU dot");
+    }
 
   HIP_CHECK(hipFree(d_sequential));
   HIP_CHECK(hipFree(d_batched));
@@ -268,8 +291,8 @@ void TestHipblasGEMM() {
     HIP_CHECK(hipMemcpy(d_X, h_X.data(), batch * K * sizeof(float),
                         hipMemcpyHostToDevice));
 
-    gufo::hip::LaunchHipblasGEMM(handle, d_A, false, d_X, d_Y, batch, M, K,
-                                 nullptr);
+    gufo::hip::gemm::BlasProjection(handle, HIP_R_32F, d_A, d_X, d_Y, batch, M,
+                                    K, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
 
     HIP_CHECK(hipMemcpy(h_Y.data(), d_Y, batch * M * sizeof(float),
@@ -320,8 +343,9 @@ void TestHipblasGEMM() {
     HIP_CHECK(hipMemcpy(d_X, h_X.data(), batch * K * sizeof(float),
                         hipMemcpyHostToDevice));
 
-    gufo::hip::LaunchHipblasGEMM(handle, d_A, true, d_X, d_Y, batch, M, K,
-                                 d_x_bf16);
+    gufo::hip::LaunchFloatToBfloat16(d_X, d_x_bf16, batch * K);
+    gufo::hip::gemm::BlasProjection(handle, HIP_R_16BF, d_A, d_x_bf16, d_Y,
+                                    batch, M, K, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
 
     HIP_CHECK(hipMemcpy(h_Y.data(), d_Y, batch * M * sizeof(float),
@@ -375,10 +399,9 @@ void TestHipblasLtGEMM() {
                       hipMemcpyHostToDevice));
 
   gufo::hip::HipblasLtGemm gemm;
-  if (!gemm.RunBf16(d_a, d_x, d_y, batch, m, k)) {
-    std::cerr << "hipBLASLt did not return a supported BF16 GEMM plan\n";
-    std::abort();
-  }
+  gufo::test::Expect(gemm.PrepareBf16(batch, m, k),
+                     "prepare BF16 hipBLASLt shape");
+  gemm.RunBf16(d_a, d_x, d_y, batch, m, k);
   HIP_CHECK(hipDeviceSynchronize());
   HIP_CHECK(hipMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float),
                       hipMemcpyDeviceToHost));

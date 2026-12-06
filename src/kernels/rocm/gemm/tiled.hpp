@@ -1,0 +1,247 @@
+#pragma once
+
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace gufo::hip::gemm {
+using Fragment = float __attribute__((ext_vector_type(8)));
+using HalfFragment = _Float16 __attribute__((ext_vector_type(16)));
+using Bf16Fragment = short __attribute__((ext_vector_type(16)));
+
+template<bool BF16, class T>
+__device__ __forceinline__ std::uint16_t MatrixBits(T x) {
+  if constexpr (BF16)
+    return __builtin_bit_cast(std::uint16_t, hip_bfloat16(float(x)));
+  else
+    return __builtin_bit_cast(std::uint16_t, _Float16(float(x)));
+}
+
+template<bool BF16>
+__device__ __forceinline__ Fragment Accumulate(HalfFragment a, HalfFragment b,
+                                               Fragment c) {
+  if constexpr (BF16)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(Bf16Fragment, a),
+        __builtin_bit_cast(Bf16Fragment, b), c);
+  else {
+#if __clang_major__ >= 24
+    asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+    return c;
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+  }
+}
+
+template<bool BF16, bool IsWeight, class Tile>
+__device__ __forceinline__ uint4 MatrixStrip(const Tile& tile, unsigned term,
+                                             unsigned row, unsigned k0,
+                                             unsigned k) {
+  if (row >= unsigned(IsWeight ? tile.rows : tile.tokens))
+    return {};
+  if (k0 + 8 <= k) {
+    if constexpr (IsWeight && requires { tile.Weight8(row, k0); })
+      return tile.Weight8(row, k0);
+    if constexpr (!IsWeight && requires { tile.Activation8(term, row, k0); })
+      return tile.Activation8(term, row, k0);
+  }
+  std::uint16_t bits[8]{};
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i)
+    if (k0 + i < k) {
+      if constexpr (IsWeight)
+        bits[i] = MatrixBits<BF16>(tile.Weight(row, k0 + i));
+      else
+        bits[i] = MatrixBits<BF16>(tile.Activation(term, row, k0 + i));
+    }
+  return __builtin_bit_cast(uint4, bits);
+}
+
+// Cooperative K32 panels reuse each weight across all token waves. Native
+// BF16 uses a fresh partial every K64, then adds it on the F32 VALU to avoid
+// the bias of a long WMMA accumulator chain. The same weight panel serves
+// all residual activation planes before the next panel is loaded.
+template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
+         int Terms = 1, class Map>
+__global__ __launch_bounds__(32 * RowWaves *
+                             TokenWaves) void TiledGemm(Map map, unsigned k) {
+  constexpr int lanes = 32 * RowWaves * TokenWaves;
+  constexpr int nr = Rows / (16 * RowWaves), nt = Tokens / (16 * TokenWaves);
+  static_assert(nr > 0 && nt > 0 && Rows % (16 * RowWaves) == 0 &&
+                Tokens % (16 * TokenWaves) == 0);
+  const auto tile = map.Get(blockIdx.x, Rows);
+  using Tile = std::remove_cv_t<decltype(tile)>;
+  const unsigned t0 = blockIdx.y * Tokens, r0 = tile.first_row;
+  constexpr unsigned pitch = 40;
+  __shared__ __attribute__((aligned(16))) std::uint16_t w[Rows][pitch],
+      a[Tokens][pitch];
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned wr = (wave % RowWaves) * nr * 16,
+                 wt = (wave / RowWaves) * nt * 16;
+  Fragment sums[nt][nr]{}, parts[nt][nr]{};
+  for (unsigned k0 = 0; k0 < k; k0 += 32) {
+    for (unsigned strip = tid; strip < Rows * 4; strip += lanes) {
+      const unsigned row = strip / 4, col = strip % 4 * 8;
+      const uint4 bits =
+          MatrixStrip<BF16, true>(tile, 0, r0 + row, k0 + col, k);
+      __builtin_memcpy(&w[row][col], &bits, sizeof(bits));
+    }
+#pragma unroll
+    for (unsigned term = 0; term < Terms; ++term) {
+      for (unsigned strip = tid; strip < Tokens * 4; strip += lanes) {
+        const unsigned row = strip / 4, col = strip % 4 * 8;
+        const uint4 bits =
+            MatrixStrip<BF16, false>(tile, term, t0 + row, k0 + col, k);
+        __builtin_memcpy(&a[row][col], &bits, sizeof(bits));
+      }
+      __syncthreads();
+#pragma unroll
+      for (int k16 = 0; k16 < 32; k16 += 16) {
+        struct WFrag {
+          HalfFragment bits;
+        };
+        WFrag weights[nr];
+#pragma unroll
+        for (int r = 0; r < nr; ++r)
+          __builtin_memcpy(&weights[r].bits, &w[wr + r * 16 + lane % 16][k16],
+                           sizeof(HalfFragment));
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+          HalfFragment activation;
+          __builtin_memcpy(&activation, &a[wt + t * 16 + lane % 16][k16],
+                           sizeof(activation));
+#pragma unroll
+          for (int r = 0; r < nr; ++r) {
+            auto& acc = BF16 ? parts[t][r] : sums[t][r];
+            acc = Accumulate<BF16>(activation, weights[r].bits, acc);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if constexpr (BF16)
+      if ((k0 & 32) || k0 + 32 >= k) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t)
+#pragma unroll
+          for (int r = 0; r < nr; ++r) {
+            sums[t][r] += parts[t][r];
+            parts[t][r] = Fragment{};
+          }
+      }
+  }
+  // A fused epilogue can consume the panel in smaller token groups so its
+  // LDS staging fits alongside the input panels of a wide GEMM.
+  constexpr unsigned group = [] {
+    if constexpr (requires { Tile::kStoreTokens; })
+      return unsigned(Tile::kStoreTokens);
+    else
+      return unsigned(Tokens);
+  }();
+  static_assert(group > 0 && group % 16 == 0 && Tokens % group == 0);
+#pragma unroll
+  for (unsigned base = 0; base < Tokens; base += group) {
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+      const unsigned local = wt + t * 16;
+      if constexpr (group < Tokens)
+        if (local < base || local >= base + group)
+          continue;
+#pragma unroll
+      for (int r = 0; r < nr; ++r)
+        tile.Store(sums[t][r], t0 + local, r0 + wr + r * 16);
+    }
+    if constexpr (requires { tile.Finish(t0, r0); }) {
+      __syncthreads();
+      tile.Finish(t0 + base, r0);
+      if constexpr (group < Tokens)
+        if (base + group < Tokens)
+          __syncthreads();
+    }
+  }
+}
+
+struct FloatOutput {
+  float* y;
+  size_t ldy;
+  __device__ void Write(Fragment acc, unsigned t, unsigned r, unsigned tokens,
+                        unsigned rows) const {
+    const unsigned col = r + threadIdx.x % 16;
+    if (col >= rows)
+      return;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      const unsigned token = t + 2 * i + (threadIdx.x % 32) / 16;
+      if (token < tokens)
+        y[size_t(token) * ldy + col] = acc[i];
+    }
+  }
+};
+
+template<bool BF16, class W, class X, class Output = FloatOutput>
+struct LinearTile {
+  const W* w;
+  const X* x;
+  size_t ldw, ldx, plane_stride;
+  unsigned tokens, rows, first_row;
+  Output output;
+  __device__ LinearTile Get(unsigned index, unsigned tile_rows) const {
+    auto tile = *this;
+    tile.first_row = index * tile_rows;
+    return tile;
+  }
+  __device__ auto Weight(unsigned row, unsigned c) const {
+    return w[size_t(row) * ldw + c];
+  }
+  __device__ auto Activation(unsigned term, unsigned tok, unsigned c) const {
+    return x[size_t(term) * plane_stride + size_t(tok) * ldx + c];
+  }
+  template<class T>
+  __device__ static uint4 Strip(const T* p) {
+    if constexpr ((BF16 && std::is_same_v<T, hip_bfloat16>) ||
+                  (!BF16 && (std::is_same_v<T, __half> ||
+                             std::is_same_v<T, _Float16>))) {
+      uint4 bits;
+      __builtin_memcpy(&bits, p, sizeof(bits));
+      return bits;
+    } else {
+      std::uint16_t bits[8];
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i)
+        bits[i] = MatrixBits<BF16>(p[i]);
+      return __builtin_bit_cast(uint4, bits);
+    }
+  }
+  __device__ uint4 Weight8(unsigned row, unsigned c) const {
+    return Strip(w + size_t(row) * ldw + c);
+  }
+  __device__ uint4 Activation8(unsigned term, unsigned tok, unsigned c) const {
+    return Strip(x + size_t(term) * plane_stride + size_t(tok) * ldx + c);
+  }
+  __device__ void Store(Fragment acc, unsigned t, unsigned r) const {
+    output.Write(acc, t, r, tokens, rows);
+  }
+};
+
+template<bool BF16, class W, class X>
+void LaunchTiled(const W* w, const X* x, float* y, unsigned tokens,
+                 unsigned rows, unsigned k, size_t ldw, size_t ldx, size_t ldy,
+                 hipStream_t stream) {
+  if (!rows || !tokens)
+    return;
+  LinearTile<BF16, W, X> map{w, x, ldw, ldx, 0, tokens, rows, 0, {y, ldy}};
+  if (tokens <= 32 || rows < 64)
+    TiledGemm<BF16, 64, 32, 4, 2>
+        <<<dim3((rows + 63) / 64, (tokens + 31) / 32), 256, 0, stream>>>(map,
+                                                                         k);
+  else
+    TiledGemm<BF16, 128, 64, 4, 2>
+        <<<dim3((rows + 127) / 128, (tokens + 63) / 64), 256, 0, stream>>>(map,
+                                                                           k);
+}
+}  // namespace gufo::hip::gemm

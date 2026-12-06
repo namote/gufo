@@ -20,11 +20,6 @@ namespace gufo::models::qwen4exp::rocm {
   needs.exl3_weights = exl3_weights;
   needs.wmma_prefill_heads16 =
       routes.wmma_prefill == route::WmmaPrefill::kHeads16;
-  needs.dense_gemm_qwen4 =
-      routes.attention_qkv_epilogue == route::QkvEpilogue::kHeads16 ||
-      routes.hc_projection == route::HcProjection::kRowGroup32 ||
-      routes.ssm_fused_conv == route::SsmConv::kQwen4 ||
-      routes.ssm_out_half == route::SsmOutF16::kRowGroup4;
   needs.routed_down_q5k = routed_down_q5k;
   return needs;
 }

@@ -35,6 +35,7 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "tests/core/dense_reference.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 
@@ -772,31 +773,30 @@ void TestFp16Norm() {
     item = value();
   for (float& item : weight)
     item = value();
-  DeviceBuffer<float> d_input(input), d_residual(residual), d_weight(weight),
-      d_sum(elements), d_norm(elements);
-  DeviceBuffer<std::uint16_t> d_expected(elements), d_actual(elements);
+  DeviceBuffer<float> d_input(input), d_residual(residual), d_weight(weight);
+  DeviceBuffer<std::uint16_t> d_actual(elements);
   for (bool add_residual : {false, true}) {
     d_input.CopyFrom(input);
-    if (add_residual)
-      gufo::hip::LaunchBatchedResidualAdd(d_input.data(), d_residual.data(),
-                                          d_sum.data(), batch, dim, nullptr);
-    else
-      d_sum.CopyFrom(input);
-    gufo::hip::LaunchBatchedRMSNorm(d_sum.data(), d_weight.data(),
-                                    d_norm.data(), nullptr, batch, dim, 1e-6F,
-                                    nullptr);
-    gufo::hip::LaunchFloatToFp16(d_norm.data(), d_expected.data(), elements,
-                                 nullptr);
     gufo::hip::LaunchBatchedRMSNormFp16(
         d_input.data(), add_residual ? d_residual.data() : nullptr,
         d_weight.data(), add_residual ? d_input.data() : nullptr,
         d_actual.data(), batch, dim, 1e-6F, nullptr);
-    bool passed = d_actual.CopyToHost() == d_expected.CopyToHost();
-    if (add_residual) {
-      const auto actual_sum = d_input.CopyToHost();
-      const auto expected_sum = d_sum.CopyToHost();
-      passed &= std::memcmp(actual_sum.data(), expected_sum.data(),
-                            elements * sizeof(float)) == 0;
+    const auto actual = d_actual.CopyToHost();
+    auto sums = input;
+    if (add_residual)
+      for (std::size_t i = 0; i < elements; ++i)
+        sums[i] += residual[i];
+    bool passed = !add_residual || d_input.CopyToHost() == sums;
+    for (std::size_t t = 0; t < batch; ++t) {
+      const auto row = std::span(sums).subspan(t * dim, dim);
+      const float inv = gufo::test::ProjectionInvRms(row, 1e-6F);
+      for (std::size_t j = 0; j < dim; ++j) {
+        const float ref = row[j] * inv * weight[j];
+        const float got = gufo::quant::Fp16ToFloat(actual[t * dim + j]);
+        // F16 rounding plus the two F32 RMS reductions.
+        passed &= std::abs(got - ref) <=
+                  std::abs(ref) * (0x1p-11F + 0x1p-17F) + 0x1p-25F;
+      }
     }
     std::cout << (passed ? "[ OK ] " : "[FAIL] ")
               << "FP16 norm/residual rounding, residual=" << add_residual

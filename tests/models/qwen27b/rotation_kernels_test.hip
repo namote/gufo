@@ -24,6 +24,7 @@
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "tests/core/dense_reference.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/core/quant/rotation_reference.hpp"
 
@@ -347,30 +348,36 @@ void TestFp16Norm() {
     const auto x = Random(batch * dim, 60, 2.0F);
     const auto w = Random(dim, 61, 1.0F);
     const auto bits = RandomSigns(dim, 62);
-    Device<float> dx(x), dw(w), fp32(batch * dim);
+    Device<float> dx(x), dw(w);
     Device<std::uint16_t> half(batch * dim);
     Device<std::uint32_t> signs(bits);
-    gufo::hip::LaunchBatchedRMSNormRotated(dx.get(), dw.get(), fp32.get(),
-                                           nullptr, batch, dim, 1e-6F,
-                                           signs.get());
     gufo::hip::LaunchBatchedRMSNormRotatedFp16(dx.get(), dw.get(), half.get(),
                                                batch, dim, 1e-6F, signs.get(),
                                                nullptr);
-    const auto want = fp32.Read();
-    const auto got = half.Read();
-    // Different reduction trees can move inv_rms by an ulp: allow one FP16
-    // ulp against the FP32 rotated row rounded to FP16.
-    const auto ordered = [](std::uint16_t bits) {
-      const int magnitude = bits & 0x7FFF;
-      return (bits & 0x8000U) != 0 ? -magnitude : magnitude;
-    };
-    std::size_t bad = 0;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      const auto expected =
-          std::bit_cast<std::uint16_t>(__half(__float2half_rn(want[i])));
-      bad += std::abs(ordered(got[i]) - ordered(expected)) > 1 ? 1 : 0;
+    auto normalized = x;
+    for (std::size_t t = 0; t < batch; ++t) {
+      auto row = std::span(normalized).subspan(t * dim, dim);
+      const float inv = gufo::test::ProjectionInvRms(row, 1e-6F);
+      for (std::size_t j = 0; j < dim; ++j)
+        row[j] = row[j] * inv * w[j];
     }
-    Expect(bad == 0, "rotated FP16 RMSNorm within one ulp, dim " +
+    const auto want = RotateRowsCpu(normalized, dim, bits);
+    const auto got = half.Read();
+    std::size_t bad = 0;
+    for (std::size_t base = 0; base < want.size(); base += hadamard::kSegment) {
+      float scale = 0;
+      for (float value :
+           std::span(normalized).subspan(base, hadamard::kSegment))
+        scale += std::abs(value) * hadamard::kHadamard128Scale;
+      for (std::size_t j = base; j < base + hadamard::kSegment; ++j) {
+        const float actual = __half2float(std::bit_cast<__half>(got[j]));
+        // F16 rounding and the F32 RMS/butterfly errors before cancellation.
+        const float bound =
+            0x1p-11F * std::abs(want[j]) + 0x1p-25F + 0x1p-17F * scale;
+        bad += !(std::abs(actual - want[j]) <= bound);
+      }
+    }
+    Expect(bad == 0, "rotated FP16 RMSNorm against CPU, dim " +
                          std::to_string(dim) + " (" + std::to_string(bad) +
                          " outside)");
   }
@@ -429,9 +436,8 @@ void TestSwiGlu() {
     // tell a conversion difference from a value difference.
     Device<float> rotated_device(rotated);
     Device<std::uint16_t> device_half(n);
-    ToHalfKernel<<<grid, 256>>>(rotated_device.get(),
-                                reinterpret_cast<__half*>(device_half.get()),
-                                n);
+    ToHalfKernel<<<grid, 256>>>(
+        rotated_device.get(), reinterpret_cast<__half*>(device_half.get()), n);
     const auto want_device = device_half.Read();
     // Fully on the device: the reference kernel's pre-rotation FP32 (device
     // expf), the production standalone rotation, the device conversion.
@@ -440,19 +446,18 @@ void TestSwiGlu() {
                                     k);
     const auto device_rotated_values = device_rotated.Read();
     Device<std::uint16_t> device_chain(n);
-    ToHalfKernel<<<grid, 256>>>(device_rotated.get(),
-                                reinterpret_cast<__half*>(device_chain.get()),
-                                n);
+    ToHalfKernel<<<grid, 256>>>(
+        device_rotated.get(), reinterpret_cast<__half*>(device_chain.get()), n);
     const auto want_chain = device_chain.Read();
     std::size_t chain_differing = 0;
     std::size_t host_device_differing = 0;
     for (std::size_t i = 0; i < n; ++i) {
       chain_differing += got[i] != want_chain[i] ? 1 : 0;
-      host_device_differing += want_device[i] != std::bit_cast<std::uint16_t>(
-                                                     __half(__float2half_rn(
-                                                         rotated[i])))
-                                   ? 1
-                                   : 0;
+      host_device_differing +=
+          want_device[i] != std::bit_cast<std::uint16_t>(
+                                __half(__float2half_rn(rotated[i])))
+              ? 1
+              : 0;
     }
     std::cerr << "  SwiGLU FP16 batch " << batch << ": kernel vs device chain "
               << chain_differing << " differ; host vs device conversion of "
@@ -468,8 +473,8 @@ void TestSwiGlu() {
     std::size_t last_row = n;
     int max_ulp = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      const auto want = std::bit_cast<std::uint16_t>(
-          __half(__float2half_rn(rotated[i])));
+      const auto want =
+          std::bit_cast<std::uint16_t>(__half(__float2half_rn(rotated[i])));
       if (got[i] != want && printed < 4) {
         ++printed;
         std::cerr << "  row " << i / k << " column " << i % k << ": fp32 "

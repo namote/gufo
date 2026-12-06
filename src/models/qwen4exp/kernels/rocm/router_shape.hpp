@@ -10,11 +10,7 @@ RouterFusedLaunch ResolveFusedRouter(WeightType type);
 inline bool RouterFusedShape(const void* w, const void* x, unsigned rows,
                              unsigned m, unsigned k, unsigned experts,
                              unsigned used, const void* state) {
-  return state && rows && rows <= 8 && k % (32 * 4 * 4) == 0 &&
-         experts <= 512 && experts <= m && used <= 32 &&
-         ((reinterpret_cast<std::uintptr_t>(w) |
-           reinterpret_cast<std::uintptr_t>(x)) %
-              16 ==
-          0);
+  return w && x && state && rows && rows <= 8 && k && experts <= 512 &&
+         experts <= m && used <= 32;
 }
 }  // namespace gufo::models::qwen4exp::rocm

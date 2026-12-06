@@ -33,8 +33,8 @@ struct MoeWs;
 void SplitBf16(hipStream_t s, const float* x, int ldx, int n, int k, int nt,
                void* planes);
 
-/// out[t * ldo + r] = W[r] . x_t (t < n, r < rows, rows % 128 == 0, k 2304
-/// or 3072), W BF16 [rows][k], x_t the planes of SplitBf16(n, k, nt).
+/// out[t * ldo + r] = W[r] . x_t (t < n, r < rows), W BF16 [rows][k], x_t the
+/// planes of SplitBf16(n, k, nt).
 void GemmBf16Wmma(hipStream_t s, const void* w, int rows, int k,
                   const void* planes, int nt, int n, float* out, int ldo);
 /// Several such matrices of one k and n in one launch (each its own planes

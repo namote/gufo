@@ -101,8 +101,7 @@ QwenGpuExecutor::QwenGpuExecutor(
       policy_.Fingerprint(),
       exl && exl->fast_input ? exl->fast_input_elements : 0,
       arena_.d_attention_kv_f16 != nullptr,
-      arena_.d_ssm_kq_scales && arena_.d_ssm_alpha_beta,
-      arena_.hipblaslt_gemm != nullptr};
+      arena_.d_ssm_kq_scales && arena_.d_ssm_alpha_beta};
   programs_ = &model_->programs_.Get(key, [&] {
     QwenPassPrograms passes;
     BindDecodePlans(passes);
@@ -111,6 +110,7 @@ QwenGpuExecutor::QwenGpuExecutor(
     BindReplayPlans(passes);
     return passes;
   });
+  PreparePromptGemms();
   detail::EmitQwenExecutionPolicy(policy_.Fingerprint());
   AllocateGpuSamplingWorkspace(
       &sampling_workspace_, weights_.config.GenerationVocabSize(), max_context);

@@ -1124,7 +1124,8 @@ QwenGpuArena::QwenGpuArena(
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
-    hipblaslt_gemm = std::make_unique<HipblasLtGemm>();
+    hipblaslt_gemm = std::make_unique<HipblasLtGemm>(
+        HipblasLtGemmOptions{.workspace_stream = stream});
 
     const std::size_t hidden_size = config_.hidden_size;
     const std::size_t vocab_size = config_.vocab_size;

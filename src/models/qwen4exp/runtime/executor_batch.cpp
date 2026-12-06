@@ -199,7 +199,8 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   };
   const bool fused_down =
       format_.decode_mixer_copies && m.down.type == core::GgmlType::kF16 &&
-      route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
+      route::HcDownSiluF16Supported(c.hc_count, c.hc_low_rank, m.down.rows,
+                                    m.down.cols);
   // An EXL3 model's down reads the Q8_0 copy the single-request route uses.
   const bool q8_down = format_.decode_mixer_copies && !m.down_q8.empty();
   const float scale = 1.0F / static_cast<float>(c.hc_count);

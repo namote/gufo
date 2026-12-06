@@ -119,10 +119,12 @@ void CheckDots(const std::string& what, const std::vector<float>& a,
           (r + t) % 127)
         continue;
       const auto [w, x, scale] = inputs(t, r);
-      double dot = 0, mag = 0;
+      float dot = 0;
+      double mag = 0;
       for (int c = 0; c < k; ++c) {
-        const double product = double(Bf16Value(w[c])) * x[c];
-        dot += product;
+        const float weight = Bf16Value(w[c]);
+        const double product = double(weight) * x[c];
+        dot = std::fma(weight, x[c], dot);
         mag += std::abs(product);
       }
       const float value = static_cast<float>(dot) * scale;
@@ -148,8 +150,8 @@ void TestDense(bool quick) {
   struct Case {
     int k, m;
   };
-  const Case cases[] = {{2304, 3072}, {2304, 1025}, {3072, 2304},
-                        {1152, 2304}, {9216, 2304}, {2304, 24}};
+  const Case cases[] = {{2304, 3072}, {2304, 1025}, {3072, 2304}, {1152, 2304},
+                        {9216, 2304}, {2304, 24},   {67, 35}};
   const int widths[] = {1, 2, 7, 8, 9, 16, 64, 300, 2048};
   for (const auto& c : cases) {
     const auto w = RandomBf16(static_cast<std::size_t>(c.m) * c.k, 0.05f);
@@ -538,7 +540,7 @@ void TestWmmaDense(bool quick) {
   struct Case {
     int k, m;
   };
-  for (const Case c : {Case{2304, 384}, Case{3072, 2304}}) {
+  for (const Case c : {Case{2304, 384}, Case{3072, 2304}, Case{68, 35}}) {
     const auto w = RandomBf16(static_cast<std::size_t>(c.m) * c.k, 0.05f);
     const std::uint16_t* dw = Up(w);
     const int n = quick ? 150 : 333;
@@ -553,7 +555,8 @@ void TestWmmaDense(bool quick) {
       const auto got = Down(full, static_cast<std::size_t>(n) * ldo);
       const std::string tag = "wmma dense k" + std::to_string(c.k) + " m" +
                               std::to_string(c.m) + " nt" + std::to_string(nt);
-      // FP64 reference on a sample of tokens and rows
+      // The F32 CPU product is the definition. Accumulate the absolute
+      // products in F64 for the forward-error bound.
       int bad = 0;
       // shrink toward zero: the error along the result's sign, over the
       // absolute product sum (its mean and spread)
@@ -561,13 +564,14 @@ void TestWmmaDense(bool quick) {
       int samples = 0;
       for (int t = 0; t < n; t += 7)
         for (int r = 0; r < c.m; r += 13) {
-          double a = 0, s = 0;
+          float a = 0;
+          double s = 0;
           for (int i = 0; i < c.k; ++i) {
-            const double p = static_cast<double>(Bf16Value(
-                                 w[static_cast<std::size_t>(r) * c.k + i])) *
-                             x[static_cast<std::size_t>(t) * ldx + i];
-            a += p;
-            s += std::fabs(p);
+            const float weight =
+                Bf16Value(w[static_cast<std::size_t>(r) * c.k + i]);
+            const float input = x[static_cast<std::size_t>(t) * ldx + i];
+            a = std::fma(weight, input, a);
+            s += std::fabs(double(weight) * input);
           }
           const float g = got[static_cast<std::size_t>(t) * ldo + r];
           const double bi = (g - a) * (a < 0 ? -1.0 : 1.0) / s;
@@ -593,8 +597,7 @@ void TestWmmaDense(bool quick) {
       }
       if (bad)
         ++g_failures;
-      // width independence: sub-ranges (1 token, a ragged tile, a long one)
-      // give the full launch's bits
+      // Each sub-range and the full launch use the same CPU product.
       for (const auto [a, b] : {std::pair{0, 1}, std::pair{5, 22},
                                 std::pair{100, 101}, std::pair{17, n}}) {
         const int m = b - a;

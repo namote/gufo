@@ -25,11 +25,7 @@ enum class QwenGemmRoute : std::uint8_t {
   kCpuF16Rows,
   kCpuQuantDot,
   kHipQuantDirect,
-  kHipF32Baseline256,
-  kHipF32Baseline512,
-  kHipBf16Baseline256,
-  kHipBf16Baseline512,
-  kHipBf16Wave32Single,
+  kHipDenseRow,
   kHipPrefillF32Blas,
   kHipPrefillBf16Fp32,
   kHipPrefillQuantDirect,
@@ -123,13 +119,8 @@ struct QwenGemmRequest {
     case QwenGemmRoute::kHipQuantDirect:
     case QwenGemmRoute::kHipPrefillQuantDirect:
       return "quant_direct";
-    case QwenGemmRoute::kHipF32Baseline256:
-    case QwenGemmRoute::kHipF32Baseline512:
-    case QwenGemmRoute::kHipBf16Baseline256:
-    case QwenGemmRoute::kHipBf16Baseline512:
-      return "baseline_block";
-    case QwenGemmRoute::kHipBf16Wave32Single:
-      return "wave32_single_row";
+    case QwenGemmRoute::kHipDenseRow:
+      return "wave32_row";
     case QwenGemmRoute::kHipPrefillF32Blas:
       return "hipblas";
     case QwenGemmRoute::kHipPrefillBf16Fp32:
@@ -227,15 +218,7 @@ struct QwenGemmResolution {
   if (format.quantized) {
     return {.route = QwenGemmRoute::kHipQuantDirect};
   }
-  if (request.type == core::GgmlType::kF32) {
-    return {.route = request.k >= 16384 ? QwenGemmRoute::kHipF32Baseline512
-                                        : QwenGemmRoute::kHipF32Baseline256};
-  }
-  if (request.k % 8 == 0 && request.k < 8192) {
-    return {.route = QwenGemmRoute::kHipBf16Wave32Single};
-  }
-  return {.route = request.k >= 16384 ? QwenGemmRoute::kHipBf16Baseline512
-                                      : QwenGemmRoute::kHipBf16Baseline256};
+  return {.route = QwenGemmRoute::kHipDenseRow};
 }
 
 }  // namespace gufo::models::qwen

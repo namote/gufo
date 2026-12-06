@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
@@ -779,6 +780,12 @@ void Gemm(hipStream_t s, int type, const void* w, int n, int k, const float* x,
     constexpr int T = decltype(tag)::value;
     if constexpr (T == kTQ8_0) {
       ::gufo::hip::LaunchQ8BlockGemm(w, x, out, t_count, n, k, ldx, ldo, s);
+    } else if constexpr (T == kTF16 || T == kTBF16 || T == kTF32) {
+      using W = std::conditional_t<
+          T == kTF16, __half,
+          std::conditional_t<T == kTBF16, hip_bfloat16, float>>;
+      ::gufo::hip::gemm::LaunchRows(static_cast<const W*>(w), x, out, t_count,
+                                    n, k, ldx, ldo, s);
     } else {
       const dim3 block(kGemmWaves * kWave);
       if (t_count == 1) {

@@ -1,9 +1,11 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <cstdlib>
+#include <set>
 #include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/kernels/rocm/gemm/blas.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -116,8 +118,8 @@ struct PromptCall {
   }
   void f32_gemm(const BoundLaunch& op) {
     const auto v = view(op);
-    LaunchHipblasGEMM(a.hipblas_handle, v.weight.data, false, v.x, v.y, v.n,
-                      op.shape.cols, op.shape.inner, a.d_scratch_bf16, stream);
+    gemm::BlasProjection(a.hipblas_handle, HIP_R_32F, v.weight.data, v.x, v.y,
+                         v.n, op.shape.cols, op.shape.inner, stream);
   }
   void q8_gemm(const BoundLaunch& op) {
     const auto v = view(op);
@@ -135,16 +137,10 @@ struct PromptCall {
     LaunchDequantizeToBf16(v.weight.type, v.weight.data, a.d_weights_bf16,
                            std::size_t(op.shape.cols) * op.shape.inner, stream);
   }
-  void blas_gemm(const BoundLaunch& op) {
+  void prepared_bf16(const BoundLaunch& op) {
     const auto v = view(op);
-    LaunchHipblasGEMMBF16(a.hipblas_handle, a.d_weights_bf16, v.packed, v.y,
-                          v.n, op.shape.cols, op.shape.inner, stream);
-  }
-  void lt_gemm(const BoundLaunch& op) {
-    const auto v = view(op);
-    a.hipblaslt_gemm->RunBf16OrBlas(a.hipblas_handle, a.d_weights_bf16,
-                                    v.packed, v.y, v.n, op.shape.cols,
-                                    op.shape.inner, stream);
+    a.hipblaslt_gemm->RunPreparedBf16(a.d_weights_bf16, v.packed, v.y, v.n,
+                                      op.shape.cols, op.shape.inner, stream);
   }
   void writer_terms(const BoundLaunch& op) {
     const auto v = view(op);
@@ -409,8 +405,7 @@ struct PromptCall {
         {"q8_gemm", FamilyKernel<&F::q8_gemm>},
         {"quant_gemm", FamilyKernel<&F::quant_gemm>},
         {"dequant", FamilyKernel<&F::dequant>},
-        {"blas_gemm", FamilyKernel<&F::blas_gemm>},
-        {"lt_gemm", FamilyKernel<&F::lt_gemm>},
+        {"prepared_bf16", FamilyKernel<&F::prepared_bf16>},
         {"exl3",
          core::plan::ViewKernel<&F::projection,
                                 &QwenProjectionRows::Exl3<Exl3Pass::kPrefill>>},
@@ -477,6 +472,7 @@ struct QwenPassPrograms::Prompt {
   std::vector<Layer> layers;
   TextProgram start, end;
   bool half{};
+  std::set<std::pair<unsigned, unsigned>> bf16_shapes;
   PromptRules rules;
 };
 bool QwenGpuExecutor::UsesFp16Prefill(std::size_t batch) const {
@@ -502,7 +498,6 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
   r.epilogue_q8 = IsFusedSSMEpilogueQuantizeQ8_1Supported(c.SsmValueSize(),
                                                           c.ssm_inner_size);
   r.norm_q8 = IsFusedRMSNormQuantizeQ8_1Supported(c.hidden_size);
-  r.blas_lt = arena_.hipblaslt_gemm != nullptr;
   auto kernels = PromptCall::Kernels();
   p->start = BuildPlan(TextEmbedding(true), kernels);
   p->end = QwenOutputRow::Bind(weights_, true, true, model_->Terms().HasHead());
@@ -522,7 +517,11 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
             return key;
           },
           [&](unsigned key) {
-            return BuildPlan(builder(c, w, l, key, r), kernels);
+            auto graph = builder(c, w, l, key, r);
+            for (const auto& op : graph.launches)
+              if (op.kernel == "prepared_bf16")
+                p->bf16_shapes.emplace(op.shape.cols, op.shape.inner);
+            return BuildPlan(std::move(graph), kernels);
           });
     };
     const bool dequant = std::ranges::any_of(text_matrices, [&](auto member) {
@@ -546,6 +545,11 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
   }
   result.prompt = std::move(p);
 }
+void QwenGpuExecutor::PreparePromptGemms() {
+  for (const auto& [m, k] : programs_->prompt->bf16_shapes)
+    arena_.hipblaslt_gemm->PrepareBf16Range(arena_.GetMaxBatch(), m, k);
+}
+
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {

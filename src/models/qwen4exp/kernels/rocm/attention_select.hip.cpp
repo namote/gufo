@@ -417,7 +417,7 @@ constexpr std::uint32_t kIndexerHeads = 4;
 constexpr std::uint32_t kIndexerDim = 128;
 
 /// A sparse decode pass's indexer (one to eight rows) in one launch, as
-/// consecutive block ranges: SmallGemmKernel's whole-pass rows (one wave per
+/// consecutive block ranges: the shared dense dot products (one wave per
 /// row, eight rows per fused block) of the key and then the query projection;
 /// StoreRowsKernel's block per token once its key rows exist, and
 /// RmsNormKernel's block per (token, head) of the queries followed by
@@ -449,15 +449,13 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
   std::uint32_t block = blockIdx.x;
   const std::uint32_t lane = threadIdx.x % warpSize;
   if (kProject && block < k_blocks + q_blocks) {
-    // SmallGemmKernel<type, tokens, false, true>.
     const bool key = block < k_blocks;
     const std::uint32_t row =
         (key ? block : block - k_blocks) * kRows + threadIdx.x / warpSize;
     if (key)
-      SmallGemmRow<type, tokens, true>(wk, x, ik, d, k, row, lane);
+      ProjectRow<type, tokens>(wk, x, ik, d, k, row, lane);
     else
-      SmallGemmRow<type, tokens, true>(wq, x, iq, kIndexerHeads * d, k, row,
-                                       lane);
+      ProjectRow<type, tokens>(wq, x, iq, kIndexerHeads * d, k, row, lane);
     FusedDone(key ? &st->k_done : &st->q_done);
   } else if ((block -= k_blocks + q_blocks) < tokens) {
     // StoreRowsKernel.
@@ -615,13 +613,7 @@ bool SupportsIndexerDecode(const IndexerFusedArgs& a) {
     return false;
   if (!a.project)
     return true;
-  // SmallGemmKernel's whole-pass rows need 16-byte rows of whole passes.
-  const bool aligned = (reinterpret_cast<std::uintptr_t>(a.wk) |
-                        reinterpret_cast<std::uintptr_t>(a.wq) |
-                        reinterpret_cast<std::uintptr_t>(a.x)) %
-                           16 ==
-                       0;
-  return aligned && a.k % (32 * 4 * 4) == 0 &&
+  return a.wk && a.wq && a.x && a.k &&
          (a.type == WeightType::kF32 || a.type == WeightType::kF16 ||
           a.type == WeightType::kBF16);
 }

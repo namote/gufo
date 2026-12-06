@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
+#include "tests/models/qwen4exp/dense_epilogue_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -407,12 +409,8 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
             << ", boundaries and replay exact\n";
 }
 
-// IndexerDecodeFused (one launch) against the separate launches the
-// executor otherwise makes on a GGUF model (EXL3 models never take it)
-// (SmallGemm key and query projections, StoreRows, RmsNormRows, Rope,
-// PoolIndexerBlocks): byte for byte on the raw keys, the queries, the ring and
-// the pooled blocks, in three launches (counters must return to zero), with and
-// without a paged block table and YaRN.
+// Fused and separate indexer projections, norm, RoPE and paged writes
+// are checked against the CPU model at each replay.
 void CheckIndexerFused(unsigned tokens, q::WeightType type, unsigned start,
                        unsigned capacity, bool paged, float factor) {
   constexpr unsigned k = 2560, rotary = 64;
@@ -436,13 +434,14 @@ void CheckIndexerFused(unsigned tokens, q::WeightType type, unsigned start,
     }
     return out;
   };
-  auto* d_wk =
-      Upload(to_weight(MakeValues(std::size_t{kDim} * k, 0x1111U, 0.05F)));
-  auto* d_wq = Upload(
-      to_weight(MakeValues(std::size_t{kHeads} * kDim * k, 0x2222U, 0.05F)));
-  auto* d_x = Upload(MakeValues(std::size_t{tokens} * k, 0x3333U, 1.0F));
-  auto* d_qg = Upload(MakeValues(kDim, 0x4444U, 1.0F));
-  auto* d_kg = Upload(MakeValues(kDim, 0x5555U, 1.0F));
+  const auto wk = to_weight(MakeValues(std::size_t{kDim} * k, 0x1111U, 0.05F));
+  const auto wq =
+      to_weight(MakeValues(std::size_t{kHeads} * kDim * k, 0x2222U, 0.05F));
+  const auto x = MakeValues(std::size_t{tokens} * k, 0x3333U, 1.0F);
+  const auto qg = MakeValues(kDim, 0x4444U, 1.0F),
+             kg = MakeValues(kDim, 0x5555U, 1.0F);
+  auto *d_wk = Upload(wk), *d_wq = Upload(wq);
+  auto *d_x = Upload(x), *d_qg = Upload(qg), *d_kg = Upload(kg);
   const unsigned first = start / kRatio;
   const unsigned pool_grid = (tokens + kRatio - 1) / kRatio + 1;
   // The pooled-row table maps 64-block pages (256 tokens / ratio 4) in
@@ -528,20 +527,60 @@ void CheckIndexerFused(unsigned tokens, q::WeightType type, unsigned start,
       CheckHip(hipFree(p), "free indexer run");
     return out;
   };
-  const auto same = [](const auto& a, const auto& b) {
-    return a.size() == b.size() &&
-           std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+  namespace de = gufo::tests::dense_epilogue;
+  std::vector<float> key(std::size_t(tokens) * kDim),
+      query(std::size_t(tokens) * kHeads * kDim), ring = ring0;
+  std::vector<bool> written_ring(capacity), written_blocks(block_rows);
+  const auto dot = [&](const auto& weights, unsigned r, unsigned t) {
+    float sum = 0;
+    for (unsigned j = 0; j < k; ++j) {
+      const std::uint16_t bits = weights[std::size_t(r) * k + j];
+      const float v = type == q::WeightType::kF16
+                          ? __half2float(std::bit_cast<__half>(bits))
+                          : std::bit_cast<float>(std::uint32_t(bits) << 16);
+      sum = std::fma(v, x[std::size_t(t) * k + j], sum);
+    }
+    return sum;
   };
-  const Out ref = run(false);
-  for (int launch = 0; launch < 6; ++launch) {
-    const Out got = run(true, launch % 2 == 1);
-    if (!same(got.ik, ref.ik) || !same(got.iq, ref.iq) ||
-        !same(got.ring, ref.ring) || !same(got.blocks, ref.blocks))
-      throw std::runtime_error(
-          std::string(launch % 2 == 1 ? "projection-free " : "") +
-          "fused indexer differs from the separate launches: tokens=" +
-          std::to_string(tokens) + " start=" + std::to_string(start) +
-          " launch=" + std::to_string(launch));
+  for (unsigned t = 0; t < tokens; ++t) {
+    const auto row = (start + t) & (capacity - 1);
+    written_ring[row] = true;
+    for (unsigned j = 0; j < kDim; ++j)
+      ring[row * kDim + j] = key[t * kDim + j] = dot(wk, j, t);
+    for (unsigned h = 0; h < kHeads; ++h) {
+      auto head = std::span(query).subspan((t * kHeads + h) * kDim, kDim);
+      for (unsigned j = 0; j < kDim; ++j)
+        head[j] = dot(wq, h * kDim + j, t);
+      de::model::cpu::RmsNorm(head, qg.data(), eps);
+      de::model::cpu::Rope(head.data(), 1, kDim, rotary, t + start, theta,
+                           yarn);
+    }
+  }
+  std::vector<float> pooled(blocks0.begin(), blocks0.end());
+  for (unsigned b = first; b < (start + tokens) / kRatio; ++b) {
+    const auto physical = paged ? table[b / 64] * 64 + b % 64 : b;
+    written_blocks[physical] = true;
+    auto head = std::span(pooled).subspan(physical * kDim, kDim);
+    std::fill(head.begin(), head.end(), 0);
+    for (unsigned t = 0; t < kRatio; ++t)
+      for (unsigned j = 0; j < kDim; ++j)
+        head[j] +=
+            ring[((b * kRatio + t) & (capacity - 1)) * kDim + j] / kRatio;
+    de::model::cpu::RmsNorm(head, kg.data(), eps);
+    de::model::cpu::Rope(head.data(), 1, kDim, rotary, b * kRatio, theta, yarn);
+  }
+  for (int launch = -1; launch < 6; ++launch) {
+    const Out got = run(launch >= 0, launch >= 0 && launch % 2 == 1);
+    de::Check<float>(key, got.ik, "indexer key");
+    de::Check<float>(query, got.iq, "normalized rotary query");
+    for (unsigned row = 0; row < capacity; ++row)
+      de::Check<float>(std::span(ring).subspan(row * kDim, kDim),
+                       std::span(got.ring).subspan(row * kDim, kDim),
+                       "indexer ring", written_ring[row] ? 1e-3F : 0.0F);
+    for (unsigned b = 0; b < block_rows; ++b)
+      de::Check<__half>(std::span(pooled).subspan(b * kDim, kDim),
+                        std::span(got.blocks).subspan(b * kDim, kDim),
+                        "pooled cache", written_blocks[b] ? 0.01F : 0.0F);
     std::vector<unsigned> counters(q::IndexerFusedStateBytes() /
                                    sizeof(unsigned));
     CheckHip(

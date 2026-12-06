@@ -23,7 +23,7 @@ struct QwenPassPrograms {
 struct QwenProgramKey {
   std::uint64_t policy;
   std::size_t exl3_input_elements;
-  bool kv_f16, ssm_split_scratch, blas_lt;
+  bool kv_f16, ssm_split_scratch;
   auto operator<=>(const QwenProgramKey&) const = default;
 };
 

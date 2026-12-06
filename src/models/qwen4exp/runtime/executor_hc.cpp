@@ -305,8 +305,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
   const bool extras =
       n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
-      wide_norm && n_tokens >= 96 && extras &&
-      routes_.hc_projection != route::HcProjection::kNone &&
+      wide_norm && n_tokens >= 96 && extras && routes_.hc_projection &&
       m.down.type == GgmlType::kQ8_0 &&
       route::HcDownF16Tiles(m.down.rows, m.down.cols) &&
       m.down.rows == c.hc_low_rank && m.up.type == GgmlType::kQ8_0 &&
@@ -329,7 +328,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
       !q8_down && !q8_decode_down && format_.decode_mixer_copies &&
       !wide_norm && !MatrixRows(n_tokens) && m.down.type == GgmlType::kF16 &&
       m.up.type == GgmlType::kF16 &&
-      route::HcDownDeepF16(c.hc_count, c.hc_low_rank, m.down.rows, m.down.cols);
+      route::HcDownSiluF16Supported(c.hc_count, c.hc_low_rank, m.down.rows,
+                                    m.down.cols);
   // EXL3 prefill stores the HC gate as F16 (the Q8_0 up GEMM's F16-store
   // variant), halving its write and the vectorized epilogue's read.
   const bool half_gate = !fused_projection && format_.fixed_width_prefill &&
@@ -427,17 +427,13 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
   // projections that follow.
   if (wide_norm) {
     if (fused_projection) {
-      // Flash-Next's eight-row-tile groups or Qwen4's 32 (route::
-      // HcProjection): the same arguments, the same outputs.
-      const auto mix = routes_.hc_projection == route::HcProjection::kRowGroup32
-                           ? qwen4::HcMixF16Gemm32
-                           : HcMixF16Gemm;
-      if (!mix(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
-               xn_input.half,
-               fused_inject && !inject_done ? m.inject.f32() : nullptr,
-               half_only || no_f32 ? nullptr : mixed,
-               static_cast<__half*>(s_.x_half), half_only ? nullptr : s_.x_q8t,
-               inject, n_tokens, c.hidden_size, c.hc_low_rank, stream_)) {
+      if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
+                        xn_input.half,
+                        fused_inject && !inject_done ? m.inject.f32() : nullptr,
+                        half_only || no_f32 ? nullptr : mixed,
+                        static_cast<__half*>(s_.x_half),
+                        half_only ? nullptr : s_.x_q8t, inject, n_tokens,
+                        c.hidden_size, c.hc_low_rank, stream_)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }

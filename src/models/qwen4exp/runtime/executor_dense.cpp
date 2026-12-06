@@ -5,6 +5,8 @@
 
 #include "src/core/adapt/add_term_plan.hpp"
 #include "src/families/decoder/projection.hpp"
+#include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/gemm/projection_bands.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
@@ -69,6 +71,8 @@ struct Executor::ProjectionCall {
 };
 
 struct Executor::DenseRun {
+  using LibraryBands =
+      gufo::hip::gemm::ProjectionBands<const gufo::hip::HipblasLtGemm::Plan*>;
   Executor& e;
   ProjectionLaunch launch;
   const DeviceTensor& w;
@@ -78,7 +82,7 @@ struct Executor::DenseRun {
   PlainPrefillLaunch plain;
   SmallGemmLaunch small;
   Exl3DecodeLaunch decode;
-  const std::vector<BlasLt::Plan*>* library;
+  const DenseRun::LibraryBands* library;
   std::string* error;
 
   bool head() {
@@ -131,9 +135,31 @@ struct Executor::DenseRun {
     return DenseBf16Gemm(w.data, launch.input.half, out, rows, w.rows, w.cols,
                          launch.stream);
   }
-  bool library_gemm() {
-    return e.blaslt_->Run(*(*library)[rows], w.data, launch.input.half, out,
-                          error);
+  template<bool Bfloat>
+  bool prepared_gemm() {
+    const __half* input = launch.input.half;
+    float* output = out;
+    try {
+      library->ForEach(rows, [&](auto count, const auto* plan) {
+        if (plan) {
+          e.blaslt_->RunExact(*plan, w.data, input, output, launch.stream);
+        } else {
+          const bool ok =
+              Bfloat ? DenseBf16Gemm(w.data, input, output, count, w.rows,
+                                     w.cols, launch.stream)
+                     : UnquantizedF16Gemm(w.data, input, output, count, w.rows,
+                                          w.cols, launch.stream);
+          if (!ok)
+            throw std::runtime_error("native 16-bit projection failed");
+        }
+        input += count * w.cols;
+        output += count * w.rows;
+      });
+      return true;
+    } catch (const std::exception& ex) {
+      AssignError(error, ex.what());
+      return false;
+    }
   }
   template<bool Bfloat>
   bool narrow() {
@@ -375,7 +401,7 @@ struct Executor::GroupRun {
       const auto& l = *w.exl3;
       gufo::hip::LaunchExl3PrefillGemmGrouped(
           gemms + i, g.end[i] - i, n, w.cols, g.direct ? w.rows : l.n, l.rate,
-          l.codebook, false, stream, g.direct);
+          l.codebook, false, stream, g.direct, e.compute_units_);
       if (e.diagnostics_active_)
         ++e.cycle_diagnostics_.prefill_dense_gemm_groups;
     }
@@ -451,10 +477,9 @@ struct Executor::DensePrograms {
     SmallGemmLaunch small;
     bool half_route;
     std::array<Exl3DecodeKernels, 2> decode;
-    const std::vector<BlasLt::Plan*>* library;
+    const DenseRun::LibraryBands* library;
   };
-  std::map<std::tuple<hipDataType, unsigned, unsigned>,
-           std::vector<BlasLt::Plan*>>
+  std::map<std::tuple<hipDataType, unsigned, unsigned>, DenseRun::LibraryBands>
       library;
   std::map<decoder::DenseGeometry, decoder::DensePlans> layouts;
   std::unordered_map<const DeviceTensor*, Weight> weights;
@@ -601,7 +626,6 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
 }
 
 void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
-  const auto& c = config();
   const auto kernels = DenseRun::Kernels();
   auto cache = std::make_shared<DensePrograms>();
   using W = decoder::DenseWeight;
@@ -626,23 +650,18 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
     const bool library =
         !format_.stable_projections &&
         (family == W::kHalf || family == W::kBfloat) &&
-        !BlasLt::UsesOwnKernel(precision, w.rows, w.cols, c.hidden_size);
-    const std::vector<BlasLt::Plan*>* descriptors = nullptr;
+        !gufo::hip::gemm::PreferTiledProjection(w.rows, w.cols);
+    const DenseRun::LibraryBands* descriptors = nullptr;
     if (library) {
-      auto [entry, added] =
-          cache->library.try_emplace({precision, w.rows, w.cols});
-      if (added) {
-        auto& plans = entry->second;
-        plans.resize(std::size_t{max_pass_rows_} + 1);
-        for (unsigned rows = 1; rows <= max_pass_rows_; ++rows) {
-          std::string error;
-          plans[rows] =
-              blaslt_->FindPlan(precision, w.rows, rows, w.cols, &error);
-          if (!plans[rows])
-            throw std::runtime_error(error);
-        }
-      }
-      descriptors = &entry->second;
+      const auto it =
+          cache->library
+              .try_emplace({precision, w.rows, w.cols}, max_pass_rows_, false,
+                           [&](std::size_t rows) {
+                             return blaslt_->PrepareExact(precision, rows,
+                                                          w.rows, w.cols);
+                           })
+              .first;
+      descriptors = &it->second;
     }
     const decoder::DenseGeometry geometry{
         family, format_.stable_projections,
@@ -652,7 +671,9 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
     auto table = kernels;
     if (library)
       table[family == W::kBfloat ? "bgemm" : "hgemm"] =
-          core::plan::FamilyKernel<&DenseRun::library_gemm>;
+          family == W::kBfloat
+              ? core::plan::FamilyKernel<&DenseRun::prepared_gemm<true>>
+              : core::plan::FamilyKernel<&DenseRun::prepared_gemm<false>>;
     const auto it = cache->layouts.try_emplace(geometry, geometry, table).first;
     const bool plain = !head && !w.exl3 && family != W::kQ8;
     const auto type = plain ? SmallType(w.type) : WeightType::kF32;
@@ -665,9 +686,8 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
         &slot,
         DensePrograms::Weight{
             &it->second, binding, ProjectionCall::Bind(!binding.parts.empty()),
-            plain ? ResolvePlainPrefill(type, w.rows, w.cols) : nullptr,
-            plain ? ResolveSmallGemm(type, format_.stable_projections)
-                  : nullptr,
+            plain ? ResolvePlainPrefill(type) : nullptr,
+            plain ? ResolveSmallGemm(type) : nullptr,
             family == W::kQ8 && geometry.half_gemm, decode, descriptors});
   };
   auto mixer = [&](const DeviceMixer& m) {

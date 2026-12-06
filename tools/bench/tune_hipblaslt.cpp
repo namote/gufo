@@ -225,6 +225,7 @@ int Run(std::span<const char* const> arguments) {
       .plan_database_path = {},
       .tuning_workspace_bytes = options.workspace_bytes,
       .ignore_environment = true,
+      .workspace_stream = stream.Get(),
   });
   const gufo::hip::HipblasLtTuningOptions tuning_options{
       .warmup = options.warmup,

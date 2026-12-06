@@ -33,6 +33,7 @@
 #include "src/core/session_mode.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
@@ -43,7 +44,6 @@
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
-#include "src/models/qwen4exp/runtime/blaslt.hpp"
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 
 namespace gufo::core::plan {
@@ -1767,6 +1767,7 @@ private:
 
   const DeviceModel* model_{nullptr};
   route::RoutePolicy routes_;
+  int compute_units_{};
   FormatPolicy format_;
   NgramTable* ngram_{nullptr};
   Options options_;
@@ -1828,7 +1829,7 @@ private:
   void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused (upstream #894)
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
-  std::unique_ptr<BlasLt> blaslt_;
+  std::unique_ptr<gufo::hip::HipblasLtGemm> blaslt_;
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.
   struct Scratch {

@@ -13,18 +13,6 @@
   "_ZN4gufo3hip24Q8KBlockGEMVKernel_2RowsILj4ELNS_4core8GgmlTypeE0EEEvPKvS3_PKfPfmm": {
    "max_scratch": 8
   },
-  "_ZN4gufo3hip25FusedQKVProjectionsKernelEPKvNS_4core8GgmlTypeES2_S4_S2_S4_PKfPfS7_S7_mmm": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo3hip30FastFusedSwiGLUGEMVBlockKernelEPKvNS_4core8GgmlTypeES2_S4_PKfPfmm": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo3hip30FusedSSMInputProjectionsKernelEPKvNS_4core8GgmlTypeES2_S4_S2_S4_S2_S4_PKfPfS7_S7_S7_mmmm": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo3hip33BatchedExactBf16GEMMFp32VecKernelILj16ELm24ELm2ELb1ELj64ELm1ELb0EEEvPK12hip_bfloat16PKfPfmm": {
-   "max_scratch": 28
-  },
   "_ZN4gufo3hip35SmallBatchKQuantExactFp32GEMMKernelILj16ELm6ELm3ELNS_4core8GgmlTypeE12ELm2ELj12ELm1ELb1ELm6ELj64ELj32ELb0ELb0ELb0EEEvPKvPKfPfmmm": {
    "max_scratch": 16,
    "note": "Q4_K batch 6 wave64 (27B FFN up): 3 spills outside the K loop. Every no-spill variant is slower or noise (MinWaves 10/8 +1.1/-0.8 %, token steps +16-18 %); FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
@@ -33,16 +21,10 @@
    "max_scratch": 16,
    "note": "Q4_K batch 7 wave64 (27B 6144/10240/12288-row projections): 3 spills outside the K loop. Every no-spill variant is slower (MinWaves 10/8 +5.6-21.4 %); FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
   },
-  "_ZN4gufo3hip36Wave32FusedQKVProjectionsKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_S3_S5_PKfPfS8_S8_mmm": {
-   "max_scratch": 8
-  },
   "_ZN4gufo3hip37Wave32FusedQuantSwiGLUGEMVKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_PKfPfmm": {
    "max_scratch": 8
   },
   "_ZN4gufo3hip38Wave32FusedQuantSwiGLUGEMVKernel_2RowsILj4ELNS_4core8GgmlTypeE0ELS3_0EEEvPKvS3_S5_S3_PKfPfmm": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo3hip41Wave32FusedSSMInputProjectionsKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_S3_S5_S3_S5_PKfPfS8_S8_S8_mmmm": {
    "max_scratch": 8
   },
   "_ZN4gufo3hip7kernels37dflash_selector_finalize_batch_kernelEPKfPKjS3_PK12hip_bfloat16S8_PjPfS3_S9_SA_NS1_13SelectorBatchEjjj": {
@@ -56,12 +38,6 @@
   },
   "_ZN4gufo6models8qwen4exp4rocm12_GLOBAL__N_121QuantizeColumnsKernelEPKfjjPNS1_3q4k5BlockE": {
    "max_scratch": 1296
-  },
-  "_ZN4gufo6models8qwen4exp4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb0ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
-   "max_scratch": 544
-  },
-  "_ZN4gufo6models8qwen4exp4rocm18DenseF16GEMMKernelILi256ELi128ELi1ELi8ELi1ELi4ELb0ELb0ELb1ELb0ELb0ELb0ELb1ELNS2_10WeightTypeE1ELb0ELb0EEEvPKvPK6__halfPfmmmS9_PS7_PvPKfSA_NS2_25AttentionProjectionOutputEjmj": {
-   "max_scratch": 544
   },
   "_ZN4gufo6models8inkling23hip12_GLOBAL__N_112conv_state_kEPKfPfii": {
    "max_scratch": 16

@@ -11,13 +11,9 @@ instances of the shared kernels. What is here, for whoever replaces it:
 | --- | --- | --- |
 | `kernels.hpp` | | Launchers; each takes the arguments of the shared launcher it replaces |
 | `routed_down.hip.cpp` | `RoutedDownF16Kernel<kQ5_K>` | mmq routed experts of the Q5_K-down layers (route::RoutedDown::kQ5K) |
-| `dense_gemm.hip.cpp` | `DenseF16GEMMKernel` epilogues for 16 heads and 8192 conv channels, `HcMixF16Gemm` with 32-row-tile groups, the four-row-tile SSM output projection | Dense + PrepareAttention, Dense + SsmConv, W8A8 down + Dense up + mixer, W8A8 output projection |
 
 Upstream paths are under `src/models/qwen4_35b_a3b/kernels/rocm/` at
 `816c2f8a`; each file's header names what it took.
-`dense_gemm.hip.cpp` and `routed_down.hip.cpp` instantiate the shared bodies
-`../dense_gemm.hpp` and `../routed_down.hpp` with the
-Qwen4 constants or format.
 
 The one upstream kernel imported before this directory
 existed, the native Q6_K output-head GEMV (`mul_mat_vec_q6k_dense` and

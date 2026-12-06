@@ -907,6 +907,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
 
   std::unique_ptr<Executor> e(new Executor());
+  int device = 0;
+  if (!Check(hipGetDevice(&device), "select GEMM device", error_msg) ||
+      !Check(
+          hipDeviceGetAttribute(&e->compute_units_,
+                                hipDeviceAttributeMultiprocessorCount, device),
+          "query GEMM compute units", error_msg))
+    return nullptr;
   e->model_ = &model;
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
@@ -930,12 +937,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (options.wide_batch > e->options_.max_batch && mmq_experts) {
     e->wide_unavailable_ = "mmq_routed_experts";
   } else if (options.wide_batch > e->options_.max_batch) {
-    int device = 0;
     std::string reason;
-    if (hipGetDevice(&device) != hipSuccess) {
-      (void)hipGetLastError();
-      reason = "no_device";
-    } else if (auto pages = hip::VmmScratchPages(device, &reason)) {
+    if (auto pages = hip::VmmScratchPages(device, &reason)) {
       e->scratch_arena_ = hip::ScratchArena::Reserve(
           std::move(pages), std::size_t{options.wide_batch} * kArenaRowBytes,
           &reason);
@@ -1033,10 +1036,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Pinned host staging serves both scratch sets: Tw is the widest pass.
   const std::size_t T = e->options_.max_batch;
   const std::size_t Tw = e->max_pass_rows_;
-  e->blaslt_ = BlasLt::Create(e->stream_, error_msg, c.hidden_size);
-  if (e->blaslt_ == nullptr) {
-    return nullptr;
-  }
+  e->blaslt_ = std::make_unique<gufo::hip::HipblasLtGemm>(
+      gufo::hip::HipblasLtGemmOptions{.ignore_environment = true});
   const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
   const std::size_t wide_slots = Tw * c.num_experts_used;

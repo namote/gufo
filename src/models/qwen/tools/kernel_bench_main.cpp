@@ -24,6 +24,7 @@
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/diagnostics/system_inventory.h"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/kernels/rocm/gemm/blas.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/ops.hpp"
@@ -584,23 +585,24 @@ gufo::bench::KernelBenchResult BenchmarkGemm(std::size_t batch_size,
     FillBytes(weights, 0x3f, stream);
     FillBytes(input, 0x3f, stream);
     operand_value = Bf16FromBits(kBf16PatternBits);
-    gufo::hip::HipblasLtGemm hipblaslt;
+    gufo::hip::HipblasLtGemm hipblaslt({.workspace_stream = stream});
+    used_hipblaslt = hipblaslt.PrepareBf16(batch_size, options.m, options.k);
+    hipblaslt_rejected = !used_hipblaslt;
+    if (!used_hipblaslt)
+      hipblaslt.PrepareBf16Range(batch_size, options.m, options.k);
     samples_us = MeasureKernel(options, marker, stream, [&] {
       gufo::hip::HipblasLtDispatchInfo current_info;
       auto* current_info_ptr = dispatch_captured ? nullptr : &current_info;
-      if (hipblaslt.RunBf16(weights.Get(), input.Get(), output.Get(),
-                            batch_size, options.m, options.k, stream,
-                            current_info_ptr)) {
-        used_hipblaslt = true;
+      if (used_hipblaslt) {
+        hipblaslt.RunBf16(weights.Get(), input.Get(), output.Get(), batch_size,
+                          options.m, options.k, stream, current_info_ptr);
         if (current_info_ptr != nullptr) {
           dispatch_info = std::move(current_info);
           dispatch_captured = true;
         }
       } else {
-        hipblaslt_rejected = true;
-        gufo::hip::LaunchHipblasGEMMBF16(hipblas.Get(), weights.Get(),
-                                         input.Get(), output.Get(), batch_size,
-                                         options.m, options.k, stream);
+        hipblaslt.RunPreparedBf16(weights.Get(), input.Get(), output.Get(),
+                                  batch_size, options.m, options.k, stream);
       }
     });
   } else {
@@ -610,9 +612,9 @@ gufo::bench::KernelBenchResult BenchmarkGemm(std::size_t batch_size,
     FillBytes(input, 0x3c, stream);
     operand_value = FloatFromBits(kFloatPatternBits);
     samples_us = MeasureKernel(options, marker, stream, [&] {
-      gufo::hip::LaunchHipblasGEMM(hipblas.Get(), weights.Get(), false,
-                                   input.Get(), output.Get(), batch_size,
-                                   options.m, options.k, nullptr, stream);
+      gufo::hip::gemm::BlasProjection(hipblas.Get(), HIP_R_32F, weights.Get(),
+                                      input.Get(), output.Get(), batch_size,
+                                      options.m, options.k, stream);
     });
   }
 
@@ -645,7 +647,7 @@ gufo::bench::KernelBenchResult BenchmarkGemm(std::size_t batch_size,
 
   gufo::bench::KernelBenchResult result;
   result.kernel = "gemm";
-  result.backend = used_hipblaslt ? "hipblaslt" : "hipblas";
+  result.backend = used_hipblaslt ? "hipblaslt" : is_bf16 ? "wmma" : "hipblas";
   result.marker = marker;
   result.data_type = options.data_type;
   result.layout = "row_major";

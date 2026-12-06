@@ -24,6 +24,7 @@
 #include "src/core/hip/detail/kvarn_device.hpp"
 #include "src/core/hip/kv_block_table.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
@@ -559,151 +560,23 @@ __device__ __forceinline__ RasterTile GroupedRasterTile() {
   return {first + (rem % width), rem % width, rem / width, width};
 }
 
-/// One weight row of SmallGemmKernel on the calling wave: the row is read
-/// once (four consecutive elements per lane per step) while up to eight
-/// tokens accumulate in registers, then a wave reduction per token.
-template<WeightType type, unsigned tokens, bool kWhole = false,
-         bool stable = false, bool kHcDown = false, bool kTailVector = false,
-         unsigned kDeepSteps = 0>
-__device__ __forceinline__ void SmallGemmRow(const void* w, const float* x,
-                                             float* out, std::uint32_t m,
-                                             std::uint32_t k, std::uint32_t row,
-                                             std::uint32_t lane) {
-  static_assert(!kHcDown || (stable && type == WeightType::kF16));
-  const auto* wrow =
-      static_cast<const std::uint8_t*>(w) + RowBytes(type, k) * row;
-  // A lane's steps are loaded kSteps at a time so their reads overlap (one
-  // step at a time leaves a decode-sized projection latency-bound); the
-  // steps still accumulate one after another, in order. kDeepSteps (whole
-  // passes only) keeps more of a long row's steps in flight.
-  static_assert(kDeepSteps == 0 || kWhole);
-  constexpr unsigned kSteps = kDeepSteps != 0                   ? kDeepSteps
-                              : stable || kWhole || tokens <= 2 ? 4
-                                                                : 2;
-  const std::uint32_t stride = warpSize * 4;
-  float acc[tokens] = {};
-  for (std::uint32_t i_base = lane * 4; i_base < k; i_base += stride * kSteps) {
-    float wv[kSteps][4];
-    float xv[kSteps][tokens][4];
-#pragma unroll
-    for (unsigned st = 0; st < kSteps; ++st) {
-      const std::uint32_t i0 = i_base + st * stride;
-      if constexpr (kWhole || kTailVector) {
-        if constexpr (kTailVector) {
-          // HC-up has K=320: a lane's four values are wholly valid or
-          // absent. Do not read the missing steps of the four-step pass.
-          if (i0 >= k) {
-#pragma unroll
-            for (unsigned r = 0; r < 4; ++r) {
-              wv[st][r] = 0.0F;
-#pragma unroll
-              for (unsigned j = 0; j < tokens; ++j)
-                xv[st][j][r] = 0.0F;
-            }
-            continue;
-          }
-        }
-        // Rows of whole passes (k a multiple of stride * kSteps): every step
-        // is in range, so the four elements arrive as one load: 16 bytes for
-        // F32, 8 bytes for F16/BF16 (widened exactly, as RowElement does).
-        if constexpr (type == WeightType::kF32) {
-          const float4 w4 = reinterpret_cast<const float4*>(
-              static_cast<const void*>(wrow))[i0 / 4];
-          wv[st][0] = w4.x;
-          wv[st][1] = w4.y;
-          wv[st][2] = w4.z;
-          wv[st][3] = w4.w;
-        } else {
-          static_assert(type == WeightType::kF16 || type == WeightType::kBF16);
-          const ushort4 h4 = reinterpret_cast<const ushort4*>(
-              static_cast<const void*>(wrow))[i0 / 4];
-          if constexpr (type == WeightType::kBF16) {
-            wv[st][0] = Bf16ToF32(h4.x);
-            wv[st][1] = Bf16ToF32(h4.y);
-            wv[st][2] = Bf16ToF32(h4.z);
-            wv[st][3] = Bf16ToF32(h4.w);
-          } else {
-            wv[st][0] = __half2float(__ushort_as_half(h4.x));
-            wv[st][1] = __half2float(__ushort_as_half(h4.y));
-            wv[st][2] = __half2float(__ushort_as_half(h4.z));
-            wv[st][3] = __half2float(__ushort_as_half(h4.w));
-          }
-        }
-#pragma unroll
-        for (unsigned j = 0; j < tokens; ++j) {
-          const float4 x4 = reinterpret_cast<const float4*>(
-              x + static_cast<std::size_t>(j) * k)[i0 / 4];
-          xv[st][j][0] = x4.x;
-          xv[st][j][1] = x4.y;
-          xv[st][j][2] = x4.z;
-          xv[st][j][3] = x4.w;
-        }
-        continue;
-      }
-#pragma unroll
-      for (unsigned r = 0; r < 4; ++r) {
-        wv[st][r] = i0 + r < k ? RowElement(wrow, type, i0 + r) : 0.0f;
-      }
-#pragma unroll
-      for (unsigned j = 0; j < tokens; ++j) {
-        const float* xr = x + static_cast<std::size_t>(j) * k + i0;
-#pragma unroll
-        for (unsigned r = 0; r < 4; ++r) {
-          xv[st][j][r] = i0 + r < k ? xr[r] : 0.0f;
-        }
-      }
-    }
-#pragma unroll
-    for (unsigned st = 0; st < kSteps; ++st) {
-      const std::uint32_t i0 = i_base + st * stride;
-      if (!kWhole && i0 >= k) {
-        break;
-      }
-#pragma unroll
-      for (unsigned j = 0; j < tokens; ++j) {
-        if constexpr (stable) {
-          // EXL3's unquantized operands keep FP32 inputs and an explicit
-          // FMA chain in every phase, including ragged HC mixer widths.
-          float a = acc[j];
-#pragma unroll
-          for (unsigned r = 0; r < 4; ++r) {
-            const float w32 = Materialize(wv[st][r]);
-            const float x32 = Materialize(xv[st][j][r]);
-            a = Materialize(__builtin_fmaf(w32, x32, a));
-          }
-          acc[j] = a;
-          continue;
-        }
-        if constexpr (kWhole) {
-          // The bounds-checked path compiles acc + dot to one FMA chain
-          // from acc in element order; spelled out so it cannot reassociate.
-          float a = acc[j];
-#pragma unroll
-          for (unsigned r = 0; r < 4; ++r) {
-            a = __builtin_fmaf(wv[st][r], xv[st][j][r], a);
-          }
-          acc[j] = Materialize(a);
-          continue;
-        }
-        float dot = 0.0f;
-#pragma unroll
-        for (unsigned r = 0; r < 4; ++r) {
-          dot += wv[st][r] * xv[st][j][r];
-        }
-        acc[j] = Materialize(acc[j] + dot);
-      }
-    }
-  }
-#pragma unroll
-  for (unsigned j = 0; j < tokens; ++j) {
-    const float total = WaveSum(acc[j]);
-    if (lane == 0) {
-      // Preserve the F32 store boundary of SmallGemmStable + SiluScale. The
-      // reduction and every input product above are shared with that path.
-      out[static_cast<std::size_t>(j) * m + row] =
-          kHcDown ? SiluF(Materialize(total) * 0.25F) : total;
-    }
-  }
+template<WeightType Type>
+using DenseWeight = std::conditional_t<
+    Type == WeightType::kF32, float,
+    std::conditional_t<Type == WeightType::kF16, __half, hip_bfloat16>>;
+
+// The fused consumers reserve one wave per output row.
+template<WeightType Type, unsigned Tokens>
+__device__ void ProjectRow(const void* weights, const float* x, float* out,
+                           unsigned m, unsigned k, unsigned row,
+                           unsigned lane) {
+  const auto* w =
+      static_cast<const DenseWeight<Type>*>(weights) + std::size_t{row} * k;
+  float sums[Tokens];
+  ::gufo::hip::gemm::RowDots(w, x, k, k, Tokens, sums);
+  if (!lane)
+    for (unsigned t = 0; t < Tokens; ++t)
+      out[std::size_t{t} * m + row] = sums[t];
 }
 
 // The separate four-tap convolution's F32 rounding order (SsmConv4Kernel),

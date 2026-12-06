@@ -17,7 +17,6 @@ struct Executor::GdnPrograms {
     Exl3InputSlabs decode_slab{};
     const std::uint16_t* prefill_suh{};
     WeightType alpha_type{};
-    decltype(&DenseF16SsmGemm) conv{};
   };
   std::map<GdnGeometry, GdnPlanSet> shapes;
   std::vector<Layer> layers;
@@ -61,11 +60,11 @@ struct Executor::GdnRun {
     }
   }
   bool convolve() {
-    if (!layer.conv(l.ssm_in.data, mixed.half, l.ssm_conv1d.f32(),
-                    state.conv_state, e.s_.qkvz, e.s_.conv_scratch, n_tokens,
-                    l.ssm_in.rows, l.ssm_in.cols, c().SsmConvChannels(),
-                    c().ssm_conv_kernel, e.stream_, checkpoint.tokens,
-                    e.side_stream_, e.side_start_)) {
+    if (!DenseF16SsmGemm(l.ssm_in.data, mixed.half, l.ssm_conv1d.f32(),
+                         state.conv_state, e.s_.qkvz, e.s_.conv_scratch,
+                         n_tokens, l.ssm_in.rows, l.ssm_in.cols,
+                         c().SsmConvChannels(), c().ssm_conv_kernel, e.stream_,
+                         checkpoint.tokens, e.side_stream_, e.side_start_)) {
       AssignError(error_msg, "fused SSM convolution launch failed");
       return false;
     }
@@ -204,7 +203,6 @@ struct Executor::GdnRun {
         {"recurrence", FamilyKernel<&G::recurrence>},
         {"recurrence_alpha", FamilyKernel<&G::recurrence_alpha>},
         {"out_half", FamilyKernel<&G::project_half<DenseF16Gemm>>},
-        {"out_half4", FamilyKernel<&G::project_half<qwen4::SsmOutF16Gemm>>},
         {"out_q8", FamilyKernel<&G::project_q8>},
         {"out_tiled", FamilyKernel<&G::project_tiled>},
         {"out", FamilyKernel<&G::project_float>}};
@@ -251,10 +249,9 @@ void Executor::PrepareGdnPlans() {
         l.ssm_in.cols <= model_->max_half_cols() &&
         c.ssm_conv_kernel == kSsmConvTaps;
     const auto convolution =
-        packed_f16 ? route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols,
-                                               c.SsmConvChannels())
-                   : route::SsmConv::kNone;
-    const auto half = route::SsmOutF16Kernel(w.rows, w.cols);
+        packed_f16 && route::SsmFusedConvSupported(l.ssm_in.rows, l.ssm_in.cols,
+                                                   c.SsmConvChannels());
+    const auto half = route::SsmOutF16Supported(w.rows, w.cols);
     GdnGeometry geometry{
         .hidden = c.hidden_size,
         .channels = c.SsmConvChannels(),
@@ -264,10 +261,8 @@ void Executor::PrepareGdnPlans() {
         .input = loaded.packed    ? GdnInput::kPacked
                  : l.ssm_qkv.exl3 ? GdnInput::kGroup
                                   : GdnInput::kSeparate,
-        .conv = convolution != route::SsmConv::kNone,
-        .half_group = half == route::SsmOutF16::kRowGroup4   ? 4U
-                      : half == route::SsmOutF16::kRowGroup5 ? 5U
-                                                             : 0U,
+        .conv = convolution,
+        .half_padded = half,
         .plain_alpha = !ab.exl3,
         .fused_alpha = plain && format_.fused_decode_kernels &&
                        ab.rows == 2 * c.ssm_num_v_heads,
@@ -286,9 +281,6 @@ void Executor::PrepareGdnPlans() {
                 ? 0U
                 : unsigned(l.ssm_qkv.type == GgmlType::kQ8_0) |
                       (unsigned(l.ssm_gate.type == GgmlType::kQ8_0) << 1)};
-    loaded.conv = convolution == route::SsmConv::kQwen4
-                      ? qwen4::DenseF16SsmGemm8192
-                      : DenseF16SsmGemm;
     if (geometry.prefill_rotate) {
       loaded.prefill_suh = output->suh;
       // A row offset preserves the required alignment whenever the

@@ -6,6 +6,8 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
 namespace gufo::hip {
 namespace {
@@ -240,7 +242,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const void* __restrict__ w, const short* __restrict__ x,
     float* __restrict__ y, int batch, int m, int k,
     const float* __restrict__ gate, const void* __restrict__ up = nullptr,
-    const std::int32_t* __restrict__ row_exponents = nullptr) {
+    const std::int32_t* __restrict__ row_exponents = nullptr,
+    unsigned group_shift = 3) {
   // EXL3 instances read svh (FP16) through `gate`, unused by their kStore and
   // kResidual epilogues, so the GGUF instances keep their signature.
   constexpr bool Trellis = TrellisBits > 0;
@@ -299,14 +302,6 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   {
     // Wider row groups improve input reuse for these large projections.
     // Long Q5 reductions and mixed gate/up decoders retain smaller groups.
-    unsigned group_shift = 3;
-    // This long-K EXL3 projection benefits from reusing each weight tile
-    // across token blocks before advancing to the next output-channel tile.
-    if constexpr (BM == 256 && BN == 256 && Trellis && Batching == 1 &&
-                  Epilogue == HalfEpilogue::kStore) {
-      if (k == 6144 && m == 2560 && batch == 2048 && gridDim.z == 1)
-        group_shift = 0;
-    }
     if constexpr (BM == 256 && BN == 256 && !Mixed) {
       if constexpr (Type == gufo::core::GgmlType::kIQ4_XS)
         group_shift = 5;
@@ -391,10 +386,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   // Hoisted 64-bit row bases, clamped so an out-of-range row reads row m-1 and
   // is masked out at the store instead of branching in the K loop.
   const std::uint8_t* w_row[PFA];
-  // kF16: unquantized FP16 rows (EXL3 plain operands), staged as they are.
-  const std::size_t row_bytes = Type == gufo::core::GgmlType::kF16
-                                    ? static_cast<std::size_t>(k) * 2
-                                    : gufo::hip::QuantRowBytes(Type, k);
+  const std::size_t row_bytes = gufo::hip::QuantRowBytes(Type, k);
   const std::size_t up_row_bytes = gufo::hip::QuantRowBytes(UpType, k);
   if constexpr (!Trellis) {
 #pragma unroll
@@ -524,11 +516,6 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             const auto packed = LoadIqHalf<Type>(w_row[p], unsigned(kk));
             ra[p][0] = packed.low;
             ra[p][1] = packed.high;
-          } else if constexpr (Type == gufo::core::GgmlType::kF16) {
-            const auto* src =
-                reinterpret_cast<const uint4*>(w_row[p] + std::size_t(kk) * 32);
-            ra[p][0] = src[0];
-            ra[p][1] = src[1];
           } else {
             gufo::hip::QuantSub16 q;
             gufo::hip::DecodeQuantSub16<true>(Type, w_row[p], kk, q);
@@ -931,7 +918,7 @@ __global__ void HalfNorm(const float* x, const float* residual,
   for (std::size_t i = tid; i < dim; i += 256) {
     const float v =
         residual ? __fadd_rn(x[base + i], residual[base + i]) : x[base + i];
-    sum_sq += v * v;
+    sum_sq = __fmaf_rn(v, v, sum_sq);
   }
   __shared__ float sums[256];
   sums[tid] = sum_sq;
@@ -950,40 +937,7 @@ __global__ void HalfNorm(const float* x, const float* residual,
     out[base + i] = RoundActivation(__fmul_rn(v * inv, weight[i]));
   }
 }
-__global__ void HalfNorm5120(const float* __restrict__ x,
-                             const float* __restrict__ weight,
-                             __half* __restrict__ out, float eps) {
-  constexpr unsigned Dim = 5120, Elements = Dim / 256;
-  const unsigned row = blockIdx.x, tid = threadIdx.x;
-  const std::size_t base = std::size_t(row) * Dim;
-  float sum_sq = 0;
-#pragma unroll
-  for (unsigned j = 0; j < Elements; ++j) {
-    const float v = x[base + j * 256 + tid];
-    // Explicit FMAs preserve which square rounds first when LLVM unrolls
-    // the loop; contracting two ordinary products can swap that boundary.
-    sum_sq = __fmaf_rn(v, v, sum_sq);
-  }
-  __shared__ float sums[256];
-  sums[tid] = sum_sq;
-  __syncthreads();
-  for (unsigned stride = 128; stride; stride /= 2) {
-    if (tid < stride)
-      sums[tid] += sums[tid + stride];
-    __syncthreads();
-  }
-  const float inv = rsqrtf(sums[0] / static_cast<float>(Dim) + eps);
-#pragma unroll
-  for (unsigned j = 0; j < Elements; ++j) {
-    const unsigned i = j * 256 + tid;
-    out[base + i] = RoundActivation(__fmul_rn(x[base + i] * inv, weight[i]));
-  }
-}
-
-// Rotated FP16 RMSNorm for a rotated attn_in/ffn_in group. The normed value
-// follows HalfNorm5120 (Dim == 5120) or HalfNorm (no residual) exactly; the
-// row is then staged in dynamic LDS, rotated and rounded to FP16 once.
-template<unsigned Dim>
+// Normalize in F32 and rotate in LDS before narrowing the row.
 __global__ void HalfNormRotated(const float* __restrict__ x,
                                 const float* __restrict__ weight,
                                 __half* __restrict__ out, std::size_t dim,
@@ -993,17 +947,9 @@ __global__ void HalfNormRotated(const float* __restrict__ x,
   const unsigned row = blockIdx.x, tid = threadIdx.x;
   const std::size_t base = std::size_t(row) * dim;
   float sum_sq = 0;
-  if constexpr (Dim != 0) {
-#pragma unroll
-    for (unsigned j = 0; j < Dim / 256; ++j) {
-      const float v = x[base + j * 256 + tid];
-      sum_sq = __fmaf_rn(v, v, sum_sq);
-    }
-  } else {
-    for (std::size_t i = tid; i < dim; i += 256) {
-      const float v = x[base + i];
-      sum_sq += v * v;
-    }
+  for (std::size_t i = tid; i < dim; i += 256) {
+    const float v = x[base + i];
+    sum_sq = __fmaf_rn(v, v, sum_sq);
   }
   __shared__ float sums[256];
   sums[tid] = sum_sq;
@@ -1075,11 +1021,6 @@ void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
                               const float* weight, float* sum_out, void* out,
                               std::size_t batch, std::size_t dim, float eps,
                               hipStream_t stream) {
-  if (dim == 5120 && residual == nullptr && sum_out == nullptr) {
-    HalfNorm5120<<<batch, 256, 0, stream>>>(x, weight,
-                                            static_cast<__half*>(out), eps);
-    return;
-  }
   HalfNorm<<<batch, 256, 0, stream>>>(x, residual, weight, sum_out,
                                       static_cast<__half*>(out), dim, eps);
 }
@@ -1089,12 +1030,7 @@ void LaunchBatchedRMSNormRotatedFp16(const float* x, const float* weight,
                                      const std::uint32_t* signs,
                                      hipStream_t stream) {
   const std::size_t lds = dim * sizeof(float);
-  if (dim == 5120) {
-    HalfNormRotated<5120><<<batch, 256, lds, stream>>>(
-        x, weight, static_cast<__half*>(out), dim, eps, signs);
-    return;
-  }
-  HalfNormRotated<0><<<batch, 256, lds, stream>>>(
+  HalfNormRotated<<<batch, 256, lds, stream>>>(
       x, weight, static_cast<__half*>(out), dim, eps, signs);
 }
 void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
@@ -1202,19 +1138,10 @@ bool Exl3GemmShapeSupported(std::uint32_t k, std::uint32_t n,
 
 namespace {
 
-// Tiles (weight rows x tokens): narrow batches (<= 64 rows, X3b) 128 x 64,
-// so one token block reads the weights once; prefill 256 x 256, or 128 x 256
-// when n is not a multiple of 256 (Flash-Next's 640-wide expert outputs).
-enum class Exl3Tile { kNarrow, kWide, kWideHalf };
-
-Exl3Tile PickExl3Tile(std::size_t rows, std::uint32_t n) {
-  if (rows <= 64)
-    return Exl3Tile::kNarrow;
-  return n % 256 == 0 ? Exl3Tile::kWide : Exl3Tile::kWideHalf;
-}
+using gemm::PrefillTile;
 
 template<int Bits, HalfEpilogue Epilogue, int Grouped>
-void LaunchExl3Tile(Exl3Tile tile, const void* w, const void* x, float* y,
+void LaunchExl3Tile(PrefillTile tile, const void* w, const void* x, float* y,
                     std::size_t rows, std::uint32_t n, std::uint32_t k,
                     const void* svh, const void* problems, unsigned count,
                     hipStream_t stream) {
@@ -1226,33 +1153,31 @@ void LaunchExl3Tile(Exl3Tile tile, const void* w, const void* x, float* y,
              threads, 0, stream>>>(
         w, static_cast<const short*>(x), y, static_cast<int>(rows),
         static_cast<int>(n), static_cast<int>(k),
-        static_cast<const float*>(svh), problems, nullptr);
+        static_cast<const float*>(svh), problems, nullptr,
+        tile == PrefillTile::kWeightReuse ? 0u : 3u);
   };
   switch (tile) {
-    case Exl3Tile::kNarrow:
+    case PrefillTile::kNarrow:
       args(HalfPrefillGemmKernel<128, 64, 4, 2, GgmlType::kQ8_0, Epilogue,
                                  false, GgmlType::kQ8_0, Bits, Grouped>,
            64, 128, 256);
       break;
-    case Exl3Tile::kWide:
+    case PrefillTile::kWeightReuse:
+    case PrefillTile::kWide:
       args(HalfPrefillGemmKernel<256, 256, 8, 4, GgmlType::kQ8_0, Epilogue,
                                  false, GgmlType::kQ8_0, Bits, Grouped>,
            256, 256, 1024);
       break;
-    case Exl3Tile::kWideHalf:
+    case PrefillTile::kCompact:
       if constexpr (exl3::CodeRate(Bits) == 5 && Grouped == 1 &&
                     Epilogue == HalfEpilogue::kStore) {
-        // A single Flash-Next indexer parent underfills the 32-wave tile.
-        // K32 staging and eight waves retain the ascending K16 chain and
-        // complete 128-channel output rotations. Keep larger/grouped work
-        // on its existing tile; the two-group screen did not improve.
-        if (count == 1 && k == 2560 && n == 640 && rows <= 2048) {
-          args(HalfPrefillGemmKernel<128, 128, 4, 2, GgmlType::kQ8_0, Epilogue,
-                                     false, GgmlType::kQ8_0, Bits, Grouped, 2>,
-               128, 128, 256);
-          break;
-        }
+        args(HalfPrefillGemmKernel<128, 128, 4, 2, GgmlType::kQ8_0, Epilogue,
+                                   false, GgmlType::kQ8_0, Bits, Grouped, 2>,
+             128, 128, 256);
+        break;
       }
+      [[fallthrough]];
+    case PrefillTile::kWideHalf:
       args(HalfPrefillGemmKernel<128, 256, 4, 8, GgmlType::kQ8_0, Epilogue,
                                  false, GgmlType::kQ8_0, Bits, Grouped>,
            256, 128, 1024);
@@ -1262,7 +1187,7 @@ void LaunchExl3Tile(Exl3Tile tile, const void* w, const void* x, float* y,
 
 template<int Grouped>
 void LaunchExl3Format(quant::exl3::Codebook codebook, quant::exl3::BitRate rate,
-                      bool residual, Exl3Tile tile, const void* w,
+                      bool residual, PrefillTile tile, const void* w,
                       const void* x, float* y, std::size_t rows,
                       std::uint32_t n, std::uint32_t k, const void* svh,
                       const void* problems, unsigned count,
@@ -1285,10 +1210,11 @@ void LaunchExl3PrefillGemm(const quant::exl3::DeviceLinear& linear,
   if (!Exl3PrefillSupported(linear) || batch == 0) {
     throw std::invalid_argument("EXL3 prefill GEMM: unsupported projection");
   }
-  LaunchExl3Format<0>(linear.codebook, linear.rate, residual,
-                      PickExl3Tile(batch, linear.n), linear.trellis, x, y,
-                      batch, linear.n, linear.k, linear.svh, nullptr, 1,
-                      stream);
+  LaunchExl3Format<0>(
+      linear.codebook, linear.rate, residual,
+      gemm::SelectPrefillTile(batch, linear.n, linear.k, 0, false, false),
+      linear.trellis, x, y, batch, linear.n, linear.k, linear.svh, nullptr, 1,
+      stream);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -1297,21 +1223,33 @@ void LaunchExl3PrefillGemmGrouped(const Exl3GemmProblem* problems,
                                   std::uint32_t k, std::uint32_t n,
                                   quant::exl3::BitRate rate,
                                   quant::exl3::Codebook codebook, bool residual,
-                                  hipStream_t stream, bool strided_trellis) {
+                                  hipStream_t stream, bool strided_trellis,
+                                  unsigned compute_units) {
   if (!Exl3GemmShapeSupported(k, n, rate, codebook) || count == 0 ||
       count > 65535) {
     throw std::invalid_argument("EXL3 grouped GEMM: unsupported problem set");
   }
   if (max_rows == 0)
     return;
+  const bool single_store = !strided_trellis && !residual && count == 1;
+  if (single_store && !compute_units) {
+    int device, units;
+    HIP_CHECK(hipGetDevice(&device));
+    HIP_CHECK(hipDeviceGetAttribute(
+        &units, hipDeviceAttributeMultiprocessorCount, device));
+    compute_units = units;
+  }
+  const auto tile =
+      gemm::SelectPrefillTile(max_rows, n, k, compute_units, single_store,
+                              rate == quant::exl3::BitRate{5});
   if (strided_trellis)
-    LaunchExl3Format<4>(codebook, rate, residual, PickExl3Tile(max_rows, n),
-                        nullptr, nullptr, nullptr, max_rows, n, k, nullptr,
-                        problems, static_cast<unsigned>(count), stream);
+    LaunchExl3Format<4>(codebook, rate, residual, tile, nullptr, nullptr,
+                        nullptr, max_rows, n, k, nullptr, problems,
+                        static_cast<unsigned>(count), stream);
   else
-    LaunchExl3Format<1>(codebook, rate, residual, PickExl3Tile(max_rows, n),
-                        nullptr, nullptr, nullptr, max_rows, n, k, nullptr,
-                        problems, static_cast<unsigned>(count), stream);
+    LaunchExl3Format<1>(codebook, rate, residual, tile, nullptr, nullptr,
+                        nullptr, max_rows, n, k, nullptr, problems,
+                        static_cast<unsigned>(count), stream);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -1335,7 +1273,7 @@ void LaunchBucketTiles(const quant::exl3::DeviceLinear* device_bank,
         device_bank, reinterpret_cast<const short*>(input), inner, 0,
         static_cast<int>(n), static_cast<int>(k),
         reinterpret_cast<const float*>(device_bucket_count), device_buckets,
-        row_exponents);
+        row_exponents, 3);
   };
   constexpr auto kStore = HalfEpilogue::kStore;
   if (tile_rows <= 16)
@@ -1422,16 +1360,9 @@ void LaunchPlainF16PrefillGemm(const void* w, const void* x, float* y,
   }
   if (rows == 0)
     return;
-  // 128 weight rows x 64 tokens, eight waves: the fastest tile for the
-  // Flash-Next HC projections (10240 -> 320: 0.76 ms, 320 -> 10240:
-  // 0.59 ms at 2,048 tokens;
-  // tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip). Every
-  // output is one WMMA chain in K order, whatever the tile or row count.
-  using gufo::core::GgmlType;
-  HalfPrefillGemmKernel<128, 64, 4, 2, GgmlType::kF16, HalfEpilogue::kStore>
-      <<<dim3(static_cast<unsigned>((rows + 63) / 64), (m + 127) / 128), 256, 0,
-         stream>>>(w, static_cast<const short*>(x), y, static_cast<int>(rows),
-                   static_cast<int>(m), static_cast<int>(k), nullptr);
+  gemm::LaunchTiled<false>(static_cast<const __half*>(w),
+                           static_cast<const __half*>(x), y, rows, m, k, k, k,
+                           m, stream);
   HIP_CHECK(hipGetLastError());
 }
 

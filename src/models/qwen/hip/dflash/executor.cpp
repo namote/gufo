@@ -240,9 +240,8 @@ void QwenDFlashGpuExecutor::Allocate() {
     throw std::runtime_error("DFlash hipStreamCreate failed");
   }
   if (block_size > kDFlashMaxSharedBatch) {
-    HIPBLAS_CHECK(hipblasCreate(&hipblas_handle_));
-    HIPBLAS_CHECK(hipblasSetStream(hipblas_handle_, stream_));
-    hipblaslt_gemm_ = std::make_unique<HipblasLtGemm>();
+    hipblaslt_gemm_ = std::make_unique<HipblasLtGemm>(
+        HipblasLtGemmOptions{.workspace_stream = stream_});
   }
 
   // Attention only reads the sliding window. Preserve FP32 values and global
@@ -312,10 +311,10 @@ void QwenDFlashGpuExecutor::Allocate() {
                   exl3_scratch_.fast_counter_count * sizeof(std::uint32_t)));
   }
 
-  PrewarmBlockGemms();
+  PrepareBlockGemms();
 }
 
-void QwenDFlashGpuExecutor::PrewarmBlockGemms() {
+void QwenDFlashGpuExecutor::PrepareBlockGemms() {
   if (hipblaslt_gemm_ == nullptr) {
     return;
   }
@@ -327,62 +326,29 @@ void QwenDFlashGpuExecutor::PrewarmBlockGemms() {
     return;
   }
 
-  const auto& layer = weights.layers.front();
-  const std::size_t hidden_size = cfg.hidden_size;
-  const std::size_t intermediate_size = cfg.intermediate_size;
-  const std::size_t q_dim = cfg.AttentionSize();
-  const std::size_t kv_dim =
-      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  const std::size_t dynamic_size =
-      2U * df_cfg.conv_kernel_size * (hidden_size / df_cfg.conv_group_size);
-
-  HIP_CHECK(hipMemsetAsync(d_block_normed_, 0,
-                           df_cfg.block_size * hidden_size * sizeof(float),
-                           stream_));
-  HIP_CHECK(hipMemsetAsync(d_conv_hidden_, 0,
-                           df_cfg.block_size * hidden_size * sizeof(float),
-                           stream_));
-  HIP_CHECK(hipMemsetAsync(d_attn_out_, 0,
-                           df_cfg.block_size * q_dim * sizeof(float), stream_));
-  HIP_CHECK(hipMemsetAsync(
-      d_ffn_gate_, 0, df_cfg.block_size * intermediate_size * sizeof(float),
-      stream_));
-
-  const auto prewarm = [&](const models::QwenTensorRef& weight,
-                           const float* input, float* output,
-                           std::size_t batch_size, std::size_t output_size,
-                           std::size_t input_size) {
-    if (weight.type == core::GgmlType::kBF16 &&
-        batch_size > kDFlashMaxSharedBatch) {
-      RunBlockGemm(weight, input, output, batch_size, output_size, input_size);
-    }
+  const std::size_t hidden = cfg.hidden_size, ff = cfg.intermediate_size;
+  const auto q = cfg.AttentionSize();
+  const auto kv = std::size_t(cfg.num_key_value_heads) * cfg.head_dim;
+  const auto dynamic =
+      2U * df_cfg.conv_kernel_size * (hidden / df_cfg.conv_group_size);
+  const auto prepare = [&](const models::QwenTensorRef& w, std::size_t m,
+                           std::size_t k) {
+    if (w.type == core::GgmlType::kBF16 && !w.exl3)
+      hipblaslt_gemm_->PrepareBf16Range(df_cfg.block_size, m, k);
   };
-
-  for (std::size_t block_count = 2; block_count <= df_cfg.block_size;
-       ++block_count) {
-    prewarm(layer.attention_conv_projection, d_block_normed_,
-            d_dynamic_coefficients_, block_count, dynamic_size, hidden_size);
-    prewarm(layer.transformer.attn_q, d_conv_hidden_, d_q_, block_count, q_dim,
-            hidden_size);
-    prewarm(layer.transformer.attn_k, d_conv_hidden_, d_k_block_, block_count,
-            kv_dim, hidden_size);
-    prewarm(layer.transformer.attn_output, d_attn_out_, d_fused_features_,
-            block_count, hidden_size, q_dim);
-    prewarm(layer.transformer.ffn_gate, d_conv_hidden_, d_ffn_gate_,
-            block_count, intermediate_size, hidden_size);
-    prewarm(layer.transformer.ffn_down, d_ffn_gate_, d_ffn_down_, block_count,
-            hidden_size, intermediate_size);
+  for (const auto& layer : weights.layers) {
+    prepare(layer.attention_conv_projection, dynamic, hidden);
+    prepare(layer.ffn_conv_projection, dynamic, hidden);
+    prepare(layer.transformer.attn_q, q, hidden);
+    prepare(layer.transformer.attn_k, kv, hidden);
+    prepare(layer.transformer.attn_v, kv, hidden);
+    prepare(layer.transformer.attn_output, hidden, q);
+    prepare(layer.transformer.ffn_gate, ff, hidden);
+    prepare(layer.transformer.ffn_up, ff, hidden);
+    prepare(layer.transformer.ffn_down, hidden, ff);
   }
-
-  for (std::size_t draft_count = 1; draft_count < df_cfg.block_size;
-       ++draft_count) {
-    prewarm(weights.selector_hidden, d_block_normed_, d_selector_hidden_,
-            draft_count, df_cfg.selector_rank, hidden_size);
-    prewarm(weights.output, d_block_normed_, d_logits_, draft_count,
-            cfg.vocab_size, hidden_size);
-  }
-
-  HIP_CHECK(hipStreamSynchronize(stream_));
+  prepare(weights.selector_hidden, df_cfg.selector_rank, hidden);
+  prepare(weights.output, cfg.vocab_size, hidden);
 }
 
 void QwenDFlashGpuExecutor::AddHeadDelta(const float* x, float* logits,
@@ -438,13 +404,9 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
   }
 
   LaunchFloatToBfloat16(input, d_bf16_input_, batch_size * input_size, stream_);
-  if (hipblaslt_gemm_ != nullptr &&
-      hipblaslt_gemm_->RunBf16(weight.data, d_bf16_input_, output, batch_size,
-                               output_size, input_size, stream_)) {
-    return;
-  }
-  LaunchHipblasGEMMBF16(hipblas_handle_, weight.data, d_bf16_input_, output,
-                        batch_size, output_size, input_size, stream_);
+  hipblaslt_gemm_->RunPreparedBf16(weight.data, d_bf16_input_, output,
+                                   batch_size, output_size, input_size,
+                                   stream_);
 }
 
 void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
@@ -563,10 +525,7 @@ void QwenDFlashGpuExecutor::Free() noexcept {
   if (d_batch_scratch_ != nullptr)
     (void)hipFree(d_batch_scratch_);
   hipblaslt_gemm_.reset();
-  if (hipblas_handle_ != nullptr) {
-    (void)hipblasDestroy(hipblas_handle_);
-    hipblas_handle_ = nullptr;
-  }
+
   if (owns_stream_ && stream_ != nullptr) {
     (void)hipStreamDestroy(stream_);
     stream_ = nullptr;

@@ -27,7 +27,7 @@
 
 #include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
-#include "src/models/qwen/hip/ops/plain_prefill_stable.hpp"
+#include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
@@ -103,7 +103,7 @@ struct ExecutorTestAccess {
     const auto type = weight.type == core::GgmlType::kF32    ? WeightType::kF32
                       : weight.type == core::GgmlType::kBF16 ? WeightType::kBF16
                                                              : WeightType::kF16;
-    const auto gemm = ResolvePlainPrefill(type, weight.rows, weight.cols);
+    const auto gemm = ResolvePlainPrefill(type);
     if (!gemm || weight.cols > exec.half_input_cols_)
       return false;
     for (unsigned first = 0; first < rows; first += exec.scratch_rows_) {

@@ -75,6 +75,8 @@ for t in "${targets[@]}"; do
     wave32_sources+=(src/kernels/rocm/w8a8/gemm.hip src/kernels/rocm/w8a8/direct_gemm.hip)
   fi
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
+    native_sources+=(src/kernels/rocm/gemm/staged_wave64.hip)
+    wave32_sources+=(src/kernels/rocm/gemm/fp32_projection.hip)
     # The production dispatcher, with its CMake source options.
     wave32_sources+=(src/models/qwen/hip/kernels/prefill_quant_gemm.hip)
     wave32_sources+=(src/models/qwen/hip/kernels/prefill_swiglu.hip)

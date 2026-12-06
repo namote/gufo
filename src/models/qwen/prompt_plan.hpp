@@ -26,7 +26,7 @@ enum PromptShape : unsigned {
 };
 struct PromptRules {
   bool kvarn{}, fused_qk{}, wmma{}, split_ssm{}, epilogue_q8{}, norm_q8{},
-      blas_lt{}, directions{};
+      directions{};
 };
 struct PromptFragment : Fragment {
   const ModelConfig& c;
@@ -69,9 +69,7 @@ struct PromptFragment : Fragment {
         if (!(key & Multi))
           return op("quant_gemm");
         convert = Op("dequant", {resident}, {{"unpacked_weight"}}, m, k, r);
-        return Op(
-            rules.blas_lt && m >= 1024 && k >= 1024 ? "lt_gemm" : "blas_gemm",
-            {x, {"unpacked_weight"}}, {y}, m, k, r);
+        return Op("prepared_bf16", {x, {"unpacked_weight"}}, {y}, m, k, r);
       default:
         throw std::invalid_argument("unsupported Qwen prompt matrix");
     }

@@ -1,4 +1,5 @@
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/gemm/projection_bands.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/model_programs.hpp"
 #include "src/models/qwen/prompt_plan.hpp"
@@ -76,8 +77,7 @@ constexpr auto names = std::to_array<std::string_view>({"embed",
                                                         "q8_context",
                                                         "quant_gemm",
                                                         "dequant",
-                                                        "lt_gemm",
-                                                        "blas_gemm"});
+                                                        "prepared_bf16"});
 const auto table = test::KernelTableFor(names);
 TextProgram Check(LaunchList list,
                   std::initializer_list<std::string_view> sequence) {
@@ -93,9 +93,39 @@ TextProgram Check(LaunchList list,
     throw std::runtime_error("incorrect 27B launch order or shape");
   return program;
 }
+void CheckProjectionBands() {
+  unsigned calls = 0, generation = 1;
+  auto bind = [&](std::size_t n) {
+    ++calls;
+    return n == 2 ? 0U : generation;
+  };
+  hip::gemm::ProjectionBands<unsigned> mixed(13, false, bind),
+      native(13, true, bind);
+  ++generation;
+  using Band = std::pair<std::size_t, unsigned>;
+  const auto replay = [&](const auto& plan, std::size_t rows,
+                          std::initializer_list<Band> expected) {
+    std::vector<Band> actual;
+    plan.ForEach(rows, [&](auto span, auto backend) {
+      actual.emplace_back(span, backend);
+    });
+    if (!std::ranges::equal(actual, expected) || calls != 5)
+      throw std::runtime_error("BF16 row bands changed after binding");
+  };
+  replay(mixed, 11, {{8, 1}, {2, 0}, {1, 1}});
+  replay(mixed, 13, {{13, 1}});
+  replay(native, 11, {{11, 0}});
+  replay(native, 0, {});
+  try {
+    native.ForEach(14, [](auto, auto) {});
+  } catch (const std::out_of_range&) {
+    return;
+  }
+  throw std::runtime_error("BF16 row band exceeded capacity");
+}
 void CheckResidentPrograms() {
   hip::QwenModelPrograms model;
-  const hip::QwenProgramKey key{1, 0, true, true, true};
+  const hip::QwenProgramKey key{1, 0, true, true};
   unsigned bindings = 0;
   const auto bind = [&] {
     ++bindings;
@@ -104,11 +134,10 @@ void CheckResidentPrograms() {
   const auto* first = &model.Get(key, bind);
   if (&model.Get(key, bind) != first || bindings != 1)
     throw std::runtime_error("session rebound resident 27B programs");
-  for (auto other : {hip::QwenProgramKey{2, 0, true, true, true},
-                     {1, 8, true, true, true},
-                     {1, 0, false, true, true},
-                     {1, 0, true, false, true},
-                     {1, 0, true, true, false}})
+  for (auto other : {hip::QwenProgramKey{2, 0, true, true},
+                     {1, 8, true, true},
+                     {1, 0, false, true},
+                     {1, 0, true, false}})
     if (&model.Get(other, bind) == first)
       throw std::runtime_error("27B programs crossed policy or workspace");
 }
@@ -225,24 +254,22 @@ void CheckSingle() {
   Check(PromptMixer(c, w, 3, 0, rules),
         {"norm", "quant_gemm", "bf16_gemm", "f32_gemm", "unpack", "qk_store",
          "wmma", "bf16_context", "quantize", "bf16_gemm", "writer_direction"});
-  for (bool lt : {false, true}) {
-    rules.blas_lt = lt;
+  {
     const auto plan =
         Check(PromptMixer(c, w, 3, Multi, rules),
-              {"norm", "dequant", lt ? "lt_gemm" : "blas_gemm", "bf16_gemm",
-               "f32_gemm", "unpack", "qk_store", "wmma", "bf16_context",
-               "quantize", "bf16_gemm", "writer_direction"});
+              {"norm", "dequant", "prepared_bf16", "bf16_gemm", "f32_gemm",
+               "unpack", "qk_store", "wmma", "bf16_context", "quantize",
+               "bf16_gemm", "writer_direction"});
     if (plan[1].writes.front() != plan[2].reads.back())
       throw std::runtime_error("Q8_K projection lost its unpacked weight slot");
   }
   // Gate and up dequantize into the same scratch. Each GEMM must consume
   // its own conversion before the following matrix can overwrite it.
   w.ffn_gate.type = w.ffn_up.type = T::kQ8_K;
-  rules.blas_lt = false;
   const auto unpacked =
       Check(PromptFfn(c, w, 3, Multi, rules),
-            {"residual", "norm", "quantize", "dequant", "blas_gemm", "dequant",
-             "blas_gemm", "bf16_swiglu", "quantize", "bf16_gemm",
+            {"residual", "norm", "quantize", "dequant", "prepared_bf16",
+             "dequant", "prepared_bf16", "bf16_swiglu", "quantize", "bf16_gemm",
              "writer_direction", "residual", "residual_direction"});
   if (unpacked[3].shape.range != Wg || unpacked[4].shape.range != Wg ||
       unpacked[5].shape.range != Wu || unpacked[6].shape.range != Wu)
@@ -285,6 +312,7 @@ int main() {
         program.front().layer != 0 || program.back().layer != 2)
       throw std::runtime_error("incorrect SSM replay order");
   }
+  CheckProjectionBands();
   CheckResidentPrograms();
   CheckSingle();
   CheckQwenBatchPlans();

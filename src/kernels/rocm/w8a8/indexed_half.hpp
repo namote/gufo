@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 
 namespace gufo::hip::w8a8 {
@@ -30,17 +31,6 @@ struct HalfItems {
     return {expert[i], first[i], unsigned(rows[i])};
   }
 };
-
-using SignedCodes16 = std::int8_t __attribute__((ext_vector_type(16)));
-__device__ inline HalfFragment HalfWeights(SignedCodes16 codes, __half scale) {
-  return __builtin_convertvector(codes, HalfFragment) *
-         static_cast<_Float16>(__half2float(scale));
-}
-__device__ inline HalfFragment HalfWeights(const Q8_0Block& block, int half) {
-  SignedCodes16 codes;
-  __builtin_memcpy(&codes, block.qs + half * 16, sizeof(codes));
-  return HalfWeights(codes, block.d);
-}
 
 // Eight wave32s cover 64 output channels and up to 128 input rows per item.
 // Each wave reuses two weight fragments across two 16-token tiles. Both K16
@@ -90,11 +80,12 @@ __global__ __launch_bounds__(256) void IndexedQ8HalfGemm(Items items,
             const unsigned col = min(col0 + c * 16, channels - 1);
 #pragma unroll
             for (unsigned p = 0; p < Output::kProducts; ++p) {
-              const auto w = HalfWeights(
-                  weights[(std::size_t{p} * channels + col) * blocks + b], h);
+              const auto w = Q8HalfWeights<16>(
+                  weights[(std::size_t{p} * channels + col) * blocks + b],
+                  h * 16);
 #pragma unroll
               for (unsigned t = 0; t < TokenTiles; ++t)
-                sums[p][c][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                sums[p][c][t] = ::gufo::hip::gemm::Accumulate<false>(
                     a[t], w, sums[p][c][t]);
             }
           }

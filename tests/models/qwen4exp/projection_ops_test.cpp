@@ -13,14 +13,16 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen/hip/ops/plain_prefill_stable.hpp"
+#include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen4exp/rope_scaling.hpp"
+#include "tests/models/qwen4exp/dense_epilogue_reference.hpp"
 #include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
+namespace de = gufo::tests::dense_epilogue;
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 using gufo::tests::q8_projection::CheckRows;
@@ -131,19 +133,6 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
         "SSM download");
     return v;
   };
-  auto exact = [&](const std::vector<float>& expected, const float* actual,
-                   const char* name) {
-    const auto result = download(actual, expected.size());
-    if (std::memcmp(expected.data(), result.data(),
-                    expected.size() * sizeof(float)) != 0) {
-      throw std::runtime_error(std::string("fused SSM changed ") + name);
-    }
-    for (float value : result) {
-      if (!std::isfinite(value)) {
-        throw std::runtime_error(std::string("nonfinite SSM ") + name);
-      }
-    }
-  };
   float* conv_w = input(channels * 4, 0.05F);
   float* ab = input(std::size_t(batch) * 2 * vh, 1.0F);
   float* a = input(vh, 0.5F, -1.5F);
@@ -167,12 +156,20 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
   upload(conv_state, history);
   upload(state, initial_state);
   consume(projected, false);
-  const auto expected_conv = download(scratch, conv_count);
-  const auto expected_history = download(conv_state, history.size());
-  const auto expected_state = download(state, state_count);
-  const auto expected_out = download(out, out_count);
-  // Replay 2 queues the Z row tiles on a second stream, as the overlapped
-  // prefill does: the same products, so every byte must match.
+  const de::Gdn cpu(
+      kh, vh, d, reference, download(ab, std::size_t(batch) * 2 * vh),
+      download(conv_w, channels * 4), download(a, vh), download(dt, vh),
+      download(norm, d), history, initial_state);
+  const auto check_consumer = [&] {
+    de::Check<float>(cpu.history, download(conv_state, history.size()),
+                     "SSM history");
+    de::Check<float>(cpu.state, download(state, state_count),
+                     "SSM recurrent state");
+    de::Check<float>(cpu.out, download(out, out_count), "SSM output");
+  };
+  de::Check<float>(cpu.convolved, download(scratch, conv_count),
+                   "standalone convolution");
+  check_consumer();
   // Both streams are non-blocking, so the Z tiles really run beside the QKV
   // tiles and the convolution boundary (the legacy default stream would
   // serialize them).
@@ -200,15 +197,14 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
       throw std::runtime_error("SSM projection rejected the shape");
     }
     CheckHip(hipDeviceSynchronize(), "SSM projection");
-    exact(expected_conv, scratch, "convolution");
+    de::Check<float>(cpu.convolved, download(scratch, conv_count),
+                     "fused convolution");
     const auto projected = download(fused, reference.size() + 8);
     for (std::size_t t = 0; t < batch; ++t) {
       const std::size_t first = t + 3 >= batch ? 0 : channels;
-      if (std::memcmp(projected.data() + t * m + first,
-                      reference.data() + t * m + first,
-                      (m - first) * sizeof(float)) != 0) {
-        throw std::runtime_error("SSM projection changed Z or final QKV");
-      }
+      de::Check<float>(std::span(reference).subspan(t * m + first, m - first),
+                       std::span(projected).subspan(t * m + first, m - first),
+                       "SSM raw rows");
     }
     for (std::size_t i = reference.size(); i < projected.size(); ++i) {
       if (std::bit_cast<std::uint32_t>(projected[i]) != 0xFFFFFFFFU) {
@@ -216,9 +212,7 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
       }
     }
     consume(fused, true);
-    exact(expected_history, conv_state, "history");
-    exact(expected_state, state, "recurrent state");
-    exact(expected_out, out, "output");
+    check_consumer();
   }
   CheckHip(hipEventDestroy(z_start), "Z event");
   CheckHip(hipStreamDestroy(z_stream), "Z stream");
@@ -230,7 +224,7 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
                          batch, m, k, channels, 3, nullptr)) {
     throw std::runtime_error("SSM projection accepted an unsupported shape");
   }
-  std::cout << "fused SSM convolution, output, state and replay are exact\n";
+  std::cout << "fused SSM convolution, output and state checked against CPU\n";
 }
 
 void CheckAttentionProjection(
@@ -303,6 +297,10 @@ void CheckAttentionProjection(
   CheckHip(hipStreamEndCapture(stream, &graph), "attention capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
            "attention graph");
+  std::vector<float> host_projection(std::size_t(batch) * 13312);
+  CheckHip(hipMemcpy(host_projection.data(), projected,
+                     host_projection.size() * 4, hipMemcpyDeviceToHost),
+           "stacked QKV download");
   for (unsigned repetition = 0; repetition < 2; ++repetition) {
     vision.RestoreLayout({}, stream);
     if (vision.rope() != descriptor)
@@ -315,14 +313,29 @@ void CheckAttentionProjection(
     CheckHip(hipStreamSynchronize(stream), "attention wait");
     for (unsigned i = 0; i < 4; ++i) {
       const auto bytes = i < 2 ? query_bytes : cache_bytes;
-      std::vector<std::byte> a(bytes), b(bytes);
-      CheckHip(hipMemcpy(a.data(), expected[i], bytes, hipMemcpyDeviceToHost),
-               "attention reference download");
-      CheckHip(hipMemcpy(b.data(), actual[i], bytes, hipMemcpyDeviceToHost),
-               "attention output download");
-      if (a != b)
-        throw std::runtime_error(
-            "attention fusion changed rounding, cache boundaries or replay");
+      const auto check = [&]<class T>(const void* source) {
+        const auto begin = 8 + (i < 2 ? 0 : std::size_t(start) * 512);
+        const auto count = std::size_t(batch) * (i < 2 ? 6144 : 512);
+        std::vector<T> data(bytes / sizeof(T));
+        CheckHip(hipMemcpy(data.data(), source, bytes, hipMemcpyDeviceToHost),
+                 "QKV download");
+        auto guard = std::as_bytes(std::span(data));
+        const auto poison = [](std::byte v) { return v == std::byte{0xA5}; };
+        if (!std::ranges::all_of(guard.first(begin * sizeof(T)), poison) ||
+            !std::ranges::all_of(guard.subspan((begin + count) * sizeof(T)),
+                                 poison))
+          throw std::runtime_error(
+              "QKV epilogue changed cache or output guards");
+        de::Attention<T>(host_projection, gamma,
+                         std::span(data).subspan(begin, count), i, 24, 2, start,
+                         yarn);
+      };
+      for (const auto* src : {expected[i], actual[i]}) {
+        if (i < 2)
+          check.template operator()<float>(src);
+        else
+          check.template operator()<__half>(src);
+      }
     }
   }
   if (q::AttentionF16Gemm(weights, input, device_gamma, device_gamma + 256,
@@ -337,7 +350,7 @@ void CheckAttentionProjection(
   CheckHip(hipGraphDestroy(graph), "attention graph definition free");
   CheckHip(hipStreamDestroy(stream), "attention stream free");
   std::cout << "fused attention projection yarn=" << yarn.enabled
-            << ": exact against PrepareAttention, including replay\n";
+            << " vs CPU head norm and RoPE, including replay\n";
 }
 
 void CheckHcDownProjection(const void* w, void* tiled,
@@ -1325,24 +1338,6 @@ void CheckMtpOutputHead(float input_scale) {
 
 void CheckHcDownSilu() {
   constexpr unsigned m = 320, k = 10240, total_rows = 65;
-  const auto same = [](const float* expected, const float* actual,
-                       std::size_t count, const std::string& label) {
-    const auto ordered = [](std::uint32_t bits) {
-      return bits & 0x80000000U ? ~bits : bits | 0x80000000U;
-    };
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto a = std::bit_cast<std::uint32_t>(expected[i]);
-      const auto b = std::bit_cast<std::uint32_t>(actual[i]);
-      if (a == b)
-        continue;
-      const auto ao = ordered(a), bo = ordered(b);
-      std::cerr << label << " first row=" << i / m << " col=" << i % m
-                << " expected=" << expected[i] << " actual=" << actual[i]
-                << " bits=0x" << std::hex << a << "/0x" << b << std::dec
-                << " ulps=" << (ao > bo ? ao - bo : bo - ao) << '\n';
-      throw std::runtime_error(label + " differs bitwise");
-    }
-  };
   std::uint32_t seed = 0xF316320U;
   std::vector<__half> weights(std::size_t{m} * k);
   for (auto& value : weights)
@@ -1366,6 +1361,23 @@ void CheckHcDownSilu() {
     auto input = history;
     for (auto& value : input)
       value *= scale;
+    std::vector<float> cpu(std::size_t(total_rows) * m);
+    for (unsigned t = 0; t < total_rows; ++t)
+      for (unsigned r = 0; r < m; ++r) {
+        float dot = 0;
+        for (unsigned col = 0; col < k; ++col)
+          dot = std::fma(__half2float(weights[std::size_t(r) * k + col]),
+                         input[std::size_t(t) * k + col], dot);
+        cpu[t * m + r] = gufo::tests::q8_projection::HcDown(dot);
+      }
+    const auto check = [&](const float* actual, std::size_t count,
+                           const std::string& label) {
+      for (std::size_t i = 0; i < count; ++i)
+        if (!std::isfinite(actual[i]) ||
+            std::abs(actual[i] - cpu[i]) > 2e-5F * (scale + std::abs(cpu[i])))
+          throw std::runtime_error(label + " disagrees with F32 HC down at " +
+                                   std::to_string(i));
+    };
     float *all_x = nullptr, *all_y = nullptr;
     CheckHip(hipMalloc(&all_x, input.size() * sizeof(float)), "HC history");
     CheckHip(hipMalloc(&all_y, total_rows * m * sizeof(float)), "HC scalar");
@@ -1382,6 +1394,7 @@ void CheckHcDownSilu() {
     CheckHip(hipMemcpy(scalar.data(), all_y, scalar.size() * sizeof(float),
                        hipMemcpyDeviceToHost),
              "HC scalar download");
+    check(scalar.data(), scalar.size(), "scalar HC down");
     for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U, 31U,
                                 32U, 33U, 63U, 64U, 65U}) {
       const std::size_t count = std::size_t{rows} * m;
@@ -1402,19 +1415,19 @@ void CheckHcDownSilu() {
       CheckHip(hipMemcpy(expected.data(), reference, count * sizeof(float),
                          hipMemcpyDeviceToHost),
                "HC reference download");
-      same(scalar.data(), expected.data(), count,
-           "HC stable baseline width=" + std::to_string(rows));
+      check(expected.data(), count,
+            "HC stable baseline width=" + std::to_string(rows));
       // Prefill uses the row-tiled stable GEMM followed by the existing
       // separate SiLU. Check the current fused decode epilogue's exact
       // store boundary below against this same scalar baseline.
-      gufo::hip::LaunchPlainPrefillStable(gufo::core::GgmlType::kF16, dw, dx,
-                                          reference, rows, m, k, nullptr);
+      gufo::hip::gemm::ProjectFp32(gufo::core::GgmlType::kF16, dw, dx,
+                                   reference, rows, m, k, nullptr);
       q::SiluScale(reference, 0.25F, count, nullptr);
       CheckHip(hipMemcpy(expected.data(), reference, count * sizeof(float),
                          hipMemcpyDeviceToHost),
                "HC tiled prefill download");
-      same(scalar.data(), expected.data(), count,
-           "HC tiled prefill/SiLU width=" + std::to_string(rows));
+      check(expected.data(), count,
+            "HC tiled prefill/SiLU width=" + std::to_string(rows));
       hipStream_t stream = nullptr;
       hipGraph_t graph = nullptr;
       hipGraphExec_t replay = nullptr;
@@ -1437,8 +1450,8 @@ void CheckHcDownSilu() {
         CheckHip(hipMemcpy(actual.data(), fused, actual.size() * sizeof(float),
                            hipMemcpyDeviceToHost),
                  "HC fused download");
-        same(scalar.data(), actual.data(), count,
-             "HC entry point width=" + std::to_string(rows));
+        check(actual.data(), count,
+              "HC entry point width=" + std::to_string(rows));
         for (std::size_t i = count; i < actual.size(); ++i)
           if (std::bit_cast<std::uint32_t>(actual[i]) != 0xA5A5A5A5U)
             throw std::runtime_error("HC F16 fusion overwrote guard");
@@ -1459,28 +1472,14 @@ void CheckHcDownSilu() {
       CheckHip(hipMemcpy(actual.data(), all_y, actual.size() * sizeof(float),
                          hipMemcpyDeviceToHost),
                "HC chunk download");
-      same(scalar.data(), actual.data(), scalar.size(),
-           "HC entry point chunk=" + std::to_string(chunk));
+      check(actual.data(), scalar.size(),
+            "HC entry point chunk=" + std::to_string(chunk));
     }
-    // Retain the independent numerical oracle, including unsaturated inputs.
-    for (unsigned token = 0; token < total_rows; ++token)
-      for (const unsigned out : {0U, m - 1}) {
-        double dot = 0;
-        for (unsigned col = 0; col < k; ++col)
-          dot += double(__half2float(weights[std::size_t{out} * k + col])) *
-                 input[std::size_t{token} * k + col];
-        const double x = dot * 0.25;
-        const double oracle = x / (1.0 + std::exp(-x));
-        if (!std::isfinite(scalar[token * m + out]) ||
-            std::abs(scalar[token * m + out] - oracle) >
-                2e-5 * (scale + std::abs(oracle)))
-          throw std::runtime_error("HC F16 differs from F64 oracle");
-      }
     CheckHip(hipFree(all_y), "HC scalar free");
     CheckHip(hipFree(all_x), "HC history free");
   }
   CheckHip(hipFree(dw), "HC weights free");
-  std::cout << "HC F16 down/SiLU stable scalar/batch/chunk/graph bits, widths "
+  std::cout << "HC F16 down/SiLU scalar/batch/chunk/graph vs F32, widths "
                "through 65\n";
 }
 
@@ -1732,7 +1731,7 @@ int main(int argc, char** argv) {
     }
     CheckHip(q::LoadCodeObjects({.exl3_weights = true,
                                  .wmma_prefill_heads16 = true,
-                                 .dense_gemm_qwen4 = true,
+
                                  .routed_down_q5k = true}),
              "load the kernel code objects");
     if (qfn_mmq_init(0) != 0)

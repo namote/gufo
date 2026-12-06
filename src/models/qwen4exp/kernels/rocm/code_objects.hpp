@@ -24,7 +24,6 @@ enum class CodeObjectUse {
   kExl3Weights,  ///< only models with EXL3 weights
   // The qwen4/ units, by the route that launches them:
   kWmmaPrefillHeads16,  ///< route::WmmaPrefill::kHeads16
-  kDenseGemmQwen4,      ///< qwen4/dense_gemm.hip.cpp's four routes
   kRoutedDownQ5K,       ///< route::RoutedDown::kQ5K (a Q5_K expert down bank)
 };
 
@@ -32,7 +31,6 @@ enum class CodeObjectUse {
 struct CodeObjectNeeds {
   bool exl3_weights = false;
   bool wmma_prefill_heads16 = false;
-  bool dense_gemm_qwen4 = false;
   bool routed_down_q5k = false;
 
   constexpr bool Loads(CodeObjectUse use) const noexcept {
@@ -43,8 +41,6 @@ struct CodeObjectNeeds {
         return exl3_weights;
       case CodeObjectUse::kWmmaPrefillHeads16:
         return wmma_prefill_heads16;
-      case CodeObjectUse::kDenseGemmQwen4:
-        return dense_gemm_qwen4;
       case CodeObjectUse::kRoutedDownQ5K:
         return routed_down_q5k;
     }

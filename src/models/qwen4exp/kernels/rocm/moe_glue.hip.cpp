@@ -121,13 +121,13 @@ struct RouterFusedState {
   unsigned exited;  ///< selection blocks finished
 };
 
-/// A decode pass's router in one launch (upstream #1459): SmallGemmKernel's
-/// whole-pass rows (eight per block) and then RouterTopKKernel's block per
-/// token, which waits for every logit row. Each wave and block keeps its
-/// kernel's arithmetic, so the logits, IDs and weights keep their bits.
-/// The waiting blocks rely on in-order block dispatch: every projection
-/// block (lower indices, never waiting) is resident or done before a top-k
-/// block can occupy a slot it would need.
+/// A decode pass's router in one launch (upstream #1459): dense projections
+/// (eight per block) and then RouterTopKKernel's block per token, which waits
+/// for every logit row. Each wave and block keeps its kernel's arithmetic, so
+/// the logits, IDs and weights keep their bits. The waiting blocks rely on
+/// in-order block dispatch: every projection block (lower indices, never
+/// waiting) is resident or done before a top-k block can occupy a slot it would
+/// need.
 template<WeightType type, unsigned tokens, unsigned MaxExperts>
 __launch_bounds__(kThreads) __global__
     void RouterFusedKernel(const void* w, const float* x, float* logits,
@@ -139,8 +139,7 @@ __launch_bounds__(kThreads) __global__
   if (blockIdx.x < gemm_blocks) {
     const std::uint32_t row = blockIdx.x * kRows + threadIdx.x / warpSize;
     if (row < m) {
-      SmallGemmRow<type, tokens, true>(w, x, logits, m, k, row,
-                                       threadIdx.x % warpSize);
+      ProjectRow<type, tokens>(w, x, logits, m, k, row, threadIdx.x % warpSize);
     }
     FusedDone(&st->done);
     return;
@@ -496,8 +495,6 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
                  std::uint32_t top_k, void* state, hipStream_t stream) {
-  // The shapes LaunchSmallGemm gives its whole-pass rows, at the widths
-  // RouterTopKKernel<512> selects from.
   if (!RouterFusedShape(w, x, n_tokens, m, k, n_experts, top_k, state))
     return false;
   auto launch = ResolveFusedRouter(type);

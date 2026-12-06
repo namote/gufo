@@ -19,9 +19,11 @@
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
+#include "tests/models/qwen4exp/dense_epilogue_reference.hpp"
 #include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
+namespace de = gufo::tests::dense_epilogue;
 namespace q4 = gufo::models::qwen4exp::rocm::qwen4;
 
 namespace {
@@ -116,22 +118,13 @@ std::vector<T> Download(const T* device, std::size_t count) {
   return host;
 }
 
-template<typename T>
-void Exact(const T* expected, const T* actual, std::size_t count,
-           const std::string& what) {
-  CheckHip(hipDeviceSynchronize(), what.c_str());
-  const auto a = Download(expected, count);
-  const auto b = Download(actual, count);
-  if (std::memcmp(a.data(), b.data(), count * sizeof(T)) != 0) {
-    std::size_t i = 0;
-    while (std::memcmp(&a[i], &b[i], sizeof(T)) == 0)
-      ++i;
-    throw std::runtime_error(what + ": differs at element " +
-                             std::to_string(i));
-  }
+template<class T>
+void Guard(const T* ptr, std::size_t bytes) {
+  auto guard = Download(reinterpret_cast<const std::uint8_t*>(ptr), bytes);
+  if (std::ranges::any_of(guard, [](auto b) { return b != 0xA5; }))
+    throw std::runtime_error("dense epilogue changed output bounds");
 }
 
-/// Random Q8_0 rows [m][k].
 std::vector<std::uint8_t> Q8Weights(std::size_t m, std::size_t k,
                                     std::uint32_t seed) {
   std::vector<std::uint8_t> blocks(m * (k / 32) * 34);
@@ -153,11 +146,12 @@ std::vector<__half> Halves(const std::vector<float>& v) {
   return h;
 }
 
-/// AttentionF16Gemm16 against DenseF16Gemm + PrepareAttention (16 heads).
+/// AttentionF16Gemm against DenseF16Gemm + PrepareAttention (16 heads).
 void CheckAttentionProjection(std::uint32_t batch) {
   Arena arena;
   const std::uint32_t start = 4093;
-  auto* w = arena.Upload(Q8Weights(kQkvRows, kHidden, 0xA77E0000U ^ batch));
+  const auto weights = Q8Weights(kQkvRows, kHidden, 0xA77E0000U ^ batch);
+  auto* w = arena.Upload(weights);
   auto* x = arena.Upload(
       Halves(Values(std::size_t(batch) * kHidden, 0x5EED0000U ^ batch, 2.0F)));
   auto* gamma = arena.Upload(Values(2 * kDim, 0x6A33A000U, 0.5F, 1.0F));
@@ -179,19 +173,39 @@ void CheckAttentionProjection(std::uint32_t batch) {
                            ref_g, ref_k, ref_v, batch, kHeads, kKvHeads, kDim,
                            64, position, 1e7F, 1e-6F, nullptr))
     throw std::runtime_error("PrepareAttention rejected the Qwen4 shape");
-  if (!q4::AttentionF16Gemm16(w, x, gamma, gamma + kDim, out_q, out_g, out_k,
-                              out_v, batch, position, 1e7F, 1e-6F, nullptr,
-                              nullptr, {}, nullptr, kHeads, kKvHeads, kHidden))
-    throw std::runtime_error("AttentionF16Gemm16 rejected the Qwen4 shape");
+  if (!q::AttentionF16Gemm(w, x, gamma, gamma + kDim, out_q, out_g, out_k,
+                           out_v, batch, position, 1e7F, 1e-6F, nullptr,
+                           nullptr, {}, nullptr, kHeads, kKvHeads, kHidden))
+    throw std::runtime_error("AttentionF16Gemm rejected the Qwen4 shape");
   const std::string what = "QKV epilogue at " + std::to_string(batch);
-  Exact(ref_q, out_q, q_count + 16, what + " query");
-  Exact(ref_g, out_g, q_count + 16, what + " gate");
-  Exact(ref_k, out_k, cache + 32, what + " keys");
-  Exact(ref_v, out_v, cache + 32, what + " values");
-  if (q4::AttentionF16Gemm16(w, x, gamma, gamma + kDim, out_q, out_g, out_k,
-                             out_v, batch, position, 1e7F, 1e-6F, nullptr,
-                             nullptr, {}, nullptr, 24, kKvHeads, 2560))
-    throw std::runtime_error("AttentionF16Gemm16 accepted 24 heads");
+  const auto p = Download(projected, std::size_t(batch) * kQkvRows);
+  const auto input_half = Download(x, std::size_t(batch) * kHidden);
+  const std::vector<float> input(input_half.begin(), input_half.end());
+  gufo::tests::q8_projection::CheckRows<float>(weights, input, p, p, kQkvRows,
+                                               kHidden, "QKV projection");
+  const auto g = Download(gamma, 2 * kDim);
+  for (unsigned part = 0; part < 4; ++part) {
+    if (part < 2) {
+      for (const auto* ptr : {part ? ref_g : ref_q, part ? out_g : out_q}) {
+        de::Attention<float>(p, g, Download(ptr, q_count), part, kHeads,
+                             kKvHeads, start, {});
+        Guard(ptr + q_count, 64);
+      }
+    } else {
+      for (const auto* ptr :
+           {part == 2 ? ref_k : ref_v, part == 2 ? out_k : out_v}) {
+        const auto prefix = std::size_t(start) * kKvWidth;
+        Guard(ptr, prefix * sizeof(__half));
+        Guard(ptr + cache, 64);
+        de::Attention<__half>(p, g, Download(ptr + prefix, cache - prefix),
+                              part, kHeads, kKvHeads, start, {});
+      }
+    }
+  }
+  if (q::AttentionF16Gemm(w, x, gamma, gamma + kDim, out_q, out_g, out_k, out_v,
+                          batch, position, 1e7F, 1e-6F, nullptr, nullptr, {},
+                          nullptr, kHeads, 0, kHidden))
+    throw std::runtime_error("AttentionF16Gemm accepted zero KV heads");
 }
 
 /// HcDownF16Gemm at rank 256 against W8A8Gemm, SiLU(x / 4) and F16.
@@ -225,7 +239,7 @@ void CheckHcDown(std::uint32_t batch) {
       throw std::runtime_error("HC down wrote past its output");
 }
 
-/// HcMixF16Gemm32 against DenseF16Gemm + HcMixEpilogueVec4F16, every output.
+/// HcMixF16Gemm against DenseF16Gemm + HcMixEpilogueVec4F16, every output.
 void CheckHcMix(std::uint32_t tokens) {
   Arena arena;
   const std::size_t mixed = std::size_t(tokens) * kHidden;
@@ -255,9 +269,9 @@ void CheckHcMix(std::uint32_t tokens) {
     throw std::runtime_error("HC up reference rejected");
   q::HcMixEpilogueVec4F16(norm, gate, inject_w, ref, ref_half, ref_q8,
                           ref_inject, tokens, kHidden, nullptr);
-  if (!q4::HcMixF16Gemm32(up, low, norm, inject_w, out, out_half, out_q8,
-                          out_inject, tokens, kHidden, kRank, nullptr))
-    throw std::runtime_error("HcMixF16Gemm32 rejected the Qwen4 shape");
+  if (!q::HcMixF16Gemm(up, low, norm, inject_w, out, out_half, out_q8,
+                       out_inject, tokens, kHidden, kRank, nullptr))
+    throw std::runtime_error("HcMixF16Gemm rejected the Qwen4 shape");
   const auto split = Download(ref, mixed);
   const auto fused = Download(out, mixed);
   for (bool check_fused : {false, true}) {
@@ -283,16 +297,17 @@ void CheckHcMix(std::uint32_t tokens) {
   check_guard(ref_half, mixed, 0);
   check_guard(ref_q8, q8, 0);
   check_guard(ref_inject, inject, 0);
-  if (q4::HcMixF16Gemm32(up, low, norm, nullptr, out, nullptr, nullptr, nullptr,
-                         tokens, 2560, 320, nullptr))
-    throw std::runtime_error("HcMixF16Gemm32 accepted the Flash-Next shape");
+  if (q::HcMixF16Gemm(up, low, norm, nullptr, out, nullptr, nullptr, nullptr,
+                      tokens, kHidden + 1, kRank, nullptr))
+    throw std::runtime_error("HcMixF16Gemm accepted an incomplete Q8 block");
 }
 
-/// SsmOutF16Gemm on padded rows against DenseF16Gemm on packed rows.
+/// DenseF16Gemm on padded rows against DenseF16Gemm on packed rows.
 void CheckSsmOut(std::uint32_t batch) {
   Arena arena;
   constexpr std::uint32_t kStride = kSsmValue + 32;
-  auto* w = arena.Upload(Q8Weights(kHidden, kSsmValue, 0x55AA0000U ^ batch));
+  auto weights = Q8Weights(kHidden, kSsmValue, 0x55AA0000U ^ batch);
+  auto* w = arena.Upload(weights);
   const auto x =
       Halves(Values(std::size_t(batch) * kSsmValue, 0x0F0F0000U ^ batch, 2.0F));
   std::vector<__half> padded(std::size_t(batch) * kStride, __float2half(9.0F));
@@ -306,19 +321,26 @@ void CheckSsmOut(std::uint32_t batch) {
   float* out = arena.Make<float>(count, 0xA5);
   if (!q::DenseF16Gemm(w, d_x, ref, batch, kHidden, kSsmValue, nullptr))
     throw std::runtime_error("SSM out reference rejected");
-  const bool accepted = q4::SsmOutF16Gemm(w, d_padded, out, batch, kHidden,
-                                          kSsmValue, nullptr, kStride);
+  const bool accepted = q::DenseF16Gemm(w, d_padded, out, batch, kHidden,
+                                        kSsmValue, nullptr, kStride);
   if (accepted != (batch >= 1024))
-    throw std::runtime_error("SsmOutF16Gemm batch gate");
-  if (accepted)
-    Exact(ref, out, count + 16, "SSM out at " + std::to_string(batch));
+    throw std::runtime_error("DenseF16Gemm batch gate");
+  if (accepted) {
+    const std::vector<float> input(x.begin(), x.end());
+    gufo::tests::q8_projection::CheckRows<float>(
+        weights, input, Download(ref, count), Download(out, count), kHidden,
+        kSsmValue, "padded SSM output");
+    Guard(ref + count, 64);
+    Guard(out + count, 64);
+  }
 }
 
-/// DenseF16SsmGemm8192 against DenseF16Gemm and GatedDeltaNet's own
+/// DenseF16SsmGemm against DenseF16Gemm and GatedDeltaNet's own
 /// convolution: projection, convolved rows, and the DeltaNet output.
 void CheckSsmProjection(std::uint32_t batch) {
   Arena arena;
-  auto* w = arena.Upload(Q8Weights(kSsmRows, kHidden, 0x55120000U ^ batch));
+  auto weights = Q8Weights(kSsmRows, kHidden, 0x55120000U ^ batch);
+  auto* w = arena.Upload(weights);
   auto* x = arena.Upload(
       Halves(Values(std::size_t(batch) * kHidden, 0x55130000U ^ batch, 2.0F)));
   float* projected = arena.Make<float>(std::size_t(batch) * kSsmRows);
@@ -343,9 +365,6 @@ void CheckSsmProjection(std::uint32_t batch) {
   float* raw = arena.Make<float>(out_count);
   float* out = arena.Make<float>(out_count);
   float* fused = arena.Make<float>(std::size_t(batch) * kSsmRows);
-  float* ref_conv = arena.Make<float>(conv_count);
-  float* ref_out = arena.Make<float>(out_count);
-  float* ref_state = arena.Make<float>(state_count);
   const auto reset = [&] {
     CheckHip(hipMemcpy(conv_state, history.data(), history.size() * 4,
                        hipMemcpyHostToDevice),
@@ -362,16 +381,28 @@ void CheckSsmProjection(std::uint32_t batch) {
                           nullptr))
       throw std::runtime_error("GatedDeltaNet rejected the Qwen4 shape");
   };
+  const auto p = Download(projected, std::size_t(batch) * kSsmRows);
+  const auto x16 = Download(x, std::size_t(batch) * kHidden);
+  const std::vector<float> x32(x16.begin(), x16.end());
+  gufo::tests::q8_projection::CheckRows<float>(weights, x32, p, p, kSsmRows,
+                                               kHidden, "SSM projection");
+  const de::Gdn cpu(kSsmKHeads, kSsmVHeads, kSsmDim, p,
+                    Download(ab, std::size_t(batch) * 2 * kSsmVHeads),
+                    Download(conv_w, kSsmChannels * 4), Download(a, kSsmVHeads),
+                    Download(dt, kSsmVHeads), Download(norm, kSsmDim), history,
+                    initial);
+  const auto check_consumer = [&] {
+    de::Check<float>(cpu.out, Download(out, out_count), "DeltaNet output");
+    de::Check<float>(cpu.state, Download(state, state_count),
+                     "recurrent state");
+    de::Check<float>(cpu.history, Download(conv_state, history.size()),
+                     "conv history");
+  };
   reset();
   consume(projected, false);
-  CheckHip(
-      hipMemcpy(ref_conv, scratch, conv_count * 4, hipMemcpyDeviceToDevice),
-      "reference convolution");
-  CheckHip(hipMemcpy(ref_out, out, out_count * 4, hipMemcpyDeviceToDevice),
-           "reference output");
-  CheckHip(
-      hipMemcpy(ref_state, state, state_count * 4, hipMemcpyDeviceToDevice),
-      "reference state");
+  de::Check<float>(cpu.convolved, Download(scratch, conv_count),
+                   "standalone causal conv");
+  check_consumer();
   hipStream_t z_stream = nullptr;
   hipEvent_t z_start = nullptr;
   CheckHip(hipStreamCreateWithFlags(&z_stream, hipStreamNonBlocking),
@@ -384,27 +415,25 @@ void CheckSsmProjection(std::uint32_t batch) {
     CheckHip(hipMemset(fused, 0xFF, std::size_t(batch) * kSsmRows * 4),
              "poison");
     CheckHip(hipDeviceSynchronize(), "inputs");
-    if (!q4::DenseF16SsmGemm8192(w, x, conv_w, conv_state, fused, scratch,
-                                 batch, kSsmRows, kHidden, kSsmChannels, 4,
-                                 nullptr, 0, replay == 1 ? z_stream : nullptr,
-                                 z_start))
-      throw std::runtime_error("DenseF16SsmGemm8192 rejected the Qwen4 shape");
+    if (!q::DenseF16SsmGemm(w, x, conv_w, conv_state, fused, scratch, batch,
+                            kSsmRows, kHidden, kSsmChannels, 4, nullptr, 0,
+                            replay == 1 ? z_stream : nullptr, z_start))
+      throw std::runtime_error("DenseF16SsmGemm rejected the Qwen4 shape");
     CheckHip(hipDeviceSynchronize(), "fused SSM");
-    Exact(ref_conv, scratch, conv_count, what + " convolution");
+    de::Check<float>(cpu.convolved, Download(scratch, conv_count),
+                     what + " convolution");
     // Z rows and the raw rows the history update reads (the last three
     // tokens' QKV) are stored as projected.
-    const auto p = Download(projected, std::size_t(batch) * kSsmRows);
     const auto f = Download(fused, std::size_t(batch) * kSsmRows);
     for (std::size_t t = 0; t < batch; ++t) {
       const std::size_t first = t + 3 >= batch ? 0 : kSsmChannels;
-      if (std::memcmp(p.data() + t * kSsmRows + first,
-                      f.data() + t * kSsmRows + first,
-                      (kSsmRows - first) * 4) != 0)
-        throw std::runtime_error(what + " changed Z or final QKV");
+      de::Check<float>(
+          std::span(p).subspan(t * kSsmRows + first, kSsmRows - first),
+          std::span(f).subspan(t * kSsmRows + first, kSsmRows - first),
+          "raw SSM rows");
     }
     consume(fused, true);
-    Exact(ref_out, out, out_count, what + " DeltaNet output");
-    Exact(ref_state, state, state_count, what + " recurrent state");
+    check_consumer();
   }
   CheckHip(hipEventDestroy(z_start), "event");
   CheckHip(hipStreamDestroy(z_stream), "Z stream");
@@ -472,7 +501,7 @@ double CheckWmmaAttention(std::uint32_t n_tokens, std::uint32_t start_pos,
   if (q4::WmmaCausalAttention16(d_q, d_gate, d_k, d_v, mask_ptr, mask_words,
                                 out, n_tokens, start_pos, 24, kKvHeads, kDim,
                                 kRatio, nullptr))
-    throw std::runtime_error("WmmaCausalAttention16 accepted 24 heads");
+    throw std::runtime_error("WmmaCausalAttention16 accepted zero KV heads");
   return worst;
 }
 
@@ -482,9 +511,11 @@ int main() {
   try {
     for (const std::uint32_t n : kRagged) {
       CheckAttentionProjection(n);
-      std::cout << "QKV epilogue 16 heads exact at " << n << " tokens\n";
+      std::cout << "QKV epilogue 16 heads checked against CPU at " << n
+                << " tokens\n";
       CheckSsmProjection(n);
-      std::cout << "SSM projection 8192 channels exact at " << n << " tokens\n";
+      std::cout << "SSM projection 8192 channels checked against CPU at " << n
+                << " tokens\n";
       CheckSsmOut(n);
       // The fused HC pair is a >= 96-token route.
       if (n >= 96) {

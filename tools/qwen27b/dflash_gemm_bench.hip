@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/models/qwen/hip/kernels/small_batch_gemm.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
@@ -311,104 +312,11 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
       scalar.template operator()<core::GgmlType::kQ6_K>();
     }
   } else if (type == "bf16") {
-    if constexpr (Batch > 8) {
-      geometries = {
-          {"split8",
-           [&](const void* w) {
-             const auto launch = [&]<std::size_t Width>(std::size_t offset) {
-               const auto* weights = static_cast<const hip_bfloat16*>(w);
-               const float* x = input.Get() + offset * columns;
-               float* y = output.Get() + offset * rows;
-               if constexpr (Width == 8) {
-                 if ((rows == 5120 && columns == 4096) ||
-                     (columns == 5120 && (rows == 12288 || rows == 17408))) {
-                   BatchedExactBf16GEMMFp32VecKernel<16, Width, 1>
-                       <<<(rows + 15) / 16, 512>>>(weights, x, y, rows,
-                                                   columns);
-                   return;
-                 }
-               }
-               BatchedExactBf16GEMMFp32VecKernel<16, Width, 2>
-                   <<<(rows + 31) / 32, 512>>>(weights, x, y, rows, columns);
-             };
-             for (std::size_t offset = 0; offset + 8 <= Batch; offset += 8)
-               launch.template operator()<8>(offset);
-             if constexpr (Batch % 8 != 0)
-               launch.template operator()<Batch % 8>((Batch / 8) * 8);
-           }},
-          {"wide", [&](const void* w) {
-             if constexpr (Batch == 32) {
-               if (detail::TryLaunchBf16SmallBatchWave64(w, input.Get(),
-                                                         output.Get(), 16, rows,
-                                                         columns, nullptr, 2))
-                 return;
-               for (std::size_t offset = 0; offset < Batch; offset += 16)
-                 BatchedExactBf16GEMMFp32VecKernel<16, 16, 2>
-                     <<<(rows + 31) / 32, 512>>>(
-                         static_cast<const hip_bfloat16*>(w),
-                         input.Get() + offset * columns,
-                         output.Get() + offset * rows, rows, columns);
-               return;
-             } else {
-               if constexpr (Batch >= 9 && Batch <= 15 && Batch != 12) {
-                 if (rows == 5120 && columns == 6144) {
-                   BatchedExactBf16GEMMFp32VecKernel<16, Batch, 1>
-                       <<<(rows + 15) / 16, 512>>>(
-                           static_cast<const hip_bfloat16*>(w), input.Get(),
-                           output.Get(), rows, columns);
-                   return;
-                 }
-               }
-               if constexpr ((Batch >= 9 && Batch <= 15 && Batch != 12) ||
-                             Batch > 16) {
-                 if (!detail::TryLaunchBf16SmallBatchWave64(
-                         w, input.Get(), output.Get(), Batch, rows, columns,
-                         nullptr))
-                   throw std::runtime_error("unsupported wide BF16 batch");
-               } else {
-                 const auto launch = [&]<unsigned Waves, std::size_t Rows,
-                                         bool Stream = true>() {
-                   BatchedExactBf16GEMMFp32VecKernel<Waves, Batch, Rows, Stream>
-                       <<<(rows + Waves * Rows - 1) / (Waves * Rows),
-                          Waves * 32>>>(static_cast<const hip_bfloat16*>(w),
-                                        input.Get(), output.Get(), rows,
-                                        columns);
-                 };
-                 if (rows == 5120 && columns == 6144) {
-                   launch.template operator()<16, 1>();
-                   return;
-                 }
-                 if constexpr (Batch == 12) {
-                   if (columns == 5120 &&
-                       (rows == 12288 || rows == 17408 || rows == 248320)) {
-                     launch.template operator()<8, 2>();
-                     return;
-                   }
-                 } else {
-                   if (rows == 1024 && columns == 5120) {
-                     launch.template operator()<16, 2, false>();
-                     return;
-                   }
-                 }
-                 launch.template operator()<16, 2>();
-               }
-             }
-           }}};
-    } else {
-      geometries = {{"rows2",
-                     [&](const void* w) {
-                       BatchedExactBf16GEMMFp32VecKernel<16, Batch, 2>
-                           <<<(rows + 31) / 32, 512>>>(
-                               static_cast<const hip_bfloat16*>(w), input.Get(),
-                               output.Get(), rows, columns);
-                     }},
-                    {"rows1", [&](const void* w) {
-                       BatchedExactBf16GEMMFp32VecKernel<16, Batch, 1>
-                           <<<(rows + 15) / 16, 512>>>(
-                               static_cast<const hip_bfloat16*>(w), input.Get(),
-                               output.Get(), rows, columns);
-                     }}};
-    }
+    geometries = {{"shared", [&](const void* w) {
+                     gemm::ProjectFp32(core::GgmlType::kBF16, w, input.Get(),
+                                       output.Get(), batch, rows, columns,
+                                       nullptr);
+                   }}};
   } else if constexpr (Batch <= 8) {
     if (type == "q8") {
       geometries = {{"rows2",
@@ -676,8 +584,9 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
                                   "wave64 shape changed during benchmark");
                           }});
   }
-  Buffer<float> errors(type == "q8" ? batch * rows : 1);
-  if (type == "q8") {
+  const bool cpu_reference = type == "q8" || type == "bf16";
+  Buffer<float> errors(cpu_reference ? batch * rows : 1);
+  if (cpu_reference) {
     std::vector<float> inputs(batch * columns), decoded(columns),
         values(batch * rows), bounds(batch * rows);
     Check(hipMemcpy(inputs.data(), input.Get(), inputs.size() * sizeof(float),
@@ -686,7 +595,23 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
       const auto x = std::span(inputs).subspan(token * columns, columns);
       for (std::size_t row = 0; row < rows; ++row) {
         const auto* w = mapped_weights.Host() + row * (matrix_bytes / rows);
-        auto result = test::Q8CpuDot(core::GgmlType::kQ8_0, w, x, decoded);
+        test::Q8Reference result{};
+        if (type == "bf16") {
+          const auto* words = reinterpret_cast<const std::uint16_t*>(w);
+          float reference = 0;
+          double magnitude = 0;
+          for (std::size_t i = 0; i < columns; ++i) {
+            const float value =
+                std::bit_cast<float>(std::uint32_t(words[i]) << 16);
+            reference = std::fma(value, x[i], reference);
+            magnitude += std::abs(double(value) * x[i]);
+          }
+          result.value = reference;
+          result.error = (8.0 + columns / 32.0) *
+                         std::numeric_limits<float>::epsilon() * magnitude;
+        } else {
+          result = test::Q8CpuDot(core::GgmlType::kQ8_0, w, x, decoded);
+        }
         if (fused)
           result = test::Q8SwiGLU(
               result, test::Q8CpuDot(core::GgmlType::kQ8_0, w + matrix_bytes, x,
@@ -719,7 +644,7 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
       Check(hipGetLastError());
       Compare<<<(batch * rows + 255) / 256, 256>>>(
           reference.Get(), output.Get(), batch * rows, mismatch.Get(),
-          type == "q8" ? errors.Get() : nullptr);
+          cpu_reference ? errors.Get() : nullptr);
       unsigned bad = 0;
       Check(
           hipMemcpy(&bad, mismatch.Get(), sizeof(bad), hipMemcpyDeviceToHost));

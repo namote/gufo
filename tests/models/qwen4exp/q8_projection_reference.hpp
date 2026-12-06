@@ -59,6 +59,35 @@ void CheckRows(std::span<const std::uint8_t> weights,
                              " exceeds F32 projection budget");
 }
 
+inline void CheckInject(std::span<const __half> norm,
+                        std::span<const float> inject_weights,
+                        std::size_t hidden, std::span<const float> inject) {
+  const auto tokens = norm.size() / (4 * hidden), dim = 4 * hidden;
+  const auto parts = (hidden + 1023) / 1024;
+  if (inject.size() != tokens * 4 * parts || inject_weights.size() != 4 * dim)
+    throw std::runtime_error("invalid HC inject shape");
+  for (std::size_t t = 0; t < tokens; ++t)
+    for (std::size_t o = 0; o < 4; ++o)
+      for (std::size_t p = 0; p < parts; ++p) {
+        float ref = 0;
+        double magnitude = 0;
+        for (std::size_t s = 0; s < 4; ++s)
+          for (std::size_t h = p * 1024; h < std::min(hidden, (p + 1) * 1024);
+               ++h) {
+            const auto col = s * hidden + h;
+            const float term = inject_weights[o * dim + col] *
+                               __half2float(norm[t * dim + col]);
+            ref += term;
+            magnitude += std::abs(term);
+          }
+        const float v = inject[(t * 4 + o) * parts + p];
+        if (!std::isfinite(v) ||
+            std::abs(v - ref) >
+                32 * std::numeric_limits<float>::epsilon() * magnitude)
+          throw std::runtime_error("incorrect HC inject partial");
+      }
+}
+
 // Four-stream HC mixer. Compare the gate projections with the model's F32
 // dots and verify each requested output representation against its own row.
 inline void CheckMix(std::span<const std::uint8_t> weights,
@@ -116,28 +145,9 @@ inline void CheckMix(std::span<const std::uint8_t> weights,
         }
       }
     }
-    if (!inject.empty()) {
-      const auto parts = inject.size() / (tokens * 4);
-      for (std::size_t o = 0; o < 4; ++o)
-        for (std::size_t p = 0; p < parts; ++p) {
-          double ref = 0, magnitude = 0;
-          for (std::size_t s = 0; s < 4; ++s)
-            for (std::size_t h = p * 1024; h < std::min(hidden, (p + 1) * 1024);
-                 ++h) {
-              const auto col = s * hidden + h;
-              const double term = double(inject_weights[o * dim + col]) *
-                                  __half2float(norm[t * dim + col]);
-              ref += term;
-              magnitude += std::abs(term);
-            }
-          const float v = inject[(t * 4 + o) * parts + p];
-          if (!std::isfinite(v) ||
-              std::abs(v - ref) >
-                  32 * std::numeric_limits<float>::epsilon() * magnitude)
-            throw std::runtime_error("incorrect HC inject partial");
-        }
-    }
   }
+  if (!inject.empty())
+    CheckInject(norm, inject_weights, hidden, inject);
   if (squared_error > 1e-4 * energy)
     throw std::runtime_error("HC mix exceeds F32 projection budget");
 }

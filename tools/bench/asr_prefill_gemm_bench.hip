@@ -267,7 +267,7 @@ const Case kCases[] = {
 };
 
 // Mirrors SelectHipblasLtHeuristicRank in
-// src/models/qwen/hip/kernels/hipblaslt_gemm.hip, so the row labelled
+// src/kernels/rocm/gemm/hipblaslt.hip, so the row labelled
 // `production rank` is the algorithm the runtime actually installs.
 constexpr std::size_t kLargeBatch = 512;
 constexpr std::size_t kLargeWideRank = 3;
@@ -395,7 +395,7 @@ int main(int argc, char** argv) {
     const float alpha = 1.0F;
     const float beta = 0.0F;
 
-    // hipBLAS, exactly as LaunchHipblasGEMMBF16 issues it.
+    // hipBLAS, with the same stored BF16 operand layout as BlasProjection.
     const auto hipblas_launch = [&](int iteration) {
       const hip_bfloat16* w =
           d_w + ((static_cast<std::size_t>(iteration) % replicas) * weights);

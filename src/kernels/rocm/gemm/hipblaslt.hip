@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -10,11 +11,13 @@
 #include <cstring>
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -25,11 +28,27 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/hipblaslt_plan_database.hpp"
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/kernels/rocm/gemm/projection_bands.hpp"
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/gemm/tiled.hpp"
 
 namespace gufo::hip {
+struct HipblasLtGemm::Plan : core::hip::BlasLtPlan {
+  std::size_t batch_size{0};
+  std::size_t m{0};
+  std::size_t k{0};
+  std::uint64_t median_nanoseconds{0};
+  int algorithm_id{-1};
+  std::string solution_name;
+  std::string kernel_name;
+  std::string source{"heuristic"};
+  std::string persistent_cache_status{"disabled"};
+  double resolution_us{0.0};
+};
 
 namespace {
+using HipblasLtPlan = HipblasLtGemm::Plan;
 
 constexpr std::size_t kHipblasLtMaxAlgorithms = 16;
 constexpr std::size_t kHipblasLtWideFfnThreshold = 3;
@@ -38,18 +57,6 @@ constexpr std::size_t kHipblasLtLargeWideRank = 4;
 constexpr std::size_t kHipblasLtTallRank = 5;
 constexpr std::size_t kMaxPersistedWorkspaceBytes = 256ULL * 1024 * 1024;
 constexpr double kTuningPromotionRatio = 0.98;
-
-struct HipblasLtPlan : core::hip::BlasLtPlan {
-  std::size_t batch_size{0};
-  std::size_t m{0};
-  std::size_t k{0};
-  std::uint64_t median_nanoseconds{0};
-  std::string solution_name;
-  std::string kernel_name;
-  std::string source{"heuristic"};
-  std::string persistent_cache_status{"disabled"};
-  double resolution_us{0.0};
-};
 
 [[nodiscard]] std::size_t SelectHipblasLtHeuristicRank(
     std::size_t batch_size, std::size_t m, std::size_t k,
@@ -75,7 +82,8 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
 }
 
 [[nodiscard]] std::unique_ptr<HipblasLtPlan> CreateHipblasLtDescriptorPlan(
-    std::size_t batch_size, std::size_t m, std::size_t k) {
+    std::size_t batch_size, std::size_t m, std::size_t k,
+    hipDataType input = HIP_R_16BF) {
   auto plan = std::make_unique<HipblasLtPlan>();
   plan->batch_size = batch_size;
   plan->m = m;
@@ -83,7 +91,7 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
 
   if (plan->CreateOperation() != HIPBLAS_STATUS_SUCCESS ||
       plan->TransposeWeights() != HIPBLAS_STATUS_SUCCESS ||
-      plan->CreateLayouts(HIP_R_16BF, HIP_R_32F, batch_size, m, k) !=
+      plan->CreateLayouts(input, HIP_R_32F, batch_size, m, k) !=
           HIPBLAS_STATUS_SUCCESS)
     return nullptr;
   return plan;
@@ -188,6 +196,7 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
   }
 
   plan.algorithm = algorithm;
+  plan.algorithm_id = record.algorithm_id;
   plan.workspace_bytes = workspace_bytes;
   plan.median_nanoseconds = record.median_nanoseconds;
   plan.solution_name = solution_name;
@@ -199,7 +208,8 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
 
 [[nodiscard]] bool SelectHeuristicAlgorithm(hipblasLtHandle_t handle,
                                             HipblasLtPlan& plan,
-                                            std::size_t workspace_capacity) {
+                                            std::size_t workspace_capacity,
+                                            bool first_supported = false) {
   hipblasLtMatmulPreference_t preference = nullptr;
   if (hipblasLtMatmulPreferenceCreate(&preference) != HIPBLAS_STATUS_SUCCESS) {
     return false;
@@ -225,37 +235,41 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
       std::span(results.data(), static_cast<std::size_t>(result_count));
   const auto preferred_rank = SelectHipblasLtHeuristicRank(
       plan.batch_size, plan.m, plan.k, result_span.size());
-  if (preferred_rank < result_span.size() &&
-      IsUsable(result_span[preferred_rank], workspace_capacity)) {
-    plan.algorithm = result_span[preferred_rank].algo;
-    plan.workspace_bytes = result_span[preferred_rank].workspaceSize;
+  const auto select = [&](auto result) {
+    if (!IsUsable(result, workspace_capacity))
+      return false;
+    constexpr float alpha = 1.F, beta = 0.F;
+    std::size_t workspace = 0;
+    if (hipblaslt_ext::matmulIsAlgoSupported(
+            handle, plan.operation, &alpha, plan.a_layout, plan.x_layout, &beta,
+            plan.y_layout, plan.y_layout, result.algo,
+            workspace) != HIPBLAS_STATUS_SUCCESS ||
+        workspace > workspace_capacity)
+      return false;
+    plan.algorithm = result.algo;
+    plan.algorithm_id = hipblaslt_ext::getIndexFromAlgo(result.algo);
+    plan.workspace_bytes = workspace;
     return true;
-  }
-
-  const auto fallback = std::ranges::find_if(
-      result_span,
-      [&](const auto& result) { return IsUsable(result, workspace_capacity); });
-  if (fallback == result_span.end()) {
-    return false;
-  }
-  plan.algorithm = fallback->algo;
-  plan.workspace_bytes = fallback->workspaceSize;
-  return true;
+  };
+  return (!first_supported && preferred_rank < result_span.size() &&
+          select(result_span[preferred_rank])) ||
+         std::ranges::any_of(result_span, select);
 }
 
 [[nodiscard]] std::unique_ptr<HipblasLtPlan> CreateHipblasLtPlan(
     hipblasLtHandle_t handle, std::size_t batch_size, std::size_t m,
     std::size_t k, const detail::HipblasLtPlanDatabase* database,
     std::string_view database_status, std::size_t workspace_capacity,
-    bool* solution_library_ready) {
+    bool* solution_library_ready, hipDataType input = HIP_R_16BF,
+    bool first_supported = false) {
   const auto start = std::chrono::steady_clock::now();
-  auto plan = CreateHipblasLtDescriptorPlan(batch_size, m, k);
+  auto plan = CreateHipblasLtDescriptorPlan(batch_size, m, k, input);
   if (plan == nullptr) {
     return nullptr;
   }
   plan->persistent_cache_status = std::string(database_status);
 
-  if (database != nullptr) {
+  if (input == HIP_R_16BF && database != nullptr) {
     const auto* record = detail::FindHipblasLtPlanRecord(
         *database, batch_size, m, k, detail::HipblasLtPlanDataType::kBfloat16);
     if (record != nullptr &&
@@ -271,7 +285,8 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
     }
   }
 
-  if (!SelectHeuristicAlgorithm(handle, *plan, workspace_capacity)) {
+  if (!SelectHeuristicAlgorithm(handle, *plan, workspace_capacity,
+                                first_supported)) {
     return nullptr;
   }
   *solution_library_ready = true;
@@ -289,18 +304,31 @@ struct HipblasLtPlan : core::hip::BlasLtPlan {
 
 struct HipblasLtGemm::Impl
     : core::hip::BlasLtCache<std::array<std::size_t, 3>, HipblasLtPlan> {
-  struct PlanLookup {
-    HipblasLtPlan* plan{nullptr};
-    bool cache_hit{false};
-  };
-
+  using Range = gemm::ProjectionBands<std::unique_ptr<HipblasLtPlan>>;
+  std::map<std::array<std::size_t, 2>, Range> ranges;
+  std::map<std::tuple<hipDataType, std::size_t, std::size_t, std::size_t>,
+           std::unique_ptr<Plan>>
+      exact;
+  hipStream_t workspace_stream;
+  std::unique_ptr<HipblasLtPlan> Resolve(std::size_t rows, std::size_t m,
+                                         std::size_t k) {
+    return handle ? CreateHipblasLtPlan(handle, rows, m, k,
+                                        database_loaded ? &database : nullptr,
+                                        database_status, workspace_capacity,
+                                        &solution_library_ready)
+                  : nullptr;
+  }
+  void Execute(const HipblasLtPlan& plan, const void* weight, const void* input,
+               float* output, hipStream_t stream,
+               HipblasLtDispatchInfo* info) const;
   detail::HipblasLtPlanDatabaseKey database_key;
   detail::HipblasLtPlanDatabase database;
   bool database_loaded{false};
   bool solution_library_ready{false};
   std::string database_status{"disabled"};
 
-  explicit Impl(const HipblasLtGemmOptions& options) {
+  explicit Impl(const HipblasLtGemmOptions& options)
+      : workspace_stream(options.workspace_stream) {
     if (Open() != HIPBLAS_STATUS_SUCCESS) {
       return;
     }
@@ -331,20 +359,6 @@ struct HipblasLtGemm::Impl
         std::min(requested_workspace, kMaxPersistedWorkspaceBytes);
     ReserveWorkspace(requested_workspace);
   }
-
-  [[nodiscard]] PlanLookup GetPlan(std::size_t batch_size, std::size_t m,
-                                   std::size_t k) {
-    const std::array key{batch_size, m, k};
-    if (auto* existing = Find(key))
-      return {.plan = existing, .cache_hit = true};
-    auto plan = CreateHipblasLtPlan(
-        handle, batch_size, m, k, database_loaded ? &database : nullptr,
-        database_status, workspace_capacity, &solution_library_ready);
-    if (plan == nullptr) {
-      return {};
-    }
-    return {.plan = Store(key, std::move(plan)), .cache_hit = false};
-  }
 };
 
 HipblasLtGemm::HipblasLtGemm(HipblasLtGemmOptions options)
@@ -356,62 +370,118 @@ HipblasLtGemm::HipblasLtGemm(HipblasLtGemm&&) noexcept = default;
 
 HipblasLtGemm& HipblasLtGemm::operator=(HipblasLtGemm&&) noexcept = default;
 
-bool HipblasLtGemm::RunBf16(const void* a_bf16, const void* x_bf16, float* y,
-                            std::size_t batch_size, std::size_t m,
-                            std::size_t k, hipStream_t stream,
-                            HipblasLtDispatchInfo* dispatch_info) {
-  if (impl_ == nullptr || impl_->handle == nullptr || batch_size == 0 ||
-      m == 0 || k == 0) {
-    return false;
-  }
-  const auto lookup = impl_->GetPlan(batch_size, m, k);
-  if (lookup.plan == nullptr) {
-    return false;
-  }
+const HipblasLtGemm::Plan* HipblasLtGemm::PrepareExact(hipDataType type,
+                                                       std::size_t rows,
+                                                       std::size_t outputs,
+                                                       std::size_t k) {
+  if (!impl_->handle || !rows || !outputs || !k ||
+      (type != HIP_R_16F && type != HIP_R_16BF))
+    return nullptr;
+  const auto key = std::make_tuple(type, rows, outputs, k);
+  auto it = impl_->exact.find(key);
+  if (it != impl_->exact.end())
+    return it->second.get();
+  auto plan =
+      CreateHipblasLtPlan(impl_->handle, rows, outputs, k, nullptr, "disabled",
+                          0, &impl_->solution_library_ready, type, true);
+  return impl_->exact.emplace(key, std::move(plan)).first->second.get();
+}
+void HipblasLtGemm::RunExact(const Plan& plan, const void* weights,
+                             const void* input, float* out,
+                             hipStream_t stream) const {
+  impl_->Execute(plan, weights, input, out, stream, nullptr);
+}
 
-  const float alpha = 1.0F;
-  const float beta = 0.0F;
-  const bool succeeded =
-      hipblasLtMatmul(impl_->handle, lookup.plan->operation, &alpha, a_bf16,
-                      lookup.plan->a_layout, x_bf16, lookup.plan->x_layout,
-                      &beta, y, lookup.plan->y_layout, y, lookup.plan->y_layout,
-                      &lookup.plan->algorithm, impl_->workspace,
-                      lookup.plan->workspace_bytes,
-                      stream) == HIPBLAS_STATUS_SUCCESS;
-  if (!succeeded) {
+bool HipblasLtGemm::PrepareBf16(std::size_t rows, std::size_t m,
+                                std::size_t k) {
+  if (!rows || !m || !k)
+    throw std::invalid_argument("empty BF16 projection");
+  if (!impl_->handle)
     return false;
-  }
-
-  if (dispatch_info != nullptr || detail::DispatchTelemetryEnabled()) {
-    const int algorithm_id =
-        hipblaslt_ext::getIndexFromAlgo(lookup.plan->algorithm);
-    if (dispatch_info != nullptr) {
-      *dispatch_info = {
-          .algorithm_id = algorithm_id,
-          .solution_name = lookup.plan->solution_name,
-          .kernel_name = lookup.plan->kernel_name,
-          .plan_source = lookup.plan->source,
-          .persistent_cache_status = lookup.plan->persistent_cache_status,
-          .workspace_bytes = lookup.plan->workspace_bytes,
-          .plan_resolution_us = lookup.plan->resolution_us,
-          .plan_cache_hit = lookup.cache_hit,
-      };
-    }
-    detail::EmitHipblasLtDispatch(
-        batch_size, m, k, algorithm_id, lookup.plan->solution_name,
-        lookup.plan->kernel_name, lookup.plan->source,
-        lookup.plan->persistent_cache_status, lookup.plan->workspace_bytes,
-        lookup.cache_hit);
-  }
+  const std::array key{rows, m, k};
+  if (impl_->Find(key))
+    return true;
+  auto plan = impl_->Resolve(rows, m, k);
+  if (!plan)
+    return false;
+  impl_->Store(key, std::move(plan));
   return true;
 }
 
-void HipblasLtGemm::RunBf16OrBlas(hipblasHandle_t handle, const void* weight,
-                                  const void* x, float* y, std::size_t rows,
-                                  std::size_t m, std::size_t k,
-                                  hipStream_t stream) {
-  if (!RunBf16(weight, x, y, rows, m, k, stream))
-    LaunchHipblasGEMMBF16(handle, weight, x, y, rows, m, k, stream);
+void HipblasLtGemm::PrepareBf16Range(std::size_t capacity, std::size_t m,
+                                     std::size_t k) {
+  if (!capacity || !m || !k)
+    throw std::invalid_argument("empty BF16 projection range");
+  const std::array key{m, k};
+  const auto it = impl_->ranges.find(key);
+  if (it != impl_->ranges.end() && capacity <= it->second.Capacity())
+    return;
+  Impl::Range range(capacity, gemm::PreferTiledProjection(m, k),
+                    [&](auto rows) { return impl_->Resolve(rows, m, k); });
+  impl_->ranges.insert_or_assign(key, std::move(range));
+}
+
+void HipblasLtGemm::RunBf16(const void* a_bf16, const void* x_bf16, float* y,
+                            std::size_t batch_size, std::size_t m,
+                            std::size_t k, hipStream_t stream,
+                            HipblasLtDispatchInfo* dispatch_info) {
+  auto* plan = impl_->Find({batch_size, m, k});
+  if (!plan)
+    throw std::logic_error("hipBLASLt projection was not prepared");
+  impl_->Execute(*plan, a_bf16, x_bf16, y, stream, dispatch_info);
+}
+void HipblasLtGemm::Impl::Execute(const HipblasLtPlan& plan, const void* a_bf16,
+                                  const void* x_bf16, float* y,
+                                  hipStream_t stream,
+                                  HipblasLtDispatchInfo* dispatch_info) const {
+  if (plan.workspace_bytes && stream != workspace_stream)
+    throw std::logic_error("hipBLASLt workspace belongs to another stream");
+  constexpr float alpha = 1.F, beta = 0.F;
+  HIPBLAS_CHECK(hipblasLtMatmul(
+      handle, plan.operation, &alpha, a_bf16, plan.a_layout, x_bf16,
+      plan.x_layout, &beta, y, plan.y_layout, y, plan.y_layout, &plan.algorithm,
+      plan.workspace_bytes ? workspace : nullptr, plan.workspace_bytes,
+      stream));
+
+  if (dispatch_info != nullptr || detail::DispatchTelemetryEnabled()) {
+    const int algorithm_id = plan.algorithm_id;
+    if (dispatch_info != nullptr) {
+      *dispatch_info = {
+          .algorithm_id = algorithm_id,
+          .solution_name = plan.solution_name,
+          .kernel_name = plan.kernel_name,
+          .plan_source = plan.source,
+          .persistent_cache_status = plan.persistent_cache_status,
+          .workspace_bytes = plan.workspace_bytes,
+          .plan_resolution_us = plan.resolution_us,
+          .plan_cache_hit = true,
+      };
+    }
+    detail::EmitHipblasLtDispatch(plan.batch_size, plan.m, plan.k, algorithm_id,
+                                  plan.solution_name, plan.kernel_name,
+                                  plan.source, plan.persistent_cache_status,
+                                  plan.workspace_bytes, true);
+  }
+}
+
+void HipblasLtGemm::RunPreparedBf16(const void* weight, const void* x, float* y,
+                                    std::size_t rows, std::size_t m,
+                                    std::size_t k, hipStream_t stream) {
+  const auto it = impl_->ranges.find({m, k});
+  if (it == impl_->ranges.end())
+    throw std::logic_error("unprepared BF16 projection");
+  const auto* input = static_cast<const hip_bfloat16*>(x);
+  it->second.ForEach(rows, [&](auto span, const auto& plan) {
+    if (plan)
+      impl_->Execute(*plan, weight, input, y, stream, nullptr);
+    else {
+      gemm::LaunchTiled<true>(static_cast<const hip_bfloat16*>(weight), input,
+                              y, span, m, k, k, k, m, stream);
+      HIP_CHECK(hipGetLastError());
+    }
+    input += span * k;
+    y += span * m;
+  });
 }
 
 bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
@@ -420,6 +490,8 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
                              const HipblasLtTuningOptions& options,
                              HipblasLtTuningResult* result,
                              hipStream_t stream) {
+  if (impl_ && impl_->workspace_capacity && stream != impl_->workspace_stream)
+    throw std::logic_error("hipBLASLt workspace belongs to another stream");
   if (impl_ == nullptr || impl_->handle == nullptr || a_bf16 == nullptr ||
       x_bf16 == nullptr || y == nullptr || batch_size == 0 || m == 0 ||
       k == 0 || options.repetitions == 0 || options.max_algorithms == 0) {
@@ -613,6 +685,7 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
   (void)hipEventDestroy(start_event);
 
   plan->algorithm = best_algorithm;
+  plan->algorithm_id = hipblaslt_ext::getIndexFromAlgo(best_algorithm);
   plan->workspace_bytes = best_workspace_bytes;
   plan->median_nanoseconds =
       static_cast<std::uint64_t>(std::llround(best_median_us * 1000.0));
@@ -627,7 +700,7 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
 
   if (result != nullptr) {
     *result = {
-        .algorithm_id = hipblaslt_ext::getIndexFromAlgo(installed->algorithm),
+        .algorithm_id = installed->algorithm_id,
         .heuristic_algorithm_id = heuristic_algorithm_id,
         .solution_name = installed->solution_name,
         .kernel_name = installed->kernel_name,
@@ -660,7 +733,7 @@ bool HipblasLtGemm::SavePlans(const std::string& path,
   };
   database.records.reserve(impl_->plans().size());
   for (const auto& [key, plan] : impl_->plans()) {
-    const int algorithm_id = hipblaslt_ext::getIndexFromAlgo(plan->algorithm);
+    const int algorithm_id = plan->algorithm_id;
     if (algorithm_id < 0) {
       continue;
     }

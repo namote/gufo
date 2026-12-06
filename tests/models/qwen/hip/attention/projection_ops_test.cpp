@@ -127,14 +127,21 @@ void TestBatchedFusedProjectionsEquivalence() {
                       beta_batch.size() * sizeof(float),
                       hipMemcpyDeviceToHost));
 
-  gufo::test::ExpectSpanNear(qkv_seq, qkv_batch, 1e-4F,
-                             "batched SSM QKV projection mismatch");
-  gufo::test::ExpectSpanNear(gate_seq, gate_batch, 1e-4F,
-                             "batched SSM gate projection mismatch");
-  gufo::test::ExpectSpanNear(alpha_seq, alpha_batch, 1e-4F,
-                             "batched SSM alpha projection mismatch");
-  gufo::test::ExpectSpanNear(beta_seq, beta_batch, 1e-4F,
-                             "batched SSM beta projection mismatch");
+  const auto check_projection = [&](const auto& w, const auto& single,
+                                    const auto& grouped) {
+    float expected = 0;
+    for (std::size_t c = 0; c < hidden_size; ++c)
+      expected = std::fma(w[c], h_x[c], expected);
+    for (const auto* values : {&single, &grouped})
+      for (float value : *values)
+        gufo::test::Expect(
+            std::isfinite(value) && std::abs(value - expected) < 1e-4F,
+            "SSM projection differs from the F32 CPU dot");
+  };
+  check_projection(h_qkv_w, qkv_seq, qkv_batch);
+  check_projection(h_gate_w, gate_seq, gate_batch);
+  check_projection(h_alpha_w, alpha_seq, alpha_batch);
+  check_projection(h_beta_w, beta_seq, beta_batch);
 
   HIP_CHECK(hipFree(d_x));
   HIP_CHECK(hipFree(d_qkv_w));

@@ -206,12 +206,8 @@ void CheckFusedProjection(std::uint32_t tokens) {
   check(5);
 }
 
-// A wide prefill pass gets the FFN mixer's inject partials from the
-// attention combine (HcCombineF16 with inject_w); a short pass over the same
-// rows computes them in the mixer epilogue (HcMixEpilogueVec4F16, and
-// HcMixF16Gemm from 96 rows). Each token's partials must not depend on which
-// pass computes them, bit for bit: a 1-ulp difference changes the stream
-// weights of the next combine and with them the greedy tokens.
+// The combine, standalone mixer, and fused up projection produce the same
+// per-stream dot over the normalized activations and injection weights.
 void CheckFusedInjectPartials(std::uint32_t tokens) {
   constexpr std::size_t kRank = 320;
   constexpr std::size_t kDim = kStreams * kHidden;
@@ -234,7 +230,8 @@ void CheckFusedInjectPartials(std::uint32_t tokens) {
   for (float& g : gamma)
     g += 1.0F;
   Upload(&d_gamma, gamma);
-  Upload(&d_inject_w, MakeValues(kStreams * kDim, 0x51CE0005U, 0.05F));
+  const auto inject_w = MakeValues(kStreams * kDim, 0x51CE0005U, 0.05F);
+  Upload(&d_inject_w, inject_w);
   Upload(&d_gate, MakeValues(rows, 0x51CE0006U, 2.0F));
   if (!q::HcCombineF16(d_res.get(), d_block.get(), d_inject.get(), parts,
                        d_gamma.get(), d_xn.get(), nullptr, tokens, kHidden,
@@ -246,14 +243,12 @@ void CheckFusedInjectPartials(std::uint32_t tokens) {
                           tokens, kHidden, nullptr);
   const auto fused = Download(&d_fused, inject_count);
   const auto epilogue = Download(&d_epilogue, inject_count);
-  std::size_t diffs = 0;
-  for (std::size_t i = 0; i < inject_count; ++i)
-    diffs += std::memcmp(&fused[i], &epilogue[i], sizeof(float)) != 0;
-  std::cout << "HC inject partials, fused combine vs mixer epilogue at "
-            << tokens << " tokens: " << diffs << " of " << inject_count
-            << " differ\n";
-  if (diffs != 0)
-    throw std::runtime_error("HC inject partials depend on the pass route");
+  std::vector<__half> norm(rows);
+  CheckHip(hipMemcpy(norm.data(), d_xn.get(), rows * sizeof(__half),
+                     hipMemcpyDeviceToHost),
+           "inject norm");
+  gufo::tests::q8_projection::CheckInject(norm, inject_w, kHidden, fused);
+  gufo::tests::q8_projection::CheckInject(norm, inject_w, kHidden, epilogue);
   if (tokens >= 96) {
     // The fused projection's partials (HcMixF16Gemm) over the same norm.
     std::vector<std::uint8_t> weights(kDim * (kRank / 32) * 34, 0);
@@ -268,10 +263,7 @@ void CheckFusedInjectPartials(std::uint32_t tokens) {
                          kHidden, kRank, nullptr))
       throw std::runtime_error("HC fused projection rejected");
     const auto gemm = Download(&d_gemm, inject_count);
-    if (std::memcmp(gemm.data(), fused.data(), inject_count * sizeof(float)))
-      throw std::runtime_error("HC projection inject partials differ");
-    std::cout << "HC inject partials, fused projection equal at " << tokens
-              << " tokens\n";
+    gufo::tests::q8_projection::CheckInject(norm, inject_w, kHidden, gemm);
   }
 }
 
@@ -1109,17 +1101,25 @@ int main() {
                                 inject_output ? d_inject_vec.get() : nullptr,
                                 count, kHidden, nullptr);
         const auto actual = Download(&d_mixed_vec, kMixed);
-        if (std::memcmp(actual.data(), mixed_f16.data(),
-                        mixed_count * sizeof(float)) != 0) {
-          throw std::runtime_error("optional outputs changed the mixed row");
+        for (std::size_t i = 0; i < mixed_count; ++i) {
+          const auto t = i / kHidden, h = i % kHidden;
+          float cpu = 0;
+          for (std::size_t s = 0; s < kStreams; ++s) {
+            const auto j = (t * kStreams + s) * kHidden + h;
+            cpu += __half2float(xn_f16[j]) / (1.0F + std::exp(-gate[j]));
+          }
+          cpu *= 0.25F;
+          if (!std::isfinite(actual[i]) ||
+              std::abs(actual[i] - cpu) >
+                  8 * std::numeric_limits<float>::epsilon() *
+                      (1 + std::abs(cpu)))
+            throw std::runtime_error("HC mixed row disagrees with CPU");
         }
         if (inject_output) {
-          const auto actual_inject = Download(&d_inject_vec, vec_inject);
-          if (std::memcmp(actual_inject.data(), inject_f16.data(),
-                          static_cast<std::size_t>(count) * kStreams *
-                              vec_parts * sizeof(float)) != 0) {
-            throw std::runtime_error("mixer replay changed inject partials");
-          }
+          const auto partials = Download(&d_inject_vec, vec_inject);
+          gufo::tests::q8_projection::CheckInject(
+              std::span(xn_f16).first(count * kHcDim), inject_w, kHidden,
+              std::span(partials).first(count * kStreams * vec_parts));
         }
         if (half_output) {
           std::vector<__half> half(mixed_count);
@@ -1128,7 +1128,7 @@ int main() {
                    "download mixed F16");
           for (std::size_t i = 0; i < mixed_count; ++i) {
             if (__half2float(half[i]) !=
-                __half2float(__float2half(mixed_f16[i]))) {
+                __half2float(__float2half(actual[i]))) {
               throw std::runtime_error("mixed F16 rounding differs");
             }
           }

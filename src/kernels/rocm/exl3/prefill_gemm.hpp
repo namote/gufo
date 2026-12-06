@@ -39,13 +39,11 @@ struct Exl3GemmProblem {
 // max_rows bounds every problem's rows and picks the tile (<= 64: narrow). When
 // strided_trellis is true, trellis_rows supplies the parent K-step stride;
 // trellis/svh already point at a 128-channel-aligned output slice of width n.
-void LaunchExl3PrefillGemmGrouped(const Exl3GemmProblem* problems,
-                                  std::size_t count, std::size_t max_rows,
-                                  std::uint32_t k, std::uint32_t n,
-                                  quant::exl3::BitRate rate,
-                                  quant::exl3::Codebook codebook, bool residual,
-                                  hipStream_t stream,
-                                  bool strided_trellis = false);
+void LaunchExl3PrefillGemmGrouped(
+    const Exl3GemmProblem* problems, std::size_t count, std::size_t max_rows,
+    std::uint32_t k, std::uint32_t n, quant::exl3::BitRate rate,
+    quant::exl3::Codebook codebook, bool residual, hipStream_t stream,
+    bool strided_trellis = false, unsigned compute_units = 0);
 // Raw inner products of expert buckets (Flash-Next routed prefill): for
 // every active descriptor b < min(*device_bucket_count, max_buckets) and
 // row r < count, inner[(first + r) * n + j] = sum_i input[(first + r) * k +

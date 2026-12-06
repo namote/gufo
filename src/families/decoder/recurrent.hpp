@@ -24,7 +24,7 @@ struct GdnGeometry {
   unsigned hidden{}, channels{}, value{}, alpha_rows{}, out_rows{};
   GdnInput input{};
   bool conv{};
-  unsigned half_group{};
+  bool half_padded{};
   bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{},
       prefill_rotate{};
   bool side{};
@@ -77,7 +77,7 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
     output = GdnOutput::kNone;
   else if (!(key & kGdnAdaptOutput)) {
     if (matrix && (key & kGdnFits) && g.tiled)
-      output = !g.half_group      ? GdnOutput::kTiled
+      output = !g.half_padded     ? GdnOutput::kTiled
                : key & kGdnPadded ? GdnOutput::kHalfPadded
                                   : GdnOutput::kHalf;
     else if (!matrix && g.q8)
@@ -179,9 +179,8 @@ inline std::vector<core::plan::BoundLaunch> BuildGdnPlan(
                                                        : std::vector<Buffer>{});
   if (output != GdnOutput::kNone) {
     const auto projection =
-        output == GdnOutput::kQ8                                ? "out_q8"
-        : output == GdnOutput::kTiled                           ? "out_tiled"
-        : output == GdnOutput::kHalfPadded && g.half_group == 4 ? "out_half4"
+        output == GdnOutput::kQ8      ? "out_q8"
+        : output == GdnOutput::kTiled ? "out_tiled"
         : output == GdnOutput::kHalfPadded || output == GdnOutput::kHalf
             ? "out_half"
             : "out";

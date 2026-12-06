@@ -330,7 +330,7 @@ private:
   void Free() noexcept;
   [[nodiscard]] static std::size_t BatchScratchBytes(
       const QwenDFlashGpuModel& model, std::size_t rows);
-  void PrewarmBlockGemms();
+  void PrepareBlockGemms();
   void RunBlockGemm(const models::QwenTensorRef& weight, const float* input,
                     float* output, std::size_t batch_size,
                     std::size_t output_size, std::size_t input_size,
@@ -347,7 +347,6 @@ private:
   std::uint32_t injection_capacity_{0};
   hipStream_t stream_{nullptr};
   bool owns_stream_{true};
-  hipblasHandle_t hipblas_handle_{nullptr};
   std::unique_ptr<HipblasLtGemm> hipblaslt_gemm_;
 
   // GPU Allocations for draft KV cache

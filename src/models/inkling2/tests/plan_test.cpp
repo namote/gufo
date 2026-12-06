@@ -390,7 +390,6 @@ void TestNotBatchCapable() {
 /// Every row of every matrix is in exactly one tile, a tile never spans two
 /// matrices, and the kernel's lookup finds the owner.
 void CheckCoverage(const fs::Bf16Gemv& g, const fs::Bf16Plan& p) {
-  const int r = fs::Bf16RowsPerWave(g.k, g.nb);
   std::vector<std::vector<int>> seen(g.n);
   for (int i = 0; i < g.n; ++i)
     seen[i].assign(g.m[i].rows, 0);
@@ -398,10 +397,9 @@ void CheckCoverage(const fs::Bf16Gemv& g, const fs::Bf16Plan& p) {
   for (int t = 0; t < p.tiles; ++t) {
     const int m = fs::Bf16TileMatrix(p.tile, g.n, t);
     CHECK(m >= 0 && m < g.n && t >= p.tile[m] && t < p.tile[m + 1]);
-    const int r0 = (t - p.tile[m]) * r;
-    for (int i = 0; i < r; ++i)
-      if (r0 + i < g.m[m].rows)
-        ++seen[m][r0 + i];
+    const int row = t - p.tile[m];
+    CHECK(row < g.m[m].rows);
+    ++seen[m][row];
   }
   for (int i = 0; i < g.n; ++i)
     for (const int c : seen[i])
@@ -414,13 +412,13 @@ void TestBf16Plan() {
   fs::Bf16Gemv g{};
   g.k = 2304;
   g.ldx = 3 * 2304;
-  g.nb = 1;  // one decode step: two rows per wave
+  g.nb = 1;
   for (const int rows : {3072, 3072, 384, 1024, 1024, 24, 32, 32})
     g.m[g.n++] = {.w = y, .rows = rows, .in = 0, .y = y, .ys = 8576};
   auto p = fs::PlanBf16(g);
   CHECK(p.ok);
-  CHECK(p.tiles == (3072 + 3072 + 384 + 1024 + 1024 + 24 + 32 + 32) / 2);
-  CHECK(p.tile[1] == 1536 && p.tile[5] == 4288 && p.tile[8] == p.tiles);
+  CHECK(p.tiles == 3072 + 3072 + 384 + 1024 + 1024 + 24 + 32 + 32);
+  CHECK(p.tile[1] == 3072 && p.tile[5] == 8576 && p.tile[8] == p.tiles);
   CHECK(p.groups == 1);
   CheckCoverage(g, p);
   // several tokens: one row per wave
@@ -431,14 +429,14 @@ void TestBf16Plan() {
     CHECK(p8.ok && p8.tiles == 3072 + 3072 + 384 + 1024 + 1024 + 24 + 32 + 32);
     CheckCoverage(g8, p8);
   }
-  // odd row counts: the last tile of a matrix is half used
+  // Odd row counts put boundaries inside an eight-wave block.
   fs::Bf16Gemv o = g;
   o.n = 3;
   o.m[0].rows = 3;
   o.m[1].rows = 1;
   o.m[2].rows = 5;
   p = fs::PlanBf16(o);
-  CHECK(p.ok && p.tiles == 2 + 1 + 3);
+  CHECK(p.ok && p.tiles == 3 + 1 + 5);
   CheckCoverage(o, p);
   // the LM head: 200,058 rows, one decode step, one token group
   fs::Bf16Gemv h{};
@@ -448,11 +446,11 @@ void TestBf16Plan() {
   h.softcap = 30.f;
   h.m[h.n++] = {.w = y, .rows = 200058, .in = 0, .y = y, .ys = 200058};
   p = fs::PlanBf16(h);
-  CHECK(p.ok && p.tiles == 100029 && p.blocks == 12504 && p.groups == 1);
+  CHECK(p.ok && p.tiles == 200058 && p.blocks == 25008 && p.groups == 1);
   CheckCoverage(h, p);
   // token groups: prefill passes and drafter injections
   for (const auto& [nb, groups] : std::vector<std::pair<int, int>>{
-           {1, 1}, {256, 1}, {257, 2}, {2048, 8}, {4096, 16}}) {
+           {1, 1}, {4, 1}, {5, 2}, {257, 65}, {2048, 512}, {4096, 1024}}) {
     h.nb = nb;
     p = fs::PlanBf16(h);
     CHECK(p.ok && p.groups == groups);
@@ -464,15 +462,12 @@ void TestBf16Plan() {
   d.nb = 64;
   d.m[d.n++] = {.w = y, .rows = 2304, .in = 0, .y = y, .ys = 2304};
   p = fs::PlanBf16(d);
-  CHECK(fs::Bf16RowsPerWave(9216) == 1 && fs::Bf16RowsPerWave(3072) == 1 &&
-        fs::Bf16RowsPerWave(2304) == 2 && fs::Bf16RowsPerWave(1152) == 2 &&
-        fs::Bf16RowsPerWave(2304, 8) == 1 && fs::Bf16RowsPerWave(1152, 2) == 1);
   CHECK(p.ok && p.tiles == 2304 && p.blocks == 288);
   CheckCoverage(d, p);
   // refused shapes
   fs::Bf16Gemv bad = h;
   bad.nb = 1;
-  bad.k = 2048;
+  bad.k = 0;
   CHECK(!fs::PlanBf16(bad).ok);
   bad = h;
   bad.n = 0;
@@ -481,7 +476,7 @@ void TestBf16Plan() {
   bad.n = 9;
   CHECK(!fs::PlanBf16(bad).ok);
   bad = h;
-  bad.ldx = 2306;
+  bad.ldx = -1;
   CHECK(!fs::PlanBf16(bad).ok);
   bad = h;
   bad.m[0].rows = 0;
@@ -495,7 +490,7 @@ void TestBf16Plan() {
   CHECK(!fs::PlanBf16(bad).ok);
   for (const int k : {1152, 2304, 3072, 9216})
     CHECK(fs::Bf16SupportedK(k));
-  CHECK(!fs::Bf16SupportedK(4608) && !fs::Bf16SupportedK(0));
+  CHECK(fs::Bf16SupportedK(4608) && !fs::Bf16SupportedK(0));
 }
 
 /// A drafter's tensor table: every layer matrix of type `type`, then the

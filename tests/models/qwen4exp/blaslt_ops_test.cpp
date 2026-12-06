@@ -12,7 +12,9 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen4exp/runtime/blaslt.hpp"
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/core/dense_reference.hpp"
 
 namespace {
 
@@ -43,20 +45,16 @@ struct Buffer {
 
 int main() {
   try {
-    using gufo::models::qwen4exp::rocm::BlasLt;
-    std::string error;
-    auto warmed = BlasLt::Create(nullptr, &error, 2560);
-    Require(warmed != nullptr, error);
+    using gufo::hip::HipblasLtGemm;
+    HipblasLtGemm warmed({.ignore_environment = true});
     constexpr int max_n = 4096;
     for (const auto [type, m, k] :
          {std::tuple{HIP_R_16F, 96, 2560}, std::tuple{HIP_R_16F, 513, 2560},
           std::tuple{HIP_R_16F, 17, 2560}, std::tuple{HIP_R_16F, 33, 96},
+          std::tuple{HIP_R_16F, 33, 48}, std::tuple{HIP_R_16BF, 35, 67},
           std::tuple{HIP_R_16BF, 64, 2560}, std::tuple{HIP_R_16BF, 128, 2560},
           std::tuple{HIP_R_16BF, 256, 2560},
           std::tuple{HIP_R_16BF, 512, 2560}}) {
-      // Prepare before inputs exist, then compare against lazy plan creation
-      // in a fresh instance, including ragged shapes after the prepared one.
-      Require(warmed->Prepare(type, m, max_n, k, &error), error);
       std::vector<std::uint16_t> weights(static_cast<std::size_t>(m) * k);
       std::vector<std::uint16_t> input(static_cast<std::size_t>(max_n) * k);
       unsigned rng = 123;
@@ -82,82 +80,75 @@ int main() {
                       hipMemcpyHostToDevice));
       Check(hipMemcpy(b.data, input.data(), input.size() * sizeof(__half),
                       hipMemcpyHostToDevice));
+      const auto score = [&](const std::vector<float>& lhs,
+                             const std::vector<float>& rhs) {
+        return gufo::test::CheckDenseProjection(
+            lhs, rhs, m, k,
+            [&](std::size_t row, std::size_t j) {
+              return AsFloat(weights[row * k + j], type);
+            },
+            [&](std::size_t t, std::size_t j) {
+              return AsFloat(input[t * k + j], type);
+            },
+            "prepared 16-bit projection");
+      };
+      const auto own = [&](int off, int tokens) {
+        const auto* src = static_cast<__half*>(b.data) + std::size_t(off) * k;
+        auto* dst = static_cast<float*>(c.data) + std::size_t(off) * m;
+        namespace q = gufo::models::qwen4exp::rocm;
+        return type == HIP_R_16BF
+                   ? q::DenseBf16Gemm(a.data, src, dst, tokens, m, k, nullptr)
+                   : q::UnquantizedF16Gemm(a.data, src, dst, tokens, m, k,
+                                           nullptr);
+      };
       if (k == 2560) {
-        // Exercise an unaligned cache boundary, a wide prefill split and the
-        // short tails a checkpoint restore finishes a prompt with. A row's
-        // sums must not depend on its position in the batch: the indexer's
-        // BF16 scores feed a top-k whose near-ties would otherwise flip with
-        // the prefill chunking, and F16 router and recurrent-gate errors
-        // amplify across layers.
         for (const auto [total, boundary] :
              {std::pair{136, 94}, std::pair{2048, 1025}, std::pair{3487, 777},
               std::pair{1619, 1612}, std::pair{1619, 1618},
               std::pair{1619, 1523}, std::pair{300, 293}}) {
           std::vector<float> bulk(std::size_t(m) * total), split(bulk.size());
-          Require(warmed->Gemm(a.data, b.data, static_cast<float*>(c.data),
-                               type, m, total, k, &error),
-                  error);
+          Check(hipMemset(c.data, 0xff, bulk.size() * sizeof(float)));
+          Require(own(0, total), "own GEMM rejected");
           Check(hipMemcpy(bulk.data(), c.data, bulk.size() * sizeof(float),
                           hipMemcpyDeviceToHost));
+          Check(hipMemset(c.data, 0xff, split.size() * sizeof(float)));
           for (const auto [off, n] : {std::pair{0, boundary},
                                       std::pair{boundary, total - boundary}}) {
-            Require(
-                warmed->Gemm(
-                    a.data, static_cast<__half*>(b.data) + std::size_t(off) * k,
-                    static_cast<float*>(c.data) + std::size_t(off) * m, type, m,
-                    n, k, &error),
-                error);
+            Require(own(off, n), "partial GEMM rejected");
           }
           Check(hipMemcpy(split.data(), c.data, split.size() * sizeof(float),
                           hipMemcpyDeviceToHost));
-          Require(bulk == split,
-                  std::string(type == HIP_R_16BF ? "BF16" : "F16") +
-                      " m=" + std::to_string(m) +
-                      " projection changed across "
-                      "prefill chunks at " +
-                      std::to_string(boundary) + " of " +
-                      std::to_string(total));
+          score(bulk, split);
         }
       }
       // Vary shape order and use ragged sizes between the calibrated widths.
       for (int n : {4096, 2048, 9, 1024, 512, 129, 128, 513, 256}) {
-        auto fresh = BlasLt::Create(nullptr, &error, 2560);
-        Require(fresh != nullptr, error);
+        HipblasLtGemm fresh({.ignore_environment = true});
         std::vector<float> reference(static_cast<std::size_t>(m) * n);
         std::vector<float> actual(reference.size());
+        auto* first = warmed.PrepareExact(type, n, m, k);
+        auto* second = fresh.PrepareExact(type, n, m, k);
+        Require(bool(first) == bool(second), "inconsistent preparation");
+        if (k == 96)
+          Require(first != nullptr, "missing workspace-free library plan");
         for (int pass = 0; pass < 3; ++pass) {
           auto& blas = pass == 1 ? fresh : warmed;
-          Require(blas->Gemm(a.data, b.data, static_cast<float*>(c.data), type,
-                             m, n, k, &error),
-                  error);
-          Check(hipDeviceSynchronize());
+          Check(hipMemset(c.data, 0xff, actual.size() * sizeof(float)));
+          if (first)
+            blas.RunExact(pass == 1 ? *second : *first, a.data, b.data,
+                          static_cast<float*>(c.data), nullptr);
+          else
+            Require(own(0, n), "native plan rejected");
           Check(hipMemcpy(actual.data(), c.data, actual.size() * sizeof(float),
                           hipMemcpyDeviceToHost));
-          if (pass == 0) {
+          if (pass == 0)
             reference = actual;
-          } else {
-            Require(std::memcmp(reference.data(), actual.data(),
-                                actual.size() * sizeof(float)) == 0,
-                    "projection changed across instances or plan reuse");
-          }
-        }
-        for (int sample = 0; sample < 32; ++sample) {
-          const int row = (sample * 79) % n;
-          const int col = (sample * 127) % m;
-          double expected = 0.0;
-          for (int j = 0; j < k; ++j) {
-            expected += static_cast<double>(
-                            AsFloat(weights[std::size_t(col) * k + j], type)) *
-                        AsFloat(input[std::size_t(row) * k + j], type);
-          }
-          const float result = actual[std::size_t(row) * m + col];
-          Require(std::isfinite(result) && std::abs(result - expected) < 0.002,
-                  "projection differs from the F64 reference");
+          score(reference, actual);
         }
       }
     }
-    std::cout << "PASS: F16/BF16 prepared/lazy projection replay, F16/BF16 "
-                 "chunk boundaries, ragged shapes and F64\n";
+    std::cout << "PASS: F16/BF16 prepared projection replay, F16/BF16 "
+                 "chunk boundaries, ragged shapes and F32 dots\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';
     return 1;

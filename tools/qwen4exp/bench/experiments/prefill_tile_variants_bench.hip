@@ -1,9 +1,10 @@
 // X3 trellis WMMA tile variants (W3): the production HalfPrefillGemmKernel
 // compiled in (single TU) and launched with other tile shapes, for dense
-// prefill (Batching 0) and expert buckets (Batching 2). Every variant keeps
-// each output's K order, so values are identical; the bench checks that.
+// prefill (Batching 0) and expert buckets (Batching 2). Plain F16 variants
+// use the shared dense tile and are checked against CPU F32 dots.
 //   hipcc -O3 -std=c++20 --offload-arch=gfx1151 -DENGINE_ENABLE_HIP=1 -I. \
-//     tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip -o exl3_x3_tiles_bench
+//     tools/qwen4exp/bench/experiments/prefill_tile_variants_bench.hip -o
+//     exl3_x3_tiles_bench
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "src/kernels/rocm/gemm/prefill_fp16.hip"
+#include "tests/core/dense_reference.hpp"
 
 namespace {
 
@@ -117,10 +119,18 @@ __global__ void ReadFlush(const float* p, std::size_t n, float* sink) {
 template<int BM, int BN, int WM, int WN>
 void PlainF16(const std::uint16_t* w, const std::uint16_t* x, float* y,
               unsigned rows, unsigned m, unsigned k) {
-  HalfPrefillGemmKernel<BM, BN, WM, WN, GgmlType::kF16, HalfEpilogue::kStore>
-      <<<dim3((rows + BN - 1) / BN, (m + BM - 1) / BM), WM * WN * 32>>>(
-          w, reinterpret_cast<const short*>(x), y, int(rows), int(m), int(k),
-          nullptr);
+  using namespace gufo::hip::gemm;
+  LinearTile<false, __half, __half> map{reinterpret_cast<const __half*>(w),
+                                        reinterpret_cast<const __half*>(x),
+                                        k,
+                                        k,
+                                        0,
+                                        rows,
+                                        m,
+                                        0,
+                                        {y, m}};
+  TiledGemm<false, BM, BN, WM, WN>
+      <<<dim3((m + BM - 1) / BM, (rows + BN - 1) / BN), WM * WN * 32>>>(map, k);
 }
 
 }  // namespace
@@ -302,18 +312,32 @@ int main(int argc, char** argv) {
       Check(hipDeviceSynchronize());
       std::vector<float> ref(std::size_t(rows) * m), got(ref.size());
       Check(hipMemcpy(ref.data(), y0, ref.size() * 4, hipMemcpyDeviceToHost));
+      std::vector<__half> weights(std::size_t(m) * k),
+          inputs(std::size_t(rows) * k);
+      Check(hipMemcpy(weights.data(), w, weights.size() * 2,
+                      hipMemcpyDeviceToHost));
+      Check(hipMemcpy(inputs.data(), x, inputs.size() * 2,
+                      hipMemcpyDeviceToHost));
       const double flop = 2.0 * rows * k * m;
       const auto run = [&](const char* tile, auto launch) {
         Check(hipMemset(y, 0, ref.size() * 4));
         launch();
         Check(hipDeviceSynchronize());
         Check(hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
-        const bool same =
-            std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+        const double error = gufo::test::CheckDenseProjection(
+            got, ref, m, k,
+            [&](std::size_t r, std::size_t j) {
+              return __half2float(weights[r * k + j]);
+            },
+            [&](std::size_t t, std::size_t j) {
+              return __half2float(inputs[t * k + j]);
+            },
+            tile);
         const float ms = TimeIt(launch, reps);
-        std::printf("  plain %5u->%-5u %-12s %.3f ms %.2f TFLOPS %s\n", k, m,
-                    tile, ms, flop / ms / 1e9,
-                    same ? "bit-identical" : "DIFFERS");
+        std::printf(
+            "  plain %5u->%-5u %-12s %.3f ms %.2f TFLOPS F32 scaled error "
+            "%.6g\n",
+            k, m, tile, ms, flop / ms / 1e9, error);
       };
       run("256x256 8x4",
           [&] { PlainF16<256, 256, 8, 4>(w, x, y, rows, m, k); });

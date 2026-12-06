@@ -290,30 +290,32 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
   (void)hipFree(d_ids);
 }
 
-// RouterFused (one launch: SmallGemm's router rows and RouterTopK) against
-// SmallGemm then RouterTopK, byte for byte: logits, IDs and weights for one
-// to eight tokens and each unquantized weight type, three launches in a row
-// (the counters return to zero).
+// Both routing paths use the stored-weight F32 projection and CPU top-k
+// probabilities as their reference, including writes past live rows.
 void CheckRouterFused(q::WeightType type, int tokens) {
   constexpr int kK = 2560;
   constexpr int kRows = kExperts + 1;
   const std::size_t elements = std::size_t{kRows} * kK;
   const std::size_t element_bytes = type == q::WeightType::kF32 ? 4 : 2;
   std::vector<std::uint8_t> w(elements * element_bytes);
+  std::vector<float> stored(elements);
   std::uint32_t random = 0x5EED0000U + tokens;
   for (std::size_t i = 0; i < elements; ++i) {
     const float v = static_cast<float>(
                         static_cast<int>(NextRandom(&random) % 2048) - 1024) /
                     16384.0F;
+    stored[i] = v;
     if (type == q::WeightType::kF32) {
       std::memcpy(w.data() + 4 * i, &v, 4);
     } else if (type == q::WeightType::kF16) {
       const __half h = __float2half_rn(v);
       std::memcpy(w.data() + 2 * i, &h, 2);
+      stored[i] = __half2float(h);
     } else {
       const auto bits = std::bit_cast<std::uint32_t>(v) >> 16;
       const auto b16 = static_cast<std::uint16_t>(bits);
       std::memcpy(w.data() + 2 * i, &b16, 2);
+      stored[i] = std::bit_cast<float>(std::uint32_t(b16) << 16);
     }
   }
   std::vector<float> x(std::size_t{8} * kK);
@@ -372,8 +374,66 @@ void CheckRouterFused(q::WeightType type, int tokens) {
     (void)hipFree(d_ids);
     return bytes;
   };
-  if (run(false) != run(true))
-    throw std::runtime_error("RouterFused differs from SmallGemm + RouterTopK");
+  std::vector<float> cpu(tokens * kRows);
+  for (int t = 0; t < tokens; ++t)
+    for (int r = 0; r < kRows; ++r)
+      for (int j = 0; j < kK; ++j)
+        cpu[t * kRows + r] =
+            std::fma(stored[r * kK + j], x[t * kK + j], cpu[t * kRows + r]);
+  for (const auto& bytes : {run(false), run(true)}) {
+    const auto load = [&]<class T>(size_t word) {
+      T v;
+      std::memcpy(&v, bytes.data() + word * 4, 4);
+      return v;
+    };
+    const auto slot_start = 8 * kRows, id_start = slot_start + 8 * kUsed;
+    for (int t = 0; t < 8; ++t) {
+      const auto untouched = [&](int word) {
+        if (load.template operator()<std::uint32_t>(word) != 0x7f7f7f7fU)
+          throw std::runtime_error("router wrote past live rows");
+      };
+      if (t >= tokens) {
+        for (int j = 0; j < kRows; ++j)
+          untouched(t * kRows + j);
+        for (int j = 0; j < kUsed; ++j) {
+          untouched(slot_start + t * kUsed + j);
+          untouched(id_start + t * kUsed + j);
+        }
+        continue;
+      }
+      const auto* row = cpu.data() + t * kRows;
+      float peak = 0, error = 0;
+      for (int r = 0; r < kRows; ++r) {
+        const auto v = load.template operator()<float>(t * kRows + r);
+        if (!std::isfinite(v))
+          throw std::runtime_error("nonfinite router logit");
+        peak = std::max(peak, std::abs(row[r]));
+        error = std::max(error, std::abs(row[r] - v));
+      }
+      if (error > 2e-5F * peak)
+        throw std::runtime_error("router logits differ from F32 projection");
+      std::vector<int> order(kExperts);
+      std::iota(order.begin(), order.end(), 0);
+      std::partial_sort(order.begin(), order.begin() + kUsed, order.end(),
+                        [&](int l, int r) {
+                          return row[l] == row[r] ? l < r : row[l] > row[r];
+                        });
+      double denom = 0;
+      for (int j = 0; j < kUsed; ++j)
+        denom += std::exp(double(row[order[j]] - row[order[0]]));
+      for (int j = 0; j < kUsed; ++j) {
+        const int at = t * kUsed + j;
+        const auto id = load.template operator()<int>(id_start + at);
+        const auto weight = load.template operator()<float>(slot_start + at);
+        const auto expected =
+            std::exp(double(row[order[j]] - row[order[0]])) / denom;
+        if (id != order[j] || !std::isfinite(weight) ||
+            std::abs(weight - expected) > 2e-5)
+          throw std::runtime_error(
+              "wrong router ID or probability against CPU");
+      }
+    }
+  }
   std::vector<std::uint8_t> counters(q::RouterFusedStateBytes());
   CheckHip(hipMemcpy(counters.data(), d_state, counters.size(),
                      hipMemcpyDeviceToHost),

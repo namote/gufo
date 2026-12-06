@@ -364,12 +364,15 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/w8a8/gemm.hip
     src/kernels/rocm/w8a8/wave64.hip
     src/kernels/rocm/gemm/prefill_fp16.hip
+    src/kernels/rocm/gemm/fp32_projection.hip
+    src/kernels/rocm/gemm/staged_wave64.hip
+    src/kernels/rocm/gemm/hipblaslt.hip
     src/kernels/rocm/adapt/lora.hip
     src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip
     src/core/hip/weight_upload.cpp
   )
-  set_source_files_properties(src/kernels/rocm/w8a8/direct_wave64.hip
+  set_source_files_properties(src/kernels/rocm/gemm/staged_wave64.hip src/kernels/rocm/w8a8/direct_wave64.hip
     PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
   target_compile_definitions(gufo_core PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(gufo_core SYSTEM PRIVATE

@@ -1067,6 +1067,7 @@ private:
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenPassPrograms* programs_{};
+  void PreparePromptGemms();
   void BindPromptPlans(QwenPassPrograms&) const;
   void EmitDecodeRouteTelemetry() const;
   void BindDecodePlans(QwenPassPrograms&) const;

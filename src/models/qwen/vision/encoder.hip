@@ -23,11 +23,12 @@
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/reference.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
-#include "src/models/qwen/vision/exl3_weights.hpp"
 #include "src/families/qwen/vision/memory.hpp"
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/tiled.hpp"
+#include "src/models/qwen/vision/exl3_weights.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {
@@ -453,7 +454,7 @@ struct Encoder::Impl {
   std::unordered_map<std::string, Allocation> weights;
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
-  std::unique_ptr<gufo::hip::HipblasLtGemm> lt;
+  std::unique_ptr<gufo::hip::HipblasLtGemm> dense;
   bool uploaded{false};
 
   Impl(const std::filesystem::path& path, std::uint32_t width)
@@ -574,8 +575,8 @@ struct Encoder::Impl {
   ~Impl() {
     if (stream != nullptr)
       (void)hipStreamSynchronize(stream);
-    lt.reset();
     weights.clear();
+    dense.reset();
     if (blas != nullptr)
       (void)hipblasDestroy(blas);
     if (stream != nullptr)
@@ -594,14 +595,23 @@ struct Encoder::Impl {
     if (blas == nullptr)
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
-    lt = std::make_unique<gufo::hip::HipblasLtGemm>(
-        gufo::hip::HipblasLtGemmOptions{.ignore_environment = true});
+
     PinnedUpload upload(stream);
     if (exl3) {
       UploadExl3(upload);
       uploaded = true;
       return;
     }
+    dense = std::make_unique<gufo::hip::HipblasLtGemm>(
+        gufo::hip::HipblasLtGemmOptions{.ignore_environment = true,
+                                        .workspace_stream = stream});
+    for (const auto& [rows, cols] : std::array{
+             std::pair{kHidden, kPatchDim}, std::pair{3 * kHidden, kHidden},
+             std::pair{kHidden, kHidden}, std::pair{kFfn, kHidden},
+             std::pair{kHidden, kFfn}})
+      dense->PrepareBf16Range(kEncodeChunkRows, rows, cols);
+    dense->PrepareBf16Range(kEncodeChunkRows / 4, kMergeHidden, kMergeHidden);
+    dense->PrepareBf16Range(kEncodeChunkRows / 4, output_width, kMergeHidden);
     for (const auto& tensor : reader->GetTensors()) {
       if (tensor.name == "v.patch_embd.weight" ||
           tensor.name == "v.patch_embd.weight.1")
@@ -763,12 +773,10 @@ struct Encoder::Impl {
         gufo::hip::LaunchFloatToFp16(scratch->inner_float.As<float>(),
                                      scratch->inner_half.data(),
                                      std::size_t{linear.k} * linear.n, stream);
-        constexpr float alpha = 1, beta = 0;
-        CheckBlas(hipblasGemmEx(
-            blas, HIPBLAS_OP_T, HIPBLAS_OP_N, linear.n, rows, linear.k, &alpha,
-            scratch->inner_half.data(), HIP_R_16F, linear.k,
-            scratch->rotated.data(), HIP_R_16F, linear.k, &beta, target,
-            HIP_R_32F, linear.n, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        gufo::hip::gemm::LaunchTiled<false>(
+            scratch->inner_half.As<__half>(), scratch->rotated.As<__half>(),
+            target, rows, linear.n, linear.k, linear.k, linear.k, linear.n,
+            stream);
         quant::exl3::LaunchReferenceRotateRows(target, linear.n, rows, linear.n,
                                                nullptr, linear.svh, target,
                                                linear.n, stream);
@@ -779,10 +787,6 @@ struct Encoder::Impl {
       return;
     }
     const auto* w = weights.at(weight).data();
-    if (!exl3 && lt->RunBf16(w, input, output, rows, out, in, stream))
-      return;
-    constexpr float alpha = 1, beta = 0;
-    const auto type = exl3 ? HIP_R_16F : HIP_R_16BF;
     unsigned weight_in = in;
     if (exl3) {
       weight_in =
@@ -790,10 +794,12 @@ struct Encoder::Impl {
       if (weight_in > in)
         throw std::logic_error("raw vision projection requires wider input");
     }
-    CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows,
-                            weight_in, &alpha, w, type, weight_in, input, type,
-                            in, &beta, output, HIP_R_32F, output_stride,
-                            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+    if (exl3)
+      gufo::hip::gemm::LaunchTiled<false>(
+          static_cast<const __half*>(w), static_cast<const __half*>(input),
+          output, rows, out, weight_in, weight_in, in, output_stride, stream);
+    else
+      dense->RunPreparedBf16(w, input, output, rows, out, in, stream);
   }
 };
 

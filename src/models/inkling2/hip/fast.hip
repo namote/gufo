@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/w8a8/indexed_half.hpp"
 #include "src/kernels/rocm/w8a8/residual_gemv.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
@@ -232,69 +233,21 @@ __device__ __forceinline__ void tiny_row(const ProjSpec& P,
   }
   if (row >= P.trows[m])
     return;
-  float acc[NB];
-#pragma unroll
-  for (int b = 0; b < NB; ++b)
-    acc[b] = 0.f;
-  const int ty = P.ttype[m];
-  const float* xv = x + (size_t)P.tin[m] * 2304;
-  if (ty == 0) {
-    const float4* wp =
-        (const float4*)((const float*)P.tw[m] + (size_t)row * 2304);
-    float4 wv[18];
-#pragma unroll
-    for (int i = 0; i < 18; ++i)
-      wv[i] = wp[lane + 32 * i];
-    // the token loop stays rolled (unrolled, all tokens' input loads are
-    // hoisted and the kernel spills); each token's sum is the same
-#pragma unroll 1
-    for (int b = 0; b < nvalid; ++b) {
-      const float4* xp = (const float4*)(xv + (size_t)b * ldx);
-#pragma unroll
-      for (int i = 0; i < 18; ++i) {
-        const float4 a = xp[lane + 32 * i];
-        acc[b] += wv[i].x * a.x + wv[i].y * a.y + wv[i].z * a.z + wv[i].w * a.w;
-      }
-    }
-  } else {
-    // F16 / BF16: 2304 halves = 288 x 16 B; 9 chunks of 8 per lane
-    const uint4* wp =
-        (const uint4*)((const uint16_t*)P.tw[m] + (size_t)row * 2304);
-    uint4 wv[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i)
-      wv[i] = wp[lane + 32 * i];
-#pragma unroll 1
-    for (int b = 0; b < nvalid; ++b) {
-      const float4* xp = (const float4*)(xv + (size_t)b * ldx);
-#pragma unroll
-      for (int i = 0; i < 9; ++i) {
-        const uint32_t u[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
-        const float4 a0 = xp[2 * (lane + 32 * i)],
-                     a1 = xp[2 * (lane + 32 * i) + 1];
-        const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-          float lo, hi;
-          if (ty == 1) {
-            lo = __half2float(
-                __ushort_as_half((unsigned short)(u[h] & 0xFFFFu)));
-            hi = __half2float(__ushort_as_half((unsigned short)(u[h] >> 16)));
-          } else {
-            lo = __uint_as_float(u[h] << 16);
-            hi = __uint_as_float(u[h] & 0xFFFF0000u);
-          }
-          acc[b] += lo * a[2 * h] + hi * a[2 * h + 1];
-        }
-      }
-    }
-  }
-#pragma unroll
-  for (int b = 0; b < NB; ++b) {
-    const float v = wsum(acc[b]);
-    if (lane == 0 && b < nvalid)
-      P.ty[m][(size_t)(b0 + b) * P.tys[m] + row] = v;
-  }
+  const int k = 2304;
+  const float* xv = x + size_t(P.tin[m]) * k;
+  auto project = [&](const auto* base) {
+    float acc[NB];
+    ::gufo::hip::gemm::RowDots(base + size_t(row) * k, xv, k, ldx, nvalid, acc);
+    if (!lane)
+      for (int i = 0; i < nvalid; ++i)
+        P.ty[m][size_t(b0 + i) * P.tys[m] + row] = acc[i];
+  };
+  if (P.ttype[m] == 0)
+    project(static_cast<const float*>(P.tw[m]));
+  else if (P.ttype[m] == 1)
+    project(static_cast<const __half*>(P.tw[m]));
+  else
+    project(static_cast<const hip_bfloat16*>(P.tw[m]));
 }
 
 struct OutputTile {
@@ -1339,33 +1292,31 @@ __global__ void __launch_bounds__(256)
 }
 
 // y[r] = W[r] . x for a few small matrices (K = 2304). One wave per row.
-__device__ __forceinline__ float ld_w(const void* w, int type, size_t i) {
-  if (type == 0)
-    return ((const float*)w)[i];
-  if (type == 1)
-    return __half2float(((const __half*)w)[i]);
-  return __uint_as_float((uint32_t)((const uint16_t*)w)[i] << 16);
-}
-__global__ void __launch_bounds__(256) k_tiny(TinyJobs j) {
-  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-  int row = blockIdx.x * 8 + wave;
-  int m = 0;
-  while (m < j.n && row >= j.rows[m]) {
-    row -= j.rows[m];
-    ++m;
+struct TinyBanks {
+  TinyJobs jobs;
+  template<unsigned Tokens>
+  __device__ void Project(unsigned row, unsigned token, unsigned count,
+                          unsigned k) const {
+    int i = 0;
+    while (row >= unsigned(jobs.rows[i]))
+      row -= jobs.rows[i++];
+    const auto* x = jobs.x[i] + size_t(token) * jobs.xs[i];
+    auto run = [&](const auto* base) {
+      float sums[Tokens];
+      ::gufo::hip::gemm::RowDots(base + size_t(row) * k, x, k, jobs.xs[i],
+                                 count, sums);
+      if (threadIdx.x % 32 == 0)
+        for (unsigned j = 0; j < count; ++j)
+          jobs.y[i][(size_t(token) + j) * jobs.ys[i] + row] = sums[j];
+    };
+    if (jobs.type[i] == 0)
+      run(static_cast<const float*>(jobs.w[i]));
+    else if (jobs.type[i] == 1)
+      run(static_cast<const __half*>(jobs.w[i]));
+    else
+      run(static_cast<const hip_bfloat16*>(jobs.w[i]));
   }
-  if (m >= j.n)
-    return;
-  const void* W = j.w[m];
-  const int ty = j.type[m];
-  const float* x = j.x[m] + (size_t)blockIdx.y * j.xs[m];
-  float s = 0.f;
-  for (int i = lane; i < 2304; i += 32)
-    s += ld_w(W, ty, (size_t)row * 2304 + i) * x[i];
-  s = wsum(s);
-  if (lane == 0)
-    j.y[m][(size_t)blockIdx.y * j.ys[m] + row] = s;
-}
+};
 
 // K/V conv (+ conv-state update), K clip / V rms, f16 KV write of kv head
 // `kvh`, token `tk`, by a block of 128 threads.
@@ -4232,7 +4183,7 @@ void Tiny(hipStream_t s, const TinyJobs& j, int nb) {
   int rows = 0;
   for (int i = 0; i < j.n; ++i)
     rows += j.rows[i];
-  k_tiny<<<dim3((rows + 7) / 8, nb), 256, 0, s>>>(j);
+  ::gufo::hip::gemm::LaunchRowMap(TinyBanks{j}, nb, rows, 2304, s);
   Chk("tiny");
 }
 void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb) {
@@ -4922,11 +4873,12 @@ void CtlPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps) {
 
 void RouterPrefill(hipStream_t s, const void* w, const float* x, float* logits,
                    int t, bool half) {
-  GateJobs g{};
-  g.j[0] = {x, 2304,   nullptr, 0, w,       2304,    2304,        0,
-            0, logits, 128,     0, nullptr, nullptr, half ? 1 : 0};
-  if (!GateSmall(s, g, t, 128, 1, 0.f))
-    k_gate_p64<<<dim3((t + 63) / 64, 2, 1), 256, 0, s>>>(g, t, 0.f);
+  if (half)
+    ::gufo::hip::gemm::LaunchRows(static_cast<const hip_bfloat16*>(w), x,
+                                  logits, t, 128, 2304, 2304, 128, s);
+  else
+    ::gufo::hip::gemm::LaunchRows(static_cast<const float*>(w), x, logits, t,
+                                  128, 2304, 2304, 128, s);
   Chk("router_prefill");
 }
 
@@ -4938,10 +4890,7 @@ void TopkPrefill(hipStream_t s, const float* logits, const float* bias,
 
 void SkinnyPrefill(hipStream_t s, const float* x, int ldx, const float* w,
                    int rows, float* out, int ldo, int t) {
-  GateJobs g{};
-  g.j[0] = {x, ldx, nullptr, 0, w, 2304, 2304, 0, 0, out, ldo, rows};
-  if (!GateSmall(s, g, t, 32, 1, 0.f))
-    k_gate_v2<64, 32><<<dim3((t + 63) / 64, 1, 1), 256, 0, s>>>(g, t, 0.f);
+  ::gufo::hip::gemm::LaunchRows(w, x, out, t, rows, 2304, ldx, ldo, s);
   Chk("skinny_prefill");
 }
 

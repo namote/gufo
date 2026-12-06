@@ -5,9 +5,8 @@
 //
 // For each shape it prints TFLOPS of our kernels, the hipBLASLt heuristic's
 // first choice and the three fastest library solutions (name, workspace),
-// then checks the fastest workspace-free solution for chunk invariance: the
-// first 2048 rows of an M=4096 run must equal an M=2048 run, and rows shifted
-// by one position (input offset by a row) must reproduce the same outputs.
+// then scores the fastest workspace-free solution on full and shifted rows
+// against an F32 CPU dot of its F16 operands.
 //
 //   qwen4exp_f16_gemm_bench [max_solutions]
 #include <hip/hip_fp16.h>
@@ -26,6 +25,7 @@
 #include <vector>
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/core/dense_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -282,14 +282,23 @@ int main(int argc, char** argv) {
                       << r.name << " does not support M=2048\n";
             break;
           }
-          const bool same_prefix =
-              std::memcmp(full.data(), half.data(), half.size() * 4) == 0;
-          const bool same_shift = std::memcmp(full.data() + s.n, shifted.data(),
-                                              shifted.size() * 4) == 0;
-          std::cout << "  invariance of " << r.name << " (" << r.ms << " ms, "
-                    << tf(r.ms) << " TFLOPS): M=2048 prefix "
-                    << (same_prefix ? "equal" : "DIFFERS") << ", one-row shift "
-                    << (same_shift ? "equal" : "DIFFERS") << '\n';
+          const auto score = [&](const std::vector<float>& chunk,
+                                 std::size_t off) {
+            return gufo::test::CheckDenseProjection(
+                chunk, std::span(full).subspan(off * s.n, chunk.size()), s.n,
+                s.k,
+                [&](std::size_t i, std::size_t j) {
+                  return __half2float(hw[i * s.k + j]);
+                },
+                [&](std::size_t i, std::size_t j) {
+                  return __half2float(hx[(off + i) * s.k + j]);
+                },
+                "workspace-free F16");
+          };
+          std::cout << "  " << r.name
+                    << " F32 error / sum of absolute products, prefix "
+                    << score(half, 0) << ", one-row shift " << score(shifted, 1)
+                    << '\n';
           break;
         }
       }

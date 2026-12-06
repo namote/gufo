@@ -31,6 +31,12 @@ void NarrowIndexerPrefill() {
       std::ranges::all_of(expected, [](float v) { return std::isfinite(v); }) &&
           std::ranges::any_of(expected, [](float v) { return v != 0; }),
       "indexer control must be finite and nonzero");
+  std::vector<std::uint16_t> codes(std::size_t{k} * n);
+  ex::DequantInner(bank.trellis.data(), k, n, weight.rate, weight.codebook,
+                   codes.data());
+  std::vector<float> decoded(codes.size());
+  for (std::size_t i = 0; i < codes.size(); ++i)
+    decoded[i] = float(ex::HalfToDouble(codes[i]));
   for (unsigned count : {64U, 65U, 2048U, 2049U}) {
     auto* output = buffers.Make<float>(count * n + 8);
     Check(hipMemset(output, 0xFF, count * n * sizeof(float)));
@@ -41,9 +47,32 @@ void NarrowIndexerPrefill() {
                                             n, weight.rate, weight.codebook,
                                             false, nullptr);
     const auto actual = Access::Read<float>(output, count * n);
-    Require(std::memcmp(expected.data(), actual.data(),
-                        actual.size() * sizeof(float)) == 0,
-            "singleton indexer differs across stage/row dispatch boundary");
+    // Each boundary and every differing token use the decoded EXL3 inner
+    // product and output Hadamard. This entry receives already rotated F16
+    // rows.
+    for (unsigned t = 0; t < count; ++t) {
+      const auto baseline = std::span(expected).subspan(t * n, n);
+      const auto candidate = std::span(actual).subspan(t * n, n);
+      if (t && t + 1 != count && t % 64 != 0 &&
+          std::ranges::equal(baseline, candidate, [](float a, float b) {
+            return std::isfinite(a) && a == b;
+          }))
+        continue;
+      std::vector<float> activation(k);
+      for (unsigned j = 0; j < k; ++j)
+        activation[j] = float(ex::HalfToDouble(half[t * k + j]));
+      std::vector<float> cpu(n);
+      for (unsigned j = 0; j < k; ++j)
+        for (unsigned r = 0; r < n; ++r)
+          cpu[r] =
+              std::fma(decoded[std::size_t(j) * n + r], activation[j], cpu[r]);
+      ex::HadamardBlocks(cpu);
+      for (unsigned r = 0; r < n; ++r)
+        cpu[r] *= float(ex::HalfToDouble(bank.svh[r]));
+      const double bound = std::ldexp(double(k) / 16, -23);
+      Near(baseline, cpu, bound, "narrow indexer vs CPU");
+      Near(candidate, cpu, bound, "grouped indexer vs CPU");
+    }
     for (auto word : Access::Read<std::uint32_t>(output + count * n, 8))
       Require(word == 0x7F7F7F7FU, "singleton indexer overwrote its guard");
   }
@@ -262,8 +291,8 @@ void PlainOperandPrecision() {
       for (unsigned first = 0; first < rows; first += chunk)
         gpu::Exl3Projection(plain, x + first * k, y + first * n,
                             std::min(chunk, rows - first), {}, nullptr, false);
-      SameBits(expected, gpu::ExecutorTestAccess::Read<float>(y, rows * n),
-               "plain projection vs exact FP64 cancellation result");
+      Near(gpu::ExecutorTestAccess::Read<float>(y, rows * n), expected, 0.0,
+           "exactly representable F32 cancellation result");
       // Approved prefill contract returns to the pre-66b2d89c FP16 input
       // boundary. These two inputs become identical halves, so their exact
       // dot product is zero; decode above must retain the nonzero FP32 dot.
@@ -308,9 +337,10 @@ void PlainOperandPrecision() {
                                                 &error),
           error);
   Check(hipStreamSynchronize(exec.stream()));
-  SameBits(std::vector<float>(rows * n, wide_k * 0.0625F),
-           gpu::ExecutorTestAccess::Read<float>(y, rows * n),
-           "wide F32 HC prefill scratch and exact FP16 oracle", n);
+  Near(gpu::ExecutorTestAccess::Read<float>(y, rows * n),
+       std::vector<float>(rows * n, wide_k * 0.0625F),
+       std::ldexp(double(wide_k) / 16, -23),
+       "wide F32 HC prefill scratch and CPU oracle");
 }
 
 void PlainPrefillHalf() {
@@ -463,8 +493,8 @@ void PlainPrefillStable() {
           const auto count = std::min(chunk, rows - first);
           gpu::SmallGemmStable(w, wt, x + first * k, baseline + first * n,
                                count, n, k, nullptr);
-          gufo::hip::LaunchPlainPrefillStable(
-              type, w, x + first * k, y + first * n, count, n, k, nullptr);
+          gufo::hip::gemm::ProjectFp32(type, w, x + first * k, y + first * n,
+                                       count, n, k, nullptr);
         }
         Near(Access::Read<float>(baseline, rows * n), oracle, 1e-5,
              "grouped stable vs CPU");
@@ -486,8 +516,7 @@ void PlainPrefillStable() {
   auto* y = buffers.Make<float>(rows * n);
   gpu::SmallGemmStable(w, gpu::WeightType::kF32, x, baseline, rows, n, k,
                        nullptr);
-  gufo::hip::LaunchPlainPrefillStable(GgmlType::kF32, w, x, y, rows, n, k,
-                                      nullptr);
+  gufo::hip::gemm::ProjectFp32(GgmlType::kF32, w, x, y, rows, n, k, nullptr);
   for (const auto* device : {baseline, y})
     Require(std::ranges::all_of(Access::Read<float>(device, rows * n),
                                 [](float value) { return value == 0; }),
@@ -550,8 +579,8 @@ void PlainPrefillStable() {
               hipMemset(tiled, 0xA5, special_rows * special_n * sizeof(float)));
           gpu::SmallGemmStable(sw, wt, sx, reference, width, special_n,
                                special_k, nullptr);
-          gufo::hip::LaunchPlainPrefillStable(type, sw, sx, tiled, width,
-                                              special_n, special_k, nullptr);
+          gufo::hip::gemm::ProjectFp32(type, sw, sx, tiled, width, special_n,
+                                       special_k, nullptr);
           const auto actual = Access::Read<float>(tiled, width * special_n);
           const auto label = "plain special mode=" + std::to_string(mode) +
                              " k=" + std::to_string(special_k) +

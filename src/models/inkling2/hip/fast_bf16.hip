@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/mxfp8.hpp"
 
@@ -20,13 +21,6 @@ void Chk(const char* what) {
                              hipGetErrorString(e));
 }
 
-__device__ __forceinline__ float bf_lo(uint32_t u) {
-  return __uint_as_float(u << 16);
-}
-__device__ __forceinline__ float bf_hi(uint32_t u) {
-  return __uint_as_float(u & 0xFFFF0000u);
-}
-
 // 8-element chunks (16 bytes) of a row of K BF16 values, and a lane's share
 // (chunks lane, lane + 32, ...).
 template<int K>
@@ -39,15 +33,12 @@ struct Bk {
 // One chunk in the generic gemm_k's order: s = fma(w7, x7, ... fma(w0, x0,
 // 0)), element i of the chunk being the i-th BF16 value of the 16 bytes.
 __device__ __forceinline__ float chunk_dot(uint4 w, float4 a0, float4 a1) {
-  float s = __builtin_fmaf(bf_lo(w.x), a0.x, 0.f);
-  s = __builtin_fmaf(bf_hi(w.x), a0.y, s);
-  s = __builtin_fmaf(bf_lo(w.y), a0.z, s);
-  s = __builtin_fmaf(bf_hi(w.y), a0.w, s);
-  s = __builtin_fmaf(bf_lo(w.z), a1.x, s);
-  s = __builtin_fmaf(bf_hi(w.z), a1.y, s);
-  s = __builtin_fmaf(bf_lo(w.w), a1.z, s);
-  s = __builtin_fmaf(bf_hi(w.w), a1.w, s);
-  return s;
+  hip_bfloat16 weights[8];
+  float x[8];
+  __builtin_memcpy(weights, &w, sizeof(w));
+  __builtin_memcpy(x, &a0, sizeof(a0));
+  __builtin_memcpy(x + 4, &a1, sizeof(a1));
+  return ::gufo::hip::gemm::Dot8(weights, x);
 }
 
 // The generic kernels' lane reduction (lane 0's value is written).
@@ -61,25 +52,6 @@ __device__ __forceinline__ float wsum(float v) {
 // Input chunks a lane loads ahead of their products (a bound on the
 // scheduler's hoisting of a token's input loads).
 constexpr int kXGroup = 3;
-// The widening of a lane's weights (shift / mask) is the same for every
-// token, so the compiler keeps the widened F32 values across the token loop:
-// twice the weight registers, half the VALU work per token. That fits up to
-// 2 x 9 chunks (K 2304, two rows) or 12 (K 3072, one row); the 36 chunks of
-// K 9216 (the drafter's down projection) stay packed and are widened per
-// token.
-template<int K>
-constexpr bool kWidenPerToken = K > 3072;
-template<int K, int R>
-__device__ __forceinline__ void opaque(uint4 (&w)[R][Bk<K>::NC]) {
-#pragma unroll
-  for (int r = 0; r < R; ++r)
-#pragma unroll
-    for (int c = 0; c < Bk<K>::NC; ++c)
-      asm volatile(""
-                   : "+v"(w[r][c].x), "+v"(w[r][c].y), "+v"(w[r][c].z),
-                     "+v"(w[r][c].w));
-}
-
 // acc[r] = sum over the lane's chunks c (in order) of chunk_dot(row r, x):
 // gemm_k's `acc += s` per item.
 template<int K, int R>
@@ -103,22 +75,6 @@ __device__ __forceinline__ void dot_token(const uint4 (&w)[R][Bk<K>::NC],
     if (c % kXGroup == kXGroup - 1)
       __builtin_amdgcn_sched_barrier(0);
   }
-}
-
-template<int K, int R>
-__device__ __forceinline__ void load_rows(const uint16_t* const (&rp)[R],
-                                          int lane, uint4 (&w)[R][Bk<K>::NC]) {
-  using B = Bk<K>;
-#pragma unroll
-  for (int r = 0; r < R; ++r)
-#pragma unroll
-    for (int c = 0; c < B::NC; ++c) {
-      const int idx = lane + WS * c;
-      if (B::FULL || idx < B::NCH)
-        w[r][c] = reinterpret_cast<const uint4*>(rp[r])[idx];
-      else
-        w[r][c] = uint4{0u, 0u, 0u, 0u};
-    }
 }
 
 // Expert rows are streamed with DLC buffer loads (no last-level-cache
@@ -187,65 +143,32 @@ __device__ __forceinline__ void load_rows_mx(__amdgpu_buffer_rsrc_t rs,
     }
 }
 
-struct BKArgs {
-  const uint16_t* w[Bf16Gemv::kMaxMats];
-  const int* rowmap[Bf16Gemv::kMaxMats];
-  float* y[Bf16Gemv::kMaxMats];
-  int rows[Bf16Gemv::kMaxMats];
-  int in[Bf16Gemv::kMaxMats];
-  int ys[Bf16Gemv::kMaxMats];
-  int tile[Bf16Gemv::kMaxMats + 1];
-  int n;
-  const float* x;
-  int ldx;
-  int nb;
-  float softcap;
+struct Bf16Banks {
+  Bf16Gemv banks;
+  Bf16Plan plan;
+  template<unsigned Tokens>
+  __device__ void Project(unsigned tile, unsigned token, unsigned count,
+                          unsigned k) const {
+    int index = 0;
+    while (index + 1 < banks.n && tile >= unsigned(plan.tile[index + 1]))
+      ++index;
+    const auto& bank = banks.m[index];
+    const auto row = tile - plan.tile[index];
+    const auto* w = static_cast<const hip_bfloat16*>(bank.w) +
+                    size_t(bank.rowmap ? bank.rowmap[row] : int(row)) * k;
+    float sums[Tokens];
+    ::gufo::hip::gemm::RowDots(
+        w, banks.x + size_t(token) * banks.ldx + size_t(bank.in) * k, k,
+        banks.ldx, count, sums);
+    if (threadIdx.x % 32 == 0)
+      for (unsigned i = 0; i < count; ++i) {
+        const float v = sums[i], cap = banks.softcap;
+        bank.y[(size_t(token) + i) * bank.ys + row] =
+            cap > 0 ? cap * tanhf(v / cap) : v;
+      }
+  }
 };
 
-// Wave = one tile (R rows of one matrix); grid y = token groups.
-template<int K, int R>
-__global__ void __launch_bounds__(kBf16Waves* WS) k_bgemv(BKArgs a) {
-  using B = Bk<K>;
-  const int wave = threadIdx.x / WS, lane = threadIdx.x % WS;
-  const int t = blockIdx.x * kBf16Waves + wave;
-  if (t >= a.tile[a.n])
-    return;
-  const int m = Bf16TileMatrix(a.tile, a.n, t);
-  const int rows = a.rows[m];
-  const int r0 = (t - a.tile[m]) * R;
-  const uint16_t* W = a.w[m];
-  const int* map = a.rowmap[m];
-  const uint16_t* rp[R];
-#pragma unroll
-  for (int r = 0; r < R; ++r) {
-    const int rr = min(r0 + r, rows - 1);
-    rp[r] = W + (size_t)(map ? map[rr] : rr) * K;
-  }
-  uint4 w[R][B::NC];
-  load_rows<K, R>(rp, lane, w);
-  const float* x = a.x + (size_t)a.in[m] * K;
-  float* y = a.y[m];
-  const int ys = a.ys[m];
-  const int tb = blockIdx.y * kBf16TokenGroup;
-  const int te = min(a.nb, tb + kBf16TokenGroup);
-  const float cap = a.softcap;
-#pragma unroll 1
-  for (int b = tb; b < te; ++b) {
-    if constexpr (kWidenPerToken<K>)
-      opaque<K, R>(w);
-    float acc[R];
-    dot_token<K, R>(w, x + (size_t)b * a.ldx, lane, acc);
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const float v = wsum(acc[r]);
-      if (lane == 0 && r0 + r < rows)
-        y[(size_t)b * ys + r0 + r] = cap > 0.f ? cap * tanhf(v / cap) : v;
-    }
-  }
-}
-
-// Block = (row tiles of 8 waves, used-expert slot). MX: W holds E4M3 codes
-// (one byte per value) and `ex` their exponents, else W is BF16.
 template<int K, int R, bool MX>
 __global__ void __launch_bounds__(kBf16Waves* WS)
     k_bmoe(const void* __restrict__ W, const uint8_t* __restrict__ ex, int rows,
@@ -293,25 +216,17 @@ __global__ void __launch_bounds__(kBf16Waves* WS)
   }
 }
 
-template<int K>
-void LaunchGemv(hipStream_t s, dim3 grid, const BKArgs& a) {
-  if constexpr (Bf16RowsPerWave(K) == 2) {
-    if (Bf16RowsPerWave(K, a.nb) == 2) {
-      k_bgemv<K, 2><<<grid, kBf16Waves * WS, 0, s>>>(a);
-      return;
-    }
-  }
-  k_bgemv<K, 1><<<grid, kBf16Waves * WS, 0, s>>>(a);
-}
+constexpr int kExpertRowsPerWave = 2;
+
 template<int K>
 void LaunchMoe(hipStream_t s, dim3 grid, const void* w, const uint8_t* ex,
                int rows, const float* scale, const float* x, int ldx, int gdiv,
                const Bf16MoeGroups& g, float* out, int ldo) {
   if (ex != nullptr)
-    k_bmoe<K, Bf16RowsPerWave(K), true><<<grid, kBf16Waves * WS, 0, s>>>(
+    k_bmoe<K, kExpertRowsPerWave, true><<<grid, kBf16Waves * WS, 0, s>>>(
         w, ex, rows, scale, x, ldx, gdiv, g, out, ldo);
   else
-    k_bmoe<K, Bf16RowsPerWave(K), false><<<grid, kBf16Waves * WS, 0, s>>>(
+    k_bmoe<K, kExpertRowsPerWave, false><<<grid, kBf16Waves * WS, 0, s>>>(
         w, ex, rows, scale, x, ldx, gdiv, g, out, ldo);
 }
 
@@ -350,41 +265,12 @@ void CheckMx8(hipStream_t s, const void* codes, std::size_t n,
 
 void GemvBf16(hipStream_t s, const Bf16Gemv& g) {
   const Bf16Plan p = PlanBf16(g);
-  if (!p.ok || g.x == nullptr || reinterpret_cast<std::uintptr_t>(g.x) % 16)
+  if (!p.ok || g.x == nullptr)
     throw std::runtime_error("inkling2: bf16 gemv shape");
-  BKArgs a{};
-  for (int i = 0; i < g.n; ++i) {
-    if (g.m[i].w == nullptr || g.m[i].y == nullptr)
+  for (int i = 0; i < g.n; ++i)
+    if (!g.m[i].w || !g.m[i].y)
       throw std::runtime_error("inkling2: bf16 gemv operand");
-    a.w[i] = static_cast<const uint16_t*>(g.m[i].w);
-    a.rowmap[i] = g.m[i].rowmap;
-    a.y[i] = g.m[i].y;
-    a.rows[i] = g.m[i].rows;
-    a.in[i] = g.m[i].in;
-    a.ys[i] = g.m[i].ys;
-  }
-  for (int i = 0; i <= g.n; ++i)
-    a.tile[i] = p.tile[i];
-  a.n = g.n;
-  a.x = g.x;
-  a.ldx = g.ldx;
-  a.nb = g.nb;
-  a.softcap = g.softcap;
-  const dim3 grid(p.blocks, p.groups);
-  switch (g.k) {
-    case 1152:
-      LaunchGemv<1152>(s, grid, a);
-      break;
-    case 2304:
-      LaunchGemv<2304>(s, grid, a);
-      break;
-    case 3072:
-      LaunchGemv<3072>(s, grid, a);
-      break;
-    default:
-      LaunchGemv<9216>(s, grid, a);
-      break;
-  }
+  ::gufo::hip::gemm::LaunchRowMap(Bf16Banks{g, p}, g.nb, p.tiles, g.k, s);
   Chk("bf16 gemv");
 }
 
@@ -396,7 +282,7 @@ void MoeGemvBf16(hipStream_t s, const void* w, int rows, int k,
       reinterpret_cast<std::uintptr_t>(x) % 16 ||
       static_cast<std::size_t>(rows) * k * 2 > 0x7FFFFFFFu)
     throw std::runtime_error("inkling2: bf16 expert gemv shape");
-  const int per_block = kBf16Waves * Bf16RowsPerWave(k);
+  const int per_block = kBf16Waves * kExpertRowsPerWave;
   const dim3 grid((rows + per_block - 1) / per_block, slots);
   const auto* ex = static_cast<const uint8_t*>(mx_exp);
   if (k == 2304)
