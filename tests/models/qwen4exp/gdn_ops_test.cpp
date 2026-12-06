@@ -68,6 +68,32 @@ private:
   std::size_t count_{0};
 };
 
+struct TestRollbackRows : q::RollbackRows {
+  TestRollbackRows() {
+    count = q::kProposalRows;
+    CheckHip(hipHostMalloc(reinterpret_cast<void**>(&rows),
+                           count * sizeof(float*), hipHostMallocMapped),
+             "rollback rows");
+    CheckHip(
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&device), rows, 0),
+        "mapped rollback rows");
+    std::fill_n(rows, count, nullptr);
+  }
+  ~TestRollbackRows() { (void)hipHostFree(rows); }
+  TestRollbackRows(const TestRollbackRows&) = delete;
+  TestRollbackRows& operator=(const TestRollbackRows&) = delete;
+};
+template<class T>
+struct DeviceTable : std::vector<T> {
+  explicit DeviceTable(std::size_t n) : std::vector<T>(n), device(n) {}
+  std::span<const T> Upload() {
+    CheckHip(hipMemcpy(device.get(), this->data(), device.bytes(),
+                       hipMemcpyHostToDevice),
+             "layer table upload");
+    return {device.get(), this->size()};
+  }
+  HipBuffer<T> device;
+};
 std::uint32_t NextRandom(std::uint32_t* state) noexcept {
   *state ^= *state << 13;
   *state ^= *state >> 17;
@@ -455,7 +481,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       HipBuffer<q::GdnBatchItem> batch_items(3);
       auto forward = [&](std::uint32_t n, float* ss, float* cs,
                          bool batch = false) {
-        q::RollbackRows states, convs;
+        TestRollbackRows states, convs;
         // Reverse the physical rows to prove that the kernel honors independent
         // prefix addresses rather than relying on a contiguous allocation.
         for (std::size_t i = 0; i < saved; ++i) {
@@ -589,7 +615,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
             widened[i] = __half2float(half[i]);
           }
           const auto rounded = oracle(widened);
-          q::RollbackRows rows;
+          TestRollbackRows rows;
           for (std::size_t i = 0; i < saved; ++i)
             rows.rows[i] = state_snaps.get() + state_offsets[i];
           HipBuffer<__half> d_half(kStateCount);
@@ -609,7 +635,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               throw std::runtime_error("GDN FP16 commit is not rounded once");
           }
         }
-        q::RollbackRows replay;
+        TestRollbackRows replay;
         for (std::size_t i = 0; i < saved; ++i)
           replay.rows[i] = state_snaps.get() + state_offsets[i];
         Upload(&current_state, state);
@@ -636,8 +662,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           std::vector<std::unique_ptr<HipBuffer<__half>>> states16;
           std::vector<std::vector<__half>> halves(kLayers);
           std::vector<std::vector<float>> initials(kLayers);
-          q::GdnRestoreLayers batch, half_batch;
-          std::vector<q::RollbackRows> layer_rows(kLayers);
+          DeviceTable<q::GdnRestoreLayer> batch(kLayers), half_batch(kLayers);
+          std::vector<TestRollbackRows> layer_rows(kLayers);
           for (std::size_t l = 0; l < kLayers; ++l) {
             const float scale = 1.0F + 0.03125F * static_cast<float>(l);
             std::vector<float> initial(state);
@@ -670,13 +696,23 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
             for (std::size_t i = 0; i < saved; ++i)
               layer_rows[l].rows[i] = records.back()->get() + state_offsets[i];
             const bool copy = keep < kTokens && l % 2 == 0;
-            batch.state[batch.count] = states32.back()->get();
-            batch.rows[batch.count] = layer_rows[l];
-            batch.conv[batch.count] = convs.back()->get();
-            batch.conv_src[batch.count++] =
-                copy ? sources.back()->get() : nullptr;
-            half_batch.state[half_batch.count] = states16.back()->get();
-            half_batch.rows[half_batch.count++] = layer_rows[l];
+            batch[l].state = states32.back()->get();
+            batch[l].rows = layer_rows[l];
+            batch[l].conv = convs.back()->get();
+            batch[l].conv_src = copy ? sources.back()->get() : nullptr;
+            half_batch[l].state = states16.back()->get();
+            half_batch[l].rows = layer_rows[l];
+          }
+          if (keep == 1) {
+            DeviceTable<q::GdnRestoreLayer> histories(41);
+            histories.back().conv = convs.front()->get();
+            histories.back().conv_src = sources.front()->get();
+            q::CopyGdnHistories(histories.Upload(), kConvState, nullptr);
+            if (Download(convs.front().get(), kConvState) !=
+                Download(sources.front().get(), kConvState))
+              throw std::runtime_error("41st GDN layer history missed");
+            Upload(convs.front().get(),
+                   std::vector<float>(kConvState, kSentinel));
           }
           // The single-layer commits of the same inputs, before the batched
           // launch rewrites the states.
@@ -703,13 +739,12 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                                single_half.bytes(), hipMemcpyDeviceToHost),
                      "FP16 single download");
           }
-          if (!q::RestoreGdnLayers(
-                  batch, q::GdnStateFormat::kFp32, keep, kTokens, kKHeads,
-                  kVHeads, static_cast<std::uint32_t>(kConvState), nullptr) ||
-              !q::RestoreGdnLayers(
-                  half_batch, q::GdnStateFormat::kFp16, keep, kTokens, kKHeads,
-                  kVHeads, static_cast<std::uint32_t>(kConvState), nullptr))
-            throw std::runtime_error("GDN layer commit refused");
+          q::RestoreGdnLayers(batch.Upload(), q::GdnStateFormat::kFp32, keep,
+                              kTokens, kKHeads, kVHeads,
+                              static_cast<std::uint32_t>(kConvState), nullptr);
+          q::RestoreGdnLayers(half_batch.Upload(), q::GdnStateFormat::kFp16,
+                              keep, kTokens, kKHeads, kVHeads,
+                              static_cast<std::uint32_t>(kConvState), nullptr);
           // Layer 0 has the shared fixture's state and records.
           if (std::memcmp(want32[0].data(), expected_state.data(),
                           kStateCount * sizeof(float)))
@@ -801,23 +836,24 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               CheckHip(hipDeviceSynchronize(), "GDN source commit");
               check(l, rows, "single");
             }
-            q::GdnRestoreLayers from32, from16;
+            DeviceTable<q::GdnRestoreLayer> from32(kLayers), from16(kLayers);
             for (std::size_t l = 0; l < kLayers; ++l) {
               reset(l);
-              from32.state[from32.count] = dst32[l]->get();
-              from32.src[from32.count] = src32[l]->get();
-              from32.rows[from32.count++] = layer_rows[l];
-              from16.state[from16.count] = dst16[l]->get();
-              from16.src[from16.count] = src16[l]->get();
-              from16.rows[from16.count++] = layer_rows[l];
+              from32[l].state = dst32[l]->get();
+              from32[l].src = src32[l]->get();
+              from32[l].rows = layer_rows[l];
+              from16[l].state = dst16[l]->get();
+              from16[l].src = src16[l]->get();
+              from16[l].rows = layer_rows[l];
             }
-            if (!q::RestoreGdnLayers(
-                    from32, q::GdnStateFormat::kFp32, rows, kTokens, kKHeads,
-                    kVHeads, static_cast<std::uint32_t>(kConvState), nullptr) ||
-                !q::RestoreGdnLayers(
-                    from16, q::GdnStateFormat::kFp16, rows, kTokens, kKHeads,
-                    kVHeads, static_cast<std::uint32_t>(kConvState), nullptr))
-              throw std::runtime_error("GDN source layer commit refused");
+            q::RestoreGdnLayers(from32.Upload(), q::GdnStateFormat::kFp32, rows,
+                                kTokens, kKHeads, kVHeads,
+                                static_cast<std::uint32_t>(kConvState),
+                                nullptr);
+            q::RestoreGdnLayers(from16.Upload(), q::GdnStateFormat::kFp16, rows,
+                                kTokens, kKHeads, kVHeads,
+                                static_cast<std::uint32_t>(kConvState),
+                                nullptr);
             CheckHip(hipDeviceSynchronize(), "GDN source layer commit");
             for (std::size_t l = 0; l < kLayers; ++l)
               check(l, rows, "batched");
@@ -835,7 +871,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       Upload(&ple_snaps,
              std::vector<float>(saved * kPleHistory + kGuard, kSentinel));
       auto ple = [&](std::uint32_t n, float* snapshots) {
-        q::RollbackRows rows;
+        TestRollbackRows rows;
         for (std::size_t i = 0; i < saved; ++i)
           rows.rows[i] =
               snapshots ? snapshots + (saved - 1 - i) * kPleHistory : nullptr;
@@ -1322,8 +1358,8 @@ int RunStableCase(std::uint32_t kTokens, bool route_equality = false) {
     if (kTokens > 8)
       return 0;
     std::vector<std::unique_ptr<HipBuffer<float>>> rows;
-    q::RollbackRows conv_rows;
-    for (auto& row : conv_rows.rows) {
+    TestRollbackRows conv_rows;
+    for (auto& row : std::span(conv_rows.rows, conv_rows.count)) {
       rows.push_back(std::make_unique<HipBuffer<float>>(kConvState));
       row = rows.back()->get();
     }
@@ -1478,7 +1514,7 @@ int RunStableDecodeCase(std::uint32_t kTokens) {
     // must leave the forward unchanged and match fresh prefix forwards.
     const std::size_t saved = kTokens - 1;
     std::vector<std::unique_ptr<HipBuffer<float>>> rows;
-    q::RollbackRows states, convs;
+    TestRollbackRows states, convs;
     for (std::size_t i = 0; i < saved; ++i) {
       rows.push_back(std::make_unique<HipBuffer<float>>(kConvState));
       convs.rows[i] = rows.back()->get();
@@ -1607,7 +1643,7 @@ void CheckFusedDecode(std::uint32_t n, q::GdnStateFormat format,
     HipBuffer<std::uint8_t> d_state(state_bytes);
     HipBuffer<std::uint8_t> d_q8(std::size_t{n} * kZ / 32 * 36 + 64);
     std::vector<std::unique_ptr<HipBuffer<float>>> state_rows, conv_rows;
-    q::RollbackRows records{}, history{};
+    TestRollbackRows records{}, history{};
     if (speculative && n > 1) {
       for (std::uint32_t t = 0; t + 1 < n; ++t) {
         state_rows.push_back(std::make_unique<HipBuffer<float>>(
@@ -1774,18 +1810,18 @@ void CheckApplyGdnChains(q::GdnStateFormat format) {
         if (((round >> slot) & 1U) != 0)
           since = 0;
       }
-      q::GdnChainLayers layers;
+      DeviceTable<q::GdnChainLayer> layers(kLayers);
       for (int l = 0; l < kLayers; ++l) {
         for (auto* target : {chained[l]->get(), reference[l]->get()})
           CheckHip(hipMemcpy(target, initial[l].data(), state_bytes,
                              hipMemcpyHostToDevice),
                    "chain state upload");
-        layers.state[l] = chained[l]->get();
-        layers.ring[l] = rings[l]->get();
+        layers[l].state = chained[l]->get();
+        layers[l].ring = rings[l]->get();
       }
-      layers.count = kLayers;
-      if (!q::ApplyGdnChains(layers, format, start, rows, round, kKHeads,
-                             kVHeads, nullptr))
+
+      if (!q::ApplyGdnChains(layers.Upload(), format, start, rows, round,
+                             kKHeads, kVHeads, nullptr))
         throw std::runtime_error("ApplyGdnChains refused five layers");
       CheckHip(hipGetLastError(), "ApplyGdnChains");
       for (int l = 0; l < kLayers; ++l) {
@@ -1795,7 +1831,7 @@ void CheckApplyGdnChains(q::GdnStateFormat format) {
           if (((round >> slot) & 1U) == 0)
             continue;
           const std::uint32_t n = t + 1 - first;
-          q::RollbackRows segment{};
+          TestRollbackRows segment{};
           for (std::uint32_t r = 0; r < n; ++r) {
             float* destination =
                 r + 1 == n && r != 0
@@ -1902,7 +1938,7 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
     HipBuffer<std::uint8_t> state;
     HipBuffer<float> conv;
     std::vector<std::unique_ptr<HipBuffer<float>>> owned;
-    q::RollbackRows records{}, history{};
+    TestRollbackRows records{}, history{};
   };
   Side plain(state_bytes, conv_floats), chained(state_bytes, conv_floats),
       stored(state_bytes, conv_floats);
@@ -1962,11 +1998,13 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
               d_a.get(), d_dt.get(), d_norm_w.get(), side.conv.get(),
               d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
               side.state.get(), d_out.get(), nullptr,
-              speculative && chain.ring == nullptr ? side.records
-                                                   : q::RollbackRows{},
-              speculative ? side.history : q::RollbackRows{}, n, kKHeads,
-              kVHeads, kDim, kKernel, false, false, kEps, nullptr, nullptr, {},
-              0, d_q8.get(), nullptr, stable, nullptr, format,
+              speculative && chain.ring == nullptr
+                  ? static_cast<q::RollbackRows>(side.records)
+                  : q::RollbackRows{},
+              speculative ? static_cast<q::RollbackRows>(side.history)
+                          : q::RollbackRows{},
+              n, kKHeads, kVHeads, kDim, kKernel, false, false, kEps, nullptr,
+              nullptr, {}, 0, d_q8.get(), nullptr, stable, nullptr, format,
               fused ? fused_state.get() : nullptr, projection, &took_fused,
               chain))
         throw std::runtime_error("GDN launch failed:" + label(p));
@@ -2076,13 +2114,12 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
       // copied back in one launch.
       rows -= n - keep;
       round |= 1U << ((slot0 + keep - 1) % q::kGdnChainSlots);
-      q::GdnRestoreLayers history;
-      history.conv[0] = chained.conv.get();
-      history.conv_src[0] = chained.history.rows[keep - 1];
-      history.count = 1;
-      if (!q::CopyGdnHistories(history, static_cast<std::uint32_t>(conv_floats),
-                               nullptr))
-        throw std::runtime_error("CopyGdnHistories refused one layer");
+      DeviceTable<q::GdnRestoreLayer> history(1);
+      history[0].conv = chained.conv.get();
+      history[0].conv_src = chained.history.rows[keep - 1];
+
+      q::CopyGdnHistories(history.Upload(),
+                          static_cast<std::uint32_t>(conv_floats), nullptr);
     }
     if (actual != expected)
       throw std::runtime_error("chained GDN rows differ:" + label(p));
@@ -2094,12 +2131,12 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
     CheckHip(hipMemcpy(materialized.get(), chained.state.get(), state_bytes,
                        hipMemcpyDeviceToDevice),
              "materialize copy");
-    q::GdnChainLayers layers;
-    layers.state[0] = materialized.get();
-    layers.ring[0] = d_ring.get();
-    layers.count = 1;
-    if (!q::ApplyGdnChains(layers, format, start, rows, round, kKHeads, kVHeads,
-                           nullptr))
+    DeviceTable<q::GdnChainLayer> layers(1);
+    layers[0].state = materialized.get();
+    layers[0].ring = d_ring.get();
+
+    if (!q::ApplyGdnChains(layers.Upload(), format, start, rows, round, kKHeads,
+                           kVHeads, nullptr))
       throw std::runtime_error("ApplyGdnChains refused one layer");
     CheckHip(hipDeviceSynchronize(), "materialize");
     if (DownloadBytes(materialized.get(), state_bytes) !=
@@ -2143,11 +2180,12 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
             d_a.get(), d_dt.get(), d_norm_w.get(), chained.conv.get(),
             d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
             chained.state.get(), d_out.get(), nullptr,
-            r.records ? chained.history : q::RollbackRows{}, {}, r.n, kKHeads,
-            kVHeads, kDim, kKernel, r.row_split, r.convolved, kEps, nullptr,
-            nullptr, checkpoint, 0, nullptr, nullptr, stable, nullptr, format,
-            fused ? fused_state.get() : nullptr, refused_projection, nullptr,
-            {d_words.get(), d_ring.get()}))
+            r.records ? static_cast<q::RollbackRows>(chained.history)
+                      : q::RollbackRows{},
+            {}, r.n, kKHeads, kVHeads, kDim, kKernel, r.row_split, r.convolved,
+            kEps, nullptr, nullptr, checkpoint, 0, nullptr, nullptr, stable,
+            nullptr, format, fused ? fused_state.get() : nullptr,
+            refused_projection, nullptr, {d_words.get(), d_ring.get()}))
       throw std::runtime_error(std::string("a chain with ") + r.what +
                                " was accepted:" + label(passes.size()));
     CheckHip(hipDeviceSynchronize(), "refused chain");

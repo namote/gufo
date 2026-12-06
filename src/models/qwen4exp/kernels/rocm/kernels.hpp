@@ -271,7 +271,18 @@ void KvarnQuantizeGroups(const __half* k_rows, const __half* v_rows,
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
 struct RollbackRows {
-  float* rows[kProposalRows]{};
+  float** rows{};  ///< mapped host address for building the table
+  float** device{};
+  std::uint32_t count{};
+  __host__ __device__ float* At(std::uint32_t row) const {
+    if (row >= count)
+      return nullptr;
+#if defined(__HIP_DEVICE_COMPILE__)
+    return device[row];
+#else
+    return rows[row];
+#endif
+  }
 };
 
 // Recurrent rollback of an n-token speculative batch (n > 1): the batch
@@ -304,32 +315,21 @@ void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
 /// (RestoreGdnLayers): RestoreGdnState's inputs per layer, and the
 /// convolution history row to copy back (conv_src to conv) when a proper
 /// prefix is kept, or null.
-struct GdnRestoreLayers {
-  static constexpr int kMax = 40;  // 36 GDN layers (FN-F: 32 always fell back)
-  void* state[kMax]{};
-  /// Optional starting state per layer (RestoreGdnState's `src`).
-  const void* src[kMax]{};
-  RollbackRows rows[kMax]{};
-  float* conv[kMax]{};
-  const float* conv_src[kMax]{};
-  int count{0};
+struct GdnRestoreLayer {
+  void* state{};
+  const void* src{};
+  RollbackRows rows{};
+  float* conv{};
+  const float* conv_src{};
 };
-// Passed by value as a kernel argument (at most 4 KiB).
-static_assert(sizeof(GdnRestoreLayers) <= 4096);
-/// RestoreGdnState of every layer plus its convolution history copy
-/// (conv_elems floats, where conv_src is set) in one launch, with
-/// RestoreGdnState's arithmetic (upstream #1433). False, with nothing
-/// queued, when there are too many layers; the caller then commits the
-/// layers one by one.
-bool RestoreGdnLayers(const GdnRestoreLayers& layers, GdnStateFormat format,
-                      std::uint32_t keep, std::uint32_t n,
-                      std::uint32_t k_heads, std::uint32_t v_heads,
-                      std::uint32_t conv_elems, hipStream_t stream);
-/// The convolution history copies of RestoreGdnLayers alone (conv_src to
-/// conv where conv_src is set; states and rows are ignored), one launch.
-/// False, with nothing queued, when there are too many layers.
-bool CopyGdnHistories(const GdnRestoreLayers& layers, std::uint32_t conv_elems,
+/// One grid row per layer in the resident device descriptor table.
+void RestoreGdnLayers(std::span<const GdnRestoreLayer> layers,
+                      GdnStateFormat format, std::uint32_t keep,
+                      std::uint32_t n, std::uint32_t k_heads,
+                      std::uint32_t v_heads, std::size_t conv_elems,
                       hipStream_t stream);
+void CopyGdnHistories(std::span<const GdnRestoreLayer> layers,
+                      std::size_t conv_elems, hipStream_t stream);
 
 /// Chained recurrent state (upstream #1459). A decode pass leaves its update
 /// rows (keys, decays, betas and errors in the GdnRollbackRecordFloats layout)
@@ -367,21 +367,19 @@ struct GdnChain {
   void* store_to = nullptr;
 };
 /// Every linear-attention layer's chain (ApplyGdnChains).
-struct GdnChainLayers {
-  static constexpr int kMax = 40;
-  void* state[kMax]{};  ///< GdnStateFormat
-  const float* ring[kMax]{};
-  int count{0};
+struct GdnChainLayer {
+  void* state;
+  const float* ring;
 };
-static_assert(sizeof(GdnChainLayers) <= 4096);
 /// Stores every layer's state followed by `rows` update rows from ring slot
 /// `start` (with the FP16 roundings of `round`), RestoreGdnState's
-/// arithmetic, one launch. False, with nothing queued, when there are too
-/// many layers or more rows than ring slots.
-bool ApplyGdnChains(const GdnChainLayers& layers, GdnStateFormat format,
-                    std::uint32_t start, std::uint32_t rows,
-                    std::uint32_t round, std::uint32_t k_heads,
-                    std::uint32_t v_heads, hipStream_t stream);
+/// arithmetic, one launch. False, with nothing queued, when there are more rows
+/// than ring slots.
+bool ApplyGdnChains(std::span<const GdnChainLayer> layers,
+                    GdnStateFormat format, std::uint32_t start,
+                    std::uint32_t rows, std::uint32_t round,
+                    std::uint32_t k_heads, std::uint32_t v_heads,
+                    hipStream_t stream);
 
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
 enum class WeightType : std::uint32_t {

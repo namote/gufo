@@ -846,13 +846,17 @@ bool Executor::CommitPendingSpeculation(Session& session,
     if (std::exchange(session.chain_spec_, false))
       return true;
     // A failed chained verification left no records to commit.
-    if (session.chain_broken_ && n > 1) {
+    if (session.chain_broken_) {
       AssignError(error_msg,
                   "a failed decode pass left the recurrent state inconsistent");
       return false;
     }
   }
-  return CommitGdnStates(session, n, n, error_msg);
+  if (CommitGdnStates(session, n, n, error_msg))
+    return true;
+  const std::lock_guard lock(session.gdn_chain_mutex_);
+  session.chain_broken_ = true;
+  return false;
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
@@ -871,7 +875,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     const std::lock_guard lock(session.gdn_chain_mutex_);
     // A failed or cancelled wide pass left mixed per-layer states
     // (ForwardWide): nothing can be committed from them.
-    if (!session.chain_spec_ && session.chain_broken_ && n > 1) {
+    if (session.chain_broken_) {
       AssignError(error_msg,
                   "a failed decode pass left the recurrent state inconsistent");
       return false;
@@ -892,98 +896,112 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       session.spec_tokens_ = 0;
     }
   }
-  if (session.continuation_hooks_ && keep < n) {
-    const auto end = session.spec_base_ + keep;
-    session.continuation_hooks_->BeforeWrite(
-        false, end, session.position_,
-        std::min(session.blocks_, end / c.compress_ratio), session.blocks_);
-  }
-  session.spec_tokens_ = 0;
-  // The batch left each recurrent state at its value before the batch:
-  // commit the kept prefix, accepted in full or not. A chained batch's kept
-  // rows stay in the chain; only the kept history is copied back, in one
-  // launch.
-  bool conv_restored = false;
-  if (chained) {
+  const auto commit = [&]() -> bool {
+    if (session.continuation_hooks_ && keep < n) {
+      const auto end = session.spec_base_ + keep;
+      session.continuation_hooks_->BeforeWrite(
+          false, end, session.position_,
+          std::min(session.blocks_, end / c.compress_ratio), session.blocks_);
+    }
+    session.spec_tokens_ = 0;
+    // The batch left each recurrent state at its value before the batch:
+    // commit the kept prefix, accepted in full or not. A chained batch's kept
+    // rows stay in the chain; only the kept history is copied back, in one
+    // launch.
+    bool conv_restored = false;
+    if (chained) {
+      if (keep < n) {
+        const auto histories = session.GatherGdnLayers(
+            stream_, error_msg, [&](auto& entry, std::size_t, const auto& l) {
+              entry.conv = l.conv_state;
+              entry.conv_src = l.conv_snapshots.rows[keep - 1];
+            });
+        if (!histories)
+          return false;
+        CopyGdnHistories(*histories, c.ConvHistoryElements(), stream_);
+        conv_restored = true;
+        if (!Check(hipGetLastError(), "history rollback", error_msg))
+          return false;
+      }
+    } else if (!CommitGdnStates(session, keep, n, error_msg, &conv_restored)) {
+      return false;
+    }
+    if (logits != nullptr &&
+        !Check(
+            hipMemcpyAsync(
+                logits_host_,
+                VerificationLogits() +
+                    static_cast<std::size_t>(keep - 1) * c.vocab_size,
+                c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream_),
+            "frontier download", error_msg)) {
+      return false;
+    }
+    // Snapshot and continuation captures copy the states on other streams:
+    // settle the commit first.
+    // (A chained batch queued nothing; captures apply the chain themselves.)
+    if (keep == n && logits == nullptr) {
+      return n <= 1 || chained ||
+             Check(hipStreamSynchronize(stream_), "rollback commit", error_msg);
+    }
     if (keep < n) {
-      GdnRestoreLayers histories;
-      const bool fits = GatherGdnLayers(
-          session.linear_, histories, [&](int i, std::size_t, auto& l) {
-            histories.conv[i] = l.conv_state;
-            histories.conv_src[i] = l.conv_snapshots.rows[keep - 1];
-          });
       const std::size_t conv_elems = c.ConvHistoryElements();
-      conv_restored =
-          fits && conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
-          CopyGdnHistories(histories, static_cast<std::uint32_t>(conv_elems),
-                           stream_);
-      if (!Check(hipGetLastError(), "history rollback", error_msg))
-        return false;
-    }
-  } else if (!CommitGdnStates(session, keep, n, error_msg, &conv_restored)) {
-    return false;
-  }
-  if (logits != nullptr &&
-      !Check(hipMemcpyAsync(
-                 logits_host_,
-                 VerificationLogits() +
-                     static_cast<std::size_t>(keep - 1) * c.vocab_size,
-                 c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream_),
-             "frontier download", error_msg)) {
-    return false;
-  }
-  // Snapshot and continuation captures copy the states on other streams:
-  // settle the commit first.
-  // (A chained batch queued nothing; captures apply the chain themselves.)
-  if (keep == n && logits == nullptr) {
-    return n <= 1 || chained ||
-           Check(hipStreamSynchronize(stream_), "rollback commit", error_msg);
-  }
-  if (keep < n) {
-    const std::size_t conv_elems = c.ConvHistoryElements();
-    const std::size_t slot = keep - 1;
-    // A wide batch's convolution and PLE histories were cut back with its
-    // recurrent states (RollbackWide); the batched commit may have copied
-    // the convolution histories as well.
-    const bool wide = n > kWideSegmentRows;
-    for (auto& l : session.linear_) {
-      if (l.state == nullptr || wide || conv_restored) {
-        continue;
+      const std::size_t slot = keep - 1;
+      // A wide batch's convolution and PLE histories were cut back with its
+      // recurrent states (RollbackWide); the batched commit may have copied
+      // the convolution histories as well.
+      const bool wide = n > kWideSegmentRows;
+      for (auto& l : session.linear_) {
+        if (l.state == nullptr || wide || conv_restored) {
+          continue;
+        }
+        if (!Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],
+                                  conv_elems * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "conv rollback", error_msg)) {
+          return false;
+        }
       }
-      if (!Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],
-                                conv_elems * sizeof(float),
-                                hipMemcpyDeviceToDevice, stream_),
-                 "conv rollback", error_msg)) {
-        return false;
+      if (session.ple_history_ != nullptr) {
+        const std::size_t hist =
+            static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
+        if (!wide &&
+            !Check(hipMemcpyAsync(
+                       session.ple_history_, session.ple_snapshots_.rows[slot],
+                       hist * sizeof(float), hipMemcpyDeviceToDevice, stream_),
+                   "PLE rollback", error_msg)) {
+          return false;
+        }
+        session.ngram_ = session.ngram_snapshots_[slot];
       }
+      session.position_ = session.spec_base_ + keep;
+      // Pooled block keys past the kept prefix are stale; they are rebuilt
+      // from the raw keys when needed.
+      session.blocks_ =
+          c.compress_ratio == 0
+              ? 0
+              : std::min(session.blocks_, session.position_ / c.compress_ratio);
     }
-    if (session.ple_history_ != nullptr) {
-      const std::size_t hist =
-          static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
-      if (!wide &&
-          !Check(hipMemcpyAsync(
-                     session.ple_history_, session.ple_snapshots_.rows[slot],
-                     hist * sizeof(float), hipMemcpyDeviceToDevice, stream_),
-                 "PLE rollback", error_msg)) {
-        return false;
-      }
-      session.ngram_ = session.ngram_snapshots_[slot];
+    if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
+      return false;
     }
-    session.position_ = session.spec_base_ + keep;
-    // Pooled block keys past the kept prefix are stale; they are rebuilt
-    // from the raw keys when needed.
-    session.blocks_ =
-        c.compress_ratio == 0
-            ? 0
-            : std::min(session.blocks_, session.position_ / c.compress_ratio);
+    if (logits != nullptr) {
+      std::copy_n(logits_host_, c.vocab_size, logits);
+    }
+    return true;
+  };
+  const auto invalidate = [&] {
+    const std::lock_guard lock(session.gdn_chain_mutex_);
+    session.chain_broken_ = true;
+  };
+  try {
+    if (commit())
+      return true;
+  } catch (...) {
+    invalidate();
+    throw;
   }
-  if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
-    return false;
-  }
-  if (logits != nullptr) {
-    std::copy_n(logits_host_, c.vocab_size, logits);
-  }
-  return true;
+  invalidate();
+  return false;
 }
 
 bool Executor::ReplayOutputHead(std::uint32_t batch_rows,

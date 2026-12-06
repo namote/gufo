@@ -279,35 +279,25 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
 bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
                               MaterializeOn on) const {
   const std::lock_guard lock(session.gdn_chain_mutex_);
-  if (session.chain_rows_ == 0)
-    return true;
   if (session.chain_broken_) {
     AssignError(error_msg,
                 "a failed decode pass left the recurrent state inconsistent");
     return false;
   }
+  if (session.chain_rows_ == 0)
+    return true;
   if (session.chain_spec_) {
     AssignError(error_msg,
                 "recurrent state read before its verification rolled back");
     return false;
   }
   const Config& c = config();
-  GdnChainLayers layers;
-  for (const auto& l : session.linear_) {
-    if (l.state == nullptr)
-      continue;
-    if (layers.count == GdnChainLayers::kMax) {
-      AssignError(error_msg, "too many recurrent layers to chain");
-      return false;
-    }
-    layers.state[layers.count] = l.state;
-    layers.ring[layers.count++] = l.ring;
-  }
   const hipStream_t stream =
       on == MaterializeOn::kIdle ? chain_stream_ : stream_;
-  if (!ApplyGdnChains(layers, session.state_format_, session.chain_start_,
-                      session.chain_rows_, session.chain_round_,
-                      c.ssm_num_k_heads, c.ssm_num_v_heads, stream) ||
+  if (!ApplyGdnChains(session.chain_layers_, session.state_format_,
+                      session.chain_start_, session.chain_rows_,
+                      session.chain_round_, c.ssm_num_k_heads,
+                      c.ssm_num_v_heads, stream) ||
       !Check(hipGetLastError(), "recurrent chain", error_msg) ||
       (on == MaterializeOn::kIdle &&
        !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))) {
@@ -339,40 +329,19 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
   if (n > kWideSegmentRows)
     return RollbackWide(session, keep, n, error_msg);
   const Config& c = config();
-  // One launch commits every layer (and copies the kept prefix's convolution
-  // history) when it can (upstream #1433): about 60 launches fewer per
-  // verification, the same arithmetic.
-  {
-    GdnRestoreLayers batch;
-    const bool conv = conv_restored != nullptr && keep < n;
-    const bool fits = GatherGdnLayers(
-        session.linear_, batch, [&](int i, std::size_t, auto& l) {
-          batch.state[i] = l.state;
-          batch.rows[i] = l.state_snapshots;
-          batch.conv[i] = l.conv_state;
-          batch.conv_src[i] = conv ? l.conv_snapshots.rows[keep - 1] : nullptr;
-        });
-    const std::size_t conv_elems = c.ConvHistoryElements();
-    if (fits && conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
-        RestoreGdnLayers(batch, options_.recurrent_state, keep, n,
-                         c.ssm_num_k_heads, c.ssm_num_v_heads,
-                         static_cast<std::uint32_t>(conv_elems), stream_)) {
-      if (!Check(hipGetLastError(), "state commit", error_msg))
-        return false;
-      if (conv_restored != nullptr)
-        *conv_restored = conv;
-      return true;
-    }
-  }
-  for (auto& l : session.linear_) {
-    if (l.state == nullptr)
-      continue;
-    RestoreGdnState(l.state, options_.recurrent_state, l.state_snapshots, keep,
-                    n, c.ssm_num_k_heads, c.ssm_num_v_heads, stream_);
-    if (!Check(hipGetLastError(), "state commit", error_msg))
-      return false;
-  }
-  return true;
+  const bool conv = conv_restored && keep < n;
+  const auto batch = session.GatherGdnLayers(
+      stream_, error_msg, [&](auto& entry, std::size_t, const auto& l) {
+        entry = {l.state, nullptr, l.state_snapshots, l.conv_state,
+                 conv ? l.conv_snapshots.rows[keep - 1] : nullptr};
+      });
+  if (!batch)
+    return false;
+  RestoreGdnLayers(*batch, options_.recurrent_state, keep, n, c.ssm_num_k_heads,
+                   c.ssm_num_v_heads, c.ConvHistoryElements(), stream_);
+  if (conv_restored)
+    *conv_restored = conv;
+  return Check(hipGetLastError(), "state commit", error_msg);
 }
 
 bool Executor::RollbackWide(Session& session, std::uint32_t keep,
@@ -403,7 +372,6 @@ bool Executor::RollbackWide(Session& session, std::uint32_t keep,
   const auto count = [&](std::uint32_t s) {
     return std::min(kRows, n - s * kRows);
   };
-  const std::size_t conv_bytes = c.ConvHistoryElements() * sizeof(float);
   const auto records = [&](std::uint32_t s, std::size_t il) -> RollbackRows {
     return s == 0 ? session.linear_[il].state_snapshots
                   : wide_segments_[s - 1].state[il];
@@ -428,43 +396,18 @@ bool Executor::RollbackWide(Session& session, std::uint32_t keep,
     const std::size_t conv_elems = c.ConvHistoryElements();
     for (std::uint32_t s = first; s <= segment; ++s) {
       const std::uint32_t rows = s < segment ? kRows : local;
-      // One launch per segment for every layer's commit (and, with the
-      // kept segment, its history copy) when it fits.
-      GdnRestoreLayers batch;
-      const bool fits =
-          conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
-          GatherGdnLayers(
-              session.linear_, batch, [&](int i, std::size_t il, auto& l) {
-                batch.state[i] = l.state;
-                batch.src[i] = s == first ? from[il] : nullptr;
-                batch.rows[i] = records(s, il);
-                batch.conv[i] = l.conv_state;
-                batch.conv_src[i] = s == segment ? conv_source(il) : nullptr;
-              });
-      if (fits &&
-          RestoreGdnLayers(batch, options_.recurrent_state, rows, count(s),
-                           c.ssm_num_k_heads, c.ssm_num_v_heads,
-                           static_cast<std::uint32_t>(conv_elems), stream_)) {
-        if (!Check(hipGetLastError(), "wide state commit", error_msg))
-          return false;
-        continue;
-      }
-      for (std::size_t il = 0; il < session.linear_.size(); ++il) {
-        auto& l = session.linear_[il];
-        if (l.state == nullptr)
-          continue;
-        RestoreGdnState(l.state, options_.recurrent_state, records(s, il), rows,
-                        count(s), c.ssm_num_k_heads, c.ssm_num_v_heads, stream_,
-                        s == first ? from[il] : nullptr);
-        if (!Check(hipGetLastError(), "wide state commit", error_msg))
-          return false;
-        const float* conv = s == segment ? conv_source(il) : nullptr;
-        if (conv != nullptr &&
-            !Check(hipMemcpyAsync(l.conv_state, conv, conv_bytes,
-                                  hipMemcpyDeviceToDevice, stream_),
-                   "wide conv rollback", error_msg))
-          return false;
-      }
+      const auto batch = session.GatherGdnLayers(
+          stream_, error_msg, [&](auto& entry, std::size_t il, const auto& l) {
+            entry = {l.state, s == first ? from[il] : nullptr, records(s, il),
+                     l.conv_state, s == segment ? conv_source(il) : nullptr};
+          });
+      if (!batch)
+        return false;
+      RestoreGdnLayers(*batch, options_.recurrent_state, rows, count(s),
+                       c.ssm_num_k_heads, c.ssm_num_v_heads, conv_elems,
+                       stream_);
+      if (!Check(hipGetLastError(), "wide state commit", error_msg))
+        return false;
     }
   }
   if (session.ple_history_ != nullptr) {
@@ -522,32 +465,15 @@ bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
     // Every linear layer, reached or not: an unreached one copies its own
     // value back. One launch when it fits.
     const std::size_t conv_elems = c.ConvHistoryElements();
-    GdnRestoreLayers live;
-    const bool fits = conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
-                      GatherGdnLayers(session.linear_, live,
-                                      [&](int i, std::size_t il, auto& l) {
-                                        live.state[i] = l.state;
-                                        live.src[i] = wide_base_[il];
-                                        live.conv[i] = l.conv_state;
-                                        live.conv_src[i] = wide_conv_base_[il];
-                                      });
-    if (!fits ||
-        !RestoreGdnLayers(live, options_.recurrent_state, 0, 1,
-                          c.ssm_num_k_heads, c.ssm_num_v_heads,
-                          static_cast<std::uint32_t>(conv_elems), stream_)) {
-      for (std::size_t il = 0; il < session.linear_.size(); ++il) {
-        auto& l = session.linear_[il];
-        if (l.state != nullptr &&
-            (!Check(hipMemcpyAsync(l.state, wide_base_[il], GdnStateBytes(),
-                                   hipMemcpyDeviceToDevice, stream_),
-                    "wide pass undo", error_msg) ||
-             !Check(hipMemcpyAsync(l.conv_state, wide_conv_base_[il],
-                                   conv_elems * sizeof(float),
-                                   hipMemcpyDeviceToDevice, stream_),
-                    "wide pass undo", error_msg)))
-          return false;
-      }
-    }
+    const auto live = session.GatherGdnLayers(
+        stream_, error_msg, [&](auto& entry, std::size_t il, const auto& l) {
+          entry = {
+              l.state, wide_base_[il], {}, l.conv_state, wide_conv_base_[il]};
+        });
+    if (!live)
+      return false;
+    RestoreGdnLayers(*live, options_.recurrent_state, 0, 1, c.ssm_num_k_heads,
+                     c.ssm_num_v_heads, conv_elems, stream_);
     if (!Check(hipGetLastError(), "wide pass undo", error_msg) ||
         (session.ple_history_ != nullptr &&
          !Check(hipMemcpyAsync(

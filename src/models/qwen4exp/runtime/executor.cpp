@@ -121,10 +121,13 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   for (auto row = depth; row < rollback_depth_; ++row) {
     (void)hipFree(rollback_allocations_[row]);
     for (auto& layer : linear_) {
+      if (!layer.state)
+        continue;
       layer.conv_snapshots.rows[row] = nullptr;
       layer.state_snapshots.rows[row] = nullptr;
     }
-    ple_snapshots_.rows[row] = nullptr;
+    if (ple_snapshots_.rows)
+      ple_snapshots_.rows[row] = nullptr;
   }
   rollback_allocations_.resize(depth);
   rollback_depth_ = depth;
@@ -1620,6 +1623,36 @@ void Executor::CaptureDFlashTaps(std::uint32_t il, const float* res,
                c.hidden_size, c.hc_count, width, stream_);
 }
 
+namespace {
+struct RollbackTables {
+  float** host{};
+  float** device{};
+  std::uint32_t depth{};
+  bool Allocate(hip::HostAllocations& owner, std::size_t tables,
+                std::uint32_t rows, std::string* error) {
+    depth = rows;
+    if (!rows || !tables)
+      return true;
+    const auto bytes = tables * rows * sizeof(float*);
+    if (!Check(owner.Allocate(&host, bytes, hipHostMallocMapped),
+               "rollback pointer tables", error) ||
+        !Check(
+            hipHostGetDevicePointer(reinterpret_cast<void**>(&device), host, 0),
+            "rollback device table", error))
+      return false;
+    std::fill_n(host, tables * rows, nullptr);
+    return true;
+  }
+  RollbackRows Take() {
+    if (!depth)
+      return {};
+    RollbackRows view{host, device, depth};
+    host += depth;
+    device += depth;
+    return view;
+  }
+};
+}  // namespace
 std::unique_ptr<Session> Executor::CreateSession(
     core::SessionMode mode, std::uint32_t max_context, std::string* error_msg,
     std::shared_ptr<hip::KvBlockPool> pool) const {
@@ -1723,9 +1756,19 @@ std::unique_ptr<Session> Executor::CreateSession(
   }
   std::uint32_t kv_slot = 0;
   const std::size_t conv_elems = c.ConvHistoryElements();
+  RollbackTables tables;
+  const auto depth = std::min(kProposalRows, options_.max_speculative - 1);
+  const auto table_count = 2 * c.LinearLayerCount() + (c.ple_layer >= 0);
+  if (!tables.Allocate(s->kv_table_host_owner_, table_count, depth, error_msg))
+    return nullptr;
+  s->allocated_bytes_ += std::size_t{table_count} * depth * sizeof(float*);
+  if (c.ple_layer >= 0)
+    s->ple_snapshots_ = tables.Take();
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.IsLinearLayer(il)) {
       auto& l = s->linear_[il];
+      l.conv_snapshots = tables.Take();
+      l.state_snapshots = tables.Take();
       l.conv_state =
           Alloc<float>(a, conv_elems, error_msg, &s->allocated_bytes_);
       l.state = Alloc<std::uint8_t>(a, GdnStateBytes(), error_msg,
@@ -1816,6 +1859,23 @@ std::unique_ptr<Session> Executor::CreateSession(
        !Check(hipStreamSynchronize(stream_), "draft table init", error_msg))) {
     return nullptr;
   }
+  std::vector<GdnChainLayer> chains;
+  for (const auto& layer : s->linear_)
+    if (layer.state)
+      chains.push_back({layer.state, layer.ring});
+  if (!chains.empty()) {
+    auto* table =
+        Alloc<GdnChainLayer>(a, chains.size(), error_msg, &s->allocated_bytes_);
+    s->restore_layers_ = Alloc<GdnRestoreLayer>(a, chains.size(), error_msg,
+                                                &s->allocated_bytes_);
+    if (!table || !s->restore_layers_ ||
+        !Check(hipMemcpy(table, chains.data(),
+                         chains.size() * sizeof(GdnChainLayer),
+                         hipMemcpyHostToDevice),
+               "recurrent layer table", error_msg))
+      return nullptr;
+    s->chain_layers_ = {table, chains.size()};
+  }
   return s;
 }
 
@@ -1904,8 +1964,7 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
                               std::string* error_msg) const {
   if (depth <= session.rollback_depth_)
     return true;
-  if (depth >= options_.max_speculative ||
-      depth > std::size(session.ple_snapshots_.rows) ||
+  if (depth >= options_.max_speculative || depth > kProposalRows ||
       session.spec_tokens_ != 0) {
     AssignError(error_msg, "invalid rollback allocation depth");
     return false;
@@ -1988,6 +2047,10 @@ std::size_t Executor::SessionBytes(
           linear * (rollback_state + ring)) *
              sizeof(float) +
          linear * state * GdnStateElementBytes(options_.recurrent_state) +
+         (2 * linear + (c.ple_layer >= 0)) *
+             std::min(kProposalRows, options_.max_speculative - 1) *
+             sizeof(float*) +
+         linear * (sizeof(GdnChainLayer) + sizeof(GdnRestoreLayer)) +
          kv_blocks + attention * index + sizeof(Session::Control) +
          // The MTP predictor's state (CreateSession: mtp_enabled_ only).
          (mode == core::SessionMode::kSpeculative && has_mtp()
@@ -2028,8 +2091,9 @@ std::size_t Executor::DeferredScratchBytes() const {
   const std::size_t wide_segments =
       (max_copy_rows() + kWideSegmentRows - 1) / kWideSegmentRows;
   if (wide_segments > 1 + wide_segments_.size())
-    bytes += (wide_segments - 1 - wide_segments_.size()) * WideSegmentFloats() *
-             sizeof(float);
+    bytes += (wide_segments - 1 - wide_segments_.size()) *
+             (WideSegmentFloats() * sizeof(float) +
+              (2 * linear + (ple != 0)) * kProposalRows * sizeof(float*));
   if (wide_segments > 1 && wide_state_.empty())
     bytes += WideStateBytes();
   // Committed spare blocks for captures, whether or not they exist yet.
@@ -2114,22 +2178,33 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
-  static_assert(kRows == std::size(RollbackRows{}.rows));
+  static_assert(kRows == kProposalRows);
+  wide_segments_.reserve(segments);
+  wide_allocations_.reserve(wide_allocations_.size() + segments -
+                            wide_segments_.size());
   while (wide_segments_.size() < segments) {
+    WideSegment seg;
+    seg.conv.resize(c.num_layers);
+    seg.state.resize(c.num_layers);
+    seg.conv_start.resize(c.num_layers, nullptr);
+    seg.table_owner = std::make_unique<hip::HostAllocations>();
+    RollbackTables tables;
+    if (!tables.Allocate(*seg.table_owner,
+                         2 * c.LinearLayerCount() + (ple != 0), kRows,
+                         error_msg))
+      return false;
     float* allocation = nullptr;
     if (!Check(hip::AllocateDevice(&allocation,
                                    WideSegmentFloats() * sizeof(float)),
                "wide rollback allocation", error_msg))
       return false;
     wide_allocations_.push_back(allocation);
-    WideSegment seg;
-    seg.conv.resize(c.num_layers);
-    seg.state.resize(c.num_layers);
-    seg.conv_start.resize(c.num_layers, nullptr);
     auto* next = allocation;
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (!c.IsLinearLayer(il))
         continue;
+      seg.conv[il] = tables.Take();
+      seg.state[il] = tables.Take();
       seg.conv_start[il] = next;
       next += conv;
       for (std::uint32_t row = 0; row < kRows; ++row) {
@@ -2141,6 +2216,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
       }
     }
     if (ple != 0) {
+      seg.ple = tables.Take();
       seg.ple_start = next;
       next += ple;
       for (std::uint32_t row = 0; row < kRows; ++row) {

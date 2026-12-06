@@ -1418,33 +1418,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       // and its history copy per layer), plus the PLE history.
       const auto& session = *items[0].session;
       const std::size_t conv_elems = c.ConvHistoryElements();
-      GdnRestoreLayers bases;
-      const bool fits =
-          conv_elems <= std::numeric_limits<std::uint32_t>::max() &&
-          GatherGdnLayers(session.linear_, bases,
-                          [&](int i, std::size_t il, const auto& l) {
-                            bases.state[i] = wide_base_[il];
-                            bases.src[i] = l.state;
-                            bases.conv[i] = wide_conv_base_[il];
-                            bases.conv_src[i] = l.conv_state;
-                          });
-      if (!fits ||
-          !RestoreGdnLayers(bases, options_.recurrent_state, 0, 1,
-                            c.ssm_num_k_heads, c.ssm_num_v_heads,
-                            static_cast<std::uint32_t>(conv_elems), stream_)) {
-        for (std::size_t il = 0; il < session.linear_.size(); ++il) {
-          const auto& l = session.linear_[il];
-          if (l.state != nullptr &&
-              (!Check(hipMemcpyAsync(wide_base_[il], l.state, GdnStateBytes(),
-                                     hipMemcpyDeviceToDevice, stream_),
-                      error) ||
-               !Check(hipMemcpyAsync(wide_conv_base_[il], l.conv_state,
-                                     conv_elems * sizeof(float),
-                                     hipMemcpyDeviceToDevice, stream_),
-                      error)))
-            return false;
-        }
-      }
+      const auto bases = session.GatherGdnLayers(
+          stream_, error, [&](auto& entry, std::size_t il, const auto& l) {
+            entry = {
+                wide_base_[il], l.state, {}, wide_conv_base_[il], l.conv_state};
+          });
+      if (!bases)
+        return false;
+      RestoreGdnLayers(*bases, options_.recurrent_state, 0, 1,
+                       c.ssm_num_k_heads, c.ssm_num_v_heads, conv_elems,
+                       stream_);
       if (!Check(hipGetLastError(), error) ||
           (session.ple_history_ != nullptr &&
            !Check(hipMemcpyAsync(wide_ple_base_, session.ple_history_,

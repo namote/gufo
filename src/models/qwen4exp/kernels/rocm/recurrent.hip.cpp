@@ -267,8 +267,8 @@ __device__ __forceinline__ float* GdnRecord(const RollbackRows& rows,
                                             std::uint32_t k_heads,
                                             std::uint32_t v_heads) {
   return t + 1 == n && t != 0
-             ? rows.rows[0] + GdnRollbackRecordFloats(k_heads, v_heads, kGdnDim)
-             : rows.rows[t];
+             ? rows.At(0) + GdnRollbackRecordFloats(k_heads, v_heads, kGdnDim)
+             : rows.At(t);
 }
 
 // The original vector kernel rounds error*key and then beta*correction for
@@ -431,8 +431,8 @@ __launch_bounds__(kGdnRowsPerBlock* kGdnLanes) __global__
   }
   const float q_scale = rsqrtf(static_cast<float>(d));
   const bool deferred = !chained &&
-                        (kBatch ? batch[blockIdx.z].state_snapshots.rows[0]
-                                : snapshots.rows[0]) != nullptr &&
+                        (kBatch ? batch[blockIdx.z].state_snapshots.At(0)
+                                : snapshots.At(0)) != nullptr &&
                         n_tokens > 1;
   for (std::uint32_t t = 0; t < n_tokens; ++t) {
     const float* q = qn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
@@ -568,23 +568,23 @@ __global__ void RestoreGdnStateKernel(StateT* state, const StateT* src,
 /// Every layer's RestoreGdnState and convolution history copy in one launch:
 /// grid row y is layer y; its threads cover the state, then the history.
 template<typename StateT>
-__global__ void RestoreGdnLayersKernel(GdnRestoreLayers layers,
+__global__ void RestoreGdnLayersKernel(const GdnRestoreLayer* layers,
                                        std::uint32_t keep, std::uint32_t n,
                                        std::uint32_t k_heads,
                                        std::uint32_t v_heads,
-                                       std::uint32_t conv_elems) {
+                                       std::size_t conv_elems) {
   const std::size_t states = std::size_t{v_heads} * kGdnDim * kGdnDim;
   const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   const std::uint32_t l = blockIdx.y;
   if (i < states) {
-    RestoreGdnStateElement(static_cast<StateT*>(layers.state[l]),
-                           static_cast<const StateT*>(layers.src[l]),
-                           layers.rows[l], keep, n, k_heads, v_heads, i);
+    RestoreGdnStateElement(static_cast<StateT*>(layers[l].state),
+                           static_cast<const StateT*>(layers[l].src),
+                           layers[l].rows, keep, n, k_heads, v_heads, i);
     return;
   }
   const std::size_t c = i - states;
-  if (layers.conv_src[l] != nullptr && c < conv_elems)
-    layers.conv[l][c] = layers.conv_src[l][c];
+  if (layers[l].conv_src != nullptr && c < conv_elems)
+    layers[l].conv[c] = layers[l].conv_src[c];
 }
 
 /// Per-head RMSNorm of the raw attention rows and the sigmoid output gate,
@@ -1359,7 +1359,7 @@ __global__ void RollingSnapshotKernel(
   const std::uint32_t j = (idx % per_token) / channels;
   const std::uint32_t c = idx % channels;
   const std::uint32_t src = t + 1 + j;
-  snapshots.rows[t][idx % per_token] =
+  snapshots.At(t)[idx % per_token] =
       src < hist ? history[static_cast<std::size_t>(src) * channels + c]
                  : rows[static_cast<std::size_t>(src - hist) * row_stride + c];
 }
@@ -1452,11 +1452,11 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
     window[1] = window[2];
     window[2] = v;
     if constexpr (kSaveHistory) {
-      if ((kBatch ? batch[blockIdx.z].conv_snapshots.rows[0]
-                  : snapshots.rows[0]) != nullptr &&
+      if ((kBatch ? batch[blockIdx.z].conv_snapshots.At(0) : snapshots.At(0)) !=
+              nullptr &&
           t + 1 < n_tokens) {
-        float* snapshot = kBatch ? batch[blockIdx.z].conv_snapshots.rows[t]
-                                 : snapshots.rows[t];
+        float* snapshot =
+            kBatch ? batch[blockIdx.z].conv_snapshots.At(t) : snapshots.At(t);
 #pragma unroll
         for (std::uint32_t j = 0; j < kSsmConvTaps - 1; ++j)
           snapshot[std::size_t{j} * channels + c] = window[j];
@@ -1564,8 +1564,8 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
       window[0] = window[1];
       window[1] = window[2];
       window[2] = v;
-      if (conv_snapshots.rows[0] != nullptr && t + 1 < n_tokens) {
-        float* snapshot = conv_snapshots.rows[t];
+      if (conv_snapshots.At(0) != nullptr && t + 1 < n_tokens) {
+        float* snapshot = conv_snapshots.At(t);
 #pragma unroll
         for (std::uint32_t j = 0; j < kSsmConvTaps - 1; ++j)
           snapshot[std::size_t{j} * channels + c] = window[j];
@@ -1689,7 +1689,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     }
     const float q_scale = rsqrtf(static_cast<float>(d));
     const bool deferred =
-        !chained && state_snapshots.rows[0] != nullptr && n_tokens > 1;
+        !chained && state_snapshots.At(0) != nullptr && n_tokens > 1;
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
       const float* q =
           qn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
@@ -1809,17 +1809,17 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
 /// ApplyGdnChains: grid row y is layer y, four consecutive state elements
 /// per thread, GdnReplayElement per row with the FP16 roundings of `round`.
 template<typename StateT>
-__global__ void ApplyGdnChainsKernel(GdnChainLayers layers, std::uint32_t start,
-                                     std::uint32_t rows, std::uint32_t round,
-                                     std::uint32_t k_heads,
+__global__ void ApplyGdnChainsKernel(const GdnChainLayer* layers,
+                                     std::uint32_t start, std::uint32_t rows,
+                                     std::uint32_t round, std::uint32_t k_heads,
                                      std::uint32_t v_heads) {
   constexpr std::uint32_t d = kGdnDim;
   const std::size_t q = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   const std::size_t i = q * 4;
   if (i >= std::size_t{v_heads} * d * d)
     return;
-  auto* state = static_cast<StateT*>(layers.state[blockIdx.y]);
-  const float* ring = layers.ring[blockIdx.y];
+  auto* state = static_cast<StateT*>(layers[blockIdx.y].state);
+  const float* ring = layers[blockIdx.y].ring;
   const std::size_t row_floats = GdnRollbackRecordFloats(k_heads, v_heads, d);
   const auto h = static_cast<std::uint32_t>(i / (d * d));
   const auto j = static_cast<std::uint32_t>((i / d) % d);
@@ -1851,12 +1851,12 @@ __global__ void ApplyGdnChainsKernel(GdnChainLayers layers, std::uint32_t start,
 }
 
 /// CopyGdnHistories: grid row y is layer y.
-__global__ void CopyGdnHistoriesKernel(GdnRestoreLayers layers,
-                                       std::uint32_t conv_elems) {
+__global__ void CopyGdnHistoriesKernel(const GdnRestoreLayer* layers,
+                                       std::size_t conv_elems) {
   const std::size_t c = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   const std::uint32_t l = blockIdx.y;
-  if (layers.conv_src[l] != nullptr && c < conv_elems)
-    layers.conv[l][c] = layers.conv_src[l][c];
+  if (layers[l].conv_src != nullptr && c < conv_elems)
+    layers[l].conv[c] = layers[l].conv_src[c];
 }
 
 }  // namespace
@@ -1877,7 +1877,7 @@ void PleConv(const float* in, const float* w, float* history,
   hipLaunchKernelGGL(PleConvKernel, dim3(Blocks(count)), dim3(kThreads), 0,
                      stream, in, w, history, out, n_tokens, channels, kernel,
                      dilation, hist);
-  if (snapshots.rows[0] != nullptr && n_tokens > 1) {
+  if (snapshots.At(0) != nullptr && n_tokens > 1) {
     const std::size_t saved = static_cast<std::size_t>(n_tokens - 1) * channels;
     hipLaunchKernelGGL(RollingSnapshotKernel, dim3(Blocks(saved * hist)),
                        dim3(kThreads), 0, stream, in, channels, history,
@@ -1915,55 +1915,51 @@ void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
         keep, n, k_heads, v_heads);
 }
 
-bool RestoreGdnLayers(const GdnRestoreLayers& layers, GdnStateFormat format,
-                      std::uint32_t keep, std::uint32_t n,
-                      std::uint32_t k_heads, std::uint32_t v_heads,
-                      std::uint32_t conv_elems, hipStream_t stream) {
-  if (layers.count <= 0)
-    return true;
-  if (layers.count > GdnRestoreLayers::kMax)
-    return false;
+void RestoreGdnLayers(std::span<const GdnRestoreLayer> layers,
+                      GdnStateFormat format, std::uint32_t keep,
+                      std::uint32_t n, std::uint32_t k_heads,
+                      std::uint32_t v_heads, std::size_t conv_elems,
+                      hipStream_t stream) {
+  if (layers.empty())
+    return;
   const auto items = std::size_t{v_heads} * kGdnDim * kGdnDim + conv_elems;
   const dim3 grid(static_cast<unsigned>((items + 255) / 256),
-                  static_cast<unsigned>(layers.count));
+                  static_cast<unsigned>(layers.size()));
   if (format == GdnStateFormat::kFp16)
     RestoreGdnLayersKernel<__half><<<grid, 256, 0, stream>>>(
-        layers, keep, n, k_heads, v_heads, conv_elems);
+        layers.data(), keep, n, k_heads, v_heads, conv_elems);
   else
     RestoreGdnLayersKernel<float><<<grid, 256, 0, stream>>>(
-        layers, keep, n, k_heads, v_heads, conv_elems);
-  return true;
+        layers.data(), keep, n, k_heads, v_heads, conv_elems);
 }
 
-bool CopyGdnHistories(const GdnRestoreLayers& layers, std::uint32_t conv_elems,
-                      hipStream_t stream) {
-  if (layers.count <= 0 || conv_elems == 0)
-    return true;
-  if (layers.count > GdnRestoreLayers::kMax)
-    return false;
+void CopyGdnHistories(std::span<const GdnRestoreLayer> layers,
+                      std::size_t conv_elems, hipStream_t stream) {
+  if (layers.empty() || conv_elems == 0)
+    return;
   const dim3 grid((conv_elems + 255) / 256,
-                  static_cast<unsigned>(layers.count));
-  CopyGdnHistoriesKernel<<<grid, 256, 0, stream>>>(layers, conv_elems);
-  return true;
+                  static_cast<unsigned>(layers.size()));
+  CopyGdnHistoriesKernel<<<grid, 256, 0, stream>>>(layers.data(), conv_elems);
 }
 
-bool ApplyGdnChains(const GdnChainLayers& layers, GdnStateFormat format,
-                    std::uint32_t start, std::uint32_t rows,
-                    std::uint32_t round, std::uint32_t k_heads,
-                    std::uint32_t v_heads, hipStream_t stream) {
-  if (layers.count <= 0 || rows == 0)
+bool ApplyGdnChains(std::span<const GdnChainLayer> layers,
+                    GdnStateFormat format, std::uint32_t start,
+                    std::uint32_t rows, std::uint32_t round,
+                    std::uint32_t k_heads, std::uint32_t v_heads,
+                    hipStream_t stream) {
+  if (layers.empty() || rows == 0)
     return true;
-  if (layers.count > GdnChainLayers::kMax || rows > kGdnChainSlots)
+  if (rows > kGdnChainSlots)
     return false;
   const auto items = std::size_t{v_heads} * kGdnDim * kGdnDim / 4;
   const dim3 grid(static_cast<unsigned>((items + 255) / 256),
-                  static_cast<unsigned>(layers.count));
+                  static_cast<unsigned>(layers.size()));
   if (format == GdnStateFormat::kFp16)
     ApplyGdnChainsKernel<__half><<<grid, 256, 0, stream>>>(
-        layers, start % kGdnChainSlots, rows, round, k_heads, v_heads);
+        layers.data(), start % kGdnChainSlots, rows, round, k_heads, v_heads);
   else
     ApplyGdnChainsKernel<float><<<grid, 256, 0, stream>>>(
-        layers, start % kGdnChainSlots, rows, round, k_heads, v_heads);
+        layers.data(), start % kGdnChainSlots, rows, round, k_heads, v_heads);
   return true;
 }
 
@@ -2006,7 +2002,7 @@ bool GatedDeltaNet(
   const bool chained = chain.words != nullptr && chain.ring != nullptr;
   if (chained &&
       (convolved || row_split || kernel != kSsmConvTaps ||
-       n_tokens > kRecurrentTileRows || state_snapshots.rows[0] != nullptr ||
+       n_tokens > kRecurrentTileRows || state_snapshots.At(0) != nullptr ||
        checkpoint.state != nullptr || checkpoint.history != nullptr))
     return false;
   // An unchained pass keeps only the store request of a wide segment.
@@ -2030,7 +2026,7 @@ bool GatedDeltaNet(
   // rotate EXL3 slabs: when one of them runs, a slab request (the EXL3
   // prefill producer rotation of the GDN output) is declined below
   // (count = 0) and the caller rotates the stored rows itself.
-  const bool prefill_route = row_split && state_snapshots.rows[0] == nullptr;
+  const bool prefill_route = row_split && state_snapshots.At(0) == nullptr;
   const auto aligned = [](const float* p, std::uint32_t stride,
                           std::uint32_t floats) {
     return stride % floats == 0 &&
@@ -2041,7 +2037,7 @@ bool GatedDeltaNet(
   // float2, so their rows must be 8-byte aligned.
   const bool fused_conv =
       prefill_route && stable_conv && !convolved && kernel == kSsmConvTaps &&
-      conv_snapshots.rows[0] == nullptr && out_q8 == nullptr &&
+      conv_snapshots.At(0) == nullptr && out_q8 == nullptr &&
       out_half == nullptr && out_q8_1_rows == nullptr &&
       aligned(qkv, qkv_stride, 2) && aligned(z, z_stride, 2);
   // GdnPrefillKernel reads the convolved rows and z as float4, so their rows
@@ -2152,7 +2148,7 @@ bool GatedDeltaNet(
     return true;
   }
   if (!saved_history) {
-    if (conv_snapshots.rows[0] != nullptr && n_tokens > 1) {
+    if (conv_snapshots.At(0) != nullptr && n_tokens > 1) {
       const std::size_t saved =
           static_cast<std::size_t>(n_tokens - 1) * channels;
       hipLaunchKernelGGL(RollingSnapshotKernel,

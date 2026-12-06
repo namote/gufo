@@ -31,6 +31,7 @@
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/hip/scratch_arena.hpp"
 #include "src/core/session_mode.hpp"
+#include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
@@ -60,23 +61,6 @@ struct PrefillCheckpoint;
 
 struct SnapshotBlock;
 struct SnapshotChunk;
-
-/// Fills `batch` with one entry per linear layer in `linear` that holds a
-/// state, in layer order: `entry(slot, il, layer)` sets that entry's
-/// fields. False when the layers exceed GdnRestoreLayers::kMax (the caller
-/// then takes its per-layer route).
-template<class Layers, class Entry>
-bool GatherGdnLayers(Layers& linear, GdnRestoreLayers& batch, Entry entry) {
-  for (std::size_t il = 0; il < linear.size(); ++il) {
-    auto& l = linear[il];
-    if (l.state == nullptr)
-      continue;
-    if (batch.count == GdnRestoreLayers::kMax)
-      return false;
-    entry(batch.count++, il, l);
-  }
-  return true;
-}
 
 /// Sessions one batched pass packs (ForwardBatch, MtpForwardBatch, a
 /// decode cohort; ModelOptions::decode_concurrency's limit).
@@ -436,7 +420,25 @@ private:
   std::uint32_t index_capacity_{0};  ///< power-of-two raw indexer ring rows
   std::uint32_t position_{0};
   ContinuationHooks* continuation_hooks_{nullptr};
+  std::span<const GdnChainLayer> chain_layers_;
+  GdnRestoreLayer* restore_layers_{};
   std::vector<LinearState> linear_;
+  template<class Entry>
+  std::optional<std::span<const GdnRestoreLayer>> GatherGdnLayers(
+      hipStream_t stream, std::string* error, Entry entry) const try {
+    std::vector<GdnRestoreLayer> layers;
+    layers.reserve(chain_layers_.size());
+    for (std::size_t il = 0; il < linear_.size(); ++il)
+      if (linear_[il].state)
+        entry(layers.emplace_back(), il, linear_[il]);
+    gufo::kernels::rocm::UploadDescriptorTable(
+        restore_layers_, std::span<const GdnRestoreLayer>(layers), stream);
+    return std::span<const GdnRestoreLayer>(restore_layers_, layers.size());
+  } catch (const std::exception& e) {
+    if (error)
+      *error = e.what();
+    return std::nullopt;
+  }
   std::vector<AttentionState> attention_;
   float* ple_history_{nullptr};  ///< [PleConvHistory()][hc_dim]
   /// KVarN trunk K/V: which rows are
@@ -772,7 +774,7 @@ public:
   /// anchor is copied from its history (ForwardWide), or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
   /// Rows of one wide segment: the ordinary verifier's batch rows.
-  static constexpr std::uint32_t kWideSegmentRows = 8;
+  static constexpr std::uint32_t kWideSegmentRows = kRecurrentTileRows;
   /// Segment 0 uses the session's rollback rows, so the verifier width must
   /// be exactly one segment (kWideSegmentRows).
   [[nodiscard]] std::uint32_t max_copy_rows() const noexcept {
@@ -2178,6 +2180,7 @@ private:
   /// allocated by ReserveDecodeScratch or else on first use, and until then
   /// reserved with the other lazy scratch (DeferredScratchBytes).
   struct WideSegment {
+    std::unique_ptr<hip::HostAllocations> table_owner;
     std::vector<RollbackRows> conv;   ///< per layer, linear layers only
     std::vector<RollbackRows> state;  ///< per layer, linear layers only
     std::vector<float*> conv_start;   ///< per layer
