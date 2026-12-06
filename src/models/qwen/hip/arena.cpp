@@ -1281,6 +1281,7 @@ void QwenGpuArena::AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared) {
     // Starts empty; EnsureKvRows maps blocks as passes write. Unmapped
     // entries name block 0, so a masked read past the frontier stays inside
     // the pool.
+    kv_blocks_.reserve(blocks);
     kv_pool_ = std::move(shared);
     std::fill_n(h_kv_block_table_, blocks, 0U);
   } else {
@@ -1404,151 +1405,51 @@ void QwenGpuArena::RequireOwnKvPool() const {
         "shared pool use the component cache");
 }
 
-void QwenGpuArena::EnsureKvRows(std::uint32_t end) {
+::gufo::hip::KvBlockSession QwenGpuArena::BlockSession() {
+  return {*kv_pool_,         kv_reservation_,   kv_blocks_, kv_unmapped_blocks_,
+          h_kv_block_table_, d_kv_block_table_, stream};
+}
+void QwenGpuArena::EnsureKvRows(std::uint32_t rows) {
   if (!kv_shared_)
     return;
-  if (kv_unmapped_blocks_ != 0)
-    throw std::logic_error("Qwen KV restore has unmapped blocks");
-  if (end > max_context_)
-    throw std::length_error("Qwen KV rows exceed the context length");
-  const std::size_t mapped = kv_blocks_.size();
-  const std::size_t need = KvBlockPool::BlocksFor(end);
-  if (need <= mapped)
-    return;
-  // All or nothing: a shortage throws before the table changes.
-  const auto fresh = kv_pool_->Allocate(
-      static_cast<std::uint32_t>(need - mapped), &kv_reservation_);
-  // Entries past `mapped` were last uploaded before their blocks were
-  // released, after a stream drain, so no pending upload reads them.
-  for (const auto block : fresh) {
-    h_kv_block_table_[kv_blocks_.size()] = block;
-    kv_blocks_.push_back(block);
-  }
-  HIP_CHECK(hipMemcpyAsync(
-      d_kv_block_table_ + mapped, h_kv_block_table_ + mapped,
-      (need - mapped) * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+  if (rows > max_context_)
+    throw std::length_error("KV rows exceed context");
+  BlockSession().Ensure(KvBlockPool::BlocksFor(rows));
 }
-
-void QwenGpuArena::PrepareKvRestoreRows(std::uint32_t end) {
-  if (!kv_shared_)
-    return;
-  if (end > max_context_)
-    throw std::length_error("Qwen KV restore exceeds the context length");
-  TruncateKvRows(end);
-  const auto previous = kv_blocks_.size();
-  kv_blocks_.resize(KvBlockPool::BlocksFor(end), kUnmappedKvBlock);
-  kv_unmapped_blocks_ += kv_blocks_.size() - previous;
-}
-
-void QwenGpuArena::EnsureKvRestoreBlock(std::uint32_t logical) {
-  if (!kv_shared_)
-    return;
-  auto& block = kv_blocks_.at(logical);
-  if (block != kUnmappedKvBlock)
-    return;
-  block = kv_pool_->Allocate(1, &kv_reservation_).front();
-  h_kv_block_table_[logical] = block;
-  --kv_unmapped_blocks_;
-}
-
-void QwenGpuArena::ReleaseMappedKvBlocks(std::size_t first) noexcept {
-  // Unmapped restore entries hold no pool reference. Move them past the
-  // mapped ones (the caller drops this tail) and release only real blocks.
-  const auto tail = kv_blocks_.begin() + static_cast<std::ptrdiff_t>(first);
-  const auto mapped_end = std::remove(tail, kv_blocks_.end(), kUnmappedKvBlock);
-  kv_unmapped_blocks_ -=
-      static_cast<std::size_t>(std::distance(mapped_end, kv_blocks_.end()));
-  kv_pool_->Release(std::span(tail, mapped_end));
-}
-
 void QwenGpuArena::TruncateKvRows(std::uint32_t rows) {
   if (!kv_shared_)
     return;
-  const std::size_t keep = KvBlockPool::BlocksFor(rows);
-  if (keep >= kv_blocks_.size())
-    return;
-  // Passes and table uploads in flight may still use these blocks.
-  HIP_CHECK(hipStreamSynchronize(stream));
-  ReleaseMappedKvBlocks(keep);
-  kv_blocks_.resize(keep);
+  BlockSession().Trim(KvBlockPool::BlocksFor(rows));
 }
-
-void QwenGpuArena::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
-  if (!kv_shared_ || first >= end)
+void QwenGpuArena::PrepareKvRestoreRows(std::uint32_t rows) {
+  if (!kv_shared_)
     return;
-  const auto& geometry = kv_pool_->geometry();
-  const std::size_t last =
-      std::min<std::size_t>(KvBlockPool::BlocksFor(end), kv_blocks_.size());
-  for (std::size_t logical = first >> kKvBlockShift; logical < last;
-       ++logical) {
-    const auto shared = kv_blocks_[logical];
-    if (kv_pool_->references(shared) < 2)
-      continue;
-    // Table uploads in flight read the pinned host table.
-    HIP_CHECK(hipStreamSynchronize(stream));
-    const auto copy = kv_pool_->Allocate(1, &kv_reservation_).front();
-    try {
-      for (std::size_t plane = 0; plane < geometry.planes().size(); ++plane) {
-        const auto pitch = geometry.layer_pitch(plane);
-        const auto width = geometry.block_bytes(plane);
-        auto* base =
-            reinterpret_cast<std::uint8_t*>(kv_pool_->plane_data(plane));
-        HIP_CHECK(hipMemcpy2DAsync(
-            base + copy * width, pitch, base + shared * width, pitch, width,
-            geometry.planes()[plane].layers, hipMemcpyDeviceToDevice, stream));
-      }
-    } catch (...) {
-      // The table still maps the shared block. Copies already submitted may
-      // still write `copy`: return it only once they finished; a stream that
-      // cannot drain keeps it out of the pool.
-      if (hipStreamSynchronize(stream) == hipSuccess)
-        kv_pool_->Release(std::span(&copy, 1), kv_reservation_);
-      else
-        (void)hipGetLastError();
-      throw;
-    }
-    h_kv_block_table_[logical] = copy;
-    kv_blocks_[logical] = copy;
-    // The table maps the copy now; this arena's reference to the shared
-    // block is returned on every path.
-    try {
-      HIP_CHECK(hipMemcpyAsync(
-          d_kv_block_table_ + logical, h_kv_block_table_ + logical,
-          sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
-      // Queued passes and the copy read the shared block; once its other
-      // owner lets go it may be written by another arena.
-      HIP_CHECK(hipStreamSynchronize(stream));
-    } catch (...) {
-      kv_pool_->Release(std::span(&shared, 1));
-      throw;
-    }
-    kv_pool_->Release(std::span(&shared, 1));
-  }
+  if (rows > max_context_)
+    throw std::length_error("KV rows exceed context");
+  BlockSession().PrepareRestore(KvBlockPool::BlocksFor(rows));
 }
-
-void QwenGpuArena::MapKvBlock(std::uint32_t logical, std::uint32_t block) {
-  if (!kv_shared_ || logical >= kv_blocks_.size())
-    throw std::logic_error("Qwen KV block mapping outside the table");
-  const auto replaced = kv_blocks_[logical];
-  if (replaced == block)
+void QwenGpuArena::EnsureKvRestoreBlock(std::uint32_t logical) {
+  if (!kv_shared_)
     return;
-  kv_pool_->Retain(std::span(&block, 1));
-  kv_blocks_[logical] = block;
-  h_kv_block_table_[logical] = block;
-  if (replaced == kUnmappedKvBlock)
-    --kv_unmapped_blocks_;
-  else
-    kv_pool_->Release(std::span(&replaced, 1), kv_reservation_);
+  BlockSession().EnsureRestoreBlock(logical);
 }
-
+void QwenGpuArena::MapKvBlock(std::uint32_t logical, std::uint32_t physical) {
+  if (!kv_shared_)
+    throw std::logic_error("KV mapping requires a shared pool");
+  BlockSession().Map(logical, physical);
+}
 void QwenGpuArena::UploadKvTable() {
-  if (!kv_shared_ || kv_blocks_.empty())
+  if (!kv_shared_)
     return;
-  if (kv_unmapped_blocks_ != 0)
-    throw std::logic_error("Qwen KV restore has unmapped blocks");
-  HIP_CHECK(hipMemcpyAsync(d_kv_block_table_, h_kv_block_table_,
-                           kv_blocks_.size() * sizeof(std::uint32_t),
-                           hipMemcpyHostToDevice, stream));
+  BlockSession().Upload();
+}
+void QwenGpuArena::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
+  if (!kv_shared_)
+    return;
+  BlockSession().Unshare(first, end);
+}
+void QwenGpuArena::ReleaseMappedKvBlocks(std::size_t first) noexcept {
+  BlockSession().Release(first);
 }
 
 std::uint32_t QwenGpuArena::ReserveKvRows(std::uint32_t rows,

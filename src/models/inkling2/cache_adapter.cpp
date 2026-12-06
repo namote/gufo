@@ -28,21 +28,6 @@ cache::Completion Done(TransferResult r = TransferResult::kSucceeded) {
   return cache::Completion(std::make_unique<DoneSignal>(r));
 }
 
-// Adapted from Gufo (MIT), src/models/qwen/continuation_adapter.cpp (v0.35.0,
-// 0260e11): the check that a set of component ranges covers [first, end)
-// without a gap.
-bool Covered(std::vector<std::pair<std::size_t, std::size_t>> ranges,
-             std::size_t first, std::size_t end) {
-  std::ranges::sort(ranges);
-  std::size_t frontier = first;
-  for (const auto& [a, b] : ranges) {
-    if (a > frontier)
-      return false;
-    frontier = std::max(frontier, b);
-  }
-  return frontier >= end;
-}
-
 }  // namespace
 
 // ---- slot
@@ -51,7 +36,7 @@ bool Covered(std::vector<std::pair<std::size_t, std::size_t>> ranges,
 Inkling2Slot::Inkling2Slot(Inkling2CacheAdapter& adapter,
                            cache::MutationGuard& guard,
                            std::unique_ptr<Session> session)
-    : adapter_(adapter), guard_(guard), session_(std::move(session)) {
+    : RestoreSlot(guard), adapter_(adapter), session_(std::move(session)) {
   SessionStateAccess::SetHooks(*session_, this);
 }
 
@@ -79,10 +64,10 @@ void Inkling2Slot::BeforeWrite(std::size_t first, std::size_t end) {
       continue;
     if (IsKvarnRecords(c)) {
       if (records.end_record > records.first_record)
-        guard_.BeforeOverwrite(c.descriptor.id, records.first_record,
-                               records.end_record);
+        guard.BeforeOverwrite(c.descriptor.id, records.first_record,
+                              records.end_record);
     } else {
-      guard_.BeforeOverwrite(c.descriptor.id, first, end);
+      guard.BeforeOverwrite(c.descriptor.id, first, end);
     }
   }
 }
@@ -112,14 +97,14 @@ void Inkling2Slot::GuardAll() {
   const Rows rows = adapter_.engine_->max_context();
   for (const auto& c : adapter_.layout_.components())
     if (HasRows(c.descriptor.kind))
-      guard_.BeforeOverwrite(c.descriptor.id, 0, rows);
+      guard.BeforeOverwrite(c.descriptor.id, 0, rows);
 }
 
 void Inkling2Slot::ReleaseAll() noexcept {
   const Rows rows = adapter_.engine_->max_context();
   for (const auto& c : adapter_.layout_.components())
     if (HasRows(c.descriptor.kind))
-      guard_.BeforeRelease(c.descriptor.id, 0, rows);
+      guard.BeforeRelease(c.descriptor.id, 0, rows);
 }
 
 // ---- adapter
@@ -128,14 +113,12 @@ void Inkling2Slot::ReleaseAll() noexcept {
 Inkling2CacheAdapter::Inkling2CacheAdapter(std::shared_ptr<Engine> engine,
                                            cache::Identity identity,
                                            bool durable, std::size_t plan_step)
-    : engine_(std::move(engine)),
+    : SlotAdapterBase(std::move(identity)),
+      engine_(std::move(engine)),
       layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter(),
               engine_->kv_type()),
-      identity_(std::move(identity)),
       durable_(durable),
       plan_step_(plan_step) {
-  if (identity_.empty())
-    throw std::invalid_argument("inkling2 cache identity must not be empty");
   if (plan_step_ == 0)
     throw std::invalid_argument("inkling2 prefill plan step must be positive");
   for (const auto& c : layout_.components())
@@ -490,21 +473,13 @@ bool Inkling2CacheAdapter::OnlyRetained(const void* rows) const {
 // ---- restore
 // ---------------------------------------------------------------------------------
 
-void Inkling2CacheAdapter::BeginRestore(
-    cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
-  auto& s = AsSlot(slot);
-  if (s.restoring || s.failed)
-    throw std::logic_error("Inkling 2 slot is not ready for a restore");
-  if (positions.size() != descriptors_.size())
-    throw std::invalid_argument("incomplete Inkling 2 restore positions");
-  std::vector<cache::ComponentPosition> ordered;
-  ordered.reserve(descriptors_.size());
-  for (const auto& d : descriptors_) {
-    if (std::ranges::count(positions, d.id, &cache::ComponentPosition::id) != 1)
-      throw std::invalid_argument("missing or duplicate Inkling 2 frontier");
-    ordered.push_back(
-        *std::ranges::find(positions, d.id, &cache::ComponentPosition::id));
-  }
+cache::RestoreSlot& Inkling2CacheAdapter::StateOf(cache::Slot& slot) const {
+  return AsSlot(slot);
+}
+void Inkling2CacheAdapter::PrepareRestore(
+    cache::RestoreSlot& slot,
+    const std::vector<cache::ComponentPosition>& ordered) {
+  auto& s = static_cast<Inkling2Slot&>(slot);
   const auto target = ordered.front().valid_rows;
   if (target > engine_->max_context())
     throw std::invalid_argument("Inkling 2 frontier exceeds the context");
@@ -514,15 +489,14 @@ void Inkling2CacheAdapter::BeginRestore(
   // readable.
   s.GuardAll();
   engine_->Synchronize();
+  // A partial native restore requires a reset if preparation throws.
+  s.failed = true;
   SessionStateAccess::PrepareRestore(s.session(), target);
-  s.expected = std::move(ordered);
-  s.coverage.assign(descriptors_.size(), {});
   s.meta = StateMeta{};
   s.meta.version = 0;  // unset until the metadata component is loaded
   s.logits.assign(layout_.vocab(), 0.0F);
   s.windows.assign(descriptors_.size(), {});
   s.synced_rows = 0;
-  s.restoring = true;
 }
 
 cache::Completion Inkling2CacheAdapter::CopyRowsIn(
@@ -556,7 +530,8 @@ cache::Completion Inkling2CacheAdapter::CopyRowsIn(
                                    first, end, bytes.data());
       const std::lock_guard lock(s.restore_mutex);
       if (!s.failed)
-        s.coverage[id.value - 1].emplace_back(first, end);
+        s.coverage[id.value - 1].emplace_back(first * c.descriptor.row_bytes,
+                                              end * c.descriptor.row_bytes);
     }
     return Done();
   } catch (...) {
@@ -573,12 +548,16 @@ cache::Completion Inkling2CacheAdapter::LoadPrivate(
   auto& s = AsSlot(slot);
   if (!s.restoring || s.failed)
     throw std::logic_error("Inkling 2 load requires an unfailed restore");
-  if (bytes.size() !=
-      cache::PrivateStateBytes(layout_.Component(id).descriptor,
-                               s.expected.at(id.value - 1).valid_rows)) {
+  try {
+    const std::lock_guard lock(s.restore_mutex);
+    if (bytes.size() !=
+        cache::PrivateStateBytes(layout_.Component(id).descriptor,
+                                 s.expected.at(id.value - 1).valid_rows))
+      throw std::invalid_argument("incorrect Inkling 2 private buffer size");
+  } catch (...) {
     s.failed = true;
     s.ClearStaging();
-    throw std::invalid_argument("incorrect Inkling 2 private buffer size");
+    throw;
   }
   return LoadPrivatePiece(slot, id, 0, bytes, stream);
 }
@@ -591,8 +570,12 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
     throw std::logic_error("Inkling 2 load requires an unfailed restore");
   try {
     const auto& c = layout_.Component(id);
-    const auto total = cache::PrivateStateBytes(
-        c.descriptor, s.expected.at(id.value - 1).valid_rows);
+    std::size_t total;
+    {
+      const std::lock_guard lock(s.restore_mutex);
+      total = cache::PrivateStateBytes(c.descriptor,
+                                       s.expected.at(id.value - 1).valid_rows);
+    }
     if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
         offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("invalid Inkling 2 private piece");
@@ -673,36 +656,15 @@ cache::Completion Inkling2CacheAdapter::LoadPrivatePiece(
   }
 }
 
-bool Inkling2CacheAdapter::Validate(
-    cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
-  auto& s = AsSlot(slot);
-  if (!s.restoring)
-    throw std::logic_error("Inkling 2 validation requires an active restore");
-  const auto refuse = [&] {
-    s.failed = true;
-    // Nothing staged (window states, logits, pages) is needed after a
-    // refusal.
-    s.ClearStaging();
-    SessionStateAccess::AbortRestore(s.session());
-    return false;
-  };
-  if (s.failed || positions.size() != s.expected.size())
-    return refuse();
-  for (std::size_t i = 0; i < s.expected.size(); ++i) {
-    if (std::ranges::count(positions, s.expected[i]) != 1)
-      return refuse();
-    const auto [lo, hi] =
-        StateLayout::RestoreRange(descriptors_[i], s.expected[i].valid_rows);
-    if (lo < hi && !Covered(s.coverage[i], lo, hi))
-      return refuse();
-  }
+bool Inkling2CacheAdapter::CommitRestore(cache::RestoreSlot& slot) {
+  auto& s = static_cast<Inkling2Slot&>(slot);
   const std::size_t target = s.expected.front().valid_rows;
   if (s.meta.version != StateMeta::kVersion || s.meta.position != target ||
       s.meta.ring_rows != layout_.ring_rows() ||
       s.meta.kv_type != static_cast<std::uint8_t>(layout_.kv_type()) ||
       s.meta.block > static_cast<std::uint32_t>(Block::kToolBody) ||
       s.meta.logits_valid > 1 || (s.meta.logits_valid == 0 && target != 0))
-    return refuse();
+    return false;
   engine_->Synchronize();
   // The staged pages of the global rows take the session addresses: kept,
   // mapped from a checkpoint, or copied (I6A-DESIGN.md §3.4).
@@ -714,7 +676,7 @@ bool Inkling2CacheAdapter::Validate(
     } catch (...) {
     }
     if (!placed)
-      return refuse();
+      return false;
   }
   try {
     const Rows first = WindowFirstRow(target);
@@ -722,7 +684,7 @@ bool Inkling2CacheAdapter::Validate(
       if (c.part == Part::kKvarnPlane) {
         const auto& w = s.windows[c.descriptor.id.value - 1];
         if (w.size() != kKvarnPlaneStateBytes)
-          return refuse();
+          return false;
         SessionStateAccess::KvarnPlaneIn(s.session(), c.visit, w.data());
         continue;
       }
@@ -730,13 +692,13 @@ bool Inkling2CacheAdapter::Validate(
         continue;
       const auto& w = s.windows[c.descriptor.id.value - 1];
       if (w.size() != kWindowStateBytes)
-        return refuse();
+        return false;
       if (target > first)
         SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,
                                    first, target, w.data());
     }
   } catch (...) {
-    return refuse();
+    return false;
   }
   // Records of every complete group, the sink and the tail since the last
   // group end (KvarnRowsAt of a checkpoint without a lagging group).
@@ -749,29 +711,28 @@ bool Inkling2CacheAdapter::Validate(
   if (layout_.drafter())
     SessionStateAccess::DraftIn(s.session(), s.meta);
   s.block = static_cast<Block>(s.meta.block);
-  s.restoring = false;
+
   s.ClearStaging();
   return true;
 }
 
-bool Inkling2CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
-  try {
-    auto& s = AsSlot(slot);
-    s.ReleaseAll();
-    // The rows go with the reset: row admission (RowBlocks) counts on it.
-    SessionStateAccess::AbortRestore(s.session());
-    SessionStateAccess::ReleaseRows(s.session());
-    s.synced_rows = 0;
-    engine_->Reset(s.session());
-    s.block = Block::kIdle;
-    s.failed = false;
-    s.restoring = false;
-    s.ClearStaging();
-    s.guard_.AfterReset();
-    return true;
-  } catch (...) {
-    return false;
-  }
+void Inkling2CacheAdapter::RestoreRefused(cache::RestoreSlot& slot) {
+  auto& s = static_cast<Inkling2Slot&>(slot);
+  s.ClearStaging();
+  SessionStateAccess::AbortRestore(s.session());
 }
 
+bool Inkling2CacheAdapter::ResetSlot(cache::RestoreSlot& slot) {
+  auto& s = static_cast<Inkling2Slot&>(slot);
+  s.ReleaseAll();
+  // The rows go with the reset: row admission (RowBlocks) counts on it.
+  SessionStateAccess::AbortRestore(s.session());
+  SessionStateAccess::ReleaseRows(s.session());
+  s.synced_rows = 0;
+  engine_->Reset(s.session());
+  s.block = Block::kIdle;
+
+  s.ClearStaging();
+  return true;
+}
 }  // namespace gufo::models::inkling2

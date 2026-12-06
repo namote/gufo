@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "src/cache/backing_plan.hpp"
 #include "src/cache/types.hpp"
 #include "src/models/qwen4exp/config.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
@@ -61,9 +62,7 @@ struct ContinuationComponent {
 // restoration.
 inline constexpr std::size_t kContinuationMetadataBytes = 160;
 
-struct ContinuationBackingClass {
-  std::size_t block_bytes{}, blocks{}, metadata_bytes{};
-};
+using cache::ContinuationBackingClass;
 
 class ContinuationLayout {
 public:

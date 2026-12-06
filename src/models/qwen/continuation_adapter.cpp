@@ -58,17 +58,6 @@ void Check(hipError_t result) {
   if (result != hipSuccess)
     throw std::runtime_error(hipGetErrorString(result));
 }
-using Coverage = std::vector<std::pair<std::size_t, std::size_t>>;
-bool Covered(Coverage ranges, std::size_t end) {
-  std::ranges::sort(ranges);
-  std::size_t frontier = 0;
-  for (const auto& [first, last] : ranges) {
-    if (first > frontier)
-      return false;
-    frontier = std::max(frontier, last);
-  }
-  return frontier == end;
-}
 using Metadata = ContinuationMetadata;
 struct DraftMetadata {
   std::uint32_t version{2}, injected{}, pending_rows{}, primed{};
@@ -109,14 +98,14 @@ std::vector<KvarnRingSegment> KvarnRingSegments(void* fp16_rows,
 }
 }  // namespace
 
-class ContinuationAdapter::State final : public cache::Slot,
+class ContinuationAdapter::State final : public cache::RestoreSlot,
                                          public ContinuationHooks {
 public:
   State(ContinuationAdapter& adapter, cache::MutationGuard& guard,
         std::unique_ptr<hip::QwenGpuExecutor> executor,
         std::unique_ptr<hip::QwenDFlashGpuDraftBackend> draft)
-      : adapter(adapter),
-        guard(guard),
+      : RestoreSlot(guard),
+        adapter(adapter),
         executor(std::move(executor)),
         draft(std::move(draft)) {
     this->executor->continuation_hooks_ = this;
@@ -305,20 +294,15 @@ public:
       throw std::logic_error("Qwen capture requires a stable frontier");
   }
   ContinuationAdapter& adapter;
-  cache::MutationGuard& guard;
   std::shared_ptr<hip::QwenGpuExecutor> executor;
   std::unique_ptr<hip::QwenDFlashGpuDraftBackend> draft;
   std::uint32_t position{};
   std::optional<std::uint32_t> prefill_position;
   bool prefill_logits{};
-  bool logits_valid{}, verification{}, restoring{}, guarding{}, invalidating{},
+  bool logits_valid{}, verification{}, guarding{}, invalidating{},
       native_restoring{}, validating{};
-  std::atomic<bool> failed{false};
-  std::atomic<std::size_t> pending{0};
   std::mutex jobs_mutex;
   std::vector<std::shared_ptr<Job>> jobs;
-  std::vector<cache::ComponentPosition> expected;
-  std::vector<Coverage> coverage;
   // Per logical KV block during a restore: rows copied in, or a retained
   // pool block mapped (copies then go to a private copy of it).
   enum class Restored : std::uint8_t { kNone, kCopied, kMapped };
@@ -338,7 +322,8 @@ ContinuationAdapter::ContinuationAdapter(
     hip::QwenDFlashGpuDraftConfig draft_config, cache::ResourceLedger* ledger,
     std::shared_ptr<hip::QwenSharedPassScratch> pass_scratch,
     std::shared_ptr<hip::KvBlockPool> kv_pool)
-    : model_(std::move(model)),
+    : SlotAdapterBase(std::move(identity)),
+      model_(std::move(model)),
       draft_model_(std::move(draft_model)),
       draft_config_(draft_config),
       pass_scratch_(std::move(pass_scratch)),
@@ -347,9 +332,8 @@ ContinuationAdapter::ContinuationAdapter(
       policy_(policy),
       context_(context),
       layout_(model_ ? model_->GetConfig() : models::qwen::ModelConfig{},
-              policy, context),
-      identity_(std::move(identity)) {
-  if (!model_ || identity_.empty())
+              policy, context) {
+  if (!model_)
     throw std::invalid_argument("invalid Qwen adapter configuration");
   const auto put = [&](std::uint64_t value) {
     for (unsigned i = 0; i < 8; ++i)
@@ -487,13 +471,6 @@ void ContinuationAdapter::RollbackPrefill(cache::Slot& slot) {
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
   return {.continuation = true, .persistent_encoding = true};
 }
-std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
-    const {
-  return descriptors_;
-}
-cache::Identity ContinuationAdapter::CompatibilityIdentity() const {
-  return identity_;
-}
 std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   auto executor = std::make_unique<hip::QwenGpuExecutor>(
@@ -560,20 +537,14 @@ const ContinuationComponent& ContinuationAdapter::Component(
     throw std::invalid_argument("invalid Qwen component ID");
   return components_[id.value - 1];
 }
-void ContinuationAdapter::BeginRestore(
-    cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
-  auto& state = As(slot);
+cache::RestoreSlot& ContinuationAdapter::StateOf(cache::Slot& slot) const {
+  return As(slot);
+}
+void ContinuationAdapter::PrepareRestore(
+    cache::RestoreSlot& slot,
+    const std::vector<cache::ComponentPosition>& ordered) {
+  auto& state = static_cast<State&>(slot);
   state.BeforeExecution();
-  if (positions.size() != descriptors_.size())
-    throw std::invalid_argument("incomplete Qwen frontiers");
-  std::vector<cache::ComponentPosition> ordered;
-  for (const auto& descriptor : descriptors_) {
-    if (std::ranges::count(positions, descriptor.id,
-                           &cache::ComponentPosition::id) != 1)
-      throw std::invalid_argument("duplicate or missing Qwen frontier");
-    ordered.push_back(*std::ranges::find(positions, descriptor.id,
-                                         &cache::ComponentPosition::id));
-  }
   const auto target_positions = layout_.Positions(ordered.front().valid_rows);
   std::optional<Rows> records;
   for (std::size_t i = 0; i < target_positions.size(); ++i) {
@@ -597,7 +568,6 @@ void ContinuationAdapter::BeginRestore(
       throw std::invalid_argument("inconsistent Qwen draft metadata frontier");
     }
   }
-  std::vector<Coverage> coverage(descriptors_.size());
   state.GuardAll();
   Check(hipStreamSynchronize(state.executor->arena_.stream));
   if (state.draft)
@@ -606,11 +576,11 @@ void ContinuationAdapter::BeginRestore(
   // entries by mapping their source, without a temporary full-size copy.
   auto& arena = state.executor->arena_;
   const auto target = static_cast<std::uint32_t>(ordered.front().valid_rows);
+  // A partial native restore requires a reset if preparation throws.
+  state.failed = true;
   arena.PrepareKvRestoreRows(target);
   state.restored_blocks.assign(arena.GetKvBlocks().size(),
                                State::Restored::kNone);
-  state.expected = std::move(ordered);
-  state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});
   state.draft_metadata.fill(std::byte{});
   state.kvarn_header.fill(std::byte{});
@@ -620,7 +590,6 @@ void ContinuationAdapter::BeginRestore(
   if (state.draft)
     state.draft_features.assign(components_.back().descriptor.state_bytes,
                                 std::byte{});
-  state.restoring = true;
 }
 cache::Completion ContinuationAdapter::Transfer(
     State& state, bool load, cache::Stream& stream,
@@ -1169,29 +1138,8 @@ cache::Completion ContinuationAdapter::TransferRows(
   });
 }
 
-bool ContinuationAdapter::Validate(
-    cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
-  auto& state = As(slot);
-  if (!state.restoring)
-    throw std::logic_error("Qwen validation requires an active restore");
-  const auto refuse = [&] {
-    state.failed = true;
-    return false;
-  };
-  if (state.failed || state.pending ||
-      positions.size() != state.expected.size())
-    return refuse();
-  for (std::size_t i = 0; i < state.expected.size(); ++i) {
-    const auto& expected = state.expected[i];
-    const auto& descriptor = descriptors_[i];
-    if (std::ranges::count(positions, expected) != 1 ||
-        !Covered(
-            state.coverage[i],
-            descriptor.kind == cache::ComponentKind::kAppendRows
-                ? expected.valid_rows * descriptor.row_bytes
-                : cache::PrivateStateBytes(descriptor, expected.valid_rows)))
-      return refuse();
-  }
+bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
+  auto& state = static_cast<State&>(slot);
   Metadata metadata{};
   std::memcpy(&metadata, state.metadata.data(), sizeof(metadata));
   const auto& c = model_->GetConfig();
@@ -1200,13 +1148,13 @@ bool ContinuationAdapter::Validate(
       metadata.position != state.expected.front().valid_rows ||
       metadata.logits_valid > 1 || metadata.has_next > 1 ||
       (metadata.image_bytes != 0 && metadata.image_bytes != 32))
-    return refuse();
+    return false;
   try {
     FrontierMetadata frontier_metadata{};
     std::memcpy(&frontier_metadata, state.frontier_bytes.data(),
                 sizeof(frontier_metadata));
     if (!frontier_metadata.Valid(metadata, c))
-      return refuse();
+      return false;
     state.frontier.token =
         frontier_metadata.has_token
             ? std::optional<tokenization::TokenId>{frontier_metadata.token}
@@ -1234,18 +1182,18 @@ bool ContinuationAdapter::Validate(
           draft_metadata.pending_rows !=
               metadata.position - draft_metadata.injected ||
           (!draft_metadata.primed && metadata.position))
-        return refuse();
+        return false;
       if (draft_metadata.version == 1)
         draft_metadata.lookup = {};
       if (!speculative::PromptLookup<tokenization::TokenId>::Valid(
               draft_metadata.lookup, metadata.position))
-        return refuse();
+        return false;
       for (std::size_t i = layout_.Components().size(); i < components_.size();
            ++i)
         if ((components_[i].part == ContinuationPart::kDraftKey ||
              components_[i].part == ContinuationPart::kDraftValue) &&
             state.expected[i].valid_rows != metadata.position)
-          return refuse();
+          return false;
       auto controller = draft.controller_;
       controller.Restore(draft_metadata.controller,
                          draft_metadata.last_full_width);
@@ -1274,7 +1222,7 @@ bool ContinuationAdapter::Validate(
                               : std::span<const std::uint8_t>{};
     // A mode or settings other than the slot's are a cache miss.
     if (!metadata.ImageMatches(identity, executor.ActiveAbliteration()))
-      return refuse();
+      return false;
     if (metadata.image_bytes) {
       executor.vision_input_.RestoreLayout(attachment->rope,
                                            executor.arena_.stream);
@@ -1308,7 +1256,7 @@ bool ContinuationAdapter::Validate(
       if (header.version != 2 || !tail ||
           tail->flushed_end != header.flushed_end ||
           header.written_end != position)
-        return refuse();
+        return false;
       executor.arena_.kvarn_.tail = *tail;
       // Records end at a group boundary, which can end a pool block before
       // the restored rows do; the blocks past it hold no records yet.
@@ -1323,7 +1271,7 @@ bool ContinuationAdapter::Validate(
     executor.arena_.UploadKvTable();
     Check(hipStreamSynchronize(executor.arena_.stream));
   } catch (...) {
-    return refuse();
+    return false;
   }
   executor.arena_.has_saved_state_ = false;
   executor.arena_.saved_context_ = 0;
@@ -1342,44 +1290,27 @@ bool ContinuationAdapter::Validate(
   state.position = metadata.position;
   state.logits_valid = metadata.logits_valid;
   state.verification = false;
-  state.restoring = false;
-  state.expected.clear();
-  state.coverage.clear();
   state.restored_blocks.clear();
   return true;
 }
-bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
-  State* resetting = nullptr;
-  try {
-    auto& state = As(slot);
-    if (state.pending)
-      return false;
-    resetting = &state;
-    state.BeforeRelease();
-    struct Scope {
-      bool& flag;
-      ~Scope() { flag = false; }
-    } scope{state.invalidating};
-    state.invalidating = true;
-    state.executor->Reset();
-    if (state.executor->reset_failure_)
-      return false;
-    if (state.draft)
-      state.draft->Reset();
-    state.restoring = false;
-    state.failed = false;
-    state.expected.clear();
-    state.coverage.clear();
-    state.restored_blocks.clear();
-    state.draft_features.clear();
-    state.frontier = {};
-    state.frontier_bytes.clear();
-    state.guard.AfterReset();
-    return true;
-  } catch (...) {
-    if (resetting)
-      resetting->failed = true;
+bool ContinuationAdapter::ResetSlot(cache::RestoreSlot& slot) {
+  auto& state = static_cast<State&>(slot);
+  state.BeforeRelease();
+  struct Scope {
+    bool& flag;
+    ~Scope() { flag = false; }
+  } scope{state.invalidating};
+  state.invalidating = true;
+  state.executor->Reset();
+  if (state.executor->reset_failure_)
     return false;
-  }
+  if (state.draft)
+    state.draft->Reset();
+
+  state.restored_blocks.clear();
+  state.draft_features.clear();
+  state.frontier = {};
+  state.frontier_bytes.clear();
+  return true;
 }
 }  // namespace gufo::models::qwen

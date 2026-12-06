@@ -4,12 +4,12 @@
 #pragma once
 
 #include <atomic>
-#include <gufo/ext/adapter.hpp>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "src/cache/slot_adapter.hpp"
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/state_layout.hpp"
 
@@ -20,7 +20,7 @@ class Inkling2CacheAdapter;
 /// One execution slot: owns a Session and the state of an in-progress restore.
 /// It installs itself as the session's hooks, so every write of rows is
 /// announced to the cache first.
-class Inkling2Slot final : public cache::Slot, public SessionHooks {
+class Inkling2Slot final : public cache::RestoreSlot, public SessionHooks {
 public:
   Inkling2Slot(Inkling2CacheAdapter& adapter, cache::MutationGuard& guard,
                std::unique_ptr<Session> session);
@@ -52,17 +52,12 @@ private:
   void ClearStaging() noexcept;
 
   Inkling2CacheAdapter& adapter_;
-  cache::MutationGuard& guard_;
   std::unique_ptr<Session> session_;
   const BoundaryView* boundary = nullptr;
   /// Rows the engine has finished writing as of the last synchronization
   /// (RetainRows exposes pages to other streams only after their writes).
   std::atomic<cache::Rows> synced_rows{0};
-  bool restoring = false;
-  std::atomic<bool> failed{false};
   mutable std::mutex restore_mutex;
-  std::vector<cache::ComponentPosition> expected;
-  std::vector<std::vector<std::pair<std::size_t, std::size_t>>> coverage;
   StateMeta meta{};
   std::vector<float> logits;
   /// Window states being restored (component index -> kWindowStateBytes),
@@ -70,7 +65,7 @@ private:
   std::vector<std::vector<std::byte>> windows;
 };
 
-class Inkling2CacheAdapter final : public cache::Adapter {
+class Inkling2CacheAdapter final : public cache::SlotAdapterBase {
 public:
   /// `identity`: canonical bytes covering weights, tokenizer and template,
   /// state ABI, KV dtype and loop hyper-parameters (runner.cpp builds it).
@@ -87,13 +82,6 @@ public:
 
   [[nodiscard]] cache::Capabilities GetCapabilities() const override {
     return {.continuation = true, .persistent_encoding = durable_};
-  }
-  [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
-      const override {
-    return descriptors_;
-  }
-  [[nodiscard]] cache::Identity CompatibilityIdentity() const override {
-    return identity_;
   }
   [[nodiscard]] std::unique_ptr<cache::Slot> CreateSlot(
       cache::MutationGuard&) override;
@@ -112,8 +100,6 @@ public:
                       const std::function<void(std::size_t)>& consume,
                       const PrefillYield* yield = nullptr,
                       std::span<const InputRows> rows = {}) const;
-  void BeginRestore(cache::Slot&,
-                    std::span<const cache::ComponentPosition>) override;
   [[nodiscard]] cache::Completion CapturePrivate(const cache::Slot&,
                                                  cache::ComponentId,
                                                  std::span<std::byte>,
@@ -150,11 +136,16 @@ public:
                                                    std::size_t,
                                                    std::span<const std::byte>,
                                                    cache::Stream&) override;
-  [[nodiscard]] bool Validate(
-      cache::Slot&, std::span<const cache::ComponentPosition>) override;
-  [[nodiscard]] bool Invalidate(cache::Slot&) noexcept override;
 
 private:
+  cache::RestoreSlot& StateOf(cache::Slot&) const override;
+  void PrepareRestore(
+      cache::RestoreSlot&,
+      const std::vector<cache::ComponentPosition>& ordered) override;
+  bool CommitRestore(cache::RestoreSlot&) override;
+  bool ResetSlot(cache::RestoreSlot&) override;
+  void RestoreRefused(cache::RestoreSlot&) override;
+
   friend class Inkling2Slot;
   void CapturePrivateInto(const Inkling2Slot&, const StateComponent&,
                           std::size_t offset, std::span<std::byte>) const;
@@ -164,8 +155,6 @@ private:
                          std::size_t offset, std::span<std::byte>) const;
   std::shared_ptr<Engine> engine_;
   StateLayout layout_;
-  std::vector<cache::ComponentDescriptor> descriptors_;
-  cache::Identity identity_;
   bool durable_;
   std::size_t plan_step_;
 };

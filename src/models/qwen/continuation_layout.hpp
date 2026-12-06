@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 
+#include "src/cache/backing_plan.hpp"
 #include "src/cache/types.hpp"
 #include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/models/qwen/abliteration.hpp"
@@ -96,9 +97,7 @@ using hip::KvarnRestoredTail;
 using hip::KvarnRowsAt;
 using hip::KvarnTailBase;
 
-struct ContinuationBackingClass {
-  std::size_t block_bytes{}, blocks{}, metadata_bytes{};
-};
+using cache::ContinuationBackingClass;
 
 // KV rows have a canonical token/head/channel order. FP32's native head-major
 // planes are gathered without conversion; their layout version differs from

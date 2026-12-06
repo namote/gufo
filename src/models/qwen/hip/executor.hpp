@@ -33,7 +33,7 @@
 
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/host_allocations.hpp"
-#include "src/core/hip/kv_block_pool.hpp"
+#include "src/core/hip/kv_block_session.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -544,7 +544,8 @@ public:
   /// or an own pool. Throws std::length_error, leaving the entry unmapped,
   /// when the pool falls short.
   void EnsureKvRestoreBlock(std::uint32_t logical);
-  static constexpr std::uint32_t kUnmappedKvBlock = ~std::uint32_t{0};
+  static constexpr std::uint32_t kUnmappedKvBlock =
+      ::gufo::hip::KvBlockSession::kUnmapped;
   /// Shared pool: returns the blocks past `rows` once queued passes finish.
   void TruncateKvRows(std::uint32_t rows);
   /// Shared pool: before a write of rows [first, end), gives every mapped
@@ -666,6 +667,7 @@ private:
   std::vector<std::uint32_t> target_layer_ids_;
   std::shared_ptr<KvBlockPool> kv_pool_;
   bool kv_shared_{false};
+  ::gufo::hip::KvBlockSession BlockSession();
   std::vector<std::uint32_t> kv_blocks_;
   std::size_t kv_unmapped_blocks_{0};
   // Releases the mapped blocks of kv_blocks_[first, end) and uncounts the

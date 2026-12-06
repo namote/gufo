@@ -225,7 +225,7 @@ add_subdirectory(src/cache)
 
 if (ENGINE_ENABLE_HIP)
   add_library(gufo_hip_host STATIC src/core/hip/host_allocations.cpp
-    src/core/hip/kv_block_pool.cpp src/core/hip/scratch_arena.cpp
+    src/core/hip/kv_block_pool.cpp src/core/hip/kv_block_session.cpp src/core/hip/scratch_arena.cpp
     src/core/hip/scratch_arena_vmm.cpp src/core/hip/vmm_pages.cpp)
   target_link_libraries(gufo_hip_host PUBLIC hip::host gufo_platform)
   # HIP loads ROCr through libamdhip64's own RUNPATH, so a build tree runs

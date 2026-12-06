@@ -4,7 +4,7 @@
 #include <atomic>
 #include <mutex>
 
-#include "src/cache/adapter.hpp"
+#include "src/cache/slot_adapter.hpp"
 #include "src/core/hip/kv_block_retention.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "src/models/qwen/continuation_layout.hpp"
@@ -23,7 +23,7 @@ struct ContinuationFrontier {
 // Slots own the same QwenGpuExecutor used by serving. The caller supplies full
 // model/tokenizer/template identity; the adapter adds state ABI, geometry and
 // policy.
-class ContinuationAdapter final : public cache::Adapter {
+class ContinuationAdapter final : public cache::SlotAdapterBase {
 public:
   ContinuationAdapter(
       std::shared_ptr<const hip::QwenGpuModel>, std::uint32_t context,
@@ -68,17 +68,12 @@ public:
     return prompt_pages_->ChargedBytes();
   }
   [[nodiscard]] cache::Capabilities GetCapabilities() const override;
-  [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
-      const override;
-  [[nodiscard]] cache::Identity CompatibilityIdentity() const override;
   [[nodiscard]] std::unique_ptr<cache::Slot> CreateSlot(
       cache::MutationGuard&) override;
   [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
       const cache::Slot&) const override;
   [[nodiscard]] std::vector<cache::Rows> PlanPrefill(
       const cache::Slot&, cache::Rows first, cache::Rows end) const override;
-  void BeginRestore(cache::Slot&,
-                    std::span<const cache::ComponentPosition>) override;
   [[nodiscard]] cache::Completion CapturePrivate(const cache::Slot&,
                                                  cache::ComponentId,
                                                  std::span<std::byte>,
@@ -115,11 +110,15 @@ public:
                                         cache::Rows end) const override;
   [[nodiscard]] bool RetainsRows(cache::ComponentId) const override;
   [[nodiscard]] bool OnlyRetained(const void*) const override;
-  [[nodiscard]] bool Validate(
-      cache::Slot&, std::span<const cache::ComponentPosition>) override;
-  [[nodiscard]] bool Invalidate(cache::Slot&) noexcept override;
 
 private:
+  cache::RestoreSlot& StateOf(cache::Slot&) const override;
+  void PrepareRestore(
+      cache::RestoreSlot&,
+      const std::vector<cache::ComponentPosition>& ordered) override;
+  bool CommitRestore(cache::RestoreSlot&) override;
+  bool ResetSlot(cache::RestoreSlot&) override;
+
   class State;
   [[nodiscard]] State& As(cache::Slot&) const;
   [[nodiscard]] const State& As(const cache::Slot&) const;
@@ -149,8 +148,6 @@ private:
   std::uint32_t context_;
   ContinuationLayout layout_;
   std::vector<ContinuationComponent> components_;
-  std::vector<cache::ComponentDescriptor> descriptors_;
-  cache::Identity identity_;
 };
 }  // namespace gufo::models::qwen
 #endif

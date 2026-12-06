@@ -26,7 +26,7 @@
 
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/host_allocations.hpp"
-#include "src/core/hip/kv_block_pool.hpp"
+#include "src/core/hip/kv_block_session.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/hip/scratch_arena.hpp"
 #include "src/core/session_mode.hpp"
@@ -269,7 +269,8 @@ public:
   void UploadKvTable();
   void UnshareKvRows(std::uint32_t first, std::uint32_t end);
   void ReleaseMappedKvBlocks(std::size_t first = 0) noexcept;
-  static constexpr std::uint32_t kUnmappedKvBlock = ~std::uint32_t{0};
+  static constexpr std::uint32_t kUnmappedKvBlock =
+      ::gufo::hip::KvBlockSession::kUnmapped;
   std::uint32_t ReserveKvRows(std::uint32_t rows, std::uint32_t margin);
   std::uint32_t ReleaseKvReservation() noexcept;
   [[nodiscard]] std::size_t MappedKvBlocks() const { return kv_blocks_.size(); }
@@ -450,6 +451,7 @@ private:
   hip::KvBlockReservation kv_reservation_;
   hip::HostAllocations kv_table_host_owner_;
   std::uint32_t* kv_table_host_{nullptr};
+  ::gufo::hip::KvBlockSession BlockSession();
   std::vector<std::uint32_t> kv_blocks_;
   std::size_t kv_unmapped_blocks_{0};
 

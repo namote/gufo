@@ -137,17 +137,7 @@ std::vector<ContinuationBackingClass> ContinuationLayout::BackingPlan(
     std::size_t ram, std::uint32_t concurrency) const {
   if (!concurrency || concurrency > 8)
     throw std::invalid_argument("invalid continuation backing concurrency");
-  // Private frontiers, rows and tails share the same committed pages. Fixed
-  // per-component classes can exhaust private backing while rows remain free.
-  // Contiguous page groups retain one payload owner and charge all slack.
-  constexpr std::size_t page = 65536, per_block = 1024, header = 4096;
-  const auto budget = ram > (4ULL << 20) ? (ram - (4ULL << 20)) / 10 * 9 : 0;
-  if (budget <= header)
-    return {};
-  const auto blocks = (budget - header) / (page + per_block);
-  if (!blocks)
-    return {};
-  return {{page, blocks, header + blocks * per_block}};
+  return cache::BackingPlan(ram);
 }
 
 std::size_t ContinuationLayout::RowBytes(std::uint32_t target,

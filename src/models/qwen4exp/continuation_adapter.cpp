@@ -41,25 +41,14 @@ static_assert(offsetof(Metadata, abliteration) == 156 &&
               offsetof(Metadata, abliteration) ==
                   offsetof(Metadata, image) + sizeof(Metadata::image));
 static_assert(sizeof(Metadata) <= kContinuationMetadataBytes);
-using Coverage = std::vector<std::pair<std::size_t, std::size_t>>;
-bool Covered(Coverage ranges, std::size_t end) {
-  std::ranges::sort(ranges);
-  std::size_t frontier = 0;
-  for (const auto& [first, last] : ranges) {
-    if (first > frontier)
-      return false;
-    frontier = std::max(frontier, last);
-  }
-  return frontier == end;
-}
 }  // namespace
 
-class ContinuationAdapter::State final : public cache::Slot,
+class ContinuationAdapter::State final : public cache::RestoreSlot,
                                          public ContinuationHooks {
 public:
   State(ContinuationAdapter& adapter, cache::MutationGuard& guard,
         std::unique_ptr<Session> session)
-      : adapter(adapter), guard(guard), session(std::move(session)) {
+      : RestoreSlot(guard), adapter(adapter), session(std::move(session)) {
     this->session->continuation_hooks_ = this;
     this->session->session_->continuation_hooks_ = this;
   }
@@ -230,7 +219,6 @@ public:
                               RowsAtContext(component.part));
   }
   ContinuationAdapter& adapter;
-  cache::MutationGuard& guard;
   std::unique_ptr<Session> session;
   const rocm::PrefillCheckpoint* checkpoint{};
   rocm::Session& CaptureState() const {
@@ -248,13 +236,9 @@ public:
   mutable std::mutex written_mutex;
   hipEvent_t written{nullptr};
   bool unrecorded{true};
-  bool restoring{false}, guarding{false}, invalidating{false};
-  std::atomic<bool> failed{false};
-  std::atomic<std::size_t> pending{0};
+  bool guarding{false}, invalidating{false};
   std::mutex jobs_mutex;
   std::vector<std::shared_ptr<Job>> jobs;
-  std::vector<cache::ComponentPosition> expected;
-  std::vector<Coverage> coverage;
   enum class Restored { kNone, kMapped, kCopied };
   std::vector<Restored> restored_blocks;
   std::array<std::byte, kContinuationMetadataBytes> metadata{};
@@ -274,7 +258,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          std::uint32_t context,
                                          cache::Identity identity,
                                          std::shared_ptr<hip::KvBlockPool> pool)
-    : model_(std::move(model)),
+    : SlotAdapterBase(std::move(identity)),
+      model_(std::move(model)),
       kv_pool_(std::move(pool)),
       mode_(mode),
       context_(context),
@@ -285,11 +270,10 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
           mode == core::SessionMode::kSpeculative && model_ && model_->HasMtp(),
           context, model_ ? model_->executor_->max_speculative() : 0,
           model_ && model_->Kvarn(), model_ ? model_->KvarnBits() : 4,
-          model_ ? model_->RecurrentState() : rocm::GdnStateFormat::kFp32),
-      identity_(std::move(identity)) {
+          model_ ? model_->RecurrentState() : rocm::GdnStateFormat::kFp32) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
-      identity_.empty() || context > model_->MaxContext() ||
+      context > model_->MaxContext() ||
       (mode == core::SessionMode::kSpeculative && !model_->HasMtp() &&
        !model_->HasDFlash()))
     throw std::invalid_argument("invalid qwen4exp adapter configuration");
@@ -382,13 +366,6 @@ void ContinuationAdapter::PrefillThrough(cache::Slot& slot,
 }
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
   return {.continuation = true, .persistent_encoding = true};
-}
-std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
-    const {
-  return descriptors_;
-}
-cache::Identity ContinuationAdapter::CompatibilityIdentity() const {
-  return identity_;
 }
 std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
@@ -529,21 +506,14 @@ ContinuationAdapter::Region ContinuationAdapter::RowRegion(
   return result;
 }
 
-void ContinuationAdapter::BeginRestore(
-    cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
-  auto& state = As(slot);
+cache::RestoreSlot& ContinuationAdapter::StateOf(cache::Slot& slot) const {
+  return As(slot);
+}
+void ContinuationAdapter::PrepareRestore(
+    cache::RestoreSlot& slot,
+    const std::vector<cache::ComponentPosition>& ordered) {
+  auto& state = static_cast<State&>(slot);
   state.BeforeExecution();
-  if (positions.size() != descriptors_.size())
-    throw std::invalid_argument("incomplete qwen4exp restore positions");
-  std::vector<cache::ComponentPosition> ordered;
-  ordered.reserve(descriptors_.size());
-  for (const auto& descriptor : descriptors_) {
-    if (std::ranges::count(positions, descriptor.id,
-                           &cache::ComponentPosition::id) != 1)
-      throw std::invalid_argument("missing or duplicate qwen4exp frontier");
-    ordered.push_back(*std::ranges::find(positions, descriptor.id,
-                                         &cache::ComponentPosition::id));
-  }
   const auto frontier = [&](ContinuationPart part) -> std::uint32_t {
     for (std::size_t i = 0; i < ordered.size(); ++i)
       if (layout_.Components()[i].part == part) {
@@ -564,7 +534,6 @@ void ContinuationAdapter::BeginRestore(
   // valid. Guard all ranges while the original state is still readable.
   state.session->tokens_.reserve(target);
   state.session->logits_.reserve(model_->VocabSize());
-  std::vector<Coverage> coverage(descriptors_.size());
   std::vector<State::Restored> restored(
       state.session->session_->kv_pool_ && target
           ? hip::KvBlockGeometry::BlocksFor(std::size_t{target} +
@@ -574,16 +543,15 @@ void ContinuationAdapter::BeginRestore(
   state.GuardAll();
   state.MarkUnrecorded();
   Check(hipStreamSynchronize(model_->executor_->stream()));
+  // A partial native restore requires a reset if preparation throws.
+  state.failed = true;
   state.session->session_->PrepareKvRestoreRows(target);
   state.restored_blocks = std::move(restored);
   state.session->session_->PreserveSnapshots(0, 0);
   // The loads overwrite every recurrent state and history: a decode chain
   // left by the slot's previous request no longer applies.
   state.session->session_->DropGdnChain();
-  state.expected = std::move(ordered);
-  state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});
-  state.restoring = true;
   state.session->valid_ = false;
   // The restore rewrites the tokens in place, not through RestoreSnapshot.
   state.session->lookup_.Clear();
@@ -1103,30 +1071,8 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
   }
 }
 
-bool ContinuationAdapter::Validate(
-    cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
-  auto& state = As(slot);
-  if (!state.restoring)
-    throw std::logic_error("qwen4exp validation requires an active restore");
-  const auto refuse = [&] {
-    state.failed = true;
-    return false;
-  };
-  if (state.failed || state.pending ||
-      positions.size() != state.expected.size())
-    return refuse();
-  for (std::size_t i = 0; i < state.expected.size(); ++i) {
-    const auto& expected = state.expected[i];
-    if (std::ranges::count(positions, expected) != 1)
-      return refuse();
-    const auto& descriptor = descriptors_[i];
-    const auto total =
-        descriptor.kind == cache::ComponentKind::kAppendRows
-            ? expected.valid_rows * descriptor.row_bytes
-            : cache::PrivateStateBytes(descriptor, expected.valid_rows);
-    if (!Covered(state.coverage[i], total))
-      return refuse();
-  }
+bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
+  auto& state = static_cast<State&>(slot);
   Metadata metadata{};
   std::memcpy(&metadata, state.metadata.data(), sizeof(metadata));
   auto& session = *state.session;
@@ -1140,17 +1086,17 @@ bool ContinuationAdapter::Validate(
       (metadata.image_bytes != 0 && metadata.image_bytes != 32) ||
       !policy.Restore(metadata.policy) ||
       !speculative::PromptLookup<>::Valid(metadata.lookup, metadata.target))
-    return refuse();
+    return false;
   try {
     if (layout_.Positions(metadata.target, metadata.draft, metadata.blocks,
                           metadata.draft_blocks) != state.expected)
-      return refuse();
+      return false;
     const auto identity = session.ImageIdentity(metadata.target);
     // A mode or settings other than the session's are a cache miss.
     if (!AbliterationContinuationMatches(
             metadata.abliteration, metadata.image_bytes, metadata.image,
             identity, session.ActiveAbliteration()))
-      return refuse();
+      return false;
     if (metadata.image_bytes || (session.image_prompt_ && identity.empty())) {
       // Preserve the attached request's future images as well as its matching
       // computed prefix, including checkpoints before the first image.
@@ -1169,7 +1115,7 @@ bool ContinuationAdapter::Validate(
       Check(hipStreamSynchronize(model_->executor_->stream()));
     }
   } catch (...) {
-    return refuse();
+    return false;
   }
   if (native.kvarn_) {
     // Records reach the group floor; the ring holds FP16 rows from the
@@ -1192,39 +1138,25 @@ bool ContinuationAdapter::Validate(
   session.draft_token_ = 0;
   session.stats_ = {};
   session.valid_ = true;
-  state.restoring = false;
-  state.coverage.clear();
-  state.expected.clear();
+
   state.restored_blocks.clear();
   return true;
 }
-bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
-  State* resetting = nullptr;
-  try {
-    auto& state = As(slot);
-    if (state.pending || state.checkpoint)
-      return false;
-    resetting = &state;
-    state.BeforeRelease();
-    struct ResetScope {
-      bool& active;
-      ~ResetScope() { active = false; }
-    } reset_scope{state.invalidating};
-    state.invalidating = true;
-    // Reassign a healthy resident slot without rebuilding its MTP graphs
-    // (Session::ScratchReusable). An invalid session, adapter failure
-    // (`failed`) and explicit Session::Reset release all scratch.
-    state.session->ResetImpl(!state.failed && state.session->ScratchReusable());
-    state.failed = false;
-    state.restoring = false;
-    state.expected.clear();
-    state.coverage.clear();
-    state.guard.AfterReset();
-    return true;
-  } catch (...) {
-    if (resetting)
-      resetting->failed = true;
+bool ContinuationAdapter::ResetSlot(cache::RestoreSlot& slot) {
+  auto& state = static_cast<State&>(slot);
+  if (state.checkpoint)
     return false;
-  }
+  state.BeforeRelease();
+  struct ResetScope {
+    bool& active;
+    ~ResetScope() { active = false; }
+  } reset_scope{state.invalidating};
+  state.invalidating = true;
+  // Reassign a healthy resident slot without rebuilding its MTP graphs
+  // (Session::ScratchReusable). An invalid session, adapter failure
+  // (`failed`) and explicit Session::Reset release all scratch.
+  state.session->ResetImpl(!state.failed && state.session->ScratchReusable());
+
+  return true;
 }
 }  // namespace gufo::models::qwen4exp

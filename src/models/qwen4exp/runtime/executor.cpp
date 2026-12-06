@@ -135,151 +135,57 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   ngram_snapshots_.resize(depth);
 }
 
+::gufo::hip::KvBlockSession Session::BlockSession() {
+  return {*kv_pool_,      kv_reservation_, kv_blocks_,      kv_unmapped_blocks_,
+          kv_table_host_, kv_table_,       owner_->stream()};
+}
 void Session::EnsureKvRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
-  if (kv_unmapped_blocks_)
-    throw std::logic_error("qwen4exp KV restore has unmapped blocks");
   if (rows > max_context_)
-    throw std::length_error("qwen4exp KV rows exceed context");
-  const auto need =
+    throw std::length_error("KV rows exceed context");
+  BlockSession().Ensure(
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
-           : 0;
-  if (need <= kv_blocks_.size())
-    return;
-  // All or nothing: Allocate throws when the pool cannot supply them.
-  auto fresh = kv_pool_->Allocate(need - kv_blocks_.size(), &kv_reservation_);
-  const auto first = kv_blocks_.size();
-  kv_blocks_.insert(kv_blocks_.end(), fresh.begin(), fresh.end());
-  std::copy(fresh.begin(), fresh.end(), kv_table_host_ + first);
-  const auto result = hipMemcpyAsync(kv_table_ + first, kv_table_host_ + first,
-                                     fresh.size() * sizeof(std::uint32_t),
-                                     hipMemcpyHostToDevice, owner_->stream());
-  if (result != hipSuccess)
-    throw std::runtime_error(hipGetErrorString(result));
+           : 0);
 }
-
 void Session::TrimKvRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
-  const auto keep =
+  BlockSession().Trim(
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
-           : 0;
-  if (keep >= kv_blocks_.size())
-    return;
-  const auto result = hipStreamSynchronize(owner_->stream());
-  if (result != hipSuccess)
-    throw std::runtime_error(hipGetErrorString(result));
-  ReleaseMappedKvBlocks(keep);
-  kv_blocks_.resize(keep);
+           : 0);
 }
-
-void Session::ReleaseMappedKvBlocks(std::size_t first) noexcept {
-  const auto begin = kv_blocks_.begin() + static_cast<std::ptrdiff_t>(first);
-  const auto end = std::remove(begin, kv_blocks_.end(), kUnmappedKvBlock);
-  kv_unmapped_blocks_ -= std::distance(end, kv_blocks_.end());
-  kv_pool_->Release(std::span(begin, end));
-}
-
 void Session::PrepareKvRestoreRows(std::uint32_t rows) {
   if (!kv_pool_)
     return;
   if (rows > max_context_)
-    throw std::length_error("qwen4exp KV restore exceeds context");
-  const auto need =
+    throw std::length_error("KV rows exceed context");
+  BlockSession().PrepareRestore(
       rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
-           : 0;
-  kv_blocks_.reserve(need);
-  TrimKvRows(rows);
-  const auto previous = kv_blocks_.size();
-  kv_blocks_.resize(need, kUnmappedKvBlock);
-  kv_unmapped_blocks_ += need - previous;
+           : 0);
 }
-
 void Session::EnsureKvRestoreBlock(std::uint32_t logical) {
-  auto& physical = kv_blocks_.at(logical);
-  if (physical != kUnmappedKvBlock)
+  if (!kv_pool_)
     return;
-  physical = kv_pool_->Allocate(1, &kv_reservation_).front();
-  kv_table_host_[logical] = physical;
-  --kv_unmapped_blocks_;
+  BlockSession().EnsureRestoreBlock(logical);
 }
-
 void Session::MapKvBlock(std::uint32_t logical, std::uint32_t physical) {
-  auto& entry = kv_blocks_.at(logical);
-  if (entry == physical)
+  if (!kv_pool_)
     return;
-  kv_pool_->Retain(std::span(&physical, 1));
-  const auto replaced = std::exchange(entry, physical);
-  kv_table_host_[logical] = physical;
-  if (replaced == kUnmappedKvBlock)
-    --kv_unmapped_blocks_;
-  else
-    kv_pool_->Release(std::span(&replaced, 1), kv_reservation_);
+  BlockSession().Map(logical, physical);
 }
-
 void Session::UploadKvTable() {
-  if (!kv_pool_ || kv_blocks_.empty())
+  if (!kv_pool_)
     return;
-  if (kv_unmapped_blocks_)
-    throw std::logic_error("qwen4exp KV restore has unmapped blocks");
-  const auto result = hipMemcpyAsync(kv_table_, kv_table_host_,
-                                     kv_blocks_.size() * sizeof(std::uint32_t),
-                                     hipMemcpyHostToDevice, owner_->stream());
-  if (result != hipSuccess)
-    throw std::runtime_error(hipGetErrorString(result));
+  BlockSession().Upload();
 }
-
 void Session::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
-  if (!kv_pool_ || first >= end)
+  if (!kv_pool_)
     return;
-  const auto check = [](hipError_t result) {
-    if (result != hipSuccess)
-      throw std::runtime_error(hipGetErrorString(result));
-  };
-  const auto& geometry = kv_pool_->geometry();
-  const auto last = std::min<std::size_t>(hip::KvBlockGeometry::BlocksFor(end),
-                                          kv_blocks_.size());
-  for (std::size_t logical = first >> hip::kKvBlockShift; logical < last;
-       ++logical) {
-    const auto shared = kv_blocks_[logical];
-    if (shared == kUnmappedKvBlock)
-      throw std::logic_error("cannot write unmapped qwen4exp KV rows");
-    if (kv_pool_->references(shared) < 2)
-      continue;
-    // Drain graph/table users before changing the pinned table. Copy every
-    // plane: target, predictor and pooled indexer share one physical ID.
-    check(hipStreamSynchronize(owner_->stream()));
-    const auto copy = kv_pool_->Allocate(1, &kv_reservation_).front();
-    try {
-      for (std::size_t plane = 0; plane < geometry.planes().size(); ++plane) {
-        const auto pitch = geometry.layer_pitch(plane);
-        const auto width = geometry.block_bytes(plane);
-        auto* base = kv_pool_->plane_data(plane);
-        check(hipMemcpy2DAsync(base + copy * width, pitch,
-                               base + shared * width, pitch, width,
-                               geometry.planes()[plane].layers,
-                               hipMemcpyDeviceToDevice, owner_->stream()));
-      }
-      check(hipStreamSynchronize(owner_->stream()));
-    } catch (...) {
-      if (hipStreamSynchronize(owner_->stream()) == hipSuccess)
-        kv_pool_->Release(std::span(&copy, 1), kv_reservation_);
-      throw;
-    }
-    kv_blocks_[logical] = copy;
-    kv_table_host_[logical] = copy;
-    try {
-      check(hipMemcpyAsync(kv_table_ + logical, kv_table_host_ + logical,
-                           sizeof(std::uint32_t), hipMemcpyHostToDevice,
-                           owner_->stream()));
-      check(hipStreamSynchronize(owner_->stream()));
-    } catch (...) {
-      kv_pool_->Release(std::span(&shared, 1));
-      throw;
-    }
-    kv_pool_->Release(std::span(&shared, 1));
-  }
+  BlockSession().Unshare(first, end);
+}
+void Session::ReleaseMappedKvBlocks(std::size_t first) noexcept {
+  BlockSession().Release(first);
 }
 
 std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
