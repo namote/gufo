@@ -1,25 +1,11 @@
 # Qwen4 profile kernels
 
-HIP kernels written for one non-Flash-Next profile of the `qwen4exp` engine
-(today Qwen4-35B-A3B, `Profile::kQwen4_35bA3b` in
-[`../../../profiles.hpp`](../../../profiles.hpp)) go here: in practice, the
-kernels imported from upstream gufo's `src/models/qwen4_35b_a3b/` package.
-Shared and Flash-Next kernels stay in [`..`](../README.md) and
-[`../mmq/`](../mmq/VENDOR.md).
-
-Rules for a file here:
-
-- Its header comment names the upstream file it came from as
-  `path@commit` (for example
-  `src/models/qwen4_35b_a3b/kernels/rocm/mmq/mmvq.hip.cpp@816c2f8a`) and says
-  what was changed.
-- It is its own translation unit. It must not move an existing kernel, or a
-  helper an existing kernel uses, out of its current translation unit: that
-  can change the existing kernel's code (see the note at the top of
-  [`../kernels_internal.hpp`](../kernels_internal.hpp)).
-- A route to it is decided from data: the profile table or a shape
-  predicate in [`../../../route_policy.hpp`](../../../route_policy.hpp), never
-  a test of the profile at the call site.
+This directory is frozen. It holds the kernels that were imported from
+upstream gufo's `src/models/qwen4_35b_a3b/` package for the Qwen4-35B-A3B
+profile. Add nothing here: no new profile directory and no new imported
+kernel. [docs/ARCHITECTURE.md](../../../../../../docs/ARCHITECTURE.md)
+(section 11, external-derived code) replaces these files with shape-ruled
+instances of the shared kernels. What is here, for whoever replaces it:
 
 | File | Upstream source | Replaces, for Qwen4 shapes |
 | --- | --- | --- |
@@ -48,8 +34,7 @@ existed, the native Q6_K output-head GEMV (`mul_mat_vec_q6k_dense` and
 `../mmq/qfn_mmq.hip.cpp`. It is built from the vendored llama.cpp headers that
 the `gufo_qwen4exp_mmq` library compiles with its own flags (`get_int_b2`,
 `warp_reduce_sum`, `ggml_hip_dp4a`, the `block_q6_K` and `block_q8_1`
-layouts), and moving it out would change the translation unit of the
-Flash-Next mmq kernels beside it. It serves any profile whose output head is
+layouts). It serves any profile whose output head is
 Q6_K (`route::UploadEncoding::kNativeQ6K`), not Qwen4 alone. The host
 re-encoding of IQ4_NL and Q6_K (`../../../host_reencode.*`) follows upstream's
 upload rules but is host code rewritten here, so it is not a kernel import

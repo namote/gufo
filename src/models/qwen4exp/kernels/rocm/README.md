@@ -29,5 +29,6 @@ translation unit holds one stage:
 | `code_objects.hpp`, `code_object_routes.hpp` | Code-object anchors and the route-keyed choice of the units a model loads |
 | [`qwen4/`](qwen4/README.md) | Kernels of the Qwen4 profile imported from upstream gufo, each with its `path@commit` provenance |
 
-Device code must stay byte-identical when code moves between these files; see
-the note at the top of `kernels_internal.hpp`.
+These kernels move to the shared library by op family
+([docs/ARCHITECTURE.md](../../../../../docs/ARCHITECTURE.md), section 4). Moves
+may change device code; quality and speed decide.

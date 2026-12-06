@@ -50,9 +50,13 @@ cause and fix", 2026-12-05).
   borrowed Q8 activation scratch held because `max_q8_cols` was 8192 on this
   file; the margin depends on a Q8_0 matrix with K >= `hc_count * hidden`
   staying in the upload ("long prompts, code-object loads", 2026-12-05).
-- Verify the reference chain itself: the F32 CPU reference agreed with
-  llama.cpp within 0.1-0.2 nat per logprob before any GPU number was trusted
-  ("accuracy bring-up", 2026-12-04).
+- Verify the reference chain itself against the model's definition before
+  any GPU number is trusted. On this port the F32 CPU reference and llama.cpp
+  agreed within 0.1-0.2 nat per logprob ("accuracy bring-up", 2026-12-04); a
+  disagreement would have been a question, not a verdict.
+- This port imported upstream kernels to close the gap. That is no longer
+  allowed (AGENTS.md "Structure first"); the imported files are listed for
+  replacement in docs/ARCHITECTURE.md section 11.
 
 ## How the gates look now (2026-12-05, `f9695f60`)
 

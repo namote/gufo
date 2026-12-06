@@ -1,0 +1,418 @@
+# Architecture
+
+This is the target structure of gufo and the order in which the code moves to
+it. It is the only design document in the repository. The rules that keep it
+true are the "Structure first" section of [AGENTS.md](../AGENTS.md).
+
+Status, 2026-12-06: the code does not have this shape yet. Each part below
+ends with **Replaces**: the existing code that goes away. A change that lands
+a part deletes that code and that Replaces entry in the same commit. When a
+part turns out wrong, change this file in the commit that changes the code;
+do not write a second design document.
+
+Why: the structural audit of 2026-12-06 found three per-model executors
+with hand-wired fused kernels over a shared layer of about 3 % of the device
+code, and one feature (LoRA, abliteration) touching 79 files. Numbers quoted
+here were rechecked in the code on that date; they describe the starting
+point and leave with their Replaces entry.
+
+Scope: the text models (Qwen3.8 27B, Flash-Next/Qwen4, Inkling 2 Mini).
+The audio, image, video and embedding models keep their layout until a stage
+names them; new code for them still follows the layer rule.
+
+## 1. Layers
+
+```
+serving   src/cli/serve, src/cli      HTTP, scheduler, component cache, CLI
+models    src/models/<model>          config, weight map, layer graph
+families  src/families/<family>       graph blocks and text framing shared by a lineage
+runtime   src/core, src/cache         plan, executor, capacities, speculative, adapt, sampling, cache, registry
+kernels   src/kernels/rocm/<op>       device code by op family
+platform  src/core/platform           OS leaves
+```
+
+- A layer includes only layers below it. No exceptions list.
+- Models never include another model. What two models share moves down: to
+  the family when it is lineage-specific (Qwen chat template, tokenizer,
+  DeltaNet block), otherwise to runtime or kernels.
+- Serving never names a model type or a model architecture string. It sees
+  the registry (section 8) and the runner interface, which lives in runtime.
+- Kernels include no model header and no serving header. Device helpers
+  they need (dequantization, EXL3 device code, HIP utilities) belong to the
+  kernel layer.
+- A family directory exists only while two or more models use it.
+
+Directories are not renamed for their own sake. `src/core` stays the runtime
+layer and `src/cli/serve` stays serving; code moves only when its stage
+(section 11) rewrites it anyway.
+
+**Replaces:** model headers included from serving (`inference_backend.hpp`,
+`openai_chat.cpp`, `http_server.cpp`, `collection_jobs.cpp` include
+`src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
+below (`src/models/inkling2/{descriptor,runner}.hpp`, `src/ext/text.hpp`,
+`src/core/quant/exl3/coverage.cpp`); models including each other (`qwen4exp`
+and `inkling2` include `src/models/qwen/...`;
+`src/kernels/rocm/session/abliteration_row.hpp` includes
+`src/models/qwen/abliteration.hpp`). `src/models/qwen` splits into the family
+(`src/families/qwen`: control tokens, chat templates, tokenizer, shared
+blocks) and the 27B model.
+
+Upstream gufo reorganized along a similar layer direction after the fork
+point. That is noted, not followed: nothing is ported from it, and its
+directory renames, Rust crates, extension ABI and CI layer tables are not
+adopted.
+
+## 2. What a model is
+
+A model directory holds four things and nothing else:
+
+1. **Config**: architecture parameters read from the file, validated by
+   shape rules (ranges, alignments), not by matching a list of known sizes.
+2. **Weight map**: tensor name to role, stored format to upload format.
+3. **Layer graph**: a pure function from config to the op list of one pass
+   (section 3), built from family and runtime blocks.
+4. **Numerics, only where the math differs**: an op no other model has (for
+   example Inkling's MXFP8 decode) lives with the model until a second model
+   needs it, then moves down.
+
+Plus one registration (section 8) and the model's tests. A model directory
+has no kernels for math another model already has, no executor, no
+speculative-decoding loop, no cache-key code, no batch scheduler.
+
+A size variant of an architecture is a config, not a profile enum value.
+Per-size decisions that are measured (cost tables, upload precision) are data
+keyed by shape, with a default computed from the shape.
+
+**Replaces:** `MatchProfile` exact-size matching (`qwen4exp/config.cpp`,
+`profiles.hpp`) becomes shape validation plus measured-data lookup; the
+per-model executors (`qwen4exp/runtime/executor*.{hpp,cpp}`,
+`qwen/hip/{executor,prefill,decode,batched_decode}.cpp`,
+`inkling2/engine.cpp`) shrink to graph builders. `profiles.hpp` and
+`route_policy.hpp` are the good precedent (decided once, exhaustive, CPU
+tested); their content moves into the kernel shape rules (section 4).
+
+## 3. Plan and execute
+
+One executor for every text model, in runtime. A forward pass is two steps.
+
+**Plan (pure, host only).** `BuildPlan(graph, pass)` returns a flat list of
+launches. Inputs: the model's layer graph, the pass kind (prefill, decode,
+verify), the row count, weight formats, which roles carry add-terms
+(section 5) and the capacities (section 9). Each launch names an op, its
+shape and the slots it reads and writes. A slot is a named buffer with a
+format, owned by the plan; nothing remembers raw pointers between calls.
+Plans are cached by their inputs, so planning costs one lookup per pass (the
+executor already does one graph lookup per pass). Adapter choice and scales
+are run-time data read by the launches, not plan inputs, so changing them
+does not rebuild plans or captured graphs.
+
+**Fusion is a rewrite rule on the plan.** A rule is a pattern over adjacent
+launches plus the fused kernel's shape rule: `Gemm, Norm, Rope` becomes
+`GemmNormRope` when that kernel accepts the shape and no other launch reads
+the intermediate slots. Rules live in one table per op family, next to the
+kernel they select; table order decides, first match wins. A feature that a fused kernel
+does not support makes its rule not match; the unfused launches are then the
+plan. Nobody writes a fallback by hand.
+
+**Execute.** The executor walks the list: bind slots, launch, sync where the
+plan says. It holds no route decisions and no flags describing what an
+earlier launch left behind. Graph capture and replay key on the plan, not on
+buffer addresses.
+
+**CPU-testable.** Plans are data. Tests build the plan for every model
+config, pass kind, ragged row count and add-term combination without a GPU
+and check invariants: every slot is written before it is read, in the format
+its reader takes; no registered model shape falls to a generic route without
+a stated reason; launches per pass stay under a bound. A few golden launch
+lists pin the main passes; they are not kept per combination.
+
+Kept simple on purpose: the plan is a flat list, not a graph IR; there is no
+scheduler, cost model or autotuner in it. A rule either matches or does not.
+
+**Replaces:** `Executor` route negotiation in
+`qwen4exp/runtime/executor.hpp` (2500 lines, 103 `mutable`): `PassHandoff`
+(about 16 flags), `StagingCache` (pointer-keyed), `Executor::Combine`
+(route from 8-9 booleans), `LoraFusedRoute`/`LoraAllows` (14 kinds, 26 call
+sites), the `!ablation.on()` checks; then the same in the 27B and Inkling
+executors as their kernels are consolidated. The unmerged `lora-fused` branch
+is not merged.
+## 4. Kernel library
+
+One library, `src/kernels/rocm/`, one directory per op family. A directory
+is created when its first kernel moves in:
+
+| Directory | Contents |
+| --- | --- |
+| `gemm/` | Prefill GEMM per weight format: F16/BF16 WMMA, W8A8, GGUF quant (mmq), EXL3; small-batch variants |
+| `gemv/` | Decode GEMV per weight format, output head |
+| `attention/` | WMMA causal prefill, decode, sparse block selection |
+| `norm/` | RMSNorm and its fused forms |
+| `rope/` | RoPE, YaRN scaling |
+| `moe/` | Router top-k, gather, routed GEMM/GEMV, combine |
+| `recurrent/` | Gated DeltaNet, SSM convolution, history |
+| `kv/` | K/V stores: FP16, KVarN, block table |
+| `epilogue/` | The add-term (section 5), activations, residual and mixer epilogues |
+| `sampling/` | Argmax, log-softmax, candidate selection |
+
+- **One kernel per piece of math.** Head count, hidden size, rank and channel
+  count are run-time arguments by default. A compile-time instance is one
+  line in a shape-keyed table of the family, added only with a measured gain
+  over the run-time form. No file, kernel or launcher is named after a model.
+- **Shape-rule dispatch.** Each kernel publishes its constraint as a pure
+  predicate ("K a multiple of 32", "at least 256 rows", "heads <= 32").
+  Dispatch and fusion rules call the predicate. A `static_assert` ties a
+  compile-time instance to its predicate.
+- **Format is the axis of variation**, not the model: a GEMM exists per
+  (weight format, activation format), and a model picks by its weight map.
+- **Our own kernels.** Libraries we link (hipBLASLt, hipBLAS) are fine.
+  Kernels copied or ported from another project are not; the ones in the
+  tree are listed in section 11 as code to replace.
+- **Operator tests** run each kernel at the real shapes of every registered
+  model and at ragged ones, against the generic route or an independent
+  formula, with a bound stated before measuring.
+
+**Replaces:** `__global__` kernels per model (qwen4exp 159, qwen 136,
+inkling2 116) for RMSNorm, RoPE, W8A8 GEMM, dense F16 WMMA GEMM, WMMA prefill
+attention, KVarN read, argmax, MoE gather; `qwen4exp/kernels/rocm/qwen4/`
+(per-profile instances and the `hc_mix_fused.hip.cpp` copy);
+exact-dimension tables `kFusedHcMixers`, `kQkvEpilogues`, `kWmmaPrefills`,
+`kSsmConvs`, `kMaxHidden`; `qwen/hip/kernels`, `inkling2/hip`.
+Consolidation order, one family per step with a GPU pass each: W8A8, dense
+F16, WMMA attention, KVarN read, then the rest. The winner of each pair is
+decided by net gain (section 10); the other is deleted.
+## 5. One add-term contract
+
+LoRA, steering and abliteration all change a row `y` through a few
+coefficients. One contract, two steps:
+
+```
+t = V^T s        s is the projection input x, the row y itself, or absent (t constant)
+y += U t         then, optionally, rescale y to its norm before the step
+```
+
+| Feature | Where | t | U |
+| --- | --- | --- | --- |
+| LoRA | projection output | `A x` (rank r), per session row, per expert | `B * scale` |
+| Abliteration | residual stream row, per site | `d_j . y` per direction | `-w d_j`, optional norm-preserving rescale |
+| Steering | residual stream row | constant `alpha` | `v` |
+
+- One `AddTerm` type in runtime (`src/core/adapt`) and one device
+  implementation in `kernels/rocm/epilogue/`. A session carries its terms
+  per role and per residual site; the plan attaches them to launches.
+- **Only the `s = x` expand (`y += U t`) may enter a GEMM epilogue.** Terms
+  with `s = y`, the rescale and detector readouts need a whole-row reduction;
+  they are one standalone row op that runs on any slot.
+- A kernel supports the epilogue through that one implementation or not at
+  all. If not, its fusion rule does not match and the plan uses the plain
+  GEMM plus the standalone add-term launch. There is no per-kernel LoRA
+  variant.
+- Order on one row is fixed: LoRA, projection removal, steering add, rescale.
+- Fast paths are added per op family after consolidation (section 4): output
+  head, attention and dense projections. Routed experts stay on the
+  standalone launch until a real adapter is measured slow there. Only one
+  real adapter exists today (head only, rank 24).
+
+**Replaces:** `LoraFusedRoute` and per-model LoRA glue
+(`qwen4exp/runtime/executor_lora.cpp`, `qwen/hip/lora.*`,
+`inkling2/hip/lora.hpp`); the per-model abliteration launchers
+(`qwen4exp/kernels/rocm/abliteration.hip.cpp`,
+`qwen/hip/{ops/abliteration.hpp,kernels/abliteration.hip}`) and the
+`qwen/abliteration.hpp` alias. Kept as the starting implementation:
+`src/core/adapt` (schema, registry, PEFT and GGUF loaders, steering as
+`kAbliterationAddBit`), `src/kernels/rocm/adapt/lora.hpp` and
+`src/kernels/rocm/session/abliteration_row.hpp`.
+
+## 6. Speculative decoding
+
+One module, `src/core/speculative`, three parts:
+
+- `DraftProvider`: propose up to k tokens with probabilities for a session;
+  report its cost per proposed token. Implementations: MTP head, DFlash
+  drafter, DSpark, prompt lookup. A provider is a layer graph run by the same
+  executor, not its own engine.
+- `Verifier`: run the target on the draft in one verify pass, accept the
+  longest valid prefix under the sampling rule, roll back the rest.
+- `WidthPolicy`: choose k to maximize expected emitted tokens per unit cost,
+  from the provider's measured cost and the running acceptance rate. One
+  implementation. A model without a measured cost table uses a default
+  computed from its shape, marked `TEMPORARY(unmeasured)`, never another
+  model's table.
+
+**Replaces:** `qwen4exp/runtime/executor_mtp.cpp` (851 lines),
+`mtp_policy.hpp`, `mtp_costs.hpp` (Qwen4 uses the Flash-Next table);
+`qwen/speculative/{draft_backend.hpp,speculative_verifier.*}` (2250 lines,
+27B only) moves to core as the starting interface; `inkling2/dspark.cpp`
+width control and `dspark_policy.hpp`; `qwen/dflash_policy.hpp`.
+## 7. Cache identity
+
+One generator in `src/cache/identity`. Every persisted or shared state key is
+built by it from named fields:
+
+- registry model id (required; no default), artifact fingerprint, template id;
+- state layout version and K/V format, supplied by the model as fields;
+- the hash of the kernel objects this model's plans launch, derived from the
+  plans, not a hand-kept list and not the whole binary;
+- the session's add-term identity (adapter names, scales, profile hashes);
+- draft provider id and artifact when one is loaded.
+
+A missing field is a compile or load error, never a silent default.
+
+**Replaces:** `src/cli/serve/persistence_identity.cpp` (`kQwen4 ?
+"qwen4-35b-a3b" : "qwen38-flash-next"`, `adapters=none`, whole-binary
+`device_code`), `inkling2/runner.cpp` `BuildIdentity`, the identity strings
+in `inkling2/descriptor.hpp`. Existing disk caches are invalidated once when
+this lands.
+
+## 8. Serving and the registry
+
+- `ModelEntry` in runtime: the architecture strings it accepts, a validator
+  for its own options and a factory returning a runner. Each model registers
+  one entry. One file lists the entries linked into the binary; it is the
+  only place that names models.
+- Serving loads through `Load(ModelSpec)`: a path, the common options and a
+  map of model options, which the CLI forwards without interpreting. The
+  registry finds the entry; the entry validates its own options.
+- All runners implement the one runner interface and use the component
+  cache. There is one way to integrate a model.
+- More than one model per process is not a goal now. The registry does not
+  prevent it; nothing is built for it.
+
+**Replaces:** `InferenceBackend::load` with 17 parameters including
+`models::qwen4exp::HcMode` and `models::inkling2::DensePrecision`; the
+option-validation string chain in `inference_backend.cpp`; the 27B
+and Flash-Next runners inside `inference_backend.cpp` (5210 lines) move to
+their models; `src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
+Deleted as dead (every runner has `UsesComponentCache() == true`):
+`continuation_cache.*`, `continuation_disk_store.*` (3404 lines), their
+tests, the `UsesComponentCache` virtual and the old snapshot virtuals.
+## 9. Limits are capacities
+
+- One `Capacities` value in runtime, fixed at load from the CLI, the model
+  config and the memory budget: decode batch sessions, draft width, context.
+- Host arrays and device tables are sized from it at load. Kernels take
+  counts as arguments.
+- A real kernel limit (threads per block, tile size, and the adapters per
+  row, rank and row spans that size the add-term kernel's shared arrays) is
+  that kernel's shape rule, defined once beside the kernel. It makes a route
+  not match; it caps the product only where no wider kernel exists, and then
+  the limit is stated in the user documentation.
+- Raising a capacity is a configuration change plus a measurement, not a
+  code change.
+- Thresholds are measured or computed from the shape. An unmeasured
+  threshold is marked `TEMPORARY(unmeasured)` and listed in the model's
+  EXPERIMENTS.md until measured.
+
+**Replaces:** `kBatchSessions` (`qwen4exp/runtime/executor.hpp`, 40
+references), `kMaxDecodeBatch` (`qwen/hip/batched_decode.cpp`,
+`inkling2/engine.hpp`), `kDFlashMaxSharedBatch`,
+`inkling2::DSpark::kMaxSessions`. `kMaxSessionLoras`, `kMaxRank` and
+`kMaxSpans` (`kernels/rocm/adapt/lora_types.hpp`, repeated in
+`core/adapt`) become one shape rule of the add-term kernel.
+
+## 10. Numerics policy
+
+- **One compile-flag policy** for all device code, set in one CMake place:
+  the default set, and one named IEEE set for sources that need exact
+  rounding (quantizers, draft-head selection). A source opts into IEEE in one
+  table with its reason. No per-model flag sets. The default is chosen by one
+  measurement across models (candidates: today's qwen4exp set `-O3
+  -ffast-math -fno-finite-math-only`, and plain `-O3`).
+- **Acceptance is net gain over production.** A change is adopted when it is
+  better on speed or on quality (KL, top-1/top-5, long-text NLL against the
+  reference built from the model's definition) and the other loses only a
+  small, stated amount. Output bits may change. Wrong answers against the
+  definition, crashes and cross-session or cache leaks are defects, not
+  trade-offs.
+- **Byte identity is a tool, not a gate.** Use `kerncmp` or output hashes to
+  skip a GPU run when a change is meant to be code-neutral. A difference
+  means "run the quality pass", never "reject" and never "copy instead of
+  edit".
+- A criterion that blocks a net gain is changed, with the reason recorded.
+
+**Replaces:** per-library flags (`qwen4exp`, `inkling2` and `qwen_image_21`
+`CMakeLists.txt`; 27B sets none);
+the rules "device code must stay byte-identical when code moves" and "do not
+move a kernel out of its translation unit" (removed; old text in
+`archive/rules-removed.md`). Reopened by this policy: a fused GDN prefill of
+our own design. The earlier attempt was reverted only for byte identity; our
+split path costs 293 ms at pp2048 where a fused one was traced at 137 ms.
+
+## 11. Migration order
+
+The audit's order is kept. Reason: each stage removes what makes the next
+one expensive. Deleting first shrinks every later diff. The serving split
+and the numerics policy are short and unblock everything. The plan comes
+before kernel consolidation because once launches are plan ops, swapping two
+per-model kernels for one shared kernel is a one-line launcher change checked
+by CPU plan tests; done the other way round, each merged kernel is re-wired
+by hand into three executors. The add-term fast paths come last because they
+go into each consolidated kernel once instead of into about ten kernels per
+model.
+
+Two changes to the audit. The plan/execute split moves only the qwen4exp
+executor; the 27B and Inkling executors move onto the shared executor family
+by family during stage 5, not as two more multi-week rewrites. But the plan
+types live in runtime from the start, and stage 4 also builds the 27B and
+Inkling plans on the CPU, so the plan vocabulary is not frozen on one model.
+
+| Stage | Work | Effort | Check |
+| --- | --- | --- | --- |
+| 0 | Do not merge `lora-fused`. LoRA fast path scope: head, attention, dense | decision | none |
+| 1 | Delete dead code: old continuation cache and tests, old snapshot virtuals, leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests |
+| 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass |
+| 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models |
+| 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps |
+| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling onto the shared executor; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family |
+| 6 | Speculative module: provider, verifier, one width policy | 1 week | greedy draft equals AR, speed per model |
+| 7 | Cache adapters on one skeleton | 1 week | cache functional suites |
+
+### External-derived code to replace
+
+A new model is built from its architecture onto the shared layers
+(AGENTS.md, Structure first). The tree holds code that arrived the other
+way, pasted or ported from another implementation to get a model running.
+It stays until our own shared kernel is a net gain over it, then it is
+deleted; nothing new is added to it.
+
+| Code | Origin | Replaced in |
+| --- | --- | --- |
+| `src/models/qwen4exp/kernels/rocm/mmq/` (about 13k lines: GGUF quant GEMM/GEMV, routed experts) | llama.cpp `ggml-cuda` at `5c0e946`, with changes carried from `antirez/ds4` and `DS4-GB10` | Stage 5, `gemm/` and `gemv/` GGUF-quant families |
+| Native Q6_K output-head GEMV in `mmq/mmvq.hip.cpp`, `mmq/qfn_mmq.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, `gemv/` |
+| `src/models/qwen4exp/kernels/rocm/qwen4/` (`wmma_attention`, `routed_down`, `dense_gemm` instances; `hc_mix_fused.hip.cpp` copy) | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
+| `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
+| ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
+
+Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
+headers). Code without such a note was not traced; no strix-llama.cpp-derived
+path is marked in the tree.
+
+Stages 1 to 3 need no design work and can start at once. Efforts are the
+audit's estimates; none of the proposals has a performance measurement yet,
+so each stage is judged in its GPU pass by net gain over production.
+
+## 12. Choices and their simpler alternatives
+
+| Choice | Simpler alternative | Why not the simpler one |
+| --- | --- | --- |
+| Flat launch plan plus rewrite rules | Keep executor flags, add tests | 103 `mutable`, about 16 handoff flags, 14 LoRA route kinds; LoRA and abliteration touched 79 files; a pointer-keyed cache already raced |
+| One kernel library by op family | Per-model kernels, share by copying | 20 shared of about 630 kernels; fixes land on one model only (grouped raster only qwen4exp, spill fix only 27B) |
+| One add-term epilogue | A LoRA variant per fused kernel | `lora-fused`: +4146/-573 lines in 43 files for one model, unmeasured |
+| Registry, entry validates its options | Keep `load()` parameters | 17 parameters, two model types in the API, a 75-line string chain, 9-10 files to add a model |
+| Capacities at load | Constants | "8 sessions" defined five times |
+| No directory renames | Rename `core` to `runtime`, `cli/serve` to `serving` | Renames add churn with no measured gain; the layer rule does not need them |
+
+Rejected as over-design for now: a graph IR, a plan cost model or autotuner,
+generated kernel instance lists, option-declaration CLI generation, costs
+measured at load, multi-model processes, a plugin ABI.
+
+## 13. Documents
+
+- This file: structure. One file, changed with the code.
+- Measured results: [GFX1151-KNOWHOW.md](GFX1151-KNOWHOW.md) and each
+  model's `BENCHMARKS.md`, `QUALITY.md`, `EXPERIMENTS.md`.
+- User documentation: README, CLI, SERVER, KV-CACHE and the other files in
+  `docs/`.
+- No plan, brief, survey, hand-off or status file is committed. Task briefs
+  live outside the tracked tree (for example `build/`).
+- [archive/](../archive/README.md) holds retired plans and removed rules for
+  reference only. Nothing there is an instruction.

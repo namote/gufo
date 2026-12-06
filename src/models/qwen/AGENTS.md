@@ -12,7 +12,7 @@ Centralizing these constants does not change tokenization or EOS handling.
   and update both language catalogues when shared consumers need them.
 - Preserve independent reference fixtures and rendered-byte goldens. Expected
   results must not be derived solely from the constants they validate.
-- Keep other models' token families in their model directories.
+- Keep another lineage's token family in that lineage's family directory.
 
 ## Catalogue
 

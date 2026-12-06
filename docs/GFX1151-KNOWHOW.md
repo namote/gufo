@@ -1,5 +1,25 @@
 # gfx1151 optimization know-how
 
+> **Note, 2026-12-06 (Structure first).** Acceptance is now net gain over
+> production, and byte identity no longer rejects anything (AGENTS.md
+> "Structure first", [ARCHITECTURE.md](ARCHITECTURE.md) section 10). Entries
+> below that were rejected or reverted **only** because the output or device
+> code was not byte-identical are open again and may be re-measured:
+>
+> - **U4-1 fused GDN prefill (#895)**, reverted in `4f49f025` as "not
+>   byte-identical to the separate launches" ("Upstream U4 imports",
+>   2026-11-09). Later trace: fused 137 ms against our split 293 ms at pp2048
+>   ("Kernel attribution", Qwen4 entries of 2026-12-05). Re-do it as our own
+>   kernel in the shared `recurrent/` family, not as an import.
+>
+> A keyword scan of this file found no other entry whose stated reason is
+> byte or bit identity alone; if you find one, it is open under the same rule.
+> Entries rejected for a measured loss stay closed. Entries that say a
+> candidate "matches upstream" or "ties" record a measurement, not a target:
+> the target is to beat the best external number. `plan/...` and
+> `docs/cache-redesign/...` paths in the text below now live under
+> [`archive/`](../archive/README.md) as historical evidence, not instructions.
+
 This file is the chronological measurement log: newest entries first, every
 measured result, kept or rejected, recorded in the same commit (AGENTS.md).
 The procedure for using it is the
@@ -2581,7 +2601,7 @@ do not globally force the kernel family for other bitrates or tile lengths.
 Evidence: `ai.tools/tmp/test-results/flash-next-quant-20261104/`
 `ngram-speed/RESULTS.json`, `ngram-streams/RESULTS.json`, and retained
 `ngram-streams/opt-reference.safetensors`; execution plan
-[`F3-QUANT-BIT-ALLOCATION.md`](../plan/exl3/archive/F3-QUANT-BIT-ALLOCATION.md).
+[`F3-QUANT-BIT-ALLOCATION.md`](../archive/plan/exl3/archive/F3-QUANT-BIT-ALLOCATION.md).
 
 ## Vemloir Flash-Next EXL3 pack, November 4, 2026
 
@@ -2657,7 +2677,7 @@ on 320x224; final 0.6023%/0.6212%. Existing GGUF all 29 stages byte-exact agains
 retained baseline. Full Gufo C2/native 256K image+repeat succeeds without any
 GGUF mappings,91/91 cached tokens and 0 prefill on repeat. K6 vision residence
 352601088B vs historical BF16 903984064 B saves 525.84 MiB; no matched speed claim.
-[Scope, provenance, failures and limits](../plan/exl3/archive/F3-VISION-NATIVE.md).
+[Scope, provenance, failures and limits](../archive/plan/exl3/archive/F3-VISION-NATIVE.md).
 
 ## Request memory budgeting and KV admission candidate, November 3, 2026
 
@@ -2868,7 +2888,7 @@ can depend on compiler, resources and neighboring work, so measure complete
 span rather than adding isolated kernel times (S:5,8; EFN:52–71,107–108).
 Source audit clarification (no new measurement): that generic probe and the
 existing Q8-weight production overlaps do not cover current EXL3 branch pairs.
-[EXL3 stream candidate audit](../plan/exl3/archive/F3-STREAM-OVERLAP.md) records their
+[EXL3 stream candidate audit](../archive/plan/exl3/archive/F3-STREAM-OVERLAP.md) records their
 joins, workspace aliases and priority. Shared/routed overlap is now qualified;
 GDN Z had weak/negative evidence. See the final stream qualification below.
 
@@ -3608,7 +3628,7 @@ See f3-integ F3-RESUME-RESULTS.md final section and BATCH-QUALIFICATION.json.
 
 No production change; the qualified pp2048 baseline remains 1400.15 tok/s.
 Two healthy, short Nix 10.1 operator windows reused saved outputs and avoided
-full-model inference. [Detailed tables and identities](../plan/exl3/archive/F3-NEXT-MATRIX-SCREEN.md).
+full-model inference. [Detailed tables and identities](../archive/plan/exl3/archive/F3-NEXT-MATRIX-SCREEN.md).
 
 - K32 staging paired with fewer waves was mostly slower: wide dense +21–59%,
   routed BM64 +11–22%; routed BM128 gave gate +2.11% / down −1.97%.
@@ -3662,7 +3682,7 @@ objects, resources, and controls stay in f3-integ `build/f3-prefill-stage` and
   and64 head checks remain exact; hc7 NLL drift+.006600 is not removed.
 
 All detailed operator values, exactness limits, source/runtime fingerprints,
-and receipts: [batch2](../plan/exl3/archive/F3-PREFILL-BATCH2.md) and its linked JSON.
+and receipts: [batch2](../archive/plan/exl3/archive/F3-PREFILL-BATCH2.md) and its linked JSON.
 Units/collector passed before a wrapper0644 packaging fault; mode0755 repair
 changed no ELF bytes, and only the unexecuted benchmarks resumed. Both windows
 passed health fences; the first remains a recorded failure, not relabeled.
@@ -3672,8 +3692,8 @@ passed health fences; the first remains a recorded failure, not relabeled.
 Static inspection, no new build/GPU measurement: 13 matrix specializations in
 preserved Nix ROCm 10.1 stage-screen assembly have 89–214 VGPRs, zero private
 frame, and zero SGPR/VGPR spill counts. This does not cover every kernel in the
-final qualified image. [Metadata and provenance](../plan/exl3/archive/F3-REGISTER-AUDIT.json).
-[Candidate scope](../plan/exl3/archive/F3-SEARCH-STATUS.md#register-pressure-and-kernel-fission)
+final qualified image. [Metadata and provenance](../archive/plan/exl3/archive/F3-REGISTER-AUDIT.json).
+[Candidate scope](../archive/plan/exl3/archive/F3-SEARCH-STATUS.md#register-pressure-and-kernel-fission)
 separates actual spill removal, array scalarization, independent output tiling,
 stage fission, and resource fit for streams. Existing smaller-tile regressions
 remain evidence; high register use alone is not a demonstrated spill bottleneck.
@@ -3693,14 +3713,14 @@ shapes; small K640/N2560 gained at most4.55% before initialization. No persisten
 model cache is added. Partial-group mapping was independently checked; the
 actual release object also passed untimed saved-output checks. Reuse batch512
 collector evidence separately from new2048 operator evidence. See
-[detailed traversal results](../plan/exl3/archive/F3-PREFILL-GRID.md) and its linked JSON.
+[detailed traversal results](../archive/plan/exl3/archive/F3-PREFILL-GRID.md) and its linked JSON.
 
 The dense traversal batch subsequently qualified: pp5121063.05±.22,
 pp20481416.51±.82, pp81921447.47±1.36, d32K pp20481291.03±1.09 tok/s.
 That is +.11/+1.17/+.36/+.80% versus the saved starting batch; pp2048 gains
 +.80% over batch2 alone. Actual release-object exact/guard checks passed;
 batch512 collector evidence was reused under its explicit unchanged scope.
-The >=2000 tok/s target remains unmet. [Qualification](../plan/exl3/archive/F3-PREFILL-GRID-QUALIFICATION.json).
+The >=2000 tok/s target remains unmet. [Qualification](../archive/plan/exl3/archive/F3-PREFILL-GRID-QUALIFICATION.json).
 
 ### Flash-Next compact cold-class closure (2026-11-01)
 
@@ -3716,7 +3736,7 @@ Live classes:127/56/62/155 buckets, carrying4.63/6.50/14.08/74.79% of assignment
 Existing padding-skip already avoids unused WMMAs; four classes reduce staged
 B rows22.21%, but only5.72% beyond split32. The older split32 health-failed
 window remains advisory; this new healthy compact test closes the distinct
-partition/LDS-pressure idea. [Search status and limits](../plan/exl3/archive/F3-SEARCH-STATUS.md).
+partition/LDS-pressure idea. [Search status and limits](../archive/plan/exl3/archive/F3-SEARCH-STATUS.md).
 
 ### Flash-Next stream scheduling screens (2026-11-01, initial operator evidence)
 
@@ -3740,7 +3760,7 @@ The extra refactor is not justified by that small difference. Attention and
 KVarN quantization were excluded. The65-row projection/branch gains24–25% are
 not extrapolated to large-model prefill. All candidate outputs/guards were
 exact, including GDN recurrent/history state and immutable KV prefix. Details,
-512-row results and provenance: [stream ledger](../plan/exl3/archive/F3-STREAM-OVERLAP.md).
+512-row results and provenance: [stream ledger](../archive/plan/exl3/archive/F3-STREAM-OVERLAP.md).
 
 ### Actual release resources and KVarN register selection (2026-11-01)
 
@@ -3766,7 +3786,7 @@ controls are saved once. Production qualification and selection follow below.
 The saved hc7 profile puts this quantizer at10.13ms/24calls versus987+726ms
 for its two largest matrix entries; it is a bounded cleanup, not a claim of
 large whole-model speedup. No new profile was collected.
-[Actual release audit and screen provenance](../plan/exl3/archive/F3-RELEASE-RESOURCE-AUDIT.json).
+[Actual release audit and screen provenance](../archive/plan/exl3/archive/F3-RELEASE-RESOURCE-AUDIT.json).
 
 ### Whole-model stream selection and final closure (2026-11-02)
 
@@ -3798,8 +3818,8 @@ restored baseline. No fresh fullcollector on the cleaned image is claimed.
 KVarN performance usesk4v4; its correctness is separate operator evidence.
 Baseline inference/profile runs:0. Target2000 remains unmet.
 
-[All bounded numeric records](../plan/exl3/archive/F3-STREAM-SCREENS.json),
-[whole-model qualification and scope bridge](../plan/exl3/archive/F3-STREAM-QUALIFICATION.json).
+[All bounded numeric records](../archive/plan/exl3/archive/F3-STREAM-SCREENS.json),
+[whole-model qualification and scope bridge](../archive/plan/exl3/archive/F3-STREAM-QUALIFICATION.json).
 
 
 ### Routed K5 gate/up grouped launch screen (2026-11-02)
@@ -3822,7 +3842,7 @@ Shared, combined and raw-down outputs are exact and finite; output guards pass.
 Gate/up intermediate values were not separately compared. Five linked objects
 match old controls; the kernels TU differs. No fresh independent oracle,
 full-model qualification, baseline run or profile. Prototype/source/objects
-remain in `build/f3-grouped-moe`; [all results and provenance](../plan/exl3/archive/F3-GROUPED-MOE-SCREEN.json).
+remain in `build/f3-grouped-moe`; [all results and provenance](../archive/plan/exl3/archive/F3-GROUPED-MOE-SCREEN.json).
 
 
 ### Current shared5 prefill profile (2026-11-02, user requested)
@@ -3864,7 +3884,7 @@ LDS, dequantization and DRAM stalls. Reuse the actual release no-spill audit.
 Profiled1426.48tok/s is advisory (context4096 versus earlier benchmark8193);
 qualified clean1429.13 remains current. Existing `tools/prof/prof.py` exactly
 cross-checks interval totals; its generic stage map is not used for EXL3
-attribution. [Raw receipt, shapes, coverage and limitations](../plan/exl3/archive/F3-CURRENT-PREFILL-PROFILE.json).
+attribution. [Raw receipt, shapes, coverage and limitations](../archive/plan/exl3/archive/F3-CURRENT-PREFILL-PROFILE.json).
 
 ### Routed MoE ceiling diagnosis (2026-11-02, offline only)
 
@@ -3878,8 +3898,8 @@ prepare full64/128-row inputs. This is logical work, not measured DRAM traffic
 or the current model's routing distribution. Decode/issue competition and LDS
 reuse have historical support, but current causal percentages remain unknown.
 No GPU measurement, production change or quality qualification was added.
-[Calculations/provenance](../plan/exl3/archive/F3-MOE-CEILING-DIAGNOSIS.json) and
-[ordered plan](../plan/exl3/archive/F3-SEARCH-STATUS.md#ordered-improvement-plan) preserve
+[Calculations/provenance](../archive/plan/exl3/archive/F3-MOE-CEILING-DIAGNOSIS.json) and
+[ordered plan](../archive/plan/exl3/archive/F3-SEARCH-STATUS.md#ordered-improvement-plan) preserve
 existing rejected experiments and prioritize dead-subtile preparation before
 conditional trellis-address work, with one final combined qualification.
 
@@ -3902,7 +3922,7 @@ K5 raw-half candidate for a later combined qualification; do not repeatedly
 measure it or claim the original33.4% logical staging reduction as time saved.
 Trellis ISA already uses shared bases/immediate offsets/pointer induction;
 there is no concrete additional address-hoist candidate.
-[All outcomes, artifacts and limits](../plan/exl3/archive/F3-MOE-STAGING-SCREENS.json).
+[All outcomes, artifacts and limits](../archive/plan/exl3/archive/F3-MOE-STAGING-SCREENS.json).
 
 ### HC MoE-combine operand loads, November 2, 2026
 
@@ -3922,7 +3942,7 @@ prototype standalone parity24 also passes. Guards/finite/poison included.
 No baseline replay, model run or profile for the production check. These are
 operator timings, not a whole-prefill speedup; qualified1429.13tok/s remains.
 HcMix gate loads are already grouped in ISA; do not repeat that lead.
-[Failures, all candidates, hashes and receipts](../plan/exl3/archive/F3-HC-LOAD-SCREENS.json).
+[Failures, all candidates, hashes and receipts](../archive/plan/exl3/archive/F3-HC-LOAD-SCREENS.json).
 
 ### Dense X3 K-tail audit (2026-11-02)
 
@@ -3940,7 +3960,7 @@ historical evidence with the largest QKV worse, no aggregate win justifying
 another specialization. These are advisory operator timings, not a confirmed
 model regression. No baseline/profile/model rerun for this screen. Preserve
 prototype and failed pre-GPU manifest check; move to combined HC/MoE batch.
-[All numbers, ISA sites and receipts](../plan/exl3/archive/F3-DENSE-KTAIL-SCREEN.json).
+[All numbers, ISA sites and receipts](../archive/plan/exl3/archive/F3-DENSE-KTAIL-SCREEN.json).
 
 ### HC/MoE combined qualification, November 2, 2026
 
@@ -3963,7 +3983,7 @@ checks pass. Performance uses k4v4/temp0/seed314159/r2. The initial pp2048
 context8193→4096 and is diagnostic only; the final d0 replay restored the
 original512,2048,8192 list and8193 capacity. All attempts are retained; no
 baseline, correctness or d32K rerun. Target2000 is still unmet.
-[Qualification, runtime/code identities and all attempts](../plan/exl3/archive/F3-PREFILL-BATCH6-QUALIFICATION.json).
+[Qualification, runtime/code identities and all attempts](../archive/plan/exl3/archive/F3-PREFILL-BATCH6-QUALIFICATION.json).
 
 ## TG/MTP routed and HC optimization, November 2, 2026
 
@@ -4008,9 +4028,9 @@ C2/4/6/8 correctness passed; their serving throughput was not measured here.
 Complete sampling/batch/rejection/lookup/snapshot/deep-state checks pass.
 Draft policy/costtables and precision are unchanged.75of77codeobjects remain
 identical; only FlashNext general kernels and routed-MoE TUs changed.
-[Qualification](../plan/exl3/archive/F3-TGMTP-QUALIFICATION.json),
-[screens](../plan/exl3/archive/F3-TGMTP-SCREENS.json),
-[flow inventory](../plan/exl3/archive/F3-TGMTP-FLOW.json).
+[Qualification](../archive/plan/exl3/archive/F3-TGMTP-QUALIFICATION.json),
+[screens](../archive/plan/exl3/archive/F3-TGMTP-SCREENS.json),
+[flow inventory](../archive/plan/exl3/archive/F3-TGMTP-FLOW.json).
 
 ## Kyojin target comparison, November 2, 2026
 
@@ -4059,7 +4079,7 @@ acceptance/lookup counts, runtime maps, frozen inputs and published-page SHA
 are retained in the comparison report. Existing numerical qualification and
 its NLL caveat remain unchanged. No Kyojin quality parity is claimed.
 
-[Comparison](../plan/exl3/archive/F3-TGMTP-KYOJIN-COMPARISON.json).
+[Comparison](../archive/plan/exl3/archive/F3-TGMTP-KYOJIN-COMPARISON.json).
 
 
 ## Native EXL3 PLE transition, November 2, 2026
@@ -4089,7 +4109,7 @@ GGUF sidecar. Validate NFC/pretokenizer/added-token contracts, distinguish PLE
 EOS from generation EOS, match native MTP to trunk shards, and bind persistent
 identity to full payloads plus all metadata and source stamps. Preserve the
 existing Nix volume/objects; only the completed export's new unused BuildKit
-records were cleaned after packaging. [Evidence](../plan/exl3/archive/F3-NATIVE-PACK.json).
+records were cleaned after packaging. [Evidence](../archive/plan/exl3/archive/F3-NATIVE-PACK.json).
 
 ## Native PLE host attribution, November 2, 2026
 
@@ -4106,7 +4126,7 @@ These are instrumented host durations, partly overlapped with GPU work; logging
 can hide waits. No uninstrumented-stall bound, worker/SSD bandwidth interference,
 GPU mapped-quantizer attribution or cold/prose generalization is established.
 Observed host cost is small here; profile those unresolved costs before a large
-loader rewrite. [Evidence and scope](../plan/exl3/archive/F3-PLE-HOST-PROFILE.md).
+loader rewrite. [Evidence and scope](../archive/plan/exl3/archive/F3-PLE-HOST-PROFILE.md).
 
 ## Local Kyojin, November 2, 2026
 
@@ -4132,7 +4152,7 @@ User-authorized five-payload internal GGUF removal funded88.82GiB local copy,
 including24.4GiB ngram; external originals/manifests remain. Streamed source
 hashes and destination sizes/fsync checked, no redundant full reread. Existing
 Gufo artifacts preserved. Infra432pass; no Gufo inference change.
-[Receipt and limitations](../plan/exl3/archive/F3-KYOJIN-LOCAL.md).
+[Receipt and limitations](../archive/plan/exl3/archive/F3-KYOJIN-LOCAL.md).
 
 ## Same-pack TG/MTP attribution, November 2, 2026
 
@@ -4163,7 +4183,7 @@ reuse rejected tile/prefetch ledger, preserve arithmetic and qualify realragged
 routes. Do not start with2.77% drafthead approximation or previouslyfailed HC
 int8. C1greedy uses confidence afterinitialcycle; oldcostcurves alone do not
 establish a retuning opportunity. Batch small screens and final qualification.
-[All evidence and limitations](../plan/exl3/archive/F3-KYOJIN-SAME-PACK.md).
+[All evidence and limitations](../archive/plan/exl3/archive/F3-KYOJIN-SAME-PACK.md).
 
 ## Exact live-row routed verification, November 2, 2026
 
@@ -4187,7 +4207,7 @@ batches,32K/cache, and identical AR/MTP output hashes/work counts. MTP d0
 baseline spread. PP1426.88/1460.75 and AR25.20/24.49 are effectively unchanged.
 Do not equate component gains with whole-model gains. All baseline/prototype
 objects remain; no baseline/model remeasurement or extra pipeline profile.
-[Complete evidence and all measured shapes](../plan/exl3/archive/F3-TGMTP-ROWS.md).
+[Complete evidence and all measured shapes](../archive/plan/exl3/archive/F3-TGMTP-ROWS.md).
 
 November 7 generalization removes the K5-only R3/R4 gate, including K3.5/K8,
 and qualifies it together with all-rate Mode3 dead-B staging/K-tail elimination
@@ -4235,7 +4255,7 @@ All three compile with production Nix10.1/O2 and are rejected before GPU
 execution. Compiler evidence does not establish actual latency regression or
 the precise allocator cause. No new correctness/speed claim; existing
 prefill/TG/MTP implementation and saved baselines remain selected.
-[Scope, patches and resources](../plan/exl3/archive/F3-PREFILL-LIVE-TILES.md).
+[Scope, patches and resources](../archive/plan/exl3/archive/F3-PREFILL-LIVE-TILES.md).
 
 ## Flash-Next physical prefix references, November 4, 2026
 
@@ -4263,7 +4283,7 @@ Pi2tasks/6tools pass. PP2048/8192=1372.59/1398.58, AR d0/d32K=24.30/23.59,
 MTP=33.90/76.67tok/s vs saved K6=1374.42/1403.11,24.33/23.58,35.66/76.06.
 Desktop-active timing is advisory; no baseline rerun or full256K replay.
 Pool backing size is unchanged; sharing reduces duplicate block occupancy.
-[Full evidence and limits](../plan/exl3/archive/F3-KV-REFERENCES.md).
+[Full evidence and limits](../archive/plan/exl3/archive/F3-KV-REFERENCES.md).
 
 ## Flash-Next shared K4V4 pool, November 2, 2026
 
@@ -4287,7 +4307,7 @@ No baseline rerun;32K MTP is lookup-heavy. No full two-times-256K inference.
 Actual C4 HTTP,12K long context, process-restart disk restore12352+7 tokens
 (0.486s, same output), Pi1.4.0 three tasks/nine tools pass. Cold/warm identity
 startup85.34/35.15s. Current image4757e04f, Nix10.1 incremental objects retained.
-[All results and provenance](../plan/exl3/archive/F3-SHARED-KV.md).
+[All results and provenance](../archive/plan/exl3/archive/F3-SHARED-KV.md).
 
 
 ### 2026-11-04: Gufo FP16/native256K/C2 serving memory
@@ -4319,7 +4339,7 @@ returnedKFD0. This is a two-row operator/long-shape screen, not full-model
 quality or peak-memory qualification. Existing512 baseline not repeated.
 Main retains8GiB host reserve/100GiB container and module checkpoints.
 Evidence: `ai.tools/tmp/test-results/flash-next-quant-20261104/long-row-pilot/`;
-[conversion/watch](../plan/exl3/archive/F3-CONVERSION-WATCH.md).
+[conversion/watch](../archive/plan/exl3/archive/F3-CONVERSION-WATCH.md).
 
 ### 2026-11-05: c03 calibration state residency repair
 
@@ -4415,7 +4435,7 @@ The new module limit is2h with unchanged RAM8GiB/disk100GiB running floors.
 Full model accuracy/performance remain the final combined qualification.
 Evidence: `ai.tools/tmp/test-results/flash-next-quant-20261104/capture-speed/`,
 `capture-optimization-cpu-active-runtime/`, and `model-job-c03/repair-005-capture-speed/`.
-[Conversion watch and rollout](../plan/exl3/archive/F3-CONVERSION-WATCH.md).
+[Conversion watch and rollout](../archive/plan/exl3/archive/F3-CONVERSION-WATCH.md).
 
 Production activation is confirmed on resumed module009: the first host progress
 record reports4 capture scopes and2048 skipped down calls (9,900,032 expert rows).

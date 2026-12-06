@@ -1,6 +1,6 @@
 ---
 name: optimize-kernel
-description: Procedure for making a Gufo model fast on Strix Halo gfx1151 - new-model bring-up (correctness, then profile against our own measured ceiling, upload formats, routes not taken, upstream last), fast paths by shape rule, temporary-workaround tracking, and the kernel experiment loop with independent quality checks and matched end-to-end measurements.
+description: Procedure for making a Gufo model fast on Strix Halo gfx1151 - new-model bring-up (map onto the shared structure, correctness against the model's own definition, profile against our own measured ceiling, upload formats, routes not taken, external numbers last and only to beat), fast paths by shape rule, temporary-workaround tracking, and the kernel experiment loop with independent quality checks and matched end-to-end measurements.
 metadata:
   origin: gufo
 ---
@@ -18,7 +18,7 @@ matching reference file.
 ## When to use
 
 - A new model, size profile or quantization format is being brought up.
-- A model is slower than our ceiling, than upstream Gufo or than llama.cpp.
+- A model is slower than our ceiling, or than the best external number.
 - Any kernel, route, dispatch, upload-format or precision change on gfx1151.
 - Reviewing such a change.
 
@@ -36,17 +36,23 @@ matching reference file.
 
 ## New-model bring-up checklist (mandatory, in this order)
 
-A new model starts on whatever routes its shapes happen to hit. Our past
-ports lost 40 % prefill to upstream because fast routes were gated on another
-model's exact dimensions, fast paths were switched off "for accuracy" and
-never switched back, and upload formats silently kept fused routes off
-(`references/new-model-lessons.md`). Do every step; write the result of each
-into the model's EXPERIMENTS.md or KNOWHOW entry.
+A new model is built from its definition onto the shared structure
+(AGENTS.md "Structure first", docs/ARCHITECTURE.md); it is never ported from
+another implementation. Our past ports started 40 % slow in prefill because
+fast routes were gated on another model's exact dimensions, fast paths were
+switched off "for accuracy" and never switched back, and upload formats
+silently kept fused routes off (`references/new-model-lessons.md`). Do every
+step; write the result of each into the model's EXPERIMENTS.md or KNOWHOW
+entry.
 
-1. **Correctness against an independent reference.** F32 CPU reference
-   checked against llama.cpp (or the official implementation); per-position
-   KL, top-1/top-5, long-text NLL; batch widths 1, 5, 16 and decode versus
-   prefill. Fix root causes (stale caches, stale deferred state, wrong
+0. **Map the model onto the structure.** From the official config and math:
+   which shared families, plan ops and kernels already cover it, and what is
+   truly new. Build only the new parts, in the shared layer.
+1. **Correctness against the model's own definition.** F32 CPU reference
+   built from the official config and math; per-position KL, top-1/top-5,
+   long-text NLL; batch widths 1, 5, 16 and decode versus prefill. A
+   difference from an external implementation is a question to check against
+   the definition, not proof that we are wrong. Fix root causes (stale caches, stale deferred state, wrong
    normalization source) before touching precision. Any precision or route
    change made only to pass accuracy is a TEMPORARY workaround (rule below).
 2. **Profile immediately against our own ceiling**, not against upstream.
@@ -71,11 +77,12 @@ into the model's EXPERIMENTS.md or KNOWHOW entry.
    compare with the profile from step 2. Every generic fallback needs a reason:
    unqualified kernel, missing format, TEMPORARY workaround, or a measured
    loss. Fix each one under "Fast paths by general rule".
-5. **Only last: matched comparison against upstream Gufo and llama.cpp.** Same
+5. **Only last: measure the best external numbers, to beat them.** Same
    file, preflighted host, alternated processes, a deployed-model control
-   that reproduces its recorded numbers. Use upstream's per-kernel trace to
-   find what is left, not as the target: every matched metric must at least
-   tie, and we aim for our ceiling.
+   that reproduces its recorded numbers. The target is our ceiling. A metric
+   where an external implementation is faster or better is a bug: find the
+   cause in our own profile and fix it by our own design, not by importing
+   or imitating their code.
 
 ## Fast paths by general rule (mandatory)
 
@@ -96,8 +103,7 @@ into the model's EXPERIMENTS.md or KNOWHOW entry.
   CPU-tested.
 - When a kernel body really hard-codes a dimension, the rule names that
   dimension as the kernel's constraint and a `static_assert` keeps the policy
-  and the kernel equal. Generalizing the kernel is preferred to adding a
-  per-model copy.
+  and the kernel equal. Generalize the kernel; never add a per-model copy.
 - Existing exact-dimension gates are debt: when a model hits a generic route
   because of one, convert that gate to a shape rule with operator tests
   rather than adding the new model's dims beside the old ones.
@@ -134,18 +140,22 @@ into the model's EXPERIMENTS.md or KNOWHOW entry.
 4. **Implement and verify the operator.** Build only the affected target.
    Standalone HIP experiments use `tools/bench/build.sh <name>` with
    production-matched allocation and cache state. Operator test at real and
-   ragged shapes against an independent oracle; byte-identity where the
-   contract allows it, otherwise a bound fixed before measuring. Device-code
-   identity of untouched kernels: per-kernel code-object comparison
-   (`tools/prof/kerncmp.py`: strip-debug `.text` and masked `.kd`).
+   ragged shapes against an independent oracle, with a bound fixed before
+   measuring. `tools/prof/kerncmp.py` (per-kernel code-object comparison) may
+   show that untouched kernels are unchanged, to skip their GPU run; a
+   difference means "measure quality and speed", not "reject".
 5. **Review** by a second agent, fix, re-review (AGENTS.md iteration loop).
 6. **Combined pass, once per batch of items.** Preflighted host, production
    binaries (not assertion builds), unprofiled baseline and candidate
    alternated in the same window, deployed-model control first. Accuracy
-   against the independent reference in the same pass. Judge per request and
-   phase at 5 % and 10 ms; keep inconclusive results visibly inconclusive
-   (`references/measurement-and-preflight.md`).
-7. **Adopt or delete.** The winner becomes the default without a switch.
+   against the independent reference in the same pass. Look at each request
+   and phase (the harness flags 5 % and 10 ms differences); report noisy
+   results as noisy (`references/measurement-and-preflight.md`).
+7. **Adopt or delete, by net gain over production** (AGENTS.md "Structure
+   first"): better on speed or quality, the other losing only a small,
+   stated amount. A missed criterion does not reject a net gain; change the
+   criterion and record why. Correctness bugs are never traded.
+   The winner becomes the default without a switch.
    Delete the losing route; do not keep environment switches for rejected
    experiments. Record the result in KNOWHOW, current speeds in
    BENCHMARKS.md, quality evidence in QUALITY.md, a retained/rejected row in

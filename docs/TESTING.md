@@ -114,14 +114,15 @@ Model-owned procedures and outstanding qualification gaps live with the model:
 
 Prefer hand-checkable analytic fixtures or the source checkpoint in a pinned
 official runtime. A promoted Gufo build is a regression reference; agreement
-with it alone does not establish upstream correctness. Record checkpoint
+with it alone does not establish correctness against the model's definition. Record checkpoint
 storage type separately from compute and accumulation precision.
 
-Unchanged-arithmetic refactors retain exact boundaries. Reassociated kernels
-need declared numerical limits and model-level checks. Quantization is
-evaluated against a full-quality teacher with distribution, perplexity, and
-capability gates. Do not loosen tolerances or silently replace goldens to
-admit a change.
+Refactors may change output bits; reassociated kernels need model-level
+quality checks. Quantization is evaluated against a full-quality teacher with
+distribution, perplexity, and capability measures. Adoption is by net gain
+over production ([AGENTS.md](../AGENTS.md), Structure first): a tolerance or
+golden that blocks a net gain is changed openly, with the reason recorded,
+never silently. A wrong answer against the model's definition is a defect.
 
 Golden artifacts record immutable model and oracle revisions, file hashes,
 tokenizer/template identity, prompt/token-stream hashes, dtypes, parameters,

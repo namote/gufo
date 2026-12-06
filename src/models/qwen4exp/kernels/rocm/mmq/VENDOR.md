@@ -22,9 +22,11 @@ V4 Flash copy of this tier (removed on 2026-12-05), which adapted code from
 [licenses/ds4.txt](../../../../../../licenses/ds4.txt) and
 [licenses/DS4-GB10.txt](../../../../../../licenses/DS4-GB10.txt)).
 
-When importing an upstream fix, preserve the Gufo namespace, adapter and
-HIP-only dispatch, update the pin, and run the Flash-Next operator tests
-under `tests/models/qwen4exp/` plus the AR/MTP session replay.
+This tier is frozen: import nothing more into it.
+[docs/ARCHITECTURE.md](../../../../../../docs/ARCHITECTURE.md) (section 11)
+replaces it with our own GGUF-quant GEMM and GEMV families. Until then a
+change here runs the Flash-Next operator tests under `tests/models/qwen4exp/`
+plus the AR/MTP session replay.
 The routed GEMM test compares supported formats against a floating-point
 reference and checks the paired adapter against two separate projections.
 Build and validate through Nix as described in `AGENTS.md`.

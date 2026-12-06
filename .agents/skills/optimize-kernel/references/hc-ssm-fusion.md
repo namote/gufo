@@ -66,7 +66,8 @@ and its date.
 - **Chunked WMMA DeltaNet** was rejected for F16 operand error and pass-split
   dependence ("Upstream U4 imports", 2026-11-09); a fused GDN prefill that was
   not byte-identical to the separate launches was reverted ("Upstream U4",
-  "U5").
+  "U5"). That rejection is open again: byte identity no longer rejects
+  (AGENTS.md "Structure first").
 - Fusing a normalization into the recurrent kernel can break chunk and
   checkpoint invariance; replay the kept prefix from per-token records instead
   of a 3.1 MB/layer snapshot (about -113 MB/session) ("Flash-Next B1", "B2",
