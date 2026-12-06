@@ -37,9 +37,8 @@ inline core::plan::LaunchList PrefillVisitList(
   auto add = [&](std::string_view name, std::vector<Buffer> reads,
                  std::vector<Buffer> writes, unsigned operand = 0,
                  Lane lane = Lane::kMain, bool join = false) {
-    list.launches.emplace_back(Launch{name, Shape::PassRows(0, 0, operand),
-                                      std::move(reads), std::move(writes), ip,
-                                      lane, join});
+    list.Add(name, std::move(reads), std::move(writes), ip,
+             Shape::PassRows(0, 0, operand), lane, join);
   };
   const bool fused_input =
       loop && f.proj && (key & WideCtl) && !(key & PlainKv);
@@ -102,15 +101,17 @@ inline core::plan::LaunchList PrefillVisitList(
   add("CaptureHistory", {proj, hist}, {hist}, 1);
   add("ConvStateUpdate", {proj, hist}, {hist}, 0);
   add("ConvStateUpdate", {proj, hist}, {hist}, 1);
-  if (f.oproj && !(key & PlainOutput))
-    add("OutputDense", {ob}, {ao});
-  else if (f.boproj) {
-    add("OutputPlanes", {ob}, {planes});
-    add("OutputWmma", {planes}, {ao});
-  } else
-    add("OutputGemm", {ob}, {ao});
-  if (output_terms)
-    add("OutputTerms", {ob, ao}, {ao});
+  const families::decoder::RowLaunch op{ip};
+  const bool direct = f.oproj && !(key & PlainOutput),
+             planes_output = !direct && f.boproj;
+  families::decoder::AppendProjection(
+      list,
+      op(direct          ? "OutputDense"
+         : planes_output ? "OutputWmma"
+                         : "OutputGemm",
+         {planes_output ? planes : ob}, {ao}),
+      op(output_terms ? "OutputTerms" : "", {ob, ao}, {ao}),
+      op(planes_output ? "OutputPlanes" : "", {ob}, {planes}));
   add("CaptureHistory", {ao, hist}, {hist}, 2);
   if (ip % c.attn_res_block == 0) {
     add("Conv", {ao, hist}, {x}, 0);
@@ -140,19 +141,25 @@ inline core::plan::LaunchList PrefillVisitList(
   if (expert_start)
     *expert_start = loop && ip + 1 < c.core_end ? list.launches.size()
                                                 : std::dynamic_extent;
+
+  families::decoder::Mlp experts{};
+  Launch dispatch{}, combine{};
   if (split)
-    add("AdaptedExperts", {ids, h}, {expert});
+    experts.gate = op("AdaptedExperts", {ids, h}, {expert});
   else if (fast) {
-    add(f.bmoe ? "MoeGuBf16Wmma" : "MoeGuPrefill",
-        {groups, f.bmoe ? planes : h}, {act});
-    add(f.bmoe ? "MoeDownBf16Wmma" : "MoeDownPrefill", {groups, act}, {expert});
+    experts.gate = op(f.bmoe ? "MoeGuBf16Wmma" : "MoeGuPrefill",
+                      {groups, f.bmoe ? planes : h}, {act});
+    experts.down = op(f.bmoe ? "MoeDownBf16Wmma" : "MoeDownPrefill",
+                      {groups, act}, {expert});
   } else {
-    add("RouteBuild", {ids}, {groups});
-    add("MoeGate", {groups, h}, {act});
-    add("Situ", {act}, {act});
-    add("MoeDown", {groups, act}, {expert});
-    add("MoeCombine", {expert, ids}, {expert});
+    dispatch = op("RouteBuild", {ids}, {groups});
+    experts.gate = op("MoeGate", {groups, h}, {act});
+    experts.activation = op("Situ", {act}, {act});
+    experts.down = op("MoeDown", {groups, act}, {expert});
+    combine = op("MoeCombine", {expert, ids}, {expert});
   }
+  families::decoder::AppendMoe(list, std::move(dispatch), std::move(experts),
+                               std::move(combine));
   add(fast ? "CapturePartials" : "CaptureHistory", {expert, hist}, {hist}, 3);
   if (fast)
     add("MoeTail", {expert, hist, x}, {x, hist});
@@ -171,17 +178,13 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
   const Buffer tokens{"tokens", 0, Format::kI32}, x{"hidden"}, bank{"bank"},
       pre{"prelude"};
   LaunchList list{{tokens}, {x}, {}};
-  auto add = [&](std::string_view name, Buffer in, Buffer out,
-                 unsigned visit = 0) {
-    list.launches.push_back({name, Shape::PassRows(), {in}, {out}, visit});
-  };
-  add("EmbedRows", tokens, x);
-  add("EmbeddingNorm", x, x);
-  add("InputRows", x, x);
-  add("DenseItems", x, x);
+  list.Unary("EmbedRows", tokens, x);
+  list.Unary("EmbeddingNorm", x, x);
+  list.Unary("InputRows", x, x);
+  list.Unary("DenseItems", x, x);
   auto message = [&](std::string_view name, unsigned visit) {
     unsigned b = (c.PhysOfVisit(visit) - c.core_start) & 1;
-    add(name, bank, {"message", b}, visit);
+    list.Unary(name, bank, {"message", b}, visit);
     auto& op = list.launches.back();
     op.lane = Lane::kSide;
     if (inverse)
@@ -190,17 +193,17 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
   for (unsigned v = 0; v < c.n_visits; ++v) {
     const auto ip = c.PhysOfVisit(v);
     if (v == c.core_start)
-      add("SavePrelude", x, pre);
+      list.Unary("SavePrelude", x, pre);
     else if (ip == c.core_start && v != ip) {
-      add("RestorePrelude", pre, bank, v);
+      list.Unary("RestorePrelude", pre, bank, v);
       list.launches.back().reads.push_back(x);
       list.launches.back().writes.push_back(x);
       message("FirstMessage", v);
     }
     const auto slot = c.VisitSlot(v, ip);
     if (draft && DraftTap(slot) >= 0)
-      add("DraftFeature", x, x, v);
-    add("Layer", x, x, v);
+      list.Unary("DraftFeature", x, x, v);
+    list.Unary("Layer", x, x, v);
     if (slot != ip) {
       auto& layer = list.launches.back();
       const unsigned b = (ip - c.core_start) & 1;
@@ -210,10 +213,10 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
       layer.join_before = true;
       if (ip + 1 < c.core_end) {
         message("NextMessage", v + 1);
-        add("ExpertTail", x, x, v);
+        list.Unary("ExpertTail", x, x, v);
       }
     }
-    add("VisitEnd", x, x, v);
+    list.Unary("VisitEnd", x, x, v);
   }
   return list;
 }
@@ -223,18 +226,15 @@ inline core::plan::LaunchList AdaptedExpertList(bool bf16, bool gate_terms,
   const Buffer ids{"experts", 0, Format::kI32}, x{"input"}, g{"groups"},
       gu{"gate_up"}, a{"activation"}, y{"expert_output"}, out{"combined"};
   LaunchList list{{x, ids}, {out}, {}};
-  auto add = [&](std::string_view name, std::vector<Buffer> in, Buffer dst) {
-    list.launches.push_back({name, Shape::PassRows(), std::move(in), {dst}});
-  };
-  add(bf16 ? "Group" : "Sort", {ids}, g);
-  add(bf16 ? "BfGate" : "Gate", {g, x}, gu);
-  if (gate_terms)
-    add("GateTerms", {gu, x, ids}, gu);
-  add("Situ", {gu}, a);
-  add(bf16 ? "BfDown" : "Down", {g, a}, y);
-  if (down_terms)
-    add("DownTerms", {y, a, ids}, y);
-  add("Combine", {ids, y}, out);
+  const families::decoder::RowLaunch op{};
+  families::decoder::AppendMoe(
+      list, op(bf16 ? "Group" : "Sort", {ids}, {g}),
+      {.gate = op(bf16 ? "BfGate" : "Gate", {g, x}, {gu}),
+       .gate_term = op(gate_terms ? "GateTerms" : "", {gu, x, ids}, {gu}),
+       .activation = op("Situ", {gu}, {a}),
+       .down = op(bf16 ? "BfDown" : "Down", {g, a}, {y}),
+       .down_term = op(down_terms ? "DownTerms" : "", {y, a, ids}, {y})},
+      op("Combine", {ids, y}, {out}));
   return list;
 }
 enum RowOutputKey : unsigned {
@@ -247,17 +247,14 @@ inline core::plan::LaunchList RowOutputList(unsigned key) {
   using namespace core::plan;
   const Buffer logits{"logits"}, history{"history"}, features{"features"};
   LaunchList list{{logits, history, features}, {}, {}};
-  auto op = [&](std::string_view name, Buffer src, Buffer dst) {
-    list.launches.push_back({name, Shape::PassRows(), {src}, {dst}});
-  };
   if (key & ArgmaxRows)
-    op("Argmax", logits, {"argmax"});
+    list.Unary("Argmax", logits, {"argmax"});
   if (key & SampleRows)
-    op("Sample", logits, {"token"});
+    list.Unary("Sample", logits, {"token"});
   if (key & CommitHistory)
-    op("CommitHistory", history, history);
+    list.Unary("CommitHistory", history, history);
   if (key & InjectDraft)
-    op("DraftInject", features, {"draft_context"});
+    list.Unary("DraftInject", features, {"draft_context"});
   return list;
 }
 inline core::plan::LaunchList PrefillHeadList(bool logits, bool draft,
@@ -266,20 +263,17 @@ inline core::plan::LaunchList PrefillHeadList(bool logits, bool draft,
   const Buffer x{"hidden"}, norm{"normed"}, logits_out{"logits"},
       feat{"features"};
   LaunchList list{{logits ? norm : x}, {logits ? logits_out : norm}, {}};
-  auto add = [&](std::string_view name, Buffer in, Buffer out) {
-    list.launches.push_back({name, Shape::PassRows(), {in}, {out}});
-  };
   if (logits) {
-    add("HeadGemm", norm, logits_out);
+    list.Unary("HeadGemm", norm, logits_out);
     if (terms)
-      add("HeadTerms", logits_out, logits_out);
-    add("Softcap", logits_out, logits_out);
+      list.Unary("HeadTerms", logits_out, logits_out);
+    list.Unary("Softcap", logits_out, logits_out);
   } else {
-    add("HeadMix", x, norm);
-    add("HeadNorm", norm, norm);
+    list.Unary("HeadMix", x, norm);
+    list.Unary("HeadNorm", norm, norm);
     if (draft) {
-      add("DraftCapture", norm, feat);
-      add("DraftInject", feat, feat);
+      list.Unary("DraftCapture", norm, feat);
+      list.Unary("DraftInject", feat, feat);
     }
   }
   return list;

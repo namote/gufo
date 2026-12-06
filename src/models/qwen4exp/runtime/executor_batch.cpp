@@ -59,9 +59,8 @@ struct Executor::BatchPlans {
     Program inputs, finish[2];  // adapter terms; active batched recurrence
     Program moe[4];             // wide and supplied Q8 rows
     bool shared_gate{};
-    std::uint32_t query_stride{}, qkv_stride{}, z_stride{}, z_offset{};
-    float* Scratch::* qkv{};
-    float* Scratch::* z{};
+    unsigned query_stride{};
+    families::decoder::RecurrentInputs<Scratch> inputs_layout;
   };
   std::vector<Layer> layers;
   Program mtp_kv[2][2], mtp_store[2][2];  // prefill/index; index/sparse
@@ -91,19 +90,11 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   s.z += r * c.SsmValueDim();
   s.qkvz += r * (c.SsmConvChannels() + c.SsmValueDim());
   s.alpha_beta += r * 2 * c.ssm_num_v_heads;
-  s.qn += r * c.SsmKeyDim();
-  s.kn += r * c.SsmKeyDim();
-  s.gdn_raw += r * c.SsmValueDim();
-  s.gdn_out += r * c.SsmValueDim();
-  s.qg += r * (2 * c.AttentionQDim() + 2 * c.AttentionKvDim());
-  s.q += r * c.AttentionQDim();
-  s.attn_gate += r * c.AttentionQDim();
-  s.k += r * c.AttentionKvDim();
-  s.v += r * c.AttentionKvDim();
-  s.iq += r * c.indexer_heads * c.indexer_head_dim;
-  s.ik += r * c.indexer_head_dim;
-  s.mask += r * mask_words_;
-  s.ctx += r * c.AttentionQDim();
+  const auto slice = [r](auto& slot, std::size_t width) {
+    slot = families::decoder::RowOffset(slot, r, width);
+  };
+  s.RecurrentOutputs(c, slice);
+  s.AttentionStage(c, mask_words_, slice);
   if (c.ple_layer >= 0) {
     s.ple_emb += r * c.PleEmbeddingDim();
     s.ple_key += r * c.HcDim();
@@ -116,13 +107,8 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   s.router += r * (c.num_experts + 1);
   s.ids += r * c.num_experts_used;
   s.weights += r * c.num_experts_used;
-  s.gate_e += r * c.num_experts_used * c.expert_ff;
-  s.up_e += r * c.num_experts_used * c.expert_ff;
-  s.down_e += r * c.num_experts_used * c.hidden_size;
-  s.shexp_gate += r * c.shared_expert_ff;
-  s.shexp_up += r * c.shared_expert_ff;
-  s.shexp_out += r * c.hidden_size;
-  s.shexp_half += r * c.shared_expert_ff;
+  s.ExpertStage(c, slice);
+  s.SharedExpert(c, slice);
   if (has_mtp()) {
     s.mtp_h += r * c.HcDim();
     s.mtp_embd += r * c.hidden_size;
@@ -344,11 +330,10 @@ struct Executor::BatchCall {
   bool Router() {
     return e.DenseBatch(l.router, x, e.s_.router, rows, error, mixed);
   }
-  bool Select() {
+  void Select() {
     const auto& c = e.config();
     RouterTopK(e.s_.router, c.num_experts + 1, e.s_.ids, e.s_.weights, rows,
                c.num_experts, c.num_experts_used, e.stream_);
-    return true;
   }
   bool SharedQ8() {
     const auto& up = l.shexp_up;
@@ -413,12 +398,11 @@ struct Executor::BatchCall {
                rows * c.num_experts_used, c.num_experts, 1, e.stream_) == 0 ||
            Fail(error, "batched routed down failed");
   }
-  bool Sum() {
+  void Sum() {
     const auto& c = e.config();
     MoeEpilogue(e.s_.down_e, e.s_.weights, e.s_.shexp_out,
                 e.s_.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, e.stream_);
-    return true;
   }
 
   template<auto W, auto Y>
@@ -471,14 +455,13 @@ struct Executor::BatchCall {
     return e.Dense({e.stream_, e.exl3_, nullptr, mixed}, l.*W, e.s_.mixed,
                    e.s_.*Y, rows, error);
   }
-  bool PrepareSeparate() {
+  void PrepareSeparate() {
     const Config& c = e.config();
     PrepareAttentionKv(
         e.s_.k, e.s_.v, l.attn_k_norm.f32(), session->mtp_.k_cache,
         session->mtp_.v_cache, rows, c.num_kv_heads, c.head_dim, c.rotary_dim,
         &session->control_->mtp_position, c.rope_theta, c.rms_eps, e.stream_,
         session->vision_input_.rope(), e.yarn_, session->mtp_.kv_blocks);
-    return true;
   }
   bool PreparePacked() {
     const Config& c = e.config();
@@ -491,13 +474,12 @@ struct Executor::BatchCall {
                             false, e.yarn_, session->mtp_.kv_blocks) ||
            Fail(error, "MTP cache projection failed");
   }
-  bool StoreIndex() {
+  void StoreIndex() {
     StoreRows(e.s_.ik, session->mtp_.index_k, rows, e.config().indexer_head_dim,
               &session->control_->mtp_position, session->index_capacity_,
               e.stream_);
-    return true;
   }
-  bool PoolIndex() {
+  void PoolIndex() {
     const Config& c = e.config();
     PoolIndexerBlocks(
         session->mtp_.index_k, l.indexer_k_norm.f32(), session->mtp_.block_k,
@@ -505,7 +487,6 @@ struct Executor::BatchCall {
         pool, c.compress_ratio, c.indexer_head_dim, c.rotary_dim, c.rope_theta,
         c.rms_eps, session->index_capacity_, e.stream_,
         session->vision_input_.rope(), e.yarn_, session->mtp_.kv_blocks);
-    return true;
   }
   bool Compact() {
     const Config& c = e.config();
@@ -540,21 +521,21 @@ struct Executor::BatchCall {
                        session->max_context_, sparse, error, false, true,
                        false);
   }
-  bool FinishGroup() {
+  void FinishGroup() {
     const auto& attention = session->attention_[layer];
     e.lora_pass_.plans->batch->quantize_groups(
         attention.kvarn_k, attention.kvarn_v, 0, attention.kvarn_records, 0,
         attention.kv_blocks, e.config().num_kv_heads, 1,
         ((start + rows) >> hip::kKvarnGroupShift) - 1, 1, e.stream_,
         kKvarnRingRows);
-    return true;
   }
   bool Recurrence() {
     const Config& c = e.config();
     const auto& layout = e.lora_pass_.plans->batch->layers[layer];
     return GatedDeltaNetBatch(
                e.batch_gdn_ + layer * kBatchSessions, sessions, max_tokens,
-               active, layout.qkv_stride, layout.z_stride, l.ssm_conv1d.f32(),
+               active, layout.inputs_layout.columns.first_stride,
+               layout.inputs_layout.columns.second_stride, l.ssm_conv1d.f32(),
                l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
                c.ssm_num_k_heads, c.ssm_num_v_heads, c.rms_eps, e.stream_,
                e.format_.stable_conv, e.options_.recurrent_state) ||
@@ -596,45 +577,37 @@ void Executor::PrepareBatchPlans() {
     plans.shared_gate = !(terms & route::kSharedGateTerms);
     plans.query_stride =
         2 * c.AttentionQDim() + (linear || packed ? 2 * c.AttentionKvDim() : 0);
-    if (linear) {
-      plans.qkv = packed ? &Scratch::qkvz : &Scratch::qkv;
-      plans.z = packed ? &Scratch::qkvz : &Scratch::z;
-      plans.z_offset = packed ? c.SsmConvChannels() : 0;
-      plans.qkv_stride = packed ? l.ssm_in.rows : c.SsmConvChannels();
-      plans.z_stride = packed ? l.ssm_in.rows : c.SsmValueDim();
-    }
+    if (linear)
+      plans.inputs_layout = BindRecurrentInputs(l);
     const KernelTable table{
         {"packed",
          linear
-             ? FamilyKernel<B,
-                            &B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>
+             ? FamilyKernel<&B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>
              : FamilyKernel<
-                   B, &B::ProjectHooked<&DeviceLayer::attn_qkv, &Scratch::qg>>},
-        {"grouped", linear ? FamilyKernel<B, &B::GroupGdn>
-                           : FamilyKernel<B, &B::GroupAttention>},
+                   &B::ProjectHooked<&DeviceLayer::attn_qkv, &Scratch::qg>>},
+        {"grouped", linear ? FamilyKernel<&B::GroupGdn>
+                           : FamilyKernel<&B::GroupAttention>},
         {"first",
          linear
-             ? FamilyKernel<B,
-                            &B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>
-             : FamilyKernel<B,
-                            &B::Project<&DeviceLayer::attn_q, &Scratch::qg>>},
+             ? FamilyKernel<&B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>
+             : FamilyKernel<&B::Project<&DeviceLayer::attn_q, &Scratch::qg>>},
         {"second",
-         linear
-             ? FamilyKernel<B, &B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>
-             : FamilyKernel<B, &B::Project<&DeviceLayer::attn_k, &Scratch::k>>},
-        {"value",
-         FamilyKernel<B, &B::Project<&DeviceLayer::attn_v, &Scratch::v>>},
-        {"alpha_beta", FamilyKernel<B, &B::Project<&DeviceLayer::ssm_alpha_beta,
-                                                   &Scratch::alpha_beta>>},
-        {"terms", linear ? (packed ? FamilyKernel<B, &B::GdnTerms<true>>
-                                   : FamilyKernel<B, &B::GdnTerms<false>>)
-                         : FamilyKernel<B, &B::AttentionTerms>},
-        {"recurrence", FamilyKernel<B, &B::Recurrence>},
+         linear ? FamilyKernel<&B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>
+                : FamilyKernel<&B::Project<&DeviceLayer::attn_k, &Scratch::k>>},
+        {"value", FamilyKernel<&B::Project<&DeviceLayer::attn_v, &Scratch::v>>},
+        {"alpha_beta",
+         FamilyKernel<
+             &B::Project<&DeviceLayer::ssm_alpha_beta, &Scratch::alpha_beta>>},
+        {"terms", linear ? (packed ? FamilyKernel<&B::GdnTerms<true>>
+                                   : FamilyKernel<&B::GdnTerms<false>>)
+                         : FamilyKernel<&B::AttentionTerms>},
+        {"recurrence", FamilyKernel<&B::Recurrence>},
         {"output",
-         linear ? FamilyKernel<B, &B::ProjectOutput<&DeviceLayer::ssm_out,
-                                                    &Scratch::gdn_out>>
-                : FamilyKernel<B, &B::ProjectOutput<&DeviceLayer::attn_out,
-                                                    &Scratch::ctx>>}};
+         linear
+             ? FamilyKernel<
+                   &B::ProjectOutput<&DeviceLayer::ssm_out, &Scratch::gdn_out>>
+             : FamilyKernel<
+                   &B::ProjectOutput<&DeviceLayer::attn_out, &Scratch::ctx>>}};
     const Buffer input{linear ? "gdn" : "ctx"}, output{"block_out"};
     const bool grouped_terms =
         linear ? terms & (route::kSsmInputTerms | route::kAlphaTerms)
@@ -653,17 +626,17 @@ void Executor::PrepareBatchPlans() {
       plans.finish[flag] = BuildPlan(std::move(finish), table);
     }
     const KernelTable moe_kernels{
-        {"layer", FamilyKernel<B, &B::MoeLayer>},
-        {"router", FamilyKernel<B, &B::Router>},
-        {"pack", FamilyKernel<B, &B::PackMoe>},
-        {"select", FamilyKernel<B, &B::Select>},
-        {"shared_q8", FamilyKernel<B, &B::SharedQ8>},
-        {"shared_gate", FamilyKernel<B, &B::ExpertSlabs<true>>},
-        {"shared_down", FamilyKernel<B, &B::SharedDown>},
-        {"routed_gate", FamilyKernel<B, &B::ExpertGate>},
-        {"routed_down", FamilyKernel<B, &B::ExpertDown>},
-        {"sum", FamilyKernel<B, &B::Sum>},
-        {"expert_slabs", FamilyKernel<B, &B::ExpertSlabs<false>>}};
+        {"layer", FamilyKernel<&B::MoeLayer>},
+        {"router", FamilyKernel<&B::Router>},
+        {"pack", FamilyKernel<&B::PackMoe>},
+        {"select", FamilyKernel<&B::Select>},
+        {"shared_q8", FamilyKernel<&B::SharedQ8>},
+        {"shared_gate", FamilyKernel<&B::ExpertSlabs<true>>},
+        {"shared_down", FamilyKernel<&B::SharedDown>},
+        {"routed_gate", FamilyKernel<&B::ExpertGate>},
+        {"routed_down", FamilyKernel<&B::ExpertDown>},
+        {"sum", FamilyKernel<&B::Sum>},
+        {"expert_slabs", FamilyKernel<&B::ExpertSlabs<false>>}};
     const bool pair = l.shexp_up.type == GgmlType::kQ8_0 &&
                       l.shexp_gate.type == GgmlType::kQ8_0 &&
                       l.shexp_up.rows == l.shexp_gate.rows &&
@@ -684,8 +657,8 @@ void Executor::PrepareBatchPlans() {
   };
   for (const auto& l : model_->layers())
     add_layer(l);
-  const KernelTable seg_table{{"attention", FamilyKernel<B, &B::AttendSegment>},
-                              {"quantize", FamilyKernel<B, &B::FinishGroup>}};
+  const KernelTable seg_table{{"attention", FamilyKernel<&B::AttendSegment>},
+                              {"quantize", FamilyKernel<&B::FinishGroup>}};
   const Buffer mixed{"mixed"}, ctx{"ctx"}, kv{"kv", 0, Format::kF16},
       records{"records", 0, Format::kBytes};
   for (bool finish : {false, true}) {
@@ -719,23 +692,23 @@ void Executor::PrepareBatchPlans() {
     const bool split = !packed && format_.exl3_weights &&
                        !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v});
     const KernelTable table{
-        {"kv_view", FamilyKernel<B, &B::ProjectKvView>},
-        {"kv_terms", FamilyKernel<B, &B::KvTerms>},
+        {"kv_view", FamilyKernel<&B::ProjectKvView>},
+        {"kv_terms", FamilyKernel<&B::KvTerms>},
         {"key",
-         FamilyKernel<B, &B::ProjectOne<&DeviceLayer::attn_k, &Scratch::k>>},
+         FamilyKernel<&B::ProjectOne<&DeviceLayer::attn_k, &Scratch::k>>},
         {"value",
-         FamilyKernel<B, &B::ProjectOne<&DeviceLayer::attn_v, &Scratch::v>>},
-        {"group_kv", FamilyKernel<B, &B::GroupKv>},
+         FamilyKernel<&B::ProjectOne<&DeviceLayer::attn_v, &Scratch::v>>},
+        {"group_kv", FamilyKernel<&B::GroupKv>},
         {"index",
          FamilyKernel<
-             B, &B::ProjectHooked<&DeviceLayer::indexer_k, &Scratch::ik>>},
-        {"prepare_packed", FamilyKernel<B, &B::PreparePacked>},
-        {"prepare_separate", FamilyKernel<B, &B::PrepareSeparate>},
-        {"store", FamilyKernel<B, &B::StoreIndex>},
-        {"pool", FamilyKernel<B, &B::PoolIndex>},
-        {"compact", FamilyKernel<B, &B::Compact>},
-        {"tail", FamilyKernel<B, &B::ProjectTail>},
-        {"single_tail", FamilyKernel<B, &B::ProjectSingleTail>}};
+             &B::ProjectHooked<&DeviceLayer::indexer_k, &Scratch::ik>>},
+        {"prepare_packed", FamilyKernel<&B::PreparePacked>},
+        {"prepare_separate", FamilyKernel<&B::PrepareSeparate>},
+        {"store", FamilyKernel<&B::StoreIndex>},
+        {"pool", FamilyKernel<&B::PoolIndex>},
+        {"compact", FamilyKernel<&B::Compact>},
+        {"tail", FamilyKernel<&B::ProjectTail>},
+        {"single_tail", FamilyKernel<&B::ProjectSingleTail>}};
     const Buffer k{"k"}, v{"v"}, stack{"packed_kv"}, ik{"index_key"},
         out{"block_out"};
     for (bool phase : {false, true}) {
@@ -1035,7 +1008,7 @@ struct Executor::MtpHeadPass {
   bool Q4kDraftRow(const MtpHeadItem& item) {
     return e.model_->has_draft_copy() && item.output.token == nullptr;
   }
-  bool norm() {
+  void norm() {
     for (std::uint32_t i = 0; i < n; ++i) {
       RmsNormRows(items[i].session->mtp_.h, head.norm.f32(),
                   base.xn + std::size_t{slot[i]} * e.config().HcDim(), 1,
@@ -1043,7 +1016,6 @@ struct Executor::MtpHeadPass {
                   e.stream_);
     }
     s_ = base;
-    return true;
   }
   bool mix() {
     if (!e.HcMixBatch(head, nullptr, true, base.mixed, nullptr, n, error, {},
@@ -1206,42 +1178,40 @@ void Executor::BindMtpBatchPlans() {
   using B = MtpBatchPass;
   for (unsigned cache = 0; cache < mtp_batch_plans_.size(); ++cache)
     mtp_batch_plans_[cache] = build([&](auto add) {
-      add("embedding", FamilyKernel<B, &B::embedding>, {{"inputs"}}, {{"emb"}});
-      add("hidden", FamilyKernel<B, &B::hidden>, {{"inputs"}}, {{"hidden"}});
-      add("project", FamilyKernel<B, &B::project>, {{"emb"}, {"hidden"}},
+      add("embedding", FamilyKernel<&B::embedding>, {{"inputs"}}, {{"emb"}});
+      add("hidden", FamilyKernel<&B::hidden>, {{"inputs"}}, {{"hidden"}});
+      add("project", FamilyKernel<&B::project>, {{"emb"}, {"hidden"}},
           {{"res"}});
-      add("mix", FamilyKernel<B, &B::mix>, {{"res"}}, {{"mixed"}, {"qkv"}});
+      add("mix", FamilyKernel<&B::mix>, {{"res"}}, {{"mixed"}, {"qkv"}});
       if (cache) {
-        add("cache", FamilyKernel<B, &B::cache>, {{"qkv"}}, {{"kv"}});
+        add("cache", FamilyKernel<&B::cache>, {{"qkv"}}, {{"kv"}});
       } else {
-        add("attention", FamilyKernel<B, &B::attention>, {{"qkv"}}, {{"ctx"}});
-        add("tail", FamilyKernel<B, &B::prepare_tail>, {{"ctx"}, {"res"}},
+        add("attention", FamilyKernel<&B::attention>, {{"qkv"}}, {{"ctx"}});
+        add("tail", FamilyKernel<&B::prepare_tail>, {{"ctx"}, {"res"}},
             {{"tail"}});
-        add("ffn_mix", FamilyKernel<B, &B::ffn_mix>, {{"tail"}}, {{"ffn"}});
-        add("experts", FamilyKernel<B, &B::experts>, {{"ffn"}}, {{"res"}});
-        add("carry", FamilyKernel<B, &B::carry>, {{"res"}}, {{"hidden"}});
+        add("ffn_mix", FamilyKernel<&B::ffn_mix>, {{"tail"}}, {{"ffn"}});
+        add("experts", FamilyKernel<&B::experts>, {{"ffn"}}, {{"res"}});
+        add("carry", FamilyKernel<&B::carry>, {{"res"}}, {{"hidden"}});
       }
     });
   using H = MtpHeadPass;
   for (unsigned key = 0; key < mtp_head_plans_.size(); ++key)
     mtp_head_plans_[key] = build([&](auto add) {
-      add("norm", FamilyKernel<H, &H::norm>, {{"inputs"}}, {{"xn"}});
-      add("mix", FamilyKernel<H, &H::mix>, {{"xn"}}, {{"x"}});
+      add("norm", FamilyKernel<&H::norm>, {{"inputs"}}, {{"xn"}});
+      add("mix", FamilyKernel<&H::mix>, {{"xn"}}, {{"x"}});
       if (key == 0)
-        add("full", FamilyKernel<H, &H::full>, {{"x"}}, {{"logits"}});
+        add("full", FamilyKernel<&H::full>, {{"x"}}, {{"logits"}});
       if (key == 1)
-        add("mixed_head", FamilyKernel<H, &H::mixed_head>, {{"x"}},
-            {{"logits"}});
+        add("mixed_head", FamilyKernel<&H::mixed_head>, {{"x"}}, {{"logits"}});
       if (key == 2)
-        add("subset_exl3", FamilyKernel<H, &H::subset_exl3>, {{"x"}},
+        add("subset_exl3", FamilyKernel<&H::subset_exl3>, {{"x"}},
             {{"logits"}});
       if (key == 3)
-        add("subset", FamilyKernel<H, &H::subset>, {{"x"}}, {{"logits"}});
+        add("subset", FamilyKernel<&H::subset>, {{"x"}}, {{"logits"}});
       if (key != 2)
-        add("terms", FamilyKernel<H, &H::terms>, {{"x"}, {"logits"}},
+        add("terms", FamilyKernel<&H::terms>, {{"x"}, {"logits"}},
             {{"logits"}});
-      add("sample", FamilyKernel<H, &H::sample>, {{"logits"}},
-          {{"candidates"}});
+      add("sample", FamilyKernel<&H::sample>, {{"logits"}}, {{"candidates"}});
     });
 }
 
@@ -2041,9 +2011,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         } else if (l.linear) {
           if (batch_gdn) {
             const auto& state = session.linear_[il];
+            const auto [qkv, z] = layout.inputs_layout.Bind(view);
             batch_gdn_host_[il * kBatchSessions + i] = {
-                view.*layout.qkv, view.*layout.z + layout.z_offset,
-                view.alpha_beta, state.conv_state,
+                qkv, z, view.alpha_beta, state.conv_state,
                 // Short convolution saves history in registers, so each
                 // request needs only its own token rows of staging.
                 base.conv_scratch +

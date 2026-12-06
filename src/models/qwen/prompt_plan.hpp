@@ -28,7 +28,7 @@ struct PromptRules {
   bool kvarn{}, fused_qk{}, wmma{}, split_ssm{}, epilogue_q8{}, norm_q8{},
       blas_lt{}, directions{};
 };
-struct PromptFragment : TextFragment {
+struct PromptFragment : Fragment {
   const ModelConfig& c;
   const QwenLayerWeights& w;
   unsigned key;
@@ -37,7 +37,8 @@ struct PromptFragment : TextFragment {
   static constexpr std::string_view slots[] = {"qg", "k",     "v",    "qkv",
                                                "z",  "alpha", "beta", "ao",
                                                "so", "gate",  "up",   "down"};
-  void MatrixOp(TextMatrix r, unsigned m, unsigned k) {
+  core::plan::Launch Matrix(TextMatrix r, unsigned m, unsigned k,
+                            core::plan::Launch& convert) {
     const auto& weight = PromptWeight(w, r);
     const bool input = r <= Wb || r == Wg || r == Wu;
     const auto x = core::plan::Buffer{input                ? "normed"
@@ -48,39 +49,38 @@ struct PromptFragment : TextFragment {
     const core::plan::Buffer resident{"matrix", static_cast<unsigned>(r),
                                       core::plan::Format::kBytes};
     list.inputs.push_back(resident);
-    auto op = [&](std::string_view name) {
-      Add(name, {resident, x}, {y}, m, k, r);
+    const auto op = [&](auto name) {
+      return Op(name, {resident, x}, {y}, m, k, r);
     };
-    if (weight.exl3) {
-      op("exl3");
-      return;
-    }
-    if (half()) {
-      op("half_gemm");
-      return;
-    }
-    const auto result =
-        ResolveQwenGemmRoute({weight.type, 1, m, k, QwenGemmMode::kHipPrefill});
-    switch (result.route) {
+    if (weight.exl3)
+      return op("exl3");
+    if (half())
+      return op("half_gemm");
+    switch (
+        ResolveQwenGemmRoute({weight.type, 1, m, k, QwenGemmMode::kHipPrefill})
+            .route) {
       case QwenGemmRoute::kHipPrefillBf16Fp32:
-        op("bf16_gemm");
-        break;
+        return op("bf16_gemm");
       case QwenGemmRoute::kHipPrefillF32Blas:
-        op("f32_gemm");
-        break;
+        return op("f32_gemm");
       case QwenGemmRoute::kHipPrefillQuantDirect:
         if (PromptQuant(weight))
-          op("q8_gemm");
-        else if (key & Multi) {
-          Add("dequant", {resident}, {{"unpacked_weight"}}, m, k, r);
-          Add(rules.blas_lt && m >= 1024 && k >= 1024 ? "lt_gemm" : "blas_gemm",
-              {x, {"unpacked_weight"}}, {y}, m, k, r);
-        } else
-          op("quant_gemm");
-        break;
+          return op("q8_gemm");
+        if (!(key & Multi))
+          return op("quant_gemm");
+        convert = Op("dequant", {resident}, {{"unpacked_weight"}}, m, k, r);
+        return Op(
+            rules.blas_lt && m >= 1024 && k >= 1024 ? "lt_gemm" : "blas_gemm",
+            {x, {"unpacked_weight"}}, {y}, m, k, r);
       default:
         throw std::invalid_argument("unsupported Qwen prompt matrix");
     }
+  }
+  void MatrixOp(TextMatrix role, unsigned m, unsigned k) {
+    core::plan::Launch convert{};
+    auto matrix = Matrix(role, m, k, convert);
+    families::decoder::AppendProjection(list, std::move(matrix), {},
+                                        std::move(convert));
   }
   void Norm(bool ffn, bool quant) {
     bool rotated = ffn ? w.rotation.ffn_in : w.rotation.attn_in;
@@ -93,22 +93,28 @@ struct PromptFragment : TextFragment {
     const bool mlp = r == Wd || r == WdPacked;
     const auto x = core::plan::Buffer{mlp ? "activation" : "context"},
                y = core::plan::Buffer{slots[r == WdPacked ? Wd : r]};
-    if (half() && !(key & Direction))
-      Add("half_residual", {x, {"hidden"}}, {{"hidden"}}, c.hidden_size, k, r);
-    else
-      MatrixOp(r, c.hidden_size, k);
-    if (key & (mlp ? DownTerms : WriterTerms)) {
-      const auto target =
-          half() && !(key & Direction) ? core::plan::Buffer{"hidden"} : y;
-      Term(true, adapt::AddTerm::kLora,
-           half() ? "half_writer_terms" : "writer_terms", {x, target}, {target},
-           c.hidden_size, k, r);
-    }
-    if (!half() || (key & Direction)) {
-      Term(rules.directions, adapt::AddTerm::kAbliteration, "writer_direction",
-           {y}, {y}, 0, 0, r);
+    const bool folded = half() && !(key & Direction);
+    const auto target = folded ? core::plan::Buffer{"hidden"} : y;
+    core::plan::Launch convert{};
+    auto matrix = folded ? Op("half_residual", {x, {"hidden"}}, {target},
+                              c.hidden_size, k, r)
+                         : Matrix(r, c.hidden_size, k, convert);
+    core::plan::Launch term{};
+    if (key & (mlp ? DownTerms : WriterTerms))
+      term = Op(half() ? "half_writer_terms" : "writer_terms", {x, target},
+                {target}, c.hidden_size, k, r);
+    families::decoder::AppendProjection(list, std::move(matrix),
+                                        std::move(term), std::move(convert));
+    if (!folded) {
+      auto direction =
+          Op(rules.directions ? "writer_direction" : "", {y}, {y}, 0, 0, r);
       if (mlp || half())
-        Add("residual", {{"hidden"}, y}, {{"hidden"}}, 0, 0, r);
+        families::decoder::AppendResidual(
+            list, Op("residual", {{"hidden"}, y}, {{"hidden"}}, 0, 0, r),
+            std::move(direction));
+      else if (rules.directions)
+        adapt::AppendAddTerm(list, adapt::AddTerm::kAbliteration,
+                             std::move(direction));
     }
   }
 };
@@ -146,16 +152,17 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
     if (rules.fused_qk)
       f.Add("qk_store", {{"q"}, {"k"}, {"v"}, cache}, {{"q"}, {"k"}, cache});
     else {
-      if (!w.attn_q_norm.empty())
-        f.Add("q_norm", {{"q"}}, {{"q"}});
-      if (!w.attn_k_norm.empty())
-        f.Add("k_norm", {{"k"}}, {{"k"}});
-      f.Add("rope", {{"q"}, {"k"}}, {{"q"}, {"k"}});
+      families::decoder::AppendNormRope(
+          f, Buffer{"q"}, Buffer{"k"}, w.attn_q_norm.empty() ? "" : "q_norm",
+          w.attn_k_norm.empty() ? "" : "k_norm", "rope");
     }
-    f.Add(rules.kvarn  ? (key & KvarnShort ? "kvarn_pass" : "kvarn_prefill")
-          : rules.wmma ? "wmma"
-                       : "attention",
-          {{"q"}, {"k"}, {"v"}, {"z"}, cache}, {{"context"}, cache});
+    families::decoder::AppendAttention(
+        {"attention", key & KvarnShort ? "kvarn_pass" : "kvarn_prefill",
+         "wmma"},
+        {rules.kvarn, rules.wmma}, [&](auto name, bool, unsigned) {
+          f.Add(name, {{"q"}, {"k"}, {"v"}, {"z"}, cache},
+                {{"context"}, cache});
+        });
     if (w.rotation.attn_out_in)
       f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Wo);
   } else {
@@ -171,14 +178,17 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
     f.Add("capture_ssm", {{"qkv"}, {"alpha"}, {"beta"}}, {});
     Buffer state{"state", c.SsmLayerIndex(l)};
     f.list.inputs.push_back(state);
-    f.Add(rules.split_ssm ? "row_split" : "recur",
-          {{"qkv"}, {"z"}, {"alpha"}, {"beta"}, state}, {state, {"context"}}, 0,
-          0,
-          (f.half() ? 2u : 0u) |
-              (!f.half() && !(key & WriterTerms) && PromptQuant(w.ssm_out) &&
-                       rules.epilogue_q8
-                   ? 1u
-                   : 0u));
+    const unsigned epilogue =
+        (f.half() ? 2u : 0u) |
+        (!f.half() && !(key & WriterTerms) && PromptQuant(w.ssm_out) &&
+                 rules.epilogue_q8
+             ? 1u
+             : 0u);
+    families::decoder::AppendRecurrent(
+        f.list,
+        f.Op(rules.split_ssm ? "row_split" : "recur",
+             {{"qkv"}, {"z"}, {"alpha"}, {"beta"}}, {}, 0, 0, epilogue),
+        state, {}, {}, {{"context"}});
     if (!rules.split_ssm && w.rotation.ssm_out_in)
       f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Ws);
   }
@@ -219,49 +229,53 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
   if (!f.half() && !q8_norm)
     f.Add("quantize", {{"normed"}}, {{"normed"}}, c.hidden_size);
   const bool rotated = w.rotation.ffn_down_in;
-  TextMatrix down = Wd;
+  using core::plan::Buffer;
+  const Buffer in{"normed"}, gate{"gate"}, up{"up"}, act{"activation"};
+  families::decoder::Mlp mlp{};
+  bool packed = false, convert_activation = false;
+  const auto matrix = [&](TextMatrix role, core::plan::Launch& convert) {
+    return f.Matrix(role, c.intermediate_size, c.hidden_size, convert);
+  };
   if (f.half() && !(rotated || (key & GateTerms))) {
+    packed = true;
     if (hip::SupportsDualHalfGate(w.ffn_gate.type, w.ffn_up.type))
-      f.Add("half_pair", {{"normed"}}, {{"activation"}});
+      mlp.gate = f.Op("half_pair", {in}, {act});
     else {
-      f.MatrixOp(Wg, c.intermediate_size, c.hidden_size);
-      f.Add("half_up_swiglu", {{"gate"}, {"normed"}}, {{"activation"}});
+      mlp.gate = matrix(Wg, mlp.convert);
+      mlp.up = f.Op("half_up_swiglu", {gate, in}, {act});
     }
-    down = WdPacked;
   } else if (!f.half() && paired && w.ffn_gate.type == core::GgmlType::kQ8_0 &&
              (key & Dual) && !(key & (GateTerms | DownTerms)) && !rotated &&
              PromptQuant(w.ffn_down)) {
-    f.Add("pair_q8_swiglu", {{"normed"}}, {{"activation"}});
-    down = WdPacked;
+    mlp.gate = f.Op("pair_q8_swiglu", {in}, {act});
+    packed = true;
   } else {
     if (!f.half() && paired)
-      f.Add("pair_q8", {{"normed"}}, {{"gate"}, {"up"}});
+      mlp.gate = f.Op("pair_q8", {in}, {gate, up});
     else {
-      f.MatrixOp(Wg, c.intermediate_size, c.hidden_size);
-      f.MatrixOp(Wu, c.intermediate_size, c.hidden_size);
+      mlp.gate = matrix(Wg, mlp.convert);
+      mlp.up = matrix(Wu, mlp.up_input);
     }
     if (key & GateTerms)
-      f.Term(true, adapt::AddTerm::kLora,
-             f.half() ? "half_gate_terms" : "gate_terms",
-             {{"normed"}, {"gate"}, {"up"}}, {{"gate"}, {"up"}});
-    if (f.half())
-      f.Add(rotated ? "half_rotate_swiglu" : "half_swiglu", {{"gate"}, {"up"}},
-            {{"activation"}});
-    else if (!(key & DownTerms) && PromptQuant(w.ffn_down))
-      f.Add(rotated ? "rotate_q8_swiglu" : "q8_swiglu", {{"gate"}, {"up"}},
-            {{"activation"}});
-    else {
-      f.Add(rotated ? "plain_swiglu" : "bf16_swiglu", {{"gate"}, {"up"}},
-            {{"activation"}});
-      if (rotated) {
-        f.Add("rotate_down", {{"activation"}}, {{"activation"}});
-        f.Add("bf16_down", {{"activation"}}, {{"activation"}});
-      }
-      f.Add("quantize", {{"activation"}}, {{"activation"}},
-            c.intermediate_size);
-    }
+      mlp.gate_term = f.Op(f.half() ? "half_gate_terms" : "gate_terms",
+                           {in, gate, up}, {gate, up});
+    const bool q8 = !(key & DownTerms) && PromptQuant(w.ffn_down);
+    const auto activation =
+        f.half() ? (rotated ? "half_rotate_swiglu" : "half_swiglu")
+        : q8     ? (rotated ? "rotate_q8_swiglu" : "q8_swiglu")
+                 : (rotated ? "plain_swiglu" : "bf16_swiglu");
+    mlp.activation = f.Op(activation, {gate, up}, {act});
+    convert_activation = !f.half() && !q8;
   }
-  f.Writer(down, c.intermediate_size);
+  families::decoder::AppendDenseMlp(f.list, std::move(mlp));
+  if (convert_activation) {
+    if (rotated) {
+      f.Add("rotate_down", {act}, {act});
+      f.Add("bf16_down", {act}, {act});
+    }
+    f.Add("quantize", {act}, {act}, c.intermediate_size);
+  }
+  f.Writer(packed ? WdPacked : Wd, c.intermediate_size);
   f.Term(rules.directions, adapt::AddTerm::kAbliteration, "residual_direction",
          {{"hidden"}}, {{"hidden"}});
   return std::move(f.list);

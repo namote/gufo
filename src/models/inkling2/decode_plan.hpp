@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/hip/fast_plan.hpp"
 
@@ -70,59 +70,63 @@ inline int DraftTap(unsigned slot) {
   return slot == 5 ? 0 : slot == 29 ? 1 : slot == 47 ? 2 : -1;
 }
 
-template<class Add>
-void DecodeExperts(const fast::LayerPlan& f, DecodeShape key, Add add) {
-  using core::plan::Buffer;
-  const Buffer h{"expert_input"},
-      ids{"expert_ids", 0, core::plan::Format::kI32},
-      groups{"groups", 0, core::plan::Format::kI32},
-      quant{"quantized", 0, core::plan::Format::kQ8}, act{"activation"},
-      expert{"expert_output"};
-  auto op = [&](auto name, std::vector<Buffer> in, std::vector<Buffer> out) {
-    add(name, std::move(in), std::move(out));
-  };
-  if (f.moe >= 0) {
-    if (key.has(DecodeShape::GroupExperts)) {
-      op("RouteGroup", {ids}, {groups});
-      op("QuantExpertInput", {h}, {quant});
-      op("GroupedGate", {quant, groups}, {act});
-      op("QuantExpertActivation", {act}, {quant});
-      op("GroupedDown", {quant, groups, ids}, {expert});
-    } else if (f.moe == fast::kPlanMoeNvfp4)
-      op("FusedExperts", {h, ids}, {expert});
-    else {
-      op("ExpertGate", {h, ids}, {act});
-      op("ExpertDown", {act, ids}, {expert});
-    }
-  } else {
-    op(f.bmoe ? "RouteGroup" : "RouteBuild", {ids}, {groups});
-    op(f.bmoe ? "Bf16ExpertGate" : "GenericExpertGate", {h, groups}, {act});
-    op("ExpertSitu", {act}, {act});
-    op(f.bmoe ? "Bf16ExpertDown" : "GenericExpertDown", {act, groups},
-       {expert});
-    op("CombineExperts", {expert, ids}, {expert});
-  }
-}
-template<class Add>
-void DecodeHead(const fast::DecodePlan& format, DecodeShape key, Add add) {
-  using core::plan::Buffer;
-  const Buffer norm{"head_norm"}, logits{"logits"},
-      quant{"quantized", 0, core::plan::Format::kQ8};
-  auto op = [&](auto name, Buffer in, Buffer out) {
-    add(name, std::vector<Buffer>{in}, std::vector<Buffer>{out});
-  };
-  if (format.head_fast) {
-    if (key.has(DecodeShape::FullTile)) {
-      op("QuantHead", norm, quant);
-      op("HeadMma", quant, logits);
-    } else
-      op("HeadQ8", norm, logits);
-  } else if (format.head_bf16)
-    op("HeadBf16", norm, logits);
+inline core::plan::LaunchList DecodeExperts(const fast::LayerPlan& f,
+                                            DecodeShape key, unsigned layer,
+                                            unsigned slot) {
+  using namespace core::plan;
+  using namespace families::decoder;
+  const Buffer h{"expert_input"}, ids{"expert_ids", 0, Format::kI32},
+      groups{"groups", 0, Format::kI32}, quant{"quantized", 0, Format::kQ8},
+      act{"activation"}, out{"expert_output"};
+  LaunchList list{{ids, h}, {out}, {}};
+  const RowLaunch op{layer, Shape::PassRows(0, 0, slot)};
+  Launch dispatch{}, combine{};
+  Mlp experts{};
+  if (f.moe < 0) {
+    dispatch = op(f.bmoe ? "RouteGroup" : "RouteBuild", {ids}, {groups});
+    experts.gate =
+        op(f.bmoe ? "Bf16ExpertGate" : "GenericExpertGate", {h, groups}, {act});
+    experts.activation = op("ExpertSitu", {act}, {act});
+    experts.down = op(f.bmoe ? "Bf16ExpertDown" : "GenericExpertDown",
+                      {act, groups}, {out});
+    combine = op("CombineExperts", {out, ids}, {out});
+  } else if (key.has(DecodeShape::GroupExperts)) {
+    dispatch = op("RouteGroup", {ids}, {groups});
+    experts.convert = op("QuantExpertInput", {h}, {quant});
+    experts.gate = op("GroupedGate", {quant, groups}, {act});
+    experts.down_input = op("QuantExpertActivation", {act}, {quant});
+    experts.down = op("GroupedDown", {quant, groups, ids}, {out});
+  } else if (f.moe == fast::kPlanMoeNvfp4)
+    experts.gate = op("FusedExperts", {h, ids}, {out});
   else {
-    op("HeadGemm", norm, logits);
-    op("HeadSoftcap", logits, logits);
+    experts.gate = op("ExpertGate", {h, ids}, {act});
+    experts.down = op("ExpertDown", {act, ids}, {out});
   }
+  AppendMoe(list, std::move(dispatch), std::move(experts), std::move(combine));
+  return list;
+}
+inline core::plan::LaunchList DecodeHead(const fast::DecodePlan& format,
+                                         DecodeShape key, unsigned layer,
+                                         bool terms) {
+  using namespace core::plan;
+  const Buffer norm{"head_norm"}, logits{"logits"},
+      q{"quantized", 0, Format::kQ8};
+  LaunchList list{{norm}, {logits}, {}};
+  const bool fast = !terms && format.head_fast, bf = !terms && format.head_bf16;
+  const bool mma = fast && key.has(DecodeShape::FullTile);
+  const families::decoder::RowLaunch op{layer};
+  families::decoder::AppendProjection(
+      list,
+      op(mma    ? "HeadMma"
+         : fast ? "HeadQ8"
+         : bf   ? "HeadBf16"
+                : "HeadGemm",
+         {mma ? q : norm}, {logits}),
+      op(terms ? "HeadTerms" : "", {norm, logits}, {logits}),
+      op(mma ? "QuantHead" : "", {norm}, {q}));
+  if (!fast && !bf)
+    list.Unary("HeadSoftcap", logits, logits, layer);
+  return list;
 }
 
 // A bound launch carries the physical weight layer, the visit's KV slot
@@ -241,29 +245,39 @@ inline core::plan::LaunchList DecodeLaunchList(
                      {proj, tiny, kv}, {kv});
     history(prep, slot, "k_history", "verify_k");
     history(prep, slot, "v_history", "verify_v");
+    const Buffer records{"records", slot, Format::kBytes};
     if (compressed) {
-      const Buffer records{"records", slot, Format::kBytes};
       list.inputs.push_back(records);
       list.outputs.push_back(records);
       add("FlushKv", {kv, records}, {kv, records});
-      add("KvarnAttention", {kv, records, proj, tiny}, {ob});
-    } else if (key.has(DecodeShape::SharedKv) && global) {
-      add("VerifyAttentionRows", {kv, proj, tiny}, {ob});
-      add("VerifyAttentionTail", {kv, proj, tiny}, {ob});
-    } else if (key.has(DecodeShape::Verify))
-      add("VerifyAttention", {kv, proj, tiny}, {ob});
-    else
-      prep.writes.push_back(ob);
-    if (p.oproj && key.has(DecodeShape::BeyondTile)) {
-      add("QuantOutput", {ob}, {quant});
-      add("OutputMma", {quant}, {out});
+    }
+    const bool shared = key.has(DecodeShape::SharedKv) && global;
+    if (compressed || shared || key.has(DecodeShape::Verify)) {
+      families::decoder::AppendAttention(
+          {"VerifyAttention", "KvarnAttention", "VerifyAttentionRows"},
+          {compressed, shared}, [&](auto name, bool, unsigned) {
+            if (compressed)
+              add(name, {kv, records, proj, tiny}, {ob});
+            else {
+              add(name, {kv, proj, tiny}, {ob});
+              if (shared)
+                add("VerifyAttentionTail", {kv, proj, tiny}, {ob});
+            }
+          });
     } else
-      add(p.oproj    ? "OutputQ8"
-          : p.boproj ? "OutputBf16"
-                     : "OutputMatrix",
-          {ob}, {out});
-    if (s.output)
-      add("OutputTerms", {ob, out}, {out});
+      prep.writes.push_back(ob);
+    const bool mma = p.oproj && key.has(DecodeShape::BeyondTile);
+    const families::decoder::RowLaunch output_row{layer,
+                                                  Shape::PassRows(0, 0, slot)};
+    families::decoder::AppendProjection(
+        list,
+        output_row(mma        ? "OutputMma"
+                   : p.oproj  ? "OutputQ8"
+                   : p.boproj ? "OutputBf16"
+                              : "OutputMatrix",
+                   {mma ? quant : ob}, {out}),
+        output_row(s.output ? "OutputTerms" : "", {ob, out}, {out}),
+        output_row(mma ? "QuantOutput" : "", {ob}, {quant}));
     if (key.has(DecodeShape::Prefetch) && visit + 1 < c.n_visits) {
       const auto& next = f.layer[c.PhysOfVisit(visit + 1)];
       if (next.proj || next.bproj) {
@@ -279,8 +293,10 @@ inline core::plan::LaunchList DecodeLaunchList(
     add("Router", {h}, {ids});
     if (s.experts)
       add("ExpertRuns", {h, ids}, {expert});
-    else
-      DecodeExperts(p, key, add);
+    else {
+      auto experts = DecodeExperts(p, key, layer, slot);
+      std::ranges::move(experts.launches, std::back_inserter(list.launches));
+    }
     add("SaveResidual", {expert}, {});
     pending = slot;
   }
@@ -293,8 +309,10 @@ inline core::plan::LaunchList DecodeLaunchList(
   const auto begin = list.launches.size();
   if (head_terms)
     add("HeadRuns", {norm}, {logits});
-  else
-    DecodeHead(f, key, add);
+  else {
+    auto head = DecodeHead(f, key, layer, false);
+    std::ranges::move(head.launches, std::back_inserter(list.launches));
+  }
   list.launches[begin].join_before = side;
   return list;
 }

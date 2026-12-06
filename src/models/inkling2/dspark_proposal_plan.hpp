@@ -2,7 +2,7 @@
 
 #include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
-#include "src/core/text/launch_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 #include "src/models/inkling2/dspark_policy.hpp"
 
 namespace gufo::models::inkling2::dsp {
@@ -71,43 +71,49 @@ inline core::plan::LaunchList ProposalBlock(unsigned sessions, unsigned layers,
   using namespace core::plan;
   Buffer x{"hidden"}, h{"normed"}, q{"q"}, k{"k"}, v{"v"}, ctx{"context"},
       y{"writer"}, gate{"gate"}, up{"up"}, act{"activation"}, base{"base"};
-  LaunchList list{{{"anchor"}}, {base, h}, {}};
-  unsigned layer = 0;
-  auto add = [&](std::string_view name, std::initializer_list<Buffer> in,
-                 std::initializer_list<Buffer> out, unsigned lane = 0) {
-    list.launches.push_back(
-        {name, Shape::PassRows(0, 0, lane), in, out, layer});
+  families::decoder::Fragment f{{{{"anchor"}}, {base, h}, {}}};
+  auto matrix = [&](Projection role, std::string_view bf, std::string_view q8,
+                    std::vector<Buffer> in, std::vector<Buffer> out) {
+    return f.Op(bf16 ? bf : q8, std::move(in), std::move(out), 0, 0,
+                static_cast<unsigned>(role));
   };
-  auto projection = [&](Projection role, std::string_view bf,
-                        std::string_view q8, std::initializer_list<Buffer> in,
-                        std::initializer_list<Buffer> out) {
-    add(bf16 ? bf : q8, in, out, static_cast<unsigned>(role));
-  };
-  add("embed", {{"anchor"}}, {x, h});
-  for (; layer < layers; ++layer) {
-    projection(Projection::Qkv, "qkv_bf16", "qkv_q8", {h}, {q, k, v});
+  f.Add("embed", {{"anchor"}}, {x, h});
+  for (; f.layer < layers; ++f.layer) {
+    families::decoder::AppendProjection(
+        f.list, matrix(Projection::Qkv, "qkv_bf16", "qkv_q8", {h}, {q, k, v}));
     for (unsigned lane = 0; lane < sessions; ++lane) {
-      add("qk_rope", {q, k}, {q, k}, lane);
-      add(bf16 ? "attn_f32" : "attn_f16", {q, k, v}, {ctx}, lane);
+      f.Add("qk_rope", {q, k}, {q, k}, 0, 0, lane);
+      families::decoder::AppendAttention(
+          {"attn_f16", {}, "attn_f32"}, {false, bf16},
+          [&](auto name, bool, unsigned) {
+            f.Add(name, {q, k, v}, {ctx}, 0, 0, lane);
+          });
     }
-    projection(Projection::AttentionOut, "out_bf16", "out_q8", {ctx}, {y});
-    add("ffn_norm", {x, y}, {x, h});
-    projection(Projection::GateUp, "gate_bf16", "gate_q8", {h}, {gate, up});
-    add(bf16 ? "swiglu_f32" : "swiglu_f16", {gate, up}, {act});
-    projection(Projection::Down, "down_bf16", "down_q8", {act}, {y});
-    add("next_norm", {x, y}, {x, h});
+    families::decoder::AppendProjection(
+        f.list,
+        matrix(Projection::AttentionOut, "out_bf16", "out_q8", {ctx}, {y}));
+    families::decoder::AppendResidual(f.list, f.Op("ffn_norm", {x, y}, {x, h}));
+    families::decoder::AppendDenseMlp(
+        f.list,
+        {.gate = matrix(Projection::GateUp, "gate_bf16", "gate_q8", {h},
+                        {gate, up}),
+         .activation =
+             f.Op(bf16 ? "swiglu_f32" : "swiglu_f16", {gate, up}, {act}),
+         .down = matrix(Projection::Down, "down_bf16", "down_q8", {act}, {y})});
+    families::decoder::AppendResidual(f.list,
+                                      f.Op("next_norm", {x, y}, {x, h}));
   }
-  add(head_bf16 ? "head_bf16" : "head_q8", {h}, {base});
-  add("head_delta", {h, base}, {base});
+  f.Add(head_bf16 ? "head_bf16" : "head_q8", {h}, {base});
+  f.Add("head_delta", {h, base}, {base});
   const Buffer state{"state"}, latent{"latent"}, logits{"logits"},
       selection{"selection"};
-  add("reset_state", {}, {state});
-  for (layer = 1; layer <= capacity; ++layer) {
-    add("markov", {h, state}, {state, latent});
-    add(bf16 ? "lr_bf16" : "lr_q8", {base, latent}, {logits});
-    add("select", {logits}, {selection});
+  f.Add("reset_state", {}, {state});
+  for (f.layer = 1; f.layer <= capacity; ++f.layer) {
+    f.Add("markov", {h, state}, {state, latent});
+    f.Add(bf16 ? "lr_bf16" : "lr_q8", {base, latent}, {logits});
+    f.Add("select", {logits}, {selection});
   }
-  list.outputs = {selection};
-  return list;
+  f.list.outputs = {selection};
+  return std::move(f.list);
 }
 }  // namespace gufo::models::inkling2::dsp

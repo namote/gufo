@@ -131,6 +131,14 @@ lists pin the main passes; they are not kept per combination.
 Kept simple on purpose: the plan is a flat list, not a graph IR; there is no
 scheduler, cost model or autotuner in it. A rule either matches or does not.
 
+The host fragments in `src/families/decoder/` assemble projections and
+their add-terms, Q/K normalization and RoPE, KV attention tiles, recurrent
+state updates, dense and expert MLPs, and residual or HC combines. Execution
+binds rows using separate query, KV, gate and expert-assignment strides.
+Inkling's second visit joins the controller message from its first pass.
+The qwen4exp indexer selects attention blocks. Each model attaches those
+operations at the point where its layer consumes their outputs.
+
 qwen4exp prepares attention, GDN, dense, MoE and MoE/HC combine plans at
 executor creation. Each call
 looks up a bound launch list by layer, pass and shape class and supplies

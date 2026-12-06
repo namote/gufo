@@ -23,6 +23,7 @@
 #include "src/core/adapt/projection_terms.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
+#include "src/families/decoder/operands.hpp"
 #include "src/models/inkling2/adaptation.hpp"
 #include "src/models/inkling2/decode_plan.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
@@ -501,60 +502,64 @@ struct Engine::Impl {
                   n * k);
   }
 
-  struct ExpertChunk {
+  struct ExpertView : families::decoder::ExpertOperands {
     Impl& e;
-    hipStream_t s;
+    hipStream_t stream;
     const LayerWeights& w;
     const LayerFast& f;
-    const float* x;
-    const int* ids;
-    const float* wts;
-    float* out;
-    LoraPass pass;
-    unsigned first;
-    int n, k, ff, experts;
+    int n, k;
+    float *gu, *act, *ye;
+    fs::MoeGroups& groups;
+    int *offsets, *sorted;
     int pairs() const { return n * k; }
     template<bool Grouped>
-    void route() {
+    void route() const {
       if constexpr (Grouped)
-        fs::MoeRouteGroup(s, ids, pairs(), e.lgroups);
+        fs::MoeRouteGroup(stream, ids, pairs(), groups);
       else
-        fs::RouteBuild(s, ids, pairs(), experts, e.loff, e.lsorted);
+        fs::RouteBuild(stream, ids, pairs(), e.cfg->n_expert, offsets, sorted);
     }
     template<bool Down, bool Bf>
-    void matrix() {
-      e.ExpertMatrix<Down, Bf>(w, f, s, Down ? e.lact : x, Down ? e.lye : e.lgu,
-                               n, e.lgroups, e.lsorted, e.loff);
+    void matrix() const {
+      e.ExpertMatrix<Down, Bf>(w, f, stream, Down ? act : input, Down ? ye : gu,
+                               n, groups, sorted, offsets);
     }
+    void situ() const {
+      kk::Situ(stream, gu, act, e.cfg->n_ff_expert, pairs(), e.cfg->situ_beta,
+               e.cfg->situ_linear_beta);
+    }
+    void combine() const {
+      kk::MoeCombine(stream, ye, weights, combined, kEmbd, n, k);
+    }
+  };
+  struct ExpertChunk : ExpertView {
+    LoraPass pass;
+    unsigned first;
     template<bool Down>
     void terms() {
+      const int ff = e.cfg->n_ff_expert;
       e.Project(
-          Down ? f.expert_down : f.expert_gate, s, pass, Down ? ff : kEmbd,
+          Down ? f.expert_down : f.expert_gate, stream, pass, Down ? ff : kEmbd,
           pairs(),
-          {{Down ? e.lact : x, Down ? e.lye : e.lgu, Down ? kEmbd : 2 * ff}},
+          {{Down ? act : input, Down ? ye : gu, Down ? kEmbd : 2 * ff}},
           LoraRows{.ids = ids, .x_div = Down ? 1U : static_cast<unsigned>(k)},
           first, k);
     }
-    void situ() {
-      kk::Situ(s, e.lgu, e.lact, ff, pairs(), e.cfg->situ_beta,
-               e.cfg->situ_linear_beta);
-    }
-    void combine() { kk::MoeCombine(s, e.lye, wts, out, kEmbd, n, k); }
   };
   void BindExpertChunk(LayerFast& f) {
     using namespace core::plan;
     using C = ExpertChunk;
     static const KernelTable kernels{
-        {"Group", FamilyKernel<C, &C::route<true>>},
-        {"Sort", FamilyKernel<C, &C::route<false>>},
-        {"BfGate", FamilyKernel<C, &C::matrix<false, true>>},
-        {"Gate", FamilyKernel<C, &C::matrix<false, false>>},
-        {"BfDown", FamilyKernel<C, &C::matrix<true, true>>},
-        {"Down", FamilyKernel<C, &C::matrix<true, false>>},
-        {"GateTerms", FamilyKernel<C, &C::terms<false>>},
-        {"DownTerms", FamilyKernel<C, &C::terms<true>>},
-        {"Situ", FamilyKernel<C, &C::situ>},
-        {"Combine", FamilyKernel<C, &C::combine>}};
+        {"Group", FamilyKernel<&C::route<true>, C>},
+        {"Sort", FamilyKernel<&C::route<false>, C>},
+        {"BfGate", FamilyKernel<&C::matrix<false, true>, C>},
+        {"Gate", FamilyKernel<&C::matrix<false, false>, C>},
+        {"BfDown", FamilyKernel<&C::matrix<true, true>, C>},
+        {"Down", FamilyKernel<&C::matrix<true, false>, C>},
+        {"GateTerms", FamilyKernel<&C::terms<false>>},
+        {"DownTerms", FamilyKernel<&C::terms<true>>},
+        {"Situ", FamilyKernel<&C::situ, C>},
+        {"Combine", FamilyKernel<&C::combine, C>}};
     f.adapted_experts =
         BuildPlan(AdaptedExpertList(f.bmoe, !f.expert_gate.empty(),
                                     !f.expert_down.empty()),
@@ -566,21 +571,12 @@ struct Engine::Impl {
                          unsigned first = 0) {
     const int k = cfg->n_expert_used;
     for (int row = 0; row < n; row += kLoraExpertRows) {
-      const auto a = static_cast<std::size_t>(row);
-      ExpertChunk frame{*this,
-                        st,
-                        w,
-                        f,
-                        x + a * kEmbd,
-                        ids + a * k,
-                        wts + a * k,
-                        out + a * kEmbd,
+      const families::decoder::ExpertOperands base{x, ids, wts, out, nullptr};
+      ExpertChunk frame{{base.Rows(row, kEmbd, k), *this, st, w, f,
+                         std::min(kLoraExpertRows, n - row), k, lgu, lact, lye,
+                         lgroups, loff, lsorted},
                         pass,
-                        first + row,
-                        std::min(kLoraExpertRows, n - row),
-                        k,
-                        static_cast<int>(cfg->n_ff_expert),
-                        static_cast<int>(cfg->n_expert)};
+                        first + row};
       core::plan::ExecutePlan(f.adapted_experts, &frame);
     }
   }
@@ -1618,22 +1614,23 @@ struct Engine::Impl {
                           e.p_apl, e.U * used(), pf_terms, e.mws, items(),
                           tile(), e.ye);
     }
-    void route_build() {
-      fs::RouteBuild(e.s, e.ids_d, e.T * used(), experts(), e.off_d,
-                     e.sorted_d);
-    }
-    template<bool Down>
-    void expert_gemm() {
-      e.ExpertMatrix<Down, false>(L, F, e.s, Down ? e.act : e.h,
-                                  Down ? e.ye : e.gu, e.T, e.d_groups,
-                                  e.sorted_d, e.off_d);
-    }
-    void situ() {
-      kk::Situ(e.s, e.gu, e.act, ff(), e.T * used(), e.cfg->situ_beta,
-               e.cfg->situ_linear_beta);
+    ExpertView expert_view() const {
+      return {{e.h, e.ids_d, e.wts, e.moe, nullptr},
+              e,
+              e.s,
+              L,
+              F,
+              e.T,
+              used(),
+              e.gu,
+              e.act,
+              e.ye,
+              e.d_groups,
+              e.off_d,
+              e.sorted_d};
     }
     void combine() {
-      kk::MoeCombine(e.s, e.ye, e.wts, e.moe, kEmbd, e.T, used());
+      expert_view().combine();
       expert_rows = e.moe;
     }
     void tail() {
@@ -2124,24 +2121,24 @@ struct Engine::Impl {
                  e.cfg->expert_weights_scale, e.nb, e.ctl_half);
     }
     void SaveResidual(const Op& op) { residual(op, true); }
-    const float* x() const { return e.d_h + std::size_t(begin) * kEmbd; }
-    const int* ids() const { return e.d_ids8 + std::size_t(begin) * 8; }
-    const float* weights() const { return e.d_wts8 + std::size_t(begin) * 8; }
-    float* result() const { return e.d_moe + std::size_t(begin) * kEmbd; }
-    float* partial() const {
-      return e.d_moe_part + std::size_t(begin) * 8 * kEmbd;
+    families::decoder::ExpertOperands expert_rows() const {
+      const families::decoder::ExpertOperands base{e.d_h, e.d_ids8, e.d_wts8,
+                                                   e.d_moe, e.d_moe_part};
+      return base.Rows(begin, kEmbd, 8);
+    }
+    ExpertView expert_view(const Op& op) const {
+      return {
+          expert_rows(), e,    stream(),   L(op),   e.lf[op.layer], n, 8, e.gu,
+          e.act,         e.ye, e.d_groups, e.off_d, e.sorted_d};
     }
     const float* scale(const TensorRef& wt) const {
       return wt ? e.DF(wt) : nullptr;
     }
     int slots() const { return std::min(experts(), 8 * n); }
-    void RouteGroup() { fs::MoeRouteGroup(stream(), ids(), 8 * n, e.d_groups); }
-    void RouteBuild() {
-      fs::RouteBuild(stream(), ids(), 8 * n, experts(), e.off_d, e.sorted_d);
-    }
     template<bool Down>
     void quant_expert(const Op& op) {
-      fs::MoeQuantGrouped(stream(), e.lf[op.layer].moe, Down ? e.d_act8 : x(),
+      fs::MoeQuantGrouped(stream(), e.lf[op.layer].moe,
+                          Down ? e.d_act8 : expert_rows().input,
                           Down ? 8 * n : n, Down ? ff() : kEmbd, e.d_groups);
     }
     void GroupedGate(const Op& op) {
@@ -2155,41 +2152,29 @@ struct Engine::Impl {
       const auto& l = L(op);
       fs::MoeDownGrouped(stream(), e.lf[op.layer].moe, e.D(l.ffn_down_exps),
                          scale(l.ffn_down_scale), e.d_groups, slots(),
-                         weights(), partial(), kEmbd);
+                         expert_rows().weights, expert_rows().routed, kEmbd);
     }
     bool FusedExperts(const Op& op) {
       const auto& l = L(op);
-      return fs::MoeGuDown(stream(), e.lf[op.layer].moe,
-                           e.D(l.ffn_gate_up_exps), scale(l.ffn_gate_up_scale),
-                           e.D(l.ffn_down_exps), scale(l.ffn_down_scale), x(),
-                           ids(), weights(), e.d_act8, partial(), e.d_moe_cnt,
-                           ff(), kEmbd, e.cfg->situ_beta,
-                           e.cfg->situ_linear_beta, n);
+      return fs::MoeGuDown(
+          stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
+          scale(l.ffn_gate_up_scale), e.D(l.ffn_down_exps),
+          scale(l.ffn_down_scale), expert_rows().input, expert_rows().ids,
+          expert_rows().weights, e.d_act8, expert_rows().routed, e.d_moe_cnt,
+          ff(), kEmbd, e.cfg->situ_beta, e.cfg->situ_linear_beta, n);
     }
     void ExpertGate(const Op& op) {
       const auto& l = L(op);
       fs::MoeGu(stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
-                scale(l.ffn_gate_up_scale), x(), ids(), e.d_act8, ff(),
-                e.cfg->situ_beta, e.cfg->situ_linear_beta, n);
+                scale(l.ffn_gate_up_scale), expert_rows().input,
+                expert_rows().ids, e.d_act8, ff(), e.cfg->situ_beta,
+                e.cfg->situ_linear_beta, n);
     }
     void ExpertDown(const Op& op) {
       const auto& l = L(op);
       fs::MoeDownE(stream(), e.lf[op.layer].moe, e.D(l.ffn_down_exps),
-                   scale(l.ffn_down_scale), e.d_act8, ids(), weights(),
-                   partial(), kEmbd, n);
-    }
-    template<bool Down, bool Bf16>
-    void expert_matrix(const Op& op) {
-      e.ExpertMatrix<Down, Bf16>(L(op), e.lf[op.layer], stream(),
-                                 Down ? e.act : x(), Down ? e.ye : e.gu, n,
-                                 e.d_groups, e.sorted_d, e.off_d);
-    }
-    void ExpertSitu() {
-      kk::Situ(stream(), e.gu, e.act, ff(), 8 * n, e.cfg->situ_beta,
-               e.cfg->situ_linear_beta);
-    }
-    void CombineExperts() {
-      kk::MoeCombine(stream(), e.ye, weights(), result(), kEmbd, n, 8);
+                   scale(l.ffn_down_scale), e.d_act8, expert_rows().ids,
+                   expert_rows().weights, expert_rows().routed, kEmbd, n);
     }
     void ExpertRuns(const Op& op) {
       auto split = [&](const Session& ss) {
@@ -2209,20 +2194,22 @@ struct Engine::Impl {
       n = e.nb;
     }
     void AdaptedExperts(const Op& op) {
-      e.ExpertProjections(stream(), L(op), e.lf[op.layer], x(), ids(),
-                          weights(), n, result(), e.DPass(), begin);
+      e.ExpertProjections(stream(), L(op), e.lf[op.layer], expert_rows().input,
+                          expert_rows().ids, expert_rows().weights, n,
+                          expert_rows().combined, e.DPass(), begin);
     }
     void ZeroPartials() {
       if (partials)
-        Check(hipMemsetAsync(partial(), 0,
+        Check(hipMemsetAsync(expert_rows().routed, 0,
                              std::size_t(n) * 8 * kEmbd * sizeof(float),
                              stream()),
               "expert partials");
     }
     void CopyPartials() {
       if (partials)
-        Check(hipMemcpy2DAsync(partial(), 8 * kEmbd * sizeof(float), result(),
-                               kEmbd * sizeof(float), kEmbd * sizeof(float), n,
+        Check(hipMemcpy2DAsync(expert_rows().routed, 8 * kEmbd * sizeof(float),
+                               expert_rows().combined, kEmbd * sizeof(float),
+                               kEmbd * sizeof(float), n,
                                hipMemcpyDeviceToDevice, stream()),
               "expert partials");
     }
@@ -2294,80 +2281,83 @@ struct Engine::Impl {
     using namespace core::plan;
     using F = DecodeFrame;
     const KernelTable kernels{
-        {"AdaptedExperts", FamilyKernel<F, &F::AdaptedExperts>},
-        {"AttentionNorm", FamilyKernel<F, &F::AttentionNorm>},
-        {"Bf16ExpertDown", FamilyKernel<F, &F::expert_matrix<true, true>>},
-        {"Bf16ExpertGate", FamilyKernel<F, &F::expert_matrix<false, true>>},
-        {"CaptureOutput", FamilyKernel<F, &F::CaptureOutput>},
-        {"CaptureVisit", FamilyKernel<F, &F::CaptureVisit>},
-        {"CombineExperts", FamilyKernel<F, &F::CombineExperts>},
-        {"ControllerAttention", FamilyKernel<F, &F::control<0>>},
-        {"ControllerAttentionNorm", FamilyKernel<F, &F::control_norm<0>>},
-        {"ControllerFfn", FamilyKernel<F, &F::control<1>>},
-        {"ControllerFfnNorm", FamilyKernel<F, &F::control_norm<1>>},
-        {"CopyPartials", FamilyKernel<F, &F::CopyPartials>},
-        {"Embed", FamilyKernel<F, &F::Embed>},
-        {"EmbedNorm", FamilyKernel<F, &F::EmbedNorm>},
-        {"ExpertDown", FamilyKernel<F, &F::ExpertDown>},
-        {"ExpertGate", FamilyKernel<F, &F::ExpertGate>},
-        {"ExpertRuns", FamilyKernel<F, &F::ExpertRuns>},
-        {"ExpertSitu", FamilyKernel<F, &F::ExpertSitu>},
-        {"Flush", FamilyKernel<F, &F::Flush>},
-        {"FlushKv", FamilyKernel<F, &F::FlushKv>},
-        {"FusedExperts", FamilyKernel<F, &F::FusedExperts>},
-        {"GenericExpertDown", FamilyKernel<F, &F::expert_matrix<true, false>>},
-        {"GenericExpertGate", FamilyKernel<F, &F::expert_matrix<false, false>>},
-        {"GroupedDown", FamilyKernel<F, &F::GroupedDown>},
-        {"GroupedGate", FamilyKernel<F, &F::GroupedGate>},
-        {"HeadBf16", FamilyKernel<F, &F::HeadBf16>},
-        {"HeadGemm", FamilyKernel<F, &F::HeadGemm>},
-        {"HeadMma", FamilyKernel<F, &F::HeadMma>},
-        {"HeadQ8", FamilyKernel<F, &F::HeadQ8>},
-        {"HeadRuns", FamilyKernel<F, &F::HeadRuns>},
-        {"HeadSoftcap", FamilyKernel<F, &F::HeadSoftcap>},
-        {"HeadTerms", FamilyKernel<F, &F::HeadTerms>},
-        {"InputTerms", FamilyKernel<F, &F::InputTerms>},
-        {"KvAttention", FamilyKernel<F, &F::KvAttention>},
-        {"KvarnAttention", FamilyKernel<F, &F::attend<true, TileRange::kAll>>},
-        {"Messages", FamilyKernel<F, &F::Messages>},
-        {"MixAttention", FamilyKernel<F, &F::MixAttention>},
-        {"MixFfn", FamilyKernel<F, &F::MixFfn>},
-        {"OutputBf16", FamilyKernel<F, &F::OutputMatrix>},
-        {"OutputMatrix", FamilyKernel<F, &F::OutputMatrix>},
-        {"OutputMix", FamilyKernel<F, &F::OutputMix>},
-        {"OutputMma", FamilyKernel<F, &F::OutputMma>},
-        {"OutputNorm", FamilyKernel<F, &F::OutputNorm>},
-        {"OutputQ8", FamilyKernel<F, &F::OutputQ8>},
-        {"OutputTerms", FamilyKernel<F, &F::OutputTerms>},
-        {"PrepareKv", FamilyKernel<F, &F::PrepareKv>},
-        {"ProjectBf16", FamilyKernel<F, &F::ProjectBf16>},
-        {"ProjectMatrix", FamilyKernel<F, &F::ProjectMatrix>},
-        {"ProjectMma", FamilyKernel<F, &F::ProjectMma>},
-        {"ProjectQ8", FamilyKernel<F, &F::ProjectQ8>},
-        {"QuantExpertActivation", FamilyKernel<F, &F::quant_expert<true>>},
-        {"QuantExpertInput", FamilyKernel<F, &F::quant_expert<false>>},
-        {"QuantHead", FamilyKernel<F, &F::QuantHead>},
-        {"QuantInputs", FamilyKernel<F, &F::QuantInputs>},
-        {"QuantOutput", FamilyKernel<F, &F::QuantOutput>},
-        {"RestorePrelude", FamilyKernel<F, &F::RestorePrelude>},
-        {"RouteBuild", FamilyKernel<F, &F::RouteBuild>},
-        {"RouteGroup", FamilyKernel<F, &F::RouteGroup>},
-        {"Router", FamilyKernel<F, &F::Router>},
-        {"SaveBank", FamilyKernel<F, &F::SaveBank>},
-        {"SavePrelude", FamilyKernel<F, &F::SavePrelude>},
-        {"SaveResidual", FamilyKernel<F, &F::SaveResidual>},
-        {"Tiny", FamilyKernel<F, &F::Tiny>},
-        {"TinyMatrix", FamilyKernel<F, &F::TinyMatrix>},
-        {"TouchNext", FamilyKernel<F, &F::Touch>},
-        {"TouchOutput", FamilyKernel<F, &F::Touch>},
-        {"TouchProjection", FamilyKernel<F, &F::Touch>},
-        {"VerifyAttention",
-         FamilyKernel<F, &F::attend<false, TileRange::kAll>>},
+        {"AdaptedExperts", FamilyKernel<&F::AdaptedExperts>},
+        {"AttentionNorm", FamilyKernel<&F::AttentionNorm>},
+        {"Bf16ExpertDown",
+         ViewKernel<&F::expert_view, &ExpertView::matrix<true, true>>},
+        {"Bf16ExpertGate",
+         ViewKernel<&F::expert_view, &ExpertView::matrix<false, true>>},
+        {"CaptureOutput", FamilyKernel<&F::CaptureOutput>},
+        {"CaptureVisit", FamilyKernel<&F::CaptureVisit>},
+        {"CombineExperts", ViewKernel<&F::expert_view, &ExpertView::combine>},
+        {"ControllerAttention", FamilyKernel<&F::control<0>>},
+        {"ControllerAttentionNorm", FamilyKernel<&F::control_norm<0>>},
+        {"ControllerFfn", FamilyKernel<&F::control<1>>},
+        {"ControllerFfnNorm", FamilyKernel<&F::control_norm<1>>},
+        {"CopyPartials", FamilyKernel<&F::CopyPartials>},
+        {"Embed", FamilyKernel<&F::Embed>},
+        {"EmbedNorm", FamilyKernel<&F::EmbedNorm>},
+        {"ExpertDown", FamilyKernel<&F::ExpertDown>},
+        {"ExpertGate", FamilyKernel<&F::ExpertGate>},
+        {"ExpertRuns", FamilyKernel<&F::ExpertRuns>},
+        {"ExpertSitu", ViewKernel<&F::expert_view, &ExpertView::situ>},
+        {"Flush", FamilyKernel<&F::Flush>},
+        {"FlushKv", FamilyKernel<&F::FlushKv>},
+        {"FusedExperts", FamilyKernel<&F::FusedExperts>},
+        {"GenericExpertDown",
+         ViewKernel<&F::expert_view, &ExpertView::matrix<true, false>>},
+        {"GenericExpertGate",
+         ViewKernel<&F::expert_view, &ExpertView::matrix<false, false>>},
+        {"GroupedDown", FamilyKernel<&F::GroupedDown>},
+        {"GroupedGate", FamilyKernel<&F::GroupedGate>},
+        {"HeadBf16", FamilyKernel<&F::HeadBf16>},
+        {"HeadGemm", FamilyKernel<&F::HeadGemm>},
+        {"HeadMma", FamilyKernel<&F::HeadMma>},
+        {"HeadQ8", FamilyKernel<&F::HeadQ8>},
+        {"HeadRuns", FamilyKernel<&F::HeadRuns>},
+        {"HeadSoftcap", FamilyKernel<&F::HeadSoftcap>},
+        {"HeadTerms", FamilyKernel<&F::HeadTerms>},
+        {"InputTerms", FamilyKernel<&F::InputTerms>},
+        {"KvAttention", FamilyKernel<&F::KvAttention>},
+        {"KvarnAttention", FamilyKernel<&F::attend<true, TileRange::kAll>>},
+        {"Messages", FamilyKernel<&F::Messages>},
+        {"MixAttention", FamilyKernel<&F::MixAttention>},
+        {"MixFfn", FamilyKernel<&F::MixFfn>},
+        {"OutputBf16", FamilyKernel<&F::OutputMatrix>},
+        {"OutputMatrix", FamilyKernel<&F::OutputMatrix>},
+        {"OutputMix", FamilyKernel<&F::OutputMix>},
+        {"OutputMma", FamilyKernel<&F::OutputMma>},
+        {"OutputNorm", FamilyKernel<&F::OutputNorm>},
+        {"OutputQ8", FamilyKernel<&F::OutputQ8>},
+        {"OutputTerms", FamilyKernel<&F::OutputTerms>},
+        {"PrepareKv", FamilyKernel<&F::PrepareKv>},
+        {"ProjectBf16", FamilyKernel<&F::ProjectBf16>},
+        {"ProjectMatrix", FamilyKernel<&F::ProjectMatrix>},
+        {"ProjectMma", FamilyKernel<&F::ProjectMma>},
+        {"ProjectQ8", FamilyKernel<&F::ProjectQ8>},
+        {"QuantExpertActivation", FamilyKernel<&F::quant_expert<true>>},
+        {"QuantExpertInput", FamilyKernel<&F::quant_expert<false>>},
+        {"QuantHead", FamilyKernel<&F::QuantHead>},
+        {"QuantInputs", FamilyKernel<&F::QuantInputs>},
+        {"QuantOutput", FamilyKernel<&F::QuantOutput>},
+        {"RestorePrelude", FamilyKernel<&F::RestorePrelude>},
+        {"RouteBuild", ViewKernel<&F::expert_view, &ExpertView::route<false>>},
+        {"RouteGroup", ViewKernel<&F::expert_view, &ExpertView::route<true>>},
+        {"Router", FamilyKernel<&F::Router>},
+        {"SaveBank", FamilyKernel<&F::SaveBank>},
+        {"SavePrelude", FamilyKernel<&F::SavePrelude>},
+        {"SaveResidual", FamilyKernel<&F::SaveResidual>},
+        {"Tiny", FamilyKernel<&F::Tiny>},
+        {"TinyMatrix", FamilyKernel<&F::TinyMatrix>},
+        {"TouchNext", FamilyKernel<&F::Touch>},
+        {"TouchOutput", FamilyKernel<&F::Touch>},
+        {"TouchProjection", FamilyKernel<&F::Touch>},
+        {"VerifyAttention", FamilyKernel<&F::attend<false, TileRange::kAll>>},
         {"VerifyAttentionRows",
-         FamilyKernel<F, &F::attend<false, TileRange::kShared>>},
+         FamilyKernel<&F::attend<false, TileRange::kShared>>},
         {"VerifyAttentionTail",
-         FamilyKernel<F, &F::attend<false, TileRange::kTail>>},
-        {"ZeroPartials", FamilyKernel<F, &F::ZeroPartials>},
+         FamilyKernel<&F::attend<false, TileRange::kTail>>},
+        {"ZeroPartials", FamilyKernel<&F::ZeroPartials>},
     };
     const auto format = PlanOf(*w);
     const auto mask = DecodeShape::Mask(*cfg, format, IsKvarn(eng->kv_));
@@ -2390,39 +2380,30 @@ struct Engine::Impl {
               DecodeLaunchList(*cfg, format, sites, key, IsKvarn(eng->kv_),
                                bool(dsp), !head_terms.empty()),
               kernels);
-          auto bind = [&](unsigned layer, auto emit) {
-            LaunchList list;
-            emit([&](std::string_view name) {
-              list.launches.push_back({name, Shape::PassRows(), {}, {}, layer});
-            });
-            return BuildPlan(std::move(list), kernels);
-          };
           program.experts.resize(sites.size());
           program.adapted_experts.resize(sites.size());
           for (unsigned i = 0; i < sites.size(); ++i)
             if (sites[i].experts) {
-              program.experts[i] = bind(i, [&](auto add) {
-                DecodeExperts(format.layer[i], key,
-                              [&](auto name, auto&&, auto&&) { add(name); });
-              });
-              program.adapted_experts[i] = bind(i, [&](auto add) {
-                add("AdaptedExperts");
-                if (format.layer[i].moe >= 0) {
-                  add("ZeroPartials");
-                  add("CopyPartials");
-                }
-              });
+              program.experts[i] =
+                  BuildPlan(DecodeExperts(format.layer[i], key, i, 0), kernels);
+              const Buffer x{"expert_input"},
+                  ids{"expert_ids", 0, Format::kI32}, out{"expert_output"},
+                  partials{"partials"};
+              LaunchList adapted{{x, ids}, {out}, {}};
+              adapted.Add("AdaptedExperts", {x, ids}, {out}, i);
+              if (format.layer[i].moe >= 0) {
+                adapted.Add("ZeroPartials", {}, {partials}, i);
+                adapted.Add("CopyPartials", {out, partials}, {partials}, i);
+                adapted.outputs.push_back(partials);
+              }
+              program.adapted_experts[i] =
+                  BuildPlan(std::move(adapted), kernels);
             }
           if (!head_terms.empty()) {
-            program.head = bind(cfg->n_phys, [&](auto add) {
-              DecodeHead(format, key,
-                         [&](auto name, auto&&, auto&&) { add(name); });
-            });
-            program.adapted_head = bind(cfg->n_phys, [&](auto add) {
-              add("HeadGemm");
-              add("HeadTerms");
-              add("HeadSoftcap");
-            });
+            program.head =
+                BuildPlan(DecodeHead(format, key, cfg->n_phys, false), kernels);
+            program.adapted_head =
+                BuildPlan(DecodeHead(format, key, cfg->n_phys, true), kernels);
           }
         }
     decode_plans.swap(plans);
@@ -2661,10 +2642,10 @@ struct Engine::Impl {
   void BindRowOutputs() {
     using namespace core::plan;
     using F = RowOutput;
-    const KernelTable kernels{{"Argmax", FamilyKernel<F, &F::argmax>},
-                              {"Sample", FamilyKernel<F, &F::draw>},
-                              {"CommitHistory", FamilyKernel<F, &F::commit>},
-                              {"DraftInject", FamilyKernel<F, &F::inject>}};
+    const KernelTable kernels{{"Argmax", FamilyKernel<&F::argmax>},
+                              {"Sample", FamilyKernel<&F::draw>},
+                              {"CommitHistory", FamilyKernel<&F::commit>},
+                              {"DraftInject", FamilyKernel<&F::inject>}};
     for (unsigned key = 0; key < row_outputs.size(); ++key)
       row_outputs[key] = BuildPlan(RowOutputList(key), kernels);
     draft_rows.resize(decode_rows);
@@ -2939,80 +2920,82 @@ struct Engine::Impl {
     using P = PrefillPass;
     using H = PrefillHead;
     static const KernelTable visit_kernels{
-        {"Mix", FamilyKernel<L, &L::mix>},
-        {"MixStates", FamilyKernel<L, &L::mix_states<false>>},
-        {"CtlNorm", FamilyKernel<L, &L::controller<false, true>>},
-        {"CtlPrefill", FamilyKernel<L, &L::controller<false, false>>},
-        {"RmsNorm", FamilyKernel<L, &L::rms>},
-        {"GemmDense", FamilyKernel<L, &L::dense>},
-        {"SplitBf16", FamilyKernel<L, &L::split>},
-        {"GemmBf16WmmaMulti", FamilyKernel<L, &L::multi>},
-        {"Gemm", FamilyKernel<L, &L::gemm>},
-        {"SkinnyPrefill", FamilyKernel<L, &L::tiny<true>>},
-        {"TinyGemm", FamilyKernel<L, &L::tiny<false>>},
-        {"InputTerms", FamilyKernel<L, &L::input_terms>},
-        {"KvarnPack", FamilyKernel<L, &L::kv_pack>},
-        {"AttnPrefill", FamilyKernel<L, &L::attention>},
-        {"KvarnQuantizeGroups", FamilyKernel<L, &L::quantize>},
-        {"KvarnStoreChunk", FamilyKernel<L, &L::store>},
-        {"CaptureHistory", FamilyKernel<L, &L::checkpoint<false>>},
-        {"CapturePartials", FamilyKernel<L, &L::checkpoint<true>>},
-        {"ConvStateUpdate", FamilyKernel<L, &L::update>},
-        {"OutputDense", FamilyKernel<L, &L::output_dense>},
-        {"OutputPlanes", FamilyKernel<L, &L::output_planes>},
-        {"OutputWmma", FamilyKernel<L, &L::output_wmma>},
-        {"OutputGemm", FamilyKernel<L, &L::output_gemm>},
-        {"OutputTerms", FamilyKernel<L, &L::output_terms>},
-        {"Conv", FamilyKernel<L, &L::conv>},
-        {"SaveBlock", FamilyKernel<L, &L::save_block>},
-        {"ConvAdd", FamilyKernel<L, &L::conv_add>},
-        {"CancelPoint", FamilyKernel<L, &L::cancel>},
-        {"FfnMixStates", FamilyKernel<L, &L::mix_states<true>>},
-        {"FfnMix", FamilyKernel<L, &L::ffn_mix>},
-        {"FfnCtlNorm", FamilyKernel<L, &L::controller<true, true>>},
-        {"FfnCtl", FamilyKernel<L, &L::controller<true, false>>},
-        {"FfnRms", FamilyKernel<L, &L::ffn_rms>},
-        {"RouterPrefill", FamilyKernel<L, &L::router>},
-        {"TopkPrefill", FamilyKernel<L, &L::topk<true>>},
-        {"RouterTopK", FamilyKernel<L, &L::topk<false>>},
-        {"AdaptedExperts", FamilyKernel<L, &L::adapted>},
-        {"MoeRoute", FamilyKernel<L, &L::route>},
-        {"ExpertPlanes", FamilyKernel<L, &L::expert_planes>},
+        {"Mix", FamilyKernel<&L::mix>},
+        {"MixStates", FamilyKernel<&L::mix_states<false>>},
+        {"CtlNorm", FamilyKernel<&L::controller<false, true>>},
+        {"CtlPrefill", FamilyKernel<&L::controller<false, false>>},
+        {"RmsNorm", FamilyKernel<&L::rms>},
+        {"GemmDense", FamilyKernel<&L::dense>},
+        {"SplitBf16", FamilyKernel<&L::split>},
+        {"GemmBf16WmmaMulti", FamilyKernel<&L::multi>},
+        {"Gemm", FamilyKernel<&L::gemm>},
+        {"SkinnyPrefill", FamilyKernel<&L::tiny<true>>},
+        {"TinyGemm", FamilyKernel<&L::tiny<false>>},
+        {"InputTerms", FamilyKernel<&L::input_terms>},
+        {"KvarnPack", FamilyKernel<&L::kv_pack>},
+        {"AttnPrefill", FamilyKernel<&L::attention>},
+        {"KvarnQuantizeGroups", FamilyKernel<&L::quantize>},
+        {"KvarnStoreChunk", FamilyKernel<&L::store>},
+        {"CaptureHistory", FamilyKernel<&L::checkpoint<false>>},
+        {"CapturePartials", FamilyKernel<&L::checkpoint<true>>},
+        {"ConvStateUpdate", FamilyKernel<&L::update>},
+        {"OutputDense", FamilyKernel<&L::output_dense>},
+        {"OutputPlanes", FamilyKernel<&L::output_planes>},
+        {"OutputWmma", FamilyKernel<&L::output_wmma>},
+        {"OutputGemm", FamilyKernel<&L::output_gemm>},
+        {"OutputTerms", FamilyKernel<&L::output_terms>},
+        {"Conv", FamilyKernel<&L::conv>},
+        {"SaveBlock", FamilyKernel<&L::save_block>},
+        {"ConvAdd", FamilyKernel<&L::conv_add>},
+        {"CancelPoint", FamilyKernel<&L::cancel>},
+        {"FfnMixStates", FamilyKernel<&L::mix_states<true>>},
+        {"FfnMix", FamilyKernel<&L::ffn_mix>},
+        {"FfnCtlNorm", FamilyKernel<&L::controller<true, true>>},
+        {"FfnCtl", FamilyKernel<&L::controller<true, false>>},
+        {"FfnRms", FamilyKernel<&L::ffn_rms>},
+        {"RouterPrefill", FamilyKernel<&L::router>},
+        {"TopkPrefill", FamilyKernel<&L::topk<true>>},
+        {"RouterTopK", FamilyKernel<&L::topk<false>>},
+        {"AdaptedExperts", FamilyKernel<&L::adapted>},
+        {"MoeRoute", FamilyKernel<&L::route>},
+        {"ExpertPlanes", FamilyKernel<&L::expert_planes>},
 
-        {"MoeGuBf16Wmma", FamilyKernel<L, &L::bf_gate>},
-        {"MoeGuPrefill", FamilyKernel<L, &L::gate>},
-        {"MoeDownBf16Wmma", FamilyKernel<L, &L::bf_down>},
-        {"MoeDownPrefill", FamilyKernel<L, &L::down>},
-        {"RouteBuild", FamilyKernel<L, &L::route_build>},
-        {"MoeGate", FamilyKernel<L, &L::expert_gemm<false>>},
-        {"MoeDown", FamilyKernel<L, &L::expert_gemm<true>>},
-        {"Situ", FamilyKernel<L, &L::situ>},
-        {"MoeCombine", FamilyKernel<L, &L::combine>},
-        {"MoeTail", FamilyKernel<L, &L::tail>},
-        {"Add", FamilyKernel<L, &L::add>},
+        {"MoeGuBf16Wmma", FamilyKernel<&L::bf_gate>},
+        {"MoeGuPrefill", FamilyKernel<&L::gate>},
+        {"MoeDownBf16Wmma", FamilyKernel<&L::bf_down>},
+        {"MoeDownPrefill", FamilyKernel<&L::down>},
+        {"RouteBuild", ViewKernel<&L::expert_view, &ExpertView::route<false>>},
+        {"MoeGate",
+         ViewKernel<&L::expert_view, &ExpertView::matrix<false, false>>},
+        {"MoeDown",
+         ViewKernel<&L::expert_view, &ExpertView::matrix<true, false>>},
+        {"Situ", ViewKernel<&L::expert_view, &ExpertView::situ>},
+        {"MoeCombine", FamilyKernel<&L::combine>},
+        {"MoeTail", FamilyKernel<&L::tail>},
+        {"Add", FamilyKernel<&L::add>},
     };
     static const KernelTable pass_kernels{
-        {"EmbedRows", FamilyKernel<P, &P::embed>},
-        {"EmbeddingNorm", FamilyKernel<P, &P::norm>},
-        {"InputRows", FamilyKernel<P, &P::images>},
-        {"DenseItems", FamilyKernel<P, &P::items>},
-        {"SavePrelude", FamilyKernel<P, &P::save>},
-        {"RestorePrelude", FamilyKernel<P, &P::restore>},
-        {"FirstMessage", FamilyKernel<P, &P::message>},
-        {"NextMessage", FamilyKernel<P, &P::message>},
-        {"ExpertTail", FamilyKernel<P, &P::experts>},
-        {"DraftFeature", FamilyKernel<P, &P::capture>},
-        {"Layer", FamilyKernel<P, &P::layer>},
-        {"VisitEnd", FamilyKernel<P, &P::end>},
+        {"EmbedRows", FamilyKernel<&P::embed>},
+        {"EmbeddingNorm", FamilyKernel<&P::norm>},
+        {"InputRows", FamilyKernel<&P::images>},
+        {"DenseItems", FamilyKernel<&P::items>},
+        {"SavePrelude", FamilyKernel<&P::save>},
+        {"RestorePrelude", FamilyKernel<&P::restore>},
+        {"FirstMessage", FamilyKernel<&P::message>},
+        {"NextMessage", FamilyKernel<&P::message>},
+        {"ExpertTail", FamilyKernel<&P::experts>},
+        {"DraftFeature", FamilyKernel<&P::capture>},
+        {"Layer", FamilyKernel<&P::layer>},
+        {"VisitEnd", FamilyKernel<&P::end>},
     };
     static const KernelTable head_kernels{
-        {"HeadGemm", FamilyKernel<H, &H::project>},
-        {"HeadTerms", FamilyKernel<H, &H::terms>},
-        {"Softcap", FamilyKernel<H, &H::softcap>},
-        {"HeadMix", FamilyKernel<H, &H::mix>},
-        {"HeadNorm", FamilyKernel<H, &H::norm>},
-        {"DraftCapture", FamilyKernel<H, &H::capture>},
-        {"DraftInject", FamilyKernel<H, &H::inject>},
+        {"HeadGemm", FamilyKernel<&H::project>},
+        {"HeadTerms", FamilyKernel<&H::terms>},
+        {"Softcap", FamilyKernel<&H::softcap>},
+        {"HeadMix", FamilyKernel<&H::mix>},
+        {"HeadNorm", FamilyKernel<&H::norm>},
+        {"DraftCapture", FamilyKernel<&H::capture>},
+        {"DraftInject", FamilyKernel<&H::inject>},
     };
     std::array<BoundList, 2> pass;
     for (unsigned i = 0; i < pass.size(); ++i)

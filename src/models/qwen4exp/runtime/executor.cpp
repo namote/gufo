@@ -398,8 +398,8 @@ struct Executor::RowTerms {
     adapt::AppendAddTerm(list, adapt::AddTerm::kSteering,
                          {"add", Shape::PassRows(), {y}, {y}});
     return BuildPlan(std::move(list),
-                     {{"remove", FamilyKernel<RowTerms, &RowTerms::remove>},
-                      {"add", FamilyKernel<RowTerms, &RowTerms::add>}});
+                     {{"remove", FamilyKernel<&RowTerms::remove>},
+                      {"add", FamilyKernel<&RowTerms::add>}});
   }
 };
 
@@ -1429,15 +1429,15 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   s.xn_scale = f32(T * c.hc_count);
   const std::size_t linear_projection = std::max<std::size_t>(
       c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
-  const std::size_t linear_floats =
-      T * (linear_projection + 2 * c.ssm_num_v_heads + 2 * c.SsmKeyDim() +
-           2 * c.SsmValueDim()) +
-      (T + c.ssm_conv_kernel) * c.SsmConvChannels();
-  const std::size_t attention_floats =
-      T *
-      (5 * c.AttentionQDim() + 4 * c.AttentionKvDim() +
-       c.indexer_heads * c.indexer_head_dim + c.indexer_head_dim + mask_words_);
-  const std::size_t expert_floats = slots * (2 * c.expert_ff + hidden);
+  std::size_t linear_floats = T * (linear_projection + 2 * c.ssm_num_v_heads) +
+                              (T + c.ssm_conv_kernel) * c.SsmConvChannels(),
+              attention_floats = 0, expert_floats = 0;
+  const auto measure = [T](std::size_t& size) {
+    return [T, &size](auto&, std::size_t width) { size += T * width; };
+  };
+  s.RecurrentOutputs(c, measure(linear_floats));
+  s.AttentionStage(c, mask_words_, measure(attention_floats));
+  s.ExpertStage(c, measure(expert_floats));
   // Linear/full attention and routed experts run sequentially on stream_.
   // Their intermediates die before the next stage, including batched rows,
   // MTP catch-up and the deferred MoE epilogue consumed by Combine. Keep
@@ -1463,20 +1463,14 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   s.z = s.qkvz + T * c.SsmConvChannels();
   s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
   s.conv_scratch = take((T + c.ssm_conv_kernel) * c.SsmConvChannels());
-  s.qn = take(T * c.SsmKeyDim());
-  s.kn = take(T * c.SsmKeyDim());
-  s.gdn_raw = take(T * c.SsmValueDim());
-  s.gdn_out = take(T * c.SsmValueDim());
+  const auto bind_stage = [&](auto& slot, std::size_t width) {
+    using Pointer = std::remove_reference_t<decltype(slot)>;
+    static_assert(sizeof(*slot) == sizeof(float));
+    slot = reinterpret_cast<Pointer>(take(T * width));
+  };
+  s.RecurrentOutputs(c, bind_stage);
   cursor = stage;
-  s.qg = take(T * (2 * c.AttentionQDim() + 2 * c.AttentionKvDim()));
-  s.q = take(T * c.AttentionQDim());
-  s.attn_gate = take(T * c.AttentionQDim());
-  s.k = take(T * c.AttentionKvDim());
-  s.v = take(T * c.AttentionKvDim());
-  s.iq = take(T * c.indexer_heads * c.indexer_head_dim);
-  s.ik = take(T * c.indexer_head_dim);
-  s.mask = reinterpret_cast<std::uint32_t*>(take(T * mask_words_));
-  s.ctx = take(T * c.AttentionQDim());
+  s.AttentionStage(c, mask_words_, bind_stage);
   if (c.ple_layer >= 0) {
     // PLE finishes before this layer's mixer/SSM. Its gate consumes key
     // and query before normalization/convolution reuse those two buffers.
@@ -1503,14 +1497,11 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   s.routed_tiles = i32(3 * RoutedTileCapacity(slots, c));
   s.weights = f32(slots);
   cursor = stage;
-  s.gate_e = take(slots * c.expert_ff);
-  s.up_e = take(slots * c.expert_ff);
-  s.down_e = take(slots * hidden);
-  s.shexp_gate = f32(T * c.shared_expert_ff);
-  s.shexp_up = f32(T * c.shared_expert_ff);
-  s.shexp_out = f32(T * hidden);
-  s.shexp_half =
-      static_cast<__half*>(bytes(T * c.shared_expert_ff * sizeof(__half)));
+  s.ExpertStage(c, bind_stage);
+  s.SharedExpert(c, [&](auto& slot, std::size_t width) {
+    using Pointer = std::remove_reference_t<decltype(slot)>;
+    slot = static_cast<Pointer>(bytes(T * width * sizeof(*slot)));
+  });
   if (model.has_mtp()) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split

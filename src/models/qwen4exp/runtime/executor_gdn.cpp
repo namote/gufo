@@ -1,15 +1,19 @@
 // Gated DeltaNet (linear attention) layers and their state commit.
 
+#include "src/families/decoder/operands.hpp"
+#include "src/families/decoder/recurrent.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
-#include "src/models/qwen4exp/runtime/gdn_plan.hpp"
 
+namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
+using namespace decoder;
 
 struct Executor::GdnPrograms {
   struct Layer {
     unsigned term_key{};
     const GdnPlanSet* plans{};
     bool packed{};
+    RecurrentInputs<Scratch> inputs;
     Exl3InputSlabs decode_slab{};
     const std::uint16_t* prefill_suh{};
     WeightType alpha_type{};
@@ -50,12 +54,11 @@ struct Executor::GdnRun {
     return e.Dense({e.side_stream_, e.exl3_side_, nullptr, mixed},
                    l.ssm_alpha_beta, x, e.s_.alpha_beta, n_tokens, error_msg);
   }
-  bool half_input() {
+  void half_input() {
     if (!mixed.half) {
       e.PrepareHalfInput(e.stream_, x, n_tokens, l.ssm_in.cols);
       mixed.half = static_cast<const __half*>(e.s_.x_half);
     }
-    return true;
   }
   bool convolve() {
     if (!layer.conv(l.ssm_in.data, mixed.half, l.ssm_conv1d.f32(),
@@ -85,16 +88,12 @@ struct Executor::GdnRun {
     return e.Quantize(e.stream_, x, n_tokens, c().hidden_size, &xq, error_msg,
                       mixed.q8);
   }
-  template<auto W, auto Y, bool Quantized>
-  bool project_input() {
-    if constexpr (Quantized)
-      return e.DenseImpl(main(), l.*W, xq, e.s_.*Y, error_msg);
-    return e.DenseImpl(main(), l.*W, x, e.s_.*Y, n_tokens, error_msg);
+  MixerProjection input() const {
+    return {e, l, main(), x, xq, n_tokens, error_msg};
   }
-  bool prefetch() {
+  void prefetch() {
     e.PrefetchWeights(n_tokens, &e.DecodeMixerDown(l.hc_ffn),
                       kPrefetchMixerBytes, &l.ssm_out, kPrefetchOutputBytes);
-    return true;
   }
   bool alpha_main() {
     return e.DenseImpl(main(), l.ssm_alpha_beta, x, e.s_.alpha_beta, n_tokens,
@@ -114,7 +113,7 @@ struct Executor::GdnRun {
     return recipe.output == GdnOutput::kHalfPadded ? l.ssm_out.cols + 32 : 0;
   }
   bool recur(bool fused_alpha) {
-    const auto channels = c().SsmConvChannels(), value_dim = c().SsmValueDim();
+    const auto value_dim = c().SsmValueDim();
     const bool half = recipe.output == GdnOutput::kHalf ||
                       recipe.output == GdnOutput::kHalfPadded;
     const bool tiled = recipe.output == GdnOutput::kTiled;
@@ -131,14 +130,13 @@ struct Executor::GdnRun {
     }
     const auto& sc = e.s_;
     const auto& ab = l.ssm_alpha_beta;
+    const auto [qkv, gate] = layer.inputs.Bind(sc);
+    const auto& columns = layer.inputs.columns;
     if (!GatedDeltaNet(
-            layer.packed ? sc.qkvz : sc.qkv,
-            layer.packed ? l.ssm_in.rows : channels,
-            layer.packed ? sc.qkvz + channels : sc.z,
-            layer.packed ? l.ssm_in.rows : value_dim, sc.alpha_beta,
-            l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
-            state.conv_state, sc.conv_scratch, sc.qn, sc.kn, sc.gdn_raw,
-            state.state, sc.gdn_out, tiled ? sc.x_q8t : nullptr,
+            qkv, columns.first_stride, gate, columns.second_stride,
+            sc.alpha_beta, l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
+            l.ssm_norm.f32(), state.conv_state, sc.conv_scratch, sc.qn, sc.kn,
+            sc.gdn_raw, state.state, sc.gdn_out, tiled ? sc.x_q8t : nullptr,
             speculative && !chain.ring ? state.state_snapshots : RollbackRows{},
             speculative ? state.conv_snapshots : RollbackRows{}, n_tokens,
             c().ssm_num_k_heads, c().ssm_num_v_heads, c().ssm_head_dim,
@@ -193,34 +191,28 @@ struct Executor::GdnRun {
   static core::plan::KernelTable Kernels() {
     using G = GdnRun;
     using core::plan::FamilyKernel;
-    return {
-        {"side_alpha", FamilyKernel<G, &G::alpha_side>},
-        {"half_input", FamilyKernel<G, &G::half_input>},
-        {"convolve", FamilyKernel<G, &G::convolve>},
-        {"packed", FamilyKernel<G, &G::packed_projection>},
-        {"grouped", FamilyKernel<G, &G::grouped>},
-        {"quantize", FamilyKernel<G, &G::quantize>},
-        {"qkv", FamilyKernel<G, &G::project_input<&DeviceLayer::ssm_qkv,
-                                                  &Scratch::qkv, false>>},
-        {"qkv_q8",
-         FamilyKernel<
-             G, &G::project_input<&DeviceLayer::ssm_qkv, &Scratch::qkv, true>>},
-        {"gate",
-         FamilyKernel<
-             G, &G::project_input<&DeviceLayer::ssm_gate, &Scratch::z, false>>},
-        {"gate_q8",
-         FamilyKernel<
-             G, &G::project_input<&DeviceLayer::ssm_gate, &Scratch::z, true>>},
-        {"prefetch", FamilyKernel<G, &G::prefetch>},
-        {"alpha", FamilyKernel<G, &G::alpha_main>},
-        {"terms", FamilyKernel<G, &G::terms>},
-        {"recurrence", FamilyKernel<G, &G::recurrence>},
-        {"recurrence_alpha", FamilyKernel<G, &G::recurrence_alpha>},
-        {"out_half", FamilyKernel<G, &G::project_half<DenseF16Gemm>>},
-        {"out_half4", FamilyKernel<G, &G::project_half<qwen4::SsmOutF16Gemm>>},
-        {"out_q8", FamilyKernel<G, &G::project_q8>},
-        {"out_tiled", FamilyKernel<G, &G::project_tiled>},
-        {"out", FamilyKernel<G, &G::project_float>}};
+    core::plan::KernelTable kernels{
+        {"side_alpha", FamilyKernel<&G::alpha_side>},
+        {"half_input", FamilyKernel<&G::half_input>},
+        {"convolve", FamilyKernel<&G::convolve>},
+        {"packed", FamilyKernel<&G::packed_projection>},
+        {"grouped", FamilyKernel<&G::grouped>},
+        {"quantize", FamilyKernel<&G::quantize>},
+        {"prefetch", FamilyKernel<&G::prefetch>},
+        {"alpha", FamilyKernel<&G::alpha_main>},
+        {"terms", FamilyKernel<&G::terms>},
+        {"recurrence", FamilyKernel<&G::recurrence>},
+        {"recurrence_alpha", FamilyKernel<&G::recurrence_alpha>},
+        {"out_half", FamilyKernel<&G::project_half<DenseF16Gemm>>},
+        {"out_half4", FamilyKernel<&G::project_half<qwen4::SsmOutF16Gemm>>},
+        {"out_q8", FamilyKernel<&G::project_q8>},
+        {"out_tiled", FamilyKernel<&G::project_tiled>},
+        {"out", FamilyKernel<&G::project_float>}};
+    MixerProjection::Bind<&G::input, &DeviceLayer::ssm_qkv, &Scratch::qkv>(
+        kernels, "qkv", "qkv_q8");
+    MixerProjection::Bind<&G::input, &DeviceLayer::ssm_gate, &Scratch::z>(
+        kernels, "gate", "gate_q8");
+    return kernels;
   }
 };
 
@@ -245,6 +237,7 @@ void Executor::PrepareGdnPlans() {
         (terms & route::RoleBit(adapt::MatrixRole::kSsmOut) ? kGdnAdaptOutput
                                                             : 0U);
     loaded.packed = !l.ssm_in.empty();
+    loaded.inputs = BindRecurrentInputs(l);
     const DeviceTensor* const consumer[]{&w};
     loaded.decode_slab = Exl3Slabs(consumer, 1);
     const bool plain =
@@ -257,6 +250,11 @@ void Executor::PrepareGdnPlans() {
         route::DenseF16Shape(l.ssm_in.rows, l.ssm_in.cols) &&
         l.ssm_in.cols <= model_->max_half_cols() &&
         c.ssm_conv_kernel == kSsmConvTaps;
+    const auto convolution =
+        packed_f16 ? route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols,
+                                               c.SsmConvChannels())
+                   : route::SsmConv::kNone;
+    const auto half = route::SsmOutF16Kernel(w.rows, w.cols);
     GdnGeometry geometry{
         .hidden = c.hidden_size,
         .channels = c.SsmConvChannels(),
@@ -266,11 +264,10 @@ void Executor::PrepareGdnPlans() {
         .input = loaded.packed    ? GdnInput::kPacked
                  : l.ssm_qkv.exl3 ? GdnInput::kGroup
                                   : GdnInput::kSeparate,
-        .conv = packed_f16
-                    ? route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols,
-                                                c.SsmConvChannels())
-                    : route::SsmConv::kNone,
-        .half = route::SsmOutF16Kernel(w.rows, w.cols),
+        .conv = convolution != route::SsmConv::kNone,
+        .half_group = half == route::SsmOutF16::kRowGroup4   ? 4U
+                      : half == route::SsmOutF16::kRowGroup5 ? 5U
+                                                             : 0U,
         .plain_alpha = !ab.exl3,
         .fused_alpha = plain && format_.fused_decode_kernels &&
                        ab.rows == 2 * c.ssm_num_v_heads,
@@ -289,7 +286,7 @@ void Executor::PrepareGdnPlans() {
                 ? 0U
                 : unsigned(l.ssm_qkv.type == GgmlType::kQ8_0) |
                       (unsigned(l.ssm_gate.type == GgmlType::kQ8_0) << 1)};
-    loaded.conv = geometry.conv == route::SsmConv::kQwen4
+    loaded.conv = convolution == route::SsmConv::kQwen4
                       ? qwen4::DenseF16SsmGemm8192
                       : DenseF16SsmGemm;
     if (geometry.prefill_rotate) {
@@ -297,15 +294,14 @@ void Executor::PrepareGdnPlans() {
       // A row offset preserves the required alignment whenever the
       // corresponding row stride satisfies SelectGdnPrefill's float2/float4
       // predicate.
+      const auto [qkv, z] = loaded.inputs.Bind(s_);
+      const auto& stride = loaded.inputs.columns;
       for (const bool convolved : {false, true})
         geometry.prefill_unrotated[convolved] =
             SelectGdnPrefill(
                 true, false, format_.stable_conv, convolved, c.ssm_conv_kernel,
-                false, true, loaded.packed ? s_.qkvz : s_.qkv,
-                loaded.packed ? l.ssm_in.rows : geometry.channels,
-                loaded.packed ? s_.qkvz + geometry.channels : s_.z,
-                loaded.packed ? l.ssm_in.rows : geometry.value, s_.conv_scratch,
-                geometry.channels) != GdnPrefillRoute::kDecode;
+                false, true, qkv, stride.first_stride, z, stride.second_stride,
+                s_.conv_scratch, geometry.channels) != GdnPrefillRoute::kDecode;
     }
     loaded.plans = &programs->shapes.try_emplace(geometry, geometry, kernels)
                         .first->second;

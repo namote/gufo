@@ -31,6 +31,7 @@
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/hip/scratch_arena.hpp"
 #include "src/core/session_mode.hpp"
+#include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
@@ -1449,6 +1450,7 @@ private:
   struct DenseGroup;
   struct GatedCall;
   struct DenseRun;
+  struct MixerProjection;
   struct ProjectionCall;
   DeviceTensor draft_table_basis_;
   void PrepareDensePlans(const DeviceTensor* packed_kv);
@@ -1926,7 +1928,51 @@ private:
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
+
+    // One width per row-addressed operand, used to size the stage and bind
+    // both its base and its slices. Convolution history is a separate prefix.
+    template<class Visit>
+    void AttentionStage(const Config& c, unsigned words, Visit visit) {
+      const auto query = c.AttentionQDim(), kv = c.AttentionKvDim();
+      visit(qg, 2 * (query + kv));
+      visit(q, query);
+      visit(attn_gate, query);
+      visit(k, kv);
+      visit(v, kv);
+      visit(iq, c.indexer_heads * c.indexer_head_dim);
+      visit(ik, c.indexer_head_dim);
+      visit(mask, words);
+      visit(ctx, query);
+    }
+    template<class Visit>
+    void RecurrentOutputs(const Config& c, Visit visit) {
+      visit(qn, c.SsmKeyDim());
+      visit(kn, c.SsmKeyDim());
+      visit(gdn_raw, c.SsmValueDim());
+      visit(gdn_out, c.SsmValueDim());
+    }
+    template<class Visit>
+    void ExpertStage(const Config& c, Visit visit) {
+      const auto used = std::size_t{c.num_experts_used};
+      visit(gate_e, used * c.expert_ff);
+      visit(up_e, used * c.expert_ff);
+      visit(down_e, used * c.hidden_size);
+    }
+    template<class Visit>
+    void SharedExpert(const Config& c, Visit visit) {
+      visit(shexp_gate, c.shared_expert_ff);
+      visit(shexp_up, c.shared_expert_ff);
+      visit(shexp_out, c.hidden_size);
+      visit(shexp_half, c.shared_expert_ff);
+    }
   };
+  families::decoder::RecurrentInputs<Scratch> BindRecurrentInputs(
+      const DeviceLayer& l) const {
+    const auto& c = config();
+    return families::decoder::RecurrentInputs<Scratch>::Select(
+        !l.ssm_in.empty(), &Scratch::qkvz, &Scratch::qkv, &Scratch::z,
+        l.ssm_in.rows, c.SsmConvChannels(), c.SsmValueDim());
+  }
   Scratch s_{};
   std::size_t half_input_cols_{0};
   Exl3Scratch exl3_{};

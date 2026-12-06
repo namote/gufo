@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/core/adapt/add_term_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 
 namespace gufo::models::qwen4exp::route {
 
@@ -53,15 +53,12 @@ inline core::plan::LaunchList MtpCacheStores(bool packed, bool project_index,
   LaunchList list{kv, {cache, ring}, {}};
   list.inputs.push_back(project_index ? mixed : ik);
   list.inputs.push_back(ring);
-  list.launches.push_back({packed ? "prepare_packed" : "prepare_separate",
-                           Shape::PassRows(),
-                           kv,
-                           {cache}});
+  list.Add(packed ? "prepare_packed" : "prepare_separate", kv, {cache});
   if (project_index)
-    list.launches.push_back({"index", Shape::PassRows(), {mixed}, {ik}});
-  list.launches.push_back({"store", Shape::PassRows(), {ik, ring}, {ring}});
+    list.Add("index", {mixed}, {ik});
+  list.Add("store", {ik, ring}, {ring});
   if (sparse) {
-    list.launches.push_back({"pool", Shape::PassRows(), {ring}, {blocks}});
+    list.Add("pool", {ring}, {blocks});
     list.outputs.push_back(blocks);
   }
   return list;
@@ -77,29 +74,30 @@ inline core::plan::LaunchList BatchMoe(bool serial, bool pack, bool shared_q8,
       gate{"shared_gate"}, shared{"shared"}, activation{"expert_gate"},
       expert{"expert_out"};
   LaunchList list{{x}, {out}, {}};
-  auto add = [&](std::string_view name, std::vector<Buffer> in,
-                 std::vector<Buffer> writes) {
-    list.launches.push_back(
-        {name, Shape::PassRows(), std::move(in), std::move(writes)});
-  };
+
   if (supplied)
     list.inputs.push_back(q);
   if (serial) {
-    add("layer", list.inputs, {out});
+    list.Add("layer", list.inputs, {out});
     return list;
   }
   if (pack && !supplied)
-    add("pack", {x}, {q});
-  add("router", {router_q8 ? q : x}, {router});
-  add("select", {router}, {ids, weights});
-  add(shared_q8 ? "shared_q8" : "shared_gate", {shared_q8 ? q : x}, {gate});
-  add("shared_down", {gate}, {shared});
-  if (routed_q4) {
-    add("routed_gate", {x, ids}, {activation});
-    add("routed_down", {activation, ids}, {expert});
-    add("sum", {router, weights, expert, shared}, {out});
-  } else
-    add("expert_slabs", {x, ids, router, weights, shared}, {out});
+    list.Add("pack", {x}, {q});
+  list.Add("router", {router_q8 ? q : x}, {router});
+  list.Add("select", {router}, {ids, weights});
+  const families::decoder::RowLaunch op{};
+  families::decoder::AppendDenseMlp(
+      list, {.gate = op(shared_q8 ? "shared_q8" : "shared_gate",
+                        {shared_q8 ? q : x}, {gate}),
+             .down = op("shared_down", {gate}, {shared})});
+  if (routed_q4)
+    families::decoder::AppendMoe(
+        list, {},
+        {.gate = op("routed_gate", {x, ids}, {activation}),
+         .down = op("routed_down", {activation, ids}, {expert})},
+        op("sum", {router, weights, expert, shared}, {out}));
+  else
+    list.Add("expert_slabs", {x, ids, router, weights, shared}, {out});
   return list;
 }
 

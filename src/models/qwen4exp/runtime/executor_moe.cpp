@@ -1,12 +1,14 @@
+#include "src/families/decoder/operands.hpp"
 // MoE projection, expert dispatch and reduction families.
+#include "src/families/decoder/moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/router_shape.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
-#include "src/models/qwen4exp/runtime/moe_plan.hpp"
 
+namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
 namespace {
-using route::MoeFeatures;
-using route::MoeLayout;
+using decoder::MoeFeatures;
+using decoder::MoeLayout;
 using RawExpert = decltype(&qfn_mmq_q4_K_moe_raw);
 
 RawExpert RawProjection(GgmlType type) {
@@ -96,22 +98,19 @@ struct Executor::MoeRun {
     return e.Dense({e.stream_, e.exl3_, nullptr, converted}, l.router, x,
                    s.router, rows, error);
   }
-  bool fused_router() {
+  void fused_router() {
     layer.router(l.router.data, x, s.router, rows, l.router.rows, l.router.cols,
                  s.ids, s.weights, c.num_experts, used, e.router_fused_state_,
                  e.stream_);
-    return true;
   }
-  bool topk() {
+  void topk() {
     RouterTopK(s.router, c.num_experts + 1, s.ids, s.weights, rows,
                c.num_experts, used, e.stream_);
-    return true;
   }
-  bool topk_tiles() {
+  void topk_tiles() {
     RouterTopKTiles(s.router, c.num_experts + 1, s.ids, s.weights, rows,
                     c.num_experts, used, e.exl3_.tiles, e.exl3_.tile_count,
                     e.exl3_.route_arrivals, Exl3RouteTileRows(rows), e.stream_);
-    return true;
   }
   bool counts() {
     ExpertCounts(s.ids, s.expert_counts, rows, c.num_experts, used, e.stream_);
@@ -172,7 +171,7 @@ struct Executor::MoeRun {
     return e.Dense({stream(op), shared_decode, nullptr, input}, l.shexp_down,
                    s.shexp_up, s.shexp_out, rows, error);
   }
-  bool final_row() {
+  void final_row() {
     original.emplace(s);
     e.s_ = e.RowScratch(*original, rows - 1);
     tail_scope.emplace(e, rows - 1);
@@ -181,7 +180,6 @@ struct Executor::MoeRun {
     out += std::size_t{rows - 1} * c.hidden_size;
     rows = 1;
     slots = used;
-    return true;
   }
   template<bool Wide>
   bool tile_map() {
@@ -264,20 +262,17 @@ struct Executor::MoeRun {
     return e.ProjectionTerms(e.stream_, layer.gates, {s.gate_e, s.up_e}, x,
                              slots, error, {s.ids, used}, used);
   }
-  bool expert_swiglu() {
+  void expert_swiglu() {
     Swiglu(s.gate_e, s.up_e, std::size_t{slots} * c.expert_ff, e.stream_);
-    return true;
   }
-  bool compact() {
+  void compact() {
     RoutedCompact(s.ids, s.expert_counts, s.routed_bounds, s.routed_cursors,
                   s.rows_token, s.rows_slot, rows, used, c.num_experts,
                   e.stream_);
-    return true;
   }
-  bool half_input() {
+  void half_input() {
     e.PrepareHalfInput(e.stream_, x, rows, c.hidden_size);
     converted.half = static_cast<const __half*>(s.x_half);
-    return true;
   }
   template<bool Wide>
   bool wmma_gate() {
@@ -403,20 +398,18 @@ struct Executor::MoeRun {
     const std::int32_t* ids;
     float* down;
     unsigned n;
-    bool gate() {
+    void gate() {
       Exl3RoutedGate(r.l, x, ids, r.s.gate_e, r.s.up_e, n, r.used, r.e.exl3_,
                      r.e.stream_, nullptr, r.layout->tiles);
-      return true;
     }
     bool gate_terms() {
       return r.e.ProjectionTerms(r.e.stream_, r.layer.gates,
                                  {r.s.gate_e, r.s.up_e}, x, n * r.used, r.error,
                                  {ids, r.used}, r.used);
     }
-    bool project() {
+    void project() {
       Exl3RoutedDown(r.l, ids, r.s.gate_e, r.s.up_e, down, n, r.used, r.e.exl3_,
                      r.e.stream_, nullptr, true);
-      return true;
     }
     bool down_terms() {
       return r.e.ExpertTerms(r.layer.down_terms, r.s.gate_e, down, n * r.used,
@@ -426,32 +419,29 @@ struct Executor::MoeRun {
       using namespace core::plan;
       const Buffer x{"mix"}, ids{"ids", 0, Format::kI32}, gate{"gate"},
           up{"up"}, act{"activation"}, out{"down"};
-      LaunchList list{
-          {x, ids}, {out}, {{"gate", Shape::PassRows(), {x, ids}, {gate, up}}}};
-      if (f.gate_terms)
-        adapt::AppendAddTerm(
-            list, adapt::AddTerm::kLora,
-            {"gate_terms", Shape::PassRows(), {x, ids, gate, up}, {gate, up}});
-      list.launches.push_back(
-          {"down", Shape::PassRows(), {ids, gate, up}, {act, out}});
-      if (f.down_terms)
-        adapt::AppendAddTerm(
-            list, adapt::AddTerm::kLora,
-            {"down_terms", Shape::PassRows(), {act, ids, out}, {out}});
-      return BuildPlan(
-          std::move(list),
-          {{"gate", FamilyKernel<Chunk, &Chunk::gate>},
-           {"gate_terms", FamilyKernel<Chunk, &Chunk::gate_terms>},
-           {"down", FamilyKernel<Chunk, &Chunk::project>},
-           {"down_terms", FamilyKernel<Chunk, &Chunk::down_terms>}});
+      LaunchList list{{x, ids}, {out}, {}};
+      const decoder::RowLaunch op{};
+      decoder::AppendMoe(list, {},
+                         {.gate = op("gate", {x, ids}, {gate, up}),
+                          .gate_term = op(f.gate_terms ? "gate_terms" : "",
+                                          {x, ids, gate, up}, {gate, up}),
+                          .down = op("down", {ids, gate, up}, {act, out}),
+                          .down_term = op(f.down_terms ? "down_terms" : "",
+                                          {act, ids, out}, {out})},
+                         {});
+      return BuildPlan(std::move(list),
+                       {{"gate", FamilyKernel<&Chunk::gate>},
+                        {"gate_terms", FamilyKernel<&Chunk::gate_terms>},
+                        {"down", FamilyKernel<&Chunk::project>},
+                        {"down_terms", FamilyKernel<&Chunk::down_terms>}});
     }
   };
   bool exl3_adapted() {
     for (unsigned first = 0; first < rows; first += 64) {
-      const auto offset = std::size_t{first} * used;
+      const decoder::ExpertOperands base{x, s.ids, nullptr, nullptr, s.down_e};
+      const auto ports = base.Rows(first, c.hidden_size, used);
       const LoraRowScope scope(e, first);
-      Chunk chunk{*this, x + std::size_t{first} * c.hidden_size, s.ids + offset,
-                  s.down_e + offset * c.hidden_size,
+      Chunk chunk{*this, ports.input, ports.ids, ports.routed,
                   std::min(64U, rows - first)};
       if (!e.RunLayerPlan(layer.exl3_chunk, &chunk, error))
         return false;
@@ -459,109 +449,101 @@ struct Executor::MoeRun {
     return true;
   }
   template<auto Epilogue>
-  bool epilogue() {
+  void epilogue() {
     Epilogue(s.down_e, s.weights, s.shexp_out, s.router + c.num_experts,
              c.num_experts + 1, out, rows, used, c.hidden_size, e.stream_);
-    return true;
   }
-  bool epilogue_half() {
+  void epilogue_half() {
     MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s.down_e), s.weights,
                        s.shexp_out, s.router + c.num_experts, c.num_experts + 1,
                        out, rows, used, c.hidden_size, e.stream_);
-    return true;
   }
-  bool exl3_combine() {
+  void exl3_combine() {
     Exl3RoutedCombine(l, s.ids, rows, used, s.down_e, s.weights, s.shexp_out,
                       s.router + c.num_experts, c.num_experts + 1, out,
                       e.stream_);
-    return true;
   }
-  bool exl3_prefill_combine() {
+  void exl3_prefill_combine() {
     Exl3PrefillCombine(l, e.Exl3PrefillView(), s.ids, rows, used, s.weights,
                        s.shexp_out, s.router + c.num_experts, c.num_experts + 1,
                        out, e.stream_);
-    return true;
   }
   template<MoeOutput::Kind Kind>
-  bool publish() {
+  void publish() {
     *produced = {Kind, &l};
-    return true;
   }
   static core::plan::KernelTable Kernels() {
     using R = MoeRun;
     using L = MoePrograms::Layer;
     using core::plan::FamilyKernel;
     return {
-        {"router", FamilyKernel<R, &R::router>},
-        {"fused_router", FamilyKernel<R, &R::fused_router>},
-        {"topk", FamilyKernel<R, &R::topk>},
-        {"topk_tiles", FamilyKernel<R, &R::topk_tiles>},
-        {"shared_fast", FamilyKernel<R, &R::shared_fast>},
-        {"shared_prefill", FamilyKernel<R, &R::shared_prefill>},
-        {"shared_gate", FamilyKernel<R, &R::shared_gate>},
-        {"shared_down", FamilyKernel<R, &R::shared_down<false>>},
-        {"shared_half", FamilyKernel<R, &R::shared_half<false>>},
-        {"shared_tiled", FamilyKernel<R, &R::shared_down<true>>},
-        {"shared_narrow_half", FamilyKernel<R, &R::shared_half<true>>},
-        {"expert_counts", FamilyKernel<R, &R::counts>},
-        {"final_row", FamilyKernel<R, &R::final_row>},
-        {"tile_map", FamilyKernel<R, &R::tile_map<false>>},
-        {"wide_map", FamilyKernel<R, &R::tile_map<true>>},
-        {"gated_vec", FamilyKernel<R, &R::gated_vec<false>>},
-        {"gated_preq", FamilyKernel<R, &R::gated_vec<true>>},
-        {"pair_vec", FamilyKernel<R, &R::pair_vec>},
-        {"pair_q4", FamilyKernel<R, &R::pair_q4>},
-        {"expert_swiglu", FamilyKernel<R, &R::expert_swiglu>},
-        {"compact", FamilyKernel<R, &R::compact>},
-        {"half_input", FamilyKernel<R, &R::half_input>},
-        {"wmma_gate", FamilyKernel<R, &R::wmma_gate<false>>},
-        {"wide_gate", FamilyKernel<R, &R::wmma_gate<true>>},
-        {"wmma_down", FamilyKernel<R, &R::wmma_down<false>>},
-        {"wide_down_q5", FamilyKernel<R, &R::wmma_down<true>>},
-        {"adapted_wmma_gate", FamilyKernel<R, &R::adapted_wmma_gate>},
-        {"half_gate_terms", FamilyKernel<R, &R::half_gate_terms>},
-        {"adapted_wmma_down", FamilyKernel<R, &R::adapted_wmma_down>},
-        {"half_down_terms", FamilyKernel<R, &R::half_down_terms>},
-        {"routed_gate_terms", FamilyKernel<R, &R::routed_gate_terms>},
-        {"routed_down_terms", FamilyKernel<R, &R::routed_down_terms>},
-        {"shared_down_terms", FamilyKernel<R, &R::shared_down_terms>},
-        {"exl3_decode", FamilyKernel<R, &R::exl3_decode>},
-        {"exl3_prefill", FamilyKernel<R, &R::exl3_prefill>},
-        {"exl3_adapted", FamilyKernel<R, &R::exl3_adapted>},
-        {"epilogue_vec", FamilyKernel<R, &R::epilogue<MoeEpilogue>>},
-        {"epilogue_vec4", FamilyKernel<R, &R::epilogue<MoeEpilogueVec4>>},
-        {"epilogue_half", FamilyKernel<R, &R::epilogue_half>},
-        {"exl3_combine", FamilyKernel<R, &R::exl3_combine>},
-        {"exl3_prefill_combine", FamilyKernel<R, &R::exl3_prefill_combine>},
-        {"return_vec", FamilyKernel<R, &R::publish<MoeOutput::kVector>>},
-        {"return_half", FamilyKernel<R, &R::publish<MoeOutput::kHalf>>},
-        {"return_exl3", FamilyKernel<R, &R::publish<MoeOutput::kExl3>>},
+        {"router", FamilyKernel<&R::router>},
+        {"fused_router", FamilyKernel<&R::fused_router>},
+        {"topk", FamilyKernel<&R::topk>},
+        {"topk_tiles", FamilyKernel<&R::topk_tiles>},
+        {"shared_fast", FamilyKernel<&R::shared_fast>},
+        {"shared_prefill", FamilyKernel<&R::shared_prefill>},
+        {"shared_gate", FamilyKernel<&R::shared_gate>},
+        {"shared_down", FamilyKernel<&R::shared_down<false>>},
+        {"shared_half", FamilyKernel<&R::shared_half<false>>},
+        {"shared_tiled", FamilyKernel<&R::shared_down<true>>},
+        {"shared_narrow_half", FamilyKernel<&R::shared_half<true>>},
+        {"expert_counts", FamilyKernel<&R::counts>},
+        {"final_row", FamilyKernel<&R::final_row>},
+        {"tile_map", FamilyKernel<&R::tile_map<false>>},
+        {"wide_map", FamilyKernel<&R::tile_map<true>>},
+        {"gated_vec", FamilyKernel<&R::gated_vec<false>>},
+        {"gated_preq", FamilyKernel<&R::gated_vec<true>>},
+        {"pair_vec", FamilyKernel<&R::pair_vec>},
+        {"pair_q4", FamilyKernel<&R::pair_q4>},
+        {"expert_swiglu", FamilyKernel<&R::expert_swiglu>},
+        {"compact", FamilyKernel<&R::compact>},
+        {"half_input", FamilyKernel<&R::half_input>},
+        {"wmma_gate", FamilyKernel<&R::wmma_gate<false>>},
+        {"wide_gate", FamilyKernel<&R::wmma_gate<true>>},
+        {"wmma_down", FamilyKernel<&R::wmma_down<false>>},
+        {"wide_down_q5", FamilyKernel<&R::wmma_down<true>>},
+        {"adapted_wmma_gate", FamilyKernel<&R::adapted_wmma_gate>},
+        {"half_gate_terms", FamilyKernel<&R::half_gate_terms>},
+        {"adapted_wmma_down", FamilyKernel<&R::adapted_wmma_down>},
+        {"half_down_terms", FamilyKernel<&R::half_down_terms>},
+        {"routed_gate_terms", FamilyKernel<&R::routed_gate_terms>},
+        {"routed_down_terms", FamilyKernel<&R::routed_down_terms>},
+        {"shared_down_terms", FamilyKernel<&R::shared_down_terms>},
+        {"exl3_decode", FamilyKernel<&R::exl3_decode>},
+        {"exl3_prefill", FamilyKernel<&R::exl3_prefill>},
+        {"exl3_adapted", FamilyKernel<&R::exl3_adapted>},
+        {"epilogue_vec", FamilyKernel<&R::epilogue<MoeEpilogue>>},
+        {"epilogue_vec4", FamilyKernel<&R::epilogue<MoeEpilogueVec4>>},
+        {"epilogue_half", FamilyKernel<&R::epilogue_half>},
+        {"exl3_combine", FamilyKernel<&R::exl3_combine>},
+        {"exl3_prefill_combine", FamilyKernel<&R::exl3_prefill_combine>},
+        {"return_vec", FamilyKernel<&R::publish<MoeOutput::kVector>>},
+        {"return_half", FamilyKernel<&R::publish<MoeOutput::kHalf>>},
+        {"return_exl3", FamilyKernel<&R::publish<MoeOutput::kExl3>>},
         {"gate_raw",
-         FamilyKernel<R,
-                      &R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
+         FamilyKernel<&R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
                                   &L::raw_gate, true, false>>},
         {"gate_vec",
-         FamilyKernel<R,
-                      &R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
+         FamilyKernel<&R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
                                   &L::raw_gate, false, false>>},
         {"up_raw",
-         FamilyKernel<R, &R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
-                                     &L::raw_up, true, false>>},
+         FamilyKernel<&R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
+                                  &L::raw_up, true, false>>},
         {"up_vec",
-         FamilyKernel<R, &R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
-                                     &L::raw_up, false, false>>},
+         FamilyKernel<&R::project<&DeviceLayer::ffn_up_exps, &Scratch::up_e,
+                                  &L::raw_up, false, false>>},
         {"down_raw",
-         FamilyKernel<R,
-                      &R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
+         FamilyKernel<&R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
                                   &L::raw_down, true, true>>},
         {"down_vec",
-         FamilyKernel<R,
-                      &R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
+         FamilyKernel<&R::project<&DeviceLayer::ffn_down_exps, &Scratch::down_e,
                                   &L::raw_down, false, true>>},
     };
   }
   bool execute(unsigned mode) {
     using namespace route;
+    using namespace decoder;
     const unsigned key =
         mode | (prefill_phase ? PrefillMoe : 0U) |
         (rows > kVecBatch ? WideRows : 0U) |
@@ -606,6 +588,7 @@ Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
 
 void Executor::PrepareMoePlans() {
   using namespace route;
+  using namespace decoder;
   auto programs = std::make_shared<MoePrograms>();
   const auto kernels = MoeRun::Kernels();
   const auto& c = config();
@@ -727,6 +710,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    bool defer, const std::uint16_t* rotated,
                    MoeOutput* produced, ConvertedRows converted) {
   using namespace route;
+  using namespace decoder;
   if (produced)
     *produced = {};
   const bool result = produced && out == s_.block_out;
@@ -742,7 +726,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   MoeRun run{*this, l,   lora_pass_.plans->moe->layers[LayerIndex(l)],
              x,     out, rows,
              error, {}};
-  return run.execute(route::RoutedOnly);
+  return run.execute(decoder::RoutedOnly);
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {

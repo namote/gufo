@@ -2,10 +2,9 @@
 
 #include <compare>
 
-#include "src/core/adapt/add_term_plan.hpp"
-#include "src/models/qwen4exp/route_policy.hpp"
+#include "src/families/decoder/blocks.hpp"
 
-namespace gufo::models::qwen4exp {
+namespace gufo::families::decoder {
 
 enum class GdnInput { kReady, kPacked, kConvolved, kGroup, kSeparate };
 enum class GdnAlpha { kReady, kMain, kSide, kFused };
@@ -24,8 +23,8 @@ enum class GdnOutput {
 struct GdnGeometry {
   unsigned hidden{}, channels{}, value{}, alpha_rows{}, out_rows{};
   GdnInput input{};
-  route::SsmConv conv{};
-  route::SsmOutF16 half{};
+  bool conv{};
+  unsigned half_group{};
   bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{},
       prefill_rotate{};
   bool side{};
@@ -64,8 +63,8 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
   const bool prefill = key & kGdnPrefill, wide = key & kGdnWide;
   const bool matrix = wide || prefill, verify = key & kGdnVerify;
   auto input = key & kGdnReady ? GdnInput::kReady : g.input;
-  if (input == GdnInput::kPacked && g.conv != route::SsmConv::kNone &&
-      prefill && wide && !verify && (key & kGdnFits) && !(key & kGdnAdaptInput))
+  if (input == GdnInput::kPacked && g.conv && prefill && wide && !verify &&
+      (key & kGdnFits) && !(key & kGdnAdaptInput))
     input = GdnInput::kConvolved;
   const auto alpha =
       input == GdnInput::kReady ? GdnAlpha::kReady
@@ -78,9 +77,9 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
     output = GdnOutput::kNone;
   else if (!(key & kGdnAdaptOutput)) {
     if (matrix && (key & kGdnFits) && g.tiled)
-      output = g.half == route::SsmOutF16::kNone ? GdnOutput::kTiled
-               : key & kGdnPadded                ? GdnOutput::kHalfPadded
-                                                 : GdnOutput::kHalf;
+      output = !g.half_group      ? GdnOutput::kTiled
+               : key & kGdnPadded ? GdnOutput::kHalfPadded
+                                  : GdnOutput::kHalf;
     else if (!matrix && g.q8)
       output = GdnOutput::kQ8;
     else if (!matrix && g.decode_rotate)
@@ -168,20 +167,21 @@ inline std::vector<core::plan::BoundLaunch> BuildGdnPlan(
   }
   if (recipe.alpha == GdnAlpha::kFused)
     add("alpha", {mixed}, {ab}, g.alpha_rows, g.hidden);
-  std::vector<Buffer> recurrence_inputs{qkv, z, ab, state, history};
-  if (recipe.input == GdnInput::kConvolved)
-    recurrence_inputs.push_back(convolved);
-  auto writes = output_rows;
-  writes.insert(writes.end(), {state, history});
-  add("recurrence", std::move(recurrence_inputs), std::move(writes), g.value,
-      g.channels, Lane::kMain, recipe.alpha == GdnAlpha::kSide);
+  Launch recurrent{"recurrence",
+                   Shape::PassRows(g.value, g.channels),
+                   {qkv, z, ab},
+                   output_rows,
+                   0,
+                   Lane::kMain,
+                   recipe.alpha == GdnAlpha::kSide};
+  AppendRecurrent(graph, std::move(recurrent), state, history,
+                  recipe.input == GdnInput::kConvolved ? std::vector{convolved}
+                                                       : std::vector<Buffer>{});
   if (output != GdnOutput::kNone) {
     const auto projection =
-        output == GdnOutput::kQ8      ? "out_q8"
-        : output == GdnOutput::kTiled ? "out_tiled"
-        : output == GdnOutput::kHalfPadded &&
-                g.half == route::SsmOutF16::kRowGroup4
-            ? "out_half4"
+        output == GdnOutput::kQ8                                ? "out_q8"
+        : output == GdnOutput::kTiled                           ? "out_tiled"
+        : output == GdnOutput::kHalfPadded && g.half_group == 4 ? "out_half4"
         : output == GdnOutput::kHalfPadded || output == GdnOutput::kHalf
             ? "out_half"
             : "out";
@@ -219,4 +219,4 @@ public:
             }) {}
 };
 
-}  // namespace gufo::models::qwen4exp
+}  // namespace gufo::families::decoder

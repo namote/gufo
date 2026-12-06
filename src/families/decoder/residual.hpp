@@ -1,8 +1,8 @@
 #pragma once
 
-#include "src/core/adapt/add_term_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 
-namespace gufo::models::qwen4exp::route {
+namespace gufo::families::decoder {
 
 // The low bits describe the MoE output operand presented to HC.
 enum class MoeRows : unsigned { kBlock, kVector, kHalf, kExl3 };
@@ -84,23 +84,16 @@ inline auto BuildCombinePlan(CombineLayout layout,
     list.inputs.push_back(block);
   else
     list.inputs.insert(list.inputs.end(), {weights, shared, expert});
-  auto add = [&](std::string_view name, std::vector<Buffer> in,
-                 std::vector<Buffer> out) {
-    list.launches.push_back(
-        {name, Shape::PassRows(), std::move(in), std::move(out)});
-  };
+
   if (layout.settle_residual)
-    add("settle_residual", {res, block, prior}, {res});
+    list.Add("settle_residual", {res, block, prior}, {res});
   if (layout.rows != MoeRows::kBlock &&
       (!layout.fused || layout.norm == CombineNorm::kMixer)) {
     const auto name = layout.rows == MoeRows::kHalf     ? "sum_half"
                       : layout.rows == MoeRows::kVector ? "sum_vector"
                                                         : "sum_exl3";
-    add(name, {expert, shared, weights}, {block});
+    list.Add(name, {expert, shared, weights}, {block});
   }
-  if (layout.project)
-    adapt::AppendAddTerm(list, adapt::AddTerm::kAbliteration,
-                         {"ablate", Shape::PassRows(), {block}, {block}});
   const std::string_view name = layout.fused && layout.rows == MoeRows::kHalf
                                     ? "hc_moe_half"
                                 : layout.norm == CombineNorm::kMixer ? "hc_q8"
@@ -130,7 +123,9 @@ inline auto BuildCombinePlan(CombineLayout layout,
   list.outputs = out;
   if (layout.defer)
     list.outputs.push_back(block);
-  add(name, std::move(in), std::move(out));
+  AppendResidual(
+      list, {name, Shape::PassRows(), std::move(in), std::move(out)},
+      {layout.project ? "ablate" : "", Shape::PassRows(), {block}, {block}});
   if (layout.norm != CombineNorm::kMixer)
     return BuildPlan(std::move(list), kernels);
 
@@ -138,7 +133,7 @@ inline auto BuildCombinePlan(CombineLayout layout,
   // present, the vector expert sum that produces the combine's block.
   const Buffer norm{"norm.q8", 0, Format::kQ8}, mix{"mixed"},
       q8{"mixed.q8", 0, Format::kQ8};
-  add("hc_mix", {norm}, {mix, q8, inject});
+  list.Add("hc_mix", {norm}, {mix, q8, inject});
   list.outputs = {res, mix, q8, inject};
   constexpr std::string_view block_mix[]{"hc_q8", "hc_mix"};
   constexpr std::string_view expert_mix[]{"sum_vector", "hc_q8", "hc_mix"};
@@ -161,4 +156,4 @@ inline auto BuildCombinePlan(CombineLayout layout,
   return BuildPlan(std::move(list), kernels, {&rule, 1});
 }
 
-}  // namespace gufo::models::qwen4exp::route
+}  // namespace gufo::families::decoder

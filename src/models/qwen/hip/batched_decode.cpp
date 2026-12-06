@@ -48,6 +48,7 @@ private:
 namespace batch = models::qwen::batch;
 using namespace models::qwen::batch;
 using Op = core::plan::BoundLaunch;
+using core::plan::FamilyKernel;
 
 struct QwenPassPrograms::Batch {
   std::deque<core::plan::PlanCache<Layout>> layers;
@@ -242,12 +243,9 @@ struct QwenGpuExecutor::BatchFrame {
       LaunchBatchedRMSNorm(read(op), gamma, write(op), nullptr, rows, h, 1e-6F,
                            st);
   }
-  template<auto Method>
-  void projection(const Op& op) {
-    QwenProjectionRows matrix_rows{
-        matrix(op),    read(op),       write(op), rows,
-        op.shape.cols, op.shape.inner, st,        arena.Exl3Scratch()};
-    (matrix_rows.*Method)();
+  QwenProjectionRows projection(const Op& op) {
+    return {matrix(op),    read(op),       write(op), rows,
+            op.shape.cols, op.shape.inner, st,        arena.Exl3Scratch()};
   }
   template<Exl3Group Group>
   void exl_group() {
@@ -259,32 +257,26 @@ struct QwenGpuExecutor::BatchFrame {
   }
   template<Row Slot>
   void qknorm(const Op&) {
-    const auto& gamma = Slot == Q ? l().attn_q_norm : l().attn_k_norm;
-    LaunchBatchedPerHeadRMSNorm(
-        buffers[Slot], static_cast<const float*>(gamma.data), buffers[Slot],
-        rows, Slot == Q ? c.num_attention_heads : c.num_key_value_heads,
-        c.head_dim, 1e-6F, st);
+    NormalizeHead<true>(
+        QkPorts(buffers[Q], buffers[K], l(), c).Head<Slot == K>(), rows,
+        c.head_dim, st);
   }
-  void qkv_terms(const Op&) {
-    terms.Run(QwenSite::kInputs, layer, buffers[Norm], h,
-              {{buffers[Qkv], 2 * a}, {buffers[K], kv}, {buffers[V], kv}},
-              rows);
-  }
-  void ssm_terms(const Op&) {
-    terms.Run(QwenSite::kInputs, layer, buffers[Norm], h,
-              {{buffers[Qkv], c.SsmQkvSize()},
-               {buffers[Gate], c.ssm_inner_size},
-               {buffers[Alpha], stride},
-               {buffers[Beta], stride}},
-              rows);
+  using Group = families::decoder::ColumnGroup;
+  template<Group group>
+  void group_terms() {
+    auto ports = BindMixerOperands(c, s);
+    ports.alpha = buffers[Alpha];
+    ports.beta = buffers[Beta];
+    ports.rank = stride;
+    constexpr auto site =
+        group == Group::GateUp ? QwenSite::kGateUp : QwenSite::kInputs;
+    ports.Visit<group>([&](const auto& columns) {
+      terms.Run(site, layer, buffers[Norm], h, columns, rows);
+    });
   }
   void writer_terms(const Op& op) {
     terms.Run(QwenSite::kWriter, layer, read(op), op.shape.inner,
               {{write(op), h}}, rows);
-  }
-  void gate_terms(const Op&) {
-    terms.Run(QwenSite::kGateUp, layer, buffers[Norm], h,
-              {{buffers[FfnGate], ff}, {buffers[Up], ff}}, rows);
   }
   void down_terms(const Op&) {
     terms.Run(QwenSite::kDown, layer, buffers[Activation], ff,
@@ -295,9 +287,10 @@ struct QwenGpuExecutor::BatchFrame {
                  c.vocab_size, rows);
   }
   void set_controls(const Op&) {
+    const auto cols = families::decoder::ColumnPair::Packed(2 * stride, stride);
     buffers[Alpha] = buffers[Packed];
-    buffers[Beta] = buffers[Packed] + stride;
-    stride *= 2;
+    buffers[Beta] = cols.Second(buffers[Packed]);
+    stride = cols.first_stride;
   }
   void recurrence(const Op&) {
     LaunchSSMConvRecurrenceBatch(
@@ -353,41 +346,16 @@ struct QwenGpuExecutor::BatchFrame {
                            c.GenerationVocabSize(), s.ffn.out, st,
                            c.vocab_size);
   }
-  struct AttentionRows {
-    float *q, *k, *v, *gate, *out;
-    QwenGpuArena& state;
-    float *kc, *vc;
-    void *kh, *vh;
-    unsigned layer;
-  };
-  AttentionRows views(const BatchLane& lane) const {
-    auto& state = lane.executor->arena_;
-    const auto plane = state.GetAttentionKvPlaneElements();
-    const std::size_t o = lane.offset;
-    return {buffers[Q] + o * a,
-            buffers[K] + o * kv,
-            buffers[V] + o * kv,
-            buffers[Gate] + o * a,
-            buffers[Context] + o * a,
-            state,
-            state.d_kv_cache,
-            OffsetIfPresent(state.d_kv_cache, plane),
-            state.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(state.d_attention_kv_f16), plane),
+  QwenAttentionRows views(const BatchLane& lane) const {
+    const families::decoder::AttentionOperands base{
+        buffers[Q], buffers[K], buffers[V], buffers[Gate], buffers[Context]};
+    return {base.Rows(lane.offset, a, kv, a), lane.executor->arena_,
             layer / c.full_attention_interval};
   }
   void fused_qk(const Op&) {
-    for (const auto& lane : lanes) {
-      auto v = views(lane);
-      LaunchBatchedFusedQKNormRoPEKvWrite(
-          v.q, v.k, v.v, static_cast<const float*>(l().attn_q_norm.data),
-          static_cast<const float*>(l().attn_k_norm.data), v.q, v.k, v.kc, v.vc,
-          v.kh, v.vh, v.state.GetKvBlockTable(), v.layer, lane.position,
-          lane.size, v.state.GetMaxContext(), c.num_attention_heads,
-          c.num_key_value_heads, c.head_dim, c.rotary_dim, c.rope_theta, 1e-6F,
-          st, lane.executor->VisionInput().rope());
-    }
+    for (const auto& lane : lanes)
+      views(lane).Store(l(), c, st, lane.executor->VisionInput().rope(),
+                        lane.position, lane.size);
   }
   void rope(const Op&) {
     for (const auto& lane : lanes) {
@@ -405,11 +373,8 @@ struct QwenGpuExecutor::BatchFrame {
       for (std::size_t r = 0; r < lane.size; ++r) {
         const unsigned pos = lane.position + r;
 
-        LaunchAttention(v.q + r * a, v.k + r * kv, v.v + r * kv, v.gate + r * a,
-                        v.kc, v.vc, v.kh, v.vh, v.state.GetKvBlockTable(),
-                        v.out + r * a, v.layer, pos, v.state.GetMaxContext(),
-                        c.num_attention_heads, c.num_key_value_heads,
-                        c.head_dim, st, lane.split_k);
+        const auto row = v.Rows(r, a, kv, a);
+        v.AttendRow(row, c, st, pos, lane.split_k);
       }
     }
   }
@@ -495,69 +460,70 @@ struct QwenGpuExecutor::BatchFrame {
       }
     }
   }
-  template<auto Method>
-  static constexpr auto call = core::plan::FamilyKernel<BatchFrame, Method>;
   static core::plan::KernelTable Kernels() {
     using F = BatchFrame;
     using L = models::QwenLayerWeights;
     using R = models::QwenLayerRotation;
     using P = adapt::AbliterationPoint;
     return {
-        {"KvarnFlush", call<&F::flush>},
-        {"BatchedEmbeddingLookup", call<&F::embed>},
-        {"VisionInject", call<&F::vision>},
-        {"Positions", call<&F::positions>},
-        {"Layer", call<&F::layer_ops>},
-        {"CaptureDecode", call<&F::capture_decode>},
-        {"CaptureVerify", call<&F::capture_verify>},
-        {"SaveVerifyHidden", call<&F::save_hidden>},
-        {"HeadNorm", call<&F::head_norm<false>>},
-        {"HeadNormRotated", call<&F::head_norm<true>>},
-        {"QNorm", call<&F::qknorm<Q>>},
-        {"KNorm", call<&F::qknorm<K>>},
+        {"KvarnFlush", FamilyKernel<&F::flush>},
+        {"BatchedEmbeddingLookup", FamilyKernel<&F::embed>},
+        {"VisionInject", FamilyKernel<&F::vision>},
+        {"Positions", FamilyKernel<&F::positions>},
+        {"Layer", FamilyKernel<&F::layer_ops>},
+        {"CaptureDecode", FamilyKernel<&F::capture_decode>},
+        {"CaptureVerify", FamilyKernel<&F::capture_verify>},
+        {"SaveVerifyHidden", FamilyKernel<&F::save_hidden>},
+        {"HeadNorm", FamilyKernel<&F::head_norm<false>>},
+        {"HeadNormRotated", FamilyKernel<&F::head_norm<true>>},
+        {"QNorm", FamilyKernel<&F::qknorm<Q>>},
+        {"KNorm", FamilyKernel<&F::qknorm<K>>},
         {"Exl3Projection",
-         call<&F::projection<
-             &QwenProjectionRows::Exl3<Exl3Pass::kDecodeVerify>>>},
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Exl3<
+                                                    Exl3Pass::kDecodeVerify>>},
         {"ExactBf16GEMMFp32SmallBatch",
-         call<&F::projection<&QwenProjectionRows::Bf16>>},
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Bf16>},
         {"BatchedQuantGEMMFp32",
-         call<&F::projection<&QwenProjectionRows::Quant>>},
-        {"GEMV", call<&F::projection<&QwenProjectionRows::Gemv>>},
-        {"Exl3Qkv", call<&F::exl_group<Exl3Group::Attention>>},
-        {"Exl3QkvGate", call<&F::exl_group<Exl3Group::Recurrent>>},
-        {"BatchedUnpackQG", call<&F::unpack>},
-        {"BatchedFusedQKNormRoPEKvWrite", call<&F::fused_qk>},
-        {"RoPE", call<&F::rope>},
-        {"KvarnWriteRows", call<&F::kvarn_write>},
-        {"KvarnPassAttention", call<&F::kvarn_pass>},
-        {"KvarnDecodeAttention", call<&F::kvarn_decode>},
-        {"CausalDecodeAttention", call<&F::causal>},
-        {"Attention", call<&F::attention>},
-        {"AttnNorm", call<&F::norm<&L::attn_norm, &R::attn_in, false>>},
-        {"AttnNormRotated", call<&F::norm<&L::attn_norm, &R::attn_in, true>>},
-        {"FfnNorm", call<&F::norm<&L::ffn_norm, &R::ffn_in, false>>},
-        {"FfnNormRotated", call<&F::norm<&L::ffn_norm, &R::ffn_in, true>>},
-        {"PackedControls", call<&F::set_controls>},
-        {"SSMConvRecurrenceBatch", call<&F::recurrence>},
-        {"RotateAttention", call<&F::rotate<&R::attn_out_in>>},
-        {"RotateSsm", call<&F::rotate<&R::ssm_out_in>>},
-        {"RotateDown", call<&F::rotate<&R::ffn_down_in>>},
-        {"WriterTerms", call<&F::writer_terms>},
-        {"QkvTerms", call<&F::qkv_terms>},
-        {"SsmTerms", call<&F::ssm_terms>},
-        {"GateTerms", call<&F::gate_terms>},
-        {"DownTerms", call<&F::down_terms>},
-        {"HeadTerms", call<&F::head_terms>},
-        {"AttentionDirection", call<&F::direction<P::kAttention>>},
-        {"FfnDirection", call<&F::direction<P::kMlp>>},
-        {"ResidualDirection", call<&F::direction<P::kResidual>>},
-        {"ResidualAdd", call<&F::residual>},
-        {"Exl3SwiGLUMlp", call<&F::exl_ffn>},
-        {"Exl3GateUp", call<&F::exl_group<Exl3Group::GateUp>>},
-        {"PackedQuantSwiGLU", call<&F::packed_fused>},
-        {"PackedSwiGLU", call<&F::packed_swiglu>},
-        {"BatchedSwiGLU", call<&F::swiglu>},
-        {"BatchedGPUArgmax", call<&F::argmax>},
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Quant>},
+        {"GEMV",
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Gemv>},
+        {"Exl3Qkv", FamilyKernel<&F::exl_group<Exl3Group::Attention>>},
+        {"Exl3QkvGate", FamilyKernel<&F::exl_group<Exl3Group::Recurrent>>},
+        {"BatchedUnpackQG", FamilyKernel<&F::unpack>},
+        {"BatchedFusedQKNormRoPEKvWrite", FamilyKernel<&F::fused_qk>},
+        {"RoPE", FamilyKernel<&F::rope>},
+        {"KvarnWriteRows", FamilyKernel<&F::kvarn_write>},
+        {"KvarnPassAttention", FamilyKernel<&F::kvarn_pass>},
+        {"KvarnDecodeAttention", FamilyKernel<&F::kvarn_decode>},
+        {"CausalDecodeAttention", FamilyKernel<&F::causal>},
+        {"Attention", FamilyKernel<&F::attention>},
+        {"AttnNorm", FamilyKernel<&F::norm<&L::attn_norm, &R::attn_in, false>>},
+        {"AttnNormRotated",
+         FamilyKernel<&F::norm<&L::attn_norm, &R::attn_in, true>>},
+        {"FfnNorm", FamilyKernel<&F::norm<&L::ffn_norm, &R::ffn_in, false>>},
+        {"FfnNormRotated",
+         FamilyKernel<&F::norm<&L::ffn_norm, &R::ffn_in, true>>},
+        {"PackedControls", FamilyKernel<&F::set_controls>},
+        {"SSMConvRecurrenceBatch", FamilyKernel<&F::recurrence>},
+        {"RotateAttention", FamilyKernel<&F::rotate<&R::attn_out_in>>},
+        {"RotateSsm", FamilyKernel<&F::rotate<&R::ssm_out_in>>},
+        {"RotateDown", FamilyKernel<&F::rotate<&R::ffn_down_in>>},
+        {"WriterTerms", FamilyKernel<&F::writer_terms>},
+        {"QkvTerms", FamilyKernel<&F::group_terms<Group::Qkv>>},
+        {"SsmTerms", FamilyKernel<&F::group_terms<Group::Recurrent>>},
+        {"GateTerms", FamilyKernel<&F::group_terms<Group::GateUp>>},
+        {"DownTerms", FamilyKernel<&F::down_terms>},
+        {"HeadTerms", FamilyKernel<&F::head_terms>},
+        {"AttentionDirection", FamilyKernel<&F::direction<P::kAttention>>},
+        {"FfnDirection", FamilyKernel<&F::direction<P::kMlp>>},
+        {"ResidualDirection", FamilyKernel<&F::direction<P::kResidual>>},
+        {"ResidualAdd", FamilyKernel<&F::residual>},
+        {"Exl3SwiGLUMlp", FamilyKernel<&F::exl_ffn>},
+        {"Exl3GateUp", FamilyKernel<&F::exl_group<Exl3Group::GateUp>>},
+        {"PackedQuantSwiGLU", FamilyKernel<&F::packed_fused>},
+        {"PackedSwiGLU", FamilyKernel<&F::packed_swiglu>},
+        {"BatchedSwiGLU", FamilyKernel<&F::swiglu>},
+        {"BatchedGPUArgmax", FamilyKernel<&F::argmax>},
     };
   }
 };

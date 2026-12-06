@@ -335,36 +335,29 @@ template<typename T>
   return pointer == nullptr ? nullptr : pointer + offset;
 }
 
+// Borrowed slots of one decoder pass. Swapping a session's lease replaces
+// this view as a unit, including all projection and MLP operands.
+struct QwenPassBindings {
+  float *d_hidden{}, *d_normed{};
+  float *d_q{}, *d_k{}, *d_v{}, *d_attn_out{};
+  float *d_ffn_gate{}, *d_ffn_up{}, *d_ffn_act{}, *d_ffn_out{};
+  float *d_ssm_qkv{}, *d_conv_out{}, *d_ssm_gate{}, *d_ssm_out{};
+  void *d_scratch_bf16{}, *d_scratch_q8_act{};
+  hip_bfloat16*
+      d_weights_bf16{};  // Null in a session that leases packed weights.
+};
+
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
 /// The buffers of one forward pass that grow with its rows: activations,
 /// projections and the BF16/Q8 GEMM inputs. Their contents live for one pass
 /// only. A session owns a set; with a QwenSharedPassScratch its own set holds
 /// only the rows of a single-token decode, and wider passes lease the shared
 /// set, which holds the widest pass's rows for every session.
-struct QwenPassScratchSet {
+struct QwenPassScratchSet : QwenPassBindings {
   std::unique_ptr<std::uint32_t[]> host_rows;
   std::unique_ptr<QwenBatchSequence[]> sequences;
   QwenBatchSequence* device_sequences{};
   std::size_t rows{0};
-  float* hidden{nullptr};
-  float* normed{nullptr};
-  float* q{nullptr};
-  float* k{nullptr};
-  float* v{nullptr};
-  float* attn_out{nullptr};
-  float* ffn_gate{nullptr};
-  float* ffn_up{nullptr};
-  float* ffn_act{nullptr};
-  float* ffn_out{nullptr};
-  float* ssm_qkv{nullptr};
-  float* conv_out{nullptr};
-  float* ssm_gate{nullptr};
-  float* ssm_out{nullptr};
-  void* bf16{nullptr};
-  void* q8_act{nullptr};
-  /// The largest layer weight in BF16 (prefill dequantization, packed batch
-  /// FFN); rows do not change it. Null in a session set that leases.
-  hip_bfloat16* weights_bf16{nullptr};
 
   [[nodiscard]] static QwenPassScratchSet Allocate(
       const models::qwen::ModelConfig& config, std::size_t rows, bool weights);
@@ -396,7 +389,7 @@ private:
   std::atomic<bool> leased_{false};
 };
 
-class QwenGpuArena {
+class QwenGpuArena : public QwenPassBindings {
 public:
   /// FP16 attention rows live in a KV block pool. Without `kv_pool` the
   /// arena makes its own, sized to the context, and holds all of it. With a
@@ -446,20 +439,6 @@ public:
   [[nodiscard]] const float* GetReplayBeta(std::uint32_t layer,
                                            std::uint32_t position) const;
 
-  float* d_hidden{nullptr};
-  float* d_normed{nullptr};
-  float* d_q{nullptr};
-  float* d_k{nullptr};
-  float* d_v{nullptr};
-  float* d_attn_out{nullptr};
-  float* d_ffn_gate{nullptr};
-  float* d_ffn_up{nullptr};
-  float* d_ffn_act{nullptr};
-  float* d_ffn_out{nullptr};
-  float* d_ssm_qkv{nullptr};
-  float* d_conv_out{nullptr};
-  float* d_ssm_gate{nullptr};
-  float* d_ssm_out{nullptr};
   float* d_alpha_buf{nullptr};
   float* d_beta_buf{nullptr};
   // opt-c170-deltanet-rowsplit prologue scratch: 3 floats per (token, key head)
@@ -481,7 +460,6 @@ public:
   hipStream_t stream{nullptr};
   hipblasHandle_t hipblas_handle{nullptr};
   std::unique_ptr<HipblasLtGemm> hipblaslt_gemm;
-  void* d_scratch_bf16{nullptr};
   float* d_split_k_attention{nullptr};
 
   /// EXL3 projection workspace of this session (X2a reference path), or
@@ -492,8 +470,6 @@ public:
   /// Allocates the EXL3 workspace for `max_input_width` (the widest
   /// projection input) and this arena's widest pass.
   void AllocateExl3(std::size_t max_input_width);
-  hip_bfloat16* d_weights_bf16{nullptr};
-  void* d_scratch_q8_act{nullptr};
 
   /// Session pass scratch rows with a shared pass scratch: a single-token
   /// decode; batched decode and verification lease the shared set.
@@ -506,7 +482,7 @@ public:
     return own_scratch_.rows;
   }
   [[nodiscard]] float* GetOwnHidden() const noexcept {
-    return own_scratch_.hidden;
+    return own_scratch_.d_hidden;
   }
   [[nodiscard]] bool IsScratchLeased() const noexcept {
     return scratch_leased_;
@@ -680,7 +656,7 @@ private:
   void RequireReplayRows(std::size_t rows);
   [[nodiscard]] bool AllocateSsmReplayLog();
   std::size_t replay_rows_{kDefaultSsmReplayRows};
-  void PointPassScratch(const QwenPassScratchSet& set) noexcept;
+  void TakeFrom(QwenGpuArena& other) noexcept;
 
   models::qwen::ModelConfig config_;
   std::uint32_t max_context_;

@@ -3,7 +3,7 @@
 #include <cmath>
 
 #include "src/core/speculative/draft_provider.hpp"
-#include "src/core/text/launch_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 
 namespace gufo::models::qwen {
 // A selector produces one block. Lookup, capacity and RNG draw count precede
@@ -73,27 +73,29 @@ public:
 inline core::plan::LaunchList DFlashProposal(unsigned layers) {
   using namespace core::plan;
   LaunchList list{{{"tokens"}}, {{"selection"}}, {}};
-  unsigned i = 0;
-  list.Add("embed", {{"tokens"}}, {{"hidden"}}, i);
-  for (; i < layers; ++i) {
-    list.Add("attn_norm", {{"hidden"}}, {{"normed"}}, i);
-    list.Add("attn_conv", {{"normed"}}, {{"conv"}, {"dynamic"}}, i);
-    list.Add("qkv", {{"conv"}}, {{"q"}, {"k"}, {"v"}}, i);
-    list.Add("rope", {{"q"}, {"k"}}, {{"q"}, {"k"}}, i);
-    list.Add("attention", {{"q"}, {"k"}, {"v"}}, {{"attention"}}, i);
-    list.Add("attn_out", {{"attention"}, {"dynamic"}}, {{"conv"}}, i);
-    list.Add("attn_residual", {{"hidden"}, {"conv"}}, {{"hidden"}}, i);
-    list.Add("ffn_norm", {{"hidden"}}, {{"normed"}}, i);
-    list.Add("ffn_conv", {{"normed"}}, {{"dynamic"}, {"conv"}}, i);
-    list.Add("gate_up", {{"conv"}}, {{"activation"}}, i);
-    list.Add("ffn_down", {{"activation"}, {"dynamic"}}, {{"conv"}}, i);
-    list.Add("ffn_residual", {{"hidden"}, {"conv"}}, {{"hidden"}}, i);
+  using namespace families::decoder;
+  const Buffer x{"hidden"}, n{"normed"}, conv{"conv"}, dyn{"dynamic"}, q{"q"},
+      k{"k"}, v{"v"}, ctx{"attention"}, act{"activation"};
+  list.Add("embed", {{"tokens"}}, {x});
+  for (unsigned i = 0; i < layers; ++i) {
+    const RowLaunch op{i};
+    list.Add("attn_norm", {x}, {n}, i);
+    list.Add("attn_conv", {n}, {conv, dyn}, i);
+    AppendProjection(list, op("qkv", {conv}, {q, k, v}));
+    list.Add("rope", {q, k}, {q, k}, i);
+    list.Add("attention", {q, k, v}, {ctx}, i);
+    AppendProjection(list, op("attn_out", {ctx, dyn}, {conv}));
+    AppendResidual(list, op("attn_residual", {x, conv}, {x}));
+    list.Add("ffn_norm", {x}, {n}, i);
+    AppendDenseMlp(list, {.convert = op("ffn_conv", {n}, {dyn, conv}),
+                          .gate = op("gate_up", {conv}, {act}),
+                          .down = op("ffn_down", {act, dyn}, {conv})});
+    AppendResidual(list, op("ffn_residual", {x, conv}, {x}));
   }
-  list.Add("norm", {{"hidden"}}, {{"normed"}}, i);
-  list.Add("head", {{"normed"}}, {{"logits"}, {"selector"}}, i);
+  list.Add("norm", {x}, {n}, layers);
+  list.Add("head", {n}, {{"logits"}, {"selector"}}, layers);
   list.Add("select", {{"logits"}, {"selector"}, {"tokens"}}, {{"selection"}},
-           i);
-
+           layers);
   return list;
 }
 }  // namespace gufo::models::qwen

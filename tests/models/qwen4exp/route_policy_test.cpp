@@ -17,17 +17,18 @@
 #include <utility>
 #include <vector>
 
+#include "src/families/decoder/moe.hpp"
+#include "src/families/decoder/projection.hpp"
+#include "src/families/decoder/recurrent.hpp"
+#include "src/families/decoder/residual.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
-#include "src/models/qwen4exp/runtime/combine_plan.hpp"
-#include "src/models/qwen4exp/runtime/dense_plan.hpp"
-#include "src/models/qwen4exp/runtime/gdn_plan.hpp"
-#include "src/models/qwen4exp/runtime/moe_plan.hpp"
 #include "tests/support/launch_plan.hpp"
 
+namespace decoder = gufo::families::decoder;
 namespace qfn = gufo::models::qwen4exp;
 namespace route = qfn::route;
 using route::DenseF16Tile;
@@ -1128,6 +1129,7 @@ AttentionTrace RunAttention(const route::AttentionProgram& p, unsigned start,
 }
 void CheckAttentionTiles() {
   using namespace route;
+  using namespace decoder;
   AttentionPrograms cache({.exl3 = true, .query_rows = true, .wmma = true},
                           AttentionKernels());
   const unsigned prefill = Prefill | Wide | Sparse | Output;
@@ -1172,6 +1174,7 @@ void CheckAttentionTiles() {
 
 void CheckAttentionSchedule() {
   using namespace route;
+  using namespace decoder;
   const auto kernels = AttentionKernels();
   AttentionFeatures f{.exl3 = true,
                       .prepare_split = true,
@@ -1296,6 +1299,7 @@ void CheckLoraRoutes() {
 
 void CheckMoePlan() {
   using namespace route;
+  using namespace decoder;
   using namespace gufo::core::plan;
   // CPU recorders stand in for the same family entries as the resident layer.
   const auto names = std::to_array<std::string_view>({"router",
@@ -1441,8 +1445,8 @@ void CheckMoePlan() {
 }
 
 void CheckGdnPlan() {
+  using decoder::GdnInput;
   using gufo::core::plan::Lane;
-  using qfn::GdnInput;
   using qfn::rocm::GdnPrefillRoute;
   alignas(16) float storage[4]{};
   auto prefill = [&](bool split, bool stable, unsigned taps, float* z) {
@@ -1506,45 +1510,48 @@ void CheckGdnPlan() {
             "bound GDN execution");
     return trace;
   };
-  const qfn::GdnGeometry g{.hidden = 64,
-                           .channels = 48,
-                           .value = 16,
-                           .alpha_rows = 8,
-                           .out_rows = 64,
-                           .input = GdnInput::kPacked,
-                           .conv = route::SsmConv::kFlash,
-                           .half = route::SsmOutF16::kRowGroup4,
-                           .plain_alpha = true,
-                           .fused_alpha = true,
-                           .tiled = true,
-                           .q8 = true,
-                           .side = true,
-                           .q8_inputs = 3};
-  const qfn::GdnPlanSet cache(g, kernels);
-  const unsigned plain_out = qfn::kGdnProject | qfn::kGdnAdaptOutput;
+  const decoder::GdnGeometry g{.hidden = 64,
+                               .channels = 48,
+                               .value = 16,
+                               .alpha_rows = 8,
+                               .out_rows = 64,
+                               .input = GdnInput::kPacked,
+                               .conv = true,
+                               .half_group = 4,
+                               .plain_alpha = true,
+                               .fused_alpha = true,
+                               .tiled = true,
+                               .q8 = true,
+                               .side = true,
+                               .q8_inputs = 3};
+  const decoder::GdnPlanSet cache(g, kernels);
+  const unsigned plain_out = decoder::kGdnProject | decoder::kGdnAdaptOutput;
   Require(execute(cache[plain_out].launches, 1).calls == "pfRo",
           "decode folds alpha/beta into recurrence");
   auto separate = g;
   separate.input = GdnInput::kSeparate;
-  const qfn::GdnPlanSet separate_plans(separate, kernels);
-  const unsigned adapted = plain_out | qfn::kGdnTerms | qfn::kGdnAdaptAlpha;
+  const decoder::GdnPlanSet separate_plans(separate, kernels);
+  const unsigned adapted =
+      plain_out | decoder::kGdnTerms | decoder::kGdnAdaptAlpha;
   Require(execute(separate_plans[adapted].launches, 1).calls == "Qqzfa+ro",
           "separate projections share the quantized input");
-  Require(execute(separate_plans[adapted | qfn::kGdnWide].launches, 17).calls ==
-              "qzfa+ro",
-          "wide separate projections consume the original F32 rows");
+  Require(
+      execute(separate_plans[adapted | decoder::kGdnWide].launches, 17).calls ==
+          "qzfa+ro",
+      "wide separate projections consume the original F32 rows");
   auto grouped = g;
   grouped.input = GdnInput::kGroup;
-  const qfn::GdnPlanSet grouped_plans(grouped, kernels);
+  const decoder::GdnPlanSet grouped_plans(grouped, kernels);
   Require(execute(grouped_plans[adapted].launches, 1).calls == "(sgf+)ro",
           "recurrence joins the side alpha/beta after input terms");
-  const unsigned wide = qfn::kGdnPrefill | qfn::kGdnWide | qfn::kGdnFits;
+  const unsigned wide =
+      decoder::kGdnPrefill | decoder::kGdnWide | decoder::kGdnFits;
   Require(execute(cache[plain_out | wide].launches, 64).calls == "hcfaro",
           "wide prefill consumes the fused convolution");
-  Require(
-      execute(cache[qfn::kGdnReady | qfn::kGdnTerms].launches, 1).calls == "r",
-      "preprojected batch executes only recurrence");
-  const auto& decode = cache[qfn::kGdnProject];
+  Require(execute(cache[decoder::kGdnReady | decoder::kGdnTerms].launches, 1)
+                  .calls == "r",
+          "preprojected batch executes only recurrence");
+  const auto& decode = cache[decoder::kGdnProject];
   const Buffer q8_rows{"gdn_q8_1", 0, Format::kQ8};
   Require(execute(decode.launches, 1).calls == "pfR8" &&
               std::ranges::find(decode.launches[2].writes, q8_rows) !=
@@ -1552,16 +1559,17 @@ void CheckGdnPlan() {
               std::ranges::find(decode.launches.back().reads, q8_rows) !=
                   decode.launches.back().reads.end(),
           "cached decode consumes producer Q8 rows");
-  const unsigned prefill_key =
-      qfn::kGdnProject | qfn::kGdnPrefill | qfn::kGdnWide | qfn::kGdnFits;
-  Require(execute(cache[prefill_key | qfn::kGdnPadded].launches, 1024).calls ==
-              "hcfar4",
-          "padded four-tile projection");
-  const auto& plain = cache[prefill_key | qfn::kGdnAdaptOutput];
+  const unsigned prefill_key = decoder::kGdnProject | decoder::kGdnPrefill |
+                               decoder::kGdnWide | decoder::kGdnFits;
+  Require(
+      execute(cache[prefill_key | decoder::kGdnPadded].launches, 1024).calls ==
+          "hcfar4",
+      "padded four-tile projection");
+  const auto& plain = cache[prefill_key | decoder::kGdnAdaptOutput];
   for (unsigned rows : {17U, 65U})
     Require(execute(plain.launches, rows).projected == rows &&
-                &plain == &cache[prefill_key | qfn::kGdnAdaptOutput |
-                                 qfn::kGdnAdaptAlpha],
+                &plain == &cache[prefill_key | decoder::kGdnAdaptOutput |
+                                 decoder::kGdnAdaptAlpha],
             "the same cached prefill binds each pass's rows");
 }
 
@@ -1643,6 +1651,7 @@ void CheckBatchPlans() {
 static void CheckDenseAndCombine() {
   using namespace gufo::core::plan;
   using namespace route;
+  using namespace decoder;
   constexpr auto dense_names = std::to_array<std::string_view>(
       {"head_q6", "exl3", "exl3_prefill", "stable", "plain_prefill", "small",
        "sgemm", "hgemm", "bgemm", "vec", "half_gemm", "tiled_gemm", "batch_vec",

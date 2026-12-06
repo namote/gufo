@@ -285,6 +285,36 @@ std::size_t WeightBytes(const DeviceTensor& w);
 int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
                    std::uint32_t n_experts);
 
+// The attention and recurrent projection families bind the same input
+// formats. A loaded kernel fixes both the weight and its destination slot.
+struct Executor::MixerProjection {
+  Executor& e;
+  const DeviceLayer& layer;
+  ProjectionLaunch launch;
+  const float* x;
+  const Q8Input& q8;
+  unsigned rows;
+  std::string* error;
+  template<auto Weight, auto Output, bool Packed>
+  bool Run() {
+    if constexpr (Packed)
+      return e.DenseImpl(launch, layer.*Weight, q8, e.s_.*Output, error);
+    else
+      return e.DenseImpl(launch, layer.*Weight, x, e.s_.*Output, rows, error);
+  }
+  template<auto View, auto Weight, auto Output>
+  static void Bind(core::plan::KernelTable& kernels, std::string_view plain,
+                   std::string_view quantized) {
+    kernels.emplace(
+        plain,
+        core::plan::ViewKernel<View,
+                               &MixerProjection::Run<Weight, Output, false>>);
+    kernels.emplace(
+        quantized,
+        core::plan::ViewKernel<View,
+                               &MixerProjection::Run<Weight, Output, true>>);
+  }
+};
 namespace {
 
 /// A mixer's F32 inject weights, which its combine can apply (see Combine).

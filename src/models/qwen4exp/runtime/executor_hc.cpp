@@ -2,13 +2,14 @@
 
 #include <map>
 
-#include "src/models/qwen4exp/runtime/combine_plan.hpp"
+#include "src/families/decoder/residual.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
+namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
 
 struct Executor::CombinePrograms {
-  using Cache = core::plan::PlanCache<route::CombineLayout>;
+  using Cache = core::plan::PlanCache<decoder::CombineLayout>;
   struct Mixer {
     const float* gamma{};
     const float* inject{};
@@ -18,19 +19,19 @@ struct Executor::CombinePrograms {
   };
   std::map<const DeviceMixer*, Mixer> mixers;
   Cache cache;
-  CombinePrograms(route::CombineGeometry geometry,
+  CombinePrograms(decoder::CombineGeometry geometry,
                   const core::plan::KernelTable& kernels)
       : cache(
-            route::FullNorm * 2 - 1,
-            [&](unsigned key) { return route::SelectCombine(geometry, key); },
-            [&](route::CombineLayout layout) {
-              return route::BuildCombinePlan(layout, kernels);
+            decoder::FullNorm * 2 - 1,
+            [&](unsigned key) { return decoder::SelectCombine(geometry, key); },
+            [&](decoder::CombineLayout layout) {
+              return decoder::BuildCombinePlan(layout, kernels);
             }) {}
 };
 
 struct Executor::CombineCall {
   Executor& e;
-  const route::CombineLayout& plan;
+  const decoder::CombineLayout& plan;
   float* res;
   unsigned rows;
   AbliterationSite ablation;
@@ -44,7 +45,7 @@ struct Executor::CombineCall {
   const Scratch& s = e.s_;
   const float* gamma = mixer.gamma;
   HcNorm Outputs() const {
-    using N = route::CombineNorm;
+    using N = decoder::CombineNorm;
     HcNorm out{};
     out.f32 = plan.f32 ? s.xn : nullptr;
     out.scale = plan.scale ? s.xn_scale : nullptr;
@@ -66,36 +67,29 @@ struct Executor::CombineCall {
     }
     return out;
   }
-  bool settle_residual() {
+  void settle_residual() {
     HcApplyDeferred(res, prior.block_out, prior.w, rows, c.hidden_size,
                     e.stream_);
     prior = {};
-    return true;
   }
-  bool sum_vector() {
+  void sum_vector() {
     MoeEpilogue(s.down_e, s.weights, s.shexp_out, s.router + c.num_experts,
                 c.num_experts + 1, s.block_out, rows, c.num_experts_used,
                 c.hidden_size, e.stream_);
-    return true;
   }
-  bool sum_half() {
+  void sum_half() {
     MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s.down_e), s.weights,
                        s.shexp_out, s.router + c.num_experts, c.num_experts + 1,
                        s.block_out, rows, c.num_experts_used, c.hidden_size,
                        e.stream_);
-    return true;
   }
-  bool sum_exl3() {
+  void sum_exl3() {
     Exl3PrefillCombine(*moe.layer, e.Exl3PrefillView(), s.ids, rows,
                        c.num_experts_used, s.weights, s.shexp_out,
                        s.router + c.num_experts, c.num_experts + 1, s.block_out,
                        e.stream_);
-    return true;
   }
-  bool ablate() {
-    e.ProjectAbliteration(s.block_out, rows, ablation);
-    return true;
-  }
+  void ablate() { e.ProjectAbliteration(s.block_out, rows, ablation); }
   template<auto LaunchMixer>
   bool next_mixer();
   bool decode() {
@@ -135,8 +129,8 @@ struct Executor::CombineCall {
                 c.num_experts_used,
                 down.rows};
     }
-    const bool half = plan.norm == route::CombineNorm::kHalf;
-    const bool tiled = plan.norm == route::CombineNorm::kTiled;
+    const bool half = plan.norm == decoder::CombineNorm::kHalf;
+    const bool tiled = plan.norm == decoder::CombineNorm::kTiled;
     float* scale = plan.scale ? s.xn_scale : nullptr;
     return HcCombine(res, s.block_out, s.inject, parts, gamma, s.xn, rows,
                      c.hidden_size, c.hc_count, c.rms_eps, e.stream_,
@@ -200,22 +194,22 @@ void Executor::PrepareCombinePlans() {
   using C = CombineCall;
   using core::plan::FamilyKernel;
   const core::plan::KernelTable kernels{
-      {"sum_half", FamilyKernel<C, &C::sum_half>},
-      {"sum_vector", FamilyKernel<C, &C::sum_vector>},
-      {"sum_exl3", FamilyKernel<C, &C::sum_exl3>},
-      {"ablate", FamilyKernel<C, &C::ablate>},
-      {"settle_residual", FamilyKernel<C, &C::settle_residual>},
-      {"hc_moe_half", FamilyKernel<C, &C::moe_half>},
+      {"sum_half", FamilyKernel<&C::sum_half>},
+      {"sum_vector", FamilyKernel<&C::sum_vector>},
+      {"sum_exl3", FamilyKernel<&C::sum_exl3>},
+      {"ablate", FamilyKernel<&C::ablate>},
+      {"settle_residual", FamilyKernel<&C::settle_residual>},
+      {"hc_moe_half", FamilyKernel<&C::moe_half>},
       {"next_mixer",
        routes_.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2048Rank256
-           ? FamilyKernel<C, &C::next_mixer<HcMixQ8FusedQwen4>>
-           : FamilyKernel<C, &C::next_mixer<HcMixQ8Fused>>},
-      {"hc_wide", FamilyKernel<C, &C::wide>},
-      {"hc_q8", FamilyKernel<C, &C::decode>},
-      {"hc", FamilyKernel<C, &C::combine>}};
+           ? FamilyKernel<&C::next_mixer<HcMixQ8FusedQwen4>>
+           : FamilyKernel<&C::next_mixer<HcMixQ8Fused>>},
+      {"hc_wide", FamilyKernel<&C::wide>},
+      {"hc_q8", FamilyKernel<&C::decode>},
+      {"hc", FamilyKernel<&C::combine>}};
   const auto& c = config();
   auto plans = std::make_shared<CombinePrograms>(
-      route::CombineGeometry{
+      decoder::CombineGeometry{
           wide_mixer_, route::HcFourLaneCombine(c.hc_count, c.hidden_size),
           route::HcHalfExpertCombine(c.hc_count, c.hidden_size),
           format_.fixed_width_prefill, hc_down_q8_,
@@ -264,18 +258,18 @@ bool Executor::Combine(HcNorm& output, std::string* error, float* res,
   const auto& mixer = next ? combine_plans_->mixers.at(next) : no_mixer;
   const bool half_prior = input.update.w && !input.scale;
   const unsigned key =
-      unsigned(moe.kind) | bool(mixer.gamma) * route::Norm |
-      MatrixRows(rows) * route::Matrix | prefill_phase * route::Prompt |
+      unsigned(moe.kind) | bool(mixer.gamma) * decoder::Norm |
+      MatrixRows(rows) * decoder::Matrix | prefill_phase * decoder::Prompt |
       (rows <= scratch_rows_ && c.HcDim() <= half_input_cols_) *
-          route::FitsNorm |
-      ablation.on() * route::Ablate |
-      (adjacent && mixer.fused && !MatrixRows(rows)) * route::NextMixer |
-      defer_res * route::DeferResidual | half_prior * route::HalfResidual |
-      bool(input.update.w && input.scale) * route::PriorResidual |
+          decoder::FitsNorm |
+      ablation.on() * decoder::Ablate |
+      (adjacent && mixer.fused && !MatrixRows(rows)) * decoder::NextMixer |
+      defer_res * decoder::DeferResidual | half_prior * decoder::HalfResidual |
+      bool(input.update.w && input.scale) * decoder::PriorResidual |
       (mixer.inject && rows >= 96 &&
        parts == HcInjectPartsVec4(c.hidden_size)) *
-          route::InjectPartials |
-      mixer.full_norm * route::FullNorm;
+          decoder::InjectPartials |
+      mixer.full_norm * decoder::FullNorm;
   const auto& program = combine_plans_->cache[key];
   CombineCall call{*this,    program.layout, res,   rows,
                    ablation, next,           mixer, moe,

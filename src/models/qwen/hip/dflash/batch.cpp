@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/families/decoder/operands.hpp"
 #include "src/models/qwen/dflash_plan.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
@@ -231,20 +232,27 @@ struct QwenDFlashGpuExecutor::ProposalPass {
                                    scratch.hidden, rows, hidden_size, stream);
     emit("embedding", scratch.hidden, hidden_size);
   }
-  void attn_norm(const Op& op) {
+  template<bool Ffn>
+  void input_norm(const Op& op) {
     const auto& layer = weights.layers[op.layer].transformer;
-    LaunchBatchedRMSNorm(
-        scratch.hidden, static_cast<const float*>(layer.attn_norm.data),
-        scratch.normed, nullptr, rows, hidden_size, 1e-6F, stream);
-    stage(op.layer, "attn_norm", scratch.normed, hidden_size);
+    const auto& weight = Ffn ? layer.ffn_norm : layer.attn_norm;
+    LaunchBatchedRMSNorm(scratch.hidden, static_cast<const float*>(weight.data),
+                         scratch.normed, nullptr, rows, hidden_size, 1e-6F,
+                         stream);
+    stage(op.layer, Ffn ? "ffn_norm" : "attn_norm", scratch.normed,
+          hidden_size);
   }
-  void attn_conv(const Op& op) {
+  template<bool Ffn>
+  void conv_input(const Op& op) {
     const auto& block = weights.layers[op.layer];
-    project(block.attention_conv_projection, scratch.normed, scratch.dynamic,
-            dynamic_size, hidden_size, rows);
-    convolve(scratch.normed,
-             static_cast<const float*>(block.attention_conv_base.data), 0);
-    stage(op.layer, "attn_conv_in", scratch.conv, hidden_size);
+    const auto& projection =
+        Ffn ? block.ffn_conv_projection : block.attention_conv_projection;
+    const auto& base = Ffn ? block.ffn_conv_base : block.attention_conv_base;
+    project(projection, scratch.normed, scratch.dynamic, dynamic_size,
+            hidden_size, rows);
+    convolve(scratch.normed, static_cast<const float*>(base.data), 0);
+    stage(op.layer, Ffn ? "ffn_conv_in" : "attn_conv_in", scratch.conv,
+          hidden_size);
   }
   void qkv(const Op& op) {
     const auto& layer = weights.layers[op.layer].transformer;
@@ -255,14 +263,17 @@ struct QwenDFlashGpuExecutor::ProposalPass {
     project(layer.attn_v, scratch.conv, scratch.value, kv_size, hidden_size,
             rows);
   }
+  families::decoder::AttentionOperands attention_rows(std::size_t lane) const {
+    const families::decoder::AttentionOperands buffers{
+        scratch.query, scratch.key, scratch.value, nullptr, scratch.attention};
+    return buffers.Rows(offsets[lane], query_size, kv_size, 0);
+  }
   void rope(const Op& op) {
     const auto& layer = weights.layers[op.layer].transformer;
     for (std::size_t index = 0; index < requests.size(); ++index) {
-      const auto offset = offsets[index];
-      auto* query = scratch.query + offset * query_size;
-      auto* key = scratch.key + offset * kv_size;
+      const auto row = attention_rows(index);
       NormalizeAndRotateQK(
-          query, key, static_cast<const float*>(layer.attn_q_norm.data),
+          row.q, row.k, static_cast<const float*>(layer.attn_q_norm.data),
           static_cast<const float*>(layer.attn_k_norm.data), config,
           config.num_attention_heads, counts[index] + 1U,
           requests[index].position, stream);
@@ -275,13 +286,11 @@ struct QwenDFlashGpuExecutor::ProposalPass {
     for (std::size_t index = 0; index < requests.size(); ++index) {
       const auto& request = requests[index];
       const auto& executor = *request.executor;
-      const auto offset = offsets[index];
+      const auto row = attention_rows(index);
       kernels::LaunchDFlashNonCausalAttention(
-          scratch.query + offset * query_size, executor.d_injected_k_[op.layer],
-          executor.d_injected_v_[op.layer], scratch.key + offset * kv_size,
-          scratch.value + offset * kv_size,
-          scratch.attention + offset * query_size, request.position,
-          executor.injected_context_len_, counts[index] + 1U,
+          row.q, executor.d_injected_k_[op.layer],
+          executor.d_injected_v_[op.layer], row.k, row.v, row.out,
+          request.position, executor.injected_context_len_, counts[index] + 1U,
           draft.sliding_window, config.num_attention_heads,
           config.num_key_value_heads, config.head_dim,
           1.0F / std::sqrt(static_cast<float>(config.head_dim)), stream,
@@ -298,26 +307,6 @@ struct QwenDFlashGpuExecutor::ProposalPass {
     convolve(scratch.projected,
              static_cast<const float*>(block.attention_conv_base.data), 1);
     stage(op.layer, "attn_conv_out", scratch.conv, hidden_size);
-  }
-  void attn_residual(const Op& op) {
-    LaunchBatchedResidualAdd(scratch.hidden, scratch.conv, scratch.hidden, rows,
-                             hidden_size, stream);
-    stage(op.layer, "attn_residual", scratch.hidden, hidden_size);
-  }
-  void ffn_norm(const Op& op) {
-    const auto& layer = weights.layers[op.layer].transformer;
-    LaunchBatchedRMSNorm(
-        scratch.hidden, static_cast<const float*>(layer.ffn_norm.data),
-        scratch.normed, nullptr, rows, hidden_size, 1e-6F, stream);
-    stage(op.layer, "ffn_norm", scratch.normed, hidden_size);
-  }
-  void ffn_conv(const Op& op) {
-    const auto& block = weights.layers[op.layer];
-    project(block.ffn_conv_projection, scratch.normed, scratch.dynamic,
-            dynamic_size, hidden_size, rows);
-    convolve(scratch.normed,
-             static_cast<const float*>(block.ffn_conv_base.data), 0);
-    stage(op.layer, "ffn_conv_in", scratch.conv, hidden_size);
   }
   void gate_up(const Op& op) {
     const auto& layer = weights.layers[op.layer].transformer;
@@ -338,10 +327,12 @@ struct QwenDFlashGpuExecutor::ProposalPass {
              1);
     stage(op.layer, "ffn_conv_out", scratch.conv, hidden_size);
   }
-  void ffn_residual(const Op& op) {
+  template<bool Ffn>
+  void residual(const Op& op) {
     LaunchBatchedResidualAdd(scratch.hidden, scratch.conv, scratch.hidden, rows,
                              hidden_size, stream);
-    stage(op.layer, "output", scratch.hidden, hidden_size);
+    stage(op.layer, Ffn ? "output" : "attn_residual", scratch.hidden,
+          hidden_size);
   }
   void norm() {
     LaunchBatchedRMSNorm(
@@ -399,22 +390,22 @@ void QwenDFlashGpuExecutor::BindProposalPlan() {
   using namespace core::plan;
   using F = ProposalPass;
   const KernelTable kernels{
-      {"embed", FamilyKernel<F, &F::embed>},
-      {"attn_norm", FamilyKernel<F, &F::attn_norm>},
-      {"attn_conv", FamilyKernel<F, &F::attn_conv>},
-      {"qkv", FamilyKernel<F, &F::qkv>},
-      {"rope", FamilyKernel<F, &F::rope>},
-      {"attention", FamilyKernel<F, &F::attention>},
-      {"attn_out", FamilyKernel<F, &F::attn_out>},
-      {"attn_residual", FamilyKernel<F, &F::attn_residual>},
-      {"ffn_norm", FamilyKernel<F, &F::ffn_norm>},
-      {"ffn_conv", FamilyKernel<F, &F::ffn_conv>},
-      {"gate_up", FamilyKernel<F, &F::gate_up>},
-      {"ffn_down", FamilyKernel<F, &F::ffn_down>},
-      {"ffn_residual", FamilyKernel<F, &F::ffn_residual>},
-      {"norm", FamilyKernel<F, &F::norm>},
-      {"head", FamilyKernel<F, &F::head>},
-      {"select", FamilyKernel<F, &F::select>},
+      {"embed", FamilyKernel<&F::embed>},
+      {"attn_norm", FamilyKernel<&F::input_norm<false>>},
+      {"attn_conv", FamilyKernel<&F::conv_input<false>>},
+      {"qkv", FamilyKernel<&F::qkv>},
+      {"rope", FamilyKernel<&F::rope>},
+      {"attention", FamilyKernel<&F::attention>},
+      {"attn_out", FamilyKernel<&F::attn_out>},
+      {"attn_residual", FamilyKernel<&F::residual<false>>},
+      {"ffn_norm", FamilyKernel<&F::input_norm<true>>},
+      {"ffn_conv", FamilyKernel<&F::conv_input<true>>},
+      {"gate_up", FamilyKernel<&F::gate_up>},
+      {"ffn_down", FamilyKernel<&F::ffn_down>},
+      {"ffn_residual", FamilyKernel<&F::residual<true>>},
+      {"norm", FamilyKernel<&F::norm>},
+      {"head", FamilyKernel<&F::head>},
+      {"select", FamilyKernel<&F::select>},
   };
   proposal_plan_ = BuildPlan(
       models::qwen::DFlashProposal(model_->GetDFlashConfig().num_layers),

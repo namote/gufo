@@ -811,19 +811,19 @@ void Executor::BindMtpPlans() {
   using namespace core::plan;
   using F = MtpPass;
   const KernelTable kernels{
-      {"upload", FamilyKernel<F, &F::upload>},
-      {"embed", FamilyKernel<F, &F::embed>},
-      {"hidden", FamilyKernel<F, &F::hidden>},
-      {"project", FamilyKernel<F, &F::project>},
-      {"mix", FamilyKernel<F, &F::mix>},
-      {"cache", FamilyKernel<F, &F::cache>},
-      {"attention", FamilyKernel<F, &F::attention>},
-      {"tail", FamilyKernel<F, &F::tail>},
-      {"combine", FamilyKernel<F, &F::combine>},
-      {"ffn_mix", FamilyKernel<F, &F::ffn_mix>},
-      {"experts", FamilyKernel<F, &F::experts>},
-      {"finish", FamilyKernel<F, &F::finish>},
-      {"head", FamilyKernel<F, &F::head>},
+      {"upload", FamilyKernel<&F::upload>},
+      {"embed", FamilyKernel<&F::embed>},
+      {"hidden", FamilyKernel<&F::hidden>},
+      {"project", FamilyKernel<&F::project>},
+      {"mix", FamilyKernel<&F::mix>},
+      {"cache", FamilyKernel<&F::cache>},
+      {"attention", FamilyKernel<&F::attention>},
+      {"tail", FamilyKernel<&F::tail>},
+      {"combine", FamilyKernel<&F::combine>},
+      {"ffn_mix", FamilyKernel<&F::ffn_mix>},
+      {"experts", FamilyKernel<&F::experts>},
+      {"finish", FamilyKernel<&F::finish>},
+      {"head", FamilyKernel<&F::head>},
   };
   for (unsigned key = 0; key < mtp_plans_.size(); ++key)
     mtp_plans_[key] = BuildPlan(MtpProposalPlan(key), kernels);

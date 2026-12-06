@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "src/core/adapt/add_term_plan.hpp"
+#include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
 #include "tests/support/launch_plan.hpp"
 
@@ -10,6 +11,38 @@ using namespace gufo::core;
 using namespace gufo::core::plan;
 
 namespace {
+void CheckDecoderOperands() {
+  using namespace gufo::families::decoder;
+  float storage[64]{};
+  std::int32_t ids[16]{};
+  AttentionOperands attn{storage, storage + 1, nullptr, storage + 2,
+                         storage + 3};
+  const auto row = attn.Rows(2, 6, 3, 11);
+  if (row.q != storage + 12 || row.k != storage + 7 || row.v ||
+      row.gate != storage + 24 || row.out != storage + 15)
+    throw std::runtime_error(
+        "attention slice confused query, KV or packed gate stride");
+  ExpertOperands experts{storage, ids, nullptr, storage + 1, storage + 2};
+  const auto chunk = experts.Rows(2, 5, 3);
+  if (chunk.input != storage + 10 || chunk.ids != ids + 6 || chunk.weights ||
+      chunk.combined != storage + 11 || chunk.routed != storage + 32)
+    throw std::runtime_error("expert slice confused token and assignment rows");
+  struct State {
+    float *packed, *qkv, *gate;
+  } state{storage, storage + 21, storage + 30};
+  for (bool packed : {false, true}) {
+    const auto inputs = RecurrentInputs<State>::Select(
+        packed, &State::packed, &State::qkv, &State::gate, 13, 5, 7);
+    const auto [qkv, gate] = inputs.Bind(state);
+    if (qkv != (packed ? storage : storage + 21) ||
+        gate != (packed ? storage + 5 : storage + 30) ||
+        inputs.columns.first_stride != (packed ? 13u : 5u) ||
+        inputs.columns.second_stride != (packed ? 13u : 7u))
+      throw std::runtime_error(
+          "recurrent input lost its packed offset or separate strides");
+  }
+}
+
 void CheckTermOperands() {
   using namespace gufo::adapt;
   struct Binding {
@@ -65,6 +98,7 @@ void CheckTermOperands() {
 
 int main() {
   CheckTermOperands();
+  CheckDecoderOperands();
   const Buffer x{"x"}, rotated{"rotated"}, packed{"packed", 0, Format::kBytes};
   const Shape shape{2, gufo::hip::kKvarnHeadDim};
   LaunchList graph{{x},

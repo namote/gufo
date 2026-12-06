@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/core/hip/host_allocations.hpp"
+#include "src/families/decoder/operands.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
@@ -182,12 +183,16 @@ struct Drafter::Impl {
       else
         dsp::Gemv8N(s, g.count, g.w, g.m, g.k, g.f16, g.y, nrows, I.qa, I.qs);
     }
+    families::decoder::AttentionOperands attention_rows(const Op& op) const {
+      const families::decoder::AttentionOperands ports{I.q, I.k, I.v, nullptr,
+                                                       I.o32};
+      return ports.Rows(std::size_t(op.shape.range) * B, 3072, 1024, 0);
+    }
     void qk(const Op& op) {
-      const auto g = op.shape.range;
-      const auto row = std::size_t(g) * B;
+      const auto row = attention_rows(op);
       const auto& L = I.layer[op.layer];
-      dsp::QkNormRope(s, I.q + row * 3072, I.k + row * 1024, L.q_norm, L.k_norm,
-                      I.d_pos + g, I.theta, I.eps);
+      dsp::QkNormRope(s, row.q, row.k, L.q_norm, L.k_norm,
+                      I.d_pos + op.shape.range, I.theta, I.eps);
     }
     template<bool Bf>
     void attention(const Op& op) {
@@ -196,9 +201,10 @@ struct Drafter::Impl {
       const auto& st = *req[g].st;
       const auto l = op.layer;
       dsp::AttnArgs a{};
-      a.q = I.q + row * 3072;
-      a.k = I.k + row * 1024;
-      a.v = I.v + row * 1024;
+      const auto ports = attention_rows(op);
+      a.q = ports.q;
+      a.k = ports.k;
+      a.v = ports.v;
       a.kc = static_cast<const _Float16*>(st.k[l]);
       a.vc = static_cast<const _Float16*>(st.v[l]);
       a.cap = static_cast<int>(st.cap[l]);
@@ -207,7 +213,7 @@ struct Drafter::Impl {
       a.first = static_cast<int>(st.first);
       a.ws = I.wsa;
       if constexpr (Bf)
-        a.out = I.o32 + row * 3072;
+        a.out = ports.out;
       else
         a.out16 = I.o16 + row * 3072;
       const int pos = static_cast<int>(req[g].pos),
@@ -343,26 +349,26 @@ struct Drafter::Impl {
     using F = Proposal;
     using core::plan::FamilyKernel;
     core::plan::KernelTable kernels{
-        {"embed", FamilyKernel<F, &F::embed>},
-        {"qk_rope", FamilyKernel<F, &F::qk>},
-        {"attn_f32", FamilyKernel<F, &F::attention<true>>},
-        {"attn_f16", FamilyKernel<F, &F::attention<false>>},
-        {"ffn_norm", FamilyKernel<F, &F::norm<false>>},
-        {"next_norm", FamilyKernel<F, &F::norm<true>>},
-        {"swiglu_f32", FamilyKernel<F, &F::swiglu<true>>},
-        {"swiglu_f16", FamilyKernel<F, &F::swiglu<false>>},
-        {"head_bf16", FamilyKernel<F, &F::bf_head>},
-        {"head_q8", FamilyKernel<F, &F::q8_head>},
-        {"head_delta", FamilyKernel<F, &F::head_delta>},
-        {"markov", FamilyKernel<F, &F::markov>},
-        {"lr_bf16", FamilyKernel<F, &F::logits<true>>},
-        {"lr_q8", FamilyKernel<F, &F::logits<false>>},
-        {"reset_state", FamilyKernel<F, &F::reset_state>},
-        {"select", FamilyKernel<F, &F::select>}};
+        {"embed", FamilyKernel<&F::embed>},
+        {"qk_rope", FamilyKernel<&F::qk>},
+        {"attn_f32", FamilyKernel<&F::attention<true>>},
+        {"attn_f16", FamilyKernel<&F::attention<false>>},
+        {"ffn_norm", FamilyKernel<&F::norm<false>>},
+        {"next_norm", FamilyKernel<&F::norm<true>>},
+        {"swiglu_f32", FamilyKernel<&F::swiglu<true>>},
+        {"swiglu_f16", FamilyKernel<&F::swiglu<false>>},
+        {"head_bf16", FamilyKernel<&F::bf_head>},
+        {"head_q8", FamilyKernel<&F::q8_head>},
+        {"head_delta", FamilyKernel<&F::head_delta>},
+        {"markov", FamilyKernel<&F::markov>},
+        {"lr_bf16", FamilyKernel<&F::logits<true>>},
+        {"lr_q8", FamilyKernel<&F::logits<false>>},
+        {"reset_state", FamilyKernel<&F::reset_state>},
+        {"select", FamilyKernel<&F::select>}};
     for (auto name : {"qkv_bf16", "out_bf16", "gate_bf16", "down_bf16"})
-      kernels.emplace(name, FamilyKernel<F, &F::project<true>>);
+      kernels.emplace(name, FamilyKernel<&F::project<true>>);
     for (auto name : {"qkv_q8", "out_q8", "gate_q8", "down_q8"})
-      kernels.emplace(name, FamilyKernel<F, &F::project<false>>);
+      kernels.emplace(name, FamilyKernel<&F::project<false>>);
     for (std::size_t i = 0; i < layer.size(); ++i) {
       const auto& l = layer[i];
       auto bind = [&](dsp::Projection r, ProjectionGroup group) {
@@ -566,15 +572,15 @@ struct Drafter::Impl {
     using namespace core::plan;
     using F = Injection;
     static const KernelTable kernels{
-        {"Items", FamilyKernel<F, &F::items>},
-        {"Mix", FamilyKernel<F, &F::mix>},
-        {"Checkpoint", FamilyKernel<F, &F::checkpoint>},
-        {"KVbf16", FamilyKernel<F, &F::kv<true>>},
-        {"KVq8", FamilyKernel<F, &F::kv<false>>},
-        {"KeyDense", FamilyKernel<F, &F::dense<false>>},
-        {"ValueDense", FamilyKernel<F, &F::dense<true>>},
-        {"Store", FamilyKernel<F, &F::store>},
-        {"Markov", FamilyKernel<F, &F::finish>}};
+        {"Items", FamilyKernel<&F::items>},
+        {"Mix", FamilyKernel<&F::mix>},
+        {"Checkpoint", FamilyKernel<&F::checkpoint>},
+        {"KVbf16", FamilyKernel<&F::kv<true>>},
+        {"KVq8", FamilyKernel<&F::kv<false>>},
+        {"KeyDense", FamilyKernel<&F::dense<false>>},
+        {"ValueDense", FamilyKernel<&F::dense<true>>},
+        {"Store", FamilyKernel<&F::store>},
+        {"Markov", FamilyKernel<&F::finish>}};
     for (unsigned batched = 0; batched < injection.size(); ++batched)
       injection[batched] = BuildPlan(InjectionList(bf16, batched), kernels);
   }

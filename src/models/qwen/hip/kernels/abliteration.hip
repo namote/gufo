@@ -81,9 +81,10 @@ QwenAbliterationPlan::QwenAbliterationPlan(const float* directions,
     : directions_(directions),
       layers_(layers),
       hidden_(hidden),
-      program_(adapt::BindAddTerm(
-          directions != nullptr, adapt::AddTerm::kAbliteration,
-          core::plan::FamilyKernel<Projection, &Projection::run>)) {}
+      program_(adapt::BindAddTerm(directions != nullptr,
+                                  adapt::AddTerm::kAbliteration,
+                                  core::plan::FamilyKernel<&Projection::run>)) {
+}
 void QwenAbliterationPlan::Run(float* y, QwenAbliterationBatch batch,
                                unsigned layer, adapt::AbliterationPoint point,
                                unsigned rows, hipStream_t stream) const {

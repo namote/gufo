@@ -59,7 +59,11 @@ struct BoundLaunch : LaunchOp<Kernel> {};
 using KernelTable = std::map<std::string_view, Kernel>;
 
 // Type erase a family method when registering its kernel at load time.
-template<class Frame, auto Method>
+template<class T, class Owner>
+std::type_identity<Owner> MethodOwner(T Owner::*);
+
+template<auto Method,
+         class Frame = typename decltype(MethodOwner(Method))::type>
 constexpr Kernel FamilyKernel = [](void* context, const BoundLaunch& op) {
   auto& frame = *static_cast<Frame*>(context);
   auto run = [&]() -> decltype(auto) {
@@ -75,13 +79,35 @@ constexpr Kernel FamilyKernel = [](void* context, const BoundLaunch& op) {
     return run();
 };
 
+// Some passes bind the same block at different row offsets or in different
+// workspaces. Resolve its view from this invocation, then call the bound op.
+template<auto View, auto Method>
+constexpr Kernel ViewKernel = [](void* context, const BoundLaunch& op) {
+  using Frame = typename decltype(MethodOwner(View))::type;
+  auto& frame = *static_cast<Frame*>(context);
+  auto view = [&] {
+    if constexpr (requires { (frame.*View)(op); })
+      return (frame.*View)(op);
+    else
+      return (frame.*View)();
+  }();
+  return FamilyKernel<Method, decltype(view)>(&view, op);
+};
+
 // The model supplies its unfused launches in execution order.
 struct LaunchList {
   std::vector<Buffer> inputs, outputs;
   std::vector<Launch> launches;
-  void Add(std::string_view name, std::initializer_list<Buffer> reads,
-           std::initializer_list<Buffer> writes, unsigned layer = 0) {
-    launches.push_back({name, Shape::PassRows(), reads, writes, layer});
+  Launch& Add(std::string_view name, std::vector<Buffer> reads,
+              std::vector<Buffer> writes, unsigned layer = 0,
+              Shape shape = Shape::PassRows(), Lane lane = Lane::kMain,
+              bool join = false) {
+    return launches.emplace_back(Launch{name, shape, std::move(reads),
+                                        std::move(writes), layer, lane, join});
+  }
+  Launch& Unary(std::string_view name, Buffer input, Buffer output,
+                unsigned layer = 0) {
+    return Add(name, {input}, {output}, layer);
   }
 };
 // A family rule returns its fused launch only when the kernel accepts the

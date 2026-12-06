@@ -1,8 +1,8 @@
 #pragma once
 
-#include "src/core/text/launch_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 
-namespace gufo::models::qwen4exp::route {
+namespace gufo::families::decoder {
 
 enum class DenseWeight { kQ6Head, kExl3, kQ8, kFloat, kHalf, kBfloat };
 struct DenseGeometry {
@@ -139,10 +139,10 @@ inline auto BuildDensePlan(DenseLayout layout,
                              {input}});
   } else
     list.inputs.push_back(input);
-  list.launches.push_back({names[static_cast<unsigned>(layout.family)],
-                           Shape::PassRows(),
-                           {weight, input},
-                           {y}});
+  AppendProjection(list, {names[static_cast<unsigned>(layout.family)],
+                          Shape::PassRows(),
+                          {weight, input},
+                          {y}});
   return BuildPlan(std::move(list), kernels);
 }
 
@@ -155,4 +155,4 @@ public:
             [&](DenseLayout l) { return BuildDensePlan(l, kernels); }) {}
 };
 
-}  // namespace gufo::models::qwen4exp::route
+}  // namespace gufo::families::decoder

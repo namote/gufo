@@ -61,10 +61,13 @@ struct PromptCall {
   KvarnPrefillPlan kw;
   QwenFfnScratch workspace;
   PromptRules rules;
+  families::decoder::MixerOperands term_ports;
   const ModelConfig& c = weights.config;
   const unsigned h = c.hidden_size, m = c.intermediate_size;
   hipStream_t stream = a.stream;
-  const std::size_t total_k = a.GetAttentionKvPlaneElements();
+  QwenAttentionRows views() const {
+    return {{a.d_q, a.d_k, a.d_v, a.d_ssm_gate, a.d_ssm_out}, a, attn_layer()};
+  }
   unsigned l{}, first{};
   unsigned out_rows() const { return rows - first; }
   float* hidden() const { return a.d_hidden + std::size_t(first) * h; }
@@ -83,25 +86,15 @@ struct PromptCall {
     auto r = static_cast<TextMatrix>(op.shape.range);
     const auto role = r == WdPacked ? Wd : r;
     const unsigned offset = (role == Wo || role >= Wg) ? first : 0;
-    const bool mixer = role == Wo || role == Ws;
-    float* outputs[] = {a.d_ssm_qkv,  a.d_k,         a.d_v,        a.d_ssm_qkv,
-                        a.d_ssm_gate, a.d_alpha_buf, a.d_beta_buf, a.d_attn_out,
-                        a.d_attn_out, a.d_ffn_gate,  a.d_ffn_up,   a.d_ffn_out};
-    auto* x = mixer        ? a.d_ssm_out + std::size_t{offset} * op.shape.inner
-              : role == Wd ? a.d_ffn_act
-                           : a.d_normed;
+    const auto ports =
+        BindMatrix(w(), a, role, std::size_t{offset} * op.shape.inner);
     void* packed =
         r == WdPacked ? static_cast<void*>(a.d_ffn_up) : a.d_scratch_bf16;
     void* quant =
         r == WdPacked ? static_cast<void*>(a.d_ffn_up) : a.d_scratch_q8_act;
-    return {w().*text_matrices[role],
-            x,
-            packed,
-            quant,
-            outputs[role],
-            a.d_hidden + std::size_t{offset} * h,
-            rows - offset,
-            offset};
+    return {ports.weight,  ports.input,  packed,
+            quant,         ports.output, a.d_hidden + std::size_t{offset} * h,
+            rows - offset, offset};
   }
   float* last() const { return a.d_hidden + std::size_t(rows - 1) * h; }
   void half_gemm(const BoundLaunch& op) {
@@ -115,13 +108,11 @@ struct PromptCall {
                                        v.residual, v.n, op.shape.cols,
                                        op.shape.inner, stream);
   }
-  template<auto Method>
-  void projection(const BoundLaunch& op) {
+  QwenProjectionRows projection(const BoundLaunch& op) {
     const auto v = view(op);
-    QwenProjectionRows projection{
+    return {
         v.weight,       v.x, v.y, v.n, op.shape.cols, op.shape.inner, stream,
         a.Exl3Scratch()};
-    (projection.*Method)();
   }
   void f32_gemm(const BoundLaunch& op) {
     const auto v = view(op);
@@ -219,27 +210,11 @@ struct PromptCall {
     LaunchBatchedUnpackQG(a.d_ssm_qkv, a.d_q, a.d_ssm_gate, rows,
                           c.num_attention_heads, c.head_dim, stream);
   }
-  void qk_store() {
-    LaunchBatchedFusedQKNormRoPEKvWrite(
-        a.d_q, a.d_k, a.d_v, static_cast<const float*>(w().attn_q_norm.data),
-        static_cast<const float*>(w().attn_k_norm.data), a.d_q, a.d_k,
-        a.d_kv_cache, OffsetIfPresent(a.d_kv_cache, total_k),
-        a.d_attention_kv_f16,
-        OffsetIfPresent(static_cast<std::uint16_t*>(a.d_attention_kv_f16),
-                        total_k),
-        a.GetKvBlockTable(), attn_layer(), pos, rows, a.GetMaxContext(),
-        c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
-        c.rope_theta, 1e-6F, stream, image.rope());
-  }
-  void q_norm() {
-    LaunchBatchedPerHeadRMSNorm(
-        a.d_q, static_cast<const float*>(w().attn_q_norm.data), a.d_q, rows,
-        c.num_attention_heads, c.head_dim, 1e-6F, stream);
-  }
-  void k_norm() {
-    LaunchBatchedPerHeadRMSNorm(
-        a.d_k, static_cast<const float*>(w().attn_k_norm.data), a.d_k, rows,
-        c.num_key_value_heads, c.head_dim, 1e-6F, stream);
+  void qk_store() { views().Store(w(), c, stream, image.rope(), pos, rows); }
+  template<bool Key>
+  void head_norm() {
+    NormalizeHead<true>(QkPorts(a.d_q, a.d_k, w(), c).Head<Key>(), rows,
+                        c.head_dim, stream);
   }
   void rope() {
     LaunchBatchedRoPE(a.d_q, a.d_k, rows, c.num_attention_heads,
@@ -258,14 +233,11 @@ struct PromptCall {
         workspace.up, a.GetKvarnStaging(), first, stream);
   }
   void wmma() {
+    const auto v = views();
     if (!LaunchQwenWmmaAttention(
-            a.d_q, a.d_k, a.d_v, a.d_ssm_gate, a.d_kv_cache,
-            OffsetIfPresent(a.d_kv_cache, total_k), a.d_attention_kv_f16,
-            OffsetIfPresent(static_cast<std::uint16_t*>(a.d_attention_kv_f16),
-                            total_k),
-            a.GetKvBlockTable(), a.d_ssm_out, attn_layer(), pos, rows,
-            a.GetMaxContext(), c.num_attention_heads, c.num_key_value_heads,
-            c.head_dim, stream,
+            v.q, v.k, v.v, v.gate, v.kc, v.vc, v.kh, v.vh, a.GetKvBlockTable(),
+            a.d_ssm_out, attn_layer(), pos, rows, a.GetMaxContext(),
+            c.num_attention_heads, c.num_key_value_heads, c.head_dim, stream,
             /*lse_out=*/nullptr, /*key_begin=*/0,
             /*skip_kv_write=*/rules.fused_qk, workspace.gate, workspace.up,
             first))
@@ -273,14 +245,12 @@ struct PromptCall {
     detail::EmitAttentionDispatch("prefill_wmma", "");
   }
   void attention() {
-    LaunchBatchedAttention(
-        a.d_q, a.d_k, a.d_v, a.d_ssm_gate, a.d_kv_cache,
-        OffsetIfPresent(a.d_kv_cache, total_k), a.d_attention_kv_f16,
-        OffsetIfPresent(static_cast<std::uint16_t*>(a.d_attention_kv_f16),
-                        total_k),
-        a.GetKvBlockTable(), a.d_ssm_out, attn_layer(), pos, rows,
-        a.GetMaxContext(), c.num_attention_heads, c.num_key_value_heads,
-        c.head_dim, stream, rules.fused_qk);
+    const auto v = views();
+    LaunchBatchedAttention(v.q, v.k, v.v, v.gate, v.kc, v.vc, v.kh, v.vh,
+                           a.GetKvBlockTable(), a.d_ssm_out, attn_layer(), pos,
+                           rows, a.GetMaxContext(), c.num_attention_heads,
+                           c.num_key_value_heads, c.head_dim, stream,
+                           rules.fused_qk);
     if (detail::DispatchTelemetryEnabled()) {
       const auto context = std::size_t{pos} + rows;
       if (!detail::BatchedAttentionScoresFitLds(context))
@@ -412,95 +382,88 @@ struct PromptCall {
     else
       return a.d_normed;
   }
-  template<bool Half>
-  void gate_terms() {
-    lora.Run(QwenSite::kGateUp, l, input<Half>(), h,
-             {{a.d_ffn_gate, m}, {a.d_ffn_up, m}}, out_rows(), first);
+  using Group = families::decoder::ColumnGroup;
+  template<Group group, bool Half>
+  void group_terms() {
+    constexpr auto site =
+        group == Group::GateUp ? QwenSite::kGateUp : QwenSite::kInputs;
+    term_ports.Visit<group>([&](const auto& columns) {
+      lora.Run(site, l, input<Half>(), h, columns,
+               group == Group::GateUp ? out_rows() : rows,
+               group == Group::GateUp ? first : 0);
+    });
   }
-  template<bool Half>
-  void qkv_terms() {
-    const auto kv = c.num_key_value_heads * c.head_dim;
-    lora.Run(QwenSite::kInputs, l, input<Half>(), h,
-             {{a.d_ssm_qkv, 2 * c.AttentionSize()}, {a.d_k, kv}, {a.d_v, kv}},
-             rows);
-  }
-  template<bool Half>
-  void ssm_terms() {
-    lora.Run(QwenSite::kInputs, l, input<Half>(), h,
-             {{a.d_ssm_qkv, c.SsmQkvSize()},
-              {a.d_ssm_gate, c.ssm_inner_size},
-              {a.d_alpha_buf, c.ssm_time_step_rank},
-              {a.d_beta_buf, c.ssm_time_step_rank}},
-             rows);
-  }
+
   void residual_direction() {
     directions.Run(hidden(), residual_settings, l,
                    adapt::AbliterationPoint::kResidual, out_rows(), stream);
   }
-  template<auto Method>
-  static constexpr auto family = FamilyKernel<PromptCall, Method>;
   static KernelTable Kernels() {
     using F = PromptCall;
     return {
-        {"half_gemm", family<&F::half_gemm>},
-        {"half_residual", family<&F::half_residual>},
-        {"bf16_gemm", family<&F::projection<&QwenProjectionRows::Bf16>>},
-        {"f32_gemm", family<&F::f32_gemm>},
-        {"q8_gemm", family<&F::q8_gemm>},
-        {"quant_gemm", family<&F::quant_gemm>},
-        {"dequant", family<&F::dequant>},
-        {"blas_gemm", family<&F::blas_gemm>},
-        {"lt_gemm", family<&F::lt_gemm>},
+        {"half_gemm", FamilyKernel<&F::half_gemm>},
+        {"half_residual", FamilyKernel<&F::half_residual>},
+        {"bf16_gemm",
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Bf16>},
+        {"f32_gemm", FamilyKernel<&F::f32_gemm>},
+        {"q8_gemm", FamilyKernel<&F::q8_gemm>},
+        {"quant_gemm", FamilyKernel<&F::quant_gemm>},
+        {"dequant", FamilyKernel<&F::dequant>},
+        {"blas_gemm", FamilyKernel<&F::blas_gemm>},
+        {"lt_gemm", FamilyKernel<&F::lt_gemm>},
         {"exl3",
-         family<&F::projection<&QwenProjectionRows::Exl3<Exl3Pass::kPrefill>>>},
-        {"writer_terms", family<&F::writer_terms>},
-        {"half_writer_terms", family<&F::half_writer_terms>},
-        {"writer_direction", family<&F::writer_direction>},
-        {"residual", family<&F::residual>},
-        {"norm", family<&F::norm<NormFormat::Bfloat, false>>},
-        {"rot_norm", family<&F::norm<NormFormat::Bfloat, true>>},
-        {"half_norm", family<&F::norm<NormFormat::Half, false>>},
-        {"half_rot_norm", family<&F::norm<NormFormat::Half, true>>},
-        {"q8_norm", family<&F::norm<NormFormat::Quant, false>>},
-        {"q8_rot_norm", family<&F::norm<NormFormat::Quant, true>>},
-        {"batch_embed", family<&F::batch_embed>},
-        {"unpack", family<&F::unpack>},
-        {"qk_store", family<&F::qk_store>},
-        {"q_norm", family<&F::q_norm>},
-        {"k_norm", family<&F::k_norm>},
-        {"rope", family<&F::rope>},
-        {"kvarn_pass", family<&F::kvarn_pass>},
-        {"kvarn_prefill", family<&F::kvarn_prefill>},
-        {"wmma", family<&F::wmma>},
-        {"attention", family<&F::attention>},
-        {"capture_ssm", family<&F::capture_ssm>},
-        {"row_split", family<&F::row_split>},
-        {"recur", family<&F::recur>},
-        {"half_rotate_swiglu", family<&F::half_rotate_swiglu>},
-        {"half_swiglu", family<&F::half_swiglu>},
-        {"half_pair", family<&F::half_pair>},
-        {"half_up_swiglu", family<&F::half_up_swiglu>},
-        {"pair_q8_swiglu", family<&F::pair_q8_swiglu>},
-        {"pair_q8", family<&F::pair_q8>},
-        {"rotate_q8_swiglu", family<&F::rotate_q8_swiglu>},
-        {"q8_swiglu", family<&F::q8_swiglu>},
-        {"plain_swiglu", family<&F::plain_swiglu>},
-        {"bf16_swiglu", family<&F::bf16_swiglu>},
-        {"rotate_down", family<&F::rotate_down>},
-        {"bf16_down", family<&F::bf16_down>},
-        {"image", family<&F::image_rows>},
-        {"quantize", family<&F::quantize>},
-        {"rotate_writer", family<&F::rotate_writer>},
-        {"half_context", family<&F::convert_context<LaunchFloatToFp16>>},
-        {"q8_context", family<&F::q8_context>},
-        {"bf16_context", family<&F::convert_context<LaunchFloatToBfloat16>>},
-        {"half_gate_terms", family<&F::gate_terms<true>>},
-        {"gate_terms", family<&F::gate_terms<false>>},
-        {"half_qkv_terms", family<&F::qkv_terms<true>>},
-        {"qkv_terms", family<&F::qkv_terms<false>>},
-        {"half_ssm_terms", family<&F::ssm_terms<true>>},
-        {"ssm_terms", family<&F::ssm_terms<false>>},
-        {"residual_direction", family<&F::residual_direction>}};
+         core::plan::ViewKernel<&F::projection,
+                                &QwenProjectionRows::Exl3<Exl3Pass::kPrefill>>},
+        {"writer_terms", FamilyKernel<&F::writer_terms>},
+        {"half_writer_terms", FamilyKernel<&F::half_writer_terms>},
+        {"writer_direction", FamilyKernel<&F::writer_direction>},
+        {"residual", FamilyKernel<&F::residual>},
+        {"norm", FamilyKernel<&F::norm<NormFormat::Bfloat, false>>},
+        {"rot_norm", FamilyKernel<&F::norm<NormFormat::Bfloat, true>>},
+        {"half_norm", FamilyKernel<&F::norm<NormFormat::Half, false>>},
+        {"half_rot_norm", FamilyKernel<&F::norm<NormFormat::Half, true>>},
+        {"q8_norm", FamilyKernel<&F::norm<NormFormat::Quant, false>>},
+        {"q8_rot_norm", FamilyKernel<&F::norm<NormFormat::Quant, true>>},
+        {"batch_embed", FamilyKernel<&F::batch_embed>},
+        {"unpack", FamilyKernel<&F::unpack>},
+        {"qk_store", FamilyKernel<&F::qk_store>},
+        {"q_norm", FamilyKernel<&F::head_norm<false>>},
+        {"k_norm", FamilyKernel<&F::head_norm<true>>},
+        {"rope", FamilyKernel<&F::rope>},
+        {"kvarn_pass", FamilyKernel<&F::kvarn_pass>},
+        {"kvarn_prefill", FamilyKernel<&F::kvarn_prefill>},
+        {"wmma", FamilyKernel<&F::wmma>},
+        {"attention", FamilyKernel<&F::attention>},
+        {"capture_ssm", FamilyKernel<&F::capture_ssm>},
+        {"row_split", FamilyKernel<&F::row_split>},
+        {"recur", FamilyKernel<&F::recur>},
+        {"half_rotate_swiglu", FamilyKernel<&F::half_rotate_swiglu>},
+        {"half_swiglu", FamilyKernel<&F::half_swiglu>},
+        {"half_pair", FamilyKernel<&F::half_pair>},
+        {"half_up_swiglu", FamilyKernel<&F::half_up_swiglu>},
+        {"pair_q8_swiglu", FamilyKernel<&F::pair_q8_swiglu>},
+        {"pair_q8", FamilyKernel<&F::pair_q8>},
+        {"rotate_q8_swiglu", FamilyKernel<&F::rotate_q8_swiglu>},
+        {"q8_swiglu", FamilyKernel<&F::q8_swiglu>},
+        {"plain_swiglu", FamilyKernel<&F::plain_swiglu>},
+        {"bf16_swiglu", FamilyKernel<&F::bf16_swiglu>},
+        {"rotate_down", FamilyKernel<&F::rotate_down>},
+        {"bf16_down", FamilyKernel<&F::bf16_down>},
+        {"image", FamilyKernel<&F::image_rows>},
+        {"quantize", FamilyKernel<&F::quantize>},
+        {"rotate_writer", FamilyKernel<&F::rotate_writer>},
+        {"half_context", FamilyKernel<&F::convert_context<LaunchFloatToFp16>>},
+        {"q8_context", FamilyKernel<&F::q8_context>},
+        {"bf16_context",
+         FamilyKernel<&F::convert_context<LaunchFloatToBfloat16>>},
+        {"half_gate_terms", FamilyKernel<&F::group_terms<Group::GateUp, true>>},
+        {"gate_terms", FamilyKernel<&F::group_terms<Group::GateUp, false>>},
+        {"half_qkv_terms", FamilyKernel<&F::group_terms<Group::Qkv, true>>},
+        {"qkv_terms", FamilyKernel<&F::group_terms<Group::Qkv, false>>},
+        {"half_ssm_terms",
+         FamilyKernel<&F::group_terms<Group::Recurrent, true>>},
+        {"ssm_terms", FamilyKernel<&F::group_terms<Group::Recurrent, false>>},
+        {"residual_direction", FamilyKernel<&F::residual_direction>}};
   }
 };
 }  // namespace
@@ -641,7 +604,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                    carry.pass,
                    carry.prefill,
                    attention_workspace,
-                   programs.rules};
+                   programs.rules,
+                   BindMixerOperands(weights_.config, scratch)};
   auto run = [&](const TextProgram& program) {
     if (!ExecutePlan(program, &frame))
       throw std::runtime_error("prompt launch failed");

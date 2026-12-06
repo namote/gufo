@@ -50,14 +50,15 @@ inline std::string_view Projection(const QwenTensorRef& w) {
   return format.quantized && format.hip_decode_direct ? "BatchedQuantGEMMFp32"
                                                       : "GEMV";
 }
-inline void Project(LaunchList& list, const QwenTensorRef& w, Matrix id, Row x,
-                    Row y, unsigned cols, unsigned inner) {
+inline core::plan::Launch MatrixOp(LaunchList& list, const QwenTensorRef& w,
+                                   Matrix id, Row x, Row y, unsigned cols,
+                                   unsigned inner) {
   Buffer weight{"matrix", id};
   list.inputs.push_back(weight);
-  list.launches.push_back({Projection(w),
-                           Shape::PassRows(cols, inner),
-                           {RowSlot(x), weight},
-                           {RowSlot(y)}});
+  return {Projection(w),
+          Shape::PassRows(cols, inner),
+          {RowSlot(x), weight},
+          {RowSlot(y)}};
 }
 
 enum Class : unsigned {
@@ -119,21 +120,31 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
                       bool kvarn, Terms t, Layout shape,
                       const KernelTable& kernels) {
   LaunchList list{{RowSlot(Hidden)}, {RowSlot(Hidden)}, {}};
-  const auto add = [&](std::string_view op, std::initializer_list<Row> in,
+  using namespace families::decoder;
+  const auto op = [](std::string_view name, std::initializer_list<Row> in,
+                     std::initializer_list<Row> out, unsigned width = 0) {
+    core::plan::Launch launch{name, Shape::PassRows(0, width), {}, {}};
+    for (auto row : in)
+      launch.reads.push_back(RowSlot(row));
+    for (auto row : out)
+      launch.writes.push_back(RowSlot(row));
+    return launch;
+  };
+  const auto add = [&](auto name, std::initializer_list<Row> in,
                        std::initializer_list<Row> out, bool term = false,
                        unsigned width = 0) {
-    core::plan::Launch launch{op, Shape::PassRows(0, width), {}, {}};
-    for (auto r : in)
-      launch.reads.push_back(RowSlot(r));
-    for (auto r : out)
-      launch.writes.push_back(RowSlot(r));
+    auto launch = op(name, in, out, width);
     if (term)
       adapt::AppendAddTerm(list, adapt::AddTerm::kLora, std::move(launch));
     else
       list.launches.push_back(std::move(launch));
   };
+  const auto matrix = [&](Matrix m, Row x, Row y, unsigned cols,
+                          unsigned inner) {
+    return MatrixOp(list, l.*matrices[m], m, x, y, cols, inner);
+  };
   const auto proj = [&](Matrix m, Row x, Row y, unsigned cols, unsigned inner) {
-    Project(list, l.*matrices[m], m, x, y, cols, inner);
+    AppendProjection(list, matrix(m, x, y, cols, inner));
   };
   const auto h = c.hidden_size, a = c.AttentionSize(),
              kv = c.num_key_value_heads * c.head_dim, ff = c.intermediate_size,
@@ -153,17 +164,19 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
     if (shape.fused_qk)
       add("BatchedFusedQKNormRoPEKvWrite", {Q, K, V}, {Q, K});
     else {
-      if (!l.attn_q_norm.empty())
-        add("QNorm", {Q}, {Q});
-      if (!l.attn_k_norm.empty())
-        add("KNorm", {K}, {K});
-      add("RoPE", {Q, K}, {Q, K});
+      families::decoder::AppendNormRope(
+          add, Q, K, l.attn_q_norm.empty() ? "" : "QNorm",
+          l.attn_k_norm.empty() ? "" : "KNorm", "RoPE");
     }
     if (kvarn && !shape.verify)
       add("KvarnWriteRows", {K, V}, {});
-    add(kvarn ? (shape.verify ? "KvarnPassAttention" : "KvarnDecodeAttention")
-              : (shape.fused_qk ? "CausalDecodeAttention" : "Attention"),
-        {Q, K, V, Gate}, {Context});
+    AppendAttention(
+        {"Attention",
+         shape.verify ? "KvarnPassAttention" : "KvarnDecodeAttention",
+         "CausalDecodeAttention"},
+        {kvarn, shape.fused_qk}, [&](auto name, bool, unsigned) {
+          add(name, {Q, K, V, Gate}, {Context});
+        });
     if (l.rotation.attn_out_in)
       add("RotateAttention", {Context}, {Context}, false, a);
     proj(Wo, Context, Writer, h, a);
@@ -192,43 +205,42 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
   if (t.writer)
     add("WriterTerms", {Context, Writer}, {Writer}, true,
         l.is_full_attention ? a : z);
-  const auto dir = [&](std::string_view name, Row r) {
-    if (t.directions)
-      adapt::AppendAddTerm(
-          list, adapt::AddTerm::kAbliteration,
-          {name, Shape::PassRows(), {RowSlot(r)}, {RowSlot(r)}});
+  const auto direction = [&](auto name, Row r) {
+    return op(t.directions ? name : "", {r}, {r});
   };
-  dir("AttentionDirection", Writer);
-  add("ResidualAdd", {Hidden, Writer}, {Hidden});
+  AppendResidual(list, op("ResidualAdd", {Hidden, Writer}, {Hidden}),
+                 direction("AttentionDirection", Writer));
   add(l.rotation.ffn_in ? "FfnNormRotated" : "FfnNorm", {Hidden}, {Norm});
+  Mlp mlp{};
   if (l.ffn_gate.exl3 && !shape.split_exl3)
-    add("Exl3SwiGLUMlp", {Norm}, {FfnOut});
+    mlp.gate = op("Exl3SwiGLUMlp", {Norm}, {FfnOut});
   else {
     if (shape.fused_gate)
-      add("PackedQuantSwiGLU", {Norm}, {Activation});
+      mlp.gate = op("PackedQuantSwiGLU", {Norm}, {Activation});
     else if (shape.packed_gate) {
-      proj(Wg, Norm, Packed, 2 * ff, h);
-      add("PackedSwiGLU", {Packed}, {Activation});
+      mlp.gate = matrix(Wg, Norm, Packed, 2 * ff, h);
+      mlp.activation = op("PackedSwiGLU", {Packed}, {Activation});
     } else {
       if (l.ffn_gate.exl3)
-        add("Exl3GateUp", {Norm}, {FfnGate, Up});
+        mlp.gate = op("Exl3GateUp", {Norm}, {FfnGate, Up});
       else {
-        proj(Wg, Norm, FfnGate, ff, h);
-        proj(Wu, Norm, Up, ff, h);
+        mlp.gate = matrix(Wg, Norm, FfnGate, ff, h);
+        mlp.up = matrix(Wu, Norm, Up, ff, h);
       }
-      if (t.gate)
-        add("GateTerms", {Norm, FfnGate, Up}, {FfnGate, Up}, true);
-      add("BatchedSwiGLU", {FfnGate, Up}, {Activation});
+      mlp.gate_term =
+          op(t.gate ? "GateTerms" : "", {Norm, FfnGate, Up}, {FfnGate, Up});
+      mlp.activation = op("BatchedSwiGLU", {FfnGate, Up}, {Activation});
     }
     if (!l.ffn_gate.exl3 && l.rotation.ffn_down_in)
-      add("RotateDown", {Activation}, {Activation}, false, ff);
-    proj(Wd, Activation, FfnOut, h, ff);
-    if (t.down)
-      add("DownTerms", {Activation, FfnOut}, {FfnOut}, true);
+      mlp.down_input = op("RotateDown", {Activation}, {Activation}, ff);
+    mlp.down = matrix(Wd, Activation, FfnOut, h, ff);
+    mlp.down_term =
+        op(t.down ? "DownTerms" : "", {Activation, FfnOut}, {FfnOut});
   }
-  dir("FfnDirection", FfnOut);
-  add("ResidualAdd", {Hidden, FfnOut}, {Hidden});
-  dir("ResidualDirection", Hidden);
+  AppendDenseMlp(list, std::move(mlp));
+  AppendResidual(list, op("ResidualAdd", {Hidden, FfnOut}, {Hidden}),
+                 direction("FfnDirection", FfnOut),
+                 direction("ResidualDirection", Hidden));
   add(shape.verify ? "CaptureVerify" : "CaptureDecode", {Hidden}, {});
   return BuildPlan(std::move(list), kernels);
 }
@@ -237,30 +249,26 @@ inline auto PassPlan(const QwenModelWeights& w, bool verify, bool kvarn,
   const auto h = RowSlot(Hidden), n = RowSlot(Norm), y = RowSlot(Logits),
              tokens = RowSlot(Tokens);
   LaunchList list{{tokens}, {tokens}, {}};
-  const auto add = [&](std::string_view name, std::vector<Buffer> in,
-                       std::vector<Buffer> out, unsigned l = 0) {
-    list.launches.push_back(
-        {name, Shape::PassRows(), std::move(in), std::move(out), l});
-  };
+
   if (kvarn) {
     const Buffer cache{"kv_cache"};
     list.inputs.push_back(cache);
-    add("KvarnFlush", {cache}, {cache});
+    list.Add("KvarnFlush", {cache}, {cache});
   }
-  add("BatchedEmbeddingLookup", {tokens}, {h});
-  add("VisionInject", {h}, {h});
-  add("Positions", {}, {});
+  list.Add("BatchedEmbeddingLookup", {tokens}, {h});
+  list.Add("VisionInject", {h}, {h});
+  list.Add("Positions", {}, {});
   for (unsigned l = 0; l < w.layers.size(); ++l)
-    add("Layer", {h}, {h}, l);
+    list.Add("Layer", {h}, {h}, l);
   if (verify)
-    add("SaveVerifyHidden", {h}, {});
-  add(w.head_in_rotation ? "HeadNormRotated" : "HeadNorm", {h}, {n});
-  Project(list, w.output, Head, Norm, Logits, w.config.vocab_size,
-          w.config.hidden_size);
-  if (head_terms)
-    adapt::AppendAddTerm(list, adapt::AddTerm::kLora,
-                         {"HeadTerms", Shape::PassRows(), {h, n, y}, {y}});
-  add("BatchedGPUArgmax", {y}, {tokens});
+    list.Add("SaveVerifyHidden", {h}, {});
+  list.Add(w.head_in_rotation ? "HeadNormRotated" : "HeadNorm", {h}, {n});
+  families::decoder::AppendProjection(
+      list,
+      MatrixOp(list, w.output, Head, Norm, Logits, w.config.vocab_size,
+               w.config.hidden_size),
+      {head_terms ? "HeadTerms" : "", Shape::PassRows(), {h, n, y}, {y}});
+  list.Add("BatchedGPUArgmax", {y}, {tokens});
   return BuildPlan(std::move(list), kernels);
 }
 }  // namespace gufo::models::qwen::batch

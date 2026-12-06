@@ -445,6 +445,27 @@ struct PassScratchWidths {
       recurrent, bf16_width, weight_elements;
 };
 
+struct RowBinding {
+  float* QwenPassBindings::* slot;
+  std::size_t PassScratchWidths::* width;
+};
+constexpr RowBinding pass_rows[]{
+    {&QwenPassBindings::d_hidden, &PassScratchWidths::hidden},
+    {&QwenPassBindings::d_normed, &PassScratchWidths::hidden},
+    {&QwenPassBindings::d_q, &PassScratchWidths::attention},
+    {&QwenPassBindings::d_k, &PassScratchWidths::kv},
+    {&QwenPassBindings::d_v, &PassScratchWidths::kv},
+    {&QwenPassBindings::d_attn_out, &PassScratchWidths::hidden},
+    {&QwenPassBindings::d_ffn_gate, &PassScratchWidths::intermediate},
+    {&QwenPassBindings::d_ffn_up, &PassScratchWidths::intermediate},
+    {&QwenPassBindings::d_ffn_act, &PassScratchWidths::intermediate},
+    {&QwenPassBindings::d_ffn_out, &PassScratchWidths::hidden},
+    {&QwenPassBindings::d_ssm_qkv, &PassScratchWidths::projection},
+    {&QwenPassBindings::d_conv_out, &PassScratchWidths::ssm_qkv},
+    {&QwenPassBindings::d_ssm_gate, &PassScratchWidths::recurrent},
+    {&QwenPassBindings::d_ssm_out, &PassScratchWidths::recurrent},
+};
+
 PassScratchWidths ScratchWidths(const models::qwen::ModelConfig& config) {
   const std::size_t attention = config.AttentionSize();
   const std::size_t kv =
@@ -491,11 +512,9 @@ std::size_t QwenPassScratchSet::Bytes(const models::qwen::ModelConfig& config,
                                       std::size_t rows, bool weights) {
   const auto w = ScratchWidths(config);
   std::size_t bytes = CheckedMultiply(rows, sizeof(QwenBatchSequence));
-  for (const std::size_t width :
-       {w.hidden, w.hidden, w.attention, w.kv, w.kv, w.hidden, w.intermediate,
-        w.intermediate, w.intermediate, w.hidden, w.projection, w.ssm_qkv,
-        w.recurrent, w.recurrent})
-    AddAllocation(CheckedMultiply(rows, width), sizeof(float), &bytes);
+  for (const auto& binding : pass_rows)
+    AddAllocation(CheckedMultiply(rows, w.*binding.width), sizeof(float),
+                  &bytes);
   AddAllocation(CheckedMultiply(rows, w.bf16_width), sizeof(hip_bfloat16),
                 &bytes);
   CheckedAdd(Q8ActivationBytes(rows, w.bf16_width), &bytes);
@@ -518,27 +537,16 @@ QwenPassScratchSet QwenPassScratchSet::Allocate(
       HIP_CHECK(hipMalloc(buffer, CheckedMultiply(CheckedMultiply(rows, width),
                                                   sizeof(float))));
     };
-    floats(&set.hidden, w.hidden);
-    floats(&set.normed, w.hidden);
-    floats(&set.q, w.attention);
-    floats(&set.k, w.kv);
-    floats(&set.v, w.kv);
-    floats(&set.attn_out, w.hidden);
-    floats(&set.ffn_gate, w.intermediate);
-    floats(&set.ffn_up, w.intermediate);
-    floats(&set.ffn_act, w.intermediate);
-    floats(&set.ffn_out, w.hidden);
-    floats(&set.ssm_qkv, w.projection);
-    floats(&set.conv_out, w.ssm_qkv);
-    floats(&set.ssm_gate, w.recurrent);
-    floats(&set.ssm_out, w.recurrent);
-    HIP_CHECK(hipMalloc(&set.bf16,
+    for (auto [slot, width] : pass_rows)
+      floats(&(set.*slot), w.*width);
+    HIP_CHECK(hipMalloc(&set.d_scratch_bf16,
                         CheckedMultiply(CheckedMultiply(rows, w.bf16_width),
                                         sizeof(hip_bfloat16))));
-    HIP_CHECK(hipMalloc(&set.q8_act, Q8ActivationBytes(rows, w.bf16_width)));
+    HIP_CHECK(hipMalloc(&set.d_scratch_q8_act,
+                        Q8ActivationBytes(rows, w.bf16_width)));
     if (weights)
       HIP_CHECK(
-          hipMalloc(&set.weights_bf16,
+          hipMalloc(&set.d_weights_bf16,
                     CheckedMultiply(w.weight_elements, sizeof(hip_bfloat16))));
   } catch (...) {
     set.Free();
@@ -553,21 +561,20 @@ void QwenPassScratchSet::Free() noexcept {
   if (device_sequences)
     LogCleanupError(hipFree(device_sequences));
   device_sequences = nullptr;
-  for (float** buffer :
-       {&hidden, &normed, &q, &k, &v, &attn_out, &ffn_gate, &ffn_up, &ffn_act,
-        &ffn_out, &ssm_qkv, &conv_out, &ssm_gate, &ssm_out}) {
+  for (auto binding : pass_rows) {
+    auto& buffer = this->*binding.slot;
+    if (buffer)
+      LogCleanupError(hipFree(buffer));
+    buffer = nullptr;
+  }
+  for (void** buffer : {&d_scratch_bf16, &d_scratch_q8_act}) {
     if (*buffer != nullptr)
       LogCleanupError(hipFree(*buffer));
     *buffer = nullptr;
   }
-  for (void** buffer : {&bf16, &q8_act}) {
-    if (*buffer != nullptr)
-      LogCleanupError(hipFree(*buffer));
-    *buffer = nullptr;
-  }
-  if (weights_bf16 != nullptr)
-    LogCleanupError(hipFree(weights_bf16));
-  weights_bf16 = nullptr;
+  if (d_weights_bf16 != nullptr)
+    LogCleanupError(hipFree(d_weights_bf16));
+  d_weights_bf16 = nullptr;
   rows = 0;
 }
 
@@ -592,27 +599,13 @@ QwenSharedPassScratch::QwenSharedPassScratch(
   try {
     const auto w = ScratchWidths(config);
     const std::size_t rows = set_.rows;
-    for (const auto& [buffer, width] :
-         std::initializer_list<std::pair<float*, std::size_t>>{
-             {set_.hidden, w.hidden},
-             {set_.normed, w.hidden},
-             {set_.q, w.attention},
-             {set_.k, w.kv},
-             {set_.v, w.kv},
-             {set_.attn_out, w.hidden},
-             {set_.ffn_gate, w.intermediate},
-             {set_.ffn_up, w.intermediate},
-             {set_.ffn_act, w.intermediate},
-             {set_.ffn_out, w.hidden},
-             {set_.ssm_qkv, w.projection},
-             {set_.conv_out, w.ssm_qkv},
-             {set_.ssm_gate, w.recurrent},
-             {set_.ssm_out, w.recurrent}})
-      HIP_CHECK(hipMemset(buffer, 0, rows * width * sizeof(float)));
-    HIP_CHECK(
-        hipMemset(set_.bf16, 0, rows * w.bf16_width * sizeof(hip_bfloat16)));
-    HIP_CHECK(hipMemset(set_.q8_act, 0, Q8ActivationBytes(rows, w.bf16_width)));
-    HIP_CHECK(hipMemset(set_.weights_bf16, 0,
+    for (auto [slot, width] : pass_rows)
+      HIP_CHECK(hipMemset(set_.*slot, 0, rows * (w.*width) * sizeof(float)));
+    HIP_CHECK(hipMemset(set_.d_scratch_bf16, 0,
+                        rows * w.bf16_width * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMemset(set_.d_scratch_q8_act, 0,
+                        Q8ActivationBytes(rows, w.bf16_width)));
+    HIP_CHECK(hipMemset(set_.d_weights_bf16, 0,
                         w.weight_elements * sizeof(hip_bfloat16)));
   } catch (...) {
     LogCleanupError(hipEventDestroy(released_));
@@ -627,26 +620,6 @@ QwenSharedPassScratch::~QwenSharedPassScratch() {
     LogCleanupError(hipEventDestroy(released_));
   }
   set_.Free();
-}
-
-void QwenGpuArena::PointPassScratch(const QwenPassScratchSet& set) noexcept {
-  d_hidden = set.hidden;
-  d_normed = set.normed;
-  d_q = set.q;
-  d_k = set.k;
-  d_v = set.v;
-  d_attn_out = set.attn_out;
-  d_ffn_gate = set.ffn_gate;
-  d_ffn_up = set.ffn_up;
-  d_ffn_act = set.ffn_act;
-  d_ffn_out = set.ffn_out;
-  d_ssm_qkv = set.ssm_qkv;
-  d_conv_out = set.conv_out;
-  d_ssm_gate = set.ssm_gate;
-  d_ssm_out = set.ssm_out;
-  d_scratch_bf16 = set.bf16;
-  d_scratch_q8_act = set.q8_act;
-  d_weights_bf16 = set.weights_bf16;
 }
 
 bool QwenGpuArena::BeginPassScratch() {
@@ -664,7 +637,7 @@ bool QwenGpuArena::BeginPassScratch() {
                              hipGetErrorString(error));
   }
   scratch_leased_ = true;
-  PointPassScratch(shared_scratch_->set_);
+  static_cast<QwenPassBindings&>(*this) = shared_scratch_->set_;
   return true;
 }
 
@@ -672,7 +645,7 @@ void QwenGpuArena::EndPassScratch() noexcept {
   if (!scratch_leased_)
     return;
   LogCleanupError(hipEventRecord(shared_scratch_->released_, stream));
-  PointPassScratch(own_scratch_);
+  static_cast<QwenPassBindings&>(*this) = own_scratch_;
   scratch_leased_ = false;
   shared_scratch_->leased_.store(false);
 }
@@ -1170,7 +1143,7 @@ QwenGpuArena::QwenGpuArena(
             ? std::min<std::size_t>(batch, kSessionScratchRows)
             : batch,
         shared_scratch_ == nullptr);
-    PointPassScratch(own_scratch_);
+    static_cast<QwenPassBindings&>(*this) = own_scratch_;
     HIP_CHECK(hipMalloc(&d_alpha_buf, batch * time_step_rank * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_beta_buf, batch * time_step_rank * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_ssm_kq_scales,
@@ -1526,37 +1499,20 @@ QwenGpuScratchView QwenGpuArena::GetScratchView(std::size_t batch_size) {
                            " scratch rows; this session holds " +
                            std::to_string(GetScratchRows()) +
                            " until it leases the shared pass scratch");
-  const std::size_t hidden = config_.hidden_size;
-  const std::size_t attention = config_.AttentionSize();
-  const std::size_t kv =
-      static_cast<std::size_t>(config_.num_key_value_heads) * config_.head_dim;
-  const std::size_t q_projection = 2 * attention;
-  const std::size_t ssm_qkv = config_.SsmQkvSize();
-  const std::size_t recurrent =
-      std::max<std::size_t>(attention, config_.ssm_inner_size);
-  const std::size_t projection = std::max<std::size_t>(q_projection, ssm_qkv);
-  const std::size_t bf16_scratch =
-      batch *
-      std::max<std::size_t>({config_.intermediate_size, hidden, projection,
-                             ssm_qkv + config_.ssm_inner_size +
-                                 (2 * config_.ssm_time_step_rank)});
+  const auto w = ScratchWidths(config_);
   const std::size_t split_k = detail::DecodeAttentionScratchElements(
       config_.num_attention_heads, config_.head_dim);
-  const std::size_t weight_bf16 =
-      hidden * std::max<std::size_t>({q_projection, kv, attention,
-                                      config_.intermediate_size, ssm_qkv,
-                                      config_.ssm_inner_size,
-                                      config_.ssm_time_step_rank});
   return {
       .decode =
           {
-              .hidden = {d_hidden, batch * hidden},
-              .normed = {d_normed, batch * hidden},
+              .hidden = {d_hidden, batch * w.hidden},
+              .normed = {d_normed, batch * w.hidden},
               .logits = {d_logits, config_.vocab_size},
               .bf16 = {static_cast<hip_bfloat16*>(d_scratch_bf16),
-                       bf16_scratch},
-              .weight_bf16 = {d_weights_bf16,
-                              d_weights_bf16 != nullptr ? weight_bf16 : 0},
+                       batch * w.bf16_width},
+              .weight_bf16 = {d_weights_bf16, d_weights_bf16 != nullptr
+                                                  ? w.weight_elements
+                                                  : 0},
               .prompt_tokens = {d_prompt_tokens,
                                 std::max<std::size_t>(batch, 2)},
               // d_alpha_buf is reused only after all SSM layers finish.
@@ -1570,20 +1526,20 @@ QwenGpuScratchView QwenGpuArena::GetScratchView(std::size_t batch_size) {
           },
       .attention =
           {
-              .q = {d_q, batch * attention},
-              .k = {d_k, batch * kv},
-              .v = {d_v, batch * kv},
-              .output = {d_attn_out, batch * hidden},
+              .q = {d_q, batch * w.attention},
+              .k = {d_k, batch * w.kv},
+              .v = {d_v, batch * w.kv},
+              .output = {d_attn_out, batch * w.hidden},
               .split_k = {d_split_k_attention, split_k},
           },
       .ssm =
           {
               .sequences = {set.sequences.get(), batch},
               .device_sequences = set.device_sequences,
-              .qkv = {d_ssm_qkv, batch * projection},
-              .conv_out = {d_conv_out, batch * ssm_qkv},
-              .gate = {d_ssm_gate, batch * recurrent},
-              .out = {d_ssm_out, batch * recurrent},
+              .qkv = {d_ssm_qkv, batch * w.projection},
+              .conv_out = {d_conv_out, batch * w.ssm_qkv},
+              .gate = {d_ssm_gate, batch * w.recurrent},
+              .out = {d_ssm_out, batch * w.recurrent},
               .alpha = {d_alpha_buf, batch * config_.ssm_time_step_rank},
               .beta = {d_beta_buf, batch * config_.ssm_time_step_rank},
           },
@@ -1592,7 +1548,7 @@ QwenGpuScratchView QwenGpuArena::GetScratchView(std::size_t batch_size) {
               .gate = {d_ffn_gate, batch * config_.intermediate_size},
               .up = {d_ffn_up, batch * config_.intermediate_size},
               .activation = {d_ffn_act, batch * config_.intermediate_size},
-              .out = {d_ffn_out, batch * hidden},
+              .out = {d_ffn_out, batch * w.hidden},
           },
   };
 }
@@ -1620,34 +1576,32 @@ std::optional<std::size_t> QwenGpuArena::GetTargetLayerCaptureIndex(
       std::distance(target_layer_ids_.begin(), iterator));
 }
 
-QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
-    : replay_rows_(other.replay_rows_),
-      config_(other.config_),
-      max_context_(other.max_context_),
-      max_batch_(other.max_batch_),
-      policy_(other.policy_),
-      target_layer_ids_(std::move(other.target_layer_ids_)) {
-  d_hidden = other.d_hidden;
-  d_normed = other.d_normed;
-  d_q = other.d_q;
-  d_k = other.d_k;
-  d_v = other.d_v;
-  d_attn_out = other.d_attn_out;
-  d_ffn_gate = other.d_ffn_gate;
-  d_ffn_up = other.d_ffn_up;
-  d_ffn_act = other.d_ffn_act;
-  d_ffn_out = other.d_ffn_out;
-  d_ssm_qkv = other.d_ssm_qkv;
-  d_conv_out = other.d_conv_out;
-  d_ssm_gate = other.d_ssm_gate;
-  d_ssm_out = other.d_ssm_out;
-  d_alpha_buf = other.d_alpha_buf;
-  d_beta_buf = other.d_beta_buf;
-  d_ssm_kq_scales = other.d_ssm_kq_scales;
-  d_ssm_alpha_beta = other.d_ssm_alpha_beta;
-  d_logits = other.d_logits;
-  d_attention_kv_f16 = other.d_attention_kv_f16;
-  d_kv_cache = other.d_kv_cache;
+QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept {
+  TakeFrom(other);
+}
+QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
+  if (this != &other) {
+    FreeAll();
+    TakeFrom(other);
+  }
+  return *this;
+}
+void QwenGpuArena::TakeFrom(QwenGpuArena& other) noexcept {
+  static_cast<QwenPassBindings&>(*this) =
+      std::exchange(static_cast<QwenPassBindings&>(other), {});
+  config_ = std::move(other.config_);
+  max_context_ = other.max_context_;
+  replay_rows_ = other.replay_rows_;
+  max_batch_ = other.max_batch_;
+  policy_ = other.policy_;
+  target_layer_ids_ = std::move(other.target_layer_ids_);
+  d_alpha_buf = std::exchange(other.d_alpha_buf, nullptr);
+  d_beta_buf = std::exchange(other.d_beta_buf, nullptr);
+  d_ssm_kq_scales = std::exchange(other.d_ssm_kq_scales, nullptr);
+  d_ssm_alpha_beta = std::exchange(other.d_ssm_alpha_beta, nullptr);
+  d_logits = std::exchange(other.d_logits, nullptr);
+  d_attention_kv_f16 = std::exchange(other.d_attention_kv_f16, nullptr);
+  d_kv_cache = std::exchange(other.d_kv_cache, nullptr);
   kv_pool_ = std::move(other.kv_pool_);
   kv_shared_ = other.kv_shared_;
   kv_blocks_ = std::move(other.kv_blocks_);
@@ -1657,201 +1611,35 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   kv_block_table_host_ = std::move(other.kv_block_table_host_);
   kv_reservation_ = std::move(other.kv_reservation_);
   kvarn_ = std::exchange(other.kvarn_, {});
-  d_ssm_conv_state = other.d_ssm_conv_state;
-  d_ssm_deltanet_state = other.d_ssm_deltanet_state;
-  d_prompt_tokens = other.d_prompt_tokens;
-  d_target_layer_features = other.d_target_layer_features;
-  stream = other.stream;
-  hipblas_handle = other.hipblas_handle;
+  d_ssm_conv_state = std::exchange(other.d_ssm_conv_state, nullptr);
+  d_ssm_deltanet_state = std::exchange(other.d_ssm_deltanet_state, nullptr);
+  d_prompt_tokens = std::exchange(other.d_prompt_tokens, nullptr);
+  d_target_layer_features =
+      std::exchange(other.d_target_layer_features, nullptr);
+  stream = std::exchange(other.stream, nullptr);
+  hipblas_handle = std::exchange(other.hipblas_handle, nullptr);
   hipblaslt_gemm = std::move(other.hipblaslt_gemm);
-  d_scratch_bf16 = other.d_scratch_bf16;
-  d_scratch_q8_act = other.d_scratch_q8_act;
-  d_split_k_attention = other.d_split_k_attention;
-  d_weights_bf16 = other.d_weights_bf16;
-  d_ssm_conv_buffers_ = other.d_ssm_conv_buffers_;
-  d_ssm_deltanet_buffers_ = other.d_ssm_deltanet_buffers_;
-  live_recurrent_ = other.live_recurrent_;
-  saved_recurrent_ = other.saved_recurrent_;
-  source_recurrent_ = other.source_recurrent_;
-  d_ssm_replay_qkv_ = other.d_ssm_replay_qkv_;
-  d_ssm_replay_alpha_ = other.d_ssm_replay_alpha_;
-  d_ssm_replay_beta_ = other.d_ssm_replay_beta_;
-  d_ssm_replay_enabled_ = other.d_ssm_replay_enabled_;
-  saved_context_ = other.saved_context_;
-  replay_last_position_ = other.replay_last_position_;
+  d_split_k_attention = std::exchange(other.d_split_k_attention, nullptr);
+  d_ssm_conv_buffers_ = std::exchange(other.d_ssm_conv_buffers_, {});
+  d_ssm_deltanet_buffers_ = std::exchange(other.d_ssm_deltanet_buffers_, {});
+  live_recurrent_ = std::exchange(other.live_recurrent_, 0);
+  saved_recurrent_ = std::exchange(other.saved_recurrent_, 0);
+  source_recurrent_ = std::exchange(other.source_recurrent_, 0);
+  d_ssm_replay_qkv_ = std::exchange(other.d_ssm_replay_qkv_, nullptr);
+  d_ssm_replay_alpha_ = std::exchange(other.d_ssm_replay_alpha_, nullptr);
+  d_ssm_replay_beta_ = std::exchange(other.d_ssm_replay_beta_, nullptr);
+  d_ssm_replay_enabled_ = std::exchange(other.d_ssm_replay_enabled_, nullptr);
+  saved_context_ = std::exchange(other.saved_context_, 0);
+  replay_last_position_ = std::exchange(other.replay_last_position_, 0);
   replay_ends_ = std::move(other.replay_ends_);
-  replay_captured_positions_ = other.replay_captured_positions_;
-  has_saved_state_ = other.has_saved_state_;
-  replay_capture_active_ = other.replay_capture_active_;
+  replay_captured_positions_ =
+      std::exchange(other.replay_captured_positions_, 0);
+  has_saved_state_ = std::exchange(other.has_saved_state_, false);
+  replay_capture_active_ = std::exchange(other.replay_capture_active_, false);
   own_scratch_ = std::exchange(other.own_scratch_, {});
   exl3_ = std::move(other.exl3_);
   shared_scratch_ = std::move(other.shared_scratch_);
   scratch_leased_ = std::exchange(other.scratch_leased_, false);
-
-  other.d_hidden = nullptr;
-  other.d_normed = nullptr;
-  other.d_q = nullptr;
-  other.d_k = nullptr;
-  other.d_v = nullptr;
-  other.d_attn_out = nullptr;
-  other.d_ffn_gate = nullptr;
-  other.d_ffn_up = nullptr;
-  other.d_ffn_act = nullptr;
-  other.d_ffn_out = nullptr;
-  other.d_ssm_qkv = nullptr;
-  other.d_conv_out = nullptr;
-  other.d_ssm_gate = nullptr;
-  other.d_ssm_out = nullptr;
-  other.d_alpha_buf = nullptr;
-  other.d_beta_buf = nullptr;
-  other.d_ssm_kq_scales = nullptr;
-  other.d_ssm_alpha_beta = nullptr;
-  other.d_logits = nullptr;
-  other.d_attention_kv_f16 = nullptr;
-  other.d_kv_cache = nullptr;
-  other.d_ssm_conv_state = nullptr;
-  other.d_ssm_deltanet_state = nullptr;
-  other.d_prompt_tokens = nullptr;
-  other.d_target_layer_features = nullptr;
-  other.stream = nullptr;
-  other.hipblas_handle = nullptr;
-  other.d_scratch_bf16 = nullptr;
-  other.d_scratch_q8_act = nullptr;
-  other.d_split_k_attention = nullptr;
-  other.d_weights_bf16 = nullptr;
-  other.d_ssm_conv_buffers_ = {};
-  other.d_ssm_deltanet_buffers_ = {};
-  other.live_recurrent_ = 0;
-  other.saved_recurrent_ = 0;
-  other.source_recurrent_ = 0;
-  other.d_ssm_replay_qkv_ = nullptr;
-  other.d_ssm_replay_alpha_ = nullptr;
-  other.d_ssm_replay_beta_ = nullptr;
-  other.d_ssm_replay_enabled_ = nullptr;
-  other.saved_context_ = 0;
-  other.replay_last_position_ = 0;
-  other.replay_captured_positions_ = 0;
-  other.has_saved_state_ = false;
-  other.replay_capture_active_ = false;
-}
-
-QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
-  if (this != &other) {
-    FreeAll();
-    config_ = other.config_;
-    max_context_ = other.max_context_;
-    replay_rows_ = other.replay_rows_;
-    max_batch_ = other.max_batch_;
-    policy_ = other.policy_;
-    target_layer_ids_ = std::move(other.target_layer_ids_);
-    d_hidden = other.d_hidden;
-    d_normed = other.d_normed;
-    d_q = other.d_q;
-    d_k = other.d_k;
-    d_v = other.d_v;
-    d_attn_out = other.d_attn_out;
-    d_ffn_gate = other.d_ffn_gate;
-    d_ffn_up = other.d_ffn_up;
-    d_ffn_act = other.d_ffn_act;
-    d_ffn_out = other.d_ffn_out;
-    d_ssm_qkv = other.d_ssm_qkv;
-    d_conv_out = other.d_conv_out;
-    d_ssm_gate = other.d_ssm_gate;
-    d_ssm_out = other.d_ssm_out;
-    d_alpha_buf = other.d_alpha_buf;
-    d_beta_buf = other.d_beta_buf;
-    d_ssm_kq_scales = other.d_ssm_kq_scales;
-    d_ssm_alpha_beta = other.d_ssm_alpha_beta;
-    d_logits = other.d_logits;
-    d_attention_kv_f16 = other.d_attention_kv_f16;
-    d_kv_cache = other.d_kv_cache;
-    kv_pool_ = std::move(other.kv_pool_);
-    kv_shared_ = other.kv_shared_;
-    kv_blocks_ = std::move(other.kv_blocks_);
-    kv_unmapped_blocks_ = std::exchange(other.kv_unmapped_blocks_, 0);
-    d_kv_block_table_ = std::exchange(other.d_kv_block_table_, nullptr);
-    h_kv_block_table_ = std::exchange(other.h_kv_block_table_, nullptr);
-    kv_block_table_host_ = std::move(other.kv_block_table_host_);
-    kv_reservation_ = std::move(other.kv_reservation_);
-    kvarn_ = std::exchange(other.kvarn_, {});
-    d_ssm_conv_state = other.d_ssm_conv_state;
-    d_ssm_deltanet_state = other.d_ssm_deltanet_state;
-    d_prompt_tokens = other.d_prompt_tokens;
-    d_target_layer_features = other.d_target_layer_features;
-    stream = other.stream;
-    hipblas_handle = other.hipblas_handle;
-    hipblaslt_gemm = std::move(other.hipblaslt_gemm);
-    d_scratch_bf16 = other.d_scratch_bf16;
-    d_scratch_q8_act = other.d_scratch_q8_act;
-    d_split_k_attention = other.d_split_k_attention;
-    d_weights_bf16 = other.d_weights_bf16;
-    d_ssm_conv_buffers_ = other.d_ssm_conv_buffers_;
-    d_ssm_deltanet_buffers_ = other.d_ssm_deltanet_buffers_;
-    live_recurrent_ = other.live_recurrent_;
-    saved_recurrent_ = other.saved_recurrent_;
-    source_recurrent_ = other.source_recurrent_;
-    d_ssm_replay_qkv_ = other.d_ssm_replay_qkv_;
-    d_ssm_replay_alpha_ = other.d_ssm_replay_alpha_;
-    d_ssm_replay_beta_ = other.d_ssm_replay_beta_;
-    d_ssm_replay_enabled_ = other.d_ssm_replay_enabled_;
-    saved_context_ = other.saved_context_;
-    replay_last_position_ = other.replay_last_position_;
-    replay_ends_ = std::move(other.replay_ends_);
-    replay_captured_positions_ = other.replay_captured_positions_;
-    has_saved_state_ = other.has_saved_state_;
-    replay_capture_active_ = other.replay_capture_active_;
-    own_scratch_ = std::exchange(other.own_scratch_, {});
-    exl3_ = std::move(other.exl3_);
-    shared_scratch_ = std::move(other.shared_scratch_);
-    scratch_leased_ = std::exchange(other.scratch_leased_, false);
-
-    other.d_hidden = nullptr;
-    other.d_normed = nullptr;
-    other.d_q = nullptr;
-    other.d_k = nullptr;
-    other.d_v = nullptr;
-    other.d_attn_out = nullptr;
-    other.d_ffn_gate = nullptr;
-    other.d_ffn_up = nullptr;
-    other.d_ffn_act = nullptr;
-    other.d_ffn_out = nullptr;
-    other.d_ssm_qkv = nullptr;
-    other.d_conv_out = nullptr;
-    other.d_ssm_gate = nullptr;
-    other.d_ssm_out = nullptr;
-    other.d_alpha_buf = nullptr;
-    other.d_beta_buf = nullptr;
-    other.d_ssm_kq_scales = nullptr;
-    other.d_ssm_alpha_beta = nullptr;
-    other.d_logits = nullptr;
-    other.d_attention_kv_f16 = nullptr;
-    other.d_kv_cache = nullptr;
-    other.d_ssm_conv_state = nullptr;
-    other.d_ssm_deltanet_state = nullptr;
-    other.d_prompt_tokens = nullptr;
-    other.d_target_layer_features = nullptr;
-    other.stream = nullptr;
-    other.hipblas_handle = nullptr;
-    other.d_scratch_bf16 = nullptr;
-    other.d_scratch_q8_act = nullptr;
-    other.d_split_k_attention = nullptr;
-    other.d_weights_bf16 = nullptr;
-    other.d_ssm_conv_buffers_ = {};
-    other.d_ssm_deltanet_buffers_ = {};
-    other.live_recurrent_ = 0;
-    other.saved_recurrent_ = 0;
-    other.source_recurrent_ = 0;
-    other.d_ssm_replay_qkv_ = nullptr;
-    other.d_ssm_replay_alpha_ = nullptr;
-    other.d_ssm_replay_beta_ = nullptr;
-    other.d_ssm_replay_enabled_ = nullptr;
-    other.saved_context_ = 0;
-    other.replay_last_position_ = 0;
-    other.replay_captured_positions_ = 0;
-    other.has_saved_state_ = false;
-    other.replay_capture_active_ = false;
-  }
-  return *this;
 }
 
 void QwenGpuArena::Reset() {
@@ -1964,20 +1752,7 @@ void QwenGpuArena::FreeAll() noexcept {
   if (stream != nullptr)
     LogCleanupError(hipStreamDestroy(stream));
 
-  d_hidden = nullptr;
-  d_normed = nullptr;
-  d_q = nullptr;
-  d_k = nullptr;
-  d_v = nullptr;
-  d_attn_out = nullptr;
-  d_ffn_gate = nullptr;
-  d_ffn_up = nullptr;
-  d_ffn_act = nullptr;
-  d_ffn_out = nullptr;
-  d_ssm_qkv = nullptr;
-  d_conv_out = nullptr;
-  d_ssm_gate = nullptr;
-  d_ssm_out = nullptr;
+  static_cast<QwenPassBindings&>(*this) = {};
   d_alpha_buf = nullptr;
   d_beta_buf = nullptr;
   d_ssm_kq_scales = nullptr;
@@ -1988,10 +1763,7 @@ void QwenGpuArena::FreeAll() noexcept {
   d_ssm_conv_state = nullptr;
   d_ssm_deltanet_state = nullptr;
   d_prompt_tokens = nullptr;
-  d_scratch_bf16 = nullptr;
-  d_scratch_q8_act = nullptr;
   d_split_k_attention = nullptr;
-  d_weights_bf16 = nullptr;
   d_ssm_conv_buffers_ = {};
   d_ssm_deltanet_buffers_ = {};
   live_recurrent_ = 0;

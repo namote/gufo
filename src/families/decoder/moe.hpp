@@ -3,9 +3,9 @@
 #include <array>
 #include <compare>
 
-#include "src/core/adapt/add_term_plan.hpp"
+#include "src/families/decoder/blocks.hpp"
 
-namespace gufo::models::qwen4exp::route {
+namespace gufo::families::decoder {
 
 // Resident weights, available family kernels and workspace geometry.
 struct MoeFeatures {
@@ -199,12 +199,6 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     graph.launches.push_back(
         {name, Shape::PassRows(), reads, writes, 0, lane, join});
   };
-  auto term = [&](std::string_view name, std::initializer_list<Buffer> reads,
-                  std::initializer_list<Buffer> writes,
-                  Lane lane = Lane::kMain) {
-    adapt::AppendAddTerm(graph, adapt::AddTerm::kLora,
-                         {name, Shape::PassRows(), reads, writes, 0, lane});
-  };
   const Lane lane = m.side ? Lane::kSide : Lane::kMain;
   if (m.shared == SharedMlp::kDedicated)
     add("shared_prefill", {x}, {shared}, lane);
@@ -232,18 +226,31 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
                            : m.shared_down == SharedDown::kTiled
                                ? Format::kQ8
                                : Format::kF32};
-      if (m.produce_half || m.half_input)
-        add("shared_gate", {x, half}, {product}, lane);
-      else
-        add("shared_gate", {x}, {product}, lane);
       const std::string_view name =
           m.shared_down == SharedDown::kHalf         ? "shared_half"
           : m.shared_down == SharedDown::kNarrowHalf ? "shared_narrow_half"
           : m.shared_down == SharedDown::kTiled      ? "shared_tiled"
                                                      : "shared_down";
-      add(name, {product}, {shared}, lane);
-      if (f.shared_down_terms && m.shared_down == SharedDown::kNarrowHalf)
-        term("shared_down_terms", {product, shared}, {shared}, lane);
+      AppendDenseMlp(
+          graph,
+          {.gate = {"shared_gate",
+                    Shape::PassRows(),
+                    m.produce_half || m.half_input
+                        ? std::vector<Buffer>{x, half}
+                        : std::vector<Buffer>{x},
+                    {product},
+                    0,
+                    lane},
+           .down = {name, Shape::PassRows(), {product}, {shared}, 0, lane},
+           .down_term = {
+               f.shared_down_terms && m.shared_down == SharedDown::kNarrowHalf
+                   ? "shared_down_terms"
+                   : "",
+               Shape::PassRows(),
+               {product, shared},
+               {shared},
+               0,
+               lane}});
     }
   }
   if (m.trim)
@@ -254,76 +261,86 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       graph.inputs.push_back(counts);
     add(m.wide_map ? "wide_map" : "tile_map", {counts}, {map});
   }
+  Mlp experts{};
   Buffer dots = df;
+  const RowLaunch op{};
   switch (m.routed) {
     case RoutedMlp::kGatedVec:
-      add("gated_vec", {x, ids}, {act});
+      experts.gate = op("gated_vec", {x, ids}, {act});
       break;
     case RoutedMlp::kGatedPreq:
       graph.inputs.push_back(q8);
-      add("gated_preq", {q8, ids}, {act});
+      experts.gate = op("gated_preq", {q8, ids}, {act});
       break;
     case RoutedMlp::kPairVec:
     case RoutedMlp::kPairQ4:
     case RoutedMlp::kSeparate:
       if (m.routed == RoutedMlp::kSeparate) {
-        add(m.tiled_input ? "gate_raw" : "gate_vec", {x, ids}, {gate});
-        add(m.tiled_input ? "up_raw" : "up_vec", {x, ids}, {up});
+        experts.gate =
+            op(m.tiled_input ? "gate_raw" : "gate_vec", {x, ids}, {gate});
+        experts.up = op(m.tiled_input ? "up_raw" : "up_vec", {x, ids}, {up});
       } else
-        add(m.routed == RoutedMlp::kPairVec ? "pair_vec" : "pair_q4", {x, ids},
-            {gate, up});
+        experts.gate =
+            op(m.routed == RoutedMlp::kPairVec ? "pair_vec" : "pair_q4",
+               {x, ids}, {gate, up});
       if (f.gate_terms)
-        term("routed_gate_terms", {x, ids, gate, up}, {gate, up});
-      add("expert_swiglu", {x, ids, gate, up}, {act});
+        experts.gate_term =
+            op("routed_gate_terms", {x, ids, gate, up}, {gate, up});
+      experts.activation = op("expert_swiglu", {x, ids, gate, up}, {act});
       break;
     case RoutedMlp::kWmma:
     case RoutedMlp::kWideWmma:
-    case RoutedMlp::kAdaptedWmma:
+    case RoutedMlp::kAdaptedWmma: {
       add("compact", {ids, counts}, {bucket});
       if (m.half_input && !m.produce_half)
         graph.inputs.push_back(half);
       else if (!m.half_input)
         add("half_input", {x}, {half});
+      const Buffer ah{"activation", 0, Format::kF16};
       if (m.routed == RoutedMlp::kAdaptedWmma) {
-        const Buffer ah{"activation", 0, Format::kF16};
-        add("adapted_wmma_gate", {half, map, bucket}, {gate, up});
+        experts.gate = op("adapted_wmma_gate", {half, map, bucket}, {gate, up});
         if (f.gate_terms)
-          term("half_gate_terms", {half, bucket, ids, gate, up}, {gate, up});
-        add("adapted_wmma_down", {gate, up, map, bucket}, {ah, dh});
+          experts.gate_term =
+              op("half_gate_terms", {half, bucket, ids, gate, up}, {gate, up});
+        experts.down =
+            op("adapted_wmma_down", {gate, up, map, bucket}, {ah, dh});
         if (f.down_terms)
-          term("half_down_terms", {ah, bucket, ids, dh}, {dh});
+          experts.down_term =
+              op("half_down_terms", {ah, bucket, ids, dh}, {dh});
       } else {
-        const Buffer ah{"activation", 0, Format::kF16};
-        add(m.wide_map ? "wide_gate" : "wmma_gate", {half, map, bucket}, {ah});
-        add(m.wide_map && f.wide_down_q5 ? "wide_down_q5" : "wmma_down",
-            {ah, map, bucket}, {dh});
+        experts.gate = op(m.wide_map ? "wide_gate" : "wmma_gate",
+                          {half, map, bucket}, {ah});
+        experts.down =
+            op(m.wide_map && f.wide_down_q5 ? "wide_down_q5" : "wmma_down",
+               {ah, map, bucket}, {dh});
       }
       dots = dh;
       break;
+    }
     case RoutedMlp::kExl3:
     case RoutedMlp::kPrefillExl3:
-    case RoutedMlp::kAdaptedExl3: {
-      const auto name = m.routed == RoutedMlp::kExl3          ? "exl3_decode"
+    case RoutedMlp::kAdaptedExl3:
+      experts.gate = op(m.routed == RoutedMlp::kExl3          ? "exl3_decode"
                         : m.routed == RoutedMlp::kPrefillExl3 ? "exl3_prefill"
-                                                              : "exl3_adapted";
-      if (m.tiles)
-        add(name, {x, ids, map}, {raw});
-      else
-        add(name, {x, ids}, {raw});
+                                                              : "exl3_adapted",
+                        m.tiles ? std::vector<Buffer>{x, ids, map}
+                                : std::vector<Buffer>{x, ids},
+                        {raw});
       dots = raw;
       break;
-    }
   }
   if (dots == df) {
-    add(m.tiled_down ? "down_raw" : "down_vec", {act, ids}, {df});
+    experts.down = op(m.tiled_down ? "down_raw" : "down_vec", {act, ids}, {df});
     if (f.down_terms)
-      term("routed_down_terms", {act, ids, df}, {df});
+      experts.down_term = op("routed_down_terms", {act, ids, df}, {df});
   }
   constexpr std::array finishes{
       "epilogue_vec",         "epilogue_vec4", "epilogue_half", "exl3_combine",
       "exl3_prefill_combine", "return_vec",    "return_half",   "return_exl3"};
-  add(finishes[static_cast<unsigned>(m.finish)],
-      {dots, shared, weights, logits}, {result}, Lane::kMain, m.side);
+  auto finish = op(finishes[static_cast<unsigned>(m.finish)],
+                   {dots, shared, weights, logits}, {result});
+  finish.join_before = m.side;
+  AppendMoe(graph, {}, std::move(experts), std::move(finish));
   constexpr std::string_view pattern[]{"router", "topk"};
   const Rewrite router{
       pattern, [](std::span<const Launch> ops) -> std::optional<Launch> {
@@ -337,4 +354,4 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
                    m.router == MoeRouter::kFused ? std::span(&router, 1)
                                                  : std::span<const Rewrite>{});
 }
-}  // namespace gufo::models::qwen4exp::route
+}  // namespace gufo::families::decoder

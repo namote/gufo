@@ -1,5 +1,6 @@
 // Full attention layers: FP16 K/V and KVarN.
 
+#include "src/families/decoder/operands.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -94,12 +95,8 @@ struct Executor::AttentionCall {
                                 exec.stream_),
                  operation, error_msg);
   }
-  template<auto Weight, auto Destination, bool Quantized>
-  bool project() {
-    if constexpr (Quantized)
-      return exec.DenseImpl(main, l.*Weight, xq, b.*Destination, error_msg);
-    return exec.DenseImpl(main, l.*Weight, x, b.*Destination, n_tokens,
-                          error_msg);
+  MixerProjection input() const {
+    return {exec, l, main, x, xq, n_tokens, error_msg};
   }
   bool load_staging_lead(const BoundLaunch&) {
     for (std::uint32_t p = kvarn->staging_first; p < start_pos;) {
@@ -124,32 +121,28 @@ struct Executor::AttentionCall {
     return exec.DenseSharedSlices(ilaunch, l.indexer_k, b.ik, l.indexer_q, b.iq,
                                   x, n_tokens, error_msg);
   }
-  bool store_index_keys(const BoundLaunch&) {
+  void store_index_keys(const BoundLaunch&) {
     StoreRows(b.ik, s.index_k, n_tokens, c.indexer_head_dim, pos,
               index_capacity, istream);
-    return true;
   }
   bool project_index_query(const BoundLaunch&) {
     return exec.Dense(ilaunch, l.indexer_q, x, b.iq, n_tokens, error_msg);
   }
-  bool norm_index_query(const BoundLaunch&) {
+  void norm_index_query(const BoundLaunch&) {
     RmsNormRows(b.iq, l.indexer_q_norm.f32(), b.iq, n_tokens * c.indexer_heads,
                 c.indexer_head_dim, 1, c.rms_eps, istream);
-    return true;
   }
-  bool rope_index_query(const BoundLaunch&) {
+  void rope_index_query(const BoundLaunch&) {
     Rope(b.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim, pos,
          c.rope_theta, istream, s.rope, exec.yarn_);
-    return true;
   }
-  bool pool_index_keys(const BoundLaunch&) {
+  void pool_index_keys(const BoundLaunch&) {
     PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k, first_block,
                       pos, n_tokens, pool_grid, c.compress_ratio,
                       c.indexer_head_dim, c.rotary_dim, c.rope_theta, c.rms_eps,
                       index_capacity, istream, s.rope, exec.yarn_, s.kv_blocks);
-    return true;
   }
-  bool select_blocks(const BoundLaunch&) {
+  void select_blocks(const BoundLaunch&) {
     // Align score rows to full cache lines. The selector still
     // considers only complete causal blocks, so padding cannot change
     // the ranking. Wide prefill is never captured: compact score rows
@@ -185,14 +178,12 @@ struct Executor::AttentionCall {
                    c.compress_ratio, c.indexer_top_k / c.compress_ratio,
                    exec.mask_words_, max_blocks, istream, live, s.kv_blocks);
     }
-    return true;
   }
-  bool prepare_half_input(const BoundLaunch&) {
+  void prepare_half_input(const BoundLaunch&) {
     if (!mixed.half) {
       exec.PrepareHalfInput(exec.stream_, x, n_tokens, l.attn_qkv.cols);
       mixed.half = static_cast<const __half*>(b.x_half);
     }
-    return true;
   }
   bool fused_qkv(const BoundLaunch&) {
     if (layer.qkv_gemm(l.attn_qkv.data, mixed.half, l.attn_q_norm.f32(),
@@ -234,68 +225,57 @@ struct Executor::AttentionCall {
         s.rope, prefill_phase, exec.yarn_, write_rows, stacked ? nullptr : b.k,
         stacked ? nullptr : b.v);
   }
-  bool unpack(const BoundLaunch&) {
+  void unpack(const BoundLaunch&) {
     UnpackQGate(b.qg, stride, b.q, b.attn_gate, stacked ? b.k : nullptr,
                 stacked ? b.v : nullptr, n_tokens, c.num_heads, c.head_dim,
                 stacked ? kv_row : 0, exec.stream_);
-    return true;
   }
-  bool prefetch(const BoundLaunch&) {
+  void prefetch(const BoundLaunch&) {
     exec.PrefetchWeights(n_tokens, &exec.DecodeMixerDown(l.hc_ffn),
                          kPrefetchMixerBytes, &l.attn_out,
                          kPrefetchOutputBytes);
-    return true;
   }
-  bool norm_queries(const BoundLaunch&) {
-    RmsNormRows(b.q, l.attn_q_norm.f32(), b.q, n_tokens * c.num_heads,
-                c.head_dim, 1, c.rms_eps, exec.stream_);
-    return true;
+  families::decoder::QkOperands heads() const {
+    return {{b.q, l.attn_q_norm.f32(), c.num_heads},
+            {b.k, l.attn_k_norm.f32(), c.num_kv_heads}};
   }
-  bool norm_keys(const BoundLaunch&) {
-    RmsNormRows(b.k, l.attn_k_norm.f32(), b.k, n_tokens * c.num_kv_heads,
-                c.head_dim, 1, c.rms_eps, exec.stream_);
-    return true;
+  template<bool Key>
+  void norm_head() {
+    const auto h = heads().Head<Key>();
+    RmsNormRows(h.values, h.scale, h.values, n_tokens * h.heads, c.head_dim, 1,
+                c.rms_eps, exec.stream_);
   }
-  bool rope_queries(const BoundLaunch&) {
-    Rope(b.q, n_tokens, c.num_heads, c.head_dim, c.rotary_dim, pos,
+  template<bool Key>
+  void rope_head() {
+    const auto h = heads().Head<Key>();
+    Rope(h.values, n_tokens, h.heads, c.head_dim, c.rotary_dim, pos,
          c.rope_theta, exec.stream_, s.rope, exec.yarn_);
-    return true;
   }
-  bool rope_keys(const BoundLaunch&) {
-    Rope(b.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
-         c.rope_theta, exec.stream_, s.rope, exec.yarn_);
-    return true;
-  }
-  bool store_keys(const BoundLaunch&) {
+  void store_keys(const BoundLaunch&) {
     StoreKv(b.k, write_k, n_tokens, kv_row, pos, exec.stream_, write_rows);
-    return true;
   }
-  bool store_values(const BoundLaunch&) {
+  void store_values(const BoundLaunch&) {
     StoreKv(b.v, write_v, n_tokens, kv_row, pos, exec.stream_, write_rows);
-    return true;
   }
-  bool rotate_kv(const BoundLaunch&) {
+  void rotate_kv(const BoundLaunch&) {
     RotateKvRows(stage ? exec.kvarn_staging_k_ : s.kvarn_k,
                  stage ? exec.kvarn_staging_v_ : s.kvarn_v, n_tokens,
                  c.num_kv_heads, pos, exec.stream_,
                  stage ? kvarn->staging_first : kKvarnRingRows);
-    return true;
   }
-  bool quantize_boundary(const BoundLaunch&) {
+  void quantize_boundary(const BoundLaunch&) {
     layer.quantizers.boundary(s.kvarn_k, s.kvarn_v, s.kvarn_records,
                               s.kv_blocks, c.num_kv_heads, pos, n_tokens,
                               exec.stream_);
-    return true;
   }
   bool clear_context(const BoundLaunch&) {
     return Check(hipMemsetAsync(b.ctx, 0, count * sizeof(float), exec.stream_),
                  "partial attention output initialization", error_msg);
   }
-  bool rotate_queries(const BoundLaunch&) {
+  void rotate_queries(const BoundLaunch&) {
     RotateHeadRows(b.q, n_tokens * c.num_heads, exec.stream_);
-    return true;
   }
-  bool quantize_groups(const BoundLaunch&) {
+  void quantize_groups(const BoundLaunch&) {
     const std::uint32_t first =
         std::max(1U, kvarn->quant_first >> hip::kKvarnGroupShift);
     const std::uint32_t complete = end >> hip::kKvarnGroupShift;
@@ -304,26 +284,28 @@ struct Executor::AttentionCall {
                               s.kvarn_records, 0, s.kv_blocks, c.num_kv_heads,
                               1, first, complete - first, exec.stream_,
                               kvarn->staging_first);
-    return true;
   }
   template<bool SparseTile>
   bool wmma_tile(const Shape& tile, const std::uint32_t* tile_mask) {
     const auto first = tile.first_row;
-    const auto at = std::size_t{first} * q_dim;
     const auto gate_stride = !kvarn && packed_gate ? 2 * q_dim : 0;
-    auto* gates = kvarn ? nullptr
-                  : gate_stride
-                      ? b.qg + std::size_t{first} * gate_stride + c.head_dim
-                      : b.attn_gate + at;
+    const families::decoder::AttentionOperands ports{b.q, nullptr, nullptr,
+                                                     kvarn ? nullptr
+                                                     : gate_stride
+                                                         ? b.qg + c.head_dim
+                                                         : b.attn_gate,
+                                                     b.ctx};
+    const auto row =
+        ports.Rows(first, q_dim, kv_row, gate_stride ? gate_stride : q_dim);
     return layer.wmma[SparseTile](
-        b.q + at, gates, kvarn ? nullptr : s.k_cache,
-        kvarn ? nullptr : s.v_cache, tile_mask, exec.mask_words_, b.ctx + at,
+        row.q, row.gate, kvarn ? nullptr : s.k_cache,
+        kvarn ? nullptr : s.v_cache, tile_mask, exec.mask_words_, row.out,
         tile.rows, start_pos + first, c.num_heads, c.num_kv_heads, c.head_dim,
         c.compress_ratio, exec.stream_, pass.last_only && !pass.checkpoint,
         s.kv_blocks, kvarn ? &view : nullptr, gate_stride);
   }
   template<unsigned Class>
-  bool per_query(const BoundLaunch&) {
+  void per_query(const BoundLaunch&) {
     layer.query[Class](
         b.q, kvarn ? nullptr : s.k_cache, kvarn ? nullptr : s.v_cache, mask,
         exec.mask_words_, b.ctx, split ? b.attn_partials : nullptr, kAttnSplits,
@@ -333,11 +315,9 @@ struct Executor::AttentionCall {
         c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
         s.kv_blocks, kvarn ? &view : nullptr,
         exec.format_.dense_attention_prefix ? c.indexer_top_k : 0);
-    return true;
   }
-  bool rotate_context(const BoundLaunch&) {
+  void rotate_context(const BoundLaunch&) {
     RotateHeadRows(b.ctx, n_tokens * c.num_heads, exec.stream_);
-    return true;
   }
   bool save_kv(const BoundLaunch&) {
     const auto copy = [&](std::size_t to, std::uint32_t from,
@@ -369,10 +349,9 @@ struct Executor::AttentionCall {
     }
     return true;
   }
-  bool packed_context_gate(const BoundLaunch&) {
+  void packed_context_gate(const BoundLaunch&) {
     GateRotatedContext(b.ctx, b.qg, stride, n_tokens, c.num_heads, exec.stream_,
                        {});
-    return true;
   }
   bool q8_context_gate(const BoundLaunch&) {
     return SigmoidMulQ8_1(b.ctx, b.attn_gate, count, b.ctx_q8_1, exec.stream_);
@@ -381,9 +360,8 @@ struct Executor::AttentionCall {
     return SigmoidMulRotate(b.ctx, b.attn_gate, n_tokens, q_dim, slabs,
                             exec.stream_);
   }
-  bool context_gate(const BoundLaunch&) {
+  void context_gate(const BoundLaunch&) {
     SigmoidMul(b.ctx, b.attn_gate, count, exec.stream_);
-    return true;
   }
   bool project_q8_context(const BoundLaunch&) {
     return exec.Dense(output, l.attn_out,
@@ -432,111 +410,63 @@ struct Executor::AttentionCall {
   static core::plan::KernelTable Kernels() {
     using core::plan::FamilyKernel;
     core::plan::KernelTable kernels{
-        {"load_staging",
-         FamilyKernel<AttentionCall, &AttentionCall::load_staging_lead>},
-        {"index_shared",
-         FamilyKernel<AttentionCall, &AttentionCall::project_shared_index>},
-        {"index_slices",
-         FamilyKernel<AttentionCall, &AttentionCall::project_index_slices>},
+        {"load_staging", FamilyKernel<&AttentionCall::load_staging_lead>},
+        {"index_shared", FamilyKernel<&AttentionCall::project_shared_index>},
+        {"index_slices", FamilyKernel<&AttentionCall::project_index_slices>},
         {"index_project_fused",
-         FamilyKernel<AttentionCall, &AttentionCall::index_fused<true>>},
-        {"index_tail",
-         FamilyKernel<AttentionCall, &AttentionCall::index_fused<false>>},
-        {"index_key", FamilyKernel<AttentionCall, &AttentionCall::index_key>},
-        {"index_key_batch",
-         FamilyKernel<AttentionCall, &AttentionCall::index_key_batch>},
-        {"store_index",
-         FamilyKernel<AttentionCall, &AttentionCall::store_index_keys>},
-        {"index_query",
-         FamilyKernel<AttentionCall, &AttentionCall::project_index_query>},
-        {"norm_index",
-         FamilyKernel<AttentionCall, &AttentionCall::norm_index_query>},
-        {"rope_index",
-         FamilyKernel<AttentionCall, &AttentionCall::rope_index_query>},
-        {"pool_index",
-         FamilyKernel<AttentionCall, &AttentionCall::pool_index_keys>},
-        {"select", FamilyKernel<AttentionCall, &AttentionCall::select_blocks>},
-        {"half_input",
-         FamilyKernel<AttentionCall, &AttentionCall::prepare_half_input>},
-        {"fused_qkv", FamilyKernel<AttentionCall, &AttentionCall::fused_qkv>},
-        {"stacked_qkv",
-         FamilyKernel<AttentionCall, &AttentionCall::stacked_qkv>},
-        {"grouped_qkv",
-         FamilyKernel<AttentionCall, &AttentionCall::grouped_qkv>},
-        {"quantize",
-         FamilyKernel<AttentionCall, &AttentionCall::quantize_input>},
-        {"project_q",
-         FamilyKernel<AttentionCall,
-                      &AttentionCall::project<&DeviceLayer::attn_q,
-                                              &Scratch::qg, false>>},
-        {"project_q8_q",
-         FamilyKernel<AttentionCall,
-                      &AttentionCall::project<&DeviceLayer::attn_q,
-                                              &Scratch::qg, true>>},
-        {"project_k",
-         FamilyKernel<AttentionCall,
-                      &AttentionCall::project<&DeviceLayer::attn_k, &Scratch::k,
-                                              false>>},
-        {"project_q8_k",
-         FamilyKernel<
-             AttentionCall,
-             &AttentionCall::project<&DeviceLayer::attn_k, &Scratch::k, true>>},
-        {"project_v",
-         FamilyKernel<AttentionCall,
-                      &AttentionCall::project<&DeviceLayer::attn_v, &Scratch::v,
-                                              false>>},
-        {"project_q8_v",
-         FamilyKernel<
-             AttentionCall,
-             &AttentionCall::project<&DeviceLayer::attn_v, &Scratch::v, true>>},
-        {"qkv_terms",
-         FamilyKernel<AttentionCall, &AttentionCall::add_qkv_terms>},
-        {"prepare_queries",
-         FamilyKernel<AttentionCall, &AttentionCall::prepare_queries>},
-        {"prepare_qkv",
-         FamilyKernel<AttentionCall, &AttentionCall::prepare_qkv>},
-        {"unpack", FamilyKernel<AttentionCall, &AttentionCall::unpack>},
-        {"prefetch", FamilyKernel<AttentionCall, &AttentionCall::prefetch>},
-        {"norm_q", FamilyKernel<AttentionCall, &AttentionCall::norm_queries>},
-        {"norm_k", FamilyKernel<AttentionCall, &AttentionCall::norm_keys>},
-        {"rope_q", FamilyKernel<AttentionCall, &AttentionCall::rope_queries>},
-        {"rope_k", FamilyKernel<AttentionCall, &AttentionCall::rope_keys>},
-        {"store_k", FamilyKernel<AttentionCall, &AttentionCall::store_keys>},
-        {"store_v", FamilyKernel<AttentionCall, &AttentionCall::store_values>},
-        {"rotate_kv", FamilyKernel<AttentionCall, &AttentionCall::rotate_kv>},
-        {"quant_boundary",
-         FamilyKernel<AttentionCall, &AttentionCall::quantize_boundary>},
-        {"clear_context",
-         FamilyKernel<AttentionCall, &AttentionCall::clear_context>},
-        {"rotate_q",
-         FamilyKernel<AttentionCall, &AttentionCall::rotate_queries>},
-        {"quant_groups",
-         FamilyKernel<AttentionCall, &AttentionCall::quantize_groups>},
-        {"wmma_dense",
-         FamilyKernel<AttentionCall, &AttentionCall::attend_tile<false>>},
-        {"wmma_sparse",
-         FamilyKernel<AttentionCall, &AttentionCall::attend_tile<true>>},
-        {"rotate_context",
-         FamilyKernel<AttentionCall, &AttentionCall::rotate_context>},
-        {"save_kv", FamilyKernel<AttentionCall, &AttentionCall::save_kv>},
-        {"packed_gate",
-         FamilyKernel<AttentionCall, &AttentionCall::packed_context_gate>},
-        {"q8_gate",
-         FamilyKernel<AttentionCall, &AttentionCall::q8_context_gate>},
-        {"rotating_gate",
-         FamilyKernel<AttentionCall, &AttentionCall::rotating_context_gate>},
-        {"gate", FamilyKernel<AttentionCall, &AttentionCall::context_gate>},
-        {"q8_output",
-         FamilyKernel<AttentionCall, &AttentionCall::project_q8_context>},
-        {"output",
-         FamilyKernel<AttentionCall, &AttentionCall::project_context>},
+         FamilyKernel<&AttentionCall::index_fused<true>>},
+        {"index_tail", FamilyKernel<&AttentionCall::index_fused<false>>},
+        {"index_key", FamilyKernel<&AttentionCall::index_key>},
+        {"index_key_batch", FamilyKernel<&AttentionCall::index_key_batch>},
+        {"store_index", FamilyKernel<&AttentionCall::store_index_keys>},
+        {"index_query", FamilyKernel<&AttentionCall::project_index_query>},
+        {"norm_index", FamilyKernel<&AttentionCall::norm_index_query>},
+        {"rope_index", FamilyKernel<&AttentionCall::rope_index_query>},
+        {"pool_index", FamilyKernel<&AttentionCall::pool_index_keys>},
+        {"select", FamilyKernel<&AttentionCall::select_blocks>},
+        {"half_input", FamilyKernel<&AttentionCall::prepare_half_input>},
+        {"fused_qkv", FamilyKernel<&AttentionCall::fused_qkv>},
+        {"stacked_qkv", FamilyKernel<&AttentionCall::stacked_qkv>},
+        {"grouped_qkv", FamilyKernel<&AttentionCall::grouped_qkv>},
+        {"quantize", FamilyKernel<&AttentionCall::quantize_input>},
+        {"qkv_terms", FamilyKernel<&AttentionCall::add_qkv_terms>},
+        {"prepare_queries", FamilyKernel<&AttentionCall::prepare_queries>},
+        {"prepare_qkv", FamilyKernel<&AttentionCall::prepare_qkv>},
+        {"unpack", FamilyKernel<&AttentionCall::unpack>},
+        {"prefetch", FamilyKernel<&AttentionCall::prefetch>},
+        {"norm_q", FamilyKernel<&AttentionCall::norm_head<false>>},
+        {"norm_k", FamilyKernel<&AttentionCall::norm_head<true>>},
+        {"rope_q", FamilyKernel<&AttentionCall::rope_head<false>>},
+        {"rope_k", FamilyKernel<&AttentionCall::rope_head<true>>},
+        {"store_k", FamilyKernel<&AttentionCall::store_keys>},
+        {"store_v", FamilyKernel<&AttentionCall::store_values>},
+        {"rotate_kv", FamilyKernel<&AttentionCall::rotate_kv>},
+        {"quant_boundary", FamilyKernel<&AttentionCall::quantize_boundary>},
+        {"clear_context", FamilyKernel<&AttentionCall::clear_context>},
+        {"rotate_q", FamilyKernel<&AttentionCall::rotate_queries>},
+        {"quant_groups", FamilyKernel<&AttentionCall::quantize_groups>},
+        {"wmma_dense", FamilyKernel<&AttentionCall::attend_tile<false>>},
+        {"wmma_sparse", FamilyKernel<&AttentionCall::attend_tile<true>>},
+        {"rotate_context", FamilyKernel<&AttentionCall::rotate_context>},
+        {"save_kv", FamilyKernel<&AttentionCall::save_kv>},
+        {"packed_gate", FamilyKernel<&AttentionCall::packed_context_gate>},
+        {"q8_gate", FamilyKernel<&AttentionCall::q8_context_gate>},
+        {"rotating_gate", FamilyKernel<&AttentionCall::rotating_context_gate>},
+        {"gate", FamilyKernel<&AttentionCall::context_gate>},
+        {"q8_output", FamilyKernel<&AttentionCall::project_q8_context>},
+        {"output", FamilyKernel<&AttentionCall::project_context>},
     };
     [&]<std::size_t... I>(std::index_sequence<I...>) {
-      (kernels.emplace(
-           route::kQueryFamilies[I],
-           FamilyKernel<AttentionCall, &AttentionCall::per_query<I>>),
+      (kernels.emplace(route::kQueryFamilies[I],
+                       FamilyKernel<&AttentionCall::per_query<I>>),
        ...);
     }(std::make_index_sequence<route::kPerQueryClasses>{});
+    MixerProjection::Bind<&AttentionCall::input, &DeviceLayer::attn_q,
+                          &Scratch::qg>(kernels, "project_q", "project_q8_q");
+    MixerProjection::Bind<&AttentionCall::input, &DeviceLayer::attn_k,
+                          &Scratch::k>(kernels, "project_k", "project_q8_k");
+    MixerProjection::Bind<&AttentionCall::input, &DeviceLayer::attn_v,
+                          &Scratch::v>(kernels, "project_v", "project_q8_v");
     return kernels;
   }
 };

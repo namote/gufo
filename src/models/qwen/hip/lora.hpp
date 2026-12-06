@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/core/adapt/lora_registry.hpp"
+#include "src/families/decoder/operands.hpp"
 #include "src/models/qwen/state.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -70,10 +71,7 @@ struct QwenTerms {
                              [static_cast<unsigned>(site)]
                   : QwenTermPlans::empty;
   }
-  struct Output {
-    float* y;
-    std::size_t stride;
-  };
+  using Output = families::decoder::ProjectionColumn;
   template<class T, std::size_t N>
   void Run(QwenSite site, unsigned layer, const T* x, std::size_t ldx,
            const Output (&outputs)[N], unsigned rows,

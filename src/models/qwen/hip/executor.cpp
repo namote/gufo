@@ -502,9 +502,9 @@ void QwenGpuExecutor::BindReplayPlans(QwenPassPrograms& plans) {
   using namespace core::plan;
   using F = ReplayFrame;
   const KernelTable table{
-      {"StageRows", FamilyKernel<F, &F::stage>},
-      {"StagedRecurrence", FamilyKernel<F, &F::recurrence<true>>},
-      {"Recurrence", FamilyKernel<F, &F::recurrence<false>>}};
+      {"StageRows", FamilyKernel<&F::stage>},
+      {"StagedRecurrence", FamilyKernel<&F::recurrence<true>>},
+      {"Recurrence", FamilyKernel<&F::recurrence<false>>}};
   for (bool staged : {false, true})
     plans.replay[staged] =
         BuildPlan(models::qwen::ReplayList(weights_.layers, staged), table);

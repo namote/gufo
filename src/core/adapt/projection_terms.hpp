@@ -36,7 +36,7 @@ public:
     if (!targets_.empty())
       AppendAddTerm(list, AddTerm::kLora, std::move(term));
     program_ = BuildPlan(std::move(list),
-                         {{"grouped_lora", FamilyKernel<Call, &Call::run>}});
+                         {{"grouped_lora", FamilyKernel<&Call::run>}});
   }
   bool empty() const { return targets_.empty(); }
   bool Active(const std::vector<bool>& mask, unsigned first_operand = 0) const {

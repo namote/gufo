@@ -235,6 +235,18 @@ void CheckSingle() {
     if (plan[1].writes.front() != plan[2].reads.back())
       throw std::runtime_error("Q8_K projection lost its unpacked weight slot");
   }
+  // Gate and up dequantize into the same scratch. Each GEMM must consume
+  // its own conversion before the following matrix can overwrite it.
+  w.ffn_gate.type = w.ffn_up.type = T::kQ8_K;
+  rules.blas_lt = false;
+  const auto unpacked =
+      Check(PromptFfn(c, w, 3, Multi, rules),
+            {"residual", "norm", "quantize", "dequant", "blas_gemm", "dequant",
+             "blas_gemm", "bf16_swiglu", "quantize", "bf16_gemm",
+             "writer_direction", "residual", "residual_direction"});
+  if (unpacked[3].shape.range != Wg || unpacked[4].shape.range != Wg ||
+      unpacked[5].shape.range != Wu || unpacked[6].shape.range != Wu)
+    throw std::runtime_error("gate/up dequantized into the wrong projection");
   w.ffn_gate.type = T::kQ4_K;
   w.ffn_up.type = T::kQ5_K;
   w.ffn_down.type = T::kQ8_0;

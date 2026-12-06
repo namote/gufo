@@ -4,10 +4,11 @@
 #include <tuple>
 
 #include "src/core/adapt/add_term_plan.hpp"
+#include "src/families/decoder/projection.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
-#include "src/models/qwen4exp/runtime/dense_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
+namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
 
 /// Column-tile width for the routed expert GEMMs: the tile at or above twice
@@ -59,9 +60,8 @@ struct Executor::ProjectionCall {
     return e.ProjectionTerms(stream, weights, outputs, x, rows, error);
   }
   static auto Bind(bool present) {
-    return adapt::BindAddTerm(
-        present, adapt::AddTerm::kLora,
-        core::plan::FamilyKernel<ProjectionCall, &ProjectionCall::apply>);
+    return adapt::BindAddTerm(present, adapt::AddTerm::kLora,
+                              core::plan::FamilyKernel<&ProjectionCall::apply>);
   }
   bool run(std::span<const core::plan::BoundLaunch> plan) {
     return adapt::RunAddTerm(plan, this);
@@ -75,7 +75,7 @@ struct Executor::DenseRun {
   const float* x;
   float* out;
   std::uint32_t rows;
-  const route::DenseLayout& layout;
+  const decoder::DenseLayout& layout;
   PlainPrefillLaunch plain;
   SmallGemmLaunch small;
   Exl3DecodeLaunch decode;
@@ -108,9 +108,8 @@ struct Executor::DenseRun {
     return e.PlainDensePrefill(launch.stream, w, plain, launch.input.half, out,
                                rows, error);
   }
-  bool small_gemm() {
+  void small_gemm() {
     small(w.data, x, out, rows, w.rows, w.cols, launch.stream);
-    return true;
   }
   bool stable() {
     small_gemm();
@@ -160,10 +159,9 @@ struct Executor::DenseRun {
     launch.input.half = static_cast<const __half*>(destination);
     return true;
   }
-  bool tile() {
+  void tile() {
     QuantizeQ8Tiled(x, e.s_.x_q8t, rows, w.cols, launch.stream);
     launch.input.tiled = e.s_.x_q8t;
-    return true;
   }
   bool half_gemm() {
     if (DenseF16Gemm(w.data, launch.input.half, out, rows, w.rows, w.cols,
@@ -216,24 +214,24 @@ struct Executor::DenseRun {
   static core::plan::KernelTable Kernels() {
     using D = DenseRun;
     using core::plan::FamilyKernel;
-    return {{"head_q6", FamilyKernel<D, &D::head>},
-            {"exl3", FamilyKernel<D, &D::exl3>},
-            {"exl3_prefill", FamilyKernel<D, &D::exl3_prefill>},
-            {"stable", FamilyKernel<D, &D::stable>},
-            {"plain_prefill", FamilyKernel<D, &D::plain_prefill>},
-            {"small", FamilyKernel<D, &D::small_gemm>},
-            {"sgemm", FamilyKernel<D, &D::sgemm>},
-            {"hgemm", FamilyKernel<D, &D::hgemm>},
-            {"bgemm", FamilyKernel<D, &D::bgemm>},
-            {"half_gemm", FamilyKernel<D, &D::half_gemm>},
-            {"tiled_gemm", FamilyKernel<D, &D::tiled_gemm>},
-            {"vec", FamilyKernel<D, &D::vec>},
-            {"batch_vec", FamilyKernel<D, &D::batch_vec>},
-            {"pack_rows", FamilyKernel<D, &D::pack_rows>},
-            {"pack_batch", FamilyKernel<D, &D::pack_batch>},
-            {"tile", FamilyKernel<D, &D::tile>},
-            {"half", FamilyKernel<D, &D::narrow<false>>},
-            {"bfloat", FamilyKernel<D, &D::narrow<true>>}};
+    return {{"head_q6", FamilyKernel<&D::head>},
+            {"exl3", FamilyKernel<&D::exl3>},
+            {"exl3_prefill", FamilyKernel<&D::exl3_prefill>},
+            {"stable", FamilyKernel<&D::stable>},
+            {"plain_prefill", FamilyKernel<&D::plain_prefill>},
+            {"small", FamilyKernel<&D::small_gemm>},
+            {"sgemm", FamilyKernel<&D::sgemm>},
+            {"hgemm", FamilyKernel<&D::hgemm>},
+            {"bgemm", FamilyKernel<&D::bgemm>},
+            {"half_gemm", FamilyKernel<&D::half_gemm>},
+            {"tiled_gemm", FamilyKernel<&D::tiled_gemm>},
+            {"vec", FamilyKernel<&D::vec>},
+            {"batch_vec", FamilyKernel<&D::batch_vec>},
+            {"pack_rows", FamilyKernel<&D::pack_rows>},
+            {"pack_batch", FamilyKernel<&D::pack_batch>},
+            {"tile", FamilyKernel<&D::tile>},
+            {"half", FamilyKernel<&D::narrow<false>>},
+            {"bfloat", FamilyKernel<&D::narrow<true>>}};
   }
 };
 
@@ -271,15 +269,13 @@ struct Executor::GatedCall {
     AssignError(error, "gated Q8_0 GEMV failed");
     return false;
   }
-  bool swiglu() {
+  void swiglu() {
     Swiglu(out, e.s_.shexp_gate, std::size_t{rows} * up.rows, launch.stream);
-    return true;
   }
-  bool half() {
+  void half() {
     SwigluHalf(out, e.s_.shexp_gate, e.s_.shexp_half,
                std::size_t{rows} * up.rows, launch.stream);
     result = GatedRows::kF16;
-    return true;
   }
   bool tiled() {
     result = GatedRows::kTiledQ8;
@@ -291,35 +287,30 @@ struct Executor::GatedCall {
   static auto Plan(Route r, bool terms) {
     using namespace core::plan;
     using G = GatedCall;
-    const KernelTable kernels{{"pair", FamilyKernel<G, &G::pair>},
-                              {"group", FamilyKernel<G, &G::group>},
-                              {"terms", FamilyKernel<G, &G::terms>},
-                              {"fused", FamilyKernel<G, &G::fused>},
-                              {"swiglu", FamilyKernel<G, &G::swiglu>},
-                              {"swiglu_half", FamilyKernel<G, &G::half>},
-                              {"swiglu_tiled", FamilyKernel<G, &G::tiled>}};
+    const KernelTable kernels{{"pair", FamilyKernel<&G::pair>},
+                              {"group", FamilyKernel<&G::group>},
+                              {"terms", FamilyKernel<&G::terms>},
+                              {"fused", FamilyKernel<&G::fused>},
+                              {"swiglu", FamilyKernel<&G::swiglu>},
+                              {"swiglu_half", FamilyKernel<&G::half>},
+                              {"swiglu_tiled", FamilyKernel<&G::tiled>}};
     const Buffer x{"mixed"}, a{"gate"}, b{"up"};
     const auto format = r == Route::kHalf    ? Format::kF16
                         : r == Route::kTiled ? Format::kQ8
                                              : Format::kF32;
     const Buffer y{"shared_activation", 0, format};
     LaunchList list{{x}, {y}, {}};
-    const auto shape = Shape::PassRows();
+    const decoder::RowLaunch op{};
     if (r == Route::kFused)
-      list.launches.push_back({"fused", shape, {x}, {y}});
-    else {
-      list.launches.push_back(
-          {r == Route::kGroup ? "group" : "pair", shape, {x}, {a, b}});
-      if (terms)
-        adapt::AppendAddTerm(list, adapt::AddTerm::kLora,
-                             {"terms", shape, {x, a, b}, {a, b}});
-      list.launches.push_back({r == Route::kHalf    ? "swiglu_half"
-                               : r == Route::kTiled ? "swiglu_tiled"
-                                                    : "swiglu",
-                               shape,
-                               {a, b},
-                               {y}});
-    }
+      decoder::AppendDenseMlp(list, {.gate = op("fused", {x}, {y})});
+    else
+      decoder::AppendDenseMlp(
+          list, {.gate = op(r == Route::kGroup ? "group" : "pair", {x}, {a, b}),
+                 .gate_term = op(terms ? "terms" : "", {x, a, b}, {a, b}),
+                 .activation = op(r == Route::kHalf    ? "swiglu_half"
+                                  : r == Route::kTiled ? "swiglu_tiled"
+                                                       : "swiglu",
+                                  {a, b}, {y})});
     return BuildPlan(std::move(list), kernels);
   }
 };
@@ -390,12 +381,11 @@ struct Executor::GroupRun {
                             gemms, stream);
     return true;
   }
-  bool rotate() {
+  void rotate() {
     gufo::hip::LaunchExl3RotateRowsGrouped(rotations, g.count, n,
                                            g.weights[0]->cols, stream);
-    return true;
   }
-  bool gemm() {
+  void gemm() {
     for (unsigned i = 0; i < g.count; i = g.end[i]) {
       const auto& w = *g.weights[g.order[i]];
       const auto& l = *w.exl3;
@@ -405,7 +395,6 @@ struct Executor::GroupRun {
       if (e.diagnostics_active_)
         ++e.cycle_diagnostics_.prefill_dense_gemm_groups;
     }
-    return true;
   }
   bool copy() {
     for (unsigned i = 0; i < g.outputs; ++i) {
@@ -421,7 +410,7 @@ struct Executor::GroupRun {
     return true;
   }
   template<bool Pre>
-  bool fast() {
+  void fast() {
     const auto& p = e.exl3_.projection;
     const gufo::hip::Exl3FastWorkspace ws{
         Pre ? const_cast<std::uint16_t*>(produced) : p.fast_input,
@@ -439,7 +428,6 @@ struct Executor::GroupRun {
     gufo::hip::LaunchExl3FastProjections(std::span(targets.data(), g.outputs),
                                          x + std::size_t{first} * k, k, n, ws,
                                          stream, Pre, shape_basis);
-    return true;
   }
   bool separate() {
     for (unsigned i = 0; i < g.outputs; ++i)
@@ -451,13 +439,13 @@ struct Executor::GroupRun {
   static core::plan::KernelTable Kernels() {
     using G = GroupRun;
     using core::plan::FamilyKernel;
-    return {{"prepare", FamilyKernel<G, &G::prepare>},
-            {"rotate", FamilyKernel<G, &G::rotate>},
-            {"gemm", FamilyKernel<G, &G::gemm>},
-            {"copy", FamilyKernel<G, &G::copy>},
-            {"fast", FamilyKernel<G, &G::fast<false>>},
-            {"produced", FamilyKernel<G, &G::fast<true>>},
-            {"separate", FamilyKernel<G, &G::separate>}};
+    return {{"prepare", FamilyKernel<&G::prepare>},
+            {"rotate", FamilyKernel<&G::rotate>},
+            {"gemm", FamilyKernel<&G::gemm>},
+            {"copy", FamilyKernel<&G::copy>},
+            {"fast", FamilyKernel<&G::fast<false>>},
+            {"produced", FamilyKernel<&G::fast<true>>},
+            {"separate", FamilyKernel<&G::separate>}};
   }
 };
 
@@ -472,7 +460,7 @@ struct Executor::DensePrograms {
   };
   std::map<const DeviceTensor*, Gated> gated;
   struct Weight {
-    const route::DensePlans* plans;
+    const decoder::DensePlans* plans;
     TermWeight binding;
     DenseGroup::Program terms;
     PlainPrefillLaunch plain;
@@ -484,7 +472,7 @@ struct Executor::DensePrograms {
   std::map<std::tuple<hipDataType, unsigned, unsigned>,
            std::vector<BlasLt::Plan*>>
       library;
-  std::map<route::DenseGeometry, route::DensePlans> layouts;
+  std::map<decoder::DenseGeometry, decoder::DensePlans> layouts;
   std::unordered_map<const DeviceTensor*, Weight> weights;
 };
 
@@ -632,7 +620,7 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
   const auto& c = config();
   const auto kernels = DenseRun::Kernels();
   auto cache = std::make_shared<DensePrograms>();
-  using W = route::DenseWeight;
+  using W = decoder::DenseWeight;
   const auto group = [&](std::initializer_list<const DeviceTensor*> weights) {
     if (std::ranges::any_of(weights,
                             [](const auto* w) { return w->exl3 != nullptr; }))
@@ -678,18 +666,19 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
       }
       descriptors = &entry->second;
     }
-    const route::DenseGeometry geometry{family,
-                                        format_.stable_projections,
-                                        route::DenseF16Shape(w.rows, w.cols) &&
-                                            w.cols <= model_->max_half_cols(),
-                                        full,
-                                        full ? kDecodeRows : chunk(64),
-                                        full ? kDecodeRows : chunk(40),
-                                        library};
+    const decoder::DenseGeometry geometry{
+        family,
+        format_.stable_projections,
+        route::DenseF16Shape(w.rows, w.cols) &&
+            w.cols <= model_->max_half_cols(),
+        full,
+        full ? kDecodeRows : chunk(64),
+        full ? kDecodeRows : chunk(40),
+        library};
     auto table = kernels;
     if (library)
       table[family == W::kBfloat ? "bgemm" : "hgemm"] =
-          core::plan::FamilyKernel<DenseRun, &DenseRun::library_gemm>;
+          core::plan::FamilyKernel<&DenseRun::library_gemm>;
     const auto it = cache->layouts.try_emplace(geometry, geometry, table).first;
     const bool plain = !head && !w.exl3 && family != W::kQ8;
     const auto type = plain ? SmallType(w.type) : WeightType::kF32;
@@ -806,6 +795,7 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
                         const Q8Input& q, float* out, std::string* error,
                         bool batch, bool terms) {
   using namespace route;
+  using namespace decoder;
   const auto& weight =
       lora_pass_.plans->dense->weights.at(launch.basis ? launch.basis : &w);
   if (q.data)
@@ -813,7 +803,7 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
   const auto rows = q.n;
   const unsigned key =
       MatrixRows(rows) * DenseMatrix | prefill_phase * DensePrefill |
-      (batch && rows > kDecodeRows) * route::DenseBatch |
+      (batch && rows > kDecodeRows) * decoder::DenseBatch |
       (launch.stream == side_stream_) * DenseSide |
       bool(launch.input.half) * DenseHalf |
       bool(launch.input.tiled) * DenseTiled | bool(launch.input.q8) * DenseQ8 |
