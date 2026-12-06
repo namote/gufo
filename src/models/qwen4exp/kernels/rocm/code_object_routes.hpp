@@ -26,8 +26,6 @@ namespace gufo::models::qwen4exp::rocm {
       routes.ssm_fused_conv == route::SsmConv::kQwen4 ||
       routes.ssm_out_half == route::SsmOutF16::kRowGroup4;
   needs.routed_down_q5k = routed_down_q5k;
-  needs.hc_mixer_hidden2048 =
-      routes.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2048Rank256;
   return needs;
 }
 

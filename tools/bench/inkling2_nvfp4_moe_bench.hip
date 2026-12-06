@@ -1,14 +1,14 @@
 // Inkling 2 Mini NVFP4 expert prefill kernels (src/models/inkling2/hip/fast.hip
 // k_gu128 / k_g128, the integer tier's F16-WMMA MoE of a 4,096-token ubatch)
 // against the previous production kernels on the same routed items: time per
-// launch and whether every output byte matches.
+// launch. Q8 results are measured against CPU F32 products.
 //
 // I14: k_gu128 runs one k loop per live 16-token tile count (a padding tile
 // costs no WMMAs, LDS fragment reads or gathers; g128_unit already did). A
 // 12-wave variant of both kernels for items of up to 192 pairs was measured
 // here and rejected (docs/GFX1151-KNOWHOW.md, "2026-11-29 Inkling I13–I17")
 // and removed. The I12 kernels (HEAD b8a0dbb9) are copied below as `*_i12`,
-// verbatim but renamed; every case prints "vs I12 bytes IDENTICAL" when all
+// verbatim but renamed; the NVFP4 cases print "vs I12 bytes IDENTICAL" when all
 // output bytes match (both buffers pre-filled with the same 0xFF pattern, so
 // the written positions match too). The I9/I10 candidates of the I10 bench are
 // gone (results in docs/GFX1151-KNOWHOW.md); the dq_nv16 check stays.
@@ -93,7 +93,7 @@ __global__ void k_dq_check(float ds, unsigned long long* bad) {
 template<int FMT>
 __global__ void __launch_bounds__(256) k_gu128_i12(GP3 p, int rgn) {
   constexpr int FF = 1152, STR = 72, BM = 128, K = 2304, NK = K / 64;
-  constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
+  constexpr size_t RB = (K / 64) * 36;
   // Only the dequantised weights go through LDS. A WMMA A operand is one token
   // row of 16 consecutive k values per lane, so each wave loads its activations
   // from global memory.
@@ -122,43 +122,23 @@ __global__ void __launch_bounds__(256) k_gu128_i12(GP3 p, int rgn) {
     }
     uint32_t raw[9];
     auto gload = [&](int kb) {
-      if (FMT == FMT_NVFP4) {
-        const uint8_t* b = wp + (size_t)kb * 36;
-        raw[0] = *(const uint32_t*)b;
-        v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-        raw[1] = q.x;
-        raw[2] = q.y;
-        raw[3] = q.z;
-        raw[4] = q.w;
-      } else {
-        const uint8_t* b = wp + (size_t)(2 * kb + wh) * 34;
-        raw[0] = *(const uint16_t*)b;
-        v4u a = *(const v4u_a2*)(b + 2), c = *(const v4u_a2*)(b + 18);
-        raw[1] = a.x;
-        raw[2] = a.y;
-        raw[3] = a.z;
-        raw[4] = a.w;
-        raw[5] = c.x;
-        raw[6] = c.y;
-        raw[7] = c.z;
-        raw[8] = c.w;
-      }
+      const uint8_t* b = wp + (size_t)kb * 36;
+      raw[0] = *(const uint32_t*)b;
+      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
+      raw[1] = q.x;
+      raw[2] = q.y;
+      raw[3] = q.z;
+      raw[4] = q.w;
     };
     auto sstore = [&]() {
       _Float16* dst = &Ws[wr * STR + 32 * wh];
-      if (FMT == FMT_NVFP4) {
 #pragma unroll
         for (int s2 = 0; s2 < 2; s2++) {
           float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
           *(v16h_a16*)(dst + 16 * s2) =
               dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
         }
-      } else {
-        float d = __half2float(__ushort_as_half((unsigned short)raw[0]));
-        *(v16h_a16*)dst = dq_q8_16((v4u){raw[1], raw[2], raw[3], raw[4]}, d);
-        *(v16h_a16*)(dst + 16) =
-            dq_q8_16((v4u){raw[5], raw[6], raw[7], raw[8]}, d);
-      }
+
     };
     v8f facc[2][2][2];  // [token tile][channel tile][gate, up]
 #pragma unroll
@@ -246,7 +226,7 @@ template<int FMT, int EPI, int K>
 __device__ __forceinline__ void g128_unit_i12(const GP3& p, int unit, int rgn,
                                           _Float16* Ws, int* Ps, float* Pw) {
   constexpr int STR = 72, BM = 128, NK = K / 64;
-  constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
+  constexpr size_t RB = (K / 64) * 36;
   // wave in an SGPR: the live-tile branches, and the k loops with their
   // barriers inside them, are then provably wave-uniform
   const int tid = threadIdx.x, lane = tid & 31,
@@ -268,43 +248,23 @@ __device__ __forceinline__ void g128_unit_i12(const GP3& p, int unit, int rgn,
     }
     uint32_t raw[9];
     auto gload = [&](int kb) {
-      if (FMT == FMT_NVFP4) {
-        const uint8_t* b = wp + (size_t)kb * 36;
-        raw[0] = *(const uint32_t*)b;
-        v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-        raw[1] = q.x;
-        raw[2] = q.y;
-        raw[3] = q.z;
-        raw[4] = q.w;
-      } else {
-        const uint8_t* b = wp + (size_t)(2 * kb + wh) * 34;
-        raw[0] = *(const uint16_t*)b;
-        v4u a = *(const v4u_a2*)(b + 2), c = *(const v4u_a2*)(b + 18);
-        raw[1] = a.x;
-        raw[2] = a.y;
-        raw[3] = a.z;
-        raw[4] = a.w;
-        raw[5] = c.x;
-        raw[6] = c.y;
-        raw[7] = c.z;
-        raw[8] = c.w;
-      }
+      const uint8_t* b = wp + (size_t)kb * 36;
+      raw[0] = *(const uint32_t*)b;
+      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
+      raw[1] = q.x;
+      raw[2] = q.y;
+      raw[3] = q.z;
+      raw[4] = q.w;
     };
     auto sstore = [&]() {
       _Float16* dst = &Ws[wr * STR + 32 * wh];
-      if (FMT == FMT_NVFP4) {
 #pragma unroll
         for (int s2 = 0; s2 < 2; s2++) {
           float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
           *(v16h_a16*)(dst + 16 * s2) =
               dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
         }
-      } else {
-        float d = __half2float(__ushort_as_half((unsigned short)raw[0]));
-        *(v16h_a16*)dst = dq_q8_16((v4u){raw[1], raw[2], raw[3], raw[4]}, d);
-        *(v16h_a16*)(dst + 16) =
-            dq_q8_16((v4u){raw[5], raw[6], raw[7], raw[8]}, d);
-      }
+
     };
     v8f facc[2][4];  // [token tile][16-row tile]
 #pragma unroll
@@ -451,6 +411,45 @@ T* Zero(std::size_t n) {
   return static_cast<T*>(p);
 }
 
+template<class T>
+std::vector<T> Read(const T* data, int count) {
+  std::vector<T> host(count);
+  Ck(hipMemcpy(host.data(), data, count * sizeof(T), hipMemcpyDeviceToHost),
+     "CPU reference read");
+  return host;
+}
+
+float CpuQ8Dot(const uint8_t* w, const _Float16* x, int k) {
+  float sum = 0;
+  for (int g = 0; g < k / 32; ++g) {
+    _Float16 scale;
+    std::memcpy(&scale, w + g * 34, 2);
+    for (int c = 0; c < 32; ++c)
+      sum = std::fma(float(scale) * static_cast<int8_t>(w[g * 34 + 2 + c]),
+                     float(x[32 * g + c]), sum);
+  }
+  return sum;
+}
+
+struct CpuErrors {
+  double squares = 0, maximum = 0;
+  unsigned count = 0;
+  void Sample(float got, float want) {
+    if (!std::isfinite(got) || !std::isfinite(want)) {
+      std::fprintf(stderr, "nonfinite Q8 projection CPU %.8g GPU %.8g\n", want,
+                   got);
+      std::exit(1);
+    }
+    const double delta = std::abs(double(got) - want);
+    maximum = std::max(maximum, delta);
+    squares += delta * delta;
+    ++count;
+  }
+  void Print(const char* op) const {
+    std::printf("%s vs F32 CPU: %u samples, max-abs %.6g RMS %.6g\n", op, count,
+                maximum, std::sqrt(squares / count));
+  }
+};
 }  // namespace
 }  // namespace gufo::models::inkling2::fast
 
@@ -714,18 +713,12 @@ int main(int argc, char** argv) {
       poison(ye0, ybytes);
       p.outh = act0;
       d.out = ye0;
-      timeit(name("gate/up I12"), fgu, [&] {
-        if (nv)
-          k_gu128_i12<FMT_NVFP4><<<grid, 256>>>(p, 18);
-        else
-          k_gu128_i12<FMT_Q8><<<grid, 256>>>(p, 18);
-      });
-      timeit(name("down I12"), fdn, [&] {
-        if (nv)
-          k_g128_i12<FMT_NVFP4, 2, 1152><<<grid, 256>>>(d, 18);
-        else
-          k_g128_i12<FMT_Q8, 2, 1152><<<grid, 256>>>(d, 18);
-      });
+      if (nv) {
+        timeit(name("gate/up I12"), fgu,
+               [&] { k_gu128_i12<FMT_NVFP4><<<grid, 256>>>(p, 18); });
+        timeit(name("down I12"), fdn,
+               [&] { k_g128_i12<FMT_NVFP4, 2, 1152><<<grid, 256>>>(d, 18); });
+      }
       // production (MoeGuPrefill / MoeDownPrefill)
       poison(act1, abytes);
       poison(ye1, ybytes);
@@ -733,11 +726,40 @@ int main(int argc, char** argv) {
         MoeGuPrefill(nullptr, fmt, TILE, p.W, desc, dh, act1, ws, max_items,
                      kSituBeta, kSituLinearBeta, FF);
       });
-      std::printf("%s gate/up I14 vs I12 bytes %s\n", tag, same(act0, act1, abytes));
+      if (nv)
+        std::printf("%s gate/up I14 vs I12 bytes %s\n", tag,
+                    same(act0, act1, abytes));
       timeit(name("down I14 (production)"), fdn, [&] {
-        MoeDownPrefill(nullptr, fmt, TILE, d.W, desc, act0, ye1, ws, max_items, K);
+        MoeDownPrefill(nullptr, fmt, TILE, d.W, desc, nv ? act0 : act1, ye1, ws,
+                       max_items, K);
       });
-      std::printf("%s down I14 vs I12 bytes %s\n", tag, same(ye0, ye1, ybytes));
+      if (nv) {
+        std::printf("%s down I14 vs I12 bytes %s\n", tag,
+                    same(ye0, ye1, ybytes));
+      } else {
+        const auto sorted = Read(ws.pair, np);
+        const auto tokens = Read(ws.postok, np);
+        CpuErrors gu, dn;
+        for (int pos = 0; pos < np; pos += std::max(1, np / 128)) {
+          const int pair = sorted[pos], e = ids[pair], r = pos % FF,
+                    c = (37 * pos) % K;
+          const auto* bank = qgu.data() + std::size_t(e) * 2 * FF * rq_gu;
+          const auto* input = h.data() + std::size_t(tokens[pos]) * K;
+          float gate = CpuQ8Dot(bank + r * rq_gu, input, K) * esc[e];
+          float up = CpuQ8Dot(bank + (FF + r) * rq_gu, input, K) * esc[e];
+          const auto output = Read(act1 + std::size_t(pos) * FF, FF);
+          const float want =
+              kSituBeta * std::tanh(gate / kSituBeta) / (1 + std::exp(-gate)) *
+              (kSituLinearBeta * std::tanh(up / kSituLinearBeta));
+          gu.Sample(float(output[r]), want);
+          const float down = CpuQ8Dot(
+              qdn.data() + (std::size_t(e) * K + c) * rq_dn, output.data(), FF);
+          dn.Sample(Read(ye1 + std::size_t(pair) * K + c, 1)[0],
+                    down * esc[e] * wts[pair]);
+        }
+        gu.Print("Q8 gate/up");
+        dn.Print("Q8 down");
+      }
     }
   };
   run_case("uniform", uni, true);
@@ -748,7 +770,7 @@ int main(int argc, char** argv) {
   if (!rec.empty())
     run_case(ids_file, rec, false);
 
-  // dense Q8_0 (UD-Q4's GemmDense, k_g128 EPI 0): T tokens as 128-token items
+  // dense Q8_0 (GemmDense): T tokens as 128-token items
   // of one matrix with partial items (17, 5 and 106 tokens)
   for (int kd : {2304, 3072}) {
     const int M = 2304, items = T / 128 + 2;
@@ -772,25 +794,20 @@ int main(int argc, char** argv) {
     g.item_start = gi.item_start;
     g.item_n = gi.item_n;
     g.ldo = M;
-    float* y0 = Zero<float>((std::size_t)T * M);
-    float* y1 = Zero<float>((std::size_t)T * M);
-    poison(y0, (std::size_t)T * M * 4);
-    poison(y1, (std::size_t)T * M * 4);
-    const dim3 gd(items * (M / 128));
-    const double fl = 2.0 * T * M * kd;
-    char n0[48], n1[48];
-    std::snprintf(n0, sizeof n0, "dense Q8 K=%d I12", kd);
-    std::snprintf(n1, sizeof n1, "dense Q8 K=%d I14 (production)", kd);
-    timeit(n0, fl, [&] {
-      g.out = y0;
-      if (kd == 2304)
-        k_g128_i12<FMT_Q8, 0, 2304><<<gd, 256>>>(g, M / 128);
-      else
-        k_g128_i12<FMT_Q8, 0, 3072><<<gd, 256>>>(g, M / 128);
-    });
-    timeit(n1, fl, [&] { GemmDense(nullptr, g.W, M, kd, g.ah, y1, gi); });
-    std::printf("dense Q8 K=%d I14 vs I12 bytes %s\n", kd,
-                same(y0, y1, (std::size_t)T * M * 4));
+    float* y = Zero<float>((std::size_t)T * M);
+    poison(y, (std::size_t)T * M * 4);
+    char name[64];
+    std::snprintf(name, sizeof name, "dense Q8 K=%d", kd);
+    timeit(name, 2.0 * T * M * kd,
+           [&] { GemmDense(nullptr, g.W, M, kd, g.ah, y, gi); });
+    CpuErrors scores;
+    for (int t = 0; t < T; ++t) {
+      const int r = (37 * t) % M;
+      scores.Sample(Read(y + std::size_t(t) * M + r, 1)[0],
+                    CpuQ8Dot(wd.data() + std::size_t(r) * (kd / 32) * 34,
+                             x.data() + std::size_t(t) * kd, kd));
+    }
+    scores.Print(name);
   }
   // the dequantisation over every nibble dword (I10)
   {

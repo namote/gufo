@@ -10,23 +10,21 @@
 #include <type_traits>
 
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/w8a8/indexed_half.hpp"
+#include "src/kernels/rocm/w8a8/residual_gemv.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 
 namespace gufo::models::inkling2::fast {
 namespace {
+namespace q8 = ::gufo::hip::w8a8;
 
 constexpr int WS = 32;
 typedef uint32_t v4u __attribute__((ext_vector_type(4)));
-typedef uint32_t v4u_a2 __attribute__((ext_vector_type(4), aligned(2)));
 typedef uint32_t v4u_a4 __attribute__((ext_vector_type(4), aligned(4)));
 
-constexpr int FMT_Q8 = 0, FMT_NVFP4 = 1;
+constexpr int FMT_NVFP4 = 1;
 template<int F>
 struct Fm;
-template<>
-struct Fm<FMT_Q8> {
-  static constexpr int BYTES = 34, UEL = 32;
-};
 template<>
 struct Fm<FMT_NVFP4> {
   static constexpr int BYTES = 36, UEL = 64;
@@ -49,13 +47,6 @@ __device__ __forceinline__ float ue4m3(uint32_t x) {
   float r = e ? nrm : sub;
   return (x == 0x7Fu) ? 0.f : r;
 }
-__device__ __forceinline__ uint32_t pack4(float a, float b, float c, float d) {
-  return ((uint32_t)(uint8_t)(int8_t)(int)rintf(a)) |
-         ((uint32_t)(uint8_t)(int8_t)(int)rintf(b) << 8) |
-         ((uint32_t)(uint8_t)(int8_t)(int)rintf(c) << 16) |
-         ((uint32_t)(uint8_t)(int8_t)(int)rintf(d) << 24);
-}
-
 // Quantize activation vectors (contiguous, K floats each) to int8 with a per-16
 // f32 scale in LDS, plus a second int8 plane holding the quantisation residual
 // (about 14 bit of activation precision in total). Plane 1 lives at aq +
@@ -67,81 +58,17 @@ __device__ __forceinline__ void quant_act(const float* __restrict__ x, v4u* aq,
                 PLS = NV * NG;
   for (int it = threadIdx.x; it < NV * NG; it += blockDim.x) {
     int v = it / NG, g = it % NG;
-    const float4* xp = (const float4*)(x + (size_t)(v / NPER) * ldt +
-                                       (size_t)(v % NPER) * K + g * 16);
-    float f[16];
-    float amax = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      const float4 t = xp[i];
-      f[4 * i] = t.x;
-      f[4 * i + 1] = t.y;
-      f[4 * i + 2] = t.z;
-      f[4 * i + 3] = t.w;
-      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)),
-                               fmaxf(fabsf(t.z), fabsf(t.w))));
-    }
-    const float sc = amax / 127.f, id = amax > 0.f ? 127.f / amax : 0.f;
-    float r[16];
-    uint32_t q[4];
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      float q0 = rintf(f[4 * i] * id), q1 = rintf(f[4 * i + 1] * id),
-            q2 = rintf(f[4 * i + 2] * id), q3 = rintf(f[4 * i + 3] * id);
-      q[i] = pack4(q0, q1, q2, q3);
-      r[4 * i] = f[4 * i] - q0 * sc;
-      r[4 * i + 1] = f[4 * i + 1] - q1 * sc;
-      r[4 * i + 2] = f[4 * i + 2] - q2 * sc;
-      r[4 * i + 3] = f[4 * i + 3] - q3 * sc;
-    }
-    asc[v * NG + g] = sc;
-    const int idx = (v * CPU + g % CPU) * NU + g / CPU;
-    aq[idx] = v4u{q[0], q[1], q[2], q[3]};
+    const auto q = q8::Quantize16(
+        x + (size_t)(v / NPER) * ldt + (size_t)(v % NPER) * K + g * 16, res);
+    const int index = (v * CPU + g % CPU) * NU + g / CPU;
+    aq[index] = __builtin_bit_cast(v4u, q.code[0]);
+    asc[v * NG + g] = q.scale[0];
     if (res) {
-      // residual: |r| <= sc/2; scale sc/254 maps it onto +-127
-      const float sc2 = sc * (1.0f / 254.0f),
-                  id2 = sc > 0.f ? 254.0f / sc : 0.f;
-      uint32_t q2p[4];
-#pragma unroll
-      for (int i = 0; i < 4; i++)
-        q2p[i] = pack4(r[4 * i] * id2, r[4 * i + 1] * id2, r[4 * i + 2] * id2,
-                       r[4 * i + 3] * id2);
-      asc[PLS + v * NG + g] = sc2;
-      aq[PLQ + idx] = v4u{q2p[0], q2p[1], q2p[2], q2p[3]};
+      aq[PLQ + index] = __builtin_bit_cast(v4u, q.code[1]);
+      asc[PLS + v * NG + g] = q.scale[1];
     }
   }
   __syncthreads();
-}
-
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void q8_unit_c(v4u w0, v4u w1, float d,
-                                          const v4u* aq, const float* asc,
-                                          int u, int vb, float (&acc)[B]) {
-  constexpr int NU = K / 32;
-#pragma unroll
-  for (int b = 0; b < B; b++) {
-    v4u a0 = aq[((vb + b * VS) * 2 + 0) * NU + u],
-        a1 = aq[((vb + b * VS) * 2 + 1) * NU + u];
-    int s0 = dot4(w0.x, a0.x, 0);
-    s0 = dot4(w0.y, a0.y, s0);
-    s0 = dot4(w0.z, a0.z, s0);
-    s0 = dot4(w0.w, a0.w, s0);
-    int s1 = dot4(w1.x, a1.x, 0);
-    s1 = dot4(w1.y, a1.y, s1);
-    s1 = dot4(w1.z, a1.z, s1);
-    s1 = dot4(w1.w, a1.w, s1);
-    const float* sc = asc + (vb + b * VS) * (K / 16) + 2 * u;
-    acc[b] += d * (sc[0] * (float)s0 + sc[1] * (float)s1);
-  }
-}
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void q8_unit(const uint8_t* p, const v4u* aq,
-                                        const float* asc, int u, int vb,
-                                        float (&acc)[B]) {
-  v4u w0 = *(const v4u_a2*)(p + 2);
-  v4u w1 = *(const v4u_a2*)(p + 18);
-  float d = __half2float(*(const __half*)p);
-  q8_unit_c<B, K, VS>(w0, w1, d, aq, asc, u, vb, acc);
 }
 
 // A unit's 64 weights decoded to int8 (l0, l1, h0, h1 per 16-element block)
@@ -192,16 +119,6 @@ __device__ __forceinline__ void nv_unit_c(uint32_t sw, v4u q0, v4u q1,
   nv_decode(sw, q0, q1, d);
   nv_unit_d<B, K, VS>(d, aq, asc, u, vb, acc);
 }
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void nv_unit(const uint8_t* p, const v4u* aq,
-                                        const float* asc, int u, int vb,
-                                        float (&acc)[B]) {
-  uint32_t sw = *(const uint32_t*)p;
-  v4u q0 = *(const v4u_a4*)(p + 4);
-  v4u q1 = *(const v4u_a4*)(p + 20);
-  nv_unit_c<B, K, VS>(sw, q0, q1, aq, asc, u, vb, acc);
-}
-
 // Streamed weight reads that bypass last-level-cache (MALL) allocation: buffer
 // loads with DLC. They run at the same rate as plain loads, but do not evict
 // what the decode prefetch placed in the cache. The resource is wave-uniform
@@ -214,16 +131,6 @@ constexpr int kDlc = 4;  // cache policy: DLC (no MALL allocation)
 __device__ __forceinline__ v4u wld16(__amdgpu_buffer_rsrc_t r, int off) {
   return __builtin_bit_cast(
       v4u, __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, kDlc));
-}
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void q8_unit_dl(__amdgpu_buffer_rsrc_t r, int off,
-                                           const v4u* aq, const float* asc,
-                                           int u, int vb, float (&acc)[B]) {
-  v4u w0 = wld16(r, off + 2);
-  v4u w1 = wld16(r, off + 18);
-  float d = __half2float(
-      __ushort_as_half(__builtin_amdgcn_raw_buffer_load_b16(r, off, 0, kDlc)));
-  q8_unit_c<B, K, VS>(w0, w1, d, aq, asc, u, vb, acc);
 }
 template<int B, int K, int VS = 1>
 __device__ __forceinline__ void nv_unit_dl(__amdgpu_buffer_rsrc_t r, int off,
@@ -240,36 +147,11 @@ __device__ __forceinline__ void nv_unit_dl(__amdgpu_buffer_rsrc_t r, int off,
 template<int FMT, int K, int LPR>
 struct RowRegs {
   static constexpr int NU = K / Fm<FMT>::UEL, NI = (NU + LPR - 1) / LPR;
-  uint32_t h[NI];  // NVFP4: scale word; Q8: the f16 scale's bits
+  uint32_t h[NI];  // NVFP4 scale words
   v4u q0[NI], q1[NI];
 };
 // TS (tail split, row_dot_g): every lane loads a last unit, lane lir the
 // unit NFULL * LPR + lir % T of the T left over.
-template<int FMT, int K, int LPR, bool TS = false>
-__device__ __forceinline__ void row_load(const uint8_t* row, int lir,
-                                         RowRegs<FMT, K, LPR>& r) {
-  using R = RowRegs<FMT, K, LPR>;
-  constexpr int BY = Fm<FMT>::BYTES, T = R::NU % LPR;
-#pragma unroll
-  for (int i = 0; i < R::NI; ++i) {
-    const int u = (TS && T > 0 && i == R::NI - 1)
-                      ? (R::NU / LPR) * LPR + lir % (T > 0 ? T : 1)
-                      : i * LPR + lir;
-    if (TS || (R::NU % LPR == 0) || u < R::NU) {
-      const uint8_t* p = row + (size_t)u * BY;
-      if (FMT == FMT_Q8) {
-        r.h[i] = *(const uint16_t*)p;
-        r.q0[i] = *(const v4u_a2*)(p + 2);
-        r.q1[i] = *(const v4u_a2*)(p + 18);
-      } else {
-        r.h[i] = *(const uint32_t*)p;
-        r.q0[i] = *(const v4u_a4*)(p + 4);
-        r.q1[i] = *(const v4u_a4*)(p + 20);
-      }
-    }
-  }
-}
-// row_load with the row at byte `roff` of the resource r (DLC reads).
 template<int FMT, int K, int LPR, bool TS = false>
 __device__ __forceinline__ void row_load_dl(__amdgpu_buffer_rsrc_t rs, int roff,
                                             int lir, RowRegs<FMT, K, LPR>& r) {
@@ -282,15 +164,9 @@ __device__ __forceinline__ void row_load_dl(__amdgpu_buffer_rsrc_t rs, int roff,
                       : i * LPR + lir;
     if (TS || (R::NU % LPR == 0) || u < R::NU) {
       const int off = roff + u * BY;
-      if (FMT == FMT_Q8) {
-        r.h[i] = __builtin_amdgcn_raw_buffer_load_b16(rs, off, 0, kDlc);
-        r.q0[i] = wld16(rs, off + 2);
-        r.q1[i] = wld16(rs, off + 18);
-      } else {
-        r.h[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, off, 0, kDlc);
-        r.q0[i] = wld16(rs, off + 4);
-        r.q1[i] = wld16(rs, off + 20);
-      }
+      r.h[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, off, 0, kDlc);
+      r.q0[i] = wld16(rs, off + 4);
+      r.q1[i] = wld16(rs, off + 20);
     }
   }
 }
@@ -311,40 +187,6 @@ __device__ __forceinline__ void row_decode(const RowRegs<FMT_NVFP4, K, LPR>& r,
 }
 
 template<int FMT, int K, int LPR, int B, int VS = 1>
-__device__ __forceinline__ void row_dot(const uint8_t* row, const v4u* aq,
-                                        const float* asc, int plq, int pls,
-                                        int res, int vb, int lir,
-                                        float (&acc)[B]) {
-  constexpr int NU = K / Fm<FMT>::UEL, BY = Fm<FMT>::BYTES;
-#pragma unroll
-  for (int b = 0; b < B; b++)
-    acc[b] = 0.f;
-#pragma unroll
-  for (int u0 = 0; u0 < NU; u0 += LPR) {
-    int u = u0 + lir;
-    if ((NU % LPR == 0) || u < NU) {
-      if (FMT == FMT_Q8) {
-        q8_unit<B, K, VS>(row + (size_t)u * BY, aq, asc, u, vb, acc);
-        if (res)
-          q8_unit<B, K, VS>(row + (size_t)u * BY, aq + plq, asc + pls, u, vb,
-                            acc);
-      } else {
-        nv_unit<B, K, VS>(row + (size_t)u * BY, aq, asc, u, vb, acc);
-        if (res)
-          nv_unit<B, K, VS>(row + (size_t)u * BY, aq + plq, asc + pls, u, vb,
-                            acc);
-      }
-    }
-  }
-#pragma unroll
-  for (int b = 0; b < B; b++)
-#pragma unroll
-    for (int off = LPR / 2; off > 0; off >>= 1)
-      acc[b] += __shfl_xor(acc[b], off, WS);
-}
-
-// row_dot with the row at byte `roff` of the resource r (DLC reads).
-template<int FMT, int K, int LPR, int B, int VS = 1>
 __device__ __forceinline__ void row_dot_dl(__amdgpu_buffer_rsrc_t r, int roff,
                                            const v4u* aq, const float* asc,
                                            int plq, int pls, int res, int vb,
@@ -358,15 +200,9 @@ __device__ __forceinline__ void row_dot_dl(__amdgpu_buffer_rsrc_t r, int roff,
     int u = u0 + lir;
     if ((NU % LPR == 0) || u < NU) {
       const int off = roff + u * BY;
-      if (FMT == FMT_Q8) {
-        q8_unit_dl<B, K, VS>(r, off, aq, asc, u, vb, acc);
-        if (res)
-          q8_unit_dl<B, K, VS>(r, off, aq + plq, asc + pls, u, vb, acc);
-      } else {
-        nv_unit_dl<B, K, VS>(r, off, aq, asc, u, vb, acc);
-        if (res)
-          nv_unit_dl<B, K, VS>(r, off, aq + plq, asc + pls, u, vb, acc);
-      }
+      nv_unit_dl<B, K, VS>(r, off, aq, asc, u, vb, acc);
+      if (res)
+        nv_unit_dl<B, K, VS>(r, off, aq + plq, asc + pls, u, vb, acc);
     }
   }
 #pragma unroll
@@ -375,52 +211,6 @@ __device__ __forceinline__ void row_dot_dl(__amdgpu_buffer_rsrc_t r, int roff,
     for (int off = LPR / 2; off > 0; off >>= 1)
       acc[b] += __shfl_xor(acc[b], off, WS);
 }
-
-// ---------------- dense GEMV (B = 1) with optional softcap ----------------
-template<int FMT, int K, int LPR, int NIT, int BW, int NB = 1>
-__global__ void __launch_bounds__(BW* WS)
-    k_gemv(const uint8_t* __restrict__ W, const float* __restrict__ x,
-           float* __restrict__ y, int M, float softcap, int res) {
-  constexpr int NU = K / Fm<FMT>::UEL, CPU = Fm<FMT>::UEL / 16, RPW = WS / LPR;
-  __shared__ v4u aq[2 * NB * CPU * NU];
-  __shared__ float asc[2 * NB * (K / 16)];
-  quant_act<K, NB, Fm<FMT>::UEL>(x, aq, asc, res);
-  int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-      lir = lane % LPR;
-  size_t rb = (size_t)NU * Fm<FMT>::BYTES;
-  int base = (blockIdx.x * BW + wave) * RPW * NIT;
-#pragma unroll
-  for (int it = 0; it < NIT; it++) {
-    int row = base + it * RPW + g;
-    int rr = row < M ? row : M - 1;
-    float acc[NB];
-    row_dot<FMT, K, LPR, NB>(W + rb * rr, aq, asc, NB * CPU * NU, NB * (K / 16),
-                             res, 0, lir, acc);
-    if (row < M && lir == 0)
-#pragma unroll
-      for (int b = 0; b < NB; ++b)
-        y[(size_t)b * M + row] =
-            softcap > 0.f ? softcap * tanhf(acc[b] / softcap) : acc[b];
-  }
-}
-
-// ---------------- fused multi-matrix Q8_0 GEMV (K = 2304) ----------------
-struct MultiP {
-  const uint8_t* W[5];
-  int M[5];
-  int in[5];
-  int yoff[5];
-  int cum[6];
-  int n;
-  int res;
-  int ldx;  // token stride of x (floats)
-  int ldy;  // token stride of y
-  // tiny F32 / F16 / BF16 matrices handled by the first `ntb` blocks
-  int tn, ntb;
-  const void* tw[3];
-  int ttype[3], trows[3], tin[3], tys[3];
-  float* ty[3];
-};
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -431,10 +221,10 @@ __device__ __forceinline__ float wsum(float v) {
 // One wave = one row of a tiny matrix (K = 2304, F32 / F16 / BF16) against NB
 // un-quantised input vectors.
 template<int NB>
-__device__ __forceinline__ void tiny_row(const MultiP& P,
+__device__ __forceinline__ void tiny_row(const ProjSpec& P,
                                          const float* __restrict__ x, int row,
-                                         int lane, int b0 = 0,
-                                         int nvalid = NB) {
+                                         int lane, int b0, int nvalid,
+                                         int ldx) {
   int m = 0;
   while (m < P.tn - 1 && row >= P.trows[m]) {
     row -= P.trows[m];
@@ -458,8 +248,8 @@ __device__ __forceinline__ void tiny_row(const MultiP& P,
     // the token loop stays rolled (unrolled, all tokens' input loads are
     // hoisted and the kernel spills); each token's sum is the same
 #pragma unroll 1
-    for (int b = 0; b < NB; ++b) {
-      const float4* xp = (const float4*)(xv + (size_t)b * P.ldx);
+    for (int b = 0; b < nvalid; ++b) {
+      const float4* xp = (const float4*)(xv + (size_t)b * ldx);
 #pragma unroll
       for (int i = 0; i < 18; ++i) {
         const float4 a = xp[lane + 32 * i];
@@ -475,8 +265,8 @@ __device__ __forceinline__ void tiny_row(const MultiP& P,
     for (int i = 0; i < 9; ++i)
       wv[i] = wp[lane + 32 * i];
 #pragma unroll 1
-    for (int b = 0; b < NB; ++b) {
-      const float4* xp = (const float4*)(xv + (size_t)b * P.ldx);
+    for (int b = 0; b < nvalid; ++b) {
+      const float4* xp = (const float4*)(xv + (size_t)b * ldx);
 #pragma unroll
       for (int i = 0; i < 9; ++i) {
         const uint32_t u[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
@@ -507,291 +297,70 @@ __device__ __forceinline__ void tiny_row(const MultiP& P,
   }
 }
 
-template<int K, int LPR, int NIT, int BW, int NI, int NB = 1>
-__global__ void __launch_bounds__(BW* WS)
-    k_gemv_multi(MultiP P, const float* __restrict__ x, float* __restrict__ y,
-                 int Mtot) {
-  if (blockIdx.x < P.ntb) {  // the tiny matrices first, so they never queue
-                             // behind the long GEMV
-    tiny_row<NB>(P, x, blockIdx.x * BW + threadIdx.x / WS, threadIdx.x % WS);
-    return;
+struct OutputTile {
+  static constexpr int kProducts = 1;
+  unsigned tokens;
+  const uint8_t* weights;
+  __device__ const uint8_t* Weights(unsigned) const { return weights; }
+  __device__ unsigned InputToken(unsigned t) const { return t; }
+  int rows, input;
+  float* out;
+  int stride;
+  float softcap;
+  __device__ void Store(unsigned t, unsigned r, float v) const {
+    out[std::size_t{t} * stride + r] =
+        softcap > 0 ? softcap * tanhf(v / softcap) : v;
   }
-  const int bx = blockIdx.x - P.ntb;
-  constexpr int NU = K / 32, RPW = WS / LPR;
-  __shared__ v4u aq[2 * NB * NI * 2 * NU];
-  __shared__ float asc[2 * NB * NI * (K / 16)];
-  quant_act<K, NB * NI, 32, NI>(x, aq, asc, P.res, P.ldx);
-  int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-      lir = lane % LPR;
-  size_t rb = (size_t)NU * 34;
-  int base = (bx * BW + wave) * RPW * NIT;
-#pragma unroll
-  for (int it = 0; it < NIT; it++) {
-    int row = base + it * RPW + g;
-    int rr = row < Mtot ? row : Mtot - 1;
-    int m = 0;
-#pragma unroll
-    for (int i = 1; i < 5; i++)
-      if (i < P.n && rr >= P.cum[i])
-        m = i;
-    const uint8_t* Wm = P.W[0];
-    int inm = P.in[0], yo = P.yoff[0], c0 = P.cum[0];
-#pragma unroll
-    for (int i = 1; i < 5; i++)
-      if (i == m) {
-        Wm = P.W[i];
-        inm = P.in[i];
-        yo = P.yoff[i];
-        c0 = P.cum[i];
-      }
-    int lr = rr - c0;
-    float acc[NB];
-    row_dot<FMT_Q8, K, LPR, NB, NI>(Wm + rb * lr, aq, asc, NB * NI * 2 * NU,
-                                    NB * NI * (K / 16), P.res, inm, lir, acc);
-    if (row < Mtot && lir == 0)
-#pragma unroll
-      for (int b = 0; b < NB; ++b)
-        y[(size_t)b * P.ldy + yo + lr] = acc[b];
-  }
-}
-
-// k_gemv_multi for several inputs per token where every block's rows belong
-// to matrices of one input (the matrix boundaries are multiples of a block's
-// rows): a block quantizes only that input of its NB tokens, so up to 8 tokens
-// fit in LDS and one launch reads the weights once. Each row's quantized input
-// and dot product are k_gemv_multi's.
-template<int K, int LPR, int NIT, int BW, int NB>
-__global__ void __launch_bounds__(BW* WS)
-    k_gemv_multi1(MultiP P, const float* __restrict__ x, float* __restrict__ y,
-                  int Mtot) {
-  if (blockIdx.x < P.ntb) {
-    tiny_row<NB>(P, x, blockIdx.x * BW + threadIdx.x / WS, threadIdx.x % WS);
-    return;
-  }
-  const int bx = blockIdx.x - P.ntb;
-  constexpr int NU = K / 32, RPW = WS / LPR;
-  __shared__ v4u aq[2 * NB * 2 * NU];
-  __shared__ float asc[2 * NB * (K / 16)];
-  const int brow = min(bx * BW * RPW * NIT, Mtot - 1);
-  int bin = P.in[0];
-#pragma unroll
-  for (int i = 1; i < 5; i++)
-    if (i < P.n && brow >= P.cum[i])
-      bin = P.in[i];
-  quant_act<K, NB, 32, 1>(x + (size_t)bin * K, aq, asc, P.res, P.ldx);
-  int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-      lir = lane % LPR;
-  size_t rb = (size_t)NU * 34;
-  int base = (bx * BW + wave) * RPW * NIT;
-#pragma unroll
-  for (int it = 0; it < NIT; it++) {
-    int row = base + it * RPW + g;
-    int rr = row < Mtot ? row : Mtot - 1;
-    int m = 0;
-#pragma unroll
-    for (int i = 1; i < 5; i++)
-      if (i < P.n && rr >= P.cum[i])
-        m = i;
-    const uint8_t* Wm = P.W[0];
-    int yo = P.yoff[0], c0 = P.cum[0];
-#pragma unroll
-    for (int i = 1; i < 5; i++)
-      if (i == m) {
-        Wm = P.W[i];
-        yo = P.yoff[i];
-        c0 = P.cum[i];
-      }
-    int lr = rr - c0;
-    float acc[NB];
-    row_dot<FMT_Q8, K, LPR, NB>(Wm + rb * lr, aq, asc, NB * 2 * NU,
-                                NB * (K / 16), P.res, 0, lir, acc);
-    if (row < Mtot && lir == 0)
-#pragma unroll
-      for (int b = 0; b < NB; ++b)
-        y[(size_t)b * P.ldy + yo + lr] = acc[b];
-  }
-}
-
-// The tiny matrices of a wide step (k_gemv_multi's first blocks), CB tokens
-// at a time: their own launch, so they do not raise k_gemv_wide's registers.
-template<int BW, int CB>
-__global__ void __launch_bounds__(BW* WS)
-    k_tiny_wide(MultiP P, const float* __restrict__ x, int nb) {
-  for (int c0 = 0; c0 < nb; c0 += CB)
-    tiny_row<CB>(P, x + (size_t)c0 * P.ldx, blockIdx.x * BW + threadIdx.x / WS,
-                 threadIdx.x % WS, c0, min(CB, nb - c0));
-}
-// ---------------- exact int8 WMMA GEMV (wide steps) ----------------
-// Each 16-element integer dot product of q8_unit / nv_unit is one entry of a
-// 16 x 16 x 16 int8 WMMA (integer sums are exact in any order). The float
-// work around them is replayed per output in the GEMV's own order: lane
-// `lir` of a row group accumulates units lir, lir + LPR, ... (plane 0, then
-// plane 1, per unit) and the lanes are combined by the xor butterfly whose
-// lane-0 value the GEMV writes. So every output is bit for bit the GEMV's.
-typedef int v4i __attribute__((ext_vector_type(4)));
-typedef int v8i __attribute__((ext_vector_type(8)));
-struct F8 {
-  float v[8];
 };
-// Quantized activations in global memory for the WMMA kernels: vector v
-// (input v % per of token v / per, at x + (v / per) * ldt + (v % per) * K) as
-// quant_act writes it for one vector: qa[v][2 planes][CPU * NU], qs[v][2][K /
-// 16].
-template<int K, int UEL>
-__global__ void __launch_bounds__(256)
-    k_quant_rows(const float* __restrict__ x, int per, int ldt, v4u* qa,
-                 float* qs, int res) {
-  constexpr int NG = K / 16, NU = K / UEL, CPU = UEL / 16;
-  const int v = blockIdx.x;
-  quant_act<K, 1, UEL>(x + (size_t)(v / per) * ldt + (size_t)(v % per) * K,
-                       qa + (size_t)v * 2 * CPU * NU, qs + (size_t)v * 2 * NG,
-                       res);
-}
 
-// The leaf of one output tile: Q8_0 units l, l + lpr, ... of the lane's
-// weight row `wrow` against the A rows `av` (quantized vectors), scales in
-// `ssc` ([2][16][K / 16]); q8_unit's arithmetic per entry.
-template<int K, int LPR>
-__device__ __forceinline__ F8 mma_leaf(int l, const uint8_t* wrow,
-                                       const v4u* av, const float* ssc,
-                                       int half, int res) {
-  constexpr int NU = K / 32, NG = K / 16, NI = (NU + LPR - 1) / LPR;
-  F8 acc;
-#pragma unroll
-  for (int i = 0; i < 8; ++i)
-    acc.v[i] = 0.f;
-  // every unit's weights and inputs are loaded before the first product
-  v4u w0[NI], w1[NI], a[NI][2][2];
-  float d[NI];
-#pragma unroll
-  for (int k = 0; k < NI; ++k) {
-    const int u = l + k * LPR;
-    if (NU % LPR == 0 || u < NU) {
-      const uint8_t* pu = wrow + (size_t)u * 34;
-      w0[k] = *(const v4u_a2*)(pu + 2);
-      w1[k] = *(const v4u_a2*)(pu + 18);
-      d[k] = __half2float(*(const __half*)pu);
-#pragma unroll
-      for (int pl = 0; pl < 2; ++pl)
-        if (pl <= res) {
-          a[k][pl][0] = av[pl * 2 * NU + u];
-          a[k][pl][1] = av[pl * 2 * NU + NU + u];
-        }
-    }
-  }
-#pragma unroll
-  for (int k = 0; k < NI; ++k) {
-    const int u = l + k * LPR;
-    if (NU % LPR == 0 || u < NU) {
-      const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-      for (int pl = 0; pl < 2; ++pl) {
-        if (pl > res)
-          break;
-        const v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-            true, (v4i)a[k][pl][0], true, (v4i)w0[k], z, false);
-        const v8i c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-            true, (v4i)a[k][pl][1], true, (v4i)w1[k], z, false);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const float* sc = ssc + (pl * 16 + 2 * i + half) * NG + 2 * u;
-          acc.v[i] += d[k] * (sc[0] * (float)c0[i] + sc[1] * (float)c1[i]);
-        }
-      }
-    }
-  }
-  return acc;
-}
+struct ProjectionTiles {
+  ProjSpec p;
+  unsigned k;
+  float* out;
+  int ldy;
+  float softcap;
+  int prefix_tiles;
+  unsigned tokens;
+  const float* raw = nullptr;
+  unsigned raw_stride = 0;
 
-// Q8_0 rows (P's matrices, one input per block) x 16-token tiles. Block
-// (tile, rbk) takes weight rows rbk * 16 + 0..15 (lane c16's B column) for the
-// tile's tokens (A rows; C entry i of a lane is token 2 i + half). Its NW
-// waves compute the LPR leaves (wave w: leaves w, w + NW, ...) into LDS, and
-// the block combines them in the butterfly's order.
-template<int K, int LPR, int NW>
-__global__ void __launch_bounds__(NW * 32)
-    k_gemv_mma(MultiP P, const v4u* __restrict__ qa,
-               const float* __restrict__ qs, int per, float* __restrict__ y,
-               int Mtot, int nb, float softcap) {
-  constexpr int NU = K / 32, NG = K / 16, QV = 2 * 2 * NU;
-  __shared__ float ssc[2][16][NG];
-  static_assert(LPR % NW == 0, "leaves per wave");
-  constexpr int NLW = LPR / NW;  // leaves of a wave: w, w + NW, ...
-  __shared__ float lv[NW][8][32];
-  const int t0 = blockIdx.x * 16, brow = blockIdx.y * 16;
-  int bin = P.in[0];
-#pragma unroll
-  for (int i = 1; i < 5; i++)
-    if (i < P.n && brow >= P.cum[i])
-      bin = P.in[i];
-  for (int i = threadIdx.x; i < 2 * 16 * NG; i += NW * 32) {
-    const int pl = i / (16 * NG), r = (i / NG) % 16, g = i % NG;
-    const int tok = min(t0 + r, nb - 1);
-    ssc[pl][r][g] = qs[(size_t)(tok * per + bin) * 2 * NG + pl * NG + g];
-  }
-  __syncthreads();
-  const int w = threadIdx.x / 32, lane = threadIdx.x % 32, c16 = lane & 15,
-            half = lane >> 4;
-  const int row = brow + c16;
-  const int rr = row < Mtot ? row : Mtot - 1;
-  int m = 0;
-#pragma unroll
-  for (int i = 1; i < 5; i++)
-    if (i < P.n && rr >= P.cum[i])
-      m = i;
-  const uint8_t* Wm = P.W[0];
-  int yo = P.yoff[0], cm = P.cum[0];
-#pragma unroll
-  for (int i = 1; i < 5; i++)
-    if (i == m) {
-      Wm = P.W[i];
-      yo = P.yoff[i];
-      cm = P.cum[i];
+  __device__ OutputTile operator()(unsigned block) const {
+    block -= prefix_tiles;
+    unsigned first = 0;
+    int i = 0;
+    while (i + 1 < p.n && block >= (unsigned(p.m[i]) + 15) / 16) {
+      block -= (unsigned(p.m[i]) + 15) / 16;
+      first += p.m[i++];
     }
-  const int lr = rr - cm;
-  const uint8_t* wrow = Wm + (size_t)lr * NU * 34;
-  const int tokA = min(t0 + c16, nb - 1);
-  const v4u* av = qa + (size_t)(tokA * per + bin) * QV;
-  F8 lf[NLW];
-#pragma unroll
-  for (int j = 0; j < NLW; ++j)
-    lf[j] = mma_leaf<K, LPR>(w + j * NW, wrow, av, &ssc[0][0][0], half, P.res);
-  // the butterfly's steps for lane 0 (offsets LPR / 2 .. 1): leaf l += leaf
-  // l + off for l < off. Offsets of NW and more pair leaves of one wave (in
-  // registers), the others go through LDS, every entry by the block's
-  // threads in turn.
-#pragma unroll
-  for (int off = LPR / 2; off >= NW; off >>= 1)
-#pragma unroll
-    for (int j = 0; j * NW < off; ++j)
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        lf[j].v[i] += lf[j + off / NW].v[i];
-#pragma unroll
-  for (int i = 0; i < 8; ++i)
-    lv[w][i][lane] = lf[0].v[i];
-  __syncthreads();
-  for (int off = NW / 2; off >= 1; off >>= 1) {
-    for (int idx = threadIdx.x; idx < off * 8 * 32; idx += NW * 32) {
-      const int l = idx / 256, i = (idx / 32) % 8, ln = idx % 32;
-      lv[l][i][ln] += lv[l + off][i][ln];
-    }
-    __syncthreads();
+    const unsigned row = block * 16;
+    const auto* w =
+        static_cast<const uint8_t*>(p.w[i]) + std::size_t{row} * (k / 32) * 34;
+    return {
+        tokens, w,      min(16, p.m[i] - int(row)), p.in[i], out + first + row,
+        ldy,    softcap};
   }
-  if (w != 0)
-    return;
-  F8 r;
-#pragma unroll
-  for (int i = 0; i < 8; ++i)
-    r.v[i] = lv[0][i][lane];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int tok = t0 + 2 * i + half;
-    if (tok < nb && row < Mtot)
-      y[(size_t)tok * P.ldy + yo + lr] =
-          softcap > 0.f ? softcap * tanhf(r.v[i] / softcap) : r.v[i];
+
+  template<int Tokens>
+  __device__ bool RunAux(unsigned block, unsigned token, unsigned tokens,
+                         const float* x, unsigned stride) const {
+    if (block >= unsigned(prefix_tiles))
+      return false;
+    tiny_row<Tokens>(p, x + std::size_t{token} * stride,
+                     block * 8 + threadIdx.x / 32, threadIdx.x % 32, token,
+                     min(unsigned(Tokens), tokens - token), stride);
+    return true;
   }
-}
+
+  __device__ bool RunTileAux(unsigned block, unsigned token) const {
+    return RunAux<16>(block, token, tokens, raw, raw_stride);
+  }
+  unsigned Count() const {
+    unsigned count = 0;
+    for (int i = 0; i < p.n; ++i)
+      count += (p.m[i] + 15) / 16;
+    return count;
+  }
+};
 
 // ---------------- router: F32 [128][2304] GEMV + sigmoid + biased top-8
 // ----------------
@@ -1208,61 +777,10 @@ __device__ __forceinline__ void with_rows(int n, F&& f) {
 // scales at qx + v * kQB<K>.
 template<int K>
 constexpr int kQB = 2 * K + 2 * (K / 16) * 4;
-template<int K, int UEL>
-__global__ void __launch_bounds__(256)
-    k_quant_vec(const float* __restrict__ x, int nv, uint8_t* __restrict__ qx) {
-  constexpr int NG = K / 16, NU = K / UEL, CPU = UEL / 16;
-  const int it = blockIdx.x * blockDim.x + threadIdx.x;
-  if (it >= nv * NG)
-    return;
-  const int v = it / NG, g = it % NG;
-  const float4* xp = (const float4*)(x + (size_t)v * K + g * 16);
-  float f[16];
-  float amax = 0.f;
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const float4 t = xp[i];
-    f[4 * i] = t.x;
-    f[4 * i + 1] = t.y;
-    f[4 * i + 2] = t.z;
-    f[4 * i + 3] = t.w;
-    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)),
-                             fmaxf(fabsf(t.z), fabsf(t.w))));
-  }
-  const float sc = amax / 127.f, id = amax > 0.f ? 127.f / amax : 0.f;
-  float r[16];
-  uint32_t q[4];
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    float q0 = rintf(f[4 * i] * id), q1 = rintf(f[4 * i + 1] * id),
-          q2 = rintf(f[4 * i + 2] * id), q3 = rintf(f[4 * i + 3] * id);
-    q[i] = pack4(q0, q1, q2, q3);
-    r[4 * i] = f[4 * i] - q0 * sc;
-    r[4 * i + 1] = f[4 * i + 1] - q1 * sc;
-    r[4 * i + 2] = f[4 * i + 2] - q2 * sc;
-    r[4 * i + 3] = f[4 * i + 3] - q3 * sc;
-  }
-  uint8_t* o = qx + (size_t)v * kQB<K>;
-  v4u* q0p = (v4u*)o;
-  v4u* q1p = (v4u*)(o + K);
-  float* s0 = (float*)(o + 2 * K);
-  const int idx = (g % CPU) * NU + g / CPU;
-  s0[g] = sc;
-  q0p[idx] = v4u{q[0], q[1], q[2], q[3]};
-  const float sc2 = sc * (1.0f / 254.0f), id2 = sc > 0.f ? 254.0f / sc : 0.f;
-  uint32_t q2p[4];
-#pragma unroll
-  for (int i = 0; i < 4; i++)
-    q2p[i] = pack4(r[4 * i] * id2, r[4 * i + 1] * id2, r[4 * i + 2] * id2,
-                   r[4 * i + 3] * id2);
-  s0[NG + g] = sc2;
-  q1p[idx] = v4u{q2p[0], q2p[1], q2p[2], q2p[3]};
-}
-
 // Products of the grouped kernels. Every pair's quantized input is read from
 // qx (through the vector caches): no LDS staging or barriers, and a wave runs
 // all its expert's pairs, B at a time, with its row's weights decoded once.
-// Each product and sum is nv_unit's / q8_unit's in row_dot's order.
+// Each product uses the decoded NVFP4 row and its block scale.
 template<int B, int K>
 __device__ __forceinline__ void nv_unit_g(const NvDec& d,
                                           const uint8_t* const (&qv)[B],
@@ -1346,89 +864,6 @@ __device__ __forceinline__ void row_dot_g(const RowDec<K, LPR>& r,
       acc[b] += __shfl_xor(acc[b], off, WS);
 }
 
-// Q8_0 counterpart of nv_unit_g / row_dot_g (q8_unit_c's products).
-template<int B, int K>
-__device__ __forceinline__ void q8_unit_g(v4u w0, v4u w1, float d,
-                                          const uint8_t* const (&qv)[B],
-                                          int plane, int u, float (&acc)[B]) {
-  constexpr int NU = K / 32, NG = K / 16;
-#pragma unroll
-  for (int b = 0; b < B; b++) {
-    const v4u* aq = (const v4u*)(qv[b] + plane * K);
-    const v4u a0 = aq[u], a1 = aq[NU + u];
-    const float* sc = (const float*)(qv[b] + 2 * K) + plane * NG + 2 * u;
-    int s0 = dot4(w0.x, a0.x, 0);
-    s0 = dot4(w0.y, a0.y, s0);
-    s0 = dot4(w0.z, a0.z, s0);
-    s0 = dot4(w0.w, a0.w, s0);
-    int s1 = dot4(w1.x, a1.x, 0);
-    s1 = dot4(w1.y, a1.y, s1);
-    s1 = dot4(w1.z, a1.z, s1);
-    s1 = dot4(w1.w, a1.w, s1);
-    acc[b] += d * (sc[0] * (float)s0 + sc[1] * (float)s1);
-  }
-}
-template<int K, int LPR, int B>
-__device__ __forceinline__ void row_dot_q8g(const RowRegs<FMT_Q8, K, LPR>& r,
-                                            const uint8_t* const (&qv)[B],
-                                            int res, int lir, float (&acc)[B]) {
-  using R = RowRegs<FMT_Q8, K, LPR>;
-  constexpr int NF = R::NU / LPR, T = R::NU % LPR, PL = LPR / T,
-                TPL = (B + PL - 1) / PL;
-  static_assert(T > 0 && LPR % T == 0, "tail split");
-  auto dq = [&](int i) {
-    return __half2float(__ushort_as_half((unsigned short)(r.h[i] & 0xFFFFu)));
-  };
-#pragma unroll
-  for (int b = 0; b < B; b++)
-    acc[b] = 0.f;
-#pragma unroll
-  for (int i = 0; i < NF; ++i) {
-    const int u = i * LPR + lir;
-    const float d = dq(i);
-    q8_unit_g<B, K>(r.q0[i], r.q1[i], d, qv, 0, u, acc);
-    if (res)
-      q8_unit_g<B, K>(r.q0[i], r.q1[i], d, qv, 1, u, acc);
-  }
-  const int base = (threadIdx.x % WS) - lir, tl = lir % T, tb = lir / T;
-  float t1[TPL][1];
-  const uint8_t* q1[TPL][1];
-#pragma unroll
-  for (int q = 0; q < TPL; ++q) {
-    t1[q][0] = 0.f;
-    q1[q][0] = qv[0];
-  }
-#pragma unroll
-  for (int b = 0; b < B; b++) {
-    const float x = __shfl(acc[b], base + tl, WS);
-    if (tb == b % PL) {
-      t1[b / PL][0] = x;
-      q1[b / PL][0] = qv[b];
-    }
-  }
-  const int u = NF * LPR + tl;
-  const float d = dq(R::NI - 1);
-#pragma unroll
-  for (int q = 0; q < TPL; ++q)
-    if (tb + q * PL < B) {
-      q8_unit_g<1, K>(r.q0[R::NI - 1], r.q1[R::NI - 1], d, q1[q], 0, u, t1[q]);
-      if (res)
-        q8_unit_g<1, K>(r.q0[R::NI - 1], r.q1[R::NI - 1], d, q1[q], 1, u,
-                        t1[q]);
-    }
-#pragma unroll
-  for (int b = 0; b < B; b++) {
-    const float x = __shfl(t1[b / PL][0], base + (b % PL) * T + tl, WS);
-    if (lir < T)
-      acc[b] = x;
-  }
-#pragma unroll
-  for (int b = 0; b < B; b++)
-#pragma unroll
-    for (int off = LPR / 2; off > 0; off >>= 1)
-      acc[b] += __shfl_xor(acc[b], off, WS);
-}
-
 template<int FMT, int K, int LPR, int BW>
 __global__ void __launch_bounds__(BW* WS)
     k_moe_gu_gg(const uint8_t* __restrict__ W, const float* __restrict__ escale,
@@ -1452,8 +887,7 @@ __global__ void __launch_bounds__(BW* WS)
     row_load_dl<FMT, K, LPR, true>(wrsrc(We), (int)(rb * (isup ? FF + jj : jj)),
                                    lir, wr);
     [[maybe_unused]] RowDec<K, LPR> wd;
-    if constexpr (FMT == FMT_NVFP4)
-      row_decode<K, LPR, true>(wr, lir, wd);
+    row_decode<K, LPR, true>(wr, lir, wd);
     const float sc = escale ? escale[e] : 1.f;
     for (int c0 = 0; c0 < n; c0 += kGrp) {
       const int cn = min(kGrp, n - c0);
@@ -1471,10 +905,7 @@ __global__ void __launch_bounds__(BW* WS)
         for (int b = 0; b < B; ++b)
           qb[b] = qv[b];
         float acc[B];
-        if constexpr (FMT == FMT_NVFP4)
-          row_dot_g<K, LPR, B>(wd, qb, res, lir, acc);
-        else
-          row_dot_q8g<K, LPR, B>(wr, qb, res, lir, acc);
+        row_dot_g<K, LPR, B>(wd, qb, res, lir, acc);
         // after the butterfly every lane of a row holds its sums: gate lane b
         // takes pair b (one SITU per pair instead of one per pair and lane)
         float gv = acc[0], uv = __shfl_xor(acc[0], LPR, WS);
@@ -1519,8 +950,7 @@ __global__ void __launch_bounds__(BW* WS)
     row_load_dl<FMT, K, LPR, true>(wrsrc(W + (size_t)e * D * rb),
                                    (int)(rr * rb), lir, wr);
     [[maybe_unused]] RowDec<K, LPR> wd;
-    if constexpr (FMT == FMT_NVFP4)
-      row_decode<K, LPR, true>(wr, lir, wd);
+    row_decode<K, LPR, true>(wr, lir, wd);
     const float es = escale ? escale[e] : 1.f;
     for (int c0 = 0; c0 < n; c0 += kGrp) {
       const int cn = min(kGrp, n - c0);
@@ -1538,10 +968,7 @@ __global__ void __launch_bounds__(BW* WS)
         for (int b = 0; b < B; ++b)
           qb[b] = qv[b];
         float acc[B];
-        if constexpr (FMT == FMT_NVFP4)
-          row_dot_g<K, LPR, B>(wd, qb, res, lir, acc);
-        else
-          row_dot_q8g<K, LPR, B>(wr, qb, res, lir, acc);
+        row_dot_g<K, LPR, B>(wd, qb, res, lir, acc);
         if (row < D && lir == 0)
 #pragma unroll
           for (int b = 0; b < B; ++b) {
@@ -3206,25 +2633,13 @@ __device__ __forceinline__ v16h dq_nv16(uint32_t w0, uint32_t w1, float ds) {
   r[7] = __builtin_amdgcn_perm(h1, 0u, 0x070C060Cu);
   return __builtin_bit_cast(v16h, r) * (_Float16)ds;
 }
-__device__ __forceinline__ v16h dq_q8_16(v4u w, float d) {
-  v8u r;
-  uint32_t x[4] = {w.x, w.y, w.z, w.w};
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    uint32_t u = x[i] ^ 0x80808080u;
-    r[2 * i] = __builtin_amdgcn_perm(u, 0x64646464u, 0x00050004u);
-    r[2 * i + 1] = __builtin_amdgcn_perm(u, 0x64646464u, 0x00070006u);
-  }
-  return (__builtin_bit_cast(v16h, r) - (_Float16)1152.0f) * (_Float16)d;
-}
-
 // EPI 0: f32 out[pos*ldo+row]; EPI 1: gate/up + SITU -> outh[pos*FF+j]; EPI 2:
 // down, atomicAdd into out[postok[pos]*ldo+row] weighted by posw*expert scale.
 template<int FMT, int EPI, int BN, int K, int RG>
 __global__ void __launch_bounds__(64 * RG) k_gemm4(GP3 p, int rgn) {
   constexpr int FF = 1152, STR = 72, NT = 64 * RG, BM = 32 * RG, TTW = BN / 32,
                 NK = K / 64, NCH = (BN * 8 + NT - 1) / NT;
-  constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
+  constexpr size_t RB = (K / 64) * 36;
   __shared__ _Float16 Ws[2][BM * STR];
   // GA: activations go straight from global memory into the WMMA A operand (one
   // token row of 16 consecutive k values per lane) when at most two waves share
@@ -3272,27 +2687,14 @@ __global__ void __launch_bounds__(64 * RG) k_gemm4(GP3 p, int rgn) {
       }
     }
     auto gload = [&](int kb) {
-      if (FMT == FMT_NVFP4) {
-        const uint8_t* b = wp + (size_t)kb * 36;
-        raw[0] = *(const uint32_t*)b;
-        v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-        raw[1] = q.x;
-        raw[2] = q.y;
-        raw[3] = q.z;
-        raw[4] = q.w;
-      } else {
-        const uint8_t* b = wp + (size_t)(2 * kb + wh) * 34;
-        raw[0] = *(const uint16_t*)b;
-        v4u a = *(const v4u_a2*)(b + 2), c = *(const v4u_a2*)(b + 18);
-        raw[1] = a.x;
-        raw[2] = a.y;
-        raw[3] = a.z;
-        raw[4] = a.w;
-        raw[5] = c.x;
-        raw[6] = c.y;
-        raw[7] = c.z;
-        raw[8] = c.w;
-      }
+      const uint8_t* b = wp + (size_t)kb * 36;
+      raw[0] = *(const uint32_t*)b;
+      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
+      raw[1] = q.x;
+      raw[2] = q.y;
+      raw[3] = q.z;
+      raw[4] = q.w;
+
 #pragma unroll
       for (int i = 0; i < NCH; i++)
         if (aok[i])
@@ -3300,19 +2702,14 @@ __global__ void __launch_bounds__(64 * RG) k_gemm4(GP3 p, int rgn) {
     };
     auto sstore = [&](int buf) {
       _Float16* dst = &Ws[buf][wr * STR + 32 * wh];
-      if (FMT == FMT_NVFP4) {
+
 #pragma unroll
-        for (int s2 = 0; s2 < 2; s2++) {
-          float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-          *(v16h_a16*)(dst + 16 * s2) =
-              dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-        }
-      } else {
-        float d = __half2float(__ushort_as_half((unsigned short)raw[0]));
-        *(v16h_a16*)dst = dq_q8_16((v4u){raw[1], raw[2], raw[3], raw[4]}, d);
-        *(v16h_a16*)(dst + 16) =
-            dq_q8_16((v4u){raw[5], raw[6], raw[7], raw[8]}, d);
+      for (int s2 = 0; s2 < 2; s2++) {
+        float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
+        *(v16h_a16*)(dst + 16 * s2) =
+            dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
       }
+
 #pragma unroll
       for (int i = 0; i < NCH; i++)
         if (aok[i])
@@ -3423,7 +2820,7 @@ __global__ void __launch_bounds__(64 * RG) k_gemm4(GP3 p, int rgn) {
 template<int FMT>
 __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
   constexpr int FF = 1152, STR = 72, BM = 128, K = 2304, NK = K / 64;
-  constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
+  constexpr size_t RB = (K / 64) * 36;
   // Only the dequantised weights go through LDS. A WMMA A operand is one token
   // row of 16 consecutive k values per lane, so each wave loads its activations
   // from global memory.
@@ -3454,42 +2851,22 @@ __global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
     }
     uint32_t raw[9];
     auto gload = [&](int kb) {
-      if (FMT == FMT_NVFP4) {
-        const uint8_t* b = wp + (size_t)kb * 36;
-        raw[0] = *(const uint32_t*)b;
-        v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-        raw[1] = q.x;
-        raw[2] = q.y;
-        raw[3] = q.z;
-        raw[4] = q.w;
-      } else {
-        const uint8_t* b = wp + (size_t)(2 * kb + wh) * 34;
-        raw[0] = *(const uint16_t*)b;
-        v4u a = *(const v4u_a2*)(b + 2), c = *(const v4u_a2*)(b + 18);
-        raw[1] = a.x;
-        raw[2] = a.y;
-        raw[3] = a.z;
-        raw[4] = a.w;
-        raw[5] = c.x;
-        raw[6] = c.y;
-        raw[7] = c.z;
-        raw[8] = c.w;
-      }
+      const uint8_t* b = wp + (size_t)kb * 36;
+      raw[0] = *(const uint32_t*)b;
+      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
+      raw[1] = q.x;
+      raw[2] = q.y;
+      raw[3] = q.z;
+      raw[4] = q.w;
     };
     auto sstore = [&]() {
       _Float16* dst = &Ws[wr * STR + 32 * wh];
-      if (FMT == FMT_NVFP4) {
+
 #pragma unroll
-        for (int s2 = 0; s2 < 2; s2++) {
-          float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-          *(v16h_a16*)(dst + 16 * s2) =
-              dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-        }
-      } else {
-        float d = __half2float(__ushort_as_half((unsigned short)raw[0]));
-        *(v16h_a16*)dst = dq_q8_16((v4u){raw[1], raw[2], raw[3], raw[4]}, d);
-        *(v16h_a16*)(dst + 16) =
-            dq_q8_16((v4u){raw[5], raw[6], raw[7], raw[8]}, d);
+      for (int s2 = 0; s2 < 2; s2++) {
+        float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
+        *(v16h_a16*)(dst + 16 * s2) =
+            dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
       }
     };
     v8f facc[2][2][2];  // [token tile][channel tile][gate, up]
@@ -3595,7 +2972,7 @@ template<int FMT, int EPI, int K>
 __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
                                           _Float16* Ws, int* Ps, float* Pw) {
   constexpr int STR = 72, BM = 128, NK = K / 64;
-  constexpr size_t RB = FMT == FMT_Q8 ? (K / 32) * 34 : (K / 64) * 36;
+  constexpr size_t RB = (K / 64) * 36;
   // wave in an SGPR: the live-tile branches, and the k loops with their
   // barriers inside them, are then provably wave-uniform
   const int tid = threadIdx.x, lane = tid & 31,
@@ -3619,42 +2996,22 @@ __device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
     }
     uint32_t raw[9];
     auto gload = [&](int kb) {
-      if (FMT == FMT_NVFP4) {
-        const uint8_t* b = wp + (size_t)kb * 36;
-        raw[0] = *(const uint32_t*)b;
-        v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-        raw[1] = q.x;
-        raw[2] = q.y;
-        raw[3] = q.z;
-        raw[4] = q.w;
-      } else {
-        const uint8_t* b = wp + (size_t)(2 * kb + wh) * 34;
-        raw[0] = *(const uint16_t*)b;
-        v4u a = *(const v4u_a2*)(b + 2), c = *(const v4u_a2*)(b + 18);
-        raw[1] = a.x;
-        raw[2] = a.y;
-        raw[3] = a.z;
-        raw[4] = a.w;
-        raw[5] = c.x;
-        raw[6] = c.y;
-        raw[7] = c.z;
-        raw[8] = c.w;
-      }
+      const uint8_t* b = wp + (size_t)kb * 36;
+      raw[0] = *(const uint32_t*)b;
+      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
+      raw[1] = q.x;
+      raw[2] = q.y;
+      raw[3] = q.z;
+      raw[4] = q.w;
     };
     auto sstore = [&]() {
       _Float16* dst = &Ws[wr * STR + 32 * wh];
-      if (FMT == FMT_NVFP4) {
+
 #pragma unroll
-        for (int s2 = 0; s2 < 2; s2++) {
-          float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-          *(v16h_a16*)(dst + 16 * s2) =
-              dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-        }
-      } else {
-        float d = __half2float(__ushort_as_half((unsigned short)raw[0]));
-        *(v16h_a16*)dst = dq_q8_16((v4u){raw[1], raw[2], raw[3], raw[4]}, d);
-        *(v16h_a16*)(dst + 16) =
-            dq_q8_16((v4u){raw[5], raw[6], raw[7], raw[8]}, d);
+      for (int s2 = 0; s2 < 2; s2++) {
+        float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
+        *(v16h_a16*)(dst + 16 * s2) =
+            dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
       }
     };
     v8f facc[2][4];  // [token tile][16-row tile]
@@ -4498,270 +3855,70 @@ void Chk(const char* what) {
 constexpr int g_res = 1;
 
 // ---------------------------------------------------------------------------------------------
-void ProjMulti(hipStream_t s, const ProjSpec& p, const float* x, int ni,
-               float* y, int nb, int ldx, int ldy) {
-  MultiP mp{};
-  mp.ldx = ldx;
-  mp.ldy = ldy;
-  int cum = 0;
-  for (int i = 0; i < p.n; ++i) {
-    mp.W[i] = static_cast<const uint8_t*>(p.w[i]);
-    mp.M[i] = p.m[i];
-    mp.in[i] = p.in[i];
-    mp.yoff[i] = cum;
-    mp.cum[i] = cum;
-    cum += p.m[i];
-  }
-  mp.cum[p.n] = cum;
-  mp.n = p.n;
-  mp.res = g_res;
-  int trows_total = 0;
-  mp.tn = p.tn;
-  for (int i = 0; i < p.tn; ++i) {
-    mp.tw[i] = p.tw[i];
-    mp.ttype[i] = p.ttype[i] == 0 ? 0 : (p.ttype[i] == 1 ? 1 : 2);
-    mp.trows[i] = p.trows[i];
-    mp.tin[i] = p.tin[i];
-    mp.ty[i] = p.ty[i];
-    mp.tys[i] = p.tys[i];
-    trows_total += p.trows[i];
-  }
-  auto run = [&](auto lpr, auto nit, auto bw) {
-    constexpr int LPR = decltype(lpr)::value, NIT = decltype(nit)::value,
-                  BW = decltype(bw)::value;
-    constexpr int RPB = BW * (WS / LPR) * NIT;
-    mp.ntb = (trows_total + BW - 1) / BW;
-    const dim3 grid((cum + RPB - 1) / RPB + mp.ntb);
-    // several inputs: blocks of one input each when every change of input
-    // falls on a block boundary
-    bool one_input_blocks = ni > 1;
-    for (int i = 1; i < mp.n; ++i)
-      if (mp.in[i] != mp.in[i - 1] && mp.cum[i] % RPB != 0)
-        one_input_blocks = false;
-    if (nb == 1) {
-      if (ni == 1)
-        k_gemv_multi<2304, LPR, NIT, BW, 1>
-            <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-      else if (one_input_blocks)
-        k_gemv_multi1<2304, LPR, NIT, BW, 1>
-            <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-      else
-        k_gemv_multi<2304, LPR, NIT, BW, 3>
-            <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-    } else if (ni == 1) {
-      switch (nb) {
-        case 2:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 2>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-        case 3:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 3>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-        case 4:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 4>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-        case 5:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 5>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-        case 6:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 6>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-        case 7:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 7>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-        default:
-          k_gemv_multi<2304, LPR, NIT, BW, 1, 8>
-              <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-          break;
-      }
-    } else if (one_input_blocks) {
-      // up to 5 tokens in one launch; 6 to 8 as two halves (more tokens fill
-      // the LDS and leave one block per CU)
-      auto launch = [&](int n, const float* xx, float* yy, const MultiP& m) {
-        switch (n) {
-          case 2:
-            k_gemv_multi1<2304, LPR, NIT, BW, 2>
-                <<<grid, BW * WS, 0, s>>>(m, xx, yy, cum);
-            break;
-          case 3:
-            k_gemv_multi1<2304, LPR, NIT, BW, 3>
-                <<<grid, BW * WS, 0, s>>>(m, xx, yy, cum);
-            break;
-          case 4:
-            k_gemv_multi1<2304, LPR, NIT, BW, 4>
-                <<<grid, BW * WS, 0, s>>>(m, xx, yy, cum);
-            break;
-          default:
-            k_gemv_multi1<2304, LPR, NIT, BW, 5>
-                <<<grid, BW * WS, 0, s>>>(m, xx, yy, cum);
-            break;
-        }
-      };
-      if (nb <= 5) {
-        launch(nb, x, y, mp);
-      } else {
-        const int h = (nb + 1) / 2;
-        MultiP mp2 = mp;
-        for (int i = 0; i < mp2.tn; ++i)
-          mp2.ty[i] += h * (size_t)mp2.tys[i];
-        launch(h, x, y, mp);
-        launch(nb - h, x + h * (size_t)ldx, y + h * (size_t)ldy, mp2);
-      }
-    } else if (nb > 4) {
-      // three inputs per token: groups of three rows (and a last group of one
-      // or two), every row with its own arithmetic
-      for (int r0 = 0; r0 < nb;) {
-        const int g = nb - r0 >= 3 ? (nb - r0 == 4 ? 2 : 3) : nb - r0;
-        MultiP mg = mp;
-        for (int i = 0; i < mg.tn; ++i)
-          mg.ty[i] += r0 * (size_t)mg.tys[i];
-        const float* xg = x + r0 * (size_t)ldx;
-        float* yg = y + r0 * (size_t)ldy;
-        if (g == 3)
-          k_gemv_multi<2304, LPR, NIT, BW, 3, 3>
-              <<<grid, BW * WS, 0, s>>>(mg, xg, yg, cum);
-        else if (g == 2)
-          k_gemv_multi<2304, LPR, NIT, BW, 3, 2>
-              <<<grid, BW * WS, 0, s>>>(mg, xg, yg, cum);
-        else
-          k_gemv_multi<2304, LPR, NIT, BW, 3>
-              <<<grid, BW * WS, 0, s>>>(mg, xg, yg, cum);
-        r0 += g;
-      }
-    } else {
-      // three inputs per token: 4 tokens would need more than 64 KiB of LDS, so
-      // they run as two pairs
-      if (nb == 2)
-        k_gemv_multi<2304, LPR, NIT, BW, 3, 2>
-            <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-      else if (nb == 3)
-        k_gemv_multi<2304, LPR, NIT, BW, 3, 3>
-            <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-      else {
-        MultiP mp2 = mp;
-        for (int i = 0; i < mp2.tn; ++i)
-          mp2.ty[i] += 2 * (size_t)mp2.tys[i];
-        k_gemv_multi<2304, LPR, NIT, BW, 3, 2>
-            <<<grid, BW * WS, 0, s>>>(mp, x, y, cum);
-        k_gemv_multi<2304, LPR, NIT, BW, 3, 2><<<grid, BW * WS, 0, s>>>(
-            mp2, x + 2 * (size_t)ldx, y + 2 * (size_t)ldy, cum);
-      }
-    }
+namespace {
+
+int TinyBlockCount(const ProjSpec& p) {
+  int rows = 0;
+  for (int i = 0; i < p.tn; ++i)
+    rows += p.trows[i];
+  return (rows + 7) / 8;
+}
+
+void RawProjection(hipStream_t s, ProjectionTiles tiles, const float* x,
+                   unsigned stride, unsigned tokens) {
+  if (!tiles.k || tiles.k % 32)
+    throw std::invalid_argument("Q8 rows require a multiple of 32 columns");
+  tiles.tokens = tokens;
+  const unsigned blocks = tiles.Count() + tiles.prefix_tiles;
+  if (blocks == 0 || tokens == 0)
+    return;
+  auto run = [&]<int T>() {
+    q8::ResidualGemv<T><<<dim3(blocks, (tokens + T - 1) / T), 256, 0, s>>>(
+        tiles, q8::RawResidualInput{x, stride}, tiles.k);
   };
-  // 4+ tokens: each block's quantized inputs take most of a CU's LDS, so
-  // blocks of 16 waves keep twice the loads in flight (rows' sums unchanged);
-  // one input and 6+ tokens: two rows per wave (more blocks, 0.4 to 0.7% per
-  // verification step)
-  if (nb >= 6 && ni == 1)
-    run(I<16>{}, I<2>{}, I<16>{});
-  else if (nb >= 4)
-    run(I<16>{}, I<4>{}, I<16>{});
+  if (tokens == 1)
+    run.template operator()<1>();
+  else if (tokens == 2)
+    run.template operator()<2>();
   else
-    run(I<16>{}, I<4>{}, I<8>{});
-  Chk("proj_multi");
+    run.template operator()<4>();
+  Chk("Q8 residual GEMV");
+}
+
+void PackedProjection(hipStream_t s, const ProjectionTiles& tiles,
+                      const void* qa, const float* qs, unsigned per,
+                      unsigned tokens) {
+  if (!tiles.k || tiles.k % 32)
+    throw std::invalid_argument("Q8 rows require a multiple of 32 columns");
+  const unsigned blocks = tiles.Count() + tiles.prefix_tiles;
+  if (blocks == 0 || tokens == 0)
+    return;
+  const q8::ResidualRows input{static_cast<const q8::Words*>(qa), qs,
+                               tiles.k / 16, per};
+  q8::SplitQ8Gemm<8><<<dim3(blocks, (tokens + 15) / 16), 256, 0, s>>>(
+      tiles, input, tokens, tiles.k);
+  Chk("Q8 split GEMM");
+}
+
+ProjectionTiles OneMatrix(const void* weights, int rows, unsigned k, float* out,
+                          float softcap) {
+  ProjSpec p{};
+  p.n = 1;
+  p.m[0] = rows;
+  p.w[0] = weights;
+  return {p, k, out, rows, softcap, 0, 0};
+}
+}  // namespace
+
+void ProjMulti(hipStream_t s, const ProjSpec& p, int k, const float* x,
+               float* y, int nb, int ldx, int ldy) {
+  RawProjection(s, {p, unsigned(k), y, ldy, 0, TinyBlockCount(p), 0}, x, ldx,
+                nb);
 }
 
 void GemvQ8(hipStream_t s, int k, const void* w, const float* x, float* y,
             int m, float softcap, int nb) {
-  const uint8_t* W = static_cast<const uint8_t*>(w);
-  if (k == 2304) {
-    // several tokens: two rows per wave (more loads in flight at the lower
-    // occupancy); each row's dot product is the same
-    auto run = [&](auto nit, auto bw) {
-      constexpr int LPR = 32, NIT = decltype(nit)::value,
-                    BW = decltype(bw)::value, RPB = BW * (WS / LPR) * NIT;
-      const dim3 grid((m + RPB - 1) / RPB);
-      switch (nb) {
-        case 1:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 1>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        case 2:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 2>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        case 3:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 3>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        case 4:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 4>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        case 5:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 5>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        case 6:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 6>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        case 7:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 7>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-        default:
-          k_gemv<FMT_Q8, 2304, LPR, NIT, BW, 8>
-              <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-          break;
-      }
-    };
-    if (nb == 1)
-      run(I<1>{}, I<8>{});
-    else if (nb < 4)
-      run(I<2>{}, I<8>{});
-    else
-      run(I<2>{}, I<16>{});
-  } else if (k == 3072) {
-    auto run = [&](auto bw) {
-      constexpr int LPR = 16, NIT = 1, BW = decltype(bw)::value,
-                    RPB = BW * (WS / LPR) * NIT;
-      const dim3 grid((m + RPB - 1) / RPB);
-      auto go = [&](auto nbc) {
-        constexpr int NB = decltype(nbc)::value;
-        k_gemv<FMT_Q8, 3072, LPR, NIT, BW, NB>
-            <<<grid, BW * WS, 0, s>>>(W, x, y, m, softcap, g_res);
-      };
-      switch (nb) {
-        case 1:
-          go(I<1>{});
-          break;
-        case 2:
-          go(I<2>{});
-          break;
-        case 3:
-          go(I<3>{});
-          break;
-        case 4:
-          go(I<4>{});
-          break;
-        case 5:
-          go(I<5>{});
-          break;
-        case 6:
-          go(I<6>{});
-          break;
-        case 7:
-          go(I<7>{});
-          break;
-        default:
-          go(I<8>{});
-          break;
-      }
-    };
-    if (nb < 4)
-      run(I<8>{});
-    else
-      run(I<16>{});
-  } else {
-    throw std::runtime_error("inkling2 fast: unsupported gemv K");
-  }
-  Chk("gemv");
+  RawProjection(s, OneMatrix(w, m, k, y, softcap), x, k, nb);
 }
 
 void Router(hipStream_t s, const void* w, const float* bias, const float* x,
@@ -4782,6 +3939,97 @@ static void CheckSitu(float beta, float lb) {
     throw std::runtime_error("inkling2 fast: unsupported SITU constants");
 }
 
+namespace {
+template<bool Gate>
+struct ExpertTile {
+  static constexpr int kProducts = Gate ? 2 : 1;
+  const uint8_t* weights;
+  size_t bank_bytes;
+  unsigned rows, tokens, input;
+  const int* pairs;
+  int first, c0, channels;
+  float scale;
+  const float* route;
+  float* out;
+  __device__ unsigned Pair(unsigned t) const {
+    return pairs ? pairs[first + t] : first + t;
+  }
+  __device__ unsigned InputToken(unsigned t) const {
+    return Gate ? Pair(t) / 8 : Pair(t);
+  }
+  __device__ const uint8_t* Weights(unsigned bank) const {
+    return weights + bank * bank_bytes;
+  }
+  __device__ void Store(unsigned t, unsigned c, float g, float u) const {
+    out[size_t(Pair(t)) * channels + c0 + c] = situ(g * scale, u * scale);
+  }
+  __device__ void Store(unsigned t, unsigned c, float v) const {
+    const unsigned p = Pair(t);
+    out[size_t(p) * channels + c0 + c] = (route[p] * scale) * v;
+  }
+};
+
+template<bool Gate, bool Grouped>
+struct ExpertTiles {
+  const uint8_t* weights;
+  const float* scales;
+  const int* ids;
+  MoeGroups groups;
+  const float* route;
+  float* out;
+  int channels, k;
+  __device__ ExpertTile<Gate> operator()(unsigned block) const {
+    const unsigned tiles = (channels + 15) / 16;
+    const unsigned assignment = block / tiles, c0 = (block % tiles) * 16;
+    if constexpr (Grouped)
+      if (assignment >= unsigned(*groups.nd))
+        return {};
+    const int e = Grouped ? groups.ue[assignment] : ids[assignment];
+    const unsigned count = Grouped ? unsigned(groups.un[assignment]) : 1;
+    const size_t row_bytes = size_t(k / 32) * 34,
+                 bank_bytes = channels * row_bytes;
+    return {weights + size_t(e) * ExpertTile<Gate>::kProducts * bank_bytes +
+                c0 * row_bytes,
+            bank_bytes,
+            min(16U, unsigned(channels) - c0),
+            count,
+            0,
+            Grouped ? groups.sorted : nullptr,
+            Grouped ? groups.ub[assignment] : int(assignment),
+            int(c0),
+            channels,
+            scales ? scales[e] : 1.0f,
+            route,
+            out};
+  }
+};
+template<bool Gate, bool Grouped>
+void ExpertProjection(hipStream_t s, const void* w, const float* scales,
+                      const int* ids, MoeGroups groups, const float* route,
+                      float* y, int channels, int k, int assignments,
+                      const float* x) {
+  ExpertTiles<Gate, Grouped> tiles{static_cast<const uint8_t*>(w),
+                                   scales,
+                                   ids,
+                                   groups,
+                                   route,
+                                   y,
+                                   channels,
+                                   k};
+  const unsigned blocks =
+      unsigned(assignments) * ((unsigned(channels) + 15) / 16);
+  if (!blocks)
+    return;
+  if constexpr (Grouped)
+    q8::ResidualGemv<4><<<blocks, 256, 0, s>>>(
+        tiles, q8::PackedResidualInput{static_cast<const uint8_t*>(groups.qx)},
+        k);
+  else
+    q8::ResidualGemv<1>
+        <<<blocks, 256, 0, s>>>(tiles, q8::RawResidualInput{x, unsigned(k)}, k);
+}
+}  // namespace
+
 void MoeGu(hipStream_t s, int fmt, const void* w, const float* escale,
            const float* x, const int* ids, float* a, int ff, float beta,
            float lb, int nb) {
@@ -4799,90 +4047,37 @@ void MoeGu(hipStream_t s, int fmt, const void* w, const float* escale,
   if (fmt == kFmtNvfp4) {
     run(I<FMT_NVFP4>{}, I<16>{}, I<1>{}, I<8>{});
   } else {
-    run(I<FMT_Q8>{}, I<16>{}, I<1>{}, I<4>{});
+    ExpertProjection<true, false>(s, w, escale, ids, {}, nullptr, a, ff, 2304,
+                                  nb * 8, x);
   }
   Chk("moe_gu");
 }
 
 void QuantRows(hipStream_t s, int k, const float* x, int per, int ldt, int nb,
                void* qa, float* qs) {
-  if (k == 2304)
-    k_quant_rows<2304, 32><<<nb * per, 256, 0, s>>>(
-        x, per, ldt, static_cast<v4u*>(qa), qs, g_res);
-  else
-    k_quant_rows<3072, 32><<<nb * per, 256, 0, s>>>(
-        x, per, ldt, static_cast<v4u*>(qa), qs, g_res);
-  Chk("quant_rows");
-}
-namespace {
-constexpr int kMmaWaves = 8;
-MultiP OneMatrix(const void* w, int m, int ldy) {
-  MultiP mp{};
-  mp.W[0] = static_cast<const uint8_t*>(w);
-  mp.M[0] = m;
-  mp.n = 1;
-  mp.cum[1] = m;
-  mp.res = g_res;
-  mp.ldy = ldy;
-  return mp;
-}
-}  // namespace
-bool ProjMma(hipStream_t s, const ProjSpec& p, const void* qa, const float* qs,
-             int per, float* y, int nb, int ldx, int ldy, const float* x) {
-  constexpr int RPB = 16;
-  MultiP mp{};
-  mp.ldx = ldx;
-  mp.ldy = ldy;
-  int cum = 0;
-  for (int i = 0; i < p.n; ++i) {
-    mp.W[i] = static_cast<const uint8_t*>(p.w[i]);
-    mp.M[i] = p.m[i];
-    mp.in[i] = p.in[i];
-    mp.yoff[i] = cum;
-    mp.cum[i] = cum;
-    cum += p.m[i];
+  if (k <= 0 || k % 32)
+    throw std::invalid_argument("Q8 rows require a multiple of 32 columns");
+  if (nb > 0 && per > 0) {
+    q8::PackResidualRows<false><<<nb * per, 256, 0, s>>>(
+        x, static_cast<q8::Words*>(qa), qs, k, per, ldt, 2);
+    Chk("Q8 residual input packing");
   }
-  mp.cum[p.n] = cum;
-  mp.n = p.n;
-  mp.res = g_res;
-  for (int i = 1; i < mp.n; ++i)
-    if (mp.in[i] != mp.in[i - 1] && mp.cum[i] % RPB != 0)
-      return false;
-  int trows_total = 0;
-  mp.tn = p.tn;
-  for (int i = 0; i < p.tn; ++i) {
-    mp.tw[i] = p.tw[i];
-    mp.ttype[i] = p.ttype[i] == 0 ? 0 : (p.ttype[i] == 1 ? 1 : 2);
-    mp.trows[i] = p.trows[i];
-    mp.tin[i] = p.tin[i];
-    mp.ty[i] = p.ty[i];
-    mp.tys[i] = p.tys[i];
-    trows_total += p.trows[i];
-  }
-  if (mp.tn > 0) {
-    constexpr int BW = 16;
-    mp.ntb = (trows_total + BW - 1) / BW;
-    k_tiny_wide<BW, 8><<<dim3(mp.ntb), BW * WS, 0, s>>>(mp, x, nb);
-  }
-  k_gemv_mma<2304, 16, kMmaWaves>
-      <<<dim3((nb + 15) / 16, (cum + RPB - 1) / RPB), kMmaWaves * 32, 0, s>>>(
-          mp, static_cast<const v4u*>(qa), qs, per, y, cum, nb, 0.f);
-  Chk("proj_mma");
-  return true;
 }
+
+void ProjMma(hipStream_t s, const ProjSpec& p, int k, const void* qa,
+             const float* qs, int per, float* y, int nb, int ldx, int ldy,
+             const float* x) {
+  PackedProjection(s,
+                   {p, unsigned(k), y, ldy, 0, TinyBlockCount(p), unsigned(nb),
+                    x, unsigned(ldx)},
+                   qa, qs, per, nb);
+}
+
 void GemvMma(hipStream_t s, int k, const void* w, const void* qa,
              const float* qs, float* y, int m, float softcap, int nb) {
-  constexpr int RPB = 16;
-  const MultiP mp = OneMatrix(w, m, m);
-  const dim3 grid((nb + 15) / 16, (m + RPB - 1) / RPB);
-  if (k == 2304)
-    k_gemv_mma<2304, 32, kMmaWaves><<<grid, kMmaWaves * 32, 0, s>>>(
-        mp, static_cast<const v4u*>(qa), qs, 1, y, m, nb, softcap);
-  else
-    k_gemv_mma<3072, 16, kMmaWaves><<<grid, kMmaWaves * 32, 0, s>>>(
-        mp, static_cast<const v4u*>(qa), qs, 1, y, m, nb, softcap);
-  Chk("gemv_mma");
+  PackedProjection(s, OneMatrix(w, m, k, y, softcap), qa, qs, 1, nb);
 }
+
 void MoeRouteGroup(hipStream_t s, const int* ids, int pairs, MoeGroups g) {
   k_route_group<<<1, 256, 0, s>>>(ids, pairs, g.sorted, g.ue, g.ub, g.un, g.nd);
   Chk("route_group");
@@ -4903,24 +4098,18 @@ void MoeGuGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
   if (fmt == kFmtNvfp4)
     run(I<FMT_NVFP4>{});
   else
-    run(I<FMT_Q8>{});
+    ExpertProjection<true, true>(s, w, escale, nullptr, g, nullptr, a, ff, 2304,
+                                 slots, nullptr);
   Chk("moe_gu_grouped");
 }
 void MoeQuantGrouped(hipStream_t s, int fmt, const float* x, int nv, int k,
                      MoeGroups g) {
-  uint8_t* qx = static_cast<uint8_t*>(g.qx);
-  const dim3 grid((nv * (k / 16) + 255) / 256);
-  if (k == 2304) {
-    if (fmt == kFmtNvfp4)
-      k_quant_vec<2304, 64><<<grid, 256, 0, s>>>(x, nv, qx);
-    else
-      k_quant_vec<2304, 32><<<grid, 256, 0, s>>>(x, nv, qx);
-  } else {
-    if (fmt == kFmtNvfp4)
-      k_quant_vec<1152, 64><<<grid, 256, 0, s>>>(x, nv, qx);
-    else
-      k_quant_vec<1152, 32><<<grid, 256, 0, s>>>(x, nv, qx);
-  }
+  const unsigned block_size = fmt == kFmtNvfp4 ? 64 : 32;
+  if (k <= 0 || k % block_size)
+    throw std::invalid_argument("Invalid grouped activation width");
+  if (nv > 0)
+    q8::PackResidualRows<true><<<nv, 256, 0, s>>>(
+        x, static_cast<q8::Words*>(g.qx), nullptr, k, 1, k, block_size / 16);
   Chk("moe_quant_grouped");
 }
 void MoeDownGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
@@ -4938,7 +4127,8 @@ void MoeDownGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
   if (fmt == kFmtNvfp4)
     run(I<FMT_NVFP4>{});
   else
-    run(I<FMT_Q8>{});
+    ExpertProjection<false, true>(s, w, escale, nullptr, g, wts, yp, d, 1152,
+                                  slots, nullptr);
   Chk("moe_down_grouped");
 }
 
@@ -4958,7 +4148,8 @@ void MoeDownE(hipStream_t s, int fmt, const void* w, const float* escale,
   if (fmt == kFmtNvfp4) {
     run(I<FMT_NVFP4>{}, I<8>{}, I<1>{}, I<8>{});
   } else {
-    run(I<FMT_Q8>{}, I<8>{}, I<4>{}, I<4>{});
+    ExpertProjection<false, false>(s, w, escale, ids, {}, wts, yp, d, 1152,
+                                   nb * 8, a);
   }
   Chk("moe_down_e");
 }
@@ -5473,44 +4664,56 @@ void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
   Chk("pad_rows_to_f32");
 }
 
+namespace {
+struct DenseRows {
+  static constexpr int kProducts = 1;
+  float* y;
+  int stride;
+  __device__ void Store(int, unsigned t, unsigned c, float value) const {
+    y[std::size_t{t} * stride + c] = value;
+  }
+};
+struct GateUpRows {
+  static constexpr int kProducts = 2;
+  _Float16* y;
+  int ff;
+  const float* scale;
+  __device__ void Store(int expert, unsigned t, unsigned c, float gate,
+                        float up) const {
+    const float sc = scale ? scale[expert] : 1.0f;
+    y[std::size_t{t} * ff + c] =
+        static_cast<_Float16>(situ(gate * sc, up * sc));
+  }
+};
+struct WeightedRows {
+  static constexpr int kProducts = 1;
+  float* y;
+  int stride;
+  const int* pairs;
+  const float* route;
+  const float* scale;
+  __device__ void Store(int expert, unsigned t, unsigned c, float value) const {
+    const float sc = scale ? scale[expert] : 1.0f;
+    y[std::size_t(pairs[t]) * stride + c] = (route[t] * sc) * value;
+  }
+};
+template<class Rows>
+void HalfGemm(hipStream_t stream, q8::HalfItems items, Rows output, int cols,
+              int k, int max_items) {
+  if (k <= 0 || k % 32 != 0)
+    throw std::runtime_error("Q8 rows require full blocks of 32 weights");
+  if (cols > 0 && max_items > 0)
+    q8::IndexedQ8HalfGemm<<<max_items*((cols + 63) / 64), 256, 0, stream>>>(
+        items, output, cols, k);
+}
+}  // namespace
+
 void GemmDense(hipStream_t s, const void* w, int m, int k, const void* ah,
                float* out, const GemmItems& it) {
-  GP3 p{};
-  p.W = static_cast<const uint8_t*>(w);
-  p.wexp = 0;
-  p.ah = static_cast<const _Float16*>(ah);
-  p.nitems = it.nitems;
-  p.item_e = it.item_e;
-  p.item_start = it.item_start;
-  p.item_n = it.item_n;
-  p.out = out;
-  p.ldo = m;
-  constexpr int RG = 2, BM = 32 * RG;
-  if (m % BM)
-    throw std::runtime_error(
-        "inkling2 fast: dense gemm rows not a multiple of 64");
-  const int rgn = m / BM;
-  const dim3 grid(it.max_items * rgn);
-  if (it.tile == 128) {
-    if (m % 128)
-      throw std::runtime_error(
-          "inkling2 fast: dense gemm rows not a multiple of 128");
-    const int rgn128 = m / 128;
-    const dim3 grid128(it.max_items * rgn128);
-    if (k == 2304)
-      k_g128<FMT_Q8, 0, 2304><<<grid128, 256, 0, s>>>(p, rgn128);
-    else if (k == 3072)
-      k_g128<FMT_Q8, 0, 3072><<<grid128, 256, 0, s>>>(p, rgn128);
-    else
-      throw std::runtime_error("inkling2 fast: unsupported dense gemm K");
-  } else if (k == 2304)
-    k_gemm4<FMT_Q8, 0, 64, 2304, RG><<<grid, 64 * RG, 0, s>>>(p, rgn);
-  else if (k == 3072)
-    k_gemm4<FMT_Q8, 0, 64, 3072, RG><<<grid, 64 * RG, 0, s>>>(p, rgn);
-  else if (k == 9216)  // the DSpark drafter's FFN down projection
-    k_gemm4<FMT_Q8, 0, 64, 9216, RG><<<grid, 64 * RG, 0, s>>>(p, rgn);
-  else
-    throw std::runtime_error("inkling2 fast: unsupported dense gemm K");
+  HalfGemm(s,
+           {w, static_cast<const _Float16*>(ah), it.nitems, it.item_e,
+            it.item_start, it.item_n, nullptr, 0},
+           DenseRows{out, m}, m, k, it.max_items);
   Chk("gemm_dense");
 }
 
@@ -5563,12 +4766,10 @@ void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w,
     else
       gu_launch<FMT_NVFP4, 64, 4>(s, p, max_items);
   } else {
-    if (tile == 32)
-      gu_launch<FMT_Q8, 32, 2>(s, p, max_items);
-    else if (tile == 128)
-      k_gu128<FMT_Q8><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
-    else
-      gu_launch<FMT_Q8, 64, 4>(s, p, max_items);
+    HalfGemm(s,
+             {w, p.ah, ws.nitems, ws.item_e, ws.item_start, ws.item_n,
+              ws.postok, p.wexp},
+             GateUpRows{p.outh, ff, escale}, ff, 2304, max_items);
   }
   Chk("moe_gu_prefill");
 }
@@ -5591,21 +4792,19 @@ void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w,
   p.postok = ws.postok;
   p.pair = ws.pair;
   p.posw = ws.posw;
-  if (tile == 128) {
-    if (fmt == kFmtNvfp4)
+  if (fmt == kFmtNvfp4) {
+    if (tile == 128)
       k_g128<FMT_NVFP4, 2, 1152><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
-    else
-      k_g128<FMT_Q8, 2, 1152><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
-  } else if (fmt == kFmtNvfp4) {
-    if (tile == 32)
+    else if (tile == 32)
       dn_launch<FMT_NVFP4, 32, 2>(s, p, max_items);
     else
       dn_launch<FMT_NVFP4, 64, 4>(s, p, max_items);
   } else {
-    if (tile == 32)
-      dn_launch<FMT_Q8, 32, 2>(s, p, max_items);
-    else
-      dn_launch<FMT_Q8, 64, 4>(s, p, max_items);
+    HalfGemm(s,
+             {w, p.ah, ws.nitems, ws.item_e, ws.item_start, ws.item_n, nullptr,
+              p.wexp},
+             WeightedRows{pairs, d, ws.pair, ws.posw, escale}, d, 1152,
+             max_items);
   }
   Chk("moe_down_prefill");
 }

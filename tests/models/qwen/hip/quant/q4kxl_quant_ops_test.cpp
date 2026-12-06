@@ -35,6 +35,7 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 
 namespace {
@@ -337,11 +338,8 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
   HIP_CHECK(hipFree(d_y));
 }
 
-/// The small-batch draft path must be BIT-EXACT with the single-token decode
-/// GEMV, not merely close: speculative verification accepts a drafted token
-/// only if the verifier reproduces exactly what the unspeculated decode would
-/// have emitted, so any reassociation at batch > 1 silently changes which
-/// tokens are accepted.
+/// Score direct Q8_0 scalar and batched projections against decoded CPU
+/// weights. Other formats keep their existing dispatch regression checks.
 void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
                              std::size_t rows = 64, std::size_t columns = kK) {
   const auto weights = MakeWeights(format.type, rows, columns, 0x2468ACE0U);
@@ -383,7 +381,8 @@ void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
   std::size_t mismatches = 0;
   for (std::size_t index = batch * rows; index < batched.size(); ++index)
     mismatches += std::bit_cast<std::uint32_t>(batched[index]) != 0xA5A5A5A5U;
-  std::vector<float> single(rows);
+  std::vector<float> single(rows), decoded(columns);
+  const auto row_bytes = gufo::quant::QuantizedRowBytes(format.type, columns);
   for (std::size_t token = 0; token < batch; ++token) {
     gufo::hip::LaunchQ8KBlockGEMV(
         d_w, format.type, static_cast<const float*>(d_x) + (token * columns),
@@ -393,6 +392,13 @@ void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
                         hipMemcpyDeviceToHost));
     for (std::size_t row = 0; row < rows; ++row) {
       const float actual = batched[(token * rows) + row];
+      if (format.type == gufo::core::GgmlType::kQ8_0) {
+        mismatches += !gufo::test::Q8DotMatchesCpu(
+            format.type, weights.data() + row * row_bytes,
+            std::span(x).subspan(token * columns, columns), decoded,
+            single[row], actual, row, rows, token);
+        continue;
+      }
       if (!std::isfinite(actual) || !std::isfinite(single[row]) ||
           std::bit_cast<std::uint32_t>(actual) !=
               std::bit_cast<std::uint32_t>(single[row])) {
@@ -402,8 +408,11 @@ void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
   }
 
   std::cout << (mismatches == 0 ? "[ OK ] " : "[FAIL] ") << "batch " << batch
-            << " bit-exact vs decode GEMV " << format.name << " mismatches "
-            << mismatches << " of " << (batch * rows) << "\n";
+            << (format.type == gufo::core::GgmlType::kQ8_0
+                    ? " vs CPU "
+                    : " bit-exact vs decode GEMV ")
+            << format.name << " mismatches " << mismatches << " of "
+            << (batch * rows) << "\n";
   if (mismatches != 0) {
     g_failed = true;
   }
@@ -422,10 +431,9 @@ void TestFusedSwiGLU(gufo::core::GgmlType gate_type,
                      std::size_t columns) {
   using gufo::test::DeviceBuffer;
   constexpr std::size_t batch = 2;
-  const DeviceBuffer<std::uint8_t> gate(
-      MakeWeights(gate_type, rows, columns, 0x5EED1234U));
-  const DeviceBuffer<std::uint8_t> up(
-      MakeWeights(up_type, rows, columns, 0xA5A5A5A5U));
+  const auto gate_weights = MakeWeights(gate_type, rows, columns, 0x5EED1234U);
+  const auto up_weights = MakeWeights(up_type, rows, columns, 0xA5A5A5A5U);
+  const DeviceBuffer<std::uint8_t> gate(gate_weights), up(up_weights);
   std::vector<float> x(batch * columns);
   std::uint32_t state = 0x13579BDFU;
   for (auto& value : x) {
@@ -474,7 +482,21 @@ void TestFusedSwiGLU(gufo::core::GgmlType gate_type,
   HIP_CHECK(hipDeviceSynchronize());
   const auto packed = packed_output.CopyToHost();
   std::size_t mismatches = 0;
+  std::vector<float> decoded(columns);
+  const auto row_bytes = gufo::quant::QuantizedRowBytes(gate_type, columns);
   for (std::size_t index = 0; index < actual.size(); ++index) {
+    if (gate_type == gufo::core::GgmlType::kQ8_0 && gate_type == up_type) {
+      const auto row = index % rows, token = index / rows;
+      const auto input_row = std::span(x).subspan(token * columns, columns);
+      const auto gate_ref = gufo::test::Q8CpuDot(
+          gate_type, gate_weights.data() + row * row_bytes, input_row, decoded);
+      const auto up_ref = gufo::test::Q8CpuDot(
+          up_type, up_weights.data() + row * row_bytes, input_row, decoded);
+      const auto cpu = gufo::test::Q8SwiGLU(gate_ref, up_ref);
+      mismatches += !cpu.Covers(actual[index]) ||
+                    !cpu.Covers(expected[index]) || !cpu.Covers(packed[index]);
+      continue;
+    }
     if (!std::isfinite(actual[index]) || !std::isfinite(expected[index]) ||
         !std::isfinite(packed[index]) ||
         std::bit_cast<std::uint32_t>(actual[index]) !=

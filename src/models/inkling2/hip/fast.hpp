@@ -33,7 +33,7 @@ enum Fmt : int { kFmtQ8 = 0, kFmtNvfp4 = 1 };
 
 // ------------------------------------------------------------------ decode
 // GEMV family (T = 1)
-struct ProjSpec {  // fused Q8_0 GEMV over up to 5 matrices of K = 2304
+struct ProjSpec {  // fused Q8_0 GEMV over matrices sharing K
   const void* w[5];
   int m[5];
   int in[5];  // input vector index (0..ni-1)
@@ -50,13 +50,13 @@ struct ProjSpec {  // fused Q8_0 GEMV over up to 5 matrices of K = 2304
   float* ty[3];
   int tys[3];
 };
-/// y[yoff_i + r] for matrix i, x = [ni][2304]. Batched: `nb` tokens share
+/// y[yoff_i + r] for matrix i, x = [ni][k]. Batched: `nb` tokens share
 /// one read of the weights; token b reads x + b * ldx and writes y + b * ldy
 /// (nb = 1: ldx, ldy unused).
-void ProjMulti(hipStream_t s, const ProjSpec& p, const float* x, int ni,
+void ProjMulti(hipStream_t s, const ProjSpec& p, int k, const float* x,
                float* y, int nb = 1, int ldx = 0, int ldy = 0);
 /// y[r] = (softcap > 0 ? softcap * tanh(. / softcap) : .) of W[r] . x, Q8_0
-/// with K 2304 or 3072. Batched: x = [nb][k] contiguous, y = [nb][m].
+/// with k divisible by 32. Batched: x = [nb][k] contiguous, y = [nb][m].
 void GemvQ8(hipStream_t s, int k, const void* w, const float* x, float* y,
             int m, float softcap, int nb = 1);
 /// F32 (or F16 when `half`) [128][2304] router: logits workspace [nb][128],
@@ -74,15 +74,16 @@ void MoeGu(hipStream_t s, int fmt, const void* w, const float* escale,
 /// (ConvResidArgs::nsum = 8). Smaller blocks (one expert's activations to
 /// quantise).
 /// Wide steps (9 to 64 tokens) through int8 WMMA, with the outputs of
-/// ProjMulti / GemvQ8 (k = 2304 or 3072): the inputs are first quantized by
+/// ProjMulti / GemvQ8: the inputs are first quantized by
 /// QuantRows (`per` inputs a token, token stride ldt floats) into qa
 /// (kQaBytesPerVector each) and qs (kQsFloatsPerVector each).
 inline constexpr std::size_t kQaBytesPerVector = 2 * 3072 / 32 * 2 * 16;
 inline constexpr std::size_t kQsFloatsPerVector = 2 * 3072 / 16;
 void QuantRows(hipStream_t s, int k, const float* x, int per, int ldt, int nb,
                void* qa, float* qs);
-bool ProjMma(hipStream_t s, const ProjSpec& p, const void* qa, const float* qs,
-             int per, float* y, int nb, int ldx, int ldy, const float* x);
+void ProjMma(hipStream_t s, const ProjSpec& p, int k, const void* qa,
+             const float* qs, int per, float* y, int nb, int ldx, int ldy,
+             const float* x);
 void GemvMma(hipStream_t s, int k, const void* w, const void* qa,
              const float* qs, float* y, int m, float softcap, int nb);
 /// Pairs of a step grouped by expert (MoeRouteGroup), for MoeGuGrouped /
@@ -342,7 +343,7 @@ void CtlWeightsK4(hipStream_t s, const float* x, void* dst, int rows);
 /// into `padded_rows x cols` F32, zero-padding rows `[rows, padded_rows)`.
 void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
                   int padded_rows, int cols, float* dst);
-/// out[t][r] = W[r] . x[t] (Q8_0, K 2304 or 3072, m % 64 == 0); activations f16
+/// out[t][r] = W[r] . x[t] (Q8_0, k divisible by 32); activations f16
 /// [T][k].
 void GemmDense(hipStream_t s, const void* w, int m, int k, const void* ah,
                float* out, const GemmItems& it);

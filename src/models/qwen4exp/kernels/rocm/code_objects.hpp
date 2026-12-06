@@ -2,9 +2,9 @@
 #define GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_CODE_OBJECTS_HPP_
 
 // HIP loads a translation unit's code object on the first launch of any of
-// its kernels. This model family's kernels span 27 translation units, so the
-// first decode token and the first draft pass of a process otherwise pay for
-// the ones prefill did not touch (40 ms of launch stalls in Qwen4's first
+// its kernels. This model family's kernels span multiple translation units, so
+// the first decode token and the first draft pass of a process otherwise pay
+// for the ones prefill did not touch (40 ms of launch stalls in Qwen4's first
 // request). Every kernel translation unit under kernels/rocm/ registers one
 // of its kernels here, and the executor loads the ones its weights and routes
 // use once at creation (LoadCodeObjects). Kernels of other libraries
@@ -26,7 +26,6 @@ enum class CodeObjectUse {
   kWmmaPrefillHeads16,  ///< route::WmmaPrefill::kHeads16
   kDenseGemmQwen4,      ///< qwen4/dense_gemm.hip.cpp's four routes
   kRoutedDownQ5K,       ///< route::RoutedDown::kQ5K (a Q5_K expert down bank)
-  kHcMixerHidden2048,   ///< route::FusedHcMixerKernel::kHidden2048Rank256
 };
 
 /// The keyed uses a model loads (kEveryModel always loads).
@@ -35,7 +34,6 @@ struct CodeObjectNeeds {
   bool wmma_prefill_heads16 = false;
   bool dense_gemm_qwen4 = false;
   bool routed_down_q5k = false;
-  bool hc_mixer_hidden2048 = false;
 
   constexpr bool Loads(CodeObjectUse use) const noexcept {
     switch (use) {
@@ -49,8 +47,6 @@ struct CodeObjectNeeds {
         return dense_gemm_qwen4;
       case CodeObjectUse::kRoutedDownQ5K:
         return routed_down_q5k;
-      case CodeObjectUse::kHcMixerHidden2048:
-        return hc_mixer_hidden2048;
     }
     return true;
   }

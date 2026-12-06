@@ -8,13 +8,18 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -269,6 +274,7 @@ struct Result {
   double scale;
   double mmq_sq_error = 0.0;
   double ref_sq = 0.0;
+  bool q8 = false;
 };
 
 const char* TypeName(q::WeightType type) {
@@ -378,8 +384,7 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
     x_half[i] = __float2half(x[i]);
   }
   // The 128-row tile is the wide down projection (F16 output only): the F32
-  // output comes from 48-row tiles, so the F16 check below compares the two
-  // tile heights bit for bit.
+  // output comes from the 48-row tile over the same inputs.
   const std::uint32_t f32_rows = tile_rows == 128 ? 48 : tile_rows;
   const auto tile_map = [&](std::uint32_t rows) {
     std::vector<std::int32_t> map;
@@ -407,8 +412,7 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
                         nullptr, m, k, nullptr)) {
     throw std::runtime_error("routed F16 GEMM rejected the shape");
   }
-  // The F16-output route (the up and down projections' rows) must match
-  // the F32 output to F16 rounding.
+  // Exercise the output conversion and guard the scattered row tail.
   constexpr std::size_t kHalfGuard = 16;
   const __half half_guard = __float2half(123.0F);
   __half* d_f16_half =
@@ -423,7 +427,7 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   const auto mmq = Download(d_mmq, slots * m);
   const auto f16 = Download(d_f16, slots * m);
   const auto f16_half = Download(d_f16_half, slots * m);
-  for (std::size_t i = 0; i < slots * m; ++i) {
+  for (std::size_t i = 0; type != q::WeightType::kQ8_0 && i < slots * m; ++i) {
     const __half expected = __float2half(f16[i]);
     if (std::memcmp(&expected, &f16_half[i], sizeof(__half)) != 0) {
       throw std::runtime_error("routed F16 output changed rounding");
@@ -435,6 +439,21 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
       throw std::runtime_error("routed F16 output overwrote its guard");
   }
 
+  // Exercise the scattered SwiGLU epilogue with alternating gate signs.
+  std::vector<float> gate_values;
+  std::vector<__half> gated;
+  if (type == q::WeightType::kQ8_0 && tile_rows != 128) {
+    gate_values.resize(slots * m);
+    for (std::size_t i = 0; i < gate_values.size(); ++i)
+      gate_values[i] = (int(i % 7) - 3) * .25F;
+    auto* device_gate = Upload(gate_values);
+    if (!q::RoutedF16Gemm(d_w, type, d_x_half, d_half_tiles, half_tiles.size(),
+                          tile_rows, d_bounds, d_rows_token, d_rows_slot,
+                          device_gate, nullptr, d_f16_half, m, k, nullptr))
+      throw std::runtime_error("Q8 routed SwiGLU rejected");
+    gated = Download(d_f16_half, slots * m);
+    CheckHip(hipFree(device_gate), "SwiGLU gate free");
+  }
   // Prefill pairs gate/up for buckets the separate 16- and 48-row tiles take.
   if ((tile_rows == 16 || tile_rows == 48) &&
       (type == q::WeightType::kQ4_K || type == q::WeightType::kQ5_K)) {
@@ -520,6 +539,7 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   }
 
   Result r{0.0, 0.0, 0.0, 0.0};
+  r.q8 = type == q::WeightType::kQ8_0;
   for (std::size_t s = 0; s < slots; ++s) {
     const std::size_t t = s / used;
     const std::int32_t e = ids[s];
@@ -535,8 +555,24 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
         throw std::runtime_error("routed F16 output is not finite");
       }
       const float v = mmq[s * m + row];
+      if (!std::isfinite(v))
+        throw std::runtime_error("nonfinite routed MMQ output");
       r.vs_mmq = std::max(r.vs_mmq, std::abs(static_cast<double>(v - f)));
       r.vs_ref = std::max(r.vs_ref, std::abs(ref - f));
+      if (type == q::WeightType::kQ8_0) {
+        const auto i = s * m + row;
+        const float half = __half2float(f16_half[i]);
+        if (!std::isfinite(half))
+          throw std::runtime_error("nonfinite Q8 half output");
+        r.vs_ref = std::max(r.vs_ref, std::abs(ref - half));
+        if (!gated.empty()) {
+          const float gate = gate_values[i], value = __half2float(gated[i]);
+          if (!std::isfinite(value))
+            throw std::runtime_error("nonfinite Q8 SwiGLU output");
+          r.vs_ref = std::max(
+              r.vs_ref, std::abs(ref * (gate / (1 + std::exp(-gate))) - value));
+        }
+      }
       r.mmq_vs_ref = std::max(r.mmq_vs_ref, std::abs(ref - v));
       r.scale = std::max(r.scale, std::abs(ref));
       r.mmq_sq_error += (ref - v) * (ref - v);
@@ -545,10 +581,11 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   }
   std::cout << TypeName(type) << " routed n=" << n_tokens << " used=" << used
             << " E=" << experts << " m=" << m << " k=" << k
-            << ": worst |F16 - MMQ| " << r.vs_mmq << ", worst |F16 - F64| "
-            << r.vs_ref << ", worst |MMQ - F64| " << r.mmq_vs_ref
-            << ", MMQ NMSE " << r.mmq_sq_error / r.ref_sq << " (scale "
-            << r.scale << ", widest bucket " << max_bucket << ")\n";
+            << ": worst F16-route error vs F32 CPU " << r.vs_ref
+            << ", worst MMQ error vs F32 CPU " << r.mmq_vs_ref
+            << ", worst |F16 - MMQ| " << r.vs_mmq << ", MMQ NMSE "
+            << r.mmq_sq_error / r.ref_sq << " (scale " << r.scale
+            << ", widest bucket " << max_bucket << ")\n";
   for (void* p :
        {static_cast<void*>(d_w), static_cast<void*>(d_x),
         static_cast<void*>(d_ids), static_cast<void*>(d_counts),
@@ -566,7 +603,7 @@ bool Ok(const Result& r) {
   // The tier quantizes the activations to 8 bits per 32-wide block, the F16
   // route rounds them (and the dequantized weights) to F16, so the two
   // agree to the tier's quantization; the F16 route sits well inside it.
-  return r.vs_mmq < 1e-2 * r.scale && r.vs_ref < 2e-3 * r.scale &&
+  return (r.q8 || r.vs_mmq < 1e-2 * r.scale) && r.vs_ref < 2e-3 * r.scale &&
          r.mmq_vs_ref < 1e-2 * r.scale;
 }
 
@@ -769,6 +806,70 @@ void CheckVectorGrouping(bool down = false) {
                           used, nullptr))
         throw std::runtime_error("paired reference projection failed");
       const auto reference_b = check_output(paired_scalar, tokens);
+      // Q8 compares both launch shapes to the CPU projection. Cache the
+      // sampled rows across grouping widths, including every differing row.
+      std::unordered_map<std::size_t, gufo::test::Q8Reference> cpu[2];
+      const auto cpu_dot = [&](int bank, std::size_t i) {
+        auto [iter, need] = cpu[bank].try_emplace(i);
+        if (need) {
+          const auto slot = i / rows, row = i % rows, token = slot / used;
+          const auto e = ids[slot];
+          if (e < 0 || (e == 0 && row == 0))
+            return iter->second;
+          const auto& weights_f32 =
+              (bank ? paired_weights[f] : weights[f]).values;
+          const auto w =
+              std::span(weights_f32)
+                  .subspan((std::size_t(e) * rows + row) * cols, cols);
+          const auto x_row = std::span(x).subspan(token * cols, cols);
+          float value = 0;
+          double bias = 0, tie_error = 0, magnitude = 0;
+          for (int b = 0; b < cols; b += 32) {
+            float peak = 0;
+            for (int j = b; j < b + 32; ++j)
+              peak = std::max(peak, std::abs(x_row[j]));
+            const float d = peak / 127, dh = __half2float(__float2half(d));
+            float sum = 0;
+            for (int j = b; j < b + 32; ++j) {
+              sum = std::fma(w[j], x_row[j], sum);
+              const float code = d == 0 ? 0 : x_row[j] / d;
+              const float q = dh * std::round(code);
+              magnitude += std::abs(double(w[j]) * q) +
+                           std::abs(double(w[j]) * x_row[j]);
+              bias += double(w[j]) * (double(q) - x_row[j]);
+              // An F32 divide can select either adjacent code near a tie.
+              if (std::abs(std::abs(code - std::round(code)) - .5F) <=
+                  2 * std::numeric_limits<float>::epsilon() * std::abs(code))
+                tie_error += std::abs(w[j]) * dh;
+            }
+            value += sum;
+          }
+          iter->second = {value, std::abs(bias) + tie_error + 1e-6 * magnitude};
+        }
+        return iter->second;
+      };
+      const auto matches = [&](const std::vector<float>& baseline,
+                               const std::vector<float>& output, int n,
+                               int bank, bool gated = false) {
+        const auto size = std::size_t(n) * used * rows;
+        if (formats[f] != q::WeightType::kQ8_0)
+          return std::memcmp(baseline.data() + guard, output.data() + guard,
+                             size * sizeof(float)) == 0;
+        for (std::size_t i = 0; i < size; ++i) {
+          const auto row = i % rows, token = i / rows / used;
+          const float scalar_value = baseline[guard + i],
+                      value = output[guard + i];
+          if (rows > 256 && scalar_value == value && row != 0 &&
+              row + 1 != std::size_t(rows) && row % 256 != token % 256)
+            continue;
+          auto expected = cpu_dot(bank, i);
+          if (gated)
+            expected = gufo::test::Q8SwiGLU(expected, cpu_dot(1, i));
+          if (!expected.Covers(scalar_value) || !expected.Covers(value))
+            return false;
+        }
+        return true;
+      };
       const auto widths =
           down ? std::vector{2,  3,  4,  7,  8,   10,  20, 21,
                              30, 40, 79, 80, 160, 319, 640}
@@ -782,8 +883,7 @@ void CheckVectorGrouping(bool down = false) {
                             nullptr))
           throw std::runtime_error("batched routed vector launch failed");
         const auto output = check_output(batch, n);
-        if (std::memcmp(reference.data() + guard, output.data() + guard,
-                        n * used * rows * sizeof(float)) != 0)
+        if (!matches(reference, output, n, 0))
           throw std::runtime_error("routed vector grouping changed format " +
                                    std::to_string(f) + " width " +
                                    std::to_string(n));
@@ -801,9 +901,7 @@ void CheckVectorGrouping(bool down = false) {
           throw std::runtime_error("paired vector projection failed");
         const auto gate = check_output(batch, n);
         const auto up = check_output(paired_batch, n);
-        const std::size_t bytes = n * used * rows * sizeof(float);
-        if (std::memcmp(reference.data() + guard, gate.data() + guard, bytes) ||
-            std::memcmp(reference_b.data() + guard, up.data() + guard, bytes))
+        if (!matches(reference, gate, n, 0) || !matches(reference_b, up, n, 1))
           throw std::runtime_error(
               "paired vector differs from separate projections");
       }
@@ -827,9 +925,27 @@ void CheckVectorGrouping(bool down = false) {
                                     batch + guard, rows, cols, n, experts, used,
                                     nullptr))
             throw std::runtime_error("gated vector launch failed");
+          if (formats[f] == q::WeightType::kQ8_0 && n == 7) {
+            auto* packed =
+                Upload(std::vector<std::uint8_t>(qfn_mmq_q8_1_bytes(n, cols)));
+            CheckHip(
+                hipMemcpy(paired_batch, dirty.data(),
+                          dirty.size() * sizeof(float), hipMemcpyHostToDevice),
+                "poison prequantized output");
+            if (qfn_mmq_quantize_q8_1(dx, packed, n, cols, nullptr) ||
+                qfn_mmq_moe_gated_vec_preq(static_cast<int>(formats[f]), w, wb,
+                                           packed, di, paired_batch + guard,
+                                           rows, cols, n, experts, used,
+                                           nullptr))
+              throw std::runtime_error("prequantized routed Q8 SwiGLU failed");
+            const auto preq = check_output(paired_batch, n);
+            if (!matches(gated_reference, preq, n, 0, true))
+              throw std::runtime_error(
+                  "prequantized routed Q8 SwiGLU differs from CPU");
+            CheckHip(hipFree(packed), "free prequantized input");
+          }
           const auto gated = check_output(batch, n);
-          if (std::memcmp(gated_reference.data() + guard, gated.data() + guard,
-                          n * used * rows * sizeof(float)) != 0) {
+          if (!matches(gated_reference, gated, n, 0, true)) {
             for (int i = 0; i < n * used * rows; ++i) {
               if (std::memcmp(&gated_reference[guard + i], &gated[guard + i],
                               sizeof(float)) != 0) {
@@ -1144,10 +1260,43 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
   }
   auto* d_act = Upload(paired);
   const auto wide_down = RoutedDown(all, d_down, down_type, d_act, k, m, 128);
+  const auto check_down = [&](std::size_t first_slot,
+                              const std::vector<__half>& output,
+                              const std::string& label) {
+    if (down_type != q::WeightType::kQ8_0)
+      return CountDiffs(wide_down, first_slot, output, k, label) == 0;
+    std::vector<float> decoded(m);
+    for (std::size_t i = 0; i < output.size(); ++i) {
+      const auto slot = first_slot + i / k, row = i % k;
+      const float actual = __half2float(output[i]),
+                  wide = __half2float(wide_down[slot * k + row]);
+      if (!std::isfinite(actual) || !std::isfinite(wide))
+        return false;
+      if (actual == wide && row != slot % k && row != 0 && row + 1 != k)
+        continue;
+      const auto* packed =
+          down.data() + (std::size_t(ids[slot]) * k + row) * (m / 32) * 34;
+      gufo::quant::DequantizeQ8_0(packed, decoded.data(), m);
+      double ref = 0, magnitude = 0;
+      for (std::size_t j = 0; j < m; ++j) {
+        const double term = static_cast<double>(decoded[j]) *
+                            __half2float(paired[slot * m + j]);
+        ref += term;
+        magnitude += std::abs(term);
+      }
+      // F16 operands and final store each round once, plus F32 accumulation.
+      const double bound = 0.0005 * (magnitude + std::abs(ref)) + 0x1p-24;
+      if (std::abs(ref - actual) > bound || std::abs(ref - wide) > bound) {
+        std::cerr << label << " Q8 CPU disagreement at slot " << slot << " row "
+                  << row << '\n';
+        return false;
+      }
+    }
+    return true;
+  };
   for (std::uint32_t tile : {16U, 48U}) {
-    ok = CountDiffs(wide_down, 0,
-                    RoutedDown(all, d_down, down_type, d_act, k, m, tile), k,
-                    name + " down 128 vs " + std::to_string(tile)) == 0 &&
+    ok = check_down(0, RoutedDown(all, d_down, down_type, d_act, k, m, tile),
+                    name + " down 128 vs " + std::to_string(tile)) &&
          ok;
   }
   // Short passes: a restored prompt's tail, ragged middle chunks, and the
@@ -1172,19 +1321,17 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
          ok;
     const auto short_down = RoutedDown(part, d_down, down_type,
                                        d_act + first * used * m, k, m, tile);
-    ok = CountDiffs(wide_down, first * used, short_down, k, what + " down") ==
-             0 &&
-         ok;
+    ok = check_down(first * used, short_down, what + " down") && ok;
     if (count > 8) {
       ok = CountDiffs(paired, first * used,
                       PairedSwiglu(part, d_gate, d_up, gate_type,
                                    d_x + first * k, m, k),
                       m, what + " paired gate/up") == 0 &&
            ok;
-      ok = CountDiffs(wide_down, first * used,
+      ok = check_down(first * used,
                       RoutedDown(part, d_down, down_type,
                                  d_act + first * used * m, k, m, 128),
-                      k, what + " wide down") == 0 &&
+                      what + " wide down") &&
            ok;
     }
   }
@@ -1242,6 +1389,10 @@ int main() {
          ok;
     ok = Ok(Run(q::WeightType::kQ8_0, 97, 1, 8, 129, 640, 0x0C0FFEE1U, 128)) &&
          ok;
+    // Odd block count, partial output tile, token gather and masked padding.
+    for (auto rows : {16u, 48u, 128u})
+      ok = Ok(Run(q::WeightType::kQ8_0, 17, 3, 8, 65, 96, 0xC0FFEE2U, rows)) &&
+           ok;
     // Ragged rows against the 128-row tile and a tiny batch.
     ok = Ok(Run(q::WeightType::kQ4_K, 40, 4, 8, 201, 512, 0xDEADBEEFU)) && ok;
     // Paired waves must retain unsaturated SiLU arithmetic and protect the

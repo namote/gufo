@@ -29,6 +29,23 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Shared Q8 projection qualification (2026-12-07)
+
+The r2 calibration below measured 240.0 GB/s of DRAM reads and 57.30 TOPS
+of int8 WMMA. Dense decode streams the weights once per row group with
+signed dot4. Prefill reuses activation and weight fragments across tokens
+with WMMA. Partitioning the K32 blocks among four waves exposes parallelism
+in a short or ragged tile. The existing 27B paired FFN measurement at 2048
+tokens favored two blocked launches (23.0 ms vs 24.4 ms). There is no new
+matched timing or measured standalone dot4 ceiling for this change.
+
+| Operation | Former quality gate | CPU definition and error reported |
+| --- | --- | --- |
+| Projected rows, tails, chunk boundaries and graph replay | Byte equality between routes or a GPU-to-GPU difference below 0.001 | Compare with the F32 dot of the decoded weights and actual input. Report peak error and relative L2. Preserve the existing 1% full-scale projection budget. |
+| Direct Q8_0/Q8_K and packed Q8_1 dot, including paired SwiGLU | Exact scalar vs batched outputs | Direct dots use the existing F32 budget of 1e-6 times the sum of absolute products. Packed dots use the actual block scales, codes and accumulation bound. Propagate both dot errors through the gate. |
+| Activation/weight quantization, including fused normalization and rotation | Identical codes or identical serialized buffers | Decode against the F32 value, allowing half a quantization step plus roundoff. Check each stored scale, block sum and live range. |
+| HC down, mix, packed outputs and routed slot placement | Identical output buffers or a single GPU route as reference | Check the F32 projection, SiLU, four-stream combination and expert selected by each ID. Inspect padding, graph reuse and stream isolation independently. |
+
 ## Combined pass 4: LoRA fast routes (LF) measured, December 6, 2026 (no deployment change)
 
 Brief `plan/shared/COMBINED-PASS4-BRIEF.md`. Candidate `ai-tools/port-u4f` at `275ef501a` (LF merged: `21f6d41f9`, `dc6437185`, `26041e8cf`) plus this pass's test fixes, built in the pinned ROCm 10.1 container (`build/merge`). Base `p3`: the pass-3 binary (`build/merge/obj/gufo` of 05:24, copied to `bins/gufo-p3`). Raw evidence and scripts: `build/combined4-20261206/` (`s1` unchanged paths, `s2` GPU and model tests, `s3`/`s3c27` cache repro, `s4` adapter serving, `s5` suites, `s5x` MTP triage, `s6` timing, `s7` traces, `kerncmp.txt`). Production stopped throughout; every build and GPU job serialised (`build.lock`, `gpu.lock`, GPU_RUN/TIMING_WINDOW guards that also wait for running pinned containers).

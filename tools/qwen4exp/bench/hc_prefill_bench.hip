@@ -7,10 +7,10 @@
 // fused-MoE combine with a deferred prior update (the post-MoE combine of
 // every layer), and the deferring combine (no residual store). c03 shapes,
 // 256 rows (a short chunk, plain stores) and 512 / 2,048 / 4,096 rows
-// (streaming residual stores). Every output byte (residual, Q8 norm, scales,
-// deferred weights) must equal the frozen kernel's; the bench exits nonzero
-// otherwise. µs/call is the best of kReps averages over kCalls calls, old
-// and new alternating. Results: docs/GFX1151-KNOWHOW.md, "Flash-Next B6".
+// (streaming residual stores). The tiled Q8 norm and its down projection are
+// scored against CPU normalization and decoded weights at boundary and interior
+// rows. µs/call is the best of kReps averages over kCalls calls, old and new
+// alternating. Results: docs/GFX1151-KNOWHOW.md, "Flash-Next B6".
 //
 // Build (CMake, links the production library):
 //   cmake --build --preset gpu-test --target qwen4exp_hc_prefill_bench
@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include "src/core/quant/exl3/device.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen4exp/hc_combine_reference.hpp"
 
 namespace ex = gufo::quant::exl3;
@@ -136,7 +138,8 @@ int main() {
     }
   }
   const auto* d_w = Upload(w);
-  const auto* d_gamma = Upload(Values(kHc, 0x6A33A001U, 1.0F));
+  const auto gamma = Values(kHc, 0x6A33A001U, 1.0F);
+  const auto* d_gamma = Upload(gamma);
   // Routed down bank for the fused MoE output: only svh is read.
   std::vector<ex::DeviceLinear> bank(kExperts);
   for (unsigned e = 0; e < kExperts; ++e) {
@@ -242,6 +245,68 @@ int main() {
       if (!fn::W8A8Gemm(d_w, o.q8, d_lo, rows, kRank, kHc, stream))
         std::exit(1);
     };
+    const auto check_projection = [&](Kind kind, const Outputs& o) {
+      down(o);
+      Ck(hipStreamSynchronize(stream), "Q8 projection");
+      const auto bytes = Download(o.q8, q8_bytes);
+      std::vector<float> decoded(kHc);
+      for (unsigned t : {0U, rows / 2, rows - 1}) {
+        // The residual is the input to the Q8 producer. Materialize a deferred
+        // update on the CPU before applying per-stream RMSNorm.
+        auto norm = Download(o.res + std::size_t{t} * kHc, kHc);
+        if (kind == Kind::kDeferred) {
+          const auto prior =
+              Download(d_prior_out + std::size_t{t} * kHidden, kHidden);
+          const auto prior_scale =
+              Download(d_prior_w + std::size_t{t} * kStreams, kStreams);
+          const auto inject =
+              Download(d_inject + std::size_t{t} * kStreams, kStreams);
+          const auto block =
+              Download(d_block + std::size_t{t} * kHidden, kHidden);
+          for (unsigned s = 0; s < kStreams; ++s) {
+            const float weight = 2.f / (1.f + std::exp(-inject[s] / kStreams));
+            for (unsigned j = 0; j < kHidden; ++j) {
+              auto& val = norm[s * kHidden + j];
+              val = std::fma(weight, block[j],
+                             std::fma(prior_scale[s], prior[j], val));
+            }
+          }
+        }
+        for (unsigned s = 0; s < kStreams; ++s) {
+          auto row = std::span(norm).subspan(s * kHidden, kHidden);
+          double ss = 0;
+          for (float v : row)
+            ss += double(v) * v;
+          const float inv =
+              static_cast<float>(1 / std::sqrt(ss / kHidden + kEps));
+          for (unsigned j = 0; j < kHidden; ++j)
+            row[j] *= inv * gamma[s * kHidden + j];
+        }
+        for (unsigned b = 0; b < kHc / 32; ++b) {
+          if (!gufo::test::Q8TileMatchesCpu(bytes, rows, kHc, t, b,
+                                            std::span(norm).subspan(b * 32, 32),
+                                            false))
+            return false;
+          // Projection's operand is the checked, packed activation.
+          const auto tile = ((t / 16) * (kHc / 32) + b) * 576;
+          float d;
+          std::memcpy(&d, bytes.data() + tile + 512 + 4 * (t % 16), sizeof(d));
+          for (unsigned j = 0; j < 32; ++j)
+            norm[b * 32 + j] =
+                d * static_cast<std::int8_t>(
+                        bytes[tile + (j / 16) * 256 + (t % 16) * 16 + j % 16]);
+        }
+        const auto low = Download(d_lo + std::size_t{t} * kRank, kRank);
+        for (unsigned row = 0; row < kRank; ++row) {
+          const auto* weight = w.data() + std::size_t{row} * (kHc / 32) * 34;
+          if (!gufo::test::Q8CpuDot(gufo::core::GgmlType::kQ8_0, weight, norm,
+                                    decoded)
+                   .Covers(low[row]))
+            return false;
+        }
+      }
+      return true;
+    };
     const auto reset = [&](Outputs& o) {
       Ck(hipMemcpy(o.res, res0.data(), res0.size() * sizeof(float),
                    hipMemcpyHostToDevice),
@@ -277,7 +342,7 @@ int main() {
       };
       bool same =
           same_bytes(old_out.res, new_out.res, res_count * sizeof(float)) &&
-          same_bytes(old_out.q8, new_out.q8, q8_bytes) &&
+          check_projection(kind, old_out) && check_projection(kind, new_out) &&
           same_bytes(old_out.scale, new_out.scale, sc * sizeof(float));
       if (kind == Kind::kDeferred)
         same = same &&
@@ -314,9 +379,9 @@ int main() {
                              down(old_out);
                            }));
       std::printf(
-          "rows %4u %-12s bytes %-6s combine old %8.1f new %8.1f (%+.1f%%)  "
+          "rows %4u %-12s checks %-6s combine old %8.1f new %8.1f (%+.1f%%)  "
           "+ HC down old %8.1f new %8.1f (%+.1f%%) µs\n",
-          rows, name, same ? "equal" : "DIFFER", old_us, new_us,
+          rows, name, same ? "pass" : "FAIL", old_us, new_us,
           100.0 * (new_us - old_us) / old_us, old_chain, new_chain,
           100.0 * (new_chain - old_chain) / old_chain);
     }

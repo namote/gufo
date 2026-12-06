@@ -568,22 +568,10 @@ inline constexpr std::uint32_t kHcMixFusedMoeSlots = 16;
 /// zeroed once; every launch leaves its counters zero again, so captured
 /// graphs replay it. Launches sharing one state must be stream-ordered.
 std::size_t HcMixQ8FusedStateBytes();
-/// A GGUF decode batch's (1..8 tokens) HcCombineQ8_1, Q8_0 down projection,
-/// SiluScaleQ8_1, Q8_0 up projection and HcMixEpilogue (with mixed's Q8_1
-/// rows) in one launch, optionally preceded by MoeEpilogue: byte for byte
-/// their outputs (the up projection's gate rows are not stored). Only the
-/// model's 4 x 2560 streams and rank 320; false, with nothing launched,
-/// otherwise.
+/// Run combine, Q8 down/SiLU, Q8 up and the mixer epilogue in one launch
+/// for a compiled four-stream geometry. Optionally consumes MoE outputs.
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream);
-/// HcMixQ8Fused at Qwen4-35B-A3B's 4 x 2048 streams and rank 256
-/// (qwen4/hc_mix_fused.hip.cpp): byte for byte the separate kernels'
-/// outputs at that geometry; false, with nothing launched, for any other.
-/// Its state is HcMixQ8FusedQwen4StateBytes() zeroed bytes, under the same
-/// rules.
-std::size_t HcMixQ8FusedQwen4StateBytes();
-bool HcMixQ8FusedQwen4(void* state, const HcFusedMix& mix,
-                       std::uint32_t n_tokens, hipStream_t stream);
 /// HcCombine writing the normalized output as F16, the width the next
 /// mixer's projection and epilogue consume on the F16 mixer input route.
 /// A non-null `xn_q8` also receives the norm quantized into the tiled Q8
@@ -637,15 +625,11 @@ bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
                    std::uint32_t k_padded, void* x_q8, hipStream_t stream);
 /// Rows (decode/verify tokens) HcDownSiluQ8_1 takes.
 constexpr std::uint32_t kHcDecodeMaxRows = 8;
-/// The decode HC down projection (Q8_0 weights, 320 x 10240) of `rows`
-/// Q8_1 input rows into lo, then SiluScaleQ8_1(lo, scale, rows, 320,
-/// k_padded, lo_q8) in the same launch: each block owns one 32-row Q8_1
-/// group and finishes it in-block. Same arithmetic as
-/// qfn_mmq_q8_0_dense_vec_preq plus SiluScaleQ8_1. False on an unsupported
-/// call or a launch error (including weights whose K, `cols`, is not 10240).
+/// Scaled SiLU of a packed Q8 projection. Output groups contain 32 channels.
 bool HcDownSiluQ8_1(const void* weights, const void* input, float* lo,
                     float scale, std::uint32_t rows, std::uint32_t k_padded,
-                    void* lo_q8, hipStream_t stream, std::uint32_t cols);
+                    void* lo_q8, hipStream_t stream, std::uint32_t cols,
+                    std::uint32_t channels);
 /// Resolves HcDownSiluQ8_1's kernels before serving, without launching.
 hipError_t PrepareHcDecodeKernels();
 /// gate[i] = silu(gate[i]) * up[i], in place in `gate`.
@@ -729,11 +713,6 @@ void QuantizeHalfQ8_0(const void* half, void* q8, std::size_t count,
                       hipStream_t stream);
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
               std::size_t m, std::size_t k, hipStream_t stream);
-/// Native wave64 launch, selected by W8A8Gemm for wide output projections.
-void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
-                    std::size_t batch, std::size_t m, std::size_t k,
-                    hipStream_t stream);
-
 /// Q8_0 HC down projection [rank, hc_dim], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
 /// `rows` x `cols` describe the weights: any rows % 64 == 0 over

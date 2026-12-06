@@ -68,16 +68,6 @@ size_t qfn_mmq_q8_1_bytes(int N, int K);
 int qfn_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
                           hipStream_t stream);
 
-// Exact decode arithmetic for 1–8 rows, or up to 32 ungated rows.
-// Wide projections (M >= 8192, K = 2560) accept up to 48 ungated rows.
-// The 320×10240 HC projection also accepts larger multiples of eight.
-// Only N output rows are written.
-// One caller-quantized row through the plain one-row Q8_0 kernel
-// (mul_mat_vec_q8<1, false>), bypassing the read-ahead routes: a test
-// reference for qfn_mmq_q8_0_dense_vec_preq's N = 1 dispatch.
-int qfn_mmq_q8_0_vec1_plain_preq(const void* W_q8_0, const void* X_q8,
-                                 float* out_f32, int M, int K,
-                                 hipStream_t stream);
 // A Q6_K output head kept in its GGUF format, 1-8 caller-quantized rows.
 int qfn_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);

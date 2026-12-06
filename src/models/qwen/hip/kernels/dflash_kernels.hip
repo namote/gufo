@@ -9,8 +9,9 @@
 #include <limits>
 #include <stdexcept>
 
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/w8a8/quantize.hpp"
+#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 
 namespace gufo::hip::kernels {
 
@@ -19,31 +20,6 @@ namespace gufo::hip::kernels {
 // purely weight-bandwidth bound, and the draft only steers which tokens the
 // target verifies, so a draft-private Q8_0 copy cannot change an emitted token:
 // the verifier still runs the target's BF16 head.
-__global__ void dflash_quantize_bf16_to_q8_0_kernel(
-    const hip_bfloat16* __restrict__ source,
-    Q8_0Block* __restrict__ destination, uint64_t total_blocks) {
-  const uint64_t block =
-      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (block >= total_blocks) {
-    return;
-  }
-  const hip_bfloat16* values = source + (block * kQ8_0BlockSize);
-  float absolute_max = 0.0F;
-  for (uint32_t index = 0; index < kQ8_0BlockSize; ++index) {
-    absolute_max =
-        fmaxf(absolute_max, fabsf(static_cast<float>(values[index])));
-  }
-  const float scale = absolute_max / 127.0F;
-  const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
-  Q8_0Block& out = destination[block];
-  out.d = __float2half(scale);
-  for (uint32_t index = 0; index < kQ8_0BlockSize; ++index) {
-    const float quantized = roundf(static_cast<float>(values[index]) * inverse);
-    out.qs[index] =
-        static_cast<int8_t>(fminf(fmaxf(quantized, -127.0F), 127.0F));
-  }
-}
-
 void LaunchDFlashQuantizeBf16ToQ8_0(const void* bf16_source,
                                     void* q8_destination,
                                     std::size_t total_elements,
@@ -52,13 +28,9 @@ void LaunchDFlashQuantizeBf16ToQ8_0(const void* bf16_source,
       total_elements % kQ8_0BlockSize != 0) {
     return;
   }
-  const std::uint64_t total_blocks = total_elements / kQ8_0BlockSize;
-  constexpr std::uint32_t kThreads = 256;
-  const std::uint64_t grid = (total_blocks + kThreads - 1) / kThreads;
-  dflash_quantize_bf16_to_q8_0_kernel<<<static_cast<unsigned int>(grid),
-                                        kThreads, 0, stream>>>(
-      static_cast<const hip_bfloat16*>(bf16_source),
-      static_cast<Q8_0Block*>(q8_destination), total_blocks);
+  w8a8::QuantizeTiled<w8a8::Layout::kWeight>(
+      static_cast<const hip_bfloat16*>(bf16_source), q8_destination, nullptr,
+      total_elements / kQ8_0BlockSize, kQ8_0BlockSize, stream);
 }
 
 __global__ void dflash_grouped_dynamic_conv_kernel(

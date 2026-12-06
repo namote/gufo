@@ -75,7 +75,6 @@ struct Executor::DenseRun {
   const float* x;
   float* out;
   std::uint32_t rows;
-  const decoder::DenseLayout& layout;
   PlainPrefillLaunch plain;
   SmallGemmLaunch small;
   Exl3DecodeLaunch decode;
@@ -190,26 +189,12 @@ struct Executor::DenseRun {
     launch.input.q8 = e.s_.x_q8t;
     return true;
   }
-  bool vec_rows(unsigned first, unsigned count) {
-    const auto* q = static_cast<const std::uint8_t*>(launch.input.q8) +
-                    qfn_mmq_q8_1_bytes(first, w.cols);
-    if (qfn_mmq_q8_0_dense_vec_preq(w.data, nullptr, q,
-                                    out + std::size_t{first} * w.rows, w.rows,
-                                    count, w.cols, launch.stream) == 0)
+  bool vec() {
+    if (qfn_mmq_q8_0_dense_vec_preq(w.data, nullptr, launch.input.q8, out,
+                                    w.rows, rows, w.cols, launch.stream) == 0)
       return true;
     AssignError(error, "Q8_0 GEMV failed");
     return false;
-  }
-  bool vec() { return vec_rows(0, rows); }
-  bool batch_vec() {
-    const auto chunk = layout.chunk;
-    const auto whole = layout.group_full ? rows / chunk * chunk : 0U;
-    if (whole && !vec_rows(0, whole))
-      return false;
-    for (auto first = whole; first < rows; first += chunk)
-      if (!vec_rows(first, std::min(chunk, rows - first)))
-        return false;
-    return true;
   }
   static core::plan::KernelTable Kernels() {
     using D = DenseRun;
@@ -226,7 +211,6 @@ struct Executor::DenseRun {
             {"half_gemm", FamilyKernel<&D::half_gemm>},
             {"tiled_gemm", FamilyKernel<&D::tiled_gemm>},
             {"vec", FamilyKernel<&D::vec>},
-            {"batch_vec", FamilyKernel<&D::batch_vec>},
             {"pack_rows", FamilyKernel<&D::pack_rows>},
             {"pack_batch", FamilyKernel<&D::pack_batch>},
             {"tile", FamilyKernel<&D::tile>},
@@ -638,12 +622,6 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
                         : w.type == GgmlType::kF32  ? W::kFloat
                         : w.type == GgmlType::kBF16 ? W::kBfloat
                                                     : W::kHalf;
-    const auto chunk = [&](unsigned rows) {
-      return route::WideBatchChunk(routes_.wide_batch, c.hidden_size,
-                                   c.hc_low_rank, c.HcDim(), w.rows, w.cols,
-                                   rows, kDecodeRows);
-    };
-    const bool full = route::HcDownMmqSpecial(w.rows, w.cols);
     const auto precision = family == W::kBfloat ? HIP_R_16BF : HIP_R_16F;
     const bool library =
         !format_.stable_projections &&
@@ -667,13 +645,9 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
       descriptors = &entry->second;
     }
     const decoder::DenseGeometry geometry{
-        family,
-        format_.stable_projections,
+        family, format_.stable_projections,
         route::DenseF16Shape(w.rows, w.cols) &&
             w.cols <= model_->max_half_cols(),
-        full,
-        full ? kDecodeRows : chunk(64),
-        full ? kDecodeRows : chunk(40),
         library};
     auto table = kernels;
     if (library)
@@ -806,12 +780,10 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
       (batch && rows > kDecodeRows) * decoder::DenseBatch |
       (launch.stream == side_stream_) * DenseSide |
       bool(launch.input.half) * DenseHalf |
-      bool(launch.input.tiled) * DenseTiled | bool(launch.input.q8) * DenseQ8 |
-      (rows > 32 && rows <= 48) * DenseMid | (rows >= 64) * DenseLarge;
+      bool(launch.input.tiled) * DenseTiled | bool(launch.input.q8) * DenseQ8;
   const auto& p = (*weight.plans)[key];
   const auto family = p.layout.family;
-  if (q.data && q.k != w.cols &&
-      (family == DenseFamily::kVec || family == DenseFamily::kBatchVec)) {
+  if (q.data && q.k != w.cols && family == DenseFamily::kVec) {
     AssignError(error, "quantized input width mismatch");
     return false;
   }
@@ -830,7 +802,6 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
                  first ? q.x + std::size_t{first} * w.cols : q.x,
                  out + std::size_t{first} * w.rows,
                  std::min(piece, rows - first),
-                 p.layout,
                  weight.plain,
                  weight.small,
                  decoder,

@@ -83,7 +83,9 @@ struct Q8Sample {
 GUFO_TILED_HD inline Q8Sample QuantizeQ8Value(float value, float block_absmax) {
   const float d = block_absmax / 127.0F;
   const float inverse = d != 0.0F ? 1.0F / d : 0.0F;
-  return {d, static_cast<std::int8_t>(roundf(value * inverse))};
+  const float code = std::isfinite(inverse) ? value * inverse
+                                            : (value / block_absmax) * 127.0F;
+  return {d, static_cast<std::int8_t>(roundf(code))};
 }
 
 GUFO_TILED_HD inline void StoreQ8PayloadLane(void* y, std::size_t num_blocks,
@@ -170,30 +172,48 @@ __device__ __forceinline__ void StoreQ8ActLane(void* y, std::size_t batch,
   }
 }
 
-template<bool StoreActivationSum, typename T>
-__global__ void QuantizeActivationToQ8_1Kernel(const T* __restrict__ x,
-                                               void* __restrict__ y,
-                                               std::size_t batch,
-                                               std::size_t k) {
-  const std::size_t num_blocks = k / 32;
-  const std::size_t b_idx =
-      (blockIdx.x * (blockDim.x >> 5u)) + (threadIdx.x >> 5u);
-  const std::size_t lane_id = threadIdx.x & 31u;
-
-  const std::size_t total_blocks = batch * num_blocks;
-  if (b_idx >= total_blocks) {
+/// Zeroes the tail of the last token tile so a batch that is not a multiple of
+/// 16 cannot feed uninitialized scales into the GEMM epilogue.
+template<bool StoreActivationSum>
+__global__ void ZeroQ8ActTailKernel(void* __restrict__ y, std::size_t batch,
+                                    std::size_t num_blocks) {
+  const std::size_t tail = batch % kQ8ActTileTokens;
+  if (tail == 0) {
     return;
   }
-
-  const std::size_t tok = b_idx / num_blocks;
-  const std::size_t blk = b_idx % num_blocks;
-  const std::size_t elem_idx = (tok * k) + (blk * 32) + lane_id;
-
-  const float val = static_cast<float>(x[elem_idx]);
-  const auto sample = QuantizeQ8WaveLane(val);
-  StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, blk, lane_id,
-                                     sample.scale, sample.code);
+  const std::size_t tt = batch / kQ8ActTileTokens;
+  const std::size_t idx = (blockIdx.x * blockDim.x) + threadIdx.x;
+  const std::size_t lanes = kQ8ActTileTokens - tail;
+  if (idx >= num_blocks * lanes) {
+    return;
+  }
+  const std::size_t kb = idx / lanes;
+  const std::size_t tl = tail + (idx % lanes);
+  std::int8_t* tile = Q8ActTile(y, num_blocks, tt, kb);
+  reinterpret_cast<int4*>(tile + (tl * 16))[0] = {};
+  reinterpret_cast<int4*>(tile + 256 + (tl * 16))[0] = {};
+  *reinterpret_cast<float*>(tile + kQ8ActScaleOffset + (tl * sizeof(float))) =
+      0.0F;
+  if constexpr (StoreActivationSum) {
+    float* sums = Q8ActSumSidecar(y, batch, num_blocks * 32);
+    sums[(((tt * num_blocks) + kb) * kQ8ActTileTokens) + tl] = 0.0F;
+  }
 }
+
+template<bool StoreActivationSum>
+void LaunchZeroQ8ActTail(void* q8_1_out, std::size_t batch, std::size_t k,
+                         hipStream_t stream) {
+  const std::size_t tail = batch % kQ8ActTileTokens;
+  if (tail == 0) {
+    return;
+  }
+  const std::size_t num_blocks = k / 32;
+  const std::size_t work = num_blocks * (kQ8ActTileTokens - tail);
+  ZeroQ8ActTailKernel<StoreActivationSum>
+      <<<static_cast<unsigned int>((work + 255) / 256), 256, 0, stream>>>(
+          q8_1_out, batch, num_blocks);
+}
+
 #endif
 
 }  // namespace gufo::hip

@@ -12,20 +12,12 @@
 
 #include <cmath>
 
+#include "src/kernels/rocm/w8a8/block_dot.hpp"
+
 namespace gufo::hip {
 
 // Shared quantized block layouts + quant row-dot helpers for the decode and
 // prefill GPU paths, matching the CPU oracles in ggml_dequant.cpp.
-
-// block_q8_0 layout: {__half d; int8_t qs[32];}, 34 bytes, QK=32. Dominant
-// quant in the Q8_K_L model.
-constexpr std::size_t kQ8_0BlockSize = 32;
-
-struct Q8_0Block {
-  __half d;
-  std::int8_t qs[kQ8_0BlockSize];
-};
-static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 
 // opt-r4-q5k-q6k: block_q5_K layout ({half d; half dmin; uint8 scales[12];
 // uint8 qh[32]; uint8 qs[128]; }, 176 bytes, QK_K=256). Dequant-to-fp path:
@@ -55,21 +47,6 @@ struct Q6KBlock {
   __half d;
 };
 static_assert(sizeof(Q6KBlock) == 210, "block_q6_K must be 210 bytes");
-
-// opt-c1xx-q8k-gemv: block_q8_K layout ({ float d; int8_t qs[256];
-// int16_t bsums[16]; }, 292 bytes, QK_K=256). The dot runs AT Q8, not by
-// casting weights to fp16: each 256-wide fp32 x block is quantized in-register
-// to int8 (d_x = max|x|, scale = d_x/127) and accumulated as an int32 integer
-// MAC with qs; the single fp scale (d_w * scale_x) is applied at block end.
-// Requires K % 256 == 0.
-constexpr std::size_t kQ8KBlockSize = 256;
-
-struct Q8KBlock {
-  float d;
-  std::int8_t qs[kQ8KBlockSize];
-  std::int16_t bsums[16];
-};
-static_assert(sizeof(Q8KBlock) == 292, "block_q8_K must be 292 bytes");
 
 // opt-q4kxl: the Unsloth UD-Q4_K_XL Qwen3.8-27B shard mixes Q5_K, IQ4_XS,
 // Q4_K, Q6_K, IQ4_NL, Q3_K, IQ3_S and Q8_0. Pre-dequantizing the K-quants to
@@ -726,38 +703,16 @@ __device__ inline float QuantWarpBlockDot(
   const std::size_t b1 = (b0 + chunk < num_blocks) ? (b0 + chunk) : num_blocks;
   float sumf = 0.0F;
   switch (type) {
-    case core::GgmlType::kQ8_0: {
-      const auto* row_blocks = reinterpret_cast<const Q8_0Block*>(row);
-      for (std::size_t b = b0; b < b1; ++b) {
-        const Q8_0Block& wblk = row_blocks[b];
-        const float d_w = __half2float(wblk.d);
-        const TX* xb = x + (b * kQ8_0BlockSize);
-        float dot = static_cast<float>(wblk.qs[lane_id]) *
-                    static_cast<float>(xb[lane_id]);
-        for (int off = 16; off > 0; off >>= 1) {
-          dot += __shfl_xor(dot, off);
-        }
-        sumf += d_w * dot;
-      }
+    case core::GgmlType::kQ8_0:
+      sumf = Q8BlockLaneDot(base, row_idx, x, K, lane_id, warp_id, num_warps);
       break;
-    }
     case core::GgmlType::kQ8_K: {
       const auto* row_blocks = reinterpret_cast<const Q8KBlock*>(row);
       for (std::size_t b = b0; b < b1; ++b) {
-        const Q8KBlock& wblk = row_blocks[b];
-        const float d_w = wblk.d;
-        const TX* xb = x + (b * kQ8KBlockSize);
-        float dot = 0.0F;
-#pragma unroll
-        for (std::size_t k = 0; k < 8; ++k) {
-          const std::size_t idx = lane_id + (32 * k);
-          dot += static_cast<float>(wblk.qs[idx]) * static_cast<float>(xb[idx]);
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-          dot += __shfl_xor(dot, off);
-        }
-        sumf += d_w * dot;
+        sumf += Q8KBlockPartial(row_blocks[b], x + b * kQ8KBlockSize, lane_id);
       }
+      for (int off = 16; off > 0; off >>= 1)
+        sumf += __shfl_xor(sumf, off, 32);
       break;
     }
     // opt-q4kxl: Q5_K and Q6_K used to have hand-rolled branches here that

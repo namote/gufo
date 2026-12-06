@@ -11,8 +11,8 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
-#include "src/models/qwen/hip/ops/ssm.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/models/qwen/hip/ops/ssm.hpp"
 
 namespace gufo::hip {
 
@@ -92,21 +92,6 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
     for (std::size_t k = (K_vec * 8) + lane_id; k < hidden_size; k += 32) {
       dot += static_cast<float>(row[k]) * x[k];
     }
-  } else if (weight_type == core::GgmlType::kQ8_0) {
-    const std::size_t num_blocks = hidden_size / kQ8_0BlockSize;
-    const auto* row_blocks =
-        static_cast<const Q8_0Block*>(A) + (row_idx * num_blocks);
-    for (std::size_t b = lane_id; b < num_blocks; b += 32) {
-      const float* xb = x + (b * kQ8_0BlockSize);
-      const Q8_0Block& wblk = row_blocks[b];
-      const float d = __half2float(wblk.d);
-      float blk_dot = 0.0F;
-#pragma unroll
-      for (int i = 0; i < 32; ++i) {
-        blk_dot += static_cast<float>(wblk.qs[i]) * xb[i];
-      }
-      dot += d * blk_dot;
-    }
   } else if (weight_type != core::GgmlType::kF32) {
     dot = QuantWarpBlockDot(weight_type, A, row_idx, x, hidden_size, lane_id, 0,
                             1);
@@ -127,8 +112,7 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
   }
 
   if (weight_type == core::GgmlType::kBF16 ||
-      weight_type == core::GgmlType::kF32 ||
-      weight_type == core::GgmlType::kQ8_0) {
+      weight_type == core::GgmlType::kF32) {
     for (int offset = 16; offset > 0; offset >>= 1) {
       dot += __shfl_xor(dot, offset);
     }

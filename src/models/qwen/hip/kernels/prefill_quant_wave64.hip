@@ -13,8 +13,7 @@ bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
   const dim3 grid(static_cast<unsigned>((batch + 127) / 128),
                   static_cast<unsigned>((m + 127) / 128));
   const auto launch = [&]<core::GgmlType Type>() {
-    constexpr bool square =
-        Type == core::GgmlType::kQ8_0 || Type == core::GgmlType::kIQ4_XS;
+    constexpr bool square = Type == core::GgmlType::kIQ4_XS;
     WKQuantA8BlockedWmmaGEMMKernel<128, 128, 2, square ? 2 : 4, square ? 2 : 1,
                                    Type, 64>
         <<<grid, 256, 0, stream>>>(w, x, y, batch, m, k);
@@ -28,9 +27,6 @@ bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
       return true;
     case core::GgmlType::kQ6_K:
       launch.template operator()<core::GgmlType::kQ6_K>();
-      return true;
-    case core::GgmlType::kQ8_0:
-      launch.template operator()<core::GgmlType::kQ8_0>();
       return true;
     case core::GgmlType::kIQ4_XS:
       if (m > k) {

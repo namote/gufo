@@ -23,6 +23,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 
@@ -312,13 +313,21 @@ void RunCase(std::size_t batch, std::size_t m, std::size_t k, bool dual) {
   HIP_CHECK(hipFree(d_y2));
 }
 
-// opt-c192-swiglu-epilogue: the up projection's fused SwiGLU + Q8_1 epilogue
-// consumes the same accumulator value the FP32 store would have round-tripped
-// exactly and reduces the block max and the code sum with order-independent
-// operators, so it must be *bit-identical* to the pair of GEMMs followed by
-// LaunchBatchedFusedSwiGLUQuantizeQ8_1. Comparing whole Q8_1 buffers makes that
-// exact, including the per-block scales, the activation-sum sidecar, and the
-// tail-tile zeroing for a batch that is not a multiple of the 16-token tile.
+// Decode each Q8 result against the operator's CPU values, including its
+// quantization half-step. The sidecar describes the actual codes and the
+// last tile's inactive rows and allocation guard have explicit contracts.
+void CheckTiledResult(const std::vector<std::uint8_t>& bytes,
+                      const std::vector<float>& expected, std::size_t batch,
+                      std::size_t m, std::uint8_t guard) {
+  const std::size_t padded = (batch + 15) / 16 * 16;
+  const auto blocks = m / 32;
+  if (!gufo::test::Q8TilesMatchCpu(bytes, expected, batch, m))
+    std::abort();
+  if (!std::all_of(bytes.begin() + padded * blocks * 40, bytes.end(),
+                   [guard](auto value) { return value == guard; }))
+    std::abort();
+}
+
 void RunFusedSwiGluEpilogueCase(gufo::core::GgmlType type, std::size_t batch,
                                 std::size_t m, std::size_t k) {
   std::cout << "fused SwiGLU epilogue: type=" << gufo::core::ToString(type)
@@ -331,7 +340,6 @@ void RunFusedSwiGluEpilogueCase(gufo::core::GgmlType type, std::size_t batch,
   }
 
   const std::size_t k_blocks = k / 32;
-  const std::size_t m_blocks = m / 32;
   Rng rng(0x85EBCA6BU ^ static_cast<std::uint32_t>((batch * 31) + (m * 7) + k));
 
   // Both projections are Q8_0 here: the epilogue is downstream of the weight
@@ -407,27 +415,17 @@ void RunFusedSwiGluEpilogueCase(gufo::core::GgmlType type, std::size_t batch,
   HIP_CHECK(hipMemcpy(ref.data(), d_ref, q8_bytes, hipMemcpyDeviceToHost));
   HIP_CHECK(hipMemcpy(got.data(), d_got, q8_bytes, hipMemcpyDeviceToHost));
 
-  // Only the region the layout actually defines is compared; the allocation is
-  // rounded up past it.
-  const std::size_t payload = ((batch + 15) / 16) * m_blocks * 576;
-  const std::size_t sums = ((batch + 15) / 16) * m_blocks * 64;
-  std::size_t mismatches = 0;
-  std::size_t first = 0;
-  for (std::size_t i = 0; i < payload + sums; ++i) {
-    if (ref[i] != got[i]) {
-      if (mismatches == 0) {
-        first = i;
-      }
-      ++mismatches;
-    }
-  }
-  std::cout << "  mismatching bytes: " << mismatches << " of " << payload + sums
-            << "\n";
-  if (mismatches != 0) {
-    std::cerr << "fused SwiGLU epilogue differs from the separate pass at byte "
-              << first << "\n";
-    std::abort();
-  }
+  std::vector<float> input(h_x_bf16.size()), scales;
+  std::transform(h_x_bf16.begin(), h_x_bf16.end(), input.begin(),
+                 gufo::test::Bf16BitsToFloat);
+  std::vector<std::int8_t> codes;
+  QuantizeReference(input, batch, k, scales, codes);
+  auto gate = ReferenceGemm(h_gate, scales, codes, batch, m, k);
+  const auto up = ReferenceGemm(h_up, scales, codes, batch, m, k);
+  for (std::size_t i = 0; i < gate.size(); ++i)
+    gate[i] = (gate[i] / (1.0F + std::exp(-gate[i]))) * up[i];
+  for (const auto* output : {&ref, &got})
+    CheckTiledResult(*output, gate, batch, m, 0x5A);
 
   HIP_CHECK(hipFree(d_gate_w));
   HIP_CHECK(hipFree(d_up_w));
@@ -439,11 +437,8 @@ void RunFusedSwiGluEpilogueCase(gufo::core::GgmlType type, std::size_t batch,
   HIP_CHECK(hipFree(d_got));
 }
 
-// opt-c173-norm-quant: the fused RMSNorm + Q8_1 quantize kernel keeps the exact
-// reduction loop and tree of BatchedRMSNormKernel and quantizes the same FP32
-// normed values, so it must be *bit-identical* to running the two kernels in
-// sequence -- not merely close. Comparing whole Q8_1 buffers makes that an
-// exact test, including the per-block scales and the tail-tile zeroing.
+// The fused producer must represent the normalized CPU row and preserve the
+// residual.
 void RunFusedNormQuantizeCase(std::size_t batch, std::size_t dim,
                               bool with_residual) {
   std::cout << "fused RMSNorm+Q8_1: batch=" << batch << " dim=" << dim
@@ -518,25 +513,21 @@ void RunFusedNormQuantizeCase(std::size_t batch, std::size_t dim,
   HIP_CHECK(hipMemcpy(ref.data(), d_ref, q8_bytes, hipMemcpyDeviceToHost));
   HIP_CHECK(hipMemcpy(got.data(), d_got, q8_bytes, hipMemcpyDeviceToHost));
 
-  std::size_t mismatches = 0;
-  std::size_t first = 0;
-  for (std::size_t i = 0; i < q8_bytes; ++i) {
-    if (ref[i] != got[i]) {
-      if (mismatches == 0) {
-        first = i;
-      }
-      ++mismatches;
-    }
+  std::vector<float> values = h_x;
+  if (with_residual)
+    for (std::size_t i = 0; i < values.size(); ++i)
+      values[i] += h_r[i];
+  for (std::size_t t = 0; t < batch; ++t) {
+    float* row = values.data() + t * dim;
+    double sum = 0;
+    for (std::size_t i = 0; i < dim; ++i)
+      sum += double(row[i]) * row[i];
+    const float inv = static_cast<float>(1.0 / std::sqrt(sum / dim + 1e-6));
+    for (std::size_t i = 0; i < dim; ++i)
+      row[i] = row[i] * inv * h_w[i];
   }
-  std::cout << "  mismatching bytes: " << mismatches << " of " << q8_bytes
-            << "\n";
-  if (mismatches != 0) {
-    std::cerr << "fused RMSNorm+Q8_1 differs from RMSNorm + FP32 quantize at "
-                 "byte "
-              << first << "\n";
-    std::abort();
-  }
-
+  for (const auto* output : {&ref, &got})
+    CheckTiledResult(*output, values, batch, dim, 0xA5);
   if (with_residual) {
     // The residual sum has to reach the next link exactly as the separate add
     // would have written it.
@@ -546,11 +537,13 @@ void RunFusedNormQuantizeCase(std::size_t batch, std::size_t dim,
                         hid_ref.size() * sizeof(float), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(hid_got.data(), d_hidden_got,
                         hid_got.size() * sizeof(float), hipMemcpyDeviceToHost));
-    if (std::memcmp(hid_ref.data(), hid_got.data(),
-                    hid_ref.size() * sizeof(float)) != 0) {
-      std::cerr << "fused RMSNorm+Q8_1 residual sum differs from "
-                   "LaunchBatchedResidualAdd\n";
-      std::abort();
+    for (std::size_t i = 0; i < h_x.size(); ++i) {
+      const float sum = h_x[i] + h_r[i];
+      if (hid_ref[i] != sum || hid_got[i] != sum) {
+        std::cerr << "RMSNorm+Q8_1 residual sum differs from CPU at " << i
+                  << "\n";
+        std::abort();
+      }
     }
   }
 

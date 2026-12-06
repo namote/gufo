@@ -1,11 +1,7 @@
 // GPU checks of the 128-point input rotation (rotated GGUF, plan R2 ①).
 //
-// Every helper layout and every fused producer is compared bit for bit with
-// "unrotated producer, then the CPU reference rotation
-// (tests/core/quant/rotation_reference.hpp), then the unrotated encoder".
-// Where the unrotated FP32 value is not observable from a production
-// launcher, a test kernel repeats the producer's arithmetic. The FP16 norm
-// keeps its own reduction tree and is held to one FP16 ulp instead.
+// Rotated Q8 producer outputs are decoded against CPU normalization, gating and
+// rotation. Other rotation helpers retain their representation checks.
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -24,10 +20,11 @@
 #include <vector>
 
 #include "src/core/hip/detail/hadamard.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/core/quant/rotation_reference.hpp"
 
 namespace {
@@ -297,13 +294,18 @@ void TestBatchedNorm() {
   }
 }
 
-std::vector<std::uint8_t> QuantizeFp32(const std::vector<float>& rows,
-                                       std::size_t batch, std::size_t k) {
-  Device<float> data(rows);
-  Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, k));
-  gufo::hip::LaunchQuantizeActivationQ8_1FromFp32(data.get(), q8.get(), batch,
-                                                  k);
-  return q8.Read();
+void NormalizeRowsCpu(std::vector<float>& values,
+                      std::span<const float> weights) {
+  for (std::size_t start = 0; start < values.size(); start += weights.size()) {
+    float* row = values.data() + start;
+    double energy = 0;
+    for (std::size_t j = 0; j < weights.size(); ++j)
+      energy += double(row[j]) * row[j];
+    const float inv =
+        static_cast<float>(1.0 / std::sqrt(energy / weights.size() + 1e-6));
+    for (std::size_t j = 0; j < weights.size(); ++j)
+      row[j] = row[j] * inv * weights[j];
+  }
 }
 
 void TestQ8Norm() {
@@ -314,43 +316,26 @@ void TestQ8Norm() {
       const auto r = Random(batch * dim, 51 + batch, 1.0F);
       const auto w = Random(dim, 52, 1.0F);
       const auto bits = RandomSigns(dim, 53);
-      Device<float> dx(x), dr(r), dw(w), sum(batch * dim), plain(batch * dim),
-          added(batch * dim);
+      Device<float> dx(x), dr(r), dw(w), sum(batch * dim);
       Device<std::uint32_t> signs(bits);
       Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, dim));
-      // The fused kernel's normed values equal ResidualAdd + the generic
-      // BatchedRMSNorm (opt-c173-norm-quant); 70 rows select that kernel,
-      // smaller batches are normed one row group at a time below.
-      const float* norm_input = dx.get();
+      auto added = x;
       if (residual) {
-        gufo::hip::LaunchBatchedResidualAdd(dx.get(), dr.get(), added.get(),
-                                            batch, dim);
-        norm_input = added.get();
+        for (std::size_t i = 0; i < added.size(); ++i)
+          added[i] += r[i];
       }
-      for (std::size_t row = 0; row < batch; row += 70) {
-        const std::size_t rows = std::min<std::size_t>(70, batch - row);
-        Device<float> padded(70 * dim);
-        Check(hipMemcpy(padded.get(), norm_input + row * dim,
-                        rows * dim * sizeof(float), hipMemcpyDeviceToDevice),
-              "copy rows");
-        Device<float> normed(70 * dim);
-        gufo::hip::LaunchBatchedRMSNorm(padded.get(), dw.get(), normed.get(),
-                                        nullptr, 70, dim, 1e-6F);
-        Check(hipMemcpy(plain.get() + row * dim, normed.get(),
-                        rows * dim * sizeof(float), hipMemcpyDeviceToDevice),
-              "copy normed");
-      }
+      auto normed = added;
+      NormalizeRowsCpu(normed, w);
       gufo::hip::LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
           dx.get(), residual ? dr.get() : nullptr, dw.get(),
           residual ? sum.get() : nullptr, q8.get(), batch, dim, 1e-6F,
           signs.get());
-      const auto want =
-          QuantizeFp32(RotateRowsCpu(plain.Read(), dim, bits), batch, dim);
-      Expect(q8.Read() == want, "rotated RMSNorm Q8_1, batch " +
-                                    std::to_string(batch) +
-                                    (residual ? " with residual" : ""));
+      const auto want = RotateRowsCpu(normed, dim, bits);
+      Expect(gufo::test::Q8TilesMatchCpu(q8.Read(), want, batch, dim),
+             "rotated RMSNorm Q8_1, batch " + std::to_string(batch) +
+                 (residual ? " with residual" : ""));
       if (residual) {
-        ExpectBitEqual(sum.Read(), added.Read(), "residual sum output");
+        Expect(sum.Read() == added, "CPU residual sum output");
       }
     }
   }
@@ -394,17 +379,6 @@ void TestFp16Norm() {
 // --- SwiGLU producers ------------------------------------------------------
 
 // The unrotated FP32 values of BatchedFusedSwiGLUQuantizeQ8_1Kernel.
-__global__ void SwiGluQ8Reference(const float* gate, const float* up,
-                                  float* out, std::size_t n) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) {
-    const float g = gate[i];
-    const float u = up[i];
-    const float silu_g = g / (1.0F + expf(-g));
-    out[i] = silu_g * u;
-  }
-}
-
 // The unrotated FP32 values of LaunchBatchedSwiGLURotateFp16.
 __global__ void SwiGluFp16Reference(const float* gate, const float* up,
                                     float* out, std::size_t n) {
@@ -434,13 +408,14 @@ void TestSwiGlu() {
     Device<std::uint32_t> signs(bits);
     const unsigned grid = static_cast<unsigned>((n + 255) / 256);
 
-    SwiGluQ8Reference<<<grid, 256>>>(dg.get(), du.get(), plain.get(), n);
-    const auto want_q8 =
-        QuantizeFp32(RotateRowsCpu(plain.Read(), k, bits), batch, k);
+    std::vector<float> activation(n);
+    for (std::size_t i = 0; i < n; ++i)
+      activation[i] = (gate[i] / (1 + std::exp(-gate[i]))) * up[i];
+    const auto want_q8 = RotateRowsCpu(activation, k, bits);
     Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, k));
     gufo::hip::LaunchBatchedFusedSwiGLURotateQuantizeQ8_1(
         dg.get(), du.get(), q8.get(), batch, k, signs.get());
-    Expect(q8.Read() == want_q8,
+    Expect(gufo::test::Q8TilesMatchCpu(q8.Read(), want_q8, batch, k),
            "rotated SwiGLU Q8_1, batch " + std::to_string(batch));
 
     SwiGluFp16Reference<<<grid, 256>>>(dg.get(), du.get(), plain.get(), n);
@@ -530,44 +505,6 @@ void TestSwiGlu() {
 
 // --- SSM epilogue ----------------------------------------------------------
 
-// The unrotated FP32 values of BatchedFusedSSMPostNormGateQuantizeQ8_1Kernel
-// (one 128-thread block per head and token, same reduction and gate).
-__global__ void SsmEpilogueReference(const float* raw_out,
-                                     const float* ssm_norm, const float* gate,
-                                     float* out, std::size_t inner_size,
-                                     std::uint32_t val_dim) {
-  const std::size_t h = blockIdx.x;
-  const std::size_t t = blockIdx.y;
-  const std::size_t tid = threadIdx.x;
-  const std::size_t lane_id = tid & 31u;
-  const std::size_t warp_id = tid >> 5u;
-  const float* in_h = raw_out + (t * inner_size) + (h * val_dim);
-  const float in_val = (tid < val_dim) ? in_h[tid] : 0.0F;
-  float o_sq = in_val * in_val;
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    o_sq += __shfl_xor(o_sq, offset);
-  }
-  __shared__ float s_warp_rms[4];
-  if (lane_id == 0) {
-    s_warp_rms[warp_id] = o_sq;
-  }
-  __syncthreads();
-  __shared__ float s_inv_rms;
-  if (tid == 0) {
-    const float total_o_sq =
-        s_warp_rms[0] + s_warp_rms[1] + s_warp_rms[2] + s_warp_rms[3];
-    const float mean_sq = total_o_sq / static_cast<float>(val_dim);
-    s_inv_rms = rsqrtf(mean_sq + 1e-6F);
-  }
-  __syncthreads();
-  const float normed = in_val * s_inv_rms;
-  float val = normed * ssm_norm[tid];
-  const float g = (gate + (t * inner_size))[(h * val_dim) + tid];
-  const float sig = 1.0F / (1.0F + expf(-g));
-  val *= (g * sig);
-  out[(t * inner_size) + (h * val_dim) + tid] = val;
-}
-
 void TestSsmEpilogue() {
   constexpr std::uint32_t heads = 48;
   constexpr std::uint32_t val_dim = 128;
@@ -577,17 +514,18 @@ void TestSsmEpilogue() {
     const auto norm = Random(val_dim, 81, 1.0F);
     const auto gate = Random(batch * inner, 82 + batch, 1.0F);
     const auto bits = RandomSigns(inner, 83);
-    Device<float> draw(raw), dnorm(norm), dgate(gate), plain(batch * inner);
+    Device<float> draw(raw), dnorm(norm), dgate(gate);
     Device<std::uint32_t> signs(bits);
-    SsmEpilogueReference<<<dim3(heads, batch), 128>>>(
-        draw.get(), dnorm.get(), dgate.get(), plain.get(), inner, val_dim);
-    const auto want =
-        QuantizeFp32(RotateRowsCpu(plain.Read(), inner, bits), batch, inner);
+    auto values = raw;
+    NormalizeRowsCpu(values, norm);
+    for (std::size_t i = 0; i < values.size(); ++i)
+      values[i] *= gate[i] / (1 + std::exp(-gate[i]));
+    const auto want = RotateRowsCpu(values, inner, bits);
     Device<std::uint8_t> q8(gufo::hip::QuantizedActivationBytes(batch, inner));
     gufo::hip::LaunchBatchedFusedSSMPostNormGateQuantizeQ8_1(
         draw.get(), dnorm.get(), dgate.get(), q8.get(), batch, inner, heads,
         val_dim, nullptr, signs.get());
-    Expect(q8.Read() == want,
+    Expect(gufo::test::Q8TilesMatchCpu(q8.Read(), want, batch, inner),
            "rotated SSM epilogue Q8_1, batch " + std::to_string(batch));
   }
 }

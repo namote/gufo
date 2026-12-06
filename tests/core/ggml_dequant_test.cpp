@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <string>
@@ -17,6 +18,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 
 namespace {
 
@@ -24,15 +26,28 @@ namespace {
 // stride.
 void TestTiledQ8Activation() {
   constexpr std::size_t rows = 17, blocks = 2;
-  std::array<std::int8_t, 4 * 576> payload{}, expected{};
+  std::array<std::int8_t, 4 * 576> payload{};
+  std::array<float, rows * blocks * 32> source{};
+  for (const float peak : {0.0F, 1e-37F, 1.0F}) {
+    for (const float value : {0.0F, peak, -peak, peak * .5F, -peak * .5F}) {
+      const auto sample = gufo::hip::QuantizeQ8Value(value, peak);
+      const double error =
+          std::abs(static_cast<double>(sample.code) * sample.scale - value);
+      const double half_step = static_cast<double>(peak) / 254;
+      if (error > half_step +
+                      127 * double(std::numeric_limits<float>::denorm_min()) ||
+          std::abs(int(sample.code)) > 127 ||
+          (peak == 0 && (sample.scale != 0 || sample.code != 0))) {
+        std::cerr << "Invalid Q8 sample for F32 value " << value
+                  << " at absmax " << peak << "\n";
+        std::exit(1);
+      }
+    }
+  }
   for (std::size_t token = 0; token < rows; ++token) {
     for (std::size_t block = 0; block < blocks; ++block) {
       const float scale =
           token + block == 0 ? 0.0F : std::ldexp(1.0F, (token + block) % 5);
-      const auto tile = (token / 16 * blocks + block) * 576;
-      const auto row = token % 16;
-      std::memcpy(expected.data() + tile + 512 + row * sizeof(float), &scale,
-                  sizeof(float));
       for (std::size_t lane = 0; lane < 32; ++lane) {
         float value =
             static_cast<float>((lane + 3 * token + 7 * block) % 63) - 31.5F;
@@ -44,15 +59,24 @@ void TestTiledQ8Activation() {
             gufo::hip::QuantizeQ8Value(value * scale, 127.0F * scale);
         gufo::hip::StoreQ8PayloadLane(payload.data(), blocks, token, block,
                                       lane, sample);
-        expected[tile + lane / 16 * 256 + row * 16 + lane % 16] =
-            scale == 0 ? 0 : static_cast<std::int8_t>(std::lround(value));
+        source[(token * blocks + block) * 32 + lane] = value * scale;
       }
     }
   }
-  if (payload != expected) {
-    std::cerr << "Tiled Q8 bytes differ from the FP32 reference\n";
-    std::exit(1);
-  }
+  for (std::size_t t = 0; t < 32; ++t)
+    for (std::size_t b = 0; b < blocks; ++b) {
+      const auto values = t < rows ? std::span<const float>(source).subspan(
+                                         (t * blocks + b) * 32, 32)
+                                   : std::span<const float>{};
+      if (!gufo::test::Q8TileMatchesCpu(
+              {reinterpret_cast<const std::uint8_t*>(payload.data()),
+               payload.size()},
+              rows, blocks * 32, t, b, values, false)) {
+        std::cerr << "Tiled Q8 disagrees with F32 input at token " << t
+                  << " block " << b << "\n";
+        std::exit(1);
+      }
+    }
 }
 
 constexpr std::size_t kBlockElements = 256;

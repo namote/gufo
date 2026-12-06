@@ -1,9 +1,10 @@
 #if defined(ENGINE_ENABLE_HIP)
-#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
-
 #include <stdexcept>
 
 #include "src/core/hip/detail/hadamard.hpp"
+#include "src/kernels/rocm/w8a8/gemm.hpp"
+#include "src/kernels/rocm/w8a8/quantize.hpp"
+#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 
 namespace gufo::hip {
@@ -88,22 +89,16 @@ __global__ void BatchedFusedRMSNormQuantizeQ8_1Kernel(
   }
 
   // One wave per 32-element quantization block, matching
-  // QuantizeActivationToQ8_1Kernel's per-block scale and rounding exactly.
+  // the tiled activation layout's per-block scale and rounding exactly.
   const std::size_t num_blocks = dim / 32;
   const std::size_t lane_id = tid & 31u;
   const std::size_t wave_id = tid >> 5u;
   const std::size_t waves = block_size >> 5u;
   for (std::size_t blk = wave_id; blk < num_blocks; blk += waves) {
     const float val = s_row[(blk * 32) + lane_id];
-    float max_abs = fabsf(val);
-    for (int off = 16; off > 0; off >>= 1) {
-      max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off));
-    }
-    const float d = max_abs / 127.0F;
-    const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-    const std::int8_t q = static_cast<std::int8_t>(roundf(val * id));
+    const auto sample = QuantizeQ8WaveLane(val);
     StoreQ8ActLane<StoreActivationSum>(q8_out, batch_size, num_blocks, b, blk,
-                                       lane_id, d, q);
+                                       lane_id, sample.scale, sample.code);
   }
 }
 
@@ -189,43 +184,9 @@ __global__ void BatchedFusedSSMPostNormGateQuantizeQ8_1Kernel(
   // Each wave of the block owns one whole 32-element quantization block.
   const std::size_t num_blocks = inner_size / 32;
   const std::size_t blk = ((h * val_dim) + tid) / 32;
-  float max_abs = fabsf(val);
-  for (int off = 16; off > 0; off >>= 1) {
-    max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off));
-  }
-  const float d = max_abs / 127.0F;
-  const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-  const std::int8_t q = static_cast<std::int8_t>(roundf(val * id));
+  const auto sample = QuantizeQ8WaveLane(val);
   StoreQ8ActLane<StoreActivationSum>(q8_out, batch_size, num_blocks, t, blk,
-                                     lane_id, d, q);
-}
-
-/// Zeroes the tail of the last token tile so a batch that is not a multiple of
-/// 16 cannot feed uninitialized scales into the GEMM epilogue.
-template<bool StoreActivationSum>
-__global__ void ZeroQ8ActTailKernel(void* __restrict__ y, std::size_t batch,
-                                    std::size_t num_blocks) {
-  const std::size_t tail = batch % kQ8ActTileTokens;
-  if (tail == 0) {
-    return;
-  }
-  const std::size_t tt = batch / kQ8ActTileTokens;
-  const std::size_t idx = (blockIdx.x * blockDim.x) + threadIdx.x;
-  const std::size_t lanes = kQ8ActTileTokens - tail;
-  if (idx >= num_blocks * lanes) {
-    return;
-  }
-  const std::size_t kb = idx / lanes;
-  const std::size_t tl = tail + (idx % lanes);
-  std::int8_t* tile = Q8ActTile(y, num_blocks, tt, kb);
-  reinterpret_cast<int32x4_t*>(tile + (tl * 16))[0] = {};
-  reinterpret_cast<int32x4_t*>(tile + 256 + (tl * 16))[0] = {};
-  *reinterpret_cast<float*>(tile + kQ8ActScaleOffset + (tl * sizeof(float))) =
-      0.0F;
-  if constexpr (StoreActivationSum) {
-    float* sums = Q8ActSumSidecar(y, batch, num_blocks * 32);
-    sums[(((tt * num_blocks) + kb) * kQ8ActTileTokens) + tl] = 0.0F;
-  }
+                                     lane_id, sample.scale, sample.code);
 }
 
 template<bool StoreActivationSum>
@@ -251,17 +212,9 @@ __global__ void BatchedFusedSwiGLUQuantizeQ8_1Kernel(
   const float silu_g = g / (1.0F + expf(-g));
   const float val = silu_g * u;
 
-  float max_abs = fabsf(val);
-  for (int off = 16; off > 0; off >>= 1) {
-    max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off));
-  }
-
-  const float d = max_abs / 127.0F;
-  const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-  const int8_t q = static_cast<int8_t>(roundf(val * id));
-
-  StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, blk, lane_id, d,
-                                     q);
+  const auto sample = QuantizeQ8WaveLane(val);
+  StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, blk, lane_id,
+                                     sample.scale, sample.code);
 }
 
 // SwiGLU, rotation and tiled Q8_1 quantization for a rotated ffn_down input.
@@ -311,592 +264,9 @@ __launch_bounds__(256) __global__ void BatchedFusedSwiGLURotateQuantizeQ8_1Kerne
 #pragma unroll
   for (unsigned b = 0; b < 4; ++b) {
     const float val = staged[(b * 32) + lane_id];
-    float max_abs = fabsf(val);
-    for (int off = 16; off > 0; off >>= 1) {
-      max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off));
-    }
-    const float d = max_abs / 127.0F;
-    const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-    const int8_t q = static_cast<int8_t>(roundf(val * id));
-    StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok,
-                                       (seg * 4) + b, lane_id, d, q);
-  }
-}
-
-// opt-c192-swiglu-epilogue: SwiGLU + tiled Q8_1 quantization straight out of a
-// blocked GEMM's accumulator.
-//
-// The FFN up projection's only consumer is SwiGLU, whose only consumer is the
-// Q8_1 activation ffn_down reads. Writing the FP32 intermediate therefore costs
-// 143 MB of stores per layer at batch 2048 and another 143 MB of loads in a
-// separate bandwidth-bound pass, to reproduce a value the GEMM already had in a
-// register.
-//
-// Two shape facts make the fused form possible without any cross-wave traffic:
-//
-//   * A wave's two row subtiles are rows [32*wave_row, 32*wave_row+32) of the
-//     macro tile, which is exactly one 32-element quantization block of the
-//     *next* GEMM's K dimension. So one wave owns every value a block scale
-//     depends on.
-//   * Staging both subtiles through the wave's LDS slot puts one token's
-//     sixteen rows in sixteen consecutive lanes, so the gate load is one
-//     64-byte segment, the code stores are one 16-byte segment, and the max
-//     reduction is four `__shfl_xor` inside a half-wave.
-//
-// Bit-identical to LaunchBatchedFusedSwiGLUQuantizeQ8_1 over the same inputs:
-// `acc` is the float the FP32 store would have round-tripped exactly, `gate`
-// comes from the same buffer, and `fmaxf` and integer addition are
-// order-independent so the changed reduction shape cannot move a result.
-template<int TokTiles, bool StoreActivationSum>
-__device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
-    const float (*acc_lo)[8], const float (*acc_hi)[8], float* scratch_lo,
-    float* scratch_hi, const float* __restrict__ gate,
-    void* __restrict__ q8_out, std::size_t batch, std::size_t m,
-    std::size_t r_base, std::size_t t_base, int lane_id) {
-  const int sub_lane = lane_id & 15;
-  const int half_id = lane_id >> 4;
-  const std::size_t num_blocks = m / 32;
-  const std::size_t blk = r_base / 32;
-#pragma unroll
-  for (int j = 0; j < TokTiles; ++j) {
-#pragma unroll
-    for (int l = 0; l < 8; ++l) {
-      scratch_lo[(sub_lane * 16) + (2 * l) + half_id] = acc_lo[j][l];
-      scratch_hi[(sub_lane * 16) + (2 * l) + half_id] = acc_hi[j][l];
-    }
-    __builtin_amdgcn_wave_barrier();
-    const std::size_t t0 = t_base + static_cast<std::size_t>(j * 16);
-    std::int8_t* tile =
-        Q8ActTile(q8_out, num_blocks, t0 / kQ8ActTileTokens, blk);
-    // Every gate load for this tile is issued before any of the dependent math.
-    // This epilogue runs after the K loop, so unlike the GEMM body there is no
-    // other work left to hide memory latency behind: one load per step would
-    // serialize sixteen round trips per tile, which measured as most of the
-    // epilogue's cost. Sixteen floats per lane is sixteen registers, and the
-    // block's whole gate panel (64 KiB) is far too large to stage instead.
-    // A token past the batch contributes nothing and must not read `gate` out
-    // of bounds; its tile slot is zeroed by ZeroQ8ActTailKernel, exactly as on
-    // the separate-pass route.
-    float g_lo[8];
-    float g_hi[8];
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
-      const int flat = (s * 32) + lane_id;
-      const std::size_t tok = t0 + static_cast<std::size_t>(flat >> 4);
-      const std::size_t row_base =
-          (tok * m) + r_base + static_cast<std::size_t>(flat & 15);
-      const bool live = tok < batch;
-      g_lo[s] = live ? gate[row_base] : 0.0F;
-      g_hi[s] = live ? gate[row_base + 16] : 0.0F;
-    }
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
-      const int flat = (s * 32) + lane_id;
-      const int tl = flat >> 4;
-      const int row = flat & 15;
-      const std::size_t tok = t0 + static_cast<std::size_t>(tl);
-      const bool live = tok < batch;
-      float v_lo = 0.0F;
-      float v_hi = 0.0F;
-      if (live) {
-        v_lo = (g_lo[s] / (1.0F + expf(-g_lo[s]))) * scratch_lo[flat];
-        v_hi = (g_hi[s] / (1.0F + expf(-g_hi[s]))) * scratch_hi[flat];
-      }
-      float max_abs = fmaxf(fabsf(v_lo), fabsf(v_hi));
-#pragma unroll
-      for (int off = 8; off > 0; off >>= 1) {
-        max_abs = fmaxf(max_abs, __shfl_xor(max_abs, off, 16));
-      }
-      const float d = max_abs / 127.0F;
-      const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-      const auto q_lo = static_cast<std::int8_t>(roundf(v_lo * id));
-      const auto q_hi = static_cast<std::int8_t>(roundf(v_hi * id));
-      if (live) {
-        tile[(tl * 16) + row] = q_lo;
-        tile[256 + (tl * 16) + row] = q_hi;
-        if (row == 0) {
-          *reinterpret_cast<float*>(
-              tile + kQ8ActScaleOffset +
-              (static_cast<std::size_t>(tl) * sizeof(float))) = d;
-        }
-      }
-      if constexpr (StoreActivationSum) {
-        int qsum = static_cast<int>(q_lo) + static_cast<int>(q_hi);
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
-          qsum += __shfl_xor(qsum, off, 16);
-        }
-        if (live && row == 0) {
-          float* sums = Q8ActSumSidecar(q8_out, batch, m);
-          sums[(((t0 / kQ8ActTileTokens * num_blocks) + blk) *
-                kQ8ActTileTokens) +
-               static_cast<std::size_t>(tl)] = d * static_cast<float>(qsum);
-        }
-      }
-    }
-    __builtin_amdgcn_wave_barrier();
-  }
-}
-
-template<bool SubOpsel>
-__device__ __forceinline__ int32x8_t Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
-                                                       int32x8_t c) {
-#if defined(__has_builtin) && \
-    __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
-                                                    SubOpsel);
-#else
-  return c;
-#endif
-}
-
-// Two-dimensionally blocked W8A8 WMMA GEMM (opt-c163-blocked-w8a8).
-//
-// Traffic per multiply-accumulate is 34/(32*BN) bytes of weight and
-// 36/(32*BM) bytes of activation. The previous 16-row macro tile therefore
-// re-read the whole activation panel m/16 times (1088x, ~12.8 GB for the FFN
-// shape at batch 2048), which dominated everything else. Blocking both
-// dimensions at 128 cuts that to m/128 and lifts the kernel from 35% to 58% of
-// the measured 55.07 TOPS WMMA int8 ceiling.
-//
-//   block = BM rows x BN tokens, BK 32-element K blocks per LDS stage
-//   waves = WM row groups x WN token groups (WM*WN == 8)
-//   wave  = (BM/WM) rows x (BN/WN) tokens
-//
-// Weights are read from the production row-major block_q8_0 layout, so no
-// second copy of the model is needed; activations arrive in the tiled layout
-// the quantize kernel emits. Accumulation order over K blocks is unchanged from
-// the 16-row kernel, so results are bit-identical.
-template<int BM, int BN, int BK, int WM, int WN, bool FusedSwiGluQuant = false,
-         bool StoreActivationSum = false>
-__launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
-    const void* __restrict__ w, const void* __restrict__ x_blocks,
-    float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
-    const float* __restrict__ swiglu_gate = nullptr,
-    void* __restrict__ q8_out = nullptr) {
-  static_assert(WM * WN == 8, "256 threads is 8 waves");
-  static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
-  static_assert(BN / 16 <= 8,
-                "the activation stage assigns one wave per token subtile");
-  constexpr int kRowTiles = BM / 16;
-  constexpr int kTokTiles = BN / 16;
-  constexpr int kWaveRowTiles = kRowTiles / WM;
-  constexpr int kWaveTokTiles = kTokTiles / WN;
-
-  __shared__ int32x4_t s_a[BK][kRowTiles][32];
-  __shared__ float s_dw[BK][kRowTiles][16];
-  __shared__ int32x4_t s_b[BK][kTokTiles][32];
-  __shared__ float s_dx[BK][kTokTiles][16];
-
-  const auto* w_blocks = static_cast<const Q8_0Block*>(w);
-  const std::size_t num_blocks = k / 32;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int wave_id = tid >> 5;
-  const int lane_id = tid & 31;
-  const int sub_lane = lane_id & 15;
-  const int half_id = lane_id >> 4;
-  const int wave_row = wave_id / WN;
-  const int wave_tok = wave_id % WN;
-
-  const std::size_t r_block = static_cast<std::size_t>(blockIdx.y) * BM;
-  const std::size_t t_block = static_cast<std::size_t>(blockIdx.x) * BN;
-  const std::size_t tt_block = t_block / kQ8ActTileTokens;
-
-  float acc[kWaveRowTiles][kWaveTokTiles][8];
-#pragma unroll
-  for (int i = 0; i < kWaveRowTiles; ++i) {
-#pragma unroll
-    for (int j = 0; j < kWaveTokTiles; ++j) {
-#pragma unroll
-      for (int l = 0; l < 8; ++l) {
-        acc[i][j][l] = 0.0F;
-      }
-    }
-  }
-
-  // Staging registers for the next K stage. Fetching one stage ahead lets the
-  // latency of the scattered 34-byte block_q8_0 reads overlap the WMMA work
-  // instead of gating the LDS fill.
-  constexpr int kPrefetch = (BM * BK) / 256;
-  int32x4_t r_q0[kPrefetch];
-  int32x4_t r_q1[kPrefetch];
-  float r_dw[kPrefetch];
-  int32x4_t r_b[BK];
-  float r_dx[BK];
-  const int b_tile = wave_id;  // one wave per token subtile
-
-  // opt-c179-gemm-addressing. An ISA dump of this kernel put only 64 of its
-  // 2752 instructions in WMMA: ~309 were exec-mask manipulation
-  // (`s_and_saveexec_b32` / `s_or_b32` / `s_and_b32`) from the per-thread
-  // bounds guards below, and ~265 were 64-bit address arithmetic
-  // (`v_mad_u64_u32`, `v_add_co_u32`) from recomputing `(r * num_blocks) + kb`
-  // per stage. Both go away here:
-  //
-  //   * Every 64-bit base is hoisted out of the K loop, so a stage advance is a
-  //     32-bit add.
-  //   * Out-of-range rows and K blocks are CLAMPED rather than branched, and
-  //     their *scale* is zeroed with a multiply. The epilogue then multiplies
-  //     by dw = 0, so an out-of-range row contributes exactly zero with no
-  //     divergence -- bit-identical to zero-filling the operands, because
-  //     0 * dx * float(c) is 0 for any finite c.
-  const int num_kb = static_cast<int>(num_blocks);
-  const int m_i = static_cast<int>(m);
-  const Q8_0Block* w_row[kPrefetch];
-  float row_live[kPrefetch];
-#pragma unroll
-  for (int p = 0; p < kPrefetch; ++p) {
-    const int r = static_cast<int>(r_block) + (((p * 256) + tid) / BK);
-    const int r_clamped = (r < m_i) ? r : (m_i - 1);
-    w_row[p] = w_blocks + (static_cast<std::size_t>(r_clamped) * num_blocks);
-    row_live[p] = (r < m_i) ? 1.0F : 0.0F;
-  }
-  const auto* b_base = reinterpret_cast<const std::int8_t*>(x_blocks) +
-                       ((tt_block + static_cast<std::size_t>(b_tile)) *
-                        num_blocks * kQ8ActTileBytes);
-  const bool b_live = b_tile < kTokTiles;
-
-  const auto fetch_stage = [&](int kb0) {
-#pragma unroll
-    for (int p = 0; p < kPrefetch; ++p) {
-      const int kb = kb0 + (((p * 256) + tid) % BK);
-      const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
-      const Q8_0Block& blk = w_row[p][kb_clamped];
-      __builtin_memcpy(&r_q0[p], blk.qs + 0, 16);
-      __builtin_memcpy(&r_q1[p], blk.qs + 16, 16);
-      r_dw[p] = __half2float(blk.d) * ((kb < num_kb) ? row_live[p] : 0.0F);
-    }
-    if (b_live) {
-#pragma unroll
-      for (int i = 0; i < BK; ++i) {
-        const int kb = kb0 + i;
-        const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
-        const auto* tile =
-            b_base + (static_cast<std::size_t>(kb_clamped) * kQ8ActTileBytes);
-        r_b[i] = reinterpret_cast<const int32x4_t*>(tile)[lane_id];
-        r_dx[i] = ((kb < num_kb) ? 1.0F : 0.0F) *
-                  reinterpret_cast<const float*>(
-                      tile + kQ8ActScaleOffset)[lane_id & 15];
-      }
-    }
-  };
-
-  const auto commit_stage = [&]() {
-#pragma unroll
-    for (int p = 0; p < kPrefetch; ++p) {
-      const int idx = (p * 256) + tid;
-      const int rr = idx / BK;
-      const int kk = idx % BK;
-      const int rs = rr / 16;
-      const int rl = rr % 16;
-      s_a[kk][rs][rl] = r_q0[p];
-      s_a[kk][rs][16 + rl] = r_q1[p];
-      s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] = r_dw[p];
-    }
-    if (b_live) {
-#pragma unroll
-      for (int i = 0; i < BK; ++i) {
-        s_b[i][b_tile][lane_id] = r_b[i];
-        if (lane_id < 16) {
-          s_dx[i][b_tile][lane_id] = r_dx[i];
-        }
-      }
-    }
-  };
-
-  fetch_stage(0);
-  for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
-    commit_stage();
-    __syncthreads();
-    if (kb0 + BK < num_kb) {
-      fetch_stage(kb0 + BK);
-    }
-
-    // Unroll the K blocks of a stage only if there are two. In a fully
-    // unrolled BK=4 stage, the scheduler can move the LDS operand reads of all
-    // blocks above the WMMAs of the first block. Clang 23 does this. Then the
-    // kernel needs more than 256 VGPRs and spills.
-#pragma unroll(BK <= 2 ? BK : 1)
-    for (int kb = 0; kb < BK; ++kb) {
-      int32x4_t a0[kWaveRowTiles];
-      int32x4_t a1[kWaveRowTiles];
-      float dw[kWaveRowTiles][8];
-#pragma unroll
-      for (int i = 0; i < kWaveRowTiles; ++i) {
-        const int rs = (wave_row * kWaveRowTiles) + i;
-        a0[i] = s_a[kb][rs][sub_lane];
-        a1[i] = s_a[kb][rs][16 + sub_lane];
-        const float4 lo =
-            *reinterpret_cast<const float4*>(&s_dw[kb][rs][half_id * 8]);
-        const float4 up =
-            *reinterpret_cast<const float4*>(&s_dw[kb][rs][(half_id * 8) + 4]);
-        dw[i][0] = lo.x;
-        dw[i][1] = lo.y;
-        dw[i][2] = lo.z;
-        dw[i][3] = lo.w;
-        dw[i][4] = up.x;
-        dw[i][5] = up.y;
-        dw[i][6] = up.z;
-        dw[i][7] = up.w;
-      }
-      // The token-tile operands are read one tile at a time, inside the j loop,
-      // rather than all kWaveTokTiles of them up front. Hoisting them held
-      // 4 x (2 int32x4 + 1 float) = 36 extra VGPRs live across the whole WMMA
-      // block, which is what pushed a BK=2 stage into 500 bytes/lane of
-      // scratch.
-#pragma unroll
-      for (int j = 0; j < kWaveTokTiles; ++j) {
-        const int ts = (wave_tok * kWaveTokTiles) + j;
-        const int32x4_t b0 = s_b[kb][ts][sub_lane];
-        const int32x4_t b1 = s_b[kb][ts][16 + sub_lane];
-        const float dx = s_dx[kb][ts][sub_lane];
-#pragma unroll
-        for (int i = 0; i < kWaveRowTiles; ++i) {
-          int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
-          c = Wmma_16x16x16_iu8<true>(a0[i], b0, c);
-          c = Wmma_16x16x16_iu8<true>(a1[i], b1, c);
-#pragma unroll
-          for (int l = 0; l < 8; ++l) {
-            acc[i][j][l] += (dw[i][l] * dx) * static_cast<float>(c[l]);
-          }
-        }
-      }
-      // Keep the LDS operand reads of the next K block below the WMMAs of this
-      // K block. This prevents the same spill in an unrolled BK=2 stage. The
-      // arithmetic order does not change.
-      __builtin_amdgcn_sched_barrier(0);
-    }
-    __syncthreads();
-  }
-
-  // Transpose each 16x16 result tile through LDS so the global stores cover 16
-  // consecutive rows of one token instead of 16 separate cache lines.
-  __syncthreads();
-  if constexpr (FusedSwiGluQuant) {
-    // The fused epilogue owns two 256-float slots per wave and never touches
-    // `y`, so it takes the whole of both staging arrays. The conditions are
-    // written against the flag because clang checks a static_assert in a
-    // discarded `if constexpr` branch once the enclosing template is
-    // instantiated, and the narrow tiles do not satisfy them.
-    static_assert(!FusedSwiGluQuant || kWaveRowTiles == 2,
-                  "the fused SwiGLU epilogue needs a wave to own one whole "
-                  "32-element quantization block");
-    static_assert(
-        !FusedSwiGluQuant || (sizeof(s_a) >= WM * WN * 256 * sizeof(float) &&
-                              sizeof(s_b) >= WM * WN * 256 * sizeof(float)),
-        "the fused epilogue stages two output tiles per wave");
-    BlockedSwiGluQuantEpilogue<kWaveTokTiles, StoreActivationSum>(
-        acc[0], acc[1],
-        reinterpret_cast<float*>(&s_a[0][0][0]) + (wave_id * 256),
-        reinterpret_cast<float*>(&s_b[0][0][0]) + (wave_id * 256), swiglu_gate,
-        q8_out, batch, m, r_block + static_cast<std::size_t>(wave_row * 32),
-        t_block + static_cast<std::size_t>(wave_tok * kWaveTokTiles * 16),
-        lane_id);
-    return;
-  }
-  float* tile_scratch =
-      reinterpret_cast<float*>(&s_a[0][0][0]) + (wave_id * 256);
-#pragma unroll
-  for (int i = 0; i < kWaveRowTiles; ++i) {
-#pragma unroll
-    for (int j = 0; j < kWaveTokTiles; ++j) {
-#pragma unroll
-      for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[i][j][l];
-      }
-      __builtin_amdgcn_wave_barrier();
-      const std::size_t r0 =
-          r_block +
-          static_cast<std::size_t>((((wave_row * kWaveRowTiles) + i) * 16));
-      const std::size_t t0 =
-          t_block +
-          static_cast<std::size_t>((((wave_tok * kWaveTokTiles) + j) * 16));
-      // One uniform branch per 16x16 tile instead of eight per-lane predicates,
-      // which is where most of the kernel's exec-mask traffic came from.
-      if (t0 + 16 <= batch && r0 + 16 <= m) {
-        const std::size_t out_base = (t0 * m) + r0;
-#pragma unroll
-        for (int s = 0; s < 8; ++s) {
-          const int flat = (s * 32) + lane_id;
-          y[out_base + (static_cast<std::size_t>(flat >> 4) * m) +
-            static_cast<std::size_t>(flat & 15)] = tile_scratch[flat];
-        }
-      } else {
-#pragma unroll
-        for (int s = 0; s < 8; ++s) {
-          const int flat = (s * 32) + lane_id;
-          const std::size_t tok = t0 + static_cast<std::size_t>(flat >> 4);
-          const std::size_t r = r0 + static_cast<std::size_t>(flat & 15);
-          if (tok < batch && r < m) {
-            y[(tok * m) + r] = tile_scratch[flat];
-          }
-        }
-      }
-      __builtin_amdgcn_wave_barrier();
-    }
-  }
-}
-
-template<std::uint32_t WavesPerBlock, std::uint32_t TokensPerWave>
-__launch_bounds__(WavesPerBlock * 32, 4) __global__
-    void TiledBatchedQ8_0GEMMKernel(const void* __restrict__ w,
-                                    const hip_bfloat16* __restrict__ x,
-                                    float* __restrict__ y, std::size_t batch,
-                                    std::size_t m, std::size_t k) {
-  constexpr std::size_t kRowsPerWave = 4;
-  static_assert(TokensPerWave == 2 || TokensPerWave == 4 || TokensPerWave == 8);
-  const std::size_t tid = threadIdx.x;
-  const std::size_t lane_id = tid & 31u;
-  const std::size_t warp_id = tid >> 5u;
-
-  const std::size_t row_base =
-      (blockIdx.x * WavesPerBlock + warp_id) * kRowsPerWave;
-  const std::size_t tok_base = blockIdx.y * TokensPerWave;
-  if (row_base >= m || tok_base >= batch) {
-    return;
-  }
-
-  const std::size_t num_blocks = k / kQ8_0BlockSize;
-  const auto* w_blocks = static_cast<const Q8_0Block*>(w);
-
-  const auto* row0 = w_blocks + ((row_base + 0) * num_blocks);
-  const auto* row1 =
-      (row_base + 1 < m) ? (w_blocks + ((row_base + 1) * num_blocks)) : nullptr;
-  const auto* row2 =
-      (row_base + 2 < m) ? (w_blocks + ((row_base + 2) * num_blocks)) : nullptr;
-  const auto* row3 =
-      (row_base + 3 < m) ? (w_blocks + ((row_base + 3) * num_blocks)) : nullptr;
-
-  const std::size_t group_id = lane_id >> 3u;       // 0..3
-  const std::size_t lane_in_group = lane_id & 7u;   // 0..7
-  const std::size_t elem_off = lane_in_group * 4u;  // 0, 4, 8..28
-
-  float acc[4][TokensPerWave] = {};
-
-  const std::size_t num_steps = (num_blocks + 3) / 4;
-  for (std::size_t step = 0; step < num_steps; ++step) {
-    const std::size_t b = (step * 4) + group_id;
-
-    if (b < num_blocks) {
-      // Load four bfloat16 activation values for each token column.
-      hip_bfloat16 xv[TokensPerWave][4];
-#pragma unroll
-      for (std::size_t t = 0; t < TokensPerWave; ++t) {
-        if (tok_base + t < batch) {
-          *reinterpret_cast<uint64_t*>(&xv[t][0]) =
-              *reinterpret_cast<const uint64_t*>(
-                  &x[((tok_base + t) * k) + (b * kQ8_0BlockSize) + elem_off]);
-        }
-      }
-
-      // Process row 0
-      {
-        const Q8_0Block& b0 = row0[b];
-        const float d0 = __half2float(b0.d);
-        const auto* qs0 = b0.qs + elem_off;
-        float dot0[TokensPerWave] = {};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float q = d0 * static_cast<float>(qs0[i]);
-#pragma unroll
-          for (std::size_t t = 0; t < TokensPerWave; ++t) {
-            dot0[t] += q * static_cast<float>(xv[t][i]);
-          }
-        }
-#pragma unroll
-        for (std::size_t t = 0; t < TokensPerWave; ++t) {
-          acc[0][t] += dot0[t];
-        }
-      }
-
-      // Process row 1
-      if (row1 != nullptr) {
-        const Q8_0Block& b1 = row1[b];
-        const float d1 = __half2float(b1.d);
-        const auto* qs1 = b1.qs + elem_off;
-        float dot1[TokensPerWave] = {};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float q = d1 * static_cast<float>(qs1[i]);
-#pragma unroll
-          for (std::size_t t = 0; t < TokensPerWave; ++t) {
-            dot1[t] += q * static_cast<float>(xv[t][i]);
-          }
-        }
-#pragma unroll
-        for (std::size_t t = 0; t < TokensPerWave; ++t) {
-          acc[1][t] += dot1[t];
-        }
-      }
-
-      // Process row 2
-      if (row2 != nullptr) {
-        const Q8_0Block& b2 = row2[b];
-        const float d2 = __half2float(b2.d);
-        const auto* qs2 = b2.qs + elem_off;
-        float dot2[TokensPerWave] = {};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float q = d2 * static_cast<float>(qs2[i]);
-#pragma unroll
-          for (std::size_t t = 0; t < TokensPerWave; ++t) {
-            dot2[t] += q * static_cast<float>(xv[t][i]);
-          }
-        }
-#pragma unroll
-        for (std::size_t t = 0; t < TokensPerWave; ++t) {
-          acc[2][t] += dot2[t];
-        }
-      }
-
-      // Process row 3
-      if (row3 != nullptr) {
-        const Q8_0Block& b3 = row3[b];
-        const float d3 = __half2float(b3.d);
-        const auto* qs3 = b3.qs + elem_off;
-        float dot3[TokensPerWave] = {};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float q = d3 * static_cast<float>(qs3[i]);
-#pragma unroll
-          for (std::size_t t = 0; t < TokensPerWave; ++t) {
-            dot3[t] += q * static_cast<float>(xv[t][i]);
-          }
-        }
-#pragma unroll
-        for (std::size_t t = 0; t < TokensPerWave; ++t) {
-          acc[3][t] += dot3[t];
-        }
-      }
-    }
-  }
-
-  // Reduce within group (8 lanes per block) and across groups (4 groups in
-  // wave)
-  for (int off = 16; off > 0; off >>= 1) {
-#pragma unroll
-    for (std::size_t r = 0; r < 4; ++r) {
-#pragma unroll
-      for (std::size_t t = 0; t < TokensPerWave; ++t) {
-        acc[r][t] += __shfl_xor(acc[r][t], off);
-      }
-    }
-  }
-
-  if (lane_id == 0) {
-#pragma unroll
-    for (std::size_t r = 0; r < 4; ++r) {
-      const std::size_t row = row_base + r;
-      if (row < m) {
-#pragma unroll
-        for (std::size_t t = 0; t < TokensPerWave; ++t) {
-          const std::size_t tok = tok_base + t;
-          if (tok < batch) {
-            y[(tok * m) + row] = acc[r][t];
-          }
-        }
-      }
-    }
+    const auto sample = QuantizeQ8WaveLane(val);
+    StoreQ8ActLane<StoreActivationSum>(y, batch, num_blocks, tok, (seg * 4) + b,
+                                       lane_id, sample.scale, sample.code);
   }
 }
 
@@ -924,98 +294,13 @@ __global__ void BatchedQuantGEMVKernel(core::GgmlType type,
   }
 }
 
-template<std::uint32_t WavesPerBlock, std::size_t TokensPerWave>
-__launch_bounds__(WavesPerBlock * 32, 4) __global__
-    void SmallBatchQ8KFp32GEMMKernel(const void* __restrict__ w,
-                                     const float* __restrict__ x,
-                                     float* __restrict__ y, std::size_t batch,
-                                     std::size_t m, std::size_t k) {
-  const std::size_t lane = threadIdx.x & 31u;
-  const std::size_t warp_id = threadIdx.x >> 5u;
-  const std::size_t row = (blockIdx.x * WavesPerBlock) + warp_id;
-  if (row >= m) {
-    return;
-  }
-
-  const std::size_t num_blocks = k / kQ8KBlockSize;
-  const auto* row_blocks = static_cast<const Q8KBlock*>(w) + (row * num_blocks);
-  float sums[TokensPerWave] = {};
-
-  for (std::size_t block = 0; block < num_blocks; ++block) {
-    const Q8KBlock& weights = row_blocks[block];
-    float weight_values[8];
-#pragma unroll
-    for (std::size_t element = 0; element < 8; ++element) {
-      const std::size_t index = lane + (32 * element);
-      weight_values[element] = static_cast<float>(weights.qs[index]);
-    }
-
-#pragma unroll
-    for (std::size_t token = 0; token < TokensPerWave; ++token) {
-      float dot = 0.0F;
-      if (token < batch) {
-        const float* input = x + (token * k) + (block * kQ8KBlockSize);
-#pragma unroll
-        for (std::size_t element = 0; element < 8; ++element) {
-          const std::size_t index = lane + (32 * element);
-          dot += weight_values[element] * input[index];
-        }
-      }
-      sums[token] += weights.d * dot;
-    }
-  }
-
-#pragma unroll
-  for (std::size_t token = 0; token < TokensPerWave; ++token) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      sums[token] += __shfl_xor(sums[token], offset);
-    }
-  }
-
-  if (lane == 0) {
-#pragma unroll
-    for (std::size_t token = 0; token < TokensPerWave; ++token) {
-      if (token < batch) {
-        y[(token * m) + row] = sums[token];
-      }
-    }
-  }
-}
-
-namespace {
-
-template<bool StoreActivationSum>
-void LaunchZeroQ8ActTail(void* q8_1_out, std::size_t batch, std::size_t k,
-                         hipStream_t stream) {
-  const std::size_t tail = batch % kQ8ActTileTokens;
-  if (tail == 0) {
-    return;
-  }
-  const std::size_t num_blocks = k / 32;
-  const std::size_t work = num_blocks * (kQ8ActTileTokens - tail);
-  ZeroQ8ActTailKernel<StoreActivationSum>
-      <<<static_cast<unsigned int>((work + 255) / 256), 256, 0, stream>>>(
-          q8_1_out, batch, num_blocks);
-}
-
-}  // namespace
 
 void LaunchQuantizeActivationQ8_1(const void* bf16_x, void* q8_1_out,
                                   std::size_t batch, std::size_t k,
                                   hipStream_t stream) {
-  if (batch == 0 || k == 0) {
-    return;
-  }
-  const std::size_t num_blocks = k / 32;
-  const std::size_t total_x_blocks = batch * num_blocks;
-  constexpr unsigned int quant_threads = 256;
-  constexpr unsigned int warps_per_tb = quant_threads / 32;
-  const std::size_t quant_grid =
-      (total_x_blocks + warps_per_tb - 1) / warps_per_tb;
-  QuantizeActivationToQ8_1Kernel<true>
-      <<<static_cast<unsigned int>(quant_grid), quant_threads, 0, stream>>>(
-          reinterpret_cast<const hip_bfloat16*>(bf16_x), q8_1_out, batch, k);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch, k, stream);
+  w8a8::QuantizeTiled<w8a8::Layout::kInlineWithSum>(
+      static_cast<const hip_bfloat16*>(bf16_x), q8_1_out, nullptr, batch, k,
+      stream);
 }
 
 bool IsFusedSSMEpilogueQuantizeQ8_1Supported(std::uint32_t val_dim,
@@ -1093,19 +378,8 @@ void LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
 void LaunchQuantizeActivationQ8_1FromFp32(const float* fp32_x, void* q8_1_out,
                                           std::size_t batch, std::size_t k,
                                           hipStream_t stream) {
-  if (batch == 0 || k == 0) {
-    return;
-  }
-  const std::size_t num_blocks = k / 32;
-  const std::size_t total_x_blocks = batch * num_blocks;
-  constexpr unsigned int quant_threads = 256;
-  constexpr unsigned int warps_per_tb = quant_threads / 32;
-  const std::size_t quant_grid =
-      (total_x_blocks + warps_per_tb - 1) / warps_per_tb;
-  QuantizeActivationToQ8_1Kernel<true>
-      <<<static_cast<unsigned int>(quant_grid), quant_threads, 0, stream>>>(
-          fp32_x, q8_1_out, batch, k);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch, k, stream);
+  w8a8::QuantizeTiled<w8a8::Layout::kInlineWithSum>(fp32_x, q8_1_out, nullptr,
+                                                    batch, k, stream);
 }
 
 void LaunchBatchedFusedSwiGLUQuantizeQ8_1(const float* gate, const float* up,
@@ -1617,6 +891,10 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
   if (m == 0 || k == 0 || batch == 0) {
     return;
   }
+  if (type == core::GgmlType::kQ8_0) {
+    w8a8::Gemm(w, q8_1_x, y, batch, m, k, stream);
+    return;
+  }
   if (detail::TryLaunchQuantPrefillWave64(type, w, q8_1_x, y, batch, m, k,
                                           stream)) {
     return;
@@ -1625,46 +903,8 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
   // generalized WMMA kernel. Without this the only prefill route for them was
   // BatchedQuantGEMVKernel, one warp per (row, token), which re-reads the whole
   // weight matrix once per token and is unusable at prefill batch.
-  if (type != core::GgmlType::kQ8_0) {
-    if (::gufo::quant::QuantizedBlockElements(type) != 0) {
-      LaunchKQuantWmmaGEMM(type, w, q8_1_x, y, batch, m, k, stream);
-    }
-    return;
-  }
-  if (batch <= 8) {
-    constexpr int kBM = 128;
-    const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
-    if (m >= (3 * k)) {
-      W8A8BlockedWmmaGEMMKernel<kBM, 32, 4, 4, 2>
-          <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
-    } else {
-      W8A8BlockedWmmaGEMMKernel<kBM, 16, 4, 8, 1>
-          <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
-    }
-    return;
-  }
-  // A 128-token macro tile is the throughput configuration; short prompt chunks
-  // would leave most of it idle, so they take the 64-token variant.
-  if (batch >= 96) {
-    constexpr int kBM = 128;
-    constexpr int kBN = 128;
-    const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
-                    static_cast<unsigned int>((m + kBM - 1) / kBM));
-    // Two K blocks per LDS stage, not four: the stage buffers drop from 36864
-    // to 18432 bytes and occupancy rises from 6 to 8 waves per SIMD. This is
-    // only reachable with the register pressure the addressing rewrite and the
-    // one-token-tile-at-a-time compute loop freed up -- at BK=2 the previous
-    // body needed 500 bytes/lane of scratch and ran 4.3x slower.
-    W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>
-        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
-  } else {
-    constexpr int kBM = 128;
-    constexpr int kBN = 64;
-    const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
-                    static_cast<unsigned int>((m + kBM - 1) / kBM));
-    W8A8BlockedWmmaGEMMKernel<kBM, kBN, 4, 8, 1>
-        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
-  }
+  if (::gufo::quant::QuantizedBlockElements(type) != 0)
+    LaunchKQuantWmmaGEMM(type, w, q8_1_x, y, batch, m, k, stream);
 }
 
 void LaunchBatchedDualQuantGEMMPreQuantized(
@@ -1687,30 +927,10 @@ void LaunchBatchedDualQuantGEMMPreQuantized(
                                      stream);
 }
 
-namespace {
-
-/// Dispatches the fused-epilogue instantiation of whichever blocked prefill
-/// kernel `type` uses. The row-block base has to be a whole 32-element
-/// quantization block for every block in the grid, which is what pins BM here.
-template<int BN>
-void LaunchFusedSwiGluTile(const void* w_up, const void* q8_1_x,
-                           const float* gate, void* q8_1_out, std::size_t batch,
-                           std::size_t m, std::size_t k, hipStream_t stream) {
-  constexpr int kBM = 128;
-  const dim3 grid(static_cast<unsigned int>((batch + BN - 1) / BN),
-                  static_cast<unsigned int>(m / kBM));
-  W8A8BlockedWmmaGEMMKernel<kBM, BN, 2, 4, 2, true, true>
-      <<<grid, 256, 0, stream>>>(w_up, q8_1_x, nullptr, batch, m, k, gate,
-                                 q8_1_out);
-}
-
-}  // namespace
-
 bool IsFusedSwiGluGemmEpilogueSupported(core::GgmlType type, std::size_t batch,
                                         std::size_t m,
                                         std::size_t q8_out_bytes) noexcept {
-  return type == core::GgmlType::kQ8_0 && batch >= 96 && m != 0 &&
-         m % 128 == 0 &&
+  return type == core::GgmlType::kQ8_0 && w8a8::SwiGluTiledShape(batch, m) &&
          Q8ActTiledBytes(batch, m) + Q8ActSumBytes(batch, m) <= q8_out_bytes;
 }
 
@@ -1723,9 +943,7 @@ void LaunchBatchedDualQuantGEMMSwiGLUQuantizeQ8_1(
   }
   LaunchBatchedQuantGEMMPreQuantized(type, w_gate, q8_1_x, y_gate, batch, m, k,
                                      stream);
-  LaunchFusedSwiGluTile<128>(w_up, q8_1_x, y_gate, q8_1_out, batch, m, k,
-                             stream);
-  LaunchZeroQ8ActTail<true>(q8_1_out, batch, m, stream);
+  w8a8::SwiGluTiledGemm(w_up, q8_1_x, y_gate, q8_1_out, batch, m, k, stream);
 }
 
 void LaunchBatchedQuantGEMM(core::GgmlType type, const void* w,
@@ -1737,22 +955,22 @@ void LaunchBatchedQuantGEMM(core::GgmlType type, const void* w,
   if (type == core::GgmlType::kBF16 || type == core::GgmlType::kF32) {
     return;
   }
+  if (type == core::GgmlType::kQ8_K) {
+    LaunchQ8KGemm(w, static_cast<const hip_bfloat16*>(bf16_x), y, batch, m, k,
+                  stream);
+    return;
+  }
   if (type == core::GgmlType::kQ8_0) {
-    static thread_local void* s_act_q8_scratch = nullptr;
-    static thread_local std::size_t s_act_q8_scratch_bytes = 0;
-
-    const std::size_t req_bytes = Q8ActTiledBytes(batch, k);
-    if (s_act_q8_scratch_bytes < req_bytes) {
-      if (s_act_q8_scratch != nullptr) {
-        (void)hipFree(s_act_q8_scratch);
-      }
-      HIP_CHECK(hipMalloc(&s_act_q8_scratch, req_bytes));
-      s_act_q8_scratch_bytes = req_bytes;
-    }
-
-    LaunchQuantizeActivationQ8_1(bf16_x, s_act_q8_scratch, batch, k, stream);
-    LaunchBatchedQuantGEMMPreQuantized(type, w, s_act_q8_scratch, y, batch, m,
-                                       k, stream);
+    void* activations = nullptr;
+    if (k % 32 != 0)
+      throw std::invalid_argument("Q8_0 GEMM needs whole K32 blocks");
+    HIP_CHECK(hipMallocAsync(&activations, Q8ActTiledBytes(batch, k), stream));
+    w8a8::QuantizeTiled<w8a8::Layout::kInline>(
+        static_cast<const hip_bfloat16*>(bf16_x), activations, nullptr, batch,
+        k, stream);
+    LaunchBatchedQuantGEMMPreQuantized(type, w, activations, y, batch, m, k,
+                                       stream);
+    HIP_CHECK(hipFreeAsync(activations, stream));
     return;
   }
 
@@ -1778,24 +996,14 @@ void LaunchBatchedQuantGEMMBf16(core::GgmlType type, const void* w,
 
   constexpr std::size_t kWarp = 32;
   constexpr std::size_t kWarpsPerBlock = 8;
-  if (type == core::GgmlType::kQ8_0 && batch <= 8) {
-    constexpr std::size_t kRowsPerWave = 4;
-    const std::size_t tokens_per_wave = batch <= 2 ? 2 : (batch <= 4 ? 4 : 8);
-    const dim3 grid(
-        static_cast<unsigned int>((m + (kWarpsPerBlock * kRowsPerWave) - 1) /
-                                  (kWarpsPerBlock * kRowsPerWave)),
-        1);
-    const dim3 block(static_cast<unsigned int>(kWarp * kWarpsPerBlock));
-    if (tokens_per_wave == 2) {
-      TiledBatchedQ8_0GEMMKernel<kWarpsPerBlock, 2><<<grid, block, 0, stream>>>(
-          w, reinterpret_cast<const hip_bfloat16*>(bf16_x), y, batch, m, k);
-    } else if (tokens_per_wave == 4) {
-      TiledBatchedQ8_0GEMMKernel<kWarpsPerBlock, 4><<<grid, block, 0, stream>>>(
-          w, reinterpret_cast<const hip_bfloat16*>(bf16_x), y, batch, m, k);
-    } else {
-      TiledBatchedQ8_0GEMMKernel<kWarpsPerBlock, 8><<<grid, block, 0, stream>>>(
-          w, reinterpret_cast<const hip_bfloat16*>(bf16_x), y, batch, m, k);
-    }
+  if (type == core::GgmlType::kQ8_K) {
+    LaunchQ8KGemm(w, static_cast<const hip_bfloat16*>(bf16_x), y, batch, m, k,
+                  stream);
+    return;
+  }
+  if (type == core::GgmlType::kQ8_0) {
+    LaunchQ8BlockGemm(w, static_cast<const hip_bfloat16*>(bf16_x), y, batch, m,
+                      k, k, m, stream);
     return;
   }
 
@@ -1850,6 +1058,15 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
     return;
   }
 
+  if (type == core::GgmlType::kQ8_K) {
+    LaunchQ8KGemm(w, fp32_x, y, batch, m, k, stream);
+    return;
+  }
+  if (type == core::GgmlType::kQ8_0) {
+    LaunchQ8BlockGemm(w, fp32_x, y, batch, m, k, k, m, stream);
+    return;
+  }
+
   if (batch > 8) {
     if (UseGroupedKQuant(type, batch, m, k)) {
       // Balanced groups of at most sixteen rows; only the last is partial.
@@ -1878,37 +1095,10 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                                 stream, batch / 14)) {
       return;
     }
-    const bool ffn =
-        ((m == 17408 || m == 34816) && k == 5120) || (m == 5120 && k == 17408);
-    const bool q8_projection =
-        type == core::GgmlType::kQ8_0 &&
-        (ffn || (k == 5120 && (m == 6144 || m == 10240)) ||
-         (m == 5120 && k == 6144));
-    // Group ragged verification rows without rereading weights for the tail.
-    // Full sixteen-row groups and unsupported shapes keep their own route.
-    if (q8_projection && batch > 16 && batch <= 36 && batch != 32 &&
-        detail::TryLaunchQ8SmallBatchWave64(w, fp32_x, y, batch, m, k,
-                                            stream)) {
-      return;
-    }
-    const auto launch_q8 = [&]<std::size_t Batch>(const float* input,
-                                                  float* output) {
-      if constexpr (Batch == 12 || Batch == 16) {
-        if (detail::TryLaunchQ8SmallBatchWave64(w, input, output, Batch, m, k,
-                                                stream))
-          return;
-      }
-      constexpr std::size_t rows = Batch == 11 || Batch == 13 || Batch == 14 ? 4
-                                   : Batch == 12                             ? 2
-                                                 : 3;
-      SmallBatchQ8_0ExactFp32VecGEMMKernel<16, Batch, rows, true, true>
-          <<<(m + 16 * rows - 1) / (16 * rows), 512, 0, stream>>>(w, input,
-                                                                  output, m, k);
-    };
     // Cross-request verification can contain up to 64 rows. Reuse weights in
     // wider exact groups where measured, and keep the established small-batch
     // arithmetic for other projections and the final unpadded group.
-    const bool exact_width = q8_projection || (m == 34816 && k == 5120) ||
+    const bool exact_width = (m == 34816 && k == 5120) ||
                              (m == 5120 && k == 17408) ||
                              (type == core::GgmlType::kQ6_K &&
                               ((k == 5120 && (m == 248320 || m == 17408)) ||
@@ -1917,13 +1107,9 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
       const std::size_t remaining = batch - offset;
       const auto groups = std::min<std::size_t>(4, remaining / 16);
       if (groups > 1) {
-        const bool launched =
-            q8_projection ? detail::TryLaunchQ8SmallBatchWave64(
-                                w, fp32_x + offset * k, y + offset * m, 16, m,
-                                k, stream, groups)
-                          : detail::TryLaunchKQuantSmallBatchWave64(
-                                type, w, fp32_x + offset * k, y + offset * m,
-                                16, m, k, stream, groups);
+        const bool launched = detail::TryLaunchKQuantSmallBatchWave64(
+            type, w, fp32_x + offset * k, y + offset * m, 16, m, k, stream,
+            groups);
         if (launched) {
           offset += groups * 16;
           continue;
@@ -1937,36 +1123,8 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                             : 0;
       const float* input = fp32_x + offset * k;
       float* output = y + offset * m;
-      if (width != 0 && q8_projection) {
-        switch (width) {
-          case 9:
-            launch_q8.template operator()<9>(input, output);
-            break;
-          case 10:
-            launch_q8.template operator()<10>(input, output);
-            break;
-          case 11:
-            launch_q8.template operator()<11>(input, output);
-            break;
-          case 12:
-            launch_q8.template operator()<12>(input, output);
-            break;
-          case 13:
-            launch_q8.template operator()<13>(input, output);
-            break;
-          case 14:
-            launch_q8.template operator()<14>(input, output);
-            break;
-          case 15:
-            launch_q8.template operator()<15>(input, output);
-            break;
-          case 16:
-            launch_q8.template operator()<16>(input, output);
-            break;
-        }
-      } else if (width != 0 &&
-                 detail::TryLaunchKQuantSmallBatchWave64(type, w, input, output,
-                                                         width, m, k, stream)) {
+      if (width != 0 && detail::TryLaunchKQuantSmallBatchWave64(
+                            type, w, input, output, width, m, k, stream)) {
         // The native dispatcher owns the qualified K-quant shapes.
       } else {
         width = std::min<std::size_t>(8, remaining);
@@ -1996,134 +1154,6 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                  stream);
     return;
   }
-  if ((type == core::GgmlType::kQ8_0 || type == core::GgmlType::kQ8_K) &&
-      batch >= 1 && batch <= 8) {
-    const dim3 block(static_cast<unsigned int>(kWarp * kWarpsPerBlock));
-    // Large projections share each weight row across the batch. Narrow SSM
-    // projections instead distribute token rows across more workgroups.
-    if (type == core::GgmlType::kQ8_0) {
-      if (batch == 6 && detail::TryLaunchQ8SmallBatchWave64(w, fp32_x, y, batch,
-                                                            m, k, stream))
-        return;
-      // The 48-output SSM controls, or their joined 96-output pair, fit in
-      // cache. Independent token rows expose more workgroups than the
-      // large-matrix shared-weight geometry.
-      if ((m == 48 || m == 96) && k == 5120) {
-        SmallBatchQ8_0ExactFp32VecGEMMKernel<8, 1, 1>
-            <<<dim3((m + 7) / 8, static_cast<unsigned>(batch)), 256, 0,
-               stream>>>(w, fp32_x, y, m, k);
-        return;
-      }
-      constexpr std::size_t kVecWarpsPerBlock = 16;
-      // Joined Qwen27B gate/up matrices benefit from three-row reuse at
-      // these widths. Their bounded dimensions allow 32-bit device indexing;
-      // each output keeps the scalar block-dot and reduction order.
-      if (m == 34816 && k == 5120) {
-        const auto launch_packed = [&]<std::size_t Batch>() {
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<16, Batch, 3, true>
-              <<<(m + 47) / 48, 512, 0, stream>>>(w, fp32_x, y, m, k);
-        };
-        switch (batch) {
-          case 2:
-            launch_packed.template operator()<2>();
-            return;
-          case 4:
-            launch_packed.template operator()<4>();
-            return;
-          case 8:
-            launch_packed.template operator()<8>();
-            return;
-          default:
-            break;
-        }
-      }
-      // Batch 7 shares its 31.5 KiB activation stage across twice as many
-      // waves. Batch 8 instead benefits from three rows per wave below.
-      if (batch == 7 && m == 5120 && k == 17408) {
-        SmallBatchQ8_0ExactFp32VecGEMMKernel<32, 7, 2>
-            <<<(m + 63) / 64, 1024, 0, stream>>>(w, fp32_x, y, m, k);
-        return;
-      }
-      // Reuse the long FFN-down input across three output rows.
-      if (batch == 8 && m == 5120 && k == 17408) {
-        constexpr std::size_t kDownRows = kVecWarpsPerBlock * 3;
-        SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 8, 3>
-            <<<(m + kDownRows - 1) / kDownRows, kVecWarpsPerBlock * 32, 0,
-               stream>>>(w, fp32_x, y, m, k);
-        return;
-      }
-      constexpr std::size_t kVecRowsPerWave = 2;
-      constexpr std::size_t kVecRowsPerBlock =
-          kVecWarpsPerBlock * kVecRowsPerWave;
-      const unsigned int vec_blocks = static_cast<unsigned int>(
-          (m + kVecRowsPerBlock - 1) / kVecRowsPerBlock);
-      const dim3 vec_block(
-          static_cast<unsigned int>(kWarp * kVecWarpsPerBlock));
-      switch (batch) {
-        case 1:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 1,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        case 2:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 2,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        case 3:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 3,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        case 4:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 4,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        case 5:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 5,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        case 6:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 6,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        case 7:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 7,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-        default:
-          SmallBatchQ8_0ExactFp32VecGEMMKernel<kVecWarpsPerBlock, 8,
-                                               kVecRowsPerWave>
-              <<<vec_blocks, vec_block, 0, stream>>>(w, fp32_x, y, m, k);
-          return;
-      }
-    }
-    // Only Q8_K reaches here: Q8_0 always takes the width-templated route
-    // above.
-    if (batch <= 1) {
-      SmallBatchQ8KFp32GEMMKernel<kWarpsPerBlock, 1>
-          <<<static_cast<unsigned int>(num_blocks_x), block, 0, stream>>>(
-              w, fp32_x, y, batch, m, k);
-    } else if (batch <= 2) {
-      SmallBatchQ8KFp32GEMMKernel<kWarpsPerBlock, 2>
-          <<<static_cast<unsigned int>(num_blocks_x), block, 0, stream>>>(
-              w, fp32_x, y, batch, m, k);
-    } else if (batch <= 4) {
-      SmallBatchQ8KFp32GEMMKernel<kWarpsPerBlock, 4>
-          <<<static_cast<unsigned int>(num_blocks_x), block, 0, stream>>>(
-              w, fp32_x, y, batch, m, k);
-    } else {
-      SmallBatchQ8KFp32GEMMKernel<kWarpsPerBlock, 8>
-          <<<static_cast<unsigned int>(num_blocks_x), block, 0, stream>>>(
-              w, fp32_x, y, batch, m, k);
-    }
-    return;
-  }
-
   const dim3 grid(static_cast<unsigned int>(num_blocks_x),
                   static_cast<unsigned int>(batch));
   const dim3 block(static_cast<unsigned int>(kWarp * kWarpsPerBlock));

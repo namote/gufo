@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2::hip {
@@ -776,15 +777,19 @@ void Gemm(hipStream_t s, int type, const void* w, int n, int k, const float* x,
     throw std::runtime_error("inkling2: bad gemm shape");
   DispatchType(type, [&](auto tag) {
     constexpr int T = decltype(tag)::value;
-    const dim3 block(kGemmWaves * kWave);
-    if (t_count == 1) {
-      const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, 1);
-      gemm_k<T, 1><<<grid, block, 0, s>>>(static_cast<const uint8_t*>(w), rb, n,
-                                          k, x, ldx, out, ldo, t_count);
+    if constexpr (T == kTQ8_0) {
+      ::gufo::hip::LaunchQ8BlockGemm(w, x, out, t_count, n, k, ldx, ldo, s);
     } else {
-      const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, (t_count + 7) / 8);
-      gemm_k<T, 8><<<grid, block, 0, s>>>(static_cast<const uint8_t*>(w), rb, n,
-                                          k, x, ldx, out, ldo, t_count);
+      const dim3 block(kGemmWaves * kWave);
+      if (t_count == 1) {
+        const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, 1);
+        gemm_k<T, 1><<<grid, block, 0, s>>>(static_cast<const uint8_t*>(w), rb,
+                                            n, k, x, ldx, out, ldo, t_count);
+      } else {
+        const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, (t_count + 7) / 8);
+        gemm_k<T, 8><<<grid, block, 0, s>>>(static_cast<const uint8_t*>(w), rb,
+                                            n, k, x, ldx, out, ldo, t_count);
+      }
     }
   });
   Check(hipGetLastError(), "gemm");
@@ -799,16 +804,22 @@ void MoeGemm(hipStream_t s, int type, const void* w, int n, int k, int n_expert,
     throw std::runtime_error("inkling2: bad moe gemm shape");
   DispatchType(type, [&](auto tag) {
     constexpr int T = decltype(tag)::value;
-    const dim3 block(kGemmWaves * kWave);
-    const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, n_expert);
-    if (n_pairs <= 8) {
-      moe_gemm_k<T, 1><<<grid, block, 0, s>>>(
-          static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
-          sorted_pairs, offsets, out, ldo);
+    if constexpr (T == kTQ8_0) {
+      ::gufo::hip::LaunchIndexedQ8BlockGemm(w, x, out, n_expert, n, k, ldx, ldo,
+                                            gather_div, sorted_pairs, offsets,
+                                            scale, s);
     } else {
-      moe_gemm_k<T, 8><<<grid, block, 0, s>>>(
-          static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
-          sorted_pairs, offsets, out, ldo);
+      const dim3 block(kGemmWaves * kWave);
+      const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, n_expert);
+      if (n_pairs <= 8) {
+        moe_gemm_k<T, 1><<<grid, block, 0, s>>>(
+            static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
+            sorted_pairs, offsets, out, ldo);
+      } else {
+        moe_gemm_k<T, 8><<<grid, block, 0, s>>>(
+            static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
+            sorted_pairs, offsets, out, ldo);
+      }
     }
   });
   Check(hipGetLastError(), "moe_gemm");

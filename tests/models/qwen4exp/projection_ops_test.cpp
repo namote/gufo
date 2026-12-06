@@ -19,9 +19,11 @@
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen4exp/rope_scaling.hpp"
+#include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
+using gufo::tests::q8_projection::CheckRows;
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -338,27 +340,15 @@ void CheckAttentionProjection(
             << ": exact against PrepareAttention, including replay\n";
 }
 
-void CheckHcDownProjection(const void* w, const void* tiled,
-                           const float* projected, std::uint32_t batch) {
+void CheckHcDownProjection(const void* w, void* tiled,
+                           std::span<const std::uint8_t> weights,
+                           std::span<const float> input, float* device_input,
+                           std::uint32_t batch) {
   const std::size_t count = std::size_t(batch) * 320;
-  float* activated = nullptr;
-  __half* reference = nullptr;
   __half* output = nullptr;
-  CheckHip(hipMalloc(&activated, count * sizeof(float)), "HC allocation");
-  CheckHip(hipMalloc(&reference, (count + 16) * sizeof(__half)),
-           "HC reference");
   CheckHip(hipMalloc(&output, (count + 16) * sizeof(__half)), "HC output");
-  CheckHip(hipMemset(reference, 0xA5, (count + 16) * sizeof(__half)),
-           "HC guards");
-  CheckHip(hipMemcpy(activated, projected, count * sizeof(float),
-                     hipMemcpyDeviceToDevice),
-           "HC projection copy");
-  q::SiluScale(activated, 0.25F, count, nullptr);
-  q::NarrowActivations(activated, reference + 8, false, count, nullptr);
-  std::vector<__half> expected(count + 16), actual(count + 16);
-  CheckHip(hipMemcpy(expected.data(), reference,
-                     expected.size() * sizeof(__half), hipMemcpyDeviceToHost),
-           "HC reference download");
+  std::vector<__half> actual(count + 16);
+  std::vector<float> replay_input(input.begin(), input.end());
   hipStream_t stream = nullptr;
   hipGraph_t graph = nullptr;
   hipGraphExec_t replay = nullptr;
@@ -371,33 +361,48 @@ void CheckHcDownProjection(const void* w, const void* tiled,
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
            "HC graph");
   for (unsigned repetition = 0; repetition < 2; ++repetition) {
+    if (repetition) {
+      for (auto& v : replay_input)
+        v = -v;
+      CheckHip(
+          hipMemcpyAsync(device_input, replay_input.data(), input.size_bytes(),
+                         hipMemcpyHostToDevice, stream),
+          "HC replay input");
+      q::QuantizeQ8Tiled(device_input, tiled, batch, 10240, stream);
+    }
     CheckHip(
         hipMemsetAsync(output, 0xA5, actual.size() * sizeof(__half), stream),
         "HC output guards");
+    CheckHip(hipMemsetAsync(output + 8, 0xFF, count * sizeof(__half), stream),
+             "HC output poison");
     CheckHip(hipGraphLaunch(replay, stream), "HC replay");
     CheckHip(
         hipMemcpyAsync(actual.data(), output, actual.size() * sizeof(__half),
                        hipMemcpyDeviceToHost, stream),
         "HC download");
     CheckHip(hipStreamSynchronize(stream), "HC wait");
-    if (std::memcmp(actual.data(), expected.data(),
-                    actual.size() * sizeof(__half)) != 0)
-      throw std::runtime_error(
-          "fused HC down changed rounding, guards or replay");
+    for (std::size_t i = 0; i < 8; ++i)
+      for (auto offset : {i, count + 8 + i})
+        if (std::bit_cast<std::uint16_t>(actual[offset]) != 0xA5A5U)
+          throw std::runtime_error("fused HC down wrote a guard");
+    auto live = std::span(actual).subspan(8, count);
+    CheckRows<__half>(weights, replay_input, live, live, 320, 10240,
+                      "HC down replay", true);
   }
+  CheckHip(hipMemcpy(device_input, input.data(), input.size_bytes(),
+                     hipMemcpyHostToDevice),
+           "restore HC input");
+  q::QuantizeQ8Tiled(device_input, tiled, batch, 10240, nullptr);
   if (q::HcDownF16Gemm(w, tiled, output + 8, 95, nullptr, 320, 10240))
     throw std::runtime_error("fused HC down accepted a short batch");
   CheckHip(hipGraphExecDestroy(replay), "HC graph free");
   CheckHip(hipGraphDestroy(graph), "HC graph definition free");
   CheckHip(hipStreamDestroy(stream), "HC stream free");
   CheckHip(hipFree(output), "HC output free");
-  CheckHip(hipFree(reference), "HC reference free");
-  CheckHip(hipFree(activated), "HC activation free");
 }
 
 /// A batch a few tokens past a full 128-token tile computes its tail with
-/// W8A8TailKernel; every row must equal the tiled kernel's row from a batch
-/// whose tail is too wide to split.
+/// the split kernel. Exercise it alongside a wider tail on identical inputs.
 void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
   constexpr std::size_t kShort = 2051;  // three tokens past 16 tiles
   constexpr std::size_t kLong = 2091;   // a 43-token tail stays tiled
@@ -423,6 +428,8 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
   CheckHip(hipMemcpy(d_x, x.data(), x.size() * 4, hipMemcpyHostToDevice),
            "tail input upload");
   CheckHip(hipMemset(d_short, 0x7F, kLong * m * 4), "tail guards");
+  CheckHip(hipMemset(d_long, 0xFF, kLong * m * 4), "tail output poison");
+  CheckHip(hipMemset(d_short, 0xFF, kShort * m * 4), "tail active poison");
   q::QuantizeQ8Tiled(d_x, d_tiled, kLong, k, nullptr);
   if (!q::W8A8Gemm(d_w, d_tiled, d_long, kLong, m, k, nullptr) ||
       !q::W8A8Gemm(d_w, d_tiled, d_short, kShort, m, k, nullptr))
@@ -433,8 +440,12 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
            "tail long download");
   CheckHip(hipMemcpy(b.data(), d_short, b.size() * 4, hipMemcpyDeviceToHost),
            "tail short download");
-  if (std::memcmp(a.data(), b.data(), kShort * m * 4) != 0)
-    throw std::runtime_error("W8A8 tail rows differ from the tiled rows");
+  CheckRows<float>(w.blocks, x, std::span(a).first(kShort * m),
+                   std::span(b).first(kShort * m), m, k, "W8A8 tail");
+  CheckRows<float>(w.blocks, std::span(x).subspan(kShort * k),
+                   std::span(a).subspan(kShort * m),
+                   std::span(a).subspan(kShort * m), m, k,
+                   "W8A8 tiled remainder");
   for (std::size_t i = kShort * m; i < b.size(); ++i) {
     std::uint32_t bits;
     std::memcpy(&bits, &b[i], sizeof(bits));
@@ -446,6 +457,8 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
     __half* h_short = nullptr;
     CheckHip(hipMalloc(&h_long, kLong * m * 2), "HC tail long");
     CheckHip(hipMalloc(&h_short, kLong * m * 2), "HC tail short");
+    CheckHip(hipMemset(h_long, 0xFF, kLong * m * 2), "HC long poison");
+    CheckHip(hipMemset(h_short, 0xFF, kLong * m * 2), "HC short poison");
     if (!q::HcDownF16Gemm(d_w, d_tiled, h_long, kLong, nullptr, m, k) ||
         !q::HcDownF16Gemm(d_w, d_tiled, h_short, kShort, nullptr, m, k))
       throw std::runtime_error("HC down tail shapes rejected");
@@ -456,12 +469,11 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
     CheckHip(
         hipMemcpy(hb.data(), h_short, hb.size() * 2, hipMemcpyDeviceToHost),
         "HC tail short download");
-    if (std::memcmp(ha.data(), hb.data(), ha.size() * 2) != 0)
-      throw std::runtime_error("HC down tail rows differ from the tiled rows");
+    CheckRows<__half>(w.blocks, x, ha, hb, m, k, "HC down tail", true);
     (void)hipFree(h_long);
     (void)hipFree(h_short);
   }
-  std::cout << "W8A8 tail m=" << m << " k=" << k << ": exact\n";
+
   (void)hipFree(d_w);
   (void)hipFree(d_x);
   (void)hipFree(d_tiled);
@@ -471,9 +483,12 @@ void CheckW8A8Tail(std::size_t m, std::size_t k, std::uint32_t seed) {
 
 void CheckRoutedQ8Placement() {
   constexpr int rows = 64, cols = 512, tokens = 65, experts = 2;
-  const auto weights = MakeWeights(rows * experts, cols, 31415, false);
-  std::vector<float> input(tokens * cols), output(tokens * experts * rows);
-  std::vector<std::int32_t> ids(tokens * experts);
+  const auto weights = MakeWeights(rows * experts, cols, 31415);
+  constexpr float poison = -1234567.F;
+  std::vector<float> input(tokens * cols),
+      output(2 * tokens * experts * rows, poison);
+  constexpr int slots = tokens * experts;
+  std::vector<std::int32_t> ids(2 * slots);
   std::uint32_t seed = 271828;
   // Isolate the dot product and row layout from quantizer tie semantics.
   // Non-power-of-two scales still exercise FP32 product contraction.
@@ -485,10 +500,18 @@ void CheckRoutedQ8Placement() {
   }
   for (int t = 0; t < tokens; ++t) {
     if (t)
-      std::copy_n(input.data(), cols, input.data() + t * cols);
+      for (int i = 0; i < cols; ++i)
+        input[t * cols + i] =
+            std::ldexp(input[i], t % 5 - 2) * (t % 2 ? -1.F : 1.F);
     for (int e = 0; e < experts; ++e)
       ids[t * experts + e] = (t + e) % experts;
   }
+  ids[3] = -1;
+  ids[10] = experts;
+  for (int slot = 0; slot < slots; ++slot)
+    ids[slot + slots] = (slot % 3 == 0 ? 1 : 0);
+  ids[slots + 14] = -1;
+  ids[slots + 3] = experts;
   void* dw = nullptr;
   float *dx = nullptr, *dy = nullptr;
   std::int32_t* di = nullptr;
@@ -505,45 +528,57 @@ void CheckRoutedQ8Placement() {
   CheckHip(hipMemcpy(di, ids.data(), ids.size() * sizeof(std::int32_t),
                      hipMemcpyHostToDevice),
            "routed Q8 upload");
+  CheckHip(hipMemcpy(dy, output.data(), output.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "poison inactive raw slots");
   qfn_mmq_set_routed_max_expert_rows(tokens);
   qfn_mmq_set_routed_tile_cols(32);
-  if (qfn_mmq_q8_0_moe_raw(dw, dx, di, dy, rows, cols, tokens, experts, experts,
-                           nullptr) != 0)
-    throw std::runtime_error("routed Q8 placement projection failed");
+  hipStream_t streams[2]{};
+  const auto launch = [&](int index) {
+    if (qfn_mmq_q8_0_moe_raw(dw, dx, di + index * slots,
+                             dy + index * slots * rows, rows, cols, tokens,
+                             experts, experts, streams[index]))
+      throw std::runtime_error("routed Q8 placement projection failed");
+  };
+  for (int i = 0; i < 2; ++i) {
+    CheckHip(hipStreamCreateWithFlags(&streams[i], hipStreamNonBlocking),
+             "routed streams");
+    launch(i);  // Grow each stream arena before concurrent submissions.
+    CheckHip(hipStreamSynchronize(streams[i]), "warm routed stream");
+  }
+  for (int i = 0; i < 4; ++i) {
+    launch(i % 2);
+    launch(1 - i % 2);
+  }
+  for (auto stream : streams) {
+    CheckHip(hipStreamSynchronize(stream), "routed Q8 stream completion");
+    qfn_mmq_release_stream(stream);
+    CheckHip(hipStreamDestroy(stream), "routed Q8 stream destroy");
+  }
   CheckHip(hipMemcpy(output.data(), dy, output.size() * sizeof(float),
                      hipMemcpyDeviceToHost),
            "routed Q8 download");
-  for (int row = 0; row < experts * rows; ++row) {
-    double expected = 0;
-    for (int b = 0; b < cols / 32; ++b) {
-      float maximum = 0;
-      for (int j = 0; j < 32; ++j)
-        maximum = std::max(maximum, std::abs(input[b * 32 + j]));
-      const float inverse = 127.0F / maximum;
-      const float scale = 1.0F / inverse;
-      const auto* block = weights.blocks.data() + (row * (cols / 32) + b) * 34;
-      __half weight_scale;
-      std::memcpy(&weight_scale, block, sizeof(weight_scale));
-      int dot = 0;
-      for (int j = 0; j < 32; ++j)
-        dot += static_cast<std::int8_t>(block[2 + j]) *
-               static_cast<int>(std::round(input[b * 32 + j] * inverse));
-      expected += double(__half2float(weight_scale)) * scale * dot;
-    }
-    if (!std::isfinite(output[row]) ||
-        std::abs(double(output[row]) - expected) > 1e-4)
-      throw std::runtime_error(
-          "routed Q8 differs from FP64 dot oracle at row " +
-          std::to_string(row) + ": actual=" + std::to_string(output[row]) +
-          " expected=" + std::to_string(expected));
-  }
-  // Identical activations must not depend on expert packing, column minitile
-  // or the ragged final tile. Fast-math formerly contracted these differently.
   for (std::size_t slot = 0; slot < ids.size(); ++slot) {
-    if (std::memcmp(output.data() + slot * rows,
-                    output.data() + ids[slot] * rows,
-                    rows * sizeof(float)) != 0)
-      throw std::runtime_error("routed Q8 output depends on row placement");
+    const float* x = input.data() + ((slot % slots) / experts) * cols;
+    for (int row = 0; row < rows; ++row) {
+      const float actual = output[slot * rows + row];
+      if (ids[slot] < 0 || ids[slot] >= experts) {
+        if (actual != poison)
+          throw std::runtime_error("inactive raw expert wrote a row");
+        continue;
+      }
+      const float* w = weights.values.data() + (ids[slot] * rows + row) * cols;
+      float reference = 0;
+      double magnitude = 0;
+      for (int col = 0; col < cols; ++col) {
+        reference = std::fma(w[col], x[col], reference);
+        magnitude += std::abs(double(w[col]) * x[col]);
+      }
+      const double roundoff =
+          (cols / 32 + 8) * std::numeric_limits<float>::epsilon() * magnitude;
+      if (!std::isfinite(actual) || std::abs(actual - reference) > roundoff)
+        throw std::runtime_error("routed Q8 placement differs from CPU");
+    }
   }
   qfn_mmq_set_routed_max_expert_rows(0);
   qfn_mmq_set_routed_tile_cols(0);
@@ -587,6 +622,11 @@ void CheckDenseAcrossStreams() {
   CheckHip(hipMemcpy(expected.data(), d_y, expected.size() * 4,
                      hipMemcpyDeviceToHost),
            "download");
+  for (std::size_t i = 0; i < 2; ++i) {
+    const auto serial = std::span(expected).subspan(i * batch * m, batch * m);
+    CheckRows<float>(w.blocks, std::span(x).subspan(i * batch * k), serial,
+                     serial, m, k, "dense stream control");
+  }
   hipStream_t streams[2] = {};
   for (auto& stream : streams)
     CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
@@ -648,10 +688,10 @@ void CheckArenaGrowth() {
   hipStream_t stream = nullptr;
   CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
   for (int round = 0; round < 2; ++round) {
-    if (dense(small, stream) != want_small)
-      throw std::runtime_error("MMQ dense differs on a small arena");
-    if (dense(large, stream) != want_large)
-      throw std::runtime_error("MMQ dense differs after the arena grew");
+    CheckRows<float>(w.blocks, x, want_small, dense(small, stream), m, k,
+                     "small dense arena");
+    CheckRows<float>(w.blocks, x, want_large, dense(large, stream), m, k,
+                     "large dense arena");
   }
   qfn_mmq_release_stream(stream);
   CheckHip(hipStreamDestroy(stream), "stream destroy");
@@ -718,10 +758,20 @@ void CheckArenaGraphReplay() {
     CheckHip(hipMalloc(&d, decoy_bytes), "decoy");
     CheckHip(hipMemset(d, 0x5A, decoy_bytes), "decoy fill");
   }
-  CheckHip(hipMemset(d_y, 0, small * m * 4), "clear");
+  for (float& value : std::span(x).first(small * k))
+    value = -value;
+  CheckHip(hipMemcpyAsync(d_x, x.data(), small * k * sizeof(float),
+                          hipMemcpyHostToDevice, stream),
+           "change captured graph input");
+  CheckHip(hipMemsetAsync(d_y, 0xFF, small * m * sizeof(float), stream),
+           "poison graph output");
   CheckHip(hipGraphLaunch(replay, stream), "replay");
   CheckHip(hipStreamSynchronize(stream), "replay wait");
-  const bool output_ok = download(small) == want_small;
+  auto control = want_small;
+  for (float& value : control)
+    value = -value;
+  CheckRows<float>(w.blocks, x, download(small), control, m, k,
+                   "dense arena graph replay");
   std::size_t touched = 0;
   std::vector<unsigned char> host(decoy_bytes);
   for (auto* d : decoys) {
@@ -738,8 +788,6 @@ void CheckArenaGraphReplay() {
   CheckHip(hipStreamDestroy(stream), "stream destroy");
   for (void* p : {d_w, static_cast<void*>(d_x), static_cast<void*>(d_y)})
     CheckHip(hipFree(p), "free");
-  if (!output_ok)
-    throw std::runtime_error("MMQ graph replay differs after the arena grew");
   if (touched != 0)
     throw std::runtime_error("MMQ graph replay wrote released arena memory");
 }
@@ -802,10 +850,12 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
   double worst_vs_mmq = 0.0;
   double worst_f16_vs_mmq = 0.0;
   double worst_vs_ref = 0.0;
+  double worst_packed = 0.0;
   double worst_f16 = 0.0;
   double ref_scale = 0.0;
   for (std::size_t i = 0; i < w8.size(); ++i) {
-    if (!std::isfinite(w8[i]) || !std::isfinite(f16[i])) {
+    if (!std::isfinite(w8[i]) || !std::isfinite(f16[i]) ||
+        !std::isfinite(mmq[i])) {
       throw std::runtime_error("projection output is not finite");
     }
     worst_vs_mmq =
@@ -813,6 +863,7 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
     worst_f16_vs_mmq = std::max(worst_f16_vs_mmq,
                                 std::abs(static_cast<double>(mmq[i] - f16[i])));
   }
+  CheckHip(hipMemset(d_w8, 0xFF, batch * m * 4), "W8A8 replay poison");
   if (!q::W8A8Gemm(d_w, d_tiled, d_w8, batch, m, k, nullptr)) {
     throw std::runtime_error("W8A8 replay rejected the shape");
   }
@@ -820,19 +871,15 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
   CheckHip(hipMemcpy(replay.data(), d_w8, replay.size() * sizeof(float),
                      hipMemcpyDeviceToHost),
            "replay download");
-  if (replay != w8) {
-    throw std::runtime_error("W8A8 replay changed the output");
-  }
+  CheckRows<float>(w.blocks, x, w8, replay, m, k, "W8A8 replay");
+  CheckHip(hipMemset(d_f16, 0xFF, batch * m * 4), "F16 replay poison");
   if (!q::DenseF16Gemm(d_w, d_x_half, d_f16, batch, m, k, nullptr)) {
     throw std::runtime_error("F16 replay rejected the shape");
   }
   CheckHip(hipMemcpy(replay.data(), d_f16, replay.size() * sizeof(float),
                      hipMemcpyDeviceToHost),
            "F16 replay download");
-  if (std::memcmp(replay.data(), f16.data(), replay.size() * sizeof(float)) !=
-      0) {
-    throw std::runtime_error("F16 replay changed the output");
-  }
+  CheckRows<float>(w.blocks, x, f16, replay, m, k, "F16 replay");
   if (batch >= 1024 && m == 2560 && k == 6144) {
     const std::size_t stride = k + 32;
     __half* padded = nullptr;
@@ -845,14 +892,14 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
                          k * sizeof(__half), k * sizeof(__half), batch,
                          hipMemcpyDeviceToDevice),
              "padded rows");
+    CheckHip(hipMemset(d_f16, 0xFF, batch * m * 4), "strided output poison");
     if (!q::DenseF16Gemm(d_w, padded, d_f16, batch, m, k, nullptr, stride))
       throw std::runtime_error("strided F16 projection rejected the shape");
     CheckHip(hipMemcpy(replay.data(), d_f16, replay.size() * sizeof(float),
                        hipMemcpyDeviceToHost),
              "strided output");
     CheckHip(hipFree(padded), "free padded input");
-    if (std::memcmp(replay.data(), f16.data(), replay.size() * sizeof(float)))
-      throw std::runtime_error("strided F16 projection changed the output");
+    CheckRows<float>(w.blocks, x, f16, replay, m, k, "F16 strided");
   }
 
   // Large production shapes still compare every output against MMQ. Sample
@@ -869,6 +916,7 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
       }
       const std::size_t idx = t * m + r;
       worst_vs_ref = std::max(worst_vs_ref, std::abs(ref - w8[idx]));
+      worst_packed = std::max(worst_packed, std::abs(ref - mmq[idx]));
       worst_f16 = std::max(worst_f16, std::abs(ref - f16[idx]));
       ref_scale = std::max(ref_scale, std::abs(ref));
     }
@@ -876,6 +924,7 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
   std::cout << "W8A8 batch=" << batch << " m=" << m << " k=" << k
             << ": worst |W8A8 - MMQ| " << worst_vs_mmq << ", worst |F16 - MMQ| "
             << worst_f16_vs_mmq << ", worst |W8A8 - F64| " << worst_vs_ref
+            << ", worst |packed Q8 - F64| " << worst_packed
             << ", worst |F16 - F64| " << worst_f16 << " (reference scale "
             << ref_scale << ")\n";
   if (m == 16384 && k == 2560 && batch > 8) {
@@ -883,7 +932,7 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
                        static_cast<std::uint32_t>(batch));
   }
   if (m == 320 && k == 10240 && batch >= 96) {
-    CheckHcDownProjection(d_w, d_tiled, d_w8,
+    CheckHcDownProjection(d_w, d_tiled, w.blocks, x, d_x,
                           static_cast<std::uint32_t>(batch));
   }
   if (m == 13312 && k == 2560 && batch > 8) {
@@ -901,12 +950,8 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
   (void)hipFree(d_tiled);
   (void)hipFree(d_f16);
   (void)hipFree(d_x_half);
-  // The MMQ agreement is accumulation order; the F64 gap is the shared
-  // 8-bit activation quantization, well under 1% of the output scale. The
-  // F16 route's gap is its F16 activation rounding, a few ulps smaller.
-  return worst_vs_mmq < 1e-3
-             ? std::max({worst_vs_ref, worst_f16, worst_f16_vs_mmq}) / ref_scale
-             : 1.0;
+  // Score each projection against the original activation and decoded weights.
+  return std::max({worst_vs_ref, worst_f16, worst_packed}) / ref_scale;
 }
 
 // Unquantized router, alpha/beta and indexer projections must keep the same
@@ -1023,6 +1068,59 @@ void CheckStableGroupedProjections() {
                "passed\n";
 }
 
+// Decode consumes row-major Q8_1 activations with a half scale. Sum each
+// integer block dot on the CPU, then apply the optional SwiGLU gate.
+void CheckPackedGemm(std::span<const std::uint8_t> weights,
+                     std::span<const std::uint8_t> gates,
+                     std::span<const std::uint8_t> input,
+                     std::span<const float> scalar,
+                     std::span<const float> actual, std::size_t rows,
+                     std::size_t k) {
+  const auto stride = qfn_mmq_q8_1_bytes(1, static_cast<int>(k));
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    const auto t = i / rows, row = i % rows;
+    if (!std::isfinite(actual[i]) || !std::isfinite(scalar[i]))
+      throw std::runtime_error("nonfinite Q8 decode result");
+    if (t && row != t % rows && scalar[i] == actual[i])
+      continue;
+    const auto dot = [&](std::span<const std::uint8_t> matrix) {
+      double value = 0, magnitude = 0;
+      for (std::size_t b = 0; b < k / 32; ++b) {
+        const auto* w = matrix.data() + (row * (k / 32) + b) * 34;
+        const auto* x = input.data() + t * stride + b * 36;
+        __half dw, dx;
+        std::memcpy(&dw, w, 2);
+        std::memcpy(&dx, x, 2);
+        int sum = 0, absolute = 0;
+        for (int j = 0; j < 32; ++j) {
+          const int term = static_cast<std::int8_t>(w[2 + j]) *
+                           static_cast<std::int8_t>(x[4 + j]);
+          sum += term;
+          absolute += std::abs(term);
+        }
+        const double scale = double(__half2float(dw)) * __half2float(dx);
+        value += scale * sum;
+        magnitude += std::abs(scale) * absolute;
+      }
+      return std::pair{
+          value,
+          (k / 32 + 8) * std::numeric_limits<float>::epsilon() * magnitude};
+    };
+    auto [ref, error] = dot(weights);
+    if (!gates.empty()) {
+      auto [g, g_error] = dot(gates);
+      const double silu = g / (1 + std::exp(-g));
+      // |SiLU'| < 1.1. Propagate the two dot-product roundoff bounds.
+      error = std::abs(silu) * error + (std::abs(ref) + error) * 1.1 * g_error +
+              4 * std::numeric_limits<float>::epsilon() * std::abs(ref * silu);
+      ref *= silu;
+    }
+    if (!(std::max(std::abs(ref - actual[i]), std::abs(ref - scalar[i])) <=
+          error))
+      throw std::runtime_error("Q8_0 by Q8_1 projection differs from CPU");
+  }
+}
+
 void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
   const int tokens = grouped_tokens != 0 ? grouped_tokens
                      : rows == 320 && cols == 10240
@@ -1062,6 +1160,9 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
       "input upload");
   if (qfn_mmq_quantize_q8_1(dx, dq, tokens, cols, nullptr))
     throw std::runtime_error("decode input quantization failed");
+  std::vector<std::uint8_t> packed(qfn_mmq_q8_1_bytes(tokens, cols));
+  CheckHip(hipMemcpy(packed.data(), dq, packed.size(), hipMemcpyDeviceToHost),
+           "decode Q8_1");
   for (const bool gated : {false, true}) {
     if (gated && dg == nullptr)
       continue;
@@ -1083,6 +1184,8 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
         continue;
       CheckHip(hipMemset(out, 0xA5, batch.size() * sizeof(float)),
                "decode output guard");
+      CheckHip(hipMemset(out, 0xFF, n * rows * sizeof(float)),
+               "decode active poison");
       // End every shape at the allocation boundary. Using a full shared
       // input buffer can hide overreads by a partially populated final wave.
       const auto* input = static_cast<const std::uint8_t*>(dq) +
@@ -1093,12 +1196,12 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
       CheckHip(hipMemcpy(batch.data(), out, batch.size() * sizeof(float),
                          hipMemcpyDeviceToHost),
                "batch output");
-      if (std::memcmp(scalar.data() + (tokens - n) * rows, batch.data(),
-                      n * rows * sizeof(float)) != 0)
-        throw std::runtime_error(
-            "Q8 dense grouping differs: M=" + std::to_string(rows) +
-            " K=" + std::to_string(cols) + " N=" + std::to_string(n) +
-            " gated=" + std::to_string(gated));
+      CheckPackedGemm(
+          w.blocks,
+          gated ? std::span(gate.blocks) : std::span<const std::uint8_t>{},
+          std::span(packed).subspan(qfn_mmq_q8_1_bytes(tokens - n, cols)),
+          std::span(scalar).subspan((tokens - n) * rows),
+          std::span(batch).first(n * rows), rows, cols);
       for (std::size_t i = std::size_t(n) * rows; i < batch.size(); ++i) {
         if (std::bit_cast<std::uint32_t>(batch[i]) != 0xA5A5A5A5U)
           throw std::runtime_error("Q8 batch projection overwrote its guard");
@@ -1110,11 +1213,8 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
     CheckHip(hipFree(ptr), "decode test free");
 }
 
-// One decode row through qfn_mmq_q8_0_dense_vec_preq takes the read-ahead
-// routes (mul_mat_vec_q8_ahead<5> at K % 1280 == 0, <4> at K % 1024 == 0,
-// <20> for <= 64 rows at K % 5120 == 0): byte-equal to the plain one-row
-// kernel mul_mat_vec_q8<1, false>.
-void CheckQ8AheadRoutes() {
+// Exercise the single-row Q8 decode widths and output boundaries.
+void CheckPackedDecodeShapes() {
   for (const int cols : {2560, 5120, 6144}) {
     for (const int rows : {1, 63, 2560}) {
       const auto weights = MakeWeights(rows, cols, 97 + cols + rows, false);
@@ -1123,12 +1223,12 @@ void CheckQ8AheadRoutes() {
       for (auto& value : input)
         value = Uniform(&seed, 2.0F);
       void *dw = nullptr, *dq = nullptr;
-      float *dx = nullptr, *dy = nullptr, *dr = nullptr;
-      CheckHip(hipMalloc(&dw, weights.blocks.size()), "ahead weights");
-      CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(1, cols)), "ahead input");
-      CheckHip(hipMalloc(&dx, input.size() * 4), "ahead x");
-      CheckHip(hipMalloc(&dy, rows * 4), "ahead out");
-      CheckHip(hipMalloc(&dr, rows * 4), "ahead ref");
+      float *dx = nullptr, *dy = nullptr;
+      CheckHip(hipMalloc(&dw, weights.blocks.size()), "packed Q8 weights");
+      CheckHip(hipMalloc(&dq, qfn_mmq_q8_1_bytes(1, cols)), "packed Q8 input");
+      CheckHip(hipMalloc(&dx, input.size() * 4), "packed Q8 x");
+      CheckHip(hipMalloc(&dy, rows * 4), "packed Q8 out");
+      CheckHip(hipMemset(dy, 0xFF, rows * 4), "packed Q8 output poison");
       CheckHip(hipMemcpy(dw, weights.blocks.data(), weights.blocks.size(),
                          hipMemcpyHostToDevice),
                "weights");
@@ -1137,29 +1237,25 @@ void CheckQ8AheadRoutes() {
           "input");
       if (qfn_mmq_quantize_q8_1(dx, dq, 1, cols, nullptr) ||
           qfn_mmq_q8_0_dense_vec_preq(dw, nullptr, dq, dy, rows, 1, cols,
-                                      nullptr) ||
-          qfn_mmq_q8_0_vec1_plain_preq(dw, dq, dr, rows, cols, nullptr))
-        throw std::runtime_error("read-ahead Q8 launch failed");
+                                      nullptr))
+        throw std::runtime_error("packed Q8 launch failed");
       CheckHip(hipDeviceSynchronize(), "read-ahead Q8");
-      std::vector<float> got(rows), ref(rows);
+      std::vector<float> got(rows);
       CheckHip(hipMemcpy(got.data(), dy, rows * 4, hipMemcpyDeviceToHost),
-               "ahead out");
-      CheckHip(hipMemcpy(ref.data(), dr, rows * 4, hipMemcpyDeviceToHost),
-               "ahead ref");
-      if (std::memcmp(got.data(), ref.data(), rows * 4) != 0)
-        throw std::runtime_error(
-            "read-ahead Q8 GEMV differs from the plain "
-            "kernel: K=" +
-            std::to_string(cols) + " rows=" + std::to_string(rows));
-      for (void* p : {dw, dq, static_cast<void*>(dx), static_cast<void*>(dy),
-                      static_cast<void*>(dr)})
-        CheckHip(hipFree(p), "ahead free");
+               "packed Q8 out");
+      std::vector<std::uint8_t> packed(qfn_mmq_q8_1_bytes(1, cols));
+      CheckHip(
+          hipMemcpy(packed.data(), dq, packed.size(), hipMemcpyDeviceToHost),
+          "packed Q8 input download");
+      CheckPackedGemm(weights.blocks, {}, packed, got, got, rows, cols);
+      for (void* p : {dw, dq, static_cast<void*>(dx), static_cast<void*>(dy)})
+        CheckHip(hipFree(p), "packed Q8 free");
     }
   }
 }
 
 void CheckMtpOutputHead(float input_scale) {
-  constexpr int rows = 65, cols = 2560, blocks = cols / 32;
+  constexpr int rows = 65, cols = 2560;
   auto weights = MakeWeights(rows, cols, 73);
   std::vector<float> input(cols), output(rows + 8, -1234567.0F);
   std::uint32_t seed = 31;
@@ -1194,41 +1290,31 @@ void CheckMtpOutputHead(float input_scale) {
   CheckHip(hipStreamEndCapture(stream, &graph), "MTP capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
            "MTP graph");
-  std::vector<float> first;
   for (unsigned repetition = 0; repetition < 2; ++repetition) {
+    if (repetition) {
+      for (auto& v : input)
+        v = -v;
+      CheckHip(hipMemcpyAsync(dx, input.data(), input.size() * sizeof(float),
+                              hipMemcpyHostToDevice, stream),
+               "MTP replay input");
+      if (qfn_mmq_quantize_q8_1(dx, dq, 1, cols, stream))
+        throw std::runtime_error("MTP replay quantization failed");
+    }
+    CheckHip(hipMemsetAsync(dy + 4, 0xFF, rows * sizeof(float), stream),
+             "MTP replay poison");
     CheckHip(hipGraphLaunch(replay, stream), "MTP replay");
     CheckHip(hipStreamSynchronize(stream), "MTP wait");
     CheckHip(
         hipMemcpy(output.data(), dy, output.size() * 4, hipMemcpyDeviceToHost),
         "MTP output");
-    if (repetition == 0)
-      first = output;
-    else if (output != first)
-      throw std::runtime_error("MTP Q8 replay changed");
-  }
-  CheckHip(
-      hipMemcpy(quantized.data(), dq, quantized.size(), hipMemcpyDeviceToHost),
-      "MTP quantized input");
-  for (int i = 0; i < rows + 8; ++i)
-    if ((i < 4 || i >= rows + 4) && output[i] != -1234567.0F)
-      throw std::runtime_error("MTP Q8 output guard changed");
-  for (int row = 0; row < rows; ++row) {
-    double expected = 0;
-    for (int b = 0; b < blocks; ++b) {
-      const auto* w = weights.blocks.data() + (row * blocks + b) * 34;
-      const auto* x = quantized.data() + b * 36;
-      __half wd, xd;
-      std::memcpy(&wd, w, 2);
-      std::memcpy(&xd, x, 2);
-      int dot = 0;
-      for (int i = 0; i < 32; ++i)
-        dot += static_cast<std::int8_t>(w[2 + i]) *
-               static_cast<std::int8_t>(x[4 + i]);
-      expected += double(__half2float(wd)) * __half2float(xd) * dot;
-    }
-    if (!std::isfinite(output[row + 4]) ||
-        std::abs(output[row + 4] - expected) > 0.001 * input_scale)
-      throw std::runtime_error("MTP Q8 projection differs from F64 dot oracle");
+    CheckHip(hipMemcpy(quantized.data(), dq, quantized.size(),
+                       hipMemcpyDeviceToHost),
+             "MTP quantized input");
+    for (int i = 0; i < rows + 8; ++i)
+      if ((i < 4 || i >= rows + 4) && output[i] != -1234567.0F)
+        throw std::runtime_error("MTP Q8 output guard changed");
+    const auto live = std::span(output).subspan(4, rows);
+    CheckPackedGemm(weights.blocks, {}, quantized, live, live, rows, cols);
   }
   CheckHip(hipGraphExecDestroy(replay), "MTP graph free");
   CheckHip(hipGraphDestroy(graph), "MTP source graph free");
@@ -1398,8 +1484,8 @@ void CheckHcDownSilu() {
                "through 65\n";
 }
 
-/// QuantizeHalfQ8_0 (the resident HC Q8_0 weight copies) must produce the
-/// host reference's IEEE codes: d = amax / 127, id = 1 / d, roundf(v * id).
+/// QuantizeHalfQ8_0 (the resident HC Q8_0 weight copies) must store
+/// the F16 scale and reconstruct each F32 input within its quantization step.
 /// One block per positive finite half amax, with -amax, amax / 2 (the
 /// former build-dependent tie neighbourhood), subnormal and random values.
 void CheckQuantizeHalfQ8_0() {
@@ -1435,35 +1521,33 @@ void CheckQuantizeHalfQ8_0() {
            "Q8_0 download");
   (void)hipFree(d_x);
   (void)hipFree(d_q);
-  std::size_t mismatches = 0;
+  double squared_error = 0, energy = 0;
   for (std::size_t b = 0; b < blocks; ++b) {
     float amax = 0.0F;
     for (int j = 0; j < 32; ++j)
       amax = std::max(amax, std::fabs(__half2float(x[b * 32 + j])));
-    volatile float d = amax / 127.0F;
-    volatile float id = d != 0.0F ? 1.0F / d : 0.0F;
-    const __half dh = __float2half_rn(d);
-    std::uint8_t expected[34];
-    std::memcpy(expected, &dh, 2);
+    const float d = amax / 127.0F;
+    __half stored;
+    std::memcpy(&stored, got.data() + b * 34, sizeof(stored));
+    if (__half2float(stored) != __half2float(__float2half_rn(d)))
+      throw std::runtime_error("incorrect Q8_0 weight scale");
     for (int j = 0; j < 32; ++j) {
-      volatile float product = __half2float(x[b * 32 + j]) * id;
-      expected[2 + j] = static_cast<std::uint8_t>(
-          static_cast<std::int8_t>(std::round(product)));
+      const float v = __half2float(x[b * 32 + j]);
+      const auto code = static_cast<std::int8_t>(got[b * 34 + 2 + j]);
+      const double error = std::abs(double(v) - __half2float(stored) * code);
+      const double scale_loss = std::abs(double(d) - __half2float(stored));
+      if (code == -128 || error > d * 0.50002 + std::abs(code) * scale_loss)
+        throw std::runtime_error(
+            "Q8_0 weight reconstruction exceeds half a step");
+      squared_error += error * error;
+      energy += double(v) * v;
     }
-    mismatches += std::memcmp(expected, got.data() + b * 34, 34) != 0;
   }
-  if (mismatches != 0)
-    throw std::runtime_error(
-        "Q8_0 quantizer differs from the IEEE host "
-        "reference in " +
-        std::to_string(mismatches) + " blocks");
-  std::cout << "Q8_0 quantizer: IEEE host codes for " << blocks << " blocks\n";
+  std::cout << "Q8_0 weight reconstruction relative L2 "
+            << std::sqrt(squared_error / energy) << '\n';
 }
 
-/// HcUpF16Gemm stores exactly the F16 rounding of DenseF16Gemm's FP32
-/// output (same tiles and K order) at every token tier of the HC up shape,
-/// and the vec4 mix epilogue over those F16 gates equals the FP32-gate
-/// epilogue fed the same widened values.
+/// Score both HC up projections and their four-stream gate mix.
 void CheckHcUpHalfGate() {
   constexpr std::size_t m = 10240, k = 320, hidden = 2560;
   const auto weights = MakeWeights(m, k, 0x4C0FFEEU, false);
@@ -1508,12 +1592,11 @@ void CheckHcUpHalfGate() {
                        hipMemcpyDeviceToHost),
              "F16 gate download");
     std::vector<float> widened(batch * m);
-    for (std::size_t i = 0; i < gate.size(); ++i) {
-      const __half expected = __float2half_rn(gate[i]);
-      if (std::memcmp(&expected, &gate_h[i], sizeof(__half)) != 0)
-        throw std::runtime_error("F16 HC gate differs from rounded FP32");
-      widened[i] = __half2float(gate_h[i]);
-    }
+    std::vector<__half> rounded(gate.begin(), gate.end());
+    const std::vector<float> input(x.begin(), x.end());
+    CheckRows<__half>(weights.blocks, input, rounded, gate_h, m, k, "HC up");
+    std::transform(gate_h.begin(), gate_h.end(), widened.begin(),
+                   [](const __half v) { return __half2float(v); });
     CheckHip(hipMemcpy(d_widened, widened.data(), widened.size() * 4,
                        hipMemcpyHostToDevice),
              "widened upload");
@@ -1529,8 +1612,19 @@ void CheckHcUpHalfGate() {
     CheckHip(
         hipMemcpy(b.data(), d_mixed_b, b.size() * 4, hipMemcpyDeviceToHost),
         "mix b download");
-    if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0)
-      throw std::runtime_error("F16-gate mix epilogue differs");
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      float mixed = 0, magnitude = 0;
+      for (std::size_t stream = 0; stream < 4; ++stream) {
+        const auto j = ((i / hidden) * 4 + stream) * hidden + i % hidden;
+        const float term = 0.25F * xn[j] / (1.0F + std::exp(-widened[j]));
+        mixed += term;
+        magnitude += std::abs(term);
+      }
+      const float bound = 1e-6F * magnitude;
+      if (!std::isfinite(a[i]) || !std::isfinite(b[i]) ||
+          std::abs(a[i] - mixed) > bound || std::abs(b[i] - mixed) > bound)
+        throw std::runtime_error("F16-gate mix differs from F32 CPU");
+    }
     for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_gate_h),
                     static_cast<void*>(d_gate), static_cast<void*>(d_widened),
                     static_cast<void*>(d_xn), static_cast<void*>(d_mixed_a),
@@ -1538,7 +1632,7 @@ void CheckHcUpHalfGate() {
       (void)hipFree(p);
   }
   (void)hipFree(d_w);
-  std::cout << "HC up F16 gate: rounded FP32 rows and epilogue bits\n";
+  std::cout << "HC up F16 gate and mix against F32 CPU\n";
 }
 
 // The grouped raster order (GroupedRasterTile, upstream #933) of a pass over
@@ -1587,7 +1681,6 @@ void CheckRasterPassWidths(std::size_t m, std::size_t k, std::size_t wide,
   // Rows ending each 4,096-row launch group and starting the next, too.
   const std::size_t group = 4096;
   const std::size_t across = wide > group + 48 ? group - 48 : 0;
-  std::size_t failures = 0;
   for (const bool f16 : {false, true}) {
     const auto& expected = f16 ? reference_f16 : reference;
     for (const std::size_t rows : {std::size_t{1031}, std::size_t{4096}}) {
@@ -1596,6 +1689,8 @@ void CheckRasterPassWidths(std::size_t m, std::size_t k, std::size_t wide,
       for (const std::size_t first :
            {std::size_t{0}, (wide - rows) / 2, std::min(across, wide - rows),
             wide - rows}) {
+        CheckHip(hipMemset(d_short, 0xFF, rows * m * sizeof(float)),
+                 "width output poison");
         if (f16) {
           if (!q::DenseF16Gemm(d_w, d_half + first * k, d_short, rows, m, k,
                                nullptr))
@@ -1609,16 +1704,9 @@ void CheckRasterPassWidths(std::size_t m, std::size_t k, std::size_t wide,
         CheckHip(hipMemcpy(actual.data(), d_short, actual.size() * 4,
                            hipMemcpyDeviceToHost),
                  "width short download");
-        std::size_t differ = 0;
-        for (std::size_t r = 0; r < rows; ++r)
-          differ += std::memcmp(actual.data() + r * m,
-                                expected.data() + (first + r) * m, m * 4) != 0;
-        if (differ != 0) {
-          std::cout << (f16 ? "F16" : "W8A8") << " m=" << m << " k=" << k
-                    << ": " << differ << " of " << rows << " rows from "
-                    << first << " differ from the " << wide << "-row pass\n";
-        }
-        failures += differ;
+        CheckRows<float>(w.blocks, std::span(x).subspan(first * k), actual,
+                         std::span(expected).subspan(first * m, rows * m), m, k,
+                         f16 ? "F16 pass width" : "W8A8 pass width");
       }
     }
   }
@@ -1628,10 +1716,6 @@ void CheckRasterPassWidths(std::size_t m, std::size_t k, std::size_t wide,
   (void)hipFree(d_tiled);
   (void)hipFree(d_wide);
   (void)hipFree(d_short);
-  if (failures != 0)
-    throw std::runtime_error("projection rows depend on the pass width");
-  std::cout << "W8A8/F16 m=" << m << " k=" << k << " pass widths against "
-            << wide << " rows: exact\n";
 }
 
 }  // namespace
@@ -1649,8 +1733,7 @@ int main(int argc, char** argv) {
     CheckHip(q::LoadCodeObjects({.exl3_weights = true,
                                  .wmma_prefill_heads16 = true,
                                  .dense_gemm_qwen4 = true,
-                                 .routed_down_q5k = true,
-                                 .hc_mixer_hidden2048 = true}),
+                                 .routed_down_q5k = true}),
              "load the kernel code objects");
     if (qfn_mmq_init(0) != 0)
       throw std::runtime_error("prepare quantized decode projections");
@@ -1676,7 +1759,7 @@ int main(int argc, char** argv) {
     CheckDecodeGrouping(2561, 2560, 64);
     CheckDecodeGrouping(12289, 2560);
     CheckDecodeGrouping(65537, 2560);
-    CheckQ8AheadRoutes();
+    CheckPackedDecodeShapes();
     CheckMtpOutputHead(1.0F);
     // Small activations must retain products below F16's normal range.
     CheckMtpOutputHead(0.0001F);

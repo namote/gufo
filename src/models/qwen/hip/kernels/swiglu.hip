@@ -11,8 +11,8 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
-#include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/models/qwen/hip/ops/swiglu.hpp"
 
 namespace gufo::hip {
 
@@ -395,82 +395,14 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
     return;
   }
 
-  if (gate_type == core::GgmlType::kQ8_0 && up_type == core::GgmlType::kQ8_0) {
-    const std::size_t num_blocks = K / kQ8_0BlockSize;
-    const auto* g0_blocks =
-        static_cast<const Q8_0Block*>(gate_w) + (m0 * num_blocks);
-    const auto* u0_blocks =
-        static_cast<const Q8_0Block*>(up_w) + (m0 * num_blocks);
-    const auto* g1_blocks =
-        (m1 < M) ? (static_cast<const Q8_0Block*>(gate_w) + (m1 * num_blocks))
-                 : nullptr;
-    const auto* u1_blocks =
-        (m1 < M) ? (static_cast<const Q8_0Block*>(up_w) + (m1 * num_blocks))
-                 : nullptr;
-
-    float sum_g0 = 0.0F, sum_u0 = 0.0F;
-    float sum_g1 = 0.0F, sum_u1 = 0.0F;
-
-    for (std::size_t b = lane_id; b < num_blocks; b += 32) {
-      const float* xb = x + (b * kQ8_0BlockSize);
-      const Q8_0Block& gb0 = g0_blocks[b];
-      const Q8_0Block& ub0 = u0_blocks[b];
-      const float dg0 = __half2float(gb0.d);
-      const float du0 = __half2float(ub0.d);
-
-      float blk_g0 = 0.0F, blk_u0 = 0.0F;
-#pragma unroll
-      for (int i = 0; i < 32; ++i) {
-        blk_g0 += static_cast<float>(gb0.qs[i]) * xb[i];
-        blk_u0 += static_cast<float>(ub0.qs[i]) * xb[i];
-      }
-      sum_g0 += dg0 * blk_g0;
-      sum_u0 += du0 * blk_u0;
-
-      if (g1_blocks != nullptr && u1_blocks != nullptr) {
-        const Q8_0Block& gb1 = g1_blocks[b];
-        const Q8_0Block& ub1 = u1_blocks[b];
-        const float dg1 = __half2float(gb1.d);
-        const float du1 = __half2float(ub1.d);
-        float blk_g1 = 0.0F, blk_u1 = 0.0F;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-          blk_g1 += static_cast<float>(gb1.qs[i]) * xb[i];
-          blk_u1 += static_cast<float>(ub1.qs[i]) * xb[i];
-        }
-        sum_g1 += dg1 * blk_g1;
-        sum_u1 += du1 * blk_u1;
-      }
-    }
-
-    for (int off = 16; off > 0; off >>= 1) {
-      sum_g0 += __shfl_xor(sum_g0, off);
-      sum_u0 += __shfl_xor(sum_u0, off);
-      sum_g1 += __shfl_xor(sum_g1, off);
-      sum_u1 += __shfl_xor(sum_u1, off);
-    }
-
-    if (lane_id == 0) {
-      const float sig_g0 = 1.0F / (1.0F + expf(-sum_g0));
-      out[m0] = (sum_g0 * sig_g0) * sum_u0;
-      if (m1 < M) {
-        const float sig_g1 = 1.0F / (1.0F + expf(-sum_g1));
-        out[m1] = (sum_g1 * sig_g1) * sum_u1;
-      }
-    }
-    return;
-  }
-
-  const float dot_g0 =
-      QuantWarpBlockDot(gate_type, gate_w, m0, x, K, lane_id, 0, 1);
-  const float dot_u0 =
-      QuantWarpBlockDot(up_type, up_w, m0, x, K, lane_id, 0, 1);
-  const float dot_g1 =
-      (m1 < M) ? QuantWarpBlockDot(gate_type, gate_w, m1, x, K, lane_id, 0, 1)
-               : 0.0F;
-  const float dot_u1 =
-      (m1 < M) ? QuantWarpBlockDot(up_type, up_w, m1, x, K, lane_id, 0, 1)
-               : 0.0F;
+  const auto dot = [&](const void* weight, core::GgmlType type,
+                       std::size_t row) {
+    return QuantWarpBlockDot(type, weight, row, x, K, lane_id, 0, 1);
+  };
+  const float dot_g0 = dot(gate_w, gate_type, m0),
+              dot_u0 = dot(up_w, up_type, m0);
+  const float dot_g1 = m1 < M ? dot(gate_w, gate_type, m1) : 0.0F;
+  const float dot_u1 = m1 < M ? dot(up_w, up_type, m1) : 0.0F;
 
   if (lane_id == 0) {
     const float sig_g0 = 1.0F / (1.0F + expf(-dot_g0));

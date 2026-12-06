@@ -4,9 +4,6 @@
 constexpr int MMVQ_MAX_BATCH_SIZE = 8;
 constexpr int MMVQ_MAX_ROUTED_BATCH = 64;
 
-// Resolve the first dense decode function before serving; launches no work.
-int prepare_q8_decode();
-
 // One expert's independent inputs, in groups of eight. The anchor also
 // identifies an inactive slot that must be zeroed.
 struct MoeBatchGroup {
@@ -21,15 +18,6 @@ constexpr __host__ __device__ int mmvq_moe_max_batch(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 4 : 8;
 }
 
-// mul_mat_vec_q8<1, false> for one input, whatever the shape: the plain
-// one-row kernel the read-ahead routes must equal (tests only).
-void mul_mat_vec_q8_plain_dispatch(const void* weights,
-                                   const block_q8_1* input, float* output,
-                                   int k, int rows, hipStream_t stream);
-void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
-                            const block_q8_1* input, float* output,
-                            int k, int rows, int tokens, int input_stride,
-                            hipStream_t stream);
 // The Q4_K draft head through its two-bit sketch (SketchQ4K): sketch logits
 // for every row, then the dense Q4_K logit (mul_mat_vec_moe_dispatch's, one
 // expert) for each row within `margin` of the largest sketch logit and

@@ -2,6 +2,7 @@
 // their assignment compaction, padding bounds and scatter.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/kernels/rocm/w8a8/indexed_half.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/kernels/rocm/routed_down.hpp"
@@ -36,8 +37,7 @@ template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
-         : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
-                                      : (k / 32) * sizeof(Q8_0Block);
+                                      : (k / 32) * sizeof(Q5_1Block);
 }
 
 template<WeightType kType, int BM, int BN, int BK>
@@ -59,11 +59,10 @@ __launch_bounds__(256) __global__
   constexpr int kWaveRowTiles = BM / 128;  // 16-row tiles per wave
   constexpr bool kQ5 = kType == WeightType::kQ5_1;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
-  constexpr bool kQ8 = kType == WeightType::kQ8_0;
-  constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
+  static_assert(kType == WeightType::kQ4_K || kQ5K || kQ5);
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
-  // two nibble blocks are two, Q8_0's two byte blocks are four.
-  constexpr int kChunks = kQ8 ? 2 * BK : BK;
+  // two nibble blocks occupy two chunks.
+  constexpr int kChunks = BK;
 
   // Codes and affine parameters are staged in LDS, with nearby rows
   // permuted across the bank groups. The activation plane is
@@ -131,11 +130,9 @@ __launch_bounds__(256) __global__
   // (scale, bias) pair is derived from the raw header word only when the
   // stage is committed, so nothing waits on the loads before the compute.
   uint4 f_codes[kWaveRowTiles];
-  uint4 f_codes_hi[kWaveRowTiles];  ///< Q8_0: the block's second 16 codes
-  uint4 f_qh[kWaveRowTiles][2];     ///< Q5_K: the superblock's high bits
+  uint4 f_qh[kWaveRowTiles][2];  ///< Q5_K: the superblock's high bits
   std::uint32_t f_high[kWaveRowTiles];
-  std::uint32_t f_dm[kWaveRowTiles];  ///< Q8_0: d
-  int f_sb32[kWaveRowTiles];          ///< Q4_K: the K block in its superblock
+  int f_sb32[kWaveRowTiles];  ///< Q4_K: the K block in its superblock
   constexpr int kActFetch = BN <= 64 ? 2 : 4;
   uint4 a_data[kActFetch];
   // Q5_1 chunk c is part c % kQ5Parts of row c / kQ5Parts.
@@ -197,41 +194,33 @@ __launch_bounds__(256) __global__
     }
 #pragma unroll
     for (int u = 0; u < (kQ5 ? 0 : kWaveRowTiles); ++u) {
-      if constexpr (kQ8) {
-        // block_q8_0 is 34 bytes, so the code loads are 2-byte aligned.
-        const auto* blk = f_ptr[u] + ((kb0 + f_c) * 34);
-        f_dm[u] = *reinterpret_cast<const std::uint16_t*>(blk);
-        __builtin_memcpy(&f_codes[u], blk + 2, 16);
-        __builtin_memcpy(&f_codes_hi[u], blk + 18, 16);
-      } else {
-        constexpr int kBlockChunks = kQ5K ? 11 : 9;
-        constexpr int kCodeChunk = kQ5K ? 3 : 1;
-        const int block = kb0 / 8;
-        const auto* blk =
-            reinterpret_cast<const uint4*>(f_ptr[u]) + (block * kBlockChunks);
-        // The K sweep enters a new superblock every eight Q8-sized blocks.
-        if (kb0 % 8 == 0) {
-          f_header[u] = blk[0];
-          if constexpr (kQ5K) {
-            f_qh[u][0] = blk[1];
-            f_qh[u][1] = blk[2];
-          }
-        }
-        const int sb32 = (kb0 % 8) + f_c;
-        f_codes[u] = blk[kCodeChunk + (sb32 / 2) * 2 + f_c];
-        f_sb32[u] = sb32;
+      constexpr int kBlockChunks = kQ5K ? 11 : 9;
+      constexpr int kCodeChunk = kQ5K ? 3 : 1;
+      const int block = kb0 / 8;
+      const auto* blk =
+          reinterpret_cast<const uint4*>(f_ptr[u]) + (block * kBlockChunks);
+      // The K sweep enters a new superblock every eight Q8-sized blocks.
+      if (kb0 % 8 == 0) {
+        f_header[u] = blk[0];
         if constexpr (kQ5K) {
-          // Bit sb32 of the 32 high-bit bytes, packed as the Q5_1 word.
-          const std::uint32_t qh[8] = {f_qh[u][0].x, f_qh[u][0].y, f_qh[u][0].z,
-                                       f_qh[u][0].w, f_qh[u][1].x, f_qh[u][1].y,
-                                       f_qh[u][1].z, f_qh[u][1].w};
-          std::uint32_t high = 0;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            high |= GatherBit(qh[i], sb32) << (4 * i);
-          }
-          f_high[u] = high;
+          f_qh[u][0] = blk[1];
+          f_qh[u][1] = blk[2];
         }
+      }
+      const int sb32 = (kb0 % 8) + f_c;
+      f_codes[u] = blk[kCodeChunk + (sb32 / 2) * 2 + f_c];
+      f_sb32[u] = sb32;
+      if constexpr (kQ5K) {
+        // Bit sb32 of the 32 high-bit bytes, packed as the Q5_1 word.
+        const std::uint32_t qh[8] = {f_qh[u][0].x, f_qh[u][0].y, f_qh[u][0].z,
+                                     f_qh[u][0].w, f_qh[u][1].x, f_qh[u][1].y,
+                                     f_qh[u][1].z, f_qh[u][1].w};
+        std::uint32_t high = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          high |= GatherBit(qh[i], sb32) << (4 * i);
+        }
+        f_high[u] = high;
       }
     }
 #pragma unroll
@@ -254,44 +243,37 @@ __launch_bounds__(256) __global__
     for (int u = 0; u < (kQ5 ? 0 : kWaveRowTiles); ++u) {
       const int row = (tid >> 1) + (u * 128);
       std::uint32_t scale_bias = 0;
-      if constexpr (kQ8) {
-        s_codes[swizzle(row, 2 * f_c)] = f_codes[u];
-        s_codes[swizzle(row, (2 * f_c) + 1)] = f_codes_hi[u];
-        scale_bias = f_live[u] ? f_dm[u] : 0U;  // half2 (d, 0)
-      } else {
-        s_codes[swizzle(row, f_c)] = f_codes[u];
-      }
+      s_codes[swizzle(row, f_c)] = f_codes[u];
+
       if constexpr (kQ5K) {
         s_high[(f_c * BM) + row] = f_high[u];
       }
-      if constexpr (kQ8) {
+      const int sb32 = f_sb32[u];
+      // The first four scale/min bytes live in y/z. Their remaining
+      // low nibbles share w; the high two bits reuse those same y/z bytes.
+      // Decode the fixed words directly, avoiding header-member selection.
+      const uint4 h = f_header[u];
+      const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
+      const std::uint32_t scale_byte = h.y >> shift;
+      const std::uint32_t min_byte = h.z >> shift;
+      std::uint32_t sc;
+      std::uint32_t mn;
+      if (sb32 < 4) {
+        sc = scale_byte & 0x3FU;
+        mn = min_byte & 0x3FU;
       } else {
-        const int sb32 = f_sb32[u];
-        // The first four scale/min bytes live in y/z. Their remaining
-        // low nibbles share w; the high two bits reuse those same y/z bytes.
-        // Decode the fixed words directly, avoiding header-member selection.
-        const uint4 h = f_header[u];
-        const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
-        const std::uint32_t scale_byte = h.y >> shift;
-        const std::uint32_t min_byte = h.z >> shift;
-        std::uint32_t sc;
-        std::uint32_t mn;
-        if (sb32 < 4) {
-          sc = scale_byte & 0x3FU;
-          mn = min_byte & 0x3FU;
-        } else {
-          const std::uint32_t packed = h.w >> shift;
-          sc = (packed & 0x0FU) | ((scale_byte & 0xC0U) >> 2U);
-          mn = ((packed >> 4U) & 0x0FU) | ((min_byte & 0xC0U) >> 2U);
-        }
-        const __half2 dm = __builtin_bit_cast(__half2, f_header[u].x);
-        const float scale =
-            f_live[u] ? __low2float(dm) * static_cast<float>(sc) : 0.0F;
-        const float offset =
-            f_live[u] ? __high2float(dm) * static_cast<float>(mn) : 0.0F;
-        scale_bias = __builtin_bit_cast(std::uint32_t,
-                                        __floats2half2_rn(scale, -offset));
+        const std::uint32_t packed = h.w >> shift;
+        sc = (packed & 0x0FU) | ((scale_byte & 0xC0U) >> 2U);
+        mn = ((packed >> 4U) & 0x0FU) | ((min_byte & 0xC0U) >> 2U);
       }
+      const __half2 dm = __builtin_bit_cast(__half2, f_header[u].x);
+      const float scale =
+          f_live[u] ? __low2float(dm) * static_cast<float>(sc) : 0.0F;
+      const float offset =
+          f_live[u] ? __high2float(dm) * static_cast<float>(mn) : 0.0F;
+      scale_bias =
+          __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, -offset));
+
       s_scale[(f_c * BM) + row] = scale_bias;
     }
 #pragma unroll
@@ -311,11 +293,10 @@ __launch_bounds__(256) __global__
     }
   }
 
-  const __half2 magic =
-      __floats2half2_rn(kQ8 ? -1152.0F : -1024.0F, kQ8 ? -1152.0F : -1024.0F);
+  const __half2 magic = __floats2half2_rn(-1024.0F, -1024.0F);
   const auto compute_stage = [&]() {
     uint4 raw[kWaveRowTiles][BK];
-    if constexpr (!kQ8 && !kQ5) {
+    if constexpr (!kQ5) {
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
@@ -350,19 +331,7 @@ __launch_bounds__(256) __global__
         const __half2 scale2 = __low2half2(sb);
         const __half2 bias2 = __high2half2(sb);
         std::uint32_t nib[8];
-        if constexpr (kQ8) {
-          // Q8_0: the block's 32 signed bytes are chunks 2 kb and 2 kb + 1;
-          // flipping the sign bit carries q + 128, which the 1152 magic
-          // takes back out.
-          const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
-          const uint4 c1 = s_codes[swizzle(row, (2 * kb) + 1)];
-          const std::uint32_t words[8] = {c0.x, c0.y, c0.z, c0.w,
-                                          c1.x, c1.y, c1.z, c1.w};
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            nib[i] = words[i] ^ 0x80808080U;
-          }
-        } else if constexpr (kQ5) {
+        if constexpr (kQ5) {
           // Q5_1: elements 0-15 take the low nibbles of the 16 code
           // bytes, 16-31 the high, plus bit j of the high-bit word.
           const std::uint32_t high = q5_head.y;
@@ -401,7 +370,7 @@ __launch_bounds__(256) __global__
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
-        if constexpr ((kQ5 || kQ8) && BN >= 48) {
+        if constexpr (kQ5 && BN >= 48) {
           // Keep one token tile's LDS fragments live at a time. Hoisting
           // all eight tiles spills registers and defeats the wider tile's
           // reuse of each weight decode. This is a compiler barrier only.
@@ -409,7 +378,7 @@ __launch_bounds__(256) __global__
         }
         // A short expert bucket has no output in the remaining token
         // tiles, so omit their WMMA work.
-        if constexpr ((kQ5 || kQ8) && BN >= 48 && kTokTiles > 1) {
+        if constexpr (kQ5 && BN >= 48 && kTokTiles > 1) {
           if (j >= live_tok_tiles)
             continue;
         }
@@ -913,6 +882,41 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                      static_cast<std::uint32_t>(slots), k);
 }
 
+namespace {
+struct CompactHalfItems {
+  const void* weights;
+  const _Float16* input;
+  const int32_t *tiles, *bounds, *input_index;
+  size_t expert_stride;
+  unsigned count, tile_rows;
+  __device__ unsigned Size() const { return count; }
+  __device__ ::gufo::hip::w8a8::HalfItem operator()(unsigned i) const {
+    const uint32_t tile = tiles[i];
+    const int e = tile & 0xffff;
+    const unsigned first = bounds[e] + (tile >> 16) * tile_rows;
+    const unsigned end = bounds[e + 1];
+    return {e, int(first), first < end ? min(tile_rows, end - first) : 0U};
+  }
+};
+struct CompactHalfOutput {
+  static constexpr int kProducts = 1;
+  const int32_t* slots;
+  size_t stride;
+  const float* gate;
+  float* out;
+  __half* half;
+  __device__ void Store(int, unsigned pos, unsigned row, float v) const {
+    const int dst = slots[pos];
+    if (dst < 0)
+      return;
+    const auto i = size_t(dst) * stride + row;
+    if (half)
+      half[i] = __float2half(gate ? v * SiluF(gate[i]) : v);
+    else
+      out[i] = v;
+  }
+};
+}  // namespace
 template<int BN>
 bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                      const std::int32_t* tiles, std::uint32_t n_tiles,
@@ -936,12 +940,6 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
                          out_half, m, k);
       return true;
-    case WeightType::kQ8_0:
-      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ8_0, kBM, BN, kBK>),
-                         grid, dim3(kThreads), 0, stream, w, x, tiles,
-                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k);
-      return true;
     case WeightType::kQ5_K:
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_K, kBM, BN, kBK>),
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
@@ -960,10 +958,35 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   const std::size_t block_elems =
-      (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256
+      : type == WeightType::kQ8_0                              ? 32
+                                                               : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
+  }
+  if (type == WeightType::kQ8_0) {
+    if ((tile_rows != 16 && tile_rows != 48 && tile_rows != 128) ||
+        (tile_rows == 128 && (!out_half || swiglu_gate)))
+      return false;
+    const CompactHalfItems work{
+        w,       reinterpret_cast<const _Float16*>(x),
+        tiles,   pad_bounds,
+        rows_in, m * (k / 32) * sizeof(::gufo::hip::Q8_0Block),
+        n_tiles, tile_rows};
+    const CompactHalfOutput result{rows_out, m, swiglu_gate, out, out_half};
+    const auto launch = [&]<unsigned Groups, unsigned TokenTiles>() {
+      const dim3 grid((m + Groups * 32 - 1) / (Groups * 32), n_tiles);
+      ::gufo::hip::w8a8::IndexedQ8HalfGemm<Groups, TokenTiles>
+          <<<grid, 256, 0, stream>>>(work, result, m, k);
+    };
+    if (tile_rows == 16)
+      launch.template operator()<8, 1>();
+    else if (tile_rows == 48)
+      launch.template operator()<4, 2>();
+    else
+      launch.template operator()<2, 2>();
+    return true;
   }
   switch (tile_rows) {
     case 16:
@@ -978,12 +1001,9 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
       if (out_half == nullptr || swiglu_gate != nullptr)
         return false;
       const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
-      const auto kernel =
-          type == WeightType::kQ5_1   ? RoutedDownF16Kernel<WeightType::kQ5_1>
-          : type == WeightType::kQ8_0 ? RoutedDownF16Kernel<WeightType::kQ8_0>
-                                      : nullptr;
-      if (kernel == nullptr)
+      if (type != WeightType::kQ5_1)
         return false;
+      const auto kernel = RoutedDownF16Kernel<WeightType::kQ5_1>;
       hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, rows_in, rows_out, out_half, m, k);
       return true;

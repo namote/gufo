@@ -7,8 +7,8 @@
 #include <cstdint>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/kernels/rocm/quant/quant_ops.hpp"
 
 namespace gufo::hip {
 
@@ -54,99 +54,6 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
     return;
   }
 
-  if (type == core::GgmlType::kQ8_0) {
-    const std::size_t num_blocks = K / kQ8_0BlockSize;
-    const auto* row0_blocks =
-        static_cast<const Q8_0Block*>(A) + (m0 * num_blocks);
-    const auto* row1_blocks =
-        (m1 < M) ? (static_cast<const Q8_0Block*>(A) + (m1 * num_blocks))
-                 : nullptr;
-    float sum0 = 0.0F;
-    float sum1 = 0.0F;
-
-    for (std::size_t b = lane_id; b < num_blocks; b += 32) {
-      const float* xb = x + (b * kQ8_0BlockSize);
-      const Q8_0Block& wblk0 = row0_blocks[b];
-      const float d0 = __half2float(wblk0.d);
-      float blk_dot0 = 0.0F;
-#pragma unroll
-      for (int i = 0; i < 32; ++i) {
-        blk_dot0 += static_cast<float>(wblk0.qs[i]) * xb[i];
-      }
-      sum0 += d0 * blk_dot0;
-
-      if (row1_blocks != nullptr) {
-        const Q8_0Block& wblk1 = row1_blocks[b];
-        const float d1 = __half2float(wblk1.d);
-        float blk_dot1 = 0.0F;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-          blk_dot1 += static_cast<float>(wblk1.qs[i]) * xb[i];
-        }
-        sum1 += d1 * blk_dot1;
-      }
-    }
-
-    for (int off = 16; off > 0; off >>= 1) {
-      sum0 += __shfl_xor(sum0, off);
-      sum1 += __shfl_xor(sum1, off);
-    }
-
-    if (lane_id == 0) {
-      y[m0] = sum0;
-      if (m1 < M) {
-        y[m1] = sum1;
-      }
-    }
-    return;
-  }
-
-  if (type == core::GgmlType::kQ8_K) {
-    const std::size_t num_blocks = K / kQ8KBlockSize;
-    const auto* row0_blocks =
-        static_cast<const Q8KBlock*>(A) + (m0 * num_blocks);
-    const auto* row1_blocks =
-        (m1 < M) ? (static_cast<const Q8KBlock*>(A) + (m1 * num_blocks))
-                 : nullptr;
-    float sum0 = 0.0F;
-    float sum1 = 0.0F;
-
-    for (std::size_t b = 0; b < num_blocks; ++b) {
-      const Q8KBlock& wblk0 = row0_blocks[b];
-      const float d_w0 = wblk0.d;
-      const Q8KBlock* wblk1 =
-          (row1_blocks != nullptr) ? &row1_blocks[b] : nullptr;
-      const float d_w1 = (wblk1 != nullptr) ? wblk1->d : 0.0F;
-      const float* xb = x + (b * kQ8KBlockSize);
-      float dot0 = 0.0F;
-      float dot1 = 0.0F;
-#pragma unroll
-      for (std::size_t k = 0; k < 8; ++k) {
-        const std::size_t idx = lane_id + (32 * k);
-        const float xv = xb[idx];
-        dot0 += static_cast<float>(wblk0.qs[idx]) * xv;
-        if (wblk1 != nullptr) {
-          dot1 += static_cast<float>(wblk1->qs[idx]) * xv;
-        }
-      }
-      sum0 += d_w0 * dot0;
-      sum1 += d_w1 * dot1;
-    }
-
-    for (int off = 16; off > 0; off >>= 1) {
-      sum0 += __shfl_xor(sum0, off);
-      sum1 += __shfl_xor(sum1, off);
-    }
-
-    if (lane_id == 0) {
-      y[m0] = sum0;
-      if (m1 < M) {
-        y[m1] = sum1;
-      }
-    }
-    return;
-  }
-
   const float s0 = QuantWarpBlockDot(type, A, m0, x, K, lane_id, 0, 1);
   const float s1 =
       (m1 < M) ? QuantWarpBlockDot(type, A, m1, x, K, lane_id, 0, 1) : 0.0F;
@@ -164,6 +71,15 @@ void LaunchQ8KBlockGEMV(const void* A, core::GgmlType type, const float* x,
                         hipStream_t stream) {
   constexpr std::uint32_t kWavesPerBlock = 4;
   constexpr std::uint32_t kBlockThreads = kWavesPerBlock * 32;
+
+  if (type == core::GgmlType::kQ8_K) {
+    LaunchQ8KGemm(A, x, y, 1, M, K, stream);
+    return;
+  }
+  if (type == core::GgmlType::kQ8_0) {
+    LaunchQ8BlockGemm(A, x, y, 1, M, K, K, M, stream);
+    return;
+  }
 
   if (M >= 2 && (M % 2 == 0)) {
     const std::size_t num_pairs = M / 2;

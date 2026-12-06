@@ -9,9 +9,11 @@ namespace qfn_mmq {
 #include "mmvq.hpp"
 #include "quantize.hpp"
 #include "mmid.hpp"
+int Q8RoutedVector(const void*, const void*, const float*, const void*,
+                   const int32_t*, float*, float*, int, int, int, int, int,
+                   hipStream_t);
 static int g_routed_max_expert_rows = 0;
 static int g_routed_tile_cols = 0;
-static int prepare_decode_kernels();
 extern "C" int qfn_mmq_init(int device) {
     if (device < 0) {
         fprintf(stderr, "qfn_mmq_init: invalid device %d\n", device);
@@ -30,7 +32,7 @@ extern "C" int qfn_mmq_init(int device) {
         return -1;
     }
 
-    return prepare_decode_kernels();
+    return 0;
 }
 
 extern "C" void qfn_mmq_set_routed_max_expert_rows(int rows) {
@@ -71,7 +73,7 @@ __global__ static void qfn_mmq_sanitize_f32_kernel(float *p, uint64_t n) {
     if (!isfinite(v)) p[i] = 0.0f;
 }
 
-static void qfn_mmq_sanitize_f32(float *p, uint64_t n, hipStream_t stream) {
+void qfn_mmq_sanitize_f32(float *p, uint64_t n, hipStream_t stream) {
     if (!p || n == 0) return;
     qfn_mmq_sanitize_f32_kernel<<<(unsigned)((n + 255u) / 256u), 256, 0, stream>>>(p, n);
 }
@@ -83,116 +85,6 @@ ggml_backend_hip_context * get_ctx_for_device(int device) {
         cached[device] = std::make_unique<ggml_backend_hip_context>(device);
     }
     return cached[device].get();
-}
-
-template <ggml_type type>
-int qfn_mmq_dense_impl(
-        const char  * tag,
-        const void  * W,
-        const float * X_f32,
-        float       * out_f32,
-        int           M,
-        int           N,
-        int           K,
-        hipStream_t  stream) {
-
-    if (!W || !X_f32 || !out_f32) {
-        fprintf(stderr, "%s: null pointer\n", tag);
-        return -1;
-    }
-    if (K <= 0 || M <= 0 || N <= 0) {
-        fprintf(stderr, "%s: bad shape M=%d N=%d K=%d\n", tag, M, N, K);
-        return -1;
-    }
-    if (K % 32 != 0) {
-
-        fprintf(stderr, "%s: K=%d must be a multiple of 32\n", tag, K);
-        return -1;
-    }
-
-    const int dev = ggml_hip_get_device();
-    const int cc  = ggml_hip_info().devices[dev].cc;
-
-    ggml_backend_hip_context * ctx = get_ctx_for_device(dev);
-    if (!ctx) {
-        fprintf(stderr, "%s: failed to get HIP context for device %d\n", tag, dev);
-        return -1;
-    }
-
-    const int64_t ne00         = K;
-    const int64_t ne10_padded  = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
-    const int64_t ne11         = N;
-    const int64_t ne12         = 1;
-    const int64_t ne13         = 1;
-
-    const size_t y_block_size = sizeof(block_q8_1_mmq);
-    const size_t y_values_per_block = 4 * QK8_1;
-    const size_t nbytes_src1_q8_1 =
-        ne13 * ne12 * ne11 * ne10_padded * y_block_size /
-            y_values_per_block +
-        get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
-
-    ggml_hip_pool_alloc<char> src1_q8_1_pool(qfn_pool_for_stream(ctx->device, stream), nbytes_src1_q8_1);
-    char *src1_q8_1 = src1_q8_1_pool.get();
-
-        quantize_mmq_q8_1_hip(
-            X_f32, nullptr, (void *)src1_q8_1,
-            type, K, (int64_t)K, 0, 0,
-            ne10_padded, ne11, ne12, ne13,
-            stream);
-
-    hipError_t err = hipGetLastError();
-    if (err != hipSuccess) {
-        fprintf(stderr, "%s: quantize failed: %s\n", tag, hipGetErrorString(err));
-        return -2;
-    }
-
-    const int64_t blck   = ggml_blck_size(type);
-    const int64_t s01    = (int64_t)K / blck;
-    const int64_t s1     = (int64_t)M;
-    const int64_t s12    = ne11 * ne10_padded * y_block_size /
-                           (y_values_per_block * sizeof(int));
-    const int64_t s13    = ne12 * s12;
-
-    const bool use_stream_k = false;
-
-    mmq_args args = {
-        (const char *)W,
-        type,
-        (const int *)src1_q8_1,
-        nullptr,
-        nullptr,
-        out_f32,
-        ne00,    (int64_t)M,    ne11,
-        s01,ne11,          s1,
-        1,   1,
-        0, s12, 0,
-        1,    1,
-        0, s13, 0,
-        use_stream_k,
-        ne11,
-    };
-    const bool inline_sanitize =
-        type == GGML_TYPE_Q8_0 && !use_stream_k;
-    args.sanitize_output = inline_sanitize;
-
-    mul_mat_q_case<type>(*ctx, args, stream);
-
-    err = hipGetLastError();
-    if (err != hipSuccess) {
-        fprintf(stderr, "%s: mul_mat_q_case launch failed: %s\n", tag, hipGetErrorString(err));
-        return -3;
-    }
-    if (!inline_sanitize) {
-        qfn_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
-    }
-    return 0;
-}
-
-extern "C" int qfn_mmq_q8_0_dense(
-        const void * W, const float * X, float * out,
-        int M, int N, int K, hipStream_t stream) {
-    return qfn_mmq_dense_impl<GGML_TYPE_Q8_0>("qfn_mmq_q8_0_dense", W, X, out, M, N, K, stream);
 }
 
 template <ggml_type type>
@@ -397,6 +289,9 @@ static int moe_vector_projection(int weight_type, const void* W,
     return -1;
   }
 
+  if (type == GGML_TYPE_Q8_0)
+    return Q8RoutedVector(W, W_b, X_f32, X_q8, ids, out_f32, out_b, M, K,
+                          n_tokens, n_experts, n_expert_used, stream);
   const int dev = ggml_hip_get_device();
   ggml_backend_hip_context* ctx = get_ctx_for_device(dev);
   if (!ctx) {
@@ -414,8 +309,7 @@ static int moe_vector_projection(int weight_type, const void* W,
   // route::RoutedDownByExpert records this condition.
   const bool by_expert =
       !gated && !W_b && !X_q8 &&
-      (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-       type == GGML_TYPE_Q5_K) &&
+      (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q5_K) &&
       (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
@@ -570,15 +464,6 @@ extern "C" int qfn_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
                                nullptr, true, x_q8);
 }
 
-extern "C" int qfn_mmq_q8_0_moe_raw(const void* W, const float* X,
-                                    const int32_t* ids, float* out, int M,
-                                    int K, int n_tokens, int n_experts,
-                                    int n_expert_used, hipStream_t stream) {
-  return qfn_mmq_moe_impl<GGML_TYPE_Q8_0>(
-      "qfn_mmq_q8_0_moe_raw", W, X, ids, out, M, K, n_tokens, n_experts,
-      n_expert_used, stream, nullptr, nullptr);
-}
-
 extern "C" int qfn_mmq_q4_K_moe_raw(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
@@ -635,106 +520,6 @@ extern "C" int qfn_mmq_quantize_q8_1(
     return hipGetLastError() == hipSuccess ? 0 : -2;
 }
 
-// The 320-row HC down projection has too few waves to hide its long K
-// loads. Fetch two iterations together, retaining the MMVQ sum order.
-template<int tokens, bool grouped = false>
-__launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
-        const block_q8_0* __restrict__ weights,
-        const block_q8_1* __restrict__ input, float* __restrict__ output) {
-    constexpr int blocks = 10240 / QK8_0;
-    constexpr int prefetch = 2;
-    if constexpr (grouped) {
-        input += size_t(blockIdx.y) * tokens * blocks;
-        output += size_t(blockIdx.y) * tokens * 320;
-    }
-    const int lane = threadIdx.x;
-    const int part = (lane & 3) * 2;
-    float sum[tokens] = {};
-    for (int first = lane / 4; first < blocks; first += 8 * prefetch) {
-        int v[prefetch][2], u[prefetch][tokens][2];
-        half dw[prefetch], dx[prefetch][tokens];
-#pragma unroll
-        for (int j = 0; j < prefetch; ++j) {
-            const int kb = first + 8 * j;
-            const auto& w = weights[blockIdx.x * blocks + kb];
-            dw[j] = w.d;
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-                v[j][i] = get_int_b2(w.qs, part + i);
-#pragma unroll
-            for (int t = 0; t < tokens; ++t) {
-                const auto& x = input[t * blocks + kb];
-                dx[j][t] = __low2half(x.ds);
-#pragma unroll
-                for (int i = 0; i < 2; ++i)
-                    u[j][t][i] = get_int_b4(x.qs, part + i);
-            }
-        }
-        __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-        for (int j = 0; j < prefetch; ++j) {
-#pragma unroll
-            for (int t = 0; t < tokens; ++t) {
-                int dot = ggml_hip_dp4a(v[j][0], u[j][t][0], 0);
-                dot = ggml_hip_dp4a(v[j][1], u[j][t][1], dot);
-                // One rounding sequence for every width (the batched MMVQ
-                // weight-dot rounding and input-scale FMA) keeps a row's result
-                // independent of how many rows share the launch.
-                const float product =
-                    __fmul_rn(__half2float(dw[j]), static_cast<float>(dot));
-                sum[t] = __fmaf_rn(__half2float(dx[j][t]), product, sum[t]);
-            }
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < tokens; ++t) {
-        sum[t] = warp_reduce_sum<32>(sum[t]);
-        if (lane == 0) output[t * 320 + blockIdx.x] = sum[t];
-    }
-}
-
-template<int tokens = 1>
-static int prepare_hc_down() {
-    hipFuncAttributes attributes{};
-    if (hipFuncGetAttributes(
-            &attributes,
-            reinterpret_cast<const void*>(qfn_q8_hc_down_kernel<tokens, false>)) != hipSuccess)
-        return -2;
-    if constexpr (tokens < MMVQ_MAX_BATCH_SIZE)
-        return prepare_hc_down<tokens + 1>();
-    return 0;
-}
-
-static int prepare_decode_kernels() {
-    // Resolving the first scalar HC function can leave a ~30 ms GPU idle
-    // gap after prefill. Load the AR/MTP functions before serving, without
-    // trial launches, temporary activations, or changes to session state.
-    const auto status = prepare_hc_down();
-    return status == 0 ? prepare_q8_decode() : status;
-}
-
-template<int tokens = 1>
-static void launch_q8_hc_down(const void* weights, const void* input,
-                              float* output, int rows, hipStream_t stream) {
-    if (rows == tokens) {
-        qfn_q8_hc_down_kernel<tokens><<<320, 32, 0, stream>>>(
-            static_cast<const block_q8_0*>(weights),
-            static_cast<const block_q8_1*>(input), output);
-    } else if constexpr (tokens < MMVQ_MAX_BATCH_SIZE) {
-        launch_q8_hc_down<tokens + 1>(weights, input, output, rows, stream);
-    }
-}
-
-extern "C" int qfn_mmq_q8_0_vec1_plain_preq(const void* W, const void* X_q8,
-                                            float* out_f32, int M, int K,
-                                            hipStream_t stream) {
-  if (!W || !X_q8 || !out_f32 || M <= 0 || K <= 0 || K % 32 != 0)
-    return -1;
-  mul_mat_vec_q8_plain_dispatch(W, static_cast<const block_q8_1*>(X_q8),
-                                out_f32, K, M, stream);
-  return hipGetLastError() == hipSuccess ? 0 : -3;
-}
-
 // Imported from upstream gufo q4n_mmq_q6_K_dense_vec_preq
 // (src/models/qwen4_35b_a3b/kernels/rocm/mmq/q4n_mmq.hip.cpp@816c2f8a).
 extern "C" int qfn_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8,
@@ -753,41 +538,6 @@ extern "C" int qfn_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8,
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
-extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
-                                           const void* X_q8, float* out_f32,
-                                           int M, int N, int K,
-                                           hipStream_t stream) {
-  // Ungated projections of at least 256 rows take the integer matrix tiles,
-  // which keep the vector kernel's per-row arithmetic at every batch width.
-  const bool matrix_shape = !W_gate && M >= 256 && K % 32 == 0;
-  const bool wide_matrix = matrix_shape && N <= 48;
-  const bool grouped_matrix = matrix_shape && N > 48 && N % 32 == 0;
-  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0 || K % 32 != 0 ||
-      (N > 32 && !wide_matrix && !grouped_matrix &&
-       (M != 320 || K != 10240 || N % 8 != 0)) ||
-      (N > MMVQ_MAX_BATCH_SIZE && W_gate)) {
-    fprintf(stderr,
-            "qfn_mmq_q8_0_dense_vec_preq: bad arguments M=%d N=%d K=%d\n", M, N,
-            K);
-    return -1;
-  }
-  if (N <= MMVQ_MAX_BATCH_SIZE && M == 320 && K == 10240 && W_gate == nullptr) {
-    launch_q8_hc_down(W, X_q8, out_f32, N, stream);
-    return hipGetLastError() == hipSuccess ? 0 : -3;
-  }
-  if (N > 48 && N % 8 == 0 && M == 320 && K == 10240) {
-    qfn_q8_hc_down_kernel<8, true><<<dim3(320, N / 8), 32, 0, stream>>>(
-        static_cast<const block_q8_0*>(W),
-        static_cast<const block_q8_1*>(X_q8), out_f32);
-    return hipGetLastError() == hipSuccess ? 0 : -3;
-  }
-  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
-  mul_mat_vec_q8_dispatch(W, W_gate, static_cast<const block_q8_1*>(X_q8),
-                          out_f32, K, M, N, input_stride, stream);
-  return hipGetLastError() == hipSuccess ? 0 : -3;
-}
-template void mul_mat_q_case<GGML_TYPE_Q8_0>(
-    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q4_K>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q5_1>(

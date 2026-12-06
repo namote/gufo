@@ -1978,10 +1978,10 @@ struct Engine::Impl {
       fs::QuantRows(stream(), kEmbd, e.d_in, V(op).ni, kSIn, e.nb, e.d_qa,
                     e.d_qs);
     }
-    bool ProjectMma(const Op& op) {
+    void ProjectMma(const Op& op) {
       const auto& v = V(op);
-      return fs::ProjMma(stream(), v.q8, e.d_qa, e.d_qs, v.ni, e.d_proj, e.nb,
-                         kSIn, kSProj, e.d_in);
+      fs::ProjMma(stream(), v.q8, kEmbd, e.d_qa, e.d_qs, v.ni, e.d_proj, e.nb,
+                  kSIn, kSProj, e.d_in);
     }
 
     void ProjectQ8(const Op& op) {
@@ -1990,7 +1990,7 @@ struct Engine::Impl {
         auto pc = v.q8;
         for (int j = 0; j < pc.tn; ++j)
           pc.ty[j] += off * pc.tys[j];
-        fs::ProjMulti(stream(), pc, e.d_in + off * kSIn, v.ni,
+        fs::ProjMulti(stream(), pc, kEmbd, e.d_in + off * kSIn,
                       e.d_proj + off * kSProj, count, kSIn, kSProj);
       });
     }

@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kernels/rocm/w8a8/projection.hpp"
+#include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
 
 namespace gufo::models::inkling2::dsp {
@@ -394,17 +396,21 @@ __global__ void __launch_bounds__(256) k_state(MarkovArgs a, float* lat) {
   a.state[i] = c + g * (a.state[i] - c);
   lat[i] = tanhf(a.joint[2 * kRank + i]);
 }
-// ---- 8-row Q8_0 GEMV
-// Block: 8 waves x 4 rows; the inputs [8][2304] of one K chunk in LDS as F16.
-// A lane takes Q8 blocks lane, lane + 32, lane + 64 of the chunk, holds the 4
-// rows' 32 codes as F16 pairs and accumulates every input with fdot2.
-typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-struct Gemv8Set {  // up to three matrices of the same input, one launch
-  const uint8_t* w[3];
-  float* y[3];
-  int m[3];
-  int blocks[3];  // row blocks of 32 of each
-  int n;
+// The joint, feature and hidden projections share an activation tile.
+struct Gemv8Set {
+  ::gufo::hip::w8a8::Projection<float> matrices[3];
+  unsigned count, k_blocks;
+  __device__ auto operator()(unsigned tile) const {
+    unsigned index = 0;
+    while (index + 1 < count) {
+      const auto tiles = (matrices[index].rows + 15) / 16;
+      if (tile < tiles)
+        break;
+      tile -= tiles;
+      ++index;
+    }
+    return matrices[index].Slice(tile, k_blocks);
+  }
 };
 // Row-wise squared L2 norms of BF16 [rows][256], 8 rows per 256-thread block.
 __global__ void __launch_bounds__(256)
@@ -576,134 +582,6 @@ __global__ void __launch_bounds__(256)
       o[3] = b[3] + a[s][3] + cbv.w;
     }
 }
-typedef int v4i __attribute__((ext_vector_type(4)));
-typedef int v8i __attribute__((ext_vector_type(8)));
-typedef int v4i_a2 __attribute__((ext_vector_type(4), aligned(2)));
-
-// Per-32-element Q8_0 quantization of F16 activations [nrows][K] into
-// WMMA-coalesced tiles [ntiles][K/32][2][16] (v4i) and [ntiles][K/32][16]
-// (f32).
-__global__ void __launch_bounds__(256)
-    k_quant_q8(const _Float16* __restrict__ x, int nrows, int K,
-               v4i* __restrict__ qa, float* __restrict__ qs) {
-  __shared__ __attribute__((aligned(16))) int8_t sb[8][32];
-  const int nb = K / 32;
-  const int ntiles = (nrows + 15) / 16;
-  const int total_warps = ntiles * 16 * nb;
-  const int wid = blockIdx.x * 8 + threadIdx.x / 32;
-  const int w = threadIdx.x / 32;
-  const int l = threadIdx.x % 32;
-  if (wid >= total_warps)
-    return;
-  const int b = wid % nb;
-  const int row = wid / nb;
-  const int tile = row / 16;
-  const int r = row % 16;
-  const size_t qbase = ((size_t)tile * nb + b) * 32 + r;
-  const size_t sidx = ((size_t)tile * nb + b) * 16 + r;
-  if (row >= nrows) {
-    if (l == 0) {
-      const v4i z = {0, 0, 0, 0};
-      qa[qbase] = z;
-      qa[qbase + 16] = z;
-      qs[sidx] = 0.f;
-    }
-    return;
-  }
-  const float v = (float)x[(size_t)row * K + b * 32 + l];
-  float mx = fabsf(v);
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
-    mx = fmaxf(mx, __shfl_xor(mx, o, 32));
-  const float sc = mx > 0.f ? mx / 127.f : 0.f;
-  const float inv = mx > 0.f ? 127.f / mx : 0.f;
-  sb[w][l] = (int8_t)__float2int_rn(v * inv);
-  __builtin_amdgcn_wave_barrier();
-  if (l == 0) {
-    qa[qbase] = *(const v4i*)&sb[w][0];
-    qa[qbase + 16] = *(const v4i*)&sb[w][16];
-    qs[sidx] = sc;
-  }
-}
-
-// Int8 WMMA Q8_0 GEMM: 16 output rows per block, NW waves split K/32 in
-// lockstep, reading each weight block once across all NTILES x 16 token rows.
-template<int NW, int NTILES, int MAX_I>
-__global__ void __launch_bounds__(NW * 32)
-    k_gemv_wmma(Gemv8Set set, int K, const v4i* __restrict__ qa,
-                const float* __restrict__ qs, int nrows) {
-  const int wave = threadIdx.x / 32;
-  const int lane = threadIdx.x % 32;
-  const int c16 = lane & 15;
-  const int half = lane >> 4;
-  int by = blockIdx.x, mi = 0;
-  while (mi + 1 < set.n && by >= set.blocks[mi])
-    by -= set.blocks[mi++];
-  const uint8_t* __restrict__ W = set.w[mi];
-  const int M = set.m[mi];
-  float* __restrict__ y = set.y[mi];
-  const int r0 = by * 16;
-  const int nb = K / 32;
-  const size_t rb = (size_t)nb * 34;
-  const uint8_t* Wrow = W + (size_t)(r0 + c16) * rb;
-
-  float acc[NTILES][MAX_I];
-#pragma unroll
-  for (int t = 0; t < NTILES; ++t)
-#pragma unroll
-    for (int i = 0; i < MAX_I; ++i)
-      acc[t][i] = 0.f;
-
-  const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
-  for (int b = wave; b < nb; b += NW) {
-    const uint8_t* pu = Wrow + (size_t)b * 34;
-    const float dw = __half2float(*(const __half*)pu);
-    const v4i w0 = *(const v4i_a2*)(pu + 2);
-    const v4i w1 = *(const v4i_a2*)(pu + 18);
-#pragma unroll
-    for (int t = 0; t < NTILES; ++t) {
-      const size_t qbase = ((size_t)t * nb + b) * 32 + c16;
-      const v4i a0 = qa[qbase];
-      const v4i a1 = qa[qbase + 16];
-      const float sa = qs[((size_t)t * nb + b) * 16 + c16];
-      v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, w0, z,
-                                                         false);
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, w1, c,
-                                                     false);
-#pragma unroll
-      for (int i = 0; i < MAX_I; ++i) {
-        const float s_row = __shfl(sa, 2 * i + half, 16);
-        acc[t][i] += (dw * s_row) * (float)c[i];
-      }
-    }
-  }
-
-  constexpr int RPT = MAX_I * 2;
-  __shared__ float red[NW][RPT][16];
-  for (int t = 0; t < NTILES; ++t) {
-    if (t > 0)
-      __syncthreads();
-#pragma unroll
-    for (int i = 0; i < MAX_I; ++i)
-      red[wave][2 * i + half][c16] = acc[t][i];
-    __syncthreads();
-    if (wave == 0) {
-#pragma unroll
-      for (int i = 0; i < MAX_I; ++i) {
-        const int tr = 2 * i + half;
-        const int gr = t * 16 + tr;
-        if (gr < nrows && r0 + c16 < M) {
-          float sum = 0.f;
-#pragma unroll
-          for (int w = 0; w < NW; ++w)
-            sum += red[w][tr][c16];
-          y[(size_t)gr * M + r0 + c16] = sum;
-        }
-      }
-    }
-  }
-}
-
 // ---- coupled sampling over contiguous chunks
 // --------------------------------------
 constexpr int kCsBlocks = 128;
@@ -1074,35 +952,24 @@ void Argmax(hipStream_t s, const float* logits, int n, const int* map,
 void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
             const _Float16* x, float* const* y, int nrows, void* qa,
             float* qs) {
-  if (nrows < 1 || nrows > 64 || k % 32 != 0)
-    throw std::runtime_error("inkling2 dspark: gemv8 shape");
+  namespace q8 = ::gufo::hip::w8a8;
   Gemv8Set set{};
-  set.n = n;
-  int blocks = 0;
+  if (n < 1 || unsigned(n) > std::size(set.matrices) || nrows < 1 || k <= 0 ||
+      k % 32)
+    throw std::runtime_error("inkling2 dspark: gemv8 shape");
+  set.count = n;
+  set.k_blocks = k / 32;
+  unsigned tiles = 0;
   for (int i = 0; i < n; ++i) {
-    if (m[i] % 16)
-      throw std::runtime_error("inkling2 dspark: gemv8 shape");
-    set.w[i] = static_cast<const uint8_t*>(w[i]);
-    set.y[i] = y[i];
-    set.m[i] = m[i];
-    set.blocks[i] = m[i] / 16;
-    blocks += m[i] / 16;
+    if (m[i] <= 0)
+      throw std::runtime_error("inkling2 dspark: empty projection");
+    set.matrices[i] = {w[i], y[i], unsigned(m[i]), unsigned(m[i])};
+    tiles += (unsigned(m[i]) + 15) / 16;
   }
-  const int ntiles = (nrows + 15) / 16;
-  const int qwarps = ntiles * 16 * (k / 32);
-  v4i* qap = static_cast<v4i*>(qa);
-  k_quant_q8<<<(qwarps + 7) / 8, 256, 0, s>>>(x, nrows, k, qap, qs);
-  constexpr int NW = 4;
-  if (nrows <= 8)
-    k_gemv_wmma<NW, 1, 4><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
-  else if (nrows <= 16)
-    k_gemv_wmma<NW, 1, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
-  else if (nrows <= 32)
-    k_gemv_wmma<NW, 2, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
-  else if (nrows <= 48)
-    k_gemv_wmma<NW, 3, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
-  else
-    k_gemv_wmma<NW, 4, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+  q8::QuantizeTiled<q8::Layout::kSplit>(x, qa, qs, nrows, k, s);
+  q8::TileInput<true> activations{qa, qs, set.k_blocks};
+  q8::SplitQ8Gemm<4><<<dim3(tiles, (nrows + 15) / 16), 128, 0, s>>>(
+      set, activations, nrows, k);
   Chk("gemv8");
 }
 void Gemv8(hipStream_t s, const void* w, int m, int k, const _Float16* x,

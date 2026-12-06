@@ -7,8 +7,7 @@ namespace gufo::families::decoder {
 enum class DenseWeight { kQ6Head, kExl3, kQ8, kFloat, kHalf, kBfloat };
 struct DenseGeometry {
   DenseWeight weight;
-  bool stable{}, half_gemm{}, batch_full{};
-  unsigned batch_chunk{}, batch_mid_chunk{};
+  bool stable{}, half_gemm{};
   bool library{};
   auto operator<=>(const DenseGeometry&) const = default;
 };
@@ -19,9 +18,7 @@ enum DenseKey : unsigned {
   DenseSide = 8,
   DenseHalf = 16,
   DenseTiled = 32,
-  DenseQ8 = 64,
-  DenseMid = 128,
-  DenseLarge = 256
+  DenseQ8 = 64
 };
 enum class DenseFamily {
   kHead,
@@ -35,16 +32,13 @@ enum class DenseFamily {
   kBgemm,
   kVec,
   kHalfGemm,
-  kTiledGemm,
-  kBatchVec
+  kTiledGemm
 };
 enum class DenseConvert { kNone, kRows, kBatchRows, kHalf, kBfloat, kTiled };
 enum class DensePieces { kPass, kScratch, kHead };
 struct DenseLayout {
   DenseFamily family;
   DenseConvert convert{};
-  unsigned chunk{};
-  bool group_full{};
   DensePieces pieces{};
   auto operator<=>(const DenseLayout&) const = default;
 };
@@ -69,9 +63,7 @@ inline DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
   if (key & DenseBatch) {
     if (g.weight != W::kQ8)
       return {F::kSmall};
-    const unsigned chunk = key & DenseMid ? g.batch_mid_chunk : g.batch_chunk;
-    return {F::kBatchVec, key & DenseQ8 ? C::kNone : C::kBatchRows, chunk,
-            g.batch_full || (chunk == 32 && bool(key & DenseLarge))};
+    return {F::kVec, key & DenseQ8 ? C::kNone : C::kBatchRows};
   }
   if (g.weight == W::kQ8) {
     if ((key & DenseQ8) || !mat)
@@ -102,10 +94,10 @@ inline auto BuildDensePlan(DenseLayout layout,
   using namespace core::plan;
   using C = DenseConvert;
   using F = DenseFamily;
-  constexpr std::string_view names[]{
-      "head_q6",   "exl3",       "exl3_prefill", "stable", "plain_prefill",
-      "small",     "sgemm",      "hgemm",        "bgemm",  "vec",
-      "half_gemm", "tiled_gemm", "batch_vec"};
+  constexpr std::string_view names[]{"head_q6", "exl3",          "exl3_prefill",
+                                     "stable",  "plain_prefill", "small",
+                                     "sgemm",   "hgemm",         "bgemm",
+                                     "vec",     "half_gemm",     "tiled_gemm"};
   const Buffer x{"x"}, weight{"weight", 0, Format::kBytes}, y{"out"};
   Buffer input = x;
   switch (layout.family) {
@@ -119,7 +111,6 @@ inline auto BuildDensePlan(DenseLayout layout,
       break;
     case F::kHead:
     case F::kVec:
-    case F::kBatchVec:
       input = {"x.q8_rows", 0, Format::kQ8};
       break;
     case F::kTiledGemm:
@@ -150,8 +141,7 @@ class DensePlans : public core::plan::PlanCache<DenseLayout> {
 public:
   DensePlans(DenseGeometry g, const core::plan::KernelTable& kernels)
       : PlanCache(
-            DenseLarge * 2 - 1,
-            [&](unsigned key) { return SelectDense(g, key); },
+            DenseQ8 * 2 - 1, [&](unsigned key) { return SelectDense(g, key); },
             [&](DenseLayout l) { return BuildDensePlan(l, kernels); }) {}
 };
 

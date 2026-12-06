@@ -25,6 +25,7 @@
 #include "src/core/hip/kv_block_table.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/kernels/rocm/quant/quant_ops.hpp"
+#include "src/kernels/rocm/w8a8/row_q8.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
@@ -124,53 +125,10 @@ __device__ __forceinline__ float SoftplusF(float x) {
 __device__ __forceinline__ float SiluF(float x) {
   return x * SigmoidF(x);
 }
-/// One block_q8_1 (mmq's decode activation format): d and the row sum, then
-/// the 32 codes.
-struct Q8_1Block {
-  __half2 ds;
-  std::int8_t qs[32];
-};
-static_assert(sizeof(Q8_1Block) == 36);
-
-/// Keeps fast-math from folding a stored value's arithmetic into what
-/// follows: the quantization must see exactly the float that was stored.
-__device__ __forceinline__ float Materialize(float v) {
-  asm volatile("" : "+v"(v));
-  return v;
-}
-
 using ::gufo::hip::XorLane;
-
-/// mmq's quantize_q8_1 for element `i` of contiguous rows (row width a
-/// multiple of 32), byte for byte: lane i % 32 of an aligned 32-lane group
-/// holds element i, and all 32 lanes call this together. A producer that
-/// stores `v` and calls this saves the separate quantization launch while
-/// handing the projection identical codes.
-__device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
-                                                 std::size_t i) {
-  const float xi = Materialize(v);
-  float amax = fabsf(xi);
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    amax = fmaxf(amax, XorLane(amax, offset));
-  }
-  const float d = amax / 127.0f;
-  const std::int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-  // The block sum is d*sum(q), as in quantize_q8_1. The steps are spelled
-  // out: after the divergent `q`, a `#pragma unroll` loop stays rolled and
-  // dispatches XorLane's switch at run time, doubling HcCombineKernel.
-  int sumq = q;
-  sumq += XorLane(sumq, 16);
-  sumq += XorLane(sumq, 8);
-  sumq += XorLane(sumq, 4);
-  sumq += XorLane(sumq, 2);
-  sumq += XorLane(sumq, 1);
-  Q8_1Block* blocks = static_cast<Q8_1Block*>(y);
-  blocks[i / 32].qs[i % 32] = q;
-  if (i % 32 == 0) {
-    blocks[i / 32].ds = make_half2(d, d * sumq);
-  }
-}
+using ::gufo::hip::w8a8::Materialize;
+using ::gufo::hip::w8a8::Q8_1Block;
+using ::gufo::hip::w8a8::QuantizeQ8_1Lane;
 
 __device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
   return __uint_as_float(static_cast<std::uint32_t>(h) << 16);

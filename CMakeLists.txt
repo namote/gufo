@@ -354,16 +354,23 @@ add_library(gufo_verification STATIC src/core/speculative/verification_loop.cpp)
 target_link_libraries(gufo_verification PUBLIC gufo_core)
 
 if (ENGINE_ENABLE_HIP)
+  set_source_files_properties(src/kernels/rocm/w8a8/wave64.hip PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
   target_sources(gufo_core PRIVATE
+    src/kernels/rocm/w8a8/direct_gemm.hip
+    src/kernels/rocm/w8a8/direct_wave64.hip
     src/core/hip/snapshot_copy.hip
     src/core/quant/exl3/gemv.hip
     src/core/adapt/lora_device.cpp
+    src/kernels/rocm/w8a8/gemm.hip
+    src/kernels/rocm/w8a8/wave64.hip
     src/kernels/rocm/gemm/prefill_fp16.hip
     src/kernels/rocm/adapt/lora.hip
     src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip
     src/core/hip/weight_upload.cpp
   )
+  set_source_files_properties(src/kernels/rocm/w8a8/direct_wave64.hip
+    PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
   target_compile_definitions(gufo_core PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(gufo_core SYSTEM PRIVATE
     ${HIPCUB_INCLUDE_DIR}

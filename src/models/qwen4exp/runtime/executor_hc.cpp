@@ -90,7 +90,6 @@ struct Executor::CombineCall {
                        e.stream_);
   }
   void ablate() { e.ProjectAbliteration(s.block_out, rows, ablation); }
-  template<auto LaunchMixer>
   bool next_mixer();
   bool decode() {
     return HcCombineQ8_1(res, s.block_out, s.inject, parts, gamma, s.xn,
@@ -143,7 +142,6 @@ struct Executor::CombineCall {
   }
 };
 
-template<auto LaunchMixer>
 bool Executor::CombineCall::next_mixer() {
   const auto& m = *next;
   const bool fused_inject = mixer.inject != nullptr;
@@ -183,7 +181,7 @@ bool Executor::CombineCall::next_mixer() {
     mix.moe_k = c.num_experts_used;
     mix.moe_block_out = s.block_out;
   }
-  if (!LaunchMixer(e.hc_fused_state_, mix, rows, e.stream_))
+  if (!HcMixQ8Fused(e.hc_fused_state_, mix, rows, e.stream_))
     return false;
   return m.inject.empty() || fused_inject ||
          e.Dense({e.stream_, e.exl3_, nullptr, {.q8 = s.xn_q8_1}}, m.inject,
@@ -200,10 +198,7 @@ void Executor::PrepareCombinePlans() {
       {"ablate", FamilyKernel<&C::ablate>},
       {"settle_residual", FamilyKernel<&C::settle_residual>},
       {"hc_moe_half", FamilyKernel<&C::moe_half>},
-      {"next_mixer",
-       routes_.fused_hc_mixer == route::FusedHcMixerKernel::kHidden2048Rank256
-           ? FamilyKernel<&C::next_mixer<HcMixQ8FusedQwen4>>
-           : FamilyKernel<&C::next_mixer<HcMixQ8Fused>>},
+      {"next_mixer", FamilyKernel<&C::next_mixer>},
       {"hc_wide", FamilyKernel<&C::wide>},
       {"hc_q8", FamilyKernel<&C::decode>},
       {"hc", FamilyKernel<&C::combine>}};
@@ -370,7 +365,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
               static_cast<std::uint32_t>(
                   qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 *
                   32),
-              s_.lo_q8_1, stream_, m.down_q8.cols)) {
+              s_.lo_q8_1, stream_, m.down_q8.cols, m.down_q8.rows)) {
         AssignError(error_msg, "fused HC down projection failed");
         return false;
       }

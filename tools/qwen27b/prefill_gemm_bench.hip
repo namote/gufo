@@ -5,12 +5,15 @@
 // Synthetic device weights; component timings do not replace release model
 // measurements with the actual mapped GGUF artifacts.
 #define ENGINE_ENABLE_HIP 1
+#include <array>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "src/kernels/rocm/w8a8/q8_gemm.hpp"
 #include "src/models/qwen/hip/kernels/prefill_quant_gemm.hip"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 
 namespace {
@@ -52,6 +55,43 @@ __global__ void Compare(const float* reference, const float* candidate,
       (!isfinite(reference[i]) || !isfinite(candidate[i]) ||
        __float_as_uint(reference[i]) != __float_as_uint(candidate[i])))
     atomicAdd(mismatches, 1U);
+}
+
+// Reconstruct the W8A8 activation solely from the source F32 row.
+std::vector<float> QuantizeCpuRow(std::span<const float> input) {
+  std::vector<float> x(input.begin(), input.end());
+  for (std::size_t b = 0; b < x.size(); b += 32) {
+    float peak = 0;
+    for (unsigned j = 0; j < 32; ++j)
+      peak = std::max(peak, std::abs(x[b + j]));
+    const float d = peak / 127, inv = d ? 1.f / d : 0.f;
+    for (unsigned j = 0; j < 32; ++j)
+      x[b + j] = std::round(x[b + j] * inv) * d;
+  }
+  return x;
+}
+
+// Check boundary and interior token/row tiles outside the timing window.
+template<class CheckBlock>
+void CheckCpuProjections(const DeviceBuffer<unsigned char>& weights,
+                         const DeviceBuffer<float>& input, std::size_t batch,
+                         std::size_t m, std::size_t k, CheckBlock check) {
+  const auto w = weights.CopyToHost();
+  const auto values = input.CopyToHost();
+  std::vector<float> decoded(k);
+  for (const auto t : {std::size_t{0}, batch / 2, batch - 1}) {
+    const auto x = QuantizeCpuRow(std::span(values).subspan(t * k, k));
+    for (const auto block : {std::size_t{0}, (m / 2) / 32, (m - 1) / 32}) {
+      std::array<gufo::test::Q8Reference, 32> dots{};
+      const auto count = std::min<std::size_t>(32, m - block * 32);
+      for (unsigned j = 0; j < count; ++j) {
+        const auto* row = w.data() + (block * 32 + j) * (k / 32) * 34;
+        dots[j] =
+            gufo::test::Q8CpuDot(gufo::core::GgmlType::kQ8_0, row, x, decoded);
+      }
+      check(t, block, std::span(dots).first(count));
+    }
+  }
 }
 
 class Event {
@@ -108,11 +148,27 @@ void RunQuant(std::size_t m, std::size_t k, std::size_t batch,
   };
   control();
   production();
-  HIP_CHECK(hipMemset(mismatches.data(), 0, sizeof(unsigned)));
-  Compare<<<(reference.size() + 255) / 256, 256>>>(
-      reference.data(), candidate.data(), reference.size(), mismatches.data());
-  if (mismatches.CopyToHost()[0] != 0)
-    throw std::runtime_error("production prefill differs from wave32 control");
+  if constexpr (Type == GgmlType::kQ8_0) {
+    const auto baseline = reference.CopyToHost(),
+               selected = candidate.CopyToHost();
+    CheckCpuProjections(
+        weights, input, batch, m, k, [&](auto t, auto b, auto dots) {
+          for (std::size_t j = 0; j < dots.size(); ++j) {
+            const auto i = t * m + b * 32 + j;
+            if (!dots[j].Covers(baseline[i]) || !dots[j].Covers(selected[i]))
+              throw std::runtime_error(
+                  "prefill Q8 projection differs from CPU");
+          }
+        });
+  } else {
+    HIP_CHECK(hipMemset(mismatches.data(), 0, sizeof(unsigned)));
+    Compare<<<(reference.size() + 255) / 256, 256>>>(
+        reference.data(), candidate.data(), reference.size(),
+        mismatches.data());
+    if (mismatches.CopyToHost()[0] != 0)
+      throw std::runtime_error(
+          "production prefill differs from wave32 control");
+  }
   Event begin, end;
   const auto time = [&](auto launch) {
     for (unsigned i = 0; i < 3; ++i)
@@ -137,7 +193,7 @@ void RunQuant(std::size_t m, std::size_t k, std::size_t batch,
     }
     std::printf(
         "type=%u batch=%zu M=%zu K=%zu rep=%u control_ms=%.6f "
-        "production_ms=%.6f exact\n",
+        "production_ms=%.6f\n",
         static_cast<unsigned>(Type), batch, m, k, repeat, control_ms,
         production_ms);
   }
@@ -181,8 +237,18 @@ void RunEpilogue(std::size_t batch, unsigned iterations) {
   };
   separate();
   fused();
-  if (reference.CopyToHost() != candidate.CopyToHost())
-    throw std::runtime_error("prefill epilogue bytes differ");
+  const auto baseline = reference.CopyToHost(),
+             selected = candidate.CopyToHost();
+  CheckCpuProjections(
+      weights, input, batch, m, k, [&](auto t, auto b, auto dots) {
+        std::array<float, 32> values;
+        for (unsigned j = 0; j < 32; ++j)
+          values[j] =
+              static_cast<float>(gufo::test::Q8SwiGLU(dots[j], dots[j]).value);
+        if (!gufo::test::Q8TileMatchesCpu(baseline, batch, m, t, b, values) ||
+            !gufo::test::Q8TileMatchesCpu(selected, batch, m, t, b, values))
+          throw std::runtime_error("prefill Q8 epilogue differs from CPU");
+      });
 
   hipEvent_t begin{}, end{};
   HIP_CHECK(hipEventCreate(&begin));
@@ -210,7 +276,7 @@ void RunEpilogue(std::size_t batch, unsigned iterations) {
     }
     std::printf(
         "q8 batch=%zu M=%zu K=%zu rep=%u separate_ms=%.6f "
-        "fused_ms=%.6f exact\n",
+        "fused_ms=%.6f\n",
         batch, m, k, repetition, baseline_ms, candidate_ms);
   }
   HIP_CHECK(hipEventDestroy(begin));

@@ -1,8 +1,7 @@
 // Qwen4-35B-A3B profile kernels (src/models/qwen4exp/kernels/rocm/qwen4/)
 // against the routes they replace, at the Qwen4 shapes and ragged pass
-// widths: each fused or reordered kernel must give the generic route's bytes
-// (the WMMA attention, a different algorithm, stays within the tolerance
-// the Flash-Next kernel has against the per-query kernel).
+// widths. Q8 projections use F32 CPU dots, and the fused mixer also checks
+// each emitted representation and its output bounds.
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -20,6 +19,7 @@
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
+#include "tests/models/qwen4exp/q8_projection_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace q4 = gufo::models::qwen4exp::rocm::qwen4;
@@ -197,9 +197,11 @@ void CheckAttentionProjection(std::uint32_t batch) {
 /// HcDownF16Gemm at rank 256 against W8A8Gemm, SiLU(x / 4) and F16.
 void CheckHcDown(std::uint32_t batch) {
   Arena arena;
-  auto* w = arena.Upload(Q8Weights(kRank, kHcDim, 0x4CD0000U ^ batch));
-  auto* x = arena.Upload(
-      Values(std::size_t(batch) * kHcDim, 0x4CD1000U ^ batch, 1.5F));
+  const auto weight = Q8Weights(kRank, kHcDim, 0x4CD0000U ^ batch);
+  const auto input =
+      Values(std::size_t(batch) * kHcDim, 0x4CD1000U ^ batch, 1.5F);
+  auto* w = arena.Upload(weight);
+  auto* x = arena.Upload(input);
   void* tiled = arena.Make<std::uint8_t>(q::Q8TiledBytes(batch, kHcDim));
   q::QuantizeQ8Tiled(x, tiled, batch, kHcDim, nullptr);
   const std::size_t count = std::size_t(batch) * kRank;
@@ -210,9 +212,17 @@ void CheckHcDown(std::uint32_t batch) {
   __half* ref = arena.Make<__half>(count, 0xA5);
   __half* out = arena.Make<__half>(count, 0xA5);
   q::NarrowActivations(projected, ref, false, count, nullptr);
+  CheckHip(hipMemset(out, 0xFF, count * sizeof(__half)), "HC down poison");
   if (!q::HcDownF16Gemm(w, tiled, out, batch, nullptr, kRank, kHcDim))
     throw std::runtime_error("HcDownF16Gemm rejected rank 256");
-  Exact(ref, out, count + 32, "HC down at " + std::to_string(batch));
+  auto a = Download(ref, count + 32), b = Download(out, count + 32);
+  gufo::tests::q8_projection::CheckRows<__half>(
+      weight, input, std::span(a).first(count), std::span(b).first(count),
+      kRank, kHcDim, "HC down rank 256", true);
+  for (std::size_t i = count; i < a.size(); ++i)
+    if (std::bit_cast<std::uint16_t>(a[i]) != 0xA5A5 ||
+        std::bit_cast<std::uint16_t>(b[i]) != 0xA5A5)
+      throw std::runtime_error("HC down wrote past its output");
 }
 
 /// HcMixF16Gemm32 against DenseF16Gemm + HcMixEpilogueVec4F16, every output.
@@ -222,21 +232,25 @@ void CheckHcMix(std::uint32_t tokens) {
   const std::size_t inject =
       std::size_t(tokens) * kStreams * q::HcInjectPartsVec4(kHidden);
   const std::size_t q8 = q::Q8TiledBytes(tokens, kHidden);
-  auto* up = arena.Upload(Q8Weights(kHcDim, kRank, 0x3A1C0000U ^ tokens));
-  auto* low = arena.Upload(
-      Halves(Values(std::size_t(tokens) * kRank, 0x12345678U ^ tokens, 1.0F)));
-  auto* norm = arena.Upload(
-      Halves(Values(std::size_t(tokens) * kHcDim, 0x87654321U ^ tokens, 0.5F)));
-  auto* inject_w = arena.Upload(Values(kStreams * kHcDim, 0xDEADBEEFU, 0.1F));
+  const auto weights = Q8Weights(kHcDim, kRank, 0x3A1C0000U ^ tokens);
+  const auto low_host =
+      Halves(Values(std::size_t(tokens) * kRank, 0x12345678U ^ tokens, 1.0F));
+  const auto norm_host =
+      Halves(Values(std::size_t(tokens) * kHcDim, 0x87654321U ^ tokens, 0.5F));
+  const auto inject_host = Values(kStreams * kHcDim, 0xDEADBEEFU, 0.1F);
+  auto* up = arena.Upload(weights);
+  auto* low = arena.Upload(low_host);
+  auto* norm = arena.Upload(norm_host);
+  auto* inject_w = arena.Upload(inject_host);
   float* gate = arena.Make<float>(std::size_t(tokens) * kHcDim);
   float* ref = arena.Make<float>(mixed);
   __half* ref_half = arena.Make<__half>(mixed);
   auto* ref_q8 = arena.Make<std::uint8_t>(q8);
   float* ref_inject = arena.Make<float>(inject);
-  float* out = arena.Make<float>(mixed);
-  __half* out_half = arena.Make<__half>(mixed);
-  auto* out_q8 = arena.Make<std::uint8_t>(q8);
-  float* out_inject = arena.Make<float>(inject);
+  float* out = arena.Make<float>(mixed, 0xFF);
+  __half* out_half = arena.Make<__half>(mixed, 0xFF);
+  auto* out_q8 = arena.Make<std::uint8_t>(q8, 0xFF);
+  float* out_inject = arena.Make<float>(inject, 0xFF);
   if (!q::DenseF16Gemm(up, low, gate, tokens, kHcDim, kRank, nullptr))
     throw std::runtime_error("HC up reference rejected");
   q::HcMixEpilogueVec4F16(norm, gate, inject_w, ref, ref_half, ref_q8,
@@ -244,11 +258,31 @@ void CheckHcMix(std::uint32_t tokens) {
   if (!q4::HcMixF16Gemm32(up, low, norm, inject_w, out, out_half, out_q8,
                           out_inject, tokens, kHidden, kRank, nullptr))
     throw std::runtime_error("HcMixF16Gemm32 rejected the Qwen4 shape");
-  const std::string what = "HC mix at " + std::to_string(tokens);
-  Exact(ref, out, mixed, what + " F32");
-  Exact(ref_half, out_half, mixed, what + " F16");
-  Exact(ref_q8, out_q8, q8, what + " Q8");
-  Exact(ref_inject, out_inject, inject, what + " inject");
+  const auto split = Download(ref, mixed);
+  const auto fused = Download(out, mixed);
+  for (bool check_fused : {false, true}) {
+    gufo::tests::q8_projection::CheckMix(
+        weights, low_host, norm_host, inject_host, kHidden, kRank,
+        check_fused ? split : fused, check_fused ? fused : split,
+        Download(check_fused ? out_half : ref_half, mixed),
+        Download(check_fused ? out_q8 : ref_q8, q8),
+        Download(check_fused ? out_inject : ref_inject, inject));
+  }
+  const auto check_guard = []<typename T>(T* buffer, std::size_t count,
+                                          std::uint8_t sentinel) {
+    const auto guard =
+        Download(reinterpret_cast<const std::uint8_t*>(buffer + count), 64);
+    if (std::ranges::any_of(guard, [=](auto v) { return v != sentinel; }))
+      throw std::runtime_error("HC mix wrote past its output");
+  };
+  check_guard(out, mixed, 0xFF);
+  check_guard(out_half, mixed, 0xFF);
+  check_guard(out_q8, q8, 0xFF);
+  check_guard(out_inject, inject, 0xFF);
+  check_guard(ref, mixed, 0);
+  check_guard(ref_half, mixed, 0);
+  check_guard(ref_q8, q8, 0);
+  check_guard(ref_inject, inject, 0);
   if (q4::HcMixF16Gemm32(up, low, norm, nullptr, out, nullptr, nullptr, nullptr,
                          tokens, 2560, 320, nullptr))
     throw std::runtime_error("HcMixF16Gemm32 accepted the Flash-Next shape");
@@ -456,7 +490,8 @@ int main() {
       if (n >= 96) {
         CheckHcDown(n);
         CheckHcMix(n);
-        std::cout << "HC down and mix exact at " << n << " tokens\n";
+        std::cout << "HC down and mix checked against CPU at " << n
+                  << " tokens\n";
       }
     }
     for (const std::uint32_t n : {96U, 2049U}) {

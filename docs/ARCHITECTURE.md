@@ -163,7 +163,8 @@ is created when its first kernel moves in:
 
 | Directory | Contents |
 | --- | --- |
-| `gemm/` | Prefill GEMM per weight format: F16/BF16 WMMA, W8A8, GGUF quant (mmq), EXL3; small-batch variants |
+| `gemm/` | Prefill GEMM per weight format: F16/BF16 WMMA, GGUF quant (mmq), EXL3; small-batch variants |
+| `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
 | `attention/` | WMMA causal prefill, decode, sparse block selection |
 | `norm/` | RMSNorm and its fused forms |
@@ -192,12 +193,12 @@ is created when its first kernel moves in:
   formula, with a bound stated before measuring.
 
 **Replaces:** `__global__` kernels per model (qwen4exp 159, qwen 136,
-inkling2 116) for RMSNorm, RoPE, W8A8 GEMM, dense F16 WMMA GEMM, WMMA prefill
+inkling2 116) for RMSNorm, RoPE, dense F16 WMMA GEMM, WMMA prefill
 attention, KVarN read, argmax, MoE gather; `qwen4exp/kernels/rocm/qwen4/`
-(per-profile instances and the `hc_mix_fused.hip.cpp` copy);
+(per-profile dense and routed instances);
 exact-dimension tables `kFusedHcMixers`, `kQkvEpilogues`, `kWmmaPrefills`,
 `kSsmConvs`, `kMaxHidden`; `qwen/hip/kernels`, `inkling2/hip`.
-Consolidation order, one family per step with a GPU pass each: W8A8, dense
+Consolidation order, one family per step with a GPU pass each: dense
 F16, WMMA attention, KVarN read, then the rest. The winner of each pair is
 decided by net gain (section 10); the other is deleted.
 ## 5. One add-term contract
@@ -381,7 +382,7 @@ deleted; nothing new is added to it.
 | --- | --- | --- |
 | `src/models/qwen4exp/kernels/rocm/mmq/` (about 13k lines: GGUF quant GEMM/GEMV, routed experts) | llama.cpp `ggml-cuda` at `5c0e946`, with changes carried from `antirez/ds4` and `DS4-GB10` | Stage 5, `gemm/` and `gemv/` GGUF-quant families |
 | Native Q6_K output-head GEMV in `mmq/mmvq.hip.cpp`, `mmq/qfn_mmq.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, `gemv/` |
-| `src/models/qwen4exp/kernels/rocm/qwen4/` (`routed_down`, `dense_gemm` instances; `hc_mix_fused.hip.cpp` copy), and the existing 16-head host entry in `rocm/wmma_heads16.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
+| `src/models/qwen4exp/kernels/rocm/qwen4/` (`routed_down`, `dense_gemm` instances), and the existing 16-head host entry in `rocm/wmma_heads16.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
 | `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
 | ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
 

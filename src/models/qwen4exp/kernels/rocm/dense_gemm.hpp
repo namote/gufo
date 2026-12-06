@@ -11,6 +11,7 @@
 // (kernels.hip.cpp@816c2f8a); here they stay compile-time.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/kernels/rocm/w8a8/indexed_half.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 
@@ -101,7 +102,7 @@ struct AttentionProjectionOutput {
 /// Dense F16 WMMA GEMM over Q8_0 or F16 weights: block = BM rows x BN tokens,
 /// BK 32-element K blocks per LDS stage, waves = WM row groups x WN token
 /// groups. The codes are dequantized to F16 once per stage as they are
-/// committed to LDS (magic-number F16 construction, exact for a Q8_0 code),
+/// committed to LDS,
 /// and the activations are F16 rows [batch][k], so the matrix cores
 /// accumulate in F32 with no per-block scaling. SSM waves retain their
 /// decoded weight rows in registers instead of staging them in LDS. F16 weights
@@ -269,8 +270,6 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     }
   };
 
-  const __half2 magic = __floats2half2_rn(-1152.0F, -1152.0F);
-  const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
   // Preserve this stage's rounded fragments before prefetch overwrites
   // the raw Q8 codes. Each SSM wave owns both of its 16-row output tiles.
   v16h own_a_lo[BK];
@@ -289,29 +288,23 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         for (int c = 0; c < 4; ++c)
           s_a[kk][row][swizzle(row, c)] = a_half[p][c];
       } else {
-        // Q8_0 codes are signed; flipping the sign bit carries q + 128, which
-        // the 1152 magic takes back out.
-        const std::uint32_t words[8] = {
-            a_codes[p][0].x, a_codes[p][0].y, a_codes[p][0].z, a_codes[p][0].w,
-            a_codes[p][1].x, a_codes[p][1].y, a_codes[p][1].z, a_codes[p][1].w};
-        const __half2 scale2 = __half2half2(
-            __builtin_bit_cast(__half, static_cast<std::uint16_t>(a_d[p])));
-        __half2 h[16];
+        namespace q8 = ::gufo::hip::w8a8;
+        const auto scale =
+            __builtin_bit_cast(__half, static_cast<std::uint16_t>(a_d[p]));
+        q8::HalfFragment halves[2];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          CodesToHalves(words[i] ^ 0x80808080U, magic, scale2, zero2, h[2 * i],
-                        h[2 * i + 1]);
-        }
+        for (int h = 0; h < 2; ++h)
+          halves[h] = q8::HalfWeights(
+              __builtin_bit_cast(q8::SignedCodes16, a_codes[p][h]), scale);
         if constexpr (kRegisterWeights) {
-          __builtin_memcpy(&own_a_lo[p], &h[0], 32);
-          __builtin_memcpy(&own_a_hi[p], &h[8], 32);
+          own_a_lo[p] = __builtin_bit_cast(v16h, halves[0]);
+          own_a_hi[p] = __builtin_bit_cast(v16h, halves[1]);
         } else {
+          uint4 chunks[4];
+          __builtin_memcpy(chunks, halves, sizeof(chunks));
 #pragma unroll
-          for (int c = 0; c < 4; ++c) {
-            uint4 v;
-            __builtin_memcpy(&v, &h[4 * c], 16);
-            s_a[kk][row][swizzle(row, c)] = v;
-          }
+          for (int c = 0; c < 4; ++c)
+            s_a[kk][row][swizzle(row, c)] = chunks[c];
         }
       }
     }

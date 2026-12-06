@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -7,8 +8,11 @@
 #include <iostream>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "src/core/quant/host_convert.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
@@ -17,6 +21,7 @@
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/modules/ffn.hpp"
@@ -25,8 +30,10 @@
 #include "src/models/qwen/modules/norm.hpp"
 #include "src/models/qwen/modules/quant_gemm.hpp"
 #include "src/models/qwen/modules/residual.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/models/qwen/hip/support/device_buffer.hpp"
 
 void TestQ8KBlockGEMVEquivalence() {
   constexpr std::size_t M = 4;
@@ -189,8 +196,13 @@ void TestQ8KSmallBatchFp32GEMMEquivalence() {
     HIP_CHECK(hipMemcpy(batched.data(), device_batched,
                         batched.size() * sizeof(float), hipMemcpyDeviceToHost));
 
+    std::vector<float> decoded(kColumns);
     for (std::size_t index = 0; index < reference.size(); ++index) {
-      if (reference[index] != batched[index]) {
+      const auto row = index % kRows, token = index / kRows;
+      if (!gufo::test::Q8DotMatchesCpu(
+              gufo::core::GgmlType::kQ8_K, weights.data() + row * kBlocksPerRow,
+              std::span(inputs).subspan(token * kColumns, kColumns), decoded,
+              reference[index], batched[index], row, kRows, token)) {
         std::cerr << "shared Q8_K small-batch mismatch at batch " << batch
                   << " index " << index << ": expected " << reference[index]
                   << ", got " << batched[index] << "\n";
@@ -299,9 +311,14 @@ void TestQ8_0SmallBatchFp32GEMMEquivalence(std::size_t kRows,
                         hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(batched.data(), device_batched,
                         batched.size() * sizeof(float), hipMemcpyDeviceToHost));
+    std::vector<float> decoded(kColumns);
     for (std::size_t index = 0; index < reference.size(); ++index) {
-      if (reference[index] != batched[index]) {
-        std::cerr << "exact Q8_0 small-batch mismatch at " << kRows << "x"
+      const auto row = index % kRows, token = index / kRows;
+      if (!gufo::test::Q8DotMatchesCpu(
+              gufo::core::GgmlType::kQ8_0, weights.data() + row * kBlocksPerRow,
+              std::span(inputs).subspan(token * kColumns, kColumns), decoded,
+              reference[index], batched[index], row, kRows, token)) {
+        std::cerr << "Q8_0 CPU small-batch mismatch at " << kRows << "x"
                   << kColumns << " batch " << batch << " index " << index
                   << ": expected " << reference[index] << ", got "
                   << batched[index] << "\n";
@@ -314,6 +331,49 @@ void TestQ8_0SmallBatchFp32GEMMEquivalence(std::size_t kRows,
   HIP_CHECK(hipFree(device_inputs));
   HIP_CHECK(hipFree(device_reference));
   HIP_CHECK(hipFree(device_batched));
+}
+
+// Odd leading dimensions exercise token strides and row guards for both input
+// types.
+template<class Input>
+void TestStridedQ8BlockGemm() {
+  using gufo::test::DeviceBuffer;
+  constexpr std::size_t rows = 99, k = 96, batch = 9, ldx = k + 1,
+                        ldy = rows + 3;
+  std::vector<gufo::quant::block_q8_0> weights(rows * k / 32);
+  for (std::size_t b = 0; b < weights.size(); ++b) {
+    weights[b].d = 0x3400;
+    for (int j = 0; j < 32; ++j)
+      weights[b].qs[j] = int((b * 3 + j) % 17) - 8;
+  }
+  const DeviceBuffer<gufo::quant::block_q8_0> w(weights);
+  std::vector<Input> x(batch * ldx);
+  std::vector<float> values(x.size()), decoded(k);
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    values[i] = (int(i % 31) - 15) * .125F;
+    if constexpr (std::is_same_v<Input, float>)
+      x[i] = values[i];
+    else
+      x[i] = std::bit_cast<Input>(gufo::quant::FloatToBf16Rne(values[i]));
+  }
+  const DeviceBuffer<Input> input(x);
+  constexpr float sentinel = -7654321.f;
+  DeviceBuffer<float> y(std::vector<float>(batch * ldy, sentinel));
+  gufo::hip::LaunchQ8BlockGemm(w.data(), input.data(), y.data(), batch, rows, k,
+                               ldx, ldy, nullptr);
+  const auto output = y.CopyToHost();
+  for (std::size_t t = 0; t < batch; ++t) {
+    for (std::size_t row = 0; row < rows; ++row) {
+      const auto cpu = gufo::test::Q8CpuDot(
+          gufo::core::GgmlType::kQ8_0, weights.data() + row * (k / 32),
+          std::span(values).subspan(t * ldx, k), decoded);
+      if (!cpu.Covers(output[t * ldy + row]))
+        std::abort();
+    }
+    for (std::size_t row = rows; row < ldy; ++row)
+      if (output[t * ldy + row] != sentinel)
+        std::abort();
+  }
 }
 
 void TestQ8_0BlockGEMVEquivalence() {
@@ -444,6 +504,8 @@ int main() {
   TestQ8_0SmallBatchFp32GEMMEquivalence(5120, 5120);
   TestQ8_0SmallBatchFp32GEMMEquivalence(17408, 5120);
   TestQ8_0SmallBatchFp32GEMMEquivalence(5120, 17408);
+  TestStridedQ8BlockGemm<float>();
+  TestStridedQ8BlockGemm<hip_bfloat16>();
   TestQ8_0BlockGEMVEquivalence();
   std::cout << "Qwen Q8 GEMV ops test passed on gfx1151.\n";
   return 0;

@@ -291,8 +291,7 @@ __launch_bounds__(kThreads) __global__
     FusedDone(&st->done[0]);
   }
 
-  // qfn_q8_hc_down_kernel<kTokens>: one row per wave, two iterations of
-  // loads ahead, the MMVQ products and FMA chain.
+  // Each wave prefetches two groups of blocks for its packed HC down row.
   for (unsigned tile;
        (tile = FusedTake(&st->taken[1], &item)) < kFusedDownTiles;) {
     FusedWait(&st->done[0], kRows);
@@ -758,7 +757,7 @@ int main(int argc, char** argv) {
                             prod.xn, prod.xn_q8, n, kHidden, kStreams, 1e-6F,
                             stream) ||
           !q::HcDownSiluQ8_1(down[c], prod.xn_q8, prod.lo, 1.0F / kStreams, n,
-                             lo_cols, prod.lo_q8, stream, kDim) ||
+                             lo_cols, prod.lo_q8, stream, kDim, kRank) ||
           qfn_mmq_q8_0_dense_vec_preq(up[c], nullptr, prod.lo_q8, prod.gate,
                                       kDim, static_cast<int>(n), kRank,
                                       stream) != 0)

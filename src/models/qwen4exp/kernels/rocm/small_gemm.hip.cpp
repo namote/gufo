@@ -39,29 +39,26 @@ template<WeightType type, unsigned tokens, bool stable = false,
 void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                      std::uint32_t k, hipStream_t stream, unsigned groups = 1) {
   const dim3 grid((m + kSmallGemmRows - 1) / kSmallGemmRows, groups);
-  if constexpr (type != WeightType::kQ8_0) {
-    // Rows of whole four-step passes (K 2560: router and GDN alpha/beta in
-    // F16, indexer in BF16) take the unchecked vector loads, four steps at a
-    // time at any width: the same products in the same order.
-    const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
-                          reinterpret_cast<std::uintptr_t>(x)) %
-                             16 ==
-                         0;
-    if constexpr (stable && type == WeightType::kF16 && !kHcDown) {
-      if (aligned && route::SmallGemmTailVector(k)) {
-        hipLaunchKernelGGL((SmallGemmKernel<type, tokens, grouped, false,
-                                            stable, false, true>),
-                           grid, dim3(kSmallGemmRows * 32), 0, stream, w, x,
-                           out, m, k);
-        return;
-      }
-    }
-    if (aligned && k % (32 * 4 * 4) == 0) {
+  // Rows of whole four-step passes (K 2560: router and GDN alpha/beta in
+  // F16, indexer in BF16) take the unchecked vector loads, four steps at a
+  // time at any width: the same products in the same order.
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
+                        reinterpret_cast<std::uintptr_t>(x)) %
+                           16 ==
+                       0;
+  if constexpr (stable && type == WeightType::kF16 && !kHcDown) {
+    if (aligned && route::SmallGemmTailVector(k)) {
       hipLaunchKernelGGL(
-          (SmallGemmKernel<type, tokens, grouped, true, stable, kHcDown>), grid,
-          dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
+          (SmallGemmKernel<type, tokens, grouped, false, stable, false, true>),
+          grid, dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
       return;
     }
+  }
+  if (aligned && k % (32 * 4 * 4) == 0) {
+    hipLaunchKernelGGL(
+        (SmallGemmKernel<type, tokens, grouped, true, stable, kHcDown>), grid,
+        dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
+    return;
   }
   hipLaunchKernelGGL(
       (SmallGemmKernel<type, tokens, grouped, false, stable, kHcDown>), grid,

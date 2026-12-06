@@ -61,14 +61,19 @@ for t in "${targets[@]}"; do
   native_sources=()
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ||
         "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ]]; then
+    native_sources+=(src/kernels/rocm/w8a8/direct_wave64.hip)
     native_sources+=(src/models/qwen/hip/kernels/small_batch_wave64.hip)
     native_sources+=(src/models/qwen/hip/kernels/small_batch_quant16_wave64.hip)
   fi
   if [[ "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ||
         "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
-    native_sources+=(src/models/qwen/hip/kernels/prefill_quant_wave64.hip)
+    native_sources+=(src/models/qwen/hip/kernels/prefill_quant_wave64.hip src/kernels/rocm/w8a8/wave64.hip)
   fi
   wave32_sources=()
+  if [[ "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ||
+        "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
+    wave32_sources+=(src/kernels/rocm/w8a8/gemm.hip src/kernels/rocm/w8a8/direct_gemm.hip)
+  fi
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then
     # The production dispatcher, with its CMake source options.
     wave32_sources+=(src/models/qwen/hip/kernels/prefill_quant_gemm.hip)

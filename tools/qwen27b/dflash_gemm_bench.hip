@@ -8,8 +8,8 @@
 // registration, matching production. Quantized projections rotate matrices
 // beyond cache capacity.
 // Wide BF16 repeats one matrix across chunks, including the production K/V
-// cache hint. Every geometry must be bit-exact with the reference before timing
-// counts. Q3_K/IQ4_NL ablations cover their native widths 14 and 16.
+// cache hint. Q8 geometry is scored against a decoded F32 CPU projection.
+// Q3_K/IQ4_NL ablations cover their native widths 14 and 16.
 #define ENGINE_ENABLE_HIP 1
 #include <sys/mman.h>
 
@@ -24,6 +24,7 @@
 #include "src/models/qwen/hip/kernels/small_batch_gemm.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
+#include "tests/core/quant/q8_reference.hpp"
 // Embed the scalar implementation so ablations use its actual templates and
 // arithmetic without linking the complete model runtime.
 #include "src/models/qwen/hip/kernels/gemv_quant.hip"
@@ -77,6 +78,10 @@ public:
   MappedWeights& operator=(const MappedWeights&) = delete;
   const unsigned char* Get() const {
     return static_cast<const unsigned char*>(device_);
+  }
+
+  const unsigned char* Host() const {
+    return static_cast<const unsigned char*>(host_);
   }
 
 private:
@@ -141,11 +146,14 @@ __global__ void InitValues(T* data, std::size_t size) {
 }
 
 __global__ void Compare(const float* expected, const float* actual,
-                        std::size_t count, unsigned* mismatches) {
+                        std::size_t count, unsigned* mismatches,
+                        const float* errors = nullptr) {
   const auto index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < count &&
       (!isfinite(actual[index]) ||
-       __float_as_uint(expected[index]) != __float_as_uint(actual[index]))) {
+       (errors ? fabsf(expected[index] - actual[index]) > errors[index]
+               : __float_as_uint(expected[index]) !=
+                     __float_as_uint(actual[index])))) {
     atomicAdd(mismatches, 1U);
   }
 }
@@ -661,16 +669,43 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
                               quant_type, w, input.Get(), output.Get(), batch,
                               rows, columns, nullptr);
   };
-  if (launch_native(mapped_weights.Get())) {
+  if (!fused && launch_native(mapped_weights.Get())) {
     geometries.push_back({"production_wave64", [&](const void* w) {
                             if (!launch_native(w))
                               throw std::runtime_error(
                                   "wave64 shape changed during benchmark");
                           }});
   }
-  geometries.front().launch(mapped_weights.Get());
-  Check(hipMemcpy(reference.Get(), output.Get(), batch * rows * sizeof(float),
-                  hipMemcpyDeviceToDevice));
+  Buffer<float> errors(type == "q8" ? batch * rows : 1);
+  if (type == "q8") {
+    std::vector<float> inputs(batch * columns), decoded(columns),
+        values(batch * rows), bounds(batch * rows);
+    Check(hipMemcpy(inputs.data(), input.Get(), inputs.size() * sizeof(float),
+                    hipMemcpyDeviceToHost));
+    for (std::size_t token = 0; token < batch; ++token) {
+      const auto x = std::span(inputs).subspan(token * columns, columns);
+      for (std::size_t row = 0; row < rows; ++row) {
+        const auto* w = mapped_weights.Host() + row * (matrix_bytes / rows);
+        auto result = test::Q8CpuDot(core::GgmlType::kQ8_0, w, x, decoded);
+        if (fused)
+          result = test::Q8SwiGLU(
+              result, test::Q8CpuDot(core::GgmlType::kQ8_0, w + matrix_bytes, x,
+                                     decoded));
+        const auto i = token * rows + row;
+        values[i] = static_cast<float>(result.value);
+        bounds[i] = static_cast<float>(result.error +
+                                       std::abs(result.value - values[i]));
+      }
+    }
+    Check(hipMemcpy(reference.Get(), values.data(),
+                    values.size() * sizeof(float), hipMemcpyHostToDevice));
+    Check(hipMemcpy(errors.Get(), bounds.data(), bounds.size() * sizeof(float),
+                    hipMemcpyHostToDevice));
+  } else {
+    geometries.front().launch(mapped_weights.Get());
+    Check(hipMemcpy(reference.Get(), output.Get(), batch * rows * sizeof(float),
+                    hipMemcpyDeviceToDevice));
+  }
   Event start, stop;
   const std::string label = mixed ? type + "/" + up_type : type;
   std::puts("type,m,k,batch,round,geometry,ms,GBps,mismatches");
@@ -679,10 +714,12 @@ void Run(const std::string& type, std::size_t rows, std::size_t columns,
       const auto& geometry =
           geometries[round % 2 == 0 ? index : geometries.size() - index - 1];
       Check(hipMemset(mismatch.Get(), 0, sizeof(unsigned)));
+      Check(hipMemset(output.Get(), 0xff, batch * rows * sizeof(float)));
       geometry.launch(mapped_weights.Get());
       Check(hipGetLastError());
       Compare<<<(batch * rows + 255) / 256, 256>>>(
-          reference.Get(), output.Get(), batch * rows, mismatch.Get());
+          reference.Get(), output.Get(), batch * rows, mismatch.Get(),
+          type == "q8" ? errors.Get() : nullptr);
       unsigned bad = 0;
       Check(
           hipMemcpy(&bad, mismatch.Get(), sizeof(bad), hipMemcpyDeviceToHost));

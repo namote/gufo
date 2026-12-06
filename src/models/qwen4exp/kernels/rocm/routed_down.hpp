@@ -3,11 +3,11 @@
 
 // The wide routed down projection (RoutedDownF16Kernel) and the bit helpers
 // the routed F16 kernels share. Private to the units that instantiate it:
-// routed_f16.hip.cpp (Q5_1 and Q8_0 banks) and qwen4/routed_down.hip.cpp
+// routed_f16.hip.cpp (Q5_1 banks) and qwen4/routed_down.hip.cpp
 // (Q5_K banks, route::RoutedDown::kQ5K), so a profile's code object holds
 // only the instances its formats take. The Q5_K decode is upstream gufo's
 // qwen4_35b_a3b change (kernels.hip.cpp@816c2f8a, one kernel for the three
-// formats as here); for Q5_1 and Q8_0 its expressions fold to the original
+// formats as here); for Q5_1 its expressions fold to the original
 // kernel's.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
@@ -46,7 +46,7 @@ __device__ __forceinline__ std::uint32_t SwapHalves(std::uint32_t v) {
                                    0x76543210, 0xfedcba98, false, false));
 }
 
-// Wide routed down projection (Q5_1 / Q8_0 / Q5_K weights, F16 rows in
+// Wide routed down projection (Q5_1 / Q5_K weights, F16 rows in
 // and out) over 128-token tiles: RoutedF16GEMMKernel's arithmetic, laid out
 // like the paired gate/up waves. Each wave owns sixteen rows and keeps their
 // codes in registers; activations are the only LDS stage.
@@ -82,7 +82,7 @@ __launch_bounds__(256) __global__
   // Q5_K: 256-element superblocks (header, high bits, codes), decoded per
   // K32 block as RoutedF16GEMMKernel does.
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
-  constexpr int kBlockBytes = kQ5 ? 24 : 34;
+  constexpr int kBlockBytes = 24;
   // Activation stage: [kb][16-element quarter][token][16 B], as in
   // RoutedF16GEMMKernel, one padding slot per quarter plane.
   constexpr int kActStride = BN + 1;
@@ -147,7 +147,7 @@ __launch_bounds__(256) __global__
   // a stage computes from one while the next stage loads into the other.
   // Activations pass through registers into LDS before each stage.
   uint4 w_codes[2][BK];
-  std::uint32_t w_head[2][BK];  ///< Q8_0: d; Q5_1: d | m; Q5_K: scale | bias
+  std::uint32_t w_head[2][BK];  ///< Q5_1: d | m; Q5_K: scale | bias
   std::uint32_t w_high[2][BK];  ///< Q5_1: the block's high-bit word; Q5_K:
                                 ///< this lane's half, as Q5_1's half
   // Padding tokens keep whatever their slots held: their columns are never
@@ -204,15 +204,10 @@ __launch_bounds__(256) __global__
         continue;
       }
       const std::uint8_t* blk = w_row + ((kb0 + b) * kBlockBytes);
-      if constexpr (kQ5) {
-        const uint2 head = *reinterpret_cast<const uint2*>(blk);
-        w_head[S][b] = head.x;
-        w_high[S][b] = head.y;
-        w_codes[S][b] = *reinterpret_cast<const uint4*>(blk + 8);
-      } else {
-        w_head[S][b] = *reinterpret_cast<const std::uint16_t*>(blk);
-        __builtin_memcpy(&w_codes[S][b], blk + 2 + (16 * f_c), 16);
-      }
+      const uint2 head = *reinterpret_cast<const uint2*>(blk);
+      w_head[S][b] = head.x;
+      w_high[S][b] = head.y;
+      w_codes[S][b] = *reinterpret_cast<const uint4*>(blk + 8);
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
@@ -226,16 +221,12 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = kQ5 || kQ5K ? -1024.0F : -1152.0F;
+  constexpr float kMagic = -1024.0F;
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>() {
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
-      // This lane's K16 half of the row's block, as RoutedF16GEMMKernel
-      // forms it: (scale, bias) = (d, 0) for Q8_0, (d, m) for Q5_1.
-      const std::uint32_t scale_bias =
-          kQ5 || kQ5K ? w_head[S][kb] : (row_live ? w_head[S][kb] : 0U);
-      const __half2 sb = __builtin_bit_cast(__half2, scale_bias);
+      const __half2 sb = __builtin_bit_cast(__half2, w_head[S][kb]);
       const __half2 scale2 = __low2half2(sb);
       const __half2 bias2 = __high2half2(sb);
       const uint4 c = w_codes[S][kb];
@@ -247,10 +238,8 @@ __launch_bounds__(256) __global__
         if constexpr (kQ5) {
           nib = ((words[i] >> (4U * f_c)) & 0x0F0F0F0FU) |
                 SpreadHighBits((w_high[S][kb] >> (16 * f_c + 4 * i)) & 0xFU);
-        } else if constexpr (kQ5K) {
-          nib = words[i] | SpreadHighBits((w_high[S][kb] >> (4 * i)) & 0xFU);
         } else {
-          nib = words[i] ^ 0x80808080U;
+          nib = words[i] | SpreadHighBits((w_high[S][kb] >> (4 * i)) & 0xFU);
         }
         CodesToHalves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
       }

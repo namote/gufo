@@ -2,6 +2,10 @@
 // updates and the norm read back from the residual.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include <algorithm>
+#include <utility>
+
+#include "src/kernels/rocm/w8a8/packed_gemm.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -1076,44 +1080,24 @@ __global__ void HcCombineMoeF16Kernel(
   }
 }
 
-// A GGUF decode batch's mixer in one launch (HcMixQ8Fused, upstream #894
-// with #1459's MoE epilogue, next-weight warming and one-row down tiles).
-// Its separate kernels, MoeEpilogueKernel, HcCombineKernel with Q8_1 rows,
-// qfn_q8_hc_down_kernel, SiluScaleQ8Kernel, mul_mat_vec_q8 and
-// HcMixEpilogueKernel<4>, each cost a replayed graph ~1.9 us of idle gap.
-// Here every phase is a list of items the running blocks take from a
-// counter, starting a phase once the previous one's done count is complete.
-// Only a running block ever holds an item, so the launch neither needs
-// co-resident blocks nor can deadlock behind other work, and the last block
-// to exit zeroes every counter for the next launch or graph replay. Each
-// item repeats its kernel's lane mapping, rounded products, FMA operands and
-// reduction order.
-constexpr std::uint32_t kFusedHidden = 2560;
-constexpr std::uint32_t kFusedStreams = 4;
-constexpr std::uint32_t kFusedRank = 320;
-constexpr std::uint32_t kFusedDim = kFusedStreams * kFusedHidden;
-constexpr std::uint32_t kFusedRankBlocks = kFusedRank / 32;
-constexpr std::uint32_t kFusedDimBlocks = kFusedDim / 32;
-constexpr std::uint32_t kFusedWaves = kThreads / 32;
-/// Down tiles of one row per wave, and mix units of one 32-element block of
-/// all four streams (an epilogue wave of one inject part).
-constexpr std::uint32_t kFusedDownTiles = kFusedRank / kFusedWaves;
-constexpr std::uint32_t kFusedUnits = kFusedHidden / 32;
-constexpr std::uint32_t kFusedParts = kFusedHidden / kThreads;
-constexpr std::uint32_t kFusedMaxTokens = 8;
-/// Most routed slots the fused MoE epilogue sums (MoeEpilogueKernel's
-/// unrolled route).
-constexpr std::uint32_t kFusedMoeSlots = kHcMixFusedMoeSlots;
-static_assert(kFusedParts * kThreads == kFusedHidden &&
-              kFusedParts * kFusedWaves == kFusedUnits);
-// The routes that reach this kernel are decided by route::FusedHcMixer.
-static_assert(route::FusedHcMixer(4, kFusedHidden, kFusedRank) ==
-              route::FusedHcMixerKernel::kHidden2560Rank320);
-// HcMixQ8FusedKernel maps four lanes to each Q8_0 block of a rank row and
-// lanes 0-7 also take the row's last two blocks (`second`): a rank row of
-// exactly ten blocks. Another rank gives wrong sums without any error, so
-// a changed rank must rework the lane mapping before this assert is edited.
-static_assert(kFusedRankBlocks == 10);
+// Down and up share the packed Q8 row dot with standalone GEMV. Work
+// counters order the combine, down and mix phases within a single launch.
+constexpr unsigned kFusedStreams = 4;
+constexpr unsigned kFusedWaves = kThreads / 32;
+constexpr unsigned kFusedMaxTokens =
+    kFusedWaves;  // one epilogue wave per token
+constexpr unsigned kFusedMoeSlots = kHcMixFusedMoeSlots;
+
+// One state can serve every compiled geometry, including alternating
+// launches on the same stream. Counters keep the same offsets.
+constexpr auto kStateGeometry = [] {
+  route::HcGeometry capacity{};
+  for (auto geometry : route::kFusedHcMixers) {
+    capacity.hidden = std::max(capacity.hidden, geometry.dims.hidden);
+    capacity.rank = std::max(capacity.rank, geometry.dims.rank);
+  }
+  return capacity;
+}();
 
 struct HcFusedState {
   unsigned taken[5];  ///< items taken: combine rows, down tiles, mix units,
@@ -1121,10 +1105,12 @@ struct HcFusedState {
   unsigned done[3];   ///< combine rows, down tiles and MoE epilogue chunks
                       ///< finished
   unsigned exited;    ///< blocks finished
-  unsigned parts[kFusedParts];  ///< mix units finished per inject part
-  float down[kFusedMaxTokens * kFusedRank];  ///< down projection outputs
+  unsigned parts[kStateGeometry.hidden /
+                 kThreads];  ///< mix units finished per inject part
+  float
+      down[kFusedMaxTokens * kStateGeometry.rank];  ///< down projection outputs
   /// Epilogue wave sums [t][o][unit], totalled per part of eight units.
-  float dots[kFusedMaxTokens * kFusedStreams * kFusedUnits];
+  float dots[kFusedMaxTokens * kFusedStreams * (kStateGeometry.hidden / 32)];
 };
 
 /// The next item of a phase, for the whole block.
@@ -1138,59 +1124,17 @@ __device__ __forceinline__ unsigned FusedTake(unsigned* counter,
   return *item;
 }
 
-/// Two consecutive ints of a Q8 block's codes (get_int_b2/b4).
-__device__ __forceinline__ void FusedCodes(const std::int8_t* qs, int i,
-                                           int (&v)[2]) {
-  __builtin_memcpy(v, qs + 4 * i, sizeof(v));
-}
-
-/// mmq's scatter_level (the warp_reduce_sum<32> pairs and operands).
-template<int kOffset, int kCount>
-__device__ __forceinline__ void FusedScatterLevel(float* s, int lane) {
-  const bool upper = (lane & kOffset) != 0;
-#pragma unroll
-  for (int i = 0; i < kCount / 2; ++i) {
-    const float keep = upper ? s[kCount / 2 + i] : s[i];
-    const float send = upper ? s[i] : s[kCount / 2 + i];
-    s[i] = keep + XorLane(send, kOffset);
-  }
-}
-
-constexpr int FusedScatterLevels(int n) {
-  return n <= 1 ? 0 : n <= 2 ? 1 : n <= 4 ? 2 : 3;
-}
-
-/// mmq's scatter_reduce_sum: lane l finishes sum l >> (5 - levels).
-template<int kN>
-__device__ __forceinline__ float FusedScatterSum(const float (&v)[kN],
-                                                 int lane) {
-  constexpr int kLevels = FusedScatterLevels(kN);
-  float s[1 << kLevels];
-#pragma unroll
-  for (int j = 0; j < (1 << kLevels); ++j) {
-    s[j] = j < kN ? v[j] : 0.0f;
-  }
-  if constexpr (kLevels == 3) {
-    FusedScatterLevel<16, 8>(s, lane);
-    FusedScatterLevel<8, 4>(s, lane);
-    FusedScatterLevel<4, 2>(s, lane);
-  } else if constexpr (kLevels == 2) {
-    FusedScatterLevel<16, 4>(s, lane);
-    FusedScatterLevel<8, 2>(s, lane);
-    s[0] += XorLane(s[0], 4);
-  } else {
-    FusedScatterLevel<16, 2>(s, lane);
-    s[0] += XorLane(s[0], 8);
-    s[0] += XorLane(s[0], 4);
-  }
-  s[0] += XorLane(s[0], 2);
-  s[0] += XorLane(s[0], 1);
-  return s[0];
-}
-
-template<int kTokens>
+template<int kTokens, route::HcGeometry Geometry>
 __launch_bounds__(kThreads) __global__
     void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st) {
+  constexpr unsigned kFusedHidden = Geometry.hidden, kFusedRank = Geometry.rank;
+  constexpr unsigned kFusedDim = kFusedStreams * kFusedHidden;
+  constexpr unsigned kFusedDimBlocks = kFusedDim / 32;
+  constexpr unsigned kFusedRankBlocks = kFusedRank / 32;
+  constexpr unsigned kFusedParts = kFusedHidden / kThreads;
+  constexpr unsigned kFusedUnits = kFusedHidden / 32;
+  constexpr unsigned kFusedDownTiles = kFusedRank / kFusedWaves;
+  static_assert(kFusedHidden % kThreads == 0 && kFusedRank % 32 == 0);
   __shared__ float shared[32];
   __shared__ unsigned item;
   __shared__ unsigned last;
@@ -1252,8 +1196,7 @@ __launch_bounds__(kThreads) __global__
     float* dst = a.res + base;
     const float* src = a.block_out + static_cast<std::size_t>(t) * hidden;
     const float* g = a.gamma + static_cast<std::size_t>(s) * hidden;
-    constexpr std::uint32_t kHeld = 10;
-    static_assert(hidden <= kHeld * kThreads);
+    constexpr std::uint32_t kHeld = hidden / kThreads;
     const InjectParts inject_sum(parts, a.inject_parts);
     float r[kHeld];
     float b[kHeld];
@@ -1292,96 +1235,32 @@ __launch_bounds__(kThreads) __global__
     FusedDone(&st->done[0]);
   }
 
-  // qfn_q8_hc_down_kernel<kTokens>: one row per wave, iterations of loads
-  // ahead, this tree's rounding (the weight-dot product, then the input
-  // scale's FMA, at every width) in block order.
+  namespace q8 = ::gufo::hip::w8a8;
   for (unsigned tile;
        (tile = FusedTake(&st->taken[1], &item)) < kFusedDownTiles;) {
     FusedWait(&st->done[0], kRows);
-    // One row keeps four iterations of loads in flight: its down tiles are
-    // latency bound (320 waves). Wider batches hold more registers. The
-    // grouping does not change any lane's accumulation order.
-    constexpr int kPrefetch = kTokens == 1 ? 4 : 2;
     const unsigned row = tile * kFusedWaves + wave;
-    const auto* input = static_cast<const Q8_1Block*>(a.xn_q8);
-    const int part = (lane & 3) * 2;
-    float sum[kTokens] = {};
-    for (int first = lane / 4; first < static_cast<int>(kFusedDimBlocks);
-         first += 8 * kPrefetch) {
-      int v[kPrefetch][2], u[kPrefetch][kTokens][2];
-      __half dw[kPrefetch], dx[kPrefetch][kTokens];
-#pragma unroll
-      for (int j = 0; j < kPrefetch; ++j) {
-        const int kb = first + 8 * j;
-        const Q8_0Block& wb = down[row * kFusedDimBlocks + kb];
-        dw[j] = wb.d;
-        FusedCodes(wb.qs, part, v[j]);
-#pragma unroll
-        for (int t = 0; t < kTokens; ++t) {
-          const Q8_1Block& x = input[t * kFusedDimBlocks + kb];
-          dx[j][t] = __low2half(x.ds);
-          FusedCodes(x.qs, part, u[j][t]);
-        }
-      }
-      __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-      for (int j = 0; j < kPrefetch; ++j) {
-#pragma unroll
-        for (int t = 0; t < kTokens; ++t) {
-          int dot = __builtin_amdgcn_sudot4(true, v[j][0], true, u[j][t][0], 0,
-                                            false);
-          dot = __builtin_amdgcn_sudot4(true, v[j][1], true, u[j][t][1], dot,
-                                        false);
-          const float product =
-              __fmul_rn(__half2float(dw[j]), static_cast<float>(dot));
-          sum[t] = __fmaf_rn(__half2float(dx[j][t]), product, sum[t]);
-        }
-      }
-    }
-#pragma unroll
-    for (int t = 0; t < kTokens; ++t) {
-      sum[t] = WaveSum(sum[t]);
-      if (lane == 0) {
-        st->down[t * kFusedRank + row] = sum[t];
-      }
-    }
+    const q8::PackedInput input{static_cast<const Q8_1Block*>(a.xn_q8),
+                                kFusedDimBlocks};
+    float sums[kTokens];
+    q8::PackedRowDot(down + std::size_t{row} * kFusedDimBlocks, input, 0,
+                     kTokens, kFusedDimBlocks, sums);
+    if (!lane)
+      for (int t = 0; t < kTokens; ++t)
+        st->down[t * kFusedRank + row] = sums[t];
     FusedDone(&st->done[1]);
   }
 
-  // SiluScaleQ8Kernel into LDS (and, for the first unit, the F32 and Q8_1
-  // rows), then mul_mat_vec_q8 over the unit's 4 x 32 up rows and the
-  // unit's HcMixEpilogueKernel<4> wave. Once the combine is done, a unit
-  // loads its first weights, inject weights and norm while the down tiles
-  // run (not before: the combine's few reads would queue behind them).
-  constexpr int kAhead = kTokens <= 4 ? 16 : 8;
+  // A mix unit owns 32 channels in each stream.
   bool lo_ready = false;
   bool took_unit = false;
   for (unsigned unit; (unit = FusedTake(&st->taken[2], &item)) < kFusedUnits;) {
     took_unit = true;
-    // Four lanes per Q8 block; lanes 0-7 also take the row's last two.
-    const int kb0 = lane / 4;
-    const int kqs = (lane % 4) * 2;
-    const bool second = lane < 8;
-    const int kb1 = second ? kb0 + 8 : kb0;
-    const unsigned s = wave / 2;
-    const unsigned e0 = (wave % 2) * 16;
+    const unsigned s = wave / 2, e0 = (wave % 2) * 16;
     const Q8_0Block* rows =
         up +
         (std::size_t{s} * kFusedHidden + unit * 32 + e0) * kFusedRankBlocks;
-    int v0[kAhead][2], v1[kAhead][2];
-    __half w0[kAhead], w1[kAhead];
-    const auto load = [&](int r0) {
-#pragma unroll
-      for (int r = 0; r < kAhead; ++r) {
-        const Q8_0Block* wr = rows + (r0 + r) * kFusedRankBlocks;
-        FusedCodes(wr[kb0].qs, kqs, v0[r]);
-        FusedCodes(wr[kb1].qs, kqs, v1[r]);
-        w0[r] = wr[kb0].d;
-        w1[r] = wr[kb1].d;
-      }
-    };
     FusedWait(&st->done[0], kRows);
-    load(0);
     // The epilogue's operands: wave t's norm and inject weights.
     constexpr std::uint32_t hidden = kFusedHidden;
     const std::uint32_t i = unit * 32 + lane;
@@ -1420,59 +1299,14 @@ __launch_bounds__(kThreads) __global__
       __syncthreads();
       lo_ready = true;
     }
-    int u0[kTokens][2], u1[kTokens][2];
-    float d10[kTokens], d11[kTokens];
-#pragma unroll
-    for (int t = 0; t < kTokens; ++t) {
-      const Q8_1Block& x0 = lo_s[t * kFusedRankBlocks + kb0];
-      const Q8_1Block& x1 = lo_s[t * kFusedRankBlocks + kb1];
-      FusedCodes(x0.qs, kqs, u0[t]);
-      FusedCodes(x1.qs, kqs, u1[t]);
-      d10[t] = __low2float(x0.ds);
-      d11[t] = __low2float(x1.ds);
-    }
-    const float zero = Materialize(0.0f);
-#pragma unroll
-    for (int r0 = 0; r0 < 16; r0 += kAhead) {
-      if (r0 != 0) {
-        load(r0);
-      }
-#pragma unroll
-      for (int r = 0; r < kAhead; ++r) {
-        float sum[kTokens];
-#pragma unroll
-        for (int t = 0; t < kTokens; ++t) {
-          int dot =
-              __builtin_amdgcn_sudot4(true, v0[r][0], true, u0[t][0], 0, false);
-          dot = __builtin_amdgcn_sudot4(true, v0[r][1], true, u0[t][1], dot,
-                                        false);
-          sum[t] =
-              __fmaf_rn(__fmul_rn(__half2float(w0[r]), static_cast<float>(dot)),
-                        d10[t], zero);
-          if (second) {
-            dot = __builtin_amdgcn_sudot4(true, v1[r][0], true, u1[t][0], 0,
-                                          false);
-            dot = __builtin_amdgcn_sudot4(true, v1[r][1], true, u1[t][1], dot,
-                                          false);
-            sum[t] = __fmaf_rn(
-                __fmul_rn(__half2float(w1[r]), static_cast<float>(dot)), d11[t],
-                sum[t]);
-          }
-        }
-        if constexpr (kTokens == 1) {
-          const float value = WaveSum(sum[0]);
-          if (lane == 0) {
-            gate_s[0][s][e0 + r0 + r] = value;
-          }
-        } else {
-          constexpr int kShift = 5 - FusedScatterLevels(kTokens);
-          const float value = FusedScatterSum(sum, lane);
-          const int t = lane >> kShift;
-          if ((lane & ((1 << kShift) - 1)) == 0 && t < kTokens) {
-            gate_s[t][s][e0 + r0 + r] = value;
-          }
-        }
-      }
+    const q8::PackedInput low{lo_s, kFusedRankBlocks};
+    for (unsigned r = 0; r < 16; ++r) {
+      float sums[kTokens];
+      q8::PackedRowDot(rows + r * kFusedRankBlocks, low, 0, kTokens,
+                       kFusedRankBlocks, sums);
+      if (!lane)
+        for (int t = 0; t < kTokens; ++t)
+          gate_s[t][s][e0 + r] = sums[t];
     }
     __syncthreads();
     if (wave < kTokens) {
@@ -1576,17 +1410,17 @@ __launch_bounds__(kThreads) __global__
   }
 }
 
-template<int kTokens>
+template<route::HcGeometry Geometry, int kTokens = 1>
 void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
                         std::uint32_t n_tokens, hipStream_t stream) {
   if (n_tokens == kTokens) {
     // A block per down tile and mix unit, so every unit can load its
     // weights early; the first blocks take the combine rows before units.
-    hipLaunchKernelGGL(HcMixQ8FusedKernel<kTokens>,
-                       dim3(kFusedDownTiles + kFusedUnits), dim3(kThreads), 0,
-                       stream, mix, state);
+    hipLaunchKernelGGL((HcMixQ8FusedKernel<kTokens, Geometry>),
+                       dim3(Geometry.rank / kFusedWaves + Geometry.hidden / 32),
+                       dim3(kThreads), 0, stream, mix, state);
   } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
-    LaunchHcMixQ8Fused<kTokens + 1>(mix, state, n_tokens, stream);
+    LaunchHcMixQ8Fused<Geometry, kTokens + 1>(mix, state, n_tokens, stream);
   }
 }
 
@@ -1817,10 +1651,8 @@ std::size_t HcMixQ8FusedStateBytes() {
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream) {
   if (state == nullptr || n_tokens == 0 || n_tokens > kFusedMaxTokens ||
-      mix.hidden != kFusedHidden || mix.streams != kFusedStreams ||
-      mix.rank != kFusedRank || mix.gamma == nullptr || mix.xn_q8 == nullptr ||
-      mix.lo_q8 == nullptr || mix.lo_q8_cols < kFusedRank ||
-      mix.lo_q8_cols % 32 != 0 ||
+      mix.gamma == nullptr || mix.xn_q8 == nullptr || mix.lo_q8 == nullptr ||
+      mix.lo_q8_cols < mix.rank || mix.lo_q8_cols % 32 != 0 ||
       (mix.inject_w != nullptr && mix.inject_out == nullptr) ||
       (mix.next_bytes % 16 != 0) ||
       (mix.moe_out != nullptr &&
@@ -1828,9 +1660,18 @@ bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
         mix.moe_block_out != mix.block_out))) {
     return false;
   }
-  LaunchHcMixQ8Fused<1>(mix, static_cast<HcFusedState*>(state), n_tokens,
-                        stream);
-  return true;
+  const auto launch = [&]<std::size_t I>() {
+    constexpr auto entry = route::kFusedHcMixers[I];
+    if (mix.hidden != entry.dims.hidden || mix.rank != entry.dims.rank ||
+        mix.streams != kFusedStreams)
+      return false;
+    LaunchHcMixQ8Fused<entry.dims>(mix, static_cast<HcFusedState*>(state),
+                                   n_tokens, stream);
+    return true;
+  };
+  return [&]<std::size_t... I>(std::index_sequence<I...>) {
+    return (launch.template operator()<I>() || ...);
+  }(std::make_index_sequence<route::kFusedHcMixers.size()>{});
 }
 
 bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,

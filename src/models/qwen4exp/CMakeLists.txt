@@ -36,6 +36,7 @@ if (ENGINE_ENABLE_HIP)
   # HIP quantized matrix kernels adapted from llama.cpp, isolated in the
   # qfn_mmq namespace. The adapter retains its C++17 dialect.
   set(QFN_MMQ_SOURCES
+    ${QFN_ROCM_DIR}/packed_projection.hip.cpp
     ${QFN_MMQ_DIR}/qfn_ggml_stubs.hip.cpp
     ${QFN_MMQ_DIR}/qfn_mmq.hip.cpp
     ${QFN_MMQ_DIR}/mmid.hip.cpp
@@ -54,7 +55,7 @@ if (ENGINE_ENABLE_HIP)
   target_compile_options(gufo_qwen4exp_mmq PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_qwen4exp_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
-  target_link_libraries(gufo_qwen4exp_mmq PUBLIC hip::host roc::hipblas)
+  target_link_libraries(gufo_qwen4exp_mmq PUBLIC gufo_core hip::host roc::hipblas)
 
   # Model kernels by stage, sharing the private kernels_internal.hpp;
   # kernels.hpp declares their launchers.
@@ -77,8 +78,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/mtp.hip.cpp
     ${QFN_ROCM_DIR}/draft_head.hip.cpp
     ${QFN_ROCM_DIR}/qwen4/dense_gemm.hip.cpp
-    ${QFN_ROCM_DIR}/qwen4/routed_down.hip.cpp
-    ${QFN_ROCM_DIR}/qwen4/hc_mix_fused.hip.cpp)
+    ${QFN_ROCM_DIR}/qwen4/routed_down.hip.cpp)
   # Host runtime: the device-resident model, the executor by stage and the
   # batched multi-session decode.
   set(QFN_RUNTIME_SOURCES
@@ -101,14 +101,11 @@ if (ENGINE_ENABLE_HIP)
     continuation_adapter.cpp
     ${QFN_ROCM_DIR}/exl3_moe.hip.cpp
     ${QFN_KERNEL_SOURCES}
-    ${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp
     ${QFN_RUNTIME_SOURCES}
     engine.cpp)
   target_sources(gufo_qwen4exp PRIVATE ${QFN_HIP_SOURCES})
   set_source_files_properties(${QFN_KERNEL_SOURCES} ${QFN_ROCM_DIR}/exl3_moe.hip.cpp
-    ${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp PROPERTIES LANGUAGE HIP)
-  set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip.cpp
-    PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
+    PROPERTIES LANGUAGE HIP)
   target_compile_definitions(gufo_qwen4exp PRIVATE QFN_ROCM_BUILD=1)
   target_compile_options(gufo_qwen4exp PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>

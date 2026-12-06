@@ -337,16 +337,10 @@ struct Executor::BatchCall {
   }
   bool SharedQ8() {
     const auto& up = l.shexp_up;
-    for (unsigned first = 0; first < rows; first += kDecodeRows) {
-      const auto n = std::min(kDecodeRows, rows - first);
-      const auto* q = static_cast<const std::uint8_t*>(mixed.q8) +
-                      qfn_mmq_q8_1_bytes(first, up.cols);
-      if (qfn_mmq_q8_0_dense_vec_preq(
-              up.data, l.shexp_gate.data, q,
-              e.s_.shexp_up + std::size_t{first} * up.rows, up.rows, n, up.cols,
-              e.stream_) != 0)
-        return Fail(error, "batched gated Q8 projection failed");
-    }
+    if (qfn_mmq_q8_0_dense_vec_preq(up.data, l.shexp_gate.data, mixed.q8,
+                                    e.s_.shexp_up, up.rows, rows, up.cols,
+                                    e.stream_) != 0)
+      return Fail(error, "batched gated Q8 projection failed");
     return true;
   }
   template<bool Shared>
