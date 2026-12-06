@@ -29,9 +29,9 @@
 
 #include "src/core/adapt/lora_adapter.hpp"
 #include "src/core/adapt/lora_reference.hpp"
+#include "src/kernels/rocm/adapt/lora.hpp"
 #include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/lora.hpp"
 
 namespace {
 
@@ -162,9 +162,9 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
   std::int32_t* d_map = map ? Upload(*map) : nullptr;
   std::int32_t* d_ids = ids ? Upload(*ids) : nullptr;
   const ka::LoraRows row_map{d_ids, x_div};
-  q::LoraShrink(d_x, in, d_slots, spans, d_t, rows, nullptr, row_map);
-  q::LoraExpand(d_y, cols, cols, d_map, col_base, d_slots, spans, d_t, rows,
-                nullptr, row_map);
+  ka::LoraShrink(d_x, in, d_slots, spans, d_t, rows, nullptr, row_map);
+  ka::LoraExpand(d_y, cols, cols, d_map, col_base, d_slots, spans, d_t, rows,
+                 nullptr, row_map);
   Check(hipGetLastError());
   Check(hipDeviceSynchronize());
   y = Download(d_y, y.size());
@@ -560,9 +560,9 @@ void SortedList(std::mt19937& rng) {
   for (std::uint32_t at = 0; at < list_rows; at += chunk) {
     const auto n = std::min(chunk, list_rows - at);
     const ka::LoraRows map{d_ids, used, d_list, d_end, at};
-    q::LoraShrink(d_x, in, d_slots, spans, d_t, n, nullptr, map, t_rank);
-    q::LoraExpand(d_y, out, out, nullptr, 0, d_slots, spans, d_t, n, nullptr,
-                  map, t_rank);
+    ka::LoraShrink(d_x, in, d_slots, spans, d_t, n, nullptr, map, t_rank);
+    ka::LoraExpand(d_y, out, out, nullptr, 0, d_slots, spans, d_t, n, nullptr,
+                   map, t_rank);
   }
   Check(hipGetLastError());
   Check(hipDeviceSynchronize());
@@ -606,7 +606,7 @@ int main() {
     return 77;
   }
   try {
-    Check(q::LoadLoraCodeObject());
+    Check(ka::LoadLoraCodeObject());
     std::mt19937 rng(20261205);
     // Target kinds by shape: the output head (wide out, many rows across a
     // 64-row chunk boundary), an attention projection (square), an FFN

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/core/adapt/lora_device.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/adaptation.hpp"
@@ -29,11 +30,15 @@
 #include "src/models/inkling2/hip/fast_plan.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 #include "src/models/inkling2/hip/kvarn.hpp"
-#include "src/models/inkling2/hip/lora.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
+
+using adapt::LoraDevice;
+using kernels::rocm::adapt::LoraRows;
+using kernels::rocm::adapt::LoraSpan;
+using kernels::rocm::adapt::LoraWord;
 
 namespace kk = hip;
 namespace fs = fast;
@@ -376,7 +381,7 @@ struct Engine::Impl {
   bool ctl_half = true;
   float* d_moe_part = nullptr;
 
-  // ---- per-session LoRA (hip/lora.hpp; Engine::ConfigureLora) ----
+  // ---- per-session LoRA (Engine::ConfigureLora) ----
   // Sessions take their deltas on the rows they own: attention projections
   // and the head after their (unchanged) launches; adapted experts and an
   // adapted head again through the unfused generic kernels, whose rows then
@@ -384,7 +389,7 @@ struct Engine::Impl {
   // layer leaves the fused input norms and the F16-only output projection
   // input, which hide the rows the hooks read.
   std::unique_ptr<const LoraDevice> lora;
-  float* lt_s = nullptr;   // delta scratch [kLoraChunkRows][kTRowFloats], s
+  float* lt_s = nullptr;   // delta scratch of the main stream
   float* lt_ds = nullptr;  // the same for ds
   /// Adapted experts: tokens of one chunk, and its buffers.
   static constexpr int kLoraExpertRows = 64;
@@ -448,10 +453,10 @@ struct Engine::Impl {
     }
     if (!any)
       return;
-    LoraRun(st, lora->slots(), t, std::span(spans.data(), pass.size()), x,
-            static_cast<std::size_t>(ldx), y, static_cast<std::size_t>(ldy),
-            cols > 0 ? static_cast<std::uint32_t>(cols) : lora->Out(m),
-            static_cast<std::uint32_t>(rows));
+    lora->Apply(st, t, std::span(spans.data(), pass.size()), x,
+                static_cast<std::size_t>(ldx), y, static_cast<std::size_t>(ldy),
+                cols > 0 ? static_cast<std::uint32_t>(cols) : lora->Out(m),
+                static_cast<std::uint32_t>(rows));
   }
   /// One session's `n` tokens of an adapted expert layer through the
   /// unfused kernels (BF16 / MXFP8: the grouped BF16 GEMV; other formats:
@@ -492,10 +497,10 @@ struct Engine::Impl {
       }
       if (wgu != nullptr) {
         const LoraSpan span{static_cast<std::uint32_t>(P), wgu};
-        LoraRun(st, lora->slots(), t, std::span(&span, 1), xs, kEmbd, lgu,
-                2 * nff, static_cast<std::uint32_t>(2 * nff),
-                static_cast<std::uint32_t>(P),
-                LoraRows{is, static_cast<std::uint32_t>(K)});
+        lora->Apply(st, t, std::span(&span, 1), xs, kEmbd, lgu, 2 * nff,
+                    static_cast<std::uint32_t>(2 * nff),
+                    static_cast<std::uint32_t>(P),
+                    LoraRows{is, static_cast<std::uint32_t>(K)});
       }
       kk::Situ(st, lgu, lact, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
       if (F.bmoe)
@@ -508,8 +513,8 @@ struct Engine::Impl {
                     lsorted, loff, lye, kEmbd, P);
       if (wd != nullptr) {
         const LoraSpan span{static_cast<std::uint32_t>(P), wd};
-        LoraRun(st, lora->slots(), t, std::span(&span, 1), lact, nff, lye,
-                kEmbd, kEmbd, static_cast<std::uint32_t>(P), LoraRows{is, 1});
+        lora->Apply(st, t, std::span(&span, 1), lact, nff, lye, kEmbd, kEmbd,
+                    static_cast<std::uint32_t>(P), LoraRows{is, 1});
       }
       kk::MoeCombine(st, lye, ws, out + static_cast<std::size_t>(c0) * kEmbd,
                      kEmbd, cn, K);
@@ -564,17 +569,16 @@ struct Engine::Impl {
       float* y = logits_d + static_cast<std::size_t>(r0) * V;
       Gemm(ds, w->output, x, kEmbd, y, V, n, V);
       const LoraSpan span{static_cast<std::uint32_t>(n), words};
-      LoraRun(ds, lora->slots(), lt_ds, std::span(&span, 1), x, kEmbd, y, V,
-              static_cast<std::uint32_t>(V), static_cast<std::uint32_t>(n));
+      lora->Apply(ds, lt_ds, std::span(&span, 1), x, kEmbd, y, V,
+                  static_cast<std::uint32_t>(V), static_cast<std::uint32_t>(n));
       kk::Softcap(ds, y, static_cast<std::int64_t>(n) * V, cfg->logit_softcap);
     }
   }
   /// Allocates the delta scratches and, when some adapter adapts experts,
   /// the adapted-expert buffers.
   void InitLora() {
-    using kernels::rocm::adapt::kTRowFloats;
-    lt_s = NewBuf(std::size_t{kLoraChunkRows} * kTRowFloats);
-    lt_ds = NewBuf(std::size_t{kLoraChunkRows} * kTRowFloats);
+    lt_s = NewBuf(lora->ScratchFloats());
+    lt_ds = NewBuf(lora->ScratchFloats());
     bool experts = false;
     for (std::uint32_t il = 0; il < cfg->n_phys; ++il)
       experts = experts ||
@@ -610,9 +614,10 @@ struct Engine::Impl {
       if (words == nullptr)
         return;
       const LoraSpan span{static_cast<std::uint32_t>(rows), words};
-      LoraRun(st, lora->slots(), lt_ds, std::span(&span, 1), x, kEmbd, y,
-              static_cast<std::size_t>(cols), static_cast<std::uint32_t>(cols),
-              static_cast<std::uint32_t>(rows), LoraRows{}, map);
+      lora->Apply(st, lt_ds, std::span(&span, 1), x, kEmbd, y,
+                  static_cast<std::size_t>(cols),
+                  static_cast<std::uint32_t>(cols),
+                  static_cast<std::uint32_t>(rows), LoraRows{}, map);
     });
   }
   std::map<const void*, void*> half_of;
@@ -3723,7 +3728,9 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
         specs, AdaptationSchemaFor(weights_.config));
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
     std::string why;
-    auto device = LoraDevice::Upload(registry, weights_.config.n_phys, &why);
+    auto device = LoraDevice::Upload(
+        registry, weights_.config.n_phys,
+        64 * kernels::rocm::adapt::kTRowFloats * sizeof(float), &why);
     if (!device) {
       if (error)
         *error = "inkling2: " + why;

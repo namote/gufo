@@ -587,8 +587,8 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     try {
       auto registry = std::make_shared<const adapt::LoraRegistry>(
           lora, models::qwen::AdaptationSchemaFor(weights_opt->config));
-      lora_device = QwenLoraDevice::Upload(std::move(registry), *weights_opt,
-                                           &lora_error);
+      lora_device =
+          UploadQwenLoras(std::move(registry), *weights_opt, &lora_error);
     } catch (const std::exception& e) {
       lora_error = e.what();
     }

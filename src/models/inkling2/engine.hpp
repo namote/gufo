@@ -199,7 +199,7 @@ private:
   /// The record regions (also in regions_), backed in sub-rows.
   std::vector<std::shared_ptr<mem::Region>> kvarn_regions_;
   /// Per-session LoRA (Engine::ConfigureLora): the selection, the adapted
-  /// matrices (one bit per hip/lora.hpp LoraDevice matrix) and the device
+  /// matrices (one bit per adapt::LoraDevice matrix) and the device
   /// words ([matrix][adapt::kMaxSessionLoras] LoraWord); null without any.
   std::shared_ptr<const adapt::SessionLoras> lora_;
   std::vector<bool> lora_mask_;

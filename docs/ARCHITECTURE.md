@@ -216,9 +216,12 @@ y += U t         then, optionally, rescale y to its norm before the step
   standalone launch until a real adapter is measured slow there. Only one
   real adapter exists today (head only, rank 24).
 
-**Replaces:** `LoraFusedRoute` and per-model LoRA glue
-(`qwen4exp/runtime/executor_lora.cpp`, `qwen/hip/lora.*`,
-`inkling2/hip/lora.hpp`); the per-model abliteration launchers
+LoRA slot residency, session words and chunk execution live in
+`core/adapt/lora_device`. The three runtimes bind projection views and basis
+transforms to one shrink/expand implementation in `kernels/rocm/adapt`.
+
+**Replaces:** `LoraFusedRoute` and the remaining per-model pass routing;
+the per-model abliteration launchers
 (`qwen4exp/kernels/rocm/abliteration.hip.cpp`,
 `qwen/hip/{ops/abliteration.hpp,kernels/abliteration.hip}`) and the
 `qwen/abliteration.hpp` alias. Kept as the starting implementation:

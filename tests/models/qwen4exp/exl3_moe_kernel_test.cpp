@@ -22,9 +22,9 @@
 #include "src/core/adapt/output_basis.hpp"
 #include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
+#include "src/kernels/rocm/adapt/lora.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/lora.hpp"
 #include "tests/models/qwen4exp/exl3_routed_reference.hpp"
 
 namespace gpu = gufo::models::qwen4exp::rocm;
@@ -2435,19 +2435,19 @@ void RoutedLora(unsigned rows, int bits) {
       const ka::LoraRows map{di, used};
       for (int m = 0; m < 2; ++m) {
         const auto sp = span(m);
-        gpu::LoraShrink(dx, k, d_slots, std::span(&sp, 1), t, assignments,
-                        nullptr, map);
-        gpu::LoraExpand(m == 0 ? gate_y : up_y, ff, ff, nullptr, 0, d_slots,
-                        std::span(&sp, 1), t, assignments, nullptr, map);
+        ka::LoraShrink(dx, k, d_slots, std::span(&sp, 1), t, assignments,
+                       nullptr, map);
+        ka::LoraExpand(m == 0 ? gate_y : up_y, ff, ff, nullptr, 0, d_slots,
+                       std::span(&sp, 1), t, assignments, nullptr, map);
       }
     };
     hooks.down = [&](const float* activation, float* out) {
       const ka::LoraRows map{di, 1};
       const auto sp = span(2);
-      gpu::LoraShrink(activation, ff, d_slots, std::span(&sp, 1), t,
-                      assignments, nullptr, map);
-      gpu::LoraExpand(out, k, k, nullptr, 0, d_slots, std::span(&sp, 1), t,
-                      assignments, nullptr, map);
+      ka::LoraShrink(activation, ff, d_slots, std::span(&sp, 1), t, assignments,
+                     nullptr, map);
+      ka::LoraExpand(out, k, k, nullptr, 0, d_slots, std::span(&sp, 1), t,
+                     assignments, nullptr, map);
     };
     gpu::Exl3RoutedMlp(layer, dx, di, g, u, y, rows, used, s, nullptr, nullptr,
                        false, false, hooked ? &hooks : nullptr);

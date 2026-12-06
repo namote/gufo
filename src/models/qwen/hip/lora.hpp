@@ -31,103 +31,21 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/kernels/rocm/adapt/lora_types.hpp"
+#include "src/core/adapt/lora_device.hpp"
 
 namespace gufo::hip {
 
-using QwenLoraSlot = kernels::rocm::adapt::LoraSlot;
+using QwenLoraDevice = adapt::LoraDevice;
 using QwenLoraWord = kernels::rocm::adapt::LoraWord;
-using QwenLoraSpan = kernels::rocm::adapt::LoraSpan;
 
-/// Bytes of a delta scratch (QwenLoraDevice::ChunkRows rows of
-/// kMaxSessionLoras x QwenLoraDevice::TRank() floats): a prompt chunk's rows
-/// usually take one shrink/expand launch pair.
-inline constexpr std::size_t kQwenLoraScratchBytes = std::size_t{2} << 20;
 /// Rows of a session's plain head-input scratch (a verification pass of
 /// eight sessions with eight rows each at most).
 inline constexpr std::uint32_t kQwenLoraHeadRows = 64;
 
-/// The model's instances of the shared multi-LoRA kernels
-/// (src/kernels/rocm/adapt/lora.hpp), compiled in kernels/lora.hip: x F32
-/// or F16 rows, t rows of kMaxSessionLoras x t_rank floats.
-void LaunchQwenLoraShrink(const float* x, std::uint32_t ldx,
-                          const QwenLoraSlot* slots,
-                          std::span<const QwenLoraSpan> spans, float* t,
-                          std::uint32_t rows, hipStream_t stream,
-                          std::uint32_t t_rank);
-void LaunchQwenLoraShrink(const __half* x, std::uint32_t ldx,
-                          const QwenLoraSlot* slots,
-                          std::span<const QwenLoraSpan> spans, float* t,
-                          std::uint32_t rows, hipStream_t stream,
-                          std::uint32_t t_rank);
-void LaunchQwenLoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
-                          const QwenLoraSlot* slots,
-                          std::span<const QwenLoraSpan> spans, const float* t,
-                          std::uint32_t rows, hipStream_t stream,
-                          std::uint32_t t_rank);
-/// Loads the LoRA code object (at upload, never during a graph capture).
-hipError_t LoadQwenLoraCodeObject() noexcept;
-
-/// Every loaded adapter of one model, uploaded once (A and B as F16).
-class QwenLoraDevice {
-public:
-  /// Uploads every adapter of `registry` for `weights` (whose rotation sign
-  /// pointers must still be the host copies). Null with *error set when a
-  /// target does not fit the weights or an upload fails.
-  [[nodiscard]] static std::unique_ptr<const QwenLoraDevice> Upload(
-      std::shared_ptr<const adapt::LoraRegistry> registry,
-      const models::QwenModelWeights& weights, std::string* error);
-  ~QwenLoraDevice();
-  QwenLoraDevice(const QwenLoraDevice&) = delete;
-  QwenLoraDevice& operator=(const QwenLoraDevice&) = delete;
-
-  [[nodiscard]] const std::shared_ptr<const adapt::LoraRegistry>& registry()
-      const noexcept {
-    return registry_;
-  }
-  /// The matrices some adapter adapts (deduplicated, schema order).
-  [[nodiscard]] std::size_t MatrixCount() const noexcept {
-    return matrices_.size();
-  }
-  /// Index of (role, layer) among them; -1 when no adapter adapts it.
-  /// `layer` is adapt::kGlobalLayer for the head.
-  [[nodiscard]] int Matrix(adapt::MatrixRole role,
-                           std::uint32_t layer) const noexcept;
-  /// The id of matrix `m` (an index from Matrix()).
-  [[nodiscard]] adapt::MatrixId Id(int m) const noexcept {
-    return matrices_[static_cast<std::size_t>(m)];
-  }
-  /// Output rows of matrix `m` (an index from Matrix()).
-  [[nodiscard]] std::uint32_t Out(int m) const noexcept {
-    return out_[static_cast<std::size_t>(m)];
-  }
-  [[nodiscard]] const QwenLoraSlot* slots() const noexcept { return slots_; }
-  /// The delta rows' rank stride (kernels::rocm::adapt::LoraTRank of the
-  /// largest uploaded rank) and the rows of a kQwenLoraScratchBytes scratch.
-  [[nodiscard]] std::uint32_t TRank() const noexcept { return t_rank_; }
-  [[nodiscard]] std::uint32_t ChunkRows() const noexcept;
-  /// Floats of one delta scratch.
-  [[nodiscard]] std::size_t ScratchFloats() const noexcept;
-  /// A session's device words for `loras` (MatrixCount() x
-  /// kMaxSessionLoras, slot -1 for none) and, in *mask, the matrices they
-  /// adapt. Throws std::invalid_argument for an adapter index outside the
-  /// registry or too many stacked adapters.
-  [[nodiscard]] std::vector<QwenLoraWord> Words(
-      const adapt::SessionLoras& loras, std::vector<bool>* mask) const;
-
-private:
-  QwenLoraDevice() = default;
-  std::shared_ptr<const adapt::LoraRegistry> registry_;
-  std::vector<adapt::MatrixId> matrices_;
-  std::vector<std::uint32_t> out_;
-  std::vector<std::vector<std::int32_t>> slot_;  ///< [adapter][matrix]
-  /// [(layer + 1) * kRoles + role] -> matrix, layer kGlobalLayer at 0.
-  std::vector<int> index_;
-  std::uint32_t layers_{0};
-  std::vector<void*> allocations_;
-  QwenLoraSlot* slots_{nullptr};
-  std::uint32_t t_rank_{kernels::rocm::adapt::kMaxRank};
-};
+/// Fold each rotated projection's input basis before device upload.
+std::unique_ptr<const QwenLoraDevice> UploadQwenLoras(
+    std::shared_ptr<const adapt::LoraRegistry> registry,
+    const models::QwenModelWeights& weights, std::string* error);
 
 /// One session's rows of a pass: rows [previous end_row, end_row) read
 /// `words` ([matrix][kMaxSessionLoras], null for a session without LoRA)

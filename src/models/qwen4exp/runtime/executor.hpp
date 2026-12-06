@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/adapt/lora_device.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
@@ -37,7 +38,6 @@
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/kernels/rocm/lora.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -45,6 +45,10 @@
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
+
+using kernels::rocm::adapt::LoraRows;
+using kernels::rocm::adapt::LoraSpan;
+using kernels::rocm::adapt::LoraWord;
 
 class Executor;
 class SnapshotAllocator;
@@ -1139,26 +1143,8 @@ private:
   /// index), or null when the session does not adapt it.
   [[nodiscard]] const LoraWord* LoraWords(const Session& session,
                                           int matrix) const noexcept;
-  /// One destination of a matrix's LoRA delta: y[row][c] += delta of B row
-  /// map[c] (negative skips) or col_base + c, for c in [0, cols).
-  /// y_half (when set, F16 rows) replaces y.
-  struct LoraColumns {
-    float* y;
-    std::uint32_t ldy;
-    std::uint32_t cols;
-    const std::int32_t* map;
-    std::uint32_t col_base;
-    __half* y_half{nullptr};
-  };
-  /// A hook's input rows: F32, or (f16 set) the F16 rows a route staged.
-  struct LoraInput {
-    const float* f32;
-    const __half* f16;
-    [[nodiscard]] LoraInput Offset(std::size_t elements) const noexcept {
-      return {f32 != nullptr ? f32 + elements : nullptr,
-              f16 != nullptr ? f16 + elements : nullptr};
-    }
-  };
+  using LoraColumns = adapt::LoraColumns;
+  using LoraInput = adapt::LoraInput;
   /// adapt::AfterMatrix: adds adapted matrix `matrix`'s stacked deltas of the
   /// input rows x ([rows][ldx], plain basis) to every destination, rows
   /// grouped by `spans` (end rows count from x's first row; null words leave

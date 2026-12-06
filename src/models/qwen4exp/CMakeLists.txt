@@ -63,7 +63,6 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/hc.hip.cpp
     ${QFN_ROCM_DIR}/activation.hip.cpp
     ${QFN_ROCM_DIR}/abliteration.hip.cpp
-    ${QFN_ROCM_DIR}/lora.hip.cpp
     ${QFN_ROCM_DIR}/small_gemm.hip.cpp
     ${QFN_ROCM_DIR}/w8a8.hip.cpp
     ${QFN_ROCM_DIR}/routed_f16.hip.cpp

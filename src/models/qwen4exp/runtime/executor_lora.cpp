@@ -22,43 +22,16 @@ namespace lora = kernels::rocm::adapt;
 /// t_rank] floats each) are the rows of one shrink/expand launch pair, so a
 /// whole prompt chunk or its routed assignments usually take one pair.
 constexpr std::size_t kLoraScratchBytes = std::size_t{8} << 20;
-/// Rows of the scratch at least (the largest row map's x_div fits).
-constexpr std::uint32_t kLoraMinChunkRows = 64;
-
-static_assert(lora::kMaxSessionLoras == adapt::kMaxSessionLoras);
-static_assert(lora::kMaxRank == adapt::kMaxLoraRank);
 static_assert(lora::kMaxSpans >= kBatchSessions);
-
-/// Whether any span carries words (the launchers' own test, host side).
-bool AnyWords(std::span<const LoraSpan> spans) {
-  return std::ranges::any_of(spans, [](const LoraSpan& s) { return s.words; });
-}
 
 }  // namespace
 
 struct Executor::LoraDevice {
-  std::shared_ptr<const adapt::LoraRegistry> registry;
-  /// The device matrices: each matrix some adapter adapts, and each
-  /// adapter's slot for each. eh_proj is two device matrices over its A's
-  /// column halves (part 1: the embedding rows, part 2: the hidden rows;
-  /// B shared); every other matrix is one (part 0).
-  std::vector<adapt::MatrixId> matrices;
-  std::vector<std::uint8_t> part;
-  std::vector<std::vector<std::int32_t>> slot;  ///< [adapter][matrix]
+  std::unique_ptr<const adapt::LoraDevice> bank;
   std::vector<void*> allocations;
-  LoraSlot* slots{nullptr};
-  /// The delta scratch of the main and the side stream (hooks run on both
-  /// in overlapped passes), [t_rows][kMaxSessionLoras * t_rank] each;
-  /// t_rank covers every uploaded adapter's rank (lora::LoraTRank).
   float* t{nullptr};
   float* t_side{nullptr};
-  std::uint32_t t_rank{lora::kMaxRank};
-  std::uint32_t t_rows{kLoraMinChunkRows};
   int head{-1};
-  /// Each adapted matrix's layer index (num_layers: the MTP block) and
-  /// role, and whether it has a layer hook (the head has its own).
-  std::vector<std::uint32_t> layer;
-  std::vector<adapt::MatrixRole> role;
   std::vector<bool> hooked;
   /// The adapted matrices each device tensor computes: output columns
   /// [offset, offset + cols) of the tensor are the matrix's rows.
@@ -90,42 +63,7 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
   if (!registry || registry->empty())
     return true;
   auto device = std::make_shared<LoraDevice>();
-  device->registry = registry;
   using R = adapt::MatrixRole;
-  for (const auto* m : registry->AdaptedMatrices()) {
-    const bool halves = m->id.role == R::kMtpProj;
-    for (std::uint8_t part = halves ? 1 : 0; part <= (halves ? 2 : 0); ++part) {
-      device->matrices.push_back(m->id);
-      device->part.push_back(part);
-    }
-  }
-  for (std::size_t i = 0; i < device->matrices.size(); ++i)
-    if (device->matrices[i] ==
-        adapt::MatrixId{adapt::MatrixRole::kOutputHead, adapt::kGlobalLayer})
-      device->head = static_cast<int>(i);
-  std::vector<LoraSlot> slots;
-  const auto adapters = registry->adapters();
-  device->slot.assign(adapters.size(),
-                      std::vector<std::int32_t>(device->matrices.size(), -1));
-  // A and B of every target as F16, one allocation per half.
-  const auto upload = [&](const std::vector<float>& values,
-                          const std::string& what) -> __half* {
-    std::vector<__half> halves(values.size());
-    for (std::size_t i = 0; i < values.size(); ++i) {
-      if (!(std::fabs(values[i]) <= 65504.0f)) {
-        AssignError(error, what + " exceeds the F16 range");
-        return nullptr;
-      }
-      halves[i] = __float2half(values[i]);
-    }
-    auto* p = Alloc<__half>(device->allocations, halves.size(), error);
-    if (p == nullptr ||
-        !Check(hipMemcpy(p, halves.data(), halves.size() * sizeof(__half),
-                         hipMemcpyHostToDevice),
-               "LoRA upload", error))
-      return nullptr;
-    return p;
-  };
   // EXL3 routed experts take their deltas on the raw dots (route
   // kExl3Routed): B folded with each expert's svh and output Hadamard.
   const auto exl3_experts = [&](adapt::MatrixId id) -> const DeviceTensor* {
@@ -145,100 +83,52 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
                                                       : l->ffn_down_exps;
     return w.exl3 != nullptr ? &w : nullptr;
   };
-  for (std::size_t a = 0; a < adapters.size(); ++a) {
-    for (const auto& resolved : adapters[a].targets) {
-      const auto& t = *resolved.target;
-      const std::string what = adapters[a].name + " " + t.tensor;
-      const std::vector<float>* b_values = &t.b;
-      std::vector<float> folded;
-      if (const auto* w = exl3_experts(resolved.matrix->id)) {
-        const std::uint32_t pairs = std::max<std::uint32_t>(t.experts, 1);
-        if (w->experts != pairs) {
-          AssignError(error, what + ": expert count differs from the bank");
-          return false;
-        }
-        std::vector<std::uint16_t> svh(std::size_t{pairs} * t.out);
-        for (std::uint32_t e = 0; e < pairs; ++e) {
-          if (w->exl3[e].n != t.out || w->exl3[e].svh == nullptr) {
-            AssignError(error, what + ": EXL3 expert output width differs");
-            return false;
-          }
-          if (!Check(hipMemcpy(svh.data() + std::size_t{e} * t.out,
-                               w->exl3[e].svh, t.out * sizeof(std::uint16_t),
-                               hipMemcpyDeviceToHost),
-                     "EXL3 svh download", error))
-            return false;
-        }
-        folded = t.b;
-        std::string fold_error;
-        if (!adapt::FoldExl3OutputBasis(folded, t.rank, t.out, t.experts, svh,
-                                        &fold_error)) {
-          AssignError(error, what + ": " + fold_error);
-          return false;
-        }
-        b_values = &folded;
+  const auto fold = [&](const adapt::ResolvedTarget& resolved,
+                        std::vector<float>&, std::vector<float>& folded,
+                        std::string* detail) {
+    const auto& t = *resolved.target;
+    const auto& what = t.tensor;
+    if (const auto* w = exl3_experts(resolved.matrix->id)) {
+      const std::uint32_t pairs = std::max<std::uint32_t>(t.experts, 1);
+      if (w->experts != pairs) {
+        AssignError(detail, what + ": expert count differs from the bank");
+        return false;
       }
-      __half* db = nullptr;
-      bool any = false;
-      for (std::size_t matrix = 0; matrix < device->matrices.size(); ++matrix) {
-        if (!(device->matrices[matrix] == resolved.matrix->id))
-          continue;
-        any = true;
-        const auto part = device->part[matrix];
-        // eh_proj halves: A's columns [0, in/2) or [in/2, in).
-        std::vector<float> a_part;
-        std::uint32_t in = t.in;
-        if (part != 0) {
-          if (t.experts != 0 || t.in % 2 != 0) {
-            AssignError(error, what + ": eh_proj does not split in halves");
-            return false;
-          }
-          in = t.in / 2;
-          a_part.reserve(std::size_t{t.rank} * in);
-          for (std::uint32_t r = 0; r < t.rank; ++r) {
-            const auto row =
-                t.a.begin() + static_cast<std::ptrdiff_t>(
-                                  std::size_t{r} * t.in + (part == 2 ? in : 0));
-            a_part.insert(a_part.end(), row, row + in);
-          }
-        }
-        auto* da = upload(part != 0 ? a_part : t.a, what + " A");
-        if (da != nullptr && db == nullptr)
-          db = upload(*b_values, what + " B");
-        if (da == nullptr || db == nullptr)
+      std::vector<std::uint16_t> svh(std::size_t{pairs} * t.out);
+      for (std::uint32_t e = 0; e < pairs; ++e) {
+        if (w->exl3[e].n != t.out || w->exl3[e].svh == nullptr) {
+          AssignError(detail, what + ": EXL3 expert output width differs");
           return false;
-        device->slot[a][matrix] = static_cast<std::int32_t>(slots.size());
-        slots.push_back({da, db, t.rank, in, t.out, t.experts, t.scale});
+        }
+        if (!Check(
+                hipMemcpy(svh.data() + std::size_t{e} * t.out, w->exl3[e].svh,
+                          t.out * sizeof(std::uint16_t), hipMemcpyDeviceToHost),
+                "EXL3 svh download", detail))
+          return false;
       }
-      if (!any) {
-        AssignError(error, "LoRA target outside the adapted matrices");
+      folded = t.b;
+      std::string fold_error;
+      if (!adapt::FoldExl3OutputBasis(folded, t.rank, t.out, t.experts, svh,
+                                      &fold_error)) {
+        AssignError(detail, what + ": " + fold_error);
         return false;
       }
     }
-  }
-  if (!BindLoraHooks(*device, error))
+    return true;
+  };
+  device->bank = adapt::LoraDevice::Upload(
+      std::move(registry), config().num_layers + 1, kLoraScratchBytes, error,
+      fold, R::kMtpProj, hip::AllocateDevice);
+  if (!device->bank || !BindLoraHooks(*device, error))
     return false;
-  std::uint32_t max_rank = 0;
-  for (const auto& slot : slots)
-    max_rank = std::max(max_rank, slot.rank);
-  device->t_rank = lora::LoraTRank(max_rank);
-  const std::size_t t_floats =
-      std::size_t{lora::kMaxSessionLoras} * device->t_rank;
-  device->t_rows = static_cast<std::uint32_t>(std::max<std::size_t>(
-      kLoraMinChunkRows, kLoraScratchBytes / (t_floats * sizeof(float))));
-  device->slots = Alloc<LoraSlot>(device->allocations, slots.size(), error);
-  device->t = Alloc<float>(device->allocations,
-                           std::size_t{device->t_rows} * t_floats, error);
+  device->head = device->bank->Matrix(R::kOutputHead, adapt::kGlobalLayer);
+  device->t =
+      Alloc<float>(device->allocations, device->bank->ScratchFloats(), error);
+  if (!device->t)
+    return false;
   device->t_side =
-      device->t == nullptr
-          ? nullptr
-          : Alloc<float>(device->allocations,
-                         std::size_t{device->t_rows} * t_floats, error);
-  if (device->slots == nullptr || device->t_side == nullptr ||
-      !Check(hipMemcpy(device->slots, slots.data(),
-                       slots.size() * sizeof(LoraSlot), hipMemcpyHostToDevice),
-             "LoRA slot table", error) ||
-      !Check(LoadLoraCodeObject(), "LoRA code object", error))
+      Alloc<float>(device->allocations, device->bank->ScratchFloats(), error);
+  if (!device->t_side)
     return false;
   lora_ = std::move(device);
   return true;
@@ -246,31 +136,17 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
 
 bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
   const Config& c = config();
-  const auto& schema = *device.registry->schema();
-  const auto count = device.matrices.size();
-  device.layer.assign(count, adapt::kGlobalLayer);
-  device.role.assign(count, adapt::MatrixRole::kCount);
+  const auto& schema = *device.bank->registry()->schema();
+  const auto count = device.bank->MatrixCount();
   device.hooked.assign(count, false);
-  for (std::size_t m = 0; m < count; ++m) {
-    device.role[m] = device.matrices[m].role;
-    device.layer[m] = device.matrices[m].layer;
-  }
   using R = adapt::MatrixRole;
   struct Part {
     R role;
     std::uint32_t offset;
     std::uint32_t cols;
-    /// The device matrix part (LoraDevice::part) and call rows per pass row.
+    /// The device matrix part (the split input) and call rows per pass row.
     std::uint8_t matrix_part = 0;
     std::uint32_t per_row = 1;
-  };
-  // The device matrix of (role, il, part); `device` is not yet lora_.
-  const auto find = [&](R role, std::uint32_t il, std::uint8_t part) {
-    const adapt::MatrixId id{role, static_cast<std::uint16_t>(il)};
-    for (std::size_t m = 0; m < count; ++m)
-      if (device.matrices[m] == id && device.part[m] == part)
-        return static_cast<int>(m);
-    return -1;
   };
   // Binds the parts of `w` in layer `il`: each adapted part must be the
   // whole of its matrix (schema out rows, input width, experts; an eh_proj
@@ -278,10 +154,12 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
   const auto bind = [&](const DeviceTensor& w, std::uint32_t il,
                         std::initializer_list<Part> parts) {
     for (const Part& part : parts) {
-      const int m = find(part.role, il, part.matrix_part);
+      int m = device.bank->Matrix(part.role, il);
       if (m < 0)
         continue;
-      const auto* matrix = schema.Find(device.matrices[m]);
+      if (part.matrix_part == 2)
+        ++m;
+      const auto* matrix = schema.Find(device.bank->Id(m));
       const std::uint32_t experts = w.experts > 1 ? w.experts : 0;
       const std::uint32_t in =
           matrix == nullptr
@@ -365,10 +243,11 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
   // Every adapted matrix runs somewhere: the head through its own hooks,
   // the MTP block's only with an MTP head loaded.
   for (std::size_t m = 0; m < count; ++m) {
-    const bool head = device.role[m] == R::kOutputHead;
-    const bool mtp = device.layer[m] == c.num_layers && !model_->has_mtp();
+    const bool head = device.bank->Id(m).role == R::kOutputHead;
+    const bool mtp =
+        device.bank->Id(m).layer == c.num_layers && !model_->has_mtp();
     if (!head && !mtp && !device.hooked[m]) {
-      const auto* matrix = schema.Find(device.matrices[m]);
+      const auto* matrix = schema.Find(device.bank->Id(m));
       AssignError(error, "LoRA target " +
                              (matrix ? matrix->tensor : std::string("?")) +
                              " has no runtime hook");
@@ -417,7 +296,7 @@ Executor::LoraPassScope::LoraPassScope(const Executor& executor,
   const auto* device = executor.lora_.get();
   if (device == nullptr || device->hooks.empty())
     return;
-  const auto count = device->matrices.size();
+  const auto count = device->bank->MatrixCount();
   auto& roles = executor.lora_pass_roles_;
   auto& matrices = executor.lora_pass_matrices_;
   roles.assign(std::size_t{executor.config().num_layers} + 1, 0);
@@ -433,8 +312,9 @@ Executor::LoraPassScope::LoraPassScope(const Executor& executor,
         continue;
       matrices[m] = true;
       pass.active = true;
-      if (device->layer[m] < roles.size())
-        roles[device->layer[m]] |= route::RoleBit(device->role[m]);
+      const auto id = device->bank->Id(m);
+      if (id.layer < roles.size())
+        roles[id.layer] |= route::RoleBit(id.role);
     }
   }
   pass.count = static_cast<std::uint32_t>(spans.size());
@@ -585,7 +465,7 @@ bool Executor::LoraAfterExperts(const DeviceTensor& w, LoraInput x,
 }
 
 const adapt::LoraRegistry* Executor::Loras() const noexcept {
-  return lora_ ? lora_->registry.get() : nullptr;
+  return lora_ ? lora_->bank->registry().get() : nullptr;
 }
 
 const LoraWord* Executor::LoraWords(const Session& session,
@@ -613,62 +493,9 @@ bool Executor::AfterMatrix(int matrix, std::span<const LoraSpan> spans,
                            std::string* error, LoraRows row_map) const {
   if (!lora_ || matrix < 0 || rows == 0)
     return true;
-  if (spans.size() > lora::kMaxSpans) {
-    AssignError(error, "LoRA pass exceeds eight sessions");
-    return false;
-  }
-  if (!AnyWords(spans))
-    return true;
-  // Chunks start at whole x rows of the row map. A row list keeps source
-  // rows, x, y and the ids where they are and moves through the list.
-  const bool listed = row_map.list != nullptr;
-  const std::uint32_t x_div =
-      listed ? 1 : (row_map.x_div > 1 ? row_map.x_div : 1);
-  if (x_div > lora_->t_rows) {
-    AssignError(error, "LoRA row map exceeds the delta scratch");
-    return false;
-  }
-  const std::uint32_t chunk = lora_->t_rows / x_div * x_div;
-  const std::uint32_t t_rank = lora_->t_rank;
-  // Overlapped passes run hooks on the side stream too: each stream has
-  // its own delta rows.
-  float* const t = stream_ == side_stream_ ? lora_->t_side : lora_->t;
-  std::array<LoraSpan, lora::kMaxSpans> local{};
-  for (std::uint32_t first = 0; first < rows; first += chunk) {
-    const auto n = std::min(chunk, rows - first);
-    LoraRows map = row_map;
-    LoraInput in = x;
-    if (listed) {
-      for (std::size_t i = 0; i < spans.size(); ++i)
-        local[i] = spans[i];
-      map.list_first += first;
-    } else {
-      for (std::size_t i = 0; i < spans.size(); ++i) {
-        const auto end = spans[i].end_row;
-        local[i] = {end <= first ? 0U : std::min(end - first, n),
-                    spans[i].words};
-      }
-      if (map.ids != nullptr)
-        map.ids += first;
-      in = x.Offset(std::size_t{first / x_div} * ldx);
-    }
-    const auto part = std::span(local.data(), spans.size());
-    if (in.f16 != nullptr)
-      LoraShrink(in.f16, ldx, lora_->slots, part, t, n, stream_, map, t_rank);
-    else
-      LoraShrink(in.f32, ldx, lora_->slots, part, t, n, stream_, map, t_rank);
-    for (const auto& col : columns) {
-      const std::size_t y_offset = listed ? 0 : std::size_t{first} * col.ldy;
-      if (col.y_half != nullptr)
-        LoraExpand(col.y_half + y_offset, col.ldy, col.cols, col.map,
-                   col.col_base, lora_->slots, part, t, n, stream_, map,
-                   t_rank);
-      else
-        LoraExpand(col.y + y_offset, col.ldy, col.cols, col.map, col.col_base,
-                   lora_->slots, part, t, n, stream_, map, t_rank);
-    }
-  }
-  return true;
+  float* t = stream_ == side_stream_ ? lora_->t_side : lora_->t;
+  return lora_->bank->Apply(stream_, t, spans, x, ldx, rows, columns, row_map,
+                            error);
 }
 
 bool Executor::AdaptsHead(const Session& session) const noexcept {
@@ -748,25 +575,10 @@ void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
     return;
   if (loras && lora_ && loras->identity == lora_->identity)
     return;
-  const std::size_t matrices = device ? device->matrices.size() : 0;
+  const std::size_t matrices = device ? device->bank->MatrixCount() : 0;
   std::vector<bool> mask(matrices, false);
   if (loras) {
-    if (loras->entries.size() > lora::kMaxSessionLoras)
-      throw std::invalid_argument("too many stacked LoRA adapters");
-    std::vector<LoraWord> words(matrices * lora::kMaxSessionLoras,
-                                LoraWord{-1, 0.0f});
-    for (std::size_t j = 0; j < loras->entries.size(); ++j) {
-      const auto& entry = loras->entries[j];
-      if (entry.adapter >= device->slot.size())
-        throw std::invalid_argument("LoRA adapter is not loaded");
-      for (std::size_t m = 0; m < matrices; ++m) {
-        const auto slot = device->slot[entry.adapter][m];
-        if (slot < 0)
-          continue;
-        words[m * lora::kMaxSessionLoras + j] = {slot, entry.scale};
-        mask[m] = true;
-      }
-    }
+    const auto words = device->bank->Words(*loras, &mask);
     if (!lora_words_) {
       void* data = nullptr;
       if (hip::AllocateDevice(&data, std::max<std::size_t>(1, words.size()) *

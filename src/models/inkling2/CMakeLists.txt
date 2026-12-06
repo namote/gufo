@@ -49,7 +49,6 @@ if (ENGINE_ENABLE_HIP)
     hip/prefill_bf16.hip
     hip/dspark.hip
     hip/kvarn.hip
-    hip/lora.hip
     vision/vision_encoder.hip
     ${PROJECT_SOURCE_DIR}/src/ext/session_state_hip.cpp)
   target_compile_options(gufo_inkling2_hip PRIVATE

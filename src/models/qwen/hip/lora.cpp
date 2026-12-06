@@ -4,9 +4,8 @@
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 #include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
@@ -17,171 +16,34 @@ namespace {
 namespace lora = kernels::rocm::adapt;
 using adapt::MatrixRole;
 
-constexpr std::size_t kRoles = static_cast<std::size_t>(MatrixRole::kCount);
-
-static_assert(lora::kMaxSessionLoras == adapt::kMaxSessionLoras);
-static_assert(lora::kMaxRank == adapt::kMaxLoraRank);
-
-void SetError(std::string* error, std::string message) {
-  if (error != nullptr)
-    *error = std::move(message);
-}
-
-std::size_t IndexOf(MatrixRole role, std::uint32_t layer) {
-  const std::size_t l = layer == adapt::kGlobalLayer ? 0 : layer + 1;
-  return l * kRoles + static_cast<std::size_t>(role);
-}
-
 }  // namespace
 
-std::unique_ptr<const QwenLoraDevice> QwenLoraDevice::Upload(
+std::unique_ptr<const QwenLoraDevice> UploadQwenLoras(
     std::shared_ptr<const adapt::LoraRegistry> registry,
     const models::QwenModelWeights& weights, std::string* error) {
-  if (!registry || registry->empty())
-    return nullptr;
-  std::unique_ptr<QwenLoraDevice> device(new QwenLoraDevice());
-  device->registry_ = registry;
-  device->layers_ = weights.config.num_layers;
-  device->index_.assign((std::size_t{device->layers_} + 1) * kRoles, -1);
-  for (const auto* m : registry->AdaptedMatrices()) {
-    if (m->id.layer != adapt::kGlobalLayer && m->id.layer >= device->layers_) {
-      SetError(error, "LoRA target " + m->tensor + " is outside the model");
-      return nullptr;
+  const auto fold = [&](const adapt::ResolvedTarget& target,
+                        std::vector<float>& folded, std::vector<float>&,
+                        std::string* detail) {
+    const auto& t = *target.target;
+    if (t.experts != 0) {
+      if (detail)
+        *detail = "LoRA target " + t.tensor + " has no runtime hook";
+      return false;
     }
-    device->index_[IndexOf(m->id.role, m->id.layer)] =
-        static_cast<int>(device->matrices_.size());
-    device->matrices_.push_back(m->id);
-    device->out_.push_back(m->out);
-  }
-  const auto adapters = registry->adapters();
-  device->slot_.assign(adapters.size(),
-                       std::vector<std::int32_t>(device->matrices_.size(), -1));
-  std::vector<QwenLoraSlot> slots;
-  const auto upload = [&](std::span<const float> values,
-                          const std::string& what) -> __half* {
-    std::vector<__half> halves(values.size());
-    for (std::size_t i = 0; i < values.size(); ++i) {
-      if (!(std::fabs(values[i]) <= 65504.0f)) {
-        SetError(error, what + " exceeds the F16 range");
-        return nullptr;
+    if (const auto* signs =
+            models::qwen::LoraInputSigns(weights, target.matrix->id)) {
+      folded = t.a;
+      if (!models::qwen::FoldLoraInputRotation(folded, t.rank, t.in, signs)) {
+        if (detail)
+          *detail = t.tensor + ": rotated input width is not a multiple of 128";
+        return false;
       }
-      halves[i] = __float2half(values[i]);
     }
-    void* p = nullptr;
-    if (hipMalloc(&p, std::max<std::size_t>(1, halves.size()) *
-                          sizeof(__half)) != hipSuccess) {
-      SetError(error, what + ": LoRA allocation failed");
-      return nullptr;
-    }
-    device->allocations_.push_back(p);
-    if (hipMemcpy(p, halves.data(), halves.size() * sizeof(__half),
-                  hipMemcpyHostToDevice) != hipSuccess) {
-      SetError(error, what + ": LoRA upload failed");
-      return nullptr;
-    }
-    return static_cast<__half*>(p);
+    return true;
   };
-  std::vector<float> folded;
-  for (std::size_t a = 0; a < adapters.size(); ++a) {
-    for (const auto& resolved : adapters[a].targets) {
-      const auto& t = *resolved.target;
-      const auto id = resolved.matrix->id;
-      const int matrix = device->Matrix(id.role, id.layer);
-      if (matrix < 0 || t.experts != 0) {
-        SetError(error, "LoRA target " + t.tensor + " has no runtime hook");
-        return nullptr;
-      }
-      const std::string what = adapters[a].name + " " + t.tensor;
-      std::span<const float> a_rows = t.a;
-      // A rotated input group: A' rows = H·D·a, so A' x' = A x for the
-      // rotated rows x' = H·D·x the route materialises.
-      if (const auto* signs = models::qwen::LoraInputSigns(weights, id)) {
-        folded.assign(t.a.begin(), t.a.end());
-        if (!models::qwen::FoldLoraInputRotation(folded, t.rank, t.in, signs)) {
-          SetError(error, what +
-                              ": rotated input width is not a multiple "
-                              "of 128");
-          return nullptr;
-        }
-        a_rows = folded;
-      }
-      auto* da = upload(a_rows, what + " A");
-      auto* db = da != nullptr ? upload(t.b, what + " B") : nullptr;
-      if (db == nullptr)
-        return nullptr;
-      device->slot_[a][matrix] = static_cast<std::int32_t>(slots.size());
-      slots.push_back({da, db, t.rank, t.in, t.out, 0, t.scale});
-    }
-  }
-  std::uint32_t max_rank = 0;
-  for (const auto& slot : slots)
-    max_rank = std::max(max_rank, slot.rank);
-  device->t_rank_ = lora::LoraTRank(max_rank);
-  void* table = nullptr;
-  if (hipMalloc(&table, std::max<std::size_t>(1, slots.size()) *
-                            sizeof(QwenLoraSlot)) != hipSuccess) {
-    SetError(error, "LoRA slot table allocation failed");
-    return nullptr;
-  }
-  device->allocations_.push_back(table);
-  device->slots_ = static_cast<QwenLoraSlot*>(table);
-  if (hipMemcpy(table, slots.data(), slots.size() * sizeof(QwenLoraSlot),
-                hipMemcpyHostToDevice) != hipSuccess) {
-    SetError(error, "LoRA slot table upload failed");
-    return nullptr;
-  }
-  if (LoadQwenLoraCodeObject() != hipSuccess) {
-    SetError(error, "LoRA kernels failed to load");
-    return nullptr;
-  }
-  return device;
-}
-
-std::uint32_t QwenLoraDevice::ChunkRows() const noexcept {
-  const std::size_t row = std::size_t{lora::kMaxSessionLoras} * t_rank_;
-  return static_cast<std::uint32_t>(
-      std::max<std::size_t>(64, kQwenLoraScratchBytes / (row * sizeof(float))));
-}
-
-std::size_t QwenLoraDevice::ScratchFloats() const noexcept {
-  return std::size_t{ChunkRows()} * lora::kMaxSessionLoras * t_rank_;
-}
-
-QwenLoraDevice::~QwenLoraDevice() {
-  for (void* p : allocations_)
-    if (p != nullptr)
-      (void)hipFree(p);
-}
-
-int QwenLoraDevice::Matrix(MatrixRole role,
-                           std::uint32_t layer) const noexcept {
-  if (role >= MatrixRole::kCount ||
-      (layer != adapt::kGlobalLayer && layer >= layers_))
-    return -1;
-  return index_[IndexOf(role, layer)];
-}
-
-std::vector<QwenLoraWord> QwenLoraDevice::Words(
-    const adapt::SessionLoras& loras, std::vector<bool>* mask) const {
-  if (loras.entries.size() > lora::kMaxSessionLoras)
-    throw std::invalid_argument("too many stacked LoRA adapters");
-  const std::size_t count = matrices_.size();
-  std::vector<QwenLoraWord> words(count * lora::kMaxSessionLoras,
-                                  QwenLoraWord{-1, 0.0f});
-  mask->assign(count, false);
-  for (std::size_t j = 0; j < loras.entries.size(); ++j) {
-    const auto& entry = loras.entries[j];
-    if (entry.adapter >= slot_.size())
-      throw std::invalid_argument("LoRA adapter is not loaded");
-    for (std::size_t m = 0; m < count; ++m) {
-      const auto slot = slot_[entry.adapter][m];
-      if (slot < 0)
-        continue;
-      words[m * lora::kMaxSessionLoras + j] = {slot, entry.scale};
-      (*mask)[m] = true;
-    }
-  }
-  return words;
+  return adapt::LoraDevice::Upload(std::move(registry),
+                                   weights.config.num_layers,
+                                   std::size_t{2} << 20, error, fold);
 }
 
 QwenLoraPass::QwenLoraPass(const QwenLoraDevice* device,
@@ -256,33 +118,24 @@ void QwenLoraPass::AfterRows(MatrixRole role, std::uint32_t layer, const X* x,
       return nullptr;
     return r.words + static_cast<std::size_t>(m) * lora::kMaxSessionLoras;
   };
-  const std::uint32_t cols = device_->Out(m);
-  const std::uint32_t chunk = device_->ChunkRows();
-  const std::uint32_t t_rank = device_->TRank();
-  std::array<QwenLoraSpan, lora::kMaxSpans> local{};
-  for (std::uint32_t done = 0; done < rows; done += chunk) {
-    const std::uint32_t n = std::min(chunk, rows - done);
-    const std::uint32_t first = first_row + done;
-    bool any = false;
-    std::uint32_t previous = 0;
-    for (std::size_t i = 0; i < count_; ++i) {
-      const auto end = rows_[i].end_row;
-      const std::uint32_t rel = end <= first ? 0U : std::min(end - first, n);
-      local[i] = {rel, words_of(rows_[i])};
-      // The span holds rows of this chunk.
-      any = any || (local[i].words != nullptr && rel > previous);
-      previous = std::max(previous, rel);
-    }
-    if (!any)
-      continue;
-    const auto spans = std::span<const QwenLoraSpan>(local.data(), count_);
-    LaunchQwenLoraShrink(x + std::size_t{done} * ldx,
-                         static_cast<std::uint32_t>(ldx), device_->slots(),
-                         spans, t_, n, stream_, t_rank);
-    LaunchQwenLoraExpand(y + std::size_t{done} * ldy,
-                         static_cast<std::uint32_t>(ldy), cols,
-                         device_->slots(), spans, t_, n, stream_, t_rank);
+  std::array<lora::LoraSpan, lora::kMaxSpans> spans{};
+  for (std::size_t i = 0; i < count_; ++i) {
+    auto end = rows_[i].end_row;
+    spans[i] = {end <= first_row ? 0U : std::min(end - first_row, rows),
+                words_of(rows_[i])};
   }
+  adapt::LoraInput input{};
+  if constexpr (std::is_same_v<X, float>)
+    input.f32 = x;
+  else
+    input.f16 = x;
+  const adapt::LoraColumns col{y, static_cast<std::uint32_t>(ldy),
+                               device_->Out(m), nullptr, 0};
+  std::string error;
+  if (!device_->Apply(stream_, t_, std::span(spans.data(), count_), input,
+                      static_cast<std::uint32_t>(ldx), rows, std::span(&col, 1),
+                      {}, &error))
+    throw std::invalid_argument(error);
 }
 
 void QwenHeadLora(const QwenLoraPass& pass,
