@@ -1,11 +1,6 @@
 #ifndef GUFO_KERNELS_ROCM_EXL3_PREFILL_GEMM_HPP_
 #define GUFO_KERNELS_ROCM_EXL3_PREFILL_GEMM_HPP_
 
-// EXL3 and plain FP16 WMMA prefill GEMMs, used by the Qwen3.8-27B and qwen4exp
-// runtimes. The launchers are defined in
-// src/models/qwen/hip/kernels/prefill_fp16.hip, whose WMMA GEMM core also
-// serves the 27B GGUF FP16 prefill; moving that unit is a device-code change.
-
 #include <cstddef>
 #include <cstdint>
 

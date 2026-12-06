@@ -428,7 +428,7 @@ bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
                         bool rotate, hipStream_t stream,
                         const qwen::vision::DeviceRope* rope,
                         const YarnRope& yarn) {
-  if (d != hip::kKvarnHeadDim || rotary_dim > d || rotary_dim % 2 != 0 ||
+  if (!hip::KvarnSupportsHeadDim(d) || rotary_dim > d || rotary_dim % 2 != 0 ||
       gamma == nullptr || n_tokens == 0)
     return false;
   const auto launch = [&](auto kernel) {

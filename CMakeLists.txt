@@ -353,6 +353,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/hip/snapshot_copy.hip
     src/core/quant/exl3/gemv.hip
     src/core/adapt/lora_device.cpp
+    src/kernels/rocm/gemm/prefill_fp16.hip
     src/kernels/rocm/adapt/lora.hip
     src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip

@@ -1175,7 +1175,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (ngram)
       ngram->ReserveGather(Tw * c.ple_heads);
   }
-  if (options.kvarn && c.head_dim != hip::kKvarnHeadDim) {
+  if (options.kvarn && !hip::KvarnSupportsHeadDim(c.head_dim)) {
     AssignError(error_msg, "KVarN needs 256-wide attention heads");
     return nullptr;
   }

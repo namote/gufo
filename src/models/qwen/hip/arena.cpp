@@ -1304,7 +1304,7 @@ void QwenGpuArena::AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared) {
 void QwenGpuArena::AllocateKvarn() {
   const auto layers = config_.FullAttentionLayerCount();
   if (config_.num_key_value_heads != kKvarnKvHeads ||
-      config_.head_dim != kKvarnHeadDim ||
+      !KvarnSupportsHeadDim(config_.head_dim) ||
       config_.num_attention_heads != kKvarnQueryHeads)
     throw std::invalid_argument(
         "KVarN attention KV needs 24 query heads over 4 KV heads of 256");

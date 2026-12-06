@@ -5,9 +5,8 @@
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
-#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/kernels/rocm/quant/quant_ops.hpp"
 namespace gufo::hip {
 namespace {
 __device__ __forceinline__ __half

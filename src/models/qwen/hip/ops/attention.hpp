@@ -6,7 +6,7 @@
 #include <span>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/kernels/rocm/rope.hpp"
+#include "src/families/qwen/vision/rope.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>

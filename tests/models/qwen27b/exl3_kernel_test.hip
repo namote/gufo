@@ -31,7 +31,7 @@
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 
 namespace {
@@ -502,8 +502,7 @@ void TestMlp(std::size_t hidden, std::size_t inter, int bits,
 // The fused decode RMSNorm (normed row plus each consumer's rotated slab)
 // followed by the pre-rotated group and MLP launches, against LaunchRMSNorm
 // and the same launches rotating the normed row themselves: bits.
-void TestNormFusion(std::mt19937& rng) {
-  constexpr std::size_t kHidden = 5120;
+void TestNormFusion(std::mt19937& rng, std::size_t hidden_size) {
   constexpr std::size_t kInter = 1024;
   const BitRate rate{5, false};
   std::vector<void*> owned;
@@ -523,14 +522,14 @@ void TestNormFusion(std::mt19937& rng) {
                         rate,
                         Codebook::kMul1};
   };
-  const DeviceLinear q = make(kHidden, 2048);
-  const DeviceLinear k = make(kHidden, 1024);
-  const DeviceLinear v = make(kHidden, 1024);
-  const DeviceLinear gate = make(kHidden, kInter);
-  const DeviceLinear up = make(kHidden, kInter);
-  const DeviceLinear down = make(kInter, kHidden);
+  const DeviceLinear q = make(hidden_size, 2048);
+  const DeviceLinear k = make(hidden_size, 1024);
+  const DeviceLinear v = make(hidden_size, 1024);
+  const DeviceLinear gate = make(hidden_size, kInter);
+  const DeviceLinear up = make(hidden_size, kInter);
+  const DeviceLinear down = make(kInter, hidden_size);
   std::normal_distribution<float> normal;
-  std::vector<float> hidden(kHidden), norm_w(kHidden);
+  std::vector<float> hidden(hidden_size), norm_w(hidden_size);
   for (auto& x : hidden)
     x = 3.0F * normal(rng);
   for (auto& x : norm_w)
@@ -544,16 +543,16 @@ void TestNormFusion(std::mt19937& rng) {
     buffers.push_back(p);
     return p;
   };
-  float* normed_a = alloc(kHidden);
-  float* normed_b = alloc(kHidden);
+  float* normed_a = alloc(hidden_size);
+  float* normed_b = alloc(hidden_size);
   float* ya[3] = {alloc(2048), alloc(1024), alloc(1024)};
   float* yb[3] = {alloc(2048), alloc(1024), alloc(1024)};
   float *g = alloc(kInter), *u = alloc(kInter), *act = alloc(kInter);
-  float *out_a = alloc(kHidden), *out_b = alloc(kHidden);
+  float *out_a = alloc(hidden_size), *out_b = alloc(hidden_size);
   gufo::hip::Exl3FastWorkspace ws;
-  ws.input_elements = 3 * 8 * kHidden;
+  ws.input_elements = 3 * 8 * hidden_size;
   Check(hipMalloc(&ws.input, ws.input_elements * sizeof(std::uint16_t)));
-  ws.counter_count = kHidden / 128;
+  ws.counter_count = hidden_size / 128;
   Check(hipMalloc(&ws.counters, ws.counter_count * sizeof(std::uint32_t)));
   Check(hipMemset(ws.counters, 0, ws.counter_count * sizeof(std::uint32_t)));
   ws.down_input_elements = 8 * kInter;
@@ -567,15 +566,15 @@ void TestNormFusion(std::mt19937& rng) {
   const gufo::hip::Exl3FastTarget tb[] = {
       {&q, yb[0], 2048}, {&k, yb[1], 1024}, {&v, yb[2], 1024}};
   const bool fused = gufo::hip::LaunchExl3FastRmsNorm(
-      d_hidden, d_norm_w, normed_a, kHidden, 1e-6F, qkv, ws, nullptr);
+      d_hidden, d_norm_w, normed_a, hidden_size, 1e-6F, qkv, ws, nullptr);
   Expect(fused, "fused norm applies to the q + k + v group");
-  gufo::hip::LaunchExl3FastProjections(ta, normed_a, kHidden, 1, ws, nullptr,
+  gufo::hip::LaunchExl3FastProjections(ta, normed_a, hidden_size, 1, ws, nullptr,
                                        true);
-  gufo::hip::LaunchRMSNorm(d_hidden, d_norm_w, normed_b, kHidden, 1e-6F,
+  gufo::hip::LaunchRMSNorm(d_hidden, d_norm_w, normed_b, hidden_size, 1e-6F,
                            nullptr);
-  gufo::hip::LaunchExl3FastProjections(tb, normed_b, kHidden, 1, ws, nullptr);
+  gufo::hip::LaunchExl3FastProjections(tb, normed_b, hidden_size, 1, ws, nullptr);
   Check(hipDeviceSynchronize());
-  bool same = Download(normed_a, kHidden) == Download(normed_b, kHidden);
+  bool same = Download(normed_a, hidden_size) == Download(normed_b, hidden_size);
   Expect(same, "fused norm row differs from LaunchRMSNorm");
   for (int i = 0; i < 3; ++i) {
     const std::size_t n = i == 0 ? 2048 : 1024;
@@ -586,15 +585,15 @@ void TestNormFusion(std::mt19937& rng) {
 
   // gate + up + down.
   const DeviceLinear* gu[] = {&gate, &up};
-  Expect(gufo::hip::LaunchExl3FastRmsNorm(d_hidden, d_norm_w, normed_a, kHidden,
+  Expect(gufo::hip::LaunchExl3FastRmsNorm(d_hidden, d_norm_w, normed_a, hidden_size,
                                           1e-6F, gu, ws, nullptr),
          "fused norm applies to the MLP");
-  const gufo::hip::Exl3FastMlp mlp_a{&gate, &up, &down, g, u, out_a, kHidden};
-  gufo::hip::LaunchExl3FastMlp(mlp_a, normed_a, kHidden, 1, ws, nullptr, true);
-  const gufo::hip::Exl3FastMlp mlp_b{&gate, &up, &down, g, u, out_b, kHidden};
-  gufo::hip::LaunchExl3FastMlp(mlp_b, normed_b, kHidden, 1, ws, nullptr);
+  const gufo::hip::Exl3FastMlp mlp_a{&gate, &up, &down, g, u, out_a, hidden_size};
+  gufo::hip::LaunchExl3FastMlp(mlp_a, normed_a, hidden_size, 1, ws, nullptr, true);
+  const gufo::hip::Exl3FastMlp mlp_b{&gate, &up, &down, g, u, out_b, hidden_size};
+  gufo::hip::LaunchExl3FastMlp(mlp_b, normed_b, hidden_size, 1, ws, nullptr);
   Check(hipDeviceSynchronize());
-  const bool mlp_same = Download(out_a, kHidden) == Download(out_b, kHidden);
+  const bool mlp_same = Download(out_a, hidden_size) == Download(out_b, hidden_size);
   Expect(mlp_same, "pre-rotated MLP differs");
   same = same && mlp_same;
   std::cout << "norm fusion: " << (same ? "bit-identical to" : "DIFFERS from")
@@ -1658,7 +1657,9 @@ int main(int argc, char** argv) {
   TestMlp(1024, 2048, 4, rng);
   TestMlp(512, 1024, 8, rng);
   TestGroup(512, {1024, 1024}, 8, rng);
-  TestNormFusion(rng);
+  TestNormFusion(rng, 5120);
+  auto norm_rng = rng;
+  TestNormFusion(norm_rng, 2176);
   TestPackedHash();
   // X3b narrow tile (17..64 rows) and the X3 prefill tile, k up to 17408.
   TestPrefill(1024, 512, 5, 17, rng);

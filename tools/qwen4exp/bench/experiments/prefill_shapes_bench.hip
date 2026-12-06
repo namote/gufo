@@ -13,7 +13,7 @@
 
 #include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/models/qwen/hip/ops/plain_prefill_stable.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace fn = gufo::models::qwen4exp::rocm;

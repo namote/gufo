@@ -28,11 +28,12 @@ constexpr unsigned kGroup = kKvarnGroupTokens;
 // wave32, lane l owning elements 8l..8l+7. Stages run in the CPU reference's
 // order with the same single add or subtract per butterfly, so the result
 // is bit-identical to kvarn::Hadamard before its 1/16 scale.
-__device__ __forceinline__ void Fwht256(float (&y)[8], unsigned lane) {
+__device__ __forceinline__ void Fwht256(float (&y)[kKvarnChannelsPerLane],
+                                        unsigned lane) {
 #pragma unroll
-  for (unsigned length = 1; length < 8; length <<= 1)
+  for (unsigned length = 1; length < kKvarnChannelsPerLane; length <<= 1)
 #pragma unroll
-    for (unsigned i = 0; i < 8; i += length << 1)
+    for (unsigned i = 0; i < kKvarnChannelsPerLane; i += length << 1)
 #pragma unroll
       for (unsigned j = i; j < i + length; ++j) {
         const float a = y[j], b = y[j + length];
@@ -42,7 +43,7 @@ __device__ __forceinline__ void Fwht256(float (&y)[8], unsigned lane) {
 #pragma unroll
   for (unsigned mask = 1; mask < 32; mask <<= 1)
 #pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
+    for (unsigned j = 0; j < kKvarnChannelsPerLane; ++j) {
       const float other = __shfl_xor(y[j], mask);
       y[j] = (lane & mask) != 0 ? other - y[j] : y[j] + other;
     }

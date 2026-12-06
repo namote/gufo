@@ -27,7 +27,7 @@
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "tests/core/quant/rotation_reference.hpp"
 
 namespace {

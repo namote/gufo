@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;

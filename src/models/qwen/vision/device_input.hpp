@@ -9,7 +9,7 @@
 
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
-#include "src/kernels/rocm/rope.hpp"
+#include "src/families/qwen/vision/rope.hpp"
 #include "src/models/qwen/continuation_hooks.hpp"
 
 namespace gufo::models::qwen::vision {

@@ -147,12 +147,12 @@ void LaunchExl3FastMlp(const Exl3FastMlp& mlp, const float* x,
                        const Exl3FastWorkspace& workspace, hipStream_t stream,
                        bool input_rotated = false);
 
-/// RMSNorm of one row of width 5120 (the arithmetic of LaunchRMSNorm) into
-/// `normed`, fused with the rotation of the normed row into the FP16 slab of
-/// every consumer (slab region c for consumer c: the order of a following
+/// RMSNorm of one complete EXL3 input row (the arithmetic of LaunchRMSNorm)
+/// into `normed`, fused with the rotation of the normed row into the FP16 slab
+/// of every consumer (slab region c for consumer c: the order of a following
 /// LaunchExl3FastProjections / LaunchExl3FastMlp with input_rotated).
-/// Returns false and launches nothing when it does not apply (other widths,
-/// consumers the fast path does not take).
+/// Returns false and launches nothing when it does not apply (insufficient
+/// scratch or consumers the fast path does not take).
 [[nodiscard]] bool LaunchExl3FastRmsNorm(
     const float* x, const float* weight, float* normed, std::size_t dim,
     float eps, std::span<const quant::exl3::DeviceLinear* const> consumers,

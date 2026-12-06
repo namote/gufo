@@ -154,30 +154,16 @@ __global__ __launch_bounds__(256) void Exl3RotateRowsGroupedKernel(
   }
 }
 
-// RMSNorm of one 5120-wide row, the arithmetic of norm.hip RMSNormKernel
-// <5120> (cached row, FMA sum, the same tree), stored as FP32 and, for every
-// consumer, rotated with its suh into its FP16 slab (M = 1 lane-major), with
-// the input-rotation arithmetic of Exl3RotateInputKernel.
-constexpr std::size_t kNormDim = 5120;
-
+// Each wave rotates complete Hadamard segments after the block reduces the row.
 __global__ __launch_bounds__(256) void Exl3RmsNormRotateKernel(
     const float* __restrict__ x, const float* __restrict__ weight,
-    float* __restrict__ out, float eps, RotateArgs rotate, unsigned consumers) {
+    float* __restrict__ out, std::size_t dim, float eps, RotateArgs rotate,
+    unsigned consumers) {
   __shared__ float s_sum[256];
-  __shared__ float s_row[kNormDim];
-  const std::size_t tid = threadIdx.x;
-  constexpr std::size_t kItems = kNormDim / 256;
-  float values[kItems];
-  float weights[kItems];
+  const unsigned tid = threadIdx.x;
   float sum_sq = 0.0F;
-#pragma unroll
-  for (std::size_t item = 0; item < kItems; ++item) {
-    const std::size_t i = tid + item * 256;
-    const float val = x[i];
-    values[item] = val;
-    weights[item] = weight != nullptr ? weight[i] : 1.0F;
-    sum_sq = __fmaf_rn(val, val, sum_sq);
-  }
+  for (std::size_t i = tid; i < dim; i += blockDim.x)
+    sum_sq = __fmaf_rn(x[i], x[i], sum_sq);
   s_sum[tid] = sum_sq;
   __syncthreads();
   for (std::size_t stride = blockDim.x / 2; stride > 0; stride /= 2) {
@@ -186,34 +172,24 @@ __global__ __launch_bounds__(256) void Exl3RmsNormRotateKernel(
     }
     __syncthreads();
   }
-  const float mean_sq = s_sum[0] / static_cast<float>(kNormDim);
-  const float inv_rms = rsqrtf(mean_sq + eps);
-#pragma unroll
-  for (std::size_t item = 0; item < kItems; ++item) {
-    const float normed = (values[item] * inv_rms) * weights[item];
-    out[tid + item * 256] = normed;
-    s_row[tid + item * 256] = normed;
-  }
-  __syncthreads();
+  const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(dim) + eps);
   const unsigned lane = tid % 32;
   const unsigned wave = tid / 32;
-  constexpr unsigned kSegments = kNormDim / exl3::kSegment;
-  for (unsigned c = 0; c < consumers; ++c) {
-    const _Float16* suh = rotate.suh[0];
-    _Float16* slab = rotate.out[0];
-    if (c == 1) {
-      suh = rotate.suh[1];
-      slab = rotate.out[1];
-    } else if (c == 2) {
-      suh = rotate.suh[2];
-      slab = rotate.out[2];
+  for (std::size_t segment = wave; segment < dim / exl3::kSegment;
+       segment += blockDim.x / 32) {
+    const std::size_t first = segment * exl3::kSegment + lane * 4;
+    float normed[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      normed[j] =
+          (x[first + j] * inv_rms) * (weight ? weight[first + j] : 1.0F);
+      out[first + j] = normed[j];
     }
-    for (unsigned segment = wave; segment < kSegments; segment += 8) {
-      const unsigned first = segment * exl3::kSegment + lane * 4;
+    for (unsigned c = 0; c < consumers; ++c) {
       float v[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        v[j] = s_row[first + j] * static_cast<float>(suh[first + j]);
+        v[j] = normed[j] * static_cast<float>(rotate.suh[c][first + j]);
         asm volatile("" : "+v"(v[j]));
       }
       exl3::Butterfly128(v, lane);
@@ -221,7 +197,7 @@ __global__ __launch_bounds__(256) void Exl3RmsNormRotateKernel(
       for (int j = 0; j < 4; ++j) {
         v[j] *= kHadamardScale;
         asm volatile("" : "+v"(v[j]));
-        slab[exl3::LaneMajorOffset(first + j, 0, 1)] =
+        rotate.out[c][exl3::LaneMajorOffset(first + j, 0, 1)] =
             static_cast<_Float16>(v[j]);
       }
     }
@@ -557,8 +533,8 @@ void LaunchPass(std::span<const Exl3FastTarget> targets, const float* x,
     // output exactly as that group's launch does.
     blocks_two_tiles = static_cast<unsigned>(shape_basis_n / 32);
   }
-  LaunchGemvFormat<M>(first, gemv,
-                      PickShape(first.k / 16, blocks_two_tiles), stream);
+  LaunchGemvFormat<M>(first, gemv, PickShape(first.k / 16, blocks_two_tiles),
+                      stream);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -617,8 +593,8 @@ void LaunchMlpPass(const Exl3FastMlp& mlp, const float* x, std::size_t x_stride,
   slot.y = mlp.out + first_row * slot.y_stride;
   slot.counters = ws.counters;
   slot.n = down.n;
-  LaunchGemvFormat<M>(down, down_args,
-                      PickShape(down.k / 16, down.n / 32), stream);
+  LaunchGemvFormat<M>(down, down_args, PickShape(down.k / 16, down.n / 32),
+                      stream);
   HIP_CHECK(hipGetLastError());
 }
 
@@ -655,8 +631,8 @@ void LaunchExl3RotateRows(const float* x, std::size_t x_stride,
 }
 
 bool Exl3FastSupported(const quant::exl3::DeviceLinear& linear) noexcept {
-  return quant::exl3::FastKernelsSupport(linear.codebook, linear.rate,
-                                         linear.k, linear.n);
+  return quant::exl3::FastKernelsSupport(linear.codebook, linear.rate, linear.k,
+                                         linear.n);
 }
 
 bool Exl3FastGroupSupported(std::span<const Exl3FastTarget> targets,
@@ -725,8 +701,7 @@ bool Exl3FastMlpSupported(const Exl3FastMlp& mlp,
   return Exl3FastSupported(gate) && Exl3FastSupported(up) &&
          Exl3FastSupported(down) && up.k == gate.k && up.n == gate.n &&
          up.rate == gate.rate && up.codebook == gate.codebook &&
-         down.k == gate.n &&
-         workspace.down_input != nullptr &&
+         down.k == gate.n && workspace.down_input != nullptr &&
          workspace.input_elements >=
              2 * exl3::kMaxRows * static_cast<std::size_t>(gate.k) &&
          workspace.down_input_elements >=
@@ -784,22 +759,23 @@ bool LaunchExl3FastRmsNorm(
     const float* x, const float* weight, float* normed, std::size_t dim,
     float eps, std::span<const quant::exl3::DeviceLinear* const> consumers,
     const Exl3FastWorkspace& workspace, hipStream_t stream) {
-  if (dim != kNormDim || consumers.empty() ||
-      consumers.size() > kExl3FastMaxGroup ||
-      workspace.input_elements < consumers.size() * exl3::kMaxRows * dim) {
+  if (dim == 0 || consumers.empty() || consumers.size() > kExl3FastMaxGroup ||
+      workspace.input == nullptr ||
+      dim > workspace.input_elements / consumers.size() / exl3::kMaxRows) {
     return false;
   }
   RotateArgs rotate{};
   auto* slab = reinterpret_cast<_Float16*>(workspace.input);
   for (std::size_t c = 0; c < consumers.size(); ++c) {
-    if (!Exl3FastSupported(*consumers[c]) || consumers[c]->k != dim) {
+    if (!consumers[c] || !Exl3FastSupported(*consumers[c]) ||
+        consumers[c]->k != dim) {
       return false;
     }
     rotate.suh[c] = reinterpret_cast<const _Float16*>(consumers[c]->suh);
     rotate.out[c] = slab + c * exl3::kMaxRows * dim;
   }
   hipLaunchKernelGGL(Exl3RmsNormRotateKernel, dim3(1), dim3(256), 0, stream, x,
-                     weight, normed, eps, rotate,
+                     weight, normed, dim, eps, rotate,
                      static_cast<unsigned>(consumers.size()));
   HIP_CHECK(hipGetLastError());
   return true;

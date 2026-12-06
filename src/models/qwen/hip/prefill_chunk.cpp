@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
@@ -13,7 +14,6 @@
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
 #include "src/models/qwen/hip/ops/hadamard.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/hip/output_head.hpp"
 
 namespace gufo::hip {

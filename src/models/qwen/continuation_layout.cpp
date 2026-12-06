@@ -88,7 +88,7 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
   // (2) rows.
   const int kvarn_bits = hip::KvarnValueBits(policy.kv_cache_storage);
   if (kvarn_bits != 0 && (c.num_key_value_heads != hip::kKvarnKvHeads ||
-                          c.head_dim != hip::kKvarnHeadDim))
+                          !hip::KvarnSupportsHeadDim(c.head_dim)))
     throw std::invalid_argument("KVarN needs 4 KV heads of 256");
   const auto kvarn_row = kvarn_bits == 0
                              ? 0

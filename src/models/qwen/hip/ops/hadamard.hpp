@@ -46,26 +46,11 @@ void LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
     void* q8_1_out, std::size_t batch_size, std::size_t dim, float eps,
     const std::uint32_t* signs, hipStream_t stream = nullptr);
 
-/// LaunchBatchedRMSNormFp16 (no residual) with the row rotated before the
-/// FP16 conversion.
-void LaunchBatchedRMSNormRotatedFp16(const float* x, const float* weight,
-                                     void* out, std::size_t batch,
-                                     std::size_t dim, float eps,
-                                     const std::uint32_t* signs,
-                                     hipStream_t stream = nullptr);
-
 /// SiLU(gate) * up, rotated, then the tiled Q8_1 encoding
 /// LaunchBatchedFusedSwiGLUQuantizeQ8_1 writes.
 void LaunchBatchedFusedSwiGLURotateQuantizeQ8_1(
     const float* gate, const float* up, void* q8_1_out, std::size_t batch,
     std::size_t k, const std::uint32_t* signs, hipStream_t stream = nullptr);
-
-/// SiLU(gate) * up, rotated, then rounded to FP16 [batch, k] (the half
-/// prefill ffn_down input).
-void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
-                                   void* out_fp16, std::size_t batch,
-                                   std::size_t k, const std::uint32_t* signs,
-                                   hipStream_t stream = nullptr);
 
 }  // namespace gufo::hip
 

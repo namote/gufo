@@ -22,7 +22,7 @@
 
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/reference.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 
 namespace gufo::hip {

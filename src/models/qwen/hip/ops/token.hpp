@@ -10,7 +10,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/kernels/rocm/rope.hpp"
+#include "src/families/qwen/vision/rope.hpp"
 #include "src/kernels/rocm/sampling/argmax.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)

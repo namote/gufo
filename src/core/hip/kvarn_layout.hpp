@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "src/core/hip/kv_block_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_shape.hpp"
 
 namespace gufo::hip {
 
@@ -33,8 +34,6 @@ inline constexpr std::uint32_t kKvarnSinkTokens = kKvarnGroupTokens;
 /// complete group before it is quantized first).
 inline constexpr std::uint32_t kKvarnTailRingTokens = 256;
 static_assert(kKvarnTailRingTokens % kKvarnGroupTokens == 0);
-/// Head width of every KVarN record (the 256-point Hadamard rotation).
-inline constexpr std::uint32_t kKvarnHeadDim = 256;
 
 /// How a record stores value codes. Keys are always token-major.
 ///   kChannelMajor: [channel 256][128 x b bit]; a word holds 16 tokens (2 bit:

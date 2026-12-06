@@ -19,7 +19,7 @@
 #define ENGINE_ENABLE_HIP 1
 #endif
 #include "src/core/quant/exl3/gemv.hip"
-#include "src/models/qwen/hip/kernels/prefill_fp16.hip"
+#include "src/kernels/rocm/gemm/prefill_fp16.hip"
 
 namespace {
 

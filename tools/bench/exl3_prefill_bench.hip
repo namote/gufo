@@ -1,6 +1,6 @@
 // X3 step 1: standalone prefill GEMM
 // experiment on gfx1151. The trellis-decode weight producer in the frame of the
-// production FP16 prefill GEMM (src/models/qwen/hip/kernels/prefill_fp16.hip,
+// production FP16 prefill GEMM (src/kernels/rocm/gemm/prefill_fp16.hip,
 // HalfPrefillGemmKernel<256, 256, 8, 4>: BM = 256 weight rows (output
 // channels) x BN = 256 tokens, 32 waves, WMMA f32_16x16x16_f16, FP32
 // accumulation in K16 order, swizzled LDS tiles s_a (weights) and s_b
@@ -61,7 +61,7 @@
 #include "src/core/quant/exl3/format.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 
 #define HIP_OK(expr)                                                    \
   do {                                                                  \

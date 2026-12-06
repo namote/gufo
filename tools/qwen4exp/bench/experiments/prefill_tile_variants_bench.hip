@@ -12,7 +12,7 @@
 #include <tuple>
 #include <vector>
 
-#include "src/models/qwen/hip/kernels/prefill_fp16.hip"
+#include "src/kernels/rocm/gemm/prefill_fp16.hip"
 
 namespace {
 
