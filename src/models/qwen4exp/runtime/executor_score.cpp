@@ -211,7 +211,6 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                      sparse[i], error_msg, false, false, true))
         return false;
     }
-    handoff_.defer_residual = false;
     Combine(s_.res, l.hc_ffn.norm.f32(), n, InjectWeights(l.hc_ffn), false,
             AbliterationAt(session, il, false));
     ApplyPendingResidual();
@@ -260,7 +259,6 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
         ApplyPendingResidual();
       }
       UseScratch(base);
-      handoff_.exl3_moe_defer = false;
       if (!Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg))
         return false;
     }
@@ -303,8 +301,8 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
       const auto count = std::min(max_score_rows(), logit_rows - first);
       UseScratch(base);
       const float* head_rows = base.mixed + std::size_t{first} * c.hidden_size;
-      if (!Dense(model_->output(), head_rows, score_logits_, count,
-                 error_msg) ||
+      if (!Dense({stream_, exl3_}, model_->output(), head_rows, score_logits_,
+                 count, error_msg) ||
           !HeadLoraRows(std::span(lora_rows.data(), items.size()), first,
                         head_rows, score_logits_, count, error_msg) ||
           !ScoreHeadRows(first, count, error_msg))

@@ -1510,7 +1510,6 @@ void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
   staging_.exl3_rotated = {};
   staging_.xn_q8_ready = {};
   staging_.mixed_q8_ready = {};
-  staging_.shexp_half_ready = false;
 }
 
 bool Executor::WidePassesMapped() const noexcept {
@@ -2164,51 +2163,6 @@ bool Executor::SideBranchAvailable() const noexcept {
   return !prefill_phase && side_stream_ != nullptr &&
          exl3_side_.projection.fast_counters != nullptr &&
          exl3_side_.slice != nullptr;
-}
-
-bool Executor::ForkSide(const std::function<bool()>& enqueue,
-                        std::string* error_msg) const {
-  if (!SideBranchAvailable() ||
-      !Check(hipEventRecord(side_start_, stream_), "side branch fork",
-             error_msg) ||
-      !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
-             "side branch wait", error_msg))
-    return false;
-  const hipStream_t main = stream_;
-  // However the branch exits, later work returns to the main stream and
-  // the side launches queued so far are joined (JoinSide).
-  struct Restore {
-    const Executor* executor;
-    hipStream_t main;
-    bool joined = false;
-    bool Join() {
-      executor->stream_ = main;
-      executor->dense_exl3_ = nullptr;
-      if (joined)
-        return true;
-      joined = true;
-      if (hipEventRecord(executor->side_done_, executor->side_stream_) ==
-          hipSuccess) {
-        executor->side_pending_ = true;
-        return true;
-      }
-      // Nothing to join: wait for the whole side stream instead (not while
-      // a graph captures it).
-      if (!executor->SideCapturing())
-        (void)hipStreamSynchronize(executor->side_stream_);
-      return false;
-    }
-    ~Restore() { (void)Join(); }
-  } restore{this, main};
-  stream_ = side_stream_;
-  dense_exl3_ = &exl3_side_;
-  ++side_branches_;
-  const bool ok = enqueue();
-  if (!restore.Join()) {
-    AssignError(error_msg, "side branch join record failed");
-    return false;
-  }
-  return ok;
 }
 
 std::size_t WeightBytes(const DeviceTensor& w) {

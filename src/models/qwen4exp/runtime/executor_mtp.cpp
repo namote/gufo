@@ -110,7 +110,8 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
       return false;
     }
     if (!exl3) {
-      if (!Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
+      if (!Dense({stream_, exl3_}, DraftTable(session), x, logits + prefix.rows,
+                 1, error_msg))
         return false;
       MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
                       kMtpDraftExtraRows, stream_);
@@ -136,8 +137,9 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
     }
     return true;
   }
-  if (!Dense(prefix, x, logits, 1, error_msg) ||
-      !Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
+  if (!Dense({stream_, exl3_}, prefix, x, logits, 1, error_msg) ||
+      !Dense({stream_, exl3_}, DraftTable(session), x, logits + prefix.rows, 1,
+             error_msg))
     return false;
   MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
                   kMtpDraftExtraRows, stream_);
@@ -170,8 +172,8 @@ bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
     // three share rate and codebook (Exl3Group); otherwise each alone, as
     // here (c03 stores Q at 6 bits, K and V at 8).
     if (!prefill_phase && !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v}))
-      return Dense(l.attn_k, x, s_.k, rows, error_msg) &&
-             Dense(l.attn_v, x, s_.v, rows, error_msg);
+      return Dense({stream_, exl3_}, l.attn_k, x, s_.k, rows, error_msg) &&
+             Dense({stream_, exl3_}, l.attn_v, x, s_.v, rows, error_msg);
     // Omit Q while retaining the full group's W/TN launch geometry and
     // therefore exactly the K/V reduction used by full MTP execution.
     const auto basis =
@@ -190,8 +192,8 @@ bool Executor::MtpKvProjection(const DeviceLayer& l, const float* x,
             std::size_t{2} * config().AttentionQDim() * layout.RowBytes();
   kv.rows = 2 * config().AttentionKvDim();
   return DenseBatch(kv, x, s_.qg, rows, error_msg) &&
-         LoraAfter(nest, l.attn_qkv, x, s_.qg, rows, error_msg, kv.rows,
-                   2 * config().AttentionQDim(), kv.rows);
+         LoraAfter(stream_, nest, l.attn_qkv, x, s_.qg, rows, error_msg,
+                   kv.rows, 2 * config().AttentionQDim(), kv.rows);
 }
 
 bool Executor::StoreMtpKv(const DeviceLayer& l, const Session& session,
@@ -232,7 +234,8 @@ bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
             // sampled ones; sketched greedy drafts through its sketch.
             ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg, !token,
                           sketch && token)
-            : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) &&
+            : Dense({stream_, exl3_}, model_->output(), s_.mixed, s_.logits, 1,
+                    error_msg) &&
                   HeadLora(session, s_.mixed, s_.logits, 1, error_msg))) {
     return false;
   }
@@ -785,7 +788,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
                                   handoff_.inject_parts;
     UseScratch(tail);
-    if (!Dense(l.attn_out, s_.ctx, s_.block_out, tail_rows, error_msg))
+    if (!Dense({stream_, exl3_}, l.attn_out, s_.ctx, s_.block_out, tail_rows,
+               error_msg))
       return false;
   }
   // A trace reads the residual before the mixer: only then is the combine
@@ -797,11 +801,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (!session.CheckCancellation(error_msg))
     return false;
   const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
-  mix_next_ = &l.router;
   const bool mixed_ok =
       HcMix(l.hc_ffn, s_.mtp_res, true, s_.mixed, s_.inject, tail_rows,
-            error_msg, false, false, shared_rotate);
-  mix_next_ = nullptr;
+            error_msg, false, false, shared_rotate, &l.router);
   if (!mixed_ok ||
       (trace && !copy_trace(s_.mixed + static_cast<std::size_t>(tail_rows - 1) *
                                            c.hidden_size,

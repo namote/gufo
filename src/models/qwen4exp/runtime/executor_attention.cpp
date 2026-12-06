@@ -34,8 +34,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          bool projections_ready, bool project_output,
                          std::uint32_t checkpoint_tokens) const {
   // Set below for this call's KvarnAttention only.
-  attn_q_rotated_ = false;
-  attn_gate_stride_ = 0;
+  std::uint32_t kvarn_gate_stride = 0;
   const Config& c = config();
   // The generic fallback consumes every query's selector mask. Only prune
   // masks when WMMA can honor the same last-query restriction; otherwise
@@ -103,7 +102,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // The indexer keys and block selection read only x, the indexer caches and
   // their own scratch (s_.ik, s_.iq, s_.scores, s_.mask).
   const std::uint32_t* mask = nullptr;
-  const auto indexer = [&]() -> bool {
+  const auto indexer = [&](hipStream_t stream) -> bool {
+    const ProjectionLaunch launch{stream,
+                                  stream == side_stream_ ? exl3_side_ : exl3_};
     // A sparse decode pass runs its whole indexer up to the pooled blocks in
     // one launch (IndexerDecodeFused, upstream #1459: the same SmallGemm
     // rows, StoreRows, RmsNormRows, Rope and PoolIndexerBlocks values).
@@ -119,7 +120,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         LoraAllows(route::LoraFusedRoute::kIndexerDecode, l) &&
         format_.fused_decode_kernels && !projections_ready &&
         !MatrixRows(n_tokens) &&
-        stream_ != side_stream_ &&  // one counter block, main stream only
+        stream != side_stream_ &&  // one counter block, main stream only
         small(l.indexer_k) && small(l.indexer_q) &&
         l.indexer_k.type == l.indexer_q.type &&
         l.indexer_k.rows == c.indexer_head_dim &&
@@ -151,15 +152,15 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                             .yarn = yarn_,
                             .kv_blocks = s.kv_blocks,
                             .state = indexer_fused_state_},
-                           stream_);
+                           stream);
     // EXL3 decode/verify: the key and query rows are two views of one
     // index_qk_proj; project it once and copy both views (the values each
     // view's own Dense produced, which ran the same projection twice).
     const bool one_pass = !indexed && !shared_indexer && !projections_ready &&
                           s.index_k != nullptr && sparse &&
                           SharedSlices(l.indexer_k, l.indexer_q);
-    if (one_pass && !DenseSharedSlices(l.indexer_k, s_.ik, l.indexer_q, s_.iq,
-                                       x, n_tokens, error_msg))
+    if (one_pass && !DenseSharedSlices(launch, l.indexer_k, s_.ik, l.indexer_q,
+                                       s_.iq, x, n_tokens, error_msg))
       return false;
     // Then StoreRows, the query RmsNormRows and Rope and PoolIndexerBlocks
     // in one launch: IndexerDecodeFused without its projections, on this
@@ -192,38 +193,38 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
              .rope = s.rope,
              .yarn = yarn_,
              .kv_blocks = s.kv_blocks,
-             .state = stream_ == side_stream_ ? indexer_side_fused_state_
-                                              : indexer_fused_state_,
+             .state = stream == side_stream_ ? indexer_side_fused_state_
+                                             : indexer_fused_state_,
              .project = false},
-            stream_);
+            stream);
     if (s.index_k != nullptr && !indexed) {
       if (!shared_indexer && !one_pass &&
           !(projections_ready
                 ? DenseBatch(l.indexer_k, x, s_.ik, n_tokens, error_msg)
-                : Dense(l.indexer_k, x, s_.ik, n_tokens, error_msg))) {
+                : Dense(launch, l.indexer_k, x, s_.ik, n_tokens, error_msg))) {
         return false;
       }
       if (!tail)
         StoreRows(s_.ik, s.index_k, n_tokens, c.indexer_head_dim, pos,
-                  index_capacity, stream_);
+                  index_capacity, stream);
     }
     if (sparse) {
       if (!indexed) {
         if (!shared_indexer && !one_pass &&
-            !Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
+            !Dense(launch, l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
           return false;
         }
       }
       if (!indexed && !tail) {
         RmsNormRows(s_.iq, l.indexer_q_norm.f32(), s_.iq,
                     n_tokens * c.indexer_heads, c.indexer_head_dim, 1,
-                    c.rms_eps, stream_);
+                    c.rms_eps, stream);
         Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
-             pos, c.rope_theta, stream_, s.rope, yarn_);
+             pos, c.rope_theta, stream, s.rope, yarn_);
         PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
                           first_block, pos, n_tokens, pool_grid,
                           c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-                          c.rope_theta, c.rms_eps, index_capacity, stream_,
+                          c.rope_theta, c.rms_eps, index_capacity, stream,
                           s.rope, yarn_, s.kv_blocks);
       }
       // Align score rows to full cache lines. The selector still considers
@@ -256,7 +257,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                      s_.mask + static_cast<std::size_t>(t0) * mask_words_,
                      s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
                      c.compress_ratio, c.indexer_top_k / c.compress_ratio,
-                     mask_words_, max_blocks, stream_, live, s.kv_blocks);
+                     mask_words_, max_blocks, stream, live, s.kv_blocks);
       }
       mask = s_.mask;
     }
@@ -281,8 +282,15 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       (s.index_k != nullptr || sparse) && n_tokens <= kVecBatch &&
       (s.index_k == nullptr || exl3_view(l.indexer_k)) &&
       (!sparse || exl3_view(l.indexer_q)) && SideBranchAvailable();
-  if (side_indexer && !ForkSide(indexer, error_msg))
-    return false;
+  if (side_indexer) {
+    if (!ForkSide(
+            [&](hipStream_t stream) {
+              ++side_branches_;
+              return indexer(stream);
+            },
+            error_msg))
+      return false;
+  }
   if (!l.attn_qkv.empty()) {
     // The fused projection for the head geometry: AttentionF16Gemm (24
     // heads) or qwen4::AttentionF16Gemm16, which take the same arguments.
@@ -295,7 +303,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         epilogue != route::QkvEpilogue::kNone &&
         LoraAllows(route::LoraFusedRoute::kQkvEpilogue, l);
     if (fused_projection) {
-      PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
+      PrepareHalfInput(stream_, x, n_tokens, l.attn_qkv.cols);
       const auto qkv_gemm = epilogue == route::QkvEpilogue::kHeads16
                                 ? qwen4::AttentionF16Gemm16
                                 : AttentionF16Gemm;
@@ -310,7 +318,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       }
     } else {
       if (!projections_ready &&
-          !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
+          !Dense({stream_, exl3_}, l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
         return false;
       }
       prepared = PrepareAttention(
@@ -331,12 +339,12 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         return false;
     } else if (!projections_ready) {
       const LoraNest nest(*this);
-      if (!Quantize(x, n_tokens, c.hidden_size, &xq, error_msg) ||
-          !DenseImpl(l.attn_q, xq, s_.qg, error_msg) ||
-          !DenseImpl(l.attn_k, xq, s_.k, error_msg) ||
-          !DenseImpl(l.attn_v, xq, s_.v, error_msg) ||
+      if (!Quantize(stream_, x, n_tokens, c.hidden_size, &xq, error_msg) ||
+          !DenseImpl({stream_, exl3_}, l.attn_q, xq, s_.qg, error_msg) ||
+          !DenseImpl({stream_, exl3_}, l.attn_k, xq, s_.k, error_msg) ||
+          !DenseImpl({stream_, exl3_}, l.attn_v, xq, s_.v, error_msg) ||
           (nest.outer &&
-           !LoraAfterGroup({&l.attn_q, &l.attn_k, &l.attn_v},
+           !LoraAfterGroup(stream_, {&l.attn_q, &l.attn_k, &l.attn_v},
                            {s_.qg, s_.k, s_.v}, x, n_tokens, error_msg)))
         return false;
     }
@@ -362,8 +370,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // q/k and writes both caches from the split K/V rows (the stacked
     // route's PrepareAttention; RoPE with its explicit FMAs).
     if (query_rows) {
-      attn_q_rotated_ = kvarn_rows;
-      attn_gate_stride_ = kvarn_rows ? 2 * c.AttentionQDim() : 0;
+      kvarn_gate_stride = kvarn_rows ? 2 * c.AttentionQDim() : 0;
     } else if (!prefill_phase && format_.decode_prepare_attention &&
                PrepareAttention(
                    s_.qg, 2 * c.AttentionQDim(), l.attn_q_norm.f32(),
@@ -422,7 +429,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       !Exl3DensePrefill({&l.indexer_q, &l.indexer_k}, {s_.iq, s_.ik}, x,
                         n_tokens, error_msg))
     return false;
-  if (side_indexer ? !JoinSide(error_msg) : !indexer())
+  if (side_indexer ? !JoinSide(error_msg) : !indexer(stream_))
     return false;
   // Wide batches run the fused WMMA kernel (never inside a graph: the kv
   // extent is a host value), output gate included, skipping the key tiles
@@ -437,7 +444,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   }
   if (kvarn != nullptr) {
     return KvarnAttention(l, s, n_tokens, pos, start_pos, mask, last_only,
-                          project_output, out, error_msg);
+                          project_output, out, error_msg, kvarn_gate_stride);
   }
   // Queries before the token budget always take the dense tiles, also in a
   // batch that crosses it, so each position's key sweep (and its rounding)
@@ -482,12 +489,12 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       AssignError(error_msg, "checkpoint attention geometry is unsupported");
       return false;
     }
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    return !project_output || Dense({stream_, exl3_}, l.attn_out, s_.ctx, out,
+                                    n_tokens, error_msg);
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    return !project_output || Dense({stream_, exl3_}, l.attn_out, s_.ctx, out,
+                                    n_tokens, error_msg);
   }
   // A refused WMMA launch: the per-token kernel and SigmoidMul read the
   // unpacked gate. Rerun the query pass for it (it rewrites q unchanged).
@@ -520,24 +527,23 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
       l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
-    return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
-                 error_msg);
+    return Dense({stream_, exl3_}, l.attn_out,
+                 Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out, error_msg);
   }
   if (out_slabs.count != 0 && SigmoidMulRotate(s_.ctx, s_.attn_gate, n_tokens,
                                                q_dim, out_slabs, stream_))
     NoteExl3Rotated(out_slabs, s_.ctx, n_tokens, out_consumer);
   else
     SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  return !project_output ||
+         Dense({stream_, exl3_}, l.attn_out, s_.ctx, out, n_tokens, error_msg);
 }
 
-bool Executor::KvarnAttention(const DeviceLayer& l,
-                              const Session::AttentionState& s,
-                              std::uint32_t n_tokens, const std::uint32_t* pos,
-                              std::uint32_t start_pos,
-                              const std::uint32_t* mask, bool last_only,
-                              bool project_output, float* out,
-                              std::string* error_msg) const {
+bool Executor::KvarnAttention(
+    const DeviceLayer& l, const Session::AttentionState& s,
+    std::uint32_t n_tokens, const std::uint32_t* pos, std::uint32_t start_pos,
+    const std::uint32_t* mask, bool last_only, bool project_output, float* out,
+    std::string* error_msg, std::uint32_t gate_stride) const {
   const Config& c = config();
   const KvarnPass& pass = *s.kvarn_pass;
   const std::uint32_t kv_row = c.AttentionKvDim();
@@ -560,11 +566,7 @@ bool Executor::KvarnAttention(const DeviceLayer& l,
       .cells = pass.prefill};
   // Scores and context in the rotated frame: H q . H k = q . k, and the
   // context rotates back before the output gate.
-  const bool q_rotated = attn_q_rotated_;
-  const std::uint32_t gate_stride = attn_gate_stride_;
-  attn_q_rotated_ = false;
-  attn_gate_stride_ = 0;
-  if (!q_rotated)
+  if (gate_stride == 0)
     RotateHeadRows(s_.q, n_tokens * c.num_heads, stream_);
   bool attended = false;
   const std::uint32_t end = start_pos + n_tokens;
@@ -676,21 +678,22 @@ bool Executor::KvarnAttention(const DeviceLayer& l,
     if (GateRotatedContext(s_.ctx, s_.qg, gate_stride, n_tokens, c.num_heads,
                            stream_, out_slabs))
       NoteExl3Rotated(out_slabs, s_.ctx, n_tokens, out_consumer);
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    return !project_output || Dense({stream_, exl3_}, l.attn_out, s_.ctx, out,
+                                    n_tokens, error_msg);
   }
   if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
       l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
-    return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
-                 error_msg);
+    return Dense({stream_, exl3_}, l.attn_out,
+                 Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out, error_msg);
   }
   if (out_slabs.count != 0 && SigmoidMulRotate(s_.ctx, s_.attn_gate, n_tokens,
                                                q_dim, out_slabs, stream_))
     NoteExl3Rotated(out_slabs, s_.ctx, n_tokens, out_consumer);
   else
     SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  return !project_output ||
+         Dense({stream_, exl3_}, l.attn_out, s_.ctx, out, n_tokens, error_msg);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

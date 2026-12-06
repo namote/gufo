@@ -38,9 +38,9 @@ void Executor::DropReadyQ8() const {
   staging_.exl3_rotated = {};  // also producer-rotated rows
 }
 
-bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
-                        Q8Input* q, std::string* error_msg,
-                        bool q8_weight) const {
+bool Executor::Quantize(hipStream_t stream, const float* x,
+                        std::uint32_t n_tokens, std::uint32_t k, Q8Input* q,
+                        std::string* error_msg, bool q8_weight) const {
   q->x = x;
   q->data = nullptr;
   q->n = n_tokens;
@@ -58,7 +58,7 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
   void* slot = s_.x_q8[q8_slot_];
   q8_slot_ ^= 1u;
   if (qfn_mmq_quantize_q8_1(x, slot, static_cast<int>(n_tokens),
-                            static_cast<int>(k), stream_) != 0) {
+                            static_cast<int>(k), stream) != 0) {
     AssignError(error_msg, "activation quantization failed");
     return false;
   }
@@ -66,8 +66,8 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
   return true;
 }
 
-bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
-                       std::string* error_msg) const {
+bool Executor::HeadQ6K(hipStream_t stream, const float* x, float* out,
+                       std::uint32_t n_tokens, std::string* error_msg) const {
   // Imported from upstream gufo Executor::HeadQ6K
   // (src/models/qwen4_35b_a3b/kernels/rocm/executor.cpp@816c2f8a).
   const DeviceTensor& w = model_->output_q6k();
@@ -76,7 +76,7 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
     const std::uint32_t rows = std::min(kRows, n_tokens - r0);
     const float* src = x + static_cast<std::size_t>(r0) * w.cols;
     Q8Input q;
-    if (!Quantize(src, rows, w.cols, &q, error_msg))
+    if (!Quantize(stream, src, rows, w.cols, &q, error_msg))
       return false;
     const void* input = q.data;
     if (input == nullptr) {
@@ -85,7 +85,7 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
       void* slot = s_.x_q8[q8_slot_];
       q8_slot_ ^= 1u;
       if (qfn_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
-                                static_cast<int>(w.cols), stream_) != 0) {
+                                static_cast<int>(w.cols), stream) != 0) {
         AssignError(error_msg, "activation quantization failed");
         return false;
       }
@@ -94,7 +94,7 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
     if (qfn_mmq_q6_K_dense_vec_preq(
             w.data, input, out + static_cast<std::size_t>(r0) * w.rows,
             static_cast<int>(w.rows), static_cast<int>(rows),
-            static_cast<int>(w.cols), stream_) != 0) {
+            static_cast<int>(w.cols), stream) != 0) {
       AssignError(error_msg, "Q6_K output head projection failed");
       return false;
     }
@@ -102,10 +102,11 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
   return true;
 }
 
-bool Executor::DenseImpl(const DeviceTensor& w, const Q8Input& q, float* out,
+bool Executor::DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
+                         const Q8Input& q, float* out,
                          std::string* error_msg) const {
   if (&w == &model_->output() && !model_->output_q6k().empty())
-    return Dense(w, q.x, out, q.n, error_msg);
+    return Dense(launch, w, q.x, out, q.n, error_msg);
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
@@ -113,26 +114,28 @@ bool Executor::DenseImpl(const DeviceTensor& w, const Q8Input& q, float* out,
     }
     if (qfn_mmq_q8_0_dense_vec_preq(
             w.data, nullptr, q.data, out, static_cast<int>(w.rows),
-            static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
+            static_cast<int>(q.n), static_cast<int>(w.cols),
+            launch.stream) != 0) {
       AssignError(error_msg, "Q8_0 GEMV failed");
       return false;
     }
     return true;
   }
-  return Dense(w, q.x, out, q.n, error_msg);
+  return Dense(launch, w, q.x, out, q.n, error_msg);
 }
 
-bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
-                          const float* x, float* out, std::uint32_t n_tokens,
-                          const DeviceTensor* down, std::string* error_msg,
-                          bool fused) const {
+Executor::GatedRows Executor::GatedDense(
+    ProjectionLaunch launch, const DeviceTensor& up, const DeviceTensor& gate,
+    const float* x, float* out, std::uint32_t n_tokens,
+    const DeviceTensor* down, std::string* error_msg, bool fused) const {
   if (prefill_phase && gate.exl3 != nullptr && up.exl3 != nullptr &&
       gate.cols == up.cols) {
     if (!Exl3DensePrefill({&gate, &up}, {out, s_.shexp_gate}, x, n_tokens,
-                          error_msg))
-      return false;
-    Swiglu(out, s_.shexp_gate, std::size_t{n_tokens} * gate.rows, stream_);
-    return true;
+                          error_msg, nullptr, launch.stream))
+      return GatedRows::kFailed;
+    Swiglu(out, s_.shexp_gate, std::size_t{n_tokens} * gate.rows,
+           launch.stream);
+    return GatedRows::kF32;
   }
   // Decode and verification use the same fused projections and activation.
   // A different SwiGLU rounding can change later activation quantization.
@@ -140,25 +143,26 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
       gate.type == GgmlType::kQ8_0 && up.rows == gate.rows &&
       up.cols == gate.cols) {
     Q8Input xq;
-    if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
-      return false;
+    if (!Quantize(launch.stream, x, n_tokens, up.cols, &xq, error_msg)) {
+      return GatedRows::kFailed;
     }
-    if (qfn_mmq_q8_0_dense_vec_preq(up.data, gate.data, xq.data, out,
-                                    static_cast<int>(up.rows),
-                                    static_cast<int>(n_tokens),
-                                    static_cast<int>(up.cols), stream_) != 0) {
+    if (qfn_mmq_q8_0_dense_vec_preq(
+            up.data, gate.data, xq.data, out, static_cast<int>(up.rows),
+            static_cast<int>(n_tokens), static_cast<int>(up.cols),
+            launch.stream) != 0) {
       AssignError(error_msg, "gated Q8_0 GEMV failed");
-      return false;
+      return GatedRows::kFailed;
     }
-    return true;
+    return GatedRows::kF32;
   }
   // Swiglu is in place over its first operand.
   const LoraNest nest(*this);
-  if (!DenseImpl(gate, x, out, n_tokens, error_msg) ||
-      !DenseImpl(up, x, s_.shexp_gate, n_tokens, error_msg) ||
-      (nest.outer && !LoraAfterGroup({&gate, &up}, {out, s_.shexp_gate}, x,
-                                     n_tokens, error_msg))) {
-    return false;
+  if (!DenseImpl(launch, gate, x, out, n_tokens, error_msg) ||
+      !DenseImpl(launch, up, x, s_.shexp_gate, n_tokens, error_msg) ||
+      (nest.outer &&
+       !LoraAfterGroup(launch.stream, {&gate, &up}, {out, s_.shexp_gate}, x,
+                       n_tokens, error_msg))) {
+    return GatedRows::kFailed;
   }
   // A wide batch writes the down projection's staged input directly (the
   // F32 rows are read by nothing else): F16 rows for the F16 route, else
@@ -169,37 +173,29 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
       // A private F16 buffer: s_.x_half keeps the narrowed token rows the
       // router left there, which the routed experts read next.
       SwigluHalf(out, s_.shexp_gate, s_.shexp_half,
-                 static_cast<std::size_t>(n_tokens) * up.rows, stream_);
-      staging_.shexp_half_ready = true;
-      return true;
+                 static_cast<std::size_t>(n_tokens) * up.rows, launch.stream);
+      return GatedRows::kF16;
     }
     if (down->type == GgmlType::kQ8_0 &&
         SwigluQ8Tiled(out, s_.shexp_gate, s_.x_q8t, n_tokens, up.rows,
-                      stream_)) {
-      staging_.q8t_src = out;
-      staging_.q8t_rows = n_tokens;
-      staging_.q8t_cols = up.rows;
-      staging_.q8t_tiled = true;
-      return true;
+                      launch.stream)) {
+      staging_.q8 = {out, n_tokens, up.rows, RowFormat::kTiledQ8};
+      return GatedRows::kTiledQ8;
     }
   }
   Swiglu(out, s_.shexp_gate, static_cast<std::size_t>(n_tokens) * up.rows,
-         stream_);
-  return true;
+         launch.stream);
+  return GatedRows::kF32;
 }
 
-void Executor::PrepareHalfInput(const float* x, std::uint32_t rows,
-                                std::uint32_t cols) const {
-  if (staging_.half_src == x && staging_.half_rows == rows &&
-      staging_.half_cols == cols && !staging_.half_bf16) {
+void Executor::PrepareHalfInput(hipStream_t stream, const float* x,
+                                std::uint32_t rows, std::uint32_t cols) const {
+  if (staging_.half == StagedRows{x, rows, cols, RowFormat::kF16}) {
     return;
   }
   NarrowActivations(x, s_.x_half, false, static_cast<std::size_t>(rows) * cols,
-                    stream_);
-  staging_.half_src = x;
-  staging_.half_rows = rows;
-  staging_.half_cols = cols;
-  staging_.half_bf16 = false;
+                    stream);
+  staging_.half = {x, rows, cols, RowFormat::kF16};
 }
 
 bool Executor::HalfOnlyMixer(const DeviceLayer& l,
@@ -517,7 +513,7 @@ bool Executor::Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
     }
     output = outputs.begin();
     for (const auto* weight : weights)
-      if (!Dense(*weight, x, *output++, rows, error))
+      if (!Dense({stream_, exl3_}, *weight, x, *output++, rows, error))
         return false;
     return true;
   } catch (const std::exception& e) {
@@ -545,8 +541,8 @@ bool Executor::Exl3FastGroup(
       std::span<const gufo::hip::Exl3FastTarget>(targets.data(), count), ws);
 }
 
-bool Executor::PlainDensePrefill(const DeviceTensor& w, const float* x,
-                                 float* out, std::uint32_t rows,
+bool Executor::PlainDensePrefill(hipStream_t stream, const DeviceTensor& w,
+                                 const float* x, float* out, std::uint32_t rows,
                                  std::string* error) const {
   if ((w.type != GgmlType::kF16 && w.type != GgmlType::kBF16 &&
        w.type != GgmlType::kF32) ||
@@ -557,11 +553,10 @@ bool Executor::PlainDensePrefill(const DeviceTensor& w, const float* x,
   const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
   for (std::uint32_t first = 0; first < rows; first += piece) {
     const auto count = std::min(piece, rows - first);
-    PrepareHalfInput(x + std::size_t{first} * w.cols, count, w.cols);
-    if (!PlainPrefillGemm(w.data, SmallType(w.type),
-                          static_cast<const __half*>(s_.x_half),
-                          out + std::size_t{first} * w.rows, count, w.rows,
-                          w.cols, stream_)) {
+    PrepareHalfInput(stream, x + std::size_t{first} * w.cols, count, w.cols);
+    if (!PlainPrefillGemm(
+            w.data, SmallType(w.type), static_cast<const __half*>(s_.x_half),
+            out + std::size_t{first} * w.rows, count, w.rows, w.cols, stream)) {
       AssignError(error, "plain half prefill GEMM failed");
       return false;
     }
@@ -571,12 +566,14 @@ bool Executor::PlainDensePrefill(const DeviceTensor& w, const float* x,
   return true;
 }
 
-bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
-                         std::uint32_t n_tokens, std::string* error_msg) const {
+bool Executor::DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
+                         const float* x, float* out, std::uint32_t n_tokens,
+                         std::string* error_msg) const {
   if (&w == &model_->output() && !model_->output_q6k().empty())
-    return HeadQ6K(x, out, n_tokens, error_msg);
+    return HeadQ6K(launch.stream, x, out, n_tokens, error_msg);
   if (prefill_phase && w.exl3 != nullptr)
-    return Exl3DensePrefill({&w}, {out}, x, n_tokens, error_msg);
+    return Exl3DensePrefill({&w}, {out}, x, n_tokens, error_msg, nullptr,
+                            launch.stream);
   if (diagnostics_active_ && prefill_phase && format_.exl3_weights)
     cycle_diagnostics_.prefill_plain_rows += n_tokens;
   // Prefill plain operands use the accepted FP16 activation boundary
@@ -589,20 +586,20 @@ bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
       if (prefill_phase && w.exl3 == nullptr &&
           (w.type == GgmlType::kF16 || w.type == GgmlType::kBF16 ||
            w.type == GgmlType::kF32))
-        return PlainDensePrefill(w, x, out, n_tokens, error_msg);
+        return PlainDensePrefill(launch.stream, w, x, out, n_tokens, error_msg);
       const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
       const DeviceTensor* const consumer[] = {&w};
       // A side branch (ForkSide) never takes the main stream's hand-off.
       const auto* rotated = w.exl3 != nullptr && !prefill_phase &&
-                                    n_tokens <= piece && dense_exl3_ == nullptr
+                                    n_tokens <= piece &&
+                                    &launch.scratch == &exl3_
                                 ? TakeExl3Rotated(x, n_tokens, consumer)
                                 : nullptr;
       for (std::uint32_t first = 0; first < n_tokens; first += piece) {
         const auto count = std::min(piece, n_tokens - first);
         Exl3Projection(w, x + std::size_t{first} * w.cols,
-                       out + std::size_t{first} * w.rows, count,
-                       dense_exl3_ != nullptr ? *dense_exl3_ : exl3_, stream_,
-                       !prefill_phase, rotated);
+                       out + std::size_t{first} * w.rows, count, launch.scratch,
+                       launch.stream, !prefill_phase, rotated);
       }
       return true;
     } catch (const std::exception& error) {
@@ -613,8 +610,9 @@ bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
   if (w.type == GgmlType::kQ8_0) {
     if (!MatrixRows(n_tokens)) {
       Q8Input q;
-      return Quantize(x, n_tokens, w.cols, &q, error_msg, true) &&
-             Dense(w, q, out, error_msg);
+      return Quantize(launch.stream, x, n_tokens, w.cols, &q, error_msg,
+                      true) &&
+             Dense(launch, w, q, out, error_msg);
     }
     // Wide batches: the F16 route for the shapes it wins (F16 rows in
     // s_.x_half, often left there by a producer), else activations
@@ -634,29 +632,25 @@ bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
       // and the host staging cache on the main stream. A miss takes the
       // W8A8 route on s_.x_q8t, which the side stream owns until JoinSide.
       const bool half_ready =
-          staging_.half_src == src && staging_.half_rows == rows &&
-          staging_.half_cols == w.cols && !staging_.half_bf16;
-      if (f16 && (stream_ != side_stream_ || half_ready)) {
-        PrepareHalfInput(src, rows, w.cols);
+          staging_.half == StagedRows{src, rows, w.cols, RowFormat::kF16};
+      if (f16 && (launch.stream != side_stream_ || half_ready)) {
+        PrepareHalfInput(launch.stream, src, rows, w.cols);
         if (!DenseF16Gemm(w.data, static_cast<const __half*>(s_.x_half),
                           out + static_cast<std::size_t>(r0) * w.rows, rows,
-                          w.rows, w.cols, stream_)) {
+                          w.rows, w.cols, launch.stream)) {
           AssignError(error_msg, "dense F16 GEMM failed");
           return false;
         }
         continue;
       }
-      if (!(staging_.q8t_src == src && staging_.q8t_rows == rows &&
-            staging_.q8t_cols == w.cols && staging_.q8t_tiled)) {
-        QuantizeQ8Tiled(src, s_.x_q8t, rows, w.cols, stream_);
-        staging_.q8t_src = src;
-        staging_.q8t_rows = rows;
-        staging_.q8t_cols = w.cols;
-        staging_.q8t_tiled = true;
+      if (!(staging_.q8 ==
+            StagedRows{src, rows, w.cols, RowFormat::kTiledQ8})) {
+        QuantizeQ8Tiled(src, s_.x_q8t, rows, w.cols, launch.stream);
+        staging_.q8 = {src, rows, w.cols, RowFormat::kTiledQ8};
       }
       if (!W8A8Gemm(w.data, s_.x_q8t,
                     out + static_cast<std::size_t>(r0) * w.rows, rows, w.rows,
-                    w.cols, stream_)) {
+                    w.cols, launch.stream)) {
         AssignError(error_msg, "W8A8 GEMM failed");
         return false;
       }
@@ -665,7 +659,7 @@ bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
   }
   if (!MatrixRows(n_tokens)) {
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
-              stream_);
+              launch.stream);
     return true;
   }
   // Wide batches of the unquantized projections (router, alpha/beta,
@@ -686,14 +680,13 @@ bool Executor::DenseImpl(const DeviceTensor& w, const float* x, float* out,
   }
   const bool bf16 = w.type == GgmlType::kBF16;
   const hipDataType type = bf16 ? HIP_R_16BF : HIP_R_16F;
-  if (!(staging_.half_src == x && staging_.half_rows == n_tokens &&
-        staging_.half_cols == w.cols && staging_.half_bf16 == bf16)) {
+  if (!(staging_.half ==
+        StagedRows{x, n_tokens, w.cols,
+                   (bf16 ? RowFormat::kBF16 : RowFormat::kF16)})) {
     NarrowActivations(x, s_.x_half, bf16, static_cast<std::size_t>(n) * k,
-                      stream_);
-    staging_.half_src = x;
-    staging_.half_rows = n_tokens;
-    staging_.half_cols = w.cols;
-    staging_.half_bf16 = bf16;
+                      launch.stream);
+    staging_.half = {x, n_tokens, w.cols,
+                     bf16 ? RowFormat::kBF16 : RowFormat::kF16};
   }
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
 }
@@ -707,7 +700,8 @@ bool Executor::SharedSlices(const DeviceTensor& a,
          view(b);
 }
 
-bool Executor::DenseSharedSlicesImpl(const DeviceTensor& a, float* out_a,
+bool Executor::DenseSharedSlicesImpl(ProjectionLaunch launch,
+                                     const DeviceTensor& a, float* out_a,
                                      const DeviceTensor& b, float* out_b,
                                      const float* x, std::uint32_t n_tokens,
                                      std::string* error_msg) const {
@@ -717,7 +711,7 @@ bool Executor::DenseSharedSlicesImpl(const DeviceTensor& a, float* out_a,
     const auto piece = std::max<std::uint32_t>(1, scratch_rows_);
     // Dense(a) and Dense(b) each consume a matching main-stream hand-off;
     // a view's projection never reads it, but keep its state transitions.
-    if (n_tokens <= piece && dense_exl3_ == nullptr) {
+    if (n_tokens <= piece && &launch.scratch == &exl3_) {
       const DeviceTensor* const view_a[] = {&a};
       const DeviceTensor* const view_b[] = {&b};
       (void)TakeExl3Rotated(x, n_tokens, view_a);
@@ -725,10 +719,10 @@ bool Executor::DenseSharedSlicesImpl(const DeviceTensor& a, float* out_a,
     }
     for (std::uint32_t first = 0; first < n_tokens; first += piece) {
       const auto count = std::min(piece, n_tokens - first);
-      Exl3ProjectionSlices(
-          a, out_a + std::size_t{first} * a.rows, b,
-          out_b + std::size_t{first} * b.rows, x + std::size_t{first} * a.cols,
-          count, dense_exl3_ != nullptr ? *dense_exl3_ : exl3_, stream_, true);
+      Exl3ProjectionSlices(a, out_a + std::size_t{first} * a.rows, b,
+                           out_b + std::size_t{first} * b.rows,
+                           x + std::size_t{first} * a.cols, count,
+                           launch.scratch, launch.stream, true);
     }
     return true;
   } catch (const std::exception& error) {
@@ -741,28 +735,32 @@ bool Executor::DenseSharedSlicesImpl(const DeviceTensor& a, float* out_a,
 // adapted matrices it computed (LoraAfter); nested calls (an Impl reaching
 // another hooked projection) leave them to it.
 
-bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+bool Executor::Dense(ProjectionLaunch launch, const DeviceTensor& w,
+                     const Q8Input& q, float* out,
                      std::string* error_msg) const {
   const LoraNest nest(*this);
-  return DenseImpl(w, q, out, error_msg) &&
-         LoraAfter(nest, w, q.x, out, q.n, error_msg);
+  return DenseImpl(launch, w, q, out, error_msg) &&
+         LoraAfter(launch.stream, nest, w, q.x, out, q.n, error_msg);
 }
 
-bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
-                     std::uint32_t n_tokens, std::string* error_msg) const {
+bool Executor::Dense(ProjectionLaunch launch, const DeviceTensor& w,
+                     const float* x, float* out, std::uint32_t n_tokens,
+                     std::string* error_msg) const {
   const LoraNest nest(*this);
-  return DenseImpl(w, x, out, n_tokens, error_msg) &&
-         LoraAfter(nest, w, x, out, n_tokens, error_msg);
+  return DenseImpl(launch, w, x, out, n_tokens, error_msg) &&
+         LoraAfter(launch.stream, nest, w, x, out, n_tokens, error_msg);
 }
 
-bool Executor::DenseSharedSlices(const DeviceTensor& a, float* out_a,
-                                 const DeviceTensor& b, float* out_b,
-                                 const float* x, std::uint32_t n_tokens,
+bool Executor::DenseSharedSlices(ProjectionLaunch launch, const DeviceTensor& a,
+                                 float* out_a, const DeviceTensor& b,
+                                 float* out_b, const float* x,
+                                 std::uint32_t n_tokens,
                                  std::string* error_msg) const {
   const LoraNest nest(*this);
-  return DenseSharedSlicesImpl(a, out_a, b, out_b, x, n_tokens, error_msg) &&
-         (!nest.outer ||
-          LoraAfterGroup({&a, &b}, {out_a, out_b}, x, n_tokens, error_msg));
+  return DenseSharedSlicesImpl(launch, a, out_a, b, out_b, x, n_tokens,
+                               error_msg) &&
+         (!nest.outer || LoraAfterGroup(launch.stream, {&a, &b}, {out_a, out_b},
+                                        x, n_tokens, error_msg));
 }
 
 bool Executor::Exl3DensePrefill(
@@ -786,7 +784,8 @@ bool Executor::Exl3DensePrefill(
       return false;
     }
   }
-  return !nest.outer || LoraAfterGroup(weights, outputs, x, rows, error);
+  return !nest.outer ||
+         LoraAfterGroup(stream_, weights, outputs, x, rows, error);
 }
 
 bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
@@ -796,7 +795,8 @@ bool Executor::Exl3Group(std::initializer_list<const DeviceTensor*> weights,
   const LoraNest nest(*this);
   if (!Exl3GroupImpl(weights, outputs, x, rows, error, shape_basis_n))
     return false;
-  return !nest.outer || LoraAfterGroup(weights, outputs, x, rows, error);
+  return !nest.outer ||
+         LoraAfterGroup(stream_, weights, outputs, x, rows, error);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

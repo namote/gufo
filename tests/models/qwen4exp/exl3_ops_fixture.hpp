@@ -98,7 +98,7 @@ struct ExecutorTestAccess {
   static bool PlainPrefill(const Executor& exec, const DeviceTensor& weight,
                            const float* x, float* out, unsigned rows,
                            std::string* error) {
-    return exec.PlainDensePrefill(weight, x, out, rows, error);
+    return exec.PlainDensePrefill(exec.stream_, weight, x, out, rows, error);
   }
   struct State {
     std::vector<std::uint16_t> k, v, pooled;

@@ -127,12 +127,11 @@ void Executor::UseScratch(const Scratch& scratch) const {
   // pending one is a cancelled pass's leftover and must not run.
   DropPendingDispatch();
   s_ = scratch;
-  staging_.q8t_src = nullptr;
-  staging_.half_src = nullptr;
+  staging_.q8 = {};
+  staging_.half = {};
   handoff_.xn_half = false;
   handoff_.xn_deferred = {};
   handoff_.xn_q8t_norm = {};
-  handoff_.exl3_moe_defer = false;
   handoff_.exl3_moe_pending = {};
   handoff_.moe_pending = false;
 }
@@ -205,11 +204,11 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   const bool combined = std::exchange(handoff_.xn_q8_combined, false);
   if (!normed || !combined) {
     staging_.xn_q8_ready = {};
-    if (staging_.q8t_src == s_.xn)
-      staging_.q8t_src = nullptr;
+    if (staging_.q8.source == s_.xn)
+      staging_.q8 = {};
   }
   if (!normed) {
-    staging_.q8t_src = nullptr;
+    staging_.q8 = {};
     RmsNormRows(res, m.norm.f32(), s_.xn, rows, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
@@ -242,17 +241,15 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
       if (rows <= kDecodeRows &&
           SiluScaleQ8_1(s_.lo, scale, rows, c.hc_low_rank, lo_q8_cols,
                         s_.lo_q8_1, stream_)) {
-        if (!Dense(m.up, Q8Input{s_.lo, s_.lo_q8_1, rows, c.hc_low_rank},
-                   s_.hc_gate, error))
+        if (!Dense({stream_, exl3_}, m.up,
+                   Q8Input{s_.lo, s_.lo_q8_1, rows, c.hc_low_rank}, s_.hc_gate,
+                   error))
           return false;
         up_done = true;
       } else if (rows > kDecodeRows && q8t_fits(c.hc_low_rank) &&
                  SiluScaleQ8_1(s_.lo, scale, rows, c.hc_low_rank, lo_q8_cols,
                                s_.x_q8t, stream_)) {
-        staging_.q8t_src = s_.lo;
-        staging_.q8t_rows = rows;
-        staging_.q8t_cols = c.hc_low_rank;
-        staging_.q8t_tiled = false;
+        staging_.q8 = {s_.lo, rows, c.hc_low_rank, RowFormat::kQ8Rows};
         if (!DenseBatch(m.up, s_.lo, s_.hc_gate, rows, error))
           return false;
         up_done = true;
@@ -267,8 +264,8 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                             m.inject.type == core::GgmlType::kF32;
   const bool separate_inject =
       inject != nullptr && !m.inject.empty() && !fused_inject;
-  staging_.q8t_src = nullptr;
-  staging_.half_src = nullptr;
+  staging_.q8 = {};
+  staging_.half = {};
   // Keep each row's scalar epilogue/reduction independently of the total
   // row count, including prompt replay and concatenated decode batches.
   // A separate inject projection requantizes xn into x_q8t, so wide rows
@@ -286,10 +283,7 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   if (mixed_q8 == s_.mixed_q8_1) {
     staging_.mixed_q8_ready = {mixed, s_.mixed_q8_1, rows, c.hidden_size};
   } else if (mixed_q8 == s_.x_q8t) {
-    staging_.q8t_src = mixed;
-    staging_.q8t_rows = rows;
-    staging_.q8t_cols = c.hidden_size;
-    staging_.q8t_tiled = false;
+    staging_.q8 = {mixed, rows, c.hidden_size, RowFormat::kQ8Rows};
   }
   handoff_.inject_parts = fused_inject ? HcInjectParts(c.hidden_size) : 1;
   if (separate_inject) {
@@ -303,7 +297,7 @@ void Executor::CombineBatch(float* res, const float* gamma,
                             std::uint32_t rows) const {
   const auto& c = config();
   DropReadyQ8();
-  staging_.q8t_src = nullptr;
+  staging_.q8 = {};
   handoff_.xn_q8_combined = false;
   // The combine also writes xn's Q8_1 rows for the next mixer's Q8_0 down
   // projection (upstream #1321): GGUF, and EXL3 when every trunk mixer has
@@ -326,10 +320,7 @@ void Executor::CombineBatch(float* res, const float* gamma,
         HcCombineQ8_1(res, s_.block_out, s_.inject, handoff_.inject_parts,
                       gamma, s_.xn, s_.x_q8t, rows, c.hidden_size, c.hc_count,
                       c.rms_eps, stream_)) {
-      staging_.q8t_src = s_.xn;
-      staging_.q8t_rows = rows;
-      staging_.q8t_cols = c.HcDim();
-      staging_.q8t_tiled = false;
+      staging_.q8 = {s_.xn, rows, c.HcDim(), RowFormat::kQ8Rows};
       handoff_.xn_q8_combined = true;
       return;
     }
@@ -817,7 +808,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
         if (slot[i] >= subset_rows)
           continue;
         const Session& session = *items[i].session;
-        if (!Dense(DraftTable(session),
+        if (!Dense({stream_, exl3_}, DraftTable(session),
                    base.mixed + std::size_t{slot[i]} * full_head.cols,
                    logits_of(i) + prefix, 1, error))
           return false;
@@ -905,8 +896,7 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
                              std::uint32_t cols, std::string* error) const {
   // An epilogue (or the previous projection of the same rows) already wrote
   // these Q8_1 rows to x_q8t.
-  if (staging_.q8t_src == x && staging_.q8t_rows == rows &&
-      staging_.q8t_cols == cols && !staging_.q8t_tiled)
+  if (staging_.q8 == StagedRows{x, rows, cols, RowFormat::kQ8Rows})
     return true;
   // Quantize once for all independent rows. The prefill staging allocation
   // is idle during batch decoding; borrow it without adding another buffer.
@@ -915,15 +905,12 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
   if (bytes > Q8TiledBytes(scratch_rows_, model_->max_q8_cols()))
     return Fail(error, "batched projection exceeds activation scratch");
   void* quantized = s_.x_q8t;
-  staging_.q8t_src = nullptr;
+  staging_.q8 = {};
   // No padding rows are cleared: every consumer reads only its `count`
   // rows (upstream #1321 dropped that memset).
   if (qfn_mmq_quantize_q8_1(x, quantized, rows, cols, stream_) != 0)
     return Fail(error, "batched activation quantization failed");
-  staging_.q8t_src = x;
-  staging_.q8t_rows = rows;
-  staging_.q8t_cols = cols;
-  staging_.q8t_tiled = false;
+  staging_.q8 = {x, rows, cols, RowFormat::kQ8Rows};
   return true;
 }
 
@@ -931,7 +918,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
   const LoraNest nest(*this);
   return DenseBatchImpl(w, x, out, rows, error) &&
-         LoraAfter(nest, w, x, out, rows, error);
+         LoraAfter(stream_, nest, w, x, out, rows, error);
 }
 
 bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
@@ -939,11 +926,11 @@ bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
   // A native Q6_K head: every width reads it (eight rows per launch), so a
   // row's logits do not depend on the batch occupancy.
   if (&w == &model_->output() && !model_->output_q6k().empty())
-    return HeadQ6K(x, out, rows, error);
+    return HeadQ6K(stream_, x, out, rows, error);
   if (w.exl3 != nullptr ||
       (format_.stable_projections && w.type != core::GgmlType::kQ8_0) ||
       rows <= kDecodeRows)
-    return Dense(w, x, out, rows, error);
+    return Dense({stream_, exl3_}, w, x, out, rows, error);
   if (w.type != core::GgmlType::kQ8_0) {
     SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
               stream_);
@@ -995,8 +982,9 @@ bool Executor::AttentionProjectionsBatch(const DeviceLayer& l, const float* x,
   return DenseBatchImpl(l.attn_q, x, qg, rows, error) &&
          DenseBatchImpl(l.attn_k, x, k, rows, error) &&
          DenseBatchImpl(l.attn_v, x, v, rows, error) &&
-         (!nest.outer || LoraAfterGroup({&l.attn_q, &l.attn_k, &l.attn_v},
-                                        {qg, k, v}, x, rows, error));
+         (!nest.outer ||
+          LoraAfterGroup(stream_, {&l.attn_q, &l.attn_k, &l.attn_v}, {qg, k, v},
+                         x, rows, error));
 }
 
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
@@ -1021,8 +1009,9 @@ bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
       UseScratch(RowScratch(base, r));
       const LoraRowScope lora_rows(*this, r);
       const bool ok =
-          GatedDense(up, gate, x + std::size_t{r} * up.cols,
-                     out + std::size_t{r} * up.rows, n, nullptr, error, fused);
+          GatedDense({stream_, exl3_}, up, gate, x + std::size_t{r} * up.cols,
+                     out + std::size_t{r} * up.rows, n, nullptr, error,
+                     fused) != GatedRows::kFailed;
       UseScratch(base);
       if (!ok)
         return false;
@@ -1544,16 +1533,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         // its Q8_1 rows in x_q8t; UseScratch(base) would drop that entry
         // although s_ already is base and xn is unchanged.
         const bool keep_xn = normed && handoff_.xn_q8_combined &&
-                             !c.IsPleLayer(il) && staging_.q8t_src == base.xn &&
-                             !staging_.q8t_tiled;
-        const auto rows_q8 = staging_.q8t_rows;
-        const auto cols_q8 = staging_.q8t_cols;
+                             !c.IsPleLayer(il) &&
+                             staging_.q8.source == base.xn &&
+                             staging_.q8.format == RowFormat::kQ8Rows;
+        const auto saved_q8 = staging_.q8;
         UseScratch(base);
         if (keep_xn) {
-          staging_.q8t_src = base.xn;
-          staging_.q8t_rows = rows_q8;
-          staging_.q8t_cols = cols_q8;
-          staging_.q8t_tiled = false;
+          staging_.q8 = saved_q8;
         }
       }
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
@@ -1577,6 +1563,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                             error) ||
             (nest.outer &&
              !LoraAfterGroup(
+                 stream_,
                  {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &l.ssm_alpha_beta},
                  {packed ? base.qkvz : nullptr, packed ? nullptr : base.qkv,
                   packed ? nullptr : base.z, base.alpha_beta},
@@ -1798,8 +1785,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           // are stale now: the next mixer quantizes the changed rows.
           staging_.xn_q8_ready = {};
           handoff_.xn_q8_combined = false;
-          if (staging_.q8t_src == base.xn)
-            staging_.q8t_src = nullptr;
+          if (staging_.q8.source == base.xn)
+            staging_.q8 = {};
         }
       }
       if (detect)

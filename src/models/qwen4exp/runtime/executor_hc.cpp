@@ -48,8 +48,8 @@ void Executor::FlushPendingCombine() const {
 
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, bool defer_res,
-                       AbliterationSite ablation,
-                       const DeviceMixer* next) const {
+                       AbliterationSite ablation, const DeviceMixer* next,
+                       bool defer_wmma_residual) const {
   const Config& c = config();
   FlushPendingCombine();  // only a combine without its mixer leaves one
   handoff_.inject_fused = nullptr;
@@ -119,8 +119,6 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // The next mixer's inject pass reads only the F16 norm written here.
   const float* fused_inject =
       handoff_.xn_half && n_tokens >= 96 ? inject_w : nullptr;
-  const bool defer = handoff_.defer_residual;
-  handoff_.defer_residual = false;
   bool deferred = handoff_.res_deferred;
   handoff_.res_deferred = false;
   if (handoff_.moe_pending) {
@@ -161,7 +159,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // The FFN combine that follows rereads this block output (42 MB at
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
-    const bool defer_now = defer && c.hc_count == 4;
+    const bool defer_now = defer_wmma_residual && c.hc_count == 4;
     handoff_.res_deferred =
         HcCombineF16(res, s_.block_out, s_.inject, handoff_.inject_parts, gamma,
                      s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
@@ -227,24 +225,22 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
           res, {s_.block_out, s_.hc_defer_w}, n_tokens};
     if (q8_norm) {
       handoff_.xn_q8t_norm = {res, gamma, n_tokens};
-      if (staging_.half_src == s_.xn)
-        staging_.half_src = nullptr;
+      if (staging_.half.source == s_.xn)
+        staging_.half = {};
     } else {
-      staging_.half_src = s_.xn;
-      staging_.half_rows = n_tokens;
-      staging_.half_cols = c.HcDim();
-      staging_.half_bf16 = false;
+      staging_.half = {s_.xn, n_tokens, c.HcDim(), RowFormat::kF16};
     }
     if (xn_scale != nullptr)
       handoff_.xn_deferred = {res, gamma, n_tokens};
-  } else if (staging_.half_src == s_.xn) {
-    staging_.half_src = nullptr;  // the F32 norm was rewritten without its copy
+  } else if (staging_.half.source == s_.xn) {
+    staging_.half = {};  // the F32 norm was rewritten without its copy
   }
 }
 
 bool Executor::FusedHcMix(const DeviceMixer& m, const PendingCombine& p,
                           float* mixed, float* inject, std::uint32_t n_tokens,
-                          std::string* error_msg, bool* handled) const {
+                          std::string* error_msg, bool* handled,
+                          const DeviceTensor* next_weight) const {
   *handled = false;
   const Config& c = config();
   const bool fused_inject =
@@ -274,10 +270,11 @@ bool Executor::FusedHcMix(const DeviceMixer& m, const PendingCombine& p,
       c.hc_low_rank,
       c.rms_eps,
       1.0F / static_cast<float>(c.hc_count)};
-  if (mix_next_ != nullptr && !mix_next_->empty() &&
-      reinterpret_cast<std::uintptr_t>(mix_next_->data) % 16 == 0) {
-    mix.next = mix_next_->data;
-    mix.next_bytes = std::min(kMixNextBytes, WeightBytes(*mix_next_)) / 16 * 16;
+  if (next_weight != nullptr && !next_weight->empty() &&
+      reinterpret_cast<std::uintptr_t>(next_weight->data) % 16 == 0) {
+    mix.next = next_weight->data;
+    mix.next_bytes =
+        std::min(kMixNextBytes, WeightBytes(*next_weight)) / 16 * 16;
   }
   if (p.moe) {
     mix.moe_out = s_.down_e;
@@ -297,19 +294,20 @@ bool Executor::FusedHcMix(const DeviceMixer& m, const PendingCombine& p,
     return false;
   *handled = true;
   handoff_.inject_fused = nullptr;
-  staging_.q8t_src = nullptr;
-  staging_.half_src = nullptr;
+  staging_.q8 = {};
+  staging_.half = {};
   staging_.mixed_q8_ready = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
   handoff_.inject_parts = fused_inject ? HcInjectParts(c.hidden_size) : 1;
   // A quantized inject projection (the draft block's) reads the F32 norm.
   return inject == nullptr || m.inject.empty() || fused_inject ||
-         Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+         Dense({stream_, exl3_}, m.inject, s_.xn, inject, n_tokens, error_msg);
 }
 
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      float* mixed, float* inject, std::uint32_t n_tokens,
                      std::string* error_msg, bool half_only, bool no_f32,
-                     std::span<const DeviceTensor* const> rotate_for) const {
+                     std::span<const DeviceTensor* const> rotate_for,
+                     const DeviceTensor* next_weight) const {
   const Config& c = config();
   staging_.mixed_q8_ready = {};  // `mixed` is rewritten below
   staging_.exl3_rotated = {};
@@ -319,8 +317,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         !half_only && !no_f32) {
       handoff_.pending_combine = {};
       bool handled = false;
-      const bool ok =
-          FusedHcMix(m, p, mixed, inject, n_tokens, error_msg, &handled);
+      const bool ok = FusedHcMix(m, p, mixed, inject, n_tokens, error_msg,
+                                 &handled, next_weight);
       if (handled)
         return ok;
       handoff_.pending_combine = p;  // rejected: the separate kernels below
@@ -353,9 +351,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     const DeferredNorm d = handoff_.xn_deferred;
     const bool other_inject = inject != nullptr && !m.inject.empty() &&
                               m.inject.type != GgmlType::kF32;
-    const bool half_down = staging_.half_src == s_.xn &&
-                           staging_.half_rows == n_tokens &&
-                           staging_.half_cols == c.HcDim();
+    const bool half_down = staging_.half.source == s_.xn &&
+                           staging_.half.rows == n_tokens &&
+                           staging_.half.cols == c.HcDim();
     norm_from_res = res == d.res && m.norm.f32() == d.gamma &&
                     n_tokens == d.rows && MatrixRows(n_tokens) &&
                     route::HcVec4Epilogue(c.hc_count, c.hidden_size) &&
@@ -369,13 +367,13 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (!normed) {
     handoff_.xn_half = false;
     staging_.xn_q8_ready = {};
-    if (staging_.half_src == s_.xn)
-      staging_.half_src = nullptr;
+    if (staging_.half.source == s_.xn)
+      staging_.half = {};
     // s_.xn is rewritten below: a tiled Q8 copy of its earlier rows is stale.
     // The writer is a batched mixer (HcMixBatch) or a wide down projection
     // before a layer without `next_norm` (the PLE layer).
-    if (staging_.q8t_src == s_.xn)
-      staging_.q8t_src = nullptr;
+    if (staging_.q8.source == s_.xn)
+      staging_.q8 = {};
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
@@ -433,7 +431,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       }
     } else if (q8_decode_silu) {
       Q8Input q;
-      if (!Quantize(s_.xn, n_tokens, m.down_q8.cols, &q, error_msg, true))
+      if (!Quantize(stream_, s_.xn, n_tokens, m.down_q8.cols, &q, error_msg,
+                    true))
         return false;
       if (!HcDownSiluQ8_1(
               m.down_q8.data, q.data, s_.lo,
@@ -446,12 +445,14 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         return false;
       }
     } else if (q8_decode_down) {
-      if (!Dense(m.down_q8, s_.xn, s_.lo, n_tokens, error_msg))
+      if (!Dense({stream_, exl3_}, m.down_q8, s_.xn, s_.lo, n_tokens,
+                 error_msg))
         return false;
     } else if (fused_down) {
       HcDownSiluF16(m.down.data, s_.xn, s_.lo, n_tokens, stream_, m.down.rows,
                     m.down.cols);
-    } else if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg)) {
+    } else if (!Dense({stream_, exl3_}, m.down, s_.xn, s_.lo, n_tokens,
+                      error_msg)) {
       return false;
     }
     const float scale = 1.0F / static_cast<float>(c.hc_count);
@@ -463,7 +464,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
          SiluScaleQ8_1(s_.lo, scale, n_tokens, c.hc_low_rank, lo_q8_cols,
                        s_.lo_q8_1, stream_))) {
       const Q8Input lo{s_.lo, s_.lo_q8_1, n_tokens, c.hc_low_rank};
-      if (!Dense(m.up, lo, s_.hc_gate, error_msg)) {
+      if (!Dense({stream_, exl3_}, m.up, lo, s_.hc_gate, error_msg)) {
         return false;
       }
     } else {
@@ -473,14 +474,15 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       if (half_gate) {
         if (diagnostics_active_)
           cycle_diagnostics_.prefill_plain_rows += n_tokens;
-        PrepareHalfInput(s_.lo, n_tokens, m.up.cols);
+        PrepareHalfInput(stream_, s_.lo, n_tokens, m.up.cols);
         if (!HcUpF16Gemm(m.up.data, static_cast<const __half*>(s_.x_half),
                          reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
                          m.up.rows, m.up.cols, stream_)) {
           AssignError(error_msg, "HC up F16 GEMM failed");
           return false;
         }
-      } else if (!Dense(m.up, s_.lo, s_.hc_gate, n_tokens, error_msg)) {
+      } else if (!Dense({stream_, exl3_}, m.up, s_.lo, s_.hc_gate, n_tokens,
+                        error_msg)) {
         return false;
       }
     }
@@ -503,8 +505,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   // `mixed` is being rewritten: whatever the input caches held of it is
   // stale. The wide F16 route also emits the F16 and tiled Q8 copies the
   // projections that follow read.
-  staging_.q8t_src = nullptr;
-  staging_.half_src = nullptr;
+  staging_.q8 = {};
+  staging_.half = {};
   if (handoff_.xn_half) {
     if (fused_projection) {
       // Flash-Next's eight-row-tile groups or Qwen4's 32 (route::
@@ -529,15 +531,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                            c.hidden_size, stream_);
     }
     if (extras) {
-      staging_.half_src = mixed;
-      staging_.half_rows = n_tokens;
-      staging_.half_cols = c.hidden_size;
-      staging_.half_bf16 = false;
+      staging_.half = {mixed, n_tokens, c.hidden_size, RowFormat::kF16};
       if (!half_only || !fused_projection) {
-        staging_.q8t_src = mixed;
-        staging_.q8t_rows = n_tokens;
-        staging_.q8t_cols = c.hidden_size;
-        staging_.q8t_tiled = true;
+        staging_.q8 = {mixed, n_tokens, c.hidden_size, RowFormat::kTiledQ8};
       }
     }
   } else if (vectorized) {
@@ -561,10 +557,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           inject, n_tokens, c.hidden_size, c.hc_count, stream_, mixed_half,
           gate_half);
     if (half_written) {
-      staging_.half_src = mixed;
-      staging_.half_rows = n_tokens;
-      staging_.half_cols = c.hidden_size;
-      staging_.half_bf16 = false;
+      staging_.half = {mixed, n_tokens, c.hidden_size, RowFormat::kF16};
     }
   } else {
     // A decode batch's projections of `mixed` share its Q8_1 rows, which
@@ -591,8 +584,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     // on the wide route the combine only produced F16, so norm again.
     if (handoff_.xn_half) {
       staging_.xn_q8_ready = {};
-      if (staging_.half_src == s_.xn)
-        staging_.half_src = nullptr;
+      if (staging_.half.source == s_.xn)
+        staging_.half = {};
       ApplyPendingResidual();
       // The norm reads the residual itself: a combine's deferred update of
       // it (handoff_.res_deferred) is owed first, and the combine that would
@@ -605,7 +598,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                   c.rms_eps, stream_);
     }
-    if (!Dense(m.inject, xn, inject, n_tokens, error_msg)) {
+    if (!Dense({stream_, exl3_}, m.inject, xn, inject, n_tokens, error_msg)) {
       return false;
     }
   }

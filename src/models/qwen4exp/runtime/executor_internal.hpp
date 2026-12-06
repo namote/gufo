@@ -276,6 +276,34 @@ inline std::size_t KvarnFp16Elements(const Config& c) {
 
 }  // namespace
 
+template<class Enqueue>
+bool Executor::ForkSide(Enqueue&& enqueue, std::string* error) const {
+  if (!Check(hipEventRecord(side_start_, stream_), "side branch fork", error) ||
+      !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
+             "side branch wait", error))
+    return false;
+  struct Completion {
+    const Executor& executor;
+    hipError_t Record() const noexcept {
+      const auto status =
+          hipEventRecord(executor.side_done_, executor.side_stream_);
+      if (status == hipSuccess)
+        executor.side_pending_ = true;
+      else if (!executor.SideCapturing())
+        (void)hipStreamSynchronize(executor.side_stream_);
+      return status;
+    }
+  } completion{*this};
+  bool ok;
+  try {
+    ok = enqueue(side_stream_);
+  } catch (...) {
+    (void)completion.Record();
+    throw;
+  }
+  return Check(completion.Record(), "side branch join", error) && ok;
+}
+
 /// Bytes of a weight in its stored layout (0 for an unhandled type): an
 /// EXL3 weight's trellis, else its GGML blocks (executor.cpp).
 std::size_t WeightBytes(const DeviceTensor& w);

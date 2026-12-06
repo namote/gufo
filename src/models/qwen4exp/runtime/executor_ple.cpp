@@ -149,9 +149,9 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
   }
   const std::uint32_t hc_dim = c.HcDim();
   Q8Input emb;
-  if (!Quantize(s_.ple_emb, n, c.PleEmbeddingDim(), &emb, error_msg) ||
-      !Dense(l.ple_key, emb, s_.ple_key, error_msg) ||
-      !Dense(l.ple_value, emb, s_.ple_value, error_msg)) {
+  if (!Quantize(stream_, s_.ple_emb, n, c.PleEmbeddingDim(), &emb, error_msg) ||
+      !Dense({stream_, exl3_}, l.ple_key, emb, s_.ple_key, error_msg) ||
+      !Dense({stream_, exl3_}, l.ple_value, emb, s_.ple_value, error_msg)) {
     return false;
   }
   RmsNormRows(s_.ple_key, l.ple_norm_key.f32(), s_.ple_key, n, hc_dim,

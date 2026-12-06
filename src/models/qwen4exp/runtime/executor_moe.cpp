@@ -179,7 +179,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
   }
   // Gate and up materialise per (token, slot): each takes its LoRA delta
   // before the activation (nothing without an adapted pass).
-  if (!LoraAfterGroup({&a, &b}, {out, s_.up_e}, x, slots, error_msg,
+  if (!LoraAfterGroup(stream_, {&a, &b}, {out, s_.up_e}, x, slots, error_msg,
                       {ids, n_used}, n_used))
     return false;
   Swiglu(out, s_.up_e, static_cast<std::size_t>(n_tokens) * n_used * a.rows,
@@ -189,7 +189,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t n_tokens, std::string* error_msg,
-                   bool last_only) const {
+                   bool last_only, bool defer_epilogue) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   // This guard must precede the early shared fork: router failures must
@@ -209,48 +209,34 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       full_exl3(l.shexp_gate) && full_exl3(l.shexp_up) &&
       full_exl3(l.shexp_down);
   if (exl3_overlap) {
-    if (!Check(hipEventRecord(side_start_, stream_), "shared EXL3 fork",
-               error_msg) ||
-        !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
-               "shared EXL3 wait", error_msg))
-      return false;
-    staging_.shexp_half_ready = false;
-    const auto shared = [&] {
+    const auto shared = [&](hipStream_t stream) {
       // The gate lands in s_.shexp_up and up in s_.shexp_gate: Swiglu then
       // writes its product over the gate rows the down projection reads.
       if (!Exl3DensePrefill({&l.shexp_gate, &l.shexp_up},
                             {s_.shexp_up, s_.shexp_gate}, x, n_tokens,
-                            error_msg, &exl3_shared_workspace_, side_stream_))
+                            error_msg, &exl3_shared_workspace_, stream))
         return false;
       Swiglu(s_.shexp_up, s_.shexp_gate,
-             std::size_t{n_tokens} * l.shexp_gate.rows, side_stream_);
+             std::size_t{n_tokens} * l.shexp_gate.rows, stream);
       return Exl3DensePrefill({&l.shexp_down}, {s_.shexp_out}, s_.shexp_up,
                               n_tokens, error_msg, &exl3_shared_workspace_,
-                              side_stream_);
+                              stream);
     };
-    const bool shared_ok = shared();
-    // Even a partial enqueue must be joined on every exit.
-    if (!Check(hipEventRecord(side_done_, side_stream_), "shared EXL3 join",
-               error_msg)) {
-      (void)hipStreamSynchronize(side_stream_);
-      return false;
-    }
-    side_pending_ = true;
-    if (!shared_ok)
+    if (!ForkSide(shared, error_msg))
       return false;
     if (diagnostics_active_)
       ++cycle_diagnostics_.prefill_shared_overlaps;
   }
   // An EXL3 decode call of one routed chunk also builds its expert tiles in
   // the router launch (Exl3RoutedMlp skips its counter reset and BuildTiles).
-  exl3_tiles_ready_ = l.ffn_gate_exps.exl3 != nullptr && !prefill_phase &&
-                      n_tokens <= 64 &&
-                      n_tokens * used <= kExl3FusedTileAssignments &&
-                      exl3_.route_arrivals != nullptr;
+  const bool tiles_ready = l.ffn_gate_exps.exl3 != nullptr && !prefill_phase &&
+                           n_tokens <= 64 &&
+                           n_tokens * used <= kExl3FusedTileAssignments &&
+                           exl3_.route_arrivals != nullptr;
   // A GGUF decode pass projects and selects in one launch (RouterFused, the
   // same SmallGemm rows and top-k block); Dense would take SmallGemm here.
   const bool router_fused =
-      !exl3_tiles_ready_ && l.router.exl3 == nullptr &&
+      !tiles_ready && l.router.exl3 == nullptr &&
       LoraAllows(route::LoraFusedRoute::kRouterFused, l) &&
       format_.fused_decode_kernels && !MatrixRows(n_tokens) &&
       stream_ != side_stream_ &&  // one counter block, main stream only
@@ -262,10 +248,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                   c.num_experts, used, router_fused_state_, stream_);
   if (!router_fused) {
     // Router logits and the shared-expert gate come out of one GEMM.
-    if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+    if (!Dense({stream_, exl3_}, l.router, x, s_.router, n_tokens, error_msg)) {
       return false;
     }
-    if (exl3_tiles_ready_)
+    if (tiles_ready)
       RouterTopKTiles(s_.router, c.num_experts + 1, s_.ids, s_.weights,
                       n_tokens, c.num_experts, used, exl3_.tiles,
                       exl3_.tile_count, exl3_.route_arrivals,
@@ -320,72 +306,23 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                         !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
                         l.shexp_up.type == GgmlType::kQ8_0 &&
                         l.shexp_down.type == GgmlType::kQ8_0);
-  const hipStream_t main = stream_;
-  if (overlap) {
-    if (!Check(hipEventRecord(side_start_, main), "side stream fork",
-               error_msg) ||
-        !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
-               "side stream wait", error_msg)) {
-      return false;
-    }
-    stream_ = side_stream_;
-  }
-  // However the shared expert exits, even by an exception, later work
-  // returns to the main stream and queued side work is published for the
-  // join guard (upstream #1048).
-  struct SharedScope {
-    const Executor* executor;
-    hipStream_t main;
-    bool overlap;
-    bool finished{false};
-    hipError_t Finish() noexcept {
-      executor->stream_ = main;
-      if (finished)
-        return hipSuccess;
-      finished = true;
-      if (!overlap)
-        return hipSuccess;
-      const auto status =
-          hipEventRecord(executor->side_done_, executor->side_stream_);
-      if (status == hipSuccess) {
-        executor->side_pending_ = true;
-      } else if (!executor->SideCapturing()) {
-        // Nothing to join: wait for the whole side stream instead (not while
-        // a graph captures it; capture cleanup discards recorded work).
-        (void)hipStreamSynchronize(executor->side_stream_);
-      }
-      return status;
-    }
-    ~SharedScope() { (void)Finish(); }
-  } shared_scope{this, main, overlap};
   const DeviceTensor* const shared_inputs[] = {&l.shexp_gate, &l.shexp_up};
-  const auto shared_expert = [&] {
-    staging_.shexp_half_ready = false;
+  const auto shared_expert = [&](hipStream_t stream) {
+    const ProjectionLaunch launch{stream, exl3_};
     if (l.shexp_gate.exl3 != nullptr && !prefill_phase &&
         LoraAllows(route::LoraFusedRoute::kSharedExl3Mlp, l) &&
         Exl3SharedMlp(l, x, s_.shexp_gate, s_.shexp_up, s_.shexp_out, n_tokens,
-                      exl3_, stream_,
+                      exl3_, stream,
                       TakeExl3Rotated(x, n_tokens, shared_inputs)))
       return true;
     // An adapted shared down reads the F32 SwiGLU rows, not a staged copy.
-    if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
-                    LoraAllows(route::LoraFusedRoute::kSharedDownStaged, l)
-                        ? &l.shexp_down
-                        : nullptr,
-                    error_msg,
-                    LoraAllows(route::LoraFusedRoute::kSharedGatedQ8, l))) {
+    const auto gated = GatedDense(
+        launch, l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
+        LoraAllows(route::LoraFusedRoute::kSharedDownStaged, l) ? &l.shexp_down
+                                                                : nullptr,
+        error_msg, LoraAllows(route::LoraFusedRoute::kSharedGatedQ8, l));
+    if (gated == GatedRows::kFailed)
       return false;
-    }
-    if (staging_.shexp_half_ready) {
-      staging_.shexp_half_ready = false;
-      if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
-                        n_tokens, l.shexp_down.rows, l.shexp_down.cols,
-                        stream_)) {
-        AssignError(error_msg, "shared expert F16 GEMM failed");
-        return false;
-      }
-      return true;
-    }
     // A shared down projection GatedDense left unstaged (an adapted one) on
     // the F16 route stages its rows in the private s_.shexp_half, not
     // through Dense's s_.x_half: overlapped,
@@ -395,25 +332,25 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     // Dense's route: one F16 narrowing of the F32 SwiGLU rows.
     if (DenseF16Route(l.shexp_down, n_tokens) && n_tokens <= scratch_rows_) {
       const LoraNest nest(*this);
-      NarrowActivations(s_.shexp_up, s_.shexp_half, false,
-                        std::size_t{n_tokens} * l.shexp_down.cols, stream_);
+      if (gated != GatedRows::kF16)
+        NarrowActivations(s_.shexp_up, s_.shexp_half, false,
+                          std::size_t{n_tokens} * l.shexp_down.cols, stream);
       if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
                         n_tokens, l.shexp_down.rows, l.shexp_down.cols,
-                        stream_)) {
+                        stream)) {
         AssignError(error_msg, "shared expert F16 GEMM failed");
         return false;
       }
-      return LoraAfter(nest, l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
-                       error_msg);
+      return gated == GatedRows::kF16 ||
+             LoraAfter(stream, nest, l.shexp_down, s_.shexp_up, s_.shexp_out,
+                       n_tokens, error_msg);
     }
-    return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
+    return Dense(launch, l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
+                 error_msg);
   };
-  const bool shared_ok = exl3_overlap || shared_expert();
-  if (!Check(shared_scope.Finish(), "side stream join", error_msg))
+  if (!exl3_overlap &&
+      !(overlap ? ForkSide(shared_expert, error_msg) : shared_expert(stream_)))
     return false;
-  if (!shared_ok) {
-    return false;
-  }
   if (last_only && l.ffn_gate_exps.type == GgmlType::kQ8_0 &&
       l.ffn_up_exps.type == GgmlType::kQ8_0 &&
       l.ffn_down_exps.type == GgmlType::kQ8_0) {
@@ -427,7 +364,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     try {
       const std::size_t offset =
           static_cast<std::size_t>(n_tokens - 1) * c.hidden_size;
-      const bool ok = MoeExperts(l, x + offset, out + offset, 1, error_msg);
+      const bool ok =
+          MoeExperts(l, x + offset, out + offset, 1, error_msg, defer_epilogue);
       UseScratch(base);
       return ok;
     } catch (...) {
@@ -435,7 +373,9 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       throw;
     }
   }
-  return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
+  return MoeExperts(l, x, out, n_tokens, error_msg, defer_epilogue,
+                    tiles_ready) &&
+         JoinSide(error_msg);
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
@@ -481,8 +421,8 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         // invalidates the converted-input caches: clear them here too, so
         // every layer converts its input as it would.
         DropReadyQ8();
-        staging_.q8t_src = nullptr;
-        staging_.half_src = nullptr;
+        staging_.q8 = {};
+        staging_.half = {};
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg)) {
           decode_overlap_ = false;
           DispatchState() = dispatch;
@@ -527,13 +467,14 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
 }
 
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                          std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+                          std::uint32_t n_tokens, std::string* error_msg,
+                          bool defer_epilogue, bool tiles_ready) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
   if (l.ffn_gate_exps.exl3 != nullptr)
-    return Exl3Experts(l, x, out, n_tokens, error_msg);
+    return Exl3Experts(l, x, out, n_tokens, error_msg, defer_epilogue,
+                       tiles_ready);
   // An adapted pass keeps the WMMA route with gate and up apart (the paired
   // gate/up tiles never materialise either), so it takes the narrow map.
   const bool adapted = !LoraAllows(route::LoraFusedRoute::kRoutedFused, l);
@@ -550,16 +491,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   stream_);
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
-    if (!(staging_.half_src == x && staging_.half_rows == n_tokens &&
-          staging_.half_cols == c.hidden_size && !staging_.half_bf16)) {
-      NarrowActivations(x, s_.x_half, false,
-                        static_cast<std::size_t>(n_tokens) * c.hidden_size,
-                        stream_);
-      staging_.half_src = x;
-      staging_.half_rows = n_tokens;
-      staging_.half_cols = c.hidden_size;
-      staging_.half_bf16 = false;
-    }
+    PrepareHalfInput(stream_, x, n_tokens, c.hidden_size);
     const auto* x_half = static_cast<const __half*>(s_.x_half);
     // Prefill pairs the gate/up projections and applies SwiGLU without
     // materializing the gate; decode-time batches keep separate projections.
@@ -652,7 +584,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
-  } else if (handoff_.moe_defer_ok && out == s_.block_out &&
+  } else if (defer_epilogue && out == s_.block_out &&
              used <= kFusedMoeEpilogueSlots) {
     // The combine that follows computes it inside the next layer's fused
     // mixer (Combine), or launches it there.
@@ -725,11 +657,11 @@ bool Executor::WmmaAdaptedExperts(const DeviceLayer& l, const __half* x_half,
 }
 
 bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
-                           std::uint32_t rows, std::string* error) const {
+                           std::uint32_t rows, std::string* error,
+                           bool defer_epilogue, bool tiles_ready) const {
   if (!LoraAllows(route::LoraFusedRoute::kExl3Routed, l))
-    return Exl3AdaptedExperts(l, x, out, rows, error);
+    return Exl3AdaptedExperts(l, x, out, rows, error, tiles_ready);
   const auto& c = config();
-  const bool tiles_ready = std::exchange(exl3_tiles_ready_, false);
   try {
     if (!prefill_phase) {
       for (std::uint32_t first = 0; first < rows; first += 64) {
@@ -770,9 +702,7 @@ bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
     if (!JoinSide(error))
       return false;
     if (prefill_phase) {
-      const bool defer = handoff_.exl3_moe_defer && out == s_.block_out;
-      handoff_.exl3_moe_defer = false;
-      if (defer) {
+      if (defer_epilogue && out == s_.block_out) {
         handoff_.exl3_moe_pending = {&l, rows};
         return true;
       }
@@ -795,12 +725,9 @@ bool Executor::Exl3Experts(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::Exl3AdaptedExperts(const DeviceLayer& l, const float* x,
                                   float* out, std::uint32_t rows,
-                                  std::string* error) const {
+                                  std::string* error, bool tiles_ready) const {
   const auto& c = config();
   const std::uint32_t used = c.num_experts_used;
-  const bool tiles_ready = std::exchange(exl3_tiles_ready_, false);
-  // This route ends in its own combine: nothing is left to the HC combine.
-  handoff_.exl3_moe_defer = false;
   try {
     // The decode route in every phase: one routed GEMV reduction for every
     // row of an adapted layer, whatever the pass width or prefill boundary.
@@ -815,7 +742,7 @@ bool Executor::Exl3AdaptedExperts(const DeviceLayer& l, const float* x,
       std::string hook_error;
       Exl3RoutedHooks hooks;
       hooks.gate_up = [&](float* gate, float* up) {
-        ok = ok && LoraAfterGroup({&l.ffn_gate_exps, &l.ffn_up_exps},
+        ok = ok && LoraAfterGroup(stream_, {&l.ffn_gate_exps, &l.ffn_up_exps},
                                   {gate, up}, chunk_x, assignments, &hook_error,
                                   {chunk_ids, used}, used);
       };

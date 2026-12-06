@@ -38,13 +38,16 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                l.ssm_qkv.exl3 != nullptr &&
                                l.ssm_alpha_beta.exl3 == nullptr &&
                                n_tokens <= kVecBatch && SideBranchAvailable();
-  if (side_alpha_beta && !ForkSide(
-                             [&] {
-                               return Dense(l.ssm_alpha_beta, x, s_.alpha_beta,
-                                            n_tokens, error_msg);
-                             },
-                             error_msg))
-    return false;
+  if (side_alpha_beta) {
+    if (!ForkSide(
+            [&](hipStream_t stream) {
+              ++side_branches_;
+              return Dense({stream, exl3_side_}, l.ssm_alpha_beta, x,
+                           s_.alpha_beta, n_tokens, error_msg);
+            },
+            error_msg))
+      return false;
+  }
   // A GGUF decode pass projects alpha/beta inside GatedDeltaNet's fused
   // launch (the SmallGemm rows Dense would launch here).
   const auto& ab = l.ssm_alpha_beta;
@@ -65,7 +68,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
           LoraAllows(route::LoraFusedRoute::kSsmConvGemm, l) &&
           route::SsmFusedConvKernel(l.ssm_in.rows, l.ssm_in.cols, channels) !=
               route::SsmConv::kNone) {
-        PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
+        PrepareHalfInput(stream_, x, n_tokens, l.ssm_in.cols);
         // The Z rows feed only the output norm: the side stream computes them
         // beside the convolution boundary and the alpha/beta GEMM. The fused
         // prefill kernel reads z from its first token, so GatedDeltaNet waits
@@ -96,7 +99,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
         }
       }
       if (!projections_ready && !convolved &&
-          !DenseImpl(l.ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
+          !DenseImpl({stream_, exl3_}, l.ssm_in, x, s_.qkvz, n_tokens,
+                     error_msg)) {
         return false;
       }
       qkv = s_.qkvz;
@@ -108,9 +112,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
         return false;
     } else if (!projections_ready) {
       Q8Input xq;
-      if (!Quantize(x, n_tokens, c.hidden_size, &xq, error_msg) ||
-          !DenseImpl(l.ssm_qkv, xq, s_.qkv, error_msg) ||
-          !DenseImpl(l.ssm_gate, xq, s_.z, error_msg)) {
+      if (!Quantize(stream_, x, n_tokens, c.hidden_size, &xq, error_msg) ||
+          !DenseImpl({stream_, exl3_}, l.ssm_qkv, xq, s_.qkv, error_msg) ||
+          !DenseImpl({stream_, exl3_}, l.ssm_gate, xq, s_.z, error_msg)) {
         return false;
       }
     }
@@ -120,13 +124,14 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       PrefetchWeights(n_tokens, &DecodeMixerDown(l.hc_ffn), kPrefetchMixerBytes,
                       &l.ssm_out, kPrefetchOutputBytes);
     if (!projections_ready && !side_alpha_beta && !ab_in_gdn &&
-        !DenseImpl(ab, x, s_.alpha_beta, n_tokens, error_msg)) {
+        !DenseImpl({stream_, exl3_}, ab, x, s_.alpha_beta, n_tokens,
+                   error_msg)) {
       return false;
     }
     if (nest.outer && !projections_ready && lora_pass_.active) {
       const bool packed = !l.ssm_in.empty();
       if (!LoraAfterGroup(
-              {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &ab},
+              stream_, {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &ab},
               {packed && !convolved ? s_.qkvz : nullptr,
                packed ? nullptr : s_.qkv, packed ? nullptr : s_.z,
                (side_alpha_beta || ab_in_gdn) ? nullptr : s_.alpha_beta},
@@ -199,7 +204,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                      : nullptr};
   // The tiled route writes x_q8t: no cached entry may name it after this.
   if (tiled && !half_output)
-    staging_.q8t_src = nullptr;
+    staging_.q8 = {};
   if (!GatedDeltaNet(
           qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
           l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
@@ -251,7 +256,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return true;
   }
   if (tiled) {
-    staging_.q8t_src = nullptr;
+    staging_.q8 = {};
     if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                   l.ssm_out.cols, stream_)) {
       AssignError(error_msg, "W8A8 GEMM failed");
@@ -260,11 +265,12 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     return true;
   }
   if (out_q8_1) {
-    return Dense(l.ssm_out,
+    return Dense({stream_, exl3_}, l.ssm_out,
                  Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
                  error_msg);
   }
-  const bool projected = Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+  const bool projected =
+      Dense({stream_, exl3_}, l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
   // Consumed by that call or no longer valid.
   staging_.exl3_prefill_rotated = {};
   return projected;
