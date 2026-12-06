@@ -10,12 +10,11 @@
 #include <cstdint>
 #include <limits>
 
-#include "src/kernels/rocm/adapt/lora_shape.hpp"
-
 namespace gufo::kernels::rocm::adapt {
 
 // Default delta-row stride for standalone callers. Loaded banks use LoraTRank.
 inline constexpr unsigned kDefaultRankStride = 128;
+inline constexpr unsigned kDefaultStackStride = 4;
 
 /// One adapter's pair for one matrix (dense: experts 0).
 struct LoraSlot {
@@ -28,7 +27,8 @@ struct LoraSlot {
   float scale;  ///< alpha / rank
 };
 
-/// A session's choice for one matrix: kMaxSessionLoras of these in a row.
+/// A session's choice for one matrix: the loaded stack stride of these in a
+/// row.
 struct LoraWord {
   std::int32_t slot;  ///< index into the slot table, -1 for none
   float scale;        ///< the request's run-time scale
@@ -66,11 +66,12 @@ struct LoraRows {
   const std::int32_t* list;
   const std::int32_t* list_end;
   std::uint32_t list_first;
+  std::uint32_t stack{kDefaultStackStride};
 };
 
 /// Default delta-row storage for the standalone operator API.
 inline constexpr std::size_t kTRowFloats =
-    std::size_t{kMaxSessionLoras} * kDefaultRankStride;
+    std::size_t{kDefaultStackStride} * kDefaultRankStride;
 
 /// Round a loaded rank up to whole shrink chunks. Zero signals overflow.
 constexpr std::uint32_t LoraTRank(std::uint32_t rank) noexcept {

@@ -134,9 +134,14 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
       upload(slots.data(), slots.size() * sizeof(Slot), "LoRA slots"));
   if (!device->slots_)
     return nullptr;
+  if (adapters.size() > static_cast<std::size_t>(properties.maxGridSize[1])) {
+    Fail(error, "LoRA stack exceeds shrink-kernel grid width");
+    return nullptr;
+  }
+  device->capacities_.lora_stack = static_cast<std::uint32_t>(adapters.size());
   device->capacities_.lora_rank = lora::LoraTRank(rank);
   const auto row_bytes =
-      sizeof(float) * lora::kMaxSessionLoras * device->capacities_.lora_rank;
+      sizeof(float) * device->StackStride() * device->capacities_.lora_rank;
   const bool routed_input =
       std::ranges::any_of(device->matrices_, [](const auto* m) {
         return m->id.role == MatrixRole::kExpertGate ||
@@ -145,16 +150,13 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
       });
   if (!row_bytes ||
       scratch_bytes / row_bytes < (routed_input ? experts_per_token : 1U)) {
-    Fail(error, "LoRA rank exceeds delta scratch capacity");
+    Fail(error, "LoRA rank and stack exceed delta scratch capacity");
     return nullptr;
   }
   device->t_rows_ = static_cast<std::uint32_t>(std::min<std::size_t>(
       scratch_bytes / row_bytes, std::numeric_limits<std::uint32_t>::max()));
   device->capacities_.lora_spans = pass_spans;
-  device->capacities_.lora_stack =
-      std::min<std::size_t>(adapters.size(), lora::kMaxSessionLoras);
-  device->delta_floats_ = std::size_t{device->t_rows_} *
-                          lora::kMaxSessionLoras *
+  device->delta_floats_ = std::size_t{device->t_rows_} * device->StackStride() *
                           device->capacities_.lora_rank;
   if (lora::LoadLoraCodeObject() != hipSuccess) {
     Fail(error, "LoRA kernels failed to load");
@@ -180,7 +182,7 @@ std::vector<LoraDevice::Word> LoraDevice::Words(
   if (loras.entries.size() > capacities_.lora_stack)
     throw std::invalid_argument("too many stacked LoRA adapters");
   const std::size_t count = matrices_.size();
-  std::vector<Word> words(count * lora::kMaxSessionLoras, Word{-1, 0.0f});
+  std::vector<Word> words(count * StackStride(), Word{-1, 0.0f});
   mask->assign(count, false);
   for (std::size_t j = 0; j < loras.entries.size(); ++j) {
     const auto& entry = loras.entries[j];
@@ -190,7 +192,7 @@ std::vector<LoraDevice::Word> LoraDevice::Words(
       const auto slot = slot_[entry.adapter][m];
       if (slot < 0)
         continue;
-      words[m * lora::kMaxSessionLoras + j] = {slot, entry.scale};
+      words[m * StackStride() + j] = {slot, entry.scale};
       (*mask)[m] = true;
     }
   }
@@ -217,6 +219,7 @@ bool LoraDevice::ApplyGroup(hipStream_t stream, float* t, LoraInput x,
                             std::uint32_t ldx, std::uint32_t rows,
                             std::span<const ProjectionView> projections,
                             Rows map, std::string* error) const {
+  map.stack = StackStride();
   auto* slots = reinterpret_cast<Span*>(t + delta_floats_);
   auto* views = reinterpret_cast<lora::LoraDecodeProjection*>(
       slots + capacities_.lora_spans);

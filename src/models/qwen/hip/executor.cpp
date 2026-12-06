@@ -156,9 +156,8 @@ QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
   usage.temporary_scratch_bytes += vision_input_.Bytes();
   if (const auto* device = model_->LoraDevice()) {
     if (lora_words_)
-      usage.request_state_bytes += device->MatrixCount() *
-                                   kernels::rocm::adapt::kMaxSessionLoras *
-                                   sizeof(QwenLoraWord);
+      usage.request_state_bytes +=
+          device->MatrixCount() * device->StackStride() * sizeof(QwenLoraWord);
     usage.temporary_scratch_bytes +=
         ((lora_t_ != nullptr) + (lora_t_draft_ != nullptr)) *
         device->ScratchFloats() * sizeof(float);

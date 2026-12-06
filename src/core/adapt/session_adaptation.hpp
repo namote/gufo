@@ -12,16 +12,12 @@
 #include <string_view>
 #include <vector>
 
-#include "src/kernels/rocm/adapt/lora_shape.hpp"
-
 namespace gufo::json {
 class Value;
 }
 
 namespace gufo::adapt {
 
-/// LoRA adapters one session may stack.
-using kernels::rocm::adapt::kMaxSessionLoras;
 /// Largest |scale| a request or `--lora` may give.
 inline constexpr float kMaxLoraScale = 16.0f;
 
@@ -62,7 +58,7 @@ struct LoraSpec {
 [[nodiscard]] bool ValidLoraName(std::string_view name) noexcept;
 
 /// A request's `lora` member: a name, an object {"name", "scale"?}, or an
-/// array of either (stacked in order, at most kMaxSessionLoras, each name
+/// array of either (stacked in order, each name
 /// once). Scales are finite with |scale| <= kMaxLoraScale. An empty array
 /// selects none. Returns nullopt with *error_msg set on a malformed value.
 [[nodiscard]] std::optional<std::vector<LoraChoice>> ParseLoraChoices(

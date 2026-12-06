@@ -402,7 +402,7 @@ private:
   std::vector<std::uint8_t> abliteration_add_sites_;
   std::uint32_t abliteration_add_first_{0};
   /// ConfigureLora: the stacked adapters while ON, their device words
-  /// ([adapted matrices][kMaxSessionLoras] LoraWord, allocated when first
+  /// ([adapted matrices][stack stride] LoraWord, allocated when first
   /// turned ON and kept: graph arguments point at it; shared with checkpoint
   /// views) and which adapted matrices any of them adapts.
   std::shared_ptr<const adapt::SessionLoras> lora_;

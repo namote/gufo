@@ -991,8 +991,6 @@ int main(int argc, char** argv) {
       auto loras = stacked;
       if (mtp_pair) {
         auto names = stacked_choices;
-        while (names.size() + 2 > gufo::adapt::kMaxSessionLoras)
-          names.pop_back();
         names.push_back({"mtp_v", std::nullopt});
         names.push_back({"mtp_eh", std::nullopt});
         loras = std::make_shared<const gufo::adapt::SessionLoras>(

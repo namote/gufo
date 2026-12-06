@@ -11,7 +11,7 @@
 
 namespace gufo::kernels::rocm::adapt {
 
-/// t ([rows][kMaxSessionLoras * t_rank]) = each row's stacked A x, scaled;
+/// t ([rows][stack stride * t_rank]) = each row's stacked A x, scaled;
 /// x F32 or F16 rows. Inactive rows retain their output.
 /// `row_map` picks each launch row's source row, x row and expert pair
 /// (LoraRows; {} for a dense matrix).

@@ -132,7 +132,7 @@ void QwenLoraPass::AfterOutputs(
       any |= active && end > previous;
       previous = end;
       spans[i] = {end, active ? r.words + static_cast<std::size_t>(m) *
-                                              lora::kMaxSessionLoras
+                                              device_->StackStride()
                               : nullptr};
     }
     if (!any)

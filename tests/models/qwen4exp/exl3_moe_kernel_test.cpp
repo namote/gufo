@@ -2410,10 +2410,10 @@ void RoutedLora(unsigned rows, int bits) {
     slots.push_back(
         {halves(p->a), halves(p->folded), rank, p->in, p->out, experts, 1.0F});
   auto* d_slots = buffers.Copy(slots);
-  std::vector<ka::LoraWord> words(3 * ka::kMaxSessionLoras,
+  std::vector<ka::LoraWord> words(3 * ka::kDefaultStackStride,
                                   ka::LoraWord{-1, 0.0F});
   for (int m = 0; m < 3; ++m)
-    words[m * ka::kMaxSessionLoras] = {m, 1.0F};
+    words[m * ka::kDefaultStackStride] = {m, 1.0F};
   auto* d_words = buffers.Copy(words);
   auto* t = buffers.Make<float>(std::size_t{assignments} * ka::kTRowFloats);
   auto* dx = buffers.Copy(input);
@@ -2428,7 +2428,7 @@ void RoutedLora(unsigned rows, int bits) {
     s.down_exponents = buffers.Make<std::int32_t>(assignments);
     s.routed_input = buffers.Make<std::uint16_t>(assignments * 2 * k);
     const auto span = [&](int m) {
-      return ka::LoraSpan{assignments, d_words + m * ka::kMaxSessionLoras};
+      return ka::LoraSpan{assignments, d_words + m * ka::kDefaultStackStride};
     };
     gpu::Exl3RoutedHooks hooks;
     hooks.gate_up = [&](float* gate_y, float* up_y) {

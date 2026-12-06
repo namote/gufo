@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace gufo::adapt {
 
@@ -38,12 +39,9 @@ std::size_t LoraRegistry::Find(std::string_view name) const noexcept {
 }
 
 SessionLoras LoraRegistry::Select(std::span<const LoraChoice> choices) const {
-  if (choices.size() > kMaxSessionLoras)
-    throw std::invalid_argument("a request stacks at most " +
-                                std::to_string(kMaxSessionLoras) +
-                                " LoRA adapters");
   SessionLoras out;
   std::vector<LoraIdentity> ids;
+  std::unordered_set<std::size_t> selected;
   for (const auto& choice : choices) {
     const auto index = Find(choice.name);
     if (index == adapters_.size()) {
@@ -55,10 +53,9 @@ SessionLoras LoraRegistry::Select(std::span<const LoraChoice> choices) const {
           (loaded.empty() ? std::string("; none is loaded (--lora)")
                           : "; loaded: " + loaded));
     }
-    for (const auto& e : out.entries)
-      if (e.adapter == index)
-        throw std::invalid_argument("lora adapter '" + choice.name +
-                                    "' is named twice");
+    if (!selected.insert(index).second)
+      throw std::invalid_argument("lora adapter '" + choice.name +
+                                  "' is named twice");
     const float scale = choice.scale.value_or(adapters_[index].default_scale);
     out.entries.push_back({index, scale});
     ids.push_back({adapters_[index].adapter->identity, scale});

@@ -418,13 +418,13 @@ struct Engine::Impl {
         role, ip < 0 ? adapt::kGlobalLayer : static_cast<std::uint32_t>(ip));
   }
   /// `ss`'s words for adapted matrix `m`, or null when it does not adapt it.
-  static const LoraWord* LoraWords(const Session* ss, int m) {
+  const LoraWord* LoraWords(const Session* ss, int m) const {
     if (ss == nullptr || m < 0 || !ss->lora_words_ ||
         static_cast<std::size_t>(m) >= ss->lora_mask_.size() ||
         !ss->lora_mask_[static_cast<std::size_t>(m)])
       return nullptr;
     return static_cast<const LoraWord*>(ss->lora_words_.get()) +
-           static_cast<std::size_t>(m) * adapt::kMaxSessionLoras;
+           static_cast<std::size_t>(m) * lora->StackStride();
   }
   [[nodiscard]] bool LoraAdapts(LoraPass pass, adapt::MatrixRole role,
                                 int ip) const {

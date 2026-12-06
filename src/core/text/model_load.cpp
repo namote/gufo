@@ -42,11 +42,6 @@ bool FingerprintArtifact(std::string_view label, const core::GgufReader& reader,
 bool LoadTextModel(const TextModelSpec& requested, LoadedTextModel& loaded,
                    std::string* error) {
   std::string why;
-  if (requested.standalone && requested.lora.size() > adapt::kMaxSessionLoras) {
-    SetError(error, "requested LoRA stack exceeds " +
-                        std::to_string(adapt::kMaxSessionLoras) + " adapters");
-    return false;
-  }
   auto reader = cli::OpenModelArtifact(requested.path, &why);
   if (!reader) {
     auto unsized = core::GgufReader::OpenFile(requested.path, nullptr,

@@ -18,7 +18,7 @@ namespace {
 
 namespace lora = kernels::rocm::adapt;
 
-/// Bytes of each stream's delta scratch: its rows ([kMaxSessionLoras x
+/// Bytes of each stream's delta scratch: its rows ([stack stride x
 /// t_rank] floats each) are the rows of one shrink/expand launch pair, so a
 /// whole prompt chunk or its routed assignments usually take one pair.
 constexpr std::size_t kLoraScratchBytes = std::size_t{8} << 20;
@@ -467,7 +467,7 @@ const LoraWord* Executor::LoraWords(const Session& session,
       !session.lora_matrices_[matrix])
     return nullptr;
   return session.lora_words_.get() +
-         static_cast<std::size_t>(matrix) * lora::kMaxSessionLoras;
+         static_cast<std::size_t>(matrix) * lora_->bank->StackStride();
 }
 
 bool Executor::ApplyHead(std::span<const LoraSpan> spans, const float* x,

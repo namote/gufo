@@ -1,6 +1,6 @@
 // Multi-LoRA shrink/expand for the per-session additive layer. Rows of a
 // pass belong to sessions in contiguous spans; each span names its session's
-// device words for one matrix: up to kMaxSessionLoras (slot, scale) pairs, slot
+// device words for one matrix: up to row_map.stack (slot, scale) pairs, slot
 // -1 for none. A slot is one adapter's (A, B) pair of that matrix in the
 // model's device slot table. Kernels read words and slots at run time, so a
 // captured graph follows changes of scales and adapter choice; only a
@@ -12,7 +12,7 @@
 // brow(c) = col_base + c, or map[c] (negative: column skipped). Columns of
 // y at -infinity stay -infinity. A and B are F16, sums FP32; x may be F32
 // or F16 rows and y F32 or F16 rows (an F16 y is rounded once per add).
-// t rows hold kMaxSessionLoras x t_rank values (LoraTRank).
+// t rows hold row_map.stack x t_rank values (LoraTRank).
 //
 // Both kernels take blocks of neighbouring launch rows and group the rows
 // of a block that read the same A (shrink) or the same B pairs (expand):
@@ -51,9 +51,12 @@ constexpr unsigned kExpandRankChunk = 8;  // B halves held in registers
 __device__ __forceinline__ const LoraWord* RowWords(const LoraSpans& spans,
                                                     std::uint32_t row) {
   row += spans.first_row;
-  if (!spans.table) return spans.count && row < spans.single.end_row ? spans.single.words : nullptr;
+  if (!spans.table)
+    return spans.count && row < spans.single.end_row ? spans.single.words
+                                                     : nullptr;
   for (std::uint32_t i = 0; i < spans.count; ++i)
-    if (row < spans.table[i].end_row) return spans.table[i].words;
+    if (row < spans.table[i].end_row)
+      return spans.table[i].words;
   return nullptr;
 }
 
@@ -113,7 +116,7 @@ __global__ void __launch_bounds__(kShrinkThreads)
   __shared__ float partial[kWarps][kValues];
   const std::uint32_t row0 = blockIdx.x * block_rows;
   const unsigned j = blockIdx.y;
-  const std::size_t t_ld = std::size_t{kMaxSessionLoras} * t_rank;
+  const std::size_t t_ld = std::size_t{row_map.stack} * t_rank;
   if (threadIdx.x < kShrinkRows) {
     const __half* a = nullptr;
     const X* xr = nullptr;
@@ -230,33 +233,14 @@ __global__ void __launch_bounds__(kExpandThreads)
                      LoraSpans spans, const float* __restrict__ t,
                      std::uint32_t rows, LoraRows row_map,
                      std::uint32_t t_rank) {
-  __shared__ const __half* row_b[kExpandRows][kMaxSessionLoras];
-  __shared__ std::int32_t row_slot[kExpandRows][kMaxSessionLoras];
-  __shared__ std::int32_t row_y[kExpandRows];
+  __shared__ const LoraWord* row_words[kExpandRows];
+  __shared__ std::int32_t row_expert[kExpandRows], row_y[kExpandRows];
   const std::uint32_t row0 = blockIdx.y * kExpandRows;
   if (threadIdx.x < kExpandRows) {
-    const std::uint32_t i = row0 + threadIdx.x;
-    const std::int32_t src = i < rows ? SourceRow(row_map, i) : -1;
-    const LoraWord* words =
-        src >= 0 ? RowWords(spans, static_cast<std::uint32_t>(src)) : nullptr;
-    for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
-      const __half* b = nullptr;
-      std::int32_t slot_index = -1;
-      if (words != nullptr) {
-        const LoraWord word = words[j];
-        if (word.slot >= 0) {
-          const LoraSlot slot = slots[word.slot];
-          const int pair =
-              RowPair(slot, row_map, static_cast<std::uint32_t>(src));
-          if (pair >= 0 && slot.rank <= t_rank) {
-            b = slot.b + std::size_t(pair) * slot.out * slot.rank;
-            slot_index = word.slot;
-          }
-        }
-      }
-      row_b[threadIdx.x][j] = b;
-      row_slot[threadIdx.x][j] = slot_index;
-    }
+    const auto i = row0 + threadIdx.x;
+    const auto src = i < rows ? SourceRow(row_map, i) : -1;
+    row_words[threadIdx.x] = src >= 0 ? RowWords(spans, src) : nullptr;
+    row_expert[threadIdx.x] = src >= 0 && row_map.ids ? row_map.ids[src] : 0;
     row_y[threadIdx.x] = src;
   }
   __syncthreads();
@@ -267,14 +251,10 @@ __global__ void __launch_bounds__(kExpandThreads)
       map != nullptr ? map[c] : static_cast<std::int32_t>(col_base + c);
   if (brow < 0)
     return;
-  const std::size_t t_ld = std::size_t{kMaxSessionLoras} * t_rank;
+  const std::size_t t_ld = std::size_t{row_map.stack} * t_rank;
   std::uint32_t pending = 0;
   for (unsigned r = 0; r < kExpandRows; ++r) {
-    bool any = false;
-#pragma unroll
-    for (unsigned j = 0; j < kMaxSessionLoras; ++j)
-      any = any || row_b[r][j] != nullptr;
-    if (any)
+    if (row_words[r])
       pending |= 1U << r;
   }
   while (pending != 0) {
@@ -283,25 +263,25 @@ __global__ void __launch_bounds__(kExpandThreads)
     for (unsigned r = 0; r < kExpandRows; ++r) {
       if (((pending >> r) & 1U) == 0)
         continue;
-      bool same = true;
-#pragma unroll
-      for (unsigned j = 0; j < kMaxSessionLoras; ++j)
-        same = same && row_b[r][j] == row_b[first][j];
-      if (same)
+      if (row_words[r] == row_words[first] &&
+          row_expert[r] == row_expert[first])
         group |= 1U << r;
     }
     pending &= ~group;
     float acc[kExpandRows] = {};
     bool any = false;
-    for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
-      const __half* bj = row_b[first][j];
-      if (bj == nullptr)
+    for (unsigned j = 0; j < row_map.stack; ++j) {
+      const auto word = row_words[first][j];
+      if (word.slot < 0)
         continue;
-      const LoraSlot& slot = slots[row_slot[first][j]];
-      if (static_cast<std::uint32_t>(brow) >= slot.out)
+      const auto& slot = slots[word.slot];
+      const int pair = RowPair(slot, row_map, row_y[first]);
+      if (pair < 0 || slot.rank > t_rank ||
+          static_cast<std::uint32_t>(brow) >= slot.out)
         continue;
       any = true;
-      const __half* b = bj + std::size_t(brow) * slot.rank;
+      const __half* b =
+          slot.b + (std::size_t(pair) * slot.out + brow) * slot.rank;
       const float* tj = t + std::size_t{row0} * t_ld + std::size_t{j} * t_rank;
       for (std::uint32_t k0 = 0; k0 < slot.rank; k0 += kExpandRankChunk) {
         const unsigned count = slot.rank - k0 < kExpandRankChunk
@@ -334,28 +314,26 @@ __global__ void __launch_bounds__(kExpandThreads)
   }
 }
 
-/// Whether any span carries words.
 /// `rows` launch rows (LoraRows) of x ([.][ldx], F32 or F16) into t
-/// ([rows][kMaxSessionLoras * t_rank]). Spans count source rows of this
+/// ([rows][row_map.stack * t_rank]). Spans count source rows of this
 /// launch (end rows already relative to its first source row).
 template<typename X>
 inline void LaunchLoraShrink(const X* x, std::uint32_t ldx,
-                             const LoraSlot* slots,
-                             LoraSpans spans, float* t,
+                             const LoraSlot* slots, LoraSpans spans, float* t,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
                              std::uint32_t t_rank = kDefaultRankStride) {
-  if (rows == 0 || (!spans.count || (!spans.table && !spans.single.words)))
+  if (!row_map.stack || rows == 0 ||
+      (!spans.count || (!spans.table && !spans.single.words)))
     return;
   // Routed rows in token order rarely share an expert: a block per row
   // keeps them in parallel. Dense rows and expert-sorted lists group.
   const std::uint32_t block_rows =
       row_map.ids != nullptr && row_map.list == nullptr ? 1 : kShrinkRows;
-  hipLaunchKernelGGL(
-      LoraShrinkKernel<X>,
-      dim3((rows + block_rows - 1) / block_rows, kMaxSessionLoras),
-      dim3(kShrinkThreads), 0, stream, x, ldx, slots, spans, t, rows, row_map,
-      t_rank, block_rows);
+  hipLaunchKernelGGL(LoraShrinkKernel<X>,
+                     dim3((rows + block_rows - 1) / block_rows, row_map.stack),
+                     dim3(kShrinkThreads), 0, stream, x, ldx, slots, spans, t,
+                     rows, row_map, t_rank, block_rows);
 }
 
 /// y[row][c] += the stacked deltas for c in [0, cols) (see the header); y
@@ -363,12 +341,12 @@ inline void LaunchLoraShrink(const X* x, std::uint32_t ldx,
 template<typename Y>
 inline void LaunchLoraExpand(Y* y, std::uint32_t ldy, std::uint32_t cols,
                              const std::int32_t* map, std::uint32_t col_base,
-                             const LoraSlot* slots,
-                             LoraSpans spans, const float* t,
-                             std::uint32_t rows, hipStream_t stream,
-                             LoraRows row_map = {},
+                             const LoraSlot* slots, LoraSpans spans,
+                             const float* t, std::uint32_t rows,
+                             hipStream_t stream, LoraRows row_map = {},
                              std::uint32_t t_rank = kDefaultRankStride) {
-  if (rows == 0 || cols == 0 || (!spans.count || (!spans.table && !spans.single.words)))
+  if (!row_map.stack || rows == 0 || cols == 0 ||
+      (!spans.count || (!spans.table && !spans.single.words)))
     return;
   hipLaunchKernelGGL(LoraExpandKernel<Y>,
                      dim3((cols + kExpandThreads - 1) / kExpandThreads,
@@ -392,13 +370,15 @@ struct DecodeGroup {
   DecodeGeometry g;
   const LoraDecodeProjection* projections;
   LoraDecodeProjection single;
-  __device__ const LoraDecodeProjection& At(unsigned p) const { return projections ? projections[p] : single; }
+  __device__ const LoraDecodeProjection& At(unsigned p) const {
+    return projections ? projections[p] : single;
+  }
 };
 
 __device__ __forceinline__ float* DecodePartials(const DecodeGeometry& g,
                                                  unsigned p, unsigned row,
                                                  unsigned j) {
-  return g.partial + ((std::size_t{p} * g.rows + row) * kMaxSessionLoras + j) *
+  return g.partial + ((std::size_t{p} * g.rows + row) * g.map.stack + j) *
                          g.rank * g.splits;
 }
 
@@ -418,7 +398,7 @@ __global__ void __launch_bounds__(kShrinkThreads)
       const auto* words = RowWords(group.At(p).spans, row);
       if (!words)
         continue;
-      for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
+      for (unsigned j = 0; j < g.map.stack; ++j) {
         if (words[j].slot < 0)
           continue;
         const auto& slot = g.slots[words[j].slot];
@@ -474,7 +454,7 @@ __global__ void __launch_bounds__(kExpandThreads)
                                            : std::int64_t(dst.col_base + c));
   float delta = 0;
   bool written = false;
-  for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
+  for (unsigned j = 0; j < g.map.stack; ++j) {
     if (words[j].slot < 0)
       continue;
     const auto& slot = g.slots[words[j].slot];
@@ -527,29 +507,30 @@ void LoraShrink(const __half* x, std::uint32_t ldx, const LoraSlot* slots,
 
 void LoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
                 const std::int32_t* map, std::uint32_t col_base,
-                const LoraSlot* slots, LoraSpans spans,
-                const float* t, std::uint32_t rows, hipStream_t stream,
-                LoraRows row_map, std::uint32_t t_rank) {
+                const LoraSlot* slots, LoraSpans spans, const float* t,
+                std::uint32_t rows, hipStream_t stream, LoraRows row_map,
+                std::uint32_t t_rank) {
   LaunchLoraExpand(y, ldy, cols, map, col_base, slots, spans, t, rows, stream,
                    row_map, t_rank);
 }
 
 void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
                 const std::int32_t* map, std::uint32_t col_base,
-                const LoraSlot* slots, LoraSpans spans,
-                const float* t, std::uint32_t rows, hipStream_t stream,
-                LoraRows row_map, std::uint32_t t_rank) {
+                const LoraSlot* slots, LoraSpans spans, const float* t,
+                std::uint32_t rows, hipStream_t stream, LoraRows row_map,
+                std::uint32_t t_rank) {
   LaunchLoraExpand(y, ldy, cols, map, col_base, slots, spans, t, rows, stream,
                    row_map, t_rank);
 }
 
 bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
                    const LoraSlot* slots,
-                   std::span<const LoraDecodeProjection> projections, std::span<LoraDecodeProjection> device_projections,
+                   std::span<const LoraDecodeProjection> projections,
+                   std::span<LoraDecodeProjection> device_projections,
                    std::uint32_t rows, LoraRows row_map, std::uint32_t t_rank,
                    std::uint32_t compute_units, std::span<float> scratch,
                    hipStream_t stream) {
-  if (projections.empty() || !rows)
+  if (projections.empty() || !rows || !row_map.stack)
     return true;
   unsigned cols = 0;
   for (const auto& view : projections) {
@@ -562,10 +543,12 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
   DecodeGroup group{};
   const auto small_rows = row_map.ids ? kExpandRows : kShrinkRows;
   if (row_map.list || input_rows > small_rows || !ldx || !t_rank ||
-      !compute_units || (projections.size() > 1 && projections.size() > device_projections.size()))
+      !compute_units ||
+      (projections.size() > 1 &&
+       projections.size() > device_projections.size()))
     return false;
   const std::size_t per_split =
-      projections.size() * rows * kMaxSessionLoras * t_rank;
+      projections.size() * rows * row_map.stack * t_rank;
   // Narrow K stripes still expose one block per CU on the loaded device
   // when just one token and one adapter rank are live.
   const auto grain =
@@ -578,10 +561,11 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
   // gfx1151 has 64 KiB of LDS per workgroup.
   if (std::max<std::size_t>(tile, t_rank) * sizeof(float) > 64 * 1024)
     return false;
-  if (projections.size() == 1) group.single = projections.front();
+  if (projections.size() == 1)
+    group.single = projections.front();
   else {
     group.projections = device_projections.data();
-    UploadDescriptorTable(device_projections.data(),projections,stream);
+    UploadDescriptorTable(device_projections.data(), projections, stream);
   }
   group.g = {x,
              x_half,

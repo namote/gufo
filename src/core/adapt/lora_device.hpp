@@ -56,6 +56,9 @@ public:
     return matrices_[m]->out;
   }
   [[nodiscard]] int Matrix(MatrixRole role, std::uint32_t layer) const noexcept;
+  [[nodiscard]] std::uint32_t StackStride() const noexcept {
+    return capacities_.lora_stack;
+  }
   [[nodiscard]] std::size_t ScratchFloats() const noexcept;
   [[nodiscard]] std::vector<Word> Words(const SessionLoras& loras,
                                         std::vector<bool>* mask) const;

@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <string>
+#include <unordered_set>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
@@ -105,6 +106,7 @@ std::optional<LoraSpec> ParseLoraSpec(std::string_view text,
 std::optional<std::vector<LoraChoice>> ParseLoraChoices(
     const json::Value& value, std::string* error_msg) {
   std::vector<LoraChoice> out;
+  std::unordered_set<std::string> names;
   const auto one = [&](const json::Value& item) {
     LoraChoice choice;
     if (item.is_string()) {
@@ -133,19 +135,13 @@ std::optional<std::vector<LoraChoice>> ParseLoraChoices(
     }
     if (!ValidLoraName(choice.name))
       return Fail(error_msg, "invalid lora adapter name '" + choice.name + "'");
-    for (const auto& seen : out)
-      if (seen.name == choice.name)
-        return Fail(error_msg,
-                    "lora adapter '" + choice.name + "' is named twice");
+    if (!names.insert(choice.name).second)
+      return Fail(error_msg,
+                  "lora adapter '" + choice.name + "' is named twice");
     out.push_back(std::move(choice));
     return true;
   };
   if (value.is_array()) {
-    if (value.size() > kMaxSessionLoras) {
-      Fail(error_msg, "'lora' stacks at most " +
-                          std::to_string(kMaxSessionLoras) + " adapters");
-      return std::nullopt;
-    }
     for (const auto& item : value.items())
       if (!one(item))
         return std::nullopt;

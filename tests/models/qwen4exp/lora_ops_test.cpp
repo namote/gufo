@@ -117,11 +117,11 @@ DeviceSlot UploadSlot(const LoraTarget& target) {
   return device;
 }
 
-using Words = std::array<ka::LoraWord, ka::kMaxSessionLoras>;
+using Words = std::vector<ka::LoraWord>;
 
 Words MakeWords(std::initializer_list<ka::LoraWord> chosen) {
-  Words words;
-  words.fill({-1, 0.0f});
+  Words words(std::max<std::size_t>(ka::kDefaultStackStride, chosen.size()),
+              {-1, 0.0f});
   std::copy(chosen.begin(), chosen.end(), words.begin());
   return words;
 }
@@ -142,13 +142,18 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
   for (const auto& slot : slots)
     table.push_back(slot.slot);
   auto* d_slots = Upload(table);
+  unsigned stack = ka::kDefaultStackStride;
+  for (const auto* w : words)
+    if (w)
+      stack = std::max<unsigned>(stack, w->size());
   std::vector<ka::LoraSpan> spans;
   std::vector<ka::LoraWord*> owned;
   for (std::size_t i = 0; i < ends.size(); ++i) {
     ka::LoraWord* device = nullptr;
     if (words[i]) {
-      device =
-          Upload(std::vector<ka::LoraWord>(words[i]->begin(), words[i]->end()));
+      auto padded = *words[i];
+      padded.resize(stack, {-1, 0.0f});
+      device = Upload(padded);
       owned.push_back(device);
     }
     spans.push_back({ends[i], device});
@@ -162,11 +167,10 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
   for (const auto& slot : table)
     rank = std::max(rank, slot.rank);
   const auto stride = ka::LoraTRank(rank);
-  Check(hipMalloc(
-      &d_t, std::size_t{rows} * ka::kMaxSessionLoras * stride * sizeof(float)));
+  Check(hipMalloc(&d_t, std::size_t{rows} * stack * stride * sizeof(float)));
   std::int32_t* d_map = map ? Upload(*map) : nullptr;
   std::int32_t* d_ids = ids ? Upload(*ids) : nullptr;
-  const ka::LoraRows row_map{d_ids, x_div};
+  const ka::LoraRows row_map{d_ids, x_div, nullptr, nullptr, 0, stack};
   auto* table_spans = Upload(spans);
   const ka::LoraSpans device_spans{table_spans,
                                    static_cast<std::uint32_t>(spans.size())};
@@ -275,6 +279,12 @@ void MixedAndStacked(std::mt19937& rng) {
                             x, in, y0, out);
   Expect(Close(wide, want, 2e-3f, "nine spans"),
          "nine spans preserve row selection");
+  const auto five = MakeWords({{0, 1}, {1, 0.5f}, {0, -1}, {1, -0.5f}, {0, 1}});
+  const auto stack5 = RunPass(slots, {9}, {&five}, x, in, y0, out);
+  auto expected = y0;
+  gufo::adapt::LoraDeltaRows(first, 1.0f, x, expected, 9);
+  Expect(Close(stack5, expected, 2e-3f, "five stacked adapters"),
+         "fifth adapter contributes");
   bool untouched = true;
   for (std::size_t i = std::size_t{3} * out; i < std::size_t{5} * out; ++i)
     untouched = untouched && std::bit_cast<std::uint32_t>(got[i]) ==
@@ -490,7 +500,7 @@ void GroupedDecode(std::mt19937& rng, std::uint32_t compute_units) {
   constexpr unsigned rank = ka::LoraTRank(9);
   // Force several waves of K into each of three splits.
   constexpr unsigned floats =
-      3 * rows * views.size() * ka::kMaxSessionLoras * rank;
+      3 * rows * views.size() * ka::kDefaultStackStride * rank;
   float* t = nullptr;
   Check(hipMalloc(&t, floats * sizeof(float)));
   const ka::LoraRows row_map{di, used, nullptr, nullptr, 0};
@@ -651,7 +661,7 @@ void SortedList(std::mt19937& rng) {
   const std::uint32_t t_rank = ka::LoraTRank(24);
   constexpr std::uint32_t chunk = 40;  // not a multiple of the block rows
   float* d_t = nullptr;
-  Check(hipMalloc(&d_t, std::size_t{chunk} * ka::kMaxSessionLoras * t_rank *
+  Check(hipMalloc(&d_t, std::size_t{chunk} * ka::kDefaultStackStride * t_rank *
                             sizeof(float)));
   for (std::uint32_t at = 0; at < list_rows; at += chunk) {
     const auto n = std::min(chunk, list_rows - at);

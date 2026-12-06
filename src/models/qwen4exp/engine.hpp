@@ -269,7 +269,7 @@ public:
   }
   /// Every loaded adapter stacked in load order at its `--lora` scale (the
   /// CLI's prompt and bench); null without any. Throws
-  /// std::invalid_argument for more than adapt::kMaxSessionLoras.
+  /// std::invalid_argument for unknown or repeated adapter names.
   [[nodiscard]] std::shared_ptr<const adapt::SessionLoras> AllLoras() const;
   /// Test statistic: batched MTP catch-ups whose cohort mixed two or more
   /// KV-only sessions with proposing ones (counted when received; models

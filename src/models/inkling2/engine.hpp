@@ -201,7 +201,7 @@ private:
   std::vector<std::shared_ptr<mem::Region>> kvarn_regions_;
   /// Per-session LoRA (Engine::ConfigureLora): the selection, the adapted
   /// matrices (one bit per adapt::LoraDevice matrix) and the device
-  /// words ([matrix][adapt::kMaxSessionLoras] LoraWord); null without any.
+  /// words ([matrix][stack stride] LoraWord); null without any.
   std::shared_ptr<const adapt::SessionLoras> lora_;
   std::vector<bool> lora_mask_;
   std::shared_ptr<void> lora_words_;

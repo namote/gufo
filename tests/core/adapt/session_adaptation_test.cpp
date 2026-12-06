@@ -89,13 +89,15 @@ void RequestCases() {
   c = Parse(R"(["a", {"name": "b", "scale": -1}])", &error);
   Expect(c && c->size() == 2 && (*c)[0].name == "a" && (*c)[1].scale == -1.0f,
          "stacking in order");
+  c = Parse(R"(["a","b","c","d","e"])", &error);
+  Expect(c && c->size() == 5 && c->back().name == "e",
+         "five adapters in request order");
   c = Parse("[]", &error);
   Expect(c && c->empty(), "an empty array selects none");
   for (const auto* bad :
-       {R"(["a", "a"])", R"(["a","b","c","d","e"])", R"(7)",
-        R"({"name": "a", "scale": "1"})", R"({"name": "a", "scale": 17})",
-        R"({"name": "a", "weight": 1})", R"({"scale": 1})", R"("bad name")",
-        R"([["a"]])"}) {
+       {R"(["a", "a"])", R"(7)", R"({"name": "a", "scale": "1"})",
+        R"({"name": "a", "scale": 17})", R"({"name": "a", "weight": 1})",
+        R"({"scale": 1})", R"("bad name")", R"([["a"]])"}) {
     error.clear();
     Expect(!Parse(bad, &error) && !error.empty(),
            std::string("refused: ") + bad);

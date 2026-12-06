@@ -4,7 +4,7 @@
 // Per-session multi-LoRA of the Qwen 27B runtime: device residency of every
 // loaded adapter (QwenLoraDevice, shared by every session of a model), and the
 // after-matrix hooks of one forward pass (QwenLoraPass) over the rows of its
-// sessions. Each session owns its device words ([matrix][kMaxSessionLoras] slot
+// sessions. Each session owns its device words ([matrix][stack stride] slot
 // and scale), which the shrink/expand kernels read at run time, so a captured
 // decode graph follows changes of adapters and scales; only a change of the set
 // of adapted matrices changes the launched kernels (and the graph key).
@@ -47,7 +47,7 @@ std::unique_ptr<const QwenLoraDevice> UploadQwenLoras(
     const models::QwenModelWeights& weights, std::string* error);
 
 /// One session's rows of a pass: rows [previous end_row, end_row) read
-/// `words` ([matrix][kMaxSessionLoras], null for a session without LoRA)
+/// `words` ([matrix][stack stride], null for a session without LoRA)
 /// where `mask` (one bit per QwenLoraDevice matrix) is set.
 struct QwenLoraRows {
   std::uint32_t end_row{0};
