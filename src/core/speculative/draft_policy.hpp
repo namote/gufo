@@ -6,6 +6,8 @@
 #include <string_view>
 
 namespace gufo::speculative {
+
+inline constexpr std::uint32_t kDefaultDraftTokens = 7;
 enum class DFlashDraftPolicy : std::uint32_t { kFixed, kAdaptive };
 
 [[nodiscard]] inline DFlashDraftPolicy ParseDFlashDraftPolicy(

@@ -20,6 +20,7 @@
 /// launch is asynchronous on `stream`. Weights referenced here are device
 /// pointers in their GGUF encoding.
 #include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
+#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
 namespace gufo::adapt {
@@ -270,7 +271,7 @@ void KvarnQuantizeGroups(const __half* k_rows, const __half* v_rows,
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
 struct RollbackRows {
-  float* rows[7]{};
+  float* rows[kProposalRows]{};
 };
 
 // Recurrent rollback of an n-token speculative batch (n > 1): the batch
@@ -340,7 +341,7 @@ bool CopyGdnHistories(const GdnRestoreLayers& layers, std::uint32_t conv_elems,
 /// the chain past kGdnChainRows, so a pass never overwrites a slot it replays.
 inline constexpr std::uint32_t kGdnChainSlots = 24;
 inline constexpr std::uint32_t kGdnChainRows = 16;
-static_assert(kGdnChainSlots >= kGdnChainRows + 8);
+static_assert(kGdnChainSlots >= kGdnChainRows + kRecurrentTileRows);
 static_assert(kGdnChainSlots <= 32);  // GdnChainWords::round
 struct GdnChainWords {
   std::uint32_t start;  ///< first ring slot of the chain
@@ -1304,17 +1305,17 @@ void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
 // FP64, matching SamplerState; output values remain the original logits.
 struct GreedyPenaltyRows {
   const sampling::TokenPenalty* penalties;
-  std::uint32_t offsets[8]{};
+  std::uint32_t offsets[kProposalRows + 1]{};
   /// The Han offset of each row (SamplerState::han_bias of that row's
   /// tentative state, so a row after a drafted reasoning end gets the
   /// answer offset), added in FP64 after the penalties to every token of
   /// this device set (sampling::TokenSet layout); a null set skips it.
   const std::uint32_t* han_tokens{nullptr};
-  double han_bias[7]{};
+  double han_bias[kProposalRows]{};
   /// Each row's dense device logit-bias row (SamplerState::logit_bias of
   /// that row's tentative state), added after the Han offset (FP64 in the
   /// argmax); null skips it.
-  const float* logit_bias[7]{};
+  const float* logit_bias[kProposalRows]{};
 };
 struct PenaltyArgmaxCandidate {
   double value;

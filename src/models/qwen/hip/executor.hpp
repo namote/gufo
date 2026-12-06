@@ -424,7 +424,9 @@ public:
   [[nodiscard]] std::uint64_t RecurrentIoIdentity() const noexcept;
   [[nodiscard]] bool BeginSsmReplayCapture();
   void DisableSsmReplayCapture();
-  void MarkSsmReplayPosition(std::uint32_t position) noexcept;
+  void MarkSsmReplayPosition(std::uint32_t position,
+                             bool end_of_launch = true) noexcept;
+  std::vector<std::uint8_t> replay_ends_;
   [[nodiscard]] bool CanReplaySsmPosition(
       std::uint32_t position) const noexcept;
   [[nodiscard]] SsmReplayCapture GetSsmReplayCapture() const noexcept;
@@ -630,6 +632,8 @@ public:
       const models::qwen::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
       bool shared_scratch = false, bool shared_kv = false);
+  [[nodiscard]] static std::size_t ReplayBytes(
+      const models::qwen::ModelConfig& config, std::size_t rows);
   [[nodiscard]] static std::size_t RecurrentStateBytes(
       const models::qwen::ModelConfig& config, QwenExecutionPolicy policy);
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
@@ -667,7 +671,9 @@ private:
   }
   void AllocateRecurrentSnapshot();
   void SyncLivePointers() noexcept;
+  void SetDraftWidth(std::uint32_t width);
   [[nodiscard]] bool AllocateSsmReplayLog();
+  std::size_t replay_rows_{kDefaultSsmReplayRows};
   void PointPassScratch(const QwenPassScratchSet& set) noexcept;
 
   models::qwen::ModelConfig config_;
@@ -1026,18 +1032,25 @@ private:
   /// the session's own set.
   class PassScratchLease {
   public:
-    explicit PassScratchLease(QwenGpuExecutor& executor)
-        : executor_(executor), leased_(executor.arena_.BeginPassScratch()) {}
+    explicit PassScratchLease(QwenGpuExecutor& executor,
+                              bool keep_hidden = true)
+        : executor_(executor),
+          leased_(executor.arena_.BeginPassScratch()),
+          keep_hidden_(keep_hidden) {}
     ~PassScratchLease() {
-      if (leased_)
-        executor_.ReturnPassScratch();
+      if (leased_) {
+        if (keep_hidden_)
+          executor_.ReturnPassScratch();
+        else
+          executor_.arena_.EndPassScratch();
+      }
     }
     PassScratchLease(const PassScratchLease&) = delete;
     PassScratchLease& operator=(const PassScratchLease&) = delete;
 
   private:
     QwenGpuExecutor& executor_;
-    bool leased_;
+    bool leased_, keep_hidden_;
   };
   void ReturnPassScratch() noexcept;
   std::function<bool()> cancellation_check_;

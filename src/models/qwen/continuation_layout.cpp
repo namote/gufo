@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/models/qwen/continuation_frontier.hpp"
 #include "src/models/qwen/hip/kvarn_layout.hpp"
 
 namespace gufo::models::qwen {
@@ -39,8 +40,13 @@ bool ContinuationMetadata::ImageMatches(
 
 ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
                                        hip::QwenExecutionPolicy policy,
-                                       std::uint32_t context)
-    : context_(context) {
+                                       std::uint32_t context,
+                                       std::uint32_t draft_tokens)
+    : context_(context),
+      frontier_prefix_bytes_(
+          std::max(kContinuationFrontierMetadataBytes,
+                   sizeof(FrontierMetadata) + (std::size_t{draft_tokens} + 2) *
+                                                  sizeof(std::uint32_t))) {
   if (const auto unsupported = hip::QwenContinuationUnsupportedReason(policy);
       !unsupported.empty())
     throw std::invalid_argument(std::string(unsupported));
@@ -125,8 +131,7 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
         0, kv_version);
   }
   add(ContinuationPart::kFrontier, 0,
-      kContinuationFrontierMetadataBytes +
-          Product({c.vocab_size, sizeof(float)}));
+      frontier_prefix_bytes_ + Product({c.vocab_size, sizeof(float)}));
   // Qwen private state never names rows (cache::PrivateStateBytes is then
   // state_bytes; row-sized private state exists only in Flash-Next KVarN).
   for ([[maybe_unused]] const auto& component : components_)

@@ -46,9 +46,9 @@ void TestConcurrentSsmRecurrence() {
   constexpr std::size_t conv_per_sequence = layers * qkv * 4;
   constexpr std::size_t state_per_sequence = layers * heads * dim * dim;
   constexpr std::size_t replay_qkv =
-      layers * gufo::hip::kSsmReplayCapacity * qkv;
+      layers * gufo::hip::kDefaultSsmReplayRows * qkv;
   constexpr std::size_t replay_control =
-      layers * gufo::hip::kSsmReplayCapacity * heads;
+      layers * gufo::hip::kDefaultSsmReplayRows * heads;
   const auto values = [](std::size_t size, float phase) {
     std::vector<float> result(size);
     for (std::size_t i = 0; i < size; ++i)

@@ -6,7 +6,9 @@
 #include <string>
 #include <tuple>
 
+#include "src/core/text/capacities.hpp"
 #include "src/models/qwen/continuation_frontier.hpp"
+#include "src/models/qwen/dflash_policy.hpp"
 
 namespace qwen = gufo::models::qwen;
 namespace hip = gufo::hip;
@@ -38,21 +40,26 @@ void CheckPaddedFrontier() {
   frontier.token = 4;
   frontier.logits = 8;
   frontier.pending = 2;
-  frontier.tokens = {1, 4, 7};
-  Require(frontier.Valid(metadata, config), "last tokenizer id was rejected");
-  for (auto* id : {&metadata.next, &frontier.token, &frontier.tokens[1]}) {
+  std::array<std::uint32_t, 3> tokens{1, 4, 7};
+  Require(frontier.Valid(metadata, config, tokens),
+          "last tokenizer id was rejected");
+  for (auto* id : {&metadata.next, &frontier.token, &tokens[1]}) {
     *id = 5;
-    Require(!frontier.Valid(metadata, config), "padded frontier id accepted");
+    Require(!frontier.Valid(metadata, config, tokens),
+            "padded frontier id accepted");
     *id = 4;
   }
   frontier.logits = 5;
-  Require(!frontier.Valid(metadata, config), "truncated raw frontier accepted");
+  Require(!frontier.Valid(metadata, config, tokens),
+          "truncated raw frontier accepted");
   frontier.logits = 8;
-  frontier.pending = qwen::kContinuationPendingTokens + 1;
-  Require(!frontier.Valid(metadata, config), "oversize pending list accepted");
+  frontier.pending = tokens.size() + 1;
+  Require(!frontier.Valid(metadata, config, tokens),
+          "oversize pending list accepted");
   config.generation_vocab_size = 0;
   frontier.pending = 3;
-  Require(frontier.Valid(metadata, config), "unpadded GGUF frontier rejected");
+  Require(frontier.Valid(metadata, config, tokens),
+          "unpadded GGUF frontier rejected");
 }
 
 void Check(bool fp16, hip::QwenRecurrentStateStorage recurrent) {
@@ -221,6 +228,12 @@ void CheckKvarnRows() {
 }
 }  // namespace
 int main() {
+  static_assert(gufo::core::Capacities::FromRows(20, 120, 9).batch == 12);
+  gufo::speculative::DFlashLengthController fixed(
+      gufo::speculative::DFlashDraftPolicy::kFixed, 17);
+  Require(fixed.Choose(21) == 17 && fixed.Choose(9) == 9,
+          "wide DFlash depth and request budget");
+
   try {
     for (bool fp16 : {false, true})
       for (const auto recurrent : {hip::QwenRecurrentStateStorage::kFp32,

@@ -11,7 +11,7 @@ struct TextDraftOptions {
   std::string mtp_model_path;
   std::string dflash_model_path;
   std::string draft_policy;
-  Count draft_tokens{7};
+  Count draft_tokens{speculative::kDefaultDraftTokens};
   Count min_draft_tokens{1};
 };
 

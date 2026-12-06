@@ -3734,8 +3734,7 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
           "need Q8_0/NVFP4 or BF16 kernels";
     return false;
   }
-  if (requested >= dsp::kBlock ||
-      (configured_batch_ && capacities_.batch > dsp::kHeadSessions)) {
+  if (configured_batch_ && capacities_.batch > dsp::kHeadSessions) {
     if (error)
       *error =
           "DSpark capacity exceeds the proposal block or head kernel shape";

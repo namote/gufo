@@ -142,11 +142,11 @@ public:
       const noexcept {
     return weights_.dflash_config;
   }
-  [[nodiscard]] std::uint32_t ProposalCapacity(
-      std::uint32_t requested) const noexcept {
-    const auto block = GetDFlashConfig().block_size;
-    return std::min({requested, block ? block - 1U : 0U,
-                     speculative::DFlashLengthController::kMaxDraftTokens});
+  [[nodiscard]] std::uint32_t ProposalCapacity(std::uint32_t requested) const {
+    if (requested >= GetDFlashConfig().block_size)
+      throw std::invalid_argument(
+          "DFlash draft count exceeds the loaded proposal block");
+    return requested;
   }
   /// The Qwen target's tokenizer; only a drafter bound to a QwenGpuModel
   /// (the DraftProvider path) has one.
@@ -362,7 +362,7 @@ private:
 
 struct QwenDFlashGpuDraftConfig {
   std::uint32_t max_context{4096};
-  std::uint32_t max_draft_tokens{7};
+  std::uint32_t max_draft_tokens{speculative::kDefaultDraftTokens};
   speculative::DFlashDraftPolicy policy{
       speculative::DFlashDraftPolicy::kAdaptive};
 };

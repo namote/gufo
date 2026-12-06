@@ -13,7 +13,7 @@
 
 namespace gufo::hip {
 
-inline constexpr std::size_t kSsmReplayCapacity = 16;
+inline constexpr std::size_t kDefaultSsmReplayRows = 16;
 
 struct SsmReplayCapture {
   float* qkv{nullptr};
@@ -21,6 +21,7 @@ struct SsmReplayCapture {
   float* beta{nullptr};
   const std::uint32_t* position{nullptr};
   const std::uint32_t* enabled{nullptr};
+  std::size_t capacity{kDefaultSsmReplayRows};
 };
 
 /// Source and destination of one recurrent-state pass. The pass that follows a

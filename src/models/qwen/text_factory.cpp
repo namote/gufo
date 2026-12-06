@@ -26,7 +26,6 @@ namespace gufo::server {
 
 namespace {
 constexpr std::uint32_t kQwenComponentPayloadVersion = 2;
-constexpr std::size_t kQwenMaxResumeTokens = 9;
 
 // FP16 and FP32 names are the earlier constants; KVarN differs by name.
 // Compact recurrent state appends its storage name; FP16 state has its own
@@ -72,8 +71,8 @@ public:
         frontier_logits_(adapter.GetFrontier(slot).logits),
         frontier_published_(adapter.GetFrontier(slot).published),
         resume_tokens_(adapter.GetFrontier(slot).pending) {
-    resume_tokens_.reserve(kQwenMaxResumeTokens);
-    rollback_tokens_.reserve(kQwenMaxResumeTokens);
+    resume_tokens_.reserve(std::size_t{options.max_draft_tokens} + 2);
+    rollback_tokens_.reserve(std::size_t{options.max_draft_tokens} + 2);
     if (!options.local_mtp_path.empty()) {
       auto draft = executor_->LoadDraft("mtp", options.local_mtp_path, {},
                                         options.max_draft_tokens,
@@ -105,23 +104,20 @@ public:
   class PrefillScope {
   public:
     explicit PrefillScope(QwenTextRunnerState& state)
-        : state_(state), pending_size_(state.resume_tokens_.size()) {
-      std::ranges::copy(state.resume_tokens_, pending_.begin());
+        : state_(state), pending_(state.resume_tokens_) {
       state_.adapter_->BeginPrefill(*state_.slot_);
     }
     ~PrefillScope() { state_.adapter_->FinishPrefill(*state_.slot_); }
     void Rollback() {
       state_.adapter_->RollbackPrefill(*state_.slot_);
-      state_.resume_tokens_.assign(pending_.begin(),
-                                   pending_.begin() + pending_size_);
+      state_.resume_tokens_ = pending_;
     }
     PrefillScope(const PrefillScope&) = delete;
     PrefillScope& operator=(const PrefillScope&) = delete;
 
   private:
     QwenTextRunnerState& state_;
-    std::array<TextRunnerToken, kQwenMaxResumeTokens> pending_{};
-    std::size_t pending_size_;
+    std::vector<TextRunnerToken> pending_;
   };
   [[nodiscard]] PrefillScope BeginPrefill() { return PrefillScope(*this); }
 
@@ -353,9 +349,7 @@ public:
   void PrepareCancellation() {
     if (!rollback_position_)
       return;
-    if (rollback_tokens_.empty() ||
-        rollback_tokens_.size() > kQwenMaxResumeTokens ||
-        rollback_logits_.empty())
+    if (rollback_tokens_.empty() || rollback_logits_.empty())
       throw std::logic_error(
           "Qwen cancelled verification has no exact frontier");
     // Verification already saved the target state. Its target features are
@@ -704,6 +698,11 @@ public:
         kv_pool_ != nullptr);
     usage.request_state_bytes += hip::QwenGpuArena::RecurrentStateBytes(
         model_->GetConfig(), execution_policy_);
+    if (capacities_.draft || !speculative_options_.local_mtp_path.empty())
+      usage.request_state_bytes += hip::QwenGpuArena::ReplayBytes(
+          model_->GetConfig(),
+          std::max(hip::kDefaultSsmReplayRows,
+                   std::size_t{speculative_options_.max_draft_tokens} + 1));
     std::size_t resident_weights = model_->GetResidentBytes();
     if (dflash_model_ != nullptr) {
       const auto draft = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(

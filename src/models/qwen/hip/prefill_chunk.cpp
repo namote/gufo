@@ -1018,8 +1018,17 @@ void QwenGpuExecutor::CommitVerificationChunk(
            arena_.CanReplaySsmPosition(start_pos +
                                        static_cast<std::uint32_t>(replayed)))
       ++replayed;
-    if (replayed != 0)
-      ReplaySsmState(start_pos, static_cast<std::uint32_t>(replayed));
+    std::size_t first = 0;
+    for (std::size_t row = 0; row < replayed; ++row) {
+      if (row + 1 == replayed ||
+          (arena_.GetRecurrentStateStorage() ==
+               QwenRecurrentStateStorage::kFp16 &&
+           arena_.replay_ends_[(start_pos + row) % arena_.replay_rows_])) {
+        ReplaySsmState(start_pos + static_cast<std::uint32_t>(first),
+                       static_cast<std::uint32_t>(row + 1 - first));
+        first = row + 1;
+      }
+    }
   }
   replaying_ssm_state_ = false;
   if (replayed == committed_tokens.size()) {

@@ -78,7 +78,7 @@ struct ModelOptions {
   speculative::DFlashDraftPolicy dflash_policy =
       speculative::DFlashDraftPolicy::kAdaptive;
   /// Maximum proposals per cycle; acceptance history selects the length.
-  std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
+  std::uint32_t max_draft_tokens = speculative::kDefaultDraftTokens;
   std::string vision_model_path;
   /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
@@ -570,8 +570,8 @@ public:
   /// lookup), then rewinds the draft block to the committed position. Each
   /// depth reports the draft token and its top candidate logits.
   struct DraftProbe {
-    std::array<std::int32_t, kMaxMtpDraftTokens> tokens{};
-    std::array<MtpCandidateLogits, kMaxMtpDraftTokens> candidates{};
+    std::array<std::int32_t, kProposalRows> tokens{};
+    std::array<MtpCandidateLogits, kProposalRows> candidates{};
     std::uint32_t depth{0};
     bool small_head{false};
   };

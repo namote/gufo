@@ -1390,7 +1390,6 @@ __global__ void SsmConvKernel(const float* qkv, std::uint32_t qkv_stride,
   out[idx] = SiluF(acc);
 }
 
-constexpr std::uint32_t kSsmConvTokensPerThread = 8;
 template<bool kSaveHistory, bool kBatch, bool stable = false>
 __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
                                const float* w, float* conv_state, float* out,
@@ -1411,7 +1410,7 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
   if (c >= channels) {
     return;
   }
-  const std::uint32_t t0 = blockIdx.y * kSsmConvTokensPerThread;
+  const std::uint32_t t0 = blockIdx.y * kRecurrentTileRows;
   const float4 taps = *reinterpret_cast<const float4*>(w + c * kSsmConvTaps);
   // window[i] holds token t0 - 3 + i.
   float window[kSsmConvTaps - 1];
@@ -1427,7 +1426,7 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
                          c];
   }
 #pragma unroll
-  for (std::uint32_t i = 0; i < kSsmConvTokensPerThread; ++i) {
+  for (std::uint32_t i = 0; i < kRecurrentTileRows; ++i) {
     const std::uint32_t t = t0 + i;
     if (t >= n_tokens) {
       break;
@@ -1555,7 +1554,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
       window[i] = conv_state[static_cast<std::size_t>(i) * channels + c];
     }
 #pragma unroll
-    for (std::uint32_t t = 0; t < kSsmConvTokensPerThread; ++t) {
+    for (std::uint32_t t = 0; t < kRecurrentTileRows; ++t) {
       if (t >= n_tokens) {
         break;
       }
@@ -2000,15 +1999,15 @@ bool GatedDeltaNet(
   // Every kernel below is written for 128-wide heads.
   if (d != kGdnDim)
     return false;
-  static_assert(kSsmConvTokensPerThread <= kGdnChainSlots - kGdnChainRows);
+  static_assert(kRecurrentTileRows <= kGdnChainSlots - kGdnChainRows);
   // A chained state exists only for decode passes of the single-tile
   // routes (fused or GdnKernel<false>); refuse anything else before the
   // first launch.
   const bool chained = chain.words != nullptr && chain.ring != nullptr;
-  if (chained && (convolved || row_split || kernel != kSsmConvTaps ||
-                  n_tokens > kSsmConvTokensPerThread ||
-                  state_snapshots.rows[0] != nullptr ||
-                  checkpoint.state != nullptr || checkpoint.history != nullptr))
+  if (chained &&
+      (convolved || row_split || kernel != kSsmConvTaps ||
+       n_tokens > kRecurrentTileRows || state_snapshots.rows[0] != nullptr ||
+       checkpoint.state != nullptr || checkpoint.history != nullptr))
     return false;
   // An unchained pass keeps only the store request of a wide segment.
   if (!chained)
@@ -2063,7 +2062,7 @@ bool GatedDeltaNet(
   // instantiation keeps its pinned arithmetic.
   const bool saved_history = !convolved && !fused_conv &&
                              kernel == kSsmConvTaps &&
-                             n_tokens <= kSsmConvTokensPerThread;
+                             n_tokens <= kRecurrentTileRows;
   // One launch for a GGUF decode pass (GdnDecodeFusedKernel): one token
   // tile, F32 rows (optionally with Q8_1 rows), no in-pass checkpoint, no
   // EXL3 slabs or stable convolution.
@@ -2097,8 +2096,8 @@ bool GatedDeltaNet(
       // history updates below use the stream-ordered shift.
       hipLaunchKernelGGL(
           (SsmConv4Kernel<false, false, true>),
-          dim3(Blocks(channels), (n_tokens + kSsmConvTokensPerThread - 1) /
-                                     kSsmConvTokensPerThread),
+          dim3(Blocks(channels),
+               (n_tokens + kRecurrentTileRows - 1) / kRecurrentTileRows),
           dim3(kThreads), 0, stream, qkv, qkv_stride, conv_w, conv_state,
           conv_scratch, n_tokens, channels, RollbackRows{}, nullptr, 0);
     } else if (saved_history) {
@@ -2109,8 +2108,8 @@ bool GatedDeltaNet(
     } else if (kernel == kSsmConvTaps) {
       hipLaunchKernelGGL(
           (SsmConv4Kernel<false, false>),
-          dim3(Blocks(channels), (n_tokens + kSsmConvTokensPerThread - 1) /
-                                     kSsmConvTokensPerThread),
+          dim3(Blocks(channels),
+               (n_tokens + kRecurrentTileRows - 1) / kRecurrentTileRows),
           dim3(kThreads), 0, stream, qkv, qkv_stride, conv_w, conv_state,
           conv_scratch, n_tokens, channels, RollbackRows{}, nullptr, 0);
     } else {
@@ -2233,7 +2232,7 @@ bool GatedDeltaNet(
         case 7:
           return launch.template operator()<type, 7, StateT>();
         default:
-          return launch.template operator()<type, 8, StateT>();
+          return launch.template operator()<type, kRecurrentTileRows, StateT>();
       }
     };
     const auto launch_state = [&]<typename StateT>() {
@@ -2289,7 +2288,7 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                         std::uint32_t v_heads, float eps, hipStream_t stream,
                         bool stable_conv, GdnStateFormat state_format) {
   if (items == nullptr || count == 0 || count > 8 || max_tokens == 0 ||
-      max_tokens > kSsmConvTokensPerThread)
+      max_tokens > kRecurrentTileRows)
     return false;
   const auto channels = (2 * k_heads + v_heads) * kGdnDim;
   constexpr auto waves = kThreads / 32;

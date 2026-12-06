@@ -14,7 +14,7 @@ struct MtpTraceOptions {
   std::string out_path;
   std::uint32_t context = 49152;
   std::uint32_t max_tokens = 256;
-  std::uint32_t depth = gufo::models::qwen4exp::kMaxMtpDraftTokens;
+  std::uint32_t depth = gufo::models::qwen4exp::kProposalRows;
   /// The HTTP scheduler admits a single-session prompt in passes ending at
   /// multiples of kAdmissionPrefillTokens (text_generation_scheduler.hpp);
   /// pass boundaries change prefill arithmetic, so the trace syncs the same

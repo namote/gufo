@@ -426,6 +426,7 @@ void QwenGpuExecutor::FinishVerification() {
 
 void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
                                      std::uint32_t count) {
+  const PassScratchLease lease(*this, false);
   const auto& config = weights_.config;
   auto scratch = arena_.GetScratchView();
   // The replay is one pass: it reads the restored (pinned) state and leaves it
@@ -447,7 +448,7 @@ void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
     const bool stage =
         arena_.GetRecurrentStateStorage() == QwenRecurrentStateStorage::kFp16 &&
         count <= arena_.GetScratchRows() &&
-        position % kSsmReplayCapacity + count > kSsmReplayCapacity;
+        position % arena_.replay_rows_ + count > arena_.replay_rows_;
     if (stage) {
       const std::size_t qkv = config.SsmQkvSize();
       const std::size_t heads = config.ssm_time_step_rank;
@@ -455,8 +456,8 @@ void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
         const auto start = position + offset;
         const auto rows =
             std::min(count - offset,
-                     static_cast<std::uint32_t>(kSsmReplayCapacity -
-                                                (start % kSsmReplayCapacity)));
+                     static_cast<std::uint32_t>(arena_.replay_rows_ -
+                                                (start % arena_.replay_rows_)));
         const auto copy = [&](float* destination, const float* source,
                               std::size_t width) {
           HIP_CHECK(hipMemcpyAsync(destination + offset * width, source,
@@ -476,7 +477,7 @@ void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
     for (std::uint32_t offset = 0; offset < count;) {
       const auto start = position + offset;
       const auto until_wrap = static_cast<std::uint32_t>(
-          kSsmReplayCapacity - (start % kSsmReplayCapacity));
+          arena_.replay_rows_ - (start % arena_.replay_rows_));
       const auto rows =
           stage
               ? count

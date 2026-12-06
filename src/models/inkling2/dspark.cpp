@@ -205,6 +205,7 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
   std::unique_ptr<Drafter> d(new Drafter());
   try {
     auto impl = std::make_unique<Impl>();
+    impl->proposal_capacity = dsp::ProposalCapacity(requested);
     std::string err;
     impl->reader = GgufReader::OpenFile(path, &err);
     if (!impl->reader)
@@ -339,7 +340,6 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.state = I.Alloc<float>(S * 256);
     I.joint = I.Alloc<float>(S * 1024);
     I.ws = I.Alloc<float>(S * (3 * 128 + 1));
-    I.proposal_capacity = dsp::ProposalCapacity(requested);
     if (I.bf16) {
       I.o32 = I.Alloc<float>(S * B * 3072);
       I.a32 = I.Alloc<float>(S * B * 9216);

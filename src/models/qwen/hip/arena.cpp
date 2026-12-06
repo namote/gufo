@@ -753,6 +753,16 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   return usage;
 }
 
+std::size_t QwenGpuArena::ReplayBytes(const models::qwen::ModelConfig& config,
+                                      std::size_t rows) {
+  const auto width = CheckedSum(config.SsmQkvSize(),
+                                CheckedMultiply(2, config.ssm_time_step_rank));
+  return CheckedSum(
+      sizeof(std::uint32_t),
+      CheckedMultiply(CheckedMultiply(rows, config.SsmLayerCount()),
+                      CheckedMultiply(width, sizeof(float))));
+}
+
 std::size_t QwenGpuArena::RecurrentStateBytes(
     const models::qwen::ModelConfig& config, QwenExecutionPolicy policy) {
   std::size_t state = 0;
@@ -777,6 +787,8 @@ QwenGpuMemoryUsage QwenGpuArena::GetMemoryUsage() const {
   if (d_ssm_conv_buffers_[1] && d_ssm_deltanet_buffers_[1])
     CheckedAdd(RecurrentStateBytes(config_, policy_),
                &usage.request_state_bytes);
+  if (d_ssm_replay_qkv_)
+    CheckedAdd(ReplayBytes(config_, replay_rows_), &usage.request_state_bytes);
   return usage;
 }
 
@@ -1607,7 +1619,8 @@ std::optional<std::size_t> QwenGpuArena::GetTargetLayerCaptureIndex(
 }
 
 QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
-    : config_(other.config_),
+    : replay_rows_(other.replay_rows_),
+      config_(other.config_),
       max_context_(other.max_context_),
       max_batch_(other.max_batch_),
       policy_(other.policy_),
@@ -1664,6 +1677,7 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_ssm_replay_enabled_ = other.d_ssm_replay_enabled_;
   saved_context_ = other.saved_context_;
   replay_last_position_ = other.replay_last_position_;
+  replay_ends_ = std::move(other.replay_ends_);
   replay_captured_positions_ = other.replay_captured_positions_;
   has_saved_state_ = other.has_saved_state_;
   replay_capture_active_ = other.replay_capture_active_;
@@ -1724,6 +1738,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     FreeAll();
     config_ = other.config_;
     max_context_ = other.max_context_;
+    replay_rows_ = other.replay_rows_;
     max_batch_ = other.max_batch_;
     policy_ = other.policy_;
     target_layer_ids_ = std::move(other.target_layer_ids_);
@@ -1779,6 +1794,7 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_ssm_replay_enabled_ = other.d_ssm_replay_enabled_;
     saved_context_ = other.saved_context_;
     replay_last_position_ = other.replay_last_position_;
+    replay_ends_ = std::move(other.replay_ends_);
     replay_captured_positions_ = other.replay_captured_positions_;
     has_saved_state_ = other.has_saved_state_;
     replay_capture_active_ = other.replay_capture_active_;

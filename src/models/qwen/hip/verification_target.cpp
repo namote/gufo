@@ -239,6 +239,9 @@ core::speculative::LoadedDraft QwenGpuExecutor::LoadDraft(
         *this, std::move(weights),
         QwenDFlashGpuDraftConfig{GetMaxContext(), width, draft_policy});
   }
+  if (width >= GetMaxPromptBatch())
+    throw std::invalid_argument("draft exceeds target verification workspace");
+  arena_.SetDraftWidth(width);
   return binding;
 }
 

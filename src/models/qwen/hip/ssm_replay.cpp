@@ -98,26 +98,43 @@ std::uint64_t QwenGpuArena::RecurrentIoIdentity() const noexcept {
          live_recurrent_;
 }
 
+void QwenGpuArena::SetDraftWidth(std::uint32_t width) {
+  const auto rows = std::max(kDefaultSsmReplayRows, std::size_t{width} + 1);
+  if (rows > replay_rows_ && d_ssm_replay_qkv_)
+    throw std::logic_error("cannot grow an active SSM replay log");
+  replay_rows_ = std::max(replay_rows_, rows);
+}
 bool QwenGpuArena::AllocateSsmReplayLog() {
   if (d_ssm_replay_qkv_ != nullptr) {
     return false;
   }
 
   const std::size_t layer_slots =
-      static_cast<std::size_t>(config_.SsmLayerCount()) * kSsmReplayCapacity;
-  HIP_CHECK(hipMalloc(&d_ssm_replay_qkv_,
-                      layer_slots * config_.SsmQkvSize() * sizeof(float)));
-  HIP_CHECK(
-      hipMalloc(&d_ssm_replay_alpha_,
-                layer_slots * config_.ssm_time_step_rank * sizeof(float)));
-  HIP_CHECK(
-      hipMalloc(&d_ssm_replay_beta_,
-                layer_slots * config_.ssm_time_step_rank * sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_ssm_replay_enabled_, sizeof(std::uint32_t)));
+      static_cast<std::size_t>(config_.SsmLayerCount()) * replay_rows_;
+  try {
+    HIP_CHECK(hipMalloc(&d_ssm_replay_qkv_,
+                        layer_slots * config_.SsmQkvSize() * sizeof(float)));
+    HIP_CHECK(
+        hipMalloc(&d_ssm_replay_alpha_,
+                  layer_slots * config_.ssm_time_step_rank * sizeof(float)));
+    HIP_CHECK(
+        hipMalloc(&d_ssm_replay_beta_,
+                  layer_slots * config_.ssm_time_step_rank * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_ssm_replay_enabled_, sizeof(std::uint32_t)));
+  } catch (...) {
+    for (auto** p :
+         {&d_ssm_replay_qkv_, &d_ssm_replay_alpha_, &d_ssm_replay_beta_}) {
+      if (*p)
+        (void)hipFree(*p);
+      *p = nullptr;
+    }
+    throw;
+  }
   return true;
 }
 
 bool QwenGpuArena::BeginSsmReplayCapture() {
+  replay_ends_.resize(replay_rows_);
   const bool allocated = AllocateSsmReplayLog();
   HIP_CHECK(
       hipMemsetAsync(d_ssm_replay_enabled_, 1, sizeof(std::uint32_t), stream));
@@ -135,8 +152,10 @@ void QwenGpuArena::DisableSsmReplayCapture() {
   replay_capture_active_ = false;
 }
 
-void QwenGpuArena::MarkSsmReplayPosition(std::uint32_t position) noexcept {
+void QwenGpuArena::MarkSsmReplayPosition(std::uint32_t position,
+                                         bool end_of_launch) noexcept {
   if (replay_capture_active_ && position >= saved_context_) {
+    replay_ends_[position % replay_rows_] = end_of_launch;
     replay_last_position_ = std::max(replay_last_position_, position);
     replay_captured_positions_ =
         std::max(replay_captured_positions_,
@@ -149,7 +168,7 @@ bool QwenGpuArena::CanReplaySsmPosition(std::uint32_t position) const noexcept {
       replay_captured_positions_ == 0) {
     return false;
   }
-  return replay_captured_positions_ <= kSsmReplayCapacity &&
+  return replay_captured_positions_ <= replay_rows_ &&
          position >= saved_context_ && position <= replay_last_position_;
 }
 
@@ -160,6 +179,7 @@ SsmReplayCapture QwenGpuArena::GetSsmReplayCapture() const noexcept {
       .beta = d_ssm_replay_beta_,
       .position = d_prompt_tokens + 1,
       .enabled = d_ssm_replay_enabled_,
+      .capacity = replay_rows_,
   };
 }
 
@@ -168,11 +188,9 @@ const float* QwenGpuArena::GetReplayQkv(std::uint32_t layer,
   if (!CanReplaySsmPosition(position)) {
     throw std::out_of_range("SSM replay position is outside the capture");
   }
-  const std::size_t slot =
-      static_cast<std::size_t>(position) % kSsmReplayCapacity;
+  const std::size_t slot = static_cast<std::size_t>(position) % replay_rows_;
   const std::size_t offset =
-      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) *
-           kSsmReplayCapacity +
+      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) * replay_rows_ +
        slot) *
       config_.SsmQkvSize();
   return d_ssm_replay_qkv_ + offset;
@@ -183,11 +201,9 @@ const float* QwenGpuArena::GetReplayAlpha(std::uint32_t layer,
   if (!CanReplaySsmPosition(position)) {
     throw std::out_of_range("SSM replay position is outside the capture");
   }
-  const std::size_t slot =
-      static_cast<std::size_t>(position) % kSsmReplayCapacity;
+  const std::size_t slot = static_cast<std::size_t>(position) % replay_rows_;
   const std::size_t offset =
-      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) *
-           kSsmReplayCapacity +
+      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) * replay_rows_ +
        slot) *
       config_.ssm_time_step_rank;
   return d_ssm_replay_alpha_ + offset;
@@ -198,11 +214,9 @@ const float* QwenGpuArena::GetReplayBeta(std::uint32_t layer,
   if (!CanReplaySsmPosition(position)) {
     throw std::out_of_range("SSM replay position is outside the capture");
   }
-  const std::size_t slot =
-      static_cast<std::size_t>(position) % kSsmReplayCapacity;
+  const std::size_t slot = static_cast<std::size_t>(position) % replay_rows_;
   const std::size_t offset =
-      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) *
-           kSsmReplayCapacity +
+      (static_cast<std::size_t>(config_.SsmLayerIndex(layer)) * replay_rows_ +
        slot) *
       config_.ssm_time_step_rank;
   return d_ssm_replay_beta_ + offset;

@@ -83,7 +83,7 @@ bool GatherGdnLayers(Layers& linear, GdnRestoreLayers& batch, Entry entry) {
 inline constexpr std::uint32_t kBatchSessions = 8;
 /// Rows per session a batched decode verifies at once, and the row count of
 /// one decode segment of a wide pass.
-inline constexpr std::uint32_t kDecodeRows = 8;
+inline constexpr std::uint32_t kDecodeRows = kRecurrentTileRows;
 /// Additive abliteration profiles (R5) a model can hold: the bits of a
 /// site's additive mask.
 inline constexpr std::uint32_t kMaxAdditiveProfiles = 8;

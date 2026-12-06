@@ -14,11 +14,11 @@ struct FrontierMetadata {
   std::uint32_t version{1}, has_token{}, token{}, published{}, logits{},
       pending{};
   std::array<std::uint32_t, 2> reserved{};
-  std::array<std::uint32_t, kContinuationPendingTokens> tokens{};
 
   [[nodiscard]] bool Valid(
       const ContinuationMetadata& metadata,
-      const models::qwen::ModelConfig& config) const noexcept {
+      const models::qwen::ModelConfig& config,
+      std::span<const std::uint32_t> tokens) const noexcept {
     const auto vocab = config.GenerationVocabSize();
     return version == 1 && has_token <= 1 && published <= 1 &&
            pending <= tokens.size() &&
@@ -29,7 +29,8 @@ struct FrontierMetadata {
                        [vocab](auto id) { return id < vocab; });
   }
 };
-static_assert(sizeof(FrontierMetadata) <= kContinuationFrontierMetadataBytes);
+static_assert(sizeof(FrontierMetadata) ==
+              32);  // offset of the persisted token array
 
 }  // namespace gufo::models::qwen
 

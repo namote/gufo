@@ -74,7 +74,7 @@ static_assert(offsetof(ContinuationMetadata, abliteration) == 56 &&
                       sizeof(ContinuationMetadata::image));
 static_assert(sizeof(ContinuationMetadata) <= kContinuationMetadataBytes);
 inline constexpr std::size_t kContinuationFrontierMetadataBytes = 96;
-inline constexpr std::size_t kContinuationPendingTokens = 9;
+
 // Leads the kKvarnTail state: version, flushed_end, written_end.
 inline constexpr std::size_t kContinuationKvarnHeaderBytes = 64;
 // Layout version of the attention KV row components: FP16 K and V rows 1,
@@ -108,12 +108,15 @@ using cache::ContinuationBackingClass;
 class ContinuationLayout {
 public:
   ContinuationLayout(const models::qwen::ModelConfig&, hip::QwenExecutionPolicy,
-                     std::uint32_t context);
+                     std::uint32_t context, std::uint32_t draft_tokens = 0);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }
   [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
       cache::Rows) const;
+  [[nodiscard]] std::size_t FrontierPrefixBytes() const noexcept {
+    return frontier_prefix_bytes_;
+  }
   [[nodiscard]] std::size_t PrivateBytes() const noexcept;
   [[nodiscard]] std::size_t BytesPerToken() const noexcept;
   [[nodiscard]] std::vector<ContinuationBackingClass> BackingPlan(
@@ -121,6 +124,7 @@ public:
 
 private:
   std::uint32_t context_;
+  std::size_t frontier_prefix_bytes_;
   std::vector<ContinuationComponent> components_;
 };
 

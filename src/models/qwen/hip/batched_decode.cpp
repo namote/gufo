@@ -796,7 +796,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
       const auto position = item.position + static_cast<std::uint32_t>(row);
       host_tokens[offsets[index] + row] = item.tokens[row];
       host_positions[offsets[index] + row] = position;
-      item.executor->arena_.MarkSsmReplayPosition(position);
+      item.executor->arena_.MarkSsmReplayPosition(
+          position, row + 1 == item.tokens.size());
     }
   }
   if (ssm_sequences.size() > 1)

@@ -132,9 +132,10 @@ __launch_bounds__(Resident ? 128 : 1024, 1) __global__
         replay_capture.enabled != nullptr && replay_capture.enabled[0] != 0U) {
       const std::size_t slot =
           static_cast<std::size_t>(replay_capture.position[row]) %
-          kSsmReplayCapacity;
+          replay_capture.capacity;
       const std::size_t offset =
-          ((static_cast<std::size_t>(layer_idx) * kSsmReplayCapacity + slot) *
+          ((static_cast<std::size_t>(layer_idx) * replay_capture.capacity +
+            slot) *
            num_heads) +
           h;
       replay_capture.alpha[offset] = alpha_in;

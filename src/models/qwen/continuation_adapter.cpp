@@ -294,7 +294,7 @@ ContinuationAdapter::ContinuationAdapter(
       policy_(policy),
       context_(context),
       layout_(model_ ? model_->GetConfig() : models::qwen::ModelConfig{},
-              policy, context) {
+              policy, context, draft_config_.max_draft_tokens) {
   if (!model_)
     throw std::invalid_argument("invalid Qwen adapter configuration");
   const auto& c = model_->GetConfig();
@@ -341,9 +341,10 @@ ContinuationAdapter::ContinuationAdapter(
       add(ContinuationPart::kDraftKey, ring_bytes, layer);
       add(ContinuationPart::kDraftValue, ring_bytes, layer);
     }
-    add(ContinuationPart::kDraftFeatures, std::size_t{8} *
-                                              d.target_layer_ids.size() *
-                                              dc.hidden_size * sizeof(float));
+    add(ContinuationPart::kDraftFeatures,
+        std::max<std::size_t>(8,
+                              std::size_t{draft_config_.max_draft_tokens} + 1) *
+            d.target_layer_ids.size() * dc.hidden_size * sizeof(float));
     fields.emplace_back("draft_max_tokens", draft_config_.max_draft_tokens);
     fields.emplace_back("draft_policy",
                         static_cast<unsigned>(draft_config_.policy));
@@ -442,6 +443,8 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   auto executor = std::make_unique<hip::QwenGpuExecutor>(
       model_, context_, policy_, pass_scratch_, kv_pool_);
+  if (draft_model_)
+    executor->arena_.SetDraftWidth(draft_config_.max_draft_tokens);
   // Prepare the rollback pair before readiness. Pinning the current buffer
   // for a prefill pass then requires neither an allocation nor a state copy.
   executor->arena_.AllocateRecurrentSnapshot();
@@ -605,7 +608,9 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       source = arena.d_logits;
   } else if (component.part == ContinuationPart::kFrontier) {
     const auto& frontier = state.frontier;
-    if (frontier.pending.size() > kContinuationPendingTokens ||
+    if (frontier.pending.size() >
+            (layout_.FrontierPrefixBytes() - sizeof(FrontierMetadata)) /
+                sizeof(std::uint32_t) ||
         (!frontier.logits.empty() &&
          frontier.logits.size() != model_->GetConfig().vocab_size))
       throw std::logic_error("Qwen frontier exceeds component capacity");
@@ -615,7 +620,6 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     metadata.published = frontier.published;
     metadata.logits = static_cast<std::uint32_t>(frontier.logits.size());
     metadata.pending = static_cast<std::uint32_t>(frontier.pending.size());
-    std::ranges::copy(frontier.pending, metadata.tokens.begin());
     return state.Transfer(false, stream, [&](hip::TransferStream&) {
       std::ranges::fill(bytes, std::byte{});
       const auto copy = [&](const void* data, std::size_t start,
@@ -628,7 +632,9 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
                       end - first);
       };
       copy(&metadata, 0, sizeof(metadata));
-      copy(frontier.logits.data(), kContinuationFrontierMetadataBytes,
+      copy(frontier.pending.data(), sizeof(metadata),
+           frontier.pending.size() * sizeof(std::uint32_t));
+      copy(frontier.logits.data(), layout_.FrontierPrefixBytes(),
            frontier.logits.size() * sizeof(float));
     });
   } else if (component.part == ContinuationPart::kKvarnTail) {
@@ -1087,22 +1093,28 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
     FrontierMetadata frontier_metadata{};
     std::memcpy(&frontier_metadata, state.frontier_bytes.data(),
                 sizeof(frontier_metadata));
-    if (!frontier_metadata.Valid(metadata, c))
+    if (frontier_metadata.pending >
+        (layout_.FrontierPrefixBytes() - sizeof(frontier_metadata)) /
+            sizeof(std::uint32_t))
+      return false;
+    std::vector<std::uint32_t> pending(frontier_metadata.pending);
+    if (!pending.empty())
+      std::memcpy(pending.data(),
+                  state.frontier_bytes.data() + sizeof(frontier_metadata),
+                  pending.size() * sizeof(std::uint32_t));
+    if (!frontier_metadata.Valid(metadata, c, pending))
       return false;
     state.frontier.token =
         frontier_metadata.has_token
             ? std::optional<tokenization::TokenId>{frontier_metadata.token}
             : std::nullopt;
     state.frontier.published = frontier_metadata.published;
-    state.frontier.pending.assign(
-        frontier_metadata.tokens.begin(),
-        frontier_metadata.tokens.begin() + frontier_metadata.pending);
+    state.frontier.pending = std::move(pending);
     state.frontier.logits.resize(frontier_metadata.logits);
     if (frontier_metadata.logits)
-      std::memcpy(
-          state.frontier.logits.data(),
-          state.frontier_bytes.data() + kContinuationFrontierMetadataBytes,
-          state.frontier.logits.size() * sizeof(float));
+      std::memcpy(state.frontier.logits.data(),
+                  state.frontier_bytes.data() + layout_.FrontierPrefixBytes(),
+                  state.frontier.logits.size() * sizeof(float));
     if (state.draft) {
       DraftMetadata draft_metadata{};
       std::memcpy(&draft_metadata, state.draft_metadata.data(),
@@ -1112,7 +1124,8 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
       if ((draft_metadata.version != 1 && draft_metadata.version != 2) ||
           draft_metadata.primed > 1 ||
           draft_metadata.injected > metadata.position ||
-          draft_metadata.pending_rows > 8 ||
+          draft_metadata.pending_rows >
+              std::size_t{draft_config_.max_draft_tokens} + 1 ||
           draft_metadata.pending_rows !=
               metadata.position - draft_metadata.injected ||
           (!draft_metadata.primed && metadata.position))

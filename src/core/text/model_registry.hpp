@@ -28,7 +28,7 @@ enum class TextSpeculativeBackend : std::uint8_t {
 struct TextSpeculativeConfig {
   TextSpeculativeBackend backend{TextSpeculativeBackend::kDisabled};
   std::string draft_model_path;
-  std::uint32_t max_draft_tokens{7};
+  std::uint32_t max_draft_tokens{speculative::kDefaultDraftTokens};
   std::uint32_t min_draft_tokens{1};
   speculative::DFlashDraftPolicy dflash_policy{
       speculative::DFlashDraftPolicy::kAdaptive};

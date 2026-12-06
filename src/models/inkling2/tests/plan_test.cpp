@@ -601,7 +601,12 @@ void TestDraftLayout() {
 int main() {
   static_assert(dsp::ProposalCapacity(0) == 0);
   static_assert(dsp::ProposalCapacity(3) == 3);
-  static_assert(dsp::ProposalCapacity(UINT32_MAX) == dsp::kBlock - 1);
+  static_assert(dsp::ProposalCapacity(dsp::kBlock - 1) == dsp::kBlock - 1);
+  try {
+    (void)dsp::ProposalCapacity(dsp::kBlock);
+    return 1;
+  } catch (const std::invalid_argument&) {
+  }
   TestOfficialLayout();
   TestMxfp8Layout();
   TestMxfp8Decode();

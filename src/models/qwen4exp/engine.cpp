@@ -212,7 +212,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   if (!options.mtp_model_path.empty() &&
-      options.max_draft_tokens > kMaxMtpDraftTokens) {
+      options.max_draft_tokens > kProposalRows) {
     AssignError(error_msg, "qwen4exp MTP supports at most seven draft tokens");
     return nullptr;
   }
@@ -321,15 +321,13 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   exec.max_batch = m->PrefillThroughCapacity();
   exec.wide_batch = std::min(options.wide_pass_rows, options.max_context);
   // A verified chain is the anchor and its drafts: at most a DFlash-2 block.
-  const std::uint32_t drafts =
-      m->dflash_ ? std::min(options.max_draft_tokens,
-                            m->dflash_->GetDFlashConfig().block_size - 1)
-                 : options.max_draft_tokens;
-  exec.max_logit_rows =
-      m->mtp_weights_ || m->dflash_
-          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                exec.max_batch, std::uint64_t{drafts} + 1))
-          : 1;
+  const auto drafts =
+      m->mtp_weights_ || m->dflash_ ? options.max_draft_tokens : 0U;
+  if (drafts >= exec.max_batch) {
+    AssignError(error_msg, "draft block exceeds target verification workspace");
+    return nullptr;
+  }
+  exec.max_logit_rows = drafts + 1;
   if (m->dflash_) {
     const auto& draft = m->dflash_->GetDFlashConfig();
     exec.dflash_layers = draft.target_layer_ids;
@@ -452,10 +450,8 @@ std::unique_ptr<Session> Model::CreateSession(
       new Session(shared_from_this(), std::move(native)));
   if (dflash) {
     session->dflash_ = std::move(dflash);
-    session->dflash_length_.emplace(
-        options_.dflash_policy,
-        std::min(options_.max_draft_tokens,
-                 dflash_->GetDFlashConfig().block_size - 1));
+    session->dflash_length_.emplace(options_.dflash_policy,
+                                    options_.max_draft_tokens);
   }
   return session;
 }
@@ -654,10 +650,11 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   dflash_ = hip::QwenDFlashGpuModel::Create(path, std::move(target), error_msg);
   if (!dflash_)
     return false;
-  if (dflash_->GetDFlashConfig().block_size > rocm::kDecodeRows ||
-      dflash_->GetDFlashConfig().block_size - 1 > kMaxMtpDraftTokens) {
-    AssignError(error_msg,
-                "DFlash-2 blocks above eight tokens are unsupported");
+  if (options_.max_draft_tokens >= rocm::kRecurrentTileRows ||
+      options_.max_draft_tokens >= dflash_->GetDFlashConfig().block_size) {
+    AssignError(
+        error_msg,
+        "DFlash capacity exceeds the draft block or target recurrent tile");
     dflash_.reset();
     return false;
   }
@@ -1386,9 +1383,11 @@ bool Session::ProbeDraftChain(std::int32_t anchor, std::uint32_t depth,
                               DraftProbe* probe, std::string* error_msg) {
   const ExecutionScope execution(continuation_hooks_);
   if (!valid_ || probe == nullptr || !MtpEnabled() || tokens_.empty() ||
-      depth == 0 || depth > kMaxMtpDraftTokens) {
+      depth == 0 || depth > model_->options_.max_draft_tokens ||
+      depth > kProposalRows) {
     AssignError(error_msg,
-                "draft probe needs a synced MTP session and 1..7 drafts");
+                "draft probe needs a synced MTP session and a depth within its "
+                "loaded capacity");
     return false;
   }
   *probe = {};

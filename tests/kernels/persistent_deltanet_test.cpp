@@ -198,9 +198,9 @@ void TestCapturedInputsReplayBitExactly() {
   HipBuffer<float> d_delta_capture(deltanet_state_size);
   HipBuffer<float> d_conv_out(qkv_size);
   HipBuffer<float> d_output(output_size);
-  HipBuffer<float> d_log_qkv(gufo::hip::kSsmReplayCapacity * qkv_size);
-  HipBuffer<float> d_log_alpha(gufo::hip::kSsmReplayCapacity * num_heads);
-  HipBuffer<float> d_log_beta(gufo::hip::kSsmReplayCapacity * num_heads);
+  HipBuffer<float> d_log_qkv(gufo::hip::kDefaultSsmReplayRows * qkv_size);
+  HipBuffer<float> d_log_alpha(gufo::hip::kDefaultSsmReplayRows * num_heads);
+  HipBuffer<float> d_log_beta(gufo::hip::kDefaultSsmReplayRows * num_heads);
   HipBuffer<std::uint32_t> d_position(1);
   HipBuffer<std::uint32_t> d_enabled(1);
 
@@ -269,7 +269,7 @@ void TestCapturedInputsReplayBitExactly() {
   for (std::size_t token = 0; token < token_count; ++token) {
     const auto position = start_position + static_cast<std::uint32_t>(token);
     const std::size_t slot =
-        static_cast<std::size_t>(position) % gufo::hip::kSsmReplayCapacity;
+        static_cast<std::size_t>(position) % gufo::hip::kDefaultSsmReplayRows;
     const float* replay_qkv = d_log_qkv.Get() + slot * qkv_size;
     const float* replay_alpha = d_log_alpha.Get() + slot * num_heads;
     const float* replay_beta = d_log_beta.Get() + slot * num_heads;

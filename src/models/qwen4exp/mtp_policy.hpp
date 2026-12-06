@@ -8,12 +8,13 @@
 #include <cstdint>
 #include <span>
 
+#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/mtp_costs.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 
 namespace gufo::models::qwen4exp {
 
-inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
+using rocm::kProposalRows;
 
 /// The occupancy an unplanned draft cycle is priced at, or 0 for the
 /// configured session count. Greedy output does not depend on the width, and
@@ -27,8 +28,8 @@ inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
 }
 
 struct MtpLengthState {
-  std::array<float, kMaxMtpDraftTokens> successes;
-  std::array<float, kMaxMtpDraftTokens> failures;
+  std::array<float, kProposalRows> successes;
+  std::array<float, kProposalRows> failures;
   std::uint32_t retry_tokens{0};
   std::uint32_t probe_depth{0};
   std::uint32_t explored_depth{0};
@@ -45,7 +46,7 @@ public:
   MtpLengthController(const MtpCostTable& costs, std::uint32_t limit,
                       std::uint32_t concurrency = 1)
       : costs_(&costs),
-        limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
+        limit_(std::clamp(limit, 1U, kProposalRows)),
         concurrency_(std::clamp(concurrency, 1U, 8U)) {
     Reset();
   }
@@ -144,7 +145,7 @@ public:
         state.explored_depth > limit_ || state.probe_delay > 16 ||
         state.failed_depths >= (1U << limit_))
       return false;
-    for (std::size_t depth = 0; depth < kMaxMtpDraftTokens; ++depth) {
+    for (std::size_t depth = 0; depth < kProposalRows; ++depth) {
       const float success = state.successes[depth];
       const float failure = state.failures[depth];
       if (!std::isfinite(success) || !std::isfinite(failure) ||
@@ -303,7 +304,7 @@ public:
     if (rows.empty() || rows.size() > 8)
       return 0;
     const auto& cell = CellFor(rows.size(), context);
-    std::uint32_t cap = kMaxMtpDraftTokens;
+    std::uint32_t cap = kProposalRows;
     for (const auto& row : rows)
       cap = std::min(cap, row.budget);
     if (cap == 0)
@@ -359,7 +360,7 @@ public:
 
   void Observe(std::size_t concurrency, std::uint32_t context,
                std::uint32_t drafts, float ms) noexcept {
-    if (concurrency == 0 || concurrency > 8 || drafts > kMaxMtpDraftTokens ||
+    if (concurrency == 0 || concurrency > 8 || drafts > kProposalRows ||
         !std::isfinite(ms) || ms <= 0)
       return;
     const auto bin = ContextBin(context);

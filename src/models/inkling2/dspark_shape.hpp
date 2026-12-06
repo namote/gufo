@@ -1,7 +1,7 @@
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 
 namespace gufo::models::inkling2::dsp {
 
@@ -11,7 +11,10 @@ inline constexpr int kBlock = 8;
 // Largest specialization of the low-rank head (one latents tile per session).
 inline constexpr int kHeadSessions = 8;
 constexpr int ProposalCapacity(std::uint32_t requested) {
-  return static_cast<int>(std::min<std::uint32_t>(requested, kBlock - 1));
+  if (requested >= kBlock)
+    throw std::invalid_argument(
+        "DSpark draft count exceeds the proposal block");
+  return static_cast<int>(requested);
 }
 
 }  // namespace gufo::models::inkling2::dsp
