@@ -7,11 +7,11 @@
 //       device buckets from Exl3BuildExpertBuckets;
 //       LaunchExl3PrefillGemmGrouped)
 //   a*  this file's copy of the production trellis kernel (same tiles, block
-//       mapping, staging, swizzle, WMMA order and epilogue); must equal a,
-//       which validates b..d as derived from today's kernel
+//       mapping, staging, swizzle, WMMA order and epilogue). Full projection
+//       variants are qualified against the F32 trellis reference.
 //   b   no-decode at FP16 fetch cost: a* with the A operand read as
 //       pre-decoded FP16 tiles from global (512 B per tile versus 128/160/192
-//       B of K4/K5/K6 trellis, so 2.7-4x the weight bytes); equal to a. NOT
+//       B of K4/K5/K6 trellis, so 2.7-4x the weight bytes). This is not
 //       an upper bound: where weight bytes matter (routed, few rows per
 //       expert) b can lose to a. c is the no-decode bound.
 //   c   WMMA-only: A decoded into LDS once and kept resident; the activation
@@ -66,10 +66,11 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/device.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
+#include "tools/qwen4exp/bench/exl3_reference.hpp"
 
 namespace ex = gufo::quant::exl3;
 namespace ar = gufo::hip::exl3;
@@ -148,22 +149,6 @@ __global__ void FillExponents(std::int32_t* p, std::size_t n,
     const unsigned h = Mix(i, seed) % 8;
     p[i] = h < 5 ? 0 : static_cast<std::int32_t>(h - 4);  // 0 or 1..3
   }
-}
-
-// counts[0]: words differing from ref; counts[1]: NaN sentinels left in ref.
-template<class Word>
-__global__ void CountDiff(const Word* ref, const Word* cand, std::size_t n,
-                          unsigned long long* counts) {
-  unsigned long long diff = 0, unwritten = 0;
-  for (std::size_t i = blockIdx.x * std::size_t{blockDim.x} + threadIdx.x;
-       i < n; i += std::size_t{gridDim.x} * blockDim.x) {
-    diff += ref[i] != cand[i];
-    unwritten += ref[i] == static_cast<Word>(~Word{0});
-  }
-  if (diff)
-    atomicAdd(&counts[0], diff);
-  if (unwritten)
-    atomicAdd(&counts[1], unwritten);
 }
 
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
@@ -878,7 +863,7 @@ std::string Describe(const Resources& r) {
 // as production LaunchBucketTiles; grid (1, n / 128, max_buckets).
 struct RoutedVariant {
   const char* name;
-  bool exact;  // expected bit-equal to production
+  bool projects_weights;  // computes the complete projection
   bool needs_half;
   void (*run)(const Args&, unsigned buckets, hipStream_t);
   std::vector<Resources> resources;
@@ -892,9 +877,10 @@ void RunRouted(const Args& args, unsigned buckets, hipStream_t stream) {
 }
 
 template<auto K64, int T64, auto K128, int T128>
-RoutedVariant MakeRouted(const char* name, bool exact, bool needs_half) {
+RoutedVariant MakeRouted(const char* name, bool projects_weights,
+                         bool needs_half) {
   return {name,
-          exact,
+          projects_weights,
           needs_half,
           &RunRouted<K64, T64, K128, T128>,
           {Query(K64, T64), Query(K128, T128)}};
@@ -933,7 +919,7 @@ std::vector<RoutedVariant> RoutedVariants() {
 
 struct DenseVariant {
   const char* name;
-  bool exact;
+  bool projects_weights;
   bool needs_half;
   void (*run)(const Args&, hipStream_t);
   Resources resources;
@@ -946,8 +932,9 @@ void RunDense(const Args& args, hipStream_t stream) {
 }
 
 template<auto Kernel, int Threads>
-DenseVariant MakeDense(const char* name, bool exact, bool needs_half) {
-  return {name, exact, needs_half, &RunDense<Kernel, Threads>,
+DenseVariant MakeDense(const char* name, bool projects_weights,
+                       bool needs_half) {
+  return {name, projects_weights, needs_half, &RunDense<Kernel, Threads>,
           Query(Kernel, Threads)};
 }
 
@@ -1028,7 +1015,6 @@ double TimeUs(hipStream_t stream, F&& body) {
 }
 
 unsigned* g_error = nullptr;
-unsigned long long* g_counts = nullptr;
 bool g_ok = true;
 
 unsigned TakeError() {
@@ -1036,28 +1022,6 @@ unsigned TakeError() {
   Ck(hipMemcpy(&e, g_error, sizeof(e), hipMemcpyDeviceToHost), "error");
   Ck(hipMemset(g_error, 0, sizeof(e)), "error reset");
   return e;
-}
-
-// Bitwise comparison of n words; returns a status string.
-template<class Word>
-std::string Compare(const Word* ref, const Word* cand, std::size_t n,
-                    hipStream_t stream) {
-  Ck(hipMemsetAsync(g_counts, 0, 2 * sizeof(unsigned long long), stream),
-     "counts");
-  CountDiff<Word><<<1024, 256, 0, stream>>>(ref, cand, n, g_counts);
-  Ck(hipGetLastError(), "compare");
-  unsigned long long counts[2];
-  Ck(hipMemcpyAsync(counts, g_counts, sizeof(counts), hipMemcpyDeviceToHost,
-                    stream),
-     "counts");
-  Ck(hipStreamSynchronize(stream), "compare");
-  char text[96];
-  if (counts[0] == 0 && counts[1] == 0)
-    std::snprintf(text, sizeof(text), "EQUAL");
-  else
-    std::snprintf(text, sizeof(text), "DIFF %llu/%zu unwritten %llu", counts[0],
-                  n, counts[1]);
-  return text;
 }
 
 void PrintRow(const char* name, double us, double flops, double base_us,
@@ -1216,6 +1180,15 @@ void RoutedShape(const char* shape, unsigned k, unsigned n, int projections,
           "%s: %u buckets, hottest expert %u rows)\n",
           shape, k, n, projections, Code, rpe, tokens, assignments, routing,
           live, hottest);
+      std::vector<gufo::bench::exl3::Samples> oracles;
+      for (const auto& bank : banks) {
+        std::vector<ex::DeviceLinear> linears(kExperts);
+        gufo::bench::exl3::Copy(linears.data(), bank.device,
+                                linears.size() * sizeof(ex::DeviceLinear));
+        oracles.push_back(gufo::bench::exl3::Samples::Experts(
+            linears, reinterpret_cast<const std::uint16_t*>(input), counts,
+            exps));
+      }
       const auto production = [&](std::vector<_Float16*>& dst) {
         for (int p = 0; p < projections; ++p)
           gufo::hip::LaunchExl3PrefillBucketInnerHalf(
@@ -1243,6 +1216,9 @@ void RoutedShape(const char* shape, unsigned k, unsigned n, int projections,
       for (int p = 0; p < projections; ++p)
         Ck(hipMemsetAsync(ref[p], 0xFF, out_count * 2, stream), "sentinel");
       production(ref);
+      Ck(hipStreamSynchronize(stream), "production output");
+      for (int p = 0; p < projections; ++p)
+        oracles[p].Check(ref[p], out_count, "production");
       const double base = TimeUs(stream, [&] { production(ref); });
       PrintRow("a production", base, flops, base, "reference",
                Describe(Resources{}));
@@ -1254,20 +1230,15 @@ void RoutedShape(const char* shape, unsigned k, unsigned n, int projections,
         };
         std::string status = "n/a (other values)";
         TakeError();
-        if (v.exact) {
+        if (v.projects_weights) {
           for (int p = 0; p < projections; ++p)
             Ck(hipMemsetAsync(out[p], 0xFF, out_count * 2, stream), "sentinel");
           launch();
           Ck(hipGetLastError(), v.name);
-          status.clear();
-          for (int p = 0; p < projections; ++p) {
-            const auto one =
-                Compare(reinterpret_cast<const std::uint16_t*>(ref[p]),
-                        reinterpret_cast<const std::uint16_t*>(out[p]),
-                        out_count, stream);
-            status += (p ? " / " : "") + one;
-            g_ok = g_ok && one == "EQUAL";
-          }
+          Ck(hipStreamSynchronize(stream), "variant output");
+          for (int p = 0; p < projections; ++p)
+            oracles[p].Check(out[p], out_count, v.name);
+          status = "CPU F32";
         }
         const double us = TimeUs(stream, launch);
         if (const unsigned e = TakeError(); e != 0) {
@@ -1327,12 +1298,22 @@ void DenseShape(const char* shape, unsigned k, unsigned n,
     const double flops = 2.0 * rows * k * n;
     std::printf("\n%s K%u->N%u K%d, %u rows\n", shape, k, n, Code, rows);
     const auto production = [&] {
-      gufo::hip::LaunchExl3PrefillGemmGrouped(problems, 1, rows, k, n, rate,
-                                              ex::Codebook::kMul1, false,
-                                              stream);
+      gufo::hip::LaunchExl3PrefillGemmGrouped(
+          problems, 1, rows, k, n, rate, ex::Codebook::kMul1, false, stream);
     };
     Ck(hipMemsetAsync(ref, 0xFF, out_count * 4, stream), "sentinel");
     production();
+    Ck(hipStreamSynchronize(stream), "production output");
+    const ex::DeviceLinear linear{trellis,
+                                  nullptr,
+                                  reinterpret_cast<const std::uint16_t*>(svh),
+                                  k,
+                                  n,
+                                  rate,
+                                  ex::Codebook::kMul1};
+    const auto oracle = gufo::bench::exl3::Samples::Dense(
+        linear, reinterpret_cast<const std::uint16_t*>(x), rows);
+    oracle.Check(ref, out_count, "production");
     const double base = TimeUs(stream, production);
     PrintRow("a production", base, flops, base, "reference",
              Describe(Resources{}));
@@ -1350,14 +1331,13 @@ void DenseShape(const char* shape, unsigned k, unsigned n,
       a.error = g_error;
       std::string status = "n/a (other values)";
       TakeError();
-      if (v.exact) {
+      if (v.projects_weights) {
         Ck(hipMemsetAsync(out, 0xFF, out_count * 4, stream), "sentinel");
         v.run(a, stream);
         Ck(hipGetLastError(), v.name);
-        status = Compare(reinterpret_cast<const std::uint32_t*>(ref),
-                         reinterpret_cast<const std::uint32_t*>(out), out_count,
-                         stream);
-        g_ok = g_ok && status == "EQUAL";
+        Ck(hipStreamSynchronize(stream), "variant output");
+        oracle.Check(out, out_count, v.name);
+        status = "CPU F32";
       }
       const double us = TimeUs(stream, [&] { v.run(a, stream); });
       if (const unsigned e = TakeError(); e != 0) {
@@ -1399,7 +1379,6 @@ int main(int argc, char** argv) {
   Ck(hipStreamCreate(&stream), "stream");
   g_error = Alloc<unsigned>(2);  // [0] error bits, [1] decode-only sink
   Ck(hipMemset(g_error, 0, 2 * sizeof(unsigned)), "error");
-  g_counts = Alloc<unsigned long long>(2);
   const std::vector<unsigned> per_expert =
       quick ? std::vector<unsigned>{80}
             : std::vector<unsigned>{40, 80, 160, 320, 640};

@@ -109,7 +109,7 @@ struct QwenProjectionRows {
   }
   template<Exl3Pass pass>
   void Exl3() {
-    LaunchExl3Projection(w, x, rows, y, scratch, stream, 0, 0, pass);
+    LaunchExl3Projection(w.exl3, x, rows, y, scratch, stream, 0, 0, pass);
   }
 };
 }  // namespace gufo::hip

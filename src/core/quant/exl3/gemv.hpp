@@ -18,8 +18,7 @@
 
 namespace gufo::hip {
 
-/// Session workspace of the fast path, owned by the model arena (Qwen:
-/// QwenGpuArena::AllocateExl3).
+/// Session workspace of the fast path.
 struct Exl3FastWorkspace {
   /// FP16 lane-major rotated input: 8 rows of the input per matrix of a
   /// group, >= 3 * 8 * hidden and >= 8 * widest input halves.
@@ -36,7 +35,7 @@ struct Exl3FastWorkspace {
   std::size_t down_input_elements = 0;
 };
 
-/// Rows above this run the reference path (prefill).
+/// Decode group and expert routing band used by the plan.
 inline constexpr std::size_t kExl3FastMaxRows = 64;
 
 /// Matrices one launch can carry (q + k + v).
@@ -101,7 +100,7 @@ void LaunchExl3RotateRows(const float* x, std::size_t x_stride,
 
 /// Every target's projection of the shared input x (rows of x_stride floats),
 /// one rotation launch and one GEMV launch per pass of up to 8 rows. The
-/// group must pass Exl3FastGroupSupported; 1 <= rows <= kExl3FastMaxRows.
+/// group must pass Exl3FastGroupSupported and contain at least one input row.
 /// With input_rotated (rows <= kExl3FastRotatedRows) the slabs already hold
 /// the rotated rows and x is not read: target s reads the slab at
 /// workspace.input + s * 8 * k, lane-major with M = Exl3FastPassRows(rows)
@@ -137,7 +136,7 @@ struct Exl3FastMlp {
 [[nodiscard]] bool Exl3FastMlpSupported(
     const Exl3FastMlp& mlp, const Exl3FastWorkspace& workspace) noexcept;
 
-/// The whole MLP of 1..kExl3FastMaxRows rows, two GEMV launches per pass of 8
+/// The whole MLP, two GEMV launches per pass of up to eight
 /// rows: gate and up together, whose epilogue applies SwiGLU and writes the
 /// down projection's rotated input, then down. The activation never reaches
 /// memory in FP32; the values are those of the unfused launches.
@@ -158,7 +157,7 @@ void LaunchExl3FastMlp(const Exl3FastMlp& mlp, const float* x,
     float eps, std::span<const quant::exl3::DeviceLinear* const> consumers,
     const Exl3FastWorkspace& workspace, hipStream_t stream);
 
-/// y[r][0..n) = x[r][0..k) W for 1 <= rows <= kExl3FastMaxRows, in passes of
+/// y[r][0..n) = x[r][0..k) W for any positive row count, in passes of
 /// up to 8 rows. Strides in floats.
 void LaunchExl3FastProjection(const quant::exl3::DeviceLinear& linear,
                               const float* x, std::size_t x_stride,

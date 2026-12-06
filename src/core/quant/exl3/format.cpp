@@ -21,11 +21,14 @@
 
 #include "src/core/quant/exl3/format.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <vector>
+
+#include "src/core/quant/exl3/cpu_projection.hpp"
 
 namespace gufo::quant::exl3 {
 namespace {
@@ -75,7 +78,8 @@ std::array<std::uint8_t, kTileSize> BuildPermutation() noexcept {
 
 template<typename T>
 void HadamardBlocksImpl(std::span<T> values) noexcept {
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHadamardSize));
+  const auto scale =
+      static_cast<T>(1.0 / std::sqrt(static_cast<double>(kHadamardSize)));
   for (std::size_t base = 0; base + kHadamardSize <= values.size();
        base += kHadamardSize) {
     T* v = values.data() + base;
@@ -158,16 +162,6 @@ std::optional<BitRate> BitRateFromTileWords(std::size_t tile_words) noexcept {
     }
   }
   return std::nullopt;
-}
-
-bool Supports(Codebook codebook, BitRate rate) noexcept {
-  if (rate.bits < 1 || rate.bits > 8) {
-    return false;
-  }
-  if (rate.half) {
-    return codebook == Codebook::kMul1 && rate.bits <= 3;
-  }
-  return true;
 }
 
 int StateEndBit(BitRate rate, int position) noexcept {
@@ -269,29 +263,113 @@ void HadamardBlocks(std::span<float> values) noexcept {
   HadamardBlocksImpl(values);
 }
 
-void GemvReference(std::span<const double> x, const std::uint16_t* inner,
-                   const std::uint16_t* suh, const std::uint16_t* svh,
-                   std::size_t k, std::size_t n, std::span<double> y) {
+template<class T>
+static void ReferenceDot(std::span<const T> rotated, const std::uint16_t* inner,
+                         std::span<T> out) {
+  for (std::size_t i = 0; i < rotated.size(); ++i) {
+    const std::uint16_t* row = inner + i * out.size();
+    for (std::size_t j = 0; j < out.size(); ++j) {
+      out[j] += rotated[i] * static_cast<T>(HalfToDouble(row[j]));
+    }
+  }
+}
+
+template<class T>
+static void PackedReference(const DeviceLinear& l,
+                            std::span<const std::uint32_t> input_blocks,
+                            std::span<const std::uint32_t> output_blocks,
+                            std::span<const float> x, std::span<float> y,
+                            bool decode_storage) {
+  constexpr auto block = kHadamardSize;
+  const auto valid_map = [](auto map, std::size_t width) {
+    return width % block == 0 &&
+           (map.empty() ||
+            (map.size() == width / block &&
+             std::all_of(map.begin(), map.end(),
+                         [width](auto i) { return i < width / block; })));
+  };
+  if (x.size() != l.k || y.size() != l.n || !valid_map(input_blocks, l.k) ||
+      !valid_map(output_blocks, l.n))
+    throw std::invalid_argument(
+        "EXL3 CPU projection shape or block map mismatch");
+  const auto index = [](std::size_t i, auto map) {
+    return map.empty() ? i : std::size_t{map[i / block]} * block + i % block;
+  };
+  std::vector<T> rotated(l.k);
+  for (std::size_t i = 0; i < l.k; ++i)
+    rotated[i] = static_cast<T>(x[index(i, input_blocks)]) *
+                 static_cast<T>(HalfToDouble(l.suh[i]));
+  if (decode_storage) {
+    for (std::size_t i = 0; i < l.k; i += block) {
+      std::array<float, block> segment;
+      std::copy_n(rotated.begin() + i, block, segment.begin());
+      HadamardBlocks(std::span<float>(segment));
+      for (std::size_t j = 0; j < block; ++j)
+        rotated[i + j] = HalfToDouble(HalfFromDouble(segment[j]));
+    }
+  } else {
+    HadamardBlocks(std::span<T>(rotated));
+  }
+  std::vector<std::uint16_t> tile(std::size_t{l.k} * block);
+  for (std::size_t j = 0; j < l.n; j += block) {
+    DequantInnerColumns(l.trellis, l.k, l.n, l.rate, l.codebook, j, block,
+                        tile.data());
+    std::array<T, block> sums{};
+    ReferenceDot<T>(rotated, tile.data(), sums);
+    HadamardBlocks(std::span<T>(sums));
+    for (unsigned col = 0; col < block; ++col)
+      y[index(j + col, output_blocks)] = static_cast<float>(
+          sums[col] * static_cast<T>(HalfToDouble(l.svh[j + col])));
+  }
+}
+
+void GemvReference(const DeviceLinear& l,
+                   std::span<const std::uint32_t> input_blocks,
+                   std::span<const std::uint32_t> output_blocks,
+                   std::span<const float> x, std::span<float> y,
+                   bool decode_storage) {
+  PackedReference<double>(l, input_blocks, output_blocks, x, y, decode_storage);
+}
+
+void GemvReferenceF32(const DeviceLinear& l,
+                      std::span<const std::uint32_t> input_blocks,
+                      std::span<const std::uint32_t> output_blocks,
+                      std::span<const float> x, std::span<float> y,
+                      bool decode_storage) {
+  PackedReference<float>(l, input_blocks, output_blocks, x, y, decode_storage);
+}
+
+template<class T>
+static void ReferenceRow(std::span<const T> x, const std::uint16_t* inner,
+                         const std::uint16_t* suh, const std::uint16_t* svh,
+                         std::size_t k, std::size_t n, std::span<T> y) {
   if (x.size() != k || y.size() != n || k % kHadamardSize != 0 ||
       n % kHadamardSize != 0) {
     throw std::invalid_argument("EXL3 GEMV reference: bad shape");
   }
-  std::vector<double> xh(k);
+  std::vector<T> xh(k);
   for (std::size_t i = 0; i < k; ++i) {
-    xh[i] = x[i] * HalfToDouble(suh[i]);
+    xh[i] = x[i] * static_cast<T>(HalfToDouble(suh[i]));
   }
-  HadamardBlocks(std::span<double>(xh));
-  std::vector<double> t(n, 0.0);
-  for (std::size_t i = 0; i < k; ++i) {
-    const std::uint16_t* row = inner + i * n;
-    for (std::size_t j = 0; j < n; ++j) {
-      t[j] += xh[i] * HalfToDouble(row[j]);
-    }
-  }
-  HadamardBlocks(std::span<double>(t));
+  HadamardBlocks(std::span<T>(xh));
+  std::vector<T> t(n, 0.0);
+  ReferenceDot<T>(xh, inner, t);
+  HadamardBlocks(std::span<T>(t));
   for (std::size_t j = 0; j < n; ++j) {
-    y[j] = t[j] * HalfToDouble(svh[j]);
+    y[j] = t[j] * static_cast<T>(HalfToDouble(svh[j]));
   }
+}
+
+void GemvReference(std::span<const double> x, const std::uint16_t* inner,
+                   const std::uint16_t* suh, const std::uint16_t* svh,
+                   std::size_t k, std::size_t n, std::span<double> y) {
+  ReferenceRow(x, inner, suh, svh, k, n, y);
+}
+
+void GemvReference(std::span<const float> x, const std::uint16_t* inner,
+                   const std::uint16_t* suh, const std::uint16_t* svh,
+                   std::size_t k, std::size_t n, std::span<float> y) {
+  ReferenceRow(x, inner, suh, svh, k, n, y);
 }
 
 }  // namespace gufo::quant::exl3

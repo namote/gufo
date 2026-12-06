@@ -90,8 +90,10 @@ class Pinned(unittest.TestCase):
         for rel, entry in files.items():
             if rel in NOT_TRACKED:
                 continue
-            path = (ARCHIVED if rel in {"b1-recipe.json", "c02-input-ids.safetensors",
-                                        "c03-input-ids.safetensors"} else FN) / rel
+            archived = {"b1-recipe.json", "c02-input-ids.safetensors",
+                        "c03-input-ids.safetensors", "mtp_qualify_native.py",
+                        "native/mtp_gufo_probe.cpp"}
+            path = (ARCHIVED if rel in archived else FN) / rel
             self.assertTrue(path.is_file(), rel)
             if rel not in EDITED:
                 self.assertEqual(sha256(path), entry["sha256"], rel)

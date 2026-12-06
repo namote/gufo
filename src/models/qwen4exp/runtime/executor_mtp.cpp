@@ -42,7 +42,7 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
       return false;
     }
     // The ID goes by value, so no host buffer has to outlive the call.
-    if ((output.exl3 == nullptr &&
+    if ((row_bytes &&
          !Check(
              hipMemcpyAsync(session.mtp_.draft_rows + (first + i) * row_bytes,
                             static_cast<const std::uint8_t*>(output.data) +
@@ -84,20 +84,27 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
 bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, std::string* error_msg,
                            bool q4k_prefix, bool sketch, ConvertedRows input) {
-  return DraftLogitsBase(session, x, logits, error_msg, q4k_prefix, sketch,
-                         input) &&
+  return (this->*draft_head_launch_)(session, x, logits, error_msg, q4k_prefix,
+                                     sketch, input) &&
          DraftHeadLora(session, x, logits, error_msg);
 }
 
+void Executor::BindDraftHead() {
+  draft_head_launch_ = format_.exl3_weights ? &Executor::DraftLogitsBase<true>
+                                            : &Executor::DraftLogitsBase<false>;
+}
+
+template<bool Compressed>
 bool Executor::DraftLogitsBase(const Session& session, const float* x,
                                float* logits, std::string* error_msg,
                                bool q4k_prefix, bool sketch,
                                ConvertedRows input) {
   const auto& prefix = model_->draft_output();
-  const bool exl3 = format_.exl3_weights;
   const auto& sk = model_->draft_sketch();
   const bool sketched = sketch && sk.codes != nullptr;
-  if (model_->has_draft_copy() && (!exl3 || q4k_prefix || sketched)) {
+  const bool copied =
+      model_->has_draft_copy() && (!Compressed || q4k_prefix || sketched);
+  if (copied) {
     // The 4-bit prefix copy, or for a sketched greedy draft its rows near
     // the argmax (the rest -infinity); then the table rows from the head.
     if (sketched) {
@@ -112,39 +119,22 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
     } else if (!DraftPrefixQ4K(x, logits, error_msg)) {
       return false;
     }
-    if (!exl3) {
-      if (!Dense({.stream = stream_,
-                  .scratch = exl3_,
-                  .input = input,
-                  .basis = &draft_table_basis_},
-                 DraftTable(session), x, logits + prefix.rows, 1, error_msg))
-        return false;
-      MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
-                      kMtpDraftExtraRows, stream_);
-      return true;
-    }
-    // A zero prefix selects every table row's segment of the EXL3 head.
-    Exl3DraftHead(model_->output(), x, logits + prefix.rows, 0,
-                  session.mtp_.draft_ids, kMtpDraftExtraRows, exl3_, stream_);
-    if (diagnostics_active_ &&
-        !DiagnosticCount(exl3_.head_segments, &cycle_diagnostics_.head_segments,
-                         error_msg))
-      return false;
-    return true;
   }
-  if (exl3) {
-    Exl3DraftHead(model_->output(), x, logits, prefix.rows,
-                  session.mtp_.draft_ids, kMtpDraftExtraRows, exl3_, stream_);
+  if constexpr (Compressed) {
+    const unsigned exact_prefix = copied ? 0 : prefix.rows;
+    Exl3DraftHead(model_->output(), x, logits + (copied ? prefix.rows : 0),
+                  exact_prefix, session.mtp_.draft_ids, kMtpDraftExtraRows,
+                  exl3_, stream_);
     if (diagnostics_active_) {
-      cycle_diagnostics_.head_segments += (prefix.rows + 127) / 128;
+      cycle_diagnostics_.head_segments += (exact_prefix + 127) / 128;
       if (!DiagnosticCount(exl3_.head_segments,
                            &cycle_diagnostics_.head_segments, error_msg))
         return false;
     }
     return true;
   }
-  if (!Dense({stream_, exl3_, nullptr, input}, prefix, x, logits, 1,
-             error_msg) ||
+  if ((!copied && !Dense({stream_, exl3_, nullptr, input}, prefix, x, logits, 1,
+                         error_msg)) ||
       !Dense({.stream = stream_,
               .scratch = exl3_,
               .input = input,

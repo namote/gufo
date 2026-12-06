@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/kernels/rocm/exl3/prefill_gemm.hpp"
+#include "src/core/quant/exl3/prefill_gemm.hpp"
 namespace gufo::hip {
 template<class Launch>
 bool DispatchDualHalfGate(core::GgmlType gate_type, core::GgmlType up_type,

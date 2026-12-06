@@ -1,6 +1,6 @@
 // X2b EXL3 decode/verify projection
 // (src/core/quant/exl3/gemv.hpp). Device helpers and the
-// arithmetic contract: src/core/hip/detail/exl3_gemv.hpp.
+// arithmetic contract: src/core/quant/exl3/trellis.hpp.
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -8,17 +8,16 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 
 namespace gufo::hip {
 namespace {
 
 using exl3::Half2;
 using exl3::Half4;
-using exl3::kHadamardScale;
 
 constexpr unsigned kRotateWaves = 8;
 constexpr unsigned kMaxSlots = kExl3FastMaxGroup;
@@ -65,18 +64,9 @@ __global__ __launch_bounds__(kRotateWaves * 32) void Exl3RotateInputKernel(
   if (row < rows) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      v[j] = x[row * x_stride + first + j] * static_cast<float>(suh[first + j]);
-      // Pin the FP32 rounding of the product: without it LLVM fuses it into
-      // the first butterfly add (v_fma_mix_f32 with the FP16 suh operand).
-      asm volatile("" : "+v"(v[j]));
+      v[j] = x[row * x_stride + first + j];
     }
-    exl3::Butterfly128(v, lane);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      v[j] *= kHadamardScale;
-      // Pin the FP32 rounding before the FP16 conversion (no v_fma_mix).
-      asm volatile("" : "+v"(v[j]));
-    }
+    exl3::RotateInputValues(v, lane, first, suh);
   } else {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -89,42 +79,10 @@ __global__ __launch_bounds__(kRotateWaves * 32) void Exl3RotateInputKernel(
   }
 }
 
-// Prefill rows: out[r][i] = FP16(H(suh * x[r])) per 128 elements,
-// row-major, with the input-rotation arithmetic of Exl3RotateInputKernel.
-// One wave per (row, segment).
+// One wave rotates one row segment. An indexed problem gathers its source.
 __global__ __launch_bounds__(256) void Exl3RotateRowsKernel(
-    const float* __restrict__ x, std::size_t x_stride, unsigned rows,
-    unsigned k, const _Float16* __restrict__ suh, _Float16* __restrict__ out) {
-  const unsigned lane = threadIdx.x % 32;
-  const unsigned segments = k / exl3::kSegment;
-  const std::size_t item = std::size_t(blockIdx.x) * 8 + threadIdx.x / 32;
-  if (item >= std::size_t(rows) * segments) {
-    return;
-  }
-  const std::size_t row = item / segments;
-  const unsigned first =
-      static_cast<unsigned>(item % segments) * exl3::kSegment + lane * 4;
-  float v[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    v[j] = x[row * x_stride + first + j] * static_cast<float>(suh[first + j]);
-    asm volatile("" : "+v"(v[j]));
-  }
-  exl3::Butterfly128(v, lane);
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    v[j] *= kHadamardScale;
-    asm volatile("" : "+v"(v[j]));
-    out[row * k + first + j] = static_cast<_Float16>(v[j]);
-  }
-}
-
-// Grouped prefill rotation: problem blockIdx.y rotates its rows (gathered
-// through row_index when set) with its suh into its FP16 slab, row-major;
-// the arithmetic of Exl3RotateRowsKernel.
-__global__ __launch_bounds__(256) void Exl3RotateRowsGroupedKernel(
-    const Exl3RotateProblem* __restrict__ problems, unsigned k) {
-  const Exl3RotateProblem problem = problems[blockIdx.y];
+    Exl3RotateProblem single, const Exl3RotateProblem* problems, unsigned k) {
+  const auto problem = problems ? problems[blockIdx.y] : single;
   const unsigned lane = threadIdx.x % 32;
   const unsigned segments = k / exl3::kSegment;
   const std::size_t item = std::size_t(blockIdx.x) * 8 + threadIdx.x / 32;
@@ -141,17 +99,9 @@ __global__ __launch_bounds__(256) void Exl3RotateRowsGroupedKernel(
   float v[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    v[j] = problem.x[source * problem.x_stride + first + j] *
-           static_cast<float>(suh[first + j]);
-    asm volatile("" : "+v"(v[j]));
+    v[j] = problem.x[source * problem.x_stride + first + j];
   }
-  exl3::Butterfly128(v, lane);
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    v[j] *= kHadamardScale;
-    asm volatile("" : "+v"(v[j]));
-    out[row * k + first + j] = static_cast<_Float16>(v[j]);
-  }
+  exl3::RotateInputSegment(v, lane, first, suh, out + row * k, 0, 1, true);
 }
 
 // Each wave rotates complete Hadamard segments after the block reduces the row.
@@ -189,17 +139,10 @@ __global__ __launch_bounds__(256) void Exl3RmsNormRotateKernel(
       float v[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        v[j] = normed[j] * static_cast<float>(rotate.suh[c][first + j]);
-        asm volatile("" : "+v"(v[j]));
+        v[j] = normed[j];
       }
-      exl3::Butterfly128(v, lane);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        v[j] *= kHadamardScale;
-        asm volatile("" : "+v"(v[j]));
-        rotate.out[c][exl3::LaneMajorOffset(first + j, 0, 1)] =
-            static_cast<_Float16>(v[j]);
-      }
+      exl3::RotateInputSegment(v, lane, first, rotate.suh[c], rotate.out[c], 0,
+                               1);
     }
   }
 }
@@ -379,32 +322,16 @@ __global__ __launch_bounds__(W * 32) void Exl3GemvKernel(GemvArgs args) {
         u[j] = __hip_atomic_load(up.y + r * up.y_stride + first + j,
                                  __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       }
-      exl3::Butterfly128(g, lane);
-      exl3::Butterfly128(u, lane);
+      exl3::RestoreOutputValues(g, lane, gate.svh + first);
+      exl3::RestoreOutputValues(u, lane, up.svh + first);
       float v[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        // The stored kStore values, then BatchedSwiGLUActivationKernel.
-        float gv =
-            (g[j] * kHadamardScale) * static_cast<float>(gate.svh[first + j]);
-        float uv =
-            (u[j] * kHadamardScale) * static_cast<float>(up.svh[first + j]);
-        asm volatile("" : "+v"(gv));
-        asm volatile("" : "+v"(uv));
-        const float sig_g = 1.0F / (1.0F + expf(-gv));
-        float val = (gv * sig_g) * uv;
-        asm volatile("" : "+v"(val));
-        v[j] = val * static_cast<float>(args.down_suh[first + j]);
-        asm volatile("" : "+v"(v[j]));
+        const float sigmoid = 1.0F / (1.0F + expf(-g[j]));
+        v[j] = (g[j] * sigmoid) * u[j];
       }
-      exl3::Butterfly128(v, lane);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        v[j] *= kHadamardScale;
-        asm volatile("" : "+v"(v[j]));
-        args.down_input[exl3::LaneMajorOffset(first + j, r, M)] =
-            static_cast<_Float16>(v[j]);
-      }
+      exl3::RotateInputSegment(v, lane, first, args.down_suh, args.down_input,
+                               r, M);
     }
     return;
   }
@@ -417,11 +344,10 @@ __global__ __launch_bounds__(W * 32) void Exl3GemvKernel(GemvArgs args) {
       v[j] = __hip_atomic_load(row + j, __ATOMIC_RELAXED,
                                __HIP_MEMORY_SCOPE_AGENT);
     }
-    exl3::Butterfly128(v, lane);
+    exl3::RestoreOutputValues(v, lane, sl.svh + seg_base + lane * 4);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      row[j] = (v[j] * kHadamardScale) *
-               static_cast<float>(sl.svh[seg_base + lane * 4 + j]);
+      row[j] = v[j];
     }
   }
 }
@@ -479,15 +405,14 @@ void LaunchGemvRows(const GemvArgs& args, const LaunchShape& shape,
   }
 }
 
-// The GEMV of `linear`'s format (exl3::DispatchTrellisCode; every slot of
-// the launch shares it).
+// The group shares the first descriptor's bound GEMV format.
 template<unsigned M, int kEpilogue = kStore>
 void LaunchGemvFormat(const quant::exl3::DeviceLinear& linear,
                       const GemvArgs& args, const LaunchShape& shape,
                       hipStream_t stream) {
-  exl3::DispatchTrellisCode(linear.codebook, linear.rate, [&]<int Code>() {
-    LaunchGemvRows<Code, M, kEpilogue>(args, shape, stream);
-  });
+  static constexpr auto launch = exl3::TrellisLaunchTable(
+      []<int Code>() { return &LaunchGemvRows<Code, M, kEpilogue>; });
+  launch[linear.LaunchCode()](args, shape, stream);
 }
 
 template<unsigned M>
@@ -513,7 +438,7 @@ void LaunchPass(std::span<const Exl3FastTarget> targets, const float* x,
     slot.trellis = linear.trellis;
     slot.a = input;
     slot.svh = reinterpret_cast<const _Float16*>(linear.svh);
-    slot.y_stride = targets[s].y_stride;
+    slot.y_stride = targets[s].y_stride ? targets[s].y_stride : linear.n;
     slot.y = targets[s].y + first_row * slot.y_stride;
     slot.counters = ws.counters + counter;
     slot.n = linear.n;
@@ -610,10 +535,11 @@ void LaunchExl3RotateRowsGrouped(const Exl3RotateProblem* problems,
     return;
   }
   const std::size_t items = max_rows * (k / exl3::kSegment);
-  hipLaunchKernelGGL(Exl3RotateRowsGroupedKernel,
+  hipLaunchKernelGGL(Exl3RotateRowsKernel,
                      dim3(static_cast<unsigned>((items + 7) / 8),
                           static_cast<unsigned>(count)),
-                     dim3(256), 0, stream, problems, static_cast<unsigned>(k));
+                     dim3(256), 0, stream, Exl3RotateProblem{}, problems,
+                     static_cast<unsigned>(k));
   HIP_CHECK(hipGetLastError());
 }
 
@@ -622,11 +548,12 @@ void LaunchExl3RotateRows(const float* x, std::size_t x_stride,
                           const std::uint16_t* suh, std::uint16_t* out,
                           hipStream_t stream) {
   const std::size_t items = rows * (k / exl3::kSegment);
-  hipLaunchKernelGGL(
-      Exl3RotateRowsKernel, dim3(static_cast<unsigned>((items + 7) / 8)),
-      dim3(256), 0, stream, x, x_stride, static_cast<unsigned>(rows),
-      static_cast<unsigned>(k), reinterpret_cast<const _Float16*>(suh),
-      reinterpret_cast<_Float16*>(out));
+  hipLaunchKernelGGL(Exl3RotateRowsKernel,
+                     dim3(static_cast<unsigned>((items + 7) / 8)), dim3(256), 0,
+                     stream,
+                     (Exl3RotateProblem{x, x_stride, nullptr, suh, out,
+                                        static_cast<unsigned>(rows), 0}),
+                     nullptr, static_cast<unsigned>(k));
   HIP_CHECK(hipGetLastError());
 }
 
@@ -637,13 +564,14 @@ bool Exl3FastSupported(const quant::exl3::DeviceLinear& linear) noexcept {
 
 bool Exl3FastGroupSupported(std::span<const Exl3FastTarget> targets,
                             const Exl3FastWorkspace& workspace) noexcept {
-  if (targets.empty() || targets.size() > kExl3FastMaxGroup) {
+  if (targets.empty() || targets.size() > kExl3FastMaxGroup ||
+      !targets.front().linear || !workspace.input || !workspace.counters) {
     return false;
   }
   const auto& first = *targets[0].linear;
   std::size_t counters = 0;
   for (const Exl3FastTarget& t : targets) {
-    if (!Exl3FastSupported(*t.linear) || t.linear->k != first.k ||
+    if (!t.linear || !Exl3FastSupported(*t.linear) || t.linear->k != first.k ||
         !(t.linear->rate == first.rate) ||
         t.linear->codebook != first.codebook) {
       return false;
@@ -662,7 +590,6 @@ void LaunchExl3FastProjections(std::span<const Exl3FastTarget> targets,
                                hipStream_t stream, bool input_rotated,
                                std::size_t shape_basis_n) {
   if (!Exl3FastGroupSupported(targets, workspace) || rows == 0 ||
-      rows > kExl3FastMaxRows ||
       (input_rotated && rows > kExl3FastRotatedRows) ||
       shape_basis_n % 32 != 0) {
     throw std::invalid_argument("EXL3 fast projection: unsupported call");
@@ -695,6 +622,9 @@ void LaunchExl3FastProjections(std::span<const Exl3FastTarget> targets,
 
 bool Exl3FastMlpSupported(const Exl3FastMlp& mlp,
                           const Exl3FastWorkspace& workspace) noexcept {
+  if (!mlp.gate || !mlp.up || !mlp.down || !workspace.input ||
+      !workspace.counters)
+    return false;
   const auto& gate = *mlp.gate;
   const auto& up = *mlp.up;
   const auto& down = *mlp.down;
@@ -715,7 +645,6 @@ void LaunchExl3FastMlp(const Exl3FastMlp& mlp, const float* x,
                        const Exl3FastWorkspace& workspace, hipStream_t stream,
                        bool input_rotated) {
   if (!Exl3FastMlpSupported(mlp, workspace) || rows == 0 ||
-      rows > kExl3FastMaxRows ||
       (input_rotated && rows > kExl3FastRotatedRows)) {
     throw std::invalid_argument("EXL3 fast MLP: unsupported call");
   }

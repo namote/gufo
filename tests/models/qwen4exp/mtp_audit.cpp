@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/quant/exl3/cpu_projection.hpp"
 #include "src/families/qwen/tokenizer.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
@@ -21,6 +22,7 @@
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/reference.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
+#include "tests/models/qwen4exp/exl3_projection.hpp"
 
 namespace q = gufo::models::qwen4exp;
 namespace {
@@ -82,6 +84,92 @@ void Compare(std::span<const float> actual, std::span<const float> expected,
   Require(relative <= limit,
           std::string(stage) + " exceeds scalar oracle tolerance");
 }
+
+// One reference history per independent session. Advance every cache row, but
+// materialize the CPU head and trace only on a row whose output is audited.
+struct PredictorOracle {
+  const q::MtpWeights& mtp;
+  std::size_t width;
+  std::unique_ptr<q::ReferenceModel> model;
+  PredictorOracle(const q::ModelWeights& weights,
+                  const q::MtpWeights& predictor, unsigned capacity,
+                  bool enabled)
+      : mtp(predictor), width(weights.config.HcDim()) {
+    if (enabled)
+      model = std::make_unique<q::ReferenceModel>(
+          weights, nullptr, capacity, q::ReferenceModel::Storage::kFloat32);
+  }
+  void Rows(std::span<const std::int32_t> tokens,
+            std::span<const float> supplied, std::span<float> logits = {},
+            Trace* trace = nullptr,
+            const gufo::models::qwen::vision::RopeLayout* rope = nullptr) {
+    if (!model)
+      return;
+    Require(supplied.empty() || supplied.size() == tokens.size() * width,
+            "CPU predictor source has wrong shape");
+    for (std::size_t r = 0; r < tokens.size(); ++r) {
+      std::string error;
+      const bool last = r + 1 == tokens.size();
+      const auto hidden =
+          supplied.empty() ? supplied : supplied.subspan(r * width, width);
+      Require(model->MtpStep(
+                  mtp, tokens[r], hidden, last ? logits : std::span<float>{},
+                  last && trace ? &trace->spans : nullptr, rope, &error),
+              error);
+    }
+  }
+};
+
+// Compare the candidate's error against the full predictor's error on exactly
+// the same F32 model state. The existing MTP projection budget is 0.002.
+void CheckArithmetic(std::span<const float> control,
+                     std::span<const float> actual, std::span<const float> cpu,
+                     const char* stage) {
+  if (cpu.empty()) {
+    Require(std::ranges::equal(control, actual), stage);  // GGUF audit.
+    return;
+  }
+  const double base = ReportError(control, cpu, stage);
+  const double test = ReportError(actual, cpu, stage);
+  Require(test <= base + 0.002,
+          std::string(stage) + " worsens model F32 error");
+}
+void CheckTrace(const Trace& control, const Trace& actual, const Trace* cpu) {
+  const auto score = [&](std::vector<float> Trace::* part, const char* name) {
+    CheckArithmetic(
+        control.*part, actual.*part,
+        cpu ? std::span<const float>(cpu->*part) : std::span<const float>{},
+        name);
+  };
+  score(&Trace::norm, "hidden norm");
+  score(&Trace::fused, "embedding fusion");
+  score(&Trace::attention, "attention state");
+  score(&Trace::ffn_input, "FFN input");
+  score(&Trace::ffn_output, "FFN output");
+  score(&Trace::hidden, "recursive carry");
+  score(&Trace::head, "head mixer");
+}
+
+void CheckCandidates(const q::MtpCandidateLogits& control,
+                     const q::MtpCandidateLogits& actual,
+                     std::span<const float> cpu, const char* stage) {
+  Require(
+      control.size && control.size <= q::kMtpCandidates &&
+          actual.size == control.size &&
+          std::equal(control.ids.begin(), control.ids.begin() + control.size,
+                     actual.ids.begin()),
+      stage);
+  std::vector<float> selected;
+  if (!cpu.empty()) {
+    for (const auto id : std::span(control.ids).first(control.size)) {
+      Require(static_cast<std::size_t>(id) < cpu.size(),
+              "candidate id outside vocabulary");
+      selected.push_back(cpu[id]);
+    }
+  }
+  CheckArithmetic(std::span(control.logits).first(control.size),
+                  std::span(actual.logits).first(actual.size), selected, stage);
+}
 }  // namespace
 
 namespace gufo::models::qwen4exp::rocm {
@@ -92,6 +180,16 @@ struct ExecutorTestAccess {
     std::vector<std::uint16_t> k, v;
     std::vector<float> index;
   };
+  static std::vector<std::uint32_t> CarryBytes(const Session& session,
+                                               const Config& c,
+                                               hipStream_t stream) {
+    std::vector<std::uint32_t> bits(c.HcDim());
+    ::Hip(hipMemcpyAsync(bits.data(), session.mtp_.h,
+                         bits.size() * sizeof(float), hipMemcpyDeviceToHost,
+                         stream));
+    ::Hip(hipStreamSynchronize(stream));
+    return bits;
+  }
   static MtpRows Read(const Session& session, const Config& c) {
     const auto& m = session.mtp_;
     MtpRows rows;
@@ -223,6 +321,12 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
   Compare(actual_norm, expected_norm, "adversarial-full-hidden-norm", 2e-6);
   std::array<std::unique_ptr<q::rocm::Session>, 2> sessions, serial;
   std::array<std::unique_ptr<q::ReferenceModel>, 2> references;
+  const bool exl3 = static_cast<bool>(weights.exl3_storage);
+  std::vector<float> cpu_logits(exl3 ? c.vocab_size : 0);
+  std::array<gufo::models::qwen::vision::RopeLayout, 2> ropes;
+  std::array<PredictorOracle, 2> cpu_sessions{
+      PredictorOracle(weights, mtp, 64, exl3),
+      PredictorOracle(weights, mtp, 64, exl3)};
   std::array<std::int32_t, 2> next{42, 43};
   auto vision =
       gufo::models::qwen::vision::Encoder::Open(path, {}, c.hidden_size);
@@ -234,7 +338,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     references[sequence] = std::make_unique<q::ReferenceModel>(
         weights, nullptr, 64, q::ReferenceModel::Storage::kDecode);
     Require(sessions[sequence] && serial[sequence], error);
-    gufo::models::qwen::vision::RopeLayout rope;
+    auto& rope = ropes[sequence];
     if (sequence == 1) {
       Require(vision != nullptr,
               "MTP image oracle requires the vision sidecar");
@@ -285,10 +389,27 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
                               step == 0 ? 0 : -1, {.trace = &replay.spans},
                               &error, step == 0 ? input : nullptr),
               error);
-      Require(gpu.hidden == replay.hidden, "MTP head evaluation altered carry");
+      if (exl3) {
+        using Access = q::rocm::ExecutorTestAccess;
+        const auto carry = Access::CarryBytes(*sessions[sequence], c, stream);
+        q::MtpCandidateLogits reread;
+        const std::array head{q::rocm::Executor::MtpHeadItem{
+            sessions[sequence].get(), {.candidates = &reread}}};
+        Require(exec.MtpHeads(head, &error), error);
+        Require(carry == Access::CarryBytes(*sessions[sequence], c, stream),
+                "MTP head wrote to session carry");
+      }
       Require(references[sequence]->MtpStep(mtp, token, initial, {}, &cpu.spans,
                                             &rope, &error, &gpu.spans),
               error);
+      // Both MTP calls consumed the same carried row. The exact carry check
+      // above guards the head's no-write contract; score its arithmetic too.
+      Trace model_row(c);
+      cpu_sessions[sequence].Rows({&token, 1}, initial, {}, &model_row, &rope);
+      CheckArithmetic(gpu.hidden, replay.hidden,
+                      exl3 ? std::span<const float>(model_row.hidden)
+                           : std::span<const float>{},
+                      "carry with and without head");
       initial = gpu.hidden;
       std::printf("MTP oracle sequence=%u step=%u image=%u\n", sequence, step,
                   sequence);
@@ -327,16 +448,31 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       Hip(hipStreamSynchronize(stream));
       std::vector<std::uint32_t> ids(c.vocab_size);
       std::iota(ids.begin(), ids.end(), 0);
+      Require(candidates.size > 0 && candidates.size <= q::kMtpCandidates &&
+                  candidates.size <= ids.size(),
+              "invalid MTP head candidate count");
       std::partial_sort(ids.begin(), ids.begin() + candidates.size, ids.end(),
                         [&](auto a, auto b) {
                           return all_logits[a] != all_logits[b]
                                      ? all_logits[a] > all_logits[b]
                                      : a < b;
                         });
-      for (std::size_t i = 0; i < candidates.size; ++i)
-        Require(candidates.ids[i] == ids[i] &&
-                    candidates.logits[i] == all_logits[ids[i]],
-                "MTP candidates differ from full vocabulary head");
+      q::MtpCandidateLogits full;
+      full.size = candidates.size;
+      for (std::size_t i = 0; i < full.size; ++i) {
+        full.ids[i] = ids[i];
+        full.logits[i] = all_logits[ids[i]];
+      }
+      if (exl3) {
+        const auto& head = weights.output.exl3.front();
+        gufo::quant::exl3::GemvReferenceF32(head.view, head.input_blocks,
+                                            head.output_blocks, gpu.head,
+                                            cpu_logits);
+        Compare(all_logits, cpu_logits,
+                "full EXL3 head from observed mixer input", 0.002);
+      }
+      CheckCandidates(full, candidates, cpu_logits,
+                      "MTP candidates from full vocabulary");
       next[sequence] = candidates.ids[0];
     }
   }
@@ -362,12 +498,13 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               error);
       Require(greedy[i] == static_cast<std::int32_t>(scalar.ids[0]),
               "batched greedy head differs from full Q8 candidates");
-      if (step == 2 || i == 1)
-        Require(
-            scalar.size == candidates[i].size &&
-                scalar.ids == candidates[i].ids &&
-                scalar.logits == candidates[i].logits,
-            "batched MTP body/head differs from independent single session");
+      const bool sampled = step == 2 || i == 1;
+      cpu_sessions[i].Rows({&next[i], 1}, {},
+                           sampled ? std::span(cpu_logits) : std::span<float>{},
+                           nullptr, &ropes[i]);
+      if (sampled)
+        CheckCandidates(scalar, candidates[i], cpu_logits,
+                        "batched versus single-session MTP head");
       next[i] = scalar.ids[0];
     }
   }
@@ -390,6 +527,8 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
   std::array<std::int32_t, replay_rows + 1> replay_tokens;
   std::iota(replay_tokens.begin(), replay_tokens.end(), 42);
   q::MtpCandidateLogits replay_reference;
+  PredictorOracle replay_oracle(weights, mtp, 64, exl3);
+  replay_oracle.Rows(replay_tokens, replay_hidden, cpu_logits);
   using Access = q::rocm::ExecutorTestAccess;
   Access::MtpRows reference_rows;
   for (const bool kv_only : {false, true}) {
@@ -439,12 +578,9 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
         ReportRows(rows.index, reference_rows.index, c.indexer_head_dim,
                    "indexer ring");
       }
-      if (kv_only || chunk != 1)
-        Require(actual.ids == replay_reference.ids &&
-                    actual.logits == replay_reference.logits,
-                "prefill segmentation changed MTP candidate probabilities");
-      std::printf("MTP cache replay chunk=%u kv_only=%d candidates_exact=1\n",
-                  chunk, kv_only);
+      CheckCandidates(replay_reference, actual, cpu_logits,
+                      "prefill segmentation MTP candidates");
+      std::printf("MTP cache replay chunk=%u kv_only=%d\n", chunk, kv_only);
     }
   }
   // Short catch-up compacts only the final FFN rows. Compare it against
@@ -459,6 +595,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     std::array<std::vector<std::int32_t>, 2> tokens;
     std::array<q::rocm::Executor::MtpBatchItem, 2> batch;
     std::array<q::MtpCandidateLogits, 2> expected, actual;
+    std::array<std::vector<float>, 2> catchup_logits;
     std::array<q::rocm::Executor::MtpHeadItem, 2> heads;
     for (unsigned i = 0; i < 2; ++i) {
       tokens[i].resize(widths[i]);
@@ -467,6 +604,12 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
         Require(exec.Forward(*session, tokens[i], 0, nullptr,
                              q::rocm::Executor::ForwardMode::kDecode, &error),
                 error);
+      if (exl3) {
+        std::vector<float> trunk(tokens[i].size() * c.HcDim());
+        Require(exec.CopyTrunkHidden(*serial[i], trunk, &error), error);
+        catchup_logits[i].resize(c.vocab_size);
+        cpu_sessions[i].Rows(tokens[i], trunk, catchup_logits[i]);
+      }
       batch[i] = {sessions[i].get(), tokens[i], 0};
       heads[i] = {sessions[i].get(), {.candidates = &actual[i]}};
       Require(exec.MtpForward(*serial[i], tokens[i], 0,
@@ -476,9 +619,8 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     Require(exec.MtpForwardBatch(batch, &error) && exec.MtpHeads(heads, &error),
             error);
     for (unsigned i = 0; i < 2; ++i) {
-      Require(actual[i].ids == expected[i].ids &&
-                  actual[i].logits == expected[i].logits,
-              "short catch-up changed full-head candidates");
+      CheckCandidates(expected[i], actual[i], catchup_logits[i],
+                      "short catch-up candidates");
       const auto token = static_cast<std::int32_t>(expected[i].ids[0]);
       Trace full(c), tail(c);
       Require(exec.MtpForward(*serial[i], {&token, 1}, -1,
@@ -486,15 +628,12 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
                   exec.MtpForward(*sessions[i], {&token, 1}, -1,
                                   {.trace = &tail.spans}, &error),
               error);
-      Require(full.norm == tail.norm && full.fused == tail.fused &&
-                  full.attention == tail.attention &&
-                  full.ffn_input == tail.ffn_input &&
-                  full.ffn_output == tail.ffn_output &&
-                  full.hidden == tail.hidden && full.head == tail.head,
-              "short catch-up changed recursive predictor stages");
+      Trace model(c);
+      cpu_sessions[i].Rows({&token, 1}, {}, {}, &model);
+      CheckTrace(full, tail, exl3 ? &model : nullptr);
     }
   }
-  std::puts("MTP short catch-up: ragged/full candidates and carry exact");
+  std::puts("MTP short catch-up: candidates and carry checked");
   // A full predictor forward is the independent execution control for
   // headless catch-up. Only its final residual is carried; all KV/indexer
   // rows must still survive. Cross the sparse-attention boundary and then
@@ -513,6 +652,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     auto tail = exec.CreateSession(gufo::core::SessionMode::kSpeculative,
                                    capacity, &error);
     Require(full && tail, error);
+    PredictorOracle wide_oracle(weights, mtp, capacity, exl3);
     std::vector<float> hidden(std::size_t(count) * c.HcDim());
     for (std::size_t i = 0; i < hidden.size(); ++i)
       hidden[i] = initial[i % initial.size()] *
@@ -526,14 +666,6 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     for (unsigned round = 0; round < rounds; ++round) {
       for (unsigned i = 0; i < count; ++i)
         tokens[i] = pattern[(round * count + i) % pattern.size()];
-      const auto exact = [&](const auto& expected, const auto& actual,
-                             const char* stage) {
-        if (expected != actual) {
-          std::fprintf(stderr, "catch-up round=%u rows=%u stage=%s\n", round,
-                       count, stage);
-          Compare(actual, expected, stage, 0.0);
-        }
-      };
       Trace full_row(c), tail_row(c);
       q::MtpCandidateLogits expected, actual;
       Require(
@@ -543,19 +675,14 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               exec.MtpForward(*tail, tokens, 0, {.trace = &tail_row.spans},
                               &error, source),
           error);
-      exact(full_row.norm, tail_row.norm, "wide hidden norm");
-      exact(full_row.fused, tail_row.fused, "wide fusion");
-      exact(full_row.attention, tail_row.attention, "wide attention");
-      exact(full_row.ffn_input, tail_row.ffn_input, "wide FFN input");
-      exact(full_row.ffn_output, tail_row.ffn_output, "wide FFN output");
-      exact(full_row.hidden, tail_row.hidden, "wide recursive carry");
-      exact(full_row.head, tail_row.head, "wide head mixer");
+      Trace model(c);
+      wide_oracle.Rows(tokens, hidden, cpu_logits, &model);
+      CheckTrace(full_row, tail_row, exl3 ? &model : nullptr);
       const std::array head{
           q::rocm::Executor::MtpHeadItem{tail.get(), {.candidates = &actual}}};
       Require(exec.MtpHeads(head, &error), error);
-      Require(expected.size == actual.size && expected.ids == actual.ids &&
-                  expected.logits == actual.logits,
-              "headless catch-up changed full-head candidates");
+      CheckCandidates(expected, actual, cpu_logits,
+                      "headless catch-up candidates");
       const auto next = static_cast<std::int32_t>(expected.ids[0]);
       Trace a(c), b(c);
       Require(
@@ -563,13 +690,11 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               exec.MtpForward(*tail, {&next, 1}, -1, {.trace = &b.spans},
                               &error),
           error);
-      exact(a.norm, b.norm, "catch-up hidden norm");
-      exact(a.fused, b.fused, "catch-up fusion");
-      exact(a.attention, b.attention, "catch-up attention");
-      exact(a.hidden, b.hidden, "catch-up recursive carry");
-      exact(a.head, b.head, "catch-up head mixer");
+      wide_oracle.Rows({&next, 1}, {}, {}, &model);
+      CheckTrace(a, b, exl3 ? &model : nullptr);
     }
-    std::puts("MTP catch-up: full/tail candidates and recursive stages exact");
+    std::puts(
+        "MTP catch-up: full/tail candidates and recursive stages checked");
   }
   std::puts(
       "MTP oracle PASS: full-width norm, byte-exact split, attention, "

@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +36,14 @@
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
 
+namespace gufo::models::qwen4exp::rocm {
+struct ExecutorTestAccess {
+  static const float* HeadInput(const Executor& executor) {
+    return executor.s_.mixed;
+  }
+};
+}  // namespace gufo::models::qwen4exp::rocm
+
 namespace json = gufo::json;
 namespace q = gufo::models::qwen4exp;
 using Token = std::int32_t;
@@ -47,6 +56,50 @@ constexpr const char* kSchema = "gufo.rq-logits.v1";
 void Require(bool ok, const std::string& error) {
   if (!ok)
     throw std::runtime_error(error);
+}
+
+// The head has no model-axis permutation. Check a rotating 128-channel block
+// on every token and every block where the two launches disagree.
+double CheckExl3Head(const q::Exl3HostLinear& head, std::span<const float> x,
+                     std::span<const float> actual,
+                     std::span<const float> replay, std::size_t position) {
+  namespace ex = gufo::quant::exl3;
+  const auto& l = head.view;
+  constexpr unsigned block = ex::kHadamardSize;
+  Require(head.input_blocks.empty() && head.output_blocks.empty() &&
+              actual.size() == l.n && replay.size() == l.n && x.size() == l.k &&
+              l.n >= block && l.n % block == 0,
+          "invalid EXL3 output head");
+  const auto sample = (position % (l.n / block)) * block;
+  std::vector<std::uint16_t> inner(std::size_t{l.k} * block);
+  std::array<float, block> expected;
+  double worst = 0;
+  for (unsigned first = 0; first < l.n; first += block) {
+    const auto a = actual.subspan(first, block),
+               b = replay.subspan(first, block);
+    Require(
+        std::ranges::all_of(a, [](float v) { return std::isfinite(v); }) &&
+            std::ranges::all_of(b, [](float v) { return std::isfinite(v); }),
+        "nonfinite output head");
+    if (first != sample && std::ranges::equal(a, b))
+      continue;
+    ex::DequantInnerColumns(l.trellis, l.k, l.n, l.rate, l.codebook, first,
+                            block, inner.data());
+    ex::GemvReference(x, inner.data(), l.suh, l.svh + first, l.k, block,
+                      expected);
+    double energy = 0, err_a = 0, err_b = 0;
+    for (unsigned j = 0; j < block; ++j) {
+      Require(std::isfinite(expected[j]), "nonfinite CPU head projection");
+      const double ref = expected[j];
+      energy += ref * ref;
+      err_a += (a[j] - ref) * (a[j] - ref);
+      err_b += (b[j] - ref) * (b[j] - ref);
+    }
+    worst = std::max(
+        worst, std::sqrt(std::max(err_a, err_b) / std::max(energy, 1e-30)));
+  }
+  Require(worst <= 1e-3, "EXL3 output head exceeds F32 CPU projection error");
+  return worst;
 }
 
 double Ms(Clock::time_point start) {
@@ -410,6 +463,9 @@ int main(int argc, char** argv) {
     std::vector<float> logits(batch * c.vocab_size),
         replay(batch * c.vocab_size);
     std::size_t head_checks = 0;
+    double head_cpu_error = 0;
+    std::vector<float> head_inputs(
+        weights->output.exl3.empty() ? 0 : batch * c.hidden_size);
     const auto total_start = Clock::now();
     for (std::size_t w = 0; w < corpus.windows.size() && w < window_limit;
          ++w) {
@@ -441,9 +497,26 @@ int main(int argc, char** argv) {
           Require(executor->ReplayOutputHead(static_cast<std::uint32_t>(n),
                                              check, &error),
                   error);
-          Require(
-              std::memcmp(logits.data(), check.data(), check.size_bytes()) == 0,
-              "head replay differs from production logits");
+          if (!head_inputs.empty()) {
+            Require(hipMemcpy(head_inputs.data(),
+                              q::rocm::ExecutorTestAccess::HeadInput(*executor),
+                              n * c.hidden_size * sizeof(float),
+                              hipMemcpyDeviceToHost) == hipSuccess,
+                    "cannot read EXL3 output-head inputs");
+            for (std::size_t r = 0; r < n; ++r)
+              head_cpu_error = std::max(
+                  head_cpu_error,
+                  CheckExl3Head(
+                      weights->output.exl3.front(),
+                      std::span(head_inputs)
+                          .subspan(r * c.hidden_size, c.hidden_size),
+                      std::span(logits).subspan(r * c.vocab_size, c.vocab_size),
+                      check.subspan(r * c.vocab_size, c.vocab_size), p + r));
+          } else {
+            Require(std::ranges::equal(std::span(logits).first(check.size()),
+                                       check),
+                    "head replay differs from production logits");
+          }
           ++head_checks;
           for (std::size_t r = 0; r < n; ++r)
             writer.Add(
@@ -501,6 +574,8 @@ int main(int argc, char** argv) {
       meta["reference"] = std::move(ref);
     }
     meta["head_replay_checks"] = head_checks;
+    if (!head_inputs.empty())
+      meta["head_cpu_worst_relative_l2"] = head_cpu_error;
     meta["load_ms"] = load_ms;
     meta["total_ms"] = Ms(total_start);
     meta["windows"] = std::move(windows_meta);

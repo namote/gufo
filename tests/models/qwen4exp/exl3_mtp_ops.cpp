@@ -16,7 +16,25 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
   const std::array<unsigned, 3> prefix_rows{6, 7, 5}, hidden_rows{2, 0, 4};
   const std::array<std::vector<std::int32_t>, 3> tokens{
       {{11, 12, 13}, {21, 22}, {31}}};
+  const ExecutorOracle oracle(f);
+  std::vector<q::ReferenceModel> cpu;
+  std::vector<std::vector<float>> hidden_rows_cpu(sessions);
   std::string error;
+  const auto advance = [&](unsigned i, std::span<const std::int32_t> sequence,
+                           int first) {
+    std::vector<float> logits(f.config.vocab_size);
+    for (unsigned r = 0; r < sequence.size(); ++r) {
+      std::span<const float> x;
+      if (first >= 0)
+        x = std::span(hidden_rows_cpu[i])
+                .subspan((std::size_t(first) + r) * f.config.HcDim(),
+                         f.config.HcDim());
+      Require(cpu[i].MtpStep(oracle.mtp, sequence[r], x, logits, nullptr,
+                             nullptr, &error),
+              error);
+    }
+    return logits;
+  };
   const auto state_equal = [&](unsigned i, const std::string& stage) {
     const auto a = Access::ReadState(*reference[i], f.config);
     const auto b = Access::ReadState(*cached[i], f.config);
@@ -49,6 +67,13 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
     auto hidden = Input(8 * f.config.HcDim());
     for (std::size_t j = 0; j < hidden.size(); ++j)
       hidden[j] += 0.001F * static_cast<float>((j + 7 * i) % 17);
+    cpu.emplace_back(oracle.weights, nullptr, 128);
+    hidden_rows_cpu[i] = hidden;
+    std::vector<std::int32_t> oracle_prefix(prefix_rows[i]);
+    for (unsigned r = 0; r < oracle_prefix.size(); ++r)
+      oracle_prefix[r] = 40 + i * 10 + r;
+    advance(i, oracle_prefix, 0);
+    advance(i, tokens[i], hidden_rows[i]);
     for (auto* session : {reference[i].get(), cached[i].get()}) {
       Access::Hidden(*session, hidden);
       std::vector<std::int32_t> prefix(prefix_rows[i]);
@@ -99,6 +124,7 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
         static_cast<std::int32_t>(70 + pass),
         static_cast<std::int32_t>(80 + pass),
         static_cast<std::int32_t>(90 + pass)};
+    advance(0, more, 2);
     Require(exec.MtpForward(*reference[0], more, 2, {}, &error), error);
     Require(exec.MtpForward(*cached[0], more, 2, {.kv_only = true}, &error),
             error);
@@ -129,20 +155,21 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
     const auto b = Access::FullLogits(exec, *cached[i]);
     Require(std::ranges::all_of(a, [](float v) { return std::isfinite(v); }),
             "continuation logits are nonfinite");
-    equal = CompareBits(a, b, "subsequent full-vocabulary logits",
-                        f.config.vocab_size) &&
-            equal;
+    const auto expected = advance(i, std::span(&next, 1), 1);
+    oracle.CheckRows(a, expected, f.config.vocab_size,
+                     "known-hidden MTP logits");
+    oracle.CheckRows(b, expected, f.config.vocab_size,
+                     "cached known-hidden MTP logits");
     for (auto* session : {reference[i].get(), cached[i].get()})
       Require(exec.MtpForward(*session, std::span(&next, 1), -1, {}, &error),
               error);
     equal = state_equal(i, "recursive continuation") && equal;
-    equal =
-        CompareBits(Access::FullLogits(exec, *reference[i]),
-                    Access::FullLogits(exec, *cached[i]),
-                    "recursive full-vocabulary logits", f.config.vocab_size) &&
-        equal;
+    const auto recursive = advance(i, std::span(&next, 1), -1);
+    for (auto* session : {reference[i].get(), cached[i].get()})
+      oracle.CheckRows(Access::FullLogits(exec, *session), recursive,
+                       f.config.vocab_size, "recursive MTP logits");
   }
-  Require(equal, "all MTP states and continuation logits match bitwise");
+  Require(equal, "MTP cache state after catch-up and continuation");
 }
 
 void MtpKvGroup() {

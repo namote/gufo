@@ -13,8 +13,9 @@
 #include <tuple>
 #include <vector>
 
-#include "src/kernels/rocm/gemm/prefill_fp16.hip"
+#include "src/kernels/rocm/gemm/half_wmma.hpp"
 #include "tests/core/dense_reference.hpp"
+#include "tools/qwen4exp/bench/exl3_reference.hpp"
 
 namespace {
 
@@ -232,7 +233,8 @@ int main(int argc, char** argv) {
         const unsigned max_buckets = kExperts + assignments / 64;
         auto* d_b = Alloc<Exl3PrefillBucket>(max_buckets);
         auto* d_count = Alloc<std::uint32_t>(1);
-        std::vector<float> ref(std::size_t(assignments) * n), got(ref.size());
+        const auto elements = std::size_t(assignments) * n;
+        const auto oracle = gufo::bench::exl3::Samples::Experts(bank, x, per);
         const auto upload = [&](unsigned largest) {
           auto b = CutBuckets(per, largest);
           const unsigned count = unsigned(b.size());
@@ -243,21 +245,16 @@ int main(int argc, char** argv) {
           Check(hipMemcpy(d_count, &count, 4, hipMemcpyHostToDevice));
           return count;
         };
-        const auto run = [&](const char* tile, unsigned largest, bool first,
+        const auto run = [&](const char* tile, unsigned largest, bool,
                              auto launch) {
           const unsigned count = upload(largest);
-          Check(hipMemset(y, 0, ref.size() * 4));
+          Check(hipMemset(y, 0xff, elements * 4));
           launch();
           Check(hipDeviceSynchronize());
-          Check(
-              hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
-          if (first)
-            ref = got;
-          const bool same =
-              std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+          oracle.Check(y, elements, tile);
           const float ms = TimeIt(launch, reps);
           std::printf("  hist %4u->%-4u %-26s %3u buckets %.3f ms %s\n", k, n,
-                      tile, count, ms, same ? "bit-identical" : "DIFFERS");
+                      tile, count, ms, "CPU F32");
         };
         const auto small = [&] {
           Buckets<128, 64, 8, 1>(d_bank, d_b, d_count, max_buckets, k, n, x, y);
@@ -434,19 +431,18 @@ int main(int argc, char** argv) {
     l.codebook = Codebook::kMul1;
     Dense<256, 256, 8, 4, 7>(l, x, y0, rows);
     Check(hipDeviceSynchronize());
-    std::vector<float> ref(std::size_t(rows) * s.n), got(ref.size());
-    Check(hipMemcpy(ref.data(), y0, ref.size() * 4, hipMemcpyDeviceToHost));
+    const auto elements = std::size_t(rows) * s.n;
+    const auto oracle = gufo::bench::exl3::Samples::Dense(l, x, rows);
+    oracle.Check(y0, elements, "production");
     const double flop = 2.0 * rows * s.k * s.n;
     const auto run = [&](const char* tile, auto launch) {
-      Check(hipMemset(y, 0, ref.size() * 4));
+      Check(hipMemset(y, 0xff, elements * 4));
       launch();
       Check(hipDeviceSynchronize());
-      Check(hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
-      const bool same =
-          std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+      oracle.Check(y, elements, tile);
       const float ms = TimeIt(launch, reps);
       std::printf("  %-8s %-14s %.3f ms %.2f TFLOPS %s\n", s.name, tile, ms,
-                  flop / ms / 1e9, same ? "bit-identical" : "DIFFERS");
+                  flop / ms / 1e9, "CPU F32");
     };
     run("256x256 8x4", [&] { Dense<256, 256, 8, 4, 7>(l, x, y, rows); });
     run("128x256 4x8", [&] { Dense<128, 256, 4, 8, 7>(l, x, y, rows); });
@@ -529,20 +525,19 @@ int main(int argc, char** argv) {
     }
     Buckets<128, 64, 4, 2>(d_bank, d_b, d_count, max_buckets, k, n, x, y0);
     Check(hipDeviceSynchronize());
-    std::vector<float> ref(std::size_t(assignments) * n), got(ref.size());
-    Check(hipMemcpy(ref.data(), y0, ref.size() * 4, hipMemcpyDeviceToHost));
+    const auto elements = std::size_t(assignments) * n;
+    const auto oracle = gufo::bench::exl3::Samples::Experts(bank, x, per);
+    oracle.Check(y0, elements, "production");
     const double unique = double(words) * 4 * kExperts;
     const auto run = [&](const char* tile, auto launch) {
-      Check(hipMemset(y, 0, ref.size() * 4));
+      Check(hipMemset(y, 0xff, elements * 4));
       launch();
       Check(hipDeviceSynchronize());
-      Check(hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
-      const bool same =
-          std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+      oracle.Check(y, elements, tile);
       const float ms = TimeIt(launch, reps);
       std::printf("  routed %4u->%-4u %s %-12s %.3f ms %6.1f GB/s %s\n", k, n,
                   skew ? "skew" : "unif", tile, ms, unique / ms / 1e6,
-                  same ? "bit-identical" : "DIFFERS");
+                  "CPU F32");
     };
     run("128x64 4x2", [&] {
       Buckets<128, 64, 4, 2>(d_bank, d_b, d_count, max_buckets, k, n, x, y);

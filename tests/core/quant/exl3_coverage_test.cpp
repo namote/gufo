@@ -1,5 +1,5 @@
 // EXL3 kernel coverage (src/core/quant/exl3/coverage.hpp) and the trellis
-// code tables of the fast kernels (src/core/hip/detail/exl3_gemv.hpp, host
+// code tables of the fast kernels (src/core/quant/exl3/trellis.hpp, host
 // part): every format the checkpoint loader accepts has exactly one
 // compile-time code, the mul1 codes are the plain rate codes the kernels had
 // before the other codebooks, the dispatcher reaches each format's code and
@@ -14,8 +14,8 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 
 namespace {
 
@@ -70,6 +70,14 @@ void TestCodeTable() {
       if (!loader)
         continue;
       const int c = code::TrellisCode(cb, rate);
+      static constexpr auto slots = code::TrellisLaunchTable(
+          []<int Format>() { return +[] { return Format; }; });
+      ex::DeviceLinear resident{.rate = rate, .codebook = cb};
+      const auto fixture_code = resident.LaunchCode();
+      resident.BindFormat();
+      Expect(
+          fixture_code == c && slots[resident.LaunchCode()]() == c,
+          "fixture and resident launch the declared kernel: " + Name(cb, rate));
       supported.insert(c);
       Expect(table.contains(c), "code listed: " + Name(cb, rate));
       Expect(code::CodeSupported(c), "code supported: " + Name(cb, rate));

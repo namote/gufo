@@ -14,6 +14,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
+#include "src/core/quant/exl3/dense_workspace.hpp"
 #include "src/core/speculative/snapshot_io.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -36,19 +37,8 @@ void AllocateBuffer(T*& pointer, std::size_t elements) {
   pointer = static_cast<T*>(detail::AllocateDevice(elements * sizeof(T)));
 }
 
-// Allocate and estimate one projection tile for both single and packed heads.
-void VisitHeadBuffers(const QwenDFlashGpuModel& model,
-                      quant::exl3::ReferenceScratch& scratch, auto buffer) {
-  const std::size_t hidden = model.GetConfig().hidden_size;
-  scratch.rotated_elements = kExl3FastMaxRows * hidden;
-  scratch.weight_elements = 64U << 20U;
-  scratch.fast_input_elements = kExl3FastRotatedRows * hidden;
-  scratch.fast_counter_count =
-      (std::size_t{model.GetConfig().vocab_size} + 127) / 128;
-  buffer(scratch.rotated, scratch.rotated_elements);
-  buffer(scratch.weight, scratch.weight_elements);
-  buffer(scratch.fast_input, scratch.fast_input_elements);
-  buffer(scratch.fast_counters, scratch.fast_counter_count);
+quant::exl3::ProjectionCapacity HeadWorkspace(const QwenDFlashGpuModel& model) {
+  return {model.GetConfig().hidden_size, model.GetConfig().vocab_size, 0, 0};
 }
 
 /// Upper width of the packed small-batch GEMM route.
@@ -300,15 +290,9 @@ void QwenDFlashGpuExecutor::Allocate() {
   if (block_size > kDFlashMaxSharedBatch)
     allocate_scratch(d_bf16_input_, block_size * intermediate_size);
   if (IsExl3(model_->GetWeights().output)) {
-    VisitHeadBuffers(*model_, exl3_scratch_,
-                     [&](auto*& pointer, std::size_t elements) {
-                       const auto bytes = elements * sizeof(*pointer);
-                       HIP_CHECK(hipMalloc(&pointer, bytes));
-                       scratch_bytes_ += bytes;
-                     });
-    HIP_CHECK(
-        hipMemset(exl3_scratch_.fast_counters, 0,
-                  exl3_scratch_.fast_counter_count * sizeof(std::uint32_t)));
+    exl3_scratch_ = std::make_unique<quant::exl3::ProjectionWorkspace>(
+        HeadWorkspace(*model_));
+    scratch_bytes_ += exl3_scratch_->bytes;
   }
 
   PrepareBlockGemms();
@@ -365,8 +349,8 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
                                          std::size_t output_size,
                                          std::size_t input_size, bool packed) {
   if (IsExl3(weight)) {
-    LaunchExl3Projection(weight, input, batch_size, output, &exl3_scratch_,
-                         stream_);
+    LaunchExl3Projection(weight.exl3, input, batch_size, output,
+                         exl3_scratch_.get(), stream_);
     return;
   }
   // opt-q4kxl: the Q4_K_M DFlash-2 companion keeps its K-quant weights packed
@@ -448,20 +432,7 @@ void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
 }
 
 void QwenDFlashGpuExecutor::Free() noexcept {
-  for (float** ptr : {&exl3_scratch_.rotated, &exl3_scratch_.weight}) {
-    if (*ptr != nullptr) {
-      (void)hipFree(*ptr);
-      *ptr = nullptr;
-    }
-  }
-  if (exl3_scratch_.fast_input != nullptr) {
-    (void)hipFree(exl3_scratch_.fast_input);
-    exl3_scratch_.fast_input = nullptr;
-  }
-  if (exl3_scratch_.fast_counters != nullptr) {
-    (void)hipFree(exl3_scratch_.fast_counters);
-    exl3_scratch_.fast_counters = nullptr;
-  }
+  exl3_scratch_.reset();
   for (auto*& ptr : d_injected_k_) {
     if (ptr != nullptr) {
       (void)hipFree(ptr);
@@ -575,10 +546,8 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
       .temporary_scratch_bytes = scratch_elements * sizeof(float),
   };
   if (IsExl3(model.GetWeights().output)) {
-    quant::exl3::ReferenceScratch head{};
-    VisitHeadBuffers(model, head, [&](auto* pointer, std::size_t elements) {
-      usage.temporary_scratch_bytes += elements * sizeof(*pointer);
-    });
+    usage.temporary_scratch_bytes +=
+        quant::exl3::ProjectionWorkspace::Bytes(HeadWorkspace(model));
   }
   if (block > kDFlashMaxSharedBatch)
     usage.temporary_scratch_bytes +=

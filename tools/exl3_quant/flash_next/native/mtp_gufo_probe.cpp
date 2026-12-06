@@ -10,10 +10,10 @@
 #include <stdexcept>
 
 #include "src/core/quant/exl3/gemv.hpp"
-#include "src/models/qwen38_flash_next/exl3_weights.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/core/quant/exl3/cpu_projection.hpp"
+#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
-namespace q = gufo::models::qwen38_flash_next;
+namespace q = gufo::models::qwen4exp;
 namespace ex = gufo::quant::exl3;
 namespace {
 thread_local char error_text[1024] = {};
@@ -50,7 +50,7 @@ ex::DeviceLinear Linear(const std::uint16_t* trellis,
 
 extern "C" {
 const char* mtpg_error() noexcept { return error_text; }
-int mtpg_abi_version() noexcept { return 1; }
+int mtpg_abi_version() noexcept { return 2; }
 
 // gamma is already (original source gamma converted to F32) + 1.
 int mtpg_norm(const float* x, const float* gamma, float* y,
@@ -78,7 +78,7 @@ int mtpg_raw(const void* weight, int type, const float* x, float* y,
   });
 }
 
-// Output is row-major FP16 [rows,K], useful for a byte-exact stage comparison.
+// Output is row-major FP16 [rows,K], compared with the F32 input rotation.
 int mtpg_rotate(const float* x, const std::uint16_t* suh, std::uint16_t* out,
                 std::uint32_t rows, std::uint32_t k, void* stream) {
   return Guard([&] {
@@ -133,18 +133,16 @@ int mtpg_cpu_dequant(const std::uint16_t* trellis, std::uint32_t k,
 }
 
 // HOST-only scalar oracle, including Gufo FP32 rotation then FP16 storage.
-// Inner/output reductions use the independent CPU implementation's double
-// arithmetic; compare a numerical tolerance, not GPU bit identity.
+// The inner dot and output rotation also accumulate in F32.
 int mtpg_cpu_matvec(const std::uint16_t* trellis, const std::uint16_t* suh,
                     const std::uint16_t* svh, const float* x, float* y,
                     std::uint32_t rows, std::uint32_t k, std::uint32_t n,
                     int bits, int codebook) {
   return Guard([&] {
     Require(x && y && rows && rows <= 8, "bounded CPU oracle requires 1..8 rows");
-    q::Exl3HostLinear host;
-    host.view = Linear(trellis, suh, svh, k, n, bits, codebook);
+    const auto linear = Linear(trellis, suh, svh, k, n, bits, codebook);
     for (std::uint32_t row = 0; row < rows; ++row)
-      q::Exl3MatVec(host, {x + std::size_t{row} * k, k},
+      ex::GemvReferenceF32(linear, {}, {}, {x + std::size_t{row} * k, k},
                     {y + std::size_t{row} * n, n}, true);
   });
 }

@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
@@ -23,15 +24,18 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/reference.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
+#include "tests/models/qwen4exp/exl3_projection.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -420,7 +424,10 @@ struct Bank {
     weight.cols = k;
     weight.rows = n;
     weight.experts = experts;
+    for (auto& descriptor : descriptors)
+      descriptor.BindFormat();
     weight.exl3 = descriptors.data();
+    weight.exl3_format = gufo::quant::exl3::ResolveExpertFormat(*weight.exl3);
     weight.device_exl3 = buffers.Copy(descriptors);
   }
 
@@ -470,19 +477,25 @@ struct Bank {
     return rotated;
   }
 
-  // The inner dot product and output Hadamard are independent FP64 formulas.
+  mutable unsigned cpu_expert = std::numeric_limits<unsigned>::max();
+  mutable std::vector<float> cpu_inner;
   std::vector<float> ProjectRotated(unsigned expert,
                                     std::span<const float> rotated,
                                     std::vector<float>* raw = nullptr) const {
-    const auto words =
-        std::size_t{k / 16} * (n / 16) * ex::BitRate{bits, half}.TileWords();
-    std::vector<std::uint16_t> inner(std::size_t{k} * n);
-    ex::DequantInner(trellis.data() + expert * words, k, n, {bits, half},
-                     ex::Codebook::kMul1, inner.data());
-    std::vector<double> y(n);
-    for (unsigned j = 0; j < n; ++j)
-      for (unsigned i = 0; i < k; ++i)
-        y[j] += rotated[i] * ex::HalfToDouble(inner[std::size_t{i} * n + j]);
+    if (cpu_expert != expert) {
+      const auto words =
+          std::size_t{k / 16} * (n / 16) * ex::BitRate{bits, half}.TileWords();
+      std::vector<std::uint16_t> decoded(std::size_t(k) * n);
+      ex::DequantInner(trellis.data() + expert * words, k, n, {bits, half},
+                       ex::Codebook::kMul1, decoded.data());
+      cpu_inner.resize(decoded.size());
+      std::ranges::transform(decoded, cpu_inner.begin(), ex::HalfToDouble);
+      cpu_expert = expert;
+    }
+    std::vector<float> y(n);
+    for (unsigned i = 0; i < k; ++i)
+      for (unsigned j = 0; j < n; ++j)
+        y[j] = std::fma(rotated[i], cpu_inner[std::size_t(i) * n + j], y[j]);
     if (raw != nullptr)
       raw->assign(y.begin(), y.end());
     ex::HadamardBlocks(y);
@@ -716,6 +729,176 @@ struct MtpExecutorFixture {
                             config.rope_theta)
                     .enabled != 0,
             "executor fixture must exercise enabled YaRN");
+  }
+};
+
+// Bind the same immutable synthetic operands to the scalar model definition.
+// The device provides the raw plain fixture weights, never computed
+// activations.
+struct ExecutorOracle {
+  q::ModelWeights weights;
+  q::MtpWeights mtp;
+  std::deque<std::vector<std::uint8_t>> plain;
+  std::deque<std::vector<float>> matrices;
+  std::unordered_map<const ex::DeviceLinear*, const float*> expanded;
+
+  explicit ExecutorOracle(const MtpExecutorFixture& f,
+                          bool linear_only = false) {
+    weights.config = f.config;
+    if (linear_only)
+      weights.config.num_layers = 1;
+    const auto tensor = [&](const gpu::DeviceTensor& t) {
+      q::TensorRef r{
+          .type = t.type, .cols = t.cols, .rows = t.rows, .experts = t.experts};
+      if (t.empty())
+        return r;
+      if (t.exl3) {
+        auto bank = std::ranges::find_if(
+            f.banks, [&](const auto& b) { return b->weight.exl3 == t.exl3; });
+        if (bank == f.banks.end())
+          throw std::runtime_error("unbound EXL3 fixture");
+        const auto& b = **bank;
+        auto& data = expanded[t.exl3];
+        if (!data) {
+          const auto elements = std::size_t(b.k) * b.n;
+          auto& dense = matrices.emplace_back(elements * b.experts);
+          std::vector<std::uint16_t> bits(elements);
+          std::vector<float> rotated(elements), column(b.k);
+          for (unsigned e = 0; e < b.experts; ++e) {
+            ex::DequantInner(
+                b.trellis.data() + e * (b.trellis.size() / b.experts), b.k, b.n,
+                b.descriptors[e].rate, b.descriptors[e].codebook, bits.data());
+            std::ranges::transform(bits, rotated.begin(), ex::HalfToDouble);
+            for (unsigned i = 0; i < b.k; ++i)
+              ex::HadamardBlocks(
+                  std::span(rotated).subspan(std::size_t(i) * b.n, b.n));
+            for (unsigned j = 0; j < b.n; ++j) {
+              for (unsigned i = 0; i < b.k; ++i)
+                column[i] = rotated[std::size_t(i) * b.n + j];
+              ex::HadamardBlocks(std::span<float>(column));
+              const float sv = ex::HalfToDouble(b.svh[e * b.n + j]);
+              for (unsigned i = 0; i < b.k; ++i) {
+                const float su = ex::HalfToDouble(b.suh[e * b.k + i]);
+                dense[(std::size_t(e) * b.n + j) * b.k + i] =
+                    su * column[i] * sv;
+              }
+            }
+          }
+          data = dense.data();
+        }
+        // These synthetic banks bind full matrices. A sliced tensor skips
+        // rows only after both rotations have been applied.
+        r.data = data + std::size_t(t.output_begin) * b.k;
+        r.type = gufo::core::GgmlType::kF32;
+        if (t.experts > 1 && (t.output_begin || t.rows != b.n))
+          throw std::runtime_error("sliced expert fixture needs a packed bank");
+      } else {
+        auto& bytes = plain.emplace_back(
+            gpu::ExecutorTestAccess::Read<std::uint8_t>(t.data, r.SizeBytes()));
+        r.data = bytes.data();
+      }
+      return r;
+    };
+    const auto mixer = [&](const gpu::DeviceMixer& m) {
+      return q::HcMixer{tensor(m.norm), tensor(m.down), tensor(m.up),
+                        tensor(m.inject)};
+    };
+    const auto split = [&](q::TensorRef& t, unsigned first_rows) {
+      auto tail = t;
+      tail.data =
+          static_cast<const std::uint8_t*>(t.data) + first_rows * t.RowBytes();
+      tail.rows -= first_rows;
+      t.rows = first_rows;
+      return tail;
+    };
+    weights.token_embd = tensor(f.model->token_embd());
+    weights.output = tensor(f.model->output());
+    weights.hc_head = mixer(f.model->hc_head());
+    const auto layer = [&](const gpu::DeviceLayer& d) {
+      q::LayerWeights l;
+      l.linear = d.linear;
+      l.hc_attn = mixer(d.hc_attn);
+      l.hc_ffn = mixer(d.hc_ffn);
+      l.router = tensor(d.router);
+      l.shexp_gate_inp = split(l.router, f.config.num_experts);
+      l.ffn_gate_exps = tensor(d.ffn_gate_exps);
+      l.ffn_up_exps = tensor(d.ffn_up_exps);
+      l.ffn_down_exps = tensor(d.ffn_down_exps);
+      l.shexp_gate = tensor(d.shexp_gate);
+      l.shexp_up = tensor(d.shexp_up);
+      l.shexp_down = tensor(d.shexp_down);
+      if (l.linear) {
+        l.ssm_qkv = tensor(d.ssm_qkv);
+        l.ssm_gate = tensor(d.ssm_gate);
+        l.ssm_alpha = tensor(d.ssm_alpha_beta);
+        l.ssm_beta = split(l.ssm_alpha, f.config.ssm_num_v_heads);
+        l.ssm_conv1d = tensor(d.ssm_conv1d);
+        l.ssm_a = tensor(d.ssm_a);
+        l.ssm_dt = tensor(d.ssm_dt);
+        l.ssm_norm = tensor(d.ssm_norm);
+        l.ssm_out = tensor(d.ssm_out);
+      } else {
+        l.attn_q = tensor(d.attn_q);
+        l.attn_k = tensor(d.attn_k);
+        l.attn_v = tensor(d.attn_v);
+        l.attn_out = tensor(d.attn_out);
+        l.attn_q_norm = tensor(d.attn_q_norm);
+        l.attn_k_norm = tensor(d.attn_k_norm);
+        l.indexer_q = tensor(d.indexer_q);
+        l.indexer_k = tensor(d.indexer_k);
+        l.indexer_q_norm = tensor(d.indexer_q_norm);
+        l.indexer_k_norm = tensor(d.indexer_k_norm);
+      }
+      return l;
+    };
+    for (unsigned il = 0; il < weights.config.num_layers; ++il)
+      weights.layers.push_back(layer(f.model->layers()[il]));
+    if (!linear_only) {
+      const auto& d = f.model->mtp();
+      mtp.config = weights.config;
+      mtp.block = layer(d);
+      mtp.block.nextn_enorm = tensor(d.nextn_enorm);
+      mtp.block.nextn_hnorm = tensor(d.nextn_hnorm);
+      mtp.block.nextn_fc_embedding = tensor(d.nextn_fc_embedding);
+      mtp.block.nextn_fc_hidden = tensor(d.nextn_fc_hidden);
+      mtp.block.nextn_head = mixer(d.nextn_head);
+    }
+  }
+  struct Rows {
+    std::vector<float> logits, hidden;
+  };
+  Rows Forward(q::ReferenceModel& ref,
+               std::span<const std::int32_t> tokens) const {
+    const auto& c = weights.config;
+    Rows out{std::vector<float>(tokens.size() * c.vocab_size),
+             std::vector<float>(tokens.size() * c.HcDim())};
+    std::string error;
+    for (std::size_t r = 0; r < tokens.size(); ++r)
+      if (!ref.Step(
+              tokens[r],
+              std::span(out.logits).subspan(r * c.vocab_size, c.vocab_size),
+              std::span(out.hidden).subspan(r * c.HcDim(), c.HcDim()), &error))
+        throw std::runtime_error(error);
+    return out;
+  }
+  Rows Forward(std::span<const std::int32_t> tokens) const {
+    q::ReferenceModel ref(weights, nullptr, tokens.size());
+    return Forward(ref, tokens);
+  }
+  // Charge one half-precision storage unit per projection on the longest
+  // serial path (attention Q/output, FFN gate/down), plus the output head.
+  void CheckRows(std::span<const float> actual, std::span<const float> expected,
+                 unsigned width, const std::string& name) const {
+    if (actual.size() != expected.size() || !width || actual.size() % width)
+      throw std::runtime_error(name + " shape");
+    double worst = 0;
+    for (std::size_t r = 0; r < actual.size(); r += width)
+      worst = std::max(worst, RelativeL2(actual.subspan(r, width),
+                                         expected.subspan(r, width)));
+    const double budget = std::ldexp(4 * weights.config.num_layers + 1, -10);
+    std::cout << name << " worst row relative L2 vs F32 CPU " << worst
+              << " budget " << budget << '\n';
+    Require(worst <= budget, name + " exceeds scalar CPU bound");
   }
 };
 

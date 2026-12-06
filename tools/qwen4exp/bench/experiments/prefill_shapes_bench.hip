@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"

@@ -18,6 +18,20 @@ namespace gufo::models::qwen4exp::rocm {
 // executor_internal.hpp).
 constinit thread_local bool prefill_phase = false;
 
+namespace {
+quant::exl3::WorkspaceShape ExpertWorkspace(const Config& c) {
+  return {c.hidden_size,
+          c.num_experts,
+          c.num_experts_used,
+          c.expert_ff,
+          c.shared_expert_ff,
+          std::max(
+              {c.hidden_size, c.SsmValueDim(), c.AttentionQDim(), c.expert_ff}),
+          c.AttentionQDim(),
+          (std::size_t{c.indexer_heads} + 1) * c.indexer_head_dim};
+}
+}  // namespace
+
 Session::~Session() {
   if (owner_)
     for (const auto& key : abliteration_unions_)
@@ -919,6 +933,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
   e->format_ = FormatPolicy::For(model);
+  e->BindDraftHead();
   e->ngram_ = ngram;
   e->options_ = options;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
@@ -949,8 +964,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_speculative, 1, e->options_.max_logit_rows);
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(
-                 CodeObjectNeedsFor(e->routes_, e->format_.exl3_weights)),
+  if (!Check(LoadCodeObjects(CodeObjectNeedsFor(e->routes_)),
              "kernel code object load", error_msg))
     return nullptr;
   if (!Check(gufo::hip::ggml::PrepareProjection(), "GGML projection module",
@@ -1031,72 +1045,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
   if (e->format_.exl3_weights) {
-    auto& ex = e->exl3_;
-    auto& projection = ex.projection;
-    const auto width = std::max(
-        {c.hidden_size, c.SsmValueDim(), c.AttentionQDim(), c.expert_ff});
-    // projection.rotated and slice have a row per pass token (CarveRows).
-    projection.weight_elements = std::size_t{128} * width;
-    projection.weight = f32(projection.weight_elements);
-    projection.fast_input_elements = std::size_t{3 * 8} * width;
-    projection.fast_input =
-        Alloc<std::uint16_t>(a, projection.fast_input_elements, error_msg);
-    projection.fast_counter_count =
-        std::max(c.vocab_size / 128, 3 * c.AttentionQDim() / 128);
-    projection.fast_counters =
-        Alloc<std::uint32_t>(a, projection.fast_counter_count, error_msg);
-    projection.fast_down_input_elements =
-        std::size_t{8} * std::max(c.expert_ff, c.shared_expert_ff);
-    projection.fast_down_input =
-        Alloc<std::uint16_t>(a, projection.fast_down_input_elements, error_msg);
-    ex.rotated_input_elements = std::size_t{3 * 8} * width;
-    ex.rotated_input =
-        Alloc<std::uint16_t>(a, ex.rotated_input_elements, error_msg);
-    // The decode side branch's projections: kVecBatch rows of
-    // one hidden-width consumer.
-    auto& side = e->exl3_side_;
-    auto& side_projection = side.projection;
-    side_projection.fast_input_elements = std::size_t{8} * c.hidden_size;
-    side_projection.fast_input =
-        Alloc<std::uint16_t>(a, side_projection.fast_input_elements, error_msg);
-    side_projection.fast_counter_count =
-        std::max(3 * c.AttentionQDim(),
-                 (c.indexer_heads + 1) * c.indexer_head_dim) /
-        128;
-    side_projection.fast_counters =
-        Alloc<std::uint32_t>(a, side_projection.fast_counter_count, error_msg);
-    side.slice_elements =
-        std::size_t{kVecBatch} * (c.indexer_heads + 1) * c.indexer_head_dim;
-    side.slice = f32(side.slice_elements);
-    const auto assignments = std::size_t{64} * c.num_experts_used;
-    ex.routed_input = Alloc<std::uint16_t>(
-        a,
-        assignments *
-            std::max(std::size_t{2} * c.hidden_size, std::size_t{c.expert_ff}),
-        error_msg);
-    ex.tiles = Alloc<Exl3RouteTile>(a, assignments, error_msg);
-    ex.tile_count = Alloc<std::uint32_t>(a, 1, error_msg);
-    ex.route_arrivals = Alloc<std::uint32_t>(a, 1, error_msg);
-    ex.down_exponents = Alloc<std::int32_t>(a, assignments, error_msg);
-    e->exl3_dense_rotations_ =
-        Alloc<gufo::hip::Exl3RotateProblem>(a, 3, error_msg);
-    e->exl3_dense_gemms_ = Alloc<gufo::hip::Exl3GemmProblem>(a, 3, error_msg);
-    if (e->max_pass_rows_ >= 512) {
-      // Shared EXL3 projections may run beside routed prefill. Their rotated
-      // operands (CarveRows) and descriptors must not borrow either routed or
-      // x_half space.
-      auto& shared = e->exl3_shared_workspace_;
-      shared.rotations = Alloc<gufo::hip::Exl3RotateProblem>(a, 3, error_msg);
-      shared.gemms = Alloc<gufo::hip::Exl3GemmProblem>(a, 3, error_msg);
-    }
-    ex.head_segments =
-        Alloc<std::uint32_t>(a, kMtpDraftExtraRows + 1, error_msg);
-    ex.head_values = f32(c.vocab_size + std::size_t{kMtpDraftExtraRows} * 128);
-    // The bucket prefill's slabs (CarveRows) for the narrow width.
-    Exl3PrefillLayout layout;
-    if (!PlanExl3Prefill(c, e->options_.max_batch, &layout, error_msg))
+    if (!Check(quant::exl3::PrepareExperts(), "EXL3 expert module", error_msg))
       return nullptr;
-    e->exl3_prefill_scratch_bytes_ = layout.bytes;
+    quant::exl3::BindDecode(
+        ExpertWorkspace(c), c.vocab_size, kMtpDraftExtraRows, e->max_pass_rows_,
+        e->exl3_, e->exl3_side_, e->exl3_dense_workspace_,
+        e->exl3_shared_workspace_, [&](std::size_t bytes) -> void* {
+          return Alloc<std::uint8_t>(a, bytes, error_msg);
+        });
   }
   // F32 plain weights do not contribute to max_half_cols during upload.
   // EXL3 prefill nevertheless narrows their inputs, including F32 HC/PLE.
@@ -1293,6 +1249,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     }
   }
+  e->exl3_prefill_scratch_bytes_ = e->narrow_extras_.quant.bucket_bytes;
   e->narrow_s_ = s;
   e->UseRows(e->narrow_s_, e->narrow_extras_, e->options_.max_batch);
   if (e->scratch_arena_) {
@@ -1364,37 +1321,12 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   };
   extras = {};
   if (format_.exl3_weights) {
-    const auto width = std::max(
-        {c.hidden_size, c.SsmValueDim(), c.AttentionQDim(), c.expert_ff});
-    extras.exl3_rotated_elements = std::max(T, std::size_t{64}) * width;
-    extras.exl3_rotated = f32(extras.exl3_rotated_elements);
-    extras.exl3_slice_elements = std::max(T, std::size_t{64}) *
-                                 (c.indexer_heads + 1) * c.indexer_head_dim;
-    extras.exl3_slice = f32(extras.exl3_slice_elements);
-    if (T >= 512 && exl3_shared_workspace_.rotations != nullptr) {
-      extras.shared_elements = T * std::max(std::size_t{2} * c.hidden_size,
-                                            std::size_t{c.shared_expert_ff});
-      extras.shared_input = u16(extras.shared_elements);
-    }
-    Exl3PrefillLayout layout;
-    if (!PlanExl3Prefill(c, rows, &layout, error_msg))
+    const auto shape = ExpertWorkspace(c);
+    const auto layout = quant::exl3::PlanBuckets(shape, rows, error_msg);
+    if (!layout.bytes)
       return false;
-    auto& pp = extras.prefill;
-    pp.max_assignments = layout.assignments;
-    pp.max_buckets = layout.buckets;
-    const std::size_t A = layout.assignments;
-    pp.offsets = static_cast<std::uint32_t*>(
-        bytes((std::size_t{c.num_experts} + 1) * sizeof(std::uint32_t)));
-    pp.slots = i32(A);
-    pp.buckets = static_cast<Exl3ExpertBucket*>(
-        bytes(std::size_t{layout.buckets} * sizeof(Exl3ExpertBucket)));
-    pp.bucket_count = static_cast<std::uint32_t*>(bytes(sizeof(std::uint32_t)));
-    pp.input = u16(A * std::max(c.hidden_size, c.expert_ff));
-    // Gate/up borrow the current stage view at dispatch. Packed out must
-    // remain separate from stage down_e, which receives the scattered rows.
-    pp.out = f32(A * c.hidden_size);
-    pp.down_exponents = i32(A);
-    pp.inverse = i32(A);
+    quant::exl3::BindRows(extras.quant, shape, rows, layout, exl3_,
+                          exl3_dense_workspace_, exl3_shared_workspace_, bytes);
   }
   s.tokens = i32(T);
   s.x_half = u16(T * half_input_cols_);
@@ -1506,13 +1438,13 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
 
 void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
                        std::uint32_t rows) {
-  exl3_.projection.rotated = extras.exl3_rotated;
-  exl3_.projection.rotated_elements = extras.exl3_rotated_elements;
-  exl3_.slice = extras.exl3_slice;
-  exl3_.slice_elements = extras.exl3_slice_elements;
-  exl3_shared_workspace_.input = extras.shared_input;
-  exl3_shared_workspace_.elements = extras.shared_elements;
-  exl3_prefill_ = extras.prefill;
+  exl3_.projection.rotated = extras.quant.rotated;
+  exl3_.projection.rotated_elements = extras.quant.rotated_elements;
+  exl3_.slice = extras.quant.slice;
+  exl3_.slice_elements = extras.quant.slice_elements;
+  exl3_dense_workspace_ = extras.quant.dense;
+  exl3_shared_workspace_ = extras.quant.shared;
+  exl3_prefill_ = extras.quant.prefill;
   kvarn_staging_k_ = extras.kvarn_k;
   kvarn_staging_v_ = extras.kvarn_v;
   scratch_rows_ = rows;
@@ -2405,8 +2337,8 @@ Exl3PrefillScratch Executor::Exl3PrefillView() const {
 std::size_t Executor::EstimateExl3PrefillScratchBytes(const Config& config,
                                                       std::uint32_t rows,
                                                       std::string* error_msg) {
-  Exl3PrefillLayout layout;
-  return PlanExl3Prefill(config, rows, &layout, error_msg) ? layout.bytes : 0;
+  return quant::exl3::PlanBuckets(ExpertWorkspace(config), rows, error_msg)
+      .bytes;
 }
 
 bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) {

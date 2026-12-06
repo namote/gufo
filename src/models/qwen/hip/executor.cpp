@@ -100,10 +100,12 @@ QwenGpuExecutor::QwenGpuExecutor(
   const QwenProgramKey key{
       policy_.Fingerprint(),
       exl && exl->fast_input ? exl->fast_input_elements : 0,
-      arena_.d_attention_kv_f16 != nullptr,
+      exl ? arena_.GetMaxBatch() : 0, arena_.d_attention_kv_f16 != nullptr,
       arena_.d_ssm_kq_scales && arena_.d_ssm_alpha_beta};
   programs_ = &model_->programs_.Get(key, [&] {
     QwenPassPrograms passes;
+    for (const auto& layer : weights_.layers)
+      passes.exl3.push_back(BindExl3Groups(layer, exl));
     BindDecodePlans(passes);
     BindPromptPlans(passes);
     BindBatchPlans(passes);

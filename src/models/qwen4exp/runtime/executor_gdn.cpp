@@ -307,7 +307,8 @@ bool Executor::LinearAttention(
     bool projections_ready, bool project_output, GdnCheckpoint checkpoint,
     GdnChain chain, const std::uint16_t* mixed_rotated, ConvertedRows mixed) {
   const auto& layer = lora_pass_.plans->gdn->layers[LayerIndex(l)];
-  const auto [slab, capacity] = Exl3DenseRotationSlab();
+  auto* slab = exl3_dense_workspace_.input;
+  const auto capacity = exl3_dense_workspace_.elements;
   const unsigned key =
       (prefill_phase ? kGdnPrefill : 0U) |
       (n_tokens > kVecBatch ? kGdnWide : 0U) |

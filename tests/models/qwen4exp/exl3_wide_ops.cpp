@@ -67,8 +67,27 @@ void WideVerification() {
     }
     return out;
   };
+  const ExecutorOracle oracle(f);
   bool equal = true;
   for (const std::uint32_t prompt : {40U, 200U}) {
+    q::ReferenceModel cpu(oracle.weights, nullptr, 512);
+    for (unsigned t = 0; t < prompt; ++t)
+      Require(
+          cpu.Step(1 + (t * 2246822519U + 29U) % (vocab - 2), {}, {}, &error),
+          error);
+    std::vector<q::ReferenceModel> state;
+    std::vector<float> expect_logits, expect_hidden;
+    state.reserve(65);
+    state.push_back(cpu);
+    for (unsigned t = 0; t < 64; ++t) {
+      const std::int32_t token = 1 + (t * 40503U + prompt) % (vocab - 2);
+      auto expected = oracle.Forward(cpu, std::span(&token, 1));
+      expect_logits.insert(expect_logits.end(), expected.logits.begin(),
+                           expected.logits.end());
+      expect_hidden.insert(expect_hidden.end(), expected.hidden.begin(),
+                           expected.hidden.end());
+      state.push_back(cpu);
+    }
     for (const std::uint32_t n : {64U, 20U, 17U, 9U}) {
       std::vector<std::int32_t> chain(n);
       for (std::uint32_t t = 0; t < n; ++t)
@@ -114,10 +133,12 @@ void WideVerification() {
         }
         wide_rows.resize(rows.size());
         wide_hidden.resize(hidden.size());
-        equal = CompareBits(rows, wide_rows, name + " logits", vocab) && equal;
-        equal = CompareBits(hidden, wide_hidden, name + " trunk hidden rows",
-                            c.HcDim()) &&
-                equal;
+        for (const auto* v : {&rows, &wide_rows})
+          oracle.CheckRows(*v, std::span(expect_logits).first(v->size()), vocab,
+                           name + " logits");
+        for (const auto* v : {&hidden, &wide_hidden})
+          oracle.CheckRows(*v, std::span(expect_hidden).first(v->size()),
+                           c.HcDim(), name + " hidden");
         if (!commit_by_forward) {
           const auto a = Access::GdnState(*reference, c);
           const auto b = Access::GdnState(*wide, c);
@@ -134,10 +155,21 @@ void WideVerification() {
         equal = same_position && equal;
         const auto next = argmax(std::span<const float>(wide_rows).subspan(
             std::size_t{keep - 1} * vocab, vocab));
-        equal = CompareBits(continue_from(*reference, next),
-                            continue_from(*wide, next), name + " continuation",
-                            vocab) &&
-                equal;
+        const auto ordinary = continue_from(*reference, next),
+                   continued = continue_from(*wide, next);
+        auto continuation = state[keep];
+        auto token = next;
+        for (unsigned step = 0; step < 3; ++step) {
+          auto expected = oracle.Forward(continuation, std::span(&token, 1));
+          auto row = std::span(ordinary).subspan(step * vocab, vocab);
+          auto wide_row = std::span(continued).subspan(step * vocab, vocab);
+          oracle.CheckRows(row, expected.logits, vocab, name + " continuation");
+          oracle.CheckRows(wide_row, expected.logits, vocab,
+                           name + " wide continuation");
+          token = argmax(row);
+          Require(token == argmax(wide_row),
+                  name + " continuation greedy token");
+        }
       }
     }
   }
@@ -236,9 +268,17 @@ void WideVerificationCancel(bool kvarn) {
     out.insert(out.end(), rows.begin(), rows.end());
     return out;
   };
+  const ExecutorOracle oracle(f);
   bool equal = true;
   for (const auto [prompt, rewound] :
        {std::pair{40U, false}, std::pair{200U, false}, std::pair{250U, true}}) {
+    q::ReferenceModel prefix(oracle.weights, nullptr, 512);
+    for (unsigned t = 0; t < prompt; ++t)
+      Require(prefix.Step(1 + (t * 2246822519U + 29U) % (vocab - 2), {}, {},
+                          &error),
+              error);
+    if (rewound)
+      Require(prefix.Step(12, {}, {}, &error), error);
     for (const std::uint32_t n : {20U, 9U, 64U}) {
       std::vector<std::int32_t> chain(n);
       for (std::uint32_t t = 0; t < n; ++t)
@@ -324,10 +364,34 @@ void WideVerificationCancel(bool kvarn) {
                     << " draft block rows after the draft\n";
           equal = same_rows && equal;
         }
-        equal = CompareBits(continue_from(*reference, chain[0]),
-                            continue_from(*wide, chain[0]),
-                            name + " continuation", vocab) &&
-                equal;
+        const auto control = continue_from(*reference, chain[0]);
+        const auto candidate = continue_from(*wide, chain[0]);
+        auto cpu = prefix;
+        auto token = chain[0];
+        for (unsigned t = 0; t < 11; ++t) {
+          if (t >= 3)
+            token = 1 + ((t - 3) * 7919U + 3U) % (vocab - 2);
+          const auto expected = oracle.Forward(cpu, std::span(&token, 1));
+          const auto ordinary = std::span(control).subspan(t * vocab, vocab);
+          const auto cancelled = std::span(candidate).subspan(t * vocab, vocab);
+          Require(argmax(ordinary) == argmax(cancelled),
+                  name + " continuation greedy");
+          if (kvarn) {
+            // Both histories contain the same lossy K4/V4 representation.
+            // Measure the additional error of cancelling against the
+            // uncancelled history.
+            const auto base = RelativeL2(ordinary, expected.logits);
+            const auto after = RelativeL2(cancelled, expected.logits);
+            Require(after <= base + std::numeric_limits<float>::epsilon(),
+                    name + " cancelled KVarN F32 error");
+          } else {
+            oracle.CheckRows(ordinary, expected.logits, vocab,
+                             name + " uncancelled CPU");
+            oracle.CheckRows(cancelled, expected.logits, vocab,
+                             name + " cancelled CPU");
+          }
+          token = argmax(ordinary);
+        }
       }
       Require(completed, "no cancellation point left the pass complete");
     }

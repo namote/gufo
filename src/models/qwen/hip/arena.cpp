@@ -13,6 +13,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
+#include "src/core/quant/exl3/dense_workspace.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -1191,68 +1192,17 @@ QwenGpuArena::QwenGpuArena(
   }
 }
 
-struct QwenGpuArena::Exl3Workspace {
-  quant::exl3::ReferenceScratch scratch;
-  ~Exl3Workspace() {
-    if (scratch.rotated != nullptr)
-      (void)hipFree(scratch.rotated);
-    if (scratch.weight != nullptr)
-      (void)hipFree(scratch.weight);
-    if (scratch.fast_input != nullptr)
-      (void)hipFree(scratch.fast_input);
-    if (scratch.fast_counters != nullptr)
-      (void)hipFree(scratch.fast_counters);
-    if (scratch.fast_down_input != nullptr)
-      (void)hipFree(scratch.fast_down_input);
-    if (scratch.fast_prefill_input != nullptr)
-      (void)hipFree(scratch.fast_prefill_input);
-  }
-};
-
 const quant::exl3::ReferenceScratch* QwenGpuArena::Exl3Scratch()
     const noexcept {
-  return exl3_ != nullptr ? &exl3_->scratch : nullptr;
+  return exl3_.get();
 }
 
 void QwenGpuArena::AllocateExl3(std::size_t max_input_width) {
-  auto workspace = std::make_unique<Exl3Workspace>();
-  // Rotated inputs of the widest pass; the dequantized weight chunk is
-  // 256 MiB (whole multiples of 128 columns of the widest input).
-  const std::size_t rows = std::max<std::size_t>(max_batch_, 8);
-  workspace->scratch.rotated_elements = rows * max_input_width;
-  workspace->scratch.weight_elements =
-      std::max<std::size_t>(64U << 20U, 128 * max_input_width);
-  HIP_CHECK(hipMalloc(&workspace->scratch.rotated,
-                      workspace->scratch.rotated_elements * sizeof(float)));
-  HIP_CHECK(hipMalloc(&workspace->scratch.weight,
-                      workspace->scratch.weight_elements * sizeof(float)));
-  // X2b fast path: an 8-row FP16
-  // rotated-input slab of the widest input and one arrival counter per
-  // 128-column segment of the widest output (the head). The counters start
-  // at zero and every launch returns them to zero.
-  auto& scratch = workspace->scratch;
-  scratch.fast_input_elements = 8 * max_input_width;
-  HIP_CHECK(hipMalloc(&scratch.fast_input,
-                      scratch.fast_input_elements * sizeof(std::uint16_t)));
-  const std::size_t widest_output =
-      std::max<std::size_t>(config_.vocab_size, max_input_width);
-  scratch.fast_counter_count = (widest_output + 127) / 128;
-  HIP_CHECK(hipMalloc(&scratch.fast_counters,
-                      scratch.fast_counter_count * sizeof(std::uint32_t)));
-  HIP_CHECK(hipMemset(scratch.fast_counters, 0,
-                      scratch.fast_counter_count * sizeof(std::uint32_t)));
-  // The fused MLP writes the down projection's 8-row rotated input here.
-  scratch.fast_down_input_elements = 8 * config_.intermediate_size;
-  HIP_CHECK(
-      hipMalloc(&scratch.fast_down_input,
-                scratch.fast_down_input_elements * sizeof(std::uint16_t)));
-  // X3 prefill: the rotated FP16 input rows of the widest projection
-  // (4096 x 17408 halves, 142.6 MB at the largest batch); EXL3 models only.
-  scratch.fast_prefill_input_elements = max_batch_ * max_input_width;
-  HIP_CHECK(
-      hipMalloc(&scratch.fast_prefill_input,
-                scratch.fast_prefill_input_elements * sizeof(std::uint16_t)));
-  exl3_ = std::move(workspace);
+  exl3_ = std::make_unique<quant::exl3::ProjectionWorkspace>(
+      quant::exl3::ProjectionCapacity{
+          max_input_width,
+          std::max<std::size_t>(config_.vocab_size, max_input_width),
+          config_.intermediate_size, max_batch_});
 }
 
 QwenGpuArena::~QwenGpuArena() {

@@ -13,6 +13,8 @@ inline bool PromptQuant(const QwenTensorRef& w) {
   return quant::SupportsBlockDot(w.type);
 }
 enum PromptShape : unsigned {
+  LargeExl3Wmma = 1,
+  SmallExl3Wmma = 512,
   Half = 2,
   Dual = 4,
   KvarnShort = 8,
@@ -49,8 +51,13 @@ struct PromptFragment : Fragment {
     const auto op = [&](auto name) {
       return Op(name, {resident, x}, {y}, m, k, r);
     };
-    if (weight.exl3)
-      return op("exl3");
+    if (weight.exl3) {
+      const auto threshold = hip::Exl3WmmaMinRows(*weight.exl3);
+      const auto bucket = threshold == hip::kExl3WmmaMinRowsLarge
+                              ? LargeExl3Wmma
+                              : SmallExl3Wmma;
+      return op(key & bucket ? "exl3_wmma" : "exl3");
+    }
     if (half())
       return op("half_gemm");
     switch (

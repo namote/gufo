@@ -82,7 +82,23 @@ for t in "${targets[@]}"; do
     native_sources+=(
       src/models/qwen/hip/kernels/attention_decode_verify_wave64.hip)
   fi
-  if ((${#native_sources[@]})); then
+  experiments=tools/qwen4exp/bench/experiments
+  case "$relative_src" in
+    "$experiments/moe_glue_bench.hip"|"$experiments/moe_combine_bench.hip"|"$experiments/routed_gemv_bench.hip")
+      compile+=(-DENGINE_ENABLE_HIP=1)
+      wave32_sources+=(src/core/quant/exl3/{prefill,gemv}.hip)
+      cpu_sources+=(src/core/quant/exl3/format.cpp)
+      if [[ "$relative_src" == "$experiments/moe_combine_bench.hip" ]]; then
+        wave32_sources+=(src/models/qwen4exp/kernels/rocm/moe_glue.hip.cpp)
+      fi ;;
+    "$experiments/prefill_tile_variants_bench.hip"|"$experiments/dense_decode_verify_bench.hip")
+      compile+=(-DENGINE_ENABLE_HIP=1)
+      cpu_sources+=(src/core/quant/exl3/format.cpp) ;;
+  esac
+  if [[ "$relative_src" == "$experiments/dense_decode_verify_bench.hip" ]]; then
+    wave32_sources+=(src/core/quant/exl3/prefill.hip)
+  fi
+  if ((${#native_sources[@]} || ${#wave32_sources[@]} || ${#cpu_sources[@]})); then
     # HIP helpers and their callers must share the native wave size.
     objects="$(mktemp -d "/tmp/${t}.XXXXXX")"
     trap 'rm -rf "$objects"' EXIT

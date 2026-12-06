@@ -7,12 +7,6 @@
 
 namespace gufo::quant::exl3 {
 
-bool FastKernelsSupport(Codebook codebook, BitRate rate, std::size_t k,
-                        std::size_t n) noexcept {
-  return Supports(codebook, rate) && k > 0 && n > 0 && k % kHadamardSize == 0 &&
-         n % kHadamardSize == 0;
-}
-
 std::string RateName(BitRate rate) {
   return "K" + std::to_string(rate.bits) + (rate.half ? ".5" : "");
 }

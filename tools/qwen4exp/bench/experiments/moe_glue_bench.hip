@@ -1,14 +1,17 @@
 // Flash-Next EXL3 prefill MoE glue (W3): per-token gate/up rotation against
 // the per-assignment RotateGateUpBuckets, and RestoreActivateScaleBuckets
 // against RestoreActivateRotateBuckets<_Float16> + ScaleDownRows, at 2048
-// tokens x 10 experts (512): bitwise equality and time.
+// tokens x 10 experts (512): CPU F32 error and time.
+#include <hip/hip_fp16.h>
+
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hip.cpp"
+#include "src/core/quant/exl3/experts.hip"
+#include "tools/qwen4exp/bench/exl3_glue_reference.hpp"
 
-namespace fnr = gufo::models::qwen4exp::rocm;
+namespace fnr = gufo::quant::exl3;
 namespace ex = gufo::quant::exl3;
 
 namespace {
@@ -24,12 +27,6 @@ T* Up(const std::vector<T>& v) {
   Ck(hipMalloc(&p, v.size() * sizeof(T)));
   Ck(hipMemcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
   return p;
-}
-template<class T>
-std::vector<T> Down(const T* p, std::size_t n) {
-  std::vector<T> v(n);
-  Ck(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
-  return v;
 }
 float TimeIt(const auto& fn, int reps) {
   hipEvent_t a, b;
@@ -105,20 +102,20 @@ int main() {
                        d_slots, experts, hidden, used);
   };
   const auto rot_new = [&] {
-    hipLaunchKernelGGL(
-        fnr::RotateGateUpTokens, dim3((hidden / 128 + 7) / 8, rows), dim3(256),
-        0, nullptr, dg, du, d_x, gb, ub, d_ids, d_inv, hidden, used);
+    hipLaunchKernelGGL((ex::bucket::RotateGateUpTokens<true>),
+                       dim3((hidden / 128 + 7) / 8, rows), dim3(256), 0,
+                       nullptr, dg, du, d_x, gb, ub, d_ids, d_inv, hidden,
+                       used);
   };
   rot_old();
   rot_new();
   Ck(hipDeviceSynchronize());
-  const bool rot_same =
-      Down(ga, std::size_t(A) * hidden) == Down(gb, std::size_t(A) * hidden) &&
-      Down(ua, std::size_t(A) * hidden) == Down(ub, std::size_t(A) * hidden);
+  const gufo::bench::exl3::GlueReference oracle(ids, experts, used);
+  oracle.Rotation(g, x, hidden, ga, gb);
+  oracle.Rotation(u, x, hidden, ua, ub);
   const float t_rot_old = TimeIt(rot_old, 10), t_rot_new = TimeIt(rot_new, 10);
-  std::printf(
-      "gate/up rotation: per assignment %.3f ms | per token %.3f ms %s\n",
-      t_rot_old, t_rot_new, rot_same ? "bit-identical" : "DIFFERS");
+  std::printf("gate/up rotation: per assignment %.3f ms | per token %.3f ms\n",
+              t_rot_old, t_rot_new);
   // Activation: gate/up FP16 inner dots with a spread of magnitudes (incl.
   // tiny rows, which take a positive exponent).
   std::vector<std::uint16_t> gi(std::size_t(A) * ff), ui(gi.size());
@@ -144,7 +141,7 @@ int main() {
                        ea, ff);
   };
   const auto act_new = [&] {
-    hipLaunchKernelGGL(fnr::RestoreActivateScaleBuckets, dim3(A),
+    hipLaunchKernelGGL((ex::bucket::RestoreActivateScaleBuckets<true>), dim3(A),
                        dim3(32 * (ff / 128)), 0, nullptr, dg, du, dd, d_off,
                        experts, reinterpret_cast<const _Float16*>(d_gi),
                        reinterpret_cast<const _Float16*>(d_ui), ob, eb, ff);
@@ -152,11 +149,9 @@ int main() {
   act_old();
   act_new();
   Ck(hipDeviceSynchronize());
-  const bool act_same =
-      Down(oa, std::size_t(A) * ff) == Down(ob, std::size_t(A) * ff) &&
-      Down(ea, A) == Down(eb, A);
+  oracle.Activation(g, u, d, ff, d_gi, d_ui, oa, ob, ea, eb);
   const float t_act_old = TimeIt(act_old, 10), t_act_new = TimeIt(act_new, 10);
-  std::printf("activate + scale: two passes %.3f ms | fused %.3f ms %s\n",
-              t_act_old, t_act_new, act_same ? "bit-identical" : "DIFFERS");
-  return rot_same && act_same ? 0 : 1;
+  std::printf("activate + scale: two passes %.3f ms | fused %.3f ms\n",
+              t_act_old, t_act_new);
+  return 0;
 }

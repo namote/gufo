@@ -20,8 +20,12 @@ namespace gufo::quant::exl3 {
 /// Whether the fast kernels take a k x n projection of `codebook` at `rate`:
 /// every format the checkpoint loader accepts (Supports: K1..K8 of every
 /// codebook, K1.5..K3.5 of mul1) with k and n positive multiples of 128.
-[[nodiscard]] bool FastKernelsSupport(Codebook codebook, BitRate rate,
-                                      std::size_t k, std::size_t n) noexcept;
+[[nodiscard]] inline bool FastKernelsSupport(Codebook codebook, BitRate rate,
+                                             std::size_t k,
+                                             std::size_t n) noexcept {
+  return Supports(codebook, rate) && k > 0 && n > 0 && k % kHadamardSize == 0 &&
+         n % kHadamardSize == 0;
+}
 
 /// The format of `rate` as the logs spell it ("K4", "K3.5").
 [[nodiscard]] std::string RateName(BitRate rate);

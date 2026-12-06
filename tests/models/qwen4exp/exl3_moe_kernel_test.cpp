@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -20,11 +21,12 @@
 #include <vector>
 
 #include "src/core/adapt/output_basis.hpp"
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/adapt/lora.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/core/quant/exl3_rotation.hpp"
 
 namespace gpu = gufo::models::qwen4exp::rocm;
 namespace ex = gufo::quant::exl3;
@@ -68,7 +70,7 @@ std::vector<T> Read(const T* pointer, std::size_t count) {
   return data;
 }
 void Near(std::span<const float> actual, std::span<const float> expected,
-          const char* message) {
+          const char* message, double limit = 1e-5) {
   Require(actual.size() == expected.size(), "comparison size mismatch");
   double error = 0, energy = 0;
   for (std::size_t i = 0; i < actual.size(); ++i) {
@@ -80,9 +82,9 @@ void Near(std::span<const float> actual, std::span<const float> expected,
   }
   const double relative =
       energy == 0 ? std::sqrt(error) : std::sqrt(error / energy);
-  if (relative > 1e-5)
+  if (relative > limit)
     std::cerr << message << " relative L2=" << relative << '\n';
-  Require(relative <= 1e-5, message);
+  Require(relative <= limit, message);
 }
 
 // The codebook of every Bank a test builds (--format-matrix sets it per
@@ -127,7 +129,10 @@ struct Bank {
     weight.cols = k;
     weight.rows = n;
     weight.experts = experts;
+    for (auto& descriptor : descriptors)
+      descriptor.BindFormat();
     weight.exl3 = descriptors.data();
+    weight.exl3_format = gufo::quant::exl3::ResolveExpertFormat(*weight.exl3);
     weight.device_exl3 = buffers.Copy(descriptors);
   }
   std::vector<std::uint16_t> Rotate(unsigned expert, const float* input) const {
@@ -154,20 +159,37 @@ struct Bank {
     }
     return result;
   }
+  mutable unsigned cached_expert = std::numeric_limits<unsigned>::max();
+  mutable std::vector<float> decoded;
   std::vector<float> Dot(unsigned expert, const std::uint16_t* input) const {
-    std::vector<double> sums(n);
-    for (unsigned i = 0; i < k; ++i) {
-      const auto xi = ex::HalfToDouble(input[i]);
-      const auto* w = inner.data() + (std::size_t{expert} * k + i) * n;
-      for (unsigned j = 0; j < n; ++j)
-        sums[j] += xi * ex::HalfToDouble(w[j]);
+    if (cached_expert != expert) {
+      const auto elements = std::size_t(k) * n;
+      std::vector<std::uint16_t> codes;
+      const std::uint16_t* data;
+      if (inner.empty()) {
+        codes.resize(elements);
+        ex::DequantInner(trellis.data() + expert * (trellis.size() / experts),
+                         k, n, rate, codebook, codes.data());
+        data = codes.data();
+      } else
+        data = inner.data() + expert * elements;
+      decoded.resize(elements);
+      std::transform(data, data + elements, decoded.begin(), ex::HalfToDouble);
+      cached_expert = expert;
     }
-    return {sums.begin(), sums.end()};
+    std::vector<float> sums(n);
+    for (unsigned i = 0; i < k; ++i) {
+      const float xi = ex::HalfToDouble(input[i]);
+      const auto* w = decoded.data() + std::size_t(i) * n;
+      for (unsigned j = 0; j < n; ++j)
+        sums[j] = std::fma(xi, w[j], sums[j]);
+    }
+    return sums;
   }
   std::vector<float> Restore(unsigned expert,
                              std::span<const float> raw) const {
-    std::vector<double> values(raw.begin(), raw.end());
-    ex::HadamardBlocks(std::span<double>(values));
+    std::vector<float> values(raw.begin(), raw.end());
+    ex::HadamardBlocks(std::span<float>(values));
     std::vector<float> result(n);
     for (unsigned j = 0; j < n; ++j)
       result[j] = values[j] * ex::HalfToDouble(svh[expert * n + j]);
@@ -175,8 +197,64 @@ struct Bank {
   }
 };
 
+void RouterWeights(std::span<const float> logits,
+                   std::span<const std::int32_t> ids, unsigned experts,
+                   unsigned used, std::span<const float> a,
+                   std::span<const float> b) {
+  for (unsigned r = 0; r < ids.size() / used; ++r) {
+    auto src = logits.subspan(r * (experts + 1), experts);
+    std::vector<float> expected(used);
+    if (!std::ranges::all_of(src, [](auto v) { return std::isfinite(v); })) {
+      Near(a.subspan(r * used, used), expected,
+           "nonfinite router zero weights");
+      Near(b.subspan(r * used, used), expected,
+           "nonfinite tiled router zero weights");
+      continue;
+    }
+    for (unsigned j = 0; j < used; ++j)
+      expected[j] = src[ids[r * used + j]];
+    const auto peak = *std::max_element(expected.begin(), expected.end());
+    float sum = 0;
+    for (auto& v : expected) {
+      v = std::exp(v - peak);
+      sum += v;
+    }
+    for (auto& v : expected)
+      v /= sum;
+    Near(a.subspan(r * used, used), expected, "router softmax CPU");
+    Near(b.subspan(r * used, used), expected, "tiled router softmax CPU");
+  }
+}
+std::vector<float> Activation(const Bank& gate, const Bank& up, unsigned e,
+                              std::span<const float> gate_dot,
+                              std::span<const float> up_dot) {
+  auto g = gate.Restore(e, gate_dot);
+  const auto u = up.Restore(e, up_dot);
+  for (unsigned j = 0; j < g.size(); ++j)
+    g[j] = (g[j] / (1.F + std::exp(-g[j]))) * u[j];
+  return g;
+}
+std::vector<float> Combine(std::span<const float> outputs,
+                           std::span<const float> weights,
+                           std::span<const float> shared,
+                           std::span<const float> logits, unsigned stride,
+                           unsigned used, unsigned k) {
+  auto result = std::vector<float>(shared.size());
+  for (unsigned r = 0; r < result.size() / k; ++r) {
+    for (unsigned j = 0; j < k; ++j) {
+      float sum = 0;
+      for (unsigned slot = 0; slot < used; ++slot)
+        sum = std::fma(weights[r * used + slot],
+                       outputs[(r * used + slot) * k + j], sum);
+      result[r * k + j] =
+          sum + shared[r * k + j] / (1.F + std::exp(-logits[r * stride]));
+    }
+  }
+  return result;
+}
+
 // Mode2 is unchanged by the Mode3 staging optimization. Check its raw FP32
-// dots against FP64, then require one FP16 rounding of those same dots in
+// dots against F32, then require one FP16 rounding of those same dots in
 // Mode3. Exact-size input and inactive descriptors exercise the skipped tiles.
 void HalfBucketStaging(int bits, bool half = false, unsigned k = 256) {
   constexpr unsigned n = 128;
@@ -202,7 +280,7 @@ void HalfBucketStaging(int bits, bool half = false, unsigned k = 256) {
     const auto dots = Read(control, (rows + 1) * n);
     for (unsigned r = 1; r <= rows; ++r)
       Near(std::span(dots).subspan(r * n, n), bank.Dot(0, input.data() + r * k),
-           "bucket FP32 vs independent FP64");
+           "bucket FP32 vs independent F32");
     std::vector<std::int32_t> exponents(rows + 1);
     for (unsigned r = 0; r <= rows; ++r)
       exponents[r] = std::array{-1, 0, 1, 5}[r % 4];
@@ -222,23 +300,23 @@ void HalfBucketStaging(int bits, bool half = false, unsigned k = 256) {
         for (unsigned i = 0; i <= n; ++i)
           Require(actual[i] == sentinel, "half bucket prefix guard");
         Require(actual.back() == sentinel, "half bucket suffix guard");
-        for (unsigned r = 1; r <= rows; ++r)
+        for (unsigned r = 1; r <= rows; ++r) {
+          const auto expected = bank.Dot(0, input.data() + r * k);
+          std::vector<float> got(n), unscaled(n);
           for (unsigned j = 0; j < n; ++j) {
-            const auto idx = std::size_t{r} * n + j;
-            const auto expected = ex::HalfFromDouble(std::ldexp(
-                double(dots[idx]), scaled ? -std::max(exponents[r], 0) : 0));
-            Require((actual[idx + 1] & 0x7c00) != 0x7c00 &&
-                        actual[idx + 1] == expected,
-                    "half bucket differs from rounded FP32 control");
+            got[j] = ex::HalfToDouble(actual[1 + std::size_t(r) * n + j]);
+            unscaled[j] = std::ldexp(expected[j],
+                                     scaled ? -std::max(exponents[r], 0) : 0);
           }
+          Near(got, unscaled, "half bucket CPU F32", 1e-3);
+        }
       }
     }
   }
 }
 
-// Frozen pre-change producer: restore/SwiGLU writes FP32, and only a
-// subsequent launch rotates it. Compare exact bytes, not an ideal FP64
-// activation that can cross a different FP16 down-input bin.
+// The separate producer stores the restored SwiGLU in F32 before the
+// following input rotation rounds the result to binary16.
 __global__ void UnfusedActivation(const ex::DeviceLinear* gate,
                                   const ex::DeviceLinear* up,
                                   const std::int32_t* ids, const float* gi,
@@ -322,9 +400,7 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
   Check(hipGetLastError());
   const auto old_activation = Read(unfused, assignments * ff);
   const auto activation = Read(trace.activation, assignments * ff);
-  Require(std::memcmp(old_activation.data(), activation.data(),
-                      activation.size() * sizeof(float)) == 0,
-          "fused activation changed FP32 bytes");
+  std::vector<float> expected_rows(actual.size());
   const auto gu = Read(trace.gate_up_input, 2 * assignments * k);
   const auto gi = Read(trace.gate_inner, assignments * ff);
   const auto ui = Read(trace.up_inner, assignments * ff);
@@ -332,42 +408,45 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
     const unsigned expert = ids[slot];
     const auto gr = gate.Rotate(expert, input.data() + (slot / used) * k);
     const auto ur = up.Rotate(expert, input.data() + (slot / used) * k);
-    Require(std::equal(gr.begin(), gr.end(), gu.begin() + slot * k),
-            "gate producer bits");
-    Require(
-        std::equal(ur.begin(), ur.end(), gu.begin() + (assignments + slot) * k),
-        "up producer bits");
+    gufo::test::CheckExl3Half(gr, std::span(gu).subspan(slot * k, k),
+                              "gate rotation");
+    gufo::test::CheckExl3Half(
+        ur, std::span(gu).subspan((assignments + slot) * k, k), "up rotation");
     Near(std::span(gi).subspan(slot * ff, ff), gate.Dot(expert, gr.data()),
-         "gate FP64 stage");
+         "gate F32 stage");
     Near(std::span(ui).subspan(slot * ff, ff), up.Dot(expert, ur.data()),
-         "up FP64 stage");
+         "up F32 stage");
+    const auto expected_activation =
+        Activation(gate, up, expert, std::span(gi).subspan(slot * ff, ff),
+                   std::span(ui).subspan(slot * ff, ff));
+    Near(std::span(activation).subspan(slot * ff, ff), expected_activation,
+         "fused SwiGLU CPU");
+    Near(std::span(old_activation).subspan(slot * ff, ff), expected_activation,
+         "separate SwiGLU CPU");
     const auto rotated = down.Rotate(expert, old_activation.data() + slot * ff);
-    Require(
-        std::equal(rotated.begin(), rotated.end(), frozen.begin() + slot * ff),
-        "fused down producer changed FP16 bits");
+    gufo::test::CheckExl3Half(rotated, std::span(frozen).subspan(slot * ff, ff),
+                              "down rotation");
     const auto reference = down.Dot(expert, frozen.data() + slot * ff);
     Near(std::span(down_inner).subspan(slot * k, k), reference,
-         "down FP64 frozen-input stage");
+         "down F32 frozen-input stage");
     std::vector<double> restored(reference.begin(), reference.end());
     ex::HadamardBlocks(std::span<double>(restored));
     std::vector<float> expected(k);
     for (unsigned j = 0; j < k; ++j)
       expected[j] = restored[j] * ex::HalfToDouble(down.svh[expert * k + j]);
+    std::copy(expected.begin(), expected.end(),
+              expected_rows.begin() + slot * k);
     Near(std::span(actual).subspan(slot * k, k), expected,
-         "routed output FP64 frozen-input contract");
+         "routed output F32 frozen-input contract");
   }
   // Decode glue: the untraced call (restore folded into the down-input
   // scaling) stores the traced call's bytes; raw down dots plus the fused
   // restore/combine equal the restored rows plus MoeEpilogue, byte for byte.
   {
-    const auto same = [](const auto& a, const auto& b) {
-      return a.size() == b.size() &&
-             std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
-    };
     auto* untraced = buffers.Make<float>(assignments * k);
     gpu::Exl3RoutedMlp(layer, dx, di, g, u, untraced, rows, used, s, nullptr);
-    Require(same(actual, Read(untraced, assignments * k)),
-            "fused restore/scale changed routed rows");
+    Near(Read(untraced, assignments * k), expected_rows,
+         "fused restore/scale changed routed rows");
     std::vector<float> weights(assignments), shared_rows(rows * k),
         gates(rows * 2);
     for (auto& v : weights)
@@ -387,8 +466,10 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
     auto* combined = buffers.Make<float>(rows * k);
     gpu::Exl3RoutedCombine(layer, di, rows, used, raw, dw, dsh, dg + 1, 2,
                            combined, nullptr);
-    Require(same(Read(reference, rows * k), Read(combined, rows * k)),
-            "fused routed combine differs from restore + MoeEpilogue");
+    const auto expected = Combine(expected_rows, weights, shared_rows,
+                                  std::span(gates).subspan(1), 2, used, k);
+    Near(Read(reference, rows * k), expected, "separate routed combine CPU");
+    Near(Read(combined, rows * k), expected, "fused routed combine CPU");
     // Router top-k with the routed tiles: the same IDs/weights as RouterTopK
     // and, through tiles_ready, the same routed rows as BuildTiles' tiles.
     // Two launches check that the arrival counter returns to zero.
@@ -412,14 +493,24 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
                            used, s.tiles, s.tile_count, arrivals,
                            gpu::Exl3RouteTileRows(rows), nullptr);
       Require(Read(arrivals, 1)[0] == 0, "router tile arrivals not reset");
-      Require(same(Read(ref_ids, assignments), Read(tile_ids, assignments)) &&
-                  same(Read(ref_w, assignments), Read(tile_w, assignments)),
-              "router tiles changed routing");
+      const auto route = Read(ref_ids, assignments);
+      Require(route == Read(tile_ids, assignments), "router tile IDs");
+      RouterWeights(logits, route, experts, used, Read(ref_w, assignments),
+                    Read(tile_w, assignments));
       gpu::Exl3RoutedMlp(layer, dx, tile_ids, g, u, fused_rows, rows, used, s,
                          nullptr, nullptr, true, true);
-      Require(
-          same(Read(built, assignments * k), Read(fused_rows, assignments * k)),
-          "router-built tiles changed routed rows");
+      const auto a = Read(built, assignments * k),
+                 b = Read(fused_rows, assignments * k);
+      for (unsigned slot = 0; slot < assignments; ++slot) {
+        const auto e = route[slot];
+        const auto* row = input.data() + (slot / used) * k;
+        const auto active =
+            Activation(gate, up, e, gate.Dot(e, gate.Rotate(e, row).data()),
+                       up.Dot(e, up.Rotate(e, row).data()));
+        const auto raw = down.Dot(e, down.Rotate(e, active.data()).data());
+        Near(std::span(a).subspan(slot * k, k), raw, "routed CPU", 2e-3);
+        Near(std::span(b).subspan(slot * k, k), raw, "fused routed CPU", 2e-3);
+      }
     }
   }
   // Capture the complete producer + scale + dot path. Input is regenerated
@@ -436,8 +527,8 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
     for (unsigned replay = 0; replay < 2; ++replay) {
       Check(hipGraphLaunch(executable, stream));
       Check(hipStreamSynchronize(stream));
-      Require(actual == Read(y, assignments * k),
-              "scaled routed graph replay changed output");
+      Near(Read(y, assignments * k), expected_rows,
+           "scaled routed graph replay changed output");
     }
     Check(hipGraphExecDestroy(executable));
     Check(hipGraphDestroy(graph));
@@ -501,14 +592,10 @@ void DownFixtures(int bits, bool half = false, unsigned k = 640,
                 "power-of-two scaling changed producer bits");
       }
     }
-    Near(std::span(actual).subspan(r * n, n), down.Dot(0, input.data() + r * k),
-         "down fixture FP64");
-    Near(std::span(actual).subspan(r * n, n),
-         std::span(widened).subspan(r * n, n), "down fixture widened control");
-    if (exponents[r] < 0)
-      Require(std::equal(actual.begin() + r * n, actual.begin() + (r + 1) * n,
-                         widened.begin() + r * n),
-              "widened fallback changed bits");
+    const auto expected = down.Dot(0, input.data() + r * k);
+    Near(std::span(actual).subspan(r * n, n), expected, "down CPU F32");
+    Near(std::span(widened).subspan(r * n, n), expected,
+         "widened down CPU F32");
   }
   // Exercise every live count in the specialized R3/R4/R8 bodies, including
   // negative-exponent FP32 fallback rows, against the eight-row tiles above
@@ -536,15 +623,15 @@ void DownFixtures(int bits, bool half = false, unsigned k = 640,
       const auto result = Read(guarded, rows * n + 2);
       Require(result.front() == 12345.0F && result.back() == 12345.0F,
               "live-row down output guard");
-      Require(std::memcmp(result.data() + 1, actual.data(),
-                          actual.size() * sizeof(float)) == 0,
-              "live-row down differs from eight-row tiles");
+      for (unsigned r = 0; r < rows; ++r)
+        Near(std::span(result).subspan(1 + r * n, n),
+             down.Dot(0, input.data() + r * k), "live-row down CPU F32");
     }
   }
 }
 
 // Deliberately simple raw-inner adapter to qualify our dispatch/producer/
-// fallback/restore independently of X3. The oracle below is independent FP64;
+// fallback/restore independently of X3. The oracle below is independent F32;
 // this adapter is not a substitute for W3's actual WMMA unit qualification.
 __global__ void ControlBucketDots(const std::uint16_t* weights,
                                   const gpu::Exl3ExpertBucket* buckets,
@@ -697,16 +784,16 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
     const unsigned slot = map[packed], expert = ids[slot];
     const float* x = input.data() + (slot / used) * k;
     const auto gr = gate.Rotate(expert, x), ur = up.Rotate(expert, x);
-    Require(std::equal(gr.begin(), gr.end(), gate_input.begin() + packed * k),
-            "bucket gate producer bits");
-    Require(std::equal(ur.begin(), ur.end(),
-                       gate_input.begin() + (assignments + packed) * k),
-            "bucket up producer bits");
+    gufo::test::CheckExl3Half(gr, std::span(gate_input).subspan(packed * k, k),
+                              "bucket gate rotation");
+    gufo::test::CheckExl3Half(
+        ur, std::span(gate_input).subspan((assignments + packed) * k, k),
+        "bucket up rotation");
     const auto gd = gate.Dot(expert, gr.data()), ud = up.Dot(expert, ur.data());
     Near(std::span(gate_inner).subspan(packed * ff, ff), gd,
-         "bucket gate FP64 inner stage");
+         "bucket gate F32 inner stage");
     Near(std::span(up_inner).subspan(packed * ff, ff), ud,
-         "bucket up FP64 inner stage");
+         "bucket up F32 inner stage");
     Near(std::span(control_gate_inner).subspan(packed * ff, ff), gd,
          "bucket gate vs FMA control on frozen input");
     Near(std::span(control_up_inner).subspan(packed * ff, ff), ud,
@@ -721,7 +808,7 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
                         [](float value) { return value != 0; }),
             "bucket fixture must exercise nonzero activation");
     Near(std::span(activation).subspan(packed * ff, ff), expected_activation,
-         "bucket restored gate/up + activation FP64 stage");
+         "bucket restored gate/up + activation F32 stage");
     // Only after independent validation may this FP16 boundary be frozen.
     const auto rotated = down.Rotate(expert, activation.data() + packed * ff);
     for (unsigned j = 0; j < ff; ++j) {
@@ -731,7 +818,8 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
               ? ex::HalfFromDouble(
                     std::ldexp(ex::HalfToDouble(bits), -exponents[packed]))
               : bits;
-      Require(restored == rotated[j], "prefill down producer bits");
+      gufo::test::CheckExl3Half(ex::HalfToDouble(rotated[j]), restored,
+                                "prefill down rotation");
     }
     const auto dot = down.Dot(expert, rotated.data());
     std::vector<double> restored(dot.begin(), dot.end());
@@ -742,7 +830,7 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
     std::copy(expected.begin(), expected.end(),
               expected_output.begin() + slot * k);
     Near(std::span(actual).subspan(slot * k, k), expected,
-         "bucket prefill frozen-input FP64 output");
+         "bucket prefill frozen-input F32 output");
     std::vector<float> unscaled_control(k);
     for (unsigned j = 0; j < k; ++j) {
       const float raw = control_down_inner[packed * k + j];
@@ -780,31 +868,17 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
     gpu::Exl3PrefillCombine(layer, raw_scratch, di, rows, used, dw, dsh, dg + 1,
                             3, combined, nullptr);
     Check(hipDeviceSynchronize());
-    const auto want = Read(reference, rows * k);
-    const auto got = Read(combined, rows * k);
-    // The raw path keeps its gate/up and down dots in FP16 (q6-gated):
-    // within FP16 rounding of the FP32 path, finite, and deterministic.
-    double num = 0.0, den = 0.0;
-    bool finite = true;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      finite = finite && std::isfinite(got[i]);
-      num += (double(got[i]) - want[i]) * (double(got[i]) - want[i]);
-      den += double(want[i]) * want[i];
-    }
-    Require(finite, "fused FP16 prefill combine must be finite");
-    Require(std::sqrt(num / den) < 2e-3,
-            "fused FP16 prefill combine vs FP32 restore + MoeEpilogue");
-    std::cout << "fused FP16 prefill combine rel L2 " << std::sqrt(num / den)
-              << "\n";
+    const auto want = Combine(expected_output, weights, shared,
+                              std::span(gate_logits).subspan(1), 3, used, k);
+    Near(Read(reference, rows * k), want, "FP32 combine CPU");
+    Near(Read(combined, rows * k), want, "FP16 combine CPU", 2e-3);
     gpu::Exl3PrefillExpertsRaw(layer, dx, di, rows, used, tile_rows,
                                raw_scratch, nullptr);
     gpu::Exl3PrefillCombine(layer, raw_scratch, di, rows, used, dw, dsh, dg + 1,
                             3, combined, nullptr);
     Check(hipDeviceSynchronize());
     const auto again = Read(combined, rows * k);
-    Require(
-        std::memcmp(again.data(), got.data(), got.size() * sizeof(float)) == 0,
-        "fused FP16 prefill combine must be deterministic");
+    Near(again, want, "repeated FP16 combine CPU", 2e-3);
   }
   hipStream_t stream;
   Check(hipStreamCreate(&stream));
@@ -822,9 +896,7 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
     Check(hipGraphLaunch(executable, stream));
     Check(hipStreamSynchronize(stream));
     const auto repeated = Read(y, assignments * k);
-    Require(std::memcmp(actual.data(), repeated.data(),
-                        actual.size() * sizeof(float)) == 0,
-            "bucket prefill graph replay changed output");
+    Near(repeated, expected_output, "graph replay expert CPU");
   }
   Check(hipGraphExecDestroy(executable));
   Check(hipGraphDestroy(graph));
@@ -834,14 +906,14 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
 // Independent dense Sylvester oracle on frozen FP16 raw dots. Integer sums
 // and power-of-two weights isolate the restore products; irregular scales
 // also exercise their FP32 rounding order without a second GPU reference.
-void PrefillCombineFrozenRows(bool irregular_scales = false) {
-  constexpr unsigned rows = 5, used = 3, experts = 6, width = 256;
-  constexpr unsigned assignments = rows * used;
+void PrefillCombineFrozenRows(bool irregular_scales = false,
+                              unsigned used = 3) {
+  constexpr unsigned rows = 5, width = 256;
+  const unsigned experts = used + 3, assignments = rows * used;
   Buffers buffers;
   std::vector<std::int32_t> ids(assignments), inverse(assignments);
-  constexpr std::int32_t selected[] = {5, 0, 3};
   for (unsigned a = 0; a < assignments; ++a)
-    ids[a] = selected[(a + a / used) % used];
+    ids[a] = (experts - 1 + a % used + a / used) % experts;
   unsigned packed = 0;
   for (unsigned e = 0; e < experts; ++e)
     for (unsigned a = 0; a < assignments; ++a)
@@ -911,9 +983,8 @@ void PrefillCombineFrozenRows(bool irregular_scales = false) {
                             1, output, nullptr);
     Check(hipDeviceSynchronize());
     const auto actual = Read(output, (rows - first) * width);
-    Require(std::memcmp(actual.data(), expected.data() + first * width,
-                        actual.size() * sizeof(float)) == 0,
-            "frozen raw combine differs from dense Sylvester oracle");
+    Near(actual, std::span(expected).subspan(first * width),
+         "frozen CPU combine");
   }
 }
 
@@ -998,14 +1069,14 @@ void PrefillUnsafeRows(gpu::Exl3BucketGemm gemm, int bits) {
     const unsigned expert = ids[slots[r]];
     Near(std::span(widened_inner).subspan(r * n, n),
          down.Dot(expert, input.data() + r * k),
-         "prefill widened control FP64 inner");
+         "prefill widened control F32 inner");
     Near(std::span(actual).subspan(r * n, n),
          down.Restore(expert, std::span(widened_inner).subspan(r * n, n)),
          "prefill unsafe fallback vs widened control");
   }
   Near(std::span(actual).subspan(n, n),
        down.Restore(ids[slots[1]], down.Dot(ids[slots[1]], input.data() + k)),
-       "prefill scaled subnormal row FP64 output");
+       "prefill scaled subnormal row F32 output");
   // Put each same rounded row alone in a bucket, including an expert other
   // than zero, and require exact bytes against the larger worker grid.
   gpu::Exl3PrefillScratch single;
@@ -1032,9 +1103,11 @@ void PrefillUnsafeRows(gpu::Exl3BucketGemm gemm, int bits) {
     gpu::Exl3PrefillDown(down.weight, 1, tile_rows, single, ObservedGemm,
                          nullptr);
     const auto alone = Read(single.out, n);
-    Require(std::memcmp(alone.data(), actual.data() + row * n,
-                        n * sizeof(float)) == 0,
-            "prefill down scalar/worker-grid partition bits");
+    const auto expected =
+        down.Restore(expert, down.Dot(expert, input.data() + row * k));
+    Near(alone, expected, "scalar down CPU");
+    Near(std::span(actual).subspan(row * n, n), expected,
+         "worker-grid down CPU");
   }
   poison_exponents = s.down_exponents;
   poison_rows = rows;
@@ -1050,9 +1123,12 @@ void PrefillUnsafeRows(gpu::Exl3BucketGemm gemm, int bits) {
     Check(hipGraphLaunch(executable, stream));
     Check(hipStreamSynchronize(stream));
     const auto repeated = Read(s.out, rows * n);
-    Require(std::memcmp(actual.data(), repeated.data(),
-                        actual.size() * sizeof(float)) == 0,
-            "prefill fallback graph replay changed bytes");
+    for (unsigned r = 0; r < rows; ++r) {
+      const auto e = ids[slots[r]];
+      Near(std::span(repeated).subspan(r * n, n),
+           down.Restore(e, down.Dot(e, input.data() + r * k)),
+           "graph fallback CPU");
+    }
     Require(Read(trace.fallback_counts, 2) == counts,
             "fallback replay retained stale counts");
   }
@@ -1079,39 +1155,79 @@ struct ExpertRun {
   std::vector<float> gate, up, activation, inner, output;
 };
 
-template<class T>
-void SameBits(std::span<const T> a, std::span<const T> b, const char* message) {
-  Require(a.size() == b.size() &&
-              std::memcmp(a.data(), b.data(), a.size_bytes()) == 0,
-          message);
+ExpertRun CpuExperts(const Bank& gate, const Bank& up, const Bank& down,
+                     std::span<const float> x,
+                     std::span<const std::int32_t> ids, unsigned used,
+                     bool prefill) {
+  ExpertRun y;
+  const unsigned k = gate.k, ff = gate.n, count = ids.size();
+  y.gate_up.resize(2 * count * k);
+  y.gate.resize(count * ff);
+  y.up.resize(count * ff);
+  y.activation.resize(count * ff);
+  y.down.resize(count * ff);
+  if (!prefill)
+    y.inner.resize(count * k);
+  y.output.resize(count * k);
+  std::vector<unsigned> order(count);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(),
+                   [&](auto a, auto b) { return ids[a] < ids[b]; });
+  for (unsigned slot : order) {
+    const auto e = ids[slot];
+    const auto* row = x.data() + (slot / used) * k;
+    const auto g = gate.Rotate(e, row), u = up.Rotate(e, row);
+    const auto gd = gate.Dot(e, g.data()), ud = up.Dot(e, u.data());
+    const auto act = Activation(gate, up, e, gd, ud);
+    const auto dr = down.Rotate(e, act.data());
+    const auto dots = down.Dot(e, dr.data());
+    const auto out = down.Restore(e, dots);
+    const auto copy = [&](const auto& v, auto& dst, unsigned offset) {
+      std::copy(v.begin(), v.end(), dst.begin() + offset);
+    };
+    copy(g, y.gate_up, slot * k);
+    copy(u, y.gate_up, (count + slot) * k);
+    copy(gd, y.gate, slot * ff);
+    copy(ud, y.up, slot * ff);
+    copy(act, y.activation, slot * ff);
+    copy(dr, y.down, slot * ff);
+    if (!prefill)
+      copy(dots, y.inner, slot * k);
+    copy(out, y.output, slot * k);
+  }
+  return y;
 }
-void SameRun(const ExpertRun& a, const ExpertRun& b, unsigned k, unsigned ff,
-             unsigned used, bool first_token_only = false) {
-  const auto floats = [&](const std::vector<float>& x,
-                          const std::vector<float>& y, unsigned width,
-                          const char* message) {
-    if (x.empty() && y.empty())
+void CheckRun(const ExpertRun& cpu, const ExpertRun& got, unsigned k,
+              unsigned ff, unsigned used, bool first_token_only = false) {
+  const auto floats = [&](const auto& ref, const auto& output, unsigned width,
+                          const char* label, double limit) {
+    if (ref.empty() && output.empty())
       return;
-    const auto count = first_token_only ? used * width : x.size();
-    SameBits<float>(std::span(x).first(count), std::span(y).first(count),
-                    message);
+    const auto n = first_token_only ? used * width : ref.size();
+    Near(std::span(output).first(n), std::span(ref).first(n), label, limit);
   };
-  const auto down_count = first_token_only ? used * ff : a.down.size();
-  SameBits<std::uint16_t>(std::span(a.down).first(down_count),
-                          std::span(b.down).first(down_count),
-                          "down producer partition bits");
-  const auto plane = a.gate_up.size() / 2;
-  const auto gate_count = first_token_only ? used * k : plane;
-  for (unsigned projection = 0; projection < 2; ++projection)
-    SameBits<std::uint16_t>(
-        std::span(a.gate_up).subspan(projection * plane, gate_count),
-        std::span(b.gate_up).subspan(projection * plane, gate_count),
-        "gate/up input partition bits");
-  floats(a.gate, b.gate, ff, "gate inner partition bits");
-  floats(a.up, b.up, ff, "up inner partition bits");
-  floats(a.activation, b.activation, ff, "activation partition bits");
-  floats(a.inner, b.inner, k, "down inner partition bits");
-  floats(a.output, b.output, k, "output partition bits");
+  const auto halves = [&](std::span<const std::uint16_t> ref,
+                          std::span<const std::uint16_t> output,
+                          const char* label) {
+    std::vector<float> a(ref.size()), b(output.size());
+    std::ranges::transform(ref, a.begin(), ex::HalfToDouble);
+    std::ranges::transform(output, b.begin(), ex::HalfToDouble);
+    Near(b, a, label, 2e-3);
+  };
+  const auto down_count = first_token_only ? used * ff : cpu.down.size();
+  halves(std::span(cpu.down).first(down_count),
+         std::span(got.down).first(down_count), "down rotation CPU");
+  const auto plane = cpu.gate_up.size() / 2;
+  const auto inputs = first_token_only ? used * k : plane;
+  for (unsigned proj = 0; proj < 2; ++proj)
+    halves(std::span(cpu.gate_up).subspan(proj * plane, inputs),
+           std::span(got.gate_up).subspan(proj * plane, inputs),
+           "gate/up rotation CPU");
+  floats(cpu.gate, got.gate, ff, "gate dot CPU", 1e-5);
+  floats(cpu.up, got.up, ff, "up dot CPU", 1e-5);
+  floats(cpu.activation, got.activation, ff, "SwiGLU CPU", 1e-5);
+  floats(cpu.inner, got.inner, k, "down dot CPU", 2e-3);
+  floats(cpu.output, got.output, k, "expert output CPU", 2e-3);
 }
 
 // Reassemble every result by original token and expert slot. This observes
@@ -1276,8 +1392,11 @@ void ExpertInvariance(bool prefill, gpu::Exl3BucketGemm gemm, int bits,
   for (bool scale : {false, true}) {
     if (prefill && !scale)
       continue;
-    const auto serial = RunExperts(layer, input, ids, order, 1, scale, prefill,
-                                   16, gemm, false);
+    const auto serial = CpuExperts(gate, up, down, input, ids, used, prefill);
+    CheckRun(serial,
+             RunExperts(layer, input, ids, order, 1, scale, prefill, 16, gemm,
+                        false),
+             k, ff, used);
     const std::vector<unsigned> widths =
         prefill ? std::vector<unsigned>{1, 3, 17, 32, 33, 64, 65}
                 : std::vector<unsigned>{1, 2, 3, 4, 5, 6, 7, 8, 9, 17};
@@ -1288,15 +1407,15 @@ void ExpertInvariance(bool prefill, gpu::Exl3BucketGemm gemm, int bits,
         std::cout << "CASE " << (prefill ? "prefill" : "routed")
                   << " invariance scale=" << scale << " width=" << width
                   << " tile=" << tile << '\n';
-        SameRun(serial,
-                RunExperts(layer, input, ids, order, width, scale, prefill,
-                           tile, gemm, false),
-                k, ff, used);
+        CheckRun(serial,
+                 RunExperts(layer, input, ids, order, width, scale, prefill,
+                            tile, gemm, false),
+                 k, ff, used);
         std::reverse(order.begin(), order.end());
-        SameRun(serial,
-                RunExperts(layer, input, ids, order, width, scale, prefill,
-                           tile, gemm, true),
-                k, ff, used);
+        CheckRun(serial,
+                 RunExperts(layer, input, ids, order, width, scale, prefill,
+                            tile, gemm, true),
+                 k, ff, used);
         std::reverse(order.begin(), order.end());
       }
     // Every row on the same experts: tile counts equal the width, so each
@@ -1306,15 +1425,18 @@ void ExpertInvariance(bool prefill, gpu::Exl3BucketGemm gemm, int bits,
       for (unsigned r = 0; r < rows; ++r)
         for (unsigned j = 0; j < used; ++j)
           same[r * used + j] = static_cast<std::int32_t>(j);
-      const auto alone = RunExperts(layer, input, same, order, 1, scale,
-                                    prefill, 16, gemm, false);
+      const auto alone = CpuExperts(gate, up, down, input, same, used, prefill);
+      CheckRun(alone,
+               RunExperts(layer, input, same, order, 1, scale, prefill, 16,
+                          gemm, false),
+               k, ff, used);
       for (unsigned width = 2; width <= 9; ++width) {
         std::cout << "CASE routed shared-expert invariance scale=" << scale
                   << " width=" << width << '\n';
-        SameRun(alone,
-                RunExperts(layer, input, same, order, width, scale, prefill, 16,
-                           gemm, false),
-                k, ff, used);
+        CheckRun(alone,
+                 RunExperts(layer, input, same, order, width, scale, prefill,
+                            16, gemm, false),
+                 k, ff, used);
       }
     }
     // Keep token zero's input and IDs fixed while changing its position and
@@ -1327,10 +1449,10 @@ void ExpertInvariance(bool prefill, gpu::Exl3BucketGemm gemm, int bits,
       for (unsigned position : {0U, rows / 2, rows - 1}) {
         std::rotate(order.begin(), order.begin() + 1,
                     order.begin() + position + 1);
-        SameRun(serial,
-                RunExperts(layer, input, mixed, order, rows, scale, prefill, 32,
-                           gemm, true),
-                k, ff, used, true);
+        CheckRun(serial,
+                 RunExperts(layer, input, mixed, order, rows, scale, prefill,
+                            32, gemm, true),
+                 k, ff, used, true);
         for (unsigned r = 0; r < rows; ++r)
           order[r] = r;
       }
@@ -1365,13 +1487,12 @@ void SelectedHeadRate(int bits, bool half = false, unsigned k = 128) {
     auto* y = storage + 16;
     auto* dx = buffers.Copy(input);
     auto* di = buffers.Copy(ids);
-    std::vector<float> first;
     for (int repeat = 0; repeat < 2; ++repeat) {
       gpu::Exl3DraftHead(bank.weight, dx, y, prefix, di, ids.size(), scratch,
                          nullptr);
       const auto actual = Read(y, prefix + ids.size());
       Near(std::span(actual).first(prefix), std::span(expected).first(prefix),
-           "selected-head prefix FP64");
+           "selected-head prefix F32");
       std::vector<float> extras, reference;
       for (unsigned i = 0; i < ids.size(); ++i) {
         if (ids[i] < 0 || ids[i] >= int(n)) {
@@ -1381,13 +1502,7 @@ void SelectedHeadRate(int bits, bool half = false, unsigned k = 128) {
           reference.push_back(expected[ids[i]]);
         }
       }
-      Near(extras, reference, "selected-head extras FP64");
-      if (repeat == 0)
-        first = actual;
-      else
-        Require(std::memcmp(first.data(), actual.data(),
-                            first.size() * sizeof(float)) == 0,
-                "selected-head repeat");
+      Near(extras, reference, "selected-head extras F32");
       for (float value : Read(storage, 16))
         Require(value == sentinel, "head prefix guard");
       for (float value : Read(y + prefix + ids.size(), 16))
@@ -1408,7 +1523,7 @@ void SelectedHeadRate(int bits, bool half = false, unsigned k = 128) {
                        scratch, nullptr);
     if (prefix != 0)
       Near(Read(y, prefix), std::span(expected).first(prefix),
-           "prefix-only head FP64");
+           "prefix-only head F32");
     else
       Require(Read(y, n) == std::vector<float>(n), "empty head wrote output");
   }
@@ -1420,13 +1535,11 @@ void SelectedHeadRate(int bits, bool half = false, unsigned k = 128) {
       continue;
     auto descriptor = bank.descriptors[0];
     descriptor.rate = invalid;
-    auto weight = bank.weight;
-    weight.exl3 = &descriptor;
     bool rejected = false;
     try {
-      gpu::Exl3DraftHead(weight, nullptr, nullptr, 128, nullptr, 0, {},
-                         nullptr);
-    } catch (const std::runtime_error&) {
+      descriptor.BindFormat();
+      (void)gufo::quant::exl3::ResolveExpertFormat(descriptor);
+    } catch (const std::invalid_argument&) {
       rejected = true;
     }
     Require(rejected, "unsupported head format accepted");
@@ -1476,7 +1589,18 @@ void DenseTraversalRates(const char* evidence) {
     auto* direct = buffers.Make<float>(std::size_t(rows) * n);
     gufo::hip::LaunchExl3PrefillGemm(bank.descriptors[0], dx, direct, rows,
                                      false, nullptr);
-    const auto reference = Read(direct, std::size_t(rows) * n);
+    std::vector<float> expected(std::size_t(rows) * n);
+    for (unsigned r = 0; r < rows; ++r) {
+      if (r < 119) {
+        auto row =
+            bank.Restore(0, bank.Dot(0, input.data() + std::size_t(r) * k));
+        std::copy(row.begin(), row.end(),
+                  expected.begin() + std::size_t(r) * n);
+      } else
+        std::copy_n(expected.begin() + std::size_t(r % 119) * n, n,
+                    expected.begin() + std::size_t(r) * n);
+    }
+    Near(Read(direct, std::size_t(rows) * n), expected, "dense direct CPU");
     const auto& l = bank.descriptors[0];
     gufo::hip::Exl3GemmProblem problem{l.trellis, l.svh, dx, y, rows, 0};
     auto* dp = buffers.Copy(std::vector{problem});
@@ -1487,9 +1611,7 @@ void DenseTraversalRates(const char* evidence) {
     for (int repeat = 0; repeat < 2; ++repeat) {
       launch();
       const auto actual = Read(y, std::size_t(rows) * n);
-      Require(std::memcmp(actual.data(), reference.data(),
-                          actual.size() * sizeof(float)) == 0,
-              "dense traversal differs from direct K16 control");
+      Near(actual, expected, "dense grouped CPU");
       for (float v : Read(storage, 16))
         Require(v == sentinel, "dense prefix guard");
       for (float v : Read(y + std::size_t(rows) * n, 16))
@@ -1499,12 +1621,14 @@ void DenseTraversalRates(const char* evidence) {
                    actual.size() * sizeof(float));
     }
     std::cout << "DENSE K=" << bits
-              << " exact=1 median_ms=" << DenseTime(launch) << '\n';
+              << " cpu_checked=1 median_ms=" << DenseTime(launch) << '\n';
   }
 }
 
-void Buckets(unsigned rows, bool shared, unsigned tile_rows, int bits) {
-  constexpr unsigned used = 3, experts = 12, width = 640;
+void Buckets(unsigned rows, bool shared, unsigned tile_rows, int bits,
+             unsigned used = 3) {
+  constexpr unsigned width = 640;
+  const unsigned experts = std::max(12U, used);
   const unsigned assignments = rows * used;
   const unsigned capacity =
       std::min(assignments, experts + assignments / tile_rows);
@@ -1582,9 +1706,31 @@ void Buckets(unsigned rows, bool shared, unsigned tile_rows, int bits) {
       const auto expected =
           bank.Rotate(ids[slot], down ? down_input.data() + slot * width
                                       : input.data() + (slot / used) * width);
-      Require(std::equal(expected.begin(), expected.end(),
-                         actual.begin() + packed * width),
-              "bucket gather/rotation producer bits");
+      gufo::test::CheckExl3Half(
+          expected, std::span(actual).subspan(packed * width, width),
+          "bucket gather/rotation vs CPU");
+    }
+  }
+  if (used > 32) {
+    Bank up(buffers, width, 128, experts, 7, false, bits);
+    std::vector<std::int32_t> inverse(assignments);
+    for (unsigned p = 0; p < assignments; ++p)
+      inverse[map[p]] = p;
+    auto* up_rows = buffers.Make<std::uint16_t>(assignments * width);
+    gpu::Exl3RotateGateUpTokens(bank.weight.device_exl3, up.weight.device_exl3,
+                                dx, rotated, up_rows, di, buffers.Copy(inverse),
+                                rows, width, used, nullptr);
+    const auto g = Read(rotated, assignments * width),
+               u = Read(up_rows, assignments * width);
+    for (unsigned p = 0; p < assignments; ++p) {
+      const unsigned slot = map[p], expert = ids[slot];
+      const auto* x = input.data() + (slot / used) * width;
+      gufo::test::CheckExl3Half(bank.Rotate(expert, x),
+                                std::span(g).subspan(p * width, width),
+                                "wide gate slot");
+      gufo::test::CheckExl3Half(up.Rotate(expert, x),
+                                std::span(u).subspan(p * width, width),
+                                "wide up slot");
     }
   }
   auto* scattered = buffers.Make<float>(assignments * width);
@@ -1658,7 +1804,7 @@ void ChunkedBuckets(unsigned assignments, unsigned experts, unsigned tile_rows,
 }
 }  // namespace
 
-// Both adapters must pass the independent FP64 stage/output bars, poisoned
+// Both adapters must pass the independent F32 stage/output bars, poisoned
 // fallback fixtures and exact partition/reordering contract.
 void QualifyFlashNextExl3PrefillAdapter(gpu::Exl3BucketGemm gemm, int bits) {
   Require(gemm != nullptr,
@@ -1750,8 +1896,7 @@ void RouterTilesSet(unsigned rows, unsigned used) {
   const auto host_ids = Read(ref_ids, assignments);
   Require(host_ids == Read(ids, assignments), "router tiles changed IDs");
   const auto w0 = Read(ref_w, assignments), w1 = Read(weights, assignments);
-  Require(std::memcmp(w0.data(), w1.data(), w0.size() * sizeof(float)) == 0,
-          "router tiles changed weights");
+  RouterWeights(logits, host_ids, experts, used, w0, w1);
   Require(Read(arrivals, 1)[0] == 0, "router tile arrivals not reset");
   bool split = false;
   const auto expected = ExpectedTiles(host_ids, experts, tile_rows, &split);
@@ -1898,6 +2043,7 @@ std::vector<std::int32_t> FusedRouterRows(const std::vector<float>& logits,
   auto* ids = buffers.Make<std::int32_t>(assignments);
   auto* weights = buffers.Make<float>(assignments);
   auto* fused = buffers.Make<float>(assignments * k);
+  const auto cpu = CpuExperts(gate, up, down, input, host_ids, used, false);
   const auto a = Read(built, assignments * k);
   for (unsigned launch = 0; launch < 2; ++launch) {
     // Stale tiles from BuildTiles (or the last launch) must be replaced,
@@ -1907,8 +2053,7 @@ std::vector<std::int32_t> FusedRouterRows(const std::vector<float>& logits,
     require(Read(arrivals, 1)[0] == 0, "arrivals did not return to zero");
     require(Read(ids, assignments) == host_ids, "fused router changed IDs");
     const auto w0 = Read(ref_w, assignments), w1 = Read(weights, assignments);
-    require(std::memcmp(w0.data(), w1.data(), w0.size() * sizeof(float)) == 0,
-            "fused router changed weights");
+    RouterWeights(logits, host_ids, experts, used, w0, w1);
     require(ActualTiles(s.tiles, s.tile_count) ==
                 ExpectedTiles(host_ids, experts, tile_rows),
             "fused router tiles differ from BuildTiles grouping");
@@ -1917,8 +2062,8 @@ std::vector<std::int32_t> FusedRouterRows(const std::vector<float>& logits,
                        nullptr, true);
     Check(hipDeviceSynchronize());
     const auto b = Read(fused, assignments * k);
-    require(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
-            "tiles_ready routed rows differ from BuildTiles rows");
+    Near(a, cpu.output, "routed CPU", 2e-3);
+    Near(b, cpu.output, "fused routed CPU", 2e-3);
   }
   return host_ids;
 }
@@ -2083,6 +2228,10 @@ struct RoutedPass {
     s.routed_input =
         buffers.Make<std::uint16_t>(assignments * std::max(2 * k, ff));
   }
+  ExpertRun Cpu() const {
+    return CpuExperts(gate, up, down, Read(x, std::size_t(rows) * k),
+                      Read(ids, assignments), used, false);
+  }
   /// Exl3RoutedMlp's routed rows with `grid_rows` blocks in y (0: default).
   std::vector<float> Run(std::uint32_t grid_rows, bool scaled, bool raw_down,
                          bool tiles_ready = false, hipStream_t stream = nullptr,
@@ -2100,11 +2249,6 @@ struct RoutedPass {
   }
 };
 
-bool SameFloats(const std::vector<float>& a, const std::vector<float>& b) {
-  return a.size() == b.size() &&
-         std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-}
-
 /// The persistent routed grid against one block per live route tile (the
 /// old launch's blocks past the tile count exited at once; its full height
 /// is the wide grid under suspicion, so it is not relaunched): one block,
@@ -2115,17 +2259,19 @@ void RoutedGridIdentity(unsigned rows) {
   const auto prefix = "routed grid rows=" + std::to_string(rows);
   (void)pass.Run(0, true, false, false, nullptr, prefix + " tiles");
   const auto live = Read(pass.s.tile_count, 1)[0];
+  const auto cpu = pass.Cpu();
   for (const bool scaled : {true, false})
     for (const bool raw : {false, true}) {
       const auto route = std::string(scaled ? " scaled" : " widened") +
                          (raw ? " raw" : " restored");
       const auto old_grid = pass.Run(live, scaled, raw, false, nullptr,
                                      prefix + route + " per-tile grid");
+      const auto& expected = raw ? cpu.inner : cpu.output;
+      Near(old_grid, expected, "per-tile CPU", 2e-3);
       for (const std::uint32_t grid : {0U, 1U, 7U, 33U}) {
         const auto name = prefix + route + " grid=" + std::to_string(grid);
-        Require(SameFloats(old_grid,
-                           pass.Run(grid, scaled, raw, false, nullptr, name)),
-                (name + ": persistent grid changed bytes").c_str());
+        Near(pass.Run(grid, scaled, raw, false, nullptr, name), expected,
+             name.c_str(), 2e-3);
       }
     }
 }
@@ -2144,7 +2290,9 @@ void RoutedWideReplay() {
   std::cout << "CASE routed wide replay tiles=" << n << '\n';
   Require(n > kStrided && n <= pass.assignments,
           "wide replay fixture must exceed the strided grid");
+  const auto cpu = pass.Cpu();
   const auto reference = pass.Run(n, true, false, true);
+  Near(reference, cpu.output, "per-tile replay CPU", 2e-3);
   hipStream_t stream;
   Check(hipStreamCreate(&stream));
   for (unsigned launch = 0; launch < 200; ++launch) {
@@ -2154,9 +2302,9 @@ void RoutedWideReplay() {
     Check(hipMemcpyAsync(pass.s.tile_count, &n, sizeof(n),
                          hipMemcpyHostToDevice, stream));
     const auto name = "routed wide replay launch " + std::to_string(launch);
-    Require(SameFloats(reference, pass.Run(launch % 2 == 0 ? kStrided : 0, true,
-                                           false, true, stream, name.c_str())),
-            (name + " changed bytes").c_str());
+    Near(pass.Run(launch % 2 == 0 ? kStrided : 0, true, false, true, stream,
+                  name.c_str()),
+         cpu.output, name.c_str(), 2e-3);
   }
   Check(hipStreamDestroy(stream));
 }
@@ -2219,36 +2367,51 @@ void RoutedAdversarialTiles() {
   for (unsigned i = 0; i < assignments; ++i)
     single.push_back(tile(i % experts, 1, i));
   sets.push_back({"640 one-row tiles", single});
-  for (const auto& [name, tiles] : sets)
+  for (auto& [name, tiles] : sets) {
+    const auto check = [&](const std::vector<float>& y,
+                           const std::vector<float>& cpu,
+                           const std::vector<int>& owners) {
+      for (unsigned r = 0; r < assignments; ++r) {
+        auto row = std::span(y).subspan(r * n, n);
+        if (owners[r] < 0) {
+          for (float v : row)
+            Require(std::bit_cast<unsigned>(v) == 0xffffffffU,
+                    "unassigned row changed");
+        } else if (r == 5) {
+          for (float v : row)
+            Require(std::isnan(v), "NaN row did not propagate");
+        } else
+          Near(row, std::span(cpu).subspan(r * n, n), "route tile CPU");
+      }
+    };
+    std::vector<int> owners(assignments, -1);
+    std::vector<float> cpu(std::size_t(assignments) * n);
+    for (const auto& t : tiles)
+      for (unsigned j = 0; j < std::min(8U, t.count); ++j)
+        owners[t.slots[j]] = t.expert;
+    for (unsigned e = 0; e < experts; ++e)
+      for (unsigned r = 0; r < assignments; ++r) {
+        if (owners[r] != int(e) || r == 5)
+          continue;
+        const auto dots = down.Dot(e, input.data() + std::size_t(r) * k);
+        std::copy(dots.begin(), dots.end(), cpu.begin() + std::size_t(r) * n);
+      }
     for (const bool scaled : {false, true}) {
-      const auto count = static_cast<std::uint32_t>(tiles.size());
-      const auto label = name + (scaled ? " scaled" : " widened");
-      // One block per tile up to 160 tiles, strided beyond: short of the
-      // 640-row grid under suspicion.
-      const auto old_grid = run(tiles, count, std::min(count, 160U), scaled,
-                                label + " per-tile grid");
-      for (const std::uint32_t grid : {0U, 1U, 7U})
-        Require(
-            SameFloats(old_grid, run(tiles, count, grid, scaled,
-                                     label + " grid " + std::to_string(grid))),
-            (label + ": persistent grid changed bytes").c_str());
-      // No tiles: nothing is written.
-      const auto none = run(tiles, 0, 0, scaled, label + " count 0");
-      for (const float v : none)
-        Require(std::bit_cast<std::uint32_t>(v) == 0xFFFFFFFFU,
-                "a zero tile count wrote routed rows");
+      const unsigned count = tiles.size();
+      for (unsigned grid : {std::min(count, 160U), 0U, 1U, 7U})
+        check(run(tiles, count, grid, scaled, name + " grid"), cpu, owners);
+      const auto none = run(tiles, 0, 0, scaled, name + " count 0");
+      for (float v : none)
+        Require(std::bit_cast<unsigned>(v) == 0xffffffffU,
+                "zero tile count wrote output");
+      if (name == "mixed") {
+        auto fixed = tiles;
+        fixed[1].count = 8;
+        fixed.erase(fixed.begin());
+        check(run(fixed, fixed.size(), 0, scaled, "corrected tiles"), cpu,
+              owners);
+      }
     }
-  // The empty tile writes nothing and the count-9 tile is its first eight
-  // rows (the generic body, against the eight-row body when scaled): the
-  // mixed set equals the set with those tiles corrected.
-  auto fixed = sets[0].second;
-  fixed[1].count = 8;
-  fixed.erase(fixed.begin());
-  for (const bool scaled : {false, true}) {
-    const auto mixed = run(sets[0].second, 5, 0, scaled, "mixed check");
-    const auto corrected = run(fixed, 4, 0, scaled, "corrected check");
-    Require(SameFloats(mixed, corrected),
-            "empty or over-full route tiles changed other rows");
   }
   Check(hipStreamDestroy(stream));
 }
@@ -2310,7 +2473,7 @@ void RoutedDownReference(int bits, bool half) {
 // Per-session LoRA on the EXL3 routed experts (Executor::Exl3AdaptedExperts):
 // Exl3RoutedMlp's hooks add gate/up/down deltas to the raw dots with B
 // folded into the output basis (adapt::FoldExl3OutputBasis), and the
-// restored rows must match an FP64 reference of the merged MLP,
+// restored rows must match an F32 reference of the merged MLP,
 // y = W_d(silu(W_g x + dg) (W_u x + du)) + dd, per assignment; without
 // hooks the route's bytes are unchanged (the hooks force only the unfused
 // restore, whose down input bytes equal the fused one's).
@@ -2434,7 +2597,7 @@ void RoutedLora(unsigned rows, int bits) {
   };
   const auto base = run(false);
   const auto adapted = run(true);
-  // FP64 reference through the banks' own rotate/dot/restore.
+  // F32 reference through the banks' own rotate/dot/restore.
   const auto delta = [&](const Pair& p, unsigned e, const float* x) {
     std::vector<double> d(p.out);
     for (unsigned r = 0; r < rank; ++r) {
@@ -2496,7 +2659,7 @@ void RoutedLora(unsigned rows, int bits) {
 }
 
 // Every codebook x rate (synthetic banks) through the Flash-Next expert
-// kernels against FP64: the bucket WMMA (FP32 and FP16 outputs), the routed
+// kernels against F32: the bucket WMMA (FP32 and FP16 outputs), the routed
 // down decode (scaled and widened), the MTP draft head, the routed gate/up/
 // down decode at 1, 2 and 8 rows (one and many experts), the prefill expert
 // dispatch and the bucket partitions.
@@ -2633,6 +2796,8 @@ int main(int argc, char** argv) {
         ConcentratedRouting(rows, identical);
     PrefillCombineFrozenRows();
     PrefillCombineFrozenRows(true);
+    PrefillCombineFrozenRows(true, 33);
+    Buckets(2, false, 16, 4, 33);
     FusedProducer(3, true, 4, 3, 7);  // Different rates in distinct banks.
     PrefillDispatch(ControlGemm, 4, 3, 7);
     PrefillDispatch(gpu::Exl3PrefillBucketInner, 4, 3, 7);

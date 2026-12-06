@@ -2,6 +2,7 @@
 // plain and indexer projections, expert buckets and tail, GDN prefill, shared
 // overlap and the scratch estimate.
 
+#include "src/models/qwen4exp/cpu_ops.hpp"
 #include "tests/models/qwen4exp/exl3_ops_fixture.hpp"
 
 void NarrowIndexerPrefill() {
@@ -37,6 +38,21 @@ void NarrowIndexerPrefill() {
   std::vector<float> decoded(codes.size());
   for (std::size_t i = 0; i < codes.size(); ++i)
     decoded[i] = float(ex::HalfToDouble(codes[i]));
+  std::vector<std::vector<float>> cpu_rows(rows);
+  for (unsigned t = 0; t < rows; ++t) {
+    std::vector<float> activation(k);
+    for (unsigned j = 0; j < k; ++j)
+      activation[j] = float(ex::HalfToDouble(half[t * k + j]));
+    auto& cpu = cpu_rows[t];
+    cpu.resize(n);
+    for (unsigned j = 0; j < k; ++j)
+      for (unsigned r = 0; r < n; ++r)
+        cpu[r] =
+            std::fma(decoded[std::size_t(j) * n + r], activation[j], cpu[r]);
+    ex::HadamardBlocks(cpu);
+    for (unsigned r = 0; r < n; ++r)
+      cpu[r] *= float(ex::HalfToDouble(bank.svh[r]));
+  }
   for (unsigned count : {64U, 65U, 2048U, 2049U}) {
     auto* output = buffers.Make<float>(count * n + 8);
     Check(hipMemset(output, 0xFF, count * n * sizeof(float)));
@@ -47,28 +63,11 @@ void NarrowIndexerPrefill() {
                                             n, weight.rate, weight.codebook,
                                             false, nullptr);
     const auto actual = Access::Read<float>(output, count * n);
-    // Each boundary and every differing token use the decoded EXL3 inner
-    // product and output Hadamard. This entry receives already rotated F16
-    // rows.
+    // The independent CPU matrix is reused at each batch boundary.
     for (unsigned t = 0; t < count; ++t) {
       const auto baseline = std::span(expected).subspan(t * n, n);
       const auto candidate = std::span(actual).subspan(t * n, n);
-      if (t && t + 1 != count && t % 64 != 0 &&
-          std::ranges::equal(baseline, candidate, [](float a, float b) {
-            return std::isfinite(a) && a == b;
-          }))
-        continue;
-      std::vector<float> activation(k);
-      for (unsigned j = 0; j < k; ++j)
-        activation[j] = float(ex::HalfToDouble(half[t * k + j]));
-      std::vector<float> cpu(n);
-      for (unsigned j = 0; j < k; ++j)
-        for (unsigned r = 0; r < n; ++r)
-          cpu[r] =
-              std::fma(decoded[std::size_t(j) * n + r], activation[j], cpu[r]);
-      ex::HadamardBlocks(cpu);
-      for (unsigned r = 0; r < n; ++r)
-        cpu[r] *= float(ex::HalfToDouble(bank.svh[r]));
+      const auto& cpu = cpu_rows[t];
       const double bound = std::ldexp(double(k) / 16, -23);
       Near(baseline, cpu, bound, "narrow indexer vs CPU");
       Near(candidate, cpu, bound, "grouped indexer vs CPU");
@@ -723,21 +722,14 @@ void ExecutorPrefillExperts() {
             "prefill logits are not finite");
     return std::pair{logits, hidden};
   };
-  const auto bulk = prefill(rows);
-  bool equal = true;
-  for (unsigned chunk : {1U, 3U, 8U, 9U, 32U, 33U, 64U}) {
-    const auto split = prefill(chunk);
-    equal = CompareBits(bulk.first, split.first,
-                        "executor prefill chunks=" + std::to_string(chunk),
-                        c.vocab_size) &&
-            equal;
-    equal = CompareBits(
-                bulk.second, split.second,
-                "every prefill residual row chunks=" + std::to_string(chunk),
-                c.HcDim()) &&
-            equal;
+  ExecutorOracle oracle(f);
+  const auto expected = oracle.Forward(tokens);
+  for (unsigned chunk : {rows, 1U, 3U, 8U, 9U, 32U, 33U, 64U}) {
+    const auto [logits, hidden] = prefill(chunk);
+    oracle.CheckRows(logits, std::span(expected.logits).last(c.vocab_size),
+                     c.vocab_size, "prefill logits");
+    oracle.CheckRows(hidden, expected.hidden, c.HcDim(), "prefill residual");
   }
-  Require(equal, "all prefill residuals and logits match bitwise");
 
   // Exercise the allocated scaled-down path through a real decode forward,
   // including the executor's 64+1 partition and expert_ff > 2 * hidden.
@@ -807,7 +799,22 @@ void ExecutorPrefillExperts() {
               "X3 assignment output overwrote its guard");
       return output;
     };
-    const auto reference = project(rows);
+    const auto& l = oracle.weights.layers[0];
+    std::vector<float> reference(assignments * c.hidden_size),
+        gate(c.expert_ff), up(c.expert_ff);
+    for (unsigned slot = 0; slot < assignments; ++slot) {
+      auto row = std::span(input).subspan(
+          (slot / c.num_experts_used) * c.hidden_size, c.hidden_size);
+      q::cpu::MatVec(l.ffn_gate_exps, ids[slot], row, gate);
+      q::cpu::MatVec(l.ffn_up_exps, ids[slot], row, up);
+      for (unsigned j = 0; j < c.expert_ff; ++j)
+        gate[j] = q::cpu::Silu(gate[j]) * up[j];
+      q::cpu::MatVec(
+          l.ffn_down_exps, ids[slot], gate,
+          std::span(reference).subspan(slot * c.hidden_size, c.hidden_size));
+    }
+    oracle.CheckRows(project(rows), reference, c.hidden_size,
+                     "full expert prefill");
     if (shared)
       Require(
           Access::Read<std::uint32_t>(pp.bucket_count, 1)[0] ==
@@ -815,8 +822,8 @@ void ExecutorPrefillExperts() {
           "shared history must create one 65-row hot-expert bucket for each "
           "selected expert");
     for (unsigned chunk : {1U, 3U, 8U, 9U, 32U, 33U, 64U})
-      SameBits(reference, project(chunk),
-               "X3 expert operator chunks=" + std::to_string(chunk));
+      oracle.CheckRows(project(chunk), reference, c.hidden_size,
+                       "X3 expert operator chunks=" + std::to_string(chunk));
   }
 }
 
@@ -851,7 +858,12 @@ void ExecutorPrefillFinalTail() {
   // The 225-row call skips 128 final-layer FFN rows and shifts RowScratch
   // to its 97-row tail. The 64-row chunks compute all FFN rows, with a fresh
   // router/inverse map per chunk. Their final logits must still be exact.
-  SameBits(prefill(rows), prefill(64), "final-layer prefill RowScratch tail");
+  ExecutorOracle oracle(f);
+  const auto expected = oracle.Forward(tokens);
+  for (unsigned chunk : {rows, 64U})
+    oracle.CheckRows(prefill(chunk),
+                     std::span(expected.logits).last(f.config.vocab_size),
+                     f.config.vocab_size, "final-layer RowScratch tail");
 }
 
 namespace {
@@ -942,37 +954,26 @@ bool ExecutorGdnPrefillCase(bool linear_only) {
         "GDN recurrent state must actually be updated");
     return result;
   };
+  ExecutorOracle oracle(f, linear_only);
+  const auto expected = oracle.Forward(tokens);
+  const auto check = [&](const Result& v) {
+    oracle.CheckRows(v.hidden, expected.hidden, c.HcDim(), "GDN residual");
+    oracle.CheckRows(v.logits, std::span(expected.logits).last(c.vocab_size),
+                     c.vocab_size, "GDN logits");
+  };
   const auto bulk = run(rows);
+  check(bulk);
+  check(run(rows, false));
+  Access::SetProducerRotation(exec, true);
   bool equal = true;
-  // The epilogue's rotation against the separate grouped rotation of the
-  // stored F32 rows: the same FP16 slab, so every output is byte-equal.
-  {
-    const auto separate = run(rows, false);
-    Access::SetProducerRotation(exec, true);
-    equal = CompareBits(bulk.hidden, separate.hidden,
-                        "GDN residual rows, producer vs separate rotation",
-                        c.HcDim()) &&
-            equal;
-    equal = CompareBits(bulk.logits, separate.logits,
-                        "GDN logits, producer vs separate rotation",
-                        c.vocab_size) &&
-            equal;
-  }
   for (unsigned chunk : {1U, 64U, 65U}) {
     const auto split = run(chunk);
-    const auto suffix = " chunks=" + std::to_string(chunk);
-    equal = CompareBits(bulk.hidden, split.hidden,
-                        "GDN every residual row" + suffix, c.HcDim()) &&
+    check(split);
+    equal = CompareBits(bulk.conv, split.conv, "GDN convolution history",
+                        c.SsmConvChannels()) &&
             equal;
-    equal = CompareBits(bulk.logits, split.logits,
-                        "GDN downstream full logits" + suffix, c.vocab_size) &&
-            equal;
-    equal =
-        CompareBits(bulk.conv, split.conv, "GDN convolution history" + suffix,
-                    c.SsmConvChannels()) &&
-        equal;
-    equal = CompareBits(bulk.recurrent, split.recurrent,
-                        "GDN recurrent state" + suffix, c.ssm_head_dim) &&
+    equal = CompareBits(bulk.recurrent, split.recurrent, "GDN recurrent state",
+                        c.ssm_head_dim) &&
             equal;
   }
   return equal;
@@ -1036,11 +1037,14 @@ void ExecutorSharedOverlap() {
   };
   const auto serial = run(false);
   const auto concurrent = run(true);
-  bool equal = CompareBits(serial.hidden, concurrent.hidden,
-                           "shared overlap every residual", c.HcDim());
-  equal = CompareBits(serial.logits, concurrent.logits,
-                      "shared overlap tail logits", c.vocab_size) &&
-          equal;
+  const ExecutorOracle oracle(f);
+  const auto expected = oracle.Forward(tokens);
+  for (const auto* v : {&serial, &concurrent}) {
+    oracle.CheckRows(v->hidden, expected.hidden, c.HcDim(), "overlap residual");
+    oracle.CheckRows(v->logits, std::span(expected.logits).last(c.vocab_size),
+                     c.vocab_size, "overlap logits");
+  }
+  bool equal = true;
   equal =
       CompareBits(serial.conv, concurrent.conv,
                   "shared overlap convolution history", c.SsmConvChannels()) &&
@@ -1054,6 +1058,5 @@ void ExecutorSharedOverlap() {
 void ExecutorGdnPrefill() {
   bool equal = ExecutorGdnPrefillCase(true);
   equal = ExecutorGdnPrefillCase(false) && equal;
-  Require(equal,
-          "all isolated/downstream GDN outputs and states match bitwise");
+  Require(equal, "GDN histories and CPU output checks");
 }

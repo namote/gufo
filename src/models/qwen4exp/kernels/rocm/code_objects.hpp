@@ -21,22 +21,18 @@ namespace gufo::models::qwen4exp::rocm {
 /// unit. code_object_routes.hpp decides the keyed uses from a RoutePolicy.
 enum class CodeObjectUse {
   kEveryModel,
-  kExl3Weights,  ///< only models with EXL3 weights
   // The qwen4/ units, by the route that launches them:
   kWmmaPrefillHeads16,  ///< route::WmmaPrefill::kHeads16
 };
 
 /// The keyed uses a model loads (kEveryModel always loads).
 struct CodeObjectNeeds {
-  bool exl3_weights = false;
   bool wmma_prefill_heads16 = false;
 
   constexpr bool Loads(CodeObjectUse use) const noexcept {
     switch (use) {
       case CodeObjectUse::kEveryModel:
         return true;
-      case CodeObjectUse::kExl3Weights:
-        return exl3_weights;
       case CodeObjectUse::kWmmaPrefillHeads16:
         return wmma_prefill_heads16;
     }

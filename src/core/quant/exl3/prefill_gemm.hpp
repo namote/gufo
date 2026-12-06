@@ -1,14 +1,16 @@
-#ifndef GUFO_KERNELS_ROCM_EXL3_PREFILL_GEMM_HPP_
-#define GUFO_KERNELS_ROCM_EXL3_PREFILL_GEMM_HPP_
+#ifndef GUFO_CORE_QUANT_EXL3_PREFILL_GEMM_HPP_
+#define GUFO_CORE_QUANT_EXL3_PREFILL_GEMM_HPP_
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "src/core/quant/exl3/device.hpp"
-#include "src/kernels/rocm/exl3/prefill_bucket.hpp"
+#include "src/core/quant/exl3/prefill_bucket.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 namespace gufo::hip {
+struct Exl3RotateProblem;
 // EXL3 trellis-decode WMMA GEMM (model-independent API). x is the FP16
 // rotated input [rows][k] (H(suh * x) per 128 elements, row-major,
 // LaunchExl3RotateRows); y [rows][n] FP32 receives svh * H(x W') (residual:
@@ -34,6 +36,24 @@ struct Exl3GemmProblem {
   // Parent output width for an aligned slice; zero means n.
   std::uint32_t trellis_rows;
 };
+/// Host launch values, copied into kernel arguments before returning. The
+/// device descriptor tables may be reused on the same stream after GEMM;
+/// no mapped host descriptor is overwritten while the GPU still reads it.
+struct Exl3DensePrefillProblem {
+  const std::uint16_t* trellis;
+  const std::uint16_t* suh;
+  const std::uint16_t* svh;
+  const float* x;
+  std::size_t x_stride;
+  std::uint16_t* rotated;
+  float* y;
+  std::uint32_t rows;
+  std::uint32_t trellis_rows{0};
+};
+void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
+                             Exl3RotateProblem* rotations,
+                             Exl3GemmProblem* gemms, hipStream_t stream);
+
 // Every problem of `problems` (device array, count <= 65535) with the same k,
 // n, rate and codebook, in one launch; blocks past a problem's rows exit.
 // max_rows bounds every problem's rows and picks the tile (<= 64: narrow). When
@@ -43,7 +63,20 @@ void LaunchExl3PrefillGemmGrouped(
     const Exl3GemmProblem* problems, std::size_t count, std::size_t max_rows,
     std::uint32_t k, std::uint32_t n, quant::exl3::BitRate rate,
     quant::exl3::Codebook codebook, bool residual, hipStream_t stream,
-    bool strided_trellis = false, unsigned compute_units = 0);
+    bool strided_trellis = false, unsigned compute_units = 0,
+    exl3::BoundTrellisCode format = {});
+/// Pre-bound expert WMMA kernel for either FP32 or FP16 storage. In FP16
+/// mode the storage at output is a packed array of half elements.
+using Exl3BucketLaunch = void (*)(const quant::exl3::DeviceLinear*,
+                                  const Exl3PrefillBucket*,
+                                  const std::uint32_t*, std::uint32_t,
+                                  std::uint32_t, const std::uint16_t*, float*,
+                                  std::uint32_t, std::uint32_t, hipStream_t,
+                                  const std::int32_t*);
+Exl3BucketLaunch ResolveExl3BucketLaunch(quant::exl3::BitRate rate,
+                                         quant::exl3::Codebook codebook,
+                                         bool half);
+
 // Raw inner products of expert buckets (Flash-Next routed prefill): for
 // every active descriptor b < min(*device_bucket_count, max_buckets) and
 // row r < count, inner[(first + r) * n + j] = sum_i input[(first + r) * k +
@@ -84,4 +117,4 @@ void LaunchExl3PrefillBucketInnerHalf(
     hipStream_t stream);
 }  // namespace gufo::hip
 #endif  // defined(ENGINE_ENABLE_HIP)
-#endif  // GUFO_KERNELS_ROCM_EXL3_PREFILL_GEMM_HPP_
+#endif  // GUFO_CORE_QUANT_EXL3_PREFILL_GEMM_HPP_

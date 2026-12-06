@@ -1,5 +1,5 @@
-#ifndef GUFO_CORE_HIP_DETAIL_EXL3_GEMV_HPP_
-#define GUFO_CORE_HIP_DETAIL_EXL3_GEMV_HPP_
+#ifndef GUFO_CORE_QUANT_EXL3_TRELLIS_HPP_
+#define GUFO_CORE_QUANT_EXL3_TRELLIS_HPP_
 
 // Device helpers of the EXL3 trellis decode GEMV. Header-only, model
 // independent.
@@ -13,7 +13,7 @@
 // then a constant shift of the window (the last state of K7 and K8 also
 // takes low bits from the third dword). The decode is exact integer arithmetic
 // plus one FP16 operation per pair (mul1: a fused FMA; mcg and 3inst: an
-// add), bit for bit the CPU reference (src/core/quant/exl3/format.hpp
+// add), bit for bit the CPU reference (src/core/quant/exl3/codes.hpp
 // DequantTile). The codebook and the rate are one compile-time trellis code
 // (TrellisCode), so every kernel and decode helper is specialized per format.
 //
@@ -40,92 +40,17 @@
 #include <stdexcept>
 #include <utility>
 
-#include "src/core/quant/exl3/format.hpp"
+#include "src/core/hip/detail/hadamard.hpp"
+#include "src/core/quant/exl3/codes.hpp"
 
 namespace gufo::hip::exl3 {
 
 /// Rows of one GEMV pass (the verify width of DFlash2: anchor + 7 drafts).
 inline constexpr unsigned kMaxRows = 8;
 /// Output columns per Hadamard segment and per counter.
-inline constexpr unsigned kSegment = 128;
+inline constexpr unsigned kSegment = hadamard::kSegment;
 /// float(1 / sqrt(128)), correctly rounded.
-inline constexpr float kHadamardScale = 0.0883883461356163F;
-
-/// Compile-time rate codes of the templated trellis kernels: K for an integer
-/// rate K (1..8), kHalfRate + K for the half-integer rate K + 0.5 (mul1,
-/// K = 1..3; the format's mask 0xAAAA: even positions take K bits, odd
-/// positions K + 1, docs/EXL3-FORMAT.md "Positions").
-inline constexpr int kHalfRate = 16;
-constexpr int RateCode(int bits, bool half) noexcept {
-  return half ? kHalfRate + bits : bits;
-}
-
-/// Compile-time trellis codes: a rate code plus kCodebookStride times the
-/// codebook's index (mul1 0, mcg 1, 3inst 2). Every mul1 code equals its
-/// rate code, so the mul1 kernels keep their instantiations (names and code)
-/// and the codebook costs no runtime branch in any inner loop. The rate
-/// helpers below take either form.
-inline constexpr int kCodebookStride = 32;
-inline constexpr int kCodebookMul1 = 0;
-inline constexpr int kCodebookMcg = 1;
-inline constexpr int kCodebook3Inst = 2;
-constexpr int CodebookIndex(quant::exl3::Codebook codebook) noexcept {
-  return codebook == quant::exl3::Codebook::kMul1  ? kCodebookMul1
-         : codebook == quant::exl3::Codebook::kMcg ? kCodebookMcg
-                                                   : kCodebook3Inst;
-}
-constexpr int TrellisCode(quant::exl3::Codebook codebook,
-                          quant::exl3::BitRate rate) noexcept {
-  return CodebookIndex(codebook) * kCodebookStride +
-         RateCode(rate.bits, rate.half);
-}
-/// The rate code of a trellis code (its codebook dropped).
-constexpr int CodeRate(int code) noexcept {
-  return code % kCodebookStride;
-}
-/// The codebook index of a trellis code.
-constexpr int CodeCodebook(int code) noexcept {
-  return code / kCodebookStride;
-}
-constexpr quant::exl3::Codebook CodeCodebookEnum(int code) noexcept {
-  return CodeCodebook(code) == kCodebookMul1  ? quant::exl3::Codebook::kMul1
-         : CodeCodebook(code) == kCodebookMcg ? quant::exl3::Codebook::kMcg
-                                              : quant::exl3::Codebook::k3Inst;
-}
-constexpr int RateBits(int code) noexcept {
-  return code % kHalfRate;
-}
-constexpr bool RateHalf(int code) noexcept {
-  return CodeRate(code) > kHalfRate;
-}
-/// Whether `code` is a format the trellis kernels take: integer K1..K8 for
-/// every codebook, K1.5..K3.5 for mul1 (quant::exl3::Supports).
-constexpr bool CodeSupported(int code) noexcept {
-  const int cb = CodeCodebook(code);
-  const int rate = CodeRate(code);
-  if (cb < kCodebookMul1 || cb > kCodebook3Inst)
-    return false;
-  if (rate > kHalfRate)
-    return cb == kCodebookMul1 && rate - kHalfRate >= 1 &&
-           rate - kHalfRate <= 3;
-  return rate >= 1 && rate <= 8;
-}
-
-/// Every supported trellis code: the mul1 rates first (integer, then half),
-/// then mcg and 3inst.
-inline constexpr int kTrellisCodes[] = {
-    1,  2,  3,  4,  5,  6,  7,  8,  17, 18, 19,  // mul1
-    33, 34, 35, 36, 37, 38, 39, 40,              // mcg
-    65, 66, 67, 68, 69, 70, 71, 72};             // 3inst
-inline constexpr std::size_t kTrellisCodeCount =
-    sizeof(kTrellisCodes) / sizeof(kTrellisCodes[0]);
-
-/// Whether the trellis kernels take `codebook` at `rate`.
-constexpr bool TrellisSupported(quant::exl3::Codebook codebook,
-                                quant::exl3::BitRate rate) noexcept {
-  return rate.bits >= 1 && rate.bits <= 8 && (!rate.half || rate.bits <= 3) &&
-         CodeSupported(TrellisCode(codebook, rate));
-}
+inline constexpr float kHadamardScale = hadamard::kHadamard128Scale;
 
 namespace detail {
 template<class F, std::size_t... I>
@@ -343,8 +268,8 @@ __device__ __forceinline__ void LaneStates(std::uint32_t d0, std::uint32_t d1,
 /// The lane's eight decoded weights as four pairs, from its three dwords
 /// d0..d2 of a tile of trellis code `Code` (any codebook): w[0] rows (r0,
 /// r0+1) and w[1] rows (r0+8, r0+9) of column L / 4; w[2], w[3] the same rows
-/// of column L / 4 + 8. States hashed as a 32-bit multiply (the GEMV form).
-template<int Code>
+/// of column L / 4 + 8. WMMA uses the packed multiply for the same hash.
+template<int Code, bool Packed = false>
 __device__ __forceinline__ void DecodeLaneDwords(std::uint32_t d0,
                                                  std::uint32_t d1,
                                                  std::uint32_t d2,
@@ -356,7 +281,10 @@ __device__ __forceinline__ void DecodeLaneDwords(std::uint32_t d0,
   std::uint32_t p[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
-    p[j] = HashState<kCb>(state[j]);
+    if constexpr (Packed)
+      p[j] = HashStatePacked<kCb>(state[j]);
+    else
+      p[j] = HashState<kCb>(state[j]);
   }
 #pragma unroll
   for (int q = 0; q < 4; ++q) {
@@ -382,30 +310,19 @@ __device__ __forceinline__ void DecodeLaneMul1(
   DecodeLane<Code>(tile, lw, w);
 }
 
-/// In-place unnormalized 128-point Walsh-Hadamard butterflies of one segment
-/// held four consecutive elements per lane (lane l owns 4l .. 4l + 3), in the
-/// CPU reference order: lengths 1, 2 in the lane, then 4 .. 64 across lanes.
-__device__ __forceinline__ void Butterfly128(float (&v)[4], unsigned lane) {
+using hadamard::Butterfly128;
+
+/// Restore four adjacent columns from a wave's unnormalized inner dots.
+__device__ __forceinline__ void RestoreOutputValues(float (&v)[4],
+                                                    unsigned lane,
+                                                    const _Float16* signs) {
+  Butterfly128(v, lane);
 #pragma unroll
-  for (unsigned length = 1; length < 4; length <<= 1) {
-#pragma unroll
-    for (unsigned i = 0; i < 4; i += length << 1) {
-#pragma unroll
-      for (unsigned j = i; j < i + length; ++j) {
-        const float a = v[j];
-        const float b = v[j + length];
-        v[j] = a + b;
-        v[j + length] = a - b;
-      }
-    }
-  }
-#pragma unroll
-  for (unsigned mask = 1; mask < 32; mask <<= 1) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float other = __shfl_xor(v[j], static_cast<int>(mask), 32);
-      v[j] = (lane & mask) != 0 ? other - v[j] : v[j] + other;
-    }
+  for (int j = 0; j < 4; ++j) {
+    float scaled = v[j] * kHadamardScale;
+    asm volatile("" : "+v"(scaled));
+    v[j] = scaled * static_cast<float>(signs[j]);
+    asm volatile("" : "+v"(v[j]));
   }
 }
 
@@ -415,11 +332,9 @@ __device__ __forceinline__ void Butterfly128(float (&v)[4], unsigned lane) {
 /// producer arithmetic above, bit for bit the standalone rotation kernels'.
 /// Producers that already hold the FP32 row call this instead of a separate
 /// rotation launch rereading it.
-__device__ __forceinline__ void RotateInputSegment(float (&v)[4], unsigned lane,
-                                                   unsigned first,
-                                                   const _Float16* suh,
-                                                   _Float16* slab, unsigned row,
-                                                   unsigned m) {
+__device__ __forceinline__ void RotateInputValues(float (&v)[4], unsigned lane,
+                                                  unsigned first,
+                                                  const _Float16* suh) {
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     // The producer's value as stored: its own products must not fuse with
@@ -433,11 +348,21 @@ __device__ __forceinline__ void RotateInputSegment(float (&v)[4], unsigned lane,
   for (int j = 0; j < 4; ++j) {
     v[j] *= kHadamardScale;
     asm volatile("" : "+v"(v[j]));
-    slab[LaneMajorOffset(first + j, row, m)] = static_cast<_Float16>(v[j]);
+  }
+}
+
+__device__ __forceinline__ void RotateInputSegment(
+    float (&v)[4], unsigned lane, unsigned first, const _Float16* suh,
+    _Float16* slab, unsigned row, unsigned m, bool row_major = false) {
+  RotateInputValues(v, lane, first, suh);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const auto at = row_major ? first + j : LaneMajorOffset(first + j, row, m);
+    slab[at] = static_cast<_Float16>(v[j]);
   }
 }
 
 }  // namespace gufo::hip::exl3
 #endif  // defined(__HIPCC__)
 
-#endif  // GUFO_CORE_HIP_DETAIL_EXL3_GEMV_HPP_
+#endif  // GUFO_CORE_QUANT_EXL3_TRELLIS_HPP_

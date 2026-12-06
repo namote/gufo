@@ -1,15 +1,15 @@
-#ifndef GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_EXL3_PREFILL_COMBINE_HPP_
-#define GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_EXL3_PREFILL_COMBINE_HPP_
+#ifndef GUFO_CORE_QUANT_EXL3_COMBINE_HPP_
+#define GUFO_CORE_QUANT_EXL3_COMBINE_HPP_
 
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/device.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace gufo::quant::exl3 {
 
 /// What the EXL3 prefill MoE combine reads: the packed FP16 raw down dots
 /// (Exl3PrefillExpertsRaw), their expert bank and inverse slot map, the
@@ -32,8 +32,7 @@ struct Exl3PrefillMoeRows {
 /// One wave: token t's MoE output for the 128 columns from segment * 128,
 /// four per lane. Each slot's raw row is restored (inverse Hadamard and
 /// sign/scale vector) and weighted in slot order, then the gated shared
-/// expert is added: PrefillCombineKernel's expressions with the same
-/// pinned values, so the result equals its output bit for bit.
+/// expert is added. The same expression serves fused and standalone stores.
 /// RawT/kPacked: _Float16 rows at their inverse (packed) positions, or the
 /// routed decode's FP32 rows in assignment order (inverse unused).
 template<typename RawT, bool kPacked>
@@ -42,16 +41,13 @@ __device__ __forceinline__ void Exl3MoeSegment(const Exl3PrefillMoeRows& m,
                                                unsigned lane, float (&out)[4]) {
   namespace arithmetic = gufo::hip::exl3;
   const unsigned first = segment * 128 + lane * 4;
-  constexpr unsigned kMaxSlots = 16;
   float acc[4];
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
     acc[j] = 0.0F;
     asm volatile("" : "+v"(acc[j]));
   }
-  for (unsigned slot = 0; slot < kMaxSlots; ++slot) {
-    if (slot >= m.used)
-      break;
+  for (unsigned slot = 0; slot < m.used; ++slot) {
     const unsigned assignment = t * m.used + slot;
     const unsigned packed =
         kPacked ? static_cast<unsigned>(m.inverse[assignment]) : assignment;
@@ -74,17 +70,11 @@ __device__ __forceinline__ void Exl3MoeSegment(const Exl3PrefillMoeRows& m,
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j)
       asm volatile("" : "+v"(v[j]));
-    arithmetic::Butterfly128(v, lane);
+    arithmetic::RestoreOutputValues(v, lane, signs);
     const float w = m.weights[assignment];
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
-      // Keep the original compiled rounding boundary. Hoisting svh can
-      // otherwise reassociate this as v * (kHadamardScale * svh).
-      float scaled = v[j] * arithmetic::kHadamardScale;
-      asm volatile("" : "+v"(scaled));
-      float restored = scaled * static_cast<float>(signs[j]);
-      asm volatile("" : "+v"(restored));
-      float a = acc[j] + w * restored;
+      float a = acc[j] + w * v[j];
       asm volatile("" : "+v"(a));
       acc[j] = a;
     }
@@ -97,7 +87,7 @@ __device__ __forceinline__ void Exl3MoeSegment(const Exl3PrefillMoeRows& m,
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
     float o = acc[j] + sig * shared[j];
-    // Stored by PrefillCombineKernel: no later product may fold into it.
+    // Keep the stored sum rounded before the consuming projection.
     asm volatile("" : "+v"(o));
     out[j] = o;
   }
@@ -110,6 +100,6 @@ __device__ __forceinline__ void Exl3PrefillMoeSegment(
 }
 #endif
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace gufo::quant::exl3
 
-#endif  // GUFO_MODELS_QWEN4EXP_KERNELS_ROCM_EXL3_PREFILL_COMBINE_HPP_
+#endif  // GUFO_CORE_QUANT_EXL3_COMBINE_HPP_

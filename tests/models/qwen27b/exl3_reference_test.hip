@@ -177,10 +177,9 @@ void TestProjection() {
   DequantInner(trellis.data(), k, n, rate, Codebook::kMul1, inner.data());
   double worst = 0.0;
   for (std::size_t r = 0; r < rows; ++r) {
-    std::vector<double> xr(k), yr(n);
-    for (std::size_t i = 0; i < k; ++i)
-      xr[i] = x[r * k + i];
-    GemvReference(xr, inner.data(), suh.data(), svh.data(), k, n, yr);
+    std::vector<float> yr(n);
+    GemvReference(std::span(x).subspan(r * k, k), inner.data(), suh.data(),
+                  svh.data(), k, n, yr);
     double scale = 0.0;
     for (const double v : yr)
       scale = std::max(scale, std::fabs(v));

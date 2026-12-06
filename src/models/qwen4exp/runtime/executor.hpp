@@ -30,6 +30,7 @@
 #include "src/core/hip/kv_block_session.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/hip/scratch_arena.hpp"
+#include "src/core/quant/exl3/workspace.hpp"
 #include "src/core/session_mode.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
@@ -1663,10 +1664,12 @@ private:
   bool DraftLogits(const Session& session, const float* x, float* logits,
                    std::string* error_msg, bool q4k_prefix, bool sketch = false,
                    ConvertedRows input = {});
-  /// DraftLogits without the LoRA delta.
+  void BindDraftHead();
+  template<bool Compressed>
   bool DraftLogitsBase(const Session& session, const float* x, float* logits,
                        std::string* error_msg, bool q4k_prefix,
                        bool sketch = false, ConvertedRows input = {});
+  decltype(&Executor::DraftLogitsBase<false>) draft_head_launch_{};
   /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
   /// for `rows` input rows `x`, [rows][prefix]. Each
   /// row's logits are the same at any `rows`.
@@ -1699,7 +1702,7 @@ private:
   struct MtpBatchPass;
   struct MtpHeadPass;
   std::array<std::vector<core::plan::BoundLaunch>, 2> mtp_batch_plans_;
-  std::array<std::vector<core::plan::BoundLaunch>, 4> mtp_head_plans_;
+  std::array<std::vector<core::plan::BoundLaunch>, 3> mtp_head_plans_;
   void BindMtpBatchPlans();
   std::array<std::vector<core::plan::BoundLaunch>, 3> mtp_plans_;
   void BindMtpPlans();
@@ -1980,15 +1983,8 @@ private:
   Exl3Scratch exl3_side_{};
   std::uint64_t side_branches_{0};  ///< Side lanes opened by plans (tests)
   std::atomic<std::uint64_t> mixed_kv_only_cohorts_{0};  ///< tests
-  gufo::hip::Exl3RotateProblem* exl3_dense_rotations_{nullptr};
-  gufo::hip::Exl3GemmProblem* exl3_dense_gemms_{nullptr};
-  struct Exl3DenseWorkspace {
-    std::uint16_t* input{nullptr};
-    std::size_t elements{0};
-    gufo::hip::Exl3RotateProblem* rotations{nullptr};
-    gufo::hip::Exl3GemmProblem* gemms{nullptr};
-  };
-  Exl3DenseWorkspace exl3_shared_workspace_{};
+  using Exl3DenseWorkspace = quant::exl3::DenseWorkspace;
+  Exl3DenseWorkspace exl3_dense_workspace_{}, exl3_shared_workspace_{};
   bool Exl3DensePrefill(std::initializer_list<const DeviceTensor*> weights,
                         std::initializer_list<float*> outputs, const float* x,
                         std::uint32_t rows, std::string* error,
@@ -2029,13 +2025,7 @@ private:
                                    std::uint32_t offset) const;
   /// Row buffers outside Scratch: one set per pass width.
   struct RowExtras {
-    float* exl3_rotated{nullptr};
-    std::size_t exl3_rotated_elements{0};
-    float* exl3_slice{nullptr};
-    std::size_t exl3_slice_elements{0};
-    std::uint16_t* shared_input{nullptr};
-    std::size_t shared_elements{0};
-    Exl3PrefillScratch prefill{};
+    quant::exl3::RowWorkspace quant;
     __half* kvarn_k{nullptr};
     __half* kvarn_v{nullptr};
   };
@@ -2264,8 +2254,7 @@ private:
   bool exl3_producer_rotation_{true};
   /// The FP16 slab (and its elements) main-stream EXL3 dense prefill
   /// rotates its input into.
-  [[nodiscard]] std::pair<std::uint16_t*, std::size_t> Exl3DenseRotationSlab()
-      const noexcept;
+
   /// Slabs for `rows` (1..8) decode rows of the given complete EXL3 fast-path
   /// projections (equal k and rate), or count 0 when they do not apply.
   [[nodiscard]] Exl3InputSlabs Exl3Slabs(

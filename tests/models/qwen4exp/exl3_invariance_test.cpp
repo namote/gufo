@@ -12,6 +12,7 @@
 
 #include "src/core/quant/exl3/format.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
+#include "tests/models/qwen4exp/exl3_projection.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace ex = gufo::quant::exl3;
@@ -73,8 +74,7 @@ void PlainProjection(unsigned k, unsigned n, bool half) {
                     hipMemcpyDeviceToHost));
     return result;
   };
-  // Cache F32-rounded CPU dots. Equal slots can reuse a previous check, with
-  // at least one output per row and one row per channel checked independently.
+  // Cache the independent CPU dot for every tested row and channel.
   std::vector<float> expected(std::size_t{rows} * n, NAN);
   const auto check = [&](const std::vector<float>& a,
                          const std::vector<float>& b, unsigned count) {
@@ -82,8 +82,6 @@ void PlainProjection(unsigned k, unsigned n, bool half) {
     for (unsigned r = 0; r < count; ++r)
       for (unsigned j = 0; j < n; ++j) {
         const auto slot = std::size_t{r} * n + j;
-        if (r && j != r % n && a[slot] == b[slot] && std::isfinite(a[slot]))
-          continue;
         float& ref = expected[slot];
         if (std::isnan(ref)) {
           double dot = 0;

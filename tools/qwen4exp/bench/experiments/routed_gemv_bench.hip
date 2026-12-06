@@ -1,14 +1,17 @@
 // Flash-Next routed decode GEMV (W3): RoutedGemv with tiles fetched four
-// ahead (exl3_moe.hip.cpp) against the former one-tile-per-iteration kernel
-// (copied from git HEAD as RoutedGemvOld): bitwise equality and time, cold
+// ahead (experts.hip) against the former one-tile-per-iteration kernel
+// (RoutedGemvOld). Measures CPU projection error and elapsed time with cold
 // expert banks (512 experts), 10 routed experts, 1..8 tokens.
+#include <hip/hip_fp16.h>
+
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hip.cpp"
+#include "src/core/quant/exl3/experts.hip"
+#include "tools/qwen4exp/bench/exl3_reference.hpp"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace gufo::quant::exl3 {
 namespace {
 template<int Bits, bool FullPrecision, unsigned MaxRows = 8,
          bool Scaled = false>
@@ -78,9 +81,9 @@ __global__ void RoutedGemvOld(const ex::DeviceLinear* gate,
 }
 
 }  // namespace
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace gufo::quant::exl3
 
-namespace fnr = gufo::models::qwen4exp::rocm;
+namespace fnr = gufo::quant::exl3;
 namespace ex = gufo::quant::exl3;
 
 namespace {
@@ -188,20 +191,22 @@ void Run(unsigned k, unsigned n, unsigned tokens) {
   old(0);
   cur(0);
   Ck(hipDeviceSynchronize());
-  std::vector<float> a(std::size_t(assignments) * n), b(a.size());
-  Ck(hipMemcpy(a.data(), g0, a.size() * 4, hipMemcpyDeviceToHost));
-  Ck(hipMemcpy(b.data(), g1, b.size() * 4, hipMemcpyDeviceToHost));
-  bool same = std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
-  Ck(hipMemcpy(a.data(), u0, a.size() * 4, hipMemcpyDeviceToHost));
-  Ck(hipMemcpy(b.data(), u1, b.size() * 4, hipMemcpyDeviceToHost));
-  same = same && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+  for (unsigned plane = 0; plane < 2; ++plane) {
+    gufo::bench::exl3::Samples oracle;
+    for (unsigned r = 0; r < assignments; ++r)
+      for (unsigned col = 0; col < n; col += 128)
+        oracle.Add(bank[tiles[r].expert],
+                   x + std::size_t(plane) * assignments * k, r, col, false);
+    oracle.Check(plane ? u0 : g0, std::size_t(assignments) * n, "single tile");
+    oracle.Check(plane ? u1 : g1, std::size_t(assignments) * n, "prefetch");
+  }
   const float t_old = TimeIt(old, 300), t_new = TimeIt(cur, 300);
   const double bytes = 2.0 * assignments * words * 4;
   std::printf(
       "routed %4u->%-4u tokens %u: old %6.1f us %5.1f GB/s | ahead4 "
       "%6.1f us %5.1f GB/s %s\n",
       k, n, tokens, t_old, bytes / t_old / 1e3, t_new, bytes / t_new / 1e3,
-      same ? "bit-identical" : "DIFFERS");
+      "CPU F32");
   for (void* p :
        {static_cast<void*>(t), static_cast<void*>(d_bank),
         static_cast<void*>(x), static_cast<void*>(g0), static_cast<void*>(u0),

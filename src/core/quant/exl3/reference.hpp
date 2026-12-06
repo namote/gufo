@@ -16,12 +16,14 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/quant/exl3/device.hpp"
+#include "src/core/quant/exl3/gemv.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 namespace gufo::quant::exl3 {
+
+struct ProjectionWorkspace;
 
 /// Device workspace of LaunchReferenceProjection.
 struct ReferenceScratch {
@@ -44,6 +46,10 @@ struct ReferenceScratch {
   /// prefill on the reference path.
   std::uint16_t* fast_prefill_input = nullptr;
   std::size_t fast_prefill_input_elements = 0;
+  [[nodiscard]] gufo::hip::Exl3FastWorkspace FastWorkspace() const {
+    return {fast_input,         fast_input_elements, fast_counters,
+            fast_counter_count, fast_down_input,     fast_down_input_elements};
+  }
 };
 
 /// Decodes columns [n_begin, n_begin + n_count) of W' into out[n_count][k]

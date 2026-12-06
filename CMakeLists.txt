@@ -363,6 +363,9 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/ggml/projection.hip
     src/kernels/rocm/ggml/rows.hip
     src/kernels/rocm/ggml/sketch.hip
+    src/core/quant/exl3/experts.hip
+    src/core/quant/exl3/group_args.hip
+    src/core/quant/exl3/prefill.hip
     src/core/quant/exl3/gemv.hip
     src/core/adapt/lora_device.cpp
     src/kernels/rocm/w8a8/gemm.hip

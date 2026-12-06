@@ -27,6 +27,12 @@ struct DeviceTensor {
   const quant::exl3::DeviceLinear* device_exl3{nullptr};
   std::uint32_t output_begin{0};
 
+  const quant::exl3::ExpertFormat* exl3_format{nullptr};
+
+  operator quant::exl3::ExpertBank() const noexcept {
+    return {exl3, device_exl3, cols, rows, experts, exl3_format};
+  }
+
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
     return static_cast<const float*>(data);
@@ -71,6 +77,10 @@ struct DeviceLayer {
       shexp_down;
   DeviceTensor nextn_enorm, nextn_hnorm, nextn_fc_embedding, nextn_fc_hidden;
   DeviceMixer nextn_head;
+
+  operator quant::exl3::ExpertMlp() const noexcept {
+    return {ffn_gate_exps, ffn_up_exps, ffn_down_exps};
+  }
 };
 
 /// The trunk (and optionally the MTP draft block) uploaded to the GPU. The

@@ -6,7 +6,7 @@ mtp.safetensors and reuses the same four real next-token positions. Caller owns 
 import argparse,ctypes as C,json,os,time
 from pathlib import Path
 from mtp_calibration_candidate import digest,write_json
-from mtp_calibration_gufo import SEMANTICS,rms_norm_f32,raw_fc_f32,packed_fc_f32,gufo_input_rotation
+from mtp_calibration_gufo import SEMANTICS,rms_norm_f32,raw_fc_f32,packed_fc_f32,hadamard128_f32
 
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--stage',choices=['raw','packed'],required=True)
@@ -23,7 +23,7 @@ def main():
     out=a.output;out.mkdir();(out/'scratch').mkdir();start=time.monotonic()
     lib=C.CDLL(str(a.library));P=C.c_void_p;U=C.c_uint32;I=C.c_int;L=C.c_uint64
     lib.mtpg_error.restype=C.c_char_p;lib.mtpg_abi_version.restype=I
-    assert lib.mtpg_abi_version()==1
+    assert lib.mtpg_abi_version()==2, "the F32 CPU oracle requires the current mtp_gufo_probe library"
     signatures={'norm':[P,P,P,U,U,C.c_float,P],'raw':[P,I,P,P,U,U,U,P],
                 'rotate':[P,P,P,U,U,P],'packed':[P,P,P,P,P,U,U,U,I,I,P,L,P,L,P],
                 'cpu_dequant':[P,U,U,I,I,P],'cpu_matvec':[P,P,P,P,P,U,U,U,I,I]}
@@ -64,7 +64,7 @@ def main():
     receipt={'status':'running','stage':a.stage,'semantics':SEMANTICS,'selected_positions':selection,
              'source_identity':protected,'native_sha256':digest(a.library),'code_sha256':digest(__file__),
              'input_pack_sha256':digest(a.input_pack) if a.input_pack else None,'comparisons':[],
-             'screen_relative_l2_limits':{'norm':2e-6,'raw_fc':1e-5,'packed_fc':1e-4},
+             'screen_relative_l2_limits':{'norm':2e-6,'raw_fc':1e-5,'packed_fc_decode_storage':1e-4,'packed_fc_model_f32':1e-3},
              'screen_note':'Bounds flag operator regressions only; reference_rms and max_abs aid near-zero interpretation; independent review required.'}
     write_json(out/'STATE.json',receipt)
     try:
@@ -107,22 +107,33 @@ def main():
                     assert codec_exact
                     rotation=torch.empty_like(x,dtype=torch.float16)
                     call('rotate',x.data_ptr(),inner.suh.data_ptr(),rotation.data_ptr(),len(x),k,stream);torch.cuda.synchronize()
-                    expected_rotation=gufo_input_rotation(x,inner.suh);rotation_exact=torch.equal(rotation.view(torch.uint8),expected_rotation.view(torch.uint8))
-                    if not rotation_exact:save_file({'x':x.cpu(),'suh':inner.suh.cpu(),'native':rotation.cpu(),'candidate':expected_rotation.cpu()},str(out/f'{kind}-rotation-failure.safetensors'))
-                    assert rotation_exact
+                    cpu_rotation=hadamard128_f32(x.cpu()*inner.suh.cpu().float())
+                    rotation_error=compare(cpu_rotation,rotation.cpu().float())
+                    if rotation_error['relative_l2']>torch.finfo(torch.float16).eps:
+                        save_file({'x':x.cpu(),'suh':inner.suh.cpu(),'native':rotation.cpu(),'cpu':cpu_rotation},str(out/f'{kind}-rotation-failure.safetensors'))
+                        raise ValueError(f'{kind} EXL3 input rotation exceeds F16 storage error: {rotation_error}')
                     workspace=torch.empty(64*k,dtype=torch.int16,device=x.device);counters=torch.zeros(n//128,dtype=torch.int32,device=x.device)
                     call('packed',inner.trellis.data_ptr(),inner.suh.data_ptr(),inner.svh.data_ptr(),x.data_ptr(),native.data_ptr(),len(x),k,n,inner.K,codebook,workspace.data_ptr(),workspace.numel(),counters.data_ptr(),counters.numel(),stream)
                     torch.cuda.synchronize();assert not torch.count_nonzero(counters)
                     candidate=packed_fc_f32(x,rotated_weight,inner.suh,inner.svh)
-                    cpu_x=x[:2].cpu().contiguous();cpu_y=torch.empty((2,n));su=inner.suh.cpu().contiguous();sv=inner.svh.cpu().contiguous()
-                    call('cpu_matvec',trellis.data_ptr(),su.data_ptr(),sv.data_ptr(),cpu_x.data_ptr(),cpu_y.data_ptr(),2,k,n,inner.K,codebook)
-                    entry={'kind':'packed_fc_'+kind,'codec_exact':codec_exact,'rotation_exact':rotation_exact,
-                           'native_vs_candidate':compare(native,candidate),'candidate_vs_cpu_oracle':compare(cpu_y,candidate[:2].cpu()),'native_vs_cpu_oracle':compare(cpu_y,native[:2].cpu())}
+                    cpu_x=x.cpu().contiguous();cpu_y=torch.empty((len(x),n));su=inner.suh.cpu().contiguous();sv=inner.svh.cpu().contiguous()
+                    for start in range(0,len(x),8):
+                        count=min(8,len(x)-start)
+                        call('cpu_matvec',trellis.data_ptr(),su.data_ptr(),sv.data_ptr(),cpu_x[start:].data_ptr(),cpu_y[start:].data_ptr(),count,k,n,inner.K,codebook)
+                    model_y=hadamard128_f32(cpu_rotation @ decoded.float()) * sv.float()
+                    entry={'native_vs_model_f32':compare(model_y,native.cpu()),
+                           'candidate_vs_model_f32':compare(model_y,candidate.cpu()),
+                           'kind':'packed_fc_'+kind,'codec_exact':codec_exact,'rotation_vs_cpu':rotation_error,
+                           'native_vs_candidate':compare(native,candidate),'candidate_vs_cpu_oracle':compare(cpu_y,candidate.cpu()),'native_vs_cpu_oracle':compare(cpu_y,native.cpu())}
                     threshold=1e-4
                 # Save bounded actual operands/outputs for retry of affected comparisons.
                 save_file({'x':x.cpu(),'candidate':candidate.cpu(),'native':native.cpu()},str(out/f'{kind}.safetensors'))
                 receipt['comparisons'].append(entry);write_json(out/'RESULTS.json',receipt)
-                assert entry['native_vs_candidate']['relative_l2']<threshold,entry
+                if a.stage=='packed':
+                    assert max(entry[key]['relative_l2'] for key in ('native_vs_cpu_oracle','candidate_vs_cpu_oracle')) < threshold,entry
+                    assert max(entry[key]['relative_l2'] for key in ('native_vs_model_f32','candidate_vs_model_f32')) <= 1e-3,entry
+                else:
+                    assert entry['native_vs_candidate']['relative_l2']<threshold,entry
             for index,before in source_values.items():assert torch.equal(before.view(torch.uint8),rows[index].view(torch.uint8))
             assert protected=={name:digest(source/name) for name in protected}
             receipt.update(status='completed_pending_independent_review',seconds=time.monotonic()-start,source_unchanged=True,

@@ -249,7 +249,8 @@ struct QwenGpuExecutor::BatchFrame {
   }
   template<Exl3Group Group>
   void exl_group() {
-    LaunchExl3Group<Group>(l(), s, rows, arena.Exl3Scratch(), st);
+    LaunchExl3Group<Group>(l(), s, rows, arena.Exl3Scratch(), st,
+                           owner.programs_->exl3[layer]);
   }
   void unpack(const Op&) {
     LaunchBatchedUnpackQG(buffers[Qkv], buffers[Q], buffers[Gate], rows,
@@ -324,7 +325,7 @@ struct QwenGpuExecutor::BatchFrame {
     LaunchExl3SwiGLUMlp(l().ffn_gate, l().ffn_up, l().ffn_down, buffers[Norm],
                         rows, buffers[FfnGate], buffers[Up],
                         buffers[Activation], buffers[FfnOut],
-                        arena.Exl3Scratch(), st);
+                        arena.Exl3Scratch(), st, owner.programs_->exl3[layer]);
   }
   void packed_fused(const Op&) {
     if (!TryLaunchPackedQuantSwiGLUFp32(l().ffn_gate.type, l().ffn_gate.data,

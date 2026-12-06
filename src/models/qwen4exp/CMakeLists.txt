@@ -70,12 +70,12 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_RUNTIME_DIR}/executor_batch.cpp)
   set(QFN_HIP_SOURCES
     continuation_adapter.cpp
-    ${QFN_ROCM_DIR}/exl3_moe.hip.cpp
+    ${QFN_ROCM_DIR}/exl3_moe.cpp
     ${QFN_KERNEL_SOURCES}
     ${QFN_RUNTIME_SOURCES}
     engine.cpp)
   target_sources(gufo_qwen4exp PRIVATE ${QFN_HIP_SOURCES})
-  set_source_files_properties(${QFN_KERNEL_SOURCES} ${QFN_ROCM_DIR}/exl3_moe.hip.cpp
+  set_source_files_properties(${QFN_KERNEL_SOURCES}
     PROPERTIES LANGUAGE HIP)
   target_compile_definitions(gufo_qwen4exp PRIVATE QFN_ROCM_BUILD=1)
   target_compile_options(gufo_qwen4exp PRIVATE

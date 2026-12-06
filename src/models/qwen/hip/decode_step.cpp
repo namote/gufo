@@ -32,7 +32,7 @@ struct HeadCall : QwenOutputRow {
                c().vocab_size, c().hidden_size, stream);
   }
   void Exl3() {
-    LaunchExl3Projection(weights.output, normed, 1, logits, exl3, stream);
+    LaunchExl3Projection(weights.output.exl3, normed, 1, logits, exl3, stream);
   }
   void Terms() {
     QwenHeadLora(*terms, weights, hidden, normed, plain, logits, c().vocab_size,
@@ -82,6 +82,7 @@ struct DecodeCall {
   const models::qwen::ModelConfig& c = weights.config;
   unsigned l{};
   bool fused{};
+  QwenExl3Groups exl_groups{};
   const Exl3NormGroup *attn_rotated{}, *ffn_rotated{};
   hipStream_t stream = arena.stream;
   const quant::exl3::ReferenceScratch* exl3 = arena.Exl3Scratch();
@@ -126,7 +127,7 @@ struct DecodeCall {
     if (!LaunchExl3FastRmsNorm(s.decode.hidden.data(), gamma,
                                s.decode.normed.data(), h, 1e-6F,
                                std::span(group->inputs).first(group->count),
-                               FastExl3Workspace(*exl3), stream))
+                               exl3->FastWorkspace(), stream))
       throw std::logic_error("bound EXL3 norm rejected");
   }
   void ffn_norm() {
@@ -141,7 +142,7 @@ struct DecodeCall {
   }
   template<Exl3Group Group>
   void exl_group() {
-    LaunchExl3Group<Group>(w(), s, 1, exl3, stream,
+    LaunchExl3Group<Group>(w(), s, 1, exl3, stream, exl_groups,
                            Group != Exl3Group::GateUp && attn_rotated);
   }
   void qkv() {
@@ -232,10 +233,10 @@ struct DecodeCall {
                                   intermediate, stream);
   }
   void exl3_mlp() {
-    LaunchExl3SwiGLUMlp(w().ffn_gate, w().ffn_up, w().ffn_down,
-                        s.decode.normed.data(), 1, s.ffn.gate.data(),
-                        s.ffn.up.data(), s.ffn.activation.data(),
-                        s.ffn.out.data(), exl3, stream, ffn_rotated);
+    LaunchExl3SwiGLUMlp(
+        w().ffn_gate, w().ffn_up, w().ffn_down, s.decode.normed.data(), 1,
+        s.ffn.gate.data(), s.ffn.up.data(), s.ffn.activation.data(),
+        s.ffn.out.data(), exl3, stream, exl_groups, ffn_rotated);
   }
   void gate_swiglu() {
     LaunchFusedSwiGLUGEMV(w().ffn_gate.data, w().ffn_gate.type, w().ffn_up.data,
@@ -438,6 +439,7 @@ void QwenGpuExecutor::RunDecodePlan(unsigned pos, bool logits,
   run(programs_->decode->start);
   for (const auto& layer : programs_->decode->layers) {
     f.fused = layer.fused;
+    f.exl_groups = programs_->exl3[f.l];
     f.width = layer.width;
     f.writer_rotation = layer.rotation;
     f.attn_rotated = layer.attn_rotated.count ? &layer.attn_rotated : nullptr;

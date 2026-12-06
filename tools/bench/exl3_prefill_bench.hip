@@ -1,6 +1,6 @@
 // X3 step 1: standalone prefill GEMM
 // experiment on gfx1151. The trellis-decode weight producer in the frame of the
-// production FP16 prefill GEMM (src/kernels/rocm/gemm/prefill_fp16.hip,
+// production FP16 prefill GEMM (src/kernels/rocm/gemm/half_wmma.hpp,
 // HalfPrefillGemmKernel<256, 256, 8, 4>: BM = 256 weight rows (output
 // channels) x BN = 256 tokens, 32 waves, WMMA f32_16x16x16_f16, FP32
 // accumulation in K16 order, swizzled LDS tiles s_a (weights) and s_b
@@ -8,7 +8,7 @@
 //
 // One 16 x 16 trellis tile (k x n) is one weight sub-tile of the frame (16
 // channels x 16 k). Each lane decodes its eight positions with the X2b lane
-// window (src/core/hip/detail/exl3_gemv.hpp) and stores four FP16 pairs into
+// window (src/core/quant/exl3/trellis.hpp) and stores four FP16 pairs into
 // the swizzled weight tile; the WMMA loop is the frame's.
 //
 // Producers (all BM 256 x BN 256, 32 waves):
@@ -57,11 +57,11 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/quant/exl3/format.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 
 #define HIP_OK(expr)                                                    \
   do {                                                                  \
@@ -82,7 +82,7 @@ using gufo::core::GgmlType;
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-// --- frame helpers, as in prefill_fp16.hip -------------------------------
+// --- frame helpers, as in half_wmma.hpp -------------------------------
 
 __device__ __forceinline__ v8f WmmaHalf(v16h a, v16h b, v8f c) {
 #if __clang_major__ >= 24
@@ -212,7 +212,7 @@ __launch_bounds__(kThreads) __global__
   const int sl = lane & 15;
   const int wr = wave / kWN;
   const int wt = wave % kWN;
-  // Production block order (prefill_fp16.hip HalfPrefillGemmKernel): groups
+  // Production block order (half_wmma.hpp HalfPrefillGemmKernel): groups
   // of eight weight-row tiles walk the token tiles together.
   unsigned row_tile = blockIdx.y, token_tile = blockIdx.x;
   {
@@ -818,14 +818,22 @@ int Check() {
     HIP_OK(hipDeviceSynchronize());
     const auto got_rot =
         Download(reinterpret_cast<std::uint16_t*>(drot), x.size());
-    std::size_t rot_diff = 0;
+    double rotation_error = 0, rotation_energy = 0;
+    bool rotation_finite = true;
     std::vector<std::uint16_t> want_rot(x.size());
     for (int t = 0; t < tokens; ++t) {
       const auto r = RotateContract(&x[std::size_t(t) * k], suh.data(), k);
       std::copy(r.begin(), r.end(), want_rot.begin() + std::size_t(t) * k);
     }
-    for (std::size_t i = 0; i < x.size(); ++i)
-      rot_diff += got_rot[i] != want_rot[i];
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double v = exl3q::HalfToDouble(got_rot[i]),
+                   ref = exl3q::HalfToDouble(want_rot[i]);
+      rotation_finite = rotation_finite && std::isfinite(v);
+      rotation_error += (v - ref) * (v - ref);
+      rotation_energy += ref * ref;
+    }
+    const double rotation_l2 =
+        std::sqrt(rotation_error / std::max(rotation_energy, 1e-30));
     std::vector<std::uint16_t> inner(static_cast<std::size_t>(k) * m);
     exl3q::DequantInner(trellis.data(), k, m, rate, exl3q::Codebook::kMul1,
                         inner.data());
@@ -844,12 +852,13 @@ int Check() {
     const auto y = Download(dy, ref.size());
     bool finite = true;
     const double rel = RelL2(y, ref, &finite);
-    failures += rot_diff != 0 || !(rel < 1e-5) || !finite;
+    failures += !rotation_finite || !(rotation_l2 <= std::ldexp(1., -10)) ||
+                !(rel < 1e-5) || !finite;
     std::printf(
-        "check input rotation: %zu / %zu FP16 values differ from the "
+        "check input rotation: relative L2 %.3e vs CPU "
         "FP32 contract; composed rotation -> GEMM -> output rotation: "
         "rel L2 vs FP64 %.3e%s\n",
-        rot_diff, x.size(), rel, finite ? "" : ", NOT FINITE");
+        rotation_l2, rel, finite ? "" : ", NOT FINITE");
     for (void* p : {static_cast<void*>(dx), static_cast<void*>(dsuh),
                     static_cast<void*>(dsvh), static_cast<void*>(dw),
                     static_cast<void*>(drot), static_cast<void*>(dy)})

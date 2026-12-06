@@ -10,9 +10,8 @@
 namespace gufo::models::qwen4exp::rocm {
 
 [[nodiscard]] constexpr CodeObjectNeeds CodeObjectNeedsFor(
-    const route::RoutePolicy& routes, bool exl3_weights) noexcept {
+    const route::RoutePolicy& routes) noexcept {
   CodeObjectNeeds needs;
-  needs.exl3_weights = exl3_weights;
   needs.wmma_prefill_heads16 =
       routes.wmma_prefill == route::WmmaPrefill::kHeads16;
   return needs;

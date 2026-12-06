@@ -1,12 +1,13 @@
-// Flash-Next K7 dense decode/verify timing: the production X2b GEMV (LaunchExl3FastProjections, including its input
-// rotation) against the X3 narrow WMMA tile (LaunchExl3RotateRows +
-// LaunchExl3PrefillGemm) at the Flash-Next K7 trunk shapes for 1..8 rows,
-// with cold weights (copies rotated past the last-level cache). Reports
-// microseconds per call and trellis GB/s. Single translation unit: the
-// production kernels are compiled in.
+// Flash-Next K7 dense decode/verify timing: the production X2b GEMV
+// (LaunchExl3FastProjections, including its input rotation) against the X3
+// narrow WMMA tile (LaunchExl3RotateRows + LaunchExl3PrefillGemm) at the
+// Flash-Next K7 trunk shapes for 1..8 rows, with cold weights (copies rotated
+// past the last-level cache). Reports microseconds per call and trellis GB/s.
+// Single translation unit: the production kernels are compiled in.
 //
 //   hipcc -O3 -std=c++20 --offload-arch=gfx1151 -DENGINE_ENABLE_HIP=1 -I. \
-//     tools/qwen4exp/bench/experiments/dense_decode_verify_bench.hip -o exl3_k7_bench
+//     tools/qwen4exp/bench/experiments/dense_decode_verify_bench.hip -o
+//     exl3_k7_bench
 //   exl3_k7_bench [reps] [bits]
 #include <cmath>
 #include <cstdio>
@@ -18,8 +19,9 @@
 #ifndef ENGINE_ENABLE_HIP
 #define ENGINE_ENABLE_HIP 1
 #endif
+#include "src/core/quant/exl3/cpu_projection.hpp"
 #include "src/core/quant/exl3/gemv.hip"
-#include "src/kernels/rocm/gemm/prefill_fp16.hip"
+#include "src/core/quant/exl3/prefill_gemm.hpp"
 
 namespace {
 
@@ -153,8 +155,8 @@ int main(int argc, char** argv) {
   };
   constexpr unsigned kMaxK = 6144, kMaxN = 12288, kRows = 8;
   float* x = Alloc<float>(kRows * kMaxK);
+  std::vector<float> h(kRows * kMaxK);
   {
-    std::vector<float> h(kRows * kMaxK);
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;
     for (auto& v : h)
@@ -231,9 +233,26 @@ int main(int argc, char** argv) {
           "  R=%u  gemv %8.1f us %6.1f GB/s | wmma %8.1f us %6.1f GB/s\n", rows,
           gemv, group_bytes / (gemv * 1e3), wmma, group_bytes / (wmma * 1e3));
     }
-    // GEMV-only shape sweep. Before each row count, one production call
-    // (untimed) packs the lane-major slabs for that M and gives the
-    // reference output each forced shape is checked against.
+    // Evaluate the checkpoint trellis and the FP16 input-storage boundary
+    // on the CPU once. Every tile shape reads the same source rows.
+    std::vector<std::vector<float>> expected;
+    for (auto l : lin[0]) {
+      std::vector<std::uint16_t> trellis(l.TrellisBytes() / 2), suh(l.k),
+          svh(l.n);
+      const auto host = [&](auto& data, const std::uint16_t* src) {
+        Check(hipMemcpy(data.data(), src, data.size() * sizeof(data[0]),
+                        hipMemcpyDeviceToHost));
+        return data.data();
+      };
+      l.trellis = host(trellis, l.trellis);
+      l.suh = host(suh, l.suh);
+      l.svh = host(svh, l.svh);
+      auto& want = expected.emplace_back(std::size_t{kRows} * l.n);
+      for (unsigned r = 0; r < kRows; ++r)
+        gufo::quant::exl3::GemvReferenceF32(
+            l, {}, {}, std::span(h).subspan(r * l.k, l.k),
+            std::span(want).subspan(r * l.n, l.n), true);
+    }
     unsigned blocks_two_tiles = 0;
     for (const auto& l : lin[0])
       blocks_two_tiles += l.n / 32;
@@ -241,7 +260,6 @@ int main(int argc, char** argv) {
     std::printf("  shapes (tiles/wave x waves; production %ux%u):\n",
                 pick.tiles_per_wave, pick.waves);
     for (unsigned rows : {1U, 2U, 4U, 8U}) {
-      std::vector<std::vector<float>> want(lin[0].size());
       {
         gufo::hip::Exl3FastTarget t[3];
         for (std::size_t m = 0; m < lin[0].size(); ++m)
@@ -249,11 +267,6 @@ int main(int argc, char** argv) {
         gufo::hip::LaunchExl3FastProjections({t, lin[0].size()}, x, lin[0][0].k,
                                              rows, ws, nullptr);
         Check(hipDeviceSynchronize());
-        for (std::size_t m = 0; m < lin[0].size(); ++m) {
-          want[m].resize(std::size_t(rows) * lin[0][m].n);
-          Check(hipMemcpy(want[m].data(), y[m], want[m].size() * 4,
-                          hipMemcpyDeviceToHost));
-        }
       }
       std::printf("   R=%u", rows);
       for (gufo::hip::LaunchShape sh :
@@ -263,18 +276,18 @@ int main(int argc, char** argv) {
         Check(hipDeviceSynchronize());
         double num = 0, den = 0;
         for (std::size_t m = 0; m < lin[0].size(); ++m) {
-          std::vector<float> got(want[m].size());
+          std::vector<float> got(std::size_t{rows} * lin[0][m].n);
           Check(hipMemcpy(got.data(), y[m], got.size() * 4,
                           hipMemcpyDeviceToHost));
           for (std::size_t i = 0; i < got.size(); ++i) {
-            num +=
-                (double(got[i]) - want[m][i]) * (double(got[i]) - want[m][i]);
-            den += double(want[m][i]) * want[m][i];
+            num += (double(got[i]) - expected[m][i]) *
+                   (double(got[i]) - expected[m][i]);
+            den += double(expected[m][i]) * expected[m][i];
           }
         }
         const double rel = std::sqrt(num / den);
         if (!(rel < 1e-5)) {
-          std::printf("\nFAIL: shape %ux%u R=%u rel %.3g vs production\n",
+          std::printf("\nFAIL: shape %ux%u R=%u rel %.3g vs CPU projection\n",
                       sh.tiles_per_wave, sh.waves, rows, rel);
           return 1;
         }

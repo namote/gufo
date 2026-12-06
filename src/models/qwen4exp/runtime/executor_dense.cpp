@@ -365,7 +365,8 @@ struct Executor::GroupRun {
   unsigned first{}, n{};
   bool prepare() {
     const auto k = g.weights[0]->cols;
-    std::array<Exl3DensePrefillProblem, 3> problems{};
+    std::array<gufo::hip::Exl3DensePrefillProblem, gufo::hip::kExl3FastMaxGroup>
+        problems{};
     for (unsigned i = 0; i < g.count; ++i) {
       const auto idx = g.order[i];
       const auto& w = *g.weights[idx];
@@ -402,7 +403,8 @@ struct Executor::GroupRun {
       const auto& l = *w.exl3;
       gufo::hip::LaunchExl3PrefillGemmGrouped(
           gemms + i, g.end[i] - i, n, w.cols, g.direct ? w.rows : l.n, l.rate,
-          l.codebook, false, stream, g.direct, e.compute_units_);
+          l.codebook, false, stream, g.direct, e.compute_units_,
+          l.trellis_code);
       if (e.diagnostics_active_)
         ++e.cycle_diagnostics_.prefill_dense_gemm_groups;
     }
@@ -423,13 +425,11 @@ struct Executor::GroupRun {
   template<bool Pre>
   void fast() {
     const auto& p = e.exl3_.projection;
-    const gufo::hip::Exl3FastWorkspace ws{
-        Pre ? const_cast<std::uint16_t*>(produced) : p.fast_input,
-        Pre ? e.exl3_.rotated_input_elements : p.fast_input_elements,
-        p.fast_counters,
-        p.fast_counter_count,
-        p.fast_down_input,
-        p.fast_down_input_elements};
+    auto ws = p.FastWorkspace();
+    if constexpr (Pre) {
+      ws.input = const_cast<std::uint16_t*>(produced);
+      ws.input_elements = e.exl3_.rotated_input_elements;
+    }
     std::array<gufo::hip::Exl3FastTarget, 3> targets{};
     for (unsigned i = 0; i < g.outputs; ++i) {
       const auto& w = *g.weights[i];
@@ -575,11 +575,9 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
   }
   if (!rows)
     return true;
-  auto [slab, capacity] = Exl3DenseRotationSlab();
-  if (workspace) {
-    slab = workspace->input;
-    capacity = workspace->elements;
-  }
+  const auto& work = workspace ? *workspace : exl3_dense_workspace_;
+  auto* slab = work.input;
+  const auto capacity = work.elements;
   GroupRun call{*this,
                 g,
                 outputs,
@@ -589,8 +587,8 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
                 stream ? stream : stream_,
                 produced,
                 slab,
-                workspace ? workspace->rotations : exl3_dense_rotations_,
-                workspace ? workspace->gemms : exl3_dense_gemms_,
+                work.rotations,
+                work.gemms,
                 shape_basis};
   const auto k = g.weights[0]->cols;
   const unsigned piece =
@@ -900,20 +898,6 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
          lora_pass_.plans->dense->weights.at(&w).half_route;
 }
 
-std::pair<std::uint16_t*, std::size_t> Executor::Exl3DenseRotationSlab()
-    const noexcept {
-  // Main-stream dense work reuses the larger routed/decode FP16 slab.
-  // Tiny batches still retain the decode slab (24 * widest K).
-  auto* rotated = exl3_prefill_.input;
-  std::size_t capacity = std::size_t{exl3_prefill_.max_assignments} *
-                         std::max(config().hidden_size, config().expert_ff);
-  if (exl3_.projection.fast_input_elements > capacity) {
-    rotated = exl3_.projection.fast_input;
-    capacity = exl3_.projection.fast_input_elements;
-  }
-  return {rotated, capacity};
-}
-
 Exl3InputSlabs Executor::CompileExl3Slabs(
     std::span<const DeviceTensor* const> consumers) const {
   if (exl3_.rotated_input == nullptr || consumers.empty() ||
@@ -974,11 +958,9 @@ bool Executor::Exl3FastGroup(
     targets[count++] = {weight->exl3, nullptr, weight->rows};
   }
   const auto& p = exl3_.projection;
-  const gufo::hip::Exl3FastWorkspace ws{
-      p.fast_input,         p.fast_input_elements, p.fast_counters,
-      p.fast_counter_count, p.fast_down_input,     p.fast_down_input_elements};
   return gufo::hip::Exl3FastGroupSupported(
-      std::span<const gufo::hip::Exl3FastTarget>(targets.data(), count), ws);
+      std::span<const gufo::hip::Exl3FastTarget>(targets.data(), count),
+      p.FastWorkspace());
 }
 
 bool Executor::PlainDensePrefill(hipStream_t stream, const DeviceTensor& w,
@@ -1005,8 +987,7 @@ bool Executor::SharedSlices(const DeviceTensor& a,
   const auto view = [](const DeviceTensor& w) {
     return w.output_begin != 0 || w.rows != w.exl3->n;
   };
-  return !prefill_phase && a.exl3 != nullptr && a.exl3 == b.exl3 && view(a) &&
-         view(b);
+  return a.exl3 != nullptr && a.exl3 == b.exl3 && view(a) && view(b);
 }
 
 bool Executor::DenseSharedSlices(ProjectionLaunch launch, const DeviceTensor& a,

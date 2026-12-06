@@ -708,8 +708,7 @@ private:
   bool has_saved_state_{false};
   bool replay_capture_active_{false};
   QwenPassScratchSet own_scratch_;
-  struct Exl3Workspace;
-  std::unique_ptr<Exl3Workspace> exl3_;
+  std::unique_ptr<quant::exl3::ProjectionWorkspace> exl3_;
   std::shared_ptr<QwenSharedPassScratch> shared_scratch_;
   bool scratch_leased_{false};
 };

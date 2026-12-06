@@ -17,6 +17,7 @@
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/weight_upload.hpp"
 #include "src/core/platform/fs.hpp"
+#include "src/core/quant/exl3/experts.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
@@ -177,6 +178,7 @@ struct Uploader {
     std::size_t offset = 0;
     for (const auto& h : t.exl3) {
       auto l = h.view;
+      l.BindFormat();
       auto* base = static_cast<std::uint8_t*>(slab);
       const auto copy = [&](std::uint64_t source, std::size_t count,
                             std::size_t dest) {
@@ -228,6 +230,7 @@ struct Uploader {
     }
     d.data = const_cast<std::uint16_t*>(linears[0].trellis);
     d.exl3 = linears.data();
+    d.exl3_format = quant::exl3::ResolveExpertFormat(linears.front());
     d.device_exl3 = reinterpret_cast<const quant::exl3::DeviceLinear*>(
         static_cast<std::uint8_t*>(slab) + descriptor_offset);
     if (hipMemcpyAsync(const_cast<quant::exl3::DeviceLinear*>(d.device_exl3),
@@ -1116,8 +1119,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
   // The head's bytes as uploaded (re-encoded to Q8_0, or BF16 converted to
-  // F16 in place). An EXL3 head is not row-addressable: 0, and every reader
-  // of output_row_bytes() checks output().exl3 first.
+  // F16 in place). A trellis head uses the ID table and has zero row bytes.
   m->output_bytes_ =
       uploaded.output.exl3 != nullptr
           ? 0

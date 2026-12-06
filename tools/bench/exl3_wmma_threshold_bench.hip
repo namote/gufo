@@ -2,7 +2,7 @@
 // GEMV (LaunchExl3FastProjection, 8-row passes) against the X3/X3b trellis
 // WMMA (LaunchExl3RotateRows + LaunchExl3PrefillGemm), on the actual weights
 // of one linear-attention and one full-attention layer of a native pack. It
-// decides kExl3WmmaMinRows (src/models/qwen/hip/exl3_dispatch.hpp); prefill
+// decides kExl3WmmaMinRows (src/core/quant/exl3/device.hpp); prefill
 // calls each projection separately (prefill_chunk.cpp gemm_weight), so the
 // per-projection launches are what production runs. Built against a
 // configured tree by tools/bench/exl3_wmma_threshold_bench.sh.
@@ -20,8 +20,8 @@
 
 #include "src/core/quant/exl3/checkpoint.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
-#include "src/models/qwen/exl3_weights.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/models/qwen/exl3_weights.hpp"
 #include "src/models/qwen/native_metadata.hpp"
 
 namespace {

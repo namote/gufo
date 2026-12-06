@@ -4,11 +4,7 @@
 // Private to the kernels/rocm/*.hip.cpp translation units: the device helpers,
 // layouts and launch constants more than one of them uses. They stay in the
 // anonymous namespace, as when the kernels shared one file, so kernel names and
-// code are unchanged. The slab rotation helpers are the exception: callers in
-// different translation units would let interprocedural constant propagation
-// specialize an internal copy for the one caller it sees, so they are inline
-// functions of the model namespace, opaque to it as they were with all callers
-// in one file.
+// code are unchanged.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 #include <hip/hip_bfloat16.h>
@@ -20,74 +16,19 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include "src/core/hip/detail/exl3_gemv.hpp"
 #include "src/core/hip/detail/kvarn_device.hpp"
 #include "src/core/hip/kv_block_table.hpp"
 #include "src/core/hip/kvarn_layout.hpp"
+#include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
-
-/// Consumer c's FP16 slab and suh of `slabs` (c < slabs.count; wave-uniform
-/// selection, no dynamic indexing of the argument block).
-struct SlabTarget {
-  const _Float16* suh;
-  _Float16* out;
-};
-__device__ __forceinline__ SlabTarget SlabOf(const Exl3InputSlabs& slabs,
-                                             unsigned c) {
-  const std::uint16_t* suh = slabs.suh[0];
-  if (c == 1)
-    suh = slabs.suh[1];
-  else if (c == 2)
-    suh = slabs.suh[2];
-  return {reinterpret_cast<const _Float16*>(suh),
-          reinterpret_cast<_Float16*>(slabs.out) +
-              std::size_t{c} * hip::exl3::kMaxRows * slabs.k};
-}
-
-/// Rotates one 128-element segment (v[j] = element first + j, first =
-/// segment * 128 + 4 * lane) of slab row `row` into every consumer's slab.
-__device__ __forceinline__ void RotateIntoSlabs(const float (&v)[4],
-                                                unsigned lane, unsigned first,
-                                                unsigned row,
-                                                const Exl3InputSlabs& slabs) {
-  if (slabs.row_major != 0) {
-    // RotateInputSegment's arithmetic (Exl3RotateRowsGrouped's), stored
-    // row-major for the prefill GEMM.
-    const auto* suh = reinterpret_cast<const _Float16*>(slabs.suh[0]);
-    auto* out = reinterpret_cast<_Float16*>(slabs.out) +
-                std::size_t{row} * slabs.k + first;
-    float w[4] = {v[0], v[1], v[2], v[3]};
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      asm volatile("" : "+v"(w[j]));
-      w[j] = w[j] * static_cast<float>(suh[first + j]);
-      asm volatile("" : "+v"(w[j]));
-    }
-    hip::exl3::Butterfly128(w, lane);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      w[j] *= hip::exl3::kHadamardScale;
-      asm volatile("" : "+v"(w[j]));
-      out[j] = static_cast<_Float16>(w[j]);
-    }
-    return;
-  }
-  for (unsigned c = 0; c < slabs.count; ++c) {
-    const SlabTarget target = SlabOf(slabs, c);
-    float w[4] = {v[0], v[1], v[2], v[3]};
-    hip::exl3::RotateInputSegment(w, lane, first, target.suh, target.out, row,
-                                  slabs.pass_rows);
-  }
-}
 
 namespace {
 

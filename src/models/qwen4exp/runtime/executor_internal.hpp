@@ -111,54 +111,6 @@ constexpr std::uint32_t kPrefetchBlocks = 16;
 constexpr std::size_t kMixNextBytes = std::size_t{1} << 20;
 /// Most routed slots HcMixQ8Fused sums as the MoE epilogue.
 constexpr std::uint32_t kFusedMoeEpilogueSlots = kHcMixFusedMoeSlots;
-constexpr std::uint32_t kExl3PrefillTileRows = 64;
-
-struct Exl3PrefillLayout {
-  std::uint32_t assignments{0}, buckets{0};
-  std::size_t bytes{0};
-};
-
-inline bool PlanExl3Prefill(const Config& c, std::uint32_t rows,
-                            Exl3PrefillLayout* layout, std::string* error) {
-  if (rows == 0 || c.num_experts_used == 0 ||
-      c.num_experts_used > c.num_experts || c.hidden_size == 0 ||
-      c.expert_ff == 0) {
-    AssignError(error, "invalid EXL3 prefill scratch geometry");
-    return false;
-  }
-  const std::uint64_t assignments = std::uint64_t{rows} * c.num_experts_used;
-  const auto buckets =
-      std::min(assignments, std::uint64_t{c.num_experts} +
-                                assignments / kExl3PrefillTileRows);
-  if (assignments > std::numeric_limits<std::uint32_t>::max() ||
-      buckets > 65535) {
-    AssignError(error, "EXL3 prefill scratch exceeds device descriptor limits");
-    return false;
-  }
-  std::size_t bytes = 0;
-  const auto add = [&](std::uint64_t count, std::size_t element) {
-    if (count > (std::numeric_limits<std::size_t>::max() - bytes) / element)
-      return false;
-    bytes += static_cast<std::size_t>(count) * element;
-    return true;
-  };
-  if (!add(std::uint64_t{c.num_experts} + 1, sizeof(std::uint32_t)) ||
-      !add(assignments, sizeof(std::int32_t)) ||
-      !add(buckets, sizeof(Exl3ExpertBucket)) ||
-      !add(1, sizeof(std::uint32_t)) ||
-      !add(assignments * std::max(c.hidden_size, c.expert_ff),
-           sizeof(std::uint16_t)) ||
-      !add(assignments * c.hidden_size, sizeof(float)) ||
-      !add(assignments, sizeof(std::int32_t)) ||
-      !add(assignments, sizeof(std::int32_t))) {
-    AssignError(error, "EXL3 prefill scratch byte size overflows size_t");
-    return false;
-  }
-  *layout = {static_cast<std::uint32_t>(assignments),
-             static_cast<std::uint32_t>(buckets), bytes};
-  return true;
-}
-
 }  // namespace
 
 /// Keeps prompt arithmetic independent of chunk width. A scoped, per-thread

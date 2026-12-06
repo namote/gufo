@@ -63,6 +63,7 @@ constexpr auto names = std::to_array<std::string_view>({"embed",
                                                         "f32_gemm",
                                                         "q8_gemm",
                                                         "exl3",
+                                                        "exl3_wmma",
                                                         "half_norm",
                                                         "half_pair",
                                                         "half_residual",
@@ -121,9 +122,31 @@ void CheckProjectionBands() {
   }
   throw std::runtime_error("BF16 row band exceeded capacity");
 }
+void CheckExl3Rows() {
+  models::QwenLayerWeights weights;
+  ModelConfig config;
+  gufo::quant::exl3::DeviceLinear small{}, large{};
+  small.k = 512;
+  small.n = 256;
+  large.k = 8192;
+  large.n = 8192;
+  weights.ffn_gate.exl3 = &small;
+  weights.ffn_up.exl3 = &large;
+  for (unsigned rows : {1, 8, 9, 16, 17, 65}) {
+    const unsigned key =
+        (rows >= hip::kExl3WmmaMinRowsLarge ? LargeExl3Wmma : 0U) |
+        (rows >= hip::kExl3WmmaMinRows ? SmallExl3Wmma : 0U);
+    PromptFragment plan{{{}, 0}, config, weights, key, {}};
+    if (plan.Matrix(Wg, small.n, small.k).kernel !=
+            (rows >= 17 ? "exl3_wmma" : "exl3") ||
+        plan.Matrix(Wu, large.n, large.k).kernel !=
+            (rows >= 9 ? "exl3_wmma" : "exl3"))
+      throw std::runtime_error("EXL3 row class bound the wrong projection");
+  }
+}
 void CheckResidentPrograms() {
   hip::QwenModelPrograms model;
-  const hip::QwenProgramKey key{1, 0, true, true};
+  const hip::QwenProgramKey key{1, 0, 0, true, true};
   unsigned bindings = 0;
   const auto bind = [&] {
     ++bindings;
@@ -132,10 +155,11 @@ void CheckResidentPrograms() {
   const auto* first = &model.Get(key, bind);
   if (&model.Get(key, bind) != first || bindings != 1)
     throw std::runtime_error("session rebound resident 27B programs");
-  for (auto other : {hip::QwenProgramKey{2, 0, true, true},
-                     {1, 8, true, true},
-                     {1, 0, false, true},
-                     {1, 0, true, false}})
+  for (auto other : {hip::QwenProgramKey{2, 0, 0, true, true},
+                     {1, 8, 0, true, true},
+                     {1, 0, 17, true, true},
+                     {1, 0, 0, false, true},
+                     {1, 0, 0, true, false}})
     if (&model.Get(other, bind) == first)
       throw std::runtime_error("27B programs crossed policy or workspace");
 }
@@ -300,6 +324,7 @@ int main() {
   }
   CheckProjectionBands();
   CheckResidentPrograms();
+  CheckExl3Rows();
   CheckSingle();
   CheckQwenBatchPlans();
 }

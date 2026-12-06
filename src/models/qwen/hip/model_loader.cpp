@@ -367,6 +367,11 @@ std::size_t UploadExl3(models::QwenModelWeights& weights,
   auto storage = std::make_shared<models::QwenExl3Storage>();
   for (const auto* ref : refs) {
     const auto& h = *ref->exl3;
+    if (!quant::exl3::FastKernelsSupport(h.codebook, h.rate, h.k, h.n)) {
+      if (error_msg)
+        *error_msg = "unsupported EXL3 projection dimensions or trellis format";
+      return 0;
+    }
     storage->device_bytes +=
         align(h.TrellisBytes()) + align(h.k * 2U) + align(h.n * 2U);
   }
@@ -392,6 +397,7 @@ std::size_t UploadExl3(models::QwenModelWeights& weights,
   try {
     for (auto* ref : refs) {
       auto view = *ref->exl3;
+      view.BindFormat();
       view.trellis = copy(view.trellis, view.TrellisBytes());
       view.suh = copy(view.suh, view.k * 2U);
       view.svh = copy(view.svh, view.n * 2U);

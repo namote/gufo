@@ -44,22 +44,11 @@ __device__ __forceinline__ float ApplySign(float value, std::uint32_t word,
   return __uint_as_float(__float_as_uint(value) ^ flip);
 }
 
-/// In-place rotation of one 128-element segment held by kLanes = 128 / E
-/// consecutive lanes (lane l owns elements E·l .. E·l + E - 1, l being the
-/// lane index within the segment group). `signs` points at the segment's
-/// four sign words. Works for E = 2 (wave64), 4 (wave32) and larger.
+/// Natural-order butterflies on a segment, with E consecutive values per lane.
 template<unsigned E>
-__device__ __forceinline__ void RotateSegmentLanes(
-    float (&v)[E], const std::uint32_t* __restrict__ signs, unsigned lane) {
-  static_assert(E >= 1 && E <= kSegment && (kSegment % E) == 0 &&
-                (E & (E - 1)) == 0);
+__device__ __forceinline__ void Butterfly128(float (&v)[E], unsigned lane) {
+  static_assert(E && E <= kSegment && (E & (E - 1)) == 0);
   constexpr unsigned kLanes = kSegment / E;
-  const unsigned first = lane * E;
-#pragma unroll
-  for (unsigned j = 0; j < E; ++j) {
-    const unsigned element = first + j;
-    v[j] = ApplySign(v[j], signs[element / 32], element % 32);
-  }
 #pragma unroll
   for (unsigned length = 1; length < E; length <<= 1) {
 #pragma unroll
@@ -84,6 +73,24 @@ __device__ __forceinline__ void RotateSegmentLanes(
       v[j] = (lane & mask) != 0 ? other - v[j] : v[j] + other;
     }
   }
+}
+
+/// In-place rotation of one 128-element segment held by kLanes = 128 / E
+/// consecutive lanes (lane l owns elements E·l .. E·l + E - 1, l being the
+/// lane index within the segment group). `signs` points at the segment's
+/// four sign words. Works for E = 2 (wave64), 4 (wave32) and larger.
+template<unsigned E>
+__device__ __forceinline__ void RotateSegmentLanes(
+    float (&v)[E], const std::uint32_t* __restrict__ signs, unsigned lane) {
+  static_assert(E >= 1 && E <= kSegment && (kSegment % E) == 0 &&
+                (E & (E - 1)) == 0);
+  const unsigned first = lane * E;
+#pragma unroll
+  for (unsigned j = 0; j < E; ++j) {
+    const unsigned element = first + j;
+    v[j] = ApplySign(v[j], signs[element / 32], element % 32);
+  }
+  Butterfly128(v, lane);
 #pragma unroll
   for (unsigned j = 0; j < E; ++j) {
     v[j] *= kHadamard128Scale;

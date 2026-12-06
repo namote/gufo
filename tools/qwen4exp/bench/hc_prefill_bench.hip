@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "src/core/quant/exl3/device.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen4exp/hc_combine_reference.hpp"

@@ -7,25 +7,6 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
-namespace {
-
-struct Exl3DensePrefillArguments {
-  Exl3DensePrefillProblem problems[3];
-  unsigned count;
-};
-__global__ void PrepareExl3DensePrefillKernel(
-    Exl3DensePrefillArguments args, gufo::hip::Exl3RotateProblem* rotations,
-    gufo::hip::Exl3GemmProblem* gemms) {
-  const auto i = threadIdx.x;
-  if (i >= args.count)
-    return;
-  const auto p = args.problems[i];
-  rotations[i] = {p.x, p.x_stride, nullptr, p.suh, p.rotated, p.rows, 0};
-  gemms[i] = {p.trellis, p.svh, p.rotated, p.y, p.rows, p.trellis_rows};
-}
-
-}  // namespace
-
 using dense_gemm::AttentionProjectionOutput;
 namespace gemm = ::gufo::hip::gemm;
 using dense_gemm::kSsmProjectionTileTokens;
@@ -190,20 +171,6 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
       dim3(kThreads), 0, stream, qkvz, conv_w, history, convolved, n_tokens,
       channels, m);
   return hipGetLastError() == hipSuccess;
-}
-
-void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
-                             gufo::hip::Exl3RotateProblem* rotations,
-                             gufo::hip::Exl3GemmProblem* gemms,
-                             hipStream_t stream) {
-  if (problems.empty() || problems.size() > 3)
-    throw std::invalid_argument("EXL3 dense prefill requires 1..3 projections");
-  Exl3DensePrefillArguments args{};
-  args.count = static_cast<unsigned>(problems.size());
-  for (unsigned i = 0; i < args.count; ++i)
-    args.problems[i] = problems[i];
-  hipLaunchKernelGGL(PrepareExl3DensePrefillKernel, dim3(1), dim3(32), 0,
-                     stream, args, rotations, gemms);
 }
 
 // Loaded at executor creation (code_objects.hpp).

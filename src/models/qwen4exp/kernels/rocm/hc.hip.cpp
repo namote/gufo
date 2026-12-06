@@ -88,7 +88,7 @@ __global__ void HcMixEpilogueKernel(const float* xn, const float* gate,
       const std::uint32_t local = (w % 2) * hip::exl3::kSegment + 4 * l;
       float seg[4] = {row[local], row[local + 1], row[local + 2],
                       row[local + 3]};
-      const SlabTarget target = SlabOf(slabs, w / 2);
+      const auto target = SlabOf(slabs, w / 2);
       hip::exl3::RotateInputSegment(seg, l, blockIdx.y * kThreads + local,
                                     target.suh, target.out, t, slabs.pass_rows);
     }

@@ -42,7 +42,15 @@ struct BitRate {
     std::size_t tile_words) noexcept;
 
 /// Whether `codebook` supports `rate` (half-integer rates need mul1).
-[[nodiscard]] bool Supports(Codebook codebook, BitRate rate) noexcept;
+[[nodiscard]] constexpr bool Supports(Codebook codebook,
+                                      BitRate rate) noexcept {
+  if (rate.bits < 1 || rate.bits > 8)
+    return false;
+  if (rate.half)
+    return codebook == Codebook::kMul1 && rate.bits <= 3;
+  return codebook == Codebook::kMul1 || codebook == Codebook::k3Inst ||
+         codebook == Codebook::kMcg;
+}
 
 /// Values per 16 x 16 tile.
 inline constexpr int kTileSize = 256;
@@ -95,6 +103,9 @@ void HadamardBlocks(std::span<float> values) noexcept;
 void GemvReference(std::span<const double> x, const std::uint16_t* inner,
                    const std::uint16_t* suh, const std::uint16_t* svh,
                    std::size_t k, std::size_t n, std::span<double> y);
+void GemvReference(std::span<const float> x, const std::uint16_t* inner,
+                   const std::uint16_t* suh, const std::uint16_t* svh,
+                   std::size_t k, std::size_t n, std::span<float> y);
 
 /// FP16 helpers (round to nearest even, subnormals kept).
 [[nodiscard]] double HalfToDouble(std::uint16_t h) noexcept;

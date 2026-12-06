@@ -8,10 +8,10 @@
 #include <cstdint>
 #include <span>
 
-#include "src/core/quant/exl3/gemv.hpp"
+#include "src/core/quant/exl3/input_slabs.hpp"
+#include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
-#include "src/kernels/rocm/exl3/prefill_gemm.hpp"
 #include "src/kernels/rocm/ggml/sketch.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
@@ -20,7 +20,7 @@
 /// tier. Activations are row-major float32 [tokens][dim] unless noted; every
 /// launch is asynchronous on `stream`. Weights referenced here are device
 /// pointers in their GGUF encoding.
-#include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
+#include "src/core/quant/exl3/combine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
@@ -30,6 +30,11 @@ enum class AbliterationPoint : std::uint32_t;
 }  // namespace gufo::adapt
 
 namespace gufo::models::qwen4exp::rocm {
+using quant::exl3::Exl3PrefillMoeRows;
+#if defined(__HIPCC__)
+using quant::exl3::Exl3MoeSegment;
+using quant::exl3::Exl3PrefillMoeSegment;
+#endif
 /// Rows [previous span's end_row, end_row) use one session's device
 /// settings (qwen::AbliterationSettings::DeviceWords); null leaves them
 /// unchanged.
@@ -112,7 +117,7 @@ void AbliterationDetectorScores(const float* res, const float* directions,
                                 std::uint32_t rows, std::uint32_t hidden,
                                 std::uint32_t streams, hipStream_t stream);
 
-struct Exl3RouteTile;  // exl3_moe.hpp
+using quant::exl3::Exl3RouteTile;
 
 /// A four-lane combine's residual update left out of res (HcCombine
 /// defer_w): res[t][s][i] + block_out[t][i] * w[t * 4 + s].
@@ -121,40 +126,7 @@ struct DeferredResidual {
   const float* w{nullptr};
 };
 
-/// FP16 lane-major input slabs of the EXL3 decode projections that follow a
-/// producer epilogue (gufo::hip::LaunchExl3FastProjections / LaunchExl3FastMlp
-/// with input_rotated): consumer c's slab starts at out + c * 8 * k and holds
-/// the producer's rows rotated with suh[c], M = pass_rows
-/// (Exl3FastPassRows of the row count). count == 0: no slabs.
-/// Nonzero `row_major` (one consumer): the EXL3 prefill layout instead, the
-/// rotated rows [row][k] at `out`, the slab Exl3RotateRowsGrouped writes.
-struct Exl3InputSlabs {
-  const std::uint16_t* suh[gufo::hip::kExl3FastMaxGroup]{};
-  std::uint16_t* out{nullptr};
-  std::uint32_t count{0};
-  std::uint32_t pass_rows{0};
-  std::uint32_t k{0};
-  std::uint32_t row_major{0};
-};
-
-/// Host launch values, copied into kernel arguments before returning. The
-/// device descriptor tables may be reused on the same stream after GEMM;
-/// no mapped host descriptor is overwritten while the GPU still reads it.
-struct Exl3DensePrefillProblem {
-  const std::uint16_t* trellis;
-  const std::uint16_t* suh;
-  const std::uint16_t* svh;
-  const float* x;
-  std::size_t x_stride;
-  std::uint16_t* rotated;
-  float* y;
-  std::uint32_t rows;
-  std::uint32_t trellis_rows{0};
-};
-void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
-                             gufo::hip::Exl3RotateProblem* rotations,
-                             gufo::hip::Exl3GemmProblem* gemms,
-                             hipStream_t stream);
+using ::gufo::hip::exl3::Exl3InputSlabs;
 
 /// Tokens per pooled indexer key row. K/V rows (one per token) and pooled rows
 /// share a session's block table (src/core/hip/kv_block_table.hpp): logical

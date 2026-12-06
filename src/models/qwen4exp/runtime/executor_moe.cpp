@@ -30,6 +30,8 @@ struct Executor::MoePrograms {
     std::vector<core::plan::BoundLaunch> exl3_chunk;
     bool wmma{}, exl3{}, defer_wmma{}, half_mix{};
     RouterFusedLaunch router{};
+    gufo::hip::Exl3FastMlp shared_mlp{};
+    bool shared_prerotated{};
     WeightType gate{}, down{};
   };
   std::map<MoeFeatures, Cache> shapes;
@@ -118,10 +120,20 @@ struct Executor::MoeRun {
       ++e.cycle_diagnostics_.prefill_shared_overlaps;
     return true;
   }
-  bool shared_fast(const core::plan::BoundLaunch& op) {
-    return check(Exl3SharedMlp(l, x, s.shexp_gate, s.shexp_up, s.shexp_out,
-                               rows, shared_decode, stream(op), rotated),
-                 "shared EXL3 MLP launch failed");
+  void shared_fast(const core::plan::BoundLaunch& op) {
+    auto mlp = layer.shared_mlp;
+    mlp.gate_y = s.shexp_gate;
+    mlp.up_y = s.shexp_up;
+    mlp.out = s.shexp_out;
+    auto workspace = shared_decode.projection.FastWorkspace();
+    const bool pre = layer.shared_prerotated && rotated &&
+                     rows <= gufo::hip::kExl3FastRotatedRows;
+    if (pre) {
+      workspace.input = const_cast<std::uint16_t*>(rotated);
+      workspace.input_elements = shared_decode.rotated_input_elements;
+    }
+    gufo::hip::LaunchExl3FastMlp(mlp, x, mlp.gate->k, rows, workspace,
+                                 stream(op), pre);
   }
   bool shared_gate(const core::plan::BoundLaunch& op) {
     return e.GatedDense({stream(op), shared_decode, nullptr, converted},
@@ -319,8 +331,10 @@ struct Executor::MoeRun {
   }
 
   bool exl3_decode() {
-    for (std::uint32_t first = 0; first < rows; first += 64) {
-      const auto count = std::min(64U, rows - first);
+    for (std::uint32_t first = 0; first < rows;
+         first += gufo::hip::kExl3FastMaxRows) {
+      const auto count =
+          std::min<unsigned>(gufo::hip::kExl3FastMaxRows, rows - first);
       const auto assignment = std::size_t{first} * c.num_experts_used;
       // Raw down dots: Exl3RoutedCombine restores them in the epilogue.
       Exl3RoutedMlp(
@@ -346,7 +360,7 @@ struct Executor::MoeRun {
     const auto scratch = e.Exl3PrefillView();
     // Raw down dots stay packed; the combine below restores and sums them.
     Exl3PrefillExpertsRaw(l, x, s.ids, rows, c.num_experts_used,
-                          kExl3PrefillTileRows, scratch, e.stream_);
+                          quant::exl3::kPrefillTileRows, scratch, e.stream_);
     if (e.diagnostics_active_) {
       e.cycle_diagnostics_.prefill_expert_rows += rows;
       e.cycle_diagnostics_.expert_tile_reads_complete = false;
@@ -402,12 +416,14 @@ struct Executor::MoeRun {
     }
   };
   bool exl3_adapted() {
-    for (unsigned first = 0; first < rows; first += 64) {
+    for (unsigned first = 0; first < rows;
+         first += gufo::hip::kExl3FastMaxRows) {
       const decoder::ExpertOperands base{x, s.ids, nullptr, nullptr, s.down_e};
       const auto ports = base.Rows(first, c.hidden_size, used);
       const LoraRowScope scope(e, first);
-      Chunk chunk{*this, ports.input, ports.ids, ports.routed,
-                  std::min(64U, rows - first)};
+      Chunk chunk{
+          *this, ports.input, ports.ids, ports.routed,
+          std::min<unsigned>(gufo::hip::kExl3FastMaxRows, rows - first)};
       if (!e.RunLayerPlan(layer.exl3_chunk, &chunk, error))
         return false;
     }
@@ -509,7 +525,7 @@ struct Executor::MoeRun {
              ? MatrixSlots
              : 0U) |
         (rows <= e.scratch_rows_ ? FitsMoe : 0U) |
-        (rows >= 512 && rows <= e.scratch_rows_ &&
+        (quant::exl3::OverlapSharedPrefill(rows) && rows <= e.scratch_rows_ &&
                  e.exl3_shared_workspace_.input
              ? EarlyShared
              : 0U) |
@@ -517,7 +533,10 @@ struct Executor::MoeRun {
                  (reinterpret_cast<std::uintptr_t>(x) % 16) == 0
              ? FuseRouter
              : 0U) |
-        (rows <= 64 && slots <= kExl3FusedTileAssignments ? TilesReady : 0U) |
+        (rows <= gufo::hip::kExl3FastMaxRows &&
+                 slots <= kExl3FusedTileAssignments
+             ? TilesReady
+             : 0U) |
         (e.decode_overlap_ ? DecodeOverlap : 0U) |
         (converted.q8 ? InputQ8 : 0U) | (converted.half ? InputHalf : 0U);
     const auto& program = (*layer.cache)[key];
@@ -578,13 +597,14 @@ void Executor::PrepareMoePlans() {
     const bool same = a.type == b.type && a.rows == b.rows &&
                       a.cols == b.cols && a.experts == b.experts;
     const auto& p = exl3_.projection;
-    const gufo::hip::Exl3FastWorkspace ws{
-        p.fast_input,      p.fast_input_elements,
-        p.fast_counters,   p.fast_counter_count,
-        p.fast_down_input, p.fast_down_input_elements};
-    const gufo::hip::Exl3FastMlp mlp{
-        l.shexp_gate.exl3, l.shexp_up.exl3, sd.exl3, s_.shexp_gate,
-        s_.shexp_up,       s_.shexp_out,    sd.rows};
+    const auto ws = p.FastWorkspace();
+    layer.shared_mlp = {l.shexp_gate.exl3, l.shexp_up.exl3, sd.exl3, nullptr,
+                        nullptr,           nullptr,         sd.rows};
+    auto pre = ws;
+    pre.input = exl3_.rotated_input;
+    pre.input_elements = exl3_.rotated_input_elements;
+    layer.shared_prerotated =
+        full_shared && gufo::hip::Exl3FastMlpSupported(layer.shared_mlp, pre);
     const MoeFeatures f{
         .exl3 = a.exl3 != nullptr,
         .tile_router = a.exl3 && exl3_.route_arrivals,
@@ -599,8 +619,8 @@ void Executor::PrepareMoePlans() {
                        l.router.type == GgmlType::kF16 &&
                        l.router.cols == c.hidden_size,
         .shared_exl3 = full_shared && SideBranchAvailable(),
-        .shared_fast = l.shexp_gate.exl3 && l.shexp_up.exl3 && sd.exl3 &&
-                       gufo::hip::Exl3FastMlpSupported(mlp, ws),
+        .shared_fast = full_shared &&
+                       gufo::hip::Exl3FastMlpSupported(layer.shared_mlp, ws),
         .shared_prefill = full_shared,
         .group_gate = l.shexp_gate.exl3 && l.shexp_up.exl3 &&
                       l.shexp_gate.cols == l.shexp_up.cols,

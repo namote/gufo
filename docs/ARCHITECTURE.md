@@ -164,6 +164,7 @@ is created when its first kernel moves in:
 | Directory | Contents |
 | --- | --- |
 | `gemm/` | F16/BF16 row dots and tiled WMMA projections, strided and fused stores, and load-prepared hipBLASLt projections. GGUF quant and EXL3 prefill share tile geometry. |
+| `src/core/quant/exl3/` | EXL3 trellis and codebooks, H128 rotations, dense and expert projections, expert row tables, and prepared workspaces. The WMMA projection shares its contraction with `gemm/`. |
 | `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
 | `attention/` | WMMA causal prefill, decode, sparse block selection |

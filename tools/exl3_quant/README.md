@@ -33,7 +33,8 @@ task files that the production receipts pin by sha256:
 CPU evidence, and `ngram-full/FROZEN.json`. The drivers re-hash them before
 running. The two calibration tensors and the recipe live in
 [`archive/tools/exl3_quant/flash_next/`](../../archive/tools/exl3_quant/flash_next/).
-For a historical replay, copy those three files into the task directory mounted
+The same archive holds the original native MTP qualifier and C++ bridge so the receipt hashes remain verifiable. The active qualifier uses the `mtp_gufo_probe` CMake module to compare packed FCs against CPU F32, with and without the decode input store.
+For a historical replay, copy the archived inputs into the task directory mounted
 at `/task` alongside the scripts. The active tree also holds probes the
 receipts pin, such as the capture-lean and capture-static screens and the MTP
 qualifiers, and the files those probes import. The hosted test checks that

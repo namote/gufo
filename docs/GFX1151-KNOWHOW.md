@@ -29,6 +29,24 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Shared EXL3 projections (2026-12-07)
+
+Dense decode uses the existing 1/2/4/8-row trellis GEMV. Prefill chooses the
+shared FP16 WMMA projection at the recorded 9- or 17-row crossover, according
+to weight area and workspace capacity. Expert decode and bucketed WMMA accept
+the caller's token/slot expert IDs. This consolidation was compiled without a
+GPU run. Its throughput, end-to-end quality and production loss rate remain
+unmeasured.
+
+| Check | Previous rule | Model-definition rule and reason |
+| --- | --- | --- |
+| 27B grouped, sliced, wide, fused MLP; reference kernel | Identical GPU products or comparison with an F64 host path | Each product against CPU F32, relative L2 < 0.001. Reference error/peak < 0.00001. This detects shared projection errors. |
+| Input rotation | Identical FP16 bits | Compare with CPU H128 and actual input scale. The 27B row norm allows a relative 2⁻¹¹ + 8 F32 epsilons and absolute √K × 2⁻²⁵ for half storage. The expert coordinate check allows one FP16 bin. |
+| Wide, split prefill, hidden and logits | Equal GPU vectors | Compare each row with the CPU graph using (4 × layer count + 1) × 2⁻¹⁰ relative L2 for intermediate half stores. KV cancellation also limits extra error to the uncancelled control plus F32 epsilon and preserves greedy tokens. |
+| Expert gate, up, activation, down and combine; experiments | Identical floating outputs, or only a difference between two GPU results | Check the routed CPU dot, H128, SiLU and original slot-order sum. F32 intermediates use 1e-5 relative L2, rounded down/final stages 2e-3. Standalone projections use 1e-5 (F32) or 1e-3 (half). Large screens sample rows/channels per expert and check every value for finiteness. |
+| Native packed MTP qualification | Byte-identical rotation, native/candidate FC agreement | CPU rotation relative L2 ≤ 2⁻¹⁰ and packed FC relative L2 < 1e-4 against CPU F32 with the decode input store and ≤ 1e-3 against the unrounded F32 model projection. |
+| Real MTP audit and replayed output head | Equal candidate logits, carry or trace between executions | Compare both MTP histories with the CPU predictor; permit the control's relative RMS error plus 0.002. The full head against its CPU input must have relative RMS ≤ 0.002. The separate quality collector checks relative L2 ≤ 0.001 on a rotating 128-channel head block per position and on all differing blocks. These checks separate projection error from checkpoint, greedy and no-write invariants. |
+
 ## Shared GGML projections (2026-12-07)
 
 Decode streams packed weight rows and applies each block's scale and affine

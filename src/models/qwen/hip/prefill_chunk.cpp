@@ -382,8 +382,11 @@ struct PromptCall {
         {"f32_gemm", FamilyKernel<&F::f32_gemm>},
         {"q8_gemm", FamilyKernel<&F::q8_gemm>},
         {"exl3",
-         core::plan::ViewKernel<&F::projection,
-                                &QwenProjectionRows::Exl3<Exl3Pass::kPrefill>>},
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Exl3<
+                                                    Exl3Pass::kDecodeVerify>>},
+        {"exl3_wmma",
+         core::plan::ViewKernel<&F::projection, &QwenProjectionRows::Exl3<
+                                                    Exl3Pass::kPrefillGemm>>},
         {"writer_terms", FamilyKernel<&F::writer_terms>},
         {"half_writer_terms", FamilyKernel<&F::half_writer_terms>},
         {"writer_direction", FamilyKernel<&F::writer_direction>},
@@ -497,6 +500,13 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
     };
     unsigned common =
         (p->half ? Half : 0u) | (p->half && r.directions ? Direction : 0u);
+    for (auto member : text_matrices) {
+      const auto* exl = (w.*member).exl3;
+      if (!exl || arena_.GetMaxBatch() < Exl3WmmaMinRows(*exl))
+        continue;
+      common |= Exl3WmmaMinRows(*exl) == kExl3WmmaMinRowsLarge ? LargeExl3Wmma
+                                                               : SmallExl3Wmma;
+    }
     auto& layer = p->layers.emplace_back();
     layer.telemetry = ResolveQwenLayerRouteWithReasons(
         policy_, QwenExecutionMode::kPrefill, w.is_full_attention);
@@ -580,6 +590,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   run(programs.start);
   const bool half = UsesFp16Prefill(batch_size);
   const unsigned shape =
+      (batch_size >= kExl3WmmaMinRowsLarge ? LargeExl3Wmma : 0u) |
+      (batch_size >= kExl3WmmaMinRows ? SmallExl3Wmma : 0u) |
       (half ? Half : 0u) | (kvarn_pass ? KvarnShort : 0u) |
       (frame.settings ? Direction : 0u) |
       (IsFusedSwiGluGemmEpilogueSupported(

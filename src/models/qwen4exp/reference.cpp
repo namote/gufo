@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <numeric>
 
+#include "src/core/quant/exl3/cpu_projection.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 
@@ -54,7 +55,10 @@ void ReferenceModel::MatVec(const TensorRef& weight, std::uint64_t expert,
                             bool narrow_weights) {
   if (!weight.exl3.empty()) {
     std::vector<float> complete(weight.exl3[expert].view.n);
-    Exl3MatVec(weight.exl3[expert], x, complete, storage_ == Storage::kDecode);
+    const auto& host = weight.exl3[expert];
+    quant::exl3::GemvReferenceF32(host.view, host.input_blocks,
+                                  host.output_blocks, x, complete,
+                                  storage_ == Storage::kDecode);
     std::copy_n(complete.begin() + weight.output_begin, weight.rows,
                 out.begin());
     return;

@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "src/models/qwen4exp/kernels/rocm/exl3_prefill_combine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace gufo::tests::hc_combine_reference {

@@ -103,10 +103,36 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(qwen4exp_hc_prefill_bench PRIVATE
     gufo_qwen4exp)
 
+  # ctypes loads a shared object, so compile the four production operands
+  # with the module's position-independent settings.
+  set(mtp_probe_kernels
+    ${PROJECT_SOURCE_DIR}/src/models/qwen4exp/kernels/rocm/embed_norm.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen4exp/kernels/rocm/small_gemm.hip.cpp)
+  set_source_files_properties(${mtp_probe_kernels} PROPERTIES LANGUAGE HIP)
+  add_library(mtp_gufo_probe MODULE EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/exl3_quant/flash_next/native/mtp_gufo_probe.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/quant/exl3/format.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/quant/exl3/gemv.hip
+    ${mtp_probe_kernels})
+  target_link_libraries(mtp_gufo_probe PRIVATE gufo_qwen4exp)
+  set_target_properties(mtp_gufo_probe PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+
+  # These source-level experiments instantiate internal tile shapes.
+  foreach(topic IN ITEMS moe_glue moe_combine routed_gemv prefill_tile_variants dense_decode_verify prefill_shapes)
+    add_executable(qwen4exp_experiment_${topic} EXCLUDE_FROM_ALL
+      ${QFN_BENCH_DIR}/experiments/${topic}_bench.hip)
+    target_link_libraries(qwen4exp_experiment_${topic} PRIVATE gufo_qwen4exp)
+  endforeach()
+
+  foreach(topic IN ITEMS exl3_prefill exl3_wmma_threshold)
+    add_executable(${topic}_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/bench/${topic}_bench.hip)
+    target_link_libraries(${topic}_bench PRIVATE gufo_qwen4exp)
+  endforeach()
+
   # EXL3 prefill GEMM ceiling screen (tools/qwen4exp/bench):
   # production launchers against no-decode/WMMA-only/decode-only/warp-
-  # specialized variants. No extra options: the kernel copies keep the
-  # production prefill_fp16.hip flags, so their outputs compare bit for bit.
+  # specialized variants, with numeric checks against the CPU projection.
   add_executable(qwen4exp_exl3_wmma_ceiling_bench EXCLUDE_FROM_ALL
     ${QFN_BENCH_DIR}/exl3_wmma_ceiling_bench.hip)
   set_source_files_properties(

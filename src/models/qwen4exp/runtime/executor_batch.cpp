@@ -1202,12 +1202,15 @@ void Executor::BindMtpBatchPlans() {
         add("full", FamilyKernel<&H::full>, {{"x"}}, {{"logits"}});
       if (key == 1)
         add("mixed_head", FamilyKernel<&H::mixed_head>, {{"x"}}, {{"logits"}});
-      if (key == 2)
-        add("subset_exl3", FamilyKernel<&H::subset_exl3>, {{"x"}},
-            {{"logits"}});
-      if (key == 3)
-        add("subset", FamilyKernel<&H::subset>, {{"x"}}, {{"logits"}});
-      if (key != 2)
+      const bool trellis_subset = key == 2 && format_.exl3_weights;
+      if (key == 2) {
+        if (trellis_subset)
+          add("subset_exl3", FamilyKernel<&H::subset_exl3>, {{"x"}},
+              {{"logits"}});
+        else
+          add("subset", FamilyKernel<&H::subset>, {{"x"}}, {{"logits"}});
+      }
+      if (!trellis_subset)
         add("terms", FamilyKernel<&H::terms>, {{"x"}, {"logits"}},
             {{"logits"}});
       add("sample", FamilyKernel<&H::sample>, {{"logits"}}, {{"candidates"}});
@@ -1434,7 +1437,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                                  items[i].output.draft_subset)
                   ? a++
                   : b++;
-  if (diagnostics_active_ && full_head.exl3 != nullptr &&
+  if (diagnostics_active_ && format_.exl3_weights &&
       (mixed || subset_rows == 0))
     cycle_diagnostics_.head_segments += (vocab + 127) / 128;
   const Scratch base = s_;
@@ -1442,7 +1445,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     if (!AnyActive(items))
       return true;
     MtpHeadPass pass{*this, items, base, slot, subset_rows, error};
-    const unsigned key = mixed ? 1 : !subset_rows ? 0 : full_head.exl3 ? 2 : 3;
+    const unsigned key = mixed ? 1 : subset_rows ? 2 : 0;
     return core::plan::ExecutePlan(mtp_head_plans_[key], &pass);
   };
   if (!RunBatchPass(stream_, s_, base, body, error))

@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 
+#include "src/core/quant/exl3/cpu_projection.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 
@@ -77,17 +78,28 @@ void Projection(int bits, unsigned k, unsigned n, bool permute,
   for (unsigned j = 0; j < n; ++j)
     for (unsigned i = 0; i < k; ++i)
       sums[j] += rotated[i] * ex::HalfToDouble(inner[std::size_t{i} * n + j]);
+  std::vector<float> expected(n);
   for (unsigned j = 0; j < n; ++j) {
     double sum = 0;
     for (unsigned i = j / 128 * 128; i < j / 128 * 128 + 128; ++i)
       sum += sums[i] * (std::popcount((i % 128) & (j % 128)) % 2 ? -1 : 1);
     const auto dest = permute ? (n / 128 - 1 - j / 128) * 128 + j % 128 : j;
-    const auto expected =
-        static_cast<float>(sum * scale * ex::HalfToDouble(svh[j]));
-    Require(std::abs(actual[dest] - expected) <=
-                1e-10F + std::abs(expected) * 1e-6F,
+    expected[dest] = static_cast<float>(sum * scale * ex::HalfToDouble(svh[j]));
+    Require(std::abs(actual[dest] - expected[dest]) <=
+                1e-10F + std::abs(expected[dest]) * 1e-6F,
             "CPU projection differs from independent Sylvester formula");
   }
+  std::vector<float> f32(n);
+  ex::GemvReferenceF32(h.view, h.input_blocks, h.output_blocks, x, f32,
+                       decode_storage);
+  double error = 0, norm = 0;
+  for (unsigned j = 0; j < n; ++j) {
+    const double delta = double(f32[j]) - expected[j];
+    error += delta * delta;
+    norm += double(expected[j]) * expected[j];
+  }
+  Require(std::sqrt(error / std::max(1e-30, norm)) <= 1e-5,
+          "F32 trellis projection differs from independent Sylvester formula");
   if (decode_storage) {
     std::vector<float> ideal(n);
     q::Exl3MatVec(h, x, ideal);
@@ -105,8 +117,12 @@ void Projection(int bits, unsigned k, unsigned n, bool permute,
   view.rows = n - 128;
   std::vector<float> sliced(n - 128);
   q::cpu::MatVec(view, 0, x, sliced);
-  Require(std::equal(sliced.begin(), sliced.end(), actual.begin() + 128),
-          "indexer slice happened before the output Hadamard");
+  for (std::size_t j = 0; j < sliced.size(); ++j) {
+    const float reference = expected[128 + j];
+    Require(
+        std::abs(sliced[j] - reference) <= 1e-10F + std::abs(reference) * 1e-6F,
+        "CPU indexer slice differs from independent Sylvester formula");
+  }
 }
 
 void Permutations() {
