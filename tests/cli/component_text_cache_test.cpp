@@ -21,7 +21,6 @@
 #include <thread>
 #include <utility>
 
-#include "src/cache/retention.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/snapshot_pool.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
@@ -90,7 +89,6 @@ public:
   }
   cache::Rows retained_tokens_per_row{1};
   mutable std::size_t through_calls{};
-  bool UsesComponentCache() const override { return true; }
   TextRunnerDescriptor Descriptor() const override {
     return {.model_id = "component-fake",
             .state_abi = "component-fake-v1",
@@ -122,9 +120,6 @@ public:
   }
   std::string Decode(std::span<const TextRunnerToken>) const override {
     return "";
-  }
-  std::unique_ptr<TextRunnerState> CreateState() const override {
-    throw std::logic_error("legacy state must never be constructed");
   }
   // Image prompts carry their cache identity in the context.
   void SetPromptContext(

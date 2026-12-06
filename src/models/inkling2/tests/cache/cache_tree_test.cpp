@@ -133,10 +133,6 @@ public:
   std::string Decode(std::span<const TextRunnerToken>) const override {
     return "";
   }
-  std::unique_ptr<TextRunnerState> CreateState() const override {
-    throw std::logic_error("component runner");
-  }
-  bool UsesComponentCache() const override { return true; }
   std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
       cache::ResourceLedger&) const override {
     auto r = std::make_unique<ComponentCacheResources>();

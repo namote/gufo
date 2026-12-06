@@ -21,9 +21,9 @@ inline constexpr std::size_t kDefaultDiskStagingBytes = 1ULL << 20;
 // peer's decode round); queuing many lets one such wait drain them all.
 inline constexpr std::size_t kPersistenceReadAheadBytes = 48ULL << 20;
 // Transfer streams a disk write leaves free in the pool. Restores and
-// captures fail when they find no stream, and two slots' idle spills may hold
-// a 16-wide batch each, so keep both batches plus one more free. The
-// server's 96-stream pool, less two slot preservation leases and this
+// captures fail when they find no stream, and two concurrent reassignment
+// captures may hold a 16-wide batch each, so keep both batches plus one more
+// free. The server's 96-stream pool, less two slot preservation leases and this
 // reserve, leaves a write more streams than the 48 pieces (48 MiB) of
 // read-ahead it queues: about 64 decode rounds, ~3.4 s at ~54 ms per round,
 // for a 3.2 GB state.

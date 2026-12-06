@@ -187,13 +187,8 @@ void CheckLeasedGuard(const std::shared_ptr<const hip::QwenGpuModel>& model) {
                                      51, 52, 53, 54, 55, 56, 57, 58};
   for (int path = 0; path < 4; ++path) {
     auto facade_stream = pool.TryAcquire();
-    cache::LeasedSlot facade(
-        ledger, adapter, *facade_stream, {static_cast<std::uint64_t>(path + 1)},
-        cache::IdleSpillConfig{4096,
-                               [&]() -> std::unique_ptr<cache::Stream> {
-                                 return pool.TryAcquire();
-                               },
-                               [] { return false; }});
+    cache::LeasedSlot facade(ledger, adapter, *facade_stream,
+                             {static_cast<std::uint64_t>(path + 1)});
     auto lease = facade.Acquire();
     auto& executor = adapter.GetExecutor(lease.Execution());
     (void)executor.ForwardPromptBatch(prompt);

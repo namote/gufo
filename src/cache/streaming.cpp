@@ -518,7 +518,7 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
   for (const auto& source : sources)
     if (!source.copy_)
       throw std::logic_error("persistence source was already released");
-  // Preservation runs independently through slot guards/idle workers. Never
+  // Preservation runs independently through slot guards. Never
   // hold staging, a transfer stream, filesystem publication locks or a live
   // source pin while waiting. Foreground restore can therefore preempt us.
   const auto preservation_start = Clock::now();
@@ -532,8 +532,6 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
       CheckStop(stop);
       if (!source.rows_->IsValid())
         throw std::runtime_error("borrowed persistence source retired");
-      if (source.rows_->PreservationFailed())
-        throw std::runtime_error("borrowed persistence source spill failed");
       if (!source.rows_->Location())
         break;
       wake.wait_for(wait_guard, stop, std::chrono::milliseconds(1),
@@ -591,7 +589,7 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
   // alignment), so one such wait drains many pieces. Other pieces, and any the
   // queue does not hold, read in place. A write leases its streams only while
   // kReservedTransferStreams others stay free (ahead_lease), so foreground
-  // restores, captures and idle spills keep theirs.
+  // restores and captures keep theirs.
   const auto staging_bytes = impl_->staging.bytes.size();
   std::unique_lock read_ahead_lock(impl_->read_ahead_mutex, std::defer_lock);
   if (impl_->ahead_lease)

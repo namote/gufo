@@ -35,8 +35,13 @@
 #include "src/core/json.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "tests/cli/fake_text_cache.hpp"
+#include "tests/support/temporary_directory.hpp"
 
 namespace {
+using gufo::server::testing::FakeFrontier;
+using gufo::server::testing::FakeTextAdapter;
+using gufo::server::testing::FakeTextSlot;
 
 using gufo::server::ChatRequest;
 using gufo::server::TextDecodeSelection;
@@ -183,6 +188,8 @@ struct Event {
 };
 
 struct FakeControl {
+  std::optional<TemporaryDirectory> cache_directory;
+  std::function<void()> on_admission;
   void Log(Event event) {
     const std::lock_guard<std::mutex> lock(mutex);
     events.push_back(event);
@@ -293,7 +300,7 @@ struct FakeControl {
   std::atomic<gufo::server::MemoryFit> memory_fit{
       gufo::server::MemoryFit::kFits};
   std::atomic<std::size_t> memory_checks{0};
-  std::atomic<std::size_t> states_created{0};
+  std::atomic<std::size_t> states_bound{0};
   bool structured_output{false};
   bool vocabulary_failure{false};
   std::atomic<std::size_t> vocabulary_builds{0};
@@ -344,8 +351,12 @@ struct FakeControl {
 
 class FakeState final : public TextRunnerState {
 public:
-  explicit FakeState(std::shared_ptr<FakeControl> control)
-      : control_(std::move(control)) {}
+  FakeState(std::shared_ptr<FakeControl> control, FakeFrontier& state)
+      : control_(std::move(control)),
+        label(state.label),
+        position(state.position),
+        decode_count(state.decode_count),
+        frontier(state.frontier) {}
 
   ~FakeState() override { ReleaseRows(); }
   void ReleaseRows() noexcept {
@@ -376,10 +387,10 @@ public:
   std::vector<std::uint32_t> row_blocks;
   gufo::hip::KvBlockReservation row_reservation;
   std::shared_ptr<FakeControl> control_;
-  TextRunnerToken label{0};
-  std::size_t position{0};
-  std::size_t decode_count{0};
-  std::optional<TextRunnerToken> frontier;
+  TextRunnerToken& label;
+  std::size_t& position;
+  std::size_t& decode_count;
+  std::optional<TextRunnerToken>& frontier;
 };
 
 FakeState& RequireFakeState(TextRunnerState& state) {
@@ -536,9 +547,25 @@ public:
     return text;
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    control_->states_created.fetch_add(1, std::memory_order_relaxed);
-    return std::make_unique<FakeState>(control_);
+  std::unique_ptr<gufo::server::ComponentCacheResources>
+  CreateComponentCacheResources(gufo::cache::ResourceLedger&) const override {
+    auto adapter = std::make_unique<FakeTextAdapter>();
+    adapter->invalidated = [c = control_] { c->RecordInvalidation(); };
+    adapter->captured = control_->snapshot_callback;
+    return gufo::server::testing::FakeTextResources(std::move(adapter));
+  }
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    if (control_->on_admission)
+      control_->on_admission();
+    if (RequireFakeState(state).position != position)
+      throw std::logic_error("fake state and cache position disagree");
+  }
+  std::unique_ptr<TextRunnerState> BindComponentState(
+      gufo::cache::Adapter&, gufo::cache::Slot& slot) const override {
+    ++control_->states_bound;
+    return std::make_unique<FakeState>(control_,
+                                       static_cast<FakeTextSlot&>(slot).state);
   }
 
   [[nodiscard]] std::shared_ptr<const gufo::server::TextPromptContext>
@@ -783,39 +810,6 @@ public:
     return SelectNext(state, sampler);
   }
 
-  struct SnapshotState final : gufo::server::TextRunnerSnapshot {
-    explicit SnapshotState(const FakeState& state)
-        : label(state.label),
-          position(state.position),
-          decode_count(state.decode_count),
-          frontier(state.frontier) {}
-    TextRunnerToken label;
-    std::size_t position, decode_count;
-    std::optional<TextRunnerToken> frontier;
-    std::size_t PayloadBytes() const noexcept override {
-      return sizeof(SnapshotState);
-    }
-  };
-  std::size_t SnapshotPayloadBytes(const TextRunnerState&) const override {
-    return sizeof(SnapshotState);
-  }
-  std::unique_ptr<gufo::server::TextRunnerSnapshot> Snapshot(
-      const TextRunnerState& state) const override {
-    if (control_->snapshot_callback)
-      control_->snapshot_callback();
-    return std::make_unique<SnapshotState>(RequireFakeState(state));
-  }
-  void RestoreOrFork(
-      TextRunnerState& state,
-      const gufo::server::TextRunnerSnapshot& snapshot) const override {
-    auto& restored = RequireFakeState(state);
-    const auto& saved = dynamic_cast<const SnapshotState&>(snapshot);
-    restored.label = saved.label;
-    restored.position = saved.position;
-    restored.decode_count = saved.decode_count;
-    restored.frontier = saved.frontier;
-  }
-
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     const auto started = std::chrono::steady_clock::now();
     auto& fake = RequireFakeState(state);
@@ -972,7 +966,11 @@ std::unique_ptr<TextGenerationScheduler> MakeScheduler(
     TextPrefillPolicy prefill_policy = {},
     TextSchedulerPolicy scheduler_policy = {}) {
   auto runner = std::make_shared<FakeRunner>(control);
-  auto pool = std::make_shared<TextRunnerPool>(std::move(runner), capacity);
+  std::optional<gufo::server::TextRunnerDiskCacheOptions> disk;
+  if (control->cache_directory)
+    disk.emplace().directory = control->cache_directory->path();
+  auto pool =
+      std::make_shared<TextRunnerPool>(std::move(runner), capacity, disk);
   return std::make_unique<TextGenerationScheduler>(
       std::move(pool), prefill_policy, scheduler_policy);
 }
@@ -1024,8 +1022,10 @@ std::shared_ptr<FakeControl> SharedPrefixControl(bool snapshots) {
   auto control = std::make_shared<FakeControl>();
   control->max_context = 4096;
   control->prefill_capacity = 256;
-  if (snapshots)
+  if (snapshots) {
     control->snapshot_callback = [] {};
+    control->cache_directory.emplace("gufo-shared-prefix-test");
+  }
   return control;
 }
 
@@ -1350,7 +1350,7 @@ void TestRetainedHistoryBeatsSharedPrefixWait() {
   auto control = SharedPrefixControl(true);
   auto scheduler = MakeScheduler(control, 3);
   const auto history = SharedPrompt(1200, 7000, 100);
-  (void)scheduler->Submit(history, 1, 0.0F).Wait();
+  const auto previous = scheduler->Submit(history, 1, 0.0F).Wait();
   {
     const std::lock_guard<std::mutex> lock(control->mutex);
     control->block_prefill_label = 1;
@@ -1360,21 +1360,27 @@ void TestRetainedHistoryBeatsSharedPrefixWait() {
   // The next turn of the retained conversation shares more with its own
   // checkpoint than with the leader, so it must not wait for the leader.
   auto next_turn = history;
+  next_turn.insert(next_turn.end(), previous.tokens.begin(),
+                   previous.tokens.end());
   next_turn.insert(next_turn.end(), {9001, 9002, 9003});
   auto continuation = scheduler->Submit(next_turn, 2, 0.0F);
   control->ReleasePrefill();
   const auto c = continuation.Wait();
   (void)leader.Wait();
   Expect(c.shared_prefix_wait_ms == 0.0 &&
-             c.cached_prompt_tokens >= history.size(),
+             c.cached_prompt_tokens == history.size() + previous.tokens.size(),
          "a longer retained prefix is reused without waiting");
 }
 
 void TestAwaitedCheckpointSurvivesCachePressure() {
   auto control = SharedPrefixControl(true);
-  auto scheduler = MakeScheduler(control, 2);
-  // Fill every checkpoint record with unrelated conversations, as on a
-  // long-running server. Optional copies can no longer be admitted.
+  gufo::server::TextRunnerDiskCacheOptions disk{
+      .directory = control->cache_directory->path(),
+      .capacity_bytes = 32 << 10};
+  auto pool = std::make_shared<TextRunnerPool>(
+      std::make_shared<FakeRunner>(control), 2, disk);
+  auto scheduler = std::make_unique<TextGenerationScheduler>(pool);
+  // Keep admitting unrelated conversations past the disk's byte budget.
   for (TextRunnerToken label = 2; label < 200; ++label)
     (void)scheduler->Submit({label, 1, 2}, 1, 0.0F).Wait();
   {
@@ -2682,8 +2688,8 @@ void TestPendingLimitsRejectBeforeStateAdmission() {
     rejected = error.code() == TextGenerationErrorCode::kQueueFull;
   }
   Expect(rejected, "full pending queue rejects before admission");
-  Expect(control->states_created.load(std::memory_order_relaxed) == 1,
-         "rejected request cannot allocate another runner state");
+  Expect(control->states_bound.load(std::memory_order_relaxed) == 1,
+         "rejected request cannot acquire another runner state");
 
   control->ReleaseAdvance();
   Expect(active.Wait().tokens == ExpectedTokens(1, 4) &&
@@ -2760,7 +2766,7 @@ void TestExpiredQueuedRequestNeverConsumesState() {
   Expect(deadline_reported, "expired queued work reports a stable deadline");
   Expect(active.Wait().tokens == ExpectedTokens(1, 3),
          "expired queued work does not disturb active generation");
-  Expect(control->states_created.load(std::memory_order_relaxed) == 1,
+  Expect(control->states_bound.load(std::memory_order_relaxed) == 1,
          "expired queued work never creates or acquires another state");
 }
 
@@ -3137,7 +3143,7 @@ void TestMetricsDuringCacheAdmission() {
     auto control = std::make_shared<FakeControl>();
     std::binary_semaphore entered(0), release(0);
     std::atomic<bool> arm{false};
-    control->snapshot_callback = [&] {
+    control->on_admission = [&] {
       if (arm.exchange(false)) {
         entered.release();
         release.acquire();
@@ -3152,7 +3158,7 @@ void TestMetricsDuringCacheAdmission() {
     arm.store(true);
     auto next = scheduler->Submit({1, 10, 100, 11}, 1, 0.0F);
     Expect(entered.try_acquire_for(kTestTimeout),
-           "continuation admission captures its live checkpoint");
+           "continuation admission binds the restored runner state");
     Expect(metrics::RequestsProcessing().load() == processing_before + 1 &&
                metrics::RequestsDeferred().load() == deferred_before,
            "cache preparation remains visible as processing");
@@ -4055,7 +4061,10 @@ void TestSnapshotDoesNotBlockOtherRequests() {
     const std::vector<TextRunnerToken> prompt =
         history ? std::vector<TextRunnerToken>(2200, 1)
                 : std::vector<TextRunnerToken>{1, 10};
-    auto first = scheduler->Submit(prompt, 7, 0.0F);
+    TextRequestMetadata metadata;
+    if (history)
+      metadata.cache_prefix_tokens = 2048;
+    auto first = scheduler->Submit(prompt, 7, 0.0F, {}, false, metadata);
     const bool started = entered.try_acquire_for(kTestTimeout);
     auto second = scheduler->Submit({2, 20, 21, 22, 23, 24, 25}, 7, 0.0F);
     auto result = std::async(std::launch::async, [&] { return second.Wait(); });
@@ -4153,8 +4162,10 @@ void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
     // Keep the production prompt unit and model profile. The peer is longer
     // than that unit, so it has another turn after the held prefill.
     auto scheduler = MakeScheduler(control, older_waiter ? 3 : 2);
-    auto first =
-        scheduler->Submit(std::vector<TextRunnerToken>(2200, 1), 3, 0.0F);
+    TextRequestMetadata metadata;
+    metadata.cache_prefix_tokens = 2048;
+    auto first = scheduler->Submit(std::vector<TextRunnerToken>(2200, 1), 3,
+                                   0.0F, {}, false, metadata);
     Expect(entered.try_acquire_for(kTestTimeout),
            "partial prompt capture starts");
     std::optional<TextGenerationScheduler::Request> older;
@@ -4224,6 +4235,8 @@ void TestCapturesAtCapacityAllowQueuedProgress() {
       control->batched_multi_token_decode = multi;
       std::counting_semaphore<16> entered(0), release(0);
       std::atomic<std::size_t> captures{0};
+      if (history)
+        control->cache_directory.emplace("gufo-prefill-cancellation-test");
       control->snapshot_callback = [&] {
         if (captures.fetch_add(1) < capacity) {
           entered.release();
@@ -4236,7 +4249,7 @@ void TestCapturesAtCapacityAllowQueuedProgress() {
         TextGenerationScheduler::RequestMetadata metadata;
         // Exercise captures during prefill as well as after first-token
         // publication, including the single-slot admission deadlock.
-        metadata.cache_prefix_tokens = multi && !history ? 1 : 0;
+        metadata.cache_prefix_tokens = history ? 2048 : 0;
         auto prompt = std::vector<TextRunnerToken>(history ? 2200 : 2, 10);
         prompt.front() = static_cast<TextRunnerToken>(i + 1);
         requests.push_back(

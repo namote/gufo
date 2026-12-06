@@ -389,7 +389,7 @@ private:
 
 struct ComponentTextCache::Impl {
   struct Entry {
-    // Guard fallbacks outlive their slots. Idle pieces and capture/load work
+    // Guard fallbacks outlive their slots. Capture and restore operations
     // obtain fresh one-completion leases from the shared transfer pool.
     std::unique_ptr<cache::Stream> preservation;
     std::unique_ptr<cache::LeasedSlot> slot;
@@ -1016,15 +1016,7 @@ struct ComponentTextCache::Impl {
       entry->preservation = Stream();
       entry->slot = std::make_unique<cache::LeasedSlot>(
           ledger, *resources->adapter, *entry->preservation,
-          cache::SlotId{i + 1},
-          cache::IdleSpillConfig{1ULL << 20, resources->stream,
-                                 [this] {
-                                   const std::lock_guard lock(mutex);
-                                   return std::ranges::none_of(
-                                       entries,
-                                       [](const auto& e) { return e->busy; });
-                                 },
-                                 resources->reassignment_batch_size});
+          cache::SlotId{i + 1});
       entries.push_back(std::move(entry));
     }
     if (options) {
@@ -1253,7 +1245,6 @@ struct ComponentTextCache::Impl {
       entry->rewind.reset();
       entry->prompt_end.reset();
       entry->previous.reset();
-      entry->slot->StopIdleSpill();
     }
   }
   // Startup, after orphan reclamation (retirement refuses to run before it

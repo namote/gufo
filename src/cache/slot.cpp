@@ -1,7 +1,6 @@
 #include "src/cache/slot.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -94,7 +93,6 @@ struct RowState {
     }
     return true;
   }
-  bool idle_copy_failed{false};
 };
 struct LeaseState final : MutationGuard {
   struct Entry {
@@ -112,40 +110,22 @@ struct LeaseState final : MutationGuard {
   std::shared_ptr<SlotState> source;
   std::mutex mutex;
   std::list<Entry> rows;
-  // Foreground mutation can erase registrations. Reset this cursor whenever
-  // execution releases the slot; the idle worker never uses it while leased.
-  std::list<Entry>::iterator idle_next{rows.end()};
   // Conservative per-component upper bound of registered ends. Appends at
   // or beyond it skip the registry scan on every execution step.
   std::unordered_map<std::uint32_t, Rows> borrowed_end;
-  bool leased{false}, live{false}, spilling{false}, idle_failed{false};
-  bool idle_pending{false};
-  std::condition_variable_any changed;
-  std::optional<IdleSpillConfig> spill;
+  bool leased{false}, live{false};
   mutable std::mutex metrics_mutex;
   SpillMetrics metrics;
   std::stop_token stop;
   Slot* raw{};
   std::unique_ptr<Slot> slot;
-  LeaseState(ResourceLedger& l, Adapter& a, Stream& s, SlotId id,
-             std::optional<IdleSpillConfig> config)
+  LeaseState(ResourceLedger& l, Adapter& a, Stream& s, SlotId id)
       : ledger(l),
         adapter(a),
         stream(s),
-        source(std::make_shared<SlotState>()),
-        spill(std::move(config)) {
+        source(std::make_shared<SlotState>()) {
     if (!id.value)
       throw std::invalid_argument("zero slot identifier");
-    if (spill) {
-      if (!spill->piece_bytes || !spill->acquire_stream ||
-          !spill->device_idle || !spill->reassignment_batch_size ||
-          spill->reassignment_batch_size > 16)
-        throw std::invalid_argument("invalid idle spill configuration");
-      for (const auto& c : adapter.Components())
-        if (c.kind == ComponentKind::kAppendRows &&
-            c.row_bytes > spill->piece_bytes)
-          throw std::invalid_argument("spill piece smaller than a row");
-    }
     source->id = id;
     auto reservation = ledger.Reserve(ResourceCategory::kMetadata,
                                       sizeof(LeaseState) + sizeof(SlotState));
@@ -169,19 +149,16 @@ struct LeaseState final : MutationGuard {
                                                                 start)
         .count();
   }
-  // Execution is exclusive: either a foreground lease or one idle piece.
   // Row metadata remains independently synchronized for readers/persistence.
-  bool CopyPiece(const std::shared_ptr<RowState>& r, bool idle, bool release) {
+  void Copy(const std::shared_ptr<RowState>& r, bool release) {
     Rows first, end;
     std::span<std::byte> buffer;
     {
       std::lock_guard lock(r->mutex);
       if (r->Materialized() || r->Retired())
-        return true;
+        return;
       first = r->first + r->copied;
-      const auto count =
-          spill ? spill->piece_bytes / r->row_bytes : r->end - first;
-      end = first + std::min<Rows>(count, r->end - first);
+      end = r->end;
       buffer = r->buffer.subspan(r->copied * r->row_bytes,
                                  (end - first) * r->row_bytes);
       std::lock_guard source_lock(source->mutex);
@@ -201,37 +178,20 @@ struct LeaseState final : MutationGuard {
       }
     } pin{r};
     if (first != end) {
-      std::unique_ptr<Stream> leased_stream;
-      if (spill) {
-        const auto stream_start = Clock::now();
-        do {
-          leased_stream = spill->acquire_stream();
-          if (leased_stream)
-            break;
-          if (idle)
-            return false;
-          if (!release)
-            CheckStop();
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } while (true);
-        std::lock_guard metrics_lock(metrics_mutex);
-        metrics.stream_wait_ns += Nanoseconds(stream_start);
-      }
       const auto start = Clock::now();
-      auto copy = adapter.CopyRowsOut(*raw, r->component, first, end, buffer,
-                                      leased_stream ? *leased_stream : stream);
+      auto copy =
+          adapter.CopyRowsOut(*raw, r->component, first, end, buffer, stream);
       if (copy.Wait() != TransferResult::kSucceeded)
         throw std::runtime_error("borrowed row preservation failed");
       {
         std::lock_guard lock(metrics_mutex);
-        (idle ? metrics.idle_bytes : metrics.foreground_bytes) += buffer.size();
-        (idle ? metrics.idle_copy_ns : metrics.foreground_copy_ns) +=
-            Nanoseconds(start);
+        metrics.foreground_bytes += buffer.size();
+        metrics.foreground_copy_ns += Nanoseconds(start);
       }
       std::lock_guard lock(r->mutex);
       r->copied += end - first;
     }
-    if (!idle && !release)
+    if (!release)
       CheckStop();
     std::lock_guard lock(r->mutex);
     if (r->copied == r->end - r->first) {
@@ -242,11 +202,9 @@ struct LeaseState final : MutationGuard {
       r->category = r->charge.Info().category;
       r->completion.fetch_or(RowState::kMaterialized,
                              std::memory_order_release);
-      r->idle_copy_failed = false;
       r->closing = false;
       r->changed.notify_all();
     }
-    return true;
   }
   void Preserve(const std::shared_ptr<RowState>& r, bool release) {
     std::unique_lock lock(r->mutex);
@@ -265,7 +223,7 @@ struct LeaseState final : MutationGuard {
         while (true) {
           if (!release)
             CheckStop();
-          (void)CopyPiece(r, false, release);
+          Copy(r, release);
           lock.lock();
           if (r->Materialized())
             break;
@@ -288,80 +246,6 @@ struct LeaseState final : MutationGuard {
     else if (!r->changed.wait(lock, stop, [&] { return r->readers == 0; }))
       throw std::runtime_error(
           "slot lease cancelled while waiting for readers");
-  }
-  void RunIdle(std::stop_token cancelled) {
-    // Another slot's prefill keeps the device busy for seconds. Polling every
-    // millisecond wakes a core 1000 times a second: on Strix Halo, a core of
-    // an otherwise sleeping CCD costs ~4 W of the package limit the GPU
-    // shares, ~5% of a long prefill. Back off while deferred; the delay only
-    // postpones optional idle work.
-    constexpr auto kDeferMin = std::chrono::milliseconds(1);
-    constexpr auto kDeferMax = std::chrono::milliseconds(32);
-    auto defer = kDeferMin;
-    std::unique_lock lock(mutex);
-    while (!cancelled.stop_requested()) {
-      // No polling once retained ranges are complete. Only a released lease
-      // can add work; stop-aware waiting also lets facade destruction drain.
-      changed.wait(lock, cancelled, [&] {
-        return !leased && live && idle_pending && !idle_failed;
-      });
-      if (cancelled.stop_requested())
-        break;
-      if (leased || !live || idle_failed)
-        continue;
-      std::shared_ptr<RowState> candidate;
-      for (auto& it = idle_next; it != rows.end();) {
-        auto r = it->rows.lock();
-        if (!r) {
-          it = rows.erase(it);
-          continue;
-        }
-        // Buffer geometry is immutable; completion only accumulates. Keep
-        // the cursor on a partial range, but visit completed predecessors
-        // once instead of locking and rescanning them for every idle piece.
-        if (r->buffer.empty() ||
-            r->completion.load(std::memory_order_acquire)) {
-          ++it;
-          continue;
-        }
-        candidate = std::move(r);
-        break;
-      }
-      if (!candidate) {
-        idle_pending = false;
-        defer = kDeferMin;
-        continue;
-      }
-      spilling = true;
-      lock.unlock();
-      bool failed = false;
-      bool admitted = false;
-      try {
-        if (!cancelled.stop_requested() && spill->device_idle()) {
-          // Exhausted streams defer idle work, rather than retiring retention.
-          admitted = CopyPiece(candidate, true, false);
-        }
-      } catch (...) {
-        failed = true;
-        {
-          std::lock_guard row_lock(candidate->mutex);
-          candidate->idle_copy_failed = true;
-          candidate->changed.notify_all();
-        }
-        std::lock_guard metrics_lock(metrics_mutex);
-        ++metrics.idle_failures;
-      }
-      lock.lock();
-      spilling = false;
-      idle_failed = failed;
-      changed.notify_all();
-      if (admitted) {
-        defer = kDeferMin;
-      } else {
-        changed.wait_for(lock, cancelled, defer, [] { return false; });
-        defer = std::min(defer * 2, kDeferMax);
-      }
-    }
   }
   void Guard(ComponentId component, Rows first, Rows end, bool release) {
     if (end < first)
@@ -390,12 +274,6 @@ struct LeaseState final : MutationGuard {
   }
   void PrepareReassignment() {
     CheckStop();
-    if (spill && spill->reassignment_batch_size > 1) {
-      PrepareBatchedReassignment();
-      borrowed_end.clear();
-      CheckStop();
-      return;
-    }
     // Acquisition can refuse/cancel without mutating the old live frontier.
     // Actual adapter release remains nonthrowing and may retire on failure.
     for (auto it = rows.begin(); it != rows.end();) {
@@ -410,122 +288,6 @@ struct LeaseState final : MutationGuard {
     // Every registered range is now preserved; later guards need no scan.
     borrowed_end.clear();
     CheckStop();
-  }
-  void PrepareBatchedReassignment() {
-    struct Copy {
-      std::shared_ptr<RowState> rows;
-      std::unique_ptr<Stream> stream;
-      std::optional<Completion> completion;
-      Rows first, end;
-      std::span<std::byte> buffer;
-      Copy(std::shared_ptr<RowState> r, std::unique_ptr<Stream> s,
-           SlotState& source)
-          : rows(std::move(r)), stream(std::move(s)) {
-        std::lock_guard lock(rows->mutex);
-        first = rows->first + rows->copied;
-        end = rows->end;
-        buffer = rows->buffer.subspan(rows->copied * rows->row_bytes);
-        std::lock_guard source_lock(source.mutex);
-        if (source.generation.load(std::memory_order_relaxed) !=
-            rows->location.generation)
-          throw std::logic_error("spill source generation mismatch");
-        ++rows->readers;
-        rows->closing = true;
-      }
-      ~Copy() {
-        // Also on cancellation/submission failure, drain before releasing the
-        // source pin. An unpublished range can be copied again on retry.
-        if (completion)
-          (void)completion->Wait();
-        std::lock_guard lock(rows->mutex);
-        --rows->readers;
-        rows->closing = false;
-        rows->changed.notify_all();
-      }
-      void Finish() {
-        if (completion->Wait() != TransferResult::kSucceeded)
-          throw std::runtime_error("borrowed row preservation failed");
-        std::lock_guard lock(rows->mutex);
-        rows->copied += end - first;
-        rows->charge = rows->reservation.Convert();
-        rows->category = rows->charge.Info().category;
-        rows->completion.fetch_or(RowState::kMaterialized,
-                                  std::memory_order_release);
-        rows->idle_copy_failed = false;
-        rows->closing = false;
-        rows->changed.notify_all();
-      }
-    };
-    std::array<std::optional<Copy>, 16> copies;
-    std::size_t size = 0;
-    Clock::time_point started;
-    const auto finish = [&] {
-      if (!size)
-        return;
-      std::array<std::shared_ptr<RowState>, 16> completed;
-      std::size_t bytes = 0;
-      for (std::size_t i = 0; i < size; ++i) {
-        copies[i]->Finish();
-        bytes += copies[i]->buffer.size();
-        completed[i] = copies[i]->rows;
-      }
-      // Publish all rows before waiting for external readers: a reader can
-      // hold one source pin while waiting for another range in this batch.
-      for (std::size_t i = 0; i < size; ++i)
-        copies[i].reset();
-      {
-        std::lock_guard lock(metrics_mutex);
-        metrics.foreground_bytes += bytes;
-        metrics.foreground_copy_ns += Nanoseconds(started);
-      }
-      for (std::size_t i = 0; i < size; ++i)
-        Preserve(completed[i], false);
-      size = 0;
-    };
-    for (auto it = rows.begin(); it != rows.end();) {
-      CheckStop();
-      auto r = it->rows.lock();
-      if (!r) {
-        it = rows.erase(it);
-        continue;
-      }
-      ++it;
-      bool eligible;
-      {
-        std::lock_guard lock(r->mutex);
-        eligible = !r->buffer.empty() && !r->Materialized() && !r->Retired() &&
-                   (r->end - r->first - r->copied) * r->row_bytes <=
-                       spill->piece_bytes;
-      }
-      if (!eligible) {
-        finish();
-        Preserve(r, false);
-        continue;
-      }
-      if (size == spill->reassignment_batch_size)
-        finish();
-      const auto stream_start = Clock::now();
-      auto transfer = spill->acquire_stream();
-      if (!transfer && size) {
-        finish();
-        transfer = spill->acquire_stream();
-      }
-      while (!transfer) {
-        CheckStop();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        transfer = spill->acquire_stream();
-      }
-      {
-        std::lock_guard lock(metrics_mutex);
-        metrics.stream_wait_ns += Nanoseconds(stream_start);
-      }
-      if (!size)
-        started = Clock::now();
-      auto& copy = copies[size++].emplace(r, std::move(transfer), *source);
-      copy.completion.emplace(adapter.CopyRowsOut(
-          *raw, r->component, copy.first, copy.end, copy.buffer, *copy.stream));
-    }
-    finish();
   }
   void BeforeOverwrite(ComponentId c, Rows first, Rows end) override {
     Guard(c, first, end, false);
@@ -698,10 +460,6 @@ bool BorrowedRows::IsValid() const {
 std::size_t BorrowedRows::Bytes() const {
   return state_->bytes;
 }
-bool BorrowedRows::PreservationFailed() const {
-  std::lock_guard lock(state_->mutex);
-  return !state_->Materialized() && state_->idle_copy_failed;
-}
 ResourceCategory BorrowedRows::Category() const {
   std::lock_guard lock(state_->mutex);
   return state_->category;
@@ -806,10 +564,6 @@ void SlotLease::Release() noexcept {
   {
     std::lock_guard lock(state_->mutex);
     state_->leased = false;
-    state_->idle_next = state_->rows.begin();
-    state_->idle_failed = false;
-    state_->idle_pending = true;
-    state_->changed.notify_all();
   }
   state_.reset();
 }
@@ -937,22 +691,9 @@ void SlotLease::Commit() {
   Release();
 }
 LeasedSlot::LeasedSlot(ResourceLedger& ledger, Adapter& adapter, Stream& stream,
-                       SlotId id, std::optional<IdleSpillConfig> spill)
-    : state_(std::make_shared<detail::LeaseState>(ledger, adapter, stream, id,
-                                                  std::move(spill))) {
-  if (state_->spill)
-    worker_ = std::jthread(
-        [state = state_](std::stop_token stop) { state->RunIdle(stop); });
-}
-LeasedSlot::~LeasedSlot() {
-  StopIdleSpill();
-}
-void LeasedSlot::StopIdleSpill() {
-  if (worker_.joinable()) {
-    worker_.request_stop();
-    worker_.join();
-  }
-}
+                       SlotId id)
+    : state_(
+          std::make_shared<detail::LeaseState>(ledger, adapter, stream, id)) {}
 SlotLease LeasedSlot::Acquire(std::optional<BorrowedLocation> live,
                               std::stop_token stop) {
   const auto start = detail::LeaseState::Clock::now();
@@ -969,16 +710,7 @@ SlotLease LeasedSlot::Acquire(std::optional<BorrowedLocation> live,
               state_->source->generation.load(std::memory_order_relaxed))
         throw std::logic_error("stale live frontier");
     }
-    // Claim first so the worker cannot queue another piece. Drain the current
-    // piece before making the slot executable or changing its stop token.
     state_->leased = true;
-    if (!state_->changed.wait(lock, stop, [&] { return !state_->spilling; }) ||
-        stop.stop_requested()) {
-      state_->leased = false;
-      state_->idle_next = state_->rows.begin();
-      state_->changed.notify_all();
-      throw std::runtime_error("slot acquisition cancelled during idle spill");
-    }
     state_->stop = stop;
   }
   try {
@@ -1004,8 +736,6 @@ SlotLease LeasedSlot::Acquire(std::optional<BorrowedLocation> live,
     std::lock_guard lock(state_->mutex);
     state_->stop = {};
     state_->leased = false;
-    state_->idle_next = state_->rows.begin();
-    state_->changed.notify_all();
     throw;
   }
 }

@@ -248,7 +248,6 @@ if (ENGINE_ENABLE_HIP)
   endif()
   target_include_directories(gufo_hip_host PUBLIC ${PROJECT_SOURCE_DIR})
   add_library(gufo_cache_hip STATIC
-    src/core/hip/committed_backing.cpp
     src/core/hip/staging.cpp
     src/core/hip/transfer_pool.cpp)
   target_link_libraries(gufo_cache_hip PUBLIC gufo_cache gufo_hip_host hip::host)
@@ -256,10 +255,6 @@ if (ENGINE_ENABLE_HIP)
     target_compile_options(gufo_cache_hip PRIVATE -UNDEBUG)
   endif()
   if (GUFO_BUILD_TOOLS)
-    add_executable(cache_idle_spill_bench tests/cache/idle_spill_bench.cpp)
-    target_link_libraries(cache_idle_spill_bench PRIVATE gufo_cache_hip)
-    add_executable(cache_backing_bench tests/cache/backing_bench.cpp)
-    target_link_libraries(cache_backing_bench PRIVATE gufo_cache_hip)
     add_executable(cache_streaming_bench tests/cache/streaming_bench.cpp)
     target_link_libraries(cache_streaming_bench PRIVATE gufo_cache_hip)
   endif()
@@ -443,8 +438,6 @@ add_executable(gufo
   src/cli/transcribe/transcribe.cpp
   src/cli/video/video.cpp
   src/cli/serve/serve.cpp
-  src/cli/serve/continuation_cache.cpp
-  src/cli/serve/continuation_disk_store.cpp
   src/cli/serve/component_text_cache.cpp
   src/cli/serve/component_text_cache_capture.cpp
   src/cli/serve/component_text_cache_frontier.cpp
@@ -857,22 +850,12 @@ if (BUILD_TESTING)
       SKIP_RETURN_CODE 77)
   endif()
 
-  add_executable(continuation_cache_test
-    tests/cli/continuation_cache_test.cpp
-    src/cli/serve/continuation_cache.cpp)
-  target_link_libraries(continuation_cache_test PRIVATE gufo_core gufo_logging)
-  add_test(NAME continuation_cache_test COMMAND continuation_cache_test)
-  set_tests_properties(continuation_cache_test PROPERTIES
-    LABELS "cpu;server;cache;state;lifecycle")
-
   add_executable(component_text_cache_test
     tests/cli/component_text_cache_test.cpp
     src/cli/serve/component_text_cache.cpp
     src/cli/serve/component_text_cache_capture.cpp
     src/cli/serve/component_text_cache_frontier.cpp
     src/cli/serve/component_text_cache_lease.cpp
-    src/cli/serve/continuation_cache.cpp
-    src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
   target_link_libraries(component_text_cache_test PRIVATE gufo_cache_fake gufo_core gufo_logging)
@@ -893,35 +876,15 @@ if (BUILD_TESTING)
 
   add_executable(text_model_runner_test
     tests/cli/text_model_runner_test.cpp
-    src/cli/serve/continuation_cache.cpp
-    src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
     src/cli/serve/component_text_cache_capture.cpp
     src/cli/serve/component_text_cache_frontier.cpp
     src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp)
-  target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_core gufo_cache)
+  target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_core gufo_cache_fake)
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
   set_tests_properties(text_model_runner_test PROPERTIES
     LABELS "cpu;server;runner;cache;state;lifecycle")
-
-  # the disk-store suite exercises permission faults with chmod and lstat
-  if (NOT WIN32)
-  add_executable(continuation_disk_store_test
-    tests/cli/continuation_disk_store_test.cpp
-    src/cli/serve/continuation_disk_store.cpp
-    src/cli/serve/component_text_cache.cpp
-    src/cli/serve/component_text_cache_capture.cpp
-    src/cli/serve/component_text_cache_frontier.cpp
-    src/cli/serve/component_text_cache_lease.cpp
-  src/cli/serve/text_model_runner.cpp
-    src/cli/serve/continuation_cache.cpp)
-  target_link_libraries(continuation_disk_store_test PRIVATE gufo_logging gufo_core gufo_cache)
-  add_test(NAME continuation_disk_store_test
-    COMMAND continuation_disk_store_test)
-  set_tests_properties(continuation_disk_store_test PROPERTIES
-    LABELS "cpu;server;cache;disk;state;lifecycle")
-  endif()
 
   add_executable(logit_sampler_test tests/cli/logit_sampler_test.cpp)
   target_link_libraries(logit_sampler_test PRIVATE gufo_core)
@@ -931,15 +894,13 @@ if (BUILD_TESTING)
 
   add_executable(text_generation_scheduler_test
     tests/cli/text_generation_scheduler_test.cpp
-    src/cli/serve/continuation_cache.cpp
-    src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
     src/cli/serve/component_text_cache_capture.cpp
     src/cli/serve/component_text_cache_frontier.cpp
     src/cli/serve/component_text_cache_lease.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
-  target_link_libraries(text_generation_scheduler_test PRIVATE gufo_logging gufo_core gufo_cache)
+  target_link_libraries(text_generation_scheduler_test PRIVATE gufo_logging gufo_core gufo_cache_fake)
   add_test(NAME text_generation_scheduler_test
     COMMAND text_generation_scheduler_test)
   set_tests_properties(text_generation_scheduler_test PROPERTIES

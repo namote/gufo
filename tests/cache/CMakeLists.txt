@@ -1,23 +1,19 @@
 add_library(gufo_cache_fake STATIC fake_adapter.cpp)
+target_link_libraries(gufo_cache_fake PUBLIC gufo_cache)
 if (ENGINE_ENABLE_HIP)
-  add_executable(cache_backing_test backing_test.cpp)
-  target_link_libraries(cache_backing_test PRIVATE gufo_cache_hip gufo_cache_fake)
-  target_compile_options(cache_backing_test PRIVATE -UNDEBUG)
-  target_link_options(cache_backing_test PRIVATE
-    -Wl,--wrap=madvise
+  add_executable(cache_transfer_pool_test transfer_pool_test.cpp)
+  target_link_libraries(cache_transfer_pool_test PRIVATE gufo_cache_hip)
+  target_compile_options(cache_transfer_pool_test PRIVATE -UNDEBUG)
+  target_link_options(cache_transfer_pool_test PRIVATE
     -Wl,--wrap=hipHostMalloc -Wl,--wrap=hipMalloc
     -Wl,--wrap=hipHostRegister -Wl,--wrap=hipMallocManaged
     -Wl,--wrap=hipStreamCreateWithFlags -Wl,--wrap=hipEventCreateWithFlags
     -Wl,--wrap=hipMemcpyAsync -Wl,--wrap=hipEventRecord
     -Wl,--wrap=hipEventQuery -Wl,--wrap=hipEventSynchronize
     -Wl,--wrap=hipStreamSynchronize)
-  add_test(NAME cache_backing_test COMMAND cache_backing_test)
-  add_test(NAME cache_backing_restricted_test
-    COMMAND cache_backing_test --deny-long-term-pins)
-  set_tests_properties(cache_backing_test cache_backing_restricted_test PROPERTIES
-    LABELS "hip;gpu;gfx1151;cache" TIMEOUT 60)
+  add_test(NAME cache_transfer_pool_test COMMAND cache_transfer_pool_test)
+  set_tests_properties(cache_transfer_pool_test PROPERTIES LABELS "hip;gpu;gfx1151;cache" TIMEOUT 60)
 endif()
-target_link_libraries(gufo_cache_fake PUBLIC gufo_cache)
 add_executable(cache_adapter_lifecycle_test lifecycle_test.cpp)
 target_link_libraries(cache_adapter_lifecycle_test PRIVATE gufo_cache_fake)
 add_test(NAME cache_adapter_lifecycle_test COMMAND cache_adapter_lifecycle_test)
@@ -42,26 +38,6 @@ if (GUFO_BUILD_TOOLS)
   add_executable(cache_slot_bench slot_bench.cpp)
   target_link_libraries(cache_slot_bench PRIVATE gufo_cache_fake)
 endif()
-
-add_executable(cache_retention_test retention_test.cpp)
-target_link_libraries(cache_retention_test PRIVATE gufo_cache_fake)
-add_test(NAME cache_retention_test COMMAND cache_retention_test)
-set_tests_properties(cache_retention_test PROPERTIES LABELS "cpu;cache" TIMEOUT 30)
-
-if (GUFO_BUILD_TOOLS)
-  add_executable(cache_retention_replay retention_replay.cpp)
-  target_link_libraries(cache_retention_replay PRIVATE gufo_cache_fake)
-endif()
-
-if (GUFO_BUILD_TOOLS)
-  add_executable(cache_retention_bench retention_bench.cpp)
-  target_link_libraries(cache_retention_bench PRIVATE gufo_cache_fake)
-endif()
-
-add_executable(cache_idle_spill_test idle_spill_test.cpp)
-target_link_libraries(cache_idle_spill_test PRIVATE gufo_cache_fake)
-add_test(NAME cache_idle_spill_test COMMAND cache_idle_spill_test)
-set_tests_properties(cache_idle_spill_test PROPERTIES LABELS "cpu;cache" TIMEOUT 30)
 
 if (GUFO_BUILD_TOOLS)
   add_executable(cache_disk_bench disk_bench.cpp)

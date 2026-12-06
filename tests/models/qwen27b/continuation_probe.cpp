@@ -1,4 +1,4 @@
-// Model-local capacity and adapter step baseline, with committed D4 backing.
+// Model-local capacity and adapter step baseline, with pinned host staging.
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/core/hip/committed_backing.hpp"
+#include "src/core/hip/staging.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 
 namespace cache = gufo::cache;
@@ -63,8 +63,8 @@ int main(int argc, char** argv) {
     cache::ResourceLedger ledger(
         {capacity + metadata, capacity + metadata, 0, capacity});
     const auto commit_start = Clock::now();
-    gufo::hip::CommittedBackingPool backing(
-        ledger, {capacity + metadata, block_bytes, metadata});
+    auto storage = gufo::hip::PinnedStagingAllocator(ledger)(capacity);
+    auto backing = std::as_writable_bytes(storage.bytes);
     gufo::hip::TransferPool streams(2);
     const auto a_usage = adapter.GetExecutor(*slots[0]).GetMemoryUsage();
     const auto b_usage = adapter.GetExecutor(*slots[1]).GetMemoryUsage();
@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
               << ",scratch_bytes,"
               << a_usage.temporary_scratch_bytes +
                      b_usage.temporary_scratch_bytes
-              << ",committed_backing_bytes," << backing.CommittedBytes()
+              << ",committed_backing_bytes," << backing.size()
               << ",backing_commit_ms," << Ms(commit_start) << std::endl;
     const auto pattern = model->GetTokenizer().Encode(
         "The quick brown fox jumps over the lazy dog. Strix Halo executes this "
@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     auto& source = adapter.GetExecutor(*slots[0]);
     (void)source.ForwardPromptBatch(prompt);
     const auto positions = adapter.Positions(*slots[0]);
-    std::vector<gufo::hip::BackingBlock> blocks;
+    std::vector<std::span<std::byte>> blocks;
     std::vector<Piece> pieces;
     std::size_t cursor = block_bytes;
     std::size_t private_bytes = 0, row_bytes = 0;
@@ -108,17 +108,17 @@ int main(int argc, char** argv) {
       while (offset < total) {
         const auto unit = component.row_bytes ? component.row_bytes : 1;
         if (block_bytes - cursor < unit) {
-          auto block =
-              backing.TryAcquire(cache::ResourceCategory::kPrivateTail);
-          Require(bool(block), "checkpoint exceeds committed backing");
-          blocks.push_back(std::move(*block));
+          Require(blocks.size() < backing.size() / block_bytes,
+                  "checkpoint exceeds committed backing");
+          blocks.push_back(
+              backing.subspan(blocks.size() * block_bytes, block_bytes));
           cursor = 0;
         }
         const auto bytes =
             std::min(total - offset, (block_bytes - cursor) / unit * unit);
         auto stream = streams.TryAcquire();
         Require(bool(stream), "stream exhausted");
-        auto buffer = blocks.back().Bytes().subspan(cursor, bytes);
+        auto buffer = blocks.back().subspan(cursor, bytes);
         if (component.row_bytes)
           Wait(adapter.CopyRowsOut(*slots[0], component.id, offset / unit,
                                    (offset + bytes) / unit, buffer, *stream));
@@ -136,15 +136,12 @@ int main(int argc, char** argv) {
         private_capture_ms += Ms(component_start);
     }
     const auto capture_ms = Ms(capture_start);
-    for (auto& block : blocks)
-      block.Convert();
     const auto restore_start = Clock::now();
     adapter.BeginRestore(*slots[1], positions);
     for (const auto& piece : pieces) {
       auto stream = streams.TryAcquire();
       Require(bool(stream), "stream exhausted");
-      const auto buffer =
-          blocks[piece.block].Bytes().subspan(piece.begin, piece.bytes);
+      const auto buffer = blocks[piece.block].subspan(piece.begin, piece.bytes);
       if (piece.row)
         Wait(adapter.CopyRowsIn(*slots[1], piece.id, piece.first, piece.end,
                                 buffer, *stream));
@@ -155,19 +152,20 @@ int main(int argc, char** argv) {
     Require(adapter.Validate(*slots[1], positions), "complete restore failed");
     const auto restore_ms = Ms(restore_start);
     auto& destination = adapter.GetExecutor(*slots[1]);
-    auto staging = backing.TryAcquire(cache::ResourceCategory::kPrivateTail);
-    Require(bool(staging), "no verification staging block available");
+    Require(blocks.size() < backing.size() / block_bytes,
+            "no verification staging block available");
+    auto staging = backing.subspan(blocks.size() * block_bytes, block_bytes);
     for (const auto& piece : pieces) {
       auto stream = streams.TryAcquire();
       Require(bool(stream), "stream exhausted");
-      auto buffer = staging->Bytes().first(piece.bytes);
+      auto buffer = staging.first(piece.bytes);
       if (piece.row)
         Wait(adapter.CopyRowsOut(*slots[1], piece.id, piece.first, piece.end,
                                  buffer, *stream));
       else
         Wait(adapter.CapturePrivatePiece(*slots[1], piece.id, piece.first,
                                          buffer, *stream));
-      Require(std::ranges::equal(buffer, blocks[piece.block].Bytes().subspan(
+      Require(std::ranges::equal(buffer, blocks[piece.block].subspan(
                                              piece.begin, piece.bytes)),
               "restored device component differs");
     }

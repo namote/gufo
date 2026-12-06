@@ -14,7 +14,7 @@ inference and is not configurable.
 **Across requests.** Keeping that state alive after a response finishes, so
 the next turn of the same conversation does not recompute the prefix it shares
 with the previous one. This is what the rest of this document is about: the
-`ContinuationCache`, and the optional on-disk tier behind `--cache-disk`.
+component cache, and the optional on-disk tier behind `--cache-disk`.
 
 The second is where the important subtlety lives. What Gufo retains is **not**
 literally K/V tensors. It is an opaque snapshot owned by the model runner. For
@@ -42,9 +42,9 @@ rows the session cannot lend are first copied into bounded pinned host arenas.
 Disk transfers use fixed 1 MiB staging regardless of checkpoint size.
 
 The RAM snapshot cache described in the sections below (grid checkpoints, RAM
-retention priorities, the 128-record pool, automatic RAM budget) remains only
-for legacy runners; no served model uses it since DeepSeek V4 Flash was
-removed (2026-12-05). Earlier Qwen examples and
+retention priorities, the 128-record pool, automatic RAM budget) belonged to the retired
+`ContinuationCache`. All references below to legacy runners and their limits
+describe that implementation. Earlier Qwen examples and
 measurements describe that former implementation; they are historical
 evidence, rather than qualification of the component path.
 
@@ -960,10 +960,9 @@ Reading them:
   cancelled leader at once, checking waits, prefill work and uncached answers.
   `tests/cli/text_generation_scheduler_test.cpp` covers the same cases, plus
   runners without snapshots, without loading a model.
-- `tests/cli/continuation_cache_test.cpp`,
-  `tests/cli/continuation_disk_store_test.cpp` and
-  `tests/cli/text_model_runner_test.cpp` cover retention, admission, eviction
-  and the event sinks without loading a model.
+- `tests/cli/component_text_cache_test.cpp` and
+  `tests/cli/text_model_runner_test.cpp` cover slot reuse, snapshot admission
+  and disk restoration without loading a model.
 
 ## Known gaps
 

@@ -506,19 +506,10 @@ void CheckTransferAndGuardLifetime(const std::shared_ptr<qfn::Model>& model,
   stream.reset();
   destination.reset();
 
-  // The real slot guard leases a new independent transfer for every piece.
-  // The idle worker is kept dormant so each foreground mutation is the oracle.
   for (const int path : {0, 1, 2, 3, 4}) {
     cache::ResourceLedger ledger({1 << 30, 1 << 30, 1 << 30, 1 << 30});
-    IncompatibleStream unused;
-    cache::LeasedSlot leased(
-        ledger, adapter, unused, {1},
-        cache::IdleSpillConfig{
-            .piece_bytes = 4096,
-            .acquire_stream = [&]() -> std::unique_ptr<cache::Stream> {
-              return streams.TryAcquire();
-            },
-            .device_idle = [] { return false; }});
+    auto transfer = streams.TryAcquire();
+    cache::LeasedSlot leased(ledger, adapter, *transfer, {1});
     auto lease = leased.Acquire();
     auto& session = adapter.GetSession(lease.Execution());
     std::string error;

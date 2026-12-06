@@ -283,9 +283,7 @@ this lands.
 option-validation string chain in `inference_backend.cpp`; the 27B
 and Flash-Next runners inside `inference_backend.cpp` (5210 lines) move to
 their models; `src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
-Deleted as dead (every runner has `UsesComponentCache() == true`):
-`continuation_cache.*`, `continuation_disk_store.*` (3404 lines), their
-tests, the `UsesComponentCache` virtual and the old snapshot virtuals.
+
 ## 9. Limits are capacities
 
 - One `Capacities` value in runtime, fixed at load from the CLI, the model
@@ -359,7 +357,7 @@ Inkling plans on the CPU, so the plan vocabulary is not frozen on one model.
 | Stage | Work | Effort | Check |
 | --- | --- | --- | --- |
 | 0 | Do not merge `lora-fused`. LoRA fast path scope: head, attention, dense | decision | none |
-| 1 | Delete dead code: old continuation cache and tests, old snapshot virtuals, leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests |
+| 1 | Delete dead code: leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests |
 | 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass |
 | 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models |
 | 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps |

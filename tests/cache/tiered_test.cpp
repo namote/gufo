@@ -3,7 +3,6 @@
 #include <future>
 #include <new>
 
-#include "src/cache/retention.hpp"
 #include "tests/cache/tiered_fixture.hpp"
 
 namespace {
@@ -50,16 +49,14 @@ void DeeperDiskAndRAMEviction() {
     assert(f.disk.TryRetire(id, durable->Epoch()) == DiskRetireResult::kPinned);
   }
   f.index.Erase(durable_entry);
-  RetentionPolicy retention(f.ledger, f.index);
-  RetentionRequest request{f.tokens, f.adapter.CompatibilityIdentity(), {}};
-  assert(retention.Admit(request, [&] { return deep; }));
+  const auto deep_entry = f.index.Insert(deep, f.Resident());
   {
     auto lookup = f.index.Lookup(f.Query());
     f.index.AttachDurable(lookup.selected->entry, durable);
   }
   std::weak_ptr<const Checkpoint> weak = deep;
   deep.reset();
-  retention.Remove(id);
+  f.index.DropResident(deep_entry);
   assert(weak.expired());
   {
     auto lookup = f.index.Lookup(f.Query());

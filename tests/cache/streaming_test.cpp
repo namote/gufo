@@ -911,16 +911,14 @@ void LiveBorrowedSourcesPublishFromSlot() {
   assert(restored_rows == native);
   lease.Commit();
 }
-void StopWaitingBorrowedPublication(bool fail_idle) {
+void StopWaitingBorrowedPublication() {
   Directory dir;
   ResourceLedger ledger{{1 << 22, 1 << 21, 11, 4096}};
   DiskStore disk(ledger, dir.path, 1 << 20);
   StreamedStore streams(ledger, disk, 10, Allocate, Lease);
   Fixture fixture(ledger);
   FakeStream preservation;
-  LeasedSlot slot(
-      ledger, fixture.adapter, preservation, {1},
-      IdleSpillConfig{16, Lease, [fail_idle] { return fail_idle; }});
+  LeasedSlot slot(ledger, fixture.adapter, preservation, {1});
   auto lease = slot.Acquire();
   fixture.adapter.Append(lease.Execution(), fixture.manifest.tokens,
                          std::span(fixture.manifest.tokens).first(36));
@@ -937,26 +935,16 @@ void StopWaitingBorrowedPublication(bool fail_idle) {
   PersistenceQueue queue(ledger, streams, 2, 4096, [] { return true; });
   assert(queue.TrySubmit(
       PersistenceJob(ledger, Id(100), fixture.manifest, std::move(sources))));
-  if (fail_idle) {
-    fixture.adapter.FailNextTransfer();
-    lease.Commit();
-    queue.Drain();
-    assert(queue.Stats().failed == 1);
-    assert(rows->PreservationFailed());
-  } else {
-    queue.Stop();
-  }
+  queue.Stop();
   assert(!disk.Open({1}));
   assert(ledger.Snapshot().persistence_pinned_bytes == 0);
   // Cancellation does not retire retained source rows or consume their
   // reservation. The original live execution can still preserve them later.
   assert(rows->Location());
   assert(rows->IsValid());
-  if (!fail_idle)
-    lease.Commit();
+  lease.Commit();
   auto replacement = slot.Acquire();
   assert(!rows->Location());
-  assert(!rows->PreservationFailed());
 }
 void CancelRestore() {
   Directory dir;
@@ -1870,8 +1858,7 @@ int main() {
   ReadAheadDrainsOnFailureAndStop();
   BorrowedSourcesWaitWithoutBlockingForeground();
   LiveBorrowedSourcesPublishFromSlot();
-  StopWaitingBorrowedPublication(false);
-  StopWaitingBorrowedPublication(true);
+  StopWaitingBorrowedPublication();
   RoundTripAndFailures();
   CancelRestore();
   QueueBoundsAndYield();

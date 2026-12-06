@@ -130,8 +130,6 @@ if (ENGINE_ENABLE_HIP)
     "gpu;hip;dflash;dflash2;kernels")
   target_link_libraries(qwen_dflash_noncausal_attention_ops_test PRIVATE hip::host)
   add_library(qwen_serving_test_support STATIC
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp

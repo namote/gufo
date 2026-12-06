@@ -1314,7 +1314,6 @@ public:
     }
   }
 
-  [[nodiscard]] bool UsesComponentCache() const override { return true; }
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger) const override {
     auto resources = CreateHipComponentCacheResources(
@@ -1601,11 +1600,6 @@ public:
   }
   [[nodiscard]] bool IsControlToken(TextRunnerToken token) const override {
     return model_->GetTokenizer().IsSpecialToken(token);
-  }
-
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    throw std::logic_error(
-        "Qwen execution slots are owned by the component cache");
   }
 
   void PreparePrefixReuse(
@@ -2206,7 +2200,6 @@ public:
     }
   }
 
-  [[nodiscard]] bool UsesComponentCache() const override { return true; }
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const override {
     return CreateHipComponentCacheResources(
@@ -2668,11 +2661,6 @@ public:
   }
   [[nodiscard]] bool IsControlToken(TextRunnerToken token) const override {
     return model_->tokenizer().IsSpecialToken(token);
-  }
-
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    throw std::logic_error(
-        "Flash-Next execution slots are owned by the component cache");
   }
 
   void PreparePrefixReuse(

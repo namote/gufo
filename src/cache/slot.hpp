@@ -7,7 +7,6 @@
 #include <span>
 #include <stdexcept>
 #include <stop_token>
-#include <thread>
 #include <vector>
 
 #include "src/cache/adapter.hpp"
@@ -58,9 +57,6 @@ public:
   [[nodiscard]] std::optional<BorrowedLocation> Location() const;
   [[nodiscard]] std::shared_ptr<const void> Owner() const;
   [[nodiscard]] bool IsValid() const;
-  // An idle copy failed; foreground preservation may retry. Optional durable
-  // jobs must fail rather than wait indefinitely for an idle worker to resume.
-  [[nodiscard]] bool PreservationFailed() const;
   [[nodiscard]] std::size_t Bytes() const;
   [[nodiscard]] ResourceCategory Category() const;
   [[nodiscard]] PersistencePin PinPersistence() const;
@@ -147,27 +143,10 @@ private:
   std::shared_ptr<detail::LeaseState> state_;
   bool committed_{false};
 };
-struct IdleSpillConfig {
-  // At least one complete row must fit. Each piece leases a fresh stream;
-  // null means the pool is busy. Callbacks run outside metadata locks and must
-  // not acquire/stop this slot; metric queries are safe. Null defers idle
-  // work; foreground waits/retries.
-  // Throw for permanent failure (e.g. all pairs quarantined), never return
-  // null forever. Captured resources outlive the slot and its leases.
-  std::size_t piece_bytes;
-  std::function<std::unique_ptr<Stream>()> acquire_stream;
-  // Scheduler admission, checked before EVERY idle piece. False yields to
-  // device model work. Already submitted pieces drain before yielding.
-  std::function<bool()> device_idle;
-  // Cold reassignment may submit bounded complete ranges before waiting.
-  // Idle copies still yield after each piece. One preserves the serial path.
-  std::size_t reassignment_batch_size{1};
-};
 struct SpillMetrics {
   std::size_t idle_bytes{}, foreground_bytes{};
   std::uint64_t idle_copy_ns{}, foreground_copy_ns{}, stream_wait_ns{};
-  // Cold acquisition: active idle-piece drain plus required preservation and
-  // reader waits. Includes stream acquisition; excludes slot recreation.
+  // Time spent preserving rows and waiting for readers on cold acquisition.
   std::uint64_t residual_wait_ns{};
   std::size_t reassignments{}, idle_failures{};
 };
@@ -179,9 +158,7 @@ struct SpillMetrics {
 // waits for it outside metadata locks.
 class LeasedSlot {
 public:
-  LeasedSlot(ResourceLedger&, Adapter&, Stream&, SlotId,
-             std::optional<IdleSpillConfig> = {});
-  ~LeasedSlot();
+  LeasedSlot(ResourceLedger&, Adapter&, Stream&, SlotId);
   LeasedSlot(const LeasedSlot&) = delete;
   LeasedSlot& operator=(const LeasedSlot&) = delete;
   // No live argument means cold reassignment. Exact live reuse checks
@@ -195,13 +172,9 @@ public:
   [[nodiscard]] bool PreservationComplete() const;
   [[nodiscard]] bool ExecutionComplete() const;
   [[nodiscard]] SpillMetrics Metrics() const;
-  // Stop at a piece boundary, drain its completion and release source pins.
-  // Retained partial ranges stay borrowed and can finish in the foreground.
-  void StopIdleSpill();
 
 private:
   std::shared_ptr<detail::LeaseState> state_;
-  std::jthread worker_;
 };
 class SlotBusy final : public std::runtime_error {
 public:

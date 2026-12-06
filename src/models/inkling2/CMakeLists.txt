@@ -123,8 +123,6 @@ if (BUILD_TESTING)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
   target_link_libraries(inkling2_descriptor_test PRIVATE gufo_cache_fake
     gufo_core gufo_logging)
@@ -144,8 +142,6 @@ if (BUILD_TESTING)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
   target_link_libraries(inkling2_cache_tree_test PRIVATE gufo_inkling2
     gufo_cache_fake gufo_core gufo_logging)

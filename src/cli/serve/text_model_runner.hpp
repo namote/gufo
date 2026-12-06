@@ -20,7 +20,7 @@
 
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
-#include "src/cli/serve/continuation_cache.hpp"
+#include "src/cli/serve/continuation_types.hpp"
 #include "src/cli/serve/request_memory_budget.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
@@ -82,15 +82,6 @@ struct TextScoringPrompt {
 };
 
 struct TextRunnerCacheOptions {
-  /// Legacy (non-component) runners only: their in-process snapshot cache
-  /// takes min(model snapshot budget, kAutomaticMaxBytes) after session
-  /// allocation, with at most kMaxEntries snapshots. Component-cache runners
-  /// keep no RAM checkpoint tier: continuations reuse
-  /// the live slot (or a point kept with it: a rewind point or the held
-  /// prompt end, which with a disk lasts only while its write is queued), a
-  /// capture still queued for the disk, then the disk cache.
-  static constexpr std::size_t kAutomaticMaxBytes = std::size_t{32} << 30;
-  static constexpr std::size_t kMaxEntries = 128;
   /// Paged attention rows: bytes of the device KV block pool every session
   /// shares, taking blocks as it writes. Zero sizes the pool for every
   /// session at the full context. Runners without paged rows refuse a
@@ -103,7 +94,7 @@ struct TextRunnerDiskCacheOptions {
       std::size_t{8} * 1024U * 1024U * 1024U;
   std::filesystem::path directory;
   std::size_t capacity_bytes{kDefaultCapacityBytes};
-  /// Zero selects 1/8 of available host RAM, capped at capacity_bytes.
+  /// The component store rejects an explicit legacy staging budget.
   std::size_t staging_capacity_bytes{0};
   /// Shared prefixes shorter than this are cheaper to prefill than to restore.
   std::size_t shared_prefix_min_tokens{128};
@@ -584,10 +575,6 @@ public:
     return true;
   }
 
-  [[nodiscard]] virtual std::unique_ptr<TextRunnerState> CreateState()
-      const = 0;
-
-  [[nodiscard]] virtual bool UsesComponentCache() const { return false; }
   [[nodiscard]] virtual std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const;
   [[nodiscard]] virtual std::unique_ptr<TextRunnerState> BindComponentState(
@@ -771,50 +758,6 @@ public:
   /// device still accepts work. False means the context is permanently lost;
   /// a probe that is still pending at its bound reports true.
   [[nodiscard]] virtual bool DeviceUsable() const { return true; }
-
-  /// Captures an immutable exact continuation at CheckpointPosition(state).
-  ///
-  /// The default implementations fail explicitly for runners that do not
-  /// advertise the corresponding capabilities.
-  [[nodiscard]] virtual std::size_t SnapshotPayloadBytes(
-      const TextRunnerState& state) const;
-  /// May run on a capture worker while this state is frozen. Must not mutate
-  /// shared execution scratch; other sessions may execute concurrently.
-  [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> Snapshot(
-      const TextRunnerState& state) const;
-  /// Complete state before returning so export cannot introduce device copies
-  /// while the session resumes prefill. Defaults to the ordinary snapshot.
-  [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot>
-  SnapshotForPersistence(const TextRunnerState& state) const;
-
-  virtual void RestoreOrFork(TextRunnerState& state,
-                             const TextRunnerSnapshot& snapshot) const;
-
-  /// Returns the exact serialized bytes required by a persistent snapshot.
-  ///
-  /// Persistent serialization is separate from the in-memory snapshot layout:
-  /// a provider may retain GPU-private state in RAM while exposing a compact,
-  /// versioned disk representation.
-  [[nodiscard]] virtual std::size_t PersistentSnapshotPayloadBytes(
-      const TextRunnerSnapshot& snapshot) const;
-
-  /// Serializes one immutable snapshot into exactly-sized common-store staging.
-  ///
-  /// Returns the number of initialized bytes. It must equal
-  /// PersistentSnapshotPayloadBytes(snapshot).
-  [[nodiscard]] virtual std::size_t SerializePersistentSnapshot(
-      const TextRunnerSnapshot& snapshot,
-      std::span<std::uint8_t> destination) const;
-
-  using SnapshotSink = std::function<void(std::span<const std::uint8_t>)>;
-  /// Reads only immutable snapshot storage. May run on the persistence worker.
-  /// Host-backed providers stream directly without another payload allocation.
-  virtual void StreamPersistentSnapshot(const TextRunnerSnapshot& snapshot,
-                                        const SnapshotSink& sink) const;
-
-  /// Restores a version-compatible serialized payload into an existing state.
-  virtual void RestorePersistentSnapshot(
-      TextRunnerState& state, std::span<const std::uint8_t> payload) const;
 
   /// Named physical counters/budgets for diagnostics, never a fabricated total.
   [[nodiscard]] virtual std::string MemoryReport(const TextRunnerState&) const {

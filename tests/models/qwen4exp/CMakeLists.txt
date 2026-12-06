@@ -211,8 +211,6 @@ if (ENGINE_ENABLE_HIP)
     gufo_qwen4exp_reference)
 
   add_executable(qwen4exp_session_test EXCLUDE_FROM_ALL session_test.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/continuation_disk_store.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp

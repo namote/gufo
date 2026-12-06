@@ -618,11 +618,6 @@ public:
   [[nodiscard]] bool IsControlToken(g::TextRunnerToken token) const override {
     return tok_->IsSpecial(token);
   }
-  [[nodiscard]] std::unique_ptr<g::TextRunnerState> CreateState()
-      const override {
-    throw std::logic_error(
-        "Inkling 2 Mini execution slots are owned by the component cache");
-  }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return static_cast<std::uint32_t>(tok_->VocabSize());
   }
@@ -848,7 +843,6 @@ public:
   }
 
   // ---- state ----
-  [[nodiscard]] bool UsesComponentCache() const override { return true; }
   /// The server's HIP backing (snapshot arenas, staging, transfer streams)
   /// around this model's adapter.
   [[nodiscard]] std::unique_ptr<g::ComponentCacheResources>
