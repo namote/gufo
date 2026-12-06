@@ -461,7 +461,7 @@ void ShortSharedSystemPromptIsLearned() {
 // reuses nothing (cache_prompt=false) does not: the two run different passes.
 // On Qwen3.8-27B with KVarN the rows of a short pass attend to the quantized
 // prefix instead of FP16 in-pass rows, so their greedy text may differ (the
-// pass-3 "plain after adapted" probe, plan/shared/LORA-FOLLOWUP-BRIEF.md C27).
+// pass-3 "plain after adapted" probe).
 void LearnedBoundariesStayWithinTheirIdentity() {
   constexpr std::size_t kShared = 300;
   const auto conversation = [](TextRunnerToken salt) {

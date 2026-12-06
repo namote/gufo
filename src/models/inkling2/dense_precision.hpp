@@ -8,7 +8,7 @@
 // stay as stored. Q8_0 uses llama.cpp's rule (dspark_layout.hpp
 // QuantizeBf16ToQ8_0), byte for byte the tensors of Unsloth's Q8_0 files.
 // A matrix already stored as Q8_0 is used as it is. The default keeps the
-// file's types; plan/inkling2/I16-NOTES.md has the measurements.
+// file's types; docs/GFX1151-KNOWHOW.md "Inkling I16" has the measurements.
 #pragma once
 
 #include <optional>

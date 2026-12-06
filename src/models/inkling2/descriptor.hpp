@@ -21,7 +21,7 @@ inline constexpr std::string_view kStateAbi =
 inline constexpr std::string_view kModelId = "inkling-2-mini";
 
 /// The state ABI of sessions storing the global visits' K/V as `kv`: KVarN
-/// adds its type (plan/inkling2/I5-DESIGN.md §2.3).
+/// adds its type.
 [[nodiscard]] inline std::string Inkling2StateAbi(KvType kv) {
   std::string abi(kStateAbi);
   if (IsKvarn(kv))

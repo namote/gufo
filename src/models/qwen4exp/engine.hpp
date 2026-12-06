@@ -89,8 +89,8 @@ struct ModelOptions {
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
   /// Trunk attention K/V as KVarN records of width kvarn_bits, 4, 6 or 8
-  /// (`--kv-cache-type kvarn-k4v4|kvarn-k6v6|kvarn-k8v8`,
-  /// plan/exl3/archive/F1-KVARN-DESIGN.md); the MTP layer stays FP16.
+  /// (`--kv-cache-type kvarn-k4v4|kvarn-k6v6|kvarn-k8v8`); the MTP layer
+  /// stays FP16.
   bool kvarn = false;
   int kvarn_bits = 4;
   /// Recurrent state storage (`--recurrent-state`, kernels.hpp

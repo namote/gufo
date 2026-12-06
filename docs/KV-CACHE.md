@@ -29,7 +29,7 @@ and only when its tokens are an exact prefix of the new prompt.
 
 Qwen3.8-27B (AR and DFlash2), Qwen3.8-Flash-Next and Inkling 2 Mini (see
 [Inkling 2 Mini](#inkling-2-mini)) serve through the
-component cache of the [cache redesign](cache-redesign/RFC.md), which keeps
+component cache (`src/cache`), which keeps
 **no RAM checkpoints**: a request continues its session's live frontier, or
 restores a disk checkpoint, or prefills cold. Without `--cache-disk` only live
 frontiers are reused. See [component-cache budgets](#component-cache-budgets).
@@ -719,9 +719,7 @@ publication, restore and eviction, and the persistence queue and its
 full-queue rule. The CPU tests `inkling2_cache_tree_test` (the real Inkling
 adapter on this cache over a host-memory engine whose global rows live on
 real demand-mapped regions) and `inkling2_state_memory_test` cover it. The
-audit is [plan/inkling2/I4-AUDIT.md](../plan/inkling2/I4-AUDIT.md); the state
-memory design is
-[plan/inkling2/I6A-DESIGN.md](../plan/inkling2/I6A-DESIGN.md).
+state memory layout is described in `src/ext/session_state.hpp`.
 
 **State.** A token runs 48 layer visits: 8 full-attention (global) visits and
 40 sliding-window visits (1,024 rows). Each visit has a K and a V stream of
@@ -784,8 +782,7 @@ address translations first (`state_settles`). A page a checkpoint alone keeps
 is freed on the model thread once its last checkpoint drops.
 
 **KVarN (`--kv-cache-type kvarn-k4v2|kvarn-k4v4|kvarn-k6v6`).** The 8
-global visits can store their K/V as KVarN records
-([plan/inkling2/I5-DESIGN.md](../plan/inkling2/I5-DESIGN.md)); the default is
+global visits can store their K/V as KVarN records; the default is
 kvarn-k6v6 (I8: +0.000 KL on decode and +0.004 on prefill over fp16 at 9k,
 the same speed), and `--kv-cache-type fp16` keeps FP16 rows. The format and quantizer are the shared ones: a record holds one
 128-position group of a KV-head pair (256 channels, rotated by the

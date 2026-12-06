@@ -48,7 +48,7 @@ It is not general long-context throughput.
 Runs and rejected attempts are recorded in
 [the benchmarks](docs/models/qwen3.8-flash-next/BENCHMARKS.md),
 [the gfx1151 know-how](docs/GFX1151-KNOWHOW.md) and
-[the B-series summary](plan/exl3/B-SERIES-SUMMARY.md).
+[the B-series summary](archive/plan/exl3/B-SERIES-SUMMARY.md).
 
 **What the fork adds**
 

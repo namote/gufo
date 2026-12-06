@@ -19,7 +19,7 @@
 //                         [--prefill-step N] (default 2048, the HTTP
 //                         scheduler's single-session admission passes)
 //                         (mtp_trace.cpp; uses the production Session)
-// Recurrent-state quality (plan/upstream-sync2/V3-4-BRIEF.md):
+// Recurrent-state quality:
 //   --prompt-file P --tokens N --state-compare G [--batch B] [--context C]
 //   [--kv-cache-type fp16|kvarn-k4v4|kvarn-k6v6|kvarn-k8v8] [--json OUT]
 //   runs the first N prompt tokens in B-token prefill passes and G greedy

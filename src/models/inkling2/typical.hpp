@@ -7,7 +7,7 @@
 // rejects is still kept when Flash-Next's rule (sampling::TypicalProposal:
 // p > 0 and p >= min(0.09, 0.3 exp(-H)) under the row's sampling
 // distribution) and its guards allow it; the output then no longer follows
-// the sampling distribution exactly. See plan/inkling2/I7B-DESIGN.md §3.
+// the sampling distribution exactly.
 #pragma once
 
 #include "src/core/sampling.hpp"

@@ -2,7 +2,7 @@
 // them, retaining them for checkpoints and copying them for the cache, all
 // through mem::Region (src/ext/session_state.hpp). Host code, shared by the
 // engine and the CPU fake of the cache tests (tests/cache/fake_engine.cpp);
-// the device calls are the regions' backend. See plan/inkling2/I6A-DESIGN.md.
+// the device calls are the regions' backend.
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -51,7 +51,7 @@ void Session::EnsureRows(std::size_t end) {
 }
 
 void Session::BackRows(std::size_t first, std::size_t end, bool prefill) {
-  // KVarN (plan/inkling2/I5-DESIGN.md §3.1): the pass must fit the shared
+  // KVarN: the pass must fit the shared
   // group rules; it quantizes the groups that complete inside it.
   KvarnWrites writes;
   if (IsKvarn(kv_)) {

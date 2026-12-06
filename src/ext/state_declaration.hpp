@@ -5,8 +5,8 @@
 //
 // Copied from upstream Gufo src/mem/state_declaration.{hpp,cpp} and the
 // RegionShape part of src/mem/account.{hpp,cpp} (MIT, gufo-org/gufo 71440da3).
-// Our fork allocates these buffers whole (no demand mapping), see
-// plan/inkling2/I2-DESIGN.md §3.3.
+// Without demand mapping (src/ext/session_state.hpp) our fork allocates
+// these buffers whole: one zeroed allocation per declared buffer.
 #ifndef GUFO_EXT_STATE_DECLARATION_HPP_
 #define GUFO_EXT_STATE_DECLARATION_HPP_
 

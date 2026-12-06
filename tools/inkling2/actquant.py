@@ -15,7 +15,7 @@ MXFP8 (layers with ``compute_dtype: mxfp8``):
   The power-of-two scale is the smallest one with |x|max / 2**s < 464
   (OCP floor(log2 amax) - 8, plus one when the maximum would round above
   448). This is a hypothesis consistent with the official MXFP8 weights
-  (FORMAT.md section 3.3); the exact boundary convention at 464 is unknown.
+  (block maxima of 240..448 occur, 224 never does); the exact boundary convention at 464 is unknown.
 
 Both functions return the dequantized (fake-quantized) values in float32.
 """

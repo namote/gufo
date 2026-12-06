@@ -434,7 +434,7 @@ private:
   std::vector<LinearState> linear_;
   std::vector<AttentionState> attention_;
   float* ple_history_{nullptr};  ///< [PleConvHistory()][hc_dim]
-  /// KVarN trunk K/V (plan/exl3/archive/F1-KVARN-DESIGN.md): which rows are
+  /// KVarN trunk K/V: which rows are
   /// quantized, the current forward's plan and the FP16 sink/tail rows
   /// ([K|V][attention layer][kKvarnFp16Tokens][kv row]).
   bool kvarn_{false};
@@ -460,14 +460,13 @@ private:
   mutable NgramCounters ngram_counters_;
   std::uint32_t spec_base_{0};    ///< position before the speculative batch
   std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
-  /// The chained recurrent state (GdnChainWords; plan/serving/FN-F-NOTES.md
-  /// item 6): the update rows from ring slot chain_start_ that the states in
-  /// memory still lack, the FP16 rounding mask by slot, whether the pending
-  /// speculative batch chained its rows, and whether a failed chained pass
-  /// left the layers inconsistent (Executor::MaterializeGdn and chained
-  /// passes refuse until DropGdnChain). Mutable: const readers (snapshots,
-  /// captures) apply the chain, possibly from another thread, under
-  /// gdn_chain_mutex_.
+  /// The chained recurrent state (GdnChainWords): the update rows from ring
+  /// slot chain_start_ that the states in memory still lack, the FP16 rounding
+  /// mask by slot, whether the pending speculative batch chained its rows, and
+  /// whether a failed chained pass left the layers inconsistent
+  /// (Executor::MaterializeGdn and chained passes refuse until DropGdnChain).
+  /// Mutable: const readers (snapshots, captures) apply the chain, possibly
+  /// from another thread, under gdn_chain_mutex_.
   mutable std::mutex gdn_chain_mutex_;
   mutable std::uint32_t chain_start_{0};
   mutable std::uint32_t chain_rows_{0};
@@ -531,7 +530,7 @@ public:
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
     /// Trunk attention K/V as KVarN records of width kvarn_bits (4, 6 or 8)
-    /// with token-major values (plan/exl3/archive/F1-KVARN-DESIGN.md); the
+    /// with token-major values; the
     /// MTP layer stays FP16.
     bool kvarn{false};
     int kvarn_bits{4};

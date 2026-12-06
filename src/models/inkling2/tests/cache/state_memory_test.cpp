@@ -1,6 +1,6 @@
 // Demand-mapped session state (src/ext/session_state.*) on the CPU, over the
 // memfd page backend (memfd_pages.hpp: real second mappings, modelled stale
-// translations). Covered (plan/inkling2/I6A-DESIGN.md §6):
+// translations). Covered:
 //   demand mapping and the ledger; capacity and host-floor refusals;
 //   reservations; retention and copy-on-write (retained bytes unchanged,
 //   kept rows copied, no copy for appends past retained rows, a page two

@@ -1,6 +1,5 @@
-// KVarN K0 accuracy study for Qwen3.8 Flash-Next
-// (plan/exl3/archive/F1-DESIGN.md 3.2, following
-// plan/archive/gufo-upstream-port/KVARN.md K0): prefills a chat prompt with
+// KVarN K0 accuracy study for Qwen3.8 Flash-Next (following the 27B K0
+// study, tests/models/qwen27b/kvarn_k0.cpp): prefills a chat prompt with
 // FP16 KV in an autoregressive session, records the FP16 greedy continuation
 // and its logits, then for each configuration restores the prefilled state with
 // fake-quantized full-attention K/V rows and measures, per decode step, the KL

@@ -1,12 +1,11 @@
 #ifndef GUFO_KERNELS_ROCM_ADAPT_LORA_HPP_
 #define GUFO_KERNELS_ROCM_ADAPT_LORA_HPP_
 
-// Multi-LoRA shrink/expand for the per-session additive layer
-// (plan/shared/survey/host.md sections 3.2.3-3.2.6). Rows of a pass belong to
-// sessions in contiguous spans; each span names its session's device words
-// for one matrix: up to kMaxSessionLoras (slot, scale) pairs, slot -1 for
-// none. A slot is one adapter's (A, B) pair of that matrix in the model's
-// device slot table. Kernels read words and slots at run time, so a
+// Multi-LoRA shrink/expand for the per-session additive layer. Rows of a
+// pass belong to sessions in contiguous spans; each span names its session's
+// device words for one matrix: up to kMaxSessionLoras (slot, scale) pairs, slot
+// -1 for none. A slot is one adapter's (A, B) pair of that matrix in the
+// model's device slot table. Kernels read words and slots at run time, so a
 // captured graph follows changes of scales and adapter choice; only a
 // session turning a matrix ON or OFF changes the launched kernels.
 //

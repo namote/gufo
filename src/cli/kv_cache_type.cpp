@@ -31,8 +31,7 @@ struct TextModelKv {
 // Qwen3.8-27B: KVarN k4v2 by default (DefaultKvCacheType); fp16 stays the
 // QwenExecutionPolicy::Production() storage that explicit fp16 selects.
 // Flash-Next: __half k_cache/v_cache by default, KVarN k4v4 on request
-// (qwen4exp ModelOptions::kvarn,
-// plan/exl3/archive/F1-KVARN-DESIGN.md).
+// (qwen4exp ModelOptions::kvarn).
 constexpr TextModelKv kTextModels[] = {
     // Qwen3.8-27B also takes the rejected bf16 recurrent route.
     {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false, false,
@@ -41,9 +40,8 @@ constexpr TextModelKv kTextModels[] = {
      KvCacheType::kFp16, true, true, false},
     // Inkling 2 Mini: KVarN k6v6 for the global visits by default (I8: +0.000
     // KL on decode, +0.004 on prefill at 9k against fp16, the same speed, 2.5x
-    // smaller checkpoints; plan/inkling2/I8-RESULTS.md D-I5-1); fp16, k4v2 and
-    // k4v4 on request (src/models/inkling2/kvarn_layout.hpp,
-    // plan/inkling2/I5-DESIGN.md).
+    // smaller checkpoints); fp16, k4v2 and k4v4 on request
+    // (src/models/inkling2/kvarn_layout.hpp).
     {"inkling2_loop", "Inkling 2 Mini", "FP16", true, true, true, true, false,
      KvCacheType::kKvarnK6V6, false, false, false},
 };

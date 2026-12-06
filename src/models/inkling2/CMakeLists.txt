@@ -1,6 +1,6 @@
 # Inkling 2 Mini (inkling2_loop). Imported from upstream Gufo's extension
 # (src/models/inkling2/extension.cmake); this fork builds it in tree and the
-# server selects it by GGUF architecture. See plan/inkling2/I2-DESIGN.md.
+# server selects it by GGUF architecture.
 
 # The call dialect alone (tool_dialect and its JSON reader), host-only, for
 # the server's HTTP layer (openai_chat.cpp, via stream_dialect.hpp). The
@@ -102,7 +102,7 @@ if (BUILD_TESTING)
   target_link_libraries(inkling2_plan_test PRIVATE gufo_inkling2)
 
   # KVarN geometry, passes, plane rows, layout, option names and encode /
-  # decode against the CPU oracle (plan/inkling2/I5-DESIGN.md §7).
+  # decode against the CPU oracle.
   add_executable(inkling2_kvarn_test tests/kvarn_test.cpp)
   target_link_libraries(inkling2_kvarn_test PRIVATE gufo_inkling2
     gufo_kv_cache_type)
@@ -134,7 +134,7 @@ if (BUILD_TESTING)
   # The real cache adapter and component layout over a host-memory engine
   # (tests/cache/fake_engine.cpp, linked instead of engine.cpp and
   # state_access.cpp) on the serving cache: checkpoints, branch points,
-  # rewind points, idle release and disk (plan/inkling2/I4-AUDIT.md).
+  # rewind points, idle release and disk.
   add_executable(inkling2_cache_tree_test
     tests/cache/cache_tree_test.cpp
     tests/cache/fake_engine.cpp

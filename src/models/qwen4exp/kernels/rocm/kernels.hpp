@@ -211,9 +211,8 @@ bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
                         std::uint32_t n_tokens, std::uint32_t heads,
                         hipStream_t stream, const Exl3InputSlabs& slabs = {});
 
-/// One layer's KVarN K/V as the attention kernels read it
-/// (plan/exl3/archive/F1-KVARN-DESIGN.md 4). Position j of a query at position
-/// p is
+/// One layer's KVarN K/V as the attention kernels read it. Position j of a
+/// query at position p is
 ///   * a sink row for j < 128 (from staging in a chunk starting in the sink);
 ///   * a k4v4 token-major record row for 128 <= j < end: with `cells` (a
 ///     prompt chunk) end is p's cell start, the groups that ended before its
@@ -331,15 +330,14 @@ bool RestoreGdnLayers(const GdnRestoreLayers& layers, GdnStateFormat format,
 bool CopyGdnHistories(const GdnRestoreLayers& layers, std::uint32_t conv_elems,
                       hipStream_t stream);
 
-/// Chained recurrent state (upstream #1459, plan/serving/FN-F-NOTES.md item
-/// 6). A decode pass leaves its update rows (keys, decays, betas and errors
-/// in the GdnRollbackRecordFloats layout) in a per-layer ring of
-/// kGdnChainSlots instead of storing the state. The state in memory then
-/// lacks the `rows` rows from ring slot `start`; the next chained pass
-/// replays them with RestoreGdnState's arithmetic before its own rows, and
-/// ApplyGdnChains stores them for every other reader. The host flushes (the
-/// pass stores the replayed state first) before a pass would take the chain
-/// past kGdnChainRows, so a pass never overwrites a slot it replays.
+/// Chained recurrent state (upstream #1459). A decode pass leaves its update
+/// rows (keys, decays, betas and errors in the GdnRollbackRecordFloats layout)
+/// in a per-layer ring of kGdnChainSlots instead of storing the state. The
+/// state in memory then lacks the `rows` rows from ring slot `start`; the next
+/// chained pass replays them with RestoreGdnState's arithmetic before its own
+/// rows, and ApplyGdnChains stores them for every other reader. The host
+/// flushes (the pass stores the replayed state first) before a pass would take
+/// the chain past kGdnChainRows, so a pass never overwrites a slot it replays.
 inline constexpr std::uint32_t kGdnChainSlots = 24;
 inline constexpr std::uint32_t kGdnChainRows = 16;
 static_assert(kGdnChainSlots >= kGdnChainRows + 8);

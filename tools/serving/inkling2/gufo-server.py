@@ -30,8 +30,7 @@ IMAGE = 'ai-tools/gufo-eval:native-exl3-vision-rocm101'
 IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468'
 # Inkling 2 Mini: the official weights with native MXFP8 experts 20-23
 # (inkling-2-mini-official-mx8.gguf), our DSpark drafter (BF16 GGUF, quantized to
-# Q8_0 at load) and the BF16 vision projector, all in one folder (2026-11-29,
-# plan/inkling2/I12-BRIEF.md).
+# Q8_0 at load) and the BF16 vision projector, all in one folder (2026-11-29).
 MODEL = '/home/m2on/projects/models/llm/inkling-2-mini-gufo'
 TARGET = '/models/ink/inkling-2-mini-official-mx8.gguf'
 DSPARK = '/models/ink/dspark-inkling-2-mini-official.gguf'
@@ -45,13 +44,12 @@ TEMPERATURE = 1.0
 SAMPLING_PRESET = 'inkling2 official (temperature 1, top_p 1, top_k 0, min_p 0)'
 URL = 'http://127.0.0.1:18740'
 BIND_HOST = '0.0.0.0'
-# Native context 1,048,576 per session (no YaRN; user decision 2026-11-29,
-# plan/inkling2/I15-CONTEXT-1M.md). Session K/V rows are demand-mapped, so the context
+# Native context 1,048,576 per session (no YaRN; user decision 2026-11-29). Session K/V rows are demand-mapped, so the context
 # only bounds what a session may grow to. kvarn-k6v6 records (13,108 B/token over the 8
 # global visits) plus the DSpark drafter's global K/V (4,096 B/token) are 17.2 KB per
 # token, ~18 GB for a full 1M session: four full sessions (~72 GB at 17.2 KB/token) would not fit beside
 # what the server holds at ready (17.7 GiB weights, fixed per-session state,
-# workspaces; MemAvailable ~92 GB at ready, plan/inkling2/I12-NOTES.md). KV_POOL_BYTES
+# workspaces; MemAvailable ~92 GB at ready). KV_POOL_BYTES
 # below bounds all sessions' growing state together.
 CONTEXT = 1048576
 MAX_REQUEST_BYTES = 64 * 2**20

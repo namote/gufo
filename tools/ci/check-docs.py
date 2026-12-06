@@ -22,6 +22,7 @@ REQUIRED_DOC_FILES = [
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",
     "AGENTS.md",
+    "docs/ARCHITECTURE.md",
     "docs/CLI.md",
     "docs/DEVELOPMENT.md",
     "docs/RELEASING.md",
@@ -39,7 +40,9 @@ REQUIRED_DOC_FILES = [
 
 EXCLUDE_DIRS = {
     ".git", ".jj", ".direnv", "build", "Build", "result", "node_modules", ".cache",
-    "llama.cpp"
+    "llama.cpp",
+    # Retired documents, frozen as they were; their links are not maintained.
+    "archive"
 }
 
 # Regex to extract Markdown links: [label](target)

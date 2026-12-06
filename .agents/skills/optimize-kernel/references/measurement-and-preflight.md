@@ -80,9 +80,10 @@ and its date.
 
 ## Judging
 
-- **Per request and phase, 5 % and 10 ms**, never averaged (AGENTS.md). A gain
-  in total request time is not a phase pass ("Exact live-row routed
-  verification", 2026-11-02).
+- **Look per request and phase** (the harness flags 5 % and 10 ms); do not
+  hide a slow phase in an average. A slower phase is acceptable inside a net
+  gain when it is small and stated (AGENTS.md "Structure first") ("Exact
+  live-row routed verification", 2026-11-02).
 - **First pass flags are not regressions.** 89 of 692 timings crossed the gate;
   a cold reverse-order replay of the flagged ones left 6 of 216 above it, 48
   inconclusive ("c03 sampled decode after full host preflight", 2026-12-03).
@@ -97,9 +98,8 @@ and its date.
 - **Components do not add.** Changes that each won alone lost 1.27-1.66 % in
   combination ("Whole-model stream selection", 2026-11-02). Operator wins
   (2-3 %) are candidates until the whole model shows them.
-- State the adoption threshold before measuring and keep it; a sub-threshold
-  gain is rejected (`s_setprio` "not adopted (rule: > 2 %)": "Inkling
-  I10-I12", 2026-11-29). Record inconclusive results as inconclusive.
+- A gain smaller than the noise is not a gain (`s_setprio` under 2 %:
+  "Inkling I10-I12", 2026-11-29). Record noisy results as noisy.
 - A health-failed window qualifies nothing, including its control times
   ("Flash-Next Nix ROCm 10.1 prefill batch", 2026-11-01). A run that failed
   before inference is not a timing sample.

@@ -6,7 +6,7 @@
 //                   [--kv-cache-type fp16|kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
 //                   [--inkling-dense-precision stored|q8_0]
 //
-// With KVarN (plan/inkling2/I5-DESIGN.md §9) a prompt chunk reads the
+// With KVarN a prompt chunk reads the
 // earlier chunks' groups quantized and its own rows in FP16 (4,096-token
 // ubatches); --single feeds every token through the decode path, which reads
 // every complete group quantized, as generation does.

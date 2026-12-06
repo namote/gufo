@@ -32,8 +32,7 @@ Benchmarks and model tools are in
 EXL3 conversion pipeline is in [tools/exl3_quant/](../../../tools/exl3_quant/README.md).
 
 Most device code uses `-O3 -ffast-math -fno-finite-math-only`. The draft head
-and KVarN group quantizers require IEEE rounding. Moving a
-kernel or a shared helper between translation units can change its code,
-because interprocedural optimization sees a different set of callers. After
-such a move, compare the per-kernel code objects. See the note at the top of
-`kernels/rocm/kernels_internal.hpp`.
+and KVarN group quantizers require IEEE rounding. Moving a kernel or a shared
+helper between translation units can change its code; that is allowed, and
+is accepted by the quality and speed pass
+([docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md), numerics policy).

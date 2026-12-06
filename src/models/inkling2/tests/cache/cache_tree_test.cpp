@@ -1,4 +1,4 @@
-// Inkling 2 Mini on the component cache tree, on the CPU (plan/inkling2 I4).
+// Inkling 2 Mini on the component cache tree, on the CPU.
 //
 // The real Inkling2CacheAdapter and component layout (80 window rings as 2 MiB
 // private states, 16 global K/V append-row streams, convolution history,
@@ -20,7 +20,7 @@
 //       the old 27.5k-token cap keeps its pages, a restore into another slot
 //       maps them, writes after it stay apart, and whole allocation still
 //       works;
-//   (i) KVarN global visits (plan/inkling2/I5-DESIGN.md): the cases above
+//   (i) KVarN global visits: the cases above
 //       that do not count FP16 pages run again with kvarn-k4v2 records on
 //       demand-mapped pages and FP16 planes, and an fp16 and a KVarN server
 //       on one disk directory never reuse each other's checkpoints;
@@ -731,7 +731,7 @@ void EditedReplyRewindsToItsBoundary() {
   std::puts("(d) rewind points keep each edited turn's boundary");
 }
 
-// ---- (h) demand-mapped pages (plan/inkling2/I6A-DESIGN.md) ---------------
+// ---- (h) demand-mapped pages ---------------
 
 /// A rewind point deeper than the 27.5k tokens that host copies of every row
 /// allowed (I4-AUDIT.md §3): its rows are the session's retained pages.

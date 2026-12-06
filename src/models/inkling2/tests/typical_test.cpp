@@ -1,7 +1,7 @@
 // Typical acceptance of DSpark proposals (typical.hpp, host only): the rule
 // and its guards on Inkling's blocks, that it never runs (nor touches the
 // draw state) when off, greedy or guarded, and the exact window its
-// repetition guard opens (plan/inkling2/I7B-DESIGN.md §3).
+// repetition guard opens.
 #include "src/models/inkling2/typical.hpp"
 
 #include <cmath>

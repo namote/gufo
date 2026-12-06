@@ -7,8 +7,8 @@
 // A value is e4m3(q) x 2^(e - 127). For 10 <= e <= 246 every non-NaN code
 // maps to zero or a normal BF16, so the conversion is exact and the MXFP8
 // kernels see the same BF16 weights as the converter's BF16 expansion: they
-// keep the BF16 kernels' arithmetic and give the same bits
-// (plan/inkling2/I9-DESIGN.md). tools/inkling2/convert.py refuses exponents
+// keep the BF16 kernels' arithmetic and give the same bits.
+// tools/inkling2/convert.py refuses exponents
 // outside that range (the official ones are 113..118).
 #pragma once
 

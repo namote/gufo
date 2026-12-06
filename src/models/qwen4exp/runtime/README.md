@@ -16,7 +16,7 @@ model) and its `Session`s. The implementation is split by stage:
 | `executor_snapshot.{hpp,cpp}` | Session snapshots, prefill checkpoints, the saved-session format |
 | `executor_batch.cpp` | Batched decode across sessions |
 | `executor_internal.hpp` | Private helpers shared by the executor files |
-| [`../route_policy.hpp`](../route_policy.hpp) | Which shape-specialized kernel routes a model takes (fused HC mixer, QKV/SSM epilogues, row groups, WMMA prefill attention, ...); a route is off unless the dimensions equal the ones its kernel was written for, and the generic route named beside each predicate runs instead |
+| [`../route_policy.hpp`](../route_policy.hpp) | Which shape-specialized kernel routes a model takes (fused HC mixer, QKV/SSM epilogues, row groups, WMMA prefill attention, ...); a route is on when its kernel's shape rule accepts the launch, and the generic route named beside each predicate runs otherwise. Predicates that still test exact dimensions are debt to convert to shape rules |
 | [`../profiles.hpp`](../profiles.hpp) | The size profiles and everything decided per profile (dimensions, upload precision, kernels qualified, chat family, MTP cost table), one table |
 
 Decisions are taken in three places, each once:

@@ -44,5 +44,6 @@ independent. Snapshots bind complete model/projector identities and sampling mod
 Use the model quality runners before changing arithmetic, layouts or cache
 boundaries. Production routes compile for gfx1151 through Nix. GPU correctness
 builds are optimized with assertions; release binaries provide speed results.
-Pinned upstream source/license records remain beside imported kernels and under
-`reference/`. Do not add alternate runtime routes without measured benefit.
+Pinned source/license records remain beside the kernels that were imported
+and under `reference/`; import no more. Do not add alternate runtime routes
+without measured benefit.

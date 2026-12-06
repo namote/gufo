@@ -24,7 +24,7 @@ Status: the first-site pilot has expanded to **100 HC sites / 200 matrices**,
 including all three MTP HC sites. Bounded all-site collection and GPU generation
 are complete; native, production-loader, BF16 quality and throughput qualification
 have passed for plain GPTQ and are recorded separately in `build/exl3-hc/`. Do not treat file generation as
-runtime qualification. See the active [HC plan](../../../plan/exl3/HC-Q8-CALIBRATION.md).
+runtime qualification.
 
 The full path is `prepare_all_capture` → `run_all` / resumable `run_saved` →
 `package` → `qualify_quality` → `qualify_decode` → `qualify_runtime`. Saved successful captures,

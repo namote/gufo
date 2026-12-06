@@ -1,10 +1,9 @@
 #pragma once
 
-// Per-session multi-LoRA of the Inkling 2 engine (plan/shared/survey/host.md
-// section 3.2): device residency of every loaded adapter (LoraDevice,
-// uploaded once and shared by every session) and the launch helper the
-// engine's hooks call (LoraRun). A session's device words ([matrix]
-// [kMaxSessionLoras] slot and scale, Engine::ConfigureLora) pick its
+// Per-session multi-LoRA of the Inkling 2 engine: device residency of every
+// loaded adapter (LoraDevice, uploaded once and shared by every session) and
+// the launch helper the engine's hooks call (LoraRun). A session's device words
+// ([matrix] [kMaxSessionLoras] slot and scale, Engine::ConfigureLora) pick its
 // adapters; rows of sessions without words are left untouched, so an
 // unadapted row of a mixed batch keeps its bits.
 

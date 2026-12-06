@@ -1,7 +1,6 @@
 // The Inkling KVarN kernels (hip/kvarn.hpp) on random data, against the host
 // encoder (tests/kvarn_host.hpp, the CPU oracle's quantizer) and a
-// double-precision attention reference (GPU, no model file;
-// plan/inkling2/I5-DESIGN.md §9, run in I8).
+// double-precision attention reference (GPU, no model file).
 //
 //   inkling2_kvarn_ops_test [--type kvarn-k4v2|kvarn-k4v4|kvarn-k6v6]
 //

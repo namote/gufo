@@ -1,4 +1,4 @@
-// U4-5 screen (plan/upstream-sync/PLAN.md): upstream gufo eb1d52e6 (#894)
+// U4-5 screen: upstream gufo eb1d52e6 (#894)
 // HcMixQ8Fused, a decode batch's HC combine, Q8_0 down projection, SiLU
 // scale, Q8_0 up projection and mix epilogue in one work-list launch,
 // copied here as a candidate (not production) against this tree's

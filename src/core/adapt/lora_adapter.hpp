@@ -1,9 +1,8 @@
 #ifndef GUFO_CORE_ADAPT_LORA_ADAPTER_HPP_
 #define GUFO_CORE_ADAPT_LORA_ADAPTER_HPP_
 
-// LoRA adapters for the per-session additive layer (plan/shared/survey/host.md
-// section 3.2.1). Two file formats load into one in-memory form keyed by the
-// model's GGUF tensor names:
+// LoRA adapters for the per-session additive layer. Two file formats load into
+// one in-memory form keyed by the model's GGUF tensor names:
 //  - llama.cpp GGUF LoRA (`general.type = adapter`, `adapter.type = lora`),
 //    started from the ds41 branch's core/lora_adapter (b8973ccb0);
 //  - PEFT safetensors (`adapter_config.json` + `adapter_model.safetensors`),

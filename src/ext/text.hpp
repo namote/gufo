@@ -1,8 +1,7 @@
 // The extension text API (upstream gufo/ext/text.hpp) as this fork spells it:
 // aliases of the server's chat request types, plus the scanned tool-call
 // records an extension's tool dialect produces. Our fork has no extension
-// registry; runners implement gufo::server::TextModelRunner directly. See
-// plan/inkling2/I2-DESIGN.md §2.1 and §3.4.
+// registry; runners implement gufo::server::TextModelRunner directly.
 #ifndef GUFO_EXT_TEXT_HPP_
 #define GUFO_EXT_TEXT_HPP_
 

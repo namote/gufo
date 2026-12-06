@@ -1,11 +1,11 @@
 #ifndef GUFO_CORE_ADAPT_SCHEMA_HPP_
 #define GUFO_CORE_ADAPT_SCHEMA_HPP_
 
-// The per-session additive layer's model geometry (plan/shared/survey/host.md
-// section 3.2.1): which matrices a model has, which of them the runtime can
-// adapt, and how a LoRA file's tensor or module names map onto them. Each
-// model declares one constexpr role table (MatrixRule) and builds the
-// concrete schema from its configuration; nothing here knows a model.
+// The per-session additive layer's model geometry: which matrices a model has,
+// which of them the runtime can adapt, and how a LoRA file's tensor or module
+// names map onto them. Each model declares one constexpr role table
+// (MatrixRule) and builds the concrete schema from its configuration; nothing
+// here knows a model.
 
 #include <array>
 #include <cstddef>

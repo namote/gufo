@@ -1,4 +1,4 @@
-// Recurrent-state storage quality check (plan/upstream-sync2/V3-4-BRIEF.md):
+// Recurrent-state storage quality check:
 // runs one long prompt and a greedy continuation through the FP32-state
 // executor, then teacher-forces the same tokens through a compact-state
 // executor (fp16 by default, or the rejected bf16 route) and reports their

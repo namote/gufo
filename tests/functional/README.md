@@ -765,8 +765,6 @@ and continues the compacted conversation. Cold controls run after every warm
 request. The seed is a genuine model reply; tool calls/results and the summary
 are deterministic client-authored fixtures. This covers compaction mechanics,
 not a real client's summary generation or retention under RAM/disk pressure.
-The [card 01 results](../../docs/cache-redesign/cards/01-functional-coverage.md#results)
-record all scenario families, including failures on the legacy cache.
 
 Run `cache-transforms` in its own invocation. Its
 retried prompts end with a user turn after a tool result, and Qwen templates
@@ -903,8 +901,10 @@ control with the same focused history.
 Every request/phase is judged separately: all observed candidate times within
 margin pass; repeated separation from stable main fails; overlapping or variable
 timings stay inconclusive. Sample values and flag counts remain visible for
-stall investigation. Faster requests never offset slower ones. Fix regressions;
-inconclusive timings remain unqualified. Never widen margins to pass.
+stall investigation. The verdicts are leads, not the adoption decision: that
+is net gain over production ([AGENTS.md](../../AGENTS.md), Structure first). A
+small, stated loss in one phase is acceptable inside a net gain; wrong
+output, crashes and cache or cross-session leaks are defects to fix.
 
 Reports and logs survive failures. These checks complement the standard speed
 benchmark and numerical quality tests; they do not establish upstream model

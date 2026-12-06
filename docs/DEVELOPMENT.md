@@ -12,7 +12,9 @@ agents and contributors are in [AGENTS.md](../AGENTS.md).
 | --- | --- |
 | `src/cli` | Executable commands, terminal interfaces and HTTP adapters |
 | `src/core` | Shared runtime: GGUF loading, sampling, quantization, HIP helpers, diagnostics |
-| `src/models/<model>` | One model package: config, weights, engine, kernels, CPU reference |
+| `src/models/<model>` | One model: config, weight map, layer graph, CPU reference. Engines and kernels still found here are moving to the shared layers ([ARCHITECTURE.md](ARCHITECTURE.md)) |
+| `src/kernels` | Shared device code by op family |
+| `src/cache` | Shared continuation cache |
 | `src/eval` | HTTP capability evaluation |
 | `src/testing` | Test-only comparison helpers |
 | `tests` | Maintained fixtures and focused checks, mirroring `src` |
@@ -23,8 +25,10 @@ agents and contributors are in [AGENTS.md](../AGENTS.md).
 | `.github/workflows` | Hosted CI definition |
 | `artifacts`, `models` | Ignored local outputs and weights; never committed |
 
-Model code, kernels, tests, tools and numerical contracts stay with their model.
-A model package builds as its own static library and is attached in the root
+The structure and its rules are in [ARCHITECTURE.md](ARCHITECTURE.md) and the
+"Structure first" section of [AGENTS.md](../AGENTS.md): a model keeps its
+config, weight map, layer graph, tests and tools; kernels, executors and
+helpers are shared. A model package builds as its own static library and is attached in the root
 `CMakeLists.txt` with `add_subdirectory`; heavy CPU oracles are declared
 `EXCLUDE_FROM_ALL` so routine builds stay cheap.
 
@@ -127,9 +131,12 @@ such as `slow` or `external-model`. Add cheap host contracts to `gufo_pr_targets
 in [cmake/Checks.cmake](../cmake/Checks.cmake) only when they belong in every PR;
 model oracles stay out of the hosted set.
 
-**A model.** Create `src/models/<model>` with its own `CMakeLists.txt` exporting
-a `gufo_<model>` library, attach it with `add_subdirectory`, keep kernels under
-`kernels/` and the CPU reference behind `EXCLUDE_FROM_ALL`. Add tests under
+**A model.** Follow the new-model steps of "Structure first" in
+[AGENTS.md](../AGENTS.md): map the model onto [ARCHITECTURE.md](ARCHITECTURE.md)
+first. Create `src/models/<model>` with its own `CMakeLists.txt` exporting
+a `gufo_<model>` library, attach it with `add_subdirectory`, and keep the CPU
+reference behind `EXCLUDE_FROM_ALL`. Kernels it needs go into the shared
+kernel library, not the model directory. Add tests under
 `tests/models/<model>`, a row in [the model index](models/README.md), and the
 four required documents `README.md`, `BENCHMARKS.md`, `QUALITY.md` and
 `EXPERIMENTS.md` under `docs/models/<model>/`.

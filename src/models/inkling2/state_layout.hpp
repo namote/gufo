@@ -7,7 +7,7 @@
 // kWindowRows), so each of the 40 sliding-window visits' K and V is a private
 // state of the last kWindowRows rows at the boundary (row r at index
 // r - max(position - kWindowRows, 0), zero past the position): the rows a
-// continuation reads (plan/inkling2/I2-DESIGN.md §3.2). Everything else
+// continuation reads. Everything else
 // (conv state, logits of the last token, position and block framing) is
 // private state that is valid only at its exact boundary. With a DSpark drafter
 // the drafter's context rows (two window layers, one global layer, same row
@@ -15,7 +15,7 @@
 // proposals.
 //
 // With --kv-cache-type kvarn-*, each global target visit's K and V streams are
-// replaced by two components (plan/inkling2/I5-DESIGN.md §2.3): its KVarN
+// replaced by two components: its KVarN
 // records (append rows of one group, 128 positions, each) and its FP16 plane
 // (the sink and the tail, private state of the rows valid at the boundary).
 // The drafter's global layer stays FP16.

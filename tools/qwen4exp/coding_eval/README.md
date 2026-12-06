@@ -1,7 +1,7 @@
 # R5 coding evaluation
 
-Tools for the R5 "careful coding" steering set (see `plan/research/IDEAS.md`,
-R5): Python function problems with hidden edge-case tests, the model's own
+Tools for the R5 "careful coding" steering set (activation steering toward
+model answers, ITI style): Python function problems with hidden edge-case tests, the model's own
 answers, and a pass-rate comparison between settings. The problem set itself is
 data and lives outside the repository (`build/b1/r5-coding/`).
 

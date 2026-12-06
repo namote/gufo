@@ -431,7 +431,7 @@ public:
   void ProposeBatch(std::span<ProposeRequest> requests);
   void Step(Session& s, std::int32_t token, std::int32_t* argmax);
 
-  /// Per-session multi-LoRA (plan/shared/survey/host.md 3.2). AttachLoras
+  /// Per-session multi-LoRA. AttachLoras
   /// loads the `--lora` adapters onto the model's AdaptationSchema
   /// (adaptation.hpp) and uploads each once; false with *error. Without it
   /// (or with no specs) every pass keeps its routes and kernels.

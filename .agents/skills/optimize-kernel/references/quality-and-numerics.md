@@ -8,10 +8,12 @@ neutral, not a requirement for every change.
 
 ## References
 
-- **Independent reference first.** An F32 CPU reference (`reference_probe`),
-  itself checked against llama.cpp (within 0.1-0.2 nat per logprob, same top 5),
-  then GPU against both ("Qwen4 accuracy bring-up", 2026-12-04). Two Gufo paths
-  agreeing does not prove parity.
+- **Independent reference first.** An F32 CPU reference (`reference_probe`)
+  built from the model's official config and math, then GPU against it. On
+  the Qwen4 bring-up the reference and llama.cpp agreed within 0.1-0.2 nat
+  per logprob, same top 5 ("Qwen4 accuracy bring-up", 2026-12-04); such a
+  comparison is a cross-check, and a difference is a question to settle
+  against the definition. Two Gufo paths agreeing proves nothing.
 - Anchor thresholds on the unquantized reference; an emulated-quant reference
   is only an envelope (R-A vs R-B KLD 0.033-0.067, BF16 vs F32 activations
   0.0048) ("Inkling 2 Mini official conversion and CPU reference", 2026-11-29).
@@ -41,9 +43,9 @@ neutral, not a requirement for every change.
 - Long user-turn prose has a KL floor of about 0.1 even between correct
   implementations; measure long-range agreement on raw or model-turn text
   ("Inkling 2 Mini combined pass", 2026-11-29).
-- Tolerances are set before measuring and never widened to pass a change; a new
-  explicit screen may be added beside a failing one with its reason ("MTP 입력
-  보정과 shifted Lt 소형 검사", 2026-11-06).
+- Set tolerances before measuring. When one blocks a candidate that is a net
+  gain over production, relax or fix it and record why; do not tighten one
+  beyond what the decision needs (AGENTS.md "Structure first").
 
 ## Bit identity and device-code identity
 

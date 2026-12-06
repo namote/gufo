@@ -1,9 +1,8 @@
 #ifndef GUFO_CORE_ADAPT_SESSION_ADAPTATION_HPP_
 #define GUFO_CORE_ADAPT_SESSION_ADAPTATION_HPP_
 
-// Per-session choices of the additive layer (plan/shared/survey/host.md
-// section 3.2.2): which loaded LoRA adapters a request stacks, at which
-// scale, and the identity that salts its cache keys.
+// Per-session choices of the additive layer: which loaded LoRA adapters a
+// request stacks, at which scale, and the identity that salts its cache keys.
 
 #include <cstddef>
 #include <cstdint>
