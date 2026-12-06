@@ -196,13 +196,7 @@ void LoraRun(hipStream_t stream, const LoraSlot* slots, float* t,
 }
 
 hipError_t LoadLoraCodeObject() noexcept {
-  hipFuncAttributes attributes{};
-  if (const auto status = hipFuncGetAttributes(
-          &attributes, reinterpret_cast<const void*>(lora::LoraShrinkKernel));
-      status != hipSuccess)
-    return status;
-  return hipFuncGetAttributes(
-      &attributes, reinterpret_cast<const void*>(lora::LoraExpandKernel));
+  return lora::LoadLoraKernels();
 }
 
 }  // namespace gufo::models::inkling2

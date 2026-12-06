@@ -9,6 +9,43 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## LoRA track LF: adapted sessions keep the fast routes (Qwen4 and 27B), December 6, 2026 (design, not yet measured)
+
+Branch `lora-fast` (from `778a0cfeb`). Pass-3 costs this targets: Qwen4 all-projection r16 prefill 3535 -> 517 tok/s, AR decode 58.5 -> 25.8, MTP 80.9 -> 59.5; 27B head+attention r16 prefill -26 %, d8192 decode -13 %. Target: within about 10 % of unadapted. Nothing here has run on the GPU yet; the next combined pass measures it.
+
+**Cost profile from the code (pass-3 binary).**
+- The delta scratch held 64 rows, so every adapted projection launched a shrink/expand pair for each 64 rows. A 2048-token Qwen4 prefill made about 25k dense launches and about 61k routed-expert launches.
+- The shrink ran one block per row. Every routed assignment re-read its expert's A and B: about 1 GB per layer at 2048 tokens.
+- Adapted passes lost the WMMA routed experts (kRoutedFused). They fell back to per-expert Experts plus a separate Swiglu. That was the main prefill loss.
+- 27B lost its FP16 prefill whenever any layer was adapted.
+
+**Design.**
+- Shared kernels (`src/kernels/rocm/adapt/lora.hpp`):
+  - Templates over F32 or F16 input and output.
+  - The shrink groups up to 8 launch rows that share an A pointer and reads A once per group. Routed rows in token order use one row per block.
+  - The expand groups 32 rows that share B pointers.
+  - An optional expert-sorted row list (`LoraRows::list`, reusing RoutedCompact's padded buckets) lets the routed shrink/expand read each expert's A/B once per bucket. This is the SGMV-style grouping.
+  - The delta row stride is `LoraTRank(max rank)`, not 64. Chunks are sized from an 8 MiB budget on Qwen4 and 2 MiB on 27B (thousands of rows at r16), so a prefill projection is one shrink/expand pair.
+- Qwen4 routed experts (`WmmaAdaptedExperts`):
+  - Adapted passes keep the WMMA gate/up/down on the narrow tile map. Gate and up go to F32, the deltas are added over the sorted list, SwigluHalf makes F16, down goes to F16, then the down delta is added in F16.
+  - The deltas read the same F16 x the base GEMM reads, so adapted output bits change (small).
+  - The vec and Q4_K pair routes (decode and verify) now run adapted, with the deltas added before Swiglu.
+- 27B: adapted sessions keep the FP16 prefill.
+  - Hooks read the F16 rows the GEMM read. Writer deltas add after the fused residual add (before it when abliterating).
+  - An adapted FFN gate/up runs separate GEMMs, then the deltas, then a new `LaunchBatchedSwiGLUFp16`.
+- Hazard fixed: an overlapped Q8_0 shared expert (gate/up of 2048+ rows) on the side stream narrowed into `s_.x_half` and wrote the staging cache while the main stream's routed experts read it. The side stream now takes F16 only when the cache already holds its rows; otherwise it takes W8A8. Unadapted kernels are unchanged when the cache hits; the miss case was the race.
+- Tests:
+  - Strong-change scale projection in (0.75, 1.5): a doubled scale gives about 2.
+  - Qwen4 run-time scale 2 against scale 1, gamma in (1.5, 3): advisory for the indexer and ssm_alpha.
+  - 27B FP16-prefill change against FP32-chunk change.
+  - `qwen4exp.lora_ops` covers the sorted list.
+
+**Expected costs (estimates, to be measured).**
+- Launches: about 2 per adapted matrix per prefill chunk. That is about 600 per Qwen4 2048-token prefill, down from about 86k.
+- A/B bytes: about 1 per expert bucket.
+- Remaining floor: a separate expand is a read-modify-write of every output row, about 680 MB per layer at 2048 tokens for all projections. Prefill is expected at 15-25 % below unadapted, not 10 %. Reaching 10 % needs the expand fused into the GEMM epilogues (next step).
+- Decode stays launch-bound: about 2 launches per adapted matrix per token (about 1000 for all projections), with the fused routes the brief lists (QKV epilogue, router, shared staged/gated, FfnHalfMix, SsmHalfMixer) still off for adapted passes. Expected AR decode about 35-45 tok/s against 58.5. A batched multi-matrix shrink across the matrices that share an input is the next lever.
+
 ## Combined pass 3: multi-LoRA on every projection (Qwen4, 27B, Inkling 2), Inkling 2 generic experts, December 6, 2026 (no deployment change)
 
 Brief `plan/shared/COMBINED-PASS3-BRIEF.md`. Candidate `ai-tools/port-u4f` (`b647e021a` plus this pass's fixes `ae58229bd` .. `8e3fb4c53`, built in the pinned ROCm 10.1 container, `build/merge`; test experiments in `build/combined3-20261206/dbg`, a copy of its objects); pass-2 binary `78570b39f` (`p2`). Raw evidence and scripts: `build/combined3-20261206/` (`s1` unchanged paths, `s2` GPU tests, `s3`/`s3ink` suites and Inkling 2, `s4`/`s5` adapter serving, `s6` timing, `dbgout` test experiments). Production stopped throughout.

@@ -1140,21 +1140,37 @@ private:
                                           int matrix) const noexcept;
   /// One destination of a matrix's LoRA delta: y[row][c] += delta of B row
   /// map[c] (negative skips) or col_base + c, for c in [0, cols).
+  /// y_half (when set, F16 rows) replaces y.
   struct LoraColumns {
     float* y;
     std::uint32_t ldy;
     std::uint32_t cols;
     const std::int32_t* map;
     std::uint32_t col_base;
+    __half* y_half{nullptr};
+  };
+  /// A hook's input rows: F32, or (f16 set) the F16 rows a route staged.
+  struct LoraInput {
+    const float* f32;
+    const __half* f16;
+    [[nodiscard]] LoraInput Offset(std::size_t elements) const noexcept {
+      return {f32 != nullptr ? f32 + elements : nullptr,
+              f16 != nullptr ? f16 + elements : nullptr};
+    }
   };
   /// adapt::AfterMatrix: adds adapted matrix `matrix`'s stacked deltas of the
   /// input rows x ([rows][ldx], plain basis) to every destination, rows
   /// grouped by `spans` (end rows count from x's first row; null words leave
   /// rows unchanged). One shrink and one expand per destination for every
-  /// kLoraChunkRows rows; nothing is launched when no span carries words.
-  /// `row_map` (LoraRows) picks each row's x row and expert pair; chunks
-  /// then start at multiples of its x_div.
+  /// LoraDevice::t_rows rows; nothing is launched when no span carries
+  /// words. `row_map` (LoraRows) picks each row's x row and expert pair;
+  /// chunks then start at multiples of its x_div. With a row list, spans
+  /// count source rows and chunks move through the list.
   bool AfterMatrix(int matrix, std::span<const LoraSpan> spans, const float* x,
+                   std::uint32_t ldx, std::uint32_t rows,
+                   std::span<const LoraColumns> columns, std::string* error,
+                   LoraRows row_map = {}) const;
+  bool AfterMatrix(int matrix, std::span<const LoraSpan> spans, LoraInput x,
                    std::uint32_t ldx, std::uint32_t rows,
                    std::span<const LoraColumns> columns, std::string* error,
                    LoraRows row_map = {}) const;
@@ -1286,13 +1302,23 @@ private:
                         std::uint32_t assignments, const std::int32_t* ids,
                         std::uint32_t x_div, std::uint32_t used,
                         std::string* error) const;
+  /// The same with any input and destination rows (y's ldy and cols are
+  /// w's) and row map: a list sorted by expert (LoraRows::list, source rows
+  /// are assignments, `list_rows` entries at most) groups each expert's
+  /// rows.
+  bool LoraAfterExperts(const DeviceTensor& w, LoraInput x, LoraColumns y,
+                        std::uint32_t assignments, LoraRows row_map,
+                        std::uint32_t used, std::string* error,
+                        std::uint32_t list_rows = 0) const;
   /// The pass's rows [row_offset, row_offset + rows / per_row) of adapted
   /// matrix `matrix`, each pass row covering `per_row` call rows:
   /// AfterMatrix per group of at most kMaxSpans sessions.
-  bool PassLora(int matrix, const float* x, std::uint32_t ldx,
-                std::uint32_t rows, std::uint32_t per_row,
-                const LoraColumns& columns, LoraRows row_map,
-                std::string* error) const;
+  /// With a row list (LoraRows::list), every group launches over its
+  /// `list_rows` entries.
+  bool PassLora(int matrix, LoraInput x, std::uint32_t ldx, std::uint32_t rows,
+                std::uint32_t per_row, const LoraColumns& columns,
+                LoraRows row_map, std::string* error,
+                std::uint32_t list_rows = 0) const;
   /// Every profile direction, [rows][hidden], uploaded once at load.
   float* abliteration_directions_{nullptr};
   /// One writer's projection site: the session's device settings (null OFF).
@@ -1517,7 +1543,10 @@ private:
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).
-  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg) const;
+  /// `wide`: prefill passes may take the 128-row map (the paired gate/up
+  /// tiles); false keeps the narrow map every split route reads.
+  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                  bool wide = true) const;
   /// Routed gate/up projections followed by SwiGLU.
   /// `fused` false (route::LoraFusedRoute::kRoutedFused): gate and up
   /// through Experts each, with their LoRA hooks, then Swiglu.
@@ -1674,6 +1703,13 @@ private:
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
   /// following combine absorbs (see Moe).
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  /// The WMMA routed experts of an adapted pass (after RoutedCompact and
+  /// the narrow map): gate and up apart, each with its LoRA delta over the
+  /// expert-sorted rows, SwiGLU, the down GEMM and its delta on the F16
+  /// down rows. Leaves s_.down_e as the paired route does.
+  bool WmmaAdaptedExperts(const DeviceLayer& l, const __half* x_half,
+                          WeightType gate_type, std::uint32_t n_tokens,
+                          std::string* error) const;
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error_msg) const;

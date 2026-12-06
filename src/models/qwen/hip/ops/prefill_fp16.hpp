@@ -12,6 +12,11 @@ namespace gufo::hip {
 // scratch allocations after their BF16 contents are no longer live.
 void LaunchFloatToFp16(const float* input, void* output, std::size_t elements,
                        hipStream_t stream);
+// silu(gate) * up of `elements` FP32 values as FP16 (an adapted FFN's
+// gate and up rows, kept apart for their LoRA deltas). Same per-element
+// arithmetic as LaunchBatchedSwiGLURotateFp16 before its rotation.
+void LaunchBatchedSwiGLUFp16(const float* gate, const float* up, void* output,
+                             std::size_t elements, hipStream_t stream);
 // Optional residual and sum_out preserve the FP32 residual link; sum_out may
 // alias input. The normalization reduction matches LaunchBatchedRMSNorm.
 // The FP16 output must be disjoint from the FP32 inputs and weights.

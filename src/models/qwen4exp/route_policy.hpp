@@ -880,9 +880,11 @@ enum class LoraFusedRoute : std::uint8_t {
   /// no_f32: the FFN mixer writes the MoE input as F16 and tiled Q8 rows
   /// only. Fallback: the F32 mix.
   kFfnHalfMix,
-  /// Routed experts with gate and up paired or fused (gated vector GEMV,
-  /// the Q4_K pair, the batched Q4_K route, WMMA buckets). Fallback:
-  /// Experts gate, Experts up, Swiglu, Experts down over F32 rows.
+  /// Routed experts with SwiGLU inside the gate/up launch (the gated vector
+  /// GEMV, the paired 128-row WMMA tiles). Fallback: the routes that write
+  /// gate and up rows (the vector and Q4_K pairs, Experts per projection,
+  /// or WmmaAdaptedExperts on the narrow WMMA map), each with its delta,
+  /// then SwiGLU and the down projection with its delta.
   kRoutedFused,
   /// EXL3 routed experts (Exl3Experts): the X3 prefill buckets keep gate/up
   /// as FP16 raw dots in bucket order, and the decode route folds the down

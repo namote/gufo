@@ -29,6 +29,7 @@
 #include "src/models/qwen/state.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include "src/kernels/rocm/adapt/lora_types.hpp"
@@ -39,23 +40,32 @@ using QwenLoraSlot = kernels::rocm::adapt::LoraSlot;
 using QwenLoraWord = kernels::rocm::adapt::LoraWord;
 using QwenLoraSpan = kernels::rocm::adapt::LoraSpan;
 
-/// Rows per shrink/expand launch pair; a delta scratch holds this many rows
-/// of kernels::rocm::adapt::kTRowFloats floats.
-inline constexpr std::uint32_t kQwenLoraChunkRows = 64;
+/// Bytes of a delta scratch (QwenLoraDevice::ChunkRows rows of
+/// kMaxSessionLoras x QwenLoraDevice::TRank() floats): a prompt chunk's rows
+/// usually take one shrink/expand launch pair.
+inline constexpr std::size_t kQwenLoraScratchBytes = std::size_t{2} << 20;
 /// Rows of a session's plain head-input scratch (a verification pass of
 /// eight sessions with eight rows each at most).
 inline constexpr std::uint32_t kQwenLoraHeadRows = 64;
 
 /// The model's instances of the shared multi-LoRA kernels
-/// (src/kernels/rocm/adapt/lora.hpp), compiled in kernels/lora.hip.
+/// (src/kernels/rocm/adapt/lora.hpp), compiled in kernels/lora.hip: x F32
+/// or F16 rows, t rows of kMaxSessionLoras x t_rank floats.
 void LaunchQwenLoraShrink(const float* x, std::uint32_t ldx,
                           const QwenLoraSlot* slots,
                           std::span<const QwenLoraSpan> spans, float* t,
-                          std::uint32_t rows, hipStream_t stream);
+                          std::uint32_t rows, hipStream_t stream,
+                          std::uint32_t t_rank);
+void LaunchQwenLoraShrink(const __half* x, std::uint32_t ldx,
+                          const QwenLoraSlot* slots,
+                          std::span<const QwenLoraSpan> spans, float* t,
+                          std::uint32_t rows, hipStream_t stream,
+                          std::uint32_t t_rank);
 void LaunchQwenLoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
                           const QwenLoraSlot* slots,
                           std::span<const QwenLoraSpan> spans, const float* t,
-                          std::uint32_t rows, hipStream_t stream);
+                          std::uint32_t rows, hipStream_t stream,
+                          std::uint32_t t_rank);
 /// Loads the LoRA code object (at upload, never during a graph capture).
 hipError_t LoadQwenLoraCodeObject() noexcept;
 
@@ -93,6 +103,12 @@ public:
     return out_[static_cast<std::size_t>(m)];
   }
   [[nodiscard]] const QwenLoraSlot* slots() const noexcept { return slots_; }
+  /// The delta rows' rank stride (kernels::rocm::adapt::LoraTRank of the
+  /// largest uploaded rank) and the rows of a kQwenLoraScratchBytes scratch.
+  [[nodiscard]] std::uint32_t TRank() const noexcept { return t_rank_; }
+  [[nodiscard]] std::uint32_t ChunkRows() const noexcept;
+  /// Floats of one delta scratch.
+  [[nodiscard]] std::size_t ScratchFloats() const noexcept;
   /// A session's device words for `loras` (MatrixCount() x
   /// kMaxSessionLoras, slot -1 for none) and, in *mask, the matrices they
   /// adapt. Throws std::invalid_argument for an adapter index outside the
@@ -111,6 +127,7 @@ private:
   std::uint32_t layers_{0};
   std::vector<void*> allocations_;
   QwenLoraSlot* slots_{nullptr};
+  std::uint32_t t_rank_{kernels::rocm::adapt::kMaxRank};
 };
 
 /// One session's rows of a pass: rows [previous end_row, end_row) read
@@ -129,8 +146,8 @@ class QwenLoraPass {
 public:
   QwenLoraPass() = default;
   /// `rows` (at most kernels::rocm::adapt::kMaxSpans sessions, end rows
-  /// ascending), the pass's delta scratch `t` ([kQwenLoraChunkRows]
-  /// [kTRowFloats]) and the stream every hook launches on. Throws
+  /// ascending), the pass's delta scratch `t` (ScratchFloats() of the
+  /// device) and the stream every hook launches on. Throws
   /// std::invalid_argument for too many sessions.
   QwenLoraPass(const QwenLoraDevice* device, std::span<const QwenLoraRows> rows,
                float* t, hipStream_t stream);
@@ -152,8 +169,16 @@ public:
   void After(adapt::MatrixRole role, std::uint32_t layer, const float* x,
              std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
              std::uint32_t first_row = 0) const;
+  /// The same from F16 input rows (the FP16 prefill's staged rows).
+  void After(adapt::MatrixRole role, std::uint32_t layer, const __half* x,
+             std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
+             std::uint32_t first_row = 0) const;
 
 private:
+  template<typename X>
+  void AfterRows(adapt::MatrixRole role, std::uint32_t layer, const X* x,
+                 std::size_t ldx, float* y, std::size_t ldy, std::uint32_t rows,
+                 std::uint32_t first_row) const;
   const QwenLoraDevice* device_{nullptr};
   std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows_{};
   std::size_t count_{0};
