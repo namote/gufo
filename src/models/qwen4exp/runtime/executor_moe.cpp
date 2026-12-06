@@ -55,7 +55,7 @@ struct Executor::MoePrograms {
 };
 
 struct Executor::MoeRun {
-  const Executor& e;
+  Executor& e;
   const DeviceLayer& l;
   const MoePrograms::Layer& layer;
   const float* x;
@@ -85,7 +85,7 @@ struct Executor::MoeRun {
   std::optional<PrefillPhase> tail_phase;
   ~MoeRun() {
     if (original)
-      e.UseScratch(*original);
+      e.s_ = *original;
   }
   bool check(bool ok, const char* message) const {
     if (!ok)
@@ -174,7 +174,7 @@ struct Executor::MoeRun {
   }
   bool final_row() {
     original.emplace(s);
-    e.UseScratch(e.RowScratch(*original, rows - 1));
+    e.s_ = e.RowScratch(*original, rows - 1);
     tail_scope.emplace(e, rows - 1);
     tail_phase.emplace(true);
     x += std::size_t{rows - 1} * c.hidden_size;
@@ -470,10 +470,6 @@ struct Executor::MoeRun {
                        out, rows, used, c.hidden_size, e.stream_);
     return true;
   }
-  bool settle() {
-    e.ApplyPendingResidual();
-    return true;
-  }
   bool exl3_combine() {
     Exl3RoutedCombine(l, s.ids, rows, used, s.down_e, s.weights, s.shexp_out,
                       s.router + c.num_experts, c.num_experts + 1, out,
@@ -540,7 +536,6 @@ struct Executor::MoeRun {
         {"return_vec", FamilyKernel<R, &R::publish<MoeOutput::kVector>>},
         {"return_half", FamilyKernel<R, &R::publish<MoeOutput::kHalf>>},
         {"return_exl3", FamilyKernel<R, &R::publish<MoeOutput::kExl3>>},
-        {"settle", FamilyKernel<R, &R::settle>},
         {"gate_raw",
          FamilyKernel<R,
                       &R::project<&DeviceLayer::ffn_gate_exps, &Scratch::gate_e,
@@ -585,7 +580,6 @@ struct Executor::MoeRun {
              : 0U) |
         (rows <= 64 && slots <= kExl3FusedTileAssignments ? TilesReady : 0U) |
         (e.decode_overlap_ ? DecodeOverlap : 0U) |
-        (out == s.block_out ? BlockOutput : 0U) |
         (converted.q8 ? InputQ8 : 0U) | (converted.half ? InputHalf : 0U);
     const auto& program = (*layer.cache)[key];
     layout = &program.layout;
@@ -604,8 +598,10 @@ Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
   const bool defer = layer.defer_wmma && ExpertMatrixRows(rows);
   const bool half =
       defer && layer.half_mix && prefill_phase && rows <= scratch_rows_;
-  return {defer, half, layer.exl3,
-          layer.exl3 ? prefill_phase : next && FusedMixer(*next, rows)};
+  return {wide_mixer_ && MatrixRows(rows)
+              ? defer
+              : layer.exl3 && layer.exl3_chunk.empty(),
+          half, layer.exl3 ? prefill_phase : next && FusedMixer(*next, rows)};
 }
 
 void Executor::PrepareMoePlans() {
@@ -729,7 +725,7 @@ void Executor::PrepareMoePlans() {
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t rows, std::string* error, bool last,
                    bool defer, const std::uint16_t* rotated,
-                   MoeOutput* produced, ConvertedRows converted) const {
+                   MoeOutput* produced, ConvertedRows converted) {
   using namespace route;
   if (produced)
     *produced = {};
@@ -742,7 +738,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                      (result && defer ? DeferredResult : 0U));
 }
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                          unsigned rows, std::string* error) const {
+                          unsigned rows, std::string* error) {
   MoeRun run{*this, l,   lora_pass_.plans->moe->layers[LayerIndex(l)],
              x,     out, rows,
              error, {}};
@@ -778,7 +774,6 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // grows the GEMM tier's arena and is not timed. As upstream, this times one
   // row eagerly (host launch cost included), so it is biased against graph
   // replays; it only decides whether the joins are cheap on this runtime.
-  const auto dispatch = SavedDispatch();
   double best[2] = {std::numeric_limits<double>::infinity(),
                     std::numeric_limits<double>::infinity()};
   for (int round = 0; round < 4; ++round) {
@@ -790,14 +785,12 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
           continue;
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg)) {
           decode_overlap_ = false;
-          DispatchState() = dispatch;
           return false;
         }
       }
       if (!Check(hipStreamSynchronize(stream_), "overlap calibration",
                  error_msg)) {
         decode_overlap_ = false;
-        DispatchState() = dispatch;
         return false;
       }
       const std::chrono::duration<double> elapsed =
@@ -806,7 +799,6 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         best[layout] = std::min(best[layout], elapsed.count());
     }
   }
-  DispatchState() = dispatch;
   overlap_serial_ms_ = best[0] * 1e3;
   overlap_overlapped_ms_ = best[1] * 1e3;
   // The overlap must win by about 2 %: near-ties keep the serial layout,

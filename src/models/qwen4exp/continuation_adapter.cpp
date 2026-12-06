@@ -1055,7 +1055,7 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
   native.ngram_ = metadata.ngram;
   native.spec_base_ = metadata.target;
   native.spec_tokens_ = 0;
-  native.snapshot_lineage_.reset();
+  native.frontier_.lineage.reset();
   session.hidden_base_ = metadata.hidden_base;
   session.draft_length_ = policy;
   session.lookup_.Restore(metadata.lookup);

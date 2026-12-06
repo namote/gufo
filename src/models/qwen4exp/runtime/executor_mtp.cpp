@@ -82,8 +82,7 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
 
 bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, std::string* error_msg,
-                           bool q4k_prefix, bool sketch,
-                           ConvertedRows input) const {
+                           bool q4k_prefix, bool sketch, ConvertedRows input) {
   return DraftLogitsBase(session, x, logits, error_msg, q4k_prefix, sketch,
                          input) &&
          DraftHeadLora(session, x, logits, error_msg);
@@ -92,7 +91,7 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 bool Executor::DraftLogitsBase(const Session& session, const float* x,
                                float* logits, std::string* error_msg,
                                bool q4k_prefix, bool sketch,
-                               ConvertedRows input) const {
+                               ConvertedRows input) {
   const auto& prefix = model_->draft_output();
   const bool exl3 = format_.exl3_weights;
   const auto& sk = model_->draft_sketch();
@@ -177,15 +176,15 @@ bool Executor::DraftPrefixQ4K(const float* x, float* logits,
 bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
                        const float* res, bool token, bool candidates,
                        const Session* draft, std::string* error_msg,
-                       bool sketch) const {
+                       bool sketch) {
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
                                               : config().GenerationVocabSize();
   if (diagnostics_active_ && draft == nullptr && format_.exl3_weights)
     cycle_diagnostics_.head_segments += (model_->output().rows + 127) / 128;
-  ConvertedRows mixed;
-  if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg, false, false,
-             {}, nullptr, nullptr, {}, &mixed) ||
+  HcMixed mixed;
+  if (!HcMix(head, res, s_.mixed, nullptr, 1, error_msg, false, false, {},
+             nullptr, {}, &mixed) ||
       !(draft != nullptr
             // The 4-bit prefix copy: every Q8_0-head draft, an EXL3 head's
             // sampled ones; sketched greedy drafts through its sketch.
@@ -250,7 +249,7 @@ bool Executor::KeepHiddenRow(Session& session, std::uint32_t row,
 bool Executor::SetHanRows(const sampling::SamplerState& sampler,
                           GreedyPenaltyRows* rows,
                           std::span<const std::vector<float>* const> row_bias,
-                          std::string* error_msg) const {
+                          std::string* error_msg) {
   const auto& settings = sampler.config();
   if (settings.han_bias() == 0 && !settings.logit_bias_active())
     return true;
@@ -272,7 +271,7 @@ bool Executor::SetHanRows(const sampling::SamplerState& sampler,
 bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     const sampling::SamplerState& sampler,
                                     std::span<const std::int32_t> drafts,
-                                    std::string* error_msg) const {
+                                    std::string* error_msg) {
   const auto rows = predictions.size();
   if (rows > kProposalRows && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr) {
@@ -391,7 +390,7 @@ bool Executor::CanCompactMtpVerification(
 bool Executor::SampledMtpCandidates(
     std::span<std::span<const sampling::LogitCandidate>> output,
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
-    std::string* error_msg) const {
+    std::string* error_msg) {
   const auto rows = output.size();
   if (rows > kProposalRows && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr &&
@@ -475,8 +474,7 @@ bool Executor::SampledMtpCandidates(
 bool Executor::MtpForward(Session& session,
                           std::span<const std::int32_t> tokens,
                           std::int32_t hidden_row, MtpOutput output,
-                          std::string* error_msg,
-                          const float* hidden_source) const {
+                          std::string* error_msg, const float* hidden_source) {
   DiagnosticPhase diagnostic(*this, hidden_row >= 0 ? DiagnosticStage::kCatchUp
                                                     : DiagnosticStage::kDraft);
   const auto n = static_cast<std::uint32_t>(tokens.size());
@@ -585,11 +583,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        bool token, bool candidates, std::string* error_msg,
                        std::uint32_t pool_grid, const float* hidden_source,
                        MtpTrace* trace, bool kv_only, bool draft_subset,
-                       bool sketch) const {
+                       bool sketch) {
   const Config& c = config();
   // s_.mtp_res aliases s_.res and s_.mtp_embd aliases s_.mixed: a staging
   // entry or deferred update an earlier pass left names this pass's inputs.
-  ResetPassState();
+
   const LoraPassScope lora_scope(*this, session);
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
@@ -674,8 +672,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
           ? n - 2
           : (last_only && n >= 224 ? (n - 96) / 128 * 128 : 0U);
   const bool cache_only = kv_only && MtpCacheSupported();
-  PendingCombine pending{};
-  ConvertedRows mixed;
+  HcMixed mixed;
   if (!HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
                   cache_only ? nullptr : s_.inject, n, error_msg, {}, &mixed)) {
     return false;
@@ -698,12 +695,12 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   struct RestoreScratch {
-    const Executor* executor;
+    Executor* executor;
     Scratch scratch;
     bool changed;
     ~RestoreScratch() {
       if (changed)
-        executor->UseScratch(scratch);
+        executor->s_ = scratch;
     }
   } restore{this, s_, skipped != 0};
   const auto tail_rows = n - skipped;
@@ -713,16 +710,17 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     // Keep the producer's inject stride: it may use vectorized partials or
     // a single quantized projection rather than RowScratch's scalar layout.
     tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
-                                  handoff_.inject_parts;
-    UseScratch(tail);
+                                  mixed.inject_parts;
+    s_ = tail;
     if (!ProjectMtpTail(l, tail_rows, error_msg))
       return false;
   }
   // A trace reads the residual before the mixer: only then is the combine
   // not left to the fused decode mixer.
-  const auto xn_input =
-      Combine(s_.mtp_res, l.hc_ffn.norm.f32(), tail_rows, nullptr, false, {},
-              trace == nullptr ? &l.hc_ffn : nullptr, false, {}, &pending);
+  HcNorm xn_input{};
+  if (!Combine(xn_input, error_msg, s_.mtp_res, mixed.inject_parts, &l.hc_ffn,
+               tail_rows, false, {}, trace == nullptr))
+    return false;
   if (trace && !copy_trace(s_.mtp_res + tail_last, trace->attention))
     return false;
   if (!session.CheckCancellation(error_msg))
@@ -730,9 +728,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
   const std::uint16_t* shared_rotated = nullptr;
   const bool mixed_ok =
-      HcMix(l.hc_ffn, s_.mtp_res, true, s_.mixed, s_.inject, tail_rows,
-            error_msg, false, false, shared_rotate, &l.router, &shared_rotated,
-            xn_input, &mixed, &pending);
+      HcMix(l.hc_ffn, s_.mtp_res, s_.mixed, s_.inject, tail_rows, error_msg,
+            false, false, shared_rotate, &shared_rotated, xn_input, &mixed);
   if (!mixed_ok ||
       (trace && !copy_trace(s_.mixed + static_cast<std::size_t>(tail_rows - 1) *
                                            c.hidden_size,
@@ -742,7 +739,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (skipped != 0 && tail_rows == 2) {
     // Row zero is rewritten in F32 below. Its other representations are stale.
     shared_rotated = nullptr;
-    mixed = {};
+    static_cast<ConvertedRows&>(mixed) = {};
   }
   if (skipped != 0 && tail_rows == 2 &&
       !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
@@ -758,8 +755,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
            shared_rotated, &moe_output, mixed)) {
     return false;
   }
-  Combine(s_.mtp_res, nullptr, tail_rows, nullptr, false, {}, nullptr, false,
-          moe_output);
+  if (!Combine(xn_input, error_msg, s_.mtp_res, mixed.inject_parts, nullptr,
+               tail_rows, false, {}, false, moe_output))
+    return false;
   if (trace &&
       !copy_trace(s_.block_out +
                       static_cast<std::size_t>(tail_rows - 1) * c.hidden_size,
@@ -768,8 +766,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (trace && !copy_trace(s_.mtp_res + tail_last, trace->hidden))
     return false;
   if (trace && !trace->head.empty()) {
-    if (!HcMix(l.nextn_head, s_.mtp_res + tail_last, false, s_.mixed, nullptr,
-               1, error_msg) ||
+    if (!HcMix(l.nextn_head, s_.mtp_res + tail_last, s_.mixed, nullptr, 1,
+               error_msg) ||
         !copy_trace(s_.mixed, trace->head))
       return false;
   }

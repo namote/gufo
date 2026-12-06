@@ -5,7 +5,7 @@
 namespace gufo::models::qwen4exp::rocm {
 
 bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
-                        bool speculative, std::string* error_msg) const {
+                        bool speculative, std::string* error_msg) {
   if (ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
@@ -79,7 +79,7 @@ bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
   return ple_pending_;
 }
 
-bool Executor::WaitPle(std::string* error_msg) const {
+bool Executor::WaitPle(std::string* error_msg) {
   bool ok = ple_pending_;
   if (ok && prefetch_.claimed != 0) {
     FinishPrefetch();
@@ -103,8 +103,8 @@ bool Executor::WaitPle(std::string* error_msg) const {
   return ok;
 }
 
-void Executor::PrefetchPle(const Session& session,
-                           std::span<const std::int32_t> next) const {
+void Executor::PrefetchPle(Session& session,
+                           std::span<const std::int32_t> next) {
   const Config& c = config();
   if (ple_pending_ || prefetch_.pending || next.empty() ||
       next.size() > max_pass_rows_) {
@@ -129,7 +129,7 @@ void Executor::PrefetchPle(const Session& session,
                         std::span(&owner, 1));
 }
 
-void Executor::FinishPrefetch() const {
+void Executor::FinishPrefetch() {
   if (prefetch_.pending) {
     prefetch_.ready = ngram_->WaitRead();
     prefetch_.pending = false;
@@ -138,15 +138,14 @@ void Executor::FinishPrefetch() const {
 
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
-                   bool embeddings_ready, PrefillCheckpoint* checkpoint) const {
+                   bool embeddings_ready, PrefillCheckpoint* checkpoint,
+                   std::span<const std::int32_t> next) {
   const Config& c = config();
   if (!embeddings_ready && !WaitPle(error_msg)) {
     return false;
   }
-  if (!embeddings_ready && !prefetch_next_.empty()) {
-    PrefetchPle(session, prefetch_next_);
-    prefetch_next_ = {};
-  }
+  if (!embeddings_ready && !next.empty())
+    PrefetchPle(session, next);
   const std::uint32_t hc_dim = c.HcDim();
   Q8Input emb{s_.ple_emb, nullptr, n, c.PleEmbeddingDim()};
   if ((!format_.stable_projections && !MatrixRows(n) &&

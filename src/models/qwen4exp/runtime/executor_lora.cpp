@@ -286,7 +286,7 @@ Executor::TermWeight Executor::BindTermWeight(
   return {{}, w.rows, w.cols};
 }
 
-Executor::LoraPassScope::LoraPassScope(const Executor& executor,
+Executor::LoraPassScope::LoraPassScope(Executor& executor,
                                        std::span<const LoraPassSpan> spans,
                                        bool body)
     : executor_(executor), saved_(executor.lora_pass_) {
@@ -295,7 +295,7 @@ Executor::LoraPassScope::LoraPassScope(const Executor& executor,
       body || !executor.lora_ ? &executor.plans_ : &executor.lora_->plain};
 }
 
-Executor::LoraPassScope::LoraPassScope(const Executor& executor,
+Executor::LoraPassScope::LoraPassScope(Executor& executor,
                                        const Session& session)
     : LoraPassScope(executor, {}, session.HasBodyTerms()) {
   single_ = {std::numeric_limits<std::uint32_t>::max(),

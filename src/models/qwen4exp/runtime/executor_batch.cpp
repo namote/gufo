@@ -135,12 +135,7 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   return s;
 }
 
-void Executor::UseScratch(const Scratch& scratch) const {
-  s_ = scratch;
-  handoff_.xn_deferred = {};
-}
-
-bool Executor::AllocateBatch(std::string* error) const {
+bool Executor::AllocateBatch(std::string* error) {
   const Config& c = config();
   if (batch_logits_ == nullptr &&
       !Check(hip::AllocateDevice(
@@ -181,7 +176,7 @@ bool Executor::AllocateBatch(std::string* error) const {
   return true;
 }
 
-bool Executor::ReserveDecodeScratch(std::string* error) const {
+bool Executor::ReserveDecodeScratch(std::string* error) {
   const auto rows = max_copy_rows();
   if (AllocateBatch(error) &&
       (rows <= kWideSegmentRows ||
@@ -197,7 +192,7 @@ bool Executor::ReserveDecodeScratch(std::string* error) const {
 bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                           float* mixed, float* inject, std::uint32_t rows,
                           std::string* error, ConvertedRows xn,
-                          ConvertedRows* mixed_rows) const {
+                          HcMixed* mixed_rows) {
   const auto& c = config();
   if (mixed_rows)
     *mixed_rows = {};
@@ -274,7 +269,8 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                 mixed_q8);
   if (mixed_rows)
     mixed_rows->q8 = mixed_q8;
-  handoff_.inject_parts = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+  if (mixed_rows)
+    mixed_rows->inject_parts = fused_inject ? HcInjectParts(c.hidden_size) : 1;
   if (separate_inject) {
     // Wide decode reuses the norm buffer for the up projection; narrow
     // decode keeps it in a dedicated Q8 row slot.
@@ -285,7 +281,8 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   return true;
 }
 
-ConvertedRows Executor::CombineBatch(float* res, const float* gamma,
+ConvertedRows Executor::CombineBatch(float* res, unsigned parts,
+                                     const float* gamma,
                                      std::uint32_t rows) const {
   const auto& c = config();
   // The combine also writes xn's Q8_1 rows for the next mixer's Q8_0 down
@@ -295,28 +292,28 @@ ConvertedRows Executor::CombineBatch(float* res, const float* gamma,
   if (gamma != nullptr && (format_.batch_q8_rows || hc_down_q8_) &&
       UnpaddedQ8(c.HcDim())) {
     if (rows <= kDecodeRows &&
-        HcCombineQ8_1(res, s_.block_out, s_.inject, handoff_.inject_parts,
-                      gamma, s_.xn, s_.xn_q8_1, rows, c.hidden_size, c.hc_count,
-                      c.rms_eps, stream_)) {
+        HcCombineQ8_1(res, s_.block_out, s_.inject, parts, gamma, s_.xn,
+                      s_.xn_q8_1, rows, c.hidden_size, c.hc_count, c.rms_eps,
+                      stream_)) {
       return {.q8 = s_.xn_q8_1};
     }
     const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
     if (rows > kDecodeRows &&
         qfn_mmq_q8_1_bytes(padded, static_cast<int>(c.HcDim())) <=
             Q8TiledBytes(scratch_rows_, model_->max_q8_cols()) &&
-        HcCombineQ8_1(res, s_.block_out, s_.inject, handoff_.inject_parts,
-                      gamma, s_.xn, s_.x_q8t, rows, c.hidden_size, c.hc_count,
-                      c.rms_eps, stream_)) {
+        HcCombineQ8_1(res, s_.block_out, s_.inject, parts, gamma, s_.xn,
+                      s_.x_q8t, rows, c.hidden_size, c.hc_count, c.rms_eps,
+                      stream_)) {
       return {.q8 = s_.x_q8t};
     }
   }
-  HcCombine(res, s_.block_out, s_.inject, handoff_.inject_parts, gamma, s_.xn,
-            rows, c.hidden_size, c.hc_count, c.rms_eps, stream_, true);
+  HcCombine(res, s_.block_out, s_.inject, parts, gamma, s_.xn, rows,
+            c.hidden_size, c.hc_count, c.rms_eps, stream_, true);
   return {};
 }
 
 struct Executor::BatchCall {
-  const Executor& e;
+  Executor& e;
   const DeviceLayer& l;
   std::uint32_t rows;
   std::string* error;
@@ -329,6 +326,7 @@ struct Executor::BatchCall {
   const std::uint32_t* position{};
   const std::uint32_t* first_block{};
   bool sparse{};
+  unsigned inject_parts{1};
   ConvertedRows mixed{};
 
   const float* x{};
@@ -371,13 +369,13 @@ struct Executor::BatchCall {
     const auto scratch = e.s_;
     // Slab selection narrows scratch pointers for this invocation only.
     struct Restore {
-      const Executor& e;
+      Executor& e;
       const Scratch& s;
-      ~Restore() { e.UseScratch(s); }
+      ~Restore() { e.s_ = s; }
     } restore{e, scratch};
     for (unsigned first = 0; first < rows; first += kDecodeRows) {
       const auto n = std::min(kDecodeRows, rows - first);
-      e.UseScratch(e.RowScratch(scratch, first));
+      e.s_ = e.RowScratch(scratch, first);
       const LoraRowScope scope(e, first);
       if constexpr (Shared) {
         const auto& up = l.shexp_up;
@@ -523,14 +521,13 @@ struct Executor::BatchCall {
       };
       if (!copy(tail->mtp_res, base->mtp_res, c.HcDim()) ||
           !copy(tail->ctx, base->ctx, c.AttentionQDim()) ||
-          !copy(tail->inject, base->inject,
-                c.hc_count * e.handoff_.inject_parts))
+          !copy(tail->inject, base->inject, c.hc_count * inject_parts))
         return false;
     }
     return true;
   }
   bool ProjectTail() {
-    e.UseScratch(*tail);
+    e.s_ = *tail;
     return e.DenseBatch(l.attn_out, tail->ctx, tail->block_out, rows, error);
   }
   bool ProjectSingleTail() {
@@ -565,7 +562,7 @@ struct Executor::BatchCall {
   }
   template<auto W, auto X>
   bool ProjectOutput() {
-    e.UseScratch(*base);
+    e.s_ = *base;
     return e.DenseBatch(l.*W, base->*X, base->block_out, rows, error);
   }
 };
@@ -794,7 +791,7 @@ bool Executor::MtpCacheSupported() const {
 
 bool Executor::MtpKvProjection(const DeviceLayer& l, std::uint32_t rows,
                                bool project_index, std::string* error,
-                               ConvertedRows mixed) const {
+                               ConvertedRows mixed) {
   BatchCall call{*this, l, rows, error};
   call.mixed = mixed;
   return RunLayerPlan(
@@ -805,7 +802,7 @@ bool Executor::MtpKvProjection(const DeviceLayer& l, std::uint32_t rows,
 bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
                                  std::uint32_t rows, std::uint32_t pos,
                                  std::uint32_t pool, bool project_index,
-                                 std::string* error) const {
+                                 std::string* error) {
   BatchCall call{*this, l, rows, error};
   call.session = &session;
   call.pool = pool;
@@ -816,13 +813,13 @@ bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
 }
 
 bool Executor::ProjectMtpTail(const DeviceLayer& l, std::uint32_t rows,
-                              std::string* error) const {
+                              std::string* error) {
   BatchCall call{*this, l, rows, error};
   return RunLayerPlan(lora_pass_.plans->batch->mtp_single_tail, &call, error);
 }
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
-                               std::string* error) const {
+                               std::string* error) {
   DiagnosticPhase diagnostic(
       *this,
       diagnostics_active_ &&
@@ -933,7 +930,6 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   // A mixed cohort was split above, so every row shares one route.
   const bool cache_only = kv_route && kv_only_items == items.size();
   const auto body = [&]() {
-    ResetPassState();  // nothing an earlier (cancelled) pass left applies
     if (!AnyActive(items))
       return true;
     // Each session's LoRA hooks over its rows of the MTP block.
@@ -958,7 +954,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-      UseScratch(RowScratch(base, offsets[i]));
+      s_ = RowScratch(base, offsets[i]);
       if (!Check(hipMemcpyAsync(session.control_, batch_controls_ + i,
                                 sizeof(Session::Control), hipMemcpyHostToDevice,
                                 stream_),
@@ -969,7 +965,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     }
     RmsNormRows(base.mtp_h, l.nextn_hnorm.f32(), base.mtp_h, rows, c.HcDim(), 1,
                 c.rms_eps, stream_);
-    UseScratch(base);
+    s_ = base;
     // Persistent draft KV uses the same projections for every prompt split,
     // catch-up length and number of independent sessions.
     if (!DenseBatch(l.nextn_fc_embedding, base.mtp_embd, base.mtp_eproj, rows,
@@ -979,7 +975,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       return false;
     MtpAddEmbedding(base.mtp_eproj, base.mtp_res, rows, c.hidden_size,
                     c.hc_count, stream_);
-    ConvertedRows mixed;
+    HcMixed mixed;
     if (!HcMixBatch(l.hc_attn, base.mtp_res, false, base.mixed,
                     cache_only ? nullptr : base.inject, rows, error, {},
                     &mixed))
@@ -1000,7 +996,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         // Packed K/V has a narrower row stride than the full Q/gate/K/V
         // scratch; separate EXL3 K/V already use RowScratch's strides.
         view.qg = base.qg + std::size_t{offsets[i]} * 2 * c.AttentionKvDim();
-        UseScratch(view);
+        s_ = view;
         const auto pos = session.mtp_.position;
         if (!StoreMtpCacheRows(
                 l, session, n, pos,
@@ -1017,7 +1013,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       view.qg =
           base.qg + std::size_t{offsets[i]} *
                         lora_pass_.plans->batch->layers.back().query_stride;
-      UseScratch(view);
+      s_ = view;
       if (!session.CheckCancellation(nullptr)) {
         if (!Check(hipMemsetAsync(
                        s_.ctx, 0,
@@ -1068,11 +1064,13 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     BatchCall call{*this, l, tail_rows, error};
     call.base = &base;
     call.tail = &tail;
+    call.inject_parts = mixed.inject_parts;
     call.final_rows = std::span(final_rows).first(items.size());
     if (!RunLayerPlan(lora_pass_.plans->batch->mtp_tail[compact_tail], &call,
                       error))
       return false;
-    auto xn_input = CombineBatch(tail.mtp_res, l.hc_ffn.norm.f32(), tail_rows);
+    auto xn_input = CombineBatch(tail.mtp_res, mixed.inject_parts,
+                                 l.hc_ffn.norm.f32(), tail_rows);
     if (!HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
                     tail_rows, error, xn_input, &mixed))
       return false;
@@ -1080,7 +1078,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       return true;
     if (!MoeBatch(l, tail.mixed, tail.block_out, tail_rows, error, mixed))
       return false;
-    CombineBatch(tail.mtp_res, nullptr, tail_rows);
+    CombineBatch(tail.mtp_res, mixed.inject_parts, nullptr, tail_rows);
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (!items[i].session->CheckCancellation(nullptr) || items[i].kv_only)
         continue;
@@ -1099,11 +1097,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     ok = body();
   } catch (...) {
     (void)hipStreamSynchronize(stream_);
-    UseScratch(base);
+    s_ = base;
     throw;
   }
   const auto status = hipStreamSynchronize(stream_);
-  UseScratch(base);
+  s_ = base;
   if (!ok || !Check(status, error))
     return false;
   for (const auto& item : items) {
@@ -1121,7 +1119,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
 }
 
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
-                        std::string* error) const {
+                        std::string* error) {
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kHead);
   selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
@@ -1222,7 +1220,6 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   };
   const Scratch base = s_;
   const auto body = [&]() {
-    ResetPassState();  // nothing an earlier (cancelled) pass left applies
     if (!AnyActive(items))
       return true;
     for (std::uint32_t i = 0; i < n; ++i) {
@@ -1231,9 +1228,9 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                   config().HcDim(), config().hc_count, config().rms_eps,
                   stream_);
     }
-    UseScratch(base);
+    s_ = base;
     // xn was just written here, not by a combine: no Q8_1 rows of it exist.
-    ConvertedRows head_input;
+    HcMixed head_input;
     if (!HcMixBatch(head, nullptr, true, base.mixed, nullptr, n, error, {},
                     &head_input))
       return false;
@@ -1361,11 +1358,11 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     ok = body();
   } catch (...) {
     (void)hipStreamSynchronize(stream_);
-    UseScratch(base);
+    s_ = base;
     throw;
   }
   const auto status = hipStreamSynchronize(stream_);
-  UseScratch(base);
+  s_ = base;
   if (!ok || !Check(status, error))
     return false;
   for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1380,7 +1377,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
 }
 
 bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
-                             std::uint32_t cols, std::string* error) const {
+                             std::uint32_t cols, std::string* error) {
   // Quantize once for all independent rows. The prefill staging allocation
   // is idle during batch decoding; borrow it without adding another buffer.
   const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
@@ -1397,13 +1394,13 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
 
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error,
-                          ConvertedRows input) const {
+                          ConvertedRows input) {
   return DenseBatchImpl(w, x, out, rows, error, input, true);
 }
 
 bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
                               std::uint32_t rows, std::string* error,
-                              ConvertedRows input, bool terms) const {
+                              ConvertedRows input, bool terms) {
   // Short prefill slabs retain the matrix arithmetic of the scalar executor.
   if (rows <= kDecodeRows && prefill_phase)
     input.q8 = nullptr;
@@ -1413,7 +1410,7 @@ bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
 
 bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
                                   std::string* error, bool cache_only,
-                                  ConvertedRows mixed) const {
+                                  ConvertedRows mixed) {
   if (cache_only)
     return MtpKvProjection(l, rows, true, error, mixed);
   const auto& plans = lora_pass_.plans->batch->layers[LayerIndex(l)];
@@ -1424,7 +1421,7 @@ bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
 
 bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                         unsigned rows, std::string* error,
-                        ConvertedRows mixed) const {
+                        ConvertedRows mixed) {
   const auto& plan = lora_pass_.plans->batch->layers[LayerIndex(l)];
   const unsigned key =
       unsigned(rows > kDecodeRows) | unsigned(mixed.q8 != nullptr) * 2;
@@ -1467,13 +1464,13 @@ std::array<bool, kBatchSessions> Executor::BatchRowTerms(
 }
 
 bool Executor::ForwardBatch(std::span<const BatchItem> items,
-                            std::string* error) const {
+                            std::string* error) {
   return ForwardBatchImpl(items, nullptr, error);
 }
 
 bool Executor::ForwardWide(Session& session,
                            std::span<const std::int32_t> tokens,
-                           std::string* error) const {
+                           std::string* error) {
   const BatchItem item{&session, tokens, true};
   // A pass that fails, throws or is cancelled puts the session back where it
   // was (UndoWidePass): the bases ForwardBatchImpl takes before its first
@@ -1495,8 +1492,8 @@ bool Executor::ForwardWide(Session& session,
       return;
     }
     if (progress.gdn_written) {
-      const std::lock_guard lock(session.gdn_chain_mutex_);
-      session.chain_broken_ = true;
+      const std::lock_guard lock(session.chain_.mutex);
+      session.chain_.broken = true;
     }
   };
   bool ok = false;
@@ -1519,7 +1516,7 @@ bool Executor::ForwardWide(Session& session,
 }
 
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
-                                WideProgress* wide, std::string* error) const {
+                                WideProgress* wide, std::string* error) {
   static_assert(kWideSegmentRows == kDecodeRows);
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
   selected_logits_ = nullptr;
@@ -1746,7 +1743,6 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   // Every exit restores the ordinary single-session scratch view. Enqueued
   // work is drained before a caller can reuse its pinned staging buffers.
   const auto body = [&]() -> bool {
-    ResetPassState();  // nothing an earlier (cancelled) pass left applies
     if (!AnyActive(items))
       return true;
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1820,7 +1816,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         std::any_of(items.begin(), items.end(), [](const auto& item) {
           return item.session->dflash_taps_;
         });
-    ConvertedRows xn_input, mixed;
+    ConvertedRows xn_input;
+    HcMixed mixed;
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (!AnyActive(items))
         return true;
@@ -1834,7 +1831,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         auto& session = *item.session;
         const auto [segs, count] = segments_of(i);
         for (std::size_t s = 0; s < count; ++s) {
-          UseScratch(RowScratch(base, segs[s].offset));
+          s_ = RowScratch(base, segs[s].offset);
           bool ok = true;
           if (s == 0) {
             ok = Ple(l, session, segs[s].count, s_.res, item.speculative, error,
@@ -1857,7 +1854,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
             return false;
         }
       }
-      UseScratch(base);
+      s_ = base;
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error, xn_input, &mixed))
         return false;
@@ -1871,7 +1868,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         auto view = RowScratch(base, offsets[i]);
         const auto& layout = lora_pass_.plans->batch->layers[il];
         view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
-        UseScratch(view);
+        s_ = view;
         // Attention's own projections (the indexer) cover this session's
         // rows only.
         const LoraPassScope lora_session(*this, session);
@@ -1902,7 +1899,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
           // consecutive verifications would; RollbackWide replays the same
           // chain.
           for (std::size_t s = 0; s < count; ++s) {
-            UseScratch(RowScratch(base, segs[s].offset));
+            s_ = RowScratch(base, segs[s].offset);
             auto state = live;
             if (s != 0) {
               // The live convolution history already holds the earlier
@@ -1956,7 +1953,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
               auto seg_view = RowScratch(base, seg.offset);
               seg_view.qg =
                   base.qg + std::size_t{seg.offset} * layout.query_stride;
-              UseScratch(seg_view);
+              s_ = seg_view;
             }
             const auto pool = seg.sparse && seg.complete > seg.blocks
                                   ? seg.complete - seg.blocks
@@ -1991,7 +1988,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       if (abliteration_directions_ != nullptr)
         BatchRowTerms(items, offsets, base.block_out, il,
                       adapt::AbliterationPoint::kAttention, rows);
-      xn_input = CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
+      xn_input =
+          CombineBatch(base.res, mixed.inject_parts, l.hc_ffn.norm.f32(), rows);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
                       error, xn_input, &mixed))
         return false;
@@ -2002,11 +2000,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
               ? (c.IsPleLayer(il + 1) ? nullptr
                                       : layers[il + 1].hc_attn.norm.f32())
               : model_->hc_head().norm.f32();
-      UseScratch(base);
+      s_ = base;
       if (abliteration_directions_ != nullptr)
         BatchRowTerms(items, offsets, base.block_out, il,
                       adapt::AbliterationPoint::kMlp, rows);
-      xn_input = CombineBatch(base.res, next_norm, rows);
+      xn_input = CombineBatch(base.res, mixed.inject_parts, next_norm, rows);
       normed = next_norm != nullptr;
       if (abliteration_directions_ != nullptr) {
         // Sessions with nonzero residual strengths project their post-layer
@@ -2036,13 +2034,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
       // tap buffer; sessions find theirs at their batch offset.
       if (taps) {
-        ApplyPendingResidual();
         CaptureDFlashTaps(il, base.res, 0, rows);
       }
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-      UseScratch(RowScratch(base, offsets[i]));
+      s_ = RowScratch(base, offsets[i]);
       if (items[i].session->Cancelled() || !items[i].session->mtp_enabled_)
         continue;
       // No base keeps these rows: past here a failed wide pass cannot be
@@ -2057,7 +2054,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         return false;
       }
     }
-    UseScratch(base);
+    s_ = base;
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error, {}, &mixed) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error,
@@ -2071,11 +2068,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
     ok = body();
   } catch (...) {
     (void)hipStreamSynchronize(stream_);
-    UseScratch(base);
+    s_ = base;
     throw;
   }
   const auto status = hipStreamSynchronize(stream_);
-  UseScratch(base);
+  s_ = base;
   if (!ok || !Check(status, error)) {
     return false;
   }
@@ -2108,7 +2105,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
 }
 
 bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
-                                 float* logits, std::string* error) const {
+                                 float* logits, std::string* error) {
   if (rows == 0 || rows > std::max(options_.max_logit_rows, wide_rows_) ||
       offset > batch_rows_ || rows > batch_rows_ - offset) {
     return Fail(error, "logit rows outside the completed decode batch");

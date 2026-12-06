@@ -25,8 +25,8 @@ namespace gufo::models::qwen4exp::rocm {
 // The pending decode chain (GdnChainWords) of a session.
 struct ExecutorTestAccess {
   static std::uint32_t ChainRows(const qwen4exp::Session& session) {
-    const std::lock_guard lock(session.session_->gdn_chain_mutex_);
-    return session.session_->chain_rows_;
+    const std::lock_guard lock(session.session_->chain_.mutex);
+    return session.session_->chain_.rows;
   }
 };
 }  // namespace gufo::models::qwen4exp::rocm

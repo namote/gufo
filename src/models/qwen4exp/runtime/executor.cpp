@@ -30,8 +30,8 @@ Session::~Session() {
   } catch (...) {
     // The backing device may be lost. Leave retained checkpoints readable as
     // failures instead of allowing a later reader to touch freed allocations.
-    std::lock_guard lock(snapshots_->mutex);
-    snapshots_->failure = std::current_exception();
+    std::lock_guard lock(frontier_.registry->mutex);
+    frontier_.registry->failure = std::current_exception();
   }
   TrimRollback(0);
   for (auto& [key, exec] : graphs_) {
@@ -257,7 +257,7 @@ void Session::ConfigureAbliteration(
   // Union rows of the new settings are taken before the old ones are let go,
   // and given back if anything below fails.
   struct UnionGuard {
-    const Executor* owner;
+    Executor* owner;
     std::vector<std::string>* keys;
     ~UnionGuard() {
       if (keys)
@@ -611,9 +611,6 @@ void Executor::ScoreDetectors(std::uint32_t layer, const float* res,
       ids[count++] = detector.column;
   if (count == 0)
     return;
-  // The residual must hold every HC stream's final value, as the collector
-  // reads it (a deferred update is settled first).
-  ApplyPendingResidual();
   // The detector index is its score column; one launch scores at most
   // kAbliterationMaxProfiles detectors.
   for (std::size_t at = 0; at < count; at += qwen::kAbliterationMaxProfiles) {
@@ -639,8 +636,7 @@ bool Executor::DownloadDetectorScores(std::uint32_t rows,
 
 void Executor::KeepDetectorScores(Session& session, std::uint32_t first_row,
                                   std::uint32_t rows,
-                                  std::uint32_t first_position,
-                                  bool prefill) const {
+                                  std::uint32_t first_position, bool prefill) {
   const float* begin =
       detector_scores_host_ + std::size_t{first_row} * kDetectorColumns;
   session.detect_scores_.assign(begin,
@@ -655,7 +651,7 @@ void Executor::CombineAbliterationBlocks(
     std::span<const qwen::AbliterationSettings* const> parts,
     const AbliterationTable& table, std::vector<float>* words,
     std::vector<std::int16_t>* sites, std::vector<std::string>* unions,
-    std::uint32_t* add_first, std::vector<std::uint8_t>* add_sites) const {
+    std::uint32_t* add_first, std::vector<std::uint8_t>* add_sites) {
   // Suppression profiles project per site first (PlanAbliteration); then
   // each additive profile (R5) adds at its sites.
   std::vector<const qwen::AbliterationSettings*> adds;
@@ -734,7 +730,7 @@ bool Executor::UnionRowsAvailable(const AbliterationPlan& plan) const {
 }
 
 std::uint32_t Executor::AcquireUnion(const std::string& key,
-                                     std::span<const float> basis) const {
+                                     std::span<const float> basis) {
   const std::lock_guard lock(union_mutex_);
   const auto hidden = std::size_t{config().hidden_size};
   if (auto found = union_rows_.find(key); found != union_rows_.end()) {
@@ -766,7 +762,7 @@ std::uint32_t Executor::AcquireUnion(const std::string& key,
   return union_first_ + first;
 }
 
-void Executor::ReleaseUnion(const std::string& key) const noexcept {
+void Executor::ReleaseUnion(const std::string& key) noexcept {
   const std::lock_guard lock(union_mutex_);
   const auto found = union_rows_.find(key);
   if (found == union_rows_.end() || --found->second.references != 0)
@@ -799,11 +795,11 @@ void Executor::ProjectResidual(float* res, const Session& session,
 }
 
 void Session::DropGdnChain() const noexcept {
-  const std::lock_guard lock(gdn_chain_mutex_);
-  chain_rows_ = 0;
-  chain_round_ = 0;
-  chain_spec_ = false;
-  chain_broken_ = false;
+  const std::lock_guard lock(chain_.mutex);
+  chain_.rows = 0;
+  chain_.round = 0;
+  chain_.speculative = false;
+  chain_.broken = false;
 }
 
 void Session::Reset(bool reuse_mtp) {
@@ -826,7 +822,7 @@ void Session::Reset(bool reuse_mtp) {
   // bound is already included in speculative SessionBytes and AllocatedBytes.
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
-  snapshot_lineage_.reset();
+  frontier_.lineage.reset();
   position_ = 0;
   spec_tokens_ = 0;
   kvarn_tail_ = {};
@@ -1526,24 +1522,18 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
 }
 
 void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
-                       std::uint32_t rows) const {
-  // exl3_ and the workspaces are read through const members by the dense
-  // routes; their row pointers change only between passes.
-  auto& self = const_cast<Executor&>(*this);
-  self.exl3_.projection.rotated = extras.exl3_rotated;
-  self.exl3_.projection.rotated_elements = extras.exl3_rotated_elements;
-  self.exl3_.slice = extras.exl3_slice;
-  self.exl3_.slice_elements = extras.exl3_slice_elements;
-  self.exl3_shared_workspace_.input = extras.shared_input;
-  self.exl3_shared_workspace_.elements = extras.shared_elements;
-  self.exl3_prefill_ = extras.prefill;
-  self.kvarn_staging_k_ = extras.kvarn_k;
-  self.kvarn_staging_v_ = extras.kvarn_v;
+                       std::uint32_t rows) {
+  exl3_.projection.rotated = extras.exl3_rotated;
+  exl3_.projection.rotated_elements = extras.exl3_rotated_elements;
+  exl3_.slice = extras.exl3_slice;
+  exl3_.slice_elements = extras.exl3_slice_elements;
+  exl3_shared_workspace_.input = extras.shared_input;
+  exl3_shared_workspace_.elements = extras.shared_elements;
+  exl3_prefill_ = extras.prefill;
+  kvarn_staging_k_ = extras.kvarn_k;
+  kvarn_staging_v_ = extras.kvarn_v;
   scratch_rows_ = rows;
-  UseScratch(scratch);
-  // Producer-readiness caches match by address. The wide set keeps its
-  // addresses across unmap and remap but not its contents, so a stale match
-  // would skip staging: forget them when the set changes.
+  s_ = scratch;
 }
 
 bool Executor::WidePassesMapped() const noexcept {
@@ -1610,7 +1600,7 @@ Executor::WideDecision Executor::AcquireWidePasses(
 
 std::size_t Executor::ReleaseWidePasses() const {
   if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
-      wide_pass_running_)
+      scratch_rows_ > options_.max_batch)
     return 0;
   // Nothing reads the wide set once the pass that used it returned; only
   // the shared pinned n-gram buffer outlives it, for the next prefetch.
@@ -1686,7 +1676,7 @@ struct RollbackTables {
 }  // namespace
 std::unique_ptr<Session> Executor::CreateSession(
     core::SessionMode mode, std::uint32_t max_context, std::string* error_msg,
-    std::shared_ptr<hip::KvBlockPool> pool) const {
+    std::shared_ptr<hip::KvBlockPool> pool) {
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
   if (lora_) {
@@ -2175,7 +2165,7 @@ std::size_t Executor::WideSegmentFloats() const {
 }
 
 bool Executor::EnsureWideSegments(std::uint32_t segments,
-                                  std::string* error_msg) const {
+                                  std::string* error_msg) {
   if (segments == 0)
     return true;
   const auto& c = config();
@@ -2309,9 +2299,8 @@ std::size_t WeightBytes(const DeviceTensor& w) {
 
 void Executor::PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
                                std::size_t a_bytes, const DeviceTensor* b,
-                               std::size_t b_bytes) const {
-  if (!decode_prefetch_ || !weight_prefetch_scope_ || prefill_phase ||
-      n_tokens > kVecBatch)
+                               std::size_t b_bytes) {
+  if (!decode_prefetch_ || prefill_phase || n_tokens > kVecBatch)
     return;
   PrefetchRanges ranges;
   for (auto [w, bytes] : {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
@@ -2361,7 +2350,7 @@ void Executor::ResetFusedCounters() const {
                          stream_);
 }
 
-void Executor::JoinWeightPrefetch() const {
+void Executor::JoinWeightPrefetch() {
   if (!weight_prefetch_pending_)
     return;
   weight_prefetch_pending_ = false;
@@ -2409,7 +2398,7 @@ std::size_t Executor::LayerIndex(const DeviceLayer& layer) const noexcept {
 }
 
 bool Executor::RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
-                            void* context, std::string* error) const {
+                            void* context, std::string* error) {
   return core::plan::ExecutePlan(
       plan, context,
       [&] {
@@ -2440,7 +2429,7 @@ std::size_t Executor::EstimateExl3PrefillScratchBytes(const Config& config,
   return PlanExl3Prefill(config, rows, &layout, error_msg) ? layout.bytes : 0;
 }
 
-bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) const {
+bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) {
   if (diagnostics_active_ || !format_.exl3_weights) {
     AssignError(error_msg, "MTP cycle diagnostics require idle EXL3 executor");
     return false;
@@ -2459,7 +2448,7 @@ bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) const {
 bool Executor::EndMtpCycleDiagnostics(std::uint64_t committed_tokens,
                                       std::uint64_t drafts,
                                       MtpCycleDiagnostics* output,
-                                      std::string* error_msg) const {
+                                      std::string* error_msg) {
   if (!diagnostics_active_ || diagnostic_depth_ != 0 || output == nullptr) {
     AssignError(error_msg, "invalid MTP diagnostic cycle end");
     return false;
@@ -2478,7 +2467,7 @@ bool Executor::EndMtpCycleDiagnostics(std::uint64_t committed_tokens,
   return true;
 }
 
-Executor::DiagnosticPhase::DiagnosticPhase(const Executor& e, DiagnosticStage s)
+Executor::DiagnosticPhase::DiagnosticPhase(Executor& e, DiagnosticStage s)
     : executor(e), stage(s), active(e.diagnostics_active_) {
   if (active) {
     ++executor.diagnostic_depth_;

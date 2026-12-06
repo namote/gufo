@@ -20,7 +20,7 @@ struct Executor::GdnPrograms {
 };
 
 struct Executor::GdnRun {
-  const Executor& e;
+  Executor& e;
   const DeviceLayer& l;
   Session::LinearState& state;
   const GdnPrograms::Layer& layer;
@@ -313,14 +313,11 @@ void Executor::PrepareGdnPlans() {
   plans_.gdn = std::move(programs);
 }
 
-bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
-                               const float* x, float* out,
-                               std::uint32_t n_tokens, bool speculative,
-                               std::string* error_msg, bool projections_ready,
-                               bool project_output, GdnCheckpoint checkpoint,
-                               GdnChain chain,
-                               const std::uint16_t* mixed_rotated,
-                               ConvertedRows mixed) const {
+bool Executor::LinearAttention(
+    const DeviceLayer& l, Session::LinearState& s, const float* x, float* out,
+    std::uint32_t n_tokens, bool speculative, std::string* error_msg,
+    bool projections_ready, bool project_output, GdnCheckpoint checkpoint,
+    GdnChain chain, const std::uint16_t* mixed_rotated, ConvertedRows mixed) {
   const auto& layer = lora_pass_.plans->gdn->layers[LayerIndex(l)];
   const auto [slab, capacity] = Exl3DenseRotationSlab();
   const unsigned key =
@@ -344,15 +341,15 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
 
 bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
                               MaterializeOn on) const {
-  const std::lock_guard lock(session.gdn_chain_mutex_);
-  if (session.chain_broken_) {
+  const std::lock_guard lock(session.chain_.mutex);
+  if (session.chain_.broken) {
     AssignError(error_msg,
                 "a failed decode pass left the recurrent state inconsistent");
     return false;
   }
-  if (session.chain_rows_ == 0)
+  if (session.chain_.rows == 0)
     return true;
-  if (session.chain_spec_) {
+  if (session.chain_.speculative) {
     AssignError(error_msg,
                 "recurrent state read before its verification rolled back");
     return false;
@@ -361,31 +358,31 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
   const hipStream_t stream =
       on == MaterializeOn::kIdle ? chain_stream_ : stream_;
   if (!ApplyGdnChains(session.chain_layers_, session.state_format_,
-                      session.chain_start_, session.chain_rows_,
-                      session.chain_round_, c.ssm_num_k_heads,
+                      session.chain_.start, session.chain_.rows,
+                      session.chain_.round, c.ssm_num_k_heads,
                       c.ssm_num_v_heads, stream) ||
       !Check(hipGetLastError(), "recurrent chain", error_msg) ||
       (on == MaterializeOn::kIdle &&
        !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))) {
     // Unknown how much ran: the next reader must not trust the states.
-    session.chain_broken_ = true;
+    session.chain_.broken = true;
     return false;
   }
-  session.chain_start_ =
-      (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
-  session.chain_rows_ = 0;
-  session.chain_round_ = 0;
+  session.chain_.start =
+      (session.chain_.start + session.chain_.rows) % kGdnChainSlots;
+  session.chain_.rows = 0;
+  session.chain_.round = 0;
   return true;
 }
 
 bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
                                std::uint32_t n, std::string* error_msg,
-                               bool* conv_restored) const {
+                               bool* conv_restored) {
 #ifndef NDEBUG
   // Only unchained verifications commit, from materialized states.
   if (n > 1) {
-    const std::lock_guard lock(session.gdn_chain_mutex_);
-    assert(session.chain_rows_ == 0);
+    const std::lock_guard lock(session.chain_.mutex);
+    assert(session.chain_.rows == 0);
   }
 #endif
   if (conv_restored != nullptr)
@@ -411,7 +408,7 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
 }
 
 bool Executor::RollbackWide(Session& session, std::uint32_t keep,
-                            std::uint32_t n, std::string* error_msg) const {
+                            std::uint32_t n, std::string* error_msg) {
   // ForwardWide ran consecutive segments of kWideSegmentRows rows (the last
   // may be shorter). Segment 0 used the session's rollback rows, segment
   // s >= 1 wide_segments_[s - 1]. After the pass the live state holds every
@@ -495,7 +492,7 @@ bool Executor::RollbackWide(Session& session, std::uint32_t keep,
 
 bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
                             const WideProgress& progress,
-                            std::string* error_msg) const {
+                            std::string* error_msg) {
   // Positions, pooled blocks and the MTP frontier advance only when the pass
   // succeeds; KV rows past the position are unread. What the pass may have
   // advanced in place: the recurrent states (each layer's last segment),

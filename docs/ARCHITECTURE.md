@@ -137,15 +137,16 @@ looks up a bound launch list by layer, pass and shape class and supplies
 the current buffers and row extents to `ExecutePlan`. Checkpoint positions
 and cache offsets are operands of those launches. A producer passes its Q8 or
 half rows directly to its consumers. The shared expert and routed experts
-join before the MoE epilogue. The 27B and Inkling executors also run bound
+join before the MoE epilogue. HC combines publish their norm, deferred
+residual weights and inject row layout to the consuming mixer. A decode
+rewrite can execute the combine and the adjacent mixer in one launch. The 27B and Inkling executors also run bound
 plans for prompt, decode and verification. The 27B model shares programs
 between sessions with the same execution policy and device capabilities.
 Inkling binds the weight prefetch lane and the DSpark feature, injection
 and proposal launches when their weights become available.
 
 **Replaces:** remaining route negotiation in `qwen4exp/runtime/executor.hpp`,
-including HC residual and normalization state in `PassHandoff` and the
-`!ablation.on()` checks. The unmerged `lora-fused` branch
+including the `!ablation.on()` checks. The unmerged `lora-fused` branch
 is not merged.
 ## 4. Kernel library
 

@@ -206,8 +206,8 @@ struct ExecutorTestAccess {
     model.executor_->gdn_chain_enabled_ = on;
   }
   static std::uint32_t ChainRows(const qwen4exp::Session& session) {
-    const std::lock_guard lock(session.session_->gdn_chain_mutex_);
-    return session.session_->chain_rows_;
+    const std::lock_guard lock(session.session_->chain_.mutex);
+    return session.session_->chain_.rows;
   }
   static std::size_t DraftHeadCopyBytes(const Model& model) {
     return model.device_->DraftHeadCopyBytes();

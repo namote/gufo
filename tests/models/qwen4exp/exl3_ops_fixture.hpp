@@ -69,11 +69,11 @@ struct ExecutorTestAccess {
   static Exl3PrefillScratch PrefillScratch(const Executor& exec) {
     return exec.Exl3PrefillView();
   }
-  static bool PrefillBorrowsStage(const Executor& exec, unsigned offset) {
+  static bool PrefillBorrowsStage(Executor& exec, unsigned offset) {
     const auto base = exec.s_;
-    exec.UseScratch(exec.RowScratch(base, offset));
+    exec.s_ = exec.RowScratch(base, offset);
     const auto view = exec.Exl3PrefillView();
-    exec.UseScratch(base);
+    exec.s_ = base;
     const auto elements = std::size_t{offset} * exec.config().num_experts_used *
                           exec.config().expert_ff;
     return exec.exl3_prefill_.gate == nullptr &&
@@ -89,7 +89,7 @@ struct ExecutorTestAccess {
   static void HalfWeightCols(DeviceModel& model, unsigned cols) {
     model.max_half_cols_ = cols;
   }
-  static bool DensePrefill(const Executor& exec,
+  static bool DensePrefill(Executor& exec,
                            std::initializer_list<const DeviceTensor*> weights,
                            std::initializer_list<float*> outputs,
                            const float* x, unsigned rows, std::string* error) {
@@ -97,7 +97,7 @@ struct ExecutorTestAccess {
     return exec.RunDenseGroup(*group, outputs, x, rows, error, nullptr,
                               exec.stream_, nullptr, true, 0);
   }
-  static bool PlainPrefill(const Executor& exec, const DeviceTensor& weight,
+  static bool PlainPrefill(Executor& exec, const DeviceTensor& weight,
                            const float* x, float* out, unsigned rows,
                            std::string* error) {
     const auto type = weight.type == core::GgmlType::kF32    ? WeightType::kF32
@@ -289,8 +289,7 @@ struct ExecutorTestAccess {
     }
     return selected == budget;
   }
-  static std::vector<float> FullLogits(const Executor& exec,
-                                       const Session& session) {
+  static std::vector<float> FullLogits(Executor& exec, const Session& session) {
     std::string error;
     if (!exec.MtpHead(session, exec.model_->mtp().nextn_head, session.mtp_.h,
                       false, false, nullptr, &error))

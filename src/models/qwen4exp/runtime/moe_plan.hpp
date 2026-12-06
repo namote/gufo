@@ -28,7 +28,6 @@ enum MoeBit : unsigned {
   TilesReady = 256,
   DecodeOverlap = 512,
   RoutedOnly = 1024,
-  BlockOutput = 16384,
   HalfResult = 32768,
   DeferredResult = 65536,
   InputQ8 = 131072,
@@ -67,7 +66,7 @@ struct MoeLayout {
   RoutedMlp routed;
   MoeFinish finish;
   bool side, count, hints, wide_map, trim, fused_gate, stage_gate, tiled_input,
-      tiled_down, half_input, produce_half, tiles, settle;
+      tiled_down, half_input, produce_half, tiles;
   auto operator<=>(const MoeLayout&) const = default;
 };
 inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
@@ -153,16 +152,12 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
           wmma && !trim && (only || (f.shared_q8 && fits)) &&
               (produce_half || (key & InputHalf)),
           produce_half,
-          tiles,
-          bool(key & BlockOutput) && (finish == MoeFinish::kPrefillExl3 ||
-                                      routed == RoutedMlp::kAdaptedExl3)};
+          tiles};
 }
 
 inline unsigned MoeShapeMask(const MoeFeatures& f) {
   unsigned mask =
       PrefillMoe | WideRows | RoutedOnly | FinalRow | DeferredResult;
-  if (f.exl3)
-    mask |= BlockOutput;
   if (!f.exl3 || f.shared_q8)
     mask |= MatrixExperts;
   if (!f.exl3)
@@ -327,11 +322,8 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   constexpr std::array finishes{
       "epilogue_vec",         "epilogue_vec4", "epilogue_half", "exl3_combine",
       "exl3_prefill_combine", "return_vec",    "return_half",   "return_exl3"};
-  if (m.settle)
-    add("settle", {}, {}, Lane::kMain, m.side);
   add(finishes[static_cast<unsigned>(m.finish)],
-      {dots, shared, weights, logits}, {result}, Lane::kMain,
-      m.side && !m.settle);
+      {dots, shared, weights, logits}, {result}, Lane::kMain, m.side);
   constexpr std::string_view pattern[]{"router", "topk"};
   const Rewrite router{
       pattern, [](std::span<const Launch> ops) -> std::optional<Launch> {

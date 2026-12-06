@@ -23,7 +23,7 @@ struct Executor::AttentionLayer {
 };
 
 struct Executor::AttentionCall {
-  const Executor& exec;
+  Executor& exec;
   const DeviceLayer& l;
   Session::AttentionState& s;
   const AttentionLayer& layer;
@@ -671,7 +671,7 @@ bool Executor::Attention(
     std::uint32_t pool_grid, std::uint32_t max_context, bool sparse,
     std::string* error_msg, bool last_only, bool projections_ready,
     bool project_output, std::uint32_t checkpoint_tokens,
-    const std::uint16_t* mixed_rotated, ConvertedRows mixed) const {
+    const std::uint16_t* mixed_rotated, ConvertedRows mixed) {
   using namespace route;
   const auto& layer = *lora_pass_.plans->attention[LayerIndex(l)];
   const bool staged = s.kvarn_pass && s.kvarn_pass->prefill;

@@ -18,7 +18,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -63,6 +62,18 @@ struct ConvertedRows {
   const void* q8{};
   const void* tiled{};
   const __half* half{};
+};
+
+struct HcMixed : ConvertedRows {
+  unsigned inject_parts{1};
+};
+struct HcNorm {
+  const float* f32{};  // Present when the consumer reads the full norm.
+  ConvertedRows converted;
+  const float* scale{};
+  DeferredResidual update{};
+  const float* inject_partials{};
+  HcMixed mixed;  // Filled when the combine also executed the next mixer.
 };
 
 class Executor;
@@ -111,7 +122,7 @@ struct PooledBlocks {
 /// Byte readers assemble the payload under the same lock used by writers.
 class SnapshotState {
 public:
-  void Materialize() const;
+  void Materialize();
   [[nodiscard]] std::uint64_t DeviceBytes() const;
 
 private:
@@ -127,7 +138,8 @@ private:
     void* device;
     std::uint8_t* host;
     std::uint64_t bytes;
-    std::uint64_t live_bytes;
+    // Restore reattaches these rows under the registry lock.
+    mutable std::uint64_t live_bytes;
     std::uint64_t pending_bytes;
     std::uint64_t row_bytes;
     bool draft;
@@ -136,18 +148,18 @@ private:
   };
   void Preserve(std::uint32_t position, std::uint32_t mtp_position,
                 std::uint32_t blocks, std::uint32_t mtp_blocks,
-                bool detach = true) const;
+                bool detach = true);
   /// Materialize with the registry mutex already held.
-  void MaterializeLocked() const;
+  void MaterializeLocked();
   std::shared_ptr<SnapshotRegistry> registry_;
   std::shared_ptr<const SnapshotLineage> lineage_;
   std::shared_ptr<void> storage_;
-  mutable std::vector<Region> regions_;
+  std::vector<Region> regions_;
   std::uint8_t* payload_ = nullptr;
-  mutable std::shared_ptr<void> mutable_storage_;
-  std::uint8_t* mutable_device_ = nullptr;
-  std::uint64_t mutable_offset_ = 0;
-  std::uint64_t mutable_bytes_ = 0;
+  std::shared_ptr<void> frontier_storage_;
+  std::uint8_t* frontier_device_ = nullptr;
+  std::uint64_t frontier_offset_ = 0;
+  std::uint64_t frontier_bytes_ = 0;
   // The other small non-row regions (indexer ring, draft state, kept rows),
   // also frozen on the device until a byte reader needs them. Copying them
   // into untouched pageable payload pages cost several ms per capture.
@@ -156,8 +168,8 @@ private:
     std::uint64_t bytes;
     std::uint8_t* device;
   };
-  mutable std::vector<Extra> extras_;
-  mutable std::shared_ptr<void> extra_storage_;
+  std::vector<Extra> extras_;
+  std::shared_ptr<void> extra_storage_;
   std::uint64_t extra_bytes_ = 0;
 };
 
@@ -309,7 +321,7 @@ public:
   }
   [[nodiscard]] bool OwnsSnapshot(
       const SnapshotState& snapshot) const noexcept {
-    return snapshots_ == snapshot.registry_;
+    return frontier_.registry == snapshot.registry_;
   }
   void ConfigureVision(std::shared_ptr<const qwen::vision::Prompt> prompt,
                        std::shared_ptr<qwen::vision::Encoder> encoder,
@@ -390,7 +402,7 @@ private:
   mutable bool cancelled_{false};
   std::uint64_t mutation_epoch_{0};
   bool wide_pass_undone_{false};  ///< WidePassUndone()
-  const Executor* owner_{nullptr};
+  Executor* owner_{nullptr};
   qwen::vision::DeviceInput vision_input_;
   std::uint32_t max_context_{0};
   bool mtp_enabled_{false};
@@ -481,22 +493,25 @@ private:
   NgramHistory ngram_;
   std::vector<NgramHistory> ngram_snapshots_;
   // Prefetches count against the const session that will consume them.
-  mutable NgramCounters ngram_counters_;
+  NgramCounters ngram_counters_;
   std::uint32_t spec_base_{0};    ///< position before the speculative batch
   std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
   /// The chained recurrent state (GdnChainWords): the update rows from ring
-  /// slot chain_start_ that the states in memory still lack, the FP16 rounding
+  /// slot chain_.start that the states in memory still lack, the FP16 rounding
   /// mask by slot, whether the pending speculative batch chained its rows, and
   /// whether a failed chained pass left the layers inconsistent
   /// (Executor::MaterializeGdn and chained passes refuse until DropGdnChain).
   /// Mutable: const readers (snapshots, captures) apply the chain, possibly
-  /// from another thread, under gdn_chain_mutex_.
-  mutable std::mutex gdn_chain_mutex_;
-  mutable std::uint32_t chain_start_{0};
-  mutable std::uint32_t chain_rows_{0};
-  mutable std::uint32_t chain_round_{0};
-  mutable bool chain_spec_{false};
-  mutable bool chain_broken_{false};
+  /// from another thread, under chain_.mutex.
+  struct RecurrentChain {
+    std::mutex mutex;
+    std::uint32_t start{0};
+    std::uint32_t rows{0};
+    std::uint32_t round{0};
+    bool speculative{false};
+    bool broken{false};
+  };
+  mutable RecurrentChain chain_;
   /// Forgets the chain, for writers that overwrite every state (reset,
   /// restores). The ring keeps its addresses.
   void DropGdnChain() const noexcept;
@@ -514,15 +529,18 @@ private:
   std::vector<float*> rollback_allocations_;
   std::uint32_t rollback_depth_{0};
   void TrimRollback(std::uint32_t depth) noexcept;
-  mutable std::shared_ptr<SnapshotRegistry> snapshots_;
-  mutable std::shared_ptr<const SnapshotLineage> snapshot_lineage_;
-  mutable std::uint32_t snapshot_position_{0};
-  mutable std::uint32_t snapshot_mtp_position_{0};
+  struct SnapshotFrontier {
+    std::shared_ptr<SnapshotRegistry> registry;
+    std::shared_ptr<const SnapshotLineage> lineage;
+    std::uint32_t position{0};
+    std::uint32_t mtp_position{0};
+  };
+  mutable SnapshotFrontier frontier_;
   void PreserveSnapshots(std::uint32_t position,
                          std::uint32_t mtp_position) const;
 };
 
-/// A frozen mutable frontier with append-only caches owned by its live session.
+/// A frozen frontier with append-only caches owned by its live session.
 /// It is consumed before another forward can reuse the checkpoint arena.
 struct PrefillCheckpoint {
   ~PrefillCheckpoint();
@@ -629,13 +647,13 @@ public:
       std::span<const qwen::AbliterationSettings* const> parts,
       const AbliterationTable& table, std::vector<float>* words,
       std::vector<std::int16_t>* sites, std::vector<std::string>* unions,
-      std::uint32_t* add_first, std::vector<std::uint8_t>* add_sites) const;
+      std::uint32_t* add_first, std::vector<std::uint8_t>* add_sites);
   /// The first row of the union basis `key`, uploading it on first use; each
   /// call takes one reference. Throws std::runtime_error when the reserved
   /// rows are exhausted.
   std::uint32_t AcquireUnion(const std::string& key,
-                             std::span<const float> basis) const;
-  void ReleaseUnion(const std::string& key) const noexcept;
+                             std::span<const float> basis);
+  void ReleaseUnion(const std::string& key) noexcept;
   /// Whether `plan`'s union bases fit now: cached ones or free rows (a
   /// check before admission; a later admission can still take the rows).
   [[nodiscard]] bool UnionRowsAvailable(const AbliterationPlan& plan) const;
@@ -667,7 +685,7 @@ public:
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,
       std::string* error_msg = nullptr,
-      std::shared_ptr<hip::KvBlockPool> pool = {}) const;
+      std::shared_ptr<hip::KvBlockPool> pool = {});
   [[nodiscard]] hip::KvBlockGeometry KvGeometry(core::SessionMode mode,
                                                 std::uint32_t context) const;
   /// KVarN sessions: plans a forward over rows [start, start + n) and
@@ -692,7 +710,7 @@ public:
   enum class ForwardMode { kDecode, kVerify, kPrefill };
   [[nodiscard]] std::unique_ptr<PrefillCheckpoint> MakePrefillCheckpoint(
       Session& session, std::span<const std::int32_t> tokens,
-      std::uint32_t prefix, std::string* error_msg) const;
+      std::uint32_t prefix, std::string* error_msg);
   /// Rows an in-pass checkpoint may leave after its boundary: a short
   /// assistant suffix (eight rows) plus the compress ratio less one, by
   /// which a four-token-aligned boundary can fall back.
@@ -713,7 +731,12 @@ public:
                              std::uint32_t n_logits, float* logits,
                              ForwardMode mode, std::string* error_msg,
                              PrefillCheckpoint* checkpoint = nullptr,
-                             std::span<const std::int32_t> next = {}) const;
+                             std::span<const std::int32_t> next = {}) {
+    return ForwardImpl(
+        session, tokens, n_logits, logits, mode, error_msg, checkpoint,
+        mode == ForwardMode::kPrefill ? next : std::span<const std::int32_t>{},
+        nullptr);
+  }
 
   /// Rows a scoring pass (ForwardScoreRows) may return logits for. Kept
   /// apart from max_logit_rows, which also bounds speculative verification.
@@ -754,13 +777,13 @@ public:
   /// (ScoredLogprob, pinned, valid until the next scoring pass).
   [[nodiscard]] bool ForwardScorePack(std::span<const ScorePackItem> items,
                                       std::span<const ScoredLogprob>* results,
-                                      std::string* error_msg) const;
+                                      std::string* error_msg);
   [[nodiscard]] bool ForwardScoreRows(Session& session,
                                       std::span<const std::int32_t> tokens,
                                       std::span<const std::int32_t> targets,
                                       std::span<const ScoredLogprob>* results,
                                       float* last_logits,
-                                      std::string* error_msg) const;
+                                      std::string* error_msg);
 
   /// Quality-probe replay of the last Forward's output head, with the same
   /// batch width and requested tail. Call immediately after an AR Forward,
@@ -769,7 +792,7 @@ public:
   /// head only: no session's LoRA delta is added.
   [[nodiscard]] bool ReplayOutputHead(std::uint32_t batch_rows,
                                       std::span<float> logits,
-                                      std::string* error_msg) const;
+                                      std::string* error_msg);
 
   struct BatchItem {
     Session* session;
@@ -780,10 +803,9 @@ public:
   /// keeps its own recurrent/KV state and the decode arithmetic (<=8 rows).
   /// Logit rows remain in batch order until SelectBatchLogits is called.
   [[nodiscard]] bool ForwardBatch(std::span<const BatchItem> items,
-                                  std::string* error_msg) const;
+                                  std::string* error_msg);
   [[nodiscard]] bool SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
-                                       float* logits,
-                                       std::string* error_msg) const;
+                                       float* logits, std::string* error_msg);
   /// Rows a single session may verify at once when every proposal after the
   /// anchor is copied from its history (ForwardWide), or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
@@ -806,7 +828,7 @@ public:
   /// pass allocates them; DeferredScratchBytes drops by the batch logits and
   /// wide segment bytes it allocates. Call after LimitCopyRows, before
   /// decoding. Without it the passes allocate on first use.
-  [[nodiscard]] bool ReserveDecodeScratch(std::string* error_msg) const;
+  [[nodiscard]] bool ReserveDecodeScratch(std::string* error_msg);
   /// Whether a sampled verification of `rows` rows can stay compact.
   [[nodiscard]] static bool CanCompactWideVerification(
       const sampling::SamplerState& sampler, std::size_t rows);
@@ -819,7 +841,7 @@ public:
   /// Rollback() cuts the chain back to any kept prefix.
   [[nodiscard]] bool ForwardWide(Session& session,
                                  std::span<const std::int32_t> tokens,
-                                 std::string* error_msg) const;
+                                 std::string* error_msg);
   /// Moves kept trunk hidden row `row` to row 0 (the draft block caught up
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,
@@ -832,15 +854,14 @@ public:
   /// discards the rest. If `logits` is supplied, copies the kept frontier
   /// into it using the same synchronization as rollback.
   [[nodiscard]] bool Rollback(Session& session, std::uint32_t keep,
-                              std::string* error_msg,
-                              float* logits = nullptr) const;
+                              std::string* error_msg, float* logits = nullptr);
   /// Where MaterializeGdn applies a chain: on the executor stream, ordered
   /// before the caller's next pass on it (no wait), or, for an idle session
   /// read on other streams (snapshots, continuation captures, possibly from
   /// another thread while a peer records a graph on the executor stream), on
   /// a stream of its own, waited for.
   enum class MaterializeOn : std::uint8_t { kStream, kIdle };
-  /// Stores the chained recurrent state (Session::chain_rows_) of every
+  /// Stores the chained recurrent state (Session::chain_.rows) of every
   /// linear layer. Every reader of the states or convolution histories other
   /// than a chained decode Forward calls this first. False with an error
   /// while the pending speculative batch is chained or after a failed
@@ -893,7 +914,7 @@ public:
   /// Runs independent short predictor chains with shared projections and
   /// private attention caches, positions and carried hidden states.
   [[nodiscard]] bool MtpForwardBatch(std::span<const MtpBatchItem> items,
-                                     std::string* error_msg) const;
+                                     std::string* error_msg);
   /// Test statistic: MtpForwardBatch cohorts that mixed two or more KV-only
   /// catch-ups with sessions that also propose, counted once per validated
   /// top-level call whether or not the model splits it.
@@ -902,12 +923,12 @@ public:
   }
   /// Projects each session's carried draft hidden state with shared weights.
   [[nodiscard]] bool MtpHeads(std::span<const MtpHeadItem> items,
-                              std::string* error_msg) const;
+                              std::string* error_msg);
   [[nodiscard]] bool MtpForward(Session& session,
                                 std::span<const std::int32_t> tokens,
                                 std::int32_t hidden_row, MtpOutput output,
                                 std::string* error_msg,
-                                const float* hidden_source = nullptr) const;
+                                const float* hidden_source = nullptr);
   /// Leading kept trunk rows, for independent predictor qualification.
   [[nodiscard]] bool CopyTrunkHidden(const Session& session,
                                      std::span<float> hidden,
@@ -917,7 +938,7 @@ public:
   [[nodiscard]] bool GreedyMtpPredictions(
       std::span<ArgmaxCandidate> predictions,
       const sampling::SamplerState& sampler,
-      std::span<const std::int32_t> drafts, std::string* error_msg) const;
+      std::span<const std::int32_t> drafts, std::string* error_msg);
   [[nodiscard]] static bool CanCompactMtpVerification(
       const sampling::SamplerState& sampler);
   /// Candidate spans remain valid until this executor next verifies a
@@ -925,7 +946,7 @@ public:
   [[nodiscard]] bool SampledMtpCandidates(
       std::span<std::span<const sampling::LogitCandidate>> rows,
       const sampling::SamplerState& sampler,
-      std::span<const std::int32_t> drafts, std::string* error_msg) const;
+      std::span<const std::int32_t> drafts, std::string* error_msg);
 
   /// A session's complete context as one host byte payload: recurrent and
   /// PLE state, KV and indexer caches up to the position, and the draft
@@ -1098,11 +1119,11 @@ public:
     /// synchronization are included; use an uninstrumented run for speed.
     double target_ms{0}, draft_ms{0}, head_ms{0}, catch_up_ms{0}, wall_ms{0};
   };
-  [[nodiscard]] bool BeginMtpCycleDiagnostics(std::string* error_msg) const;
+  [[nodiscard]] bool BeginMtpCycleDiagnostics(std::string* error_msg);
   [[nodiscard]] bool EndMtpCycleDiagnostics(std::uint64_t committed_tokens,
                                             std::uint64_t drafts,
                                             MtpCycleDiagnostics* output,
-                                            std::string* error_msg) const;
+                                            std::string* error_msg);
 
 private:
   Executor() = default;
@@ -1129,12 +1150,12 @@ private:
   /// host copy (downloaded with the pass's logits, no extra sync).
   float* detector_scores_{nullptr};
   float* detector_scores_host_{nullptr};
-  mutable std::uint64_t detector_passes_{0};
+  std::uint64_t detector_passes_{0};
   /// Whether `session`'s passes score detectors now: detection set, OFF,
-  /// detectors loaded and not a scoring pass.
+  /// and detectors loaded.
   [[nodiscard]] bool Detects(const Session& session) const noexcept {
     return session.detect_ && !session.abliteration_ &&
-           !scored_detectors_.empty() && !score_pass_;
+           !scored_detectors_.empty();
   }
   /// Launches the detectors of `layer` on `rows` residual rows at `res`,
   /// writing score rows [first, first + rows).
@@ -1147,7 +1168,7 @@ private:
   /// rows) as `session`'s last pass, row 0 at token `first_position`.
   void KeepDetectorScores(Session& session, std::uint32_t first_row,
                           std::uint32_t rows, std::uint32_t first_position,
-                          bool prefill) const;
+                          bool prefill);
   struct BatchPlans;
   struct DensePrograms;
   struct GdnPrograms;
@@ -1198,7 +1219,7 @@ private:
     bool active{};
     const LayerPlans* plans;
   };
-  mutable LoraPassRows lora_pass_{.plans = &plans_};
+  LoraPassRows lora_pass_{.plans = &plans_};
   template<class Item>
   static bool BatchHasBodyTerms(std::span<const Item> items) {
     return std::ranges::any_of(
@@ -1206,16 +1227,16 @@ private:
   }
   class LoraPassScope {
   public:
-    LoraPassScope(const Executor& executor, std::span<const LoraPassSpan> spans,
+    LoraPassScope(Executor& executor, std::span<const LoraPassSpan> spans,
                   bool body);
     /// One session's pass over all of its rows.
-    LoraPassScope(const Executor& executor, const Session& session);
+    LoraPassScope(Executor& executor, const Session& session);
     ~LoraPassScope();
     LoraPassScope(const LoraPassScope&) = delete;
     LoraPassScope& operator=(const LoraPassScope&) = delete;
 
   private:
-    const Executor& executor_;
+    Executor& executor_;
     LoraPassRows saved_;
     LoraPassSpan single_;
   };
@@ -1223,7 +1244,7 @@ private:
   /// further into the pass (a chunk loop over the pass's rows).
   class LoraRowScope {
   public:
-    LoraRowScope(const Executor& executor, std::uint32_t rows) noexcept
+    LoraRowScope(Executor& executor, std::uint32_t rows) noexcept
         : executor_(executor), saved_(executor.lora_pass_.row_offset) {
       executor_.lora_pass_.row_offset += rows;
     }
@@ -1232,7 +1253,7 @@ private:
     LoraRowScope& operator=(const LoraRowScope&) = delete;
 
   private:
-    const Executor& executor_;
+    Executor& executor_;
     std::uint32_t saved_;
   };
   [[nodiscard]] std::size_t LayerIndex(const DeviceLayer& layer) const noexcept;
@@ -1364,8 +1385,8 @@ private:
   /// Guards union_rows_ and union_used_: sessions take rows on the scheduler
   /// thread while request preparation checks them on HTTP threads.
   mutable std::mutex union_mutex_;
-  mutable std::unordered_map<std::string, UnionRows> union_rows_;
-  mutable std::vector<bool> union_used_;
+  std::unordered_map<std::string, UnionRows> union_rows_;
+  std::vector<bool> union_used_;
   std::uint32_t union_first_{0};
   /// Projects (then adds to) `session`'s post-layer residual rows of
   /// `layer`, every HC stream: one session's whole residual site.
@@ -1381,20 +1402,20 @@ private:
 
   enum class DiagnosticStage { kTarget, kDraft, kHead, kCatchUp };
   struct DiagnosticPhase {
-    const Executor& executor;
+    Executor& executor;
     DiagnosticStage stage;
     std::chrono::steady_clock::time_point started{};
     DiagnosticPhase* parent{nullptr};
     double children_ms{0};
     bool active{false};
-    DiagnosticPhase(const Executor& e, DiagnosticStage s);
+    DiagnosticPhase(Executor& e, DiagnosticStage s);
     ~DiagnosticPhase();
   };
-  mutable bool diagnostics_active_{false};
-  mutable std::uint32_t diagnostic_depth_{0};
-  mutable DiagnosticPhase* diagnostic_phase_{nullptr};
-  mutable std::chrono::steady_clock::time_point diagnostic_started_{};
-  mutable MtpCycleDiagnostics cycle_diagnostics_{};
+  bool diagnostics_active_{false};
+  std::uint32_t diagnostic_depth_{0};
+  DiagnosticPhase* diagnostic_phase_{nullptr};
+  std::chrono::steady_clock::time_point diagnostic_started_{};
+  MtpCycleDiagnostics cycle_diagnostics_{};
   bool DiagnosticCount(const std::uint32_t* device, std::uint64_t* total,
                        std::string* error_msg) const;
 
@@ -1415,7 +1436,7 @@ private:
   };
   bool Quantize(hipStream_t stream, const float* x, std::uint32_t n_tokens,
                 std::uint32_t k, Q8Input* q, std::string* error_msg,
-                const void* ready = nullptr) const;
+                const void* ready = nullptr);
   struct ProjectionLaunch {
     hipStream_t stream;
     const Exl3Scratch& scratch;
@@ -1433,16 +1454,15 @@ private:
   void PrepareDensePlans(const DeviceTensor* packed_kv);
   bool RunDense(ProjectionLaunch launch, const DeviceTensor& weight,
                 const Q8Input& input, float* out, std::string* error,
-                bool batch = false, bool terms = false) const;
+                bool batch = false, bool terms = false);
   bool Dense(ProjectionLaunch launch, const DeviceTensor& w, const Q8Input& q,
-             float* out, std::string* error_msg) const;
+             float* out, std::string* error_msg);
   bool DenseImpl(ProjectionLaunch launch, const DeviceTensor& w,
-                 const Q8Input& q, float* out, std::string* error_msg) const;
+                 const Q8Input& q, float* out, std::string* error_msg);
   bool Dense(ProjectionLaunch launch, const DeviceTensor& w, const float* x,
-             float* out, std::uint32_t n_tokens, std::string* error_msg) const;
+             float* out, std::uint32_t n_tokens, std::string* error_msg);
   bool DenseImpl(ProjectionLaunch launch, const DeviceTensor& w, const float* x,
-                 float* out, std::uint32_t n_tokens,
-                 std::string* error_msg) const;
+                 float* out, std::uint32_t n_tokens, std::string* error_msg);
   /// Whether DenseSharedSlices covers Dense(a) and Dense(b) here: two
   /// decode/verify views of one EXL3 tensor (the indexer's index_qk_proj).
   bool SharedSlices(const DeviceTensor& a, const DeviceTensor& b) const;
@@ -1451,21 +1471,21 @@ private:
   bool DenseSharedSlices(ProjectionLaunch launch, const DeviceTensor& a,
                          float* out_a, const DeviceTensor& b, float* out_b,
                          const float* x, std::uint32_t n_tokens,
-                         std::string* error_msg) const;
+                         std::string* error_msg);
   /// Cache-only MTP uses the packed GGUF slice or the separate EXL3 K/V
   /// group. Separate outputs retain the full attention path's arithmetic.
   bool MtpKvProjection(const DeviceLayer& layer, std::uint32_t rows,
                        bool project_index, std::string* error_msg,
-                       ConvertedRows mixed = {}) const;
+                       ConvertedRows mixed = {});
   bool MtpCacheSupported() const;
   bool ProjectMtpTail(const DeviceLayer& layer, std::uint32_t rows,
-                      std::string* error) const;
+                      std::string* error);
   /// Store this session's draft K/V and indexer keys. Batched passes have
   /// already projected all indexer keys into the active row view.
   bool StoreMtpCacheRows(const DeviceLayer& layer, Session& session,
                          std::uint32_t rows, std::uint32_t pos,
                          std::uint32_t pool, bool project_index,
-                         std::string* error) const;
+                         std::string* error);
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in
@@ -1476,7 +1496,7 @@ private:
   GatedRows GatedDense(ProjectionLaunch launch, const DeviceTensor& up,
                        const DeviceTensor& gate, const float* x, float* out,
                        std::uint32_t n_tokens, const DeviceTensor* down,
-                       std::string* error_msg, bool fused = true) const;
+                       std::string* error_msg, bool fused = true);
   /// Reuse or populate the F16 activation staging buffer.
   void PrepareHalfInput(hipStream_t stream, const float* x, std::uint32_t rows,
                         std::uint32_t cols) const;
@@ -1496,33 +1516,29 @@ private:
     }
   };
   static MixerRotate MixerRotateOf(const DeviceLayer& l);
-  /// The next mixer's norm the FFN combine of layer `il` forms: none after
+  /// The mixer that consumes the FFN combine of layer `il`: none after
   /// the last layer, before a PLE layer, or when the session projects its
   /// post-layer residual (`residual_projected`).
-  const float* NextMixerNorm(std::uint32_t il, bool residual_projected) const;
-  /// `normed` says the previous Combine already produced m's grouped norm
-  /// of res (F32 in s_.xn, or F16 plus tiled Q8 on the wide route).
+  const DeviceMixer* NextMixer(std::uint32_t il, bool residual_projected) const;
+  /// The combine supplies the norm slots its mixer consumes.
   /// `half_only` leaves only the F16 copy of `mixed`; `no_f32` keeps its
   /// F16 and tiled Q8 copies but skips the F32 rows nothing reads.
   /// `rotate_for`: the EXL3 decode projections (one group, or gate/up of
   /// the shared MLP) that read `mixed` next; the epilogue also writes their
   /// rotated input where Exl3Slabs applies.
-  struct PendingCombine;
-  bool HcMix(const DeviceMixer& m, const float* res, bool normed, float* mixed,
+  bool HcMix(const DeviceMixer& m, const float* res, float* mixed,
              float* inject, std::uint32_t n_tokens, std::string* error_msg,
              bool half_only = false, bool no_f32 = false,
              std::span<const DeviceTensor* const> rotate_for = {},
-             const DeviceTensor* next_weight = nullptr,
-             const std::uint16_t** rotated = nullptr, ConvertedRows xn = {},
-             ConvertedRows* mixed_rows = nullptr,
-             PendingCombine* pending = nullptr) const;
+             const std::uint16_t** rotated = nullptr, HcNorm xn = {},
+             HcMixed* mixed_rows = nullptr);
   /// Share mixer projections across decode requests without selecting the
   /// prefill arithmetic. Injection rows are compact across the whole batch.
   bool HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                   float* mixed, float* inject, std::uint32_t rows,
                   std::string* error, ConvertedRows xn = {},
-                  ConvertedRows* mixed_rows = nullptr) const;
-  ConvertedRows CombineBatch(float* res, const float* gamma,
+                  HcMixed* mixed_rows = nullptr);
+  ConvertedRows CombineBatch(float* res, unsigned parts, const float* gamma,
                              std::uint32_t rows) const;
   struct MoeOutput {
     enum Kind { kBlock, kVector, kHalf, kExl3 };
@@ -1533,48 +1549,27 @@ private:
   struct CombineCall;
   std::shared_ptr<const CombinePrograms> combine_plans_;
   void PrepareCombinePlans();
-  ConvertedRows Combine(float* res, const float* gamma, std::uint32_t n_tokens,
-                        const float* inject_w = nullptr, bool defer_res = false,
-                        AbliterationSite ablation = {},
-                        const DeviceMixer* next = nullptr,
-                        bool defer_wmma_residual = false, MoeOutput moe = {},
-                        PendingCombine* pending = nullptr) const;
+  bool Combine(HcNorm& output, std::string* error, float* res, unsigned parts,
+               const DeviceMixer* consumer, std::uint32_t n_tokens,
+               bool defer_res = false, AbliterationSite ablation = {},
+               bool adjacent = false, MoeOutput moe = {}, HcNorm prior = {});
   bool FusedMixer(const DeviceMixer& mixer, std::uint32_t rows) const;
-  void FlushPendingCombine(const PendingCombine& operands) const;
-  void PendingMoeEpilogue(std::uint32_t rows) const;
-  /// HcMix of `m` as one HcMixQ8Fused launch that also runs the pending
-  /// combine `p` (and its MoE epilogue). `handled` is false, with nothing
-  /// launched, when the launch rejects the operands; otherwise returns
-  /// whether the rest of the mixer (a quantized inject projection) ran.
-  bool FusedHcMix(const DeviceMixer& m, const PendingCombine& p, float* mixed,
-                  float* inject, std::uint32_t n_tokens, std::string* error_msg,
-                  bool* handled, const DeviceTensor* next_weight,
-                  ConvertedRows* mixed_rows) const;
-  /// An EXL3 prefill combine's residual update left out of `res` for the
-  /// FFN mixer's recomputed norm and the next combine.
-  struct PendingResidual {
-    float* res{nullptr};
-    DeferredResidual update;
-    std::uint32_t rows{0};
-  };
-  /// Writes a pending deferred update into its residual (HcApplyDeferred,
-  /// the same FMA), for a reader that cannot add it itself.
-  void ApplyPendingResidual() const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
   /// the read overlaps the layers before the PLE one.
   bool PleFetch(Session& s, std::span<const std::int32_t> tokens,
-                bool speculative, std::string* error_msg) const;
-  bool WaitPle(std::string* error_msg) const;
+                bool speculative, std::string* error_msg);
+  bool WaitPle(std::string* error_msg);
   /// Starts reading `next`'s rows into the prefetch buffer. Best effort: a
   /// prefetch that cannot start is skipped.
-  void PrefetchPle(const Session& s, std::span<const std::int32_t> next) const;
+  void PrefetchPle(Session& s, std::span<const std::int32_t> next);
   /// Waits for a prefetch in flight before another read; its rows stay
   /// claimable.
-  void FinishPrefetch() const;
+  void FinishPrefetch();
   bool Ple(const DeviceLayer& l, Session& s, std::uint32_t n_tokens, float* res,
            bool speculative, std::string* error_msg,
            bool embeddings_ready = false,
-           PrefillCheckpoint* checkpoint = nullptr) const;
+           PrefillCheckpoint* checkpoint = nullptr,
+           std::span<const std::int32_t> next = {});
   struct GdnRun;
   void PrepareGdnPlans();
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
@@ -1584,7 +1579,7 @@ private:
                        bool project_output = true,
                        GdnCheckpoint checkpoint = {}, GdnChain chain = {},
                        const std::uint16_t* mixed_rotated = nullptr,
-                       ConvertedRows mixed = {}) const;
+                       ConvertedRows mixed = {});
   /// `pos`/`first_block` are device values; `start_pos` and `pool_grid`
   /// are their host-side counterparts for the eager-only decisions.
   struct AttentionCall;
@@ -1598,7 +1593,7 @@ private:
                  bool project_output = true,
                  std::uint32_t checkpoint_tokens = 0,
                  const std::uint16_t* mixed_rotated = nullptr,
-                 ConvertedRows mixed = {}) const;
+                 ConvertedRows mixed = {});
   /// Whether side_stream_ is part of a graph capture (no synchronize).
   [[nodiscard]] bool SideCapturing() const;
   /// Decode weight prefetch (upstream #1433): inside a Run pass of at most
@@ -1608,10 +1603,10 @@ private:
   /// Exact: only the cache state changes.
   void PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
                        std::size_t a_bytes, const DeviceTensor* b = nullptr,
-                       std::size_t b_bytes = 0) const;
+                       std::size_t b_bytes = 0);
   /// Orders the main stream after the queued prefetches (end of every Run
   /// pass, so of every capture).
-  void JoinWeightPrefetch() const;
+  void JoinWeightPrefetch();
   /// Zeroes the fused decode launches' counters (RouterFused, the fused GDN,
   /// HcMixQ8Fused) on stream_ after a pass failed part-way, so a launch that
   /// never ran to completion cannot leave them set for the next pass. Not while
@@ -1628,7 +1623,7 @@ private:
   hipError_t RecordSide() const noexcept;
   bool WaitSide(std::string* error) const;
   bool RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
-                    void* context, std::string* error) const;
+                    void* context, std::string* error);
   [[nodiscard]] bool SideBranchAvailable() const noexcept;
   struct MoeRun;
   void PrepareMoePlans();
@@ -1636,18 +1631,18 @@ private:
            std::uint32_t n_tokens, std::string* error_msg,
            bool last_only = false, bool defer_epilogue = false,
            const std::uint16_t* shared_rotated = nullptr,
-           MoeOutput* produced = nullptr, ConvertedRows converted = {}) const;
+           MoeOutput* produced = nullptr, ConvertedRows converted = {});
   static bool WmmaExpertShape(const DeviceLayer& l, const Config& c);
   struct FfnRoutes {
-    bool defer_residual, half_mix, exl3, defer_epilogue;
+    bool defer_residual, half_mix, defer_epilogue;
   };
   FfnRoutes FfnRoutesFor(const DeviceLayer& l, unsigned rows,
                          const DeviceMixer* next) const;
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                  std::uint32_t n_tokens, std::string* error) const;
+                  std::uint32_t n_tokens, std::string* error);
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error,
-                ConvertedRows mixed = {}) const;
+                ConvertedRows mixed = {});
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&
@@ -1665,11 +1660,11 @@ private:
   /// Each row then takes the session's LoRA head delta (DraftHeadLora).
   bool DraftLogits(const Session& session, const float* x, float* logits,
                    std::string* error_msg, bool q4k_prefix, bool sketch = false,
-                   ConvertedRows input = {}) const;
+                   ConvertedRows input = {});
   /// DraftLogits without the LoRA delta.
   bool DraftLogitsBase(const Session& session, const float* x, float* logits,
                        std::string* error_msg, bool q4k_prefix,
-                       bool sketch = false, ConvertedRows input = {}) const;
+                       bool sketch = false, ConvertedRows input = {});
   /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
   /// for `rows` (1..Scratch::kDraftHeadRows) rows `x`, [rows][prefix]. Each
   /// row's logits are the same at any `rows`.
@@ -1682,7 +1677,11 @@ private:
   bool MtpHead(const Session& session, const DeviceMixer& head,
                const float* res, bool token, bool candidates,
                const Session* draft, std::string* error_msg,
-               bool sketch = false) const;
+               bool sketch = false);
+  bool ForwardImpl(Session& session, std::span<const std::int32_t> tokens,
+                   unsigned n_logits, float* logits, ForwardMode mode,
+                   std::string* error, PrefillCheckpoint* checkpoint,
+                   std::span<const std::int32_t> next, float* score_logits);
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
@@ -1690,31 +1689,22 @@ private:
                    std::uint32_t first_layer, std::uint32_t end_layer,
                    const GdnChainWords* chain_words, std::string* error_msg,
                    PrefillCheckpoint* checkpoint = nullptr,
-                   bool embeddings_ready = false) const;
+                   bool embeddings_ready = false, float* score_logits = nullptr,
+                   std::span<const std::int32_t> next = {});
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
-               bool draft_subset, bool sketch = false) const;
+               bool draft_subset, bool sketch = false);
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
-           bool synchronize = true) const;
-  /// The host-side dispatch state a pass advances. A pass that is executed
-  /// and then recorded again must restore it first (Run), as must a pass
-  /// that only measures (CalibrateDecodeOverlap).
-  [[nodiscard]] auto DispatchState() const { return std::tie(handoff_); }
-  /// A copy of the DispatchState values, to assign back to it.
-  [[nodiscard]] auto SavedDispatch() const {
-    return std::apply(
-        [](const auto&... fields) { return std::make_tuple(fields...); },
-        DispatchState());
-  }
+           bool synchronize = true);
   /// Times every layer's one-row MoE with and without the Q8_0 shared-expert
   /// overlap and keeps the faster layout in decode_overlap_ (upstream
   /// #1107). Create calls it once, after carving scratch. Touches only
-  /// scratch and restores DispatchState: no session or model state.
+  /// scratch.
   bool CalibrateDecodeOverlap(std::string* error_msg);
 
   /// The executor's choices that follow the model's weight format, decided
@@ -1771,7 +1761,7 @@ private:
   [[nodiscard]] std::shared_ptr<SnapshotAllocator> GetSnapshotAllocator() const;
   mutable std::once_flag snapshot_allocator_once_;
   mutable std::shared_ptr<SnapshotAllocator> snapshot_allocator_;
-  mutable std::shared_ptr<void> checkpoint_storage_;
+  std::shared_ptr<void> checkpoint_storage_;
   /// Main execution stream. Side work joins it through side_done_.
   hipStream_t stream_{nullptr};
   hipStream_t side_stream_{nullptr};
@@ -1791,7 +1781,7 @@ private:
   /// ForwardWide (see Session::WidePassUndone). False when a device copy
   /// fails; the caller then marks the recurrent state inconsistent.
   bool UndoWidePass(Session& session, const NgramHistory& ngram,
-                    const WideProgress& progress, std::string* error_msg) const;
+                    const WideProgress& progress, std::string* error_msg);
   /// Whether 1-8-row decode passes run the Q8_0 shared expert on
   /// side_stream_ (upstream #1048/#1107). Their graphs then fork and join
   /// once per MoE layer; what those dependencies cost depends on the
@@ -1809,10 +1799,7 @@ private:
   hipStream_t weight_prefetch_stream_{nullptr};
   hipEvent_t weight_prefetch_fork_{nullptr};
   hipEvent_t weight_prefetch_done_{nullptr};
-  mutable bool weight_prefetch_pending_{false};
-  /// Set while Run executes or records a pass: only there is every queued
-  /// prefetch joined before the pass ends.
-  mutable bool weight_prefetch_scope_{false};
+  bool weight_prefetch_pending_{false};
   /// Set with decode_overlap_ in Create: both depend on cheap cross-stream
   /// dependencies inside decode graphs. EXL3 models have no Q8_0 shared
   /// expert to measure, so they keep it off until a GPU A/B qualifies it.
@@ -1930,16 +1917,15 @@ private:
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
   };
-  mutable Scratch s_{};
+  Scratch s_{};
   std::size_t half_input_cols_{0};
   Exl3Scratch exl3_{};
   /// A decode side branch's EXL3 projection scratch: its own
   /// rotated-input slab, segment counters and slice rows, so it may run
   /// beside a main-stream EXL3 GEMV.
   Exl3Scratch exl3_side_{};
-  mutable std::uint64_t side_branches_{
-      0};  ///< Side lanes opened by plans (tests)
-  mutable std::atomic<std::uint64_t> mixed_kv_only_cohorts_{0};  ///< tests
+  std::uint64_t side_branches_{0};  ///< Side lanes opened by plans (tests)
+  std::atomic<std::uint64_t> mixed_kv_only_cohorts_{0};  ///< tests
   gufo::hip::Exl3RotateProblem* exl3_dense_rotations_{nullptr};
   gufo::hip::Exl3GemmProblem* exl3_dense_gemms_{nullptr};
   struct Exl3DenseWorkspace {
@@ -1955,7 +1941,7 @@ private:
                         const Exl3DenseWorkspace* workspace = nullptr,
                         hipStream_t launch_stream = nullptr,
                         const std::uint16_t* rotated_input = nullptr,
-                        bool terms = true) const;
+                        bool terms = true);
   std::shared_ptr<const DenseGroup> PrepareDenseGroup(
       std::initializer_list<const DeviceTensor*> weights) const;
   Exl3InputSlabs CompileExl3Slabs(
@@ -1965,7 +1951,7 @@ private:
                      unsigned rows, std::string* error,
                      const Exl3DenseWorkspace* workspace, hipStream_t stream,
                      const std::uint16_t* produced, bool prefill,
-                     std::size_t shape_basis) const;
+                     std::size_t shape_basis);
   Exl3PrefillScratch exl3_prefill_{};
   std::size_t exl3_prefill_scratch_bytes_{0};
   [[nodiscard]] Exl3PrefillScratch Exl3PrefillView() const;
@@ -1973,22 +1959,20 @@ private:
                  std::initializer_list<float*> outputs, const float* x,
                  std::uint32_t rows, std::string* error,
                  std::size_t shape_basis_n = 0,
-                 const std::uint16_t* rotated = nullptr) const;
+                 const std::uint16_t* rotated = nullptr);
   bool Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
                      std::initializer_list<float*> outputs, const float* x,
                      std::uint32_t rows, std::string* error,
-                     std::size_t shape_basis_n,
-                     const std::uint16_t* rotated) const;
+                     std::size_t shape_basis_n, const std::uint16_t* rotated);
   /// Whether Exl3Group projects `weights` as one fast group (equal rate and
   /// codebook) outside prefill; otherwise it projects each weight alone.
   [[nodiscard]] bool Exl3FastGroup(
       std::initializer_list<const DeviceTensor*> weights) const;
   bool PlainDensePrefill(hipStream_t stream, const DeviceTensor& weight,
                          PlainPrefillLaunch gemm, const __half* x, float* out,
-                         std::uint32_t rows, std::string* error) const;
+                         std::uint32_t rows, std::string* error);
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
-  void UseScratch(const Scratch& scratch) const;
   /// Row buffers outside Scratch: one set per pass width.
   struct RowExtras {
     float* exl3_rotated{nullptr};
@@ -2011,7 +1995,7 @@ private:
       std::string* error_msg) const;
   /// Makes `scratch`, `extras` (sized for `rows`) the active set.
   void UseRows(const Scratch& scratch, const RowExtras& extras,
-               std::uint32_t rows) const;
+               std::uint32_t rows);
   /// The narrow set (max_batch rows, allocated) and the wide set
   /// (wide_pass_rows_, carved in scratch_arena_ and mapped only while
   /// AcquireWidePasses() holds it). Non-row Scratch fields are shared.
@@ -2026,54 +2010,52 @@ private:
   /// rows and the sessions' raw indexer rings hold.
   std::uint32_t max_pass_rows_{1};
   /// Rows of the active set: wide_pass_rows_ during a wide pass.
-  mutable std::uint32_t scratch_rows_{1};
-  /// Set while a pass wider than max_batch is in flight.
-  mutable bool wide_pass_running_{false};
+  std::uint32_t scratch_rows_{1};
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
                   std::uint32_t rows, std::string* error_msg,
-                  ConvertedRows input = {}) const;
+                  ConvertedRows input = {});
   bool DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
                       std::uint32_t rows, std::string* error_msg,
-                      ConvertedRows input = {}, bool terms = false) const;
+                      ConvertedRows input = {}, bool terms = false);
   struct BatchCall;
   std::span<const TermWeight> InputTermWeights(const DeviceLayer&) const;
   void PrepareBatchPlans();
   /// Batched GDN, attention or cache-only projections into the active row view.
   bool ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
                           std::string* error, bool cache_only = false,
-                          ConvertedRows mixed = {}) const;
+                          ConvertedRows mixed = {});
   bool QuantizeBatch(const float* x, std::uint32_t rows, std::uint32_t cols,
-                     std::string* error) const;
-  bool AllocateBatch(std::string* error_msg) const;
+                     std::string* error);
+  bool AllocateBatch(std::string* error_msg);
   /// Shared transient storage, grown only for penalty-aware verification.
-  mutable sampling::TokenPenalty* verification_penalties_{nullptr};
-  mutable std::size_t verification_penalty_capacity_{0};
+  sampling::TokenPenalty* verification_penalties_{nullptr};
+  std::size_t verification_penalty_capacity_{0};
   static constexpr std::size_t kCompactPenaltyLimit = 4096;
   std::uint32_t* verification_ids_{nullptr};
   std::uint32_t* verification_scratch_ids_{nullptr};
   sampling::LogitCandidate* verification_candidates_{nullptr};
   sampling::LogitCandidate* verification_candidates_host_{nullptr};
-  mutable std::vector<sampling::TokenPenalty> verification_penalty_host_;
+  std::vector<sampling::TokenPenalty> verification_penalty_host_;
   /// The request's Han set on the device, uploaded once per model set.
-  mutable gufo::hip::DeviceTokenSet han_tokens_;
+  gufo::hip::DeviceTokenSet han_tokens_;
   /// The request's logit-bias rows on the device, uploaded per combination.
-  mutable gufo::hip::DeviceLogitBias logit_bias_;
+  gufo::hip::DeviceLogitBias logit_bias_;
   /// Sets the Han set of `rows` when the sampler's scale is active, and
   /// each row's device logit-bias row from `row_bias` (the host phase array
   /// of that row's tentative state); callers set each row's Han offset.
   bool SetHanRows(const sampling::SamplerState& sampler,
                   GreedyPenaltyRows* rows,
                   std::span<const std::vector<float>* const> row_bias,
-                  std::string* error_msg) const;
+                  std::string* error_msg);
   /// Allocated only when concurrent decoding is first requested.
-  mutable float* batch_logits_{nullptr};
-  mutable Session::Control* batch_controls_{nullptr};
-  mutable MtpCandidateLogits* batch_candidates_host_{nullptr};
+  float* batch_logits_{nullptr};
+  Session::Control* batch_controls_{nullptr};
+  MtpCandidateLogits* batch_candidates_host_{nullptr};
   // Mapped descriptors, one slice per layer: GPU reads cannot race the host
   // preparing the next layer. ForwardBatch drains before reusing this table.
-  mutable GdnBatchItem* batch_gdn_host_{nullptr};
-  mutable GdnBatchItem* batch_gdn_{nullptr};
-  mutable std::uint32_t batch_rows_{0};
+  GdnBatchItem* batch_gdn_host_{nullptr};
+  GdnBatchItem* batch_gdn_{nullptr};
+  std::uint32_t batch_rows_{0};
   /// Rollback rows of a wide verification's later segments (ForwardWide).
   /// Only the session decoding alone verifies wide, and its Forward/Rollback
   /// pair completes before another pass, so the executor owns them. Segment
@@ -2099,36 +2081,36 @@ private:
     RollbackRows ple;
     float* ple_start{nullptr};
   };
-  mutable std::vector<WideSegment> wide_segments_;
-  mutable std::vector<void*> wide_state_;  ///< per layer, linear layers only
+  std::vector<WideSegment> wide_segments_;
+  std::vector<void*> wide_state_;  ///< per layer, linear layers only
   /// Per linear layer: the live state before the pending wide verification
   /// (the last segment writes the live state; RollbackWide restores a
   /// prefix that ends before the last segment from here).
-  mutable std::vector<void*> wide_base_;
+  std::vector<void*> wide_base_;
   /// Per linear layer: the convolution history before the pending wide
   /// pass; and the PLE history (or null without PLE). With wide_base_ they
   /// let a failed or cancelled ForwardWide undo itself (UndoWidePass).
-  mutable std::vector<float*> wide_conv_base_;
-  mutable float* wide_ple_base_{nullptr};
-  mutable std::vector<float*> wide_allocations_;
-  mutable Session::Control* wide_controls_{nullptr};
+  std::vector<float*> wide_conv_base_;
+  float* wide_ple_base_{nullptr};
+  std::vector<float*> wide_allocations_;
+  Session::Control* wide_controls_{nullptr};
   /// Rows of the completed wide verification, or 0.
-  mutable std::uint32_t wide_rows_{0};
+  std::uint32_t wide_rows_{0};
   /// The session whose pending speculative batch is wide (compared only).
-  mutable const Session* wide_owner_{nullptr};
+  const Session* wide_owner_{nullptr};
   std::uint32_t copy_rows_cap_{kWideRows};
   /// Compact sampled candidates of a wide verification's rows.
-  mutable std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
-  bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
+  std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
+  bool EnsureWideSegments(std::uint32_t segments, std::string* error);
   [[nodiscard]] std::size_t WideSegmentFloats() const;
   [[nodiscard]] std::size_t WideStateBytes() const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, WideProgress* wide,
-                        std::string* error) const;
+                        std::string* error);
   /// Commits or cuts back the recurrent, convolution and PLE state of a
   /// pending wide batch of `n` rows to `keep` (Rollback).
   bool RollbackWide(Session& session, std::uint32_t keep, std::uint32_t n,
-                    std::string* error_msg) const;
-  mutable const float* selected_logits_{nullptr};
+                    std::string* error_msg);
+  const float* selected_logits_{nullptr};
   [[nodiscard]] const float* VerificationLogits() const {
     return selected_logits_ != nullptr ? selected_logits_ : s_.logits;
   }
@@ -2143,15 +2125,15 @@ private:
   std::vector<void*> allocations_;
   /// Coherent pinned storage, read directly by the GPU through s_.ple_emb.
   /// Reused only after the preceding forward has drained its stream.
-  mutable hip::HostAllocations host_allocations_;
+  hip::HostAllocations host_allocations_;
   float* host_emb_{nullptr};
   /// KVarN prompt-chunk staging, one layer at a time: K and V rows of
   /// max_batch + kKvarnCellTokens positions (a chunk and its cell lead).
   __half* kvarn_staging_k_{nullptr};
   __half* kvarn_staging_v_{nullptr};
-  mutable std::vector<std::uint32_t> host_rows_;
-  mutable std::vector<NgramGatherOwner> ngram_owners_;
-  mutable bool ple_pending_{false};
+  std::vector<std::uint32_t> host_rows_;
+  std::vector<NgramGatherOwner> ngram_owners_;
+  bool ple_pending_{false};
   /// The rows a prefill chunk reads are a pure function of its tokens and
   /// the n-gram history before them, so prefetched rows are claimed only by
   /// a batch with that history whose tokens extend, or are extended by, the
@@ -2169,8 +2151,7 @@ private:
     std::vector<std::int32_t> tokens;
     std::vector<float> rows;
   };
-  mutable PlePrefetch prefetch_;
-  mutable std::span<const std::int32_t> prefetch_next_;
+  PlePrefetch prefetch_;
   // Pinned host staging the launched (or captured) work reads and writes.
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
@@ -2178,15 +2159,13 @@ private:
   std::int32_t* tiles_host_{nullptr};  ///< routed tile map staging
   float* logits_host_{nullptr};
   /// Scoring passes: max_score_rows() head rows on the device, and
-  /// max_batch() targets and results on the device and pinned host,
-  /// allocated on first use (EnsureScoreBuffers). score_pass_ routes the head
-  /// of the running Forward into score_logits_.
-  mutable float* score_logits_{nullptr};
+  /// max_batch() targets and results on the device and pinned host.
+  float* score_logits_{nullptr};
   /// DFlash-2 taps (Options::dflash_layers): dflash_rows rows of
   /// [layers][hidden]; null without a drafter.
   float* dflash_taps_{nullptr};
-  mutable std::uint32_t dflash_tap_first_{0};
-  mutable std::uint32_t dflash_tap_rows_{0};
+  std::uint32_t dflash_tap_first_{0};
+  std::uint32_t dflash_tap_rows_{0};
   /// Whether layer `il` is a tap layer, and its slot in a tap row.
   [[nodiscard]] std::optional<std::uint32_t> DFlashTapSlot(
       std::uint32_t il) const noexcept;
@@ -2196,48 +2175,23 @@ private:
   /// entry points (Forward, ForwardBatchImpl) record dflash_tap_*_.
   void CaptureDFlashTaps(std::uint32_t il, const float* res,
                          std::uint32_t first, std::uint32_t rows) const;
-  mutable std::int32_t* score_targets_{nullptr};
-  mutable std::int32_t* score_targets_host_{nullptr};
-  mutable ScoredLogprob* score_results_{nullptr};
-  mutable ScoredLogprob* score_results_host_{nullptr};
-  bool EnsureScoreBuffers(std::string* error_msg) const;
+  std::int32_t* score_targets_{nullptr};
+  std::int32_t* score_targets_host_{nullptr};
+  ScoredLogprob* score_results_{nullptr};
+  ScoredLogprob* score_results_host_{nullptr};
+  bool EnsureScoreBuffers(std::string* error_msg);
   /// Reduces head rows [0, rows) of score_logits_ into results [first, ...)
   /// against targets [first, ...) (ScoreLogprobs).
   bool ScoreHeadRows(std::uint32_t first, std::uint32_t rows,
                      std::string* error_msg) const;
   /// ForwardScorePack: pinned per-session controls and the shared MoE
   /// output rows (max_batch() rows), allocated on first use.
-  mutable Session::Control* score_controls_{nullptr};
-  mutable float* score_moe_out_{nullptr};
-  mutable bool score_pass_{false};
+  Session::Control* score_controls_{nullptr};
+  float* score_moe_out_{nullptr};
   std::int32_t* mtp_token_host_{nullptr};
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
-  /// A GGUF decode combine left to the next mixer's one-launch HcMixQ8Fused
-  /// (see Combine): HcCombineQ8_1's operands when Combine ran.
-  struct PendingCombine {
-    const DeviceMixer* mixer{nullptr};
-    float* res{nullptr};
-    const float* gamma{nullptr};
-    float* block_out{nullptr};
-    const float* inject{nullptr};
-    std::uint32_t inject_parts{1};
-    float* xn{nullptr};
-    void* xn_q8{nullptr};
-    std::uint32_t n{0};
-    /// block_out is the decode MoE epilogue's, still to be computed from
-    /// its routed and shared rows in the caller’s pass.
-    bool moe{false};
-  };
-  /// An EXL3 prefill combine that wrote the F16 norm and s_.xn_scale but no
-  /// F32 s_.xn: its residual, gamma and rows, for the next mixer to
-  /// recompute the norm from (or materialize it into s_.xn).
-  struct DeferredNorm {
-    const float* res{nullptr};
-    const float* gamma{nullptr};
-    std::uint32_t rows{0};
-  };
   /// Every trunk mixer has a Q8_0 down copy (DeviceMixer::down_q8): EXL3
   /// prefill combines then emit tiled Q8 norms instead of F16.
   bool hc_down_q8_{false};
@@ -2246,28 +2200,10 @@ private:
   /// prefix of a narrow batch, the same launch may also copy every layer's
   /// convolution history row back; it then sets *conv_restored.
   bool CommitGdnStates(Session& session, std::uint32_t keep, std::uint32_t n,
-                       std::string* error_msg,
-                       bool* conv_restored = nullptr) const;
+                       std::string* error_msg, bool* conv_restored = nullptr);
   /// Keeps all of a speculative batch that was never rolled back (before a
   /// new forward overwrites its records).
-  bool CommitPendingSpeculation(Session& session, std::string* error_msg) const;
-  /// HC residual updates, norms and inject partials shared by adjacent mixers.
-  struct PassHandoff {
-    /// An EXL3 prefill combine's residual update left out of `res`.
-    PendingResidual exl3_res_pending{};
-    bool res_deferred{false};
-    /// The F16 norm an EXL3 prefill combine left without F32 s_.xn.
-    DeferredNorm xn_deferred{};
-    /// Partial sums per inject logit the last HcMix left in s_.inject.
-    std::uint32_t inject_parts{1};
-    /// Inject weights whose partials the last combine already wrote to
-    /// s_.inject, so the following HcMix skips its inject pass.
-    const float* inject_fused{nullptr};
-    void Reset() { *this = {}; }
-  };
-  mutable PassHandoff handoff_;
-  /// Clear pending HC updates at the start of each pass.
-  void ResetPassState() const { handoff_.Reset(); }
+  bool CommitPendingSpeculation(Session& session, std::string* error_msg);
   /// Whether the GDN epilogue rotates ssm_out's prefill input itself.
   /// Always on; ExecutorTestAccess turns it off to compare the separate
   /// rotation bit for bit.

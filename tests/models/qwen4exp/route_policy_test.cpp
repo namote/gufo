@@ -1339,7 +1339,6 @@ void CheckMoePlan() {
                                                       "exl3_prefill",
                                                       "exl3_decode",
                                                       "exl3_adapted",
-                                                      "settle",
                                                       "final_row",
                                                       "return_vec",
                                                       "return_half",
@@ -1692,7 +1691,7 @@ static void CheckDenseAndCombine() {
                   Names{"head_q6"},
           "resident families");
   constexpr auto hc_names = std::to_array<std::string_view>(
-      {"settle_half", "sum_half", "sum_vector", "sum_exl3", "ablate",
+      {"settle_residual", "sum_half", "sum_vector", "sum_exl3", "ablate",
        "hc_moe_half", "next_mixer", "hc_wide", "hc_q8", "hc"});
   const auto hc = gufo::test::KernelTableFor(hc_names);
   const auto combine = [&](CombineGeometry g, MoeRows op, unsigned key) {
@@ -1708,10 +1707,40 @@ static void CheckDenseAndCombine() {
               combine(wide, MoeRows::kHalf, Norm | Matrix | HalfResidual) ==
                   Names{"hc_moe_half"} &&
               combine(wide, MoeRows::kHalf, Matrix | HalfResidual | Ablate) ==
-                  Names{"settle_half", "sum_half", "ablate", "hc"} &&
+                  Names{"settle_residual", "sum_half", "ablate", "hc"} &&
               combine(prompt, MoeRows::kExl3,
                       Matrix | Prompt | Norm | FitsNorm) == Names{"hc"},
           "MoE combine honors prior residual and ablation barriers");
+  const auto slots = [&](CombineGeometry geometry, MoeRows rows, unsigned key) {
+    return BuildCombinePlan(SelectCombine(geometry, unsigned(rows) | key), hc);
+  };
+  const Buffer residual{"residual"}, block{"block"}, update{"residual.weights"},
+      scale{"norm.scale"}, f32{"norm.f32"}, partials{"inject.partials"};
+  const unsigned tiled = Matrix | Prompt | Norm | FitsNorm | DeferResidual;
+  const auto delayed = slots(prompt, MoeRows::kBlock, tiled);
+  const auto full = slots(prompt, MoeRows::kBlock, tiled | FullNorm);
+  const auto fused =
+      slots(prompt, MoeRows::kExl3, Matrix | Prompt | PriorResidual);
+  const auto barrier =
+      slots(prompt, MoeRows::kExl3, Matrix | Prompt | PriorResidual | Ablate);
+  const auto inject = slots(wide, MoeRows::kBlock, tiled | InjectPartials);
+  const auto has = [](const auto& buffers, Buffer slot) {
+    return std::ranges::find(buffers, slot) != buffers.end();
+  };
+  Require(delayed.size() == 1 && has(delayed[0].writes, update) &&
+              has(delayed[0].writes, scale) &&
+              !has(delayed[0].writes, residual) && full.size() == 1 &&
+              has(full[0].writes, f32) && has(full[0].writes, residual) &&
+              !has(full[0].writes, update) && !has(full[0].writes, scale),
+          "a mixer needing F32 consumes a materialized residual and norm");
+  Require(fused.size() == 1 && has(fused[0].reads, update) &&
+              has(fused[0].reads, block) && barrier.size() == 4 &&
+              has(barrier[0].reads, block) && has(barrier[0].reads, update) &&
+              has(barrier[0].writes, residual) &&
+              has(barrier[1].writes, block) &&
+              !has(barrier.back().reads, update) &&
+              has(inject.back().writes, partials),
+          "consume the prior block before expert summation can overwrite it");
 }
 
 int main() {

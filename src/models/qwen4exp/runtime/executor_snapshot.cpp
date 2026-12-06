@@ -26,7 +26,7 @@ std::shared_ptr<SnapshotAllocator> Executor::GetSnapshotAllocator() const {
 
 void SnapshotState::Preserve(std::uint32_t position, std::uint32_t mtp_position,
                              std::uint32_t blocks, std::uint32_t mtp_blocks,
-                             bool detach) const {
+                             bool detach) {
   std::unique_ptr<gufo::hip::SnapshotTransfer> transfer;
   for (auto& region : regions_) {
     auto rows = region.draft ? mtp_position : position;
@@ -46,14 +46,14 @@ void SnapshotState::Preserve(std::uint32_t position, std::uint32_t mtp_position,
   }
 }
 
-void SnapshotState::Materialize() const {
+void SnapshotState::Materialize() {
   std::lock_guard lock(registry_->mutex);
   if (registry_->failure)
     std::rethrow_exception(registry_->failure);
   MaterializeLocked();
 }
 
-void SnapshotState::MaterializeLocked() const {
+void SnapshotState::MaterializeLocked() {
   const auto transfer = registry_->allocator->Transfer();
   for (const auto& region : regions_) {
     PopulateSnapshotPrefix(region.host, region.bytes);
@@ -63,10 +63,11 @@ void SnapshotState::MaterializeLocked() const {
   }
   transfer->Finish();
   Preserve(0, 0, 0, 0, false);
-  if (mutable_storage_) {
-    PopulateSnapshotPrefix(payload_ + mutable_offset_, mutable_bytes_);
-    transfer->Copy(payload_ + mutable_offset_, mutable_device_, mutable_bytes_);
-    mutable_storage_.reset();
+  if (frontier_storage_) {
+    PopulateSnapshotPrefix(payload_ + frontier_offset_, frontier_bytes_);
+    transfer->Copy(payload_ + frontier_offset_, frontier_device_,
+                   frontier_bytes_);
+    frontier_storage_.reset();
   }
   if (extra_storage_) {
     for (const auto& extra : extras_)
@@ -81,7 +82,7 @@ void SnapshotState::MaterializeLocked() const {
 
 std::uint64_t SnapshotState::DeviceBytes() const {
   std::lock_guard lock(registry_->mutex);
-  std::uint64_t bytes = (mutable_storage_ ? mutable_bytes_ : 0) +
+  std::uint64_t bytes = (frontier_storage_ ? frontier_bytes_ : 0) +
                         (extra_storage_ ? extra_bytes_ : 0);
   std::vector<const SnapshotBlock*> blocks;
   for (const auto& region : regions_)
@@ -279,29 +280,29 @@ void SnapshotRegistry::Preserve(std::uint32_t position,
 
 void Session::PreserveSnapshots(std::uint32_t position,
                                 std::uint32_t mtp_position) const {
-  if (!snapshots_ || (position >= snapshot_position_ &&
-                      mtp_position >= snapshot_mtp_position_))
+  if (!frontier_.registry || (position >= frontier_.position &&
+                              mtp_position >= frontier_.mtp_position))
     return;
-  std::lock_guard lock(snapshots_->mutex);
-  if (snapshots_->failure)
-    std::rethrow_exception(snapshots_->failure);
+  std::lock_guard lock(frontier_.registry->mutex);
+  if (frontier_.registry->failure)
+    std::rethrow_exception(frontier_.registry->failure);
   const auto ratio = owner_->config().compress_ratio;
-  snapshots_->Preserve(position, mtp_position,
-                       ratio ? std::min(blocks_, position / ratio) : 0,
-                       ratio ? std::min(mtp_.blocks, mtp_position / ratio) : 0);
-  snapshot_position_ = std::min(snapshot_position_, position);
-  snapshot_mtp_position_ = std::min(snapshot_mtp_position_, mtp_position);
+  frontier_.registry->Preserve(
+      position, mtp_position, ratio ? std::min(blocks_, position / ratio) : 0,
+      ratio ? std::min(mtp_.blocks, mtp_position / ratio) : 0);
+  frontier_.position = std::min(frontier_.position, position);
+  frontier_.mtp_position = std::min(frontier_.mtp_position, mtp_position);
 }
 
 PrefillCheckpoint::~PrefillCheckpoint() {
   if (!state)
     return;
-  source->snapshot_position_ =
-      std::max(source->snapshot_position_, state->snapshot_position_);
-  source->snapshot_mtp_position_ =
-      std::max(source->snapshot_mtp_position_, state->snapshot_mtp_position_);
+  source->frontier_.position =
+      std::max(source->frontier_.position, state->frontier_.position);
+  source->frontier_.mtp_position =
+      std::max(source->frontier_.mtp_position, state->frontier_.mtp_position);
   // The view owns no cache allocations. Its borrowed rows belong to source.
-  state->snapshots_.reset();
+  state->frontier_.registry.reset();
 }
 
 std::uint32_t Executor::PrefillCheckpointTail() const noexcept {
@@ -310,7 +311,7 @@ std::uint32_t Executor::PrefillCheckpointTail() const noexcept {
 
 std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     Session& source, std::span<const std::int32_t> tokens, std::uint32_t prefix,
-    std::string* error_msg) const {
+    std::string* error_msg) {
   if (source.kvarn_ || source.kv_pool_) {
     AssignError(error_msg,
                 "KVarN or shared KV sessions take no in-pass checkpoints");
@@ -362,13 +363,13 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   std::vector<std::uint32_t> rows(std::size_t{prefix} * c.ple_heads);
   if (c.ple_layer >= 0)
     HashNgramRows(c, view.ngram_, tokens.first(prefix), rows);
-  if (!source.snapshots_)
-    source.snapshots_ =
+  if (!source.frontier_.registry)
+    source.frontier_.registry =
         std::make_shared<SnapshotRegistry>(GetSnapshotAllocator());
-  if (!source.snapshot_lineage_)
-    source.snapshot_lineage_ = std::make_shared<SnapshotLineage>();
-  view.snapshots_ = source.snapshots_;
-  view.snapshot_lineage_ = source.snapshot_lineage_;
+  if (!source.frontier_.lineage)
+    source.frontier_.lineage = std::make_shared<SnapshotLineage>();
+  view.frontier_.registry = source.frontier_.registry;
+  view.frontier_.lineage = source.frontier_.lineage;
   const auto conv = c.ConvHistoryElements();
   // Recurrent states first: their FP16 rows keep every float region after
   // them 4-byte aligned.
@@ -386,7 +387,7 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   if (!checkpoint_storage_) {
     // Forward scratch is shared by the executor. The checkpoint is frozen
     // into private snapshot storage before another session can reuse it.
-    checkpoint_storage_ = source.snapshots_->allocator->Allocate(
+    checkpoint_storage_ = source.frontier_.registry->allocator->Allocate(
         state_bytes + floats * sizeof(float));
   }
   auto* states = static_cast<std::uint8_t*>(checkpoint_storage_.get());
@@ -787,14 +788,14 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
       AssignError(error_msg, "borrowed snapshot needs owned payload storage");
       return false;
     }
-    if (!session.snapshots_)
-      session.snapshots_ =
+    if (!session.frontier_.registry)
+      session.frontier_.registry =
           std::make_shared<SnapshotRegistry>(GetSnapshotAllocator());
     pending = std::make_shared<SnapshotState>();
-    pending->registry_ = session.snapshots_;
-    if (!session.snapshot_lineage_)
-      session.snapshot_lineage_ = std::make_shared<SnapshotLineage>();
-    pending->lineage_ = session.snapshot_lineage_;
+    pending->registry_ = session.frontier_.registry;
+    if (!session.frontier_.lineage)
+      session.frontier_.lineage = std::make_shared<SnapshotLineage>();
+    pending->lineage_ = session.frontier_.lineage;
     pending->storage_ = std::move(storage);
     pending->payload_ = payload.data();
     // The mutable block holds the position-independent state regions that
@@ -821,16 +822,17 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
                            extra_bytes += bytes;
                          return true;
                        });
-    pending->mutable_offset_ = sizeof(SnapshotHeader);
-    pending->mutable_bytes_ = mutable_prefix - sizeof(SnapshotHeader);
+    pending->frontier_offset_ = sizeof(SnapshotHeader);
+    pending->frontier_bytes_ = mutable_prefix - sizeof(SnapshotHeader);
     try {
-      pending->mutable_storage_ =
-          session.snapshots_->allocator->AllocateSpare(pending->mutable_bytes_);
-      pending->mutable_device_ =
-          static_cast<std::uint8_t*>(pending->mutable_storage_.get());
+      pending->frontier_storage_ =
+          session.frontier_.registry->allocator->AllocateSpare(
+              pending->frontier_bytes_);
+      pending->frontier_device_ =
+          static_cast<std::uint8_t*>(pending->frontier_storage_.get());
       if (extra_bytes != 0) {
         pending->extra_storage_ =
-            session.snapshots_->allocator->Allocate(extra_bytes);
+            session.frontier_.registry->allocator->Allocate(extra_bytes);
         pending->extra_bytes_ = extra_bytes;
       }
     } catch (const SnapshotDeviceExhausted&) {
@@ -868,11 +870,11 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
             } else {
               auto* destination = payload.data() + offset;
               auto kind = hipMemcpyDeviceToHost;
-              if (pending && offset >= pending->mutable_offset_ &&
+              if (pending && offset >= pending->frontier_offset_ &&
                   offset + bytes <=
-                      pending->mutable_offset_ + pending->mutable_bytes_) {
-                destination = pending->mutable_device_ + offset -
-                              pending->mutable_offset_;
+                      pending->frontier_offset_ + pending->frontier_bytes_) {
+                destination = pending->frontier_device_ + offset -
+                              pending->frontier_offset_;
                 kind = hipMemcpyDeviceToDevice;
               } else if (pending && pending->extra_storage_) {
                 if (extra_used + bytes > pending->extra_bytes_)
@@ -893,14 +895,14 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
           }) != 0;
   transfer->Finish();
   if (saved && pending) {
-    std::lock_guard lock(session.snapshots_->mutex);
-    std::erase_if(session.snapshots_->pending,
+    std::lock_guard lock(session.frontier_.registry->mutex);
+    std::erase_if(session.frontier_.registry->pending,
                   [](const auto& entry) { return entry.expired(); });
-    session.snapshots_->pending.push_back(pending);
-    session.snapshot_position_ =
-        std::max(session.snapshot_position_, session.position_);
-    session.snapshot_mtp_position_ =
-        std::max(session.snapshot_mtp_position_, session.mtp_.position);
+    session.frontier_.registry->pending.push_back(pending);
+    session.frontier_.position =
+        std::max(session.frontier_.position, session.position_);
+    session.frontier_.mtp_position =
+        std::max(session.frontier_.mtp_position, session.mtp_.position);
     *deferred = std::move(pending);
   }
   return saved;
@@ -1002,12 +1004,13 @@ bool Executor::RestoreSnapshot(Session& session,
   if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
     return false;
   }
-  const bool borrowed = deferred && deferred->registry_ == session.snapshots_;
+  const bool borrowed =
+      deferred && deferred->registry_ == session.frontier_.registry;
   std::unique_lock<std::mutex> snapshot_lock;
   std::unique_lock<std::mutex> source_lock;
-  if (session.snapshots_)
+  if (session.frontier_.registry)
     snapshot_lock =
-        std::unique_lock(session.snapshots_->mutex, std::defer_lock);
+        std::unique_lock(session.frontier_.registry->mutex, std::defer_lock);
   if (deferred && !borrowed)
     source_lock = std::unique_lock(deferred->registry_->mutex, std::defer_lock);
   if (snapshot_lock.mutex() && source_lock.mutex())
@@ -1016,8 +1019,8 @@ bool Executor::RestoreSnapshot(Session& session,
     snapshot_lock.lock();
   else if (source_lock.mutex())
     source_lock.lock();
-  if (session.snapshots_ && session.snapshots_->failure)
-    std::rethrow_exception(session.snapshots_->failure);
+  if (session.frontier_.registry && session.frontier_.registry->failure)
+    std::rethrow_exception(session.frontier_.registry->failure);
   if (deferred && deferred->registry_->failure)
     std::rethrow_exception(deferred->registry_->failure);
   // A same-session restore retains the still-live prefix. Only detached rows
@@ -1048,7 +1051,7 @@ bool Executor::RestoreSnapshot(Session& session,
     }
   } else if (deferred) {
     const auto common = SnapshotLineage::Common(
-        session.snapshot_lineage_, deferred->lineage_,
+        session.frontier_.lineage, deferred->lineage_,
         {std::min(session.position_, h.position),
          std::min(session.mtp_.position, h.mtp_position),
          std::min(session.blocks_, h.blocks),
@@ -1070,9 +1073,9 @@ bool Executor::RestoreSnapshot(Session& session,
                      SnapshotLineage::Rows{h.position, h.mtp_position, h.blocks,
                                            h.mtp_blocks})
                : nullptr;
-  if (session.snapshots_) {
-    session.snapshots_->Preserve(trunk_keep, draft_keep, trunk_blocks,
-                                 draft_blocks);
+  if (session.frontier_.registry) {
+    session.frontier_.registry->Preserve(trunk_keep, draft_keep, trunk_blocks,
+                                         draft_blocks);
   }
   // The first change to the session, after every check that can refuse the
   // restore: a refused restore keeps the session's images.
@@ -1082,7 +1085,7 @@ bool Executor::RestoreSnapshot(Session& session,
   // longer applies (and no rollback rows may be read for it).
   session.DropGdnChain();
   // If restoration fails after a partial write, no provenance may survive.
-  session.snapshot_lineage_.reset();
+  session.frontier_.lineage.reset();
   // Every live state region is overwritten below. Retain only scratch that
   // the restored operation can use; this never allocates new rollback rows.
   // Explicit reset and failed restoration still release all scratch.
@@ -1184,12 +1187,12 @@ bool Executor::RestoreSnapshot(Session& session,
             }
             const auto* source = payload.data() + offset;
             auto kind = hipMemcpyHostToDevice;
-            if (deferred && deferred->mutable_storage_ &&
-                offset >= deferred->mutable_offset_ &&
+            if (deferred && deferred->frontier_storage_ &&
+                offset >= deferred->frontier_offset_ &&
                 offset + bytes <=
-                    deferred->mutable_offset_ + deferred->mutable_bytes_) {
-              source = deferred->mutable_device_ + offset -
-                       deferred->mutable_offset_;
+                    deferred->frontier_offset_ + deferred->frontier_bytes_) {
+              source = deferred->frontier_device_ + offset -
+                       deferred->frontier_offset_;
               kind = hipMemcpyDeviceToDevice;
             } else if (deferred && deferred->extra_storage_ && row_bytes == 0) {
               // The destination may split a ring region differently from the
@@ -1230,12 +1233,12 @@ bool Executor::RestoreSnapshot(Session& session,
   session.mtp_.position = h.mtp_position;
   session.mtp_.blocks = h.mtp_blocks;
   session.mtp_.residual_valid = h.mtp_residual_valid != 0;
-  session.snapshot_lineage_ = std::move(restored_lineage);
+  session.frontier_.lineage = std::move(restored_lineage);
   if (borrowed)
     for (auto& region : deferred->regions_)
       region.live_bytes = region.bytes;
-  session.snapshot_position_ = borrowed ? h.position : trunk_keep;
-  session.snapshot_mtp_position_ = borrowed ? h.mtp_position : draft_keep;
+  session.frontier_.position = borrowed ? h.position : trunk_keep;
+  session.frontier_.mtp_position = borrowed ? h.mtp_position : draft_keep;
   session.spec_base_ = h.position;
   session.spec_tokens_ = 0;
   session.ngram_.prev = h.ngram_prev;
