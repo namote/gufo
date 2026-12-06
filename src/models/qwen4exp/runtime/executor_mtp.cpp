@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "src/models/qwen4exp/mtp_plan.hpp"
 #include "src/models/qwen4exp/mtp_policy.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
@@ -579,207 +580,266 @@ bool Executor::MtpForward(Session& session,
   return true;
 }
 
-bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
-                       bool token, bool candidates, std::string* error_msg,
-                       std::uint32_t pool_grid, const float* hidden_source,
-                       MtpTrace* trace, bool kv_only, bool draft_subset,
-                       bool sketch) {
-  const Config& c = config();
-  // s_.mtp_res aliases s_.res and s_.mtp_embd aliases s_.mixed: a staging
-  // entry or deferred update an earlier pass left names this pass's inputs.
+void Executor::EmbedMtpRows(unsigned rows) {
+  const auto& c = config();
+  const auto& emb = model_->token_embd();
+  EmbedTokens(emb.data, SmallType(emb.type), s_.tokens, s_.mtp_embd, rows,
+              c.hidden_size, 1, stream_);
+  RmsNormRows(s_.mtp_embd, model_->mtp().nextn_enorm.f32(), s_.mtp_embd, rows,
+              c.hidden_size, 1, c.rms_eps, stream_);
+}
 
-  const LoraPassScope lora_scope(*this, session);
-  const DeviceLayer& l = model_->mtp();
-  const std::uint32_t hc_dim = c.HcDim();
-  const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;
-  const auto copy_trace = [&](const float* source,
-                              std::span<float> destination) {
-    return destination.empty() ||
-           Check(hipMemcpyAsync(destination.data(), source,
-                                destination.size_bytes(), hipMemcpyDeviceToHost,
-                                stream_),
-                 "MTP trace download", error_msg);
-  };
-  if (!Check(hipMemcpyAsync(session.control_, control_host_,
-                            sizeof(Session::Control), hipMemcpyHostToDevice,
-                            stream_),
-             "control upload", error_msg) ||
-      !Check(hipMemcpyAsync(s_.tokens, tokens_host_, n * sizeof(std::int32_t),
-                            hipMemcpyHostToDevice, stream_),
-             "token upload", error_msg)) {
+bool Executor::ProjectMtpRows(unsigned rows, std::string* error) {
+  const auto& l = model_->mtp();
+  const auto& c = config();
+  // These projections determine persistent KV across prompt splits and
+  // batching.
+  if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, rows,
+                  error) ||
+      !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, rows * c.hc_count,
+                  error))
     return false;
-  }
-  EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
-              s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
-  // MTP embeds shifted token IDs. Visual information arrives in the trunk
-  // hidden stream; image embeddings belong only to the target input.
-  RmsNormRows(s_.mtp_embd, l.nextn_enorm.f32(), s_.mtp_embd, n, c.hidden_size,
-              1, c.rms_eps, stream_);
-  // The hidden input: kept trunk rows from `hidden_row`, or the block's
-  // own carried residual.
-  const float* hidden = s_.mtp_h;
-  if (hidden_source && control_host_->hidden_row >= 0) {
-    // Eager catch-up can normalize the trunk rows directly. Graphs use the
-    // device-selected source below because their hidden-row index can change
-    // on replay. Neither path modifies the trunk residual.
-    hidden = hidden_source +
-             static_cast<std::size_t>(control_host_->hidden_row) * hc_dim;
-  } else {
-    MtpHidden(hidden_source ? hidden_source : session.mtp_.target_hidden,
-              session.mtp_.h, &session.control_->hidden_row, s_.mtp_h, n,
-              hc_dim, stream_);
-  }
-  // Unlike the HC mixers, this normalization spans the complete HC * H row.
-  RmsNormRows(hidden, l.nextn_hnorm.f32(), s_.mtp_h, n, hc_dim, 1, c.rms_eps,
-              stream_);
-  if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
-    return false;
-  // These projections determine persistent draft KV. Use the same row-wise
-  // activation quantization and reduction for prompt chunks and decode;
-  // changing between F16 GEMM and Q8 GEMV changes sampled replay after reuse.
-  if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
-                  error_msg) ||
-      !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, n * c.hc_count,
-                  error_msg)) {
-    return false;
-  }
-  MtpAddEmbedding(s_.mtp_eproj, s_.mtp_res, n, c.hidden_size, c.hc_count,
+  MtpAddEmbedding(s_.mtp_eproj, s_.mtp_res, rows, c.hidden_size, c.hc_count,
                   stream_);
-  if (trace && !copy_trace(s_.mtp_res + final_row, trace->fused))
-    return false;
-  Session::AttentionState attn;
-  attn.rope = session.vision_input_.rope();
-  attn.k_cache = session.mtp_.k_cache;
-  attn.v_cache = session.mtp_.v_cache;
-  attn.index_k = session.mtp_.index_k;
-  attn.index_capacity = session.index_capacity_;
-  attn.block_k = session.mtp_.block_k;
-  attn.kv_blocks = session.mtp_.kv_blocks;
-  // The draft block's attention runs at its own position.
-  // Catch-up exports KV for every row but only carries its final residual.
-  // Preserve that row's original query tile; earlier attention results
-  // never contribute to the carried state.
+  return true;
+}
+
+struct Executor::MtpPass {
+  Executor& e;
+  Session& session;
+  std::uint32_t n, pos;
+  bool token, candidates;
+  std::string* error_msg;
+  std::uint32_t pool_grid;
+  const float* hidden_source;
+  MtpTrace* trace;
+  bool cache_only, draft_subset, sketch;
+  const Config& c = e.config();
+  const DeviceLayer& l = e.model_->mtp();
+  const std::uint32_t hc_dim = c.HcDim();
+  const std::size_t final_row = std::size_t{n - 1} * hc_dim;
+  Scratch& s_ = e.s_;
+  HcMixed mixed{};
+  HcNorm xn_input{};
+  MoeOutput moe_output{};
+  const std::uint16_t* shared_rotated{};
   const bool last_only =
-      !token && !candidates && n > 32 && control_host_->hidden_row >= 0;
+      !token && !candidates && n > 32 && e.control_host_->hidden_row >= 0;
   // Keep the final 128-column tile (and its predecessor for short tails).
   // At least 96 rows retain the wide mixer/projection arithmetic. Attention
   // still writes every KV/indexer row before the scratch view is narrowed.
   // Short catch-up also carries only its final row. Keep two rows so the
   // router and projections retain their multi-row arithmetic; the single
   // row route has a different floating-point reduction.
-  const auto skipped =
-      control_host_->hidden_row >= 0 && n > 2 && n <= kVecBatch
-          ? n - 2
-          : (last_only && n >= 224 ? (n - 96) / 128 * 128 : 0U);
-  const bool cache_only = kv_only && MtpCacheSupported();
-  HcMixed mixed;
-  if (!HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
-                  cache_only ? nullptr : s_.inject, n, error_msg, {}, &mixed)) {
-    return false;
+  const unsigned skipped = e.control_host_->hidden_row >= 0 && n > 2 &&
+                                   n <= kVecBatch
+                               ? n - 2
+                               : (last_only&& n >= 224 ? (n - 96) / 128 * 128
+                                                       : 0U);
+  const unsigned tail_rows = n - skipped;
+  const std::size_t tail_last =
+      static_cast<std::size_t>(tail_rows - 1) * hc_dim;
+  Scratch original = s_;
+  ~MtpPass() {
+    if (skipped)
+      s_ = original;
   }
-  if (cache_only) {
-    if (diagnostics_active_)
-      cycle_diagnostics_.cache_only_rows += n;
+  bool copy_trace(const float* source, std::span<float> destination) {
+    return destination.empty() ||
+           Check(hipMemcpyAsync(destination.data(), source,
+                                destination.size_bytes(), hipMemcpyDeviceToHost,
+                                e.stream_),
+                 "MTP trace download", error_msg);
+  }
+  bool upload() {
+    return Check(hipMemcpyAsync(session.control_, e.control_host_,
+                                sizeof(Session::Control), hipMemcpyHostToDevice,
+                                e.stream_),
+                 "control upload", error_msg) &&
+           Check(hipMemcpyAsync(s_.tokens, e.tokens_host_,
+                                n * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                                e.stream_),
+                 "token upload", error_msg);
+  }
+  void embed() { e.EmbedMtpRows(n); }
+  bool hidden() {
+    // The hidden input: kept trunk rows from `hidden_row`, or the block's
+    // own carried residual.
+    const float* hidden = s_.mtp_h;
+    if (hidden_source && e.control_host_->hidden_row >= 0) {
+      // Eager catch-up can normalize the trunk rows directly. Graphs use the
+      // device-selected source below because their hidden-row index can change
+      // on replay. Neither path modifies the trunk residual.
+      hidden = hidden_source +
+               static_cast<std::size_t>(e.control_host_->hidden_row) * hc_dim;
+    } else {
+      MtpHidden(hidden_source ? hidden_source : session.mtp_.target_hidden,
+                session.mtp_.h, &session.control_->hidden_row, s_.mtp_h, n,
+                hc_dim, e.stream_);
+    }
+    // Unlike the HC mixers, this normalization spans the complete HC * H row.
+    RmsNormRows(hidden, l.nextn_hnorm.f32(), s_.mtp_h, n, hc_dim, 1, c.rms_eps,
+                e.stream_);
+    if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
+      return false;
+    return true;
+  }
+  bool project() {
+    return e.ProjectMtpRows(n, error_msg) &&
+           (!trace || copy_trace(s_.mtp_res + final_row, trace->fused));
+  }
+  bool mix() {
+    return e.HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
+                        cache_only ? nullptr : s_.inject, n, error_msg, {},
+                        &mixed);
+  }
+  bool cache() {
+    if (e.diagnostics_active_)
+      e.cycle_diagnostics_.cache_only_rows += n;
     // Known trunk rows replace the predictor residual on the next forward.
     // Only K/V and pooled indexer keys survive this catch-up.
-    return MtpKvProjection(l, n, false, error_msg, mixed) &&
-           StoreMtpCacheRows(l, session, n, pos, pool_grid, true, error_msg);
+    return e.MtpKvProjection(l, n, false, error_msg, mixed) &&
+           e.StoreMtpCacheRows(l, session, n, pos, pool_grid, true, error_msg);
   }
-  if (!ProjectBatchInputs(l, n, error_msg, false, mixed))
-    return false;
-  if (!Attention(
-          l, attn, s_.mixed, s_.block_out, n, &session.control_->mtp_position,
-          &session.control_->mtp_blocks, pos, pool_grid, session.max_context_,
-          pos + n > c.indexer_top_k, error_msg, last_only, true, skipped == 0,
-          0, nullptr, {.q8 = (MatrixRows(n) ? nullptr : mixed.q8)})) {
-    return false;
-  }
-  struct RestoreScratch {
-    Executor* executor;
-    Scratch scratch;
-    bool changed;
-    ~RestoreScratch() {
-      if (changed)
-        executor->s_ = scratch;
+  bool attention() {
+    Session::AttentionState attn;
+    attn.rope = session.vision_input_.rope();
+    attn.k_cache = session.mtp_.k_cache;
+    attn.v_cache = session.mtp_.v_cache;
+    attn.index_k = session.mtp_.index_k;
+    attn.index_capacity = session.index_capacity_;
+    attn.block_k = session.mtp_.block_k;
+    attn.kv_blocks = session.mtp_.kv_blocks;
+    if (!e.ProjectBatchInputs(l, n, error_msg, false, mixed))
+      return false;
+    if (!e.Attention(
+            l, attn, s_.mixed, s_.block_out, n, &session.control_->mtp_position,
+            &session.control_->mtp_blocks, pos, pool_grid, session.max_context_,
+            pos + n > c.indexer_top_k, error_msg, last_only, true, skipped == 0,
+            0, nullptr, {.q8 = (MatrixRows(n) ? nullptr : mixed.q8)})) {
+      return false;
     }
-  } restore{this, s_, skipped != 0};
-  const auto tail_rows = n - skipped;
-  const auto tail_last = static_cast<std::size_t>(tail_rows - 1) * hc_dim;
-  if (skipped != 0) {
-    auto tail = RowScratch(s_, skipped);
-    // Keep the producer's inject stride: it may use vectorized partials or
-    // a single quantized projection rather than RowScratch's scalar layout.
-    tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
-                                  mixed.inject_parts;
-    s_ = tail;
-    if (!ProjectMtpTail(l, tail_rows, error_msg))
+    return true;
+  }
+  bool tail() {
+    if (skipped != 0) {
+      auto tail = e.RowScratch(s_, skipped);
+      // Keep the producer's inject stride: it may use vectorized partials or
+      // a single quantized projection rather than e.RowScratch's scalar layout.
+      tail.inject = s_.inject + static_cast<std::size_t>(skipped) * c.hc_count *
+                                    mixed.inject_parts;
+      s_ = tail;
+      if (!e.ProjectMtpTail(l, tail_rows, error_msg))
+        return false;
+    }
+    return true;
+  }
+  bool combine() {
+    // A trace reads the residual before the mixer: only then is the combine
+    // not left to the fused decode mixer.
+    if (!e.Combine(xn_input, error_msg, s_.mtp_res, mixed.inject_parts,
+                   &l.hc_ffn, tail_rows, false, {}, trace == nullptr))
       return false;
-  }
-  // A trace reads the residual before the mixer: only then is the combine
-  // not left to the fused decode mixer.
-  HcNorm xn_input{};
-  if (!Combine(xn_input, error_msg, s_.mtp_res, mixed.inject_parts, &l.hc_ffn,
-               tail_rows, false, {}, trace == nullptr))
-    return false;
-  if (trace && !copy_trace(s_.mtp_res + tail_last, trace->attention))
-    return false;
-  if (!session.CheckCancellation(error_msg))
-    return false;
-  const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
-  const std::uint16_t* shared_rotated = nullptr;
-  const bool mixed_ok =
-      HcMix(l.hc_ffn, s_.mtp_res, s_.mixed, s_.inject, tail_rows, error_msg,
-            false, false, shared_rotate, &shared_rotated, xn_input, &mixed);
-  if (!mixed_ok ||
-      (trace && !copy_trace(s_.mixed + static_cast<std::size_t>(tail_rows - 1) *
-                                           c.hidden_size,
-                            trace->ffn_input))) {
-    return false;
-  }
-  if (skipped != 0 && tail_rows == 2) {
-    // Row zero is rewritten in F32 below. Its other representations are stale.
-    shared_rotated = nullptr;
-    static_cast<ConvertedRows&>(mixed) = {};
-  }
-  if (skipped != 0 && tail_rows == 2 &&
-      !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
-                            c.hidden_size * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream_),
-             "MTP tail padding", error_msg)) {
-    return false;
-  }
-  // The discarded padding row shares the final row's routed experts, so
-  // preserving multi-row arithmetic does not reread another expert set.
-  MoeOutput moe_output{};
-  if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only, false,
-           shared_rotated, &moe_output, mixed)) {
-    return false;
-  }
-  if (!Combine(xn_input, error_msg, s_.mtp_res, mixed.inject_parts, nullptr,
-               tail_rows, false, {}, false, moe_output))
-    return false;
-  if (trace &&
-      !copy_trace(s_.block_out +
-                      static_cast<std::size_t>(tail_rows - 1) * c.hidden_size,
-                  trace->ffn_output))
-    return false;
-  if (trace && !copy_trace(s_.mtp_res + tail_last, trace->hidden))
-    return false;
-  if (trace && !trace->head.empty()) {
-    if (!HcMix(l.nextn_head, s_.mtp_res + tail_last, s_.mixed, nullptr, 1,
-               error_msg) ||
-        !copy_trace(s_.mixed, trace->head))
+    if (trace && !copy_trace(s_.mtp_res + tail_last, trace->attention))
       return false;
+    return session.CheckCancellation(error_msg);
   }
-  const float* last = s_.mtp_res + tail_last;
-  if (!Check(hipMemcpyAsync(session.mtp_.h, last, hc_dim * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream_),
-             "MTP hidden carry", error_msg)) {
-    return false;
+  bool ffn_mix() {
+    const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
+    const bool mixed_ok =
+        e.HcMix(l.hc_ffn, s_.mtp_res, s_.mixed, s_.inject, tail_rows, error_msg,
+                false, false, shared_rotate, &shared_rotated, xn_input, &mixed);
+    if (!mixed_ok ||
+        (trace &&
+         !copy_trace(
+             s_.mixed + static_cast<std::size_t>(tail_rows - 1) * c.hidden_size,
+             trace->ffn_input))) {
+      return false;
+    }
+    if (skipped != 0 && tail_rows == 2) {
+      // Row zero is rewritten in F32 below. Its other representations are
+      // stale.
+      shared_rotated = nullptr;
+      static_cast<ConvertedRows&>(mixed) = {};
+    }
+    if (skipped != 0 && tail_rows == 2 &&
+        !Check(hipMemcpyAsync(s_.mixed, s_.mixed + c.hidden_size,
+                              c.hidden_size * sizeof(float),
+                              hipMemcpyDeviceToDevice, e.stream_),
+               "MTP tail padding", error_msg)) {
+      return false;
+    }
+    return true;
   }
-  return (!token && !candidates) ||
-         MtpHead(session, l.nextn_head, last, token, candidates,
-                 draft_subset ? &session : nullptr, error_msg, sketch);
+  bool experts() {
+    // The discarded padding row shares the final row's routed experts, so
+    // preserving multi-row arithmetic does not reread another expert set.
+    return e.Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only,
+                 false, shared_rotated, &moe_output, mixed);
+  }
+  bool finish() {
+    if (!e.Combine(xn_input, error_msg, s_.mtp_res, mixed.inject_parts, nullptr,
+                   tail_rows, false, {}, false, moe_output))
+      return false;
+    if (trace &&
+        !copy_trace(s_.block_out +
+                        static_cast<std::size_t>(tail_rows - 1) * c.hidden_size,
+                    trace->ffn_output))
+      return false;
+    if (trace && !copy_trace(s_.mtp_res + tail_last, trace->hidden))
+      return false;
+    if (trace && !trace->head.empty()) {
+      if (!e.HcMix(l.nextn_head, s_.mtp_res + tail_last, s_.mixed, nullptr, 1,
+                   error_msg) ||
+          !copy_trace(s_.mixed, trace->head))
+        return false;
+    }
+    const float* last = s_.mtp_res + tail_last;
+    return Check(hipMemcpyAsync(session.mtp_.h, last, hc_dim * sizeof(float),
+                                hipMemcpyDeviceToDevice, e.stream_),
+                 "MTP hidden carry", error_msg);
+  }
+  bool head() {
+    return e.MtpHead(session, l.nextn_head, s_.mtp_res + tail_last, token,
+                     candidates, draft_subset ? &session : nullptr, error_msg,
+                     sketch);
+  }
+};
+
+void Executor::BindMtpPlans() {
+  BindMtpBatchPlans();
+  using namespace core::plan;
+  using F = MtpPass;
+  const KernelTable kernels{
+      {"upload", FamilyKernel<F, &F::upload>},
+      {"embed", FamilyKernel<F, &F::embed>},
+      {"hidden", FamilyKernel<F, &F::hidden>},
+      {"project", FamilyKernel<F, &F::project>},
+      {"mix", FamilyKernel<F, &F::mix>},
+      {"cache", FamilyKernel<F, &F::cache>},
+      {"attention", FamilyKernel<F, &F::attention>},
+      {"tail", FamilyKernel<F, &F::tail>},
+      {"combine", FamilyKernel<F, &F::combine>},
+      {"ffn_mix", FamilyKernel<F, &F::ffn_mix>},
+      {"experts", FamilyKernel<F, &F::experts>},
+      {"finish", FamilyKernel<F, &F::finish>},
+      {"head", FamilyKernel<F, &F::head>},
+  };
+  for (unsigned key = 0; key < mtp_plans_.size(); ++key)
+    mtp_plans_[key] = BuildPlan(MtpProposalPlan(key), kernels);
+}
+bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+                       bool token, bool candidates, std::string* error_msg,
+                       std::uint32_t pool_grid, const float* hidden_source,
+                       MtpTrace* trace, bool kv_only, bool draft_subset,
+                       bool sketch) {
+  const LoraPassScope scope(*this, session);
+  const bool cache = kv_only && MtpCacheSupported();
+  MtpPass pass{*this,      session,      n,         pos,           token,
+               candidates, error_msg,    pool_grid, hidden_source, trace,
+               cache,      draft_subset, sketch};
+  return core::plan::ExecutePlan(
+      mtp_plans_[cache ? 0 : (token || candidates ? 2 : 1)], &pass);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

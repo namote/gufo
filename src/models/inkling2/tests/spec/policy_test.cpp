@@ -14,7 +14,7 @@ using namespace gufo::models::inkling2;
 
 bool DraftsOne(const DsparkCalibration& cal, const DsparkCosts& costs,
                float p) {
-  return ChooseDsparkWidth(&p, 1, cal, costs) == 1;
+  return gufo::core::speculative::WidthPolicy::Prefix(&p, 1, cal, costs) == 1;
 }
 
 // Cycles at a confident draft (0.95) with the true costs (2-row 26.2 ms, plain
@@ -109,13 +109,19 @@ int main() {
       n[i] = 2;
       cp[i] = &cal;
     }
-    ChooseDsparkBatchWidths(kB, pp, n, cp, costs, 3.0, w);
+    gufo::core::speculative::WidthPolicy::AllocateRows(kB, pp, n, cp, costs,
+                                                       3.0, w);
     int total_drafts = 0;
     for (int i = 0; i < kB; ++i)
       total_drafts += w[i];
     std::printf("batch B=8 high-conf: %d drafts (total rows %d)\n",
                 total_drafts, kB + total_drafts);
     if (total_drafts == 0 || kB + total_drafts > DsparkCosts::kMaxRows)
+      ++failures;
+    using namespace gufo::core::speculative;
+    WidthPolicy::AllocateRows(kB, pp, n, cp, costs, 3.0, w, WidthMode::kFixed);
+    if (std::accumulate(w, w + kB, kB) != DsparkCosts::kMaxRows ||
+        WidthPolicy::Prefix(p_hi[0], 2, cal, costs, -1, WidthMode::kFixed) != 2)
       ++failures;
   }
   std::printf("%s\n", failures ? "FAIL" : "ok");

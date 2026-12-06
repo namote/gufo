@@ -17,12 +17,16 @@
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/verification_loop.hpp"
+#include "src/families/qwen/draft_costs.hpp"
+#include "src/models/inkling2/dspark_proposal_plan.hpp"
+#include "src/models/qwen/dflash_plan.hpp"
+#include "src/models/qwen4exp/mtp_plan.hpp"
 
 namespace {
 
 using gufo::sampling::TokenId;
 
-class MockDraftBackend : public gufo::core::speculative::DraftProvider {
+class MockDraftBackend : public gufo::core::speculative::TokenDraftBackend {
 public:
   explicit MockDraftBackend(std::vector<TokenId> candidate_pool)
       : candidate_pool_(std::move(candidate_pool)) {}
@@ -174,7 +178,7 @@ private:
 };
 
 class HiddenAwareDraftBackend final
-    : public gufo::core::speculative::DraftProvider {
+    : public gufo::core::speculative::TokenDraftBackend {
 public:
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "HiddenAwareDraftBackend";
@@ -247,7 +251,7 @@ private:
   std::vector<float> updated_hidden_;
 };
 
-class SampledTargetExecutor final
+class SampledTargetExecutor
     : public gufo::core::speculative::ISpeculativeTargetExecutor {
 public:
   explicit SampledTargetExecutor(std::vector<float> target_logits,
@@ -342,7 +346,7 @@ private:
 };
 
 class BinarySampledDraftBackend final
-    : public gufo::core::speculative::DraftProvider {
+    : public gufo::core::speculative::TokenDraftBackend {
 public:
   BinarySampledDraftBackend(float first_probability, float second_probability)
       : probabilities_{first_probability, second_probability} {}
@@ -386,7 +390,7 @@ private:
 };
 
 class FixedSampledDraftBackend final
-    : public gufo::core::speculative::DraftProvider {
+    : public gufo::core::speculative::TokenDraftBackend {
 public:
   explicit FixedSampledDraftBackend(
       gufo::core::speculative::DraftProposal proposal)
@@ -410,7 +414,7 @@ public:
       std::span<const gufo::core::speculative::DraftProposalRequest> requests)
       override {
     last_batch_size_ = requests.size();
-    return DraftProvider::ProposeBatch(requests);
+    return TokenDraftBackend::ProposeBatch(requests);
   }
   std::size_t LastBatchSize() const noexcept { return last_batch_size_; }
 
@@ -451,7 +455,7 @@ private:
 };
 
 class PersistentDraftBackend final
-    : public gufo::core::speculative::DraftProvider {
+    : public gufo::core::speculative::TokenDraftBackend {
 public:
   PersistentDraftBackend(std::vector<TokenId> target_tokens,
                          std::size_t prompt_size)
@@ -715,6 +719,337 @@ void TestGreedyGenerationMatchesAutoregression() {
     Expect(verifier.Generate(prompt, GenerationOptions(10)) == expected,
            "partially rejected greedy drafts must reproduce AR through EOS");
   }
+}
+
+// Bind the production proposal programs to CPU rows. DFlash selects a block in
+// one head, MTP feeds its selected row back into the next pass, and DSpark has
+// one selection per Markov depth. The target uses a separate AR token sequence.
+class CpuPass {
+  using List = gufo::core::plan::LaunchList;
+  using Op = gufo::core::plan::BoundLaunch;
+  struct Frame {
+    std::map<std::string_view, TokenId> slots;
+    std::vector<TokenId> selected;
+    unsigned count, rows_per_head, wrong_at;
+    static bool Transfer(void* raw, const Op& op) {
+      auto& f = *static_cast<Frame*>(raw);
+      const auto value =
+          op.reads.empty() ? 0U : f.slots.at(op.reads.front().slot);
+      for (auto out : op.writes)
+        f.slots[out.slot] = value;
+      return true;
+    }
+    static bool Select(void* raw, const Op& op) {
+      auto& f = *static_cast<Frame*>(raw);
+      const auto value = f.slots.at(op.reads.front().slot);
+      for (unsigned row = 0;
+           row < f.rows_per_head && f.selected.size() < f.count; ++row) {
+        const auto predicted = value + f.selected.size() + 1;
+        f.selected.push_back(f.selected.size() == f.wrong_at ? 42 : predicted);
+      }
+      return true;
+    }
+  };
+  std::vector<Op> plan_;
+  std::string_view input_;
+  unsigned width_, wrong_at_;
+
+public:
+  CpuPass(List list, std::string_view selection, unsigned width,
+          unsigned wrong_at)
+      : input_(list.inputs.front().slot), width_(width), wrong_at_(wrong_at) {
+    gufo::core::plan::KernelTable cpu;
+    for (const auto& op : list.launches)
+      cpu[op.kernel] = op.kernel == selection ? Frame::Select : Frame::Transfer;
+    plan_ = gufo::core::plan::BuildPlan(std::move(list), cpu);
+  }
+  std::vector<TokenId> Run(TokenId anchor, unsigned count,
+                           unsigned depth = 0) const {
+    Frame frame{{{input_, anchor}},
+                {},
+                count,
+                width_,
+                depth <= wrong_at_ ? wrong_at_ - depth : UINT32_MAX};
+    Expect(gufo::core::plan::ExecutePlan(plan_, &frame) &&
+               frame.selected.size() == count,
+           "proposal plan produced wrong number of rows");
+    return frame.selected;
+  }
+};
+
+namespace spec = gufo::core::speculative;
+namespace m = gufo::models;
+class CpuDFlash final : public m::qwen::DFlashDraftProvider<CpuDFlash> {
+public:
+  struct {
+    unsigned max_context = 64;
+  } config_;
+  gufo::speculative::BlockAcceptance controller_{spec::WidthMode::kFixed, 3};
+  explicit CpuDFlash(unsigned wrong)
+      : pass_(m::qwen::DFlashProposal(2), "select", 3, wrong) {}
+  std::string_view Name() const noexcept override { return "CPU block"; }
+  void PrepareProposal(const spec::DraftProposalRequest& r) {
+    Expect(!r.tokens.empty(), "missing anchor");
+  }
+  std::optional<spec::DraftProposal> TryLookup(std::span<const TokenId>,
+                                               unsigned, unsigned, bool) {
+    return std::nullopt;
+  }
+  void ReadProposal(const spec::DraftProposalRequest& r, unsigned n,
+                    std::span<const float> draws, spec::DraftProposal& out) {
+    Expect(draws.empty(), "greedy drew RNG");
+    out.tokens = pass_.Run(r.tokens.back(), n);
+  }
+
+private:
+  CpuPass pass_;
+};
+
+struct NativeLane {
+  std::vector<TokenId> chain;
+  unsigned width = 4;
+};
+struct CpuSession {
+  gufo::speculative::PromptLookup<> lookup_;
+  m::qwen4exp::MtpLengthController draft_length_{
+      m::qwen4exp::kFlashNextMtpCosts, 3};
+  int draft_token_{};
+  bool valid_{true};
+  unsigned device_position{};
+  struct Device {
+    unsigned MtpPosition(unsigned position) { return position; }
+    void MtpRewind(unsigned& position, unsigned kept) { position = kept; }
+  } device;
+  struct Model {
+    Device* executor_;
+  } model{&device};
+  Model* model_ = &model;
+  unsigned* session_ = &device_position;
+};
+struct MtpRequest : NativeLane {
+  CpuSession* session;
+  gufo::sampling::SamplerState* sampler;
+};
+struct CpuMtp {
+  explicit CpuMtp(unsigned wrong)
+      : pass(m::qwen4exp::MtpProposalPlan(2), "head", 1, wrong) {}
+  NativeLane* Propose(const MtpRequest& r) {
+    lane = r;
+    (void)r.session->lookup_.Step(lane.chain.size());
+    auto head = [&] {
+      r.session->draft_token_ =
+          pass.Run(lane.chain.back(), 1, lane.chain.size() - 1).front();
+      ++r.session->device_position;
+      return true;
+    };
+    head();
+    return m::qwen4exp::ProposeMtpChain(
+               lane, [] { return std::pair{true, true}; },
+               [&] { lane.chain.push_back(r.session->draft_token_); },
+               [] { return false; }, [] { return false; }, head)
+               ? &lane
+               : nullptr;
+  }
+  CpuPass pass;
+  NativeLane lane;
+};
+struct DsparkRequest : NativeLane {
+  struct {
+    gufo::speculative::PromptLookup<std::int32_t> lookup;
+    m::inkling2::DsparkBackoff backoff;
+    m::inkling2::CopyBackoff copy_backoff;
+  } st;
+};
+struct CpuDspark {
+  explicit CpuDspark(unsigned wrong)
+      : pass(m::inkling2::dsp::ProposalBlock(1, 2, false, false, 3), "select",
+             1, wrong) {}
+  DsparkRequest* Propose(DsparkRequest& r) {
+    (void)r.st.lookup.Step(r.chain.size());
+    (void)r.st.copy_backoff.Ready();
+    std::array<int, 3> device{}, host{}, output{};
+    struct MarkovLane {
+      int n, done;
+      int* out;
+      float* confidence;
+    };
+    MarkovLane lane{int(r.width - 1), 0, output.data(), nullptr};
+    m::inkling2::dsp::ProposeDspark(
+        std::span(&lane, 1), 3,
+        [&](unsigned, auto& row) {
+          Expect(row.done == 0, "stale Markov rows");
+        },
+        [&] {
+          const auto tokens = pass.Run(r.chain.front(), lane.n);
+          std::ranges::copy(tokens, device.begin());
+          lane.done = tokens.size();
+        },
+        [&](unsigned, int n) { std::copy_n(device.begin(), n, host.begin()); },
+        [] {}, host.data(), nullptr);
+    r.chain.insert(r.chain.end(), output.begin(), output.begin() + lane.done);
+    return &r;
+  }
+  CpuPass pass;
+};
+
+void TestPlannedGreedyProviders() {
+  using Loop = spec::VerificationLoop;
+  const std::vector<TokenId> prompt{1, 2}, generated{3, 4, 5, 6, 7, 8, 9};
+  ScriptedTargetExecutor ar(generated, 99);
+  std::vector<TokenId> expected;
+  for (auto t = ar.ForwardPromptBatch(prompt); !ar.IsStopToken(t);
+       t = ar.ForwardToken(t, ar.State().size(), true))
+    expected.push_back(t);
+  for (auto wrong : {0U, 1U, 99U}) {
+    ScriptedTargetExecutor block(generated, 99);
+    Loop loop(block, std::make_unique<CpuDFlash>(wrong),
+              {.enable_adaptive_draft_length = false,
+               .use_batched_verification = true});
+    Expect(loop.Generate(prompt, GenerationOptions(20)) == expected &&
+               loop.GetStats().total_draft_tokens,
+           "DFlash block differs from AR");
+    auto run = [&](auto& provider, auto& request) {
+      ScriptedTargetExecutor target(generated, 99);
+      std::vector<TokenId> out;
+      auto anchor = target.ForwardPromptBatch(prompt);
+      while (!target.IsStopToken(anchor)) {
+        request.chain = {anchor};
+        const auto base = target.State().size();
+        auto verify = [&](const auto& proposal) {
+          target.SaveState(base);
+          std::vector<TokenId> rows;
+          for (auto t : proposal.chain)
+            rows.push_back(target.ForwardToken(t, base + rows.size(), true));
+          return Loop::CommitPrefix(
+              [&] {
+                return Loop::ResolvePrepared(
+                           std::span<const TokenId>(proposal.chain).subspan(1),
+                           [&](auto i, auto) {
+                             return Loop::TargetRow{rows[i]};
+                           },
+                           [](auto, auto) {})
+                    .CommittedInputs();
+              },
+              [&](auto keep) {
+                target.RestoreState();
+                for (unsigned i = 0; i < keep; ++i)
+                  target.ForwardToken(proposal.chain[i], base + i, true);
+                target.FinishVerification();
+                return true;
+              },
+              [&](auto keep) {
+                out.insert(out.end(), proposal.chain.begin(),
+                           proposal.chain.begin() + keep);
+                anchor = rows[keep - 1];
+                return true;
+              });
+        };
+        Expect(
+            Loop::RunPrepared(provider, request, verify, [] { return false; }),
+            "native verification failed");
+      }
+      Expect(out == expected, "native provider greedy output differs from AR");
+    };
+    gufo::sampling::SamplerState sampler;
+    CpuSession session;
+    MtpRequest mtp;
+    mtp.session = &session;
+    mtp.sampler = &sampler;
+    mtp.chain = {3};
+    m::qwen4exp::MtpDraftProvider<MtpRequest, NativeLane, CpuMtp> mtp_provider(
+        wrong);
+    Expect(!Loop::RunPrepared(
+               mtp_provider, mtp, [](auto&) { return false; },
+               [] { return true; }) &&
+               session.device_position == 0 && session.draft_token_ == 0 &&
+               session.lookup_.Save().request_start == session.lookup_.kNoState,
+           "MTP rollback lost its saved boundary");
+    run(mtp_provider, mtp);
+
+    DsparkRequest dspark;
+    dspark.chain = {3};
+    dspark.st.copy_backoff.skip = 2;
+    m::inkling2::dsp::DsparkDraftProvider<DsparkRequest, CpuDspark>
+        dspark_provider(wrong);
+    Expect(
+        !Loop::RunPrepared(
+            dspark_provider, dspark, [](auto&) { return false; },
+            [] { return true; }) &&
+            dspark.st.copy_backoff.skip == 2 &&
+            dspark.st.lookup.Save().request_start == dspark.st.lookup.kNoState,
+        "DSpark rollback lost lookup or backoff");
+    run(dspark_provider, dspark);
+  }
+}
+
+void TestSerialDeviceFrontier() {
+  class ScalarTarget final : public SampledTargetExecutor {
+  public:
+    using SampledTargetExecutor::SampledTargetExecutor;
+    bool SupportsDeviceResidentSampling() const noexcept override {
+      return true;
+    }
+    std::span<const float> CopyVerificationLogits(std::size_t) override {
+      throw std::logic_error("a scalar step cannot read a batched logit row");
+    }
+  };
+  using namespace gufo::core::speculative;
+  const std::vector<float> logits{0.F, 4.F, -2.F};
+  ScalarTarget target(logits, true);
+  VerificationLoop verifier(
+      target, std::make_unique<MockDraftBackend>(std::vector<TokenId>{2}),
+      {.use_batched_verification = false, .retain_frontier_logits = true});
+  const std::vector<TokenId> prompt{0};
+  const auto current = verifier.Prime(prompt);
+  std::vector<TokenId> sequence{0, current};
+  gufo::sampling::SamplingConfig cfg;
+  cfg.logprobs = 1;
+  gufo::sampling::SamplerState sampler(cfg, sequence);
+  const auto step = verifier.VerifyStep(sequence, 1, current, 99, 2, sampler);
+  Expect(step.next_token_logits == logits && step.logprobs.size() == 1 &&
+             step.logprobs.front().selected.token == 1,
+         "scalar frontier and logprob use the current row");
+}
+
+void TestNativeCommitPhases() {
+  using Loop = gufo::core::speculative::VerificationLoop;
+  std::array<std::size_t, 4> keeps{};
+  std::vector<int> trace;
+  Loop::CommitBatch(
+      keeps,
+      [](auto visit) {
+        for (unsigned i = 0; i < 4; ++i)
+          visit(i);
+      },
+      [&](std::size_t i) {
+        trace.push_back(i);
+        if (i == 1)
+          throw std::runtime_error("lane failed");
+        return i == 2 ? 0U : 2U;
+      },
+      [&](std::span<const std::size_t> lanes,
+          std::span<const std::size_t> lengths) {
+        Expect(lanes.size() == 2 && lanes[0] == 0 && lanes[1] == 3 &&
+                   lengths[0] == 2 && lengths[1] == 2,
+               "one target commit receives only live lanes");
+        trace.push_back(10);
+      },
+      [&](std::size_t i, std::size_t k) {
+        Loop::CommitDraft(
+            k, [&] { trace.push_back(20 + i); },
+            [&](auto count) {
+              trace.push_back(30 + i);
+              return count == 2;
+            },
+            [&](auto) {
+              trace.push_back(40 + i);
+              return true;
+            });
+      },
+      [&](std::size_t i, std::exception_ptr) { trace.push_back(50 + i); });
+  Expect(
+      trace == std::vector<int>({0, 1, 51, 2, 3, 10, 20, 30, 40, 23, 33, 43}),
+      "target retain, draft rewind/replay and publish order");
 }
 
 void TestPartialRejectionRestoresAndReplaysState() {
@@ -1153,7 +1488,7 @@ void TestConcurrentTargetOnlySteps() {
       for (std::size_t index = 0; index < 3; ++index) {
         targets.push_back(std::make_unique<SampledTargetExecutor>(
             std::vector<float>{-INFINITY, 0.4F, 0.2F}, true));
-        std::unique_ptr<DraftProvider> draft;
+        std::unique_ptr<TokenDraftBackend> draft;
         if (index == 1) {
           DraftProposal empty;
           empty.start_pos = 1;
@@ -1330,7 +1665,7 @@ void TestConstrainedGreedyVerification() {
 
 void TestConcurrentVerificationChunks() {
   using namespace gufo::core::speculative;
-  class Draft final : public DraftProvider {
+  class Draft final : public TokenDraftBackend {
   public:
     explicit Draft(std::size_t accepted) : accepted_(accepted) {}
     std::string_view Name() const noexcept override { return "chunk fixture"; }
@@ -1679,6 +2014,9 @@ int main() {
   TestSpeculativeStats();
   TestPreparedProviderRows();
   TestGreedyGenerationMatchesAutoregression();
+  TestPlannedGreedyProviders();
+  TestSerialDeviceFrontier();
+  TestNativeCommitPhases();
   TestStopTokensFollowTargetVocabulary();
   TestFullAcceptanceProducesTargetBonusToken();
   TestPartialRejectionRestoresAndReplaysState();

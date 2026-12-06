@@ -15,59 +15,20 @@
 #include <vector>
 
 #include "src/core/sampling.hpp"
+#include "src/core/speculative/snapshot_io.hpp"
 #include "src/families/qwen/control_tokens.hpp"
+#include "src/models/qwen/dflash_plan.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 
 namespace gufo::hip {
 namespace {
+using namespace gufo::core::speculative::snapshot;
 
 constexpr std::array<std::uint8_t, 8> kDFlashDraftPersistentMagic = {
     'G', 'D', 'F', 'D', 'R', 'F', '0', '1'};
 constexpr std::uint32_t kDFlashDraftPersistentVersion = 4;
 constexpr std::size_t kDFlashDraftPersistentHeaderBytes = 80;
 constexpr std::uint32_t kDFlashDraftPrimedFlag = 1U << 0U;
-
-template<typename T>
-  requires(std::is_unsigned_v<T>)
-void PutLittleEndian(std::span<std::uint8_t> destination, std::size_t offset,
-                     T value) {
-  if (offset > destination.size() || sizeof(T) > destination.size() - offset) {
-    throw std::length_error("DFlash draft persistent header is truncated");
-  }
-  for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-    destination[offset + byte] =
-        static_cast<std::uint8_t>(value >> (byte * 8U));
-  }
-}
-
-template<typename T>
-  requires(std::is_unsigned_v<T>)
-[[nodiscard]] T GetLittleEndian(std::span<const std::uint8_t> source,
-                                std::size_t offset) {
-  if (offset > source.size() || sizeof(T) > source.size() - offset) {
-    throw std::invalid_argument("DFlash draft persistent header is truncated");
-  }
-  T value = 0;
-  for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-    value |= static_cast<T>(source[offset + byte]) << (byte * 8U);
-  }
-  return value;
-}
-
-[[nodiscard]] std::size_t CheckedPersistentAdd(std::size_t left,
-                                               std::size_t right) {
-  if (right > std::numeric_limits<std::size_t>::max() - left) {
-    throw std::overflow_error("DFlash draft persistent size overflows");
-  }
-  return left + right;
-}
-
-[[nodiscard]] std::size_t PersistentSizeFromU64(std::uint64_t value) {
-  if (value > std::numeric_limits<std::size_t>::max()) {
-    throw std::overflow_error("DFlash draft persistent size overflows");
-  }
-  return static_cast<std::size_t>(value);
-}
 
 class QwenDFlashDraftSnapshot final : public core::speculative::DraftSnapshot {
 public:
@@ -279,48 +240,18 @@ bool QwenDFlashGpuDraftBackend::PrimeTargetContext(
   }
 }
 
-core::speculative::DraftProposal QwenDFlashGpuDraftBackend::Propose(
-    std::span<const tokenization::TokenId> prompt_tokens,
-    std::uint32_t current_pos, std::uint32_t max_tokens) {
-  return ProposeImpl(prompt_tokens, current_pos, max_tokens, 0.0F, nullptr);
-}
-
-core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeSampled(
-    std::span<const tokenization::TokenId> prompt_tokens,
-    std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
-    std::uint64_t* rng_state) {
-  if (!std::isfinite(temperature) || temperature <= 0.0F) {
-    throw std::invalid_argument(
-        "DFlash sampled proposal temperature must be finite and positive");
-  }
-  if (rng_state == nullptr) {
-    throw std::invalid_argument("DFlash sampled proposal requires RNG state");
-  }
-  return ProposeImpl(prompt_tokens, current_pos, max_tokens, temperature,
-                     rng_state);
-}
-
-core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
-    const core::speculative::DraftProposalRequest& request) {
-  if (!std::isfinite(request.temperature) || request.temperature < 0 ||
-      (request.temperature > 0 && request.rng_state == nullptr))
-    throw std::invalid_argument("invalid DFlash request sampling");
-  return ProposeImpl(request.tokens, request.position, request.max_tokens,
-                     request.temperature, request.rng_state, request.sampler);
-}
-
 std::vector<core::speculative::DraftProposal>
 QwenDFlashGpuDraftBackend::ProposeBatch(
     std::span<const core::speculative::DraftProposalRequest> requests) {
   if (requests.size() < 2)
-    return DraftProvider::ProposeBatch(requests);
+    return TokenDraftBackend::ProposeBatch(requests);
   std::vector<QwenDFlashGpuDraftBackend*> backends(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto* backend =
         dynamic_cast<QwenDFlashGpuDraftBackend*>(requests[index].backend);
     if (backend == nullptr ||
         &backend->executor_->GetModel() != &executor_->GetModel())
-      return DraftProvider::ProposeBatch(requests);
+      return TokenDraftBackend::ProposeBatch(requests);
     backends[index] = backend;
   }
   // Validate every request before changing caches or drawing random values.
@@ -368,8 +299,7 @@ QwenDFlashGpuDraftBackend::ProposeBatch(
           [](const auto& request) { return request.temperature == 0.0F; })
           ? requests.size()
           : 1U;
-  std::vector<const speculative::DFlashLengthController*> controllers(
-      requests.size());
+  std::vector<const speculative::BlockAcceptance*> controllers(requests.size());
   std::vector<std::uint32_t> budgets(requests.size()),
       positions(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
@@ -384,12 +314,11 @@ QwenDFlashGpuDraftBackend::ProposeBatch(
     positions[index] = request.position;
   }
   const auto shared_count =
-      greedy_batch_size > 1
-          ? speculative::DFlashLengthController::ChooseGreedyBatch(
-                std::span(controllers).first(requests.size()),
-                std::span(budgets).first(requests.size()),
-                std::span(positions).first(requests.size()))
-          : std::nullopt;
+      greedy_batch_size > 1 ? speculative::BlockAcceptance::ChooseGreedyBatch(
+                                  std::span(controllers).first(requests.size()),
+                                  std::span(budgets).first(requests.size()),
+                                  std::span(positions).first(requests.size()))
+                            : std::nullopt;
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& backend = *backends[index];
@@ -569,56 +498,32 @@ bool QwenDFlashGpuDraftBackend::AppendTargetContext(
       static_cast<std::uint32_t>(context.prompt_tokens.size()));
 }
 
-core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
-    std::span<const tokenization::TokenId> prompt_tokens,
-    std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
-    std::uint64_t* rng_state, const sampling::SamplerState* sampler) {
+void QwenDFlashGpuDraftBackend::PrepareProposal(
+    const core::speculative::DraftProposalRequest& request) {
   CheckContinuation();
-  if (!primed_ || prompt_tokens.empty() || current_pos == 0) {
+  if (!primed_ || request.tokens.empty() || request.position == 0) {
     throw std::logic_error("DFlash GPU draft backend is not primed");
   }
   if (proposal_active_) {
     throw std::logic_error("DFlash GPU proposal feedback is pending");
   }
 
-  InjectPendingFeatures(current_pos);
+  InjectPendingFeatures(request.position);
+}
 
-  core::speculative::DraftProposal proposal;
-  proposal.start_pos = current_pos;
-  const std::uint32_t context_budget =
-      current_pos < config_.max_context ? config_.max_context - current_pos - 1U
-                                        : 0;
-  if (auto copied =
-          TryLookup(prompt_tokens, current_pos,
-                    std::min(max_tokens, context_budget), temperature > 0.0F))
-    return std::move(*copied);
-  const std::uint32_t count =
-      controller_.Choose(std::min(max_tokens, context_budget), current_pos);
-  if (count == 0) {
-    return proposal;
-  }
-
-  proposed_tokens_.clear();
-
-  std::vector<float> sample_uniforms;
-  if (temperature > 0.0F) {
-    sample_uniforms.reserve(count);
-    for (std::uint32_t index = 0; index < count; ++index) {
-      sample_uniforms.push_back(
-          static_cast<float>(sampling::Uniform(rng_state)));
-    }
+void QwenDFlashGpuDraftBackend::ReadProposal(
+    const core::speculative::DraftProposalRequest& r, std::uint32_t count,
+    std::span<const float> draws, core::speculative::DraftProposal& proposal) {
+  const bool sampled = r.temperature > 0;
+  proposal.tokens = executor_->ForwardBlock(
+      r.tokens.back(), r.position, count, r.temperature, draws, nullptr,
+      sampled ? &proposal.candidate_ids : nullptr,
+      sampled ? &proposal.candidate_probabilities : nullptr, {}, r.sampler);
+  if (sampled)
     proposal.candidates_per_token =
         executor_->GetModel().GetDFlashConfig().selector_top_k;
-  }
-  proposed_tokens_ = executor_->ForwardBlock(
-      prompt_tokens.back(), current_pos, count, temperature, sample_uniforms,
-      nullptr, temperature > 0.0F ? &proposal.candidate_ids : nullptr,
-      temperature > 0.0F ? &proposal.candidate_probabilities : nullptr, {},
-      sampler);
-
-  proposal.tokens = proposed_tokens_;
+  proposed_tokens_ = proposal.tokens;
   proposal_active_ = !proposal.tokens.empty();
-  return proposal;
 }
 
 void QwenDFlashGpuDraftBackend::AcceptFeedback(

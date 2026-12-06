@@ -1290,10 +1290,12 @@ int RunServe(std::span<const char* const> args) {
     }
     try {
       if (!opt.draft_policy.empty() &&
-          speculative_config.backend != server::TextSpeculativeBackend::kDFlash)
-        throw std::invalid_argument("--draft-policy requires DFlash2");
-      speculative_config.dflash_policy =
-          speculative::ParseDFlashDraftPolicy(opt.draft_policy);
+          speculative_config.backend ==
+              server::TextSpeculativeBackend::kDisabled)
+        throw std::invalid_argument(
+            "--draft-policy requires a speculative backend");
+      speculative_config.width_mode =
+          core::speculative::ParseWidthMode(opt.draft_policy);
     } catch (const std::invalid_argument& exception) {
       std::cerr << "Error: " << exception.what() << '\n';
       return 2;

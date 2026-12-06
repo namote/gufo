@@ -14,6 +14,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
+#include "src/core/speculative/snapshot_io.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
@@ -23,53 +24,12 @@
 
 namespace gufo::hip {
 namespace {
+using namespace gufo::core::speculative::snapshot;
 
 constexpr std::array<std::uint8_t, 8> kDFlashGpuPersistentMagic = {
     'G', 'D', 'F', 'G', 'P', 'U', '0', '1'};
 constexpr std::uint32_t kDFlashGpuPersistentVersion = 2;
 constexpr std::size_t kDFlashGpuPersistentHeaderBytes = 64;
-
-template<typename T>
-  requires(std::is_unsigned_v<T>)
-void PutLittleEndian(std::span<std::uint8_t> destination, std::size_t offset,
-                     T value) {
-  if (offset > destination.size() || sizeof(T) > destination.size() - offset) {
-    throw std::length_error("DFlash GPU persistent header is truncated");
-  }
-  for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-    destination[offset + byte] =
-        static_cast<std::uint8_t>(value >> (byte * 8U));
-  }
-}
-
-template<typename T>
-  requires(std::is_unsigned_v<T>)
-[[nodiscard]] T GetLittleEndian(std::span<const std::uint8_t> source,
-                                std::size_t offset) {
-  if (offset > source.size() || sizeof(T) > source.size() - offset) {
-    throw std::invalid_argument("DFlash GPU persistent header is truncated");
-  }
-  T value = 0;
-  for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-    value |= static_cast<T>(source[offset + byte]) << (byte * 8U);
-  }
-  return value;
-}
-
-[[nodiscard]] std::size_t CheckedPersistentAdd(std::size_t left,
-                                               std::size_t right) {
-  if (right > std::numeric_limits<std::size_t>::max() - left) {
-    throw std::overflow_error("DFlash GPU persistent size overflows");
-  }
-  return left + right;
-}
-
-[[nodiscard]] std::size_t PersistentSizeFromU64(std::uint64_t value) {
-  if (value > std::numeric_limits<std::size_t>::max()) {
-    throw std::overflow_error("DFlash GPU persistent size overflows");
-  }
-  return static_cast<std::size_t>(value);
-}
 
 template<typename T>
 void AllocateBuffer(T*& pointer, std::size_t elements) {
@@ -94,36 +54,12 @@ void VisitHeadBuffers(const QwenDFlashGpuModel& model,
 /// Upper width of the packed small-batch GEMM route.
 constexpr std::size_t kDFlashMaxSharedBatch = 8;
 
-void NormalizeAndRotateQK(float* query, float* key, const float* query_weight,
-                          const float* key_weight,
-                          const models::qwen::ModelConfig& config,
-                          std::uint32_t query_heads, std::size_t rows,
-                          std::uint32_t position, hipStream_t stream) {
-  // The target's fused kernel has the same reduction and RoPE arithmetic.
-  // DFlash2 keeps its own ring cache, so only the in-place Q/K outputs are
-  // used.
-  if (config.head_dim <= 256) {
-    LaunchBatchedFusedQKNormRoPEKvWrite(
-        query, key, key, query_weight, key_weight, query, key, nullptr, nullptr,
-        nullptr, nullptr, KvBlockTable{}, 0, position, rows, 0, query_heads,
-        config.num_key_value_heads, config.head_dim, config.rotary_dim,
-        config.rope_theta, 1e-6F, stream);
-    return;
-  }
-  if (query_heads != 0) {
-    LaunchBatchedPerHeadRMSNorm(query, query_weight, query, rows, query_heads,
-                                config.head_dim, 1e-6F, stream);
-  }
-  LaunchBatchedPerHeadRMSNorm(key, key_weight, key, rows,
-                              config.num_key_value_heads, config.head_dim,
-                              1e-6F, stream);
-  LaunchBatchedRoPE(query, key, rows, query_heads, config.num_key_value_heads,
-                    config.head_dim, config.rotary_dim, position,
-                    config.rope_theta, stream);
-}
+}  // namespace
 
-void TraceTensor(const DFlashTrace& trace, std::string_view name,
-                 const float* device, std::size_t count, hipStream_t stream) {
+void QwenDFlashGpuExecutor::TraceTensor(const DFlashTrace& trace,
+                                        std::string_view name,
+                                        const float* device, std::size_t count,
+                                        hipStream_t stream) {
   if (!trace)
     return;
   std::vector<float> host(count);
@@ -132,8 +68,6 @@ void TraceTensor(const DFlashTrace& trace, std::string_view name,
   HIP_CHECK(hipStreamSynchronize(stream));
   trace(name, host);
 }
-
-}  // namespace
 
 QwenDFlashGpuSnapshot::~QwenDFlashGpuSnapshot() {
   if (d_k_ != nullptr) {
@@ -214,6 +148,34 @@ std::size_t QwenDFlashGpuSnapshot::SerializePersistent(
   return destination.size();
 }
 
+void QwenDFlashGpuExecutor::NormalizeAndRotateQK(
+    float* query, float* key, const float* query_weight,
+    const float* key_weight, const models::qwen::ModelConfig& config,
+    std::uint32_t query_heads, std::size_t rows, std::uint32_t position,
+    hipStream_t stream) {
+  // The target's fused kernel has the same reduction and RoPE arithmetic.
+  // DFlash2 keeps its own ring cache, so only the in-place Q/K outputs are
+  // used.
+  if (config.head_dim <= 256) {
+    LaunchBatchedFusedQKNormRoPEKvWrite(
+        query, key, key, query_weight, key_weight, query, key, nullptr, nullptr,
+        nullptr, nullptr, KvBlockTable{}, 0, position, rows, 0, query_heads,
+        config.num_key_value_heads, config.head_dim, config.rotary_dim,
+        config.rope_theta, 1e-6F, stream);
+    return;
+  }
+  if (query_heads != 0) {
+    LaunchBatchedPerHeadRMSNorm(query, query_weight, query, rows, query_heads,
+                                config.head_dim, 1e-6F, stream);
+  }
+  LaunchBatchedPerHeadRMSNorm(key, key_weight, key, rows,
+                              config.num_key_value_heads, config.head_dim,
+                              1e-6F, stream);
+  LaunchBatchedRoPE(query, key, rows, query_heads, config.num_key_value_heads,
+                    config.head_dim, config.rotary_dim, position,
+                    config.rope_theta, stream);
+}
+
 QwenDFlashGpuExecutor::QwenDFlashGpuExecutor(
     std::shared_ptr<const QwenDFlashGpuModel> model, std::uint32_t max_context,
     hipStream_t stream)
@@ -222,6 +184,7 @@ QwenDFlashGpuExecutor::QwenDFlashGpuExecutor(
       stream_(stream),
       owns_stream_(stream == nullptr) {
   try {
+    BindProposalPlan();
     Allocate();
     Reset();
   } catch (...) {
@@ -434,7 +397,7 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
                                          const float* input, float* output,
                                          std::size_t batch_size,
                                          std::size_t output_size,
-                                         std::size_t input_size) {
+                                         std::size_t input_size, bool packed) {
   if (IsExl3(weight)) {
     LaunchExl3Projection(weight, input, batch_size, output, &exl3_scratch_,
                          stream_);
@@ -450,7 +413,7 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
     // whole block and needs no BF16 activation round trip. It also beat the
     // matrix-core W8A8 route once the shared kernel read activations as float4
     // (11.3 vs 12.2 ms per draft block), so there is one route here.
-    if (batch_size <= kDFlashMaxSharedBatch) {
+    if (packed || batch_size <= kDFlashMaxSharedBatch) {
       LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
                                  batch_size, output_size, input_size, stream_);
       return;
@@ -463,12 +426,12 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
   }
 
   if (weight.type != core::GgmlType::kBF16) {
-    LaunchBatchedGEMM(weight.data, weight.type == core::GgmlType::kBF16, input,
-                      output, batch_size, output_size, input_size, stream_);
+    LaunchBatchedGEMM(weight.data, false, input, output, batch_size,
+                      output_size, input_size, stream_);
     return;
   }
 
-  if (batch_size <= kDFlashMaxSharedBatch) {
+  if (packed || batch_size <= kDFlashMaxSharedBatch) {
     LaunchExactBf16GEMMFp32SmallBatch(weight.data, input, output, batch_size,
                                       output_size, input_size, stream_);
     return;
@@ -912,7 +875,10 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     ~DrainContextUpload() { (void)hipStreamSynchronize(stream); }
   } drain{stream_};
 
-  ProjectTargetContext(d_target_features_, position, num_tokens, trace);
+  ContextRows lane{*this, position, num_tokens, 0, trace};
+  ProjectTargetContext(d_target_features_, num_tokens, std::span(&lane, 1));
+  injected_context_len_ =
+      std::max(injected_context_len_, position + num_tokens);
   return true;
 }
 
@@ -936,83 +902,75 @@ bool QwenDFlashGpuExecutor::InjectTargetContextDevice(
   const std::size_t width = GetTargetFeaturesSize();
   for (std::uint32_t offset = expired; offset < num_tokens;) {
     const auto count = std::min(injection_capacity_, num_tokens - offset);
-    ProjectTargetContext(features + std::size_t{offset} * width,
-                         position + offset, count, {});
+    ContextRows lane{*this, position + offset, count, 0, {}};
+    ProjectTargetContext(features + std::size_t{offset} * width, count,
+                         std::span(&lane, 1));
     offset += count;
   }
   injected_context_len_ = position + num_tokens;
   return true;
 }
 
-void QwenDFlashGpuExecutor::ProjectTargetContext(const float* features,
-                                                 std::uint32_t position,
-                                                 std::uint32_t num_tokens,
-                                                 const DFlashTrace& trace) {
+void QwenDFlashGpuExecutor::ProjectTargetContext(
+    const float* features, std::size_t rows,
+    std::span<const ContextRows> lanes) {
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
-  const std::size_t hidden_size = cfg.hidden_size;
-  const std::size_t enc_in_dim = GetTargetFeaturesSize();
-  const std::size_t kv_dim =
-      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  // FC Projection & Norm
-  RunInjectGemm(weights.fc_projection, features, d_fused_features_, num_tokens,
-                hidden_size, enc_in_dim);
-
+  const std::size_t kv = std::size_t{cfg.num_key_value_heads} * cfg.head_dim;
+  RunInjectGemm(weights.fc_projection, features, d_fused_features_, rows,
+                cfg.hidden_size, GetTargetFeaturesSize());
   LaunchBatchedRMSNorm(
       d_fused_features_, static_cast<const float*>(weights.fc_norm.data),
-      d_block_normed_, nullptr, num_tokens, hidden_size, 1e-6F, stream_);
-  const auto prefix =
-      trace ? "context." + std::to_string(position) + "." : std::string{};
-  if (trace)
-    TraceTensor(trace, prefix + "normalized", d_block_normed_,
-                num_tokens * hidden_size, stream_);
-
-  // Project and store K / V for each draft layer
+      d_block_normed_, nullptr, rows, cfg.hidden_size, 1e-6F, stream_);
+  for (const auto& lane : lanes)
+    if (lane.trace && lane.count)
+      TraceTensor(lane.trace,
+                  "context." + std::to_string(lane.position) + ".normalized",
+                  d_block_normed_ + lane.first * cfg.hidden_size,
+                  std::size_t{lane.count} * cfg.hidden_size, stream_);
   for (std::size_t i = 0; i < weights.layers.size(); ++i) {
     const auto& layer = weights.layers[i].transformer;
-    if (layer.attn_k.data != nullptr && layer.attn_v.data != nullptr) {
-      RunInjectGemm(layer.attn_k, d_block_normed_, d_k_block_, num_tokens,
-                    kv_dim, hidden_size);
-      RunInjectGemm(layer.attn_v, d_block_normed_, d_v_block_, num_tokens,
-                    kv_dim, hidden_size);
+    if (layer.attn_k.data && layer.attn_v.data) {
+      RunInjectGemm(layer.attn_k, d_block_normed_, d_k_block_, rows, kv,
+                    cfg.hidden_size);
+      RunInjectGemm(layer.attn_v, d_block_normed_, d_v_block_, rows, kv,
+                    cfg.hidden_size);
     }
-
-    if (layer.attn_k_norm.data != nullptr) {
-      NormalizeAndRotateQK(nullptr, d_k_block_, nullptr,
-                           static_cast<const float*>(layer.attn_k_norm.data),
-                           cfg, 0, num_tokens, position, stream_);
-    } else {
-      LaunchBatchedRoPE(nullptr, d_k_block_, num_tokens, 0,
-                        cfg.num_key_value_heads, cfg.head_dim, cfg.rotary_dim,
-                        position, cfg.rope_theta, stream_);
-    }
-
-    if (trace) {
-      const auto layer_prefix = prefix + std::to_string(i) + ".";
-      TraceTensor(trace, layer_prefix + "k", d_k_block_, num_tokens * kv_dim,
-                  stream_);
-      TraceTensor(trace, layer_prefix + "v", d_v_block_, num_tokens * kv_dim,
-                  stream_);
-    }
-
-    // Split a write that crosses the physical end of the ring.
-    for (std::uint32_t offset = 0; offset < num_tokens;) {
-      const auto slot = (position + offset) % history_capacity_;
-      const auto count =
-          std::min(num_tokens - offset, history_capacity_ - slot);
-      const std::size_t cache_bytes = count * kv_dim * sizeof(float);
-      HIP_CHECK(hipMemcpyAsync(d_injected_k_[i] + slot * kv_dim,
-                               d_k_block_ + offset * kv_dim, cache_bytes,
-                               hipMemcpyDeviceToDevice, stream_));
-      HIP_CHECK(hipMemcpyAsync(d_injected_v_[i] + slot * kv_dim,
-                               d_v_block_ + offset * kv_dim, cache_bytes,
-                               hipMemcpyDeviceToDevice, stream_));
-      offset += count;
+    for (const auto& lane : lanes) {
+      if (!lane.count)
+        continue;
+      auto& e = lane.executor;
+      auto* key = d_k_block_ + lane.first * kv;
+      auto* value = d_v_block_ + lane.first * kv;
+      if (layer.attn_k_norm.data)
+        NormalizeAndRotateQK(nullptr, key, nullptr,
+                             static_cast<const float*>(layer.attn_k_norm.data),
+                             cfg, 0, lane.count, lane.position, stream_);
+      else
+        LaunchBatchedRoPE(nullptr, key, lane.count, 0, cfg.num_key_value_heads,
+                          cfg.head_dim, cfg.rotary_dim, lane.position,
+                          cfg.rope_theta, stream_);
+      if (lane.trace) {
+        const auto prefix = "context." + std::to_string(lane.position) + "." +
+                            std::to_string(i) + ".";
+        TraceTensor(lane.trace, prefix + "k", key, lane.count * kv, stream_);
+        TraceTensor(lane.trace, prefix + "v", value, lane.count * kv, stream_);
+      }
+      for (unsigned offset = 0; offset < lane.count;) {
+        const auto slot = (lane.position + offset) % e.history_capacity_;
+        const auto count =
+            std::min(lane.count - offset, e.history_capacity_ - slot);
+        const auto bytes = count * kv * sizeof(float);
+        HIP_CHECK(hipMemcpyAsync(e.d_injected_k_[i] + slot * kv,
+                                 key + offset * kv, bytes,
+                                 hipMemcpyDeviceToDevice, stream_));
+        HIP_CHECK(hipMemcpyAsync(e.d_injected_v_[i] + slot * kv,
+                                 value + offset * kv, bytes,
+                                 hipMemcpyDeviceToDevice, stream_));
+        offset += count;
+      }
     }
   }
-
-  injected_context_len_ =
-      std::max(injected_context_len_, position + num_tokens);
 }
 
 kernels::DFlashSampling QwenDFlashGpuExecutor::PrepareDraftSampling(
@@ -1096,284 +1054,24 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     std::vector<tokenization::TokenId>* out_candidate_ids,
     std::vector<float>* out_candidate_probabilities, const DFlashTrace& trace,
     const sampling::SamplerState* sampler) {
-  CheckContinuation();
-  const auto& weights = model_->GetWeights();
-  const auto& cfg = model_->GetConfig();
-  const auto& df_cfg = model_->GetDFlashConfig();
-  const std::size_t hidden_size = cfg.hidden_size;
-  const std::size_t intermediate_size = cfg.intermediate_size;
-  const std::size_t num_q_heads = cfg.num_attention_heads;
-  const std::size_t num_kv_heads = cfg.num_key_value_heads;
-  const std::size_t head_dim = cfg.head_dim;
-  const std::size_t q_dim = cfg.AttentionSize();
-  const std::size_t kv_dim = static_cast<std::size_t>(num_kv_heads) * head_dim;
-  const std::size_t vocab_size = cfg.vocab_size;
-  const float scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
-  const std::size_t dynamic_size =
-      2U * df_cfg.conv_kernel_size * (hidden_size / df_cfg.conv_group_size);
-
-  draft_count = std::min(draft_count,
-                         df_cfg.block_size > 0 ? df_cfg.block_size - 1U : 0U);
-  if (anchor_token >= cfg.GenerationVocabSize() ||
-      df_cfg.mask_token_id >= vocab_size ||
-      current_pos != injected_context_len_ || current_pos >= max_context_) {
-    throw std::invalid_argument(
-        "DFlash block token or committed position is invalid");
-  }
-  draft_count = std::min(draft_count, max_context_ - current_pos - 1U);
-  if (!std::isfinite(temperature) || temperature < 0.0F) {
-    throw std::invalid_argument(
-        "DFlash sampling temperature must be finite and nonnegative");
-  }
-  if (temperature > 0.0F && sample_uniforms.size() < draft_count) {
-    throw std::invalid_argument(
-        "DFlash sampled drafting requires one random value per proposal");
-  }
-  if (draft_count == 0) {
-    if (out_confidences != nullptr) {
-      out_confidences->clear();
-    }
-    if (out_candidate_ids != nullptr) {
-      out_candidate_ids->clear();
-    }
-    if (out_candidate_probabilities != nullptr) {
-      out_candidate_probabilities->clear();
-    }
-    return {};
-  }
-  const std::uint32_t block_count = draft_count + 1U;
-
-  // Slot zero stays the selector's predecessor until its first step. Proposal
-  // slots start as masks and are overwritten only after the embedding lookup.
-  // Keep the upload source alive through the final stream synchronization.
-  std::vector<tokenization::TokenId> block_tokens(block_count,
-                                                  df_cfg.mask_token_id);
-  block_tokens.front() = anchor_token;
-  HIP_CHECK(hipMemcpyAsync(d_out_token_, block_tokens.data(),
-                           block_tokens.size() * sizeof(block_tokens.front()),
-                           hipMemcpyHostToDevice, stream_));
-  if (weights.token_embedding.data != nullptr) {
-    LaunchBatchedEmbeddingLookup(
-        weights.token_embedding.data, weights.token_embedding.type,
-        d_out_token_, d_block_hidden_, block_count, hidden_size, stream_);
-  }
-  TraceTensor(trace, "embedding", d_block_hidden_, block_count * hidden_size,
-              stream_);
-
-  // Five DFlash-2 decoder blocks.
-  for (std::size_t i = 0; i < df_cfg.num_layers; ++i) {
-    const auto& dflash_layer = weights.layers[i];
-    const auto& layer = dflash_layer.transformer;
-    const auto emit = [&](std::string_view stage, const float* data,
-                          std::size_t width) {
-      if (trace)
-        TraceTensor(trace,
-                    "layer." + std::to_string(i) + "." + std::string(stage),
-                    data, block_count * width, stream_);
-    };
-
-    LaunchBatchedRMSNorm(
-        d_block_hidden_, static_cast<const float*>(layer.attn_norm.data),
-        d_block_normed_, nullptr, block_count, hidden_size, 1e-6F, stream_);
-    emit("attn_norm", d_block_normed_, hidden_size);
-
-    RunBlockGemm(dflash_layer.attention_conv_projection, d_block_normed_,
-                 d_dynamic_coefficients_, block_count, dynamic_size,
-                 hidden_size);
-    kernels::LaunchDFlashGroupedDynamicConv(
-        d_block_normed_, d_dynamic_coefficients_,
-        static_cast<const float*>(dflash_layer.attention_conv_base.data),
-        d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-        df_cfg.conv_group_size, 0, stream_);
-    emit("attn_conv_in", d_conv_hidden_, hidden_size);
-
-    RunBlockGemm(layer.attn_q, d_conv_hidden_, d_q_, block_count, q_dim,
-                 hidden_size);
-    RunBlockGemm(layer.attn_k, d_conv_hidden_, d_k_block_, block_count, kv_dim,
-                 hidden_size);
-    RunBlockGemm(layer.attn_v, d_conv_hidden_, d_v_block_, block_count, kv_dim,
-                 hidden_size);
-
-    NormalizeAndRotateQK(d_q_, d_k_block_,
-                         static_cast<const float*>(layer.attn_q_norm.data),
-                         static_cast<const float*>(layer.attn_k_norm.data), cfg,
-                         num_q_heads, block_count, current_pos, stream_);
-    emit("q", d_q_, q_dim);
-    emit("k", d_k_block_, kv_dim);
-    emit("v", d_v_block_, kv_dim);
-
-    kernels::LaunchDFlashNonCausalAttention(
-        d_q_, d_injected_k_[i], d_injected_v_[i], d_k_block_, d_v_block_,
-        d_attn_out_, current_pos, std::min(current_pos, injected_context_len_),
-        block_count, df_cfg.sliding_window,
-        static_cast<std::uint32_t>(num_q_heads),
-        static_cast<std::uint32_t>(num_kv_heads),
-        static_cast<std::uint32_t>(head_dim), scale, stream_, history_capacity_,
-        history_floor_, df_cfg.causal);
-    emit("attention", d_attn_out_, q_dim);
-
-    RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,
-                 hidden_size, q_dim);
-    emit("attn_output", d_fused_features_, hidden_size);
-    kernels::LaunchDFlashGroupedDynamicConv(
-        d_fused_features_, d_dynamic_coefficients_,
-        static_cast<const float*>(dflash_layer.attention_conv_base.data),
-        d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-        df_cfg.conv_group_size, 1, stream_);
-    emit("attn_conv_out", d_conv_hidden_, hidden_size);
-
-    LaunchBatchedResidualAdd(d_block_hidden_, d_conv_hidden_, d_block_hidden_,
-                             block_count, hidden_size, stream_);
-    emit("attn_residual", d_block_hidden_, hidden_size);
-
-    LaunchBatchedRMSNorm(
-        d_block_hidden_, static_cast<const float*>(layer.ffn_norm.data),
-        d_block_normed_, nullptr, block_count, hidden_size, 1e-6F, stream_);
-    emit("ffn_norm", d_block_normed_, hidden_size);
-
-    RunBlockGemm(dflash_layer.ffn_conv_projection, d_block_normed_,
-                 d_dynamic_coefficients_, block_count, dynamic_size,
-                 hidden_size);
-    kernels::LaunchDFlashGroupedDynamicConv(
-        d_block_normed_, d_dynamic_coefficients_,
-        static_cast<const float*>(dflash_layer.ffn_conv_base.data),
-        d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-        df_cfg.conv_group_size, 0, stream_);
-    emit("ffn_conv_in", d_conv_hidden_, hidden_size);
-
-    RunBlockGemm(layer.ffn_gate, d_conv_hidden_, d_ffn_gate_, block_count,
-                 intermediate_size, hidden_size);
-    RunBlockGemm(layer.ffn_up, d_conv_hidden_, d_ffn_up_, block_count,
-                 intermediate_size, hidden_size);
-    kernels::LaunchDFlashSiLUMul(d_ffn_gate_, d_ffn_up_,
-                                 block_count * intermediate_size, stream_);
-    RunBlockGemm(layer.ffn_down, d_ffn_gate_, d_ffn_down_, block_count,
-                 hidden_size, intermediate_size);
-    emit("ffn_down", d_ffn_down_, hidden_size);
-
-    kernels::LaunchDFlashGroupedDynamicConv(
-        d_ffn_down_, d_dynamic_coefficients_,
-        static_cast<const float*>(dflash_layer.ffn_conv_base.data),
-        d_conv_hidden_, block_count, hidden_size, df_cfg.conv_kernel_size,
-        df_cfg.conv_group_size, 1, stream_);
-    emit("ffn_conv_out", d_conv_hidden_, hidden_size);
-
-    LaunchBatchedResidualAdd(d_block_hidden_, d_conv_hidden_, d_block_hidden_,
-                             block_count, hidden_size, stream_);
-    emit("output", d_block_hidden_, hidden_size);
-  }
-
-  LaunchBatchedRMSNorm(
-      d_block_hidden_, static_cast<const float*>(weights.output_norm.data),
-      d_block_normed_, nullptr, block_count, hidden_size, 1e-6F, stream_);
-  TraceTensor(trace, "normalized", d_block_normed_, block_count * hidden_size,
-              stream_);
-
-  std::vector<tokenization::TokenId> tokens(draft_count, 0);
-  RunBlockGemm(weights.selector_hidden, d_block_normed_ + hidden_size,
-               d_selector_hidden_, draft_count, df_cfg.selector_rank,
-               hidden_size);
-  TraceTensor(trace, "selector_hidden", d_selector_hidden_,
-              draft_count * df_cfg.selector_rank, stream_);
-
-  // A rotated target head reads x' = H·D·x; the selector above read the
-  // unrotated rows, which are not needed again.
-  // The head delta reads plain rows: the residual stream is free after the
-  // norm, so it keeps them while the head's rows are rotated in place.
-  const float* head_rows = d_block_normed_ + hidden_size;
-  if (weights.output_rotation != nullptr && HeadDeltaActive()) {
-    HIP_CHECK(hipMemcpyAsync(d_block_hidden_ + hidden_size, head_rows,
-                             draft_count * hidden_size * sizeof(float),
-                             hipMemcpyDeviceToDevice, stream_));
-    head_rows = d_block_hidden_ + hidden_size;
-  }
-  if (weights.output_rotation != nullptr) {
-    LaunchRotateRowsFp32(d_block_normed_ + hidden_size, weights.output_rotation,
-                         draft_count, hidden_size, stream_);
-  }
-  RunBlockGemm(weights.output, d_block_normed_ + hidden_size, d_logits_,
-               draft_count, vocab_size, hidden_size);
-  AddHeadDelta(head_rows, d_logits_, draft_count, stream_);
-  TraceTensor(trace, "logits", d_logits_, draft_count * vocab_size, stream_);
-
-  if (temperature > 0.0F) {
-    const auto uniform_copy = hipMemcpyAsync(
-        d_selector_uniforms_, sample_uniforms.data(),
-        draft_count * sizeof(float), hipMemcpyHostToDevice, stream_);
-    if (uniform_copy != hipSuccess) {
-      throw std::runtime_error("DFlash GPU sampling upload failed");
-    }
-  }
-  // The FFN is finished. Its buffers hold all independent top-k partials;
-  // one selector launch then walks this request's predecessor chain.
-  struct SamplingUploadCompletion {
-    hipStream_t stream;
-    bool pending;
-    ~SamplingUploadCompletion() {
-      if (pending)
-        (void)hipStreamSynchronize(stream);
-    }
-  } sampling_upload{stream_, sampler != nullptr};
-  const std::array sequences{kernels::DFlashSelectorSequence{
-      draft_count, temperature, PrepareDraftSampling(sampler, stream_)}};
-  kernels::LaunchDFlashSelectorBatch(
-      d_logits_, d_selector_hidden_, weights.selector_predecessor.data,
-      weights.selector_successor.data, d_out_token_, d_confidences_,
-      d_ffn_gate_, reinterpret_cast<std::uint32_t*>(d_ffn_up_),
-      temperature > 0.0F ? d_selector_uniforms_ : nullptr,
-      out_candidate_ids != nullptr ? d_selector_candidate_ids_ : nullptr,
-      out_candidate_probabilities != nullptr
-          ? d_selector_candidate_probabilities_
-          : nullptr,
-      sequences, nullptr, cfg.GenerationVocabSize(), df_cfg.selector_rank,
-      df_cfg.selector_top_k, stream_, vocab_size);
-
-  const auto token_copy =
-      hipMemcpyAsync(tokens.data(), d_out_token_ + 1U,
-                     draft_count * sizeof(tokenization::TokenId),
-                     hipMemcpyDeviceToHost, stream_);
-  if (token_copy != hipSuccess) {
-    throw std::runtime_error("DFlash GPU selector download failed");
-  }
-
-  if (out_confidences != nullptr) {
-    out_confidences->resize(draft_count);
-    const auto confidence_copy = hipMemcpyAsync(
-        out_confidences->data(), d_confidences_, draft_count * sizeof(float),
-        hipMemcpyDeviceToHost, stream_);
-    if (confidence_copy != hipSuccess) {
-      throw std::runtime_error("DFlash GPU confidence download failed");
-    }
-  }
-  const std::size_t candidate_count =
-      static_cast<std::size_t>(draft_count) * df_cfg.selector_top_k;
-  if (out_candidate_ids != nullptr) {
-    out_candidate_ids->resize(candidate_count);
-    const auto candidate_copy =
-        hipMemcpyAsync(out_candidate_ids->data(), d_selector_candidate_ids_,
-                       candidate_count * sizeof(tokenization::TokenId),
-                       hipMemcpyDeviceToHost, stream_);
-    if (candidate_copy != hipSuccess) {
-      throw std::runtime_error("DFlash GPU candidate download failed");
-    }
-  }
-  if (out_candidate_probabilities != nullptr) {
-    out_candidate_probabilities->resize(candidate_count);
-    const auto probability_copy = hipMemcpyAsync(
-        out_candidate_probabilities->data(),
-        d_selector_candidate_probabilities_, candidate_count * sizeof(float),
-        hipMemcpyDeviceToHost, stream_);
-    if (probability_copy != hipSuccess) {
-      throw std::runtime_error(
-          "DFlash GPU candidate probability download failed");
-    }
-  }
-  if (hipStreamSynchronize(stream_) != hipSuccess) {
-    throw std::runtime_error("DFlash GPU block synchronization failed");
-  }
-
-  sampling_upload.pending = false;
-  return tokens;
+  QwenDFlashBlockRequest request{
+      this,
+      anchor_token,
+      current_pos,
+      draft_count,
+      temperature,
+      sample_uniforms,
+      trace,
+      sampler,
+      out_confidences,
+      out_candidate_ids || out_candidate_probabilities};
+  auto proposals = ForwardBlockBatch(std::span(&request, 1));
+  auto& proposal = proposals.front();
+  if (out_candidate_ids)
+    *out_candidate_ids = std::move(proposal.candidate_ids);
+  if (out_candidate_probabilities)
+    *out_candidate_probabilities = std::move(proposal.candidate_probabilities);
+  return std::move(proposal.tokens);
 }
 
 }  // namespace gufo::hip

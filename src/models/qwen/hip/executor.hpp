@@ -677,7 +677,7 @@ private:
   }
   void AllocateRecurrentSnapshot();
   void SyncLivePointers() noexcept;
-  void SetDraftWidth(std::uint32_t width);
+  void RequireReplayRows(std::size_t rows);
   [[nodiscard]] bool AllocateSsmReplayLog();
   std::size_t replay_rows_{kDefaultSsmReplayRows};
   void PointPassScratch(const QwenPassScratchSet& set) noexcept;

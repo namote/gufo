@@ -1490,7 +1490,7 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
               spec.speculative_config.backend == TextSpeculativeBackend::kDFlash
                   ? spec.speculative_config.draft_model_path
                   : std::string{},
-          .dflash_policy = spec.speculative_config.dflash_policy,
+          .width_mode = spec.speculative_config.width_mode,
           .max_draft_tokens = spec.speculative_config.max_draft_tokens,
           .vision_model_path = spec.vision_model_path,
           .decode_concurrency = static_cast<std::uint32_t>(

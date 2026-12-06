@@ -143,6 +143,7 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
                                      ? spec.speculative_config.draft_model_path
                                      : std::string{},
             .max_draft_tokens = spec.speculative_config.max_draft_tokens,
+            .width_mode = spec.speculative_config.width_mode,
             .vision_model_path = spec.vision_model_path,
             .lora = spec.lora,
             .model_artifact_fingerprint =

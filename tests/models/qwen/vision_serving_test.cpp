@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
     speculative.draft_model_path = draft;
     // Exact C1/C4 proposal accounting needs a fixed width. The adaptive
     // greedy controller is allowed to choose a different width for each batch.
-    speculative.dflash_policy = speculative::DFlashDraftPolicy::kFixed;
+    speculative.width_mode = core::speculative::WidthMode::kFixed;
     std::shared_ptr<const hip::QwenGpuModel> qwen;
     std::shared_ptr<models::qwen4exp::Model> qfn;
     if (flash) {

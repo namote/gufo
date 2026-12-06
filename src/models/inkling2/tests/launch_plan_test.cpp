@@ -32,7 +32,7 @@ void CheckOrder(LaunchList list, const Names& expected, unsigned windows = 0) {
 }
 void Proposal(bool bf, bool head) {
   constexpr unsigned lanes = 2, layers = 3;
-  auto list = ink::dsp::ProposalBlock(lanes, layers, bf, head);
+  auto list = ink::dsp::ProposalBlock(lanes, layers, bf, head, 3);
   Names expected{"embed"_op};
   for (unsigned l = 0; l < layers; ++l) {
     const auto project = [&](ink::dsp::Projection role,
@@ -61,12 +61,14 @@ void Proposal(bool bf, bool head) {
   }
   expected.insert(expected.end(),
                   {head ? "head_bf16"_op : "head_q8"_op, "head_delta"_op});
+  expected.push_back("reset_state"_op);
+  for (unsigned i = 1; i <= 3; ++i) {
+    if (list.launches.at(expected.size()).layer != i)
+      throw std::logic_error("wrong proposal depth");
+    expected.insert(expected.end(),
+                    {"markov"_op, bf ? "lr_bf16"_op : "lr_q8"_op, "select"_op});
+  }
   CheckOrder(std::move(list), expected);
-  CheckOrder(ink::dsp::ProposalMarkov(bf),
-             {"markov"_op, bf ? "lr_bf16"_op : "lr_q8"_op});
-  for (bool coupled : {false, true})
-    CheckOrder(ink::dsp::ProposalDraw(coupled),
-               {coupled ? "coupled"_op : "argmax"_op});
 }
 void Prefill(bool q8, bool compressed, bool terms, unsigned rows,
              bool half = true, bool mixed = false) {

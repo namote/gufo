@@ -63,6 +63,10 @@ inline constexpr float kFlashNextMtpSampledSubsetMilliseconds[3][8] = {
 /// The MTP draft cycle costs of one profile; profiles.hpp selects the table
 /// (ProfileTraits::mtp_costs).
 struct MtpCostTable {
+  static constexpr unsigned kMeasuredCohort = 8;
+  std::array<float, 8> operator()(unsigned context, unsigned concurrency,
+                                  bool sampled_subset = false) const noexcept;
+
   /// Milliseconds per cohort cycle: [context 0/4096/32768][occupancy
   /// C1/C2/C4/C6/C8][draft width 1..8].
   const float (&cycle_ms)[3][5][8];
@@ -85,9 +89,10 @@ inline constexpr MtpCostTable kFlashNextMtpCosts{
 // decoding with it (MtpPolicyConcurrency).
 // Intermediate capacities use the next measured cohort. Context costs
 // interpolate, then extrapolate the measured QSA slope to the native limit.
-[[nodiscard]] inline std::array<float, 8> MtpCycleCosts(
-    const MtpCostTable& table, std::uint32_t context, std::uint32_t concurrency,
-    bool sampled_subset = false) noexcept {
+
+inline std::array<float, 8> MtpCostTable::operator()(
+    unsigned context, unsigned concurrency,
+    bool sampled_subset) const noexcept {
   const auto cohort = concurrency <= 1   ? 0
                       : concurrency <= 2 ? 1
                       : concurrency <= 4 ? 2
@@ -95,16 +100,16 @@ inline constexpr MtpCostTable kFlashNextMtpCosts{
                                          : 4;
   const auto interval = context <= 4096 ? 0 : 1;
   const float fraction =
-      interval == 0 ? static_cast<float>(context) / 4096.0F
-                    : static_cast<float>(
-                          std::min(context, table.extrapolation_limit) - 4096) /
-                          28672.0F;
+      interval == 0
+          ? static_cast<float>(context) / 4096.0F
+          : static_cast<float>(std::min(context, extrapolation_limit) - 4096) /
+                28672.0F;
   const auto* low_row = sampled_subset && cohort == 0
-                            ? table.sampled_subset_ms[interval]
-                            : table.cycle_ms[interval][cohort];
+                            ? sampled_subset_ms[interval]
+                            : cycle_ms[interval][cohort];
   const auto* high_row = sampled_subset && cohort == 0
-                             ? table.sampled_subset_ms[interval + 1]
-                             : table.cycle_ms[interval + 1][cohort];
+                             ? sampled_subset_ms[interval + 1]
+                             : cycle_ms[interval + 1][cohort];
   std::array<float, 8> costs{};
   for (std::size_t i = 0; i < costs.size(); ++i) {
     const auto low = low_row[i];

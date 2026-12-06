@@ -430,9 +430,11 @@ static std::optional<PromptOptions> ParseTextOptions(
   }
   if (!opt.draft_policy.empty() &&
       ((opt.draft_policy != "fixed" && opt.draft_policy != "adaptive") ||
-       opt.speculative_backend != "dflash2")) {
+       (opt.speculative_backend != "dflash2" &&
+        opt.speculative_backend != "mtp"))) {
     if (error_msg != nullptr)
-      *error_msg = "--draft-policy requires DFlash2 and fixed or adaptive";
+      *error_msg =
+          "--draft-policy requires a speculative backend and fixed or adaptive";
     return std::nullopt;
   }
   if (opt.min_draft_tokens != 1 && backend == "dflash2") {

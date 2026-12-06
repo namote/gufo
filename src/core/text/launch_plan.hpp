@@ -79,6 +79,10 @@ constexpr Kernel FamilyKernel = [](void* context, const BoundLaunch& op) {
 struct LaunchList {
   std::vector<Buffer> inputs, outputs;
   std::vector<Launch> launches;
+  void Add(std::string_view name, std::initializer_list<Buffer> reads,
+           std::initializer_list<Buffer> writes, unsigned layer = 0) {
+    launches.push_back({name, Shape::PassRows(), reads, writes, layer});
+  }
 };
 // A family rule returns its fused launch only when the kernel accepts the
 // shapes and operand bindings in this adjacent sequence. First match wins.

@@ -209,19 +209,20 @@ core::speculative::LoadedDraft QwenGpuExecutor::LoadDraft(
   if (!minimum_width || minimum_width > width || width >= GetMaxPromptBatch())
     throw std::invalid_argument(
         "draft width is outside the target verification workspace");
-  const auto draft_policy = mtp ? speculative::DFlashDraftPolicy::kAdaptive
-                                : speculative::ParseDFlashDraftPolicy(policy);
+  const auto draft_policy = core::speculative::ParseWidthMode(policy);
   std::string error;
   std::shared_ptr<const core::GgufReader> reader =
       core::GgufReader::OpenFile(path, &error);
   if (!reader)
     throw std::runtime_error(error);
   core::speculative::LoadedDraft binding;
-  binding.options = {.max_draft_tokens = width,
-                     .min_draft_tokens = minimum_width,
-                     .initial_draft_tokens = width,
-                     .enable_adaptive_draft_length = mtp,
-                     .use_batched_verification = true};
+  binding.options = {
+      .max_draft_tokens = width,
+      .min_draft_tokens = minimum_width,
+      .initial_draft_tokens = width,
+      .enable_adaptive_draft_length =
+          mtp && draft_policy == core::speculative::WidthMode::kAdaptive,
+      .use_batched_verification = true};
   if (mtp) {
     auto weights =
         QwenMtpGpuModel::Create(std::move(reader), GetSharedModel(), &error);
@@ -243,7 +244,7 @@ core::speculative::LoadedDraft QwenGpuExecutor::LoadDraft(
         *this, std::move(weights),
         QwenDFlashGpuDraftConfig{GetMaxContext(), width, draft_policy});
   }
-  arena_.SetDraftWidth(width);
+  arena_.RequireReplayRows(std::size_t{width} + 1);
   return binding;
 }
 

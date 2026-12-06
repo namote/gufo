@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/speculative/draft_policy.hpp"
 #include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/sampling.hpp"
 
@@ -246,8 +247,7 @@ private:
 
   std::unique_ptr<DraftSnapshot> draft_snapshot_;
   SpeculativeStats stats_;
-  std::uint32_t current_draft_length_{0};
-  std::deque<float> rolling_acceptance_;
+  WidthPolicy::RollingState width_;
 
   friend class VerificationLoop;
 };
@@ -276,11 +276,22 @@ class VerificationLoop {
 public:
   /// Native providers can propose directly into their device/session staging
   /// and return a borrowed prepared request. Failure leaves the target alone.
-  template<class Provider, class Request, class Verify>
+  template<class Provider, class Request, class Verify, class Restorable>
   static bool RunPrepared(Provider&& provider, Request&& request,
-                          Verify&& verify) {
-    auto prepared = provider.ProposeForRequest(std::forward<Request>(request));
-    return prepared && verify(*prepared);
+                          Verify&& verify, Restorable restorable) {
+    const auto boundary = provider.Snapshot(request);
+    try {
+      auto prepared = provider.ProposeForRequest(request);
+      if (prepared && verify(*prepared))
+        return true;
+    } catch (...) {
+      if (restorable())
+        provider.RestoreSnapshot(request, boundary);
+      throw;
+    }
+    if (restorable())
+      provider.RestoreSnapshot(request, boundary);
+    return false;
   }
 
   /// Providers may retire or recover failed lanes while proposing. Once the
@@ -338,16 +349,129 @@ public:
     return result;
   }
 
+  // A zero prefix is a failed/skipped lane. Accepted input counts include
+  // the anchor. Publish provider state only after target retention succeeds.
+  // Retaining target rows precedes rewinding a persistent draft to the anchor;
+  // replay/publish sees the committed prefix only.
+  template<class Rewind, class Commit, class Publish>
+  static bool CommitDraft(std::size_t count, Rewind rewind, Commit commit,
+                          Publish publish) {
+    rewind();
+    return commit(count) && publish(count);
+  }
+
+  template<class Resolve, class Retain, class Publish>
+  static bool CommitPrefix(Resolve resolve, Retain retain, Publish publish) {
+    const auto keep = resolve();
+    return keep && retain(keep) && publish(keep);
+  }
+
+  // Visit live lanes only. A per-lane failure cannot publish a prefix.
+  template<class Work, class Fail>
+  static void RetainEach(std::span<std::size_t> counts, Work work, Fail fail) {
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+      if (!counts[i])
+        continue;
+      try {
+        if (!work(i, counts[i]))
+          counts[i] = 0;
+      } catch (...) {
+        counts[i] = 0;
+        fail(i, std::current_exception());
+      }
+    }
+  }
+
+  template<class Visit, class Resolve, class RetainBatch, class Publish,
+           class Fail>
+  static void CommitBatch(std::span<std::size_t> keeps, Visit visit,
+                          Resolve resolve, RetainBatch retain, Publish publish,
+                          Fail fail) {
+    visit([&](std::size_t i) {
+      try {
+        keeps[i] = resolve(i);
+      } catch (...) {
+        keeps[i] = 0;
+        fail(i, std::current_exception());
+      }
+    });
+    try {
+      if constexpr (std::is_invocable_v<RetainBatch, std::size_t,
+                                        std::size_t>) {
+        RetainEach(keeps, retain, fail);
+      } else {
+        std::vector<std::size_t> lanes, lengths;
+        for (std::size_t i = 0; i < keeps.size(); ++i)
+          if (keeps[i]) {
+            lanes.push_back(i);
+            lengths.push_back(keeps[i]);
+          }
+        if (!lanes.empty())
+          retain(std::span<const std::size_t>(lanes),
+                 std::span<const std::size_t>(lengths));
+      }
+    } catch (...) {
+      for (std::size_t i = 0; i < keeps.size(); ++i)
+        if (keeps[i])
+          fail(i, std::current_exception());
+      return;
+    }
+    RetainEach(
+        keeps,
+        [&](std::size_t i, std::size_t count) {
+          publish(i, count);
+          return true;
+        },
+        fail);
+  }
+
+  // Allocation may fail before a target touches a lane. Restore its private
+  // proposal state before retrying that lane; a mutated lane cannot be
+  // replayed.
+  template<class Requests, class Outcomes, class Boundary, class Restore,
+           class Retry, class Finish>
+  static bool RecoverBatch(Requests requests, Outcomes& outcomes,
+                           Boundary boundary, Restore restore, Retry retry,
+                           Finish finish, std::string* error) {
+    bool success = true;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto& o = outcomes[i];
+      if (!o.completed && o.error.empty()) {
+        const auto [cancelled, pristine] = boundary(i);
+        if (cancelled)
+          o.error = "generation cancelled";
+        else if (pristine) {
+          try {
+            restore(i);
+            o.completed = retry(i, &o.error);
+          } catch (const std::exception& e) {
+            o.error = e.what();
+          }
+        } else
+          o.error = "batch execution failed";
+      }
+      if (!o.completed) {
+        if (o.error.empty())
+          o.error = "batch request failed";
+        if (success && error)
+          *error = o.error;
+        success = false;
+      }
+      finish(i, o);
+    }
+    return success;
+  }
+
   void BeginRequest() noexcept;
   VerificationLoop(std::unique_ptr<ISpeculativeTargetExecutor> target_executor,
-                   std::unique_ptr<DraftProvider> draft_backend,
+                   std::unique_ptr<TokenDraftBackend> draft_backend,
                    SpeculativeOptions options = {});
   // Component-cache slots own both executors and outlive the bound runner.
   VerificationLoop(std::unique_ptr<ISpeculativeTargetExecutor> target_executor,
-                   DraftProvider& draft_backend,
+                   TokenDraftBackend& draft_backend,
                    SpeculativeOptions options = {});
   VerificationLoop(ISpeculativeTargetExecutor& target_executor,
-                   std::unique_ptr<DraftProvider> draft_backend,
+                   std::unique_ptr<TokenDraftBackend> draft_backend,
                    SpeculativeOptions options = {});
 
   /// Runs speculative auto-regressive generation
@@ -429,7 +553,7 @@ public:
   }
 
   [[nodiscard]] std::uint32_t GetCurrentDraftLength() const noexcept {
-    return current_draft_length_;
+    return width_.current;
   }
 
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const;
@@ -438,9 +562,6 @@ public:
 private:
   [[nodiscard]] bool IsStopToken(sampling::TokenId token,
                                  sampling::TokenId eos_id) const noexcept;
-  void ConfigureAdaptiveDraftPolicy();
-  void ResetAdaptiveDraftLength() noexcept;
-  void UpdateAdaptiveDraftLength(std::size_t accepted, std::size_t drafted);
   struct PreparedStep;
   [[nodiscard]] PreparedStep PrepareStep(const StepRequest& request,
                                          bool defer_target_only = false,
@@ -453,23 +574,15 @@ private:
   [[nodiscard]] std::optional<StepResult> ProcessVerificationChunk(
       PreparedStep& prepared, VerificationChunkResult verification,
       sampling::SamplerState& sampler);
-  [[nodiscard]] StepResult VerifySequentialStep(
-      std::span<const sampling::TokenId> current_sequence,
-      std::uint32_t cur_pos, sampling::TokenId current_token,
-      sampling::TokenId eos_id, std::uint32_t max_emitted_tokens,
-      std::optional<std::uint32_t> logprobs);
-
-  VerificationLoop(ISpeculativeTargetExecutor* target, DraftProvider* draft,
+  VerificationLoop(ISpeculativeTargetExecutor* target, TokenDraftBackend* draft,
                    SpeculativeOptions options);
   std::unique_ptr<ISpeculativeTargetExecutor> owned_target_executor_;
   ISpeculativeTargetExecutor* target_executor_;
-  std::unique_ptr<DraftProvider> owned_draft_backend_;
-  DraftProvider* draft_backend_;
+  std::unique_ptr<TokenDraftBackend> owned_draft_backend_;
+  TokenDraftBackend* draft_backend_;
   SpeculativeOptions options_;
   SpeculativeStats stats_;
-  std::uint32_t current_draft_length_{3};
-  std::deque<float> rolling_acceptance_;
-  bool use_batched_verification_{false};
+  WidthPolicy::RollingState width_;
 };
 
 /// This target has a logits frontier, so ordinary decode can make a
@@ -491,7 +604,7 @@ VerificationLoop::TargetRow SelectDeferredTarget(
 /// A loaded drafter's immutable weights can back several independent sessions.
 struct LoadedDraft {
   using Session = std::pair<std::unique_ptr<ISpeculativeTargetExecutor>,
-                            std::unique_ptr<DraftProvider>>;
+                            std::unique_ptr<TokenDraftBackend>>;
   std::function<Session()> make_session;
   SpeculativeOptions options;
   std::size_t packed_bytes{};

@@ -171,7 +171,8 @@ struct QwenMtpGpuDraftConfig {
 };
 
 /// Stateful MTP draft provider backed by the production HIP executor.
-class QwenMtpGpuDraftBackend final : public core::speculative::DraftProvider {
+class QwenMtpGpuDraftBackend final
+    : public core::speculative::TokenDraftBackend {
 public:
   [[nodiscard]] static std::unique_ptr<QwenMtpGpuDraftBackend> Create(
       std::shared_ptr<const QwenMtpGpuModel> model,

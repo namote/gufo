@@ -1339,6 +1339,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->PrepareAttentionPlans();
     e->PrepareGdnPlans();
     e->PrepareCombinePlans();
+    if (model.has_mtp())
+      e->BindMtpPlans();
     e->PrepareMoePlans();
   } catch (const std::exception& ex) {
     AssignError(error_msg, std::string("layer plan preparation: ") + ex.what());

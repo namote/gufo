@@ -12,58 +12,17 @@
 #include <type_traits>
 
 #include "src/core/sampling.hpp"
+#include "src/core/speculative/draft_policy.hpp"
+#include "src/core/speculative/snapshot_io.hpp"
 
 namespace gufo::core::speculative {
 namespace {
+using namespace gufo::core::speculative::snapshot;
 
 constexpr std::array<std::uint8_t, 8> kVerifierPersistentMagic = {
     'G', 'S', 'P', 'V', 'E', 'R', '0', '1'};
 constexpr std::uint32_t kVerifierPersistentVersion = 2;
 constexpr std::size_t kVerifierPersistentHeaderBytes = 96;
-
-template<typename T>
-  requires(std::is_unsigned_v<T>)
-void PutLittleEndian(std::span<std::uint8_t> destination, std::size_t offset,
-                     T value) {
-  if (offset > destination.size() || sizeof(T) > destination.size() - offset) {
-    throw std::length_error(
-        "speculative verifier persistent header is truncated");
-  }
-  for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-    destination[offset + byte] =
-        static_cast<std::uint8_t>(value >> (byte * 8U));
-  }
-}
-
-template<typename T>
-  requires(std::is_unsigned_v<T>)
-[[nodiscard]] T GetLittleEndian(std::span<const std::uint8_t> source,
-                                std::size_t offset) {
-  if (offset > source.size() || sizeof(T) > source.size() - offset) {
-    throw std::invalid_argument(
-        "speculative verifier persistent header is truncated");
-  }
-  T value = 0;
-  for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-    value |= static_cast<T>(source[offset + byte]) << (byte * 8U);
-  }
-  return value;
-}
-
-[[nodiscard]] std::size_t CheckedPersistentAdd(std::size_t left,
-                                               std::size_t right) {
-  if (right > std::numeric_limits<std::size_t>::max() - left) {
-    throw std::overflow_error("speculative verifier persistent size overflows");
-  }
-  return left + right;
-}
-
-[[nodiscard]] std::size_t PersistentSizeFromU64(std::uint64_t value) {
-  if (value > std::numeric_limits<std::size_t>::max()) {
-    throw std::overflow_error("speculative verifier persistent size overflows");
-  }
-  return static_cast<std::size_t>(value);
-}
 
 }  // namespace
 
@@ -73,34 +32,37 @@ bool VerificationLoop::IsStopToken(sampling::TokenId token,
 }
 
 VerificationLoop::VerificationLoop(ISpeculativeTargetExecutor* target,
-                                   DraftProvider* draft,
+                                   TokenDraftBackend* draft,
                                    SpeculativeOptions options)
-    : target_executor_(target),
-      draft_backend_(draft),
-      options_(options),
-      use_batched_verification_(options.use_batched_verification) {
+    : target_executor_(target), draft_backend_(draft), options_(options) {
   if (!target)
     throw std::invalid_argument("verification requires a target executor");
-  ConfigureAdaptiveDraftPolicy();
+  options_.max_draft_tokens = std::max(options_.max_draft_tokens, 1U);
+  options_.min_draft_tokens =
+      std::clamp(options_.min_draft_tokens, 1U, options_.max_draft_tokens);
+  options_.initial_draft_tokens =
+      std::clamp(options_.initial_draft_tokens, options_.min_draft_tokens,
+                 options_.max_draft_tokens);
+  width_.current = options_.initial_draft_tokens;
 }
 
 VerificationLoop::VerificationLoop(
     std::unique_ptr<ISpeculativeTargetExecutor> target,
-    std::unique_ptr<DraftProvider> draft, SpeculativeOptions options)
+    std::unique_ptr<TokenDraftBackend> draft, SpeculativeOptions options)
     : VerificationLoop(target.get(), draft.get(), options) {
   owned_target_executor_ = std::move(target);
   owned_draft_backend_ = std::move(draft);
 }
 
 VerificationLoop::VerificationLoop(
-    std::unique_ptr<ISpeculativeTargetExecutor> target, DraftProvider& draft,
-    SpeculativeOptions options)
+    std::unique_ptr<ISpeculativeTargetExecutor> target,
+    TokenDraftBackend& draft, SpeculativeOptions options)
     : VerificationLoop(target.get(), &draft, options) {
   owned_target_executor_ = std::move(target);
 }
 
 VerificationLoop::VerificationLoop(ISpeculativeTargetExecutor& target,
-                                   std::unique_ptr<DraftProvider> draft,
+                                   std::unique_ptr<TokenDraftBackend> draft,
                                    SpeculativeOptions options)
     : VerificationLoop(&target, draft.get(), options) {
   owned_draft_backend_ = std::move(draft);
@@ -108,7 +70,7 @@ VerificationLoop::VerificationLoop(ISpeculativeTargetExecutor& target,
 
 void VerificationLoop::Reset() noexcept {
   stats_ = {};
-  ResetAdaptiveDraftLength();
+  width_ = {options_.initial_draft_tokens, {}};
   if (draft_backend_ != nullptr) {
     draft_backend_->Reset();
   }
@@ -116,49 +78,9 @@ void VerificationLoop::Reset() noexcept {
 
 void VerificationLoop::BeginRequest() noexcept {
   stats_ = {};
-  ResetAdaptiveDraftLength();
+  width_ = {options_.initial_draft_tokens, {}};
   if (draft_backend_ != nullptr)
     draft_backend_->BeginRequest();
-}
-
-void VerificationLoop::ConfigureAdaptiveDraftPolicy() {
-  options_.max_draft_tokens = std::max(options_.max_draft_tokens, 1U);
-  options_.min_draft_tokens =
-      std::clamp(options_.min_draft_tokens, 1U, options_.max_draft_tokens);
-  options_.initial_draft_tokens =
-      std::clamp(options_.initial_draft_tokens, options_.min_draft_tokens,
-                 options_.max_draft_tokens);
-  ResetAdaptiveDraftLength();
-}
-
-void VerificationLoop::ResetAdaptiveDraftLength() noexcept {
-  rolling_acceptance_.clear();
-  current_draft_length_ = options_.initial_draft_tokens;
-}
-
-void VerificationLoop::UpdateAdaptiveDraftLength(std::size_t accepted,
-                                                 std::size_t drafted) {
-  if (!options_.enable_adaptive_draft_length || drafted == 0) {
-    return;
-  }
-
-  const float rate = static_cast<float>(accepted) / static_cast<float>(drafted);
-  rolling_acceptance_.push_back(rate);
-  if (rolling_acceptance_.size() > options_.rolling_window) {
-    rolling_acceptance_.pop_front();
-  }
-
-  const float avg_rate = std::accumulate(rolling_acceptance_.begin(),
-                                         rolling_acceptance_.end(), 0.0F) /
-                         static_cast<float>(rolling_acceptance_.size());
-
-  if (avg_rate > options_.target_acceptance_rate &&
-      current_draft_length_ < options_.max_draft_tokens) {
-    ++current_draft_length_;
-  } else if (avg_rate < (options_.target_acceptance_rate * 0.5F) &&
-             current_draft_length_ > options_.min_draft_tokens) {
-    --current_draft_length_;
-  }
 }
 
 sampling::TokenId VerificationLoop::AdvanceCommittedToken(
@@ -247,24 +169,39 @@ VerificationLoop::StepResult VerificationLoop::VerifyStep(
     sampling::TokenId current_token, sampling::TokenId eos_id,
     std::uint32_t max_emitted_tokens, sampling::SamplerState& sampler) {
   sampler.config().Validate();
-  if (!use_batched_verification_ &&
-      sampler.config().can_use_unmodified_argmax()) {
-    return VerifySequentialStep(current_sequence, cur_pos, current_token,
-                                eos_id, max_emitted_tokens,
-                                sampler.config().logprobs);
-  }
   auto prepared = PrepareStep({*this, current_sequence, cur_pos, current_token,
                                eos_id, max_emitted_tokens, sampler});
   if (prepared.immediate.has_value())
     return std::move(*prepared.immediate);
-  auto verification = target_executor_->ForwardVerificationChunk(
-      prepared.inputs, prepared.position, prepared.capture_hidden,
-      prepared.capture_logits);
-  auto result =
-      ProcessVerificationChunk(prepared, std::move(verification), sampler);
-  if (!result.has_value())
-    throw std::logic_error("complete verification still requires target rows");
-  return std::move(*result);
+  const bool serial = !options_.use_batched_verification &&
+                      sampler.config().can_use_unmodified_argmax();
+  // The serial target advances one input at a time; both transports resolve
+  // and retain exactly the same prefix.
+  if (serial) {
+    prepared.chunk_limit = 1;
+    prepared.capture_logits = sampler.config().logprobs.has_value() ||
+                              options_.retain_frontier_logits;
+  }
+  do {
+    const auto remaining = std::span<const sampling::TokenId>(prepared.inputs)
+                               .subspan(prepared.verified_rows);
+    const auto chunk =
+        remaining.first(std::min(prepared.chunk_limit, remaining.size()));
+    const auto pos =
+        prepared.position + static_cast<std::uint32_t>(prepared.verified_rows);
+    auto verification =
+        serial
+            ? target_executor_
+                  ->ISpeculativeTargetExecutor::ForwardVerificationChunk(
+                      chunk, pos, prepared.capture_hidden,
+                      prepared.capture_logits)
+            : target_executor_->ForwardVerificationChunk(
+                  chunk, pos, prepared.capture_hidden, prepared.capture_logits);
+    if (auto result = ProcessVerificationChunk(
+            prepared, std::move(verification), sampler))
+      return std::move(*result);
+  } while (prepared.verified_rows < prepared.inputs.size());
+  throw std::logic_error("complete verification still requires target rows");
 }
 
 VerificationLoop::PreparedStep VerificationLoop::PrepareStep(
@@ -289,7 +226,7 @@ VerificationLoop::PreparedStep VerificationLoop::PrepareStep(
   prepared.max_draft_tokens =
       request.max_emitted_tokens > 1 && draft_backend_ != nullptr &&
               (!prepared.sampled || draft_backend_->SupportsSampledProposals())
-          ? std::min(current_draft_length_, request.max_emitted_tokens - 1)
+          ? std::min(width_.current, request.max_emitted_tokens - 1)
           : 0;
   if (prepared.max_draft_tokens == 0) {
     PrepareTargetOnlyStep(prepared, request, defer_target_only);
@@ -425,7 +362,9 @@ void VerificationLoop::PrepareProposalVerification(PreparedStep& prepared,
                          proposal.tokens.end());
   prepared.capture_hidden = draft_backend_->RequiresTargetHiddenStates();
   prepared.capture_logits =
-      (prepared.sampled || request.sampler.config().logprobs) &&
+      (prepared.sampled || request.sampler.config().logprobs ||
+       (options_.retain_frontier_logits &&
+        !options_.use_batched_verification)) &&
       !target_executor_->SupportsDeviceResidentSampling();
   target_executor_->SaveState(request.position);
 }
@@ -625,7 +564,8 @@ VerificationLoop::ProcessVerificationChunk(PreparedStep& prepared,
             : target_executor_->CopyVerificationLogits(correction_row_index);
     frontier.assign(row.begin(), row.end());
   }
-  if (chunk_end > committed_input_count) {
+  if (chunk_end > committed_input_count ||
+      (prepared.chunk_limit == 1 && resolved.frontier)) {
     target_executor_->RestoreState();
     target_executor_->CommitVerificationChunk(
         std::span<const sampling::TokenId>(verification_inputs.data(),
@@ -654,7 +594,8 @@ VerificationLoop::ProcessVerificationChunk(PreparedStep& prepared,
   stats_.total_accepted_tokens += accepted_count;
   ++stats_.total_verification_steps;
   stats_.total_emitted_tokens += result.emitted_tokens.size();
-  UpdateAdaptiveDraftLength(accepted_count, num_draft);
+  WidthPolicy::ObserveRolling(options_, width_.current, width_.rates,
+                              accepted_count, num_draft);
   if (prepared.sampled)
     sampler.SetRngState(working_sampler.rng_state());
   draft_backend_->AcceptFeedback(std::span<const sampling::TokenId>(
@@ -694,13 +635,11 @@ std::vector<VerificationLoop::StepResult> VerificationLoop::VerifyBatch(
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& verifier = request.verifier;
-    if (!verifier.use_batched_verification_ &&
+    if (!verifier.options_.use_batched_verification &&
         request.sampler.config().can_use_unmodified_argmax()) {
-      request.sampler.config().Validate();
-      result[index] = verifier.VerifySequentialStep(
+      result[index] = verifier.VerifyStep(
           request.sequence, request.position, request.current_token,
-          request.eos_id, request.max_emitted_tokens,
-          request.sampler.config().logprobs);
+          request.eos_id, request.max_emitted_tokens, request.sampler);
       continue;
     }
     auto& step =
@@ -788,210 +727,10 @@ std::vector<VerificationLoop::StepResult> VerificationLoop::VerifyBatch(
   return result;
 }
 
-VerificationLoop::StepResult VerificationLoop::VerifySequentialStep(
-    std::span<const sampling::TokenId> current_sequence, std::uint32_t cur_pos,
-    sampling::TokenId current_token, sampling::TokenId eos_id,
-    std::uint32_t max_emitted_tokens, std::optional<std::uint32_t> logprobs) {
-  if (max_emitted_tokens == 0) {
-    throw std::invalid_argument(
-        "speculative verification must emit at least one token");
-  }
-  const std::uint32_t max_draft_tokens =
-      max_emitted_tokens > 1
-          ? std::min(current_draft_length_, max_emitted_tokens - 1)
-          : 0;
-  if (draft_backend_ == nullptr || max_draft_tokens == 0) {
-    const auto next = AdvanceCommittedToken(current_token, cur_pos);
-    std::vector<float> next_logits;
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      next_logits.assign(logits.begin(), logits.end());
-    }
-    ++stats_.total_verification_steps;
-    ++stats_.total_emitted_tokens;
-    const bool hit_eos = IsStopToken(next, eos_id);
-    StepResult result{.emitted_tokens = {next},
-                      .accepted_count = 0,
-                      .draft_count = 0,
-                      .next_token = next,
-                      .next_token_logits = std::move(next_logits),
-                      .hit_eos = hit_eos};
-    if (logprobs)
-      result.logprobs.push_back(*target_executor_->CollectLogprobs(
-          target_executor_->CopyLastLogits(), next, logprobs));
-    return result;
-  }
-
-  // 1. Propose draft tokens
-  std::optional<speculative::DraftProposal> proposal_holder;
-  {
-    proposal_holder =
-        draft_backend_->Propose(current_sequence, cur_pos, max_draft_tokens);
-  }
-  const auto proposal = std::move(*proposal_holder);
-  if (proposal.tokens.empty()) {
-    const auto next = AdvanceCommittedToken(current_token, cur_pos);
-    std::vector<float> next_logits;
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      next_logits.assign(logits.begin(), logits.end());
-    }
-    ++stats_.total_verification_steps;
-    ++stats_.total_emitted_tokens;
-    const bool hit_eos = IsStopToken(next, eos_id);
-    StepResult result{.emitted_tokens = {next},
-                      .accepted_count = 0,
-                      .draft_count = 0,
-                      .next_token = next,
-                      .next_token_logits = std::move(next_logits),
-                      .hit_eos = hit_eos};
-    if (logprobs)
-      result.logprobs.push_back(*target_executor_->CollectLogprobs(
-          target_executor_->CopyLastLogits(), next, logprobs));
-    return result;
-  }
-
-  const std::size_t num_draft = proposal.tokens.size();
-  const bool capture_target_hidden =
-      draft_backend_->RequiresTargetHiddenStates();
-  sampling::TokenId correction_token = 0;
-  std::vector<float> correction_logits;
-
-  // Reference route: sequential transactional verification.
-  std::vector<float> tentative_target_hidden;
-  std::vector<float> committed_target_hidden;
-  std::size_t target_hidden_width = 0;
-  const auto append_target_hidden = [&](std::vector<float>& destination) {
-    if (!capture_target_hidden) {
-      return;
-    }
-    const auto hidden = target_executor_->CopyLastHidden();
-    if (hidden.empty()) {
-      throw std::runtime_error(
-          "target executor did not capture a committed hidden state");
-    }
-    if (target_hidden_width == 0) {
-      target_hidden_width = hidden.size();
-    } else if (target_hidden_width != hidden.size()) {
-      throw std::runtime_error(
-          "target hidden-state width changed during verification");
-    }
-    destination.insert(destination.end(), hidden.begin(), hidden.end());
-  };
-
-  target_executor_->SaveState(cur_pos);
-  std::vector<sampling::TokenLogprobs> probabilities;
-  sampling::TokenId input_token = current_token;
-  std::uint32_t eval_pos = cur_pos;
-  const auto resolved = ResolvePrepared(
-      std::span<const sampling::TokenId>(proposal.tokens),
-      [&](std::size_t, sampling::TokenId) -> TargetRow {
-        const auto prediction =
-            target_executor_->ForwardToken(input_token, eval_pos);
-        append_target_hidden(tentative_target_hidden);
-        if (logprobs)
-          probabilities.push_back(*target_executor_->CollectLogprobs(
-              target_executor_->CopyLastLogits(), prediction, logprobs));
-        return {prediction, IsStopToken(prediction, eos_id) ? RowKind::kStop
-                                                            : RowKind::kTarget};
-      },
-      [&](std::size_t, sampling::TokenId token) {
-        input_token = token;
-        ++eval_pos;
-      });
-  const auto accepted_count = resolved.accepted;
-
-  if (accepted_count == num_draft) {
-    correction_token = target_executor_->ForwardToken(input_token, eval_pos);
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      correction_logits.assign(logits.begin(), logits.end());
-    }
-    append_target_hidden(tentative_target_hidden);
-    committed_target_hidden = std::move(tentative_target_hidden);
-  } else {
-    target_executor_->RestoreState();
-    sampling::TokenId replay_input = current_token;
-    std::uint32_t replay_pos = cur_pos;
-    for (std::size_t index = 0; index < accepted_count; ++index) {
-      (void)target_executor_->ForwardToken(replay_input, replay_pos, false);
-      append_target_hidden(committed_target_hidden);
-      replay_input = proposal.tokens[index];
-      ++replay_pos;
-    }
-    correction_token =
-        target_executor_->ForwardToken(replay_input, replay_pos, true);
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      correction_logits.assign(logits.begin(), logits.end());
-    }
-    append_target_hidden(committed_target_hidden);
-  }
-
-  if (capture_target_hidden) {
-    if (target_hidden_width == 0 ||
-        committed_target_hidden.size() % target_hidden_width != 0) {
-      throw std::runtime_error(
-          "committed target hidden-state capture is incomplete");
-    }
-    for (std::size_t offset = 0; offset < committed_target_hidden.size();
-         offset += target_hidden_width) {
-      draft_backend_->UpdateTargetHidden(std::span<const float>(
-          committed_target_hidden.data() + offset, target_hidden_width));
-    }
-  }
-
-  if (logprobs) {
-    probabilities.resize(accepted_count);
-    probabilities.push_back(*target_executor_->CollectLogprobs(
-        target_executor_->CopyLastLogits(), correction_token, logprobs));
-  }
-  StepResult result;
-  result.logprobs = std::move(probabilities);
-  result.draft_count = num_draft;
-  result.accepted_count = accepted_count;
-  result.lookup_tokens = proposal.from_lookup ? num_draft : 0;
-  result.lookup_accepted_tokens = proposal.from_lookup ? accepted_count : 0;
-
-  // Build emitted tokens: accepted draft tokens + correction token
-  for (std::size_t i = 0; i < accepted_count; ++i) {
-    result.emitted_tokens.push_back(proposal.tokens[i]);
-  }
-  result.emitted_tokens.push_back(correction_token);
-  result.next_token = correction_token;
-  result.next_token_logits = std::move(correction_logits);
-
-  // Check EOS in emitted tokens
-  for (const auto tok : result.emitted_tokens) {
-    if (IsStopToken(tok, eos_id)) {
-      result.hit_eos = true;
-      break;
-    }
-  }
-
-  // Replay restores the transaction's saved state. Close it only after the
-  // committed rows have been rebuilt, so this frontier can be retained.
-  target_executor_->FinishVerification();
-
-  // 6. Update stats and notify backend
-  stats_.total_draft_tokens += num_draft;
-  stats_.total_accepted_tokens += accepted_count;
-  stats_.total_verification_steps += 1;
-  stats_.total_emitted_tokens += result.emitted_tokens.size();
-
-  UpdateAdaptiveDraftLength(accepted_count, num_draft);
-
-  draft_backend_->AcceptFeedback(std::span<const sampling::TokenId>(
-                                     proposal.tokens.data(), accepted_count),
-                                 correction_token);
-
-  return result;
-}
-
 std::size_t VerificationSnapshot::PayloadBytes() const noexcept {
   return (draft_snapshot_ != nullptr ? draft_snapshot_->PayloadBytes() : 0) +
-         rolling_acceptance_.size() * sizeof(float) + sizeof(stats_) +
-         sizeof(current_draft_length_);
+         width_.rates.size() * sizeof(float) + sizeof(stats_) +
+         sizeof(width_.current);
 }
 
 std::size_t VerificationSnapshot::PersistentPayloadBytes() const {
@@ -999,12 +738,11 @@ std::size_t VerificationSnapshot::PersistentPayloadBytes() const {
     throw std::logic_error(
         "speculative verifier snapshot has no draft payload");
   }
-  if (rolling_acceptance_.size() >
+  if (width_.rates.size() >
       std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) {
     throw std::overflow_error("speculative verifier persistent size overflows");
   }
-  const std::size_t rolling_bytes =
-      rolling_acceptance_.size() * sizeof(std::uint32_t);
+  const std::size_t rolling_bytes = width_.rates.size() * sizeof(std::uint32_t);
   return CheckedPersistentAdd(
       CheckedPersistentAdd(kVerifierPersistentHeaderBytes, rolling_bytes),
       draft_snapshot_->PersistentPayloadBytes());
@@ -1019,8 +757,7 @@ std::size_t VerificationSnapshot::SerializePersistent(
   }
   const std::size_t draft_payload_bytes =
       draft_snapshot_->PersistentPayloadBytes();
-  const std::size_t rolling_bytes =
-      rolling_acceptance_.size() * sizeof(std::uint32_t);
+  const std::size_t rolling_bytes = width_.rates.size() * sizeof(std::uint32_t);
   const std::size_t draft_offset =
       CheckedPersistentAdd(kVerifierPersistentHeaderBytes, rolling_bytes);
 
@@ -1034,7 +771,7 @@ std::size_t VerificationSnapshot::SerializePersistent(
   PutLittleEndian<std::uint64_t>(
       destination, 16, static_cast<std::uint64_t>(draft_payload_bytes));
   PutLittleEndian<std::uint64_t>(
-      destination, 24, static_cast<std::uint64_t>(rolling_acceptance_.size()));
+      destination, 24, static_cast<std::uint64_t>(width_.rates.size()));
   PutLittleEndian<std::uint64_t>(
       destination, 32, static_cast<std::uint64_t>(stats_.total_draft_tokens));
   PutLittleEndian<std::uint64_t>(
@@ -1045,12 +782,12 @@ std::size_t VerificationSnapshot::SerializePersistent(
       static_cast<std::uint64_t>(stats_.total_verification_steps));
   PutLittleEndian<std::uint64_t>(
       destination, 56, static_cast<std::uint64_t>(stats_.total_emitted_tokens));
-  PutLittleEndian<std::uint32_t>(destination, 64, current_draft_length_);
+  PutLittleEndian<std::uint32_t>(destination, 64, width_.current);
   PutLittleEndian<std::uint64_t>(destination, 72,
                                  static_cast<std::uint64_t>(expected_bytes));
 
   std::size_t rolling_offset = kVerifierPersistentHeaderBytes;
-  for (const float rate : rolling_acceptance_) {
+  for (const float rate : width_.rates) {
     PutLittleEndian<std::uint32_t>(destination, rolling_offset,
                                    std::bit_cast<std::uint32_t>(rate));
     rolling_offset += sizeof(std::uint32_t);
@@ -1068,21 +805,14 @@ std::size_t VerificationLoop::SnapshotPayloadBytes() const {
   if (draft_backend_ == nullptr) {
     throw std::logic_error("speculative verifier has no draft backend to size");
   }
-  std::size_t bytes = draft_backend_->SnapshotPayloadBytes();
-  const auto checked_add = [&bytes](std::size_t value) {
-    if (value > std::numeric_limits<std::size_t>::max() - bytes) {
-      throw std::overflow_error("speculative snapshot size overflows");
-    }
-    bytes += value;
-  };
-  if (rolling_acceptance_.size() >
+  if (width_.rates.size() >
       std::numeric_limits<std::size_t>::max() / sizeof(float)) {
     throw std::overflow_error("speculative snapshot size overflows");
   }
-  checked_add(rolling_acceptance_.size() * sizeof(float));
-  checked_add(sizeof(stats_));
-  checked_add(sizeof(current_draft_length_));
-  return bytes;
+  const auto host =
+      CheckedPersistentAdd(width_.rates.size() * sizeof(float),
+                           sizeof(stats_) + sizeof(width_.current));
+  return CheckedPersistentAdd(draft_backend_->SnapshotPayloadBytes(), host);
 }
 
 std::unique_ptr<VerificationSnapshot> VerificationLoop::Snapshot() const {
@@ -1094,8 +824,7 @@ std::unique_ptr<VerificationSnapshot> VerificationLoop::Snapshot() const {
       std::unique_ptr<VerificationSnapshot>(new VerificationSnapshot());
   snapshot->draft_snapshot_ = draft_backend_->Snapshot();
   snapshot->stats_ = stats_;
-  snapshot->current_draft_length_ = current_draft_length_;
-  snapshot->rolling_acceptance_ = rolling_acceptance_;
+  snapshot->width_ = width_;
   return snapshot;
 }
 
@@ -1110,8 +839,7 @@ void VerificationLoop::RestoreSnapshot(const VerificationSnapshot& snapshot) {
   target_executor_->SetPromptHiddenCapture(capture_hidden, target_layer_ids);
   draft_backend_->RestoreSnapshot(*snapshot.draft_snapshot_);
   stats_ = snapshot.stats_;
-  current_draft_length_ = snapshot.current_draft_length_;
-  rolling_acceptance_ = snapshot.rolling_acceptance_;
+  width_ = snapshot.width_;
 }
 
 void VerificationLoop::RestorePersistentSnapshot(
@@ -1200,8 +928,8 @@ void VerificationLoop::RestorePersistentSnapshot(
           static_cast<std::size_t>(total_verification_steps),
       .total_emitted_tokens = static_cast<std::size_t>(total_emitted_tokens),
   };
-  current_draft_length_ = current_draft_length;
-  rolling_acceptance_ = std::move(rolling_acceptance);
+  width_.current = current_draft_length;
+  width_.rates = std::move(rolling_acceptance);
 }
 
 std::vector<sampling::TokenId> VerificationLoop::Generate(

@@ -681,7 +681,7 @@ int main(int argc, const char* const* argv) {
     bool continuation_only = false;
     bool prefill_cancel_only = false;
     bool logprobs_only = false;
-    auto sampling_policy = gufo::speculative::DFlashDraftPolicy::kAdaptive;
+    auto sampling_policy = gufo::core::speculative::WidthMode::kAdaptive;
     for (int index = 2; index < argc; ++index) {
       const std::string_view argument = argv[index];
       if (argument == "--full") {
@@ -697,7 +697,7 @@ int main(int argc, const char* const* argv) {
       } else if (argument == "--logprobs-only") {
         logprobs_only = true;
       } else if (argument == "--fixed") {
-        sampling_policy = gufo::speculative::DFlashDraftPolicy::kFixed;
+        sampling_policy = gufo::core::speculative::WidthMode::kFixed;
       } else if (argument.starts_with("--")) {
         throw std::invalid_argument("unknown Qwen GPU test option");
       } else if (draft_model_path == nullptr) {
@@ -788,7 +788,7 @@ int main(int argc, const char* const* argv) {
                       .draft_model_path = draft_model_path,
                       .max_draft_tokens = 7,
                       .min_draft_tokens = 1,
-                      .dflash_policy = sampling_policy}},
+                      .width_mode = sampling_policy}},
                 {.decode_active_tokens = 8},
                 {.max_pending_requests_per_client = 8}),
             error);
@@ -856,8 +856,8 @@ int main(int argc, const char* const* argv) {
                        .draft_model_path = draft_model_path,
                        .max_draft_tokens = 7,
                        .min_draft_tokens = 1,
-                       .dflash_policy =
-                           gufo::speculative::DFlashDraftPolicy::kAdaptive,
+                       .width_mode =
+                           gufo::core::speculative::WidthMode::kAdaptive,
                    },
                .disk_cache_config = {.directory = speculative_directory.path(),
                                      .model_artifact_fingerprint =

@@ -16,6 +16,8 @@
 #include <array>
 #include <cstddef>
 
+#include "src/core/speculative/draft_policy.hpp"
+
 namespace gufo::models::inkling2 {
 
 /// P(accepted | the drafter's probability), as running counts that start from
@@ -116,143 +118,7 @@ private:
   double draft_base_ = 2.8, draft_step_ = 0.25;
 };
 
-/// The number of drafts (0 .. n) to verify after drafting n, given each
-/// draft's probability: argmax over W of E[emitted] / cost, with E = 1 + the
-/// survival of each prefix and cost = the drafting already spent + Verify(W+1).
-/// `draft_ms` is what the proposals cost (negative: the drafter's measured
-/// cost of n tokens; copied proposals cost nothing).
-[[nodiscard]] inline int ChooseDsparkWidth(const float* p, int n,
-                                           const DsparkCalibration& cal,
-                                           const DsparkCosts& cost,
-                                           double draft_ms = -1) {
-  if (draft_ms < 0)
-    draft_ms = cost.Draft(n);
-  double survive = 1, expect = 1;
-  int best = 0;
-  double best_rate = 1 / (draft_ms + cost.Verify(1));
-  for (int w = 1; w <= n && w + 1 <= DsparkCosts::kMaxRows; ++w) {
-    survive *= cal.Estimate(p[w - 1]);
-    expect += survive;
-    const double rate = expect / (draft_ms + cost.Verify(w + 1));
-    if (rate > best_rate) {
-      best_rate = rate;
-      best = w;
-    }
-  }
-  return best;
-}
-
-/// Widths of a batched cycle (several sessions in one verification step):
-/// session i drafted n[i] tokens whose calibrated survivals are given by
-/// `cal[i]` from the drafter's probabilities p[i][..]. Rows are added one at a
-/// time to the session whose next draft is the most likely to survive (each
-/// session's survival only falls along its drafts, so for every row count
-/// that is the best allocation), and the count that maximises
-/// E[emitted] / (drafting already spent + Verify(rows)) is kept. w[i]
-/// receives each session's width (its rows minus the anchor).
-inline void ChooseDsparkBatchWidths(int sessions, const float* const* p,
-                                    const int* n,
-                                    const DsparkCalibration* const* cal,
-                                    const DsparkCosts& cost, double draft_ms,
-                                    int* w) {
-  double survive[DsparkCosts::kMaxRows] = {};
-  int at[DsparkCosts::kMaxRows] = {};
-  for (int i = 0; i < sessions; ++i) {
-    survive[i] = 1;
-    w[i] = 0;
-  }
-  int rows = sessions;
-  double expect = sessions;
-  double best_rate = expect / (draft_ms + cost.Verify(rows));
-  int best_rows = rows;
-  int order[DsparkCosts::kMaxRows] = {};  // the session each added row took
-  while (rows < DsparkCosts::kMaxRows) {
-    int pick = -1;
-    double gain = 0;
-    for (int i = 0; i < sessions; ++i) {
-      if (at[i] >= n[i])
-        continue;
-      const double g = survive[i] * cal[i]->Estimate(p[i][at[i]]);
-      if (pick < 0 || g > gain) {
-        pick = i;
-        gain = g;
-      }
-    }
-    if (pick < 0)
-      break;
-    survive[pick] *= cal[pick]->Estimate(p[pick][at[pick]]);
-    ++at[pick];
-    order[rows] = pick;
-    ++rows;
-    expect += gain;
-    const double rate = expect / (draft_ms + cost.Verify(rows));
-    if (rate > best_rate) {
-      best_rate = rate;
-      best_rows = rows;
-    }
-  }
-  for (int r = sessions; r < best_rows; ++r)
-    ++w[order[r]];
-}
-
-/// Copy drafts (prompt lookup): per-request back-off. A copy that kept fewer
-/// than half of its tokens skips the next copy opportunities (4, doubling to
-/// 64; the drafter proposes meanwhile); a copy that kept at least half
-/// clears it.
-struct CopyBackoff {
-  int skip = 0, penalty = 0;
-  [[nodiscard]] bool Copy() {
-    if (skip > 0) {
-      --skip;
-      return false;
-    }
-    return true;
-  }
-  void Observe(int proposed, int accepted) {
-    if (2 * accepted < proposed) {
-      penalty = std::clamp(penalty ? 2 * penalty : 4, 4, 64);
-      skip = penalty;
-    } else {
-      penalty = 0;
-    }
-  }
-};
-
-/// Per-request back-off: every eight drafted cycles, when they emitted fewer
-/// tokens per millisecond than plain decoding steps of the request's kind
-/// would (times `min_gain`), skip drafting for a while (8 steps, doubling to
-/// 64), then probe again. A lone request tolerates 3%: its eight-cycle rate is
-/// noisy and drafting gains much more on average. Batched steps tolerate
-/// nothing: with few rows left to draft in, the gain is small either way.
-struct DsparkBackoff {
-  int skip = 0;     // plain steps left before the next drafted cycle
-  int penalty = 0;  // the last back-off length
-  double tokens = 0, ms = 0;
-  int cycles = 0;
-
-  [[nodiscard]] bool Draft() {
-    if (skip > 0) {
-      --skip;
-      return false;
-    }
-    return true;
-  }
-  void Observe(int emitted, double cycle_ms, double plain_ms,
-               double min_gain = 0.97) {
-    tokens += emitted;
-    ms += cycle_ms;
-    if (++cycles < 8)
-      return;
-    const double gain = tokens * plain_ms / std::max(ms, 1e-3);
-    tokens = ms = 0;
-    cycles = 0;
-    if (gain < min_gain) {
-      penalty = std::clamp(penalty ? 2 * penalty : 8, 8, 64);
-      skip = penalty;
-    } else {
-      penalty = 0;
-    }
-  }
-};
+using CopyBackoff = core::speculative::WidthPolicy::CopyHistory;
+using DsparkBackoff = core::speculative::WidthPolicy::RateHistory;
 
 }  // namespace gufo::models::inkling2

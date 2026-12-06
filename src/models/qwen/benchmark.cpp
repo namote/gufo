@@ -126,7 +126,7 @@ int Benchmark(std::shared_ptr<const hip::QwenGpuModel> model,
       drafter = gpu_exec->LoadDraft(
           backend, draft.draft_model_path, draft.draft_model_path,
           draft.max_draft_tokens, draft.min_draft_tokens,
-          speculative::DFlashDraftPolicyName(draft.dflash_policy), false);
+          core::speculative::WidthModeName(draft.width_mode), false);
     } catch (const std::exception& error) {
       std::cerr << error.what() << '\n';
       return 1;

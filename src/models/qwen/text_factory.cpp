@@ -53,8 +53,8 @@ std::string QwenStateAbi(bool speculative, hip::QwenKvCacheStorage kv_storage,
 
 struct QwenSpeculativeOptions : core::speculative::SpeculativeOptions {
   std::string local_mtp_path;
-  speculative::DFlashDraftPolicy dflash_policy{
-      speculative::DFlashDraftPolicy::kAdaptive};
+  core::speculative::WidthMode width_mode{
+      core::speculative::WidthMode::kAdaptive};
 };
 
 class QwenTextRunnerState final : public TextRunnerState {
@@ -74,9 +74,10 @@ public:
     resume_tokens_.reserve(std::size_t{options.max_draft_tokens} + 2);
     rollback_tokens_.reserve(std::size_t{options.max_draft_tokens} + 2);
     if (!options.local_mtp_path.empty()) {
-      auto draft = executor_->LoadDraft("mtp", options.local_mtp_path, {},
-                                        options.max_draft_tokens,
-                                        options.min_draft_tokens, {}, true);
+      auto draft = executor_->LoadDraft(
+          "mtp", options.local_mtp_path, {}, options.max_draft_tokens,
+          options.min_draft_tokens,
+          core::speculative::WidthModeName(options.width_mode), true);
       draft.options.retain_frontier_logits = true;
       verifier_ = draft.Bind();
     } else if (draft_backend_) {
@@ -541,8 +542,7 @@ public:
           layout.end(),
           {{"draft_state_layout",
             mtp ? "mtp" : "dflash-window-kv-and-frontier-v4"},
-           {"draft_policy",
-            speculative::DFlashDraftPolicyName(opt.dflash_policy)},
+           {"draft_policy", core::speculative::WidthModeName(opt.width_mode)},
            {"draft_policy_version", 3},
            {"draft_min_tokens", opt.min_draft_tokens},
            {"draft_initial_tokens", opt.initial_draft_tokens},
@@ -588,7 +588,7 @@ public:
             hip::QwenDFlashGpuDraftConfig{
                 .max_context = max_context_,
                 .max_draft_tokens = speculative_options_.max_draft_tokens,
-                .policy = speculative_options_.dflash_policy},
+                .policy = speculative_options_.width_mode},
             &ledger, pass_scratch_, kv_pool_));
     // Qwen's 256-row chunks are small. Preserve a bounded group before
     // waiting, instead of synchronizing every half-MiB range individually.
@@ -1219,6 +1219,7 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
   try {
     std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model;
     QwenSpeculativeOptions speculative_options;
+    speculative_options.width_mode = spec.speculative_config.width_mode;
     if (spec.speculative_config.backend == TextSpeculativeBackend::kMtp) {
       if (spec.speculative_config.draft_model_path.empty()) {
         SetError(error, "MTP requires a draft model");
@@ -1270,7 +1271,6 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
         return false;
       }
 
-      speculative_options.dflash_policy = spec.speculative_config.dflash_policy;
       speculative_options.max_draft_tokens =
           spec.speculative_config.max_draft_tokens;
       speculative_options.min_draft_tokens =

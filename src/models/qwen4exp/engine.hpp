@@ -18,10 +18,10 @@
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
+#include "src/families/qwen/draft_costs.hpp"
 #include "src/families/qwen/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
-#include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/config.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
@@ -75,10 +75,10 @@ struct ModelOptions {
   /// (directory or model.safetensors). Exclusive with mtp_model_path.
   std::string dflash_model_path;
   /// DFlash-2 block length policy (`--draft-policy`).
-  speculative::DFlashDraftPolicy dflash_policy =
-      speculative::DFlashDraftPolicy::kAdaptive;
+  core::speculative::WidthMode width_mode =
+      core::speculative::WidthMode::kAdaptive;
   /// Maximum proposals per cycle; acceptance history selects the length.
-  std::uint32_t max_draft_tokens = speculative::kDefaultDraftTokens;
+  std::uint32_t max_draft_tokens = core::speculative::kDefaultDraftTokens;
   std::string vision_model_path;
   /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
@@ -133,6 +133,8 @@ class SessionSnapshot;
 
 /// Gufo-owned API over the ROCm runtime: one resident model, any number of
 /// sessions with shared projection batches and independent context state.
+template<class Request, class Lane, class Work>
+class MtpDraftProvider;
 class Model final : public std::enable_shared_from_this<Model> {
 public:
   ~Model();
@@ -368,6 +370,8 @@ private:
   bool LoadDFlash(const std::string& path, std::string* error_msg);
 
   friend class Session;
+  template<class, class, class>
+  friend class MtpDraftProvider;
   friend class ContinuationAdapter;
   friend struct rocm::ExecutorTestAccess;
 };
@@ -640,6 +644,8 @@ public:
 
 private:
   friend class Model;
+  template<class, class, class>
+  friend class MtpDraftProvider;
   friend class ContinuationAdapter;
   friend struct rocm::ExecutorTestAccess;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
@@ -709,9 +715,13 @@ private:
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
                                 std::string* error_msg);
   struct PendingDecode;
-  struct DraftProvider;
-  bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
+  struct ProposalWork;
+  std::size_t ResolveDecode(const DecodeRequest& request,
+                            PendingDecode& pending, std::string* error_msg);
+  bool RetainTarget(const PendingDecode& pending, std::uint32_t keep,
                     std::string* error_msg);
+  bool PublishDecode(const DecodeRequest& request, const PendingDecode& pending,
+                     std::uint32_t keep, std::string* error_msg);
   /// Hands the drafter the taps of `rows` committed rows at `position`,
   /// which the last pass computed at its row `pass_row` (Executor::
   /// DFlashTaps). Rows the pass did not capture leave a gap the drafter
@@ -732,16 +742,14 @@ private:
   /// DFlash-2 drafting state of a speculative session of a model with a
   /// drafter: its cache executor (on the target's stream) and block policy.
   std::unique_ptr<hip::QwenDFlashGpuExecutor> dflash_;
-  std::optional<speculative::DFlashLengthController> dflash_length_;
+  std::optional<speculative::BlockAcceptance> dflash_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
   /// Verification rows (anchor included) the next copy-only cycle of a
   /// session decoding alone may use; 0 before the first. Two whole copies
   /// in a row at this width double it up to max_copy_rows(); any rejected
   /// copy returns it to the ordinary verifier width.
-  std::uint32_t copy_rows_{0};
-  /// Whole copies accepted in a row at copy_rows_ (two widen it).
-  std::uint32_t copy_streak_{0};
+  core::speculative::WidthPolicy::CopyWindow copy_window_;
   SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(

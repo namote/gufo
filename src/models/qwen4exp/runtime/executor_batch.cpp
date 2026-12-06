@@ -818,6 +818,433 @@ bool Executor::ProjectMtpTail(const DeviceLayer& l, std::uint32_t rows,
   return RunLayerPlan(lora_pass_.plans->batch->mtp_single_tail, &call, error);
 }
 
+namespace {
+template<class Scratch, class Work>
+bool RunBatchPass(hipStream_t stream, Scratch& live, const Scratch& base,
+                  Work work, std::string* error) {
+  bool ok = false;
+  try {
+    ok = work();
+  } catch (...) {
+    (void)hipStreamSynchronize(stream);
+    live = base;
+    throw;
+  }
+  const auto status = hipStreamSynchronize(stream);
+  live = base;
+  return ok && Check(status, error);
+}
+}  // namespace
+
+struct Executor::MtpBatchPass {
+  Executor& e;
+  std::span<const MtpBatchItem> items;
+  std::span<const unsigned> offsets, final_rows;
+  std::span<LoraPassSpan> lora_spans;
+  const Scratch& base;
+  unsigned rows;
+  bool cache_only;
+  std::string* error;
+  const Config& c = e.config();
+  const DeviceLayer& l = e.model_->mtp();
+  Scratch& s_ = e.s_;
+  HcMixed mixed{};
+  bool compact_tail = rows > kDecodeRows&& rows % kDecodeRows != 1;
+  unsigned tail_rows =
+      compact_tail ? static_cast<unsigned>(items.size()) : rows;
+  Scratch tail = base;
+  std::optional<LoraPassScope> lora_tail;
+  bool embedding() {
+    if (!Check(hipMemcpyAsync(base.tokens, e.tokens_host_,
+                              rows * sizeof(std::int32_t),
+                              hipMemcpyHostToDevice, e.stream_),
+               error))
+      return false;
+    e.EmbedMtpRows(rows);
+    return true;
+  }
+  bool hidden() {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& session = *items[i].session;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      s_ = e.RowScratch(base, offsets[i]);
+      if (!Check(hipMemcpyAsync(session.control_, e.batch_controls_ + i,
+                                sizeof(Session::Control), hipMemcpyHostToDevice,
+                                e.stream_),
+                 error))
+        return false;
+      MtpHidden(session.mtp_.target_hidden, session.mtp_.h,
+                &session.control_->hidden_row, s_.mtp_h, n, c.HcDim(),
+                e.stream_);
+    }
+    RmsNormRows(base.mtp_h, l.nextn_hnorm.f32(), base.mtp_h, rows, c.HcDim(), 1,
+                c.rms_eps, e.stream_);
+    s_ = base;
+    return true;
+  }
+  bool project() { return e.ProjectMtpRows(rows, error); }
+  bool mix() {
+    if (!e.HcMixBatch(l.hc_attn, base.mtp_res, false, base.mixed,
+                      cache_only ? nullptr : base.inject, rows, error, {},
+                      &mixed))
+      return false;
+    return e.ProjectBatchInputs(l, rows, error, cache_only, mixed);
+  }
+  bool cache() {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& session = *items[i].session;
+      if (!session.CheckCancellation(nullptr))
+        continue;
+      if (e.diagnostics_active_)
+        e.cycle_diagnostics_.cache_only_rows += items[i].tokens.size();
+      ++session.mutation_epoch_;
+      session.mtp_.residual_valid = false;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      auto view = e.RowScratch(base, offsets[i]);
+      // Packed K/V has a narrower row stride than the full Q/gate/K/V
+      // scratch; separate EXL3 K/V already use e.RowScratch's strides.
+      view.qg = base.qg + std::size_t{offsets[i]} * 2 * c.AttentionKvDim();
+      s_ = view;
+      const auto pos = session.mtp_.position;
+      if (!e.StoreMtpCacheRows(
+              l, session, n, pos,
+              PooledBlocksAt(c, pos + n, session.mtp_.blocks).pool, false,
+              error))
+        return false;
+    }
+    return true;
+  }
+  bool attention() {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& session = *items[i].session;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      auto view = e.RowScratch(base, offsets[i]);
+      view.qg =
+          base.qg + std::size_t{offsets[i]} *
+                        e.lora_pass_.plans->batch->layers.back().query_stride;
+      s_ = view;
+      if (!session.CheckCancellation(nullptr)) {
+        if (!Check(hipMemsetAsync(
+                       s_.ctx, 0,
+                       std::size_t{n} * c.AttentionQDim() * sizeof(float),
+                       e.stream_),
+                   error))
+          return false;
+        continue;
+      }
+      ++session.mutation_epoch_;
+      session.mtp_.residual_valid = false;
+      const LoraPassScope lora_session(e, session);
+      Session::AttentionState attention;
+      attention.rope = session.vision_input_.rope();
+      attention.k_cache = session.mtp_.k_cache;
+      attention.v_cache = session.mtp_.v_cache;
+      attention.index_k = session.mtp_.index_k;
+      attention.index_capacity = session.index_capacity_;
+      attention.block_k = session.mtp_.block_k;
+      attention.kv_blocks = session.mtp_.kv_blocks;
+      const auto pooled =
+          PooledBlocksAt(c, session.mtp_.position + n, session.mtp_.blocks);
+      const bool sparse = pooled.sparse;
+      const auto pool = pooled.pool;
+      if (!e.Attention(l, attention, s_.mixed, s_.block_out, n,
+                       &session.control_->mtp_position,
+                       &session.control_->mtp_blocks, session.mtp_.position,
+                       pool, session.max_context_, sparse, error, false, true,
+                       false))
+        return false;
+    }
+    return true;
+  }
+  bool prepare_tail() {
+    if (compact_tail) {
+      tail.mtp_res = base.res;
+      tail.ctx = base.qg;
+      for (std::size_t i = 0; i < items.size(); ++i)
+        lora_spans[i].end_row = static_cast<std::uint32_t>(i + 1);
+      lora_tail.emplace(e, std::span(lora_spans.data(), items.size()),
+                        BatchHasBodyTerms(items));
+    }
+    BatchCall call{e, l, tail_rows, error};
+    call.base = &base;
+    call.tail = &tail;
+    call.inject_parts = mixed.inject_parts;
+    call.final_rows = std::span(final_rows).first(items.size());
+    return e.RunLayerPlan(e.lora_pass_.plans->batch->mtp_tail[compact_tail],
+                          &call, error);
+  }
+  bool ffn_mix() {
+    auto xn_input = e.CombineBatch(tail.mtp_res, mixed.inject_parts,
+                                   l.hc_ffn.norm.f32(), tail_rows);
+    return e.HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
+                        tail_rows, error, xn_input, &mixed);
+  }
+  bool experts() {
+    if (!AnyActive(items))
+      return true;
+    if (!e.MoeBatch(l, tail.mixed, tail.block_out, tail_rows, error, mixed))
+      return false;
+    e.CombineBatch(tail.mtp_res, mixed.inject_parts, nullptr, tail_rows);
+    return true;
+  }
+  bool carry() {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (!items[i].session->CheckCancellation(nullptr) || items[i].kv_only)
+        continue;
+      if (!Check(
+              hipMemcpyAsync(
+                  items[i].session->mtp_.h,
+                  tail.mtp_res + (compact_tail ? i : final_rows[i]) * c.HcDim(),
+                  c.HcDim() * sizeof(float), hipMemcpyDeviceToDevice,
+                  e.stream_),
+              error))
+        return false;
+    }
+    return true;
+  }
+};
+struct Executor::MtpHeadPass {
+  static_assert(kMtpDraftExtraRows <= 1024, "GatherDraftLogits is one block");
+  Executor& e;
+  std::span<const MtpHeadItem> items;
+  const Scratch& base;
+  std::span<const unsigned> slot;
+  unsigned subset_rows;
+  std::string* error;
+  const unsigned n = items.size();
+  const DeviceTensor& full_head = e.model_->output();
+  const DeviceTensor& prefix_head = e.model_->draft_output();
+  const DeviceMixer& head = e.model_->mtp().nextn_head;
+  const std::size_t prefix = prefix_head.rows, vocab = full_head.rows,
+                    kSmall = prefix + kMtpDraftExtraRows;
+  bool mixed = subset_rows != 0 && subset_rows != n;
+  Scratch& s_ = e.s_;
+  HcMixed head_input{};
+  bool active{};
+  unsigned rows_of(std::uint32_t i) {
+    return static_cast<std::uint32_t>(
+        slot[i] < subset_rows ? kSmall : e.config().GenerationVocabSize());
+  }
+  float* logits_of(std::uint32_t i) {
+    if (mixed)
+      return e.batch_logits_ + slot[i] * vocab;
+    return slot[i] < subset_rows ? e.batch_logits_ + slot[i] * kSmall
+                                 : e.batch_logits_ + subset_rows * kSmall +
+                                       (slot[i] - subset_rows) * vocab;
+  }
+  bool Q4kDraftRow(const MtpHeadItem& item) {
+    return e.model_->has_draft_copy() && item.output.token == nullptr;
+  }
+  bool norm() {
+    for (std::uint32_t i = 0; i < n; ++i) {
+      RmsNormRows(items[i].session->mtp_.h, head.norm.f32(),
+                  base.xn + std::size_t{slot[i]} * e.config().HcDim(), 1,
+                  e.config().HcDim(), e.config().hc_count, e.config().rms_eps,
+                  e.stream_);
+    }
+    s_ = base;
+    return true;
+  }
+  bool mix() {
+    if (!e.HcMixBatch(head, nullptr, true, base.mixed, nullptr, n, error, {},
+                      &head_input))
+      return false;
+    active = AnyActive(items);
+    return true;
+  }
+  bool mixed_head() {
+    if (!active)
+      return true;
+
+    if (!e.DenseBatch(full_head, base.mixed, e.batch_logits_, n, error,
+                      head_input))
+      return false;
+    for (std::uint32_t i = 0; i < n; ++i) {
+      if (slot[i] >= subset_rows)
+        continue;
+      GatherDraftLogits(logits_of(i), items[i].session->mtp_.draft_ids,
+                        static_cast<std::uint32_t>(prefix), kMtpDraftExtraRows,
+                        e.stream_);
+      // A sampled row scores its prefix from the 4-bit copy, as it would
+      // alone, so seeded output does not depend on batch occupancy.
+      if (Q4kDraftRow(items[i]) &&
+          !e.DraftPrefixQ4K(
+              base.mixed + std::size_t{slot[i]} * e.config().hidden_size,
+              logits_of(i), error))
+        return false;
+    }
+    return true;
+  }
+  bool subset_exl3() {
+    if (!active)
+      return true;
+
+    for (std::uint32_t i = 0; i < n; ++i)
+      if (!e.DraftLogits(
+              *items[i].session,
+              base.mixed + std::size_t{slot[i]} * e.config().hidden_size,
+              logits_of(i), error, Q4kDraftRow(items[i])))
+        return false;
+    return true;
+  }
+  bool subset() {
+    if (!active)
+      return true;
+
+    float* staged = e.batch_logits_ + kBatchSessions * vocab -
+                    std::size_t{subset_rows} * prefix;
+    // A Q8_0 head's rows read its copy in one launch (each row's logits
+    // are its isolated e.DraftPrefixQ4K's: a batch member matches its
+    // isolated session), else the head's own prefix rows. Five to eight
+    // rows run as two 4-token planes of the copy.
+    static_assert(kBatchSessions <= Scratch::kDraftHeadRows);
+    if (!(e.model_->has_draft_copy()
+              ? e.DraftPrefixQ4K(base.mixed, staged, error, subset_rows)
+              : e.DenseBatch(prefix_head, base.mixed, staged, subset_rows,
+                             error, head_input)) ||
+        !Check(
+            hipMemcpy2DAsync(e.batch_logits_, kSmall * sizeof(float), staged,
+                             prefix * sizeof(float), prefix * sizeof(float),
+                             subset_rows, hipMemcpyDeviceToDevice, e.stream_),
+            error))
+      return false;
+    for (std::uint32_t i = 0; i < n; ++i) {
+      if (slot[i] >= subset_rows)
+        continue;
+      const Session& session = *items[i].session;
+      const auto* packed = static_cast<const std::uint8_t*>(head_input.q8);
+      const auto* row =
+          packed ? packed + qfn_mmq_q8_1_bytes(slot[i], full_head.cols)
+                 : nullptr;
+      if (!e.Dense({.stream = e.stream_,
+                    .scratch = e.exl3_,
+                    .input = {.q8 = row},
+                    .basis = &e.draft_table_basis_},
+                   e.DraftTable(session),
+                   base.mixed + std::size_t{slot[i]} * full_head.cols,
+                   logits_of(i) + prefix, 1, error))
+        return false;
+      MaskDraftLogits(logits_of(i) + prefix, session.mtp_.draft_ids,
+                      kMtpDraftExtraRows, e.stream_);
+    }
+    return true;
+  }
+  bool full() {
+    if (!active)
+      return true;
+    return e.DenseBatch(full_head, base.mixed, e.batch_logits_, n, error,
+                        head_input);
+  }
+  bool terms() {
+    if (!active)
+      return true;
+    for (std::uint32_t i = 0; i < n; ++i) {
+      const Session& session = *items[i].session;
+      const float* x =
+          base.mixed + std::size_t{slot[i]} * e.config().hidden_size;
+      if (!(slot[i] < subset_rows
+                ? e.DraftHeadLora(session, x, logits_of(i), error)
+                : e.HeadLora(session, x, logits_of(i), 1, error)))
+        return false;
+    }
+    return true;
+  }
+  bool sample() {
+    if (!active)
+      return true;
+    for (std::uint32_t i = 0; i < n; ++i) {
+      if (!items[i].session->CheckCancellation(nullptr))
+        continue;
+      const auto rows = rows_of(i);
+      const std::int32_t* table =
+          slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
+      const auto count = std::min<std::size_t>(rows, kMtpCandidates);
+      if (items[i].output.candidates == nullptr) {
+        Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, 1, rows, e.stream_);
+        if (table != nullptr)
+          RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1,
+                        static_cast<std::uint32_t>(prefix), table,
+                        kMtpDraftExtraRows, e.stream_);
+        if (!Check(hipMemcpyAsync(e.batch_candidates_host_[i].ids.data(),
+                                  s_.mtp_token, sizeof(std::int32_t),
+                                  hipMemcpyDeviceToHost, e.stream_),
+                   error))
+          return false;
+        continue;
+      }
+      MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
+                       s_.mtp_scores, rows, e.stream_);
+      if (table != nullptr)
+        RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count),
+                      static_cast<std::uint32_t>(prefix), table,
+                      kMtpDraftExtraRows, e.stream_);
+      if (!Check(hipMemcpyAsync(e.batch_candidates_host_ + i, s_.mtp_ids,
+                                offsetof(MtpCandidateLogits, logits) +
+                                    count * sizeof(float),
+                                hipMemcpyDeviceToHost, e.stream_),
+                 error)) {
+        return false;
+      }
+      e.batch_candidates_host_[i].size = count;
+    }
+    return true;
+  }
+};
+void Executor::BindMtpBatchPlans() {
+  using namespace core::plan;
+  auto build = [&](auto program) {
+    LaunchList list{{{"inputs"}}, {}, {}};
+    KernelTable kernels;
+    program([&](std::string_view n, Kernel k, std::initializer_list<Buffer> r,
+                std::initializer_list<Buffer> w) {
+      kernels.emplace(n, k);
+      list.launches.push_back({n, Shape::PassRows(), r, w});
+    });
+    list.outputs = list.launches.back().writes;
+    return BuildPlan(std::move(list), kernels);
+  };
+  using B = MtpBatchPass;
+  for (unsigned cache = 0; cache < mtp_batch_plans_.size(); ++cache)
+    mtp_batch_plans_[cache] = build([&](auto add) {
+      add("embedding", FamilyKernel<B, &B::embedding>, {{"inputs"}}, {{"emb"}});
+      add("hidden", FamilyKernel<B, &B::hidden>, {{"inputs"}}, {{"hidden"}});
+      add("project", FamilyKernel<B, &B::project>, {{"emb"}, {"hidden"}},
+          {{"res"}});
+      add("mix", FamilyKernel<B, &B::mix>, {{"res"}}, {{"mixed"}, {"qkv"}});
+      if (cache) {
+        add("cache", FamilyKernel<B, &B::cache>, {{"qkv"}}, {{"kv"}});
+      } else {
+        add("attention", FamilyKernel<B, &B::attention>, {{"qkv"}}, {{"ctx"}});
+        add("tail", FamilyKernel<B, &B::prepare_tail>, {{"ctx"}, {"res"}},
+            {{"tail"}});
+        add("ffn_mix", FamilyKernel<B, &B::ffn_mix>, {{"tail"}}, {{"ffn"}});
+        add("experts", FamilyKernel<B, &B::experts>, {{"ffn"}}, {{"res"}});
+        add("carry", FamilyKernel<B, &B::carry>, {{"res"}}, {{"hidden"}});
+      }
+    });
+  using H = MtpHeadPass;
+  for (unsigned key = 0; key < mtp_head_plans_.size(); ++key)
+    mtp_head_plans_[key] = build([&](auto add) {
+      add("norm", FamilyKernel<H, &H::norm>, {{"inputs"}}, {{"xn"}});
+      add("mix", FamilyKernel<H, &H::mix>, {{"xn"}}, {{"x"}});
+      if (key == 0)
+        add("full", FamilyKernel<H, &H::full>, {{"x"}}, {{"logits"}});
+      if (key == 1)
+        add("mixed_head", FamilyKernel<H, &H::mixed_head>, {{"x"}},
+            {{"logits"}});
+      if (key == 2)
+        add("subset_exl3", FamilyKernel<H, &H::subset_exl3>, {{"x"}},
+            {{"logits"}});
+      if (key == 3)
+        add("subset", FamilyKernel<H, &H::subset>, {{"x"}}, {{"logits"}});
+      if (key != 2)
+        add("terms", FamilyKernel<H, &H::terms>, {{"x"}, {"logits"}},
+            {{"logits"}});
+      add("sample", FamilyKernel<H, &H::sample>, {{"logits"}},
+          {{"candidates"}});
+    });
+}
+
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) {
   DiagnosticPhase diagnostic(
@@ -870,7 +1297,6 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     return MtpForwardBatch(items.first(count), error) &&
            MtpForwardBatch(items.subspan(count), error);
   }
-  const auto& l = model_->mtp();
   const bool kv_route = MtpCacheSupported();
   const auto kv_only_items = static_cast<std::size_t>(std::ranges::count_if(
       items, [](const auto& item) { return item.kv_only; }));
@@ -941,168 +1367,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     const LoraPassScope lora_scope(*this,
                                    std::span(lora_spans.data(), items.size()),
                                    BatchHasBodyTerms(items));
-    if (!Check(hipMemcpyAsync(base.tokens, tokens_host_,
-                              rows * sizeof(std::int32_t),
-                              hipMemcpyHostToDevice, stream_),
-               error))
-      return false;
-    EmbedTokens(model_->token_embd().data,
-                EmbeddingType(model_->token_embd().type), base.tokens,
-                base.mtp_embd, rows, c.hidden_size, 1, stream_);
-    RmsNormRows(base.mtp_embd, l.nextn_enorm.f32(), base.mtp_embd, rows,
-                c.hidden_size, 1, c.rms_eps, stream_);
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      auto& session = *items[i].session;
-      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-      s_ = RowScratch(base, offsets[i]);
-      if (!Check(hipMemcpyAsync(session.control_, batch_controls_ + i,
-                                sizeof(Session::Control), hipMemcpyHostToDevice,
-                                stream_),
-                 error))
-        return false;
-      MtpHidden(session.mtp_.target_hidden, session.mtp_.h,
-                &session.control_->hidden_row, s_.mtp_h, n, c.HcDim(), stream_);
-    }
-    RmsNormRows(base.mtp_h, l.nextn_hnorm.f32(), base.mtp_h, rows, c.HcDim(), 1,
-                c.rms_eps, stream_);
-    s_ = base;
-    // Persistent draft KV uses the same projections for every prompt split,
-    // catch-up length and number of independent sessions.
-    if (!DenseBatch(l.nextn_fc_embedding, base.mtp_embd, base.mtp_eproj, rows,
-                    error) ||
-        !DenseBatch(l.nextn_fc_hidden, base.mtp_h, base.mtp_res,
-                    rows * c.hc_count, error))
-      return false;
-    MtpAddEmbedding(base.mtp_eproj, base.mtp_res, rows, c.hidden_size,
-                    c.hc_count, stream_);
-    HcMixed mixed;
-    if (!HcMixBatch(l.hc_attn, base.mtp_res, false, base.mixed,
-                    cache_only ? nullptr : base.inject, rows, error, {},
-                    &mixed))
-      return false;
-    if (!ProjectBatchInputs(l, rows, error, cache_only, mixed))
-      return false;
-    if (cache_only) {
-      for (std::size_t i = 0; i < items.size(); ++i) {
-        auto& session = *items[i].session;
-        if (!session.CheckCancellation(nullptr))
-          continue;
-        if (diagnostics_active_)
-          cycle_diagnostics_.cache_only_rows += items[i].tokens.size();
-        ++session.mutation_epoch_;
-        session.mtp_.residual_valid = false;
-        const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-        auto view = RowScratch(base, offsets[i]);
-        // Packed K/V has a narrower row stride than the full Q/gate/K/V
-        // scratch; separate EXL3 K/V already use RowScratch's strides.
-        view.qg = base.qg + std::size_t{offsets[i]} * 2 * c.AttentionKvDim();
-        s_ = view;
-        const auto pos = session.mtp_.position;
-        if (!StoreMtpCacheRows(
-                l, session, n, pos,
-                PooledBlocksAt(c, pos + n, session.mtp_.blocks).pool, false,
-                error))
-          return false;
-      }
-      return true;
-    }
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      auto& session = *items[i].session;
-      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-      auto view = RowScratch(base, offsets[i]);
-      view.qg =
-          base.qg + std::size_t{offsets[i]} *
-                        lora_pass_.plans->batch->layers.back().query_stride;
-      s_ = view;
-      if (!session.CheckCancellation(nullptr)) {
-        if (!Check(hipMemsetAsync(
-                       s_.ctx, 0,
-                       std::size_t{n} * c.AttentionQDim() * sizeof(float),
-                       stream_),
-                   error))
-          return false;
-        continue;
-      }
-      ++session.mutation_epoch_;
-      session.mtp_.residual_valid = false;
-      const LoraPassScope lora_session(*this, session);
-      Session::AttentionState attention;
-      attention.rope = session.vision_input_.rope();
-      attention.k_cache = session.mtp_.k_cache;
-      attention.v_cache = session.mtp_.v_cache;
-      attention.index_k = session.mtp_.index_k;
-      attention.index_capacity = session.index_capacity_;
-      attention.block_k = session.mtp_.block_k;
-      attention.kv_blocks = session.mtp_.kv_blocks;
-      const auto pooled =
-          PooledBlocksAt(c, session.mtp_.position + n, session.mtp_.blocks);
-      const bool sparse = pooled.sparse;
-      const auto pool = pooled.pool;
-      if (!Attention(l, attention, s_.mixed, s_.block_out, n,
-                     &session.control_->mtp_position,
-                     &session.control_->mtp_blocks, session.mtp_.position, pool,
-                     session.max_context_, sparse, error, false, true, false))
-        return false;
-    }
-    // Attention retains every catch-up KV row. Only each final residual
-    // contributes to the next proposal, so compact those rows into idle
-    // trunk scratch before the output projection and FFN. A one-row tail
-    // in the original eight-row projection has different scalar rounding.
-    const bool compact_tail = rows > kDecodeRows && rows % kDecodeRows != 1;
-    Scratch tail = base;
-    const auto tail_rows =
-        compact_tail ? static_cast<std::uint32_t>(items.size()) : rows;
-    std::optional<LoraPassScope> lora_tail;
-    if (compact_tail) {
-      tail.mtp_res = base.res;
-      tail.ctx = base.qg;
-      for (std::size_t i = 0; i < items.size(); ++i)
-        lora_spans[i].end_row = static_cast<std::uint32_t>(i + 1);
-      lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()),
-                        BatchHasBodyTerms(items));
-    }
-    BatchCall call{*this, l, tail_rows, error};
-    call.base = &base;
-    call.tail = &tail;
-    call.inject_parts = mixed.inject_parts;
-    call.final_rows = std::span(final_rows).first(items.size());
-    if (!RunLayerPlan(lora_pass_.plans->batch->mtp_tail[compact_tail], &call,
-                      error))
-      return false;
-    auto xn_input = CombineBatch(tail.mtp_res, mixed.inject_parts,
-                                 l.hc_ffn.norm.f32(), tail_rows);
-    if (!HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
-                    tail_rows, error, xn_input, &mixed))
-      return false;
-    if (!AnyActive(items))
-      return true;
-    if (!MoeBatch(l, tail.mixed, tail.block_out, tail_rows, error, mixed))
-      return false;
-    CombineBatch(tail.mtp_res, mixed.inject_parts, nullptr, tail_rows);
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      if (!items[i].session->CheckCancellation(nullptr) || items[i].kv_only)
-        continue;
-      if (!Check(
-              hipMemcpyAsync(
-                  items[i].session->mtp_.h,
-                  tail.mtp_res + (compact_tail ? i : final_rows[i]) * c.HcDim(),
-                  c.HcDim() * sizeof(float), hipMemcpyDeviceToDevice, stream_),
-              error))
-        return false;
-    }
-    return true;
+    MtpBatchPass pass{*this, items, offsets,    final_rows, lora_spans,
+                      base,  rows,  cache_only, error};
+    return core::plan::ExecutePlan(mtp_batch_plans_[cache_only], &pass);
   };
-  bool ok = false;
-  try {
-    ok = body();
-  } catch (...) {
-    (void)hipStreamSynchronize(stream_);
-    s_ = base;
-    throw;
-  }
-  const auto status = hipStreamSynchronize(stream_);
-  s_ = base;
-  if (!ok || !Check(status, error))
+  if (!RunBatchPass(stream_, s_, base, body, error))
     return false;
   for (const auto& item : items) {
     if (item.session->Cancelled())
@@ -1196,174 +1465,18 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                                  items[i].output.draft_subset)
                   ? a++
                   : b++;
-  const auto rows_of = [&](std::uint32_t i) {
-    return static_cast<std::uint32_t>(
-        slot[i] < subset_rows ? kSmall : config().GenerationVocabSize());
-  };
-  const auto logits_of = [&](std::uint32_t i) {
-    if (mixed)
-      return batch_logits_ + slot[i] * vocab;
-    return slot[i] < subset_rows ? batch_logits_ + slot[i] * kSmall
-                                 : batch_logits_ + subset_rows * kSmall +
-                                       (slot[i] - subset_rows) * vocab;
-  };
   if (diagnostics_active_ && full_head.exl3 != nullptr &&
       (mixed || subset_rows == 0))
     cycle_diagnostics_.head_segments += (vocab + 127) / 128;
-  // A mixed batch's sampled rows score their prefix from the 4-bit copy as
-  // they would alone, so seeded output does not depend on batch occupancy.
-  // Greedy rows keep the gathered full-head rows (their text is verified):
-  // a per-row copy projection would cost a 142 MB read each. Batched heads
-  // never read the sketch.
-  const auto Q4kDraftRow = [&](const MtpHeadItem& item) {
-    return model_->has_draft_copy() && item.output.token == nullptr;
-  };
   const Scratch base = s_;
-  const auto body = [&]() {
+  const auto body = [&] {
     if (!AnyActive(items))
       return true;
-    for (std::uint32_t i = 0; i < n; ++i) {
-      RmsNormRows(items[i].session->mtp_.h, head.norm.f32(),
-                  base.xn + std::size_t{slot[i]} * config().HcDim(), 1,
-                  config().HcDim(), config().hc_count, config().rms_eps,
-                  stream_);
-    }
-    s_ = base;
-    // xn was just written here, not by a combine: no Q8_1 rows of it exist.
-    HcMixed head_input;
-    if (!HcMixBatch(head, nullptr, true, base.mixed, nullptr, n, error, {},
-                    &head_input))
-      return false;
-    if (!AnyActive(items))
-      return true;
-    static_assert(kMtpDraftExtraRows <= 1024, "GatherDraftLogits is one block");
-    if (mixed) {
-      if (!DenseBatch(full_head, base.mixed, batch_logits_, n, error,
-                      head_input))
-        return false;
-      for (std::uint32_t i = 0; i < n; ++i) {
-        if (slot[i] >= subset_rows)
-          continue;
-        GatherDraftLogits(logits_of(i), items[i].session->mtp_.draft_ids,
-                          static_cast<std::uint32_t>(prefix),
-                          kMtpDraftExtraRows, stream_);
-        // A sampled row scores its prefix from the 4-bit copy, as it would
-        // alone, so seeded output does not depend on batch occupancy.
-        if (Q4kDraftRow(items[i]) &&
-            !DraftPrefixQ4K(
-                base.mixed + std::size_t{slot[i]} * config().hidden_size,
-                logits_of(i), error))
-          return false;
-      }
-    } else if (subset_rows != 0 && full_head.exl3 != nullptr) {
-      for (std::uint32_t i = 0; i < n; ++i)
-        if (!DraftLogits(
-                *items[i].session,
-                base.mixed + std::size_t{slot[i]} * config().hidden_size,
-                logits_of(i), error, Q4kDraftRow(items[i])))
-          return false;
-    } else if (subset_rows != 0) {
-      float* staged = batch_logits_ + kBatchSessions * vocab -
-                      std::size_t{subset_rows} * prefix;
-      // A Q8_0 head's rows read its copy in one launch (each row's logits
-      // are its isolated DraftPrefixQ4K's: a batch member matches its
-      // isolated session), else the head's own prefix rows. Five to eight
-      // rows run as two 4-token planes of the copy.
-      static_assert(kBatchSessions <= Scratch::kDraftHeadRows);
-      if (!(model_->has_draft_copy()
-                ? DraftPrefixQ4K(base.mixed, staged, error, subset_rows)
-                : DenseBatch(prefix_head, base.mixed, staged, subset_rows,
-                             error, head_input)) ||
-          !Check(
-              hipMemcpy2DAsync(batch_logits_, kSmall * sizeof(float), staged,
-                               prefix * sizeof(float), prefix * sizeof(float),
-                               subset_rows, hipMemcpyDeviceToDevice, stream_),
-              error))
-        return false;
-      for (std::uint32_t i = 0; i < n; ++i) {
-        if (slot[i] >= subset_rows)
-          continue;
-        const Session& session = *items[i].session;
-        const auto* packed = static_cast<const std::uint8_t*>(head_input.q8);
-        const auto* row =
-            packed ? packed + qfn_mmq_q8_1_bytes(slot[i], full_head.cols)
-                   : nullptr;
-        if (!Dense({.stream = stream_,
-                    .scratch = exl3_,
-                    .input = {.q8 = row},
-                    .basis = &draft_table_basis_},
-                   DraftTable(session),
-                   base.mixed + std::size_t{slot[i]} * full_head.cols,
-                   logits_of(i) + prefix, 1, error))
-          return false;
-        MaskDraftLogits(logits_of(i) + prefix, session.mtp_.draft_ids,
-                        kMtpDraftExtraRows, stream_);
-      }
-    }
-    if (subset_rows == 0 &&
-        !DenseBatch(full_head, base.mixed, batch_logits_, n, error, head_input))
-      return false;
-    // Each row's LoRA head delta on its final layout (a small-head row:
-    // prefix then table columns). DraftLogits already added it to the
-    // EXL3 small-head rows.
-    const bool head_lora_done =
-        !mixed && subset_rows != 0 && full_head.exl3 != nullptr;
-    for (std::uint32_t i = 0; !head_lora_done && i < n; ++i) {
-      const Session& session = *items[i].session;
-      const float* x = base.mixed + std::size_t{slot[i]} * config().hidden_size;
-      if (!(slot[i] < subset_rows
-                ? DraftHeadLora(session, x, logits_of(i), error)
-                : HeadLora(session, x, logits_of(i), 1, error)))
-        return false;
-    }
-    for (std::uint32_t i = 0; i < n; ++i) {
-      if (!items[i].session->CheckCancellation(nullptr))
-        continue;
-      const auto rows = rows_of(i);
-      const std::int32_t* table =
-          slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
-      const auto count = std::min<std::size_t>(rows, kMtpCandidates);
-      if (items[i].output.candidates == nullptr) {
-        Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, 1, rows, stream_);
-        if (table != nullptr)
-          RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1,
-                        static_cast<std::uint32_t>(prefix), table,
-                        kMtpDraftExtraRows, stream_);
-        if (!Check(hipMemcpyAsync(batch_candidates_host_[i].ids.data(),
-                                  s_.mtp_token, sizeof(std::int32_t),
-                                  hipMemcpyDeviceToHost, stream_),
-                   error))
-          return false;
-        continue;
-      }
-      MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
-                       s_.mtp_scores, rows, stream_);
-      if (table != nullptr)
-        RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count),
-                      static_cast<std::uint32_t>(prefix), table,
-                      kMtpDraftExtraRows, stream_);
-      if (!Check(hipMemcpyAsync(batch_candidates_host_ + i, s_.mtp_ids,
-                                offsetof(MtpCandidateLogits, logits) +
-                                    count * sizeof(float),
-                                hipMemcpyDeviceToHost, stream_),
-                 error)) {
-        return false;
-      }
-      batch_candidates_host_[i].size = count;
-    }
-    return true;
+    MtpHeadPass pass{*this, items, base, slot, subset_rows, error};
+    const unsigned key = mixed ? 1 : !subset_rows ? 0 : full_head.exl3 ? 2 : 3;
+    return core::plan::ExecutePlan(mtp_head_plans_[key], &pass);
   };
-  bool ok = false;
-  try {
-    ok = body();
-  } catch (...) {
-    (void)hipStreamSynchronize(stream_);
-    s_ = base;
-    throw;
-  }
-  const auto status = hipStreamSynchronize(stream_);
-  s_ = base;
-  if (!ok || !Check(status, error))
+  if (!RunBatchPass(stream_, s_, base, body, error))
     return false;
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (items[i].session->Cancelled())

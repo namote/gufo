@@ -51,6 +51,7 @@
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/descriptor.hpp"
 #include "src/models/inkling2/dspark_policy.hpp"
+#include "src/models/inkling2/dspark_proposal_plan.hpp"
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/framing.hpp"
 #include "src/models/inkling2/image_cache.hpp"
@@ -136,8 +137,7 @@ public:
   /// Engine::kMaxVerifyRows after two whole copies of that width in a row,
   /// back to kNarrowRows after any rejected copy).
   bool copy_run{false};
-  int copy_rows{0};
-  int copy_streak{0};
+  core::speculative::WidthPolicy::CopyWindow copy_window;
   /// Polled between a prefill pass's visits (Engine::Forward).
   void SetCancellationCheck(const CancellationCheck& check) override {
     cancelled = check;
@@ -386,6 +386,7 @@ public:
                  std::unique_ptr<::inkling2::text::Tokenizer> tok,
                  cache::Identity identity, bool durable,
                  MakeResources make_resources,
+                 core::speculative::WidthMode width_mode,
                  std::unique_ptr<vision::VisionEncoder> vision = nullptr,
                  std::string vision_identity = {})
       : make_resources_(std::move(make_resources)),
@@ -397,6 +398,7 @@ public:
         vision_(std::move(vision)),
         vision_identity_(std::move(vision_identity)),
         capacities_(engine_->capacities()),
+        width_mode_(width_mode),
         batch_backoff_(capacities_.batch + 1),
         plain_batch_ms_(capacities_.batch + 1) {
     namespace d = ::inkling2::text::dialect;
@@ -823,8 +825,7 @@ public:
     st.backoff = {};
     st.copy_backoff = {};
     st.copy_run = false;
-    st.copy_rows = 0;
-    st.copy_streak = 0;
+    st.copy_window = {};
     st.history_ok = c != nullptr && !c->tokens.empty();
     if (st.history_ok)
       st.history = c->tokens;
@@ -1283,7 +1284,7 @@ public:
     if (!st.lookup.Step(pos))
       return 0;  // a request's first cycle copies nothing
     st.lookup.Extend(st.history, sampled);
-    if (!st.copy_backoff.Copy())
+    if (!st.copy_backoff.Ready())
       return 0;
     const std::size_t minimum =
         sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch;
@@ -1305,11 +1306,6 @@ public:
     return n;
   }
 
-  /// Rows a wide copy may verify now (the anchor included).
-  static int CopyRows(const Inkling2State& st) {
-    return std::max(st.copy_rows, kNarrowRows);
-  }
-
   /// Copied proposals that continue the request's context plus `tail` (the
   /// cycle's drafts after the committed anchor), up to `limit`, written to
   /// `drafts`: speculative::PromptLookup's match rules (greedy requests).
@@ -1319,7 +1315,7 @@ public:
                 std::size_t limit, std::int32_t* drafts,
                 std::size_t* start) const {
     using Lookup = speculative::PromptLookup<std::int32_t>;
-    if (limit == 0 || !st.copy_backoff.Copy())
+    if (limit == 0 || !st.copy_backoff.Ready())
       return 0;
     const auto m = st.lookup.Find(st.history, tail, Lookup::kMinMatch);
     if (m.length == 0)
@@ -1335,6 +1331,32 @@ public:
     }
     *start = m.start;
     return n;
+  }
+
+  g::TextDecodeSelection DeviceSelection(Inkling2State& st,
+                                         sampling::SamplerState& working,
+                                         std::size_t at, std::size_t row,
+                                         std::int32_t id, bool greedy) const {
+    const auto forced = greedy ? working.ForcedToken() : std::nullopt;
+    if (forced && st.block == Block::kThinking)
+      st.budget_closed = true;
+    if (!forced && at >= capacities_.context)
+      return {.stop = true, .piece = {}};
+    if (!forced && id < 0)
+      throw std::runtime_error("target logits contain no finite values");
+    const auto token = forced ? *forced : static_cast<sampling::TokenId>(id);
+    if (!forced && greedy &&
+        (!working.CanSelectArgmax(token, false) ||
+         !RunnerAllowsToken(st, token))) {
+      std::span<const float> logits;
+      engine_->ReadVerifyRows(row, 1, &logits);
+      return Select(st, working, logits, at);
+    }
+    const bool stop =
+        at >= capacities_.context || (st.stop_at_eos() && tok_->IsStop(token));
+    return {.stop = stop,
+            .token = token,
+            .piece = stop ? std::string{} : Piece(st, token)};
   }
 
   /// The anchor of a cycle: the pending token, or a selection from the
@@ -1410,13 +1432,7 @@ public:
       const std::size_t at = pos + static_cast<std::size_t>(j) + 1;
       g::TextDecodeSelection sel;
       if (gpu_sampled != nullptr && at < capacities_.context) {
-        if (gpu_sampled[j] < 0)
-          throw std::runtime_error("target logits contain no finite values");
-        const auto tk = static_cast<g::TextRunnerToken>(gpu_sampled[j]);
-        const bool stop = st.stop_at_eos() && tok_->IsStop(tk);
-        sel = {.stop = stop,
-               .token = tk,
-               .piece = stop ? std::string{} : Piece(st, tk)};
+        sel = DeviceSelection(st, working, at, row0 + j, gpu_sampled[j], false);
         used = j + 1;
       } else if (parallel) {
         const auto tk = sampled[j];
@@ -1428,34 +1444,7 @@ public:
                .logprobs = sampling::CollectLogprobs(row, tk, cfg.logprobs)};
         used = j + 1;
       } else if (greedy) {
-        const auto forced = working.ForcedToken();
-        if (forced) {
-          if (st.block == Block::kThinking)
-            st.budget_closed = true;
-          const auto tk = static_cast<g::TextRunnerToken>(*forced);
-          const bool stop = at >= capacities_.context ||
-                            (st.stop_at_eos() && tok_->IsStop(tk));
-          sel = {.stop = stop,
-                 .token = tk,
-                 .piece = stop ? std::string{} : Piece(st, tk)};
-        } else if (at >= capacities_.context) {
-          sel = {.stop = true, .piece = {}};
-        } else if (amax[j] < 0) {
-          throw std::runtime_error("target logits contain no finite values");
-        } else if (working.CanSelectArgmax(
-                       static_cast<sampling::TokenId>(amax[j]), false) &&
-                   RunnerAllowsToken(
-                       st, static_cast<g::TextRunnerToken>(amax[j]))) {
-          const auto tk = static_cast<g::TextRunnerToken>(amax[j]);
-          const bool stop = st.stop_at_eos() && tok_->IsStop(tk);
-          sel = {.stop = stop,
-                 .token = tk,
-                 .piece = stop ? std::string{} : Piece(st, tk)};
-        } else {
-          std::span<const float> row;
-          engine_->ReadVerifyRows(row0 + static_cast<std::size_t>(j), 1, &row);
-          sel = Select(st, working, row, at);
-        }
+        sel = DeviceSelection(st, working, at, row0 + j, amax[j], true);
       } else {
         sel = Select(st, working, out.subspan(j * V, V), at);
       }
@@ -1532,7 +1521,7 @@ public:
     float conf[Engine::kMaxVerifyRows]{};
     DsparkCalibration* calibration{};
     std::size_t copy_start{};
-    int n{}, width{}, copy_width{}, draft_width{};
+    int n{}, width{}, copied_tokens{};
     bool copied{}, typical{}, copy_only{}, copy_conf{};
   };
   struct DraftLane {
@@ -1570,13 +1559,17 @@ public:
 
   // DSpark writes proposal IDs and confidence into request-owned storage.
   // The scalar and batched drafter paths retain their own width calibration.
-  struct DsparkDraftProvider {
+  struct ProposalWork {
+    explicit ProposalWork(const Inkling2Runner& owner) : runner(owner) {}
     const Inkling2Runner& runner;
-    [[nodiscard]] SingleDraft* ProposeForRequest(SingleDraft& draft) const {
+    [[nodiscard]] SingleDraft* Propose(SingleDraft& draft) {
       auto& st = draft.st;
       auto& ss = st.session();
       auto& working = draft.working;
-      const auto budget = draft.budget;
+      const auto budget =
+          runner.width_mode_ == core::speculative::WidthMode::kFixed
+              ? std::min<std::size_t>(draft.budget, runner.capacities_.draft)
+              : draft.budget;
       auto& mode = draft.mode;
       mode = runner.ModeOf(st, working);
       const bool greedy = mode.greedy;
@@ -1599,15 +1592,15 @@ public:
         const int c = runner.CopyAfter(
             st, {},
             std::min<std::size_t>(
-                {static_cast<std::size_t>(runner.CopyRows(st) - 1), budget,
-                 rows_room}),
+                {static_cast<std::size_t>(st.copy_window.Rows(kNarrowRows) - 1),
+                 budget, rows_room}),
             draft.drafts, &draft.copy_start);
         if (c > 0) {
-          draft.copy_width = c;
+          draft.copied_tokens = c;
           draft.copy_only = true;
         }
       }
-      if (draft.copy_width == 0 && lookup_ready && sampled) {
+      if (draft.copied_tokens == 0 && lookup_ready && sampled) {
         const int c = runner.ProposeCopy(
             st, sampled,
             std::min<std::size_t>(
@@ -1616,13 +1609,14 @@ public:
             draft.drafts, draft.conf, &draft.copy_start);
         if (c > 0) {
           const std::lock_guard lock(runner.dsp_mutex_);
-          draft.copy_width = ChooseDsparkWidth(
-              draft.conf, c, runner.cal_copy_sampled_, runner.costs_, 0.0);
-          draft.copy_only = draft.copy_width > 0;
+          draft.copied_tokens = gufo::core::speculative::WidthPolicy::Prefix(
+              draft.conf, c, runner.cal_copy_sampled_, runner.costs_, 0.0,
+              runner.width_mode_);
+          draft.copy_only = draft.copied_tokens > 0;
           draft.copy_conf = draft.copy_only;
         }
       }
-      draft.copied = draft.copy_width > 0;
+      draft.copied = draft.copied_tokens > 0;
       draft.typical = runner.TypicalOpen(st, working);
       DsparkCalibration& cal =
           draft.copy_only && sampled ? runner.cal_copy_sampled_
@@ -1632,7 +1626,7 @@ public:
                          : runner.cal_;
       draft.calibration = &cal;
       if (!draft.copied && budget > 0 && runner.engine_->DraftReady(ss) &&
-          st.backoff.Draft()) {
+          st.backoff.Ready(runner.width_mode_)) {
         draft.n = static_cast<int>(std::min<std::size_t>(
             {static_cast<std::size_t>(runner.capacities_.draft), budget,
              rows_room}));
@@ -1642,7 +1636,9 @@ public:
               draft.drafts, draft.conf,
               [&](int i, const float* p) {
                 const std::lock_guard lock(runner.dsp_mutex_);
-                return ChooseDsparkWidth(p, i, cal, runner.costs_) == i;
+                return gufo::core::speculative::WidthPolicy::Prefix(
+                           p, i, cal, runner.costs_, -1, runner.width_mode_) ==
+                       i;
               },
               mode.coupled ? &mode.cp : nullptr);
       }
@@ -1654,27 +1650,26 @@ public:
                                      std::chrono::duration<double, std::milli>(
                                          draft.proposed_at - draft.start)
                                          .count());
-        draft.width = draft.copied  ? draft.copy_width
-                      : draft.n > 0 ? ChooseDsparkWidth(draft.conf, draft.n,
-                                                        cal, runner.costs_)
-                                    : 0;
+        draft.width = draft.copied ? draft.copied_tokens
+                      : draft.n > 0
+                          ? gufo::core::speculative::WidthPolicy::Prefix(
+                                draft.conf, draft.n, cal, runner.costs_, -1,
+                                runner.width_mode_)
+                          : 0;
       }
       if (!draft.copied && lookup_ready && greedy) {
         // the drafter's proposals, then the copy their context continues
         const std::size_t cap = std::min<std::size_t>(
-            {static_cast<std::size_t>(runner.CopyRows(st) - 1), budget,
-             rows_room});
+            {static_cast<std::size_t>(st.copy_window.Rows(kNarrowRows) - 1),
+             budget, rows_room});
         if (cap > static_cast<std::size_t>(draft.width)) {
           // (the anchor is already in the history)
-          std::int32_t tail[Engine::kMaxVerifyRows];
-          std::copy(draft.drafts, draft.drafts + draft.width, tail);
           const int c = runner.CopyAfter(
-              st, std::span<const std::int32_t>(tail, draft.width),
+              st, std::span<const std::int32_t>(draft.drafts, draft.width),
               cap - static_cast<std::size_t>(draft.width),
               draft.drafts + draft.width, &draft.copy_start);
           if (c > 0) {
-            draft.draft_width = draft.width;
-            draft.copy_width = c;
+            draft.copied_tokens = c;
             draft.width += c;
           }
         }
@@ -1695,7 +1690,7 @@ public:
         bool draft = false;
         {
           const std::lock_guard lock(runner.dsp_mutex_);
-          draft = runner.batch_backoff_[B].Draft();
+          draft = runner.batch_backoff_[B].Ready(runner.width_mode_);
         }
         std::vector<Engine::ProposeRequest> reqs;
         std::vector<DraftLane*> owners;
@@ -1726,29 +1721,22 @@ public:
               continue;
             l.n = limit;
             const DsparkCalibration* cal = &runner.Calibration(l);
-            reqs.push_back({.session = l.ss,
-                            .anchor = l.anchor,
-                            .n = l.n,
-                            .out = l.drafts,
-                            .confidence = l.conf,
-                            // keep drafting while the first i drafts' survival
-                            // pays for the extra rows' share of a plain step
-                            .more =
-                                [this, cal, B](int i, const float* p) {
-                                  const std::lock_guard lock(runner.dsp_mutex_);
-                                  double sv = 1;
-                                  for (int k = 0; k < i; ++k)
-                                    sv *= cal->Estimate(p[k]);
-                                  const double per_token =
-                                      runner.costs_batch_.Verify(B) / B;
-                                  const double extra =
-                                      runner.costs_batch_.Verify(std::min(
-                                          B + i, DsparkCosts::kMaxRows)) -
-                                      runner.costs_batch_.Verify(std::min(
-                                          B + i - 1, DsparkCosts::kMaxRows));
-                                  return sv * per_token > extra;
-                                },
-                            .coupled = l.mode.coupled ? &l.mode.cp : nullptr});
+            reqs.push_back(
+                {.session = l.ss,
+                 .anchor = l.anchor,
+                 .n = l.n,
+                 .out = l.drafts,
+                 .confidence = l.conf,
+                 // keep drafting while the first i drafts' survival
+                 // pays for the extra rows' share of a plain step
+                 .more =
+                     [this, cal, B](int i, const float* p) {
+                       const std::lock_guard lock(runner.dsp_mutex_);
+                       return core::speculative::WidthPolicy::PaysForNextRow(
+                           std::span(p, i), *cal, runner.costs_batch_, B,
+                           runner.width_mode_);
+                     },
+                 .coupled = l.mode.coupled ? &l.mode.cp : nullptr});
             owners.push_back(&l);
           } catch (...) {
             steps[l.i].failure = std::current_exception();
@@ -1785,8 +1773,9 @@ public:
           n[k] = lanes[k].n;
           c[k] = &runner.Calibration(lanes[k]);
         }
-        ChooseDsparkBatchWidths(nl, p.data(), n.data(), c.data(),
-                                runner.costs_batch_, batch.draft_ms, w.data());
+        gufo::core::speculative::WidthPolicy::AllocateRows(
+            nl, p.data(), n.data(), c.data(), runner.costs_batch_,
+            batch.draft_ms, w.data(), runner.width_mode_);
         for (int k = 0; k < nl; ++k)
           lanes[k].width = w[k];
       }
@@ -1867,65 +1856,69 @@ public:
     const auto t2 = Clock::now();
     // the drafter's proposals (copies, appended or alone, stay exact)
     const int relax =
-        draft.copied || !draft.typical ? 0 : draft.width - draft.copy_width;
-    const std::size_t keep =
-        Resolve(st, working, step, budget, pos, draft.width, draft.drafts, out,
-                amax, greedy, relax, 0, use_gpu_linear ? gpu_samp : nullptr,
-                use_gpu_linear ? gpu_draws.data() : nullptr);
-    if (draft.width > 0)
-      engine_->CommitVerify(ss, keep, {});  // lazy: keep logits on device
-    sampler.CopyDrawStateFrom(working);
-    const auto t3 = Clock::now();
-    const int kept = static_cast<int>(keep) - 1;  // proposals kept
-    const int drafted = draft.copied ? 0 : draft.width - draft.copy_width;
-    {
-      const std::lock_guard lock(dsp_mutex_);
-      if (rows.size() <= static_cast<std::size_t>(DsparkCosts::kMaxRows))
-        costs_.ObserveVerify(
-            static_cast<int>(rows.size()),
-            std::chrono::duration<double, std::milli>(t2 - draft.proposed_at)
-                .count());
-      const int binned =
-          draft.copy_only ? (draft.copy_conf ? draft.width : 0) : drafted;
-      for (int j = 0; j < binned && j <= kept; ++j)
-        draft.calibration->Observe(draft.conf[j], j + 1 <= kept);
-      const double cycle =
-          std::chrono::duration<double, std::milli>(t3 - draft.start).count();
-      // what a plain step costs requests of this kind (host sampling included)
-      double& plain = greedy ? plain_greedy_ms_ : plain_sampled_ms_;
-      if (draft.n == 0 && !draft.copied)
-        plain += 0.1 * (cycle - plain);
-      else if (!draft.copied && draft.copy_width == 0)
-        st.backoff.Observe(static_cast<int>(keep), cycle, plain);
-    }
-    if (draft.width > 0) {
-      step.draft_rounds = 1;
-      step.draft_tokens = static_cast<std::size_t>(draft.width);
-      step.draft_accepted_tokens = keep - 1;
-    }
-    if (draft.copy_width > 0) {
-      const int copy_kept = std::max(0, kept - draft.draft_width);
-      step.lookup_tokens = static_cast<std::size_t>(draft.copy_width);
-      step.lookup_accepted_tokens = static_cast<std::size_t>(copy_kept);
-      st.lookup.Observe(draft.copy_start,
-                        static_cast<std::size_t>(draft.copy_width),
-                        static_cast<std::size_t>(copy_kept));
-      st.copy_backoff.Observe(draft.copy_width, copy_kept);
-      const bool whole = kept == draft.width;
-      st.copy_run = whole && !step.stop;
-      if (!whole) {
-        st.copy_rows = kNarrowRows;
-        st.copy_streak = 0;
-      } else if (draft.copy_only && draft.width + 1 >= CopyRows(st) &&
-                 ++st.copy_streak >= 2) {
-        st.copy_rows = std::min(2 * CopyRows(st),
-                                static_cast<int>(Engine::kMaxVerifyRows));
-        st.copy_streak = 0;
-      }
-    } else {
-      st.copy_run = false;
-    }
-    return true;
+        draft.copied || !draft.typical ? 0 : draft.width - draft.copied_tokens;
+    return core::speculative::VerificationLoop::CommitPrefix(
+        [&] {
+          return Resolve(st, working, step, budget, pos, draft.width,
+                         draft.drafts, out, amax, greedy, relax, 0,
+                         use_gpu_linear ? gpu_samp : nullptr,
+                         use_gpu_linear ? gpu_draws.data() : nullptr);
+        },
+        [&](auto keep) {
+          if (draft.width)
+            engine_->CommitVerify(ss, keep, {});
+          return true;
+        },
+        [&](std::size_t keep) {
+          sampler.CopyDrawStateFrom(working);
+          const auto t3 = Clock::now();
+          const int kept = static_cast<int>(keep) - 1;  // proposals kept
+          const int drafted =
+              draft.copied ? 0 : draft.width - draft.copied_tokens;
+          {
+            const std::lock_guard lock(dsp_mutex_);
+            if (rows.size() <= static_cast<std::size_t>(DsparkCosts::kMaxRows))
+              costs_.ObserveVerify(static_cast<int>(rows.size()),
+                                   std::chrono::duration<double, std::milli>(
+                                       t2 - draft.proposed_at)
+                                       .count());
+            const int binned =
+                draft.copy_only ? (draft.copy_conf ? draft.width : 0) : drafted;
+            for (int j = 0; j < binned && j <= kept; ++j)
+              draft.calibration->Observe(draft.conf[j], j + 1 <= kept);
+            const double cycle =
+                std::chrono::duration<double, std::milli>(t3 - draft.start)
+                    .count();
+            // what a plain step costs requests of this kind (host sampling
+            // included)
+            double& plain = greedy ? plain_greedy_ms_ : plain_sampled_ms_;
+            if (draft.n == 0 && !draft.copied)
+              plain += 0.1 * (cycle - plain);
+            else if (!draft.copied && draft.copied_tokens == 0)
+              st.backoff.Observe(static_cast<int>(keep), cycle, plain);
+          }
+          if (draft.width > 0) {
+            step.draft_rounds = 1;
+            step.draft_tokens = static_cast<std::size_t>(draft.width);
+            step.draft_accepted_tokens = keep - 1;
+          }
+          if (draft.copied_tokens > 0) {
+            const int copy_kept = std::max(0, kept - drafted);
+            step.lookup_tokens = static_cast<std::size_t>(draft.copied_tokens);
+            step.lookup_accepted_tokens = static_cast<std::size_t>(copy_kept);
+            st.lookup.Observe(draft.copy_start,
+                              static_cast<std::size_t>(draft.copied_tokens),
+                              static_cast<std::size_t>(copy_kept));
+            st.copy_backoff.Observe(draft.copied_tokens, copy_kept);
+            const bool whole = kept == draft.width;
+            st.copy_run = whole && !step.stop;
+            st.copy_window.Observe(draft.width + 1, whole, draft.copy_only,
+                                   kNarrowRows, Engine::kMaxVerifyRows);
+          } else {
+            st.copy_run = false;
+          }
+          return true;
+        });
   }
 
   bool VerifyDraftBatch(std::span<DraftLane> lanes, BatchDraft& batch,
@@ -2000,52 +1993,12 @@ public:
           const auto& l = lanes[k];
           try {
             const std::size_t at = l.ss->position();
-            if (gpu_lin[k] && at >= capacities_.context) {
-              l.st->pending = g::TextDecodeSelection{.stop = true, .piece = {}};
-            } else if (gpu_lin[k]) {
-              if (gpu_samp[k] < 0)
-                throw std::runtime_error(
-                    "target logits contain no finite values");
-              const auto tk = static_cast<g::TextRunnerToken>(gpu_samp[k]);
-              const bool stop = l.st->stop_at_eos() && tok_->IsStop(tk);
-              l.st->pending = g::TextDecodeSelection{
-                  .stop = stop,
-                  .token = tk,
-                  .piece = stop ? std::string{} : Piece(*l.st, tk)};
-              working[l.i].SetRngState(next_rng[k]);
-            } else if (modes[k].greedy) {
-              const auto forced = working[l.i].ForcedToken();
-              if (forced) {
-                if (l.st->block == Block::kThinking)
-                  l.st->budget_closed = true;
-                const auto tk = static_cast<g::TextRunnerToken>(*forced);
-                const bool stop = at >= capacities_.context ||
-                                  (l.st->stop_at_eos() && tok_->IsStop(tk));
-                l.st->pending = g::TextDecodeSelection{
-                    .stop = stop,
-                    .token = tk,
-                    .piece = stop ? std::string{} : Piece(*l.st, tk)};
-              } else if (at >= capacities_.context) {
-                l.st->pending =
-                    g::TextDecodeSelection{.stop = true, .piece = {}};
-              } else if (amax[k] < 0) {
-                throw std::runtime_error(
-                    "target logits contain no finite values");
-              } else if (working[l.i].CanSelectArgmax(
-                             static_cast<sampling::TokenId>(amax[k]), false) &&
-                         RunnerAllowsToken(
-                             *l.st, static_cast<g::TextRunnerToken>(amax[k]))) {
-                const auto tk = static_cast<g::TextRunnerToken>(amax[k]);
-                const bool stop = l.st->stop_at_eos() && tok_->IsStop(tk);
-                l.st->pending = g::TextDecodeSelection{
-                    .stop = stop,
-                    .token = tk,
-                    .piece = stop ? std::string{} : Piece(*l.st, tk)};
-              } else {
-                std::span<const float> row;
-                engine_->ReadVerifyRows(k, 1, &row);
-                l.st->pending = Select(*l.st, working[l.i], row, at);
-              }
+            if (gpu_lin[k] || modes[k].greedy) {
+              l.st->pending = DeviceSelection(
+                  *l.st, working[l.i], at, k,
+                  gpu_lin[k] ? gpu_samp[k] : amax[k], !gpu_lin[k]);
+              if (gpu_lin[k] && at < capacities_.context)
+                working[l.i].SetRngState(next_rng[k]);
             } else {
               l.st->pending =
                   Select(*l.st, working[l.i], out.subspan(k * V, V), at);
@@ -2139,66 +2092,51 @@ public:
         for (std::size_t k = 0; k < lanes.size(); ++k)
           host_rows +=
               (lanes[k].mode.greedy || use_gpu_lin[k]) ? 0 : layout.Count(k);
-        ForEachLane(lanes.size(), host_rows, [&](std::size_t k) {
-          auto& l = lanes[k];
-          try {
-            keeps[k] = Resolve(
-                *l.st, working[l.i], steps[l.i], l.budget, l.pos, l.width,
-                l.drafts, rows_of(k), amax + layout.First(k), l.mode.greedy,
-                l.copied || !l.typical ? 0 : l.width, layout.First(k),
-                use_gpu_lin[k] ? (gpu_samp + layout.First(k)) : nullptr,
-                use_gpu_lin[k] ? lane_draws[k].data() : nullptr);
-          } catch (...) {
-            steps[l.i].failure = std::current_exception();
-          }
-        });
-        // one commit for every lane that resolved (failed lanes keep 0); keep
-        // logits lazily on device since Resolve already populated st.pending
-        std::vector<Session*> cs;
-        std::vector<std::size_t> ck;
-        std::vector<std::span<const float>> cl;
-        for (std::size_t k = 0; k < lanes.size(); ++k)
-          if (keeps[k] > 0) {
-            cs.push_back(lanes[k].ss);
-            ck.push_back(keeps[k]);
-            cl.emplace_back();
-          }
-        bool committed = true;
-        try {
-          engine_->CommitVerifyBatch(cs, ck, cl);
-        } catch (...) {
-          committed = false;
-          for (std::size_t k = 0; k < lanes.size(); ++k)
-            if (keeps[k] > 0)
-              steps[lanes[k].i].failure = std::current_exception();
-        }
-        for (std::size_t k = 0; k < lanes.size() && committed; ++k) {
-          auto& l = lanes[k];
-          const std::size_t keep = keeps[k];
-          if (keep == 0)
-            continue;  // failed above
-          try {
-            emitted += static_cast<int>(keep);
-            if (l.width > 0) {
-              steps[l.i].draft_rounds = 1;
-              steps[l.i].draft_tokens = static_cast<std::size_t>(l.width);
-              steps[l.i].draft_accepted_tokens = keep - 1;
-            }
-            if (l.copied && l.width > 0) {
-              steps[l.i].lookup_tokens = static_cast<std::size_t>(l.width);
-              steps[l.i].lookup_accepted_tokens = keep - 1;
-              l.st->lookup.Observe(l.copy_start,
-                                   static_cast<std::size_t>(l.width), keep - 1);
-              l.st->copy_backoff.Observe(l.width, static_cast<int>(keep) - 1);
-            }
-            const std::lock_guard lock(dsp_mutex_);
-            DsparkCalibration& cal = Calibration(l);
-            for (int j = 0; j < l.width && j < static_cast<int>(keep); ++j)
-              cal.Observe(l.conf[j], j + 1 < static_cast<int>(keep));
-          } catch (...) {
-            steps[l.i].failure = std::current_exception();
-          }
-        }
+        core::speculative::VerificationLoop::CommitBatch(
+            keeps,
+            [&](auto visit) { ForEachLane(lanes.size(), host_rows, visit); },
+            [&](std::size_t k) {
+              auto& l = lanes[k];
+              return Resolve(
+                  *l.st, working[l.i], steps[l.i], l.budget, l.pos, l.width,
+                  l.drafts, rows_of(k), amax + layout.First(k), l.mode.greedy,
+                  l.copied || !l.typical ? 0 : l.width, layout.First(k),
+                  use_gpu_lin[k] ? (gpu_samp + layout.First(k)) : nullptr,
+                  use_gpu_lin[k] ? lane_draws[k].data() : nullptr);
+            },
+            [&](std::span<const std::size_t> indices,
+                std::span<const std::size_t> retained) {
+              std::vector<Session*> sessions;
+              sessions.reserve(indices.size());
+              for (auto k : indices)
+                sessions.push_back(lanes[k].ss);
+              engine_->CommitVerifyBatch(
+                  sessions, retained,
+                  std::vector<std::span<const float>>(indices.size()));
+            },
+            [&](std::size_t k, std::size_t keep) {
+              auto& l = lanes[k];
+              emitted += static_cast<int>(keep);
+              if (l.width > 0) {
+                steps[l.i].draft_rounds = 1;
+                steps[l.i].draft_tokens = static_cast<std::size_t>(l.width);
+                steps[l.i].draft_accepted_tokens = keep - 1;
+              }
+              if (l.copied && l.width > 0) {
+                steps[l.i].lookup_tokens = static_cast<std::size_t>(l.width);
+                steps[l.i].lookup_accepted_tokens = keep - 1;
+                l.st->lookup.Observe(
+                    l.copy_start, static_cast<std::size_t>(l.width), keep - 1);
+                l.st->copy_backoff.Observe(l.width, static_cast<int>(keep) - 1);
+              }
+              const std::lock_guard lock(dsp_mutex_);
+              DsparkCalibration& cal = Calibration(l);
+              for (int j = 0; j < l.width && j < static_cast<int>(keep); ++j)
+                cal.Observe(l.conf[j], j + 1 < static_cast<int>(keep));
+            },
+            [&](std::size_t k, std::exception_ptr error) {
+              steps[lanes[k].i].failure = error;
+            });
       }
       if (ok) {
         const double ms =
@@ -2220,9 +2158,9 @@ public:
   /// DSpark cycle: the anchor (the pending token, or a selection from the
   /// session's logits) is emitted, the drafter proposes up to seven tokens
   /// after it, and one Engine::Verify step evaluates the anchor and the first
-  /// W proposals (W from ChooseDsparkWidth); Resolve keeps the proposals the
-  /// request's own selections confirm. So every emitted token and draw is the
-  /// one plain decoding gives.
+  /// W proposals (W from gufo::core::speculative::WidthPolicy::Prefix); Resolve
+  /// keeps the proposals the request's own selections confirm. So every emitted
+  /// token and draw is the one plain decoding gives.
   [[nodiscard]] g::TextDecodeStep DecodeStep(
       g::TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
@@ -2247,23 +2185,28 @@ public:
                         .anchor = a,
                         .budget = max_tokens - 1,
                         .start = Clock::now()};
-    DsparkDraftProvider provider{*this};
+    dsp::DsparkDraftProvider<SingleDraft, ProposalWork> provider{*this};
+    bool proposing = true;
     core::speculative::VerificationLoop::RunPrepared(
-        provider, request, [&](const SingleDraft& proposed) {
+        provider, request,
+        [&](const SingleDraft& proposed) {
+          proposing = false;
           return VerifyDraft(proposed, step, sampler);
-        });
+        },
+        [&] { return proposing; });
     return step;
   }
 
   /// Several requests: their anchors (the pending token, or a selection from
   /// the session's logits) are emitted, each drafts after its anchor, and one
   /// Engine::VerifyBatch step evaluates every anchor and the proposals the
-  /// joint width policy keeps (ChooseDsparkBatchWidths: rows go to the
-  /// drafts most likely to survive while they pay for their share of the
-  /// step); Resolve then keeps, per request, the proposals its own
-  /// selections confirm. Without proposals the step is a batched one-token
-  /// decode. Every row has the arithmetic of the request's lone one-token
-  /// decode, so each request's tokens and draws are those of plain decoding.
+  /// joint width policy keeps
+  /// (gufo::core::speculative::WidthPolicy::AllocateRows: rows go to the drafts
+  /// most likely to survive while they pay for their share of the step);
+  /// Resolve then keeps, per request, the proposals its own selections confirm.
+  /// Without proposals the step is a batched one-token decode. Every row has
+  /// the arithmetic of the request's lone one-token decode, so each request's
+  /// tokens and draws are those of plain decoding.
   [[nodiscard]] std::vector<g::TextDecodeStep> DecodeBatch(
       std::span<const g::TextRunnerDecode> decodes) const override {
     if (decodes.size() < 2 || decodes.size() > capacities_.batch ||
@@ -2299,7 +2242,7 @@ public:
       }
     }
     BatchDraft request{lanes, working, steps, static_cast<int>(lanes.size())};
-    DsparkDraftProvider provider{*this};
+    dsp::DsparkDraftProvider<SingleDraft, ProposalWork> provider{*this};
     core::speculative::VerificationLoop::RunPreparedBatch(
         provider, request,
         [&](std::span<DraftLane> prepared, const auto& layout) {
@@ -2396,6 +2339,7 @@ private:
   std::unique_ptr<vision::VisionEncoder> vision_;
   std::string vision_identity_;
   const core::Capacities capacities_;
+  const core::speculative::WidthMode width_mode_;
   // threads for the requests' selections (up to eight rows a step)
   mutable LanePool lane_pool_{
       std::min(7U, std::max(1U, std::thread::hardware_concurrency()) - 1)};
@@ -2631,6 +2575,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
         {"log_scale_alpha", cfg.log_scale_alpha},
         {"rms_eps", cfg.rms_eps},
         {"dense_weights_q8_at_load", engine->dense_q8_tensors()}};
+    if (dspark && options.width_mode == core::speculative::WidthMode::kFixed)
+      layout.push_back({"draft_policy", "fixed"});
     auto kv_layout = Inkling2KvFields(kv);
     layout.insert(layout.end(), kv_layout.begin(), kv_layout.end());
     std::optional<g::DraftIdentity> draft;
@@ -2672,8 +2618,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     }
     return std::make_shared<Inkling2Runner>(
         std::shared_ptr<Engine>(std::move(engine)), std::move(tok), identity,
-        durable, options.make_cache_resources, std::move(vision),
-        std::move(vision_identity));
+        durable, options.make_cache_resources, options.width_mode,
+        std::move(vision), std::move(vision_identity));
   } catch (const std::exception& e) {
     if (error)
       *error = std::string("inkling2: ") + e.what();

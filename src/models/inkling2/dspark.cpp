@@ -255,7 +255,44 @@ struct Drafter::Impl {
             delta(s, g, I.h + std::size_t(g) * B * kE,
                   I.base + std::size_t(g) * B * R, B, R, I.head_ids);
     }
-    void markov() {
+    using Draw = void (Proposal::*)();
+    std::array<Draw, dsp::kHeadSessions> draws{};
+    void reset_state() {
+      Check(hipMemsetAsync(I.state, 0, std::size_t(S) * 256 * sizeof(float), s),
+            "rnn state");
+    }
+    void select() {
+      bool any_more = false;
+      for (int g = 0; g < S; ++g) {
+        if (!live[g])
+          continue;
+        auto& rq = req[g];
+        lane = g;
+        (this->*draws[g])();
+        rq.done = i;
+        if (i >= rq.n)
+          live[g] = false;
+        else if (rq.more != nullptr)
+          any_more = true;
+      }
+      if (any_more) {  // read this step's probabilities to decide on the next
+        for (int g = 0; g < S; ++g)
+          if (live[g] && req[g].more != nullptr)
+            Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
+                                 I.d_conf + g * I.proposal_capacity,
+                                 static_cast<std::size_t>(i) * 4,
+                                 hipMemcpyDeviceToHost, s),
+                  "confidence");
+        Check(hipStreamSynchronize(s), "propose step");
+        for (int g = 0; g < S; ++g)
+          if (live[g] && req[g].more != nullptr &&
+              (I.h_conf[g * I.proposal_capacity + i - 1] == 0.f ||
+               !(*req[g].more)(i, I.h_conf + g * I.proposal_capacity)))
+            live[g] = false;
+      }
+    }
+    void markov(const Op& op) {
+      i = static_cast<int>(op.layer);
       lr.count = 0;
       for (int g = 0; g < S; ++g)
         if (live[g]) {
@@ -276,6 +313,8 @@ struct Drafter::Impl {
     }
     template<bool Bf>
     void logits() {
+      if (!lr.count)
+        return;
       if constexpr (Bf)
         dsp::LrLogitsBf16Batch(s, I.ptb, I.cb, lr, R);
       else
@@ -299,7 +338,7 @@ struct Drafter::Impl {
   };
   using ProposalPass = std::vector<core::plan::BoundLaunch>;
   std::array<ProposalPass, dsp::kHeadSessions> blocks;
-  ProposalPass markov, draws[2];
+
   void PrepareProposal() {
     using F = Proposal;
     using core::plan::FamilyKernel;
@@ -318,8 +357,8 @@ struct Drafter::Impl {
         {"markov", FamilyKernel<F, &F::markov>},
         {"lr_bf16", FamilyKernel<F, &F::logits<true>>},
         {"lr_q8", FamilyKernel<F, &F::logits<false>>},
-        {"argmax", FamilyKernel<F, &F::draw<false>>},
-        {"coupled", FamilyKernel<F, &F::draw<true>>}};
+        {"reset_state", FamilyKernel<F, &F::reset_state>},
+        {"select", FamilyKernel<F, &F::select>}};
     for (auto name : {"qkv_bf16", "out_bf16", "gate_bf16", "down_bf16"})
       kernels.emplace(name, FamilyKernel<F, &F::project<true>>);
     for (auto name : {"qkv_q8", "out_q8", "gate_q8", "down_q8"})
@@ -338,11 +377,9 @@ struct Drafter::Impl {
       bind(dsp::Projection::Down, {{l.wd}, {kE}, {y}, 1, 9216, a32, a16});
     }
     for (unsigned n = 0; n < blocks.size(); ++n)
-      blocks[n] = BuildPlan(
-          dsp::ProposalBlock(n + 1, layer.size(), bf16, head_bf16), kernels);
-    markov = BuildPlan(dsp::ProposalMarkov(bf16), kernels);
-    for (bool coupled : {false, true})
-      draws[coupled] = BuildPlan(dsp::ProposalDraw(coupled), kernels);
+      blocks[n] = BuildPlan(dsp::ProposalBlock(n + 1, layer.size(), bf16,
+                                               head_bf16, proposal_capacity),
+                            kernels);
   }
 
   /// A BF16 drafter quantized to Q8_0 at load (DraftPrecision::kQ8_0).
@@ -903,92 +940,38 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   if (S < 1 || S > dsp::kHeadSessions)
     throw std::runtime_error("inkling2 dspark: bad proposal batch");
   Impl::Proposal pass{I, s, req, head_delta_};
-  std::array<const Impl::ProposalPass*, dsp::kHeadSessions> draws{};
-  int nmax = 0;
-  for (int g = 0; g < S; ++g) {
-    req[g].n = std::clamp(req[g].n, 0, I.proposal_capacity);
-    req[g].done = 0;
-    pass.live[g] = req[g].n > 0;
-    draws[g] = &I.draws[req[g].coupled != nullptr];
-    nmax = std::max(nmax, req[g].n);
-    I.h_in[g] = req[g].anchor;
-    I.h_in[dsp::kHeadSessions + g] = static_cast<int>(req[g].pos);
-  }
-  if (nmax == 0)
-    return;
-  Check(hipMemcpyAsync(I.d_anchor, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
-        "anchor");
-  Check(hipMemcpyAsync(I.d_pos, I.h_in + dsp::kHeadSessions, 4 * S,
-                       hipMemcpyHostToDevice, s),
-        "pos");
-  Check(hipMemcpyAsync(I.d_prev, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
-        "prev");
-  auto run = [&](const Impl::ProposalPass& p) {
-    core::plan::ExecutePlan(p, &pass, [] { return true; }, [] { return true; });
-  };
-  run(I.blocks[S - 1]);
-  Check(hipMemsetAsync(I.state, 0, static_cast<std::size_t>(S) * 256 * 4, s),
-        "rnn state");
-  auto& live = pass.live;
-  for (int i = 1; i <= nmax; ++i) {
-    bool any_more = false;
-    pass.i = i;
-    run(I.markov);
-    for (int g = 0; g < S; ++g) {
-      if (!live[g])
-        continue;
-      auto& rq = req[g];
-      pass.lane = g;
-      run(*draws[g]);
-      rq.done = i;
-      if (i >= rq.n)
-        live[g] = false;
-      else if (rq.more != nullptr)
-        any_more = true;
-    }
-    if (any_more) {  // read this step's probabilities to decide on the next
-      for (int g = 0; g < S; ++g)
-        if (live[g] && req[g].more != nullptr)
-          Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
-                               I.d_conf + g * I.proposal_capacity,
-                               static_cast<std::size_t>(i) * 4,
-                               hipMemcpyDeviceToHost, s),
-                "confidence");
-      Check(hipStreamSynchronize(s), "propose step");
-      for (int g = 0; g < S; ++g)
-        if (live[g] && req[g].more != nullptr &&
-            (I.h_conf[g * I.proposal_capacity + i - 1] == 0.f ||
-             !(*req[g].more)(i, I.h_conf + g * I.proposal_capacity)))
-          live[g] = false;
-    }
-    if (std::none_of(live.begin(), live.begin() + S, [](bool b) { return b; }))
-      break;
-  }
-  for (int g = 0; g < S; ++g) {
-    const std::size_t d = static_cast<std::size_t>(req[g].done);
-    Check(hipMemcpyAsync(I.h_tokens + g * I.proposal_capacity,
-                         I.d_tokens + g * I.proposal_capacity, d * 4,
-                         hipMemcpyDeviceToHost, s),
-          "drafts");
-    Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
-                         I.d_conf + g * I.proposal_capacity, d * 4,
-                         hipMemcpyDeviceToHost, s),
-          "confidence");
-  }
-  Check(hipStreamSynchronize(s), "propose sync");
-  for (int g = 0; g < S; ++g) {
-    // A proposal row without finite logits ends the chain. Already queued
-    // Markov steps used the last valid prev and their proposals are discarded.
-    const int* tokens = I.h_tokens + g * I.proposal_capacity;
-    const int* end = std::find(tokens, tokens + req[g].done, -1);
-    req[g].done = static_cast<int>(end - tokens);
-    if (req[g].done == 0)
-      continue;
-    std::memcpy(req[g].out, tokens, req[g].done * sizeof(*tokens));
-    if (req[g].confidence != nullptr)
-      std::memcpy(req[g].confidence, I.h_conf + g * I.proposal_capacity,
-                  req[g].done * sizeof(float));
-  }
+  dsp::ProposeDspark(
+      req, I.proposal_capacity,
+      [&](unsigned g, auto& lane) {
+        pass.live[g] = lane.n > 0;
+        pass.draws[g] = lane.coupled ? &Impl::Proposal::draw<true>
+                                     : &Impl::Proposal::draw<false>;
+        I.h_in[g] = lane.anchor;
+        I.h_in[dsp::kHeadSessions + g] = static_cast<int>(lane.pos);
+      },
+      [&] {
+        Check(
+            hipMemcpyAsync(I.d_anchor, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
+            "anchor");
+        Check(hipMemcpyAsync(I.d_pos, I.h_in + dsp::kHeadSessions, 4 * S,
+                             hipMemcpyHostToDevice, s),
+              "pos");
+        Check(hipMemcpyAsync(I.d_prev, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
+              "prev");
+        core::plan::ExecutePlan(I.blocks[S - 1], &pass);
+      },
+      [&](unsigned g, std::size_t d) {
+        Check(hipMemcpyAsync(I.h_tokens + g * I.proposal_capacity,
+                             I.d_tokens + g * I.proposal_capacity, d * 4,
+                             hipMemcpyDeviceToHost, s),
+              "drafts");
+        Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
+                             I.d_conf + g * I.proposal_capacity, d * 4,
+                             hipMemcpyDeviceToHost, s),
+              "confidence");
+      },
+      [&] { Check(hipStreamSynchronize(s), "propose sync"); }, I.h_tokens,
+      I.h_conf);
 }
 
 }  // namespace gufo::models::inkling2

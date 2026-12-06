@@ -1691,6 +1691,16 @@ private:
                    PrefillCheckpoint* checkpoint = nullptr,
                    bool embeddings_ready = false, float* score_logits = nullptr,
                    std::span<const std::int32_t> next = {});
+  void EmbedMtpRows(unsigned rows);
+  bool ProjectMtpRows(unsigned rows, std::string* error);
+  struct MtpPass;
+  struct MtpBatchPass;
+  struct MtpHeadPass;
+  std::array<std::vector<core::plan::BoundLaunch>, 2> mtp_batch_plans_;
+  std::array<std::vector<core::plan::BoundLaunch>, 4> mtp_head_plans_;
+  void BindMtpBatchPlans();
+  std::array<std::vector<core::plan::BoundLaunch>, 3> mtp_plans_;
+  void BindMtpPlans();
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,

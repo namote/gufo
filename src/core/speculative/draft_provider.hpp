@@ -32,12 +32,23 @@ struct DraftTargetContext {
   sampling::TokenId first_token{0};
 };
 
-class DraftProvider;
+// A request may refer directly to native device rows. Its checkpoint contains
+// only provider state that can be recovered at this request boundary.
+template<class Request, class Proposal, class Checkpoint>
+class DraftProvider {
+public:
+  virtual ~DraftProvider() = default;
+  virtual Proposal ProposeForRequest(Request& request) = 0;
+  virtual Checkpoint Snapshot(Request& request) const = 0;
+  virtual void RestoreSnapshot(Request& request, const Checkpoint& state) = 0;
+};
+
+class TokenDraftBackend;
 
 /// Independent requests that may share a draft-model forward pass. Each RNG
 /// belongs to its request; batching must preserve its proposal distribution.
 struct DraftProposalRequest {
-  DraftProvider* backend{nullptr};
+  TokenDraftBackend* backend{nullptr};
   std::span<const sampling::TokenId> tokens;
   std::uint32_t position{0};
   std::uint32_t max_tokens{0};
@@ -66,8 +77,7 @@ public:
 
   /// Serializes the persistent payload into an exactly sized destination.
   [[nodiscard]] virtual std::size_t SerializePersistent(
-      std::span<std::uint8_t> destination) const {
-    (void)destination;
+      std::span<std::uint8_t>) const {
     throw std::logic_error(
         "draft backend snapshot does not support persistence");
   }
@@ -75,10 +85,10 @@ public:
 
 /// Provider-neutral interface for draft token generators (MTP heads, small
 /// model, heuristic)
-class DraftProvider {
+class TokenDraftBackend
+    : public DraftProvider<const DraftProposalRequest, DraftProposal,
+                           std::unique_ptr<DraftSnapshot>> {
 public:
-  virtual ~DraftProvider() = default;
-
   /// Returns the name / type of the draft backend
   [[nodiscard]] virtual std::string_view Name() const noexcept = 0;
 
@@ -93,14 +103,8 @@ public:
   /// proposals. Do not discard a sampled token based on its own probability:
   /// that conditions the proposal without updating its reported distribution.
   [[nodiscard]] virtual DraftProposal ProposeSampled(
-      std::span<const sampling::TokenId> prompt_tokens,
-      std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
-      std::uint64_t* rng_state) {
-    (void)prompt_tokens;
-    (void)current_pos;
-    (void)max_tokens;
-    (void)temperature;
-    (void)rng_state;
+      std::span<const sampling::TokenId>, std::uint32_t, std::uint32_t, float,
+      std::uint64_t*) {
     throw std::logic_error(
         "draft backend does not support lossless sampled proposals");
   }
@@ -113,8 +117,8 @@ public:
 
   /// Numeric target sampling controls can guide q without constraining p.
   /// Backends that do not use them retain their original proposal path.
-  [[nodiscard]] virtual DraftProposal ProposeForRequest(
-      const DraftProposalRequest& request) {
+  [[nodiscard]] DraftProposal ProposeForRequest(
+      const DraftProposalRequest& request) override {
     return request.temperature > 0.0F
                ? ProposeSampled(request.tokens, request.position,
                                 request.max_tokens, request.temperature,
@@ -155,17 +159,14 @@ public:
   }
 
   /// Primes provider-specific state after target prompt prefill.
-  [[nodiscard]] virtual bool PrimeTargetContext(
-      const DraftTargetContext& context) {
-    (void)context;
+  [[nodiscard]] virtual bool PrimeTargetContext(const DraftTargetContext&) {
     return true;
   }
 
   /// Appends externally supplied tokens and their target features to an
   /// already primed draft. Position is the first new target input position.
   [[nodiscard]] virtual bool AppendTargetContext(
-      const DraftTargetContext& context, std::uint32_t position) {
-    (void)position;
+      const DraftTargetContext& context, std::uint32_t) {
     if (context.hidden_size == 0 ||
         context.prompt_hidden_states.size() !=
             context.prompt_tokens.size() * context.hidden_size) {
@@ -179,17 +180,12 @@ public:
   }
 
   /// Supplies the target hidden state paired with the next correction token.
-  virtual void UpdateTargetHidden(std::span<const float> hidden) {
-    (void)hidden;
-  }
+  virtual void UpdateTargetHidden(std::span<const float>) {}
 
   /// Notifies the draft backend of which tokens were accepted and the target
   /// correction token
-  virtual void AcceptFeedback(std::span<const sampling::TokenId> accepted,
-                              sampling::TokenId correction_token) {
-    (void)accepted;
-    (void)correction_token;
-  }
+  virtual void AcceptFeedback(std::span<const sampling::TokenId>,
+                              sampling::TokenId) {}
 
   /// Exact payload bytes that Snapshot() will allocate at the current
   /// committed boundary.
@@ -206,11 +202,18 @@ public:
   }
 
   /// Restores a stable model-owned payload into this backend.
-  virtual void RestorePersistentSnapshot(
-      std::span<const std::uint8_t> payload) {
-    (void)payload;
+  virtual void RestorePersistentSnapshot(std::span<const std::uint8_t>) {
     throw std::logic_error(
         "draft backend does not support persistent snapshot restore");
+  }
+
+  std::unique_ptr<DraftSnapshot> Snapshot(
+      const DraftProposalRequest&) const final {
+    return Snapshot();
+  }
+  void RestoreSnapshot(const DraftProposalRequest&,
+                       const std::unique_ptr<DraftSnapshot>& state) final {
+    RestoreSnapshot(*state);
   }
 
   /// Resets internal draft generator state

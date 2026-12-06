@@ -1,4 +1,5 @@
 #include "src/families/qwen/draft_artifact.hpp"
+#include "src/models/qwen/dflash_plan.hpp"
 #ifndef GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
 #define GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
 
@@ -18,8 +19,9 @@
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
+#include "src/core/text/launch_plan.hpp"
+#include "src/families/qwen/draft_costs.hpp"
 #include "src/families/qwen/tokenizer.hpp"
-#include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
@@ -55,6 +57,8 @@ struct QwenDFlashBlockRequest {
   std::span<const float> uniforms;
   DFlashTrace trace;
   const sampling::SamplerState* sampler{nullptr};
+  std::vector<float>* confidences{};
+  bool return_candidates{};
 };
 
 class QwenDFlashGpuSnapshot final {
@@ -152,7 +156,7 @@ public:
     return requested;
   }
   /// The Qwen target's tokenizer; only a drafter bound to a QwenGpuModel
-  /// (the DraftProvider path) has one.
+  /// (the TokenDraftBackend path) has one.
   [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer() const {
     if (target_model_ == nullptr)
       throw std::logic_error("DFlash drafter has no Qwen target tokenizer");
@@ -278,6 +282,17 @@ public:
   }
 
 private:
+  struct ProposalPass;
+  std::vector<core::plan::BoundLaunch> proposal_plan_;
+  static void TraceTensor(const DFlashTrace&, std::string_view, const float*,
+                          std::size_t, hipStream_t);
+  void BindProposalPlan();
+  static void NormalizeAndRotateQK(float* query, float* key,
+                                   const float* query_weight,
+                                   const float* key_weight,
+                                   const models::qwen::ModelConfig& config,
+                                   std::uint32_t query_heads, std::size_t rows,
+                                   std::uint32_t position, hipStream_t stream);
   HeadDelta head_delta_;
   std::function<bool()> head_active_;
   [[nodiscard]] bool HeadDeltaActive() const {
@@ -302,8 +317,15 @@ private:
                                 std::uint32_t num_tokens,
                                 const DFlashTrace& trace);
   /// The chunk above once its rows are in d_target_features_ or `features`.
-  void ProjectTargetContext(const float* features, std::uint32_t position,
-                            std::uint32_t num_tokens, const DFlashTrace& trace);
+  struct ContextRows {
+    QwenDFlashGpuExecutor& executor;
+    unsigned position, count;
+    std::size_t first;
+    const DFlashTrace& trace;
+  };
+  void ProjectTargetContext(const float* features, std::size_t rows,
+                            std::span<const ContextRows> lanes);
+
   void Allocate();
   void Free() noexcept;
   [[nodiscard]] static std::size_t BatchScratchBytes(
@@ -311,7 +333,8 @@ private:
   void PrewarmBlockGemms();
   void RunBlockGemm(const models::QwenTensorRef& weight, const float* input,
                     float* output, std::size_t batch_size,
-                    std::size_t output_size, std::size_t input_size);
+                    std::size_t output_size, std::size_t input_size,
+                    bool packed = false);
   void RunInjectGemm(const models::QwenTensorRef& weight, const float* input,
                      float* output, std::size_t num_tokens,
                      std::size_t output_size, std::size_t input_size);
@@ -365,15 +388,16 @@ private:
 
 struct QwenDFlashGpuDraftConfig {
   std::uint32_t max_context{4096};
-  std::uint32_t max_draft_tokens{speculative::kDefaultDraftTokens};
-  speculative::DFlashDraftPolicy policy{
-      speculative::DFlashDraftPolicy::kAdaptive};
+  std::uint32_t max_draft_tokens{core::speculative::kDefaultDraftTokens};
+  core::speculative::WidthMode policy{core::speculative::WidthMode::kAdaptive};
 };
 
-/// Adapts the GPU DFlash executor to the repository's DraftProvider speculative
-/// interface.
+/// Adapts the GPU DFlash executor to the repository's TokenDraftBackend
+/// speculative interface.
 class QwenDFlashGpuDraftBackend final
-    : public core::speculative::DraftProvider {
+    : public models::qwen::DFlashDraftProvider<QwenDFlashGpuDraftBackend> {
+  friend class models::qwen::DFlashDraftProvider<QwenDFlashGpuDraftBackend>;
+
 public:
   ~QwenDFlashGpuDraftBackend() override = default;
 
@@ -423,18 +447,9 @@ public:
 
   void UpdateTargetHidden(std::span<const float> hidden) override;
 
-  [[nodiscard]] core::speculative::DraftProposal Propose(
-      std::span<const tokenization::TokenId> prompt_tokens,
-      std::uint32_t current_pos, std::uint32_t max_tokens) override;
-  [[nodiscard]] core::speculative::DraftProposal ProposeSampled(
-      std::span<const tokenization::TokenId> prompt_tokens,
-      std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
-      std::uint64_t* rng_state) override;
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return true;
   }
-  [[nodiscard]] core::speculative::DraftProposal ProposeForRequest(
-      const core::speculative::DraftProposalRequest& request) override;
   [[nodiscard]] std::vector<core::speculative::DraftProposal> ProposeBatch(
       std::span<const core::speculative::DraftProposalRequest> requests)
       override;
@@ -483,18 +498,17 @@ private:
   [[nodiscard]] std::uint32_t PendingFeatureCount(std::uint32_t position) const;
   QwenDFlashGpuDraftBackend(std::unique_ptr<QwenDFlashGpuExecutor> executor,
                             QwenDFlashGpuDraftConfig config);
-  [[nodiscard]] core::speculative::DraftProposal ProposeImpl(
-      std::span<const tokenization::TokenId> prompt_tokens,
-      std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
-      std::uint64_t* rng_state,
-      const sampling::SamplerState* sampler = nullptr);
+  void PrepareProposal(const core::speculative::DraftProposalRequest&);
+  void ReadProposal(const core::speculative::DraftProposalRequest&, unsigned,
+                    std::span<const float>, core::speculative::DraftProposal&);
+
   [[nodiscard]] std::optional<core::speculative::DraftProposal> TryLookup(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       std::uint32_t limit, bool sampled);
 
   std::unique_ptr<QwenDFlashGpuExecutor> executor_;
   QwenDFlashGpuDraftConfig config_;
-  speculative::DFlashLengthController controller_;
+  speculative::BlockAcceptance controller_;
   std::array<tokenization::TokenId, 3> lookup_boundaries_{};
   speculative::PromptLookup<tokenization::TokenId> lookup_;
   std::size_t lookup_start_{0};

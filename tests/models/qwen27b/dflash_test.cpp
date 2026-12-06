@@ -37,9 +37,9 @@ void Expect(bool condition, std::string_view message) {
 }
 
 void TestLengthController() {
-  using gufo::speculative::DFlashDraftPolicy;
-  using gufo::speculative::DFlashLengthController;
-  DFlashLengthController fixed(DFlashDraftPolicy::kFixed, 7);
+  using gufo::core::speculative::WidthMode;
+  using gufo::speculative::BlockAcceptance;
+  BlockAcceptance fixed(WidthMode::kFixed, 7);
   fixed.Observe(0, 7);
   Expect(fixed.Choose(100) == 7 && fixed.Choose(3) == 3 && fixed.Choose(0) == 0,
          "fixed blocks obey only the configured and remaining budgets");
@@ -49,7 +49,7 @@ void TestLengthController() {
     Expect(fixed.Choose(3, 131072, users) == 3,
            "batched verification cannot change a fixed block");
   for (const bool q8_target : {false, true}) {
-    DFlashLengthController adaptive(DFlashDraftPolicy::kAdaptive, 7, q8_target);
+    BlockAcceptance adaptive(WidthMode::kAdaptive, 7, q8_target);
     for (int round = 0; round < 32; ++round)
       adaptive.Observe(0, adaptive.Choose(7));
     Expect(adaptive.Choose(7) == 1, "rejections reduce wasted verification");
@@ -93,7 +93,7 @@ void TestLengthController() {
     Expect(rejected && adaptive.LastFullWidth() == saved_full_width,
            "restored full-block history must fit the configured draft limit");
   }
-  DFlashLengthController shallow(DFlashDraftPolicy::kAdaptive, 7);
+  BlockAcceptance shallow(WidthMode::kAdaptive, 7);
   const auto learned = shallow.State();
   Expect(
       shallow.Choose(7, 2048) > 3 && shallow.Choose(7, 2048, 2) == 3 &&
@@ -105,7 +105,7 @@ void TestLengthController() {
          "long-context attention cost reduces speculative overwork");
   for (const auto position : {0U, 2048U, 32768U, 65536U, 131072U}) {
     for (const auto budget : {0U, 1U, 2U, 7U}) {
-      DFlashLengthController replay(DFlashDraftPolicy::kAdaptive, 7);
+      BlockAcceptance replay(WidthMode::kAdaptive, 7);
       replay.Restore(learned);
       const auto expected = shallow.Choose(budget, position);
       Expect(replay.Choose(budget, position) == expected && expected <= budget,
@@ -119,7 +119,7 @@ void TestLengthController() {
              "cost evaluation does not mutate acceptance history");
     }
   }
-  DFlashLengthController q8(DFlashDraftPolicy::kAdaptive, 7, true);
+  BlockAcceptance q8(WidthMode::kAdaptive, 7, true);
   Expect(q8.Choose(7, 131072) == q8.Choose(7, 2048),
          "Q4 context calibration leaves the Q8 policy unchanged");
   for (const auto users : {2U, 6U, 8U})
@@ -129,7 +129,7 @@ void TestLengthController() {
              q8.Choose(7, 131072, 4) < q8.Choose(7, 2048, 4),
          "Q8 C4 accounts for separate verification launches and attention");
   for (const auto position : {0U, 32768U, 131072U}) {
-    DFlashLengthController replay(DFlashDraftPolicy::kAdaptive, 7, true);
+    BlockAcceptance replay(WidthMode::kAdaptive, 7, true);
     replay.Restore(q8.State());
     for (const auto budget : {0U, 1U, 3U, 7U})
       Expect(replay.Choose(budget, position, 4) ==
@@ -138,16 +138,15 @@ void TestLengthController() {
              "Q8 C4 replay preserves history and remaining budgets");
   }
   for (const std::size_t users : {2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
-    std::array<DFlashLengthController, 8> cohort{q8, q8, q8, q8,
-                                                 q8, q8, q8, q8};
-    std::array<const DFlashLengthController*, 8> controllers{};
+    std::array<BlockAcceptance, 8> cohort{q8, q8, q8, q8, q8, q8, q8, q8};
+    std::array<const BlockAcceptance*, 8> controllers{};
     for (std::size_t index = 0; index < users; ++index)
       controllers[index] = &cohort[index];
     std::array<std::uint32_t, 8> budgets{7, 7, 7, 7, 7, 7, 7, 7};
     const std::array<std::uint32_t, 8> positions{2048, 2048, 2048, 2048,
                                                  2048, 2048, 2048, 2048};
     const auto choose_cohort = [&] {
-      return DFlashLengthController::ChooseGreedyBatch(
+      return BlockAcceptance::ChooseGreedyBatch(
           std::span(controllers).first(users), std::span(budgets).first(users),
           std::span(positions).first(users));
     };
@@ -178,7 +177,7 @@ void TestLengthController() {
     budgets[1] = 0;
     Expect(!choose_cohort(), "an exhausted row falls back to private choices");
     budgets[1] = 7;
-    DFlashLengthController q8_fixed(DFlashDraftPolicy::kFixed, 7, true);
+    BlockAcceptance q8_fixed(WidthMode::kFixed, 7, true);
     controllers[1] = &q8_fixed;
     Expect(!choose_cohort(), "a fixed request keeps its own requested width");
     controllers[1] = &shallow;
@@ -229,7 +228,7 @@ void TestLengthController() {
       double expected = 0.0;
       double survival = 1.0;
       for (std::uint32_t accepted = 0; accepted <= width; ++accepted) {
-        DFlashLengthController estimate(DFlashDraftPolicy::kAdaptive, 7);
+        BlockAcceptance estimate(WidthMode::kAdaptive, 7);
         estimate.Restore(mean);
         estimate.Observe(accepted, width);
         const double mass =
@@ -433,9 +432,8 @@ void TestConcurrentBlocks(
     const QwenDFlashGpuDraftConfig policy{
         .max_context = 128,
         .max_draft_tokens = 7,
-        .policy = index % 2 == 0
-                      ? gufo::speculative::DFlashDraftPolicy::kAdaptive
-                      : gufo::speculative::DFlashDraftPolicy::kFixed};
+        .policy = index % 2 == 0 ? gufo::core::speculative::WidthMode::kAdaptive
+                                 : gufo::core::speculative::WidthMode::kFixed};
     backends[index] =
         QwenDFlashGpuDraftBackend::Create(draft_model, policy, &error);
     Expect(backends[index] != nullptr, error);
@@ -841,7 +839,7 @@ void CaptureAcceptanceTrace(
 void TestGreedyLookupGate(
     const std::shared_ptr<const gufo::hip::QwenDFlashGpuModel>& model) {
   using Token = gufo::tokenization::TokenId;
-  using Policy = gufo::speculative::DFlashDraftPolicy;
+  using Policy = gufo::core::speculative::WidthMode;
   const auto width = model->GetDFlashConfig().target_layer_ids.size() *
                      model->GetConfig().hidden_size;
   for (const auto policy : {Policy::kAdaptive, Policy::kFixed}) {
@@ -1061,7 +1059,7 @@ int main(int argc, const char* const* argv) {
     gufo::hip::QwenDFlashGpuDraftConfig config{
         .max_context = 512,
         .max_draft_tokens = 8,
-        .policy = gufo::speculative::DFlashDraftPolicy::kAdaptive,
+        .policy = gufo::core::speculative::WidthMode::kAdaptive,
     };
     auto backend = gufo::hip::QwenDFlashGpuDraftBackend::Create(dflash_model,
                                                                 config, &error);

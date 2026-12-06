@@ -11,7 +11,7 @@ struct TextDraftOptions {
   std::string mtp_model_path;
   std::string dflash_model_path;
   std::string draft_policy;
-  Count draft_tokens{speculative::kDefaultDraftTokens};
+  Count draft_tokens{core::speculative::kDefaultDraftTokens};
   Count min_draft_tokens{1};
 };
 
@@ -137,9 +137,8 @@ inline server::TextSpeculativeConfig StandaloneDraft(
   } else if (options.speculative_backend == "dflash2") {
     draft.backend = server::TextSpeculativeBackend::kDFlash;
     draft.draft_model_path = options.dflash_model_path;
-    draft.dflash_policy =
-        speculative::ParseDFlashDraftPolicy(options.draft_policy);
   }
+  draft.width_mode = core::speculative::ParseWidthMode(options.draft_policy);
   draft.max_draft_tokens = options.draft_tokens;
   draft.min_draft_tokens = options.min_draft_tokens;
   return draft;
@@ -172,10 +171,9 @@ void RegisterDraftOptions(ArgParser& parser, TextDraftOptions<Count>& opt,
   parser.AddOption("", "--dflash-model", "PATH",
                    "DFlash2 drafter GGUF or supported HF checkpoint",
                    "Speculative", &opt.dflash_model_path);
-  parser.AddOption(
-      "", "--draft-policy", "POLICY",
-      "DFlash2 block length: fixed or adaptive (default: adaptive)",
-      "Speculative", &opt.draft_policy);
+  parser.AddOption("", "--draft-policy", "POLICY",
+                   "Draft length: fixed or adaptive (default: adaptive)",
+                   "Speculative", &opt.draft_policy);
   parser.AddOption("", "--mtp-model", "PATH", "MTP draft head GGUF file",
                    "Speculative", &opt.mtp_model_path);
   const auto count_option = [&](std::string_view short_name,

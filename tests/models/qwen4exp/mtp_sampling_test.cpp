@@ -302,7 +302,7 @@ void CheckCalibratedCosts() {
     Require(perfect.Choose(7) == 7,
             "perfect acceptance did not retain the fastest measured width");
     for (unsigned depth : {0, 4096, 32768, 131072, 262144}) {
-      const auto costs = qfn::MtpCycleCosts(kCosts, depth, c);
+      const auto costs = kCosts(depth, c);
       Require(costs[0] > 0, "AR baseline cost is not positive");
       for (std::size_t i = 1; i < costs.size(); ++i)
         Require(std::isfinite(costs[i]) && costs[i] > costs[i - 1],
@@ -328,8 +328,8 @@ void CheckSampledSubsetCosts() {
   Require(single.Choose(7, 0, 0, true) > single.Choose(7),
           "cheaper sampled proposals did not widen a profitable chain");
   for (unsigned context : {0, 2048, 4096, 32768, 131072, 262144}) {
-    const auto full = qfn::MtpCycleCosts(kCosts, context, 1);
-    const auto subset = qfn::MtpCycleCosts(kCosts, context, 1, true);
+    const auto full = kCosts(context, 1);
+    const auto subset = kCosts(context, 1, true);
     for (unsigned width = 1; width < subset.size(); ++width) {
       Require(std::isfinite(subset[width]) && subset[width] > subset[width - 1],
               "sampled-head extrapolation crosses verification widths");
@@ -338,8 +338,7 @@ void CheckSampledSubsetCosts() {
                 "sampled-head cost lost its measured relative saving");
     }
     for (unsigned c = 2; c <= 8; ++c)
-      Require(qfn::MtpCycleCosts(kCosts, context, c, true) ==
-                  qfn::MtpCycleCosts(kCosts, context, c),
+      Require(kCosts(context, c, true) == kCosts(context, c),
               "C1 sampled-head calibration changed a concurrent cost");
     for (unsigned budget = 0; budget <= 8; ++budget) {
       Require(configured_8.Choose(budget, context, 0, true) ==
@@ -909,6 +908,13 @@ void CheckConfidenceRule() {
   // Three shallow depths continue at 0.6 and keep at 0.3 (Kyojin TierRule),
   // deeper ones continue at 0.9 and keep at 0.4; the first draft is always
   // kept.
+  using gufo::core::speculative::WidthMode;
+  qfn::MtpLengthController fixed(kCosts, 7, 1, WidthMode::kFixed);
+  for (int i = 0; i < 10; ++i)
+    fixed.Observe(0, 7);
+  Require(fixed.VerificationRows(8, true, {}, false, 0, 1) == 8 &&
+              fixed.VerificationRows(2, true, {}, false, 0, 1) == 2,
+          "fixed proposals obey the request budget through rejection");
   using Rule = qfn::MtpConfidenceRule;
   const auto run = [](std::initializer_list<double> probabilities) {
     Rule rule;
@@ -955,32 +961,30 @@ void CheckConfidenceRule() {
   // Scope: a serial greedy cycle after its first observed cycle. The session
   // count is not an input: a lone request on a four-session server drafts as
   // on a one-session server.
-  using qfn::MtpConfidenceRuleApplies;
   const qfn::MtpCycleScope lone{.occupancy = 1, .explored = true};
-  Require(MtpConfidenceRuleApplies(lone),
+  Require(lone.ConfidenceApplies(),
           "a lone greedy request uses the confidence rule");
   auto first = lone;
   first.explored = false;
-  Require(!MtpConfidenceRuleApplies(first),
+  Require(!first.ConfidenceApplies(),
           "the first cycle keeps the controller width");
   auto sampled = lone;
   sampled.sampled = true;
-  Require(!MtpConfidenceRuleApplies(sampled),
+  Require(!sampled.ConfidenceApplies(),
           "sampled requests keep the length controller");
   auto planned = lone;
   planned.planned_batch = true;
   auto deferred = lone;
   deferred.deferred_head = true;
-  Require(
-      !MtpConfidenceRuleApplies(planned) && !MtpConfidenceRuleApplies(deferred),
-      "planned and batched cycles keep their width");
+  Require(!planned.ConfidenceApplies() && !deferred.ConfidenceApplies(),
+          "planned and batched cycles keep their width");
   auto cohort = lone;
   cohort.occupancy = 2;
-  Require(!MtpConfidenceRuleApplies(cohort),
+  Require(!cohort.ConfidenceApplies(),
           "a cycle priced for a cohort keeps the controller");
   auto unpriced = lone;
   unpriced.occupancy = 0;
-  Require(MtpConfidenceRuleApplies(unpriced),
+  Require(unpriced.ConfidenceApplies(),
           "occupancy 0 counts as decoding alone, as upstream's <= 1");
 }
 

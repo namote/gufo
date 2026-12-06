@@ -256,6 +256,10 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       {"speculative", int(mode == core::SessionMode::kSpeculative)},
       {"draft_width", model_->executor_->max_speculative()}};
   server::AppendLayoutIdentity(identity_, fields);
+  if (mode == core::SessionMode::kSpeculative &&
+      model_->options_.width_mode == core::speculative::WidthMode::kFixed)
+    server::AppendLayoutIdentity(
+        identity_, std::array{server::IdentityField{"draft_policy", "fixed"}});
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
 }

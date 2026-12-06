@@ -98,8 +98,7 @@ std::uint64_t QwenGpuArena::RecurrentIoIdentity() const noexcept {
          live_recurrent_;
 }
 
-void QwenGpuArena::SetDraftWidth(std::uint32_t width) {
-  const auto rows = std::max(kDefaultSsmReplayRows, std::size_t{width} + 1);
+void QwenGpuArena::RequireReplayRows(std::size_t rows) {
   if (rows > replay_rows_ && d_ssm_replay_qkv_)
     throw std::logic_error("cannot grow an active SSM replay log");
   replay_rows_ = std::max(replay_rows_, rows);

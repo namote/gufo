@@ -113,6 +113,10 @@ void TestInvalidFlags() {
     if (parsed)
       assert(parsed->draft_policy == policy);
   }
+  const std::array<const char*, 6> fixed_mtp = {"--speculative",  "mtp",
+                                                "--mtp-model",    "draft.gguf",
+                                                "--draft-policy", "fixed"};
+  assert(gufo::cli::ParsePromptOptions(fixed_mtp, &err).has_value());
   const std::array<const char*, 2> policy_without_backend = {"--draft-policy",
                                                              "adaptive"};
   assert(!gufo::cli::ParsePromptOptions(policy_without_backend, &err));

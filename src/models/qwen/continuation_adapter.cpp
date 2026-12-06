@@ -448,7 +448,8 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
   auto executor = std::make_unique<hip::QwenGpuExecutor>(
       model_, context_, policy_, pass_scratch_, kv_pool_);
   if (draft_model_)
-    executor->arena_.SetDraftWidth(draft_config_.max_draft_tokens);
+    executor->arena_.RequireReplayRows(
+        std::size_t{draft_config_.max_draft_tokens} + 1);
   // Prepare the rollback pair before readiness. Pinning the current buffer
   // for a prefill pass then requires neither an allocation nor a state copy.
   executor->arena_.AllocateRecurrentSnapshot();

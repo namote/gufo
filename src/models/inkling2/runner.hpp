@@ -11,6 +11,7 @@
 #include "src/cache/component_resources.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/speculative/draft_policy.hpp"
 #include "src/core/text/text_model_runner.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/dspark_shape.hpp"
@@ -43,6 +44,8 @@ struct Inkling2RunnerOptions {
   std::string dspark_model_path;
   /// Proposals per DSpark cycle (--draft-tokens).
   std::uint32_t max_draft_tokens{dsp::kBlock - 1};
+  core::speculative::WidthMode width_mode{
+      core::speculative::WidthMode::kAdaptive};
   /// The image encoder (--mmproj); empty for text only.
   std::string vision_model_path;
   /// `--lora` adapters, selectable per request (Engine::AttachLoras).

@@ -238,25 +238,13 @@ word table and uses workspace reserved with its adapter bank.
 
 ## 6. Speculative decoding
 
-One module, `src/core/speculative`, three parts:
+Two contracts live in `src/core/speculative`.
 
-- `DraftProvider`: propose up to k tokens with probabilities for a session;
-  report its cost per proposed token. Implementations: MTP head, DFlash
-  drafter, DSpark, prompt lookup. A provider is a layer graph run by the same
-  executor, not its own engine.
-- `Verifier`: run the target on the draft in one verify pass, accept the
-  longest valid prefix under the sampling rule, roll back the rest.
-- `WidthPolicy`: choose k to maximize expected emitted tokens per unit cost,
-  from the provider's measured cost and the running acceptance rate. One
-  implementation. A model without a measured cost table uses a default
-  computed from its shape, marked `TEMPORARY(unmeasured)`, never another
-  model's table.
+- `DraftProvider` proposes from an anchor and checkpoints the request state it can restore. DFlash selects a block, MTP advances a chain, and DSpark advances Markov rows. Each binds its draft pass at load. A provider can also supply exact proposals from prompt lookup.
+- `VerificationLoop` runs target verification, accepts a prefix, retains target rows, then commits the draft state and publishes the result. A failed lane never contributes rows to a batch commit. An untouched lane can recover its private state and retry independently.
 
-**Replaces:** `qwen4exp/runtime/executor_mtp.cpp` (851 lines),
-`mtp_policy.hpp`, `mtp_costs.hpp` (Qwen4 uses the Flash-Next table);
-`qwen/speculative/{draft_backend.hpp,speculative_verifier.*}` (2250 lines,
-27B only) moves to core as the starting interface; `inkling2/dspark.cpp`
-width control and `dspark_policy.hpp`; `qwen/dflash_policy.hpp`.
+The shared `WidthPolicy` implements fixed and adaptive draft lengths. It prices feasible rows using the provider's measurements and acceptance history. Models own measured costs and calibration data. Kernel shape rules bound feasible rows.
+
 ## 7. Cache identity
 
 One generator in `src/cache/identity`. Every persisted or shared state key is

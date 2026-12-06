@@ -7,8 +7,8 @@
 #include <tuple>
 
 #include "src/core/text/capacities.hpp"
+#include "src/families/qwen/draft_costs.hpp"
 #include "src/models/qwen/continuation_frontier.hpp"
-#include "src/models/qwen/dflash_policy.hpp"
 
 namespace qwen = gufo::models::qwen;
 namespace hip = gufo::hip;
@@ -229,8 +229,8 @@ void CheckKvarnRows() {
 }  // namespace
 int main() {
   static_assert(gufo::core::Capacities::FromRows(20, 120, 9).batch == 12);
-  gufo::speculative::DFlashLengthController fixed(
-      gufo::speculative::DFlashDraftPolicy::kFixed, 17);
+  gufo::speculative::BlockAcceptance fixed(
+      gufo::core::speculative::WidthMode::kFixed, 17);
   Require(fixed.Choose(21) == 17 && fixed.Choose(9) == 9,
           "wide DFlash depth and request budget");
 

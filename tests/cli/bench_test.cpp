@@ -133,6 +133,11 @@ void TestInvalidDepth() {
       Expect(parsed->draft_policy == policy,
              "DFlash benchmark retains the requested controller");
   }
+  const std::array<const char*, 6> fixed_mtp = {"--speculative",  "mtp",
+                                                "--mtp-model",    "draft.gguf",
+                                                "--draft-policy", "fixed"};
+  Expect(gufo::cli::ParseBenchOptions(fixed_mtp, &error).has_value(),
+         "MTP accepts fixed draft width");
   const std::array<const char*, 2> policy_without_backend = {"--draft-policy",
                                                              "adaptive"};
   Expect(!gufo::cli::ParseBenchOptions(policy_without_backend, &error),
