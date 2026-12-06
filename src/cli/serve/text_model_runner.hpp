@@ -164,7 +164,8 @@ public:
 
   TextRunnerPool(
       std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
-      std::optional<TextRunnerDiskCacheOptions> disk_cache = std::nullopt);
+      std::optional<TextRunnerDiskCacheOptions> disk_cache = std::nullopt,
+      std::size_t* pending_device_bytes = nullptr);
   ~TextRunnerPool();
 
   TextRunnerPool(const TextRunnerPool&) = delete;

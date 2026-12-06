@@ -2698,6 +2698,48 @@ void TestPendingLimitsRejectBeforeStateAdmission() {
          "accepted work survives a queue rejection");
 }
 
+void TestTwoModelsShareServerLimits() {
+  TextSchedulerPolicy policy{
+      .max_pending_requests = 2,
+      .max_pending_requests_per_client = 1,
+      .max_buffered_output_bytes_total = 12,
+      .server_budget = gufo::server::MakeTextServerBudget(12, 2)};
+  auto control = std::make_shared<FakeControl>();
+  control->block_advance_label = 1;
+  auto first = MakeScheduler(control, 1, {}, policy);
+  auto second = MakeScheduler(std::make_shared<FakeControl>(), 1, {}, policy);
+  auto active = first->Submit({1}, 4, 0.0F, {}, true, ClientMetadata("active"));
+  control->WaitForAdvance(1);
+  auto queued = first->Submit({2}, 1, 0.0F, {}, false, ClientMetadata("a"));
+  const auto refused = [&](const char* client,
+                           TextGenerationErrorCode expected) {
+    try {
+      (void)second->Submit({4}, 1, 0.0F, {}, false, ClientMetadata(client));
+    } catch (const TextGenerationError& error) {
+      return error.code() == expected;
+    }
+    return false;
+  };
+  Expect(refused("a", TextGenerationErrorCode::kClientQueueFull),
+         "client quota spans models");
+  auto also_queued =
+      first->Submit({3}, 1, 0.0F, {}, false, ClientMetadata("b"));
+  Expect(refused("c", TextGenerationErrorCode::kQueueFull),
+         "pending limit spans models");
+  control->ReleaseAdvance();
+  (void)queued.Wait();
+  (void)also_queued.Wait();
+  Expect(second->buffered_output_bytes() == 12,
+         "unread output shares the server budget");
+  (void)active.Wait();
+  Expect(second->buffered_output_bytes() == 0,
+         "consuming output releases shared bytes");
+  Expect(second->Submit({4}, 1, 0.0F, {}, false, ClientMetadata("a"))
+                 .Wait()
+                 .tokens == ExpectedTokens(4, 1),
+         "the other model can reuse the released queue quota");
+}
+
 void TestPendingClientsAreRoundRobinAndIndividuallyBounded() {
   auto control = std::make_shared<FakeControl>();
   control->block_advance_label = 1;
@@ -5173,6 +5215,7 @@ int main() {
   }
   TestNonIncrementalRunnerFallsBackSafely();
   TestPendingLimitsRejectBeforeStateAdmission();
+  TestTwoModelsShareServerLimits();
   TestPendingClientsAreRoundRobinAndIndividuallyBounded();
   TestExpiredQueuedRequestNeverConsumesState();
   TestSlowConsumerOutputIsBoundedAndReclaimed();

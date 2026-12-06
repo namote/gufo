@@ -46,6 +46,8 @@ public:
   Slot(Slot&&) = delete;
   Slot& operator=(Slot&&) = delete;
   [[nodiscard]] virtual bool IsValid() const noexcept = 0;
+  // Device storage already owned by this slot when it is created.
+  [[nodiscard]] virtual std::size_t ResidentDeviceBytes() const { return 0; }
   // Nonblocking hint for cold slot selection. A cancelled request may have
   // restored its logical frontier while already-submitted device work drains.
   [[nodiscard]] virtual bool ExecutionComplete() const noexcept { return true; }

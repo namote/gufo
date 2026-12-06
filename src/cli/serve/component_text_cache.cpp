@@ -20,6 +20,14 @@ ComponentTextCache::~ComponentTextCache() {
   impl_->queue->Drain();
   (void)WriteBackIdle(std::chrono::milliseconds::zero());
 }
+std::size_t ComponentTextCache::DeferredDeviceBytes(
+    std::size_t per_slot) const {
+  std::size_t deferred = 0;
+  for (const auto& entry : impl_->entries)
+    deferred +=
+        per_slot - std::min(per_slot, entry->slot->InitialDeviceBytes());
+  return deferred;
+}
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();
 }

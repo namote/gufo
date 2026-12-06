@@ -86,9 +86,12 @@ public:
     const std::lock_guard lock(mutex_);
     output_ = std::move(text);
   }
-  std::string model_id() const override { return "test"; }
+  explicit FakeBackend(std::vector<std::string> ids = {"test"})
+      : names(std::move(ids)) {}
+  std::string model_id() const override { return names.front(); }
   std::vector<std::string> model_ids() const override { return names; }
-  std::vector<std::string> names{"test"};
+  std::vector<std::string> names;
+  bool track_cached_prompt{false};
   bool ready() const override { return true; }
   bool device_lost() const override { return lost.load(); }
   bool supports_images() const override { return image_support.load(); }
@@ -317,6 +320,9 @@ public:
     }
     {
       const std::lock_guard lock(mutex_);
+      result.cached_prompt_tokens =
+          track_cached_prompt ? (last_.prompt == prompt ? prompt.size() : 0)
+                              : 8;
       last_ = {.prompt = std::string(prompt),
                .max_tokens = limit,
                .sampling = sampling,
@@ -326,8 +332,7 @@ public:
       result.text = output_;
     }
     result.prompt_tokens = 10;
-    result.cached_prompt_tokens = 8;
-    result.cache_hit = true;
+    result.cache_hit = result.cached_prompt_tokens > 0;
     result.draft_accepted_tokens = 4;
     result.draft_rounds = 2;
     result.draft_tokens = 8;
@@ -407,10 +412,19 @@ class RunningServer {
 public:
   explicit RunningServer(gufo::server::HttpServerOptions options = {},
                          bool handle_signals = false,
-                         std::string host = "127.0.0.1")
-      : backend(std::make_shared<FakeBackend>()),
-        server(std::move(host), 0, backend, nullptr, nullptr, nullptr,
-               std::move(options)) {
+                         std::string host = "127.0.0.1",
+                         std::vector<std::shared_ptr<FakeBackend>> models =
+                             {std::make_shared<FakeBackend>()})
+      : backend(models.front()),
+        server(
+            std::move(host), 0,
+            [&] {
+              gufo::server::TextBackends table;
+              for (const auto& model : models)
+                gufo::server::AddTextBackend(table, model);
+              return table;
+            }(),
+            nullptr, nullptr, nullptr, std::move(options)) {
     server.add("GET", "/peer", [](const auto& request, auto&) {
       return gufo::server::HttpResponse{.body = request.client_id};
     });

@@ -35,11 +35,13 @@ public:
 
   bool load(const TextModelSpec& spec, std::string* error,
             TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {});
+            TextSchedulerPolicy scheduler_policy = {},
+            std::size_t* pending_device_bytes = nullptr);
 #if defined(ENGINE_ENABLE_HIP)
   bool load(const TextModelBuilder& build, const TextModelSpec& spec,
             std::string* error, TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {});
+            TextSchedulerPolicy scheduler_policy = {},
+            std::size_t* pending_device_bytes = nullptr);
 #endif
   /// Stable model identifier used in API responses.
   [[nodiscard]] std::string model_id() const override;

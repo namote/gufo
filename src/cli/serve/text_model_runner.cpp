@@ -118,6 +118,7 @@ struct ValidatedRunner {
   std::shared_ptr<TextModelRunner> runner;
   TextRunnerDescriptor descriptor;
   std::vector<TextExecutionPlan> plans;
+  TextRunnerResourceClaim claim;
 };
 
 std::optional<std::size_t> PerStateReservationBytes(
@@ -136,7 +137,8 @@ std::optional<std::size_t> PerStateReservationBytes(
 }
 
 ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
-                               std::size_t state_count) {
+                               std::size_t state_count,
+                               const std::size_t* pending_device_bytes) {
   if (runner == nullptr) {
     throw std::invalid_argument("text model runner must not be null");
   }
@@ -175,43 +177,54 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
   }
 
   auto resources = runner->ResourceClaim();
-  // Release optional device copies when doing so admits the configured
-  // sessions.
-  if (const auto reservation = PerStateReservationBytes(resources);
-      resources.state_capacity_bytes.has_value() && reservation.has_value() &&
-      *reservation != 0 &&
-      state_count > *resources.state_capacity_bytes / *reservation &&
-      runner->ReleaseOptionalDeviceMemory() != 0)
+  const auto available = [&]() -> std::optional<std::size_t> {
+    const auto free = resources.state_capacity_bytes.value_or(0);
+    const auto prior = pending_device_bytes ? *pending_device_bytes : 0;
+    if (prior > free || resources.deferred_shared_bytes > free - prior)
+      return std::nullopt;
+    return free - prior - resources.deferred_shared_bytes;
+  };
+  const auto exceeds = [&] {
+    const auto room = available();
+    return resources.state_capacity_bytes &&
+           (!room || PerStateReservationBytes(resources).value_or(0) >
+                         *room / state_count);
+  };
+  if (exceeds() && runner->ReleaseOptionalDeviceMemory() != 0)
     resources = runner->ResourceClaim();
   const auto per_state_reservation = PerStateReservationBytes(resources);
-  if (resources.state_capacity_bytes.has_value() &&
-      per_state_reservation.has_value()) {
-    const std::size_t per_request = *per_state_reservation;
-    const std::size_t capacity = *resources.state_capacity_bytes;
-    if (per_request != 0 && state_count > capacity / per_request) {
-      const auto describe = [](std::size_t bytes) {
-        std::ostringstream text;
-        text << bytes << " bytes (" << std::fixed << std::setprecision(1)
-             << static_cast<double>(bytes) / static_cast<double>(1ULL << 30)
-             << " GiB)";
-        return text.str();
-      };
-      const std::size_t fitting = capacity / per_request;
-      std::ostringstream message;
-      message << "text runner request-state claim exceeds state capacity: "
-              << state_count << " sessions at " << descriptor.max_context
-              << "-token context need " << describe(per_request)
-              << " each, but only " << describe(capacity)
-              << " of device memory is available; ";
-      if (fitting == 0) {
-        message << "no session fits at this context, reduce --context";
-      } else {
-        message << "at most " << fitting
-                << (fitting == 1 ? " session fits" : " sessions fit")
-                << " at this context, reduce --sessions or --context";
-      }
-      throw std::invalid_argument(message.str());
+  if (pending_device_bytes && !resources.state_capacity_bytes &&
+      (per_state_reservation || resources.deferred_shared_bytes))
+    throw std::runtime_error(
+        "cannot determine available device memory for model load");
+  if (exceeds()) {
+    const std::size_t per_request = per_state_reservation.value_or(0);
+    const std::size_t capacity = available().value_or(0);
+    if (!per_request)
+      throw std::invalid_argument(
+          "loaded models exceed available device memory");
+    const auto describe = [](std::size_t bytes) {
+      std::ostringstream text;
+      text << bytes << " bytes (" << std::fixed << std::setprecision(1)
+           << static_cast<double>(bytes) / static_cast<double>(1ULL << 30)
+           << " GiB)";
+      return text.str();
+    };
+    const std::size_t fitting = capacity / per_request;
+    std::ostringstream message;
+    message << "text runner request-state claim exceeds state capacity: "
+            << state_count << " sessions at " << descriptor.max_context
+            << "-token context need " << describe(per_request)
+            << " each, but only " << describe(capacity)
+            << " of device memory is available; ";
+    if (fitting == 0) {
+      message << "no session fits at this context, reduce --context";
+    } else {
+      message << "at most " << fitting
+              << (fitting == 1 ? " session fits" : " sessions fit")
+              << " at this context, reduce --sessions or --context";
     }
+    throw std::invalid_argument(message.str());
   }
 
   auto plans = runner->SupportedPlans();
@@ -252,6 +265,7 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
       .runner = std::move(runner),
       .descriptor = std::move(descriptor),
       .plans = std::move(plans),
+      .claim = resources,
   };
 }
 
@@ -259,17 +273,34 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
 
 struct TextRunnerPool::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner, std::size_t state_count,
-       std::optional<TextRunnerDiskCacheOptions> disk_cache_options)
-      : validated(ValidateRunner(std::move(model_runner), state_count)) {
+       std::optional<TextRunnerDiskCacheOptions> disk_cache_options,
+       std::size_t* pending_device_bytes)
+      : validated(ValidateRunner(std::move(model_runner), state_count,
+                                 pending_device_bytes)) {
     // No RAM checkpoint tier (only per-slot rewind points and held prompt
     // ends, as retained device rows and snapshot-pool arenas): the host
     // ceiling bounds what the slots pin as they allocate
     // (ComponentTextCache).
-    const auto resources = validated.runner->ResourceClaim();
+    const auto& resources = validated.claim;
     const auto ceiling = resources.retained_snapshot_ceiling_bytes.value_or(
         resources.retained_snapshot_capacity_bytes.value_or(0));
     component_cache = std::make_unique<ComponentTextCache>(
         validated.runner, state_count, disk_cache_options, ceiling);
+    if (pending_device_bytes && resources.state_capacity_bytes) {
+      const auto after = validated.runner->ResourceClaim();
+      if (!after.state_capacity_bytes)
+        throw std::runtime_error(
+            "cannot determine available device memory after model load");
+      const auto free = *after.state_capacity_bytes;
+      const auto deferred = component_cache->DeferredDeviceBytes(
+          PerStateReservationBytes(resources).value_or(0));
+      if (*pending_device_bytes > free ||
+          deferred > free - *pending_device_bytes ||
+          after.deferred_shared_bytes > free - *pending_device_bytes - deferred)
+        throw std::invalid_argument(
+            "loaded models exceed available device memory");
+      *pending_device_bytes += deferred + after.deferred_shared_bytes;
+    }
     component_disk = disk_cache_options.has_value();
     if (disk_cache_options) {
       shared_prefix_min_tokens = disk_cache_options->shared_prefix_min_tokens;
@@ -1477,9 +1508,11 @@ void TextRunnerPool::Request::Invalidate() noexcept {
 
 TextRunnerPool::TextRunnerPool(
     std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
-    std::optional<TextRunnerDiskCacheOptions> disk_cache)
+    std::optional<TextRunnerDiskCacheOptions> disk_cache,
+    std::size_t* pending_device_bytes)
     : impl_(std::make_unique<Impl>(std::move(runner), state_count,
-                                   std::move(disk_cache))) {}
+                                   std::move(disk_cache),
+                                   pending_device_bytes)) {}
 
 TextRunnerPool::~TextRunnerPool() = default;
 

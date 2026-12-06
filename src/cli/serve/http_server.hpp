@@ -6,8 +6,10 @@
 #include <cctype>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -16,6 +18,7 @@
 
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
+#include "src/core/json.hpp"
 
 namespace gufo::server {
 
@@ -37,6 +40,14 @@ struct HttpRequest {
   std::string request_id{};
   /// Transport-derived peer address, never read from client headers.
   std::string client_id{"anonymous"};
+
+  // The router hands the parsed POST body to the selected text handler.
+  mutable std::optional<json::Value> routed_body{};
+  [[nodiscard]] json::Value ParseBody() const {
+    if (routed_body)
+      return std::move(*std::exchange(routed_body, std::nullopt));
+    return json::parse(body);
+  }
 
   /// URL-decoded value of a query param, or "" if absent.
   std::string query_param(const std::string& key) const;
@@ -91,6 +102,11 @@ struct HttpResponse {
 using Handler =
     std::function<HttpResponse(const HttpRequest&, TextGenerationBackend&)>;
 
+using TextBackends =
+    std::map<std::string, std::shared_ptr<TextGenerationBackend>>;
+void AddTextBackend(TextBackends& table,
+                    std::shared_ptr<TextGenerationBackend> backend);
+
 struct HttpServerOptions {
   std::size_t max_request_body_bytes{static_cast<std::size_t>(8) * 1024 * 1024};
   std::size_t max_connections{16};
@@ -100,7 +116,8 @@ struct HttpServerOptions {
   bool allow_profile_updates{false};
   /// `--collect-dir`: the activation collection jobs
   /// (/v1/abliteration/jobs); without them those paths are 404.
-  std::shared_ptr<CollectionJobService> collection_jobs{};
+  std::map<std::string, std::shared_ptr<CollectionJobService>>
+      collection_jobs{};
   std::chrono::milliseconds sse_heartbeat_interval{std::chrono::seconds(15)};
   /// Called once, on the listener or a request thread, when the text backend or
   /// the embedding service reports a lost device. Health, readiness and
@@ -118,6 +135,13 @@ class HttpServer {
 public:
   HttpServer(std::string host, int port,
              std::shared_ptr<TextGenerationBackend> backend,
+             std::shared_ptr<VideoJobService> video_jobs = nullptr,
+             std::shared_ptr<TtsService> tts = nullptr,
+             std::shared_ptr<AsrService> asr = nullptr,
+             HttpServerOptions options = {},
+             std::shared_ptr<ImageService> images = nullptr,
+             std::shared_ptr<EmbeddingService> embeddings = nullptr);
+  HttpServer(std::string host, int port, TextBackends backends,
              std::shared_ptr<VideoJobService> video_jobs = nullptr,
              std::shared_ptr<TtsService> tts = nullptr,
              std::shared_ptr<AsrService> asr = nullptr,
@@ -148,6 +172,8 @@ private:
   struct ConnectionWorker;
 
   HttpResponse handle_request(const HttpRequest& req);
+  HttpResponse dispatch(const HttpRequest& req, const Handler& handler,
+                        bool json_body);
   bool device_lost();
   /// The body bytes `req` may send: max_request_body_bytes, raised to the
   /// abliteration profile cap for an authorized profile upload.
@@ -158,7 +184,8 @@ private:
 
   std::string host_;
   int port_;
-  std::shared_ptr<TextGenerationBackend> backend_;
+  TextBackends backends_;
+  bool single_model_;
   std::shared_ptr<VideoJobService> video_jobs_;
   std::shared_ptr<TtsService> tts_;
   std::shared_ptr<AsrService> asr_;

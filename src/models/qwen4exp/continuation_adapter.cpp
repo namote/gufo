@@ -64,6 +64,9 @@ public:
     if (written != nullptr)
       (void)hipEventDestroy(written);
   }
+  std::size_t ResidentDeviceBytes() const override {
+    return session->AllocatedBytes();
+  }
   bool IsValid() const noexcept override {
     return RestoreSlot::IsValid() && (guarding || session->IsValid());
   }

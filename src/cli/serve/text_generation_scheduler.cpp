@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -32,16 +33,6 @@
 #include "src/core/logging.hpp"
 
 namespace gufo::server {
-namespace {
-
-constexpr std::size_t kDecodeProgressInterval = 50;
-constexpr std::size_t kKvDecodeWindow = 4096;
-/// Prompt tokens a scoring request leaves for its scoring passes.
-constexpr std::size_t kScoringPromptTailTokens = 1024;
-/// Scoring requests one work unit takes at most.
-constexpr std::size_t kScoringBatchRequests = 32;
-constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
-
 /// Streamed output buffered for consumers, server-wide. The total is shared
 /// by every streaming request, but a full total charges only the lagging
 /// streams: a request whose own backlog stays within its fair share (the
@@ -49,15 +40,18 @@ constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 /// is then reserved beyond the total, up to one fair share per session over
 /// it (`hard_limit`, twice the total): memory stays bounded however many
 /// unread streams a client leaves open.
-struct OutputBudget {
-  explicit OutputBudget(std::size_t byte_limit)
+struct TextServerBudget {
+  explicit TextServerBudget(std::size_t byte_limit)
       : limit(byte_limit), fair_share(byte_limit), hard_limit(byte_limit) {}
 
   /// Sets the fair share for `sessions`; before any request is submitted.
   void SetSessions(std::size_t sessions) noexcept {
     sessions = std::max<std::size_t>(1, sessions);
     fair_share = std::max<std::size_t>(1, limit / sessions);
-    hard_limit = limit + std::min(limit, fair_share * sessions);
+    const auto extra = std::min(limit, fair_share * sessions);
+    hard_limit =
+        limit +
+        std::min(extra, std::numeric_limits<std::size_t>::max() - limit);
   }
 
   [[nodiscard]] bool TryReserve(std::size_t bytes) noexcept {
@@ -108,6 +102,18 @@ struct OutputBudget {
     }
   }
 
+  // Queue mutations take the owning scheduler's mutex before this mutex.
+  std::mutex queue_mutex;
+  std::size_t pending{};
+  std::map<std::string, std::size_t> clients;
+  void Dequeue(const std::string& id, std::size_t count = 1) {
+    const std::lock_guard lock(queue_mutex);
+    auto client = clients.find(id);
+    pending -= count;
+    if ((client->second -= count) == 0)
+      clients.erase(client);
+  }
+
   const std::size_t limit;
   /// The total over the sessions, and the most the total may reach through
   /// fair shares; set once before any request is submitted.
@@ -116,6 +122,23 @@ struct OutputBudget {
   std::atomic<std::size_t> buffered_bytes{0};
   std::atomic<std::size_t> max_buffered_bytes{0};
 };
+
+std::shared_ptr<TextServerBudget> MakeTextServerBudget(std::size_t output_bytes,
+                                                       std::size_t sessions) {
+  auto budget = std::make_shared<TextServerBudget>(output_bytes);
+  budget->SetSessions(sessions);
+  return budget;
+}
+
+namespace {
+
+constexpr std::size_t kDecodeProgressInterval = 50;
+constexpr std::size_t kKvDecodeWindow = 4096;
+/// Prompt tokens a scoring request leaves for its scoring passes.
+constexpr std::size_t kScoringPromptTailTokens = 1024;
+/// Scoring requests one work unit takes at most.
+constexpr std::size_t kScoringBatchRequests = 32;
+constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 
 struct ScheduledRequest;
 
@@ -157,7 +180,7 @@ struct ScheduledRequest {
   std::optional<TextGenerationScheduler::Clock::time_point> deadline;
   std::size_t max_output_bytes{0};
   std::size_t max_buffered_output_bytes{0};
-  std::shared_ptr<OutputBudget> output_budget;
+  std::shared_ptr<TextServerBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
 
   std::atomic<bool> cancellation_requested{false};
@@ -663,14 +686,16 @@ struct TextGenerationScheduler::Impl {
         runner_pool(std::move(model_runner_pool)),
         prefill_policy(model_prefill_policy),
         scheduler_policy(model_scheduler_policy),
-        output_budget(std::make_shared<OutputBudget>(
-            model_scheduler_policy.max_buffered_output_bytes_total)) {
+        output_budget(model_scheduler_policy.server_budget) {
     if (runner_pool == nullptr) {
       throw std::invalid_argument(
           "text generation scheduler runner pool must not be null");
     }
     sessions = std::make_shared<SessionTable>(runner_pool->capacity());
-    output_budget->SetSessions(runner_pool->capacity());
+    if (!output_budget)
+      output_budget =
+          MakeTextServerBudget(scheduler_policy.max_buffered_output_bytes_total,
+                               runner_pool->capacity());
     if (prefill_policy.decode_active_tokens == 0) {
       throw std::invalid_argument(
           "active-decode prefill budget must be at least one token");
@@ -848,6 +873,7 @@ struct TextGenerationScheduler::Impl {
     }
     request->counted_processing = true;
     counters->requests_processing.fetch_add(1, std::memory_order_relaxed);
+    output_budget->Dequeue(request->client_id);
     SetQueuedCountLocked(queued_count - 1);
     if (!client.requests.empty()) {
       queued_clients.push_back(std::move(client));
@@ -865,6 +891,7 @@ struct TextGenerationScheduler::Impl {
       if (queued == client->requests.end()) {
         continue;
       }
+      output_budget->Dequeue(request->client_id);
       client->requests.erase(queued);
       SetQueuedCountLocked(queued_count - 1);
       if (client->requests.empty()) {
@@ -2875,6 +2902,7 @@ struct TextGenerationScheduler::Impl {
       const std::lock_guard<std::mutex> lock(queue_mutex);
       remaining_queued.reserve(queued_count);
       for (auto& client : queued_clients) {
+        output_budget->Dequeue(client.client_id, client.requests.size());
         std::move(client.requests.begin(), client.requests.end(),
                   std::back_inserter(remaining_queued));
       }
@@ -3419,7 +3447,7 @@ struct TextGenerationScheduler::Impl {
   TextPrefillPolicy prefill_policy;
   TextSchedulerPolicy scheduler_policy;
   detail::PublicationWaitEstimate publication_prefill;
-  std::shared_ptr<OutputBudget> output_budget;
+  std::shared_ptr<TextServerBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
   bool incremental_prefill_supported{false};
   /// TextRunnerCapabilities::lone_prefill_tokens.
@@ -3843,41 +3871,48 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       throw TextGenerationError(TextGenerationErrorCode::kDeviceLost,
                                 kDeviceLostMessage);
     }
-    if (impl_->queued_count >= impl_->scheduler_policy.max_pending_requests) {
+    auto& budget = *impl_->output_budget;
+    const std::lock_guard budget_lock(budget.queue_mutex);
+    const auto used = budget.clients.find(request->client_id);
+    if (budget.pending >= impl_->scheduler_policy.max_pending_requests) {
       refused = true;
       refusal_code = TextGenerationErrorCode::kQueueFull;
       refusal_message = "text generation pending queue is full";
       refusal_reason = "queue_full";
-      decision_queued = impl_->queued_count;
+      decision_queued = budget.pending;
     } else {
-      auto client = std::find_if(
-          impl_->queued_clients.begin(), impl_->queued_clients.end(),
-          [&](const PendingClient& pending) {
-            return pending.client_id == request->client_id;
-          });
-      if (client != impl_->queued_clients.end() &&
-          client->requests.size() >=
+      if (used != budget.clients.end() &&
+          used->second >=
               impl_->scheduler_policy.max_pending_requests_per_client) {
         refused = true;
         refusal_code = TextGenerationErrorCode::kClientQueueFull;
         refusal_message = "text generation client pending queue is full";
         refusal_reason = "client_quota";
-        decision_queued = impl_->queued_count;
-        decision_client_queued = client->requests.size();
+        decision_queued = budget.pending;
+        decision_client_queued = used->second;
       } else {
-        if (client == impl_->queued_clients.end()) {
-          impl_->queued_clients.push_back({
-              .client_id = request->client_id,
-              .requests = {},
-          });
-          client = std::prev(impl_->queued_clients.end());
+        auto client = std::find_if(
+            impl_->queued_clients.begin(), impl_->queued_clients.end(),
+            [&](const PendingClient& pending) {
+              return pending.client_id == request->client_id;
+            });
+        auto [quota, inserted] =
+            budget.clients.try_emplace(request->client_id, 0);
+        try {
+          if (client == impl_->queued_clients.end())
+            impl_->queued_clients.push_back({request->client_id, {request}});
+          else
+            client->requests.push_back(request);
+        } catch (...) {
+          if (inserted)
+            budget.clients.erase(quota);
+          throw;
         }
-        decision_queued = impl_->queued_count + 1;
-        decision_client_queued = client->requests.size() + 1;
+        decision_queued = ++budget.pending;
+        decision_client_queued = ++quota->second;
         request->result.queue_depth_at_submit = decision_queued;
         request->result.client_queue_depth_at_submit = decision_client_queued;
         admitted_prompt_tokens = request->prompt.size();
-        client->requests.push_back(request);
         impl_->SetQueuedCountLocked(impl_->queued_count + 1);
       }
     }

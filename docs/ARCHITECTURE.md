@@ -273,8 +273,10 @@ this lands.
   registry finds the entry; the entry validates its own options.
 - All runners implement the one runner interface and use the component
   cache. There is one way to integrate a model.
-- More than one model per process is not a goal now. The registry does not
-  prevent it; nothing is built for it.
+- Serving keeps registry-opened runners in a table keyed by model ID.
+  The request's `model` field selects the runner. A single model occupies
+  one entry and may be selected by omitting the field. The number of
+  models is a load-time capacity: one model per process was a fixed cap.
 
 **Replaces:** `InferenceBackend::load` with 17 parameters including
 `models::qwen4exp::HcMode` and `models::inkling2::DensePrecision`; the
@@ -398,7 +400,7 @@ so each stage is judged in its GPU pass by net gain over production.
 
 Rejected as over-design for now: a graph IR, a plan cost model or autotuner,
 generated kernel instance lists, option-declaration CLI generation, costs
-measured at load, multi-model processes, a plugin ABI.
+measured at load, a plugin ABI.
 
 ## 13. Documents
 

@@ -24,6 +24,9 @@ public:
   Inkling2Slot(Inkling2CacheAdapter& adapter, cache::MutationGuard& guard,
                std::unique_ptr<Session> session);
   ~Inkling2Slot() override;
+  std::size_t ResidentDeviceBytes() const override {
+    return session_->allocated_bytes();
+  }
   [[nodiscard]] Session& session() { return *session_; }
   [[nodiscard]] const Session& session() const { return *session_; }
   void BeforeWrite(std::size_t first, std::size_t end) override;

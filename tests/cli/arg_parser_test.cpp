@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "src/cli/sampling_options.hpp"
+#include "src/cli/text_options.hpp"
 
 void TestBasicFlagsAndOptions() {
   gufo::cli::ArgParser parser("test_app", "A test application");
@@ -31,6 +32,26 @@ void TestBasicFlagsAndOptions() {
   assert(model == "custom.gguf");
   assert(threads == 8);
   assert(temperature > 0.89f && temperature < 0.91f);
+}
+
+void TestServedModelOptions() {
+  gufo::cli::ArgParser parser("serve");
+  std::vector<gufo::cli::ServedTextModel> models;
+  gufo::cli::RegisterServedTextModels(parser, models);
+  const std::array args = {"--served-model-name=first",
+                           "-m",
+                           "a.gguf",
+                           "--served-model-name=alias",
+                           "--model=b.gguf",
+                           "--served-model-name=second"};
+  std::string error;
+  assert(parser.Parse(args, &error));
+  assert(models.size() == 2 && models[0].path == "a.gguf" &&
+         models[1].path == "b.gguf");
+  assert((models[0].names == std::vector<std::string>{"first", "alias"}));
+  assert((models[1].names == std::vector<std::string>{"second"}));
+  assert(!parser.Parse(std::array{"--model", ""}, &error) &&
+         error == "--model <PATH> is required");
 }
 
 void TestListParsing() {
@@ -193,6 +214,7 @@ void TestHanScaleScopeOption() {
 int main() {
   TestBasicFlagsAndOptions();
   TestListParsing();
+  TestServedModelOptions();
   TestPositionals();
   TestHelpFormatting();
   TestUnexpectedPositionalsAndParserReuse();

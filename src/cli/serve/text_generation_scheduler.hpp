@@ -54,6 +54,10 @@ struct TextPrefillPolicy {
   std::chrono::milliseconds decode_time_share_max{std::chrono::seconds(1)};
 };
 
+struct TextServerBudget;
+std::shared_ptr<TextServerBudget> MakeTextServerBudget(std::size_t output_bytes,
+                                                       std::size_t sessions);
+
 struct TextSchedulerPolicy {
   /// Internal cadence; idle monitoring performs no work during inference.
   std::chrono::milliseconds device_probe_interval{std::chrono::seconds(5)};
@@ -87,6 +91,7 @@ struct TextSchedulerPolicy {
   /// disables it.
   std::chrono::milliseconds stall_timeout{0};
   bool log_progress{false};
+  std::shared_ptr<TextServerBudget> server_budget{};
 };
 
 /// Single-owner scheduler for opaque text-model runner states.

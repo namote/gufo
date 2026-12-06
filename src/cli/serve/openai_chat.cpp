@@ -957,11 +957,10 @@ std::optional<HttpResponse> ParseToolControls(const json::Value& body,
 
 std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                                          TextGenerationBackend& backend,
-                                         ParsedChatRequest* output,
-                                         bool require_model = true) {
+                                         ParsedChatRequest* output) {
   json::Value body;
   try {
-    body = json::parse(request.body);
+    body = request.ParseBody();
   } catch (const std::exception& exception) {
     return Error(400, "Bad Request", exception.what(), "parse_error");
   }
@@ -975,13 +974,7 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     return Error(400, "Bad Request", "'model' must be a string",
                  "invalid_model");
   }
-  output->model = body.member_str("model");
-  if (output->model.empty() && !require_model) {
-    output->model = backend.model_id();
-  }
-  if (output->model.empty()) {
-    return Error(400, "Bad Request", "'model' is required", "missing_model");
-  }
+  output->model = body.member_str("model", backend.model_id());
   if (!backend.serves_model(output->model)) {
     return Error(404, "Not Found",
                  "model '" + output->model + "' is not served by this process",
@@ -5074,9 +5067,7 @@ HttpResponse HandleOpenAiChatInputTokens(const HttpRequest& request,
 HttpResponse HandleApplyTemplate(const HttpRequest& request,
                                  TextGenerationBackend& backend) {
   ParsedChatRequest parsed;
-  if (auto error = ParseRequest(request, backend, &parsed,
-                                /*require_model=*/false);
-      error.has_value()) {
+  if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
     return std::move(*error);
   }
   // As in llama-server, `stream` is ignored: the prompt is one JSON response.

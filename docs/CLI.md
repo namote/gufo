@@ -26,7 +26,14 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
 
 - `servedModelName` — the name the server reports to clients (for example in
   `/v1/models`). In practice: what your client's "model" field should say.
-  Purely cosmetic, it does not change which weights are loaded.
+  Repeat `--model PATH` to load several text models. Names supplied after a
+  path belong to that model. Its first name is primary and the rest are
+  aliases. Each model receives the configured session count and, when disk
+  caching is enabled, its own directory and disk quota.
+- Requests select a model by ID or alias in the JSON `model` field. Use
+  `?model=ID` for model-specific GET requests such as `/slots`. A single
+  loaded model is the default when the field is omitted. With several
+  models an omitted selector returns HTTP 400. An unknown ID returns 404.
 
 **Size and memory**
 

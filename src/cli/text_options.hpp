@@ -21,6 +21,46 @@ inline void RegisterTextModelPath(ArgParser& parser, std::string& path) {
                    "Model", &path);
 }
 
+struct ServedTextModel {
+  std::string path;
+  std::vector<std::string> names;
+};
+
+inline void RegisterServedTextModels(ArgParser& parser,
+                                     std::vector<ServedTextModel>& models) {
+  parser.AddCustomOption(
+      "-m", "--model", "PATH",
+      "GGUF file or native pack (repeatable; load all before serving)", "Model",
+      [&models](std::string_view, std::string_view path, std::string* error) {
+        if (path.empty()) {
+          *error = "--model <PATH> is required";
+          return false;
+        }
+        if (models.empty() || !models.back().path.empty())
+          models.emplace_back();
+        models.back().path = path;
+        return true;
+      });
+  parser.AddCustomOption(
+      "", "--served-model-name", "ID",
+      "API ID for the preceding --model (repeatable; the first "
+      "is primary)",
+      "Model",
+      [&models](std::string_view, std::string_view value, std::string* err) {
+        if (models.empty())
+          models.emplace_back();
+        auto& served_model_names = models.back().names;
+        if (std::ranges::find(served_model_names, value) !=
+            served_model_names.end()) {
+          *err = "duplicate --served-model-name";
+          return false;
+        }
+        if (!value.empty())
+          served_model_names.emplace_back(value);
+        return true;
+      });
+}
+
 inline void RegisterVisionSidecar(ArgParser& parser, std::string& path) {
   parser.AddOption("", "--mmproj", "PATH",
                    "Vision sidecar (auto-discovered beside model)", "Model",

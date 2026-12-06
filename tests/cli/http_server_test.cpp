@@ -556,7 +556,9 @@ void TestFallbackBackendMetrics() {
 // /props reports what the server runs, as llama-server's does, so a client
 // can record which model, build and settings answered it.
 void TestLlamaProps() {
-  RunningServer server;
+  auto backend =
+      std::make_shared<FakeBackend>(std::vector<std::string>{"test", "alias"});
+  RunningServer server({}, false, "127.0.0.1", {backend});
   const auto props = [&](const std::string& path) {
     const auto response = server.Send("GET " + path + " HTTP/1.1\r\n\r\n");
     ExpectStatus(response, 200);
@@ -2319,12 +2321,12 @@ void TestModelInputModalities() {
 }
 
 void TestServedModelNames() {
-  RunningServer server;
+  RunningServer single;
   using gufo::json::parse;
   const auto body_of = [](const std::string& response) {
     return parse(response.substr(response.find("\r\n\r\n") + 4));
   };
-  const auto listed = [&] {
+  const auto listed = [&](RunningServer& server) {
     std::vector<std::string> ids;
     const auto models = server.Send("GET /v1/models HTTP/1.1\r\n\r\n");
     ExpectStatus(models, 200);
@@ -2351,33 +2353,38 @@ void TestServedModelNames() {
        false},
       {"/completion", R"("prompt":"hi")", false},
   };
-  server.backend->chat_token_count = 1;
-  server.backend->rendered_prompt = "p";
-  const auto post = [&](const Endpoint& endpoint, const std::string& model) {
+  single.backend->chat_token_count = 1;
+  single.backend->rendered_prompt = "p";
+  const auto post = [&](RunningServer& server, const Endpoint& endpoint,
+                        const std::string& model) {
     return server.Post(endpoint.path, R"({"model":")" + model + R"(",)" +
                                           endpoint.fields + "}");
   };
   // One name serves as before: it alone is listed and accepted.
-  assert(listed() == std::vector<std::string>{"test"});
+  assert(listed(single) == std::vector<std::string>{"test"});
   for (const auto& endpoint : endpoints) {
-    const auto response = post(endpoint, "test");
+    const auto response = post(single, endpoint, "test");
     ExpectStatus(response, 200);
     assert(!endpoint.echoes || body_of(response).member_str("model") == "test");
-    const auto unknown = post(endpoint, "additional");
+    const auto unknown = post(single, endpoint, "additional");
     ExpectStatus(unknown, 404);
     assert(unknown.find("model_not_found") != std::string::npos);
   }
 
-  server.backend->names = {"test", "additional", "books"};
-  assert(listed() == server.backend->names);
+  auto aliases = std::make_shared<FakeBackend>(
+      std::vector<std::string>{"test", "additional", "books"});
+  aliases->chat_token_count = 1;
+  aliases->rendered_prompt = "p";
+  RunningServer server({}, false, "127.0.0.1", {aliases});
+  assert(listed(server) == server.backend->names);
   for (const auto& endpoint : endpoints) {
     for (const auto& model : server.backend->names) {
-      const auto response = post(endpoint, model);
+      const auto response = post(server, endpoint, model);
       ExpectStatus(response, 200);
       assert(!endpoint.echoes ||
              body_of(response).member_str("model") == model);
     }
-    const auto unknown = post(endpoint, "other");
+    const auto unknown = post(server, endpoint, "other");
     ExpectStatus(unknown, 404);
     assert(unknown.find("model_not_found") != std::string::npos);
   }
@@ -2391,9 +2398,62 @@ void TestServedModelNames() {
   // Without a model field the primary name answers.
   assert(body_of(server.Post("/v1/responses", R"({"input":"hi"})"))
              .member_str("model") == "test");
-  server.backend->names = {"test"};
-  server.backend->chat_token_count.reset();
-  server.backend->rendered_prompt.reset();
+  ExpectStatus(server.Post("/v1/chat/completions",
+                           R"({"messages":[{"role":"user","content":"hi"}]})"),
+               200);
+}
+
+void TestMultipleModels() {
+  auto a = std::make_shared<FakeBackend>();
+  auto b =
+      std::make_shared<FakeBackend>(std::vector<std::string>{"other", "alias"});
+  a->track_cached_prompt = b->track_cached_prompt = true;
+  a->SetOutput("first");
+  b->SetOutput("second");
+  a->sessions = {{.processing = true, .request_id = 17}};
+  b->sessions = {{.processing = true, .request_id = 31}};
+  RunningServer server({}, false, "127.0.0.1", {a, b});
+  const auto body = [](const std::string& response) {
+    ExpectStatus(response, 200);
+    return gufo::json::parse(response.substr(response.find("\r\n\r\n") + 4));
+  };
+  const auto get = [&](const std::string& path) {
+    return body(server.Send("GET " + path + " HTTP/1.1\r\n\r\n"));
+  };
+  const auto listing = get("/v1/models");
+  std::vector<std::string> ids;
+  for (const auto& entry : listing.find("data")->items())
+    ids.push_back(entry.member_str("id"));
+  std::ranges::sort(ids);
+  assert((ids == std::vector<std::string>{"alias", "other", "test"}));
+  gufo::server::TextBackends table;
+  gufo::server::AddTextBackend(table, a);
+  try {
+    gufo::server::AddTextBackend(
+        table, std::make_shared<FakeBackend>(
+                   std::vector<std::string>{"third", "test"}));
+    assert(false);
+  } catch (const std::invalid_argument&) {
+    assert(table.size() == 1 && table.at("test") == a);
+  }
+  assert(get("/slots?model=test").items().front().member_size("id_task") == 17);
+  assert(get("/slots?model=alias").items().front().member_size("id_task") ==
+         31);
+  const auto complete = [&](std::string id, std::string text,
+                            std::size_t cached) {
+    const auto result = body(server.Post(
+        "/completion", R"({"prompt":"same","model":")" + id + "\"}"));
+    assert(result.member_str("content") == text &&
+           result.member_size("tokens_cached") == cached);
+  };
+  complete("test", "first", 0);
+  complete("alias", "second", 0);
+  complete("other", "second", 4);
+  complete("test", "first", 4);
+  ExpectStatus(server.Post("/completion", R"({"prompt":"same"})"), 400);
+  ExpectStatus(
+      server.Post("/completion", R"({"prompt":"same","model":"absent"})"), 404);
+  assert(a->calls == 2 && b->calls == 2);
 }
 
 void TestRawCompletionStreaming() {
@@ -4190,7 +4250,7 @@ void TestCollectionJobs() {
             .root = root,
             .runner = std::make_shared<InstantCollectionRunner>()});
     RunningServer server(
-        {.api_key = "test-secret", .collection_jobs = service});
+        {.api_key = "test-secret", .collection_jobs = {{"test", service}}});
     const std::string key = "Authorization: Bearer test-secret\r\n";
     ExpectStatus(send(server, "POST", "/v1/abliteration/jobs", job), 401);
     ExpectStatus(send(server, "GET", "/v1/abliteration/jobs", ""), 401);
@@ -4267,6 +4327,7 @@ int main() {
   TestLoraRequests();
   TestModelInputModalities();
   TestServedModelNames();
+  TestMultipleModels();
   TestRawCompletionStreaming();
   TestGenerationFailureLogsCause();
   TestDeviceLoss();

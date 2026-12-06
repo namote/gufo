@@ -253,10 +253,11 @@ InferenceBackend::~InferenceBackend() = default;
 
 bool InferenceBackend::load(const TextModelSpec& requested, std::string* error,
                             TextPrefillPolicy prefill_policy,
-                            TextSchedulerPolicy scheduler_policy) {
+                            TextSchedulerPolicy scheduler_policy,
+                            std::size_t* pending_device_bytes) {
 #if defined(ENGINE_ENABLE_HIP)
-  return load(LoadTextModel, requested, error, prefill_policy,
-              scheduler_policy);
+  return load(LoadTextModel, requested, error, prefill_policy, scheduler_policy,
+              pending_device_bytes);
 #else
   SetError(error, "HTTP inference requires the HIP backend");
   return false;
@@ -266,7 +267,8 @@ bool InferenceBackend::load(const TextModelSpec& requested, std::string* error,
 bool InferenceBackend::load(const TextModelBuilder& build,
                             const TextModelSpec& spec, std::string* error,
                             TextPrefillPolicy prefill_policy,
-                            TextSchedulerPolicy scheduler_policy) {
+                            TextSchedulerPolicy scheduler_policy,
+                            std::size_t* pending_device_bytes) {
   try {
     const std::lock_guard update(impl_->update_mutex);
     auto state = std::make_shared<Impl::State>();
@@ -290,13 +292,17 @@ bool InferenceBackend::load(const TextModelBuilder& build,
           .capacity_bytes = spec.disk_cache_config.capacity_bytes};
     Logger::Info("loader",
                  "event=load_phase phase=sessions " + Logger::MemoryStatus());
+    auto pending = pending_device_bytes ? *pending_device_bytes : 0;
     auto pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), spec.session_count, std::move(disk));
+        std::move(runner), spec.session_count, std::move(disk),
+        pending_device_bytes ? &pending : nullptr);
     state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(pool), prefill_policy, scheduler_policy,
         generation_counters());
     const std::lock_guard lock(impl_->state_mutex);
     impl_->state = std::move(state);
+    if (pending_device_bytes)
+      *pending_device_bytes = pending;
     return true;
   } catch (const std::exception& e) {
     SetError(error, e.what());

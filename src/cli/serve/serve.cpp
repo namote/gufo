@@ -36,6 +36,7 @@
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/text_options.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/logging.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
@@ -520,7 +521,7 @@ void AddEmbeddingOptions(ArgParser& parser, std::filesystem::path* model,
 
 struct TextServeOptions : TextDraftOptions<std::size_t> {
   server::TextModelSpec spec;
-  std::vector<std::string> served_model_names;
+  std::vector<ServedTextModel> models;
   std::int64_t max_tokens = -1;
   sampling::SamplingConfig sampling_config;
   std::string reasoning_mode = "auto";
@@ -547,23 +548,8 @@ struct TextServeOptions : TextDraftOptions<std::size_t> {
   std::string collect_dir;
 
   void Register(ArgParser& parser) {
-    RegisterTextModelPath(parser, spec.path);
+    RegisterServedTextModels(parser, models);
     RegisterVisionSidecar(parser, spec.vision_model_path);
-    parser.AddCustomOption(
-        "", "--served-model-name", "ID",
-        "Model identifier exposed by the OpenAI API (repeatable; the first "
-        "is primary)",
-        "Model",
-        [this](std::string_view, std::string_view value, std::string* err) {
-          if (std::ranges::find(served_model_names, value) !=
-              served_model_names.end()) {
-            *err = "duplicate --served-model-name";
-            return false;
-          }
-          if (!value.empty())
-            served_model_names.emplace_back(value);
-          return true;
-        });
     parser.AddOption(
         "-c", "--context", "N",
         "Context tokens per session (default: 0 = model native context)",
@@ -950,9 +936,10 @@ int RunServe(std::span<const char* const> args) {
   };
   std::string parse_err;
 
-  std::shared_ptr<server::InferenceBackend> backend;
+  server::TextBackends backends;
   bool allow_profile_updates = false;
-  std::shared_ptr<server::CollectionJobService> collection_jobs;
+  std::map<std::string, std::shared_ptr<server::CollectionJobService>>
+      collection_jobs;
   std::shared_ptr<server::VideoJobService> video_jobs;
   std::shared_ptr<server::TtsService> tts;
   std::shared_ptr<server::AsrService> asr;
@@ -1327,160 +1314,197 @@ int RunServe(std::span<const char* const> args) {
         static_cast<std::uint32_t>(opt.draft_tokens);
     speculative_config.min_draft_tokens =
         static_cast<std::uint32_t>(opt.min_draft_tokens);
-    if (opt.spec.path.empty()) {
+    if (opt.models.empty() || opt.models.front().path.empty()) {
       std::cerr << "Error: --model <PATH> is required\n";
       return 2;
     }
     std::string err;
-    ModelLoadLog load_log("text", opt.spec.path);
-    backend =
-        std::make_shared<server::InferenceBackend>(opt.han_scale_extra_token);
     allow_profile_updates = opt.spec.profile_updates;
-    // The disk snapshot tier is walked during load, which can take minutes.
-    // Answer 503 `Loading model` on the port meanwhile, as llama-server does,
-    // so supervisors see a loading server rather than a refused connection.
     server::LoadingResponder loading(host, port);
-    const bool load_ok = backend->load(
-        opt.spec, &err,
-        server::TextPrefillPolicy{
-            .decode_active_tokens = opt.prefill_chunk_tokens,
-            .decode_time_share_min = std::chrono::milliseconds(10),
-        },
-        server::TextSchedulerPolicy{
-            .max_pending_requests = opt.max_pending_requests,
-            .max_pending_requests_per_client =
-                opt.max_pending_requests_per_client,
-            .max_output_bytes_per_request = opt.max_output_bytes,
-            .max_buffered_output_bytes_per_request =
-                opt.max_buffered_output_bytes,
-            .max_buffered_output_bytes_total =
-                opt.max_buffered_output_bytes_total,
-            .request_timeout =
-                std::chrono::milliseconds{
-                    static_cast<std::chrono::milliseconds::rep>(
-                        opt.request_timeout_ms)},
-            .stall_timeout =
-                std::chrono::milliseconds{
-                    static_cast<std::chrono::milliseconds::rep>(
-                        opt.stall_timeout_ms)},
-            .log_progress = opt.log_progress,
-        });
-    loading.stop();
-    if (!load_ok) {
-      std::cerr << "Error loading model '" << opt.spec.path << "': " << err
-                << "\n";
-      return 1;
+    if (session_count >
+        std::numeric_limits<std::size_t>::max() / opt.models.size()) {
+      std::cerr << "Error: total session count overflows\n";
+      return 2;
     }
-    if (!opt.logit_bias_profiles.empty() &&
-        !backend->load_logit_bias_profiles(opt.logit_bias_profiles, &err)) {
-      std::cerr << "Error: " << err << "\n";
-      return 1;
-    }
-    if (!opt.collect_dir.empty()) {
-      auto runner = backend->collection_runner();
-      if (!runner) {
-        std::cerr << "Error: the selected model does not support activation "
-                     "collection\n";
+    const auto server_budget = server::MakeTextServerBudget(
+        opt.max_buffered_output_bytes_total, opt.models.size() * session_count);
+    std::size_t pending_device_bytes = 0;
+    for (const auto& model : opt.models) {
+      auto spec = opt.spec;
+      spec.path = model.path;
+      std::filesystem::path collection_root = opt.collect_dir;
+      if (opt.models.size() > 1 && (!spec.disk_cache_config.directory.empty() ||
+                                    !collection_root.empty())) {
+        const std::string identity =
+            std::filesystem::absolute(model.path).lexically_normal().string() +
+            '\0' + (model.names.empty() ? std::string{} : model.names.front());
+        const auto key = crypto::Sha256Hex(
+            std::span(reinterpret_cast<const std::uint8_t*>(identity.data()),
+                      identity.size()));
+        if (!spec.disk_cache_config.directory.empty())
+          spec.disk_cache_config.directory /= key;
+        if (!collection_root.empty())
+          collection_root /= key;
+      }
+      ModelLoadLog load_log("text", spec.path);
+      auto backend =
+          std::make_shared<server::InferenceBackend>(opt.han_scale_extra_token);
+      const bool load_ok = backend->load(
+          spec, &err,
+          server::TextPrefillPolicy{
+              .decode_active_tokens = opt.prefill_chunk_tokens,
+              .decode_time_share_min = std::chrono::milliseconds(10),
+          },
+          server::TextSchedulerPolicy{
+              .max_pending_requests = opt.max_pending_requests,
+              .max_pending_requests_per_client =
+                  opt.max_pending_requests_per_client,
+              .max_output_bytes_per_request = opt.max_output_bytes,
+              .max_buffered_output_bytes_per_request =
+                  opt.max_buffered_output_bytes,
+              .max_buffered_output_bytes_total =
+                  opt.max_buffered_output_bytes_total,
+              .request_timeout =
+                  std::chrono::milliseconds{
+                      static_cast<std::chrono::milliseconds::rep>(
+                          opt.request_timeout_ms)},
+              .stall_timeout =
+                  std::chrono::milliseconds{
+                      static_cast<std::chrono::milliseconds::rep>(
+                          opt.stall_timeout_ms)},
+              .log_progress = opt.log_progress,
+              .server_budget = server_budget,
+          },
+          opt.models.size() > 1 ? &pending_device_bytes : nullptr);
+      if (!load_ok) {
+        std::cerr << "Error loading model '" << spec.path << "': " << err
+                  << "\n";
         return 1;
       }
-      std::error_code created;
-      std::filesystem::create_directories(opt.collect_dir, created);
-      if (created || !std::filesystem::is_directory(opt.collect_dir)) {
-        std::cerr << "Error: --collect-dir " << opt.collect_dir
-                  << " is not a usable directory"
-                  << (created ? ": " + created.message() : "") << "\n";
+      if (!opt.logit_bias_profiles.empty() &&
+          !backend->load_logit_bias_profiles(opt.logit_bias_profiles, &err)) {
+        std::cerr << "Error: " << err << "\n";
         return 1;
       }
-      collection_jobs = std::make_shared<server::CollectionJobService>(
-          server::CollectionJobOptions{.root = opt.collect_dir,
-                                       .runner = std::move(runner)});
+      backend->set_model_ids(model.names);
+      try {
+        server::AddTextBackend(backends, backend);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "Error loading model '" << spec.path << "': " << e.what()
+                  << '\n';
+        return 1;
+      }
+      if (!collection_root.empty()) {
+        auto runner = backend->collection_runner();
+        if (!runner) {
+          std::cerr << "Error: the selected model does not support activation "
+                       "collection\n";
+          return 1;
+        }
+        std::error_code created;
+        std::filesystem::create_directories(collection_root, created);
+        if (created || !std::filesystem::is_directory(collection_root)) {
+          std::cerr << "Error: --collect-dir " << collection_root
+                    << " is not a usable directory"
+                    << (created ? ": " + created.message() : "") << "\n";
+          return 1;
+        }
+        collection_jobs[backend->model_id()] =
+            std::make_shared<server::CollectionJobService>(
+                server::CollectionJobOptions{.root = collection_root,
+                                             .runner = std::move(runner)});
+      }
+      // As `gufo --version` prints it; CMake defines both for this target.
+      backend->set_served_artifact(spec.path,
+                                   GUFO_RELEASE_VERSION " (" GUFO_REVISION ")");
+      backend->set_sampling_defaults(
+          opt.max_tokens < 0 ? 0 : static_cast<std::size_t>(opt.max_tokens),
+          opt.sampling_config, SamplingOptionsSupplied(llm_parser));
+      backend->set_reasoning_defaults(*reasoning_defaults);
+      const auto effective_sampling =
+          backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
+      server::ChatRequest default_request;
+      default_request.reasoning = *reasoning_defaults;
+      const auto initial_output =
+          backend->initial_output_state(default_request);
+      std::ostringstream sampling_log;
+      sampling_log << "event=defaults thinking="
+                   << (initial_output == server::TextGenerationBackend::
+                                             InitialOutputState::kReasoning
+                           ? "on"
+                       : initial_output == server::TextGenerationBackend::
+                                               InitialOutputState::kContent
+                           ? "off"
+                           : "auto")
+                   << " temperature=" << effective_sampling.temperature
+                   << " top_k=" << effective_sampling.top_k
+                   << " top_p=" << effective_sampling.top_p
+                   << " min_p=" << effective_sampling.min_p
+                   << " min_keep=" << effective_sampling.min_keep
+                   << " seed=" << effective_sampling.seed
+                   << " repeat_penalty=" << effective_sampling.repeat_penalty
+                   << " repeat_last_n=" << effective_sampling.repeat_last_n
+                   << " frequency_penalty="
+                   << effective_sampling.frequency_penalty
+                   << " presence_penalty="
+                   << effective_sampling.presence_penalty << " han_scale="
+                   << (backend->supports_han_scale()
+                           ? effective_sampling.han_scale
+                           : 1.0F)
+                   << " han_scale_scope="
+                   << gufo::sampling::HanScaleScopeName(
+                          backend->supports_han_scale()
+                              ? effective_sampling.han_scale_scope
+                              : gufo::sampling::HanScaleScope::kAll)
+                   << " typical_acceptance="
+                   << (effective_sampling.typical_acceptance &&
+                       backend->supports_typical_acceptance())
+                   << " loop_guard=" << effective_sampling.loop_guard;
+      server::Logger::Info("sampling", sampling_log.str());
+      if (opt.sampling_config.han_scale != 1.0F &&
+          !backend->supports_han_scale()) {
+        server::Logger::Warn(
+            "sampling",
+            "event=han_scale_unsupported detail=the model does "
+            "not support --han-scale; ignored");
+      }
+      if (opt.sampling_config.typical_acceptance &&
+          !backend->supports_typical_acceptance()) {
+        server::Logger::Warn("sampling",
+                             "event=typical_acceptance_unsupported detail=the "
+                             "loaded backend does "
+                             "not support --typical-acceptance; ignored");
+      }
+      const char* speculation =
+          speculative_config.backend == server::TextSpeculativeBackend::kDFlash
+              ? "dflash2"
+          : speculative_config.backend ==
+                  server::TextSpeculativeBackend::kDSpark
+              ? "dspark"
+          : speculative_config.backend == server::TextSpeculativeBackend::kMtp
+              ? "mtp"
+              : "off";
+      std::string served_names;
+      if (const auto ids = backend->model_ids(); ids.size() > 1) {
+        served_names = " served_names=" + ids.front();
+        for (std::size_t i = 1; i < ids.size(); ++i)
+          served_names += "," + ids[i];
+      }
+      load_log.Complete(
+          "model=" + backend->model_id() +
+          " sessions=" + std::to_string(session_count) +
+          " context_tokens=" + std::to_string(backend->max_context()) +
+          " speculative=" + speculation + " draft_limit=" +
+          std::to_string(speculative_config.max_draft_tokens) + " disk_cache=" +
+          (spec.disk_cache_config.directory.empty() ? "off" : "enabled") +
+          served_names);
     }
-    backend->set_model_ids(std::move(opt.served_model_names));
-    // As `gufo --version` prints it; CMake defines both for this target.
-    backend->set_served_artifact(opt.spec.path,
-                                 GUFO_RELEASE_VERSION " (" GUFO_REVISION ")");
-    backend->set_sampling_defaults(
-        opt.max_tokens < 0 ? 0 : static_cast<std::size_t>(opt.max_tokens),
-        opt.sampling_config, SamplingOptionsSupplied(llm_parser));
-    backend->set_reasoning_defaults(*reasoning_defaults);
-    const auto effective_sampling =
-        backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
-    server::ChatRequest default_request;
-    default_request.reasoning = *reasoning_defaults;
-    const auto initial_output = backend->initial_output_state(default_request);
-    std::ostringstream sampling_log;
-    sampling_log
-        << "event=defaults thinking="
-        << (initial_output == server::TextGenerationBackend::
-                                  InitialOutputState::kReasoning
-                ? "on"
-            : initial_output ==
-                    server::TextGenerationBackend::InitialOutputState::kContent
-                ? "off"
-                : "auto")
-        << " temperature=" << effective_sampling.temperature
-        << " top_k=" << effective_sampling.top_k
-        << " top_p=" << effective_sampling.top_p
-        << " min_p=" << effective_sampling.min_p
-        << " min_keep=" << effective_sampling.min_keep
-        << " seed=" << effective_sampling.seed
-        << " repeat_penalty=" << effective_sampling.repeat_penalty
-        << " repeat_last_n=" << effective_sampling.repeat_last_n
-        << " frequency_penalty=" << effective_sampling.frequency_penalty
-        << " presence_penalty=" << effective_sampling.presence_penalty
-        << " han_scale="
-        << (backend->supports_han_scale() ? effective_sampling.han_scale : 1.0F)
-        << " han_scale_scope="
-        << gufo::sampling::HanScaleScopeName(
-               backend->supports_han_scale()
-                   ? effective_sampling.han_scale_scope
-                   : gufo::sampling::HanScaleScope::kAll)
-        << " typical_acceptance="
-        << (effective_sampling.typical_acceptance &&
-            backend->supports_typical_acceptance())
-        << " loop_guard=" << effective_sampling.loop_guard;
-    server::Logger::Info("sampling", sampling_log.str());
-    if (opt.sampling_config.han_scale != 1.0F &&
-        !backend->supports_han_scale()) {
-      server::Logger::Warn("sampling",
-                           "event=han_scale_unsupported detail=the model does "
-                           "not support --han-scale; ignored");
-    }
-    if (opt.sampling_config.typical_acceptance &&
-        !backend->supports_typical_acceptance()) {
-      server::Logger::Warn(
-          "sampling",
-          "event=typical_acceptance_unsupported detail=the loaded backend does "
-          "not support --typical-acceptance; ignored");
-    }
-    const char* speculation =
-        speculative_config.backend == server::TextSpeculativeBackend::kDFlash
-            ? "dflash2"
-        : speculative_config.backend == server::TextSpeculativeBackend::kDSpark
-            ? "dspark"
-        : speculative_config.backend == server::TextSpeculativeBackend::kMtp
-            ? "mtp"
-            : "off";
-    std::string served_names;
-    if (const auto ids = backend->model_ids(); ids.size() > 1) {
-      served_names = " served_names=" + ids.front();
-      for (std::size_t i = 1; i < ids.size(); ++i)
-        served_names += "," + ids[i];
-    }
-    load_log.Complete(
-        "model=" + backend->model_id() +
-        " sessions=" + std::to_string(session_count) + " context_tokens=" +
-        std::to_string(backend->max_context()) + " speculative=" + speculation +
-        " draft_limit=" + std::to_string(speculative_config.max_draft_tokens) +
-        " disk_cache=" +
-        (opt.spec.disk_cache_config.directory.empty() ? "off" : "enabled") +
-        served_names);
   }
 
   // run() joins every request thread, so no hook call outlives it.
   std::atomic<bool> device_lost{false};
   server::HttpServer server(
-      host, port, backend, video_jobs, tts, asr,
+      host, port, backends, video_jobs, tts, asr,
       server::HttpServerOptions{
           .max_request_body_bytes = max_request_body_bytes,
           .max_connections = max_connections,
@@ -1502,8 +1526,11 @@ int RunServe(std::span<const char* const> args) {
   // Releasing model state on a lost device crashes; the kernel reclaims it.
   // The backend is checked as well: an external SIGTERM can stop the server
   // after the scheduler records the loss but before a request fires the hook.
-  const auto exit_if_device_lost = [&device_lost, &backend] {
-    if (device_lost.load() || (backend != nullptr && backend->device_lost())) {
+  const auto exit_if_device_lost = [&device_lost, &backends] {
+    if (device_lost.load() ||
+        std::ranges::any_of(backends, [](const auto& entry) {
+          return entry.second->device_lost();
+        })) {
       ::_exit(kDeviceLostExitStatus);
     }
   };

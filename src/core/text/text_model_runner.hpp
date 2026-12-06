@@ -241,7 +241,10 @@ struct TextRunnerDescriptor {
 /// validates the requested concurrency before creating model-private state.
 struct TextRunnerResourceClaim {
   std::optional<std::size_t> resident_weights_bytes;
-  std::optional<std::size_t> state_capacity_bytes;
+  std::optional<std::size_t>
+      state_capacity_bytes;  ///< free before session allocation
+  std::size_t
+      deferred_shared_bytes{};  ///< one future workspace for all sessions
   std::optional<std::size_t> per_request_state_bytes;
   std::optional<std::size_t> temporary_scratch_bytes;
   /// Aggregate bytes currently available for immutable retained snapshots.

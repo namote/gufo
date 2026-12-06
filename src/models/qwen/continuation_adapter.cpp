@@ -128,6 +128,10 @@ public:
   bool IsValid() const noexcept override {
     return guarding || (RestoreSlot::IsValid() && !executor->reset_failure_);
   }
+  std::size_t ResidentDeviceBytes() const override {
+    return executor->GetMemoryUsage().TotalBytes() +
+           (draft ? draft->GetMemoryUsage().TotalBytes() : 0);
+  }
   bool ExecutionComplete() const noexcept override {
     return hipStreamQuery(executor->arena_.stream) == hipSuccess &&
            (!draft || hipStreamQuery(draft->executor_->stream_) == hipSuccess);

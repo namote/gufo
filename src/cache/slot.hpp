@@ -161,6 +161,9 @@ public:
   LeasedSlot(ResourceLedger&, Adapter&, Stream&, SlotId);
   LeasedSlot(const LeasedSlot&) = delete;
   LeasedSlot& operator=(const LeasedSlot&) = delete;
+  [[nodiscard]] std::size_t InitialDeviceBytes() const {
+    return initial_device_bytes_;
+  }
   // No live argument means cold reassignment. Exact live reuse checks
   // generation while acquiring exclusivity. Stale/busy/cancelled acquisition
   // throws.
@@ -175,6 +178,7 @@ public:
 
 private:
   std::shared_ptr<detail::LeaseState> state_;
+  std::size_t initial_device_bytes_;
 };
 class SlotBusy final : public std::runtime_error {
 public:

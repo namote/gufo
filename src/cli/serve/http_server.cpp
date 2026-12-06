@@ -831,7 +831,7 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
 // Endpoint handlers
 // ---------------------------------------------------------------------------
 
-HttpResponse ListModels(TextGenerationBackend* backend,
+HttpResponse ListModels(const TextBackends& backends,
                         const VideoJobService* video_jobs,
                         const TtsService* tts, const AsrService* asr,
                         const ImageService* images,
@@ -839,24 +839,27 @@ HttpResponse ListModels(TextGenerationBackend* backend,
   json::Value resp = json::Value::object();
   resp["object"] = "list";
   json::Value data = json::Value::array();
-  for (const auto& id :
-       backend != nullptr ? backend->model_ids() : std::vector<std::string>{}) {
-    json::Value model = json::Value::object();
-    model["id"] = id;
-    model["object"] = "model";
-    model["created"] = Now();
-    model["owned_by"] = "gufo";
-    if (backend->max_context() > 0)
-      model["context_length"] =
-          static_cast<std::size_t>(backend->max_context());
-    json::Value input_modalities = json::Value::array();
-    input_modalities.push_back("text");
-    if (backend->supports_images())
-      input_modalities.push_back("image");
-    json::Value architecture = json::Value::object();
-    architecture["input_modalities"] = std::move(input_modalities);
-    model["architecture"] = std::move(architecture);
-    data.push_back(std::move(model));
+  for (const auto& [primary, backend] : backends) {
+    if (primary != backend->model_id())
+      continue;
+    for (const auto& id : backend->model_ids()) {
+      json::Value model = json::Value::object();
+      model["id"] = id;
+      model["object"] = "model";
+      model["created"] = Now();
+      model["owned_by"] = "gufo";
+      if (backend->max_context() > 0)
+        model["context_length"] =
+            static_cast<std::size_t>(backend->max_context());
+      json::Value input_modalities = json::Value::array();
+      input_modalities.push_back("text");
+      if (backend->supports_images())
+        input_modalities.push_back("image");
+      json::Value architecture = json::Value::object();
+      architecture["input_modalities"] = std::move(input_modalities);
+      model["architecture"] = std::move(architecture);
+      data.push_back(std::move(model));
+    }
   }
   if (video_jobs != nullptr && video_jobs->ready()) {
     const auto aliases = video_jobs->factory().aliases;
@@ -916,7 +919,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                                TextGenerationBackend& b) try {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -1232,7 +1235,7 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
                              TextGenerationBackend& b) try {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -1262,7 +1265,7 @@ HttpResponse OpenAiResponsesInputTokens(const HttpRequest& req,
                                         TextGenerationBackend& b) try {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -1411,7 +1414,7 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
                                TextGenerationBackend& b) try {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -1442,7 +1445,7 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
                                   TextGenerationBackend& b) try {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -1476,7 +1479,7 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
 HttpResponse LlamaTokenize(const HttpRequest& req, TextGenerationBackend& b) {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -1514,7 +1517,7 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
                              TextGenerationBackend& b) try {
   json::Value body;
   try {
-    body = json::parse(req.body);
+    body = req.ParseBody();
   } catch (const std::exception& e) {
     return Err(400, "Bad Request", e.what(), "invalid_request_error",
                "parse_error");
@@ -2258,6 +2261,26 @@ struct HttpServer::ConnectionWorker {
   std::jthread thread;
 };
 
+void AddTextBackend(TextBackends& table,
+                    std::shared_ptr<TextGenerationBackend> backend) {
+  TextBackends additions;
+  for (const auto& id : backend->model_ids())
+    if (id.empty() || table.contains(id) ||
+        !additions.emplace(id, backend).second)
+      throw std::invalid_argument("empty or duplicate served model ID: " + id);
+  if (!additions.contains(backend->model_id()))
+    throw std::invalid_argument("primary served model ID is missing");
+  table.merge(additions);
+}
+
+static TextBackends SingleTextBackend(
+    std::shared_ptr<TextGenerationBackend> backend) {
+  TextBackends table;
+  if (backend)
+    AddTextBackend(table, std::move(backend));
+  return table;
+}
+
 HttpServer::HttpServer(std::string host, int port,
                        std::shared_ptr<TextGenerationBackend> backend,
                        std::shared_ptr<VideoJobService> video_jobs,
@@ -2266,9 +2289,26 @@ HttpServer::HttpServer(std::string host, int port,
                        HttpServerOptions options,
                        std::shared_ptr<ImageService> images,
                        std::shared_ptr<EmbeddingService> embeddings)
+    : HttpServer(std::move(host), port, SingleTextBackend(std::move(backend)),
+                 std::move(video_jobs), std::move(tts), std::move(asr),
+                 std::move(options), std::move(images), std::move(embeddings)) {
+}
+
+HttpServer::HttpServer(std::string host, int port, TextBackends backends,
+                       std::shared_ptr<VideoJobService> video_jobs,
+                       std::shared_ptr<TtsService> tts,
+                       std::shared_ptr<AsrService> asr,
+                       HttpServerOptions options,
+                       std::shared_ptr<ImageService> images,
+                       std::shared_ptr<EmbeddingService> embeddings)
     : host_(std::move(host)),
       port_(port),
-      backend_(std::move(backend)),
+      backends_(std::move(backends)),
+      single_model_(std::ranges::all_of(backends_,
+                                        [this](const auto& entry) {
+                                          return entry.second ==
+                                                 backends_.begin()->second;
+                                        })),
       video_jobs_(std::move(video_jobs)),
       tts_(std::move(tts)),
       asr_(std::move(asr)),
@@ -2297,7 +2337,7 @@ void HttpServer::add(const std::string& method, const std::string& path,
 }
 
 void HttpServer::register_routes() {
-  if (backend_ == nullptr) {
+  if (backends_.empty()) {
     return;
   }
   // ---- OpenAI ----
@@ -2578,7 +2618,9 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
                               req.path == "/readyz")) {
     if (device_lost())
       return DeviceLost();
-    const bool ready = (backend_ != nullptr && backend_->ready()) ||
+    const auto text = std::ranges::find_if(
+        backends_, [](const auto& entry) { return entry.second->ready(); });
+    const bool ready = text != backends_.end() ||
                        (video_jobs_ != nullptr && video_jobs_->ready()) ||
                        (tts_ != nullptr && tts_->ready()) ||
                        (asr_ != nullptr && asr_->ready()) ||
@@ -2590,8 +2632,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     }
     json::Value body = json::Value::object();
     body["status"] = "ready";
-    if (backend_ != nullptr && backend_->ready()) {
-      body["model"] = backend_->model_id();
+    if (text != backends_.end()) {
+      body["model"] = text->second->model_id();
     } else if (asr_ != nullptr && asr_->ready()) {
       body["model"] = asr_->model_id();
     } else if (tts_ != nullptr && tts_->ready()) {
@@ -2607,7 +2649,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   }
   if (req.method == "GET" &&
       (req.path == "/v1/models" || req.path == "/models")) {
-    return ListModels(backend_.get(), video_jobs_.get(), tts_.get(), asr_.get(),
+    return ListModels(backends_, video_jobs_.get(), tts_.get(), asr_.get(),
                       images_.get(), embeddings_.get());
   }
   if (req.path == "/v1/images/generations" || req.path == "/v1/images/edits") {
@@ -2671,29 +2713,82 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   }
   // Collection jobs exist only with --collect-dir; without it they are
   // unknown paths, like any other.
-  if (options_.collection_jobs != nullptr && IsCollectionJobsPath(req.path)) {
+  if (!options_.collection_jobs.empty() && IsCollectionJobsPath(req.path)) {
     if (req.method == "POST" && device_lost())
       return DeviceLost();
-    return HandleCollectionJobsRequest(req, *options_.collection_jobs);
+    return dispatch(
+        req,
+        [this](const HttpRequest& request, TextGenerationBackend& backend) {
+          const auto it = options_.collection_jobs.find(backend.model_id());
+          if (it == options_.collection_jobs.end())
+            return Err(404, "Not Found",
+                       "collection jobs unavailable for this model",
+                       "invalid_request_error", "not_found");
+          return HandleCollectionJobsRequest(request, *it->second);
+        },
+        req.method == "POST");
   }
   // Runtime profile updates exist only with --allow-profile-updates; without
   // it they are unknown paths, like any other.
-  if (options_.allow_profile_updates && backend_ != nullptr &&
+  if (options_.allow_profile_updates && !backends_.empty() &&
       (req.method == "POST" || req.method == "DELETE") &&
       IsProfileUpdatePath(req.path)) {
     if (device_lost())
       return DeviceLost();
-    return HandleProfileUpdate(req, *backend_);
+    return dispatch(req, HandleProfileUpdate, false);
   }
   for (const auto& entry : routes_) {
     if (entry.first.first == req.method && entry.first.second == req.path) {
       if (req.method == "POST" && device_lost())
         return DeviceLost();
-      return entry.second(req, *backend_);
+      return dispatch(req, entry.second, req.method == "POST");
     }
   }
   return Err(404, "Not Found", "no route for this path",
              "invalid_request_error", "not_found");
+}
+
+HttpResponse HttpServer::dispatch(const HttpRequest& req,
+                                  const Handler& handler, bool json_body) {
+  if (backends_.empty())
+    return Err(404, "Not Found", "no text model is loaded",
+               "invalid_request_error", "model_not_found");
+  const auto& first = backends_.begin()->second;
+  auto id = req.query_param("model");
+  const auto start =
+      json_body ? req.body.find_first_not_of(" \t\r\n") : std::string::npos;
+  if (start != std::string::npos && req.body[start] == '{') {
+    try {
+      req.routed_body = json::parse(req.body);
+    } catch (const std::runtime_error& e) {
+      if (single_model_)
+        return handler(req, *first);
+      return Err(400, "Bad Request", e.what(), "invalid_request_error",
+                 "parse_error");
+    }
+    if (const auto* model = req.routed_body->find("model")) {
+      if (!model->is_string())
+        return Err(400, "Bad Request", "'model' must be a string",
+                   "invalid_request_error", "invalid_model");
+      if (!id.empty() && id != model->str())
+        return InvalidCompatibilityRequest("conflicting model selectors");
+      id = model->str();
+      if (id.empty())
+        return Err(404, "Not Found", "requested model is not loaded",
+                   "invalid_request_error", "model_not_found");
+    }
+  }
+  if (id.empty()) {
+    if (single_model_)
+      return handler(req, *first);
+    return Err(400, "Bad Request", "'model' is required with multiple models",
+               "invalid_request_error", "missing_model");
+  }
+  const auto it = backends_.find(id);
+  if (it == backends_.end())
+    return Err(404, "Not Found", "requested model is not loaded",
+               "invalid_request_error", "model_not_found");
+  return handler(req, *it->second);
 }
 
 std::size_t HttpServer::BodyLimit(const HttpRequest& req) const {
@@ -2705,14 +2800,17 @@ std::size_t HttpServer::BodyLimit(const HttpRequest& req) const {
     return std::max(options_.max_request_body_bytes,
                     adapt::kAbliterationMaxProfileBytes);
   // A collection job carries its records; only an authorized one that much.
-  if (options_.collection_jobs != nullptr && req.method == "POST" &&
+  if (!options_.collection_jobs.empty() && req.method == "POST" &&
       req.path == "/v1/abliteration/jobs" && IsAuthorized(req, api_key_hash_))
     return std::max(options_.max_request_body_bytes, kMaxCollectionJobBytes);
   return options_.max_request_body_bytes;
 }
 
 bool HttpServer::device_lost() {
-  const bool lost = (backend_ != nullptr && backend_->device_lost()) ||
+  const bool lost = std::ranges::any_of(backends_,
+                                        [](const auto& entry) {
+                                          return entry.second->device_lost();
+                                        }) ||
                     (embeddings_ != nullptr && embeddings_->device_lost());
   if (!lost)
     return false;

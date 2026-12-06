@@ -793,13 +793,14 @@ bool Model::WarmUp(std::string* error_msg) {
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
-  return session_->AllocatedBytes();
+  return session_->AllocatedBytes() +
+         (dflash_ ? dflash_->GetMemoryUsage().TotalBytes() : 0);
 }
 
 Session::MemoryUsage Session::Memory() const noexcept {
   return {
-      session_->AllocatedBytes(), session_->RollbackBytes(),
-      session_->VisionBytes(), session_->GraphCount(),
+      AllocatedBytes(), session_->RollbackBytes(), session_->VisionBytes(),
+      session_->GraphCount(),
       (tokens_.capacity() + draft_added_.capacity()) * sizeof(std::int32_t) +
           (logits_.capacity() + verify_logits_.capacity()) * sizeof(float)};
 }

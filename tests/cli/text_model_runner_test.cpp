@@ -493,6 +493,48 @@ void TestResourceClaimsAreValidatedBeforeAllocation() {
          "invalid resource claim is rejected before state allocation");
 }
 
+void TestMultipleRunnerAdmissionAndCacheIsolation() {
+  auto stats = std::make_shared<FakeStats>();
+  std::size_t pending = 0;
+  const auto runner = [&](std::size_t free) {
+    return std::make_shared<FakeRunner>(stats, 64, free);
+  };
+  // A separate allocation consumes free memory during load. Its bytes do
+  // not belong to this model's slots and cannot offset this model's claim.
+  class ChangingFree final : public FakeRunner {
+  public:
+    using FakeRunner::FakeRunner;
+    TextRunnerResourceClaim ResourceClaim() const override {
+      auto claim = FakeRunner::ResourceClaim();
+      claim.state_capacity_bytes = stats_->states_created ? 80 : 160;
+      return claim;
+    }
+  };
+  TextRunnerPool first(std::make_shared<ChangingFree>(stats), 1, std::nullopt,
+                       &pending);
+  Expect(pending == 80, "unallocated device bytes stay reserved");
+  try {
+    TextRunnerPool too_large(runner(159), 1, std::nullopt, &pending);
+    Expect(false, "two individually fitting runners must fit together");
+  } catch (const std::invalid_argument&) {
+    Expect(pending == 80, "failed load did not take a reservation");
+  }
+  TextRunnerPool second(runner(160), 1, std::nullopt, &pending);
+  Expect(pending == 160, "exact-fit admission includes both runners");
+  for (auto* pool : {&first, &second}) {
+    auto cold = pool->Acquire({1, 2, 3});
+    Expect(!cold.cache_hit(), "a different model cannot supply a live session");
+    cold.Prefill(3);
+    cold.Commit();
+  }
+  for (auto* pool : {&first, &second}) {
+    auto warm = pool->Acquire({1, 2, 3, 4});
+    Expect(warm.cached_prompt_tokens() == 3,
+           "each runner retained its own session");
+    warm.Invalidate();
+  }
+}
+
 class SnapshotRunner : public FakeRunner {
 public:
   using FakeRunner::FakeRunner;
@@ -1426,6 +1468,7 @@ int main() {
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
   TestResourceClaimsAreValidatedBeforeAllocation();
+  TestMultipleRunnerAdmissionAndCacheIsolation();
   TestMeminfoAvailableExcludesFreeCma();
   TestSnapshotCeilingOverlapsCmaWithReserve();
   TestCgroupAvailableCountsReclaimableCache();

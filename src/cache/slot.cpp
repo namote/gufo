@@ -692,8 +692,8 @@ void SlotLease::Commit() {
 }
 LeasedSlot::LeasedSlot(ResourceLedger& ledger, Adapter& adapter, Stream& stream,
                        SlotId id)
-    : state_(
-          std::make_shared<detail::LeaseState>(ledger, adapter, stream, id)) {}
+    : state_(std::make_shared<detail::LeaseState>(ledger, adapter, stream, id)),
+      initial_device_bytes_(state_->slot->ResidentDeviceBytes()) {}
 SlotLease LeasedSlot::Acquire(std::optional<BorrowedLocation> live,
                               std::stop_token stop) {
   const auto start = detail::LeaseState::Clock::now();

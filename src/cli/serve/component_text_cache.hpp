@@ -82,6 +82,8 @@ public:
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      std::size_t ceiling_bytes = 0);
   ~ComponentTextCache();
+  // The part of each admitted slot's claim still needed after construction.
+  [[nodiscard]] std::size_t DeferredDeviceBytes(std::size_t per_slot) const;
   [[nodiscard]] std::unique_ptr<Lease> Acquire(
       std::span<const ContinuationToken>, const std::function<bool()>&,
       std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
