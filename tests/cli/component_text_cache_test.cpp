@@ -453,6 +453,78 @@ void ShortSharedSystemPromptIsLearned() {
   }
 }
 
+// Learned boundaries and restores stay within one cache identity, such as a
+// LoRA selection's (gufo-session-adapt-v1): an adapted conversation neither
+// learns a divergence point from plain records nor restores them, and the
+// reverse. Within one identity a reusing cold request still stops prefill at
+// a boundary learned from that identity's history, while a request that
+// reuses nothing (cache_prompt=false) does not: the two run different passes.
+// On Qwen3.8-27B with KVarN the rows of a short pass attend to the quantized
+// prefix instead of FP16 in-pass rows, so their greedy text may differ (the
+// pass-3 "plain after adapted" probe, plan/shared/LORA-FOLLOWUP-BRIEF.md C27).
+void LearnedBoundariesStayWithinTheirIdentity() {
+  constexpr std::size_t kShared = 300;
+  const auto conversation = [](TextRunnerToken salt) {
+    std::vector<TextRunnerToken> prompt(kShared + 300);
+    std::iota(prompt.begin(), prompt.begin() + kShared, 10);
+    std::iota(prompt.begin() + kShared, prompt.end(), salt);
+    return prompt;
+  };
+  auto adapted = std::make_shared<TextPromptContext>();
+  adapted->cache_identity = {7, 7};
+  auto other = std::make_shared<TextPromptContext>();
+  other->cache_identity = {8};
+  // No RAM tier: frontiers and learned branch points reach disk.
+  const TemporaryDirectory temp("gufo-component-identity-branch-test");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24};
+  auto runner = std::make_shared<Runner>();
+  TextRunnerPool pool(runner, 1, disk);
+  struct Run {
+    std::size_t cached;
+    std::vector<std::size_t> steps;
+  };
+  const auto run = [&](TextRunnerToken salt,
+                       std::shared_ptr<const TextPromptContext> context,
+                       bool reuse = true) {
+    auto request = pool.Acquire(conversation(salt), sampling::SamplingConfig{},
+                                {}, std::move(context), reuse);
+    Run result{request.cached_prompt_tokens(), {}};
+    while (!request.prefill_complete())
+      result.steps.push_back(request.Prefill(4096).consumed_tokens);
+    (void)Generate(request);
+    (void)request.Commit();
+    assert(WaitWritten(pool));
+    return result;
+  };
+  using Steps = std::vector<std::size_t>;
+  const auto plain_first = run(40000, nullptr);
+  assert(plain_first.cached == 0 && plain_first.steps == Steps{600});
+  // The plain record shares 300 tokens, but not the identity.
+  const auto adapted_first = run(50000, adapted);
+  assert(adapted_first.cached == 0 && adapted_first.steps == Steps{600} &&
+         "an adapted request learns nothing from plain records");
+  // The same tokens plain: the adapted prompt end is not restored, and the
+  // plain history's divergence point splits the prefill.
+  const auto plain_learns = run(50000, nullptr);
+  assert(plain_learns.cached == 0 && plain_learns.steps == Steps({300, 300}) &&
+         "a plain request learns only from plain records");
+  const auto plain_uncached = run(50000, nullptr, false);
+  assert(plain_uncached.cached == 0 && plain_uncached.steps == Steps{600} &&
+         "a request that reuses nothing splits as on an empty cache");
+  const auto adapted_learns = run(60000, adapted);
+  assert(adapted_learns.cached == 0 &&
+         adapted_learns.steps == Steps({300, 300}) &&
+         "an adapted request learns from its own identity's records");
+  const auto adapted_restores = run(70000, adapted);
+  assert(adapted_restores.cached == kShared &&
+         adapted_restores.steps == Steps{300} &&
+         "the learned adapted boundary restores");
+  const auto other_first = run(70000, other);
+  assert(other_first.cached == 0 && other_first.steps == Steps{600} &&
+         "a third identity restores and learns nothing of the others");
+}
+
 // The model sampled "sk" "ý" and "Lie" "v"; the next prompt replays that
 // answer as text and tokenizes it as "ský" and "L" "iev" (upstream #1154).
 // Only the live frontier holds the work (no RAM tier).
@@ -5306,6 +5378,7 @@ int main(int argc, char** argv) {
       CASE(LearnedBoundaryLeavesTheNextStep()),
       CASE(CancelledPrefillKeepsCompletedSteps()),
       CASE(ShortSharedSystemPromptIsLearned()),
+      CASE(LearnedBoundariesStayWithinTheirIdentity()),
       CASE(RetokenizedAnswerContinuesTheLiveFrontier()),
       CASE(PartialFrontierDoesNotServeAnEqualPrompt()),
       CASE(PartialReuseRequestsRunTheirLastPromptToken()),
