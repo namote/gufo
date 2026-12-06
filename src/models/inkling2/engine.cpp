@@ -382,12 +382,9 @@ struct Engine::Impl {
   float* d_moe_part = nullptr;
 
   // ---- per-session LoRA (Engine::ConfigureLora) ----
-  // Sessions take their deltas on the rows they own: attention projections
-  // and the head after their (unchanged) launches; adapted experts and an
-  // adapted head again through the unfused generic kernels, whose rows then
-  // replace the fast route's for those sessions only. Prefill of an adapted
-  // layer leaves the fused input norms and the F16-only output projection
-  // input, which hide the rows the hooks read.
+  // Sessions attach deltas only to their own rows. An adapted expert needs
+  // separate gate/up, activation and down steps; an adapted head adds its
+  // delta before softcap. Plain rows keep the model's fused routes.
   std::unique_ptr<const LoraDevice> lora;
   float* lt_s = nullptr;   // delta scratch of the main stream
   float* lt_ds = nullptr;  // the same for ds
@@ -543,59 +540,27 @@ struct Engine::Impl {
                      kEmbd, cn, K);
     }
   }
-  /// The decode step's adapted expert rows (DLayer, after the step's own
-  /// experts): each adapted session's rows again through LoraExperts into
-  /// d_moe, and into d_moe_part's first partial (the rest zero) where the
-  /// fast route sums partials.
-  void LoraDecodeExperts(const LayerWeights& L, const LayerFast& F, int ip) {
-    const int mgu = LoraM(adapt::MatrixRole::kExpertGateUp, ip);
-    const int md = LoraM(adapt::MatrixRole::kExpertDown, ip);
-    if (mgu < 0 && md < 0)
-      return;
-    std::uint32_t r0 = 0;
-    for (std::size_t g = 0; g < dpass_n; r0 = dpass[g].end_row, ++g) {
-      const LoraWord* wgu = LoraWords(dpass[g].session, mgu);
-      const LoraWord* wd = LoraWords(dpass[g].session, md);
-      const int n = static_cast<int>(dpass[g].end_row - r0);
-      if ((wgu == nullptr && wd == nullptr) || n <= 0)
-        continue;
-      float* rows = d_moe + static_cast<std::size_t>(r0) * kEmbd;
-      LoraExperts(ds, lt_ds, L, F, d_h + static_cast<std::size_t>(r0) * kEmbd,
-                  d_ids8 + static_cast<std::size_t>(r0) * 8,
-                  d_wts8 + static_cast<std::size_t>(r0) * 8, n, rows, wgu, wd);
-      if (F.moe >= 0) {
-        float* part = d_moe_part + static_cast<std::size_t>(r0) * 8 * kEmbd;
-        Check(hipMemsetAsync(part, 0,
-                             static_cast<std::size_t>(n) * 8 * kEmbd * 4, ds),
-              "lora experts");
-        Check(hipMemcpy2DAsync(part, 8 * kEmbd * 4, rows, kEmbd * 4, kEmbd * 4,
-                               static_cast<std::size_t>(n),
-                               hipMemcpyDeviceToDevice, ds),
-              "lora experts");
+  /// Dispatch each decode row once, coalescing the contiguous plain rows.
+  /// Adapted rows of one session share its matrix words.
+  template<class Run>
+  void ForLoraRows(int first_matrix, int second_matrix, Run run) {
+    int plain = 0, begin = 0;
+    if (first_matrix >= 0 || second_matrix >= 0) {
+      for (const auto& span : DPass()) {
+        const int end = static_cast<int>(span.end_row);
+        const auto* first = LoraWords(span.session, first_matrix);
+        const auto* second = LoraWords(span.session, second_matrix);
+        if (end > begin && (first || second)) {
+          if (begin > plain)
+            run(plain, begin - plain, nullptr, nullptr);
+          run(begin, end - begin, first, second);
+          plain = end;
+        }
+        begin = end;
       }
     }
-  }
-  /// The decode step's adapted head rows: each adapted session's logits
-  /// again through the unfused head (GEMM, delta, softcap).
-  void LoraDecodeHead() {
-    const int m = LoraM(adapt::MatrixRole::kOutputHead, -1);
-    if (m < 0)
-      return;
-    const int V = static_cast<int>(cfg->n_vocab_text);
-    std::uint32_t r0 = 0;
-    for (std::size_t g = 0; g < dpass_n; r0 = dpass[g].end_row, ++g) {
-      const LoraWord* words = LoraWords(dpass[g].session, m);
-      const int n = static_cast<int>(dpass[g].end_row - r0);
-      if (words == nullptr || n <= 0)
-        continue;
-      const float* x = d_hn + static_cast<std::size_t>(r0) * kEmbd;
-      float* y = logits_d + static_cast<std::size_t>(r0) * V;
-      Gemm(ds, w->output, x, kEmbd, y, V, n, V);
-      const LoraSpan span{static_cast<std::uint32_t>(n), words};
-      lora->Apply(ds, lt_ds, std::span(&span, 1), x, kEmbd, y, V,
-                  static_cast<std::uint32_t>(V), static_cast<std::uint32_t>(n));
-      kk::Softcap(ds, y, static_cast<std::int64_t>(n) * V, cfg->logit_softcap);
-    }
+    if (nb > plain)
+      run(plain, nb - plain, nullptr, nullptr);
   }
   /// Allocates the delta scratches and, when some adapter adapts experts,
   /// the adapted-expert buffers.
@@ -2414,84 +2379,27 @@ struct Engine::Impl {
 
     // G. MoE
     const int E = static_cast<int>(cfg->n_expert);
-    const int nff = static_cast<int>(cfg->n_ff_expert);
     fs::Router(ds, HW(L.ffn_gate_inp), DS(L.exp_probs_b), d_h, d_rlog,
                d_counter, d_ids8, d_wts8, cfg->expert_weights_scale, nb,
                ctl_half);
-    // Many rows, a full chunk, or four or more consecutive rows of one session
-    // (which share most experts; six of several sessions): each used expert's
-    // weights read once for all its pairs. Fewer rows, and other sessions'
-    // decode rows (which share fewer experts), run per pair.
-    if (F.moe >= 0 &&
-        (nb >= kChunk ||
-         (verify_mode &&
-          nb >= (verify_one_session ? kGroupedVerifyRows
-                                    : kGroupedBatchVerifyRows)))) {
-      const int slots = std::min(E, 8 * nb);
-      fs::MoeRouteGroup(ds, d_ids8, 8 * nb, d_groups);
-      fs::MoeQuantGrouped(ds, F.moe, d_h, nb, kEmbd, d_groups);
-      fs::MoeGuGrouped(ds, F.moe, D(L.ffn_gate_up_exps),
-                       L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                       d_groups, slots, d_act8, nff, cfg->situ_beta,
-                       cfg->situ_linear_beta);
-      fs::MoeQuantGrouped(ds, F.moe, d_act8, 8 * nb, nff, d_groups);
-      fs::MoeDownGrouped(ds, F.moe, D(L.ffn_down_exps),
-                         L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
-                         d_groups, slots, d_wts8, d_moe_part, kEmbd);
-    } else if (F.moe >= 0 &&
-               fs::MoeGuDown(
-                   ds, F.moe, D(L.ffn_gate_up_exps),
-                   L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                   D(L.ffn_down_exps),
-                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_h,
-                   d_ids8, d_wts8, d_act8, d_moe_part, d_moe_cnt, nff, kEmbd,
-                   cfg->situ_beta, cfg->situ_linear_beta, nb)) {
-      // gate/up and down in one launch
-    } else if (F.moe >= 0) {
-      fs::MoeGu(ds, F.moe, D(L.ffn_gate_up_exps),
-                L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, d_h,
-                d_ids8, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
-      fs::MoeDownE(ds, F.moe, D(L.ffn_down_exps),
-                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_act8,
-                   d_ids8, d_wts8, d_moe_part, kEmbd, nb);
-    } else if (F.bmoe) {
-      // The generic expert sequence (MoeGemm, Situ, MoeGemm, MoeCombine) for
-      // the 8 nb pairs of the step, its GEMMs grouped by expert: the same bits
-      // as the generic kernels, each used expert's rows read once.
-      const int P = 8 * nb;
-      fs::MoeRouteGroup(ds, d_ids8, P, d_groups);
-      const fs::Bf16MoeGroups bg{d_groups.sorted, d_groups.ue, d_groups.ub,
-                                 d_groups.un, d_groups.nd};
-      const int slots = std::min(E, P);
-      fs::MoeGemvBf16(ds, D(L.ffn_gate_up_exps), 2 * nff, kEmbd,
-                      L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                      d_h, kEmbd, 8, bg, slots, gu, 2 * nff,
-                      F.bmx ? D(L.ffn_gate_up_mx) : nullptr);
-      kk::Situ(ds, gu, act, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
-      fs::MoeGemvBf16(ds, D(L.ffn_down_exps), kEmbd, nff,
-                      L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act,
-                      nff, 0, bg, slots, ye, kEmbd,
-                      F.bmx ? D(L.ffn_down_mx) : nullptr);
-      kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, nb, 8);
-    } else {
-      fs::RouteBuild(ds, d_ids8, 8, E, off_d, sorted_d);
-      kk::MoeGemm(ds, static_cast<int>(L.ffn_gate_up_exps.type),
-                  D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E,
-                  L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, d_h,
-                  kEmbd, 8, sorted_d, off_d, gu, 2 * nff, 8);
-      kk::Situ(ds, gu, act, nff, 8, cfg->situ_beta, cfg->situ_linear_beta);
-      kk::MoeGemm(ds, static_cast<int>(L.ffn_down_exps.type),
-                  D(L.ffn_down_exps), kEmbd, nff, E,
-                  L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act, nff,
-                  0, sorted_d, off_d, ye, kEmbd, 8);
-      kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, 1, 8);
-    }
-    if (dpass_n != 0)
-      LoraDecodeExperts(L, F, ip);
+    const int gate_up = LoraM(adapt::MatrixRole::kExpertGateUp, ip);
+    const int down = LoraM(adapt::MatrixRole::kExpertDown, ip);
+    // The fast expert route leaves eight weighted partials per plain row.
+    // When every row is adapted the residual consumes combined rows directly.
+    const bool partials =
+        F.moe >= 0 &&
+        (dpass_n == 0 || std::ranges::any_of(DPass(), [&](const auto& span) {
+           return !LoraWords(span.session, gate_up) &&
+                  !LoraWords(span.session, down);
+         }));
+    ForLoraRows(gate_up, down,
+                [&](int begin, int n, const LoraWord* wgu, const LoraWord* wd) {
+                  DecodeExpertRows(L, F, E, begin, n, wgu, wd, partials);
+                });
     {
       fs::ConvResidArgs ca{};
-      ca.x = F.moe >= 0 ? d_moe_part : d_moe;
-      ca.nsum = F.moe >= 0 ? 8 : 0;
+      ca.x = partials ? d_moe_part : d_moe;
+      ca.nsum = partials ? 8 : 0;
       ca.w = DS(L.ffn_post_conv);
       ca.slot = slot;
       ca.conv_off = kConvOffFfn;
@@ -2502,6 +2410,99 @@ struct Engine::Impl {
       ca.ri = VRows();
       pend.on = true;
       pend.a = ca;
+    }
+  }
+
+  void DecodeExpertRows(const LayerWeights& L, const LayerFast& F, int E,
+                        int begin, int n, const LoraWord* wgu,
+                        const LoraWord* wd, bool partials) {
+    const int nff = static_cast<int>(cfg->n_ff_expert);
+    const auto offset = static_cast<std::size_t>(begin);
+    const float* x = d_h + offset * kEmbd;
+    const int* ids = d_ids8 + offset * 8;
+    const float* wts = d_wts8 + offset * 8;
+    float* out = d_moe + offset * kEmbd;
+    float* part = d_moe_part + offset * 8 * kEmbd;
+    if (wgu || wd) {
+      LoraExperts(ds, lt_ds, L, F, x, ids, wts, n, out, wgu, wd);
+      if (partials) {
+        // The common residual tail sums eight partials. Supply the
+        // combined adapted row in the first partial and zero the others.
+        Check(hipMemsetAsync(part, 0,
+                             std::size_t(n) * 8 * kEmbd * sizeof(float), ds),
+              "expert partials");
+        Check(hipMemcpy2DAsync(part, 8 * kEmbd * sizeof(float), out,
+                               kEmbd * sizeof(float), kEmbd * sizeof(float),
+                               std::size_t(n), hipMemcpyDeviceToDevice, ds),
+              "expert partials");
+      }
+      return;
+    }
+    // Choose the plain row's arithmetic with the full step width. Only the
+    // input and output extents of that kernel shrink to the plain run.
+    if (F.moe >= 0 &&
+        (nb >= kChunk ||
+         (verify_mode &&
+          nb >= (verify_one_session ? kGroupedVerifyRows
+                                    : kGroupedBatchVerifyRows)))) {
+      const int slots = std::min(E, 8 * n);
+      fs::MoeRouteGroup(ds, ids, 8 * n, d_groups);
+      fs::MoeQuantGrouped(ds, F.moe, x, n, kEmbd, d_groups);
+      fs::MoeGuGrouped(ds, F.moe, D(L.ffn_gate_up_exps),
+                       L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                       d_groups, slots, d_act8, nff, cfg->situ_beta,
+                       cfg->situ_linear_beta);
+      fs::MoeQuantGrouped(ds, F.moe, d_act8, 8 * n, nff, d_groups);
+      fs::MoeDownGrouped(ds, F.moe, D(L.ffn_down_exps),
+                         L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                         d_groups, slots, wts, part, kEmbd);
+    } else if (F.moe >= 0 &&
+               fs::MoeGuDown(
+                   ds, F.moe, D(L.ffn_gate_up_exps),
+                   L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                   D(L.ffn_down_exps),
+                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, x, ids,
+                   wts, d_act8, part, d_moe_cnt, nff, kEmbd, cfg->situ_beta,
+                   cfg->situ_linear_beta, n)) {
+      // gate/up and down in one launch
+    } else if (F.moe >= 0) {
+      fs::MoeGu(ds, F.moe, D(L.ffn_gate_up_exps),
+                L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, x, ids,
+                d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, n);
+      fs::MoeDownE(ds, F.moe, D(L.ffn_down_exps),
+                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_act8,
+                   ids, wts, part, kEmbd, n);
+    } else if (F.bmoe) {
+      // The generic expert sequence (MoeGemm, Situ, MoeGemm, MoeCombine) for
+      // the 8 n pairs of the step, its GEMMs grouped by expert: the same bits
+      // as the generic kernels, each used expert's rows read once.
+      const int P = 8 * n;
+      fs::MoeRouteGroup(ds, ids, P, d_groups);
+      const fs::Bf16MoeGroups bg{d_groups.sorted, d_groups.ue, d_groups.ub,
+                                 d_groups.un, d_groups.nd};
+      const int slots = std::min(E, P);
+      fs::MoeGemvBf16(ds, D(L.ffn_gate_up_exps), 2 * nff, kEmbd,
+                      L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                      x, kEmbd, 8, bg, slots, gu, 2 * nff,
+                      F.bmx ? D(L.ffn_gate_up_mx) : nullptr);
+      kk::Situ(ds, gu, act, nff, P, cfg->situ_beta, cfg->situ_linear_beta);
+      fs::MoeGemvBf16(ds, D(L.ffn_down_exps), kEmbd, nff,
+                      L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act,
+                      nff, 0, bg, slots, ye, kEmbd,
+                      F.bmx ? D(L.ffn_down_mx) : nullptr);
+      kk::MoeCombine(ds, ye, wts, out, kEmbd, n, 8);
+    } else {
+      fs::RouteBuild(ds, ids, 8, E, off_d, sorted_d);
+      kk::MoeGemm(ds, static_cast<int>(L.ffn_gate_up_exps.type),
+                  D(L.ffn_gate_up_exps), 2 * nff, kEmbd, E,
+                  L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, x,
+                  kEmbd, 8, sorted_d, off_d, gu, 2 * nff, 8);
+      kk::Situ(ds, gu, act, nff, 8, cfg->situ_beta, cfg->situ_linear_beta);
+      kk::MoeGemm(ds, static_cast<int>(L.ffn_down_exps.type),
+                  D(L.ffn_down_exps), kEmbd, nff, E,
+                  L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act, nff,
+                  0, sorted_d, off_d, ye, kEmbd, 8);
+      kk::MoeCombine(ds, ye, wts, out, kEmbd, 1, 8);
     }
   }
 
@@ -2589,36 +2590,48 @@ struct Engine::Impl {
     if (dsp)
       CaptureFeature(ds, d_hn, nb, 3, d_feat);
     PrefetchJoin();
+    ForLoraRows(LoraM(adapt::MatrixRole::kOutputHead, -1), -1,
+                [&](int begin, int n, const LoraWord* words, const LoraWord*) {
+                  DecodeHeadRows(begin, n, words);
+                });
+  }
+
+  void DecodeHeadRows(int begin, int n, const LoraWord* words) {
     const int V = static_cast<int>(cfg->n_vocab_text);
-    if (head_fast) {
+    const float* x = d_hn + static_cast<std::size_t>(begin) * kEmbd;
+    float* y = logits_d + static_cast<std::size_t>(begin) * V;
+    if (!words && head_fast) {
+      // Keep the arithmetic selected by the complete step.
       if (nb >= kMmaHeadRows) {
-        fs::QuantRows(ds, kEmbd, d_hn, 1, kEmbd, nb, d_qa, d_qs);
-        fs::GemvMma(ds, kEmbd, D(w->output), d_qa, d_qs, logits_d, V,
-                    cfg->logit_softcap, nb);
+        fs::QuantRows(ds, kEmbd, x, 1, kEmbd, n, d_qa, d_qs);
+        fs::GemvMma(ds, kEmbd, D(w->output), d_qa, d_qs, y, V,
+                    cfg->logit_softcap, n);
       } else
-        for (int c0 = 0; c0 < nb; c0 += kChunk)
+        for (int c0 = 0; c0 < n; c0 += kChunk)
           fs::GemvQ8(ds, kEmbd, D(w->output),
-                     d_hn + static_cast<std::size_t>(c0) * kEmbd,
-                     logits_d + static_cast<std::size_t>(c0) * V, V,
-                     cfg->logit_softcap, std::min(kChunk, nb - c0));
-    } else if (head_bf16) {
+                     x + static_cast<std::size_t>(c0) * kEmbd,
+                     y + static_cast<std::size_t>(c0) * V, V,
+                     cfg->logit_softcap, std::min(kChunk, n - c0));
+    } else if (!words && head_bf16) {
       // kk::Gemm + kk::Softcap of every row in one launch (the same bits)
       fs::Bf16Gemv g{};
       g.k = kEmbd;
-      g.x = d_hn;
+      g.x = x;
       g.ldx = kEmbd;
-      g.nb = nb;
+      g.nb = n;
       g.softcap = cfg->logit_softcap;
-      g.m[g.n++] = {
-          .w = D(w->output), .rows = V, .in = 0, .y = logits_d, .ys = V};
+      g.m[g.n++] = {.w = D(w->output), .rows = V, .in = 0, .y = y, .ys = V};
       fs::GemvBf16(ds, g);
     } else {
-      kk::Gemm(ds, static_cast<int>(w->output.type), D(w->output), V, kEmbd,
-               d_hn, kEmbd, logits_d, V, 1);
-      kk::Softcap(ds, logits_d, V, cfg->logit_softcap);
+      Gemm(ds, w->output, x, kEmbd, y, V, n, V);
+      if (words) {
+        const LoraSpan span{static_cast<std::uint32_t>(n), words};
+        lora->Apply(ds, lt_ds, std::span(&span, 1), x, kEmbd, y, V,
+                    static_cast<std::uint32_t>(V),
+                    static_cast<std::uint32_t>(n));
+      }
+      kk::Softcap(ds, y, static_cast<std::int64_t>(n) * V, cfg->logit_softcap);
     }
-    if (dpass_n != 0)
-      LoraDecodeHead();
   }
 
   static int BucketCtx(int pos) {

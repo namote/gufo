@@ -1025,7 +1025,20 @@ void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
     return;
   if (!tokens_.empty())
     Reset();
-  session_->ConfigureLora(std::move(loras));
+  session_->ConfigureLora(loras);
+  lora_layers_ = false;
+  if (loras) {
+    const auto adapters = model_->Loras()->adapters();
+    for (const auto& entry : loras->entries) {
+      if (std::ranges::any_of(
+              adapters[entry.adapter].targets, [](const auto& target) {
+                return target.matrix->id.layer != adapt::kGlobalLayer;
+              })) {
+        lora_layers_ = true;
+        break;
+      }
+    }
+  }
 }
 
 std::shared_ptr<const adapt::SessionLoras> Model::AllLoras() const {
@@ -1824,14 +1837,14 @@ std::size_t Session::ScorePackRows(const Model& model) noexcept {
 void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
   if (requests.empty())
     return;
-  // Sessions with LoRA adapters and sessions without never share a pack
-  // (RunLoraSeparated).
+  // Head deltas address each session directly. A layer adapter can change
+  // the arithmetic of the whole pack (RunLoraSeparated).
   const auto adapted = std::ranges::count_if(
-      requests, [](const ScoreRequest& r) { return Adapted(r.session); });
+      requests, [](const ScoreRequest& r) { return AdaptsLayer(r.session); });
   if (adapted != 0 && adapted != std::ssize(requests)) {
     std::vector<ScoreRequest> groups[2];
     for (const auto& r : requests)
-      groups[Adapted(r.session) ? 1 : 0].push_back(r);
+      groups[AdaptsLayer(r.session) ? 1 : 0].push_back(r);
     for (const auto& group : groups)
       ScoreBatch(group);
     return;
@@ -2998,16 +3011,15 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
   return success;
 }
 
-bool Session::Adapted(const Session* session) noexcept {
-  return session != nullptr && session->session_ != nullptr &&
-         session->session_->Lora() != nullptr;
+bool Session::AdaptsLayer(const Session* session) noexcept {
+  return session && session->lora_layers_;
 }
 
 template<class Request>
 bool Session::RunLoraSeparated(std::span<const Request> requests,
                                std::string* error_msg) {
   const auto adapted = std::ranges::count_if(
-      requests, [](const Request& r) { return Adapted(r.session); });
+      requests, [](const Request& r) { return AdaptsLayer(r.session); });
   // The cohort's own checks apply before it is split.
   if (adapted == 0 || adapted == std::ssize(requests) ||
       requests.size() > rocm::kBatchSessions)
@@ -3024,7 +3036,7 @@ bool Session::RunLoraSeparated(std::span<const Request> requests,
   }
   std::vector<Request> groups[2];
   for (const auto& r : requests)
-    groups[Adapted(r.session) ? 1 : 0].push_back(r);
+    groups[AdaptsLayer(r.session) ? 1 : 0].push_back(r);
   bool success = true;
   for (const auto& group : groups) {
     std::string group_error;
