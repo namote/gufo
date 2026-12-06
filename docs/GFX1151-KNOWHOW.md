@@ -9,7 +9,71 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
-## LoRA track LF: adapted sessions keep the fast routes (Qwen4 and 27B), December 6, 2026 (design, not yet measured)
+## Combined pass 4: LoRA fast routes (LF) measured, December 6, 2026 (no deployment change)
+
+Brief `plan/shared/COMBINED-PASS4-BRIEF.md`. Candidate `ai-tools/port-u4f` at `275ef501a` (LF merged: `21f6d41f9`, `dc6437185`, `26041e8cf`) plus this pass's test fixes, built in the pinned ROCm 10.1 container (`build/merge`). Base `p3`: the pass-3 binary (`build/merge/obj/gufo` of 05:24, copied to `bins/gufo-p3`). Raw evidence and scripts: `build/combined4-20261206/` (`s1` unchanged paths, `s2` GPU and model tests, `s3`/`s3c27` cache repro, `s4` adapter serving, `s5` suites, `s5x` MTP triage, `s6` timing, `s7` traces, `kerncmp.txt`). Production stopped throughout; every build and GPU job serialised (`build.lock`, `gpu.lock`, GPU_RUN/TIMING_WINDOW guards that also wait for running pinned containers).
+
+**Unchanged paths (no adapter), candidate vs p3: all identical.**
+- kerncmp: every unadapted kernel's device code identical. LoRA kernels differ as designed (4 only in p3, 10 only in the candidate: the F16 templates and `SwiGLUFp16`). 7 27B `HalfPrefillGemmKernel` (GgmlType 21) instances show DIFF, but their disassembly differs only in two PC-relative `s_add_u32` table offsets (shifted 0x1c0 by the new kernel); the instructions are identical.
+- Qwen4 5/10-token logits at batch 1/5/16 and the NLL bins byte-identical (NLL 1.922429 b2048, 1.921750 b1025; KL vs F32 max 0.0061/0.0117/0.0124); MTP own and side == AR. c03 production flags 10/10 identical; Flash-Next GGUF + Q8_0 MTP identical; 27B + DFlash2 abliteration off / on-at-0 / on identical, logprob KL 0.0000; c03 abliteration identical.
+
+**GPU and model tests.**
+- Full `ctest -L gpu`: 119 tests, 0 fail (26 skips as in pass 3), 1658 s; `cache_disk_faults_test` passes; `qwen4exp.lora_ops` passes.
+- `inkling2_lora_model_test --scratch --dspark`: both packs rc=0, 0 skips, change cos 0.986-1.0; DSpark with a head adapter == plain greedy (0/217 drafts accepted, expected).
+- `qwen4exp_lora_model_test` Qwen4 GGUF, `--prompt-tokens 1100 --no-reference` (reaches `WmmaAdaptedExperts`), plain and `--draft mtp`: all checks pass (64/65 ok), including every kind's scale-2 sweep, batch == alone for all 36 kinds, greedy MTP with adapters == greedy AR. The 1100-token scalar F32 reference costs over 7 min per pass (about 27 passes), so the merged-weight checks run at the default 40 tokens.
+- Same test at 40 tokens with the reference: 5 FAILs, all test criteria (`26041e8cf`, `4f9ca7f74`), product unchanged: attn_k (strong KL effect 4.6e-4, but its logit change 0.06 is below the bases' logit disagreement 0.085; cos 0.776, projection 0.925, the same numbers as the pass-3 binary), ssm_beta (KL effect 1.3e-5 below the judging floor, same as pass 3), ffn_down_exps (KL effect 2e-5 below kl_base 3e-5; distance 6e-5 against an allowance of 5.6e-5; pass 3 5e-5, the WMMA adapted route reads F16 x), and the new scale sweep on bent responses (attn_k cos 0.904 gamma 1.442; attn_gate cos 0.914 gamma 1.361; at 1100 tokens attn_gate gives 1.935). Fixed in this commit (below); rerun: all checks pass (85 ok), and the 1100-token run again passes (64 ok).
+- c03 EXL3 `--no-reference`, plain and `--draft mtp`: all pass (47 and 48 ok), greedy MTP with adapters == AR.
+- `qwen27b_lora_model_test`: every merged-weight target, stacking, batch isolation and ConfigureLora(nullptr) pass. The new "FP16 prefill change matches FP32" check failed 8 kinds at the default `--trunk-gain 5` (effects 3.5e-3 to 9.3e-3: attn_q cos 0.863, attn_k 0.229, attn_o 0.868, ssm_alpha 0.10, ssm_beta 0.82, ffn_gate 0.68, ffn_up 0.84, ffn_down 0.78; head, attn_v, ssm_qkv, ssm_z, ssm_out pass). Discriminated with `--trunk-gain 20`: the larger changes converge (attn_q effect 7.2e-2 cos 0.997 projection 0.98; attn_o 0.982/0.91; ffn_gate/up/down 0.966-0.985 / 0.92-1.03; attn_v 0.9996), while the saturating attn_k and DeltaNet gates stay near 1e-2 (attn_k 5.5e-3 cos 0.75, ssm_alpha 7.9e-3 0.88, ssm_beta 1.2e-2 0.84). The routes' own base disagreement, now printed, is D = 5.33e-3 of the logits; fitting cos against effect gives a change noise of about 5-7e-3, so cos >= 0.9 needs about 2.1 D. A route that dropped a delta would keep a low projection at any gain; here the linear kinds converge, so this is the routes' disagreement, not a product bug (the deltas add into F32 rows on the FP16 route). Small changes also show projections below 1 (cause not established). Fixed in this commit: default `--trunk-gain 20`, every kind's FP16 change must exist, the linear kinds must exceed 3 D and match (cos >= 0.9, projection 0.75-1.5), attn_k and the DeltaNet gates are not judged on direction. Margin: ffn_gate 1.98e-2 is 1.24x the 3 D gate; a route change moving D by about 25 % would need a higher gain. Rerun at the new default: 0 failures (D 5.33e-3; judged kinds cos 0.966-0.9999, projection 0.91-1.03; every kind's FP16 change exists).
+
+**Cache identity repro (C27).** 27B + synthetic head+attention adapter, `--sessions 4`: first run "FAIL (20)", all 20 from the probe's 64-token margin: the legitimate shared-document restore (1535) sits 17-24 tokens before the prompt end; plans identical across runs, repeats equal, same-plan texts equal. Criterion fixed (`e1f80e607`: judge cross-identity restores by the assistant tail, `TEMPLATE_TAIL = 8`); rerun: "LORA CACHE IDENTITY OK", 0 failures, prompt-end-cap evictions 0/0.
+
+**Adapter serving and suites.** Qwen4 + real multilingual head LoRA: leak-off/leak-on 132/132 identical to pass 3; mixed sessions alone == 6 concurrent == pairs; chat MTP+LoRA and AR+LoRA identical to pass 3; MTP+LoRA == AR+LoRA. c03 functional suites 15/15 pass (long-context 179.9 s); `publication_wait` passes.
+
+**Timing** (`-p 2048 -n 128 -d 0,8192 -r 2`, TIMING_WINDOW + `host_preflight` per run, 2 alternated rounds; t/s r1 / r2).
+
+| config | arm | pp2048 | tg128 | pp2048 @ d8192 | tg128 @ d8192 |
+|---|---|---|---|---|---|
+| c03 MTP | cand | 1451.7 / 1451.1 | 75.02 / 75.15 | 1358.3 / 1356.4 | 63.67 / 63.98 |
+| c03 MTP | p3 | 1457.6 / 1451.4 | 75.07 / 75.16 | 1364.7 / 1358.5 | 63.85 / 62.94 |
+| Qwen4 AR | cand | 3538.5 / 3535.6 | 57.64 / 58.43 | 3394.0 / 3391.9 | 56.05 / 55.78 |
+| Qwen4 AR | p3 | 3542.5 / 3533.2 | 58.44 / 58.38 | 3397.6 / 3391.0 | 56.07 / 56.02 |
+| Qwen4 MTP | cand | 3335.3 / 3334.1 | 80.67 / 80.83 | 3179.1 / 3180.3 | 209.83 / 209.96 |
+| Qwen4 MTP | p3 | 3332.0 / 3330.6 | 80.83 / 80.93 | 3179.2 / 3174.7 | 210.39 / 210.25 |
+| 27B DFlash2 (tg dflash2) | cand | 629.2 / 630.7 | 25.81 / 26.02 | 580.5 / 580.2 | 74.39 / 74.30 |
+| 27B DFlash2 (tg dflash2) | p3 | 631.3 / 626.4 | 25.86 / 26.01 | 583.4 / 577.6 | 74.58 / 74.30 |
+
+Unadapted candidate vs p3: every cell within run-to-run spread (largest: c03 pp2048 @ d8192 r1 -0.5 %, r2 equal; Qwen4 AR tg128 r1 -1.4 % with ± 1.35, r2 +0.1 %). No matched regression.
+
+Adapted (candidate) against unadapted candidate, and against pass 3's adapted numbers:
+
+| config | pp2048 | tg128 | pp2048 @ d8192 | tg128 @ d8192 | pass 3 adapted |
+|---|---|---|---|---|---|
+| Qwen4 AR, real head LoRA | 3524.6 / 3520.0 (-0.4 %) | 56.83 / 57.53 (-1.5 %) | 3385.0 / 3379.0 | 55.13 / 54.93 (-1.9 %) | 3530 / 57.85 / 3388 / 55.52 |
+| Qwen4 MTP, real head LoRA | 3321.1 / 3330.0 (-0.3 %) | 77.71 / 77.70 (-3.8 %) | 3169.3 / 3172.7 | 206.5 / 202.6 (-2.6 %) | 3331 / 78.47 / 3172 / 207.9 |
+| Qwen4 AR, all-projection r16 | 1450.5 / 1441.4 (-59 %) | 24.48 / 24.49 (-58 %) | 1438.8 / 1429.3 | 23.78 / 23.80 (-57 %) | 517 / 25.8 / 523 / 24.96 |
+| Qwen4 MTP, all-projection r16 | 1379.9 / 1381.0 (-59 %) | 30.44 / 30.44 | 1362.1 / 1363.9 | 89.07 / 89.01 | 500 / 59.5 / 504 / 104.4 |
+| 27B DFlash2, head+attn r16 | 609.7 / 610.4 (-3.1 %) | 26.43 / 26.38 | 564.5 / 564.0 (-2.8 %) | 66.73 / 66.53 (-10.4 %) | 464 / 27.06 / 438.5 / 64.73 |
+
+- All-projection Qwen4 prefill 517 -> 1446 tok/s (2.8x); 27B adapted prefill -26 % -> -3 %, d8192 decode -13 % -> -10 %. The LF prefill goal (within 15-25 %) is met for 27B and real head adapters, not for all-projection Qwen4 (-59 %).
+- All-projection Qwen4 AR decode 25.8 -> 24.5 (-5 % vs pass 3): matched loss, cause below (expand kernel).
+- All-projection Qwen4 MTP tg128 59.5 -> 30.4 is not a draft-quality loss. `bench -v` at `-p 512 -n 128`: p3 generated a degenerate "0.0000..." repeat (cycles 45, drafted 87, accepted 83, lookup 35/35), the candidate normal text (cycles 67, drafted 89, accepted 44). On a natural prompt (`prompt -v`, 160 tokens): candidate accepted 77/132 drafted, p3 59/101 (both 58 %); greedy AR == MTP text on each binary; the two binaries' texts differ (the WMMA adapted route changes adapted bits, as designed). Pass 3's adapted MTP number was flattered by the repeat.
+
+**Profile (roctracer, `gufo bench -p 2048 -n 32 -d 0 -r 1`, all-projection r16).** rocprofv3 from the image's ROCm 7.2.4 cannot load under the nix libc; the roctracer 10.1 tool library (`HSA_TOOLS_LIB=.../libroctracer_tool.so`, `ROCTRACER_DOMAIN=hip`) works; kernel names are the first field of `hcc_ops_trace.txt` (`scripts/ops_top.py`, `scripts/lora_calls.py`). Busy time exceeds span (two streams).
+- Prefill 2048 tokens (span 1430 ms vs 590 ms unadapted): LoraExpandKernel 627 ms (481 calls, p50 1.07 ms, p90 3.3 ms), LoraShrinkKernel 319 ms (481 calls, p50 0.6 ms), DenseF16GEMM 192 ms, RoutedF16GEMM 191 ms (unadapted paired routes: RoutedPair 90 + RoutedDown 64 ms), W8A8 WMMA 120 ms. LoRA is 946 of about 1680 ms non-wait busy: the expand (a read-modify-write of every output row) is the top cost, as the LF design predicted.
+- AR decode (31 tokens): LoraShrinkKernel 710 ms (14911 calls = 481/token, p50 43.5 us, p90 80 us; p3 719 ms, the same), LoraExpandKernel 223 ms (p50 9.7 us; p3 136 ms, p50 5.3 us). Shrink is 23 ms/token: one block per 8 rows and per stacked adapter, so a decode row uses one CU per matrix. The expand's 32-row metadata and group loop cost +2.8 ms/token against p3 for 1-row launches: the -5 % AR loss.
+- MTP decode: the same two kernels lead (shrink 30 %, expand 13 % of busy).
+
+**Bugs fixed in this pass (tests only; no product change).**
+- `295e2a60c`: the Qwen4 LoRA model test sized its sessions at 1024, so `--prompt-tokens 1100` failed ("prompt exceeds the session context"); sized from `--prompt-tokens`.
+- `e1f80e607`: the C27 cache-identity probe's 64-token margin (above).
+- This commit: Qwen4 merged-weight and scale-sweep criteria judged below their noise floors. Distance is judged once the KL effect reaches kl_base; every judged change must point the reference's way (cos > 0.3); a strong change keeps its projection (0.75, 1.5) always and cos >= 0.9 when its logit change exceeds the bases' logit disagreement (else cos >= 0.5); ssm_beta may be unjudged at 40 tokens but its GPU change must exist; the sweep band is (1.25, 3) (a dropped run-time scale gives 1, a squared one 4). The 27B FP16-prefill check: default gain 20, base disagreement printed, the linear kinds must clear 3 D and match, every kind's change must exist. Reviewed twice by a Claude subagent (adopted: sign check, kept projection, unjudged change must exist, sweep band instead of a cos gate, no empty 27B check, saturating kinds exempt from direction).
+- Process lessons: two first runs were vacuous (missing `SERVER.pass1.md`/`README.pass1.md`: "ALL IDENTICAL" on empty dirs; `cmp_greedy.py` now fails on empty dirs), and stale EXCLUDE_FROM_ALL test binaries (01:12) gave rc 77/250 until the chain built those targets explicitly. Another session's build took `build.lock` between chains; guards now claim GPU_RUN/TIMING_WINDOW first, then wait for running pinned containers.
+
+**Open.**
+- All-projection Qwen4: prefill -59 % (expand RMW of every output row; fuse the expand into the GEMM epilogues), AR decode -58 % and -5 % vs pass 3 (decode shrink one CU per matrix: split the in-dimension across blocks or batch the matrices that share an input; expand: a 1-row variant for decode launches).
+- 27B adapted d8192 decode -10 %.
+
+## LoRA track LF: adapted sessions keep the fast routes (Qwen4 and 27B), December 6, 2026 (design; measured in combined pass 4 above)
 
 Branch `lora-fast` (from `778a0cfeb`). Pass-3 costs this targets: Qwen4 all-projection r16 prefill 3535 -> 517 tok/s, AR decode 58.5 -> 25.8, MTP 80.9 -> 59.5; 27B head+attention r16 prefill -26 %, d8192 decode -13 %. Target: within about 10 % of unadapted. Nothing here has run on the GPU yet; the next combined pass measures it.
 
