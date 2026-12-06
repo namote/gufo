@@ -61,6 +61,13 @@ QUESTIONS = [
 ]
 
 
+# Tokens after a request's user turn (the assistant header and empty think
+# block, 7 on Qwen3.8-27B) plus one: a restore this close to the prompt end
+# reached the request's own question. A model with a longer assistant tail
+# weakens this check; the plan comparison still catches a leak.
+TEMPLATE_TAIL = 8
+
+
 def option(command, name):
     for i, arg in enumerate(command):
         if arg == name and i + 1 < len(command):
@@ -283,11 +290,15 @@ def main():
         s, m = sep[label], mix[label]
         # Pair members are attributed by scheduler-id offset: best effort.
         concurrent = len(group) > 1
-        # A new question restores at most a shared prefix, never (nearly) its
-        # whole prompt: that would be another identity's checkpoint.
+        # A new question restores at most a shared prefix, never its own
+        # question: that would be another identity's checkpoint of it (round
+        # r asks both identities the same one), at its user turn's end or
+        # its prompt end. Different questions diverge inside the user text.
+        # The shared document ends 17-24 tokens before the prompt end
+        # (Qwen3.8-27B), so a margin of a whole question would reject it.
         for run, res in (("separate", s), ("interleaved", m)):
             if cache and not label.endswith("-repeat") and res["prompt"] is not None and \
-                    res["cached"] + 64 >= res["prompt"]:
+                    res["cached"] + TEMPLATE_TAIL >= res["prompt"]:
                 failures.append(f"{label} ({run}): new prompt restored {res['cached']} of {res['prompt']}")
         if s.get("plan") is None or m.get("plan") is None:
             (notes if concurrent else failures).append(f"{label}: plan not attributable")
