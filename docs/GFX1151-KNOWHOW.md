@@ -2802,6 +2802,8 @@ and FP16 MTP KV. Propagate precision through pool geometry, component-cache
 identity and native snapshot magic; changing only CLI/quantizer corrupts restores.
 C2 native262144, YaRN off, two-context pool:2050*3207168=6574694400B (6.123GiB).
 
+[무효 — 재검증 필요: 12월 2일 이전 Flash-Next 빌드는 `-ffast-math`가 KVarN 쓰기 경로의 `TwoSum` 보정항을 0으로 만들어 K4 타일 96개 중 65개만 CPU 기준과 일치했다. 이 품질 판정은 수정된 쓰기 경로에서 다시 비교해야 한다.]
+
 Independent K4/K6 operator checks pass; K6 read path14 launches maxabs0.000151
 within existing tolerance, not bit-exact. Shared AR/MTP fragmented mappings,
 boundary rewinds, saturation, native materialized replay and wrong-codec
@@ -3073,7 +3075,7 @@ thresholds for a new model. Read the cited rejection before reviving a variant.
 | Specialize header lifetime and decode placement | Reuse packed headers across stages, but delaying one mixed-format decoder changed rounding; different decoders retained different output orientations. | `F3src/models/qwen/hip/kernels/prefill_fp16.hip:250–274,696–698` |
 | Carry a qualified schedule into the actual grouped instantiation | Grouped EXL3 dense 256×256 now shares the existing direct-path hint; exact K7 checks and aggregate record equality pass. No isolated end-to-end gain attributed to this one change. | `fn-prefill-batch-nix101`; final Nix prefill section below |
 | Bound compiler scheduling | A per-K fence/no-unroll/no-SLP repair recovered affected prefill throughput; exact build-specific numbers stay in Other. | E27:130 |
-| Test full-library kernels under row shifts | A pinned best library solution changed bits when a row moved; exact dimensions and a custom invariant reduction were required. | S:28; `FN/blaslt.cpp:137–173` |
+| Test full-library kernels under row shifts | A pinned best library solution changed bits when a row moved; exact dimensions and a custom invariant reduction were required. [무효 — 재검증 필요: `workspace == 0` 조건이 작업 공간을 쓰는 split-K 후보를 제외했다. 이 결과로 hipBLASLt 전체를 기각하려면 작업 공간을 허용하고 행 위치별 품질과 속도를 다시 비교해야 한다.] | S:28; `FN/blaslt.cpp:137–173` |
 
 ### MoE and irregular work
 
@@ -3238,7 +3240,7 @@ changed path and an explicit reason. Model-only searches are preserved in Other.
 |---|---|---|
 | Fewer LDS reads at any register cost | Alternate dense tile stayed within ±2% despite 242 VGPRs/occupancy 5 | The LDS plateau is not the whole kernel; S:25, `b831b1e5` |
 | Producer/consumer WMMA wave specialization | No same-SIMD overlap; see hardware calibration | Decode VALU competes with WMMA issue; S:5, `5e20dc48` |
-| Treat library GEMM as a universal upgrade | Best 20–33 TFLOPS versus default 5.6, yet pinned best failed a one-row shift | Speed selection must preserve row/chunk contracts; S:28 |
+| Treat library GEMM as a universal upgrade | Best 20–33 TFLOPS versus default 5.6, yet pinned best failed a one-row shift [무효 — 재검증 필요: `workspace == 0` 조건이 작업 공간을 쓰는 split-K 후보를 제외했다. 이 결과로 hipBLASLt 전체를 기각하려면 작업 공간을 허용하고 행 위치별 품질과 속도를 다시 비교해야 한다.] | Speed selection must preserve row/chunk contracts; S:28 |
 | Larger output tile to remove weight rereads | Recorded bucket tile was about 60% slower; fewer L2 hits, unchanged misses | Distinguish cache hits from compulsory traffic; S:30 |
 | Larger staging or double buffering without proven overlap | K128 4–8% slower; LDS double buffer 5.3–7.6 versus 3.5–4.6 ms | More stages can add resource/latency cost; S:30 |
 | Duplicate decoding privately per wave or stage codes through LDS | 4.2 versus 3.6 ms private decode; LDS-staged trellis 5.0 ms | Decode reuse must repay extra work/traffic; S:30 |
@@ -3567,7 +3569,7 @@ searches and unqualified work. They are not policies or thresholds for a new mod
   authoritative; fake-after-prefill misses prior quantized-chunk feedback.
   Cache/snapshot/persistence were disabled, so server suites stopped at
   expected cache assertions; later checks were not exercised. Continuation
-  support is unfinished qualification (F1:171–197,438–473).
+  support is unfinished qualification (F1:171–197,438–473). [무효 — 재검증 필요: 12월 2일 이전 Flash-Next 빌드는 `-ffast-math`가 KVarN 쓰기 경로의 `TwoSum` 보정항을 0으로 만들어 K4 타일 96개 중 65개만 CPU 기준과 일치했다. 이 품질 판정은 수정된 쓰기 경로에서 다시 비교해야 한다.]
 - **MTP/reference semantics:** Gufo full-HC hidden norm differs from upstream
   per-stream normalization. Keep that mismatch visible, not silently change
   Gufo to fit the oracle (F2D:159–168). EXL3 KV-only catch-up exists
@@ -5115,6 +5117,8 @@ On the same 32760 teacher-forced prefill positions (8×4K windows), BF16-referen
 compressed top256+rest KL 0.04152218→0.04497509; top1 agreement 90.8394→90.3327%.
 Both paired differences exclude zero in block/window 95% bootstrap intervals.
 NLL 2.1626503→2.1645008, paired +0.0018505 has intervals crossing zero.
+[무효 — 재검증 필요: 12월 2일 이전 Flash-Next 빌드는 `-ffast-math`가 KVarN 쓰기 경로의 `TwoSum` 보정항을 0으로 만들어 K4 타일 96개 중 65개만 CPU 기준과 일치했다. 이 품질 판정은 수정된 쓰기 경로에서 다시 비교해야 한다.]
+
 This is a small measured fidelity loss, not quality equivalence, and not independent
 holdout/general task/long-context/vision quality proof. K4 favors KV capacity; it is
 not a uniform speed win. Persistent service/default deployment was not performed.
@@ -5713,7 +5717,7 @@ Evidence: `build/b1/pass-fng/windowG2.log`, `out/`, `qual/`, `logs/`, `srv/`.
   - kvarn_ops k4 is exact (16/16 bitwise); kvarn_ops k6 passes within tolerance (max 1.6e-4).
   - Inkling k6v6 + DSpark cache test: ALL PASS.
   - **c03 multi-ar with a disk, 3×: C4 exact in all three** (it failed before). C1 29.0, C2 46.5–46.6, C4 78.6 tok/s.
-- **Quality, c03 k4v4** (rq_logits_probe --kvarn, prefill path in 512-row chunks, 32,760 BF16-teacher positions; paired window CI):
+- **Quality, c03 k4v4** (rq_logits_probe --kvarn, prefill path in 512-row chunks, 32,760 BF16-teacher positions; paired window CI): [무효 — 재검증 필요: 12월 2일 이전 Flash-Next 빌드는 `-ffast-math`가 KVarN 쓰기 경로의 `TwoSum` 보정항을 0으로 만들어 K4 타일 96개 중 65개만 CPU 기준과 일치했다. 이 품질 판정은 수정된 쓰기 경로에서 다시 비교해야 한다.]
 
   | | pre | post | post − pre |
   |---|---|---|---|
@@ -6070,7 +6074,7 @@ Evidence: `build/b1/pass-fng/windowG6.log`, `logs/g6-*`, `art/g6-*`, `qual/`, `f
 
 - **Split reproducer:** c03 K4V4 and UD-Q4 fp16, cases 2040/2032, 2040/1920, 2040/2036 and 3100/2996, all bit-identical (PASS).
 - **Other tests:** kvarn_ops k4 (21 launches bitwise), kvarn_ops k6 (in tolerance), shared-kvarn c03 and Inkling k6v6 DSpark all pass.
-- **c03 K4V4 quality against the BF16 teacher (32,760 records, paired with the G2 pre run):**
+- **c03 K4V4 quality against the BF16 teacher (32,760 records, paired with the G2 pre run):** [무효 — 재검증 필요: 12월 2일 이전 Flash-Next 빌드는 `-ffast-math`가 KVarN 쓰기 경로의 `TwoSum` 보정항을 0으로 만들어 K4 타일 96개 중 65개만 CPU 기준과 일치했다. 이 품질 판정은 수정된 쓰기 경로에서 다시 비교해야 한다.]
 
   | | pre | position rule (G2, rejected) | cell rule |
   |---|---|---|---|
@@ -6198,6 +6202,8 @@ gfx1151, pinned ROCm 10.1, 5-bit mul1, 2560×640, two projections, ten assignmen
 | Compile-time input/output dimensions | 159.3 → 158.6 |
 | Two trellis tiles prefetched | 154.5 → 181.0 |
 | Eight trellis tiles prefetched | 153.9 → 158.9 |
+
+[무효 — 재검증 필요: 이 일곱 변형은 5-bit mul1에서 측정했지만 c03의 trunk와 MTP 전문가는 모두 4-bit mul1이다. c03에 대한 기각은 같은 변형을 4-bit에서 비교해야 한다.]
 
 No 5-bit candidate gave a meaningful speedup on the three-row shape. Keep the 5-bit dispatch. Some variants improved the one-row control: two-tile prefetch measured 92.7 → 89.3 µs there. No full-model speedup was established. Sources and raw measurements are under `build/b1/audit-1203/routed/` (`first`, `stage`, `wave2`, `wave8`, `fixed`, `ahead2`, `ahead8`).
 
