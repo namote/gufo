@@ -1293,7 +1293,7 @@ private:
                         std::uint32_t list_rows = 0) const;
   /// The pass's rows [row_offset, row_offset + rows / per_row) of adapted
   /// matrix `matrix`, each pass row covering `per_row` call rows:
-  /// AfterMatrix per group of at most kMaxSpans sessions.
+  /// AfterMatrix over the pass row spans.
   /// With a row list (LoraRows::list), every group launches over its
   /// `list_rows` entries.
   struct LoraTargetView {

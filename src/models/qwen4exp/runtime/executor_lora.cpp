@@ -22,7 +22,6 @@ namespace lora = kernels::rocm::adapt;
 /// t_rank] floats each) are the rows of one shrink/expand launch pair, so a
 /// whole prompt chunk or its routed assignments usually take one pair.
 constexpr std::size_t kLoraScratchBytes = std::size_t{8} << 20;
-static_assert(lora::kMaxSpans >= kBatchSessions);
 
 }  // namespace
 
@@ -118,7 +117,8 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
   };
   device->bank = adapt::LoraDevice::Upload(
       std::move(registry), config().num_layers + 1, kLoraScratchBytes, error,
-      fold, R::kMtpProj, hip::AllocateDevice, config().num_experts_used);
+      fold, R::kMtpProj, hip::AllocateDevice, config().num_experts_used,
+      std::max(options_.max_batch, options_.wide_batch));
   if (!device->bank || !BindLoraHooks(*device, error))
     return false;
   device->head = device->bank->Matrix(R::kOutputHead, adapt::kGlobalLayer);
@@ -345,73 +345,37 @@ bool Executor::PassLora(hipStream_t stream,
     AssignError(error, "LoRA rows do not cover whole pass rows");
     return false;
   }
-  const std::uint32_t x_div = row_map.x_div > 1 ? row_map.x_div : 1;
-  const std::uint32_t first = pass.row_offset;
-  const std::uint32_t tokens = rows / per_row;
-  // A row list (LoraRows::list) reaches any source row from any launch row:
-  // spans keep source rows counted from the call's row 0, a leading span
-  // without words covers the rows before the group, and x, y and the ids
-  // stay at the call's row 0.
-  const bool listed = row_map.list != nullptr;
-  if (listed && list_rows == 0) {
+  const auto first = pass.row_offset;
+  const auto tokens = rows / per_row;
+  if (row_map.list && !list_rows) {
     AssignError(error, "LoRA row list without its length");
     return false;
   }
-  const std::size_t group = listed ? lora::kMaxSpans - 1 : lora::kMaxSpans;
-  // Groups of sessions, each over its own rows.
-  std::uint32_t start = 0;
-  for (std::size_t i = 0; i < pass.count && start < tokens;) {
-    const auto k = std::min<std::size_t>(group, pass.count - i);
-    const auto end_of = [&](std::size_t j) {
-      const auto absolute = pass.spans[i + j].first;
-      return absolute <= first ? 0U : std::min(absolute - first, tokens);
-    };
-    const auto end = std::max(start, end_of(k - 1));
-    if (end > start) {
-      const auto row = listed ? 0U : start * per_row;
-      auto map = row_map;
-      if (map.ids)
-        map.ids += row;
-      std::vector<lora::LoraDecodeProjection> projections;
-      projections.reserve(targets.size());
-      for (const auto& target : targets) {
-        std::array<LoraSpan, lora::kMaxSpans> spans{};
-        std::size_t count = 0;
-        if (listed)
-          spans[count++] = {start * per_row, nullptr};
-        auto previous = start;
-        bool active = false;
-        for (std::size_t j = 0; j < k; ++j) {
-          const auto rel = std::max(start, end_of(j));
-          const auto* session = pass.spans[i + j].second;
-          const auto* words =
-              session ? LoraWords(*session, target.matrix) : nullptr;
-          active |= words && rel > previous;
-          spans[count++] = {(listed ? rel : rel - start) * per_row, words};
-          previous = rel;
-        }
-        if (!active)
-          continue;
-        auto col = target.columns;
-        if (col.y_half)
-          col.y_half += std::size_t{row} * col.ldy;
-        else
-          col.y += std::size_t{row} * col.ldy;
-        projections.push_back(
-            adapt::LoraDevice::Projection(std::span(spans.data(), count), col));
-      }
-      if (!projections.empty() &&
-          !lora_->bank->ApplyGroup(
-              stream, stream == side_stream_ ? lora_->t_side : lora_->t,
-              x.Offset(std::size_t{row / x_div} * ldx), ldx,
-              listed ? list_rows : (end - start) * per_row, projections, map,
-              error))
-        return false;
+  std::vector<adapt::LoraDevice::ProjectionView> projections;
+  for (const auto& target : targets) {
+    std::vector<LoraSpan> spans;
+    bool active = false;
+    std::uint32_t previous = 0;
+    for (std::size_t i = 0; i < pass.count && previous < tokens; ++i) {
+      const auto [absolute, session] = pass.spans[i];
+      const auto end =
+          absolute <= first ? 0U : std::min(absolute - first, tokens);
+      if (end <= previous)
+        continue;
+      const auto* words =
+          session ? LoraWords(*session, target.matrix) : nullptr;
+      active |= words != nullptr;
+      spans.push_back({end * per_row, words});
+      previous = end;
     }
-    start = end;
-    i += k;
+    if (active)
+      projections.push_back(
+          adapt::LoraDevice::Projection(spans, target.columns));
   }
-  return true;
+  return projections.empty() ||
+         lora_->bank->ApplyGroup(
+             stream, stream == side_stream_ ? lora_->t_side : lora_->t, x, ldx,
+             row_map.list ? list_rows : rows, projections, row_map, error);
 }
 
 bool Executor::LoraAfter(hipStream_t stream, const LoraNest& nest,
@@ -545,31 +509,19 @@ bool Executor::HeadLoraRows(
     return true;
   const auto hidden = config().hidden_size;
   const auto vocab = config().vocab_size;
-  // Groups of at most kMaxSpans sessions, each over its own rows.
-  std::uint32_t start = 0;
-  for (std::size_t i = 0; i < spans.size() && start < rows;) {
-    const auto k = std::min<std::size_t>(lora::kMaxSpans, spans.size() - i);
-    std::array<LoraSpan, lora::kMaxSpans> local{};
-    std::uint32_t end = start;
-    for (std::size_t j = 0; j < k; ++j) {
-      const auto abs = spans[i + j].first;
-      const auto rel = abs <= first_row ? 0U : std::min(abs - first_row, rows);
-      end = std::max(end, rel);
-      local[j] = {rel <= start ? 0U : rel - start,
-                  LoraWords(*spans[i + j].second, lora_->head)};
+  std::vector<LoraSpan> local;
+  std::uint32_t end = 0;
+  for (const auto& [absolute, session] : spans) {
+    if (absolute <= first_row || end == rows)
+      continue;
+    const auto next = std::min(absolute - first_row, rows);
+    if (next > end) {
+      local.push_back({next, LoraWords(*session, lora_->head)});
+      end = next;
     }
-    if (end > start) {
-      const LoraColumns columns{logits + std::size_t{start} * vocab, vocab,
-                                vocab, nullptr, 0};
-      if (!ApplyHead(std::span(local.data(), k),
-                     x + std::size_t{start} * hidden, end - start,
-                     std::span(&columns, 1), error))
-        return false;
-    }
-    start = end;
-    i += k;
   }
-  return true;
+  const LoraColumns columns{logits, vocab, vocab, nullptr, 0};
+  return !end || ApplyHead(local, x, end, std::span(&columns, 1), error);
 }
 
 bool Executor::DraftHeadLora(const Session& session, const float* x,

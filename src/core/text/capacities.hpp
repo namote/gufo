@@ -11,6 +11,8 @@ namespace gufo::core {
 struct Capacities {
   std::size_t batch;
   std::uint32_t draft;
+  std::size_t lora_spans{};
+  std::uint32_t lora_rank{}, lora_stack{};
 
   static constexpr Capacities FromRows(std::size_t sessions, std::size_t rows,
                                        std::uint32_t draft = 0) {

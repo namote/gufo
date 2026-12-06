@@ -397,6 +397,7 @@ public:
   /// arena makes its own, sized to the context, and holds all of it. With a
   /// pool shared by other arenas it starts empty and maps blocks as passes
   /// write (EnsureKvRows), returning them on Reset.
+  static std::uint32_t PassRows(std::uint32_t context);
   explicit QwenGpuArena(
       const models::qwen::ModelConfig& config, std::uint32_t max_context = 4096,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),

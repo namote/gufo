@@ -703,6 +703,17 @@ public:
           model_->GetConfig(),
           std::max(hip::kDefaultSsmReplayRows,
                    std::size_t{speculative_options_.max_draft_tokens} + 1));
+    if (const auto* bank = model_->LoraDevice()) {
+      usage.request_state_bytes += bank->MatrixCount() *
+                                   kernels::rocm::adapt::kMaxSessionLoras *
+                                   sizeof(hip::QwenLoraWord);
+      usage.temporary_scratch_bytes +=
+          2 * bank->ScratchFloats() * sizeof(float);
+      if (model_->GetWeights().head_in_rotation)
+        usage.temporary_scratch_bytes += std::size_t{hip::kQwenLoraHeadRows} *
+                                         model_->GetConfig().hidden_size *
+                                         sizeof(float);
+    }
     std::size_t resident_weights = model_->GetResidentBytes();
     if (dflash_model_ != nullptr) {
       const auto draft = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(

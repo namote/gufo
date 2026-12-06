@@ -38,8 +38,7 @@ namespace gufo::hip {
 using QwenLoraDevice = adapt::LoraDevice;
 using QwenLoraWord = kernels::rocm::adapt::LoraWord;
 
-/// Rows of a session's plain head-input scratch (a verification pass of
-/// eight sessions with eight rows each at most).
+/// Tile of reusable plain scratch for the rotated output head.
 inline constexpr std::uint32_t kQwenLoraHeadRows = 64;
 
 /// Fold each rotated projection's input basis before device upload.
@@ -62,7 +61,7 @@ struct QwenLoraRows {
 class QwenLoraPass {
 public:
   QwenLoraPass() = default;
-  /// `rows` (at most kernels::rocm::adapt::kMaxSpans sessions, end rows
+  /// `rows` (end rows
   /// ascending), the pass's delta scratch `t` (ScratchFloats() of the
   /// device) and the stream every hook launches on. Throws
   /// std::invalid_argument for too many sessions.
@@ -102,7 +101,7 @@ public:
                   std::uint32_t rows, const Output (&outputs)[N]) const {
     if (!active_)
       return;
-    std::array<kernels::rocm::adapt::LoraDecodeProjection, N> projections;
+    std::array<adapt::LoraDevice::ProjectionView, N> projections;
     AfterOutputs(layer, {x, nullptr}, ldx, rows, 0, outputs, projections);
   }
 
@@ -111,10 +110,9 @@ private:
       std::uint32_t layer, adapt::LoraInput input, std::size_t ldx,
       std::uint32_t rows, std::uint32_t first_row,
       std::span<const Output> outputs,
-      std::span<kernels::rocm::adapt::LoraDecodeProjection> projections) const;
+      std::span<adapt::LoraDevice::ProjectionView> projections) const;
   const QwenLoraDevice* device_{nullptr};
-  std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows_{};
-  std::size_t count_{0};
+  std::vector<QwenLoraRows> rows_;
   std::vector<bool> union_;  ///< per device matrix: some session adapts it
   float* t_{nullptr};
   hipStream_t stream_{nullptr};

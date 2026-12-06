@@ -16,7 +16,6 @@ namespace gufo::kernels::rocm::adapt {
 
 // Default delta-row stride for standalone callers. Loaded banks use LoraTRank.
 inline constexpr unsigned kDefaultRankStride = 128;
-inline constexpr unsigned kMaxSpans = 8;
 
 /// One adapter's pair for one matrix (dense: experts 0).
 struct LoraSlot {
@@ -42,8 +41,12 @@ struct LoraSpan {
 };
 
 struct LoraSpans {
-  LoraSpan spans[kMaxSpans];
-  std::uint32_t count;
+  const LoraSpan* table{};
+  std::uint32_t count{};
+  LoraSpan single{};
+  std::uint32_t first_row{};
+
+  static LoraSpans Single(LoraSpan span) { return {nullptr, 1, span}; }
 };
 
 /// How a launch's rows read x and pick an expert's pair. Launch row i

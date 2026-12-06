@@ -571,12 +571,14 @@ void QwenPassScratchSet::Free() noexcept {
   rows = 0;
 }
 
+std::uint32_t QwenGpuArena::PassRows(std::uint32_t context) {
+  return std::min(std::max(context, 1U), kMaxPromptBatch);
+}
+
 QwenSharedPassScratch::QwenSharedPassScratch(
     const models::qwen::ModelConfig& config, std::uint32_t max_context)
     : set_(QwenPassScratchSet::Allocate(
-          config,
-          std::min<std::size_t>(std::max(max_context, 1U), kMaxPromptBatch),
-          true)),
+          config, QwenGpuArena::PassRows(max_context), true)),
       bytes_(QwenPassScratchSet::Bytes(config, set_.rows, true)) {
   if (const auto error =
           hipEventCreateWithFlags(&released_, hipEventDisableTiming);
@@ -679,7 +681,7 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const models::qwen::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv) {
   const std::size_t context = std::max(max_context, 1U);
-  const std::size_t batch = std::min<std::size_t>(context, kMaxPromptBatch);
+  const std::size_t batch = PassRows(max_context);
   const std::size_t hidden = config.hidden_size;
   const std::size_t kv =
       CheckedMultiply(config.num_key_value_heads, config.head_dim);
@@ -1141,7 +1143,7 @@ QwenGpuArena::QwenGpuArena(
     std::shared_ptr<KvBlockPool> kv_pool)
     : config_(config),
       max_context_(std::max(max_context, 1U)),
-      max_batch_(std::min(max_context_, kMaxPromptBatch)),
+      max_batch_(PassRows(max_context_)),
       policy_(policy),
       kv_shared_(kv_pool != nullptr),
       shared_scratch_(std::move(shared_scratch)) {

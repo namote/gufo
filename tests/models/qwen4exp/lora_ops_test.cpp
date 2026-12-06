@@ -158,18 +158,28 @@ std::vector<float> RunPass(const std::vector<DeviceSlot>& slots,
       map ? static_cast<std::uint32_t>(map->size()) : out;
   auto* d_y = Upload(y);
   float* d_t = nullptr;
-  Check(hipMalloc(&d_t, std::size_t{rows} * ka::kTRowFloats * sizeof(float)));
+  unsigned rank = 0;
+  for (const auto& slot : table)
+    rank = std::max(rank, slot.rank);
+  const auto stride = ka::LoraTRank(rank);
+  Check(hipMalloc(
+      &d_t, std::size_t{rows} * ka::kMaxSessionLoras * stride * sizeof(float)));
   std::int32_t* d_map = map ? Upload(*map) : nullptr;
   std::int32_t* d_ids = ids ? Upload(*ids) : nullptr;
   const ka::LoraRows row_map{d_ids, x_div};
-  ka::LoraShrink(d_x, in, d_slots, spans, d_t, rows, nullptr, row_map);
-  ka::LoraExpand(d_y, cols, cols, d_map, col_base, d_slots, spans, d_t, rows,
-                 nullptr, row_map);
+  auto* table_spans = Upload(spans);
+  const ka::LoraSpans device_spans{table_spans,
+                                   static_cast<std::uint32_t>(spans.size())};
+  ka::LoraShrink(d_x, in, d_slots, device_spans, d_t, rows, nullptr, row_map,
+                 stride);
+  ka::LoraExpand(d_y, cols, cols, d_map, col_base, d_slots, device_spans, d_t,
+                 rows, nullptr, row_map, stride);
   Check(hipGetLastError());
   Check(hipDeviceSynchronize());
   y = Download(d_y, y.size());
   for (auto* p : owned)
     Check(hipFree(p));
+  Check(hipFree(table_spans));
   Check(hipFree(d_slots));
   Check(hipFree(d_x));
   Check(hipFree(d_y));
@@ -259,6 +269,12 @@ void MixedAndStacked(std::mt19937& rng) {
     gufo::adapt::LoraDeltaRows(first, -2.0f, xs, ys, 4);
   }
   Expect(Close(got, want, 2e-3f, "mixed batch"), "mixed adapters and stacking");
+  const auto wide = RunPass(slots, {1, 2, 3, 4, 5, 6, 7, 8, 9},
+                            {&session0, &session0, &session0, nullptr, nullptr,
+                             &session2, &session2, &session2, &session2},
+                            x, in, y0, out);
+  Expect(Close(wide, want, 2e-3f, "nine spans"),
+         "nine spans preserve row selection");
   bool untouched = true;
   for (std::size_t i = std::size_t{3} * out; i < std::size_t{5} * out; ++i)
     untouched = untouched && std::bit_cast<std::uint32_t>(got[i]) ==
@@ -463,8 +479,10 @@ void GroupedDecode(std::mt19937& rng, std::uint32_t compute_units) {
     map[c] = c == 0 ? -1 : static_cast<std::int32_t>(out - c);
   auto* dm = Upload(map);
   auto* slots = Upload(std::vector<ka::LoraSlot>{g.slot, u.slot});
-  const ka::LoraSpans gate_spans{{{used, w0}, {rows, w1}}, 2};
-  const ka::LoraSpans up_spans{{{used, nullptr}, {rows, w0}}, 2};
+  auto* gate_table = Upload(std::vector<ka::LoraSpan>{{used, w0}, {rows, w1}});
+  auto* up_table =
+      Upload(std::vector<ka::LoraSpan>{{used, nullptr}, {rows, w0}});
+  const ka::LoraSpans gate_spans{gate_table, 2}, up_spans{up_table, 2};
   const std::array<ka::LoraDecodeProjection, 2> views{{
       {gate_spans, dg, nullptr, out, out, nullptr, 0},
       {up_spans, nullptr, du, out, out, dm, 0},
@@ -476,9 +494,15 @@ void GroupedDecode(std::mt19937& rng, std::uint32_t compute_units) {
   float* t = nullptr;
   Check(hipMalloc(&t, floats * sizeof(float)));
   const ka::LoraRows row_map{di, used, nullptr, nullptr, 0};
-  Expect(ka::TryLoraDecode(dx, nullptr, ldx, slots, views, rows, row_map, rank,
+  auto* view_table =
+      Upload(std::vector<ka::LoraDecodeProjection>(views.begin(), views.end()));
+  Expect(ka::TryLoraDecode(dx, nullptr, ldx, slots, views,
+                           {view_table, views.size()}, rows, row_map, rank,
                            compute_units, {t, floats}, nullptr),
          "grouped decode shape");
+  Check(hipFree(view_table));
+  Check(hipFree(up_table));
+  Check(hipFree(gate_table));
   Check(hipGetLastError());
   const auto check = [&](bool gate_view, const std::vector<float>& got) {
     auto expected = base;
@@ -616,6 +640,9 @@ void SortedList(std::mt19937& rng) {
   auto* d_w0 = Upload(std::vector<ka::LoraWord>(s0.begin(), s0.end()));
   auto* d_w1 = Upload(std::vector<ka::LoraWord>(s1.begin(), s1.end()));
   const std::vector<ka::LoraSpan> spans{{split, d_w0}, {rows, d_w1}};
+  auto* table_spans = Upload(spans);
+  const ka::LoraSpans device_spans{table_spans,
+                                   static_cast<std::uint32_t>(spans.size())};
   auto* d_x = Upload(x_half);
   auto* d_y = Upload(y_half);
   auto* d_ids = Upload(ids);
@@ -629,9 +656,10 @@ void SortedList(std::mt19937& rng) {
   for (std::uint32_t at = 0; at < list_rows; at += chunk) {
     const auto n = std::min(chunk, list_rows - at);
     const ka::LoraRows map{d_ids, used, d_list, d_end, at};
-    ka::LoraShrink(d_x, in, d_slots, spans, d_t, n, nullptr, map, t_rank);
-    ka::LoraExpand(d_y, out, out, nullptr, 0, d_slots, spans, d_t, n, nullptr,
-                   map, t_rank);
+    ka::LoraShrink(d_x, in, d_slots, device_spans, d_t, n, nullptr, map,
+                   t_rank);
+    ka::LoraExpand(d_y, out, out, nullptr, 0, d_slots, device_spans, d_t, n,
+                   nullptr, map, t_rank);
   }
   Check(hipGetLastError());
   Check(hipDeviceSynchronize());
@@ -639,8 +667,9 @@ void SortedList(std::mt19937& rng) {
   std::vector<float> got(got_half.size());
   for (std::size_t i = 0; i < got.size(); ++i)
     got[i] = __half2float(got_half[i]);
-  for (void* p : std::initializer_list<void*>{d_slots, d_w0, d_w1, d_x, d_y,
-                                              d_ids, d_list, d_end, d_t})
+  for (void* p :
+       std::initializer_list<void*>{d_slots, d_w0, d_w1, d_x, d_y, d_ids,
+                                    d_list, d_end, d_t, table_spans})
     Check(hipFree(p));
   auto want = y0;
   for (std::uint32_t r = 0; r < rows; ++r) {
@@ -688,6 +717,7 @@ int main() {
     MergedKind("attention", 16, 384, 384, 5, 0.5f, rng);
     MergedKind("ffn down", 8, 1024, 256, 3, 2.0f, rng);
     MergedKind("rank 128", 128, 192, 160, 2, 1.0f, rng);
+    MergedKind("rank 129", 129, 192, 160, 2, 1.0f, rng);
     MixedAndStacked(rng);
     NoAdapter(rng);
     ManyRows(rng);

@@ -4,6 +4,7 @@
 
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/device_buffer.hpp"
+#include "src/core/text/capacities.hpp"
 #include "src/kernels/rocm/adapt/lora.hpp"
 
 namespace gufo::adapt {
@@ -41,7 +42,8 @@ public:
       std::shared_ptr<const LoraRegistry> registry, std::uint32_t layers,
       std::size_t scratch_bytes, std::string* error, const Fold& fold = {},
       MatrixRole split_input = MatrixRole::kCount,
-      Allocate allocate = hipMalloc, std::uint32_t experts_per_token = 1);
+      Allocate allocate = hipMalloc, std::uint32_t experts_per_token = 1,
+      std::size_t pass_spans = 1);
 
   [[nodiscard]] const auto& registry() const noexcept { return registry_; }
   [[nodiscard]] std::size_t MatrixCount() const noexcept {
@@ -57,7 +59,8 @@ public:
   [[nodiscard]] std::size_t ScratchFloats() const noexcept;
   [[nodiscard]] std::vector<Word> Words(const SessionLoras& loras,
                                         std::vector<bool>* mask) const;
-  using ProjectionView = kernels::rocm::adapt::LoraDecodeProjection;
+  using ProjectionView =
+      kernels::rocm::adapt::LoraProjection<std::vector<Span>>;
   static ProjectionView Projection(std::span<const Span> spans,
                                    const LoraColumns& col);
   bool ApplyGroup(hipStream_t stream, float* t, LoraInput x, std::uint32_t ldx,
@@ -71,8 +74,11 @@ public:
 
 private:
   bool ApplyRows(hipStream_t stream, float* t, const ProjectionView& col,
-                 LoraInput x, std::uint32_t ldx, std::uint32_t rows, Rows map,
+                 kernels::rocm::adapt::LoraSpans part, LoraInput x,
+                 std::uint32_t ldx, std::uint32_t rows, Rows map,
                  std::string* error) const;
+  std::size_t delta_floats_{};
+  core::Capacities capacities_{};
   LoraDevice() = default;
   std::shared_ptr<const LoraRegistry> registry_;
   std::vector<const SchemaMatrix*> matrices_;
@@ -80,7 +86,7 @@ private:
   std::vector<std::vector<std::int32_t>> slot_;  // [adapter][matrix]
   std::vector<core::hip::DeviceBuffer<>> allocations_;
   const Slot* slots_{};
-  std::uint32_t t_rows_{}, t_rank_{}, compute_units_{};
+  std::uint32_t t_rows_{}, compute_units_{};
 };
 
 }  // namespace gufo::adapt

@@ -33,21 +33,11 @@
 #include <stdexcept>
 
 #include "src/kernels/rocm/adapt/lora.hpp"
+#include "src/kernels/rocm/descriptor_table.hpp"
 
 namespace gufo::kernels::rocm::adapt {
 
-LoraSpans PackLoraSpans(std::span<const LoraSpan> spans) {
-  if (spans.size() > kMaxSpans)
-    throw std::invalid_argument("LoRA launch exceeds eight sessions");
-  LoraSpans s{};
-  s.count = static_cast<std::uint32_t>(spans.size());
-  for (std::size_t i = 0; i < spans.size(); ++i)
-    s.spans[i] = spans[i];
-  return s;
-}
-
 namespace {
-
 constexpr unsigned kShrinkThreads = 256;
 constexpr unsigned kShrinkChunk = 8;  // ranks reduced per pass over x
 // Rows per shrink block: a group of them sharing one A reads it once.
@@ -60,9 +50,10 @@ constexpr unsigned kExpandRankChunk = 8;  // B halves held in registers
 
 __device__ __forceinline__ const LoraWord* RowWords(const LoraSpans& spans,
                                                     std::uint32_t row) {
+  row += spans.first_row;
+  if (!spans.table) return spans.count && row < spans.single.end_row ? spans.single.words : nullptr;
   for (std::uint32_t i = 0; i < spans.count; ++i)
-    if (row < spans.spans[i].end_row)
-      return spans.spans[i].words;
+    if (row < spans.table[i].end_row) return spans.table[i].words;
   return nullptr;
 }
 
@@ -344,25 +335,17 @@ __global__ void __launch_bounds__(kExpandThreads)
 }
 
 /// Whether any span carries words.
-inline bool AnyLora(std::span<const LoraSpan> spans) {
-  for (const auto& s : spans)
-    if (s.words != nullptr)
-      return true;
-  return false;
-}
-
 /// `rows` launch rows (LoraRows) of x ([.][ldx], F32 or F16) into t
 /// ([rows][kMaxSessionLoras * t_rank]). Spans count source rows of this
 /// launch (end rows already relative to its first source row).
 template<typename X>
 inline void LaunchLoraShrink(const X* x, std::uint32_t ldx,
                              const LoraSlot* slots,
-                             std::span<const LoraSpan> spans, float* t,
+                             LoraSpans spans, float* t,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
                              std::uint32_t t_rank = kDefaultRankStride) {
-  const LoraSpans s = PackLoraSpans(spans);
-  if (rows == 0 || !AnyLora(spans))
+  if (rows == 0 || (!spans.count || (!spans.table && !spans.single.words)))
     return;
   // Routed rows in token order rarely share an expert: a block per row
   // keeps them in parallel. Dense rows and expert-sorted lists group.
@@ -371,7 +354,7 @@ inline void LaunchLoraShrink(const X* x, std::uint32_t ldx,
   hipLaunchKernelGGL(
       LoraShrinkKernel<X>,
       dim3((rows + block_rows - 1) / block_rows, kMaxSessionLoras),
-      dim3(kShrinkThreads), 0, stream, x, ldx, slots, s, t, rows, row_map,
+      dim3(kShrinkThreads), 0, stream, x, ldx, slots, spans, t, rows, row_map,
       t_rank, block_rows);
 }
 
@@ -381,18 +364,17 @@ template<typename Y>
 inline void LaunchLoraExpand(Y* y, std::uint32_t ldy, std::uint32_t cols,
                              const std::int32_t* map, std::uint32_t col_base,
                              const LoraSlot* slots,
-                             std::span<const LoraSpan> spans, const float* t,
+                             LoraSpans spans, const float* t,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
                              std::uint32_t t_rank = kDefaultRankStride) {
-  const LoraSpans s = PackLoraSpans(spans);
-  if (rows == 0 || cols == 0 || !AnyLora(spans))
+  if (rows == 0 || cols == 0 || (!spans.count || (!spans.table && !spans.single.words)))
     return;
   hipLaunchKernelGGL(LoraExpandKernel<Y>,
                      dim3((cols + kExpandThreads - 1) / kExpandThreads,
                           (rows + kExpandRows - 1) / kExpandRows),
                      dim3(kExpandThreads), 0, stream, y, ldy, cols, map,
-                     col_base, slots, s, t, rows, row_map, t_rank);
+                     col_base, slots, spans, t, rows, row_map, t_rank);
 }
 
 // One block owns a disjoint K interval of one input row. Cooperating waves
@@ -408,12 +390,10 @@ struct DecodeGeometry {
 };
 struct DecodeGroup {
   DecodeGeometry g;
-  // HIP's portable 4 KiB argument packet. Larger groups use the general
-  // projection path; this launch needs no device-side descriptor updates.
-  LoraDecodeProjection projection[(4096 - sizeof(DecodeGeometry)) /
-                                  sizeof(LoraDecodeProjection)];
+  const LoraDecodeProjection* projections;
+  LoraDecodeProjection single;
+  __device__ const LoraDecodeProjection& At(unsigned p) const { return projections ? projections[p] : single; }
 };
-static_assert(sizeof(DecodeGroup) <= 4096);
 
 __device__ __forceinline__ float* DecodePartials(const DecodeGeometry& g,
                                                  unsigned p, unsigned row,
@@ -435,7 +415,7 @@ __global__ void __launch_bounds__(kShrinkThreads)
   std::size_t loaded = 0;
   for (unsigned p = 0; p < g.count; ++p) {
     for (auto row = first; row < first + g.map.x_div && row < g.rows; ++row) {
-      const auto* words = RowWords(group.projection[p].spans, row);
+      const auto* words = RowWords(group.At(p).spans, row);
       if (!words)
         continue;
       for (unsigned j = 0; j < kMaxSessionLoras; ++j) {
@@ -480,7 +460,7 @@ __global__ void __launch_bounds__(kExpandThreads)
   extern __shared__ float coeff[];
   const auto& g = group.g;
   const unsigned p = blockIdx.z, row = blockIdx.y;
-  const auto& dst = group.projection[p];
+  const auto& dst = group.At(p);
   const std::size_t first = std::size_t{blockIdx.x} * kExpandThreads;
   if (first >= dst.cols)
     return;
@@ -534,20 +514,20 @@ __global__ void __launch_bounds__(kExpandThreads)
 }  // namespace
 
 void LoraShrink(const float* x, std::uint32_t ldx, const LoraSlot* slots,
-                std::span<const LoraSpan> spans, float* t, std::uint32_t rows,
+                LoraSpans spans, float* t, std::uint32_t rows,
                 hipStream_t stream, LoraRows row_map, std::uint32_t t_rank) {
   LaunchLoraShrink(x, ldx, slots, spans, t, rows, stream, row_map, t_rank);
 }
 
 void LoraShrink(const __half* x, std::uint32_t ldx, const LoraSlot* slots,
-                std::span<const LoraSpan> spans, float* t, std::uint32_t rows,
+                LoraSpans spans, float* t, std::uint32_t rows,
                 hipStream_t stream, LoraRows row_map, std::uint32_t t_rank) {
   LaunchLoraShrink(x, ldx, slots, spans, t, rows, stream, row_map, t_rank);
 }
 
 void LoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
                 const std::int32_t* map, std::uint32_t col_base,
-                const LoraSlot* slots, std::span<const LoraSpan> spans,
+                const LoraSlot* slots, LoraSpans spans,
                 const float* t, std::uint32_t rows, hipStream_t stream,
                 LoraRows row_map, std::uint32_t t_rank) {
   LaunchLoraExpand(y, ldy, cols, map, col_base, slots, spans, t, rows, stream,
@@ -556,7 +536,7 @@ void LoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
 
 void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
                 const std::int32_t* map, std::uint32_t col_base,
-                const LoraSlot* slots, std::span<const LoraSpan> spans,
+                const LoraSlot* slots, LoraSpans spans,
                 const float* t, std::uint32_t rows, hipStream_t stream,
                 LoraRows row_map, std::uint32_t t_rank) {
   LaunchLoraExpand(y, ldy, cols, map, col_base, slots, spans, t, rows, stream,
@@ -565,7 +545,7 @@ void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
 
 bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
                    const LoraSlot* slots,
-                   std::span<const LoraDecodeProjection> projections,
+                   std::span<const LoraDecodeProjection> projections, std::span<LoraDecodeProjection> device_projections,
                    std::uint32_t rows, LoraRows row_map, std::uint32_t t_rank,
                    std::uint32_t compute_units, std::span<float> scratch,
                    hipStream_t stream) {
@@ -573,9 +553,6 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
     return true;
   unsigned cols = 0;
   for (const auto& view : projections) {
-    if (view.spans.count > kMaxSpans)
-      throw std::invalid_argument(
-          "LoRA launch exceeds its session span capacity");
     cols = std::max(cols, view.cols);
   }
   if (!cols)
@@ -585,7 +562,7 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
   DecodeGroup group{};
   const auto small_rows = row_map.ids ? kExpandRows : kShrinkRows;
   if (row_map.list || input_rows > small_rows || !ldx || !t_rank ||
-      !compute_units || projections.size() > std::size(group.projection))
+      !compute_units || (projections.size() > 1 && projections.size() > device_projections.size()))
     return false;
   const std::size_t per_split =
       projections.size() * rows * kMaxSessionLoras * t_rank;
@@ -601,7 +578,11 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
   // gfx1151 has 64 KiB of LDS per workgroup.
   if (std::max<std::size_t>(tile, t_rank) * sizeof(float) > 64 * 1024)
     return false;
-  std::copy(projections.begin(), projections.end(), group.projection);
+  if (projections.size() == 1) group.single = projections.front();
+  else {
+    group.projections = device_projections.data();
+    UploadDescriptorTable(device_projections.data(),projections,stream);
+  }
   group.g = {x,
              x_half,
              slots,

@@ -405,7 +405,7 @@ struct Engine::Impl {
   };
   using LoraPass = std::span<const LoraPassRows>;
   /// The decode or verification step's sessions; empty when none adapts.
-  std::array<LoraPassRows, kernels::rocm::adapt::kMaxSpans> dpass{};
+  std::vector<LoraPassRows> dpass;
   std::size_t dpass_n = 0;
   [[nodiscard]] LoraPass DPass() const { return {dpass.data(), dpass_n}; }
   /// The sessions of the running proposal batch (Engine::ProposeBatch).
@@ -447,7 +447,7 @@ struct Engine::Impl {
                  int rows, const Projection (&outputs)[N]) {
     if (!lora || rows <= 0)
       return;
-    std::array<kernels::rocm::adapt::LoraDecodeProjection, N> projections;
+    std::array<adapt::LoraDevice::ProjectionView, N> projections;
     for (std::size_t begin = 0; begin < N;) {
       const float* x = outputs[begin].x;
       std::size_t count = 0;
@@ -456,7 +456,7 @@ struct Engine::Impl {
         const int m = LoraM(output.role, ip);
         if (m < 0)
           continue;
-        std::array<LoraSpan, kernels::rocm::adapt::kMaxSpans> spans;
+        std::vector<LoraSpan> spans(pass.size());
         bool active = false;
         for (std::size_t i = 0; i < pass.size(); ++i) {
           spans[i] = {pass[i].end_row, LoraWords(pass[i].session, m)};
@@ -2765,7 +2765,8 @@ struct Engine::Impl {
       if (!any)
         return;
       if (ng > static_cast<int>(impl.dpass.size()))
-        throw std::runtime_error("inkling2: LoRA step exceeds eight sessions");
+        throw std::runtime_error(
+            "inkling2: LoRA step exceeds loaded session storage");
       for (int g = 0; g < ng; ++g) {
         end += counts != nullptr ? static_cast<std::uint32_t>(counts[g]) : 1U;
         impl.dpass[static_cast<std::size_t>(g)] = {end, sess[g]};
@@ -3782,12 +3783,6 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
       *error = "inkling2: LoRA adapters are already loaded";
     return false;
   }
-  if (configured_batch_ &&
-      capacities_.batch > kernels::rocm::adapt::kMaxSpans) {
-    if (error)
-      *error = "Inkling LoRA batch exceeds the kernel span capacity";
-    return false;
-  }
   try {
     auto registry = std::make_shared<const adapt::LoraRegistry>(
         specs, AdaptationSchemaFor(weights_.config));
@@ -3796,14 +3791,14 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
     auto device = LoraDevice::Upload(
         registry, weights_.config.n_phys,
         64 * kernels::rocm::adapt::kTRowFloats * sizeof(float), &why, {},
-        adapt::MatrixRole::kCount, hipMalloc, weights_.config.n_expert_used);
+        adapt::MatrixRole::kCount, hipMalloc, weights_.config.n_expert_used,
+        I.decode_rows);
     if (!device) {
       if (error)
         *error = "inkling2: " + why;
       return false;
     }
-    capacities_.batch = std::min<std::size_t>(capacities_.batch,
-                                              kernels::rocm::adapt::kMaxSpans);
+    I.dpass.resize(I.decode_rows);
     I.lora = std::move(device);
     I.InitLora();
     I.ShareDraftHeadLora();

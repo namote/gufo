@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "src/models/qwen/adaptation.hpp"
+#include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 
 namespace gufo::hip {
@@ -40,21 +41,19 @@ std::unique_ptr<const QwenLoraDevice> UploadQwenLoras(
     }
     return true;
   };
-  return adapt::LoraDevice::Upload(std::move(registry),
-                                   weights.config.num_layers,
-                                   std::size_t{2} << 20, error, fold);
+  return adapt::LoraDevice::Upload(
+      std::move(registry), weights.config.num_layers, std::size_t{2} << 20,
+      error, fold, MatrixRole::kCount, hipMalloc, 1,
+      QwenGpuArena::PassRows(weights.config.context_length));
 }
 
 QwenLoraPass::QwenLoraPass(const QwenLoraDevice* device,
                            std::span<const QwenLoraRows> rows, float* t,
                            hipStream_t stream)
     : device_(device), t_(t), stream_(stream) {
-  if (rows.size() > rows_.size())
-    throw std::invalid_argument("LoRA pass exceeds eight sessions");
   if (device_ == nullptr)
     return;
-  count_ = rows.size();
-  std::copy(rows.begin(), rows.end(), rows_.begin());
+  rows_.assign(rows.begin(), rows.end());
   union_.assign(device_->MatrixCount(), false);
   for (const auto& r : rows) {
     if (r.words == nullptr || r.mask == nullptr)
@@ -94,7 +93,7 @@ void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const float* x,
   if (!active_)
     return;
   const Output output{role, y, ldy};
-  lora::LoraDecodeProjection projection;
+  adapt::LoraDevice::ProjectionView projection;
   AfterOutputs(layer, {x, nullptr}, ldx, rows, first_row, std::span(&output, 1),
                std::span(&projection, 1));
 }
@@ -105,7 +104,7 @@ void QwenLoraPass::After(MatrixRole role, std::uint32_t layer, const __half* x,
   if (!active_)
     return;
   const Output output{role, y, ldy};
-  lora::LoraDecodeProjection projection;
+  adapt::LoraDevice::ProjectionView projection;
   AfterOutputs(layer, {nullptr, x}, ldx, rows, first_row, std::span(&output, 1),
                std::span(&projection, 1));
 }
@@ -114,16 +113,16 @@ void QwenLoraPass::AfterOutputs(
     std::uint32_t layer, adapt::LoraInput input, std::size_t ldx,
     std::uint32_t rows, std::uint32_t first_row,
     std::span<const Output> outputs,
-    std::span<lora::LoraDecodeProjection> projections) const {
+    std::span<adapt::LoraDevice::ProjectionView> projections) const {
   std::size_t used = 0;
   for (const auto& out : outputs) {
     const int m = device_->Matrix(out.role, layer);
     if (m < 0 || !union_[m])
       continue;
-    std::array<lora::LoraSpan, lora::kMaxSpans> spans{};
+    std::vector<lora::LoraSpan> spans(rows_.size());
     bool any = false;
     std::uint32_t previous = 0;
-    for (std::size_t i = 0; i < count_; ++i) {
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
       const auto& r = rows_[i];
       const auto end =
           r.end_row <= first_row ? 0U : std::min(r.end_row - first_row, rows);
@@ -140,8 +139,7 @@ void QwenLoraPass::AfterOutputs(
       continue;
     const adapt::LoraColumns col{out.y, static_cast<std::uint32_t>(out.ldy),
                                  device_->Out(m), nullptr, 0};
-    projections[used++] =
-        adapt::LoraDevice::Projection(std::span(spans.data(), count_), col);
+    projections[used++] = adapt::LoraDevice::Projection(spans, col);
   }
   if (used == 0 || rows == 0)
     return;
@@ -159,17 +157,24 @@ void QwenHeadLora(const QwenLoraPass& pass,
   if (!pass.Adapts(MatrixRole::kOutputHead, adapt::kGlobalLayer) || rows == 0)
     return;
   const std::size_t hidden_size = weights.config.hidden_size;
-  const float* x = normed;
-  if (weights.head_in_rotation != nullptr) {
-    if (plain == nullptr || rows > kQwenLoraHeadRows)
-      throw std::logic_error("LoRA head rows exceed the plain-row scratch");
-    LaunchBatchedRMSNorm(
-        hidden, static_cast<const float*>(weights.output_norm.data), plain,
-        nullptr, rows, hidden_size, 1e-6F, pass.stream());
-    x = plain;
+  if (!weights.head_in_rotation) {
+    pass.After(MatrixRole::kOutputHead, adapt::kGlobalLayer, normed,
+               hidden_size, logits, ldl, rows, first_row);
+    return;
   }
-  pass.After(MatrixRole::kOutputHead, adapt::kGlobalLayer, x, hidden_size,
-             logits, ldl, rows, first_row);
+  if (!plain)
+    throw std::logic_error("rotated LoRA head requires plain-row scratch");
+  for (std::uint32_t first = 0; first < rows;) {
+    const auto count = std::min(kQwenLoraHeadRows, rows - first);
+    LaunchBatchedRMSNorm(hidden + std::size_t{first} * hidden_size,
+                         static_cast<const float*>(weights.output_norm.data),
+                         plain, nullptr, count, hidden_size, 1e-6F,
+                         pass.stream());
+    pass.After(MatrixRole::kOutputHead, adapt::kGlobalLayer, plain, hidden_size,
+               logits + std::size_t{first} * ldl, ldl, count,
+               first_row + first);
+    first += count;
+  }
 }
 
 }  // namespace gufo::hip

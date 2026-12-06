@@ -5,6 +5,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "src/kernels/rocm/descriptor_table.hpp"
+
 namespace gufo::adapt {
 namespace {
 namespace lora = kernels::rocm::adapt;
@@ -24,8 +26,8 @@ bool Fail(std::string* error, const std::string& message) {
 std::unique_ptr<const LoraDevice> LoraDevice::Upload(
     std::shared_ptr<const LoraRegistry> registry, std::uint32_t layers,
     std::size_t scratch_bytes, std::string* error, const Fold& fold,
-    MatrixRole split_input, Allocate allocate,
-    std::uint32_t experts_per_token) {
+    MatrixRole split_input, Allocate allocate, std::uint32_t experts_per_token,
+    std::size_t pass_spans) {
   if (!registry || registry->empty())
     return nullptr;
   std::unique_ptr<LoraDevice> device(new LoraDevice);
@@ -132,9 +134,9 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
       upload(slots.data(), slots.size() * sizeof(Slot), "LoRA slots"));
   if (!device->slots_)
     return nullptr;
-  device->t_rank_ = lora::LoraTRank(rank);
+  device->capacities_.lora_rank = lora::LoraTRank(rank);
   const auto row_bytes =
-      sizeof(float) * lora::kMaxSessionLoras * device->t_rank_;
+      sizeof(float) * lora::kMaxSessionLoras * device->capacities_.lora_rank;
   const bool routed_input =
       std::ranges::any_of(device->matrices_, [](const auto* m) {
         return m->id.role == MatrixRole::kExpertGate ||
@@ -148,6 +150,12 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
   }
   device->t_rows_ = static_cast<std::uint32_t>(std::min<std::size_t>(
       scratch_bytes / row_bytes, std::numeric_limits<std::uint32_t>::max()));
+  device->capacities_.lora_spans = pass_spans;
+  device->capacities_.lora_stack =
+      std::min<std::size_t>(adapters.size(), lora::kMaxSessionLoras);
+  device->delta_floats_ = std::size_t{device->t_rows_} *
+                          lora::kMaxSessionLoras *
+                          device->capacities_.lora_rank;
   if (lora::LoadLoraCodeObject() != hipSuccess) {
     Fail(error, "LoRA kernels failed to load");
     return nullptr;
@@ -160,11 +168,16 @@ int LoraDevice::Matrix(MatrixRole role, std::uint32_t layer) const noexcept {
   return role < MatrixRole::kCount && i < index_.size() ? index_[i] : -1;
 }
 std::size_t LoraDevice::ScratchFloats() const noexcept {
-  return std::size_t{t_rows_} * lora::kMaxSessionLoras * t_rank_;
+  static_assert(sizeof(Span) % sizeof(float) == 0 &&
+                sizeof(lora::LoraDecodeProjection) % sizeof(float) == 0);
+  return delta_floats_ +
+         capacities_.lora_spans * (sizeof(Span) / sizeof(float)) +
+         matrices_.size() *
+             (sizeof(lora::LoraDecodeProjection) / sizeof(float));
 }
 std::vector<LoraDevice::Word> LoraDevice::Words(
     const adapt::SessionLoras& loras, std::vector<bool>* mask) const {
-  if (loras.entries.size() > lora::kMaxSessionLoras)
+  if (loras.entries.size() > capacities_.lora_stack)
     throw std::invalid_argument("too many stacked LoRA adapters");
   const std::size_t count = matrices_.size();
   std::vector<Word> words(count * lora::kMaxSessionLoras, Word{-1, 0.0f});
@@ -186,35 +199,81 @@ std::vector<LoraDevice::Word> LoraDevice::Words(
 
 LoraDevice::ProjectionView LoraDevice::Projection(std::span<const Span> spans,
                                                   const LoraColumns& col) {
-  return {lora::PackLoraSpans(spans),
-          col.y,
-          col.y_half,
-          col.ldy,
-          col.cols,
-          col.map,
-          col.col_base};
+  ProjectionView view{{},       col.y,   col.y_half,  col.ldy,
+                      col.cols, col.map, col.col_base};
+  for (const auto& span : spans) {
+    auto& rows = view.spans;
+    if (!span.end_row || (!rows.empty() && span.end_row <= rows.back().end_row))
+      continue;
+    if (!rows.empty() && span.words == rows.back().words)
+      rows.back().end_row = span.end_row;
+    else
+      rows.push_back(span);
+  }
+  return view;
 }
 
 bool LoraDevice::ApplyGroup(hipStream_t stream, float* t, LoraInput x,
                             std::uint32_t ldx, std::uint32_t rows,
                             std::span<const ProjectionView> projections,
                             Rows map, std::string* error) const {
-  if (lora::TryLoraDecode(x.f32, x.f16, ldx, slots_, projections, rows, map,
-                          t_rank_, compute_units_, {t, ScratchFloats()},
-                          stream))
-    return true;
-  for (const auto& p : projections) {
-    if (!ApplyRows(stream, t, p, x, ldx, rows, map, error))
+  auto* slots = reinterpret_cast<Span*>(t + delta_floats_);
+  auto* views = reinterpret_cast<lora::LoraDecodeProjection*>(
+      slots + capacities_.lora_spans);
+  std::size_t needed = 0;
+  for (const auto& p : projections)
+    if (p.spans.size() > 1)
+      needed += p.spans.size();
+  const bool together = needed <= capacities_.lora_spans &&
+                        projections.size() <= matrices_.size();
+  std::vector<lora::LoraDecodeProjection> prepared;
+  std::vector<Span> table;
+  if (together) {
+    table.reserve(needed);
+    prepared.reserve(projections.size());
+    for (const auto& p : projections) {
+      lora::LoraSpans spans{};
+      if (p.spans.size() == 1)
+        spans = lora::LoraSpans::Single(p.spans.front());
+      if (p.spans.size() > 1) {
+        spans = {slots + table.size(),
+                 static_cast<std::uint32_t>(p.spans.size())};
+        table.insert(table.end(), p.spans.begin(), p.spans.end());
+      }
+      prepared.push_back(
+          {spans, p.y, p.y_half, p.ldy, p.cols, p.map, p.col_base});
+    }
+    kernels::rocm::UploadDescriptorTable(slots, std::span<const Span>(table),
+                                         stream);
+    if (lora::TryLoraDecode(x.f32, x.f16, ldx, slots_, prepared,
+                            {views, matrices_.size()}, rows, map,
+                            capacities_.lora_rank, compute_units_,
+                            {t, delta_floats_}, stream))
+      return true;
+  }
+  for (std::size_t i = 0; i < projections.size(); ++i) {
+    const auto& col = projections[i];
+    if (col.spans.empty())
+      continue;
+    auto spans = together ? prepared[i].spans
+                          : lora::LoraSpans::Single(col.spans.front());
+    if (!together && col.spans.size() > 1) {
+      if (col.spans.size() > capacities_.lora_spans)
+        return Fail(error, "LoRA pass exceeds loaded span capacity");
+      kernels::rocm::UploadDescriptorTable(
+          slots, std::span<const Span>(col.spans), stream);
+      spans = {slots, static_cast<std::uint32_t>(col.spans.size())};
+    }
+    if (!ApplyRows(stream, t, col, spans, x, ldx, rows, map, error))
       return false;
   }
   return true;
 }
 
 bool LoraDevice::ApplyRows(hipStream_t stream, float* t,
-                           const ProjectionView& col, LoraInput x,
-                           std::uint32_t ldx, std::uint32_t rows, Rows row_map,
-                           std::string* error) const {
-  const auto spans = std::span(col.spans.spans, col.spans.count);
+                           const ProjectionView& col, lora::LoraSpans part,
+                           LoraInput x, std::uint32_t ldx, std::uint32_t rows,
+                           Rows row_map, std::string* error) const {
   // Chunks start at whole x rows of the row map. A row list keeps source
   // rows, x, y and the ids where they are and moves through the list.
   const bool listed = row_map.list != nullptr;
@@ -225,35 +284,19 @@ bool LoraDevice::ApplyRows(hipStream_t stream, float* t,
     return false;
   }
   const std::uint32_t chunk = t_rows_ / x_div * x_div;
-  const std::uint32_t t_rank = t_rank_;
-  std::array<Span, lora::kMaxSpans> local{};
-  for (std::uint32_t first = 0; first < rows; first += chunk) {
+  const std::uint32_t t_rank = capacities_.lora_rank;
+  for (std::uint32_t first = 0; first < rows;) {
     const auto n = std::min(chunk, rows - first);
     Rows map = row_map;
     LoraInput in = x;
     if (listed) {
-      for (std::size_t i = 0; i < spans.size(); ++i)
-        local[i] = spans[i];
       map.list_first += first;
     } else {
-      for (std::size_t i = 0; i < spans.size(); ++i) {
-        const auto end = spans[i].end_row;
-        local[i] = {end <= first ? 0U : std::min(end - first, n),
-                    spans[i].words};
-      }
+      part.first_row = first;
       if (map.ids != nullptr)
         map.ids += first;
       in = x.Offset(std::size_t{first / x_div} * ldx);
     }
-    const auto part = std::span(local.data(), spans.size());
-    std::uint32_t previous = 0;
-    bool active = false;
-    for (const auto& span : part) {
-      active = active || (span.words && span.end_row > previous);
-      previous = span.end_row;
-    }
-    if (!active)
-      continue;
     if (in.f16 != nullptr)
       lora::LoraShrink(in.f16, ldx, slots_, part, t, n, stream, map, t_rank);
     else
@@ -265,6 +308,7 @@ bool LoraDevice::ApplyRows(hipStream_t stream, float* t,
     else
       lora::LoraExpand(col.y + y_offset, col.ldy, col.cols, col.map,
                        col.col_base, slots_, part, t, n, stream, map, t_rank);
+    first += n;
   }
   return true;
 }

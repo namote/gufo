@@ -307,9 +307,7 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
 }  // namespace
 
 void CheckQwenBatchShape(const QwenGpuModel& model, std::size_t sessions) {
-  if ((model.AbliterationDirections() &&
-       sessions > kQwenAbliterationMaxSpans) ||
-      (model.LoraDevice() && sessions > kernels::rocm::adapt::kMaxSpans))
+  if (model.AbliterationDirections() && sessions > kQwenAbliterationMaxSpans)
     throw std::length_error(
         "Qwen batch exceeds the loaded adaptation kernel span capacity");
 }

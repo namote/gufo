@@ -154,6 +154,19 @@ QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
                                    weights_.config.vocab_size * sizeof(float);
   usage.temporary_scratch_bytes += sampling_workspace_.SizeBytes();
   usage.temporary_scratch_bytes += vision_input_.Bytes();
+  if (const auto* device = model_->LoraDevice()) {
+    if (lora_words_)
+      usage.request_state_bytes += device->MatrixCount() *
+                                   kernels::rocm::adapt::kMaxSessionLoras *
+                                   sizeof(QwenLoraWord);
+    usage.temporary_scratch_bytes +=
+        ((lora_t_ != nullptr) + (lora_t_draft_ != nullptr)) *
+        device->ScratchFloats() * sizeof(float);
+    if (lora_plain_)
+      usage.temporary_scratch_bytes += std::size_t{kQwenLoraHeadRows} *
+                                       weights_.config.hidden_size *
+                                       sizeof(float);
+  }
   return usage;
 }
 
@@ -255,8 +268,9 @@ void QwenGpuExecutor::ConfigureLora(
     allocate(&lora_words_, words.size());
     allocate(&lora_t_, t_floats);
     allocate(&lora_t_draft_, t_floats);
-    allocate(&lora_plain_,
-             std::size_t{kQwenLoraHeadRows} * weights_.config.hidden_size);
+    if (weights_.head_in_rotation)
+      allocate(&lora_plain_,
+               std::size_t{kQwenLoraHeadRows} * weights_.config.hidden_size);
     // In place, after every queued pass of this session's stream; a captured
     // decode graph reads the new words at its next launch. Batched passes
     // run on the coordinator's stream: as ConfigureAbliteration, a slot is
@@ -325,9 +339,9 @@ QwenLoraPass QwenGpuExecutor::BatchLoraPass(
   if (active == executors.end())
     return {};
   const auto* adapted = *active;
-  std::array<QwenLoraRows, kernels::rocm::adapt::kMaxSpans> rows{};
-  if (executors.size() > rows.size() || executors.size() != end_rows.size())
-    throw std::invalid_argument("LoRA pass exceeds span capacity");
+  if (executors.size() != end_rows.size())
+    throw std::invalid_argument("LoRA pass needs an end row per session");
+  std::vector<QwenLoraRows> rows(executors.size());
   for (std::size_t i = 0; i < executors.size(); ++i)
     rows[i] = executors[i]->LoraRows(end_rows[i]);
   // The scratch of a session of the pass: it runs nothing else meanwhile.
