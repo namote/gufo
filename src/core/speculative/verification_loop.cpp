@@ -1,6 +1,5 @@
-#include "src/models/qwen/speculative/speculative_verifier.hpp"
+#include "src/core/speculative/verification_loop.hpp"
 
-#if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -14,7 +13,7 @@
 
 #include "src/core/sampling.hpp"
 
-namespace gufo::speculative {
+namespace gufo::core::speculative {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kVerifierPersistentMagic = {
@@ -66,223 +65,48 @@ template<typename T>
   return static_cast<std::size_t>(value);
 }
 
-class QwenGpuSpeculativeTarget final : public ISpeculativeTargetExecutor {
-public:
-  explicit QwenGpuSpeculativeTarget(hip::QwenGpuExecutor& executor)
-      : executor_(executor) {}
-
-  void Reset() noexcept override { executor_.Reset(); }
-
-  tokenization::TokenId ForwardPromptBatch(
-      std::span<const tokenization::TokenId> prompt_tokens) override {
-    return executor_.ForwardPromptBatch(prompt_tokens);
-  }
-  tokenization::TokenId ForwardPromptSuffix(
-      std::span<const tokenization::TokenId> tokens, std::uint32_t position,
-      bool compute_logits) override {
-    return executor_.ForwardPromptBatch(tokens, position, compute_logits);
-  }
-
-  tokenization::TokenId ForwardToken(tokenization::TokenId token_id,
-                                     std::uint32_t pos,
-                                     bool compute_logits) override {
-    return executor_.ForwardToken(token_id, pos, compute_logits);
-  }
-
-  void SaveState(std::uint32_t valid_context) override {
-    executor_.SaveState(valid_context);
-  }
-
-  void RestoreState() override { executor_.RestoreState(); }
-
-  void SetPromptHiddenCapture(
-      bool enabled, std::span<const std::uint32_t> target_layer_ids) override {
-    executor_.SetPromptHiddenCapture(enabled, target_layer_ids);
-  }
-
-  std::span<const float> GetPromptHiddenStates() const noexcept override {
-    return executor_.GetPromptHiddenStates();
-  }
-
-  std::span<const float> CopyLastHidden() override {
-    return executor_.CopyLastHidden();
-  }
-
-  std::span<const float> CopyLastLogits() override {
-    return executor_.CopyLastLogits();
-  }
-
-  std::span<const float> CopyVerificationLogits(std::size_t row) override {
-    return executor_.CopyVerificationLogits(row);
-  }
-
-  bool SupportsDeviceResidentSampling() const noexcept override { return true; }
-
-  tokenization::TokenId SampleLastLogits(
-      sampling::SamplerState& sampler) override {
-    return executor_.SampleLastLogits(sampler);
-  }
-
-  tokenization::TokenId SampleVerificationLogits(
-      std::size_t row, sampling::SamplerState& sampler) override {
-    return executor_.SampleVerificationLogits(row, sampler);
-  }
-
-  SampledVerificationResult VerifySampledToken(
-      std::size_t row, tokenization::TokenId draft_token,
-      std::span<const tokenization::TokenId> draft_candidate_ids,
-      std::span<const float> draft_candidate_probabilities,
-      double draft_token_probability,
-      sampling::SamplerState& sampler) override {
-    const auto result = executor_.VerifySampledToken(
-        row, draft_token, draft_candidate_ids, draft_candidate_probabilities,
-        draft_token_probability, sampler);
-    return {.token = result.token, .accepted = result.accepted};
-  }
-
-  VerificationChunkResult ForwardVerificationChunk(
-      std::span<const tokenization::TokenId> candidate_tokens,
-      std::uint32_t start_pos, bool capture_hidden,
-      bool capture_logits) override {
-    return CaptureVerification(executor_.ForwardVerificationChunk(
-                                   candidate_tokens, start_pos, capture_logits),
-                               capture_hidden, capture_logits);
-  }
-
-  TargetVerificationBatch ForwardVerificationBatch(
-      std::span<const TargetVerificationItem> items) override {
-    if (items.size() < 2)
-      return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
-    std::vector<QwenGpuSpeculativeTarget*> targets;
-    std::vector<hip::QwenGpuVerificationItem> gpu_items;
-    targets.reserve(items.size());
-    gpu_items.reserve(items.size());
-    std::size_t rows = 0;
-    for (const auto& item : items) {
-      auto* target = dynamic_cast<QwenGpuSpeculativeTarget*>(item.executor);
-      if (target == nullptr)
-        return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
-      targets.push_back(target);
-      gpu_items.push_back({&target->executor_, item.tokens, item.position,
-                           item.capture_logits});
-      rows += item.tokens.size();
-    }
-    if (items.size() > 8 ||
-        rows > targets.front()->executor_.GetMaxPromptBatch())
-      return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
-    auto predictions =
-        hip::QwenGpuExecutor::ForwardVerificationBatch(gpu_items);
-    TargetVerificationBatch result;
-    result.physical_width = items.size();
-    result.chunks.reserve(items.size());
-    for (std::size_t index = 0; index < items.size(); ++index) {
-      result.chunks.push_back(targets[index]->CaptureVerification(
-          std::move(predictions[index]), items[index].capture_hidden,
-          items[index].capture_logits));
-    }
-    return result;
-  }
-
-  void CommitVerificationChunk(
-      std::span<const tokenization::TokenId> committed_tokens,
-      std::uint32_t start_pos) override {
-    executor_.CommitVerificationChunk(committed_tokens, start_pos);
-  }
-
-  void FinishVerification() override { executor_.FinishVerification(); }
-
-  tokenization::TokenId GetEosTokenId() const noexcept override {
-    return executor_.GetTokenizer().GetEosTokenId();
-  }
-  bool IsStopToken(tokenization::TokenId token) const noexcept override {
-    return executor_.GetTokenizer().IsStopToken(token);
-  }
-
-  std::size_t VocabularySize() const noexcept override {
-    return executor_.GetConfig().GenerationVocabSize();
-  }
-
-  std::string_view DecodeToken(
-      tokenization::TokenId token_id) const noexcept override {
-    return executor_.GetTokenizer().DecodeToken(token_id);
-  }
-
-private:
-  VerificationChunkResult CaptureVerification(
-      std::vector<tokenization::TokenId> predictions, bool capture_hidden,
-      bool capture_logits) {
-    VerificationChunkResult result;
-    result.predictions = std::move(predictions);
-    if (capture_hidden) {
-      const auto hidden = executor_.GetVerificationHiddenStates();
-      result.hidden_states.assign(hidden.begin(), hidden.end());
-      if (!result.predictions.empty()) {
-        if (result.hidden_states.size() % result.predictions.size() != 0) {
-          throw std::runtime_error(
-              "batched verification hidden-state capture is malformed");
-        }
-        result.hidden_width =
-            result.hidden_states.size() / result.predictions.size();
-      }
-    }
-    if (capture_logits) {
-      const auto logits = executor_.GetVerificationLogits();
-      result.logits.assign(logits.begin(), logits.end());
-      result.vocab_size = executor_.GetModel().GetConfig().vocab_size;
-    }
-    return result;
-  }
-
-  hip::QwenGpuExecutor& executor_;
-};
-
 }  // namespace
 
-bool SpeculativeVerifier::IsStopToken(
-    tokenization::TokenId token, tokenization::TokenId eos_id) const noexcept {
+bool VerificationLoop::IsStopToken(sampling::TokenId token,
+                                   sampling::TokenId eos_id) const noexcept {
   return token == eos_id || target_executor_->IsStopToken(token);
 }
 
-SpeculativeVerifier::SpeculativeVerifier(
-    hip::QwenGpuExecutor& target_executor,
-    std::unique_ptr<IDraftBackend> draft_backend, SpeculativeOptions options)
-    : owned_target_executor_(
-          std::make_unique<QwenGpuSpeculativeTarget>(target_executor)),
-      target_executor_(owned_target_executor_.get()),
-      owned_draft_backend_(std::move(draft_backend)),
-      draft_backend_(owned_draft_backend_.get()),
+VerificationLoop::VerificationLoop(ISpeculativeTargetExecutor* target,
+                                   DraftProvider* draft,
+                                   SpeculativeOptions options)
+    : target_executor_(target),
+      draft_backend_(draft),
       options_(options),
-      current_draft_length_(options_.initial_draft_tokens),
-      use_batched_verification_(options_.use_batched_verification) {
+      use_batched_verification_(options.use_batched_verification) {
+  if (!target)
+    throw std::invalid_argument("verification requires a target executor");
   ConfigureAdaptiveDraftPolicy();
 }
 
-SpeculativeVerifier::SpeculativeVerifier(hip::QwenGpuExecutor& target_executor,
-                                         IDraftBackend& draft_backend,
-                                         SpeculativeOptions options)
-    : owned_target_executor_(
-          std::make_unique<QwenGpuSpeculativeTarget>(target_executor)),
-      target_executor_(owned_target_executor_.get()),
-      draft_backend_(&draft_backend),
-      options_(options),
-      current_draft_length_(options_.initial_draft_tokens),
-      use_batched_verification_(options_.use_batched_verification) {
-  ConfigureAdaptiveDraftPolicy();
+VerificationLoop::VerificationLoop(
+    std::unique_ptr<ISpeculativeTargetExecutor> target,
+    std::unique_ptr<DraftProvider> draft, SpeculativeOptions options)
+    : VerificationLoop(target.get(), draft.get(), options) {
+  owned_target_executor_ = std::move(target);
+  owned_draft_backend_ = std::move(draft);
 }
 
-SpeculativeVerifier::SpeculativeVerifier(
-    ISpeculativeTargetExecutor& target_executor,
-    std::unique_ptr<IDraftBackend> draft_backend, SpeculativeOptions options)
-    : target_executor_(&target_executor),
-      owned_draft_backend_(std::move(draft_backend)),
-      draft_backend_(owned_draft_backend_.get()),
-      options_(options),
-      current_draft_length_(options_.initial_draft_tokens),
-      use_batched_verification_(options_.use_batched_verification) {
-  ConfigureAdaptiveDraftPolicy();
+VerificationLoop::VerificationLoop(
+    std::unique_ptr<ISpeculativeTargetExecutor> target, DraftProvider& draft,
+    SpeculativeOptions options)
+    : VerificationLoop(target.get(), &draft, options) {
+  owned_target_executor_ = std::move(target);
 }
 
-void SpeculativeVerifier::Reset() noexcept {
+VerificationLoop::VerificationLoop(ISpeculativeTargetExecutor& target,
+                                   std::unique_ptr<DraftProvider> draft,
+                                   SpeculativeOptions options)
+    : VerificationLoop(&target, draft.get(), options) {
+  owned_draft_backend_ = std::move(draft);
+}
+
+void VerificationLoop::Reset() noexcept {
   stats_ = {};
   ResetAdaptiveDraftLength();
   if (draft_backend_ != nullptr) {
@@ -290,14 +114,14 @@ void SpeculativeVerifier::Reset() noexcept {
   }
 }
 
-void SpeculativeVerifier::BeginRequest() noexcept {
+void VerificationLoop::BeginRequest() noexcept {
   stats_ = {};
   ResetAdaptiveDraftLength();
   if (draft_backend_ != nullptr)
     draft_backend_->BeginRequest();
 }
 
-void SpeculativeVerifier::ConfigureAdaptiveDraftPolicy() {
+void VerificationLoop::ConfigureAdaptiveDraftPolicy() {
   options_.max_draft_tokens = std::max(options_.max_draft_tokens, 1U);
   options_.min_draft_tokens =
       std::clamp(options_.min_draft_tokens, 1U, options_.max_draft_tokens);
@@ -307,13 +131,13 @@ void SpeculativeVerifier::ConfigureAdaptiveDraftPolicy() {
   ResetAdaptiveDraftLength();
 }
 
-void SpeculativeVerifier::ResetAdaptiveDraftLength() noexcept {
+void VerificationLoop::ResetAdaptiveDraftLength() noexcept {
   rolling_acceptance_.clear();
   current_draft_length_ = options_.initial_draft_tokens;
 }
 
-void SpeculativeVerifier::UpdateAdaptiveDraftLength(std::size_t accepted,
-                                                    std::size_t drafted) {
+void VerificationLoop::UpdateAdaptiveDraftLength(std::size_t accepted,
+                                                 std::size_t drafted) {
   if (!options_.enable_adaptive_draft_length || drafted == 0) {
     return;
   }
@@ -337,8 +161,8 @@ void SpeculativeVerifier::UpdateAdaptiveDraftLength(std::size_t accepted,
   }
 }
 
-tokenization::TokenId SpeculativeVerifier::AdvanceCommittedToken(
-    tokenization::TokenId token, std::uint32_t position) {
+sampling::TokenId VerificationLoop::AdvanceCommittedToken(
+    sampling::TokenId token, std::uint32_t position) {
   const auto next = target_executor_->ForwardToken(token, position);
   if (draft_backend_ != nullptr &&
       draft_backend_->RequiresTargetHiddenStates()) {
@@ -355,24 +179,24 @@ tokenization::TokenId SpeculativeVerifier::AdvanceCommittedToken(
   return next;
 }
 
-SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
-    std::vector<tokenization::TokenId>& current_sequence, std::uint32_t cur_pos,
-    tokenization::TokenId current_token, tokenization::TokenId eos_id) {
+VerificationLoop::StepResult VerificationLoop::VerifyStep(
+    std::vector<sampling::TokenId>& current_sequence, std::uint32_t cur_pos,
+    sampling::TokenId current_token, sampling::TokenId eos_id) {
   return VerifyStep(current_sequence, cur_pos, current_token, eos_id,
                     std::numeric_limits<std::uint32_t>::max());
 }
 
-SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
-    std::vector<tokenization::TokenId>& current_sequence, std::uint32_t cur_pos,
-    tokenization::TokenId current_token, tokenization::TokenId eos_id,
+VerificationLoop::StepResult VerificationLoop::VerifyStep(
+    std::vector<sampling::TokenId>& current_sequence, std::uint32_t cur_pos,
+    sampling::TokenId current_token, sampling::TokenId eos_id,
     std::uint32_t max_emitted_tokens) {
   return VerifyStep(current_sequence, cur_pos, current_token, eos_id,
                     max_emitted_tokens, 0.0F, nullptr);
 }
 
-SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
-    std::vector<tokenization::TokenId>& current_sequence, std::uint32_t cur_pos,
-    tokenization::TokenId current_token, tokenization::TokenId eos_id,
+VerificationLoop::StepResult VerificationLoop::VerifyStep(
+    std::vector<sampling::TokenId>& current_sequence, std::uint32_t cur_pos,
+    sampling::TokenId current_token, sampling::TokenId eos_id,
     std::uint32_t max_emitted_tokens, float temperature,
     std::uint64_t* rng_state) {
   if (!std::isfinite(temperature) || temperature < 0.0F) {
@@ -397,15 +221,15 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
   return result;
 }
 
-struct SpeculativeVerifier::PreparedStep {
+struct VerificationLoop::PreparedStep {
   DraftProposal proposal;
-  std::vector<tokenization::TokenId> inputs;
+  std::vector<sampling::TokenId> inputs;
   std::vector<double> token_probabilities;
   std::optional<sampling::SamplerState> working_sampler;
   std::optional<StepResult> immediate;
   std::vector<sampling::TokenLogprobs> logprobs;
   std::uint32_t position{0};
-  tokenization::TokenId eos_id{0};
+  sampling::TokenId eos_id{0};
   bool sampled{false};
   bool random_sampling{false};
   bool capture_hidden{false};
@@ -418,11 +242,10 @@ struct SpeculativeVerifier::PreparedStep {
   std::size_t physical_width{1};
 };
 
-SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
-    std::span<const tokenization::TokenId> current_sequence,
-    std::uint32_t cur_pos, tokenization::TokenId current_token,
-    tokenization::TokenId eos_id, std::uint32_t max_emitted_tokens,
-    sampling::SamplerState& sampler) {
+VerificationLoop::StepResult VerificationLoop::VerifyStep(
+    std::span<const sampling::TokenId> current_sequence, std::uint32_t cur_pos,
+    sampling::TokenId current_token, sampling::TokenId eos_id,
+    std::uint32_t max_emitted_tokens, sampling::SamplerState& sampler) {
   sampler.config().Validate();
   if (!use_batched_verification_ &&
       sampler.config().can_use_unmodified_argmax()) {
@@ -444,7 +267,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
   return std::move(*result);
 }
 
-SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
+VerificationLoop::PreparedStep VerificationLoop::PrepareStep(
     const StepRequest& request, bool defer_target_only, bool defer_proposal) {
   request.sampler.config().Validate();
   if (request.max_emitted_tokens == 0) {
@@ -486,9 +309,9 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
   return prepared;
 }
 
-void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
-                                                const StepRequest& request,
-                                                bool defer_target_only) {
+void VerificationLoop::PrepareTargetOnlyStep(PreparedStep& prepared,
+                                             const StepRequest& request,
+                                             bool defer_target_only) {
   auto& working_sampler =
       prepared.sampled ? *prepared.working_sampler : request.sampler;
   if (defer_target_only) {
@@ -525,9 +348,9 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
         request.sampler.config().logprobs));
 }
 
-void SpeculativeVerifier::PrepareProposalVerification(
-    PreparedStep& prepared, const StepRequest& request,
-    bool defer_target_only) {
+void VerificationLoop::PrepareProposalVerification(PreparedStep& prepared,
+                                                   const StepRequest& request,
+                                                   bool defer_target_only) {
   const auto& proposal = prepared.proposal;
   if (proposal.tokens.empty()) {
     PrepareTargetOnlyStep(prepared, request, defer_target_only);
@@ -553,7 +376,7 @@ void SpeculativeVerifier::PrepareProposalVerification(
   const auto proposal_row = [&](std::size_t row) {
     const std::size_t offset = row * proposal.candidates_per_token;
     return std::pair{
-        std::span<const tokenization::TokenId>(
+        std::span<const sampling::TokenId>(
             proposal.candidate_ids.data() + offset,
             proposal.candidates_per_token),
         std::span<const float>(proposal.candidate_probabilities.data() + offset,
@@ -607,10 +430,10 @@ void SpeculativeVerifier::PrepareProposalVerification(
   target_executor_->SaveState(request.position);
 }
 
-std::optional<SpeculativeVerifier::StepResult>
-SpeculativeVerifier::ProcessVerificationChunk(
-    PreparedStep& prepared, VerificationChunkResult verification,
-    sampling::SamplerState& sampler) {
+std::optional<VerificationLoop::StepResult>
+VerificationLoop::ProcessVerificationChunk(PreparedStep& prepared,
+                                           VerificationChunkResult verification,
+                                           sampling::SamplerState& sampler) {
   const auto& proposal = prepared.proposal;
   const auto& verification_inputs = prepared.inputs;
   const std::size_t num_draft = proposal.tokens.size();
@@ -705,68 +528,48 @@ SpeculativeVerifier::ProcessVerificationChunk(
     return result;
   }
   auto& accepted_count = prepared.accepted_count;
-  tokenization::TokenId correction_token = 0;
-  for (; accepted_count < std::min(num_draft, chunk_end); ++accepted_count) {
-    const auto local_row = accepted_count - chunk_begin;
-    if (!prepared.sampled) {
-      correction_token = verification.predictions[local_row];
-      if (correction_token != proposal.tokens[accepted_count] ||
-          IsStopToken(correction_token, eos_id)) {
-        break;
-      }
-      continue;
-    }
-    if (!random_sampling) {
-      // Penalties change the target argmax after each committed token. Draft
-      // proposals remain useful: verify against that same evolving AR history,
-      // without drawing random numbers or constructing a proposal distribution.
-      const auto target_token = select_row(local_row);
-      if (target_token != proposal.tokens[accepted_count] ||
-          IsStopToken(target_token, eos_id)) {
-        correction_token = target_token;
-        break;
-      }
-      working_sampler.Accept(target_token);
-      continue;
-    }
-    const double draft_probability = token_probabilities[accepted_count];
-    const auto [candidate_ids, candidate_probabilities] =
-        proposal_row(accepted_count);
-    if (device_resident_sampling) {
-      const auto decision = target_executor_->VerifySampledToken(
-          local_row, proposal.tokens[accepted_count], candidate_ids,
-          candidate_probabilities, draft_probability, working_sampler);
-      if (decision.accepted) {
-        if (IsStopToken(proposal.tokens[accepted_count], eos_id)) {
-          correction_token = proposal.tokens[accepted_count];
-          break;
+  const auto proposed =
+      std::span<const sampling::TokenId>(proposal.tokens)
+          .subspan(chunk_begin, std::min(num_draft, chunk_end) - chunk_begin);
+  const auto resolved = ResolvePrepared(
+      proposed,
+      [&](std::size_t row, sampling::TokenId draft) -> TargetRow {
+        sampling::TokenId selected;
+        if (!random_sampling) {
+          selected = prepared.sampled ? select_row(row)
+                                      : verification.predictions[row];
+        } else {
+          const auto index = chunk_begin + row;
+          const auto [ids, probabilities] = proposal_row(index);
+          const double draft_probability = token_probabilities[index];
+          SampledVerificationResult decision;
+          if (device_resident_sampling) {
+            decision = target_executor_->VerifySampledToken(
+                row, draft, ids, probabilities, draft_probability,
+                working_sampler);
+          } else {
+            const auto raw = std::span<const float>(verification.logits)
+                                 .subspan(row * verification.vocab_size,
+                                          verification.vocab_size);
+            decision = VerifySampledProposal(
+                working_sampler.Distribution(
+                    target_executor_->GenerationLogits(raw)),
+                draft, ids, probabilities, draft_probability, working_sampler);
+            if (decision.accepted)
+              working_sampler.Accept(draft);
+          }
+          selected = decision.token;
+          if (!decision.accepted)
+            return {selected, RowKind::kResidual};
         }
-        continue;
-      }
-      correction_token = decision.token;
-      break;
-    }
-
-    const auto target_row = std::span<const float>(
-        verification.logits.data() + (local_row * verification.vocab_size),
-        verification.vocab_size);
-    const auto target_distribution = working_sampler.Distribution(
-        target_executor_->GenerationLogits(target_row));
-    const double target_probability =
-        target_distribution.probability(proposal.tokens[accepted_count]);
-    if (working_sampler.Uniform() * draft_probability < target_probability) {
-      working_sampler.Accept(proposal.tokens[accepted_count]);
-      if (IsStopToken(proposal.tokens[accepted_count], eos_id)) {
-        correction_token = proposal.tokens[accepted_count];
-        break;
-      }
-      continue;
-    }
-    correction_token = target_distribution.SampleResidual(
-        candidate_ids, candidate_probabilities,
-        working_sampler.mutable_rng_state());
-    break;
-  }
+        return {selected, IsStopToken(selected, eos_id) ? RowKind::kStop
+                                                        : RowKind::kTarget};
+      },
+      [&](std::size_t, sampling::TokenId draft) {
+        if (prepared.sampled && !random_sampling)
+          working_sampler.Accept(draft);
+      });
+  accepted_count += resolved.accepted;
   const bool complete = accepted_count < chunk_end;
   const std::size_t committed_input_count =
       complete ? accepted_count + 1 : chunk_end;
@@ -797,13 +600,10 @@ SpeculativeVerifier::ProcessVerificationChunk(
     return std::nullopt;
   target_executor_->FinishVerification();
   const auto correction_row_index = accepted_count - chunk_begin;
-  if (accepted_count == num_draft) {
-    if (!prepared.sampled) {
-      correction_token = verification.predictions[correction_row_index];
-    } else {
-      correction_token = select_row(correction_row_index);
-    }
-  }
+  const auto correction_token =
+      resolved.frontier  ? resolved.frontier->token
+      : prepared.sampled ? select_row(correction_row_index)
+                         : verification.predictions[correction_row_index];
 
   if (sampler.config().logprobs) {
     const auto row =
@@ -828,8 +628,8 @@ SpeculativeVerifier::ProcessVerificationChunk(
   if (chunk_end > committed_input_count) {
     target_executor_->RestoreState();
     target_executor_->CommitVerificationChunk(
-        std::span<const tokenization::TokenId>(verification_inputs.data(),
-                                               committed_input_count),
+        std::span<const sampling::TokenId>(verification_inputs.data(),
+                                           committed_input_count),
         cur_pos);
     target_executor_->FinishVerification();
   }
@@ -848,7 +648,7 @@ SpeculativeVerifier::ProcessVerificationChunk(
   result.next_token_logits = std::move(frontier);
   result.hit_eos = std::any_of(
       result.emitted_tokens.begin(), result.emitted_tokens.end(),
-      [&](tokenization::TokenId token) { return IsStopToken(token, eos_id); });
+      [&](sampling::TokenId token) { return IsStopToken(token, eos_id); });
 
   stats_.total_draft_tokens += num_draft;
   stats_.total_accepted_tokens += accepted_count;
@@ -857,13 +657,13 @@ SpeculativeVerifier::ProcessVerificationChunk(
   UpdateAdaptiveDraftLength(accepted_count, num_draft);
   if (prepared.sampled)
     sampler.SetRngState(working_sampler.rng_state());
-  draft_backend_->AcceptFeedback(std::span<const tokenization::TokenId>(
+  draft_backend_->AcceptFeedback(std::span<const sampling::TokenId>(
                                      proposal.tokens.data(), accepted_count),
                                  correction_token);
   return result;
 }
 
-std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
+std::vector<VerificationLoop::StepResult> VerificationLoop::VerifyBatch(
     std::span<const StepRequest> requests) {
   if (requests.size() == 1) {
     const auto& request = requests.front();
@@ -955,7 +755,7 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
       if (indices.size() < 4)
         step.chunk_limit = std::numeric_limits<std::size_t>::max();
       const auto index = prepared_indices[prepared_index];
-      const auto tokens = std::span<const tokenization::TokenId>(step.inputs)
+      const auto tokens = std::span<const sampling::TokenId>(step.inputs)
                               .subspan(step.verified_rows);
       items.push_back(
           {requests[index].verifier.target_executor_,
@@ -988,11 +788,10 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
   return result;
 }
 
-SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
-    std::span<const tokenization::TokenId> current_sequence,
-    std::uint32_t cur_pos, tokenization::TokenId current_token,
-    tokenization::TokenId eos_id, std::uint32_t max_emitted_tokens,
-    std::optional<std::uint32_t> logprobs) {
+VerificationLoop::StepResult VerificationLoop::VerifySequentialStep(
+    std::span<const sampling::TokenId> current_sequence, std::uint32_t cur_pos,
+    sampling::TokenId current_token, sampling::TokenId eos_id,
+    std::uint32_t max_emitted_tokens, std::optional<std::uint32_t> logprobs) {
   if (max_emitted_tokens == 0) {
     throw std::invalid_argument(
         "speculative verification must emit at least one token");
@@ -1055,8 +854,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   const std::size_t num_draft = proposal.tokens.size();
   const bool capture_target_hidden =
       draft_backend_->RequiresTargetHiddenStates();
-  std::size_t accepted_count = 0;
-  tokenization::TokenId correction_token = 0;
+  sampling::TokenId correction_token = 0;
   std::vector<float> correction_logits;
 
   // Reference route: sequential transactional verification.
@@ -1083,33 +881,25 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
 
   target_executor_->SaveState(cur_pos);
   std::vector<sampling::TokenLogprobs> probabilities;
-  std::vector<tokenization::TokenId> target_predictions;
-  target_predictions.reserve(num_draft);
-
-  tokenization::TokenId input_token = current_token;
+  sampling::TokenId input_token = current_token;
   std::uint32_t eval_pos = cur_pos;
-  for (std::size_t index = 0; index < num_draft; ++index) {
-    const auto target_prediction =
-        target_executor_->ForwardToken(input_token, eval_pos);
-    append_target_hidden(tentative_target_hidden);
-    target_predictions.push_back(target_prediction);
-    if (logprobs)
-      probabilities.push_back(*target_executor_->CollectLogprobs(
-          target_executor_->CopyLastLogits(), target_prediction, logprobs));
-    if (target_prediction != proposal.tokens[index] ||
-        IsStopToken(target_prediction, eos_id)) {
-      break;
-    }
-    input_token = proposal.tokens[index];
-    ++eval_pos;
-  }
-
-  while (accepted_count < target_predictions.size() &&
-         !IsStopToken(proposal.tokens[accepted_count], eos_id) &&
-         target_predictions[accepted_count] ==
-             proposal.tokens[accepted_count]) {
-    ++accepted_count;
-  }
+  const auto resolved = ResolvePrepared(
+      std::span<const sampling::TokenId>(proposal.tokens),
+      [&](std::size_t, sampling::TokenId) -> TargetRow {
+        const auto prediction =
+            target_executor_->ForwardToken(input_token, eval_pos);
+        append_target_hidden(tentative_target_hidden);
+        if (logprobs)
+          probabilities.push_back(*target_executor_->CollectLogprobs(
+              target_executor_->CopyLastLogits(), prediction, logprobs));
+        return {prediction, IsStopToken(prediction, eos_id) ? RowKind::kStop
+                                                            : RowKind::kTarget};
+      },
+      [&](std::size_t, sampling::TokenId token) {
+        input_token = token;
+        ++eval_pos;
+      });
+  const auto accepted_count = resolved.accepted;
 
   if (accepted_count == num_draft) {
     correction_token = target_executor_->ForwardToken(input_token, eval_pos);
@@ -1121,7 +911,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     committed_target_hidden = std::move(tentative_target_hidden);
   } else {
     target_executor_->RestoreState();
-    tokenization::TokenId replay_input = current_token;
+    sampling::TokenId replay_input = current_token;
     std::uint32_t replay_pos = cur_pos;
     for (std::size_t index = 0; index < accepted_count; ++index) {
       (void)target_executor_->ForwardToken(replay_input, replay_pos, false);
@@ -1191,20 +981,20 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
 
   UpdateAdaptiveDraftLength(accepted_count, num_draft);
 
-  draft_backend_->AcceptFeedback(std::span<const tokenization::TokenId>(
+  draft_backend_->AcceptFeedback(std::span<const sampling::TokenId>(
                                      proposal.tokens.data(), accepted_count),
                                  correction_token);
 
   return result;
 }
 
-std::size_t SpeculativeVerifierSnapshot::PayloadBytes() const noexcept {
+std::size_t VerificationSnapshot::PayloadBytes() const noexcept {
   return (draft_snapshot_ != nullptr ? draft_snapshot_->PayloadBytes() : 0) +
          rolling_acceptance_.size() * sizeof(float) + sizeof(stats_) +
          sizeof(current_draft_length_);
 }
 
-std::size_t SpeculativeVerifierSnapshot::PersistentPayloadBytes() const {
+std::size_t VerificationSnapshot::PersistentPayloadBytes() const {
   if (draft_snapshot_ == nullptr) {
     throw std::logic_error(
         "speculative verifier snapshot has no draft payload");
@@ -1220,7 +1010,7 @@ std::size_t SpeculativeVerifierSnapshot::PersistentPayloadBytes() const {
       draft_snapshot_->PersistentPayloadBytes());
 }
 
-std::size_t SpeculativeVerifierSnapshot::SerializePersistent(
+std::size_t VerificationSnapshot::SerializePersistent(
     std::span<std::uint8_t> destination) const {
   const std::size_t expected_bytes = PersistentPayloadBytes();
   if (destination.size() != expected_bytes) {
@@ -1274,7 +1064,7 @@ std::size_t SpeculativeVerifierSnapshot::SerializePersistent(
   return destination.size();
 }
 
-std::size_t SpeculativeVerifier::SnapshotPayloadBytes() const {
+std::size_t VerificationLoop::SnapshotPayloadBytes() const {
   if (draft_backend_ == nullptr) {
     throw std::logic_error("speculative verifier has no draft backend to size");
   }
@@ -1295,14 +1085,13 @@ std::size_t SpeculativeVerifier::SnapshotPayloadBytes() const {
   return bytes;
 }
 
-std::unique_ptr<SpeculativeVerifierSnapshot> SpeculativeVerifier::Snapshot()
-    const {
+std::unique_ptr<VerificationSnapshot> VerificationLoop::Snapshot() const {
   if (draft_backend_ == nullptr) {
     throw std::logic_error(
         "speculative verifier has no draft backend to snapshot");
   }
-  auto snapshot = std::unique_ptr<SpeculativeVerifierSnapshot>(
-      new SpeculativeVerifierSnapshot());
+  auto snapshot =
+      std::unique_ptr<VerificationSnapshot>(new VerificationSnapshot());
   snapshot->draft_snapshot_ = draft_backend_->Snapshot();
   snapshot->stats_ = stats_;
   snapshot->current_draft_length_ = current_draft_length_;
@@ -1310,8 +1099,7 @@ std::unique_ptr<SpeculativeVerifierSnapshot> SpeculativeVerifier::Snapshot()
   return snapshot;
 }
 
-void SpeculativeVerifier::RestoreSnapshot(
-    const SpeculativeVerifierSnapshot& snapshot) {
+void VerificationLoop::RestoreSnapshot(const VerificationSnapshot& snapshot) {
   if (draft_backend_ == nullptr || snapshot.draft_snapshot_ == nullptr) {
     throw std::invalid_argument("speculative verifier snapshot is incomplete");
   }
@@ -1326,7 +1114,7 @@ void SpeculativeVerifier::RestoreSnapshot(
   rolling_acceptance_ = snapshot.rolling_acceptance_;
 }
 
-void SpeculativeVerifier::RestorePersistentSnapshot(
+void VerificationLoop::RestorePersistentSnapshot(
     std::span<const std::uint8_t> payload) {
   if (draft_backend_ == nullptr) {
     throw std::logic_error(
@@ -1416,18 +1204,17 @@ void SpeculativeVerifier::RestorePersistentSnapshot(
   rolling_acceptance_ = std::move(rolling_acceptance);
 }
 
-std::vector<tokenization::TokenId> SpeculativeVerifier::Generate(
-    std::span<const tokenization::TokenId> prompt_tokens,
-    const models::GenerationOptions& options,
-    const std::function<bool(tokenization::TokenId, std::string_view)>&
-        on_token) {
-  std::vector<tokenization::TokenId> output_tokens;
+std::vector<sampling::TokenId> VerificationLoop::Generate(
+    std::span<const sampling::TokenId> prompt_tokens,
+    const sampling::GenerationOptions& options,
+    const std::function<bool(sampling::TokenId, std::string_view)>& on_token) {
+  std::vector<sampling::TokenId> output_tokens;
   if (prompt_tokens.empty()) {
     return output_tokens;
   }
   options.sampling.Validate();
 
-  tokenization::TokenId first_token = Prime(prompt_tokens);
+  sampling::TokenId first_token = Prime(prompt_tokens);
   sampling::SamplerState sampler(options.sampling, prompt_tokens);
   if (!options.sampling.can_use_unmodified_argmax()) {
     first_token = target_executor_->SampleLastLogits(sampler);
@@ -1437,11 +1224,11 @@ std::vector<tokenization::TokenId> SpeculativeVerifier::Generate(
     return output_tokens;
   }
 
-  std::vector<tokenization::TokenId> current_sequence(prompt_tokens.begin(),
-                                                      prompt_tokens.end());
+  std::vector<sampling::TokenId> current_sequence(prompt_tokens.begin(),
+                                                  prompt_tokens.end());
   current_sequence.push_back(first_token);
   std::uint32_t cur_pos = static_cast<std::uint32_t>(prompt_tokens.size());
-  tokenization::TokenId next_token = first_token;
+  sampling::TokenId next_token = first_token;
 
   output_tokens.push_back(first_token);
   sampler.Accept(first_token);
@@ -1497,8 +1284,8 @@ std::vector<tokenization::TokenId> SpeculativeVerifier::Generate(
   return output_tokens;
 }
 
-tokenization::TokenId SpeculativeVerifier::ExtendPrompt(
-    std::span<const tokenization::TokenId> tokens, std::uint32_t position,
+sampling::TokenId VerificationLoop::ExtendPrompt(
+    std::span<const sampling::TokenId> tokens, std::uint32_t position,
     bool compute_logits) {
   if (tokens.empty() || position == 0) {
     throw std::invalid_argument(
@@ -1526,8 +1313,8 @@ tokenization::TokenId SpeculativeVerifier::ExtendPrompt(
   return next;
 }
 
-tokenization::TokenId SpeculativeVerifier::Prime(
-    std::span<const tokenization::TokenId> prompt_tokens, bool compute_logits) {
+sampling::TokenId VerificationLoop::Prime(
+    std::span<const sampling::TokenId> prompt_tokens, bool compute_logits) {
   if (prompt_tokens.empty()) {
     throw std::invalid_argument("speculative prompt must not be empty");
   }
@@ -1540,7 +1327,7 @@ tokenization::TokenId SpeculativeVerifier::Prime(
                                     ? draft_backend_->TargetHiddenLayerIds()
                                     : std::span<const std::uint32_t>{};
   target_executor_->SetPromptHiddenCapture(capture_hidden, target_layer_ids);
-  const tokenization::TokenId first_token =
+  const sampling::TokenId first_token =
       target_executor_->ForwardPromptSuffix(prompt_tokens, 0, compute_logits);
   if (capture_hidden) {
     const auto prompt_hidden = target_executor_->GetPromptHiddenStates();
@@ -1562,5 +1349,4 @@ tokenization::TokenId SpeculativeVerifier::Prime(
   return first_token;
 }
 
-}  // namespace gufo::speculative
-#endif  // defined(ENGINE_ENABLE_HIP)
+}  // namespace gufo::core::speculative

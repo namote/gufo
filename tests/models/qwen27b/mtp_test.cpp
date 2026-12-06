@@ -163,7 +163,7 @@ int main(int argc, const char* const* argv) {
       prompt_hidden[target_hidden.size() + index] =
           target_hidden[index] * 0.75F;
     }
-    const gufo::speculative::DraftTargetContext draft_context{
+    const gufo::core::speculative::DraftTargetContext draft_context{
         .prompt_tokens = prompt_tokens,
         .prompt_hidden_states = prompt_hidden,
         .hidden_size = target_hidden.size(),

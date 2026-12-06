@@ -9,10 +9,10 @@
 #include <string>
 #include <vector>
 
+#include "src/core/speculative/draft_provider.hpp"
 #include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/mtp_reference.hpp"
-#include "src/models/qwen/speculative/draft_backend.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -171,15 +171,10 @@ struct QwenMtpGpuDraftConfig {
 };
 
 /// Stateful MTP draft provider backed by the production HIP executor.
-class QwenMtpGpuDraftBackend final : public speculative::IDraftBackend {
+class QwenMtpGpuDraftBackend final : public core::speculative::DraftProvider {
 public:
   [[nodiscard]] static std::unique_ptr<QwenMtpGpuDraftBackend> Create(
       std::shared_ptr<const QwenMtpGpuModel> model,
-      QwenMtpGpuDraftConfig config = {}, std::string* error_msg = nullptr);
-
-  [[nodiscard]] static std::unique_ptr<QwenMtpGpuDraftBackend> CreateFromGguf(
-      std::string_view model_path,
-      std::shared_ptr<const QwenGpuModel> target_model,
       QwenMtpGpuDraftConfig config = {}, std::string* error_msg = nullptr);
 
   [[nodiscard]] std::string_view Name() const noexcept override {
@@ -206,12 +201,12 @@ public:
   }
 
   [[nodiscard]] bool PrimeTargetContext(
-      const speculative::DraftTargetContext& context) override;
+      const core::speculative::DraftTargetContext& context) override;
   [[nodiscard]] bool AppendTargetContext(
-      const speculative::DraftTargetContext& context,
+      const core::speculative::DraftTargetContext& context,
       std::uint32_t position) override;
 
-  [[nodiscard]] speculative::DraftProposal Propose(
+  [[nodiscard]] core::speculative::DraftProposal Propose(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override;
 

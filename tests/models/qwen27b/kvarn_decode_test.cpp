@@ -592,7 +592,7 @@ void CheckRejectionReplay(
       drafts[r] = wrong(c.start + r) != right ? wrong(c.start + r)
                                               : static_cast<Token>(right + 1);
     }
-    // As SpeculativeVerifier drives it: a rejection restores the saved
+    // As VerificationLoop drives it: a rejection restores the saved
     // recurrent state and commits the accepted rows; a fully accepted chunk
     // only finishes.
     executor.SaveState(c.start);

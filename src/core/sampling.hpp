@@ -171,6 +171,12 @@ struct SamplingConfig {
   [[nodiscard]] bool can_use_unmodified_argmax() const noexcept;
 };
 
+/// Generation parameters for controlling the auto-regressive decode loop.
+struct GenerationOptions {
+  std::size_t max_new_tokens = 128;
+  SamplingConfig sampling;
+};
+
 /// Unique token counts: repetition window and full generated response.
 struct TokenPenalty {
   TokenId token{0};

@@ -346,7 +346,7 @@
         "src/cache/**",
         "src/core/sampling*",
         "src/core/speculative/**",
-        "src/models/qwen/speculative/**",
+        "src/models/qwen/hip/verification_target.cpp",
         "src/core/json_constraint*",
         "src/core/json_schema*",
         "src/core/chat/**",

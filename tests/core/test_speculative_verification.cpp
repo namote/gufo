@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -14,14 +15,39 @@
 
 #include "src/core/json_constraint.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/qwen/speculative/draft_backend.hpp"
-#include "src/models/qwen/speculative/speculative_verifier.hpp"
-
-#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/speculative/draft_provider.hpp"
+#include "src/core/speculative/verification_loop.hpp"
 
 namespace {
 
-using gufo::tokenization::TokenId;
+using gufo::sampling::TokenId;
+
+class MockDraftBackend : public gufo::core::speculative::DraftProvider {
+public:
+  explicit MockDraftBackend(std::vector<TokenId> candidate_pool)
+      : candidate_pool_(std::move(candidate_pool)) {}
+
+  [[nodiscard]] std::string_view Name() const noexcept override {
+    return "MockDraftBackend";
+  }
+
+  [[nodiscard]] gufo::core::speculative::DraftProposal Propose(
+      std::span<const TokenId> prompt_tokens, std::uint32_t current_pos,
+      std::uint32_t max_tokens) override {
+    (void)prompt_tokens;
+    gufo::core::speculative::DraftProposal proposal;
+    proposal.start_pos = current_pos;
+    const std::size_t count =
+        std::min<std::size_t>(max_tokens, candidate_pool_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      proposal.tokens.push_back(candidate_pool_[i]);
+    }
+    return proposal;
+  }
+
+private:
+  std::vector<TokenId> candidate_pool_;
+};
 
 void Expect(bool condition, std::string_view message) {
   if (!condition) {
@@ -30,11 +56,11 @@ void Expect(bool condition, std::string_view message) {
 }
 
 class ScriptedTargetExecutor final
-    : public gufo::speculative::ISpeculativeTargetExecutor {
+    : public gufo::core::speculative::ISpeculativeTargetExecutor {
 public:
   ScriptedTargetExecutor(
       std::vector<TokenId> generated_tokens, TokenId eos_id,
-      TokenId endoftext_id = gufo::tokenization::kInvalidTokenId)
+      TokenId endoftext_id = std::numeric_limits<TokenId>::max())
       : generated_tokens_(std::move(generated_tokens)),
         eos_id_(eos_id),
         endoftext_id_(endoftext_id) {}
@@ -147,7 +173,8 @@ private:
   bool verification_active_{false};
 };
 
-class HiddenAwareDraftBackend final : public gufo::speculative::IDraftBackend {
+class HiddenAwareDraftBackend final
+    : public gufo::core::speculative::DraftProvider {
 public:
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "HiddenAwareDraftBackend";
@@ -158,7 +185,7 @@ public:
   }
 
   [[nodiscard]] bool PrimeTargetContext(
-      const gufo::speculative::DraftTargetContext& context) override {
+      const gufo::core::speculative::DraftTargetContext& context) override {
     primed_prompt_.assign(context.prompt_tokens.begin(),
                           context.prompt_tokens.end());
     primed_hidden_.assign(context.prompt_hidden_states.begin(),
@@ -170,11 +197,11 @@ public:
                context.prompt_tokens.size() * context.hidden_size;
   }
 
-  [[nodiscard]] gufo::speculative::DraftProposal Propose(
+  [[nodiscard]] gufo::core::speculative::DraftProposal Propose(
       std::span<const TokenId> prompt_tokens, std::uint32_t current_pos,
       std::uint32_t max_tokens) override {
     (void)prompt_tokens;
-    gufo::speculative::DraftProposal proposal;
+    gufo::core::speculative::DraftProposal proposal;
     proposal.start_pos = current_pos;
     if (max_tokens > 0) {
       proposal.tokens.push_back(11);
@@ -221,7 +248,7 @@ private:
 };
 
 class SampledTargetExecutor final
-    : public gufo::speculative::ISpeculativeTargetExecutor {
+    : public gufo::core::speculative::ISpeculativeTargetExecutor {
 public:
   explicit SampledTargetExecutor(std::vector<float> target_logits,
                                  bool repeat_logits = false,
@@ -276,7 +303,7 @@ public:
   }
   std::size_t StateSize() const noexcept { return state_.size(); }
 
-  gufo::speculative::VerificationChunkResult ForwardVerificationChunk(
+  gufo::core::speculative::VerificationChunkResult ForwardVerificationChunk(
       std::span<const TokenId> tokens, std::uint32_t position,
       bool capture_hidden, bool capture_logits) override {
     verification_rows_ += tokens.size();
@@ -287,8 +314,8 @@ public:
   std::size_t VerificationRows() const noexcept { return verification_rows_; }
   std::size_t VerificationCalls() const noexcept { return verification_calls_; }
 
-  gufo::speculative::TargetVerificationBatch ForwardVerificationBatch(
-      std::span<const gufo::speculative::TargetVerificationItem> items)
+  gufo::core::speculative::TargetVerificationBatch ForwardVerificationBatch(
+      std::span<const gufo::core::speculative::TargetVerificationItem> items)
       override {
     last_batch_size_ = items.size();
     return ISpeculativeTargetExecutor::ForwardVerificationBatch(items);
@@ -315,7 +342,7 @@ private:
 };
 
 class BinarySampledDraftBackend final
-    : public gufo::speculative::IDraftBackend {
+    : public gufo::core::speculative::DraftProvider {
 public:
   BinarySampledDraftBackend(float first_probability, float second_probability)
       : probabilities_{first_probability, second_probability} {}
@@ -324,10 +351,10 @@ public:
     return "BinarySampledDraftBackend";
   }
 
-  gufo::speculative::DraftProposal Propose(std::span<const TokenId>,
-                                           std::uint32_t current_pos,
-                                           std::uint32_t max_tokens) override {
-    gufo::speculative::DraftProposal proposal;
+  gufo::core::speculative::DraftProposal Propose(
+      std::span<const TokenId>, std::uint32_t current_pos,
+      std::uint32_t max_tokens) override {
+    gufo::core::speculative::DraftProposal proposal;
     proposal.start_pos = current_pos;
     if (max_tokens > 0) {
       proposal.tokens.push_back(probabilities_[0] >= probabilities_[1] ? 1 : 2);
@@ -335,10 +362,10 @@ public:
     return proposal;
   }
 
-  gufo::speculative::DraftProposal ProposeSampled(
+  gufo::core::speculative::DraftProposal ProposeSampled(
       std::span<const TokenId>, std::uint32_t current_pos,
       std::uint32_t max_tokens, float, std::uint64_t* rng_state) override {
-    gufo::speculative::DraftProposal proposal;
+    gufo::core::speculative::DraftProposal proposal;
     proposal.start_pos = current_pos;
     if (max_tokens == 0) {
       return proposal;
@@ -358,41 +385,42 @@ private:
   std::array<float, 2> probabilities_;
 };
 
-class FixedSampledDraftBackend final : public gufo::speculative::IDraftBackend {
+class FixedSampledDraftBackend final
+    : public gufo::core::speculative::DraftProvider {
 public:
-  explicit FixedSampledDraftBackend(gufo::speculative::DraftProposal proposal)
+  explicit FixedSampledDraftBackend(
+      gufo::core::speculative::DraftProposal proposal)
       : proposal_(std::move(proposal)) {}
   std::string_view Name() const noexcept override {
     return "FixedSampledDraft";
   }
-  gufo::speculative::DraftProposal Propose(std::span<const TokenId>,
-                                           std::uint32_t,
-                                           std::uint32_t) override {
+  gufo::core::speculative::DraftProposal Propose(std::span<const TokenId>,
+                                                 std::uint32_t,
+                                                 std::uint32_t) override {
     return proposal_;
   }
-  gufo::speculative::DraftProposal ProposeSampled(std::span<const TokenId>,
-                                                  std::uint32_t, std::uint32_t,
-                                                  float,
-                                                  std::uint64_t*) override {
+  gufo::core::speculative::DraftProposal ProposeSampled(
+      std::span<const TokenId>, std::uint32_t, std::uint32_t, float,
+      std::uint64_t*) override {
     return proposal_;
   }
   bool SupportsSampledProposals() const noexcept override { return true; }
 
-  std::vector<gufo::speculative::DraftProposal> ProposeBatch(
-      std::span<const gufo::speculative::DraftProposalRequest> requests)
+  std::vector<gufo::core::speculative::DraftProposal> ProposeBatch(
+      std::span<const gufo::core::speculative::DraftProposalRequest> requests)
       override {
     last_batch_size_ = requests.size();
-    return IDraftBackend::ProposeBatch(requests);
+    return DraftProvider::ProposeBatch(requests);
   }
   std::size_t LastBatchSize() const noexcept { return last_batch_size_; }
 
 private:
-  gufo::speculative::DraftProposal proposal_;
+  gufo::core::speculative::DraftProposal proposal_;
   std::size_t last_batch_size_{0};
 };
 
 class PersistentDraftSnapshot final
-    : public gufo::speculative::IDraftBackendSnapshot {
+    : public gufo::core::speculative::DraftSnapshot {
 public:
   explicit PersistentDraftSnapshot(std::uint32_t marker) : marker_(marker) {}
 
@@ -422,7 +450,8 @@ private:
   std::uint32_t marker_;
 };
 
-class PersistentDraftBackend final : public gufo::speculative::IDraftBackend {
+class PersistentDraftBackend final
+    : public gufo::core::speculative::DraftProvider {
 public:
   PersistentDraftBackend(std::vector<TokenId> target_tokens,
                          std::size_t prompt_size)
@@ -442,12 +471,12 @@ public:
     return target_layers;
   }
 
-  [[nodiscard]] gufo::speculative::DraftProposal Propose(
+  [[nodiscard]] gufo::core::speculative::DraftProposal Propose(
       std::span<const TokenId>, std::uint32_t current_pos,
       std::uint32_t max_tokens) override {
     Expect(current_pos >= prompt_size_, "persistent draft position");
     ++marker_;
-    gufo::speculative::DraftProposal proposal;
+    gufo::core::speculative::DraftProposal proposal;
     proposal.start_pos = current_pos;
     const std::size_t target_start =
         static_cast<std::size_t>(current_pos) - prompt_size_ + 1U;
@@ -474,13 +503,13 @@ public:
     return sizeof(marker_);
   }
 
-  [[nodiscard]] std::unique_ptr<gufo::speculative::IDraftBackendSnapshot>
+  [[nodiscard]] std::unique_ptr<gufo::core::speculative::DraftSnapshot>
   Snapshot() const override {
     return std::make_unique<PersistentDraftSnapshot>(marker_);
   }
 
   void RestoreSnapshot(
-      const gufo::speculative::IDraftBackendSnapshot& snapshot) override {
+      const gufo::core::speculative::DraftSnapshot& snapshot) override {
     const auto* persistent =
         dynamic_cast<const PersistentDraftSnapshot*>(&snapshot);
     if (persistent == nullptr) {
@@ -509,15 +538,15 @@ private:
   std::uint32_t marker_{0};
 };
 
-gufo::models::GenerationOptions GenerationOptions(std::size_t max_tokens) {
-  gufo::models::GenerationOptions options;
+gufo::sampling::GenerationOptions GenerationOptions(std::size_t max_tokens) {
+  gufo::sampling::GenerationOptions options;
   options.max_new_tokens = max_tokens;
   return options;
 }
 
 void TestSpeculativeDraftBackendInterface() {
   std::vector<TokenId> pool = {101, 102, 103, 104};
-  gufo::speculative::MockDraftBackend backend(pool);
+  MockDraftBackend backend(pool);
 
   Expect(backend.Name() == "MockDraftBackend", "mock backend name");
 
@@ -532,7 +561,7 @@ void TestSpeculativeDraftBackendInterface() {
 }
 
 void TestSpeculativeStats() {
-  gufo::speculative::SpeculativeStats stats;
+  gufo::core::speculative::SpeculativeStats stats;
   Expect(stats.AcceptanceRate() == 0.0F, "empty acceptance rate");
 
   stats.total_draft_tokens = 10;
@@ -545,12 +574,12 @@ void TestStopTokensFollowTargetVocabulary() {
   const std::vector<TokenId> generated{10, 151643, 248044, 248046, 11, 37, 12};
   for (const bool batched : {false, true}) {
     ScriptedTargetExecutor target(generated, 900, 37);
-    auto draft = std::make_unique<gufo::speculative::MockDraftBackend>(
+    auto draft = std::make_unique<MockDraftBackend>(
         std::vector<TokenId>{151643, 248044, 248046, 11, 37, 12});
-    gufo::speculative::SpeculativeOptions policy;
+    gufo::core::speculative::SpeculativeOptions policy;
     policy.use_batched_verification = batched;
-    gufo::speculative::SpeculativeVerifier verifier(target, std::move(draft),
-                                                    policy);
+    gufo::core::speculative::VerificationLoop verifier(target, std::move(draft),
+                                                       policy);
     const auto output = verifier.Generate(std::array<TokenId, 3>{1, 2, 3},
                                           GenerationOptions(16));
     Expect(output == std::vector<TokenId>({10, 151643, 248044, 248046, 11}),
@@ -562,9 +591,10 @@ void TestStopTokensFollowTargetVocabulary() {
 void TestFullAcceptanceProducesTargetBonusToken() {
   constexpr TokenId eos_id = 900;
   ScriptedTargetExecutor target({10, 11, 12, 13}, eos_id);
-  auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-      std::vector<TokenId>{11, 12});
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  auto backend =
+      std::make_unique<MockDraftBackend>(std::vector<TokenId>{11, 12});
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
 
   const auto output = verifier.Generate(prompt, GenerationOptions(4));
@@ -585,7 +615,8 @@ void TestHiddenAwareBackendReceivesCommittedTargetState() {
   ScriptedTargetExecutor target({10, 11, 12}, eos_id);
   auto backend = std::make_unique<HiddenAwareDraftBackend>();
   auto* backend_view = backend.get();
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
 
   const auto output = verifier.Generate(prompt, GenerationOptions(3));
@@ -616,7 +647,8 @@ void TestRetainedPrefixAdvanceUpdatesTargetAndDraftState() {
   ScriptedTargetExecutor target({10, 11}, eos_id);
   auto backend = std::make_unique<HiddenAwareDraftBackend>();
   auto* backend_view = backend.get();
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
 
   Expect(verifier.Prime(prompt) == 10,
@@ -630,12 +662,68 @@ void TestRetainedPrefixAdvanceUpdatesTargetAndDraftState() {
          "retained-prefix advance updates DFlash target features");
 }
 
+void TestPreparedProviderRows() {
+  using namespace gufo::core::speculative;
+  struct Provider {
+    bool ready{};
+    std::optional<std::span<std::size_t>> ProposeBatch(
+        std::span<std::size_t> requests) {
+      if (!ready)
+        return std::nullopt;
+      requests.back() = 3;
+      return requests;
+    }
+    std::size_t VerificationRows(std::size_t, std::size_t count) const {
+      return count;
+    }
+  } provider;
+  std::array<std::size_t, 3> lanes{1, 0, 0};
+  int forwards = 0;
+  auto target = [&](auto prepared, const PreparedBatchRows& rows) {
+    ++forwards;
+    Expect(prepared.data() == lanes.data() && rows.Total() == 4 &&
+               rows.First(0) == 0 && rows.Count(0) == 1 && rows.First(1) == 1 &&
+               rows.Count(1) == 0 && rows.First(2) == 1 && rows.Count(2) == 3,
+           "native target receives post-proposal lanes and their row ranges");
+    return false;
+  };
+  Expect(!VerificationLoop::RunPreparedBatch(provider, lanes, target) &&
+             forwards == 0,
+         "failed proposal reached target");
+  provider.ready = true;
+  Expect(!VerificationLoop::RunPreparedBatch(provider, lanes, target) &&
+             forwards == 1,
+         "native target failure must propagate");
+}
+
+void TestGreedyGenerationMatchesAutoregression() {
+  const std::vector<TokenId> prompt{1, 2}, sequence{3, 4, 5, 6, 7};
+  ScriptedTargetExecutor ar(sequence, 99);
+  std::vector<TokenId> expected;
+  auto token = ar.ForwardPromptBatch(prompt);
+  while (!ar.IsStopToken(token)) {
+    expected.push_back(token);
+    token = ar.ForwardToken(
+        token, static_cast<std::uint32_t>(ar.State().size()), true);
+  }
+  for (bool batched : {false, true}) {
+    ScriptedTargetExecutor target(sequence, 99);
+    auto draft =
+        std::make_unique<MockDraftBackend>(std::vector<TokenId>{4, 20});
+    gufo::core::speculative::VerificationLoop verifier(
+        target, std::move(draft), {.use_batched_verification = batched});
+    Expect(verifier.Generate(prompt, GenerationOptions(10)) == expected,
+           "partially rejected greedy drafts must reproduce AR through EOS");
+  }
+}
+
 void TestPartialRejectionRestoresAndReplaysState() {
   constexpr TokenId eos_id = 900;
   ScriptedTargetExecutor target({10, 11, 12}, eos_id);
-  auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-      std::vector<TokenId>{11, 99});
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  auto backend =
+      std::make_unique<MockDraftBackend>(std::vector<TokenId>{11, 99});
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
 
   const auto current = verifier.Prime(prompt);
@@ -653,9 +741,10 @@ void TestPartialRejectionRestoresAndReplaysState() {
 void TestImmediateRejectionRestoresGreedyState() {
   constexpr TokenId eos_id = 900;
   ScriptedTargetExecutor target({10, 11}, eos_id);
-  auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-      std::vector<TokenId>{99, 98});
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  auto backend =
+      std::make_unique<MockDraftBackend>(std::vector<TokenId>{99, 98});
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
 
   const auto current = verifier.Prime(prompt);
@@ -673,9 +762,9 @@ void TestImmediateRejectionRestoresGreedyState() {
 void TestFirstPrefillTokenHonorsBudgetAndCallback() {
   constexpr TokenId eos_id = 900;
   ScriptedTargetExecutor target({10, 11}, eos_id);
-  auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-      std::vector<TokenId>{11});
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  auto backend = std::make_unique<MockDraftBackend>(std::vector<TokenId>{11});
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
   std::vector<TokenId> callback_tokens;
 
@@ -695,9 +784,9 @@ void TestFirstPrefillTokenHonorsBudgetAndCallback() {
 void TestFirstPrefillEosIsNotEmitted() {
   constexpr TokenId eos_id = 900;
   ScriptedTargetExecutor target({eos_id}, eos_id);
-  auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-      std::vector<TokenId>{1});
-  gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+  auto backend = std::make_unique<MockDraftBackend>(std::vector<TokenId>{1});
+  gufo::core::speculative::VerificationLoop verifier(target,
+                                                     std::move(backend));
   const std::vector<TokenId> prompt = {1, 2, 3};
   std::size_t callback_count = 0;
 
@@ -714,7 +803,7 @@ void TestFirstPrefillEosIsNotEmitted() {
 
 void TestFirstTokenUsesTargetSampler() {
   SampledTargetExecutor target({0.0F, -INFINITY, -INFINITY});
-  gufo::speculative::SpeculativeVerifier verifier(target, nullptr);
+  gufo::core::speculative::VerificationLoop verifier(target, nullptr);
   auto options = GenerationOptions(1);
   options.sampling.temperature = 0.8F;
   options.sampling.seed = 73;
@@ -733,13 +822,13 @@ void TestSampledSpeculationMatchesTargetDistribution() {
   for (std::uint64_t seed = 1; seed <= trials; ++seed) {
     SampledTargetExecutor target({-INFINITY, std::log(0.25F), std::log(0.75F)});
     auto backend = std::make_unique<BinarySampledDraftBackend>(0.80F, 0.20F);
-    gufo::speculative::SpeculativeOptions options;
+    gufo::core::speculative::SpeculativeOptions options;
     options.max_draft_tokens = 1;
     options.min_draft_tokens = 1;
     options.initial_draft_tokens = 1;
     options.enable_adaptive_draft_length = false;
-    gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend),
-                                                    options);
+    gufo::core::speculative::VerificationLoop verifier(
+        target, std::move(backend), options);
     const std::vector<TokenId> prompt = {0};
     const TokenId current = verifier.Prime(prompt);
     std::vector<TokenId> sequence = {prompt.front(), current};
@@ -790,13 +879,13 @@ void TestFilteredSampledSpeculationMatchesTargetDistribution(
   for (std::uint64_t seed = 1; seed <= trials; ++seed) {
     SampledTargetExecutor target(target_logits);
     auto backend = std::make_unique<BinarySampledDraftBackend>(0.80F, 0.20F);
-    gufo::speculative::SpeculativeOptions options;
+    gufo::core::speculative::SpeculativeOptions options;
     options.max_draft_tokens = 1;
     options.min_draft_tokens = 1;
     options.initial_draft_tokens = 1;
     options.enable_adaptive_draft_length = false;
-    gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend),
-                                                    options);
+    gufo::core::speculative::VerificationLoop verifier(
+        target, std::move(backend), options);
     const std::vector<TokenId> prompt = {1};
     const TokenId current = verifier.Prime(prompt);
     std::vector<TokenId> sequence = {prompt.front(), current};
@@ -821,7 +910,7 @@ void TestGreedyPenaltiesRetainSpeculationAndHistory() {
   for (int scenario = 0; scenario < 5; ++scenario) {
     const std::vector<float> logits = {-INFINITY, 2.0F, 1.8F};
     SampledTargetExecutor target(logits, true);
-    gufo::speculative::DraftProposal proposal{
+    gufo::core::speculative::DraftProposal proposal{
         .tokens = scenario == 0   ? std::vector<TokenId>{2, 1}
                   : scenario == 1 ? std::vector<TokenId>{1, 1}
                                   : std::vector<TokenId>{1, 2},
@@ -829,11 +918,11 @@ void TestGreedyPenaltiesRetainSpeculationAndHistory() {
         .candidate_probabilities = {},
         .start_pos = 1,
     };
-    gufo::speculative::SpeculativeOptions options;
+    gufo::core::speculative::SpeculativeOptions options;
     options.max_draft_tokens = 2;
     options.initial_draft_tokens = 2;
     options.enable_adaptive_draft_length = false;
-    gufo::speculative::SpeculativeVerifier verifier(
+    gufo::core::speculative::VerificationLoop verifier(
         target, std::make_unique<FixedSampledDraftBackend>(proposal), options);
     const std::vector<TokenId> prompt{0};
     const TokenId current = verifier.Prime(prompt);
@@ -880,17 +969,17 @@ void TestGreedyReasoningBudgetForcesEndThroughVerification() {
   for (const std::size_t reasoning_budget : {0U, 1U, 2U, 5U}) {
     const std::vector<float> logits = {-INFINITY, 2.0F, 1.8F};
     SampledTargetExecutor target(logits, true);
-    gufo::speculative::DraftProposal proposal{
+    gufo::core::speculative::DraftProposal proposal{
         .tokens = {1, 1},
         .candidate_ids = {},
         .candidate_probabilities = {},
         .start_pos = 1,
     };
-    gufo::speculative::SpeculativeOptions options;
+    gufo::core::speculative::SpeculativeOptions options;
     options.max_draft_tokens = 2;
     options.initial_draft_tokens = 2;
     options.enable_adaptive_draft_length = false;
-    gufo::speculative::SpeculativeVerifier verifier(
+    gufo::core::speculative::VerificationLoop verifier(
         target, std::make_unique<FixedSampledDraftBackend>(proposal), options);
     const std::vector<TokenId> prompt{0};
     const TokenId current = verifier.Prime(prompt);
@@ -922,7 +1011,7 @@ void TestGreedyReasoningBudgetForcesEndThroughVerification() {
 void TestMalformedProposalDoesNotAdvanceTarget() {
   for (int kind = 0; kind < 7; ++kind) {
     SampledTargetExecutor target({-INFINITY, std::log(0.25F), std::log(0.75F)});
-    gufo::speculative::DraftProposal proposal{
+    gufo::core::speculative::DraftProposal proposal{
         .tokens = {1, 2},
         .candidate_ids = {1, 2, 1, 2},
         .candidate_probabilities = {0.8F, 0.2F, 0.8F, 0.2F},
@@ -955,11 +1044,11 @@ void TestMalformedProposalDoesNotAdvanceTarget() {
         proposal.candidate_ids.pop_back();
         break;
     }
-    gufo::speculative::SpeculativeOptions options;
+    gufo::core::speculative::SpeculativeOptions options;
     options.max_draft_tokens = 2;
     options.initial_draft_tokens = 2;
     options.enable_adaptive_draft_length = false;
-    gufo::speculative::SpeculativeVerifier verifier(
+    gufo::core::speculative::VerificationLoop verifier(
         target, std::make_unique<FixedSampledDraftBackend>(std::move(proposal)),
         options);
     const std::vector<TokenId> prompt{0};
@@ -980,12 +1069,12 @@ void TestMalformedProposalDoesNotAdvanceTarget() {
 void TestStopAndBudgetKeepExactFrontier() {
   for (const bool batched : {false, true}) {
     ScriptedTargetExecutor target({10, 11, 900, 12}, 900);
-    auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-        std::vector<TokenId>{11, 900, 12});
-    gufo::speculative::SpeculativeOptions options;
+    auto backend =
+        std::make_unique<MockDraftBackend>(std::vector<TokenId>{11, 900, 12});
+    gufo::core::speculative::SpeculativeOptions options;
     options.use_batched_verification = batched;
-    gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend),
-                                                    options);
+    gufo::core::speculative::VerificationLoop verifier(
+        target, std::move(backend), options);
     const std::vector<TokenId> prompt{1, 2, 3};
     const auto current = verifier.Prime(prompt);
     std::vector<TokenId> sequence{1, 2, 3, current};
@@ -998,16 +1087,16 @@ void TestStopAndBudgetKeepExactFrontier() {
   }
   {
     SampledTargetExecutor target({-INFINITY, -INFINITY, 0});
-    gufo::speculative::DraftProposal proposal{
+    gufo::core::speculative::DraftProposal proposal{
         .tokens = {2, 1},
         .candidate_ids = {2, 1, 1, 2},
         .candidate_probabilities = {1, 0, 1, 0},
         .candidates_per_token = 2,
         .start_pos = 1,
     };
-    gufo::speculative::SpeculativeOptions options;
+    gufo::core::speculative::SpeculativeOptions options;
     options.max_draft_tokens = options.initial_draft_tokens = 2;
-    gufo::speculative::SpeculativeVerifier verifier(
+    gufo::core::speculative::VerificationLoop verifier(
         target, std::make_unique<FixedSampledDraftBackend>(proposal), options);
     const std::vector<TokenId> prompt{0};
     const auto current = verifier.Prime(prompt);
@@ -1022,9 +1111,10 @@ void TestStopAndBudgetKeepExactFrontier() {
   }
   {
     ScriptedTargetExecutor target({10, 11, 12, 13, 14}, 900);
-    auto backend = std::make_unique<gufo::speculative::MockDraftBackend>(
-        std::vector<TokenId>{11, 12, 13});
-    gufo::speculative::SpeculativeVerifier verifier(target, std::move(backend));
+    auto backend =
+        std::make_unique<MockDraftBackend>(std::vector<TokenId>{11, 12, 13});
+    gufo::core::speculative::VerificationLoop verifier(target,
+                                                       std::move(backend));
     const std::vector<TokenId> prompt{1, 2, 3};
     const auto output = verifier.Generate(prompt, GenerationOptions(2));
     Expect(output == std::vector<TokenId>({10, 11}) &&
@@ -1034,7 +1124,7 @@ void TestStopAndBudgetKeepExactFrontier() {
 }
 
 void TestConcurrentTargetOnlySteps() {
-  using namespace gufo::speculative;
+  using namespace gufo::core::speculative;
   struct Observation {
     std::vector<TokenId> emitted;
     TokenId next;
@@ -1048,11 +1138,11 @@ void TestConcurrentTargetOnlySteps() {
   for (int scenario = 0; scenario < 4; ++scenario) {
     const auto run = [&](bool batched) {
       std::vector<std::unique_ptr<SampledTargetExecutor>> targets;
-      std::vector<std::unique_ptr<SpeculativeVerifier>> verifiers;
+      std::vector<std::unique_ptr<VerificationLoop>> verifiers;
       std::vector<gufo::sampling::SamplerState> samplers;
       samplers.reserve(3);
       std::vector<TokenId> sequence{0, 0};
-      std::vector<SpeculativeVerifier::StepRequest> requests;
+      std::vector<VerificationLoop::StepRequest> requests;
       const FixedSampledDraftBackend* proposal_coordinator = nullptr;
       SpeculativeOptions options;
       options.max_draft_tokens = 2;
@@ -1063,7 +1153,7 @@ void TestConcurrentTargetOnlySteps() {
       for (std::size_t index = 0; index < 3; ++index) {
         targets.push_back(std::make_unique<SampledTargetExecutor>(
             std::vector<float>{-INFINITY, 0.4F, 0.2F}, true));
-        std::unique_ptr<IDraftBackend> draft;
+        std::unique_ptr<DraftProvider> draft;
         if (index == 1) {
           DraftProposal empty;
           empty.start_pos = 1;
@@ -1074,7 +1164,7 @@ void TestConcurrentTargetOnlySteps() {
         } else {
           draft = std::make_unique<BinarySampledDraftBackend>(0.8F, 0.2F);
         }
-        verifiers.push_back(std::make_unique<SpeculativeVerifier>(
+        verifiers.push_back(std::make_unique<VerificationLoop>(
             *targets.back(), std::move(draft), options));
         Expect(verifiers.back()->Prime(std::span(sequence).first(1)) == 0,
                "concurrent target-only prime");
@@ -1096,9 +1186,9 @@ void TestConcurrentTargetOnlySteps() {
                             scenario == 3 ? 1U : 99U, index == 0 ? 1U : 3U,
                             samplers.back()});
       }
-      std::vector<SpeculativeVerifier::StepResult> results;
+      std::vector<VerificationLoop::StepResult> results;
       if (batched) {
-        results = SpeculativeVerifier::VerifyBatch(requests);
+        results = VerificationLoop::VerifyBatch(requests);
         Expect(targets.front()->LastBatchSize() == 3,
                "budget tails and empty proposals join normal verification");
         Expect(proposal_coordinator->LastBatchSize() == 2,
@@ -1143,18 +1233,18 @@ void TestConcurrentTargetOnlySteps() {
   const auto* draft_view = draft_backend.get();
   SpeculativeOptions options;
   options.use_batched_verification = true;
-  SpeculativeVerifier tail(tail_target, std::move(tail_backend), options);
-  SpeculativeVerifier draft(draft_target, std::move(draft_backend), options);
+  VerificationLoop tail(tail_target, std::move(tail_backend), options);
+  VerificationLoop draft(draft_target, std::move(draft_backend), options);
   std::vector<TokenId> sequence{1, 2, 3, 10};
   Expect(tail.Prime(std::span(sequence).first(3)) == 10 &&
              draft.Prime(std::span(sequence).first(3)) == 10,
          "hidden-aware concurrent prime");
   gufo::sampling::SamplerState tail_sampler, draft_sampler;
-  const std::array<SpeculativeVerifier::StepRequest, 2> requests{{
+  const std::array<VerificationLoop::StepRequest, 2> requests{{
       {tail, sequence, 3, 10, 900, 1, tail_sampler},
       {draft, sequence, 3, 10, 900, 3, draft_sampler},
   }};
-  const auto results = SpeculativeVerifier::VerifyBatch(requests);
+  const auto results = VerificationLoop::VerifyBatch(requests);
   Expect(
       results[0].emitted_tokens == std::vector<TokenId>{11} &&
           tail_target.State() == sequence &&
@@ -1171,7 +1261,7 @@ void TestConcurrentTargetOnlySteps() {
 }
 
 void TestConstrainedGreedyVerification() {
-  using namespace gufo::speculative;
+  using namespace gufo::core::speculative;
   using namespace gufo::sampling;
   for (const bool tool : {false, true}) {
     const std::vector<std::string> pieces{
@@ -1194,9 +1284,9 @@ void TestConstrainedGreedyVerification() {
       for (const auto budget : {1U, 2U}) {
         for (const bool closing : {false, true}) {
           std::vector<std::unique_ptr<SampledTargetExecutor>> targets;
-          std::vector<std::unique_ptr<SpeculativeVerifier>> verifiers;
+          std::vector<std::unique_ptr<VerificationLoop>> verifiers;
           std::vector<SamplerState> samplers;
-          std::vector<SpeculativeVerifier::StepRequest> requests;
+          std::vector<VerificationLoop::StepRequest> requests;
           samplers.reserve(width);
           const std::vector<TokenId> prompt{0};
           const std::vector<TokenId> sequence{0, closing ? 1U : 0U};
@@ -1205,7 +1295,7 @@ void TestConstrainedGreedyVerification() {
                 std::vector<float>{-20, 5, 1}, true));
             SpeculativeOptions options;
             options.use_batched_verification = true;
-            verifiers.push_back(std::make_unique<SpeculativeVerifier>(
+            verifiers.push_back(std::make_unique<VerificationLoop>(
                 *targets.back(),
                 std::make_unique<BinarySampledDraftBackend>(0.9F, 0.1F),
                 options));
@@ -1217,7 +1307,7 @@ void TestConstrainedGreedyVerification() {
             requests.push_back({*verifiers.back(), sequence, 1, sequence.back(),
                                 99, budget, samplers.back()});
           }
-          const auto results = SpeculativeVerifier::VerifyBatch(requests);
+          const auto results = VerificationLoop::VerifyBatch(requests);
           for (unsigned row = 0; row < width; ++row) {
             const auto expected = closing       ? std::vector<TokenId>{2}
                                   : budget == 1 ? std::vector<TokenId>{1}
@@ -1239,8 +1329,8 @@ void TestConstrainedGreedyVerification() {
 }
 
 void TestConcurrentVerificationChunks() {
-  using namespace gufo::speculative;
-  class Draft final : public IDraftBackend {
+  using namespace gufo::core::speculative;
+  class Draft final : public DraftProvider {
   public:
     explicit Draft(std::size_t accepted) : accepted_(accepted) {}
     std::string_view Name() const noexcept override { return "chunk fixture"; }
@@ -1296,7 +1386,7 @@ void TestConcurrentVerificationChunks() {
     for (int scenario = 0; scenario < 3; ++scenario) {
       const auto run = [&](bool batched) {
         std::array<std::unique_ptr<SampledTargetExecutor>, count> targets;
-        std::array<std::unique_ptr<SpeculativeVerifier>, count> verifiers;
+        std::array<std::unique_ptr<VerificationLoop>, count> verifiers;
         std::array<const Draft*, count> drafts{};
         std::array<std::vector<TokenId>, count> sequences;
         std::vector<gufo::sampling::SamplerState> samplers;
@@ -1312,7 +1402,7 @@ void TestConcurrentVerificationChunks() {
           auto draft =
               std::make_unique<Draft>(index + 1 == count ? 7 : index + 1);
           drafts[index] = draft.get();
-          verifiers[index] = std::make_unique<SpeculativeVerifier>(
+          verifiers[index] = std::make_unique<VerificationLoop>(
               *targets[index], std::move(draft), options);
           sequences[index] = {0};
           sequences[index].push_back(verifiers[index]->Prime(sequences[index]));
@@ -1333,7 +1423,7 @@ void TestConcurrentVerificationChunks() {
         }
         std::vector<Observation> observations;
         for (std::size_t round = 0; round < 4; ++round) {
-          std::vector<SpeculativeVerifier::StepRequest> requests;
+          std::vector<VerificationLoop::StepRequest> requests;
           std::array<std::vector<TokenId>, count> history;
           for (std::size_t index = 0; index < count; ++index) {
             const auto& sequence = sequences[index];
@@ -1345,9 +1435,9 @@ void TestConcurrentVerificationChunks() {
                  sequence.back(), round == 3 && index == 1 ? 1U : 99U,
                  round == 3 && index == 0 ? 1U : 8U, samplers[index]});
           }
-          std::vector<SpeculativeVerifier::StepResult> results;
+          std::vector<VerificationLoop::StepResult> results;
           if (batched) {
-            results = SpeculativeVerifier::VerifyBatch(requests);
+            results = VerificationLoop::VerifyBatch(requests);
           } else {
             for (const auto& request : requests)
               results.push_back(request.verifier.VerifyStep(
@@ -1416,12 +1506,12 @@ void TestPersistentVerifierSnapshotRoundTrip() {
   auto source_backend =
       std::make_unique<PersistentDraftBackend>(generated, prompt.size());
   auto* source_backend_view = source_backend.get();
-  gufo::speculative::SpeculativeOptions options;
+  gufo::core::speculative::SpeculativeOptions options;
   options.max_draft_tokens = 4;
   options.min_draft_tokens = 1;
   options.initial_draft_tokens = 2;
   options.rolling_window = 4;
-  gufo::speculative::SpeculativeVerifier source(
+  gufo::core::speculative::VerificationLoop source(
       source_target, std::move(source_backend), options);
 
   const auto generated_tokens = source.Generate(prompt, GenerationOptions(6));
@@ -1440,7 +1530,7 @@ void TestPersistentVerifierSnapshotRoundTrip() {
   auto restored_backend =
       std::make_unique<PersistentDraftBackend>(generated, prompt.size());
   auto* restored_backend_view = restored_backend.get();
-  gufo::speculative::SpeculativeVerifier restored(
+  gufo::core::speculative::VerificationLoop restored(
       restored_target, std::move(restored_backend), options);
 
   auto corrupt = payload;
@@ -1485,7 +1575,7 @@ void TestPersistentVerifierSnapshotRoundTrip() {
 }  // namespace
 
 void TestSpeculativeLogprobs() {
-  using namespace gufo::speculative;
+  using namespace gufo::core::speculative;
   bool saw_accept = false, saw_reject = false, saw_bonus = false;
   for (const int mode : {0, 1, 2}) {
     for (const float temperature : {0.F, 0.7F}) {
@@ -1498,7 +1588,7 @@ void TestSpeculativeLogprobs() {
             options.max_draft_tokens = options.initial_draft_tokens = 2;
             options.enable_adaptive_draft_length = false;
             options.use_batched_verification = mode != 0;
-            SpeculativeVerifier verifier(
+            VerificationLoop verifier(
                 target, std::make_unique<BinarySampledDraftBackend>(0.1F, 0.9F),
                 options);
             const std::vector<TokenId> prompt{0};
@@ -1510,13 +1600,13 @@ void TestSpeculativeLogprobs() {
             if (collect)
               config.logprobs = 2;
             gufo::sampling::SamplerState sampler(config, sequence);
-            SpeculativeVerifier::StepRequest request{
+            VerificationLoop::StepRequest request{
                 verifier, sequence, 1, current, 99, budget, sampler};
-            SpeculativeVerifier::StepResult result;
+            VerificationLoop::StepResult result;
             if (mode == 2) {
               SampledTargetExecutor peer_target({0.F, -INFINITY, -INFINITY},
                                                 true);
-              SpeculativeVerifier peer(
+              VerificationLoop peer(
                   peer_target,
                   std::make_unique<BinarySampledDraftBackend>(0.1F, 0.9F),
                   options);
@@ -1524,10 +1614,10 @@ void TestSpeculativeLogprobs() {
               const std::vector<TokenId> peer_sequence{0, peer_current};
               gufo::sampling::SamplerState peer_sampler(config, peer_sequence);
               const std::array requests{
-                  request, SpeculativeVerifier::StepRequest{
-                               peer, peer_sequence, 1, peer_current, 99, budget,
-                               peer_sampler}};
-              auto results = SpeculativeVerifier::VerifyBatch(requests);
+                  request, VerificationLoop::StepRequest{peer, peer_sequence, 1,
+                                                         peer_current, 99,
+                                                         budget, peer_sampler}};
+              auto results = VerificationLoop::VerifyBatch(requests);
               result = std::move(results.front());
               if (collect)
                 for (const auto& values : results.back().logprobs)
@@ -1587,6 +1677,8 @@ int main() {
   TestSpeculativeLogprobs();
   TestSpeculativeDraftBackendInterface();
   TestSpeculativeStats();
+  TestPreparedProviderRows();
+  TestGreedyGenerationMatchesAutoregression();
   TestStopTokensFollowTargetVocabulary();
   TestFullAcceptanceProducesTargetBonusToken();
   TestPartialRejectionRestoresAndReplaysState();
@@ -1610,10 +1702,3 @@ int main() {
   std::cout << "All speculative verification tests passed.\n";
   return 0;
 }
-
-#else
-int main() {
-  std::cout << "HIP disabled, skipping speculative GPU tests.\n";
-  return 0;
-}
-#endif

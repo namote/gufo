@@ -32,10 +32,8 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
+#include "src/core/speculative/verification_loop.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/mtp.hpp"
-#include "src/models/qwen/speculative/speculative_verifier.hpp"
 #endif
 
 namespace gufo::cli {
@@ -815,56 +813,24 @@ int RunBench(std::span<const char* const> args) {
             << '\n';
 
   const auto& config = gpu_exec->GetConfig();
-  std::shared_ptr<const hip::QwenMtpGpuModel> mtp_gpu_model;
-  if (opt.speculative_backend == "mtp") {
-    std::string mtp_path = opt.mtp_model_path;
-    if (mtp_path.empty()) {
-      std::cerr << "MTP requires --mtp-model\n";
+  std::optional<core::speculative::LoadedDraft> drafter;
+  std::unique_ptr<core::speculative::VerificationLoop> dflash_verifier;
+  if (!opt.speculative_backend.empty()) {
+    try {
+      drafter = gpu_exec->LoadDraft(
+          opt.speculative_backend, opt.mtp_model_path, opt.dflash_model_path,
+          opt.draft_tokens, opt.min_draft_tokens, opt.draft_policy, false);
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
       return 1;
     }
-    auto mtp_reader_owner = core::GgufReader::OpenFile(mtp_path, &err);
-    if (mtp_reader_owner == nullptr) {
-      std::cerr << "Error loading MTP GGUF model: " << err << '\n';
-      return 1;
-    }
-    std::shared_ptr<const core::GgufReader> mtp_reader(
-        std::move(mtp_reader_owner));
-    mtp_gpu_model = hip::QwenMtpGpuModel::Create(
-        std::move(mtp_reader), gpu_exec->GetSharedModel(), &err);
-    if (mtp_gpu_model == nullptr) {
-      std::cerr << "Error creating GPU MTP model: " << err << '\n';
-      return 1;
-    }
-    if (opt.verbose) {
-      std::cerr << "Packed GPU MTP view: "
-                << mtp_gpu_model->GetPackedWeightBytes() << " bytes in "
-                << mtp_gpu_model->GetPackTimeSeconds() << " s\n";
-    }
-  }
-  // A DFlash2 pp row includes the same feature capture and draft injection as
-  // prompt/serving. Keep one backend alive across warmup, depth restores and
-  // TG.
-  std::unique_ptr<speculative::SpeculativeVerifier> dflash_verifier;
-  if (opt.speculative_backend == "dflash2") {
-    hip::QwenDFlashGpuDraftConfig draft_config{
-        .max_context = static_cast<std::uint32_t>(required_context),
-        .max_draft_tokens = opt.draft_tokens,
-        .policy = speculative::ParseDFlashDraftPolicy(opt.draft_policy),
-    };
-    auto draft = hip::QwenDFlashGpuDraftBackend::CreateFromGguf(
-        opt.dflash_model_path, gpu_exec->GetSharedModel(), draft_config, &err);
-    if (!draft) {
-      throw std::runtime_error("DFlash2 initialization failed: " + err);
-    }
-    draft->ShareTargetHeadLora(*gpu_exec);
-    speculative::SpeculativeOptions options;
-    options.max_draft_tokens = opt.draft_tokens;
-    options.min_draft_tokens = opt.min_draft_tokens;
-    options.initial_draft_tokens = opt.draft_tokens;
-    options.enable_adaptive_draft_length = false;
-    options.use_batched_verification = true;
-    dflash_verifier = std::make_unique<speculative::SpeculativeVerifier>(
-        *gpu_exec, std::move(draft), options);
+    if (opt.speculative_backend == "mtp" && opt.verbose)
+      std::cerr << "Packed GPU MTP view: " << drafter->packed_bytes
+                << " bytes in " << drafter->pack_seconds << " s\n";
+    // DFlash prefill includes feature capture and draft injection. Retain that
+    // session across warmup, depth restores and token generation.
+    if (opt.speculative_backend == "dflash2")
+      dflash_verifier = drafter->Bind();
   }
   const std::string model_name =
       config.model_name + " " + reader->GetQuantizationLabel();
@@ -927,7 +893,7 @@ int RunBench(std::span<const char* const> args) {
   // Verification owns the executor's SaveState rollback slot. A benchmark
   // prefix must have an independent snapshot across speculative TG repeats.
   std::unique_ptr<hip::QwenGpuSnapshot> prepared_target;
-  std::unique_ptr<speculative::SpeculativeVerifierSnapshot> prepared_draft;
+  std::unique_ptr<core::speculative::VerificationSnapshot> prepared_draft;
   std::size_t prepared_depth = 0;
   bool has_prepared_depth = false;
   tokenization::TokenId prepared_next_token = 0;
@@ -1069,34 +1035,10 @@ int RunBench(std::span<const char* const> args) {
       for (std::size_t r = 0; r < opt.repetitions; ++r) {
         restore_depth();
 
-        std::unique_ptr<speculative::IDraftBackend> draft_backend;
-        if (opt.speculative_backend == "mtp") {
-          hip::QwenMtpGpuDraftConfig cfg{
-              .max_context = static_cast<std::uint32_t>(required_context),
-              .max_draft_tokens = opt.draft_tokens,
-          };
-          auto mtp =
-              hip::QwenMtpGpuDraftBackend::Create(mtp_gpu_model, cfg, &err);
-          if (mtp == nullptr) {
-            throw std::runtime_error("MTP initialization failed: " + err);
-          }
-          mtp->ShareTargetHeadLora(*gpu_exec);
-          draft_backend = std::move(mtp);
-        }
-
-        std::unique_ptr<speculative::SpeculativeVerifier> owned_spec_verifier;
-        auto* spec_verifier = dflash_verifier.get();
-        if (draft_backend) {
-          speculative::SpeculativeOptions s_opts;
-          s_opts.max_draft_tokens = opt.draft_tokens;
-          s_opts.min_draft_tokens = opt.min_draft_tokens;
-          s_opts.initial_draft_tokens = opt.draft_tokens;
-          s_opts.use_batched_verification = true;
-          owned_spec_verifier =
-              std::make_unique<speculative::SpeculativeVerifier>(
-                  *gpu_exec, std::move(draft_backend), s_opts);
-          spec_verifier = owned_spec_verifier.get();
-        }
+        auto owned_spec_verifier =
+            drafter && !dflash_verifier ? drafter->Bind() : nullptr;
+        auto* spec_verifier =
+            dflash_verifier ? dflash_verifier.get() : owned_spec_verifier.get();
 
         std::vector<tokenization::TokenId> speculative_sequence;
         tokenization::TokenId speculative_current_token = 0;

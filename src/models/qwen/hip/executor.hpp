@@ -43,6 +43,12 @@
 #include "src/models/qwen/hip/prompt_hidden_buffer.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 
+namespace gufo::core::speculative {
+class ISpeculativeTargetExecutor;
+struct LoadedDraft;
+struct SampledVerificationResult;
+}  // namespace gufo::core::speculative
+
 namespace gufo::hip {
 
 class QwenPrefillCancelled final : public std::runtime_error {
@@ -64,11 +70,6 @@ struct QwenGpuVerificationItem {
   std::span<const tokenization::TokenId> tokens;
   std::uint32_t position{0};
   bool capture_logits{false};
-};
-
-struct QwenSampledVerificationResult {
-  tokenization::TokenId token{0};
-  bool accepted{false};
 };
 
 struct QwenGpuWeightRegion {
@@ -720,6 +721,12 @@ private:
 /// End-to-end GPU model executor running directly on the gfx1151 RDNA 3.5 CUs.
 class QwenGpuExecutor {
 public:
+  [[nodiscard]] std::unique_ptr<core::speculative::ISpeculativeTargetExecutor>
+  MakeVerificationTarget();
+  [[nodiscard]] core::speculative::LoadedDraft LoadDraft(
+      std::string_view backend, const std::string& mtp_path,
+      const std::string& dflash_path, std::uint32_t width,
+      std::uint32_t minimum_width, std::string_view policy, bool use_vision);
   /// `pass_scratch`: a prompt-pass scratch shared with other executors; null:
   /// the executor owns a full set. `kv_pool`: a KV block pool shared with
   /// other executors, mapped as rows are written; null: an own pool holding
@@ -924,7 +931,7 @@ public:
 
   /// Performs one exact sampled-speculation accept/residual decision on the
   /// GPU, returning only the decision and selected token.
-  [[nodiscard]] QwenSampledVerificationResult VerifySampledToken(
+  [[nodiscard]] core::speculative::SampledVerificationResult VerifySampledToken(
       std::size_t row, tokenization::TokenId draft_token,
       std::span<const tokenization::TokenId> draft_candidate_ids,
       std::span<const float> draft_candidate_probabilities,

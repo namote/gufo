@@ -240,8 +240,15 @@ One module, `src/core/speculative`, three parts:
   report its cost per proposed token. Implementations: MTP head, DFlash
   drafter, DSpark, prompt lookup. A provider is a layer graph run by the same
   executor, not its own engine.
-- `Verifier`: run the target on the draft in one verify pass, accept the
-  longest valid prefix under the sampling rule, roll back the rest.
+- `VerificationLoop` runs the target on proposed tokens, retains the longest
+  accepted prefix and publishes the correction. Targets provide forward,
+  sampling and rollback operations. `ResolvePrepared` returns the confirmed
+  row count and classifies the frontier as a target selection, a sampled
+  residual or a stop. A target can commit the prefix on device, including a
+  grouped commit across lanes. The 27B providers implement `DraftProvider`.
+  Flash-Next and Inkling supply native draft providers to `RunPrepared` and
+  `RunPreparedBatch`, which preserve their device-backed proposal state. The
+  batched target uses the same per-lane row ranges for submission and results.
 - `WidthPolicy`: choose k to maximize expected emitted tokens per unit cost,
   from the provider's measured cost and the running acceptance rate. One
   implementation. A model without a measured cost table uses a default
@@ -250,9 +257,9 @@ One module, `src/core/speculative`, three parts:
 
 **Replaces:** `qwen4exp/runtime/executor_mtp.cpp` (851 lines),
 `mtp_policy.hpp`, `mtp_costs.hpp` (Qwen4 uses the Flash-Next table);
-`qwen/speculative/{draft_backend.hpp,speculative_verifier.*}` (2250 lines,
-27B only) moves to core as the starting interface; `inkling2/dspark.cpp`
-width control and `dspark_policy.hpp`; `qwen/dflash_policy.hpp`.
+`inkling2/dspark.cpp` width control and `dspark_policy.hpp`;
+`qwen/dflash_policy.hpp`.
+
 ## 7. Cache identity
 
 In the runtime cache layer, `SlotAdapterBase` owns restore ordering, coverage,

@@ -21,10 +21,10 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/speculative/verification_loop.hpp"
 #include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/speculative/speculative_verifier.hpp"
 
 namespace {
 
@@ -247,7 +247,7 @@ void TestConcurrentBlocks(
     const std::shared_ptr<const gufo::hip::QwenGpuModel>& target_model,
     const std::shared_ptr<const gufo::hip::QwenDFlashGpuModel>& draft_model) {
   using namespace gufo::hip;
-  using gufo::speculative::DraftProposal;
+  using gufo::core::speculative::DraftProposal;
   using Token = gufo::tokenization::TokenId;
   std::string error;
   auto target = QwenGpuExecutor::Create(target_model, &error, 128);
@@ -476,11 +476,11 @@ void TestConcurrentBlocks(
   for (std::size_t round = 0; round < 2; ++round) {
     std::array<DraftProposal, 8> expected;
     std::array<std::vector<std::uint8_t>, 8> expected_state;
-    std::array<std::unique_ptr<gufo::speculative::IDraftBackendSnapshot>, 8>
+    std::array<std::unique_ptr<gufo::core::speculative::DraftSnapshot>, 8>
         initial_state;
     const auto initial_rng = rng;
     auto expected_rng = rng;
-    std::vector<gufo::speculative::DraftProposalRequest> requests;
+    std::vector<gufo::core::speculative::DraftProposalRequest> requests;
     std::array<std::size_t, 8> accepted{};
     for (std::size_t index = 0; index < backends.size(); ++index) {
       auto& backend = *backends[index];
@@ -707,8 +707,8 @@ void CaptureAcceptanceTrace(
       draft_model, {.max_context = capacity, .max_draft_tokens = 7}, &error);
   Expect(backend != nullptr, error);
   auto* inspect = backend.get();
-  gufo::speculative::SpeculativeVerifier verifier(
-      *executor, std::move(backend),
+  gufo::core::speculative::VerificationLoop verifier(
+      executor->MakeVerificationTarget(), std::move(backend),
       {.max_draft_tokens = 7,
        .initial_draft_tokens = 7,
        .enable_adaptive_draft_length = false,
@@ -774,8 +774,8 @@ void CaptureAcceptanceTrace(
   // single expensive target prefill for every arm.
   for (const int arm : {0, 1, 2}) {
     executor->RestoreSnapshot(*target_prefix);
-    gufo::speculative::SpeculativeVerifier rebuilt_verifier(
-        *executor, *rebuilt,
+    gufo::core::speculative::VerificationLoop rebuilt_verifier(
+        executor->MakeVerificationTarget(), *rebuilt,
         {.max_draft_tokens = 7,
          .initial_draft_tokens = 7,
          .enable_adaptive_draft_length = false,

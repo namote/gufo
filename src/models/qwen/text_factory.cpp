@@ -8,6 +8,7 @@
 
 #include "src/cache/persistence_identity.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/speculative/verification_loop.hpp"
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/core/text/request_memory_budget.hpp"
@@ -17,7 +18,6 @@
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/text_runner.hpp"
 
 namespace gufo::server {
@@ -50,11 +50,16 @@ std::string QwenStateAbi(bool speculative, hip::QwenKvCacheStorage kv_storage,
   return abi;
 }
 
+struct QwenSpeculativeOptions : core::speculative::SpeculativeOptions {
+  speculative::DFlashDraftPolicy dflash_policy{
+      speculative::DFlashDraftPolicy::kAdaptive};
+};
+
 std::vector<std::uint8_t> QwenCompatibilityIdentity(
     std::string_view artifact_fingerprint,
     std::string_view draft_artifact_fingerprint,
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
-    const speculative::SpeculativeOptions& speculative_options) {
+    const QwenSpeculativeOptions& speculative_options) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen disk cache requires an artifact fingerprint");
@@ -132,7 +137,7 @@ public:
   QwenTextRunnerState(std::shared_ptr<const hip::QwenGpuModel> model,
                       models::qwen::ContinuationAdapter& adapter,
                       cache::Slot& slot,
-                      speculative::SpeculativeOptions options)
+                      core::speculative::SpeculativeOptions options)
       : model_(std::move(model)),
         executor_(&adapter.GetExecutor(slot)),
         draft_backend_(adapter.GetDraftBackend(slot)),
@@ -145,8 +150,8 @@ public:
     resume_tokens_.reserve(kQwenMaxResumeTokens);
     rollback_tokens_.reserve(kQwenMaxResumeTokens);
     if (draft_backend_) {
-      verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
-          *executor_, *draft_backend_, options);
+      verifier_ = std::make_unique<core::speculative::VerificationLoop>(
+          executor_->MakeVerificationTarget(), *draft_backend_, options);
       executor_->SetPromptHiddenCapture(true,
                                         draft_backend_->TargetHiddenLayerIds());
     }
@@ -355,7 +360,7 @@ public:
     return result.selections.size() < max_tokens;
   }
 
-  [[nodiscard]] speculative::SpeculativeVerifier::StepRequest
+  [[nodiscard]] core::speculative::VerificationLoop::StepRequest
   VerificationRequest(std::size_t remaining, sampling::SamplerState& sampler) {
     rollback_position_ = position_;
     rollback_tokens_.assign(1, *frontier_);
@@ -375,7 +380,7 @@ public:
   }
 
   void FinishSpeculativeDecode(
-      speculative::SpeculativeVerifier::StepResult verification,
+      core::speculative::VerificationLoop::StepResult verification,
       sampling::SamplerState& sampler, TextDecodeStep& result) {
     result.draft_rounds = verification.draft_count > 0 ? 1 : 0;
     result.draft_tokens = verification.draft_count;
@@ -512,7 +517,7 @@ private:
 
   std::shared_ptr<const hip::QwenGpuModel> model_;
   hip::QwenGpuExecutor* executor_{};
-  std::unique_ptr<speculative::SpeculativeVerifier> verifier_;
+  std::unique_ptr<core::speculative::VerificationLoop> verifier_;
   // Owned by the verifier for standalone execution, or by the component slot.
   hip::QwenDFlashGpuDraftBackend* draft_backend_{nullptr};
   models::qwen::ContinuationAdapter* adapter_{};
@@ -548,7 +553,7 @@ public:
   QwenTextRunner(
       std::shared_ptr<const hip::QwenGpuModel> model, std::uint32_t max_context,
       std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model = nullptr,
-      speculative::SpeculativeOptions speculative_options = {},
+      QwenSpeculativeOptions speculative_options = {},
       std::string artifact_fingerprint = {},
       std::string draft_artifact_fingerprint = {},
       std::size_t session_count = 1, std::size_t kv_pool_bytes = 0,
@@ -955,7 +960,7 @@ public:
     std::vector<TextDecodeStep> steps(decodes.size());
     std::vector<QwenTextRunnerState*> states;
     std::vector<sampling::SamplerState> samplers;
-    std::vector<speculative::SpeculativeVerifier::StepRequest> requests;
+    std::vector<core::speculative::VerificationLoop::StepRequest> requests;
     std::vector<std::size_t> indices;
     states.reserve(decodes.size());
     samplers.reserve(decodes.size());
@@ -987,9 +992,9 @@ public:
         fail(index);
       }
     }
-    std::vector<speculative::SpeculativeVerifier::StepResult> verified;
+    std::vector<core::speculative::VerificationLoop::StepResult> verified;
     try {
-      verified = speculative::SpeculativeVerifier::VerifyBatch(requests);
+      verified = core::speculative::VerificationLoop::VerifyBatch(requests);
       if (verified.size() != requests.size()) {
         throw std::runtime_error(
             "Qwen batched verification returned an invalid result count");
@@ -1100,7 +1105,7 @@ private:
 
   std::shared_ptr<const hip::QwenGpuModel> model_;
   std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model_;
-  speculative::SpeculativeOptions speculative_options_;
+  QwenSpeculativeOptions speculative_options_;
   hip::QwenExecutionPolicy execution_policy_;
   // One prompt-pass scratch for all sessions (passes run one at a time).
   std::shared_ptr<hip::QwenSharedPassScratch> pass_scratch_;
@@ -1212,7 +1217,7 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
 
   try {
     std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model;
-    speculative::SpeculativeOptions speculative_options;
+    QwenSpeculativeOptions speculative_options;
     if (spec.speculative_config.backend == TextSpeculativeBackend::kDFlash) {
       if (spec.speculative_config.draft_model_path.empty()) {
         SetError(error, "DFlash HTTP decoding requires --dflash-model");

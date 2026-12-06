@@ -9,11 +9,9 @@
 #include <stdexcept>
 
 #include "src/core/sampling.hpp"
-#include "src/core/typical_acceptance.hpp"
+#include "src/core/speculative/sampling.hpp"
 
 namespace gufo::models::qwen4exp {
-
-enum class DraftDecision { kAccept, kReject, kStop };
 
 inline constexpr std::size_t kMtpCandidates = 64;
 
@@ -73,11 +71,6 @@ inline MtpProposal SampleMtpProposal(const MtpCandidateLogits& candidates,
   return proposal;
 }
 
-struct MtpVerification {
-  sampling::TokenId token;
-  bool accepted;
-};
-
 /// Typical acceptance: the rule and thresholds are core's
 /// (src/core/typical_acceptance.hpp), shared with Inkling DSpark.
 using sampling::kTypicalDelta;
@@ -90,10 +83,9 @@ using sampling::TypicalProposal;
 /// probability when its guards allow (SamplerState::AllowsTypicalAcceptance);
 /// its uniform draw is consumed either way. Copied proposals stay exact.
 template<typename Target>
-inline MtpVerification VerifyMtpTarget(std::size_t vocab,
-                                       const MtpProposal& proposal,
-                                       sampling::SamplerState& sampler,
-                                       Target&& distribution) {
+inline core::speculative::SampledVerificationResult VerifyMtpTarget(
+    std::size_t vocab, const MtpProposal& proposal,
+    sampling::SamplerState& sampler, Target&& distribution) {
   if (proposal.size == 0 || proposal.size > kMtpCandidates ||
       proposal.token >= vocab || !std::isfinite(proposal.probability) ||
       proposal.probability <= 0 || proposal.probability > 1)
@@ -110,53 +102,26 @@ inline MtpVerification VerifyMtpTarget(std::size_t vocab,
   }
   if (total != 1 || selected != proposal.probability)
     throw std::invalid_argument("MTP proposal masses do not match the draw");
-  const auto target = distribution();
-  if (sampler.Uniform() * proposal.probability <
-      target.probability(proposal.token))
-    return {proposal.token, true};
-  if (!proposal.copied && sampler.TypicalAcceptanceOpen() &&
-      TypicalProposal(target, proposal.token) &&
-      sampler.AllowsTypicalAcceptance(proposal.token))
-    return {proposal.token, true};
-  return {target.SampleResidual(
-              std::span(proposal.ids).first(proposal.size),
-              std::span(proposal.probabilities).first(proposal.size),
-              sampler.mutable_rng_state()),
-          false};
+  return core::speculative::VerifySampledProposal(
+      distribution(), proposal.token,
+      std::span(proposal.ids).first(proposal.size),
+      std::span(proposal.probabilities).first(proposal.size),
+      proposal.probability, sampler, !proposal.copied);
 }
 
-inline MtpVerification VerifyMtpProposal(std::span<const float> logits,
-                                         const MtpProposal& proposal,
-                                         sampling::SamplerState& sampler) {
+inline core::speculative::SampledVerificationResult VerifyMtpProposal(
+    std::span<const float> logits, const MtpProposal& proposal,
+    sampling::SamplerState& sampler) {
   return VerifyMtpTarget(logits.size(), proposal, sampler,
                          [&] { return sampler.Distribution(logits); });
 }
 
-inline MtpVerification VerifyMtpProposal(
+inline core::speculative::SampledVerificationResult VerifyMtpProposal(
     std::span<const sampling::LogitCandidate> candidates, std::size_t vocab,
     const MtpProposal& proposal, sampling::SamplerState& sampler) {
   return VerifyMtpTarget(vocab, proposal, sampler, [&] {
     return sampler.DistributionFromCandidates(candidates);
   });
-}
-
-/// The draft is deterministic, so an exact target sample decides acceptance.
-/// A rejected draw is deferred to the next cycle: restore its RNG so that
-/// stopping at this prefix consumes exactly the draws made by ordinary decode.
-template<typename IsStop>
-DraftDecision VerifyDraft(std::span<const float> logits, std::int32_t draft,
-                          sampling::SamplerState& sampler, IsStop is_stop) {
-  const auto rng = sampler.rng_state();
-  const auto token = sampler.Sample(logits);
-  if (is_stop(static_cast<std::int32_t>(token))) {
-    return DraftDecision::kStop;
-  }
-  if (token != static_cast<sampling::TokenId>(draft)) {
-    sampler.SetRngState(rng);
-    return DraftDecision::kReject;
-  }
-  sampler.Accept(token);
-  return DraftDecision::kAccept;
 }
 
 }  // namespace gufo::models::qwen4exp

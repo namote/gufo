@@ -28,10 +28,8 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
-#include "src/models/qwen/hip/dflash.hpp"
+#include "src/core/speculative/verification_loop.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/mtp.hpp"
-#include "src/models/qwen/speculative/speculative_verifier.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #endif
 
@@ -408,63 +406,18 @@ int GenerateFlashNextResponse(const PromptOptions& opt,
   return 0;
 }
 
-std::unique_ptr<speculative::SpeculativeVerifier> CreateQwenVerifier(
+std::unique_ptr<core::speculative::VerificationLoop> CreateQwenVerifier(
     const PromptOptions& opt, hip::QwenGpuExecutor& executor) {
-  std::string err;
-  std::unique_ptr<speculative::IDraftBackend> draft_backend;
-  if (opt.speculative_backend == "dflash2") {
-    std::string dflash_path = opt.dflash_model_path;
-    if (dflash_path.empty()) {
-      throw std::invalid_argument("DFlash2 requires --dflash-model");
-    }
-    hip::QwenDFlashGpuDraftConfig cfg{
-        .max_context = executor.GetMaxContext(),
-        .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
-        .policy = speculative::ParseDFlashDraftPolicy(opt.draft_policy),
-    };
-    auto dflash = hip::QwenDFlashGpuDraftBackend::CreateFromGguf(
-        dflash_path, executor.GetSharedModel(), cfg, &err);
-    if (dflash == nullptr) {
-      throw std::runtime_error("Failed to initialize DFlash backend: " + err);
-    }
-    dflash->ShareTargetHeadLora(executor);
-    draft_backend = std::move(dflash);
-  } else if (opt.speculative_backend == "mtp") {
-    std::string mtp_path = opt.mtp_model_path;
-    if (mtp_path.empty()) {
-      throw std::invalid_argument("MTP requires --mtp-model");
-    }
-    hip::QwenMtpGpuDraftConfig cfg{
-        .max_context = executor.GetMaxContext(),
-        .max_draft_tokens = static_cast<std::uint32_t>(opt.draft_tokens),
-        .vision_input = &executor.VisionInput(),
-    };
-    auto mtp = hip::QwenMtpGpuDraftBackend::CreateFromGguf(
-        mtp_path, executor.GetSharedModel(), cfg, &err);
-    if (mtp == nullptr) {
-      throw std::runtime_error("Failed to initialize MTP backend: " + err);
-    }
-    mtp->ShareTargetHeadLora(executor);
-    draft_backend = std::move(mtp);
-  } else {
-    throw std::invalid_argument("Unknown speculative backend: " +
-                                opt.speculative_backend);
-  }
-
-  speculative::SpeculativeOptions s_opts;
-  s_opts.max_draft_tokens = opt.draft_tokens;
-  s_opts.min_draft_tokens = opt.min_draft_tokens;
-  s_opts.initial_draft_tokens = opt.draft_tokens;
-  const bool block_diffusion_draft = opt.speculative_backend == "dflash2";
-  s_opts.enable_adaptive_draft_length = !block_diffusion_draft;
-  s_opts.use_batched_verification = true;
-  return std::make_unique<speculative::SpeculativeVerifier>(
-      executor, std::move(draft_backend), s_opts);
+  return executor
+      .LoadDraft(opt.speculative_backend, opt.mtp_model_path,
+                 opt.dflash_model_path, opt.draft_tokens, opt.min_draft_tokens,
+                 opt.draft_policy, true)
+      .Bind();
 }
 
 void GenerateQwenGpuResponse(
     const PromptOptions& opt, hip::QwenGpuExecutor& executor,
-    speculative::SpeculativeVerifier* verifier,
+    core::speculative::VerificationLoop* verifier,
     std::span<const tokenization::TokenId> prompt_tokens,
     std::string* reply = nullptr) {
   models::GenerationOptions generation;
@@ -786,7 +739,7 @@ int RunPrompt(std::span<const char* const> args) {
                   << "--- Generation Output ---\n";
       }
 
-      std::unique_ptr<speculative::SpeculativeVerifier> verifier;
+      std::unique_ptr<core::speculative::VerificationLoop> verifier;
       try {
         if (!opt.speculative_backend.empty()) {
           verifier = CreateQwenVerifier(opt, *gpu_exec);
@@ -915,7 +868,7 @@ int RunChat(std::span<const char* const> args) {
 #if defined(ENGINE_ENABLE_HIP)
   std::unique_ptr<hip::QwenGpuExecutor> gpu_executor;
   std::shared_ptr<models::qwen::vision::Encoder> vision_encoder;
-  std::unique_ptr<speculative::SpeculativeVerifier> verifier;
+  std::unique_ptr<core::speculative::VerificationLoop> verifier;
   std::shared_ptr<models::qwen4exp::Model> flash_model;
   std::unique_ptr<models::qwen4exp::Session> flash_session;
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {

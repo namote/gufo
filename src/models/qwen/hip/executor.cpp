@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/speculative/sampling.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
 
@@ -612,7 +613,8 @@ tokenization::TokenId QwenGpuExecutor::SampleVerificationLogits(
   return CheckedSampleToken(token, weights_.config.GenerationVocabSize());
 }
 
-QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
+core::speculative::SampledVerificationResult
+QwenGpuExecutor::VerifySampledToken(
     std::size_t row, tokenization::TokenId draft_token,
     std::span<const tokenization::TokenId> draft_candidate_ids,
     std::span<const float> draft_candidate_probabilities,
@@ -632,15 +634,12 @@ QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
   if (sampler.NeedsConstraintMask()) {
     const auto target = sampler.Distribution(CopyVerificationLogits(row).first(
         weights_.config.GenerationVocabSize()));
-    if (sampler.Uniform() * draft_token_probability <
-        target.probability(draft_token)) {
+    auto result = core::speculative::VerifySampledProposal(
+        target, draft_token, draft_candidate_ids, draft_candidate_probabilities,
+        draft_token_probability, sampler);
+    if (result.accepted)
       sampler.Accept(draft_token);
-      return {.token = draft_token, .accepted = true};
-    }
-    return {.token = target.SampleResidual(draft_candidate_ids,
-                                           draft_candidate_probabilities,
-                                           sampler.mutable_rng_state()),
-            .accepted = false};
+    return result;
   }
 
   auto parameters = PrepareGpuSamplingParameters(sampler);
@@ -659,7 +658,7 @@ QwenSampledVerificationResult QwenGpuExecutor::VerifySampledToken(
       acceptance_uniform, residual_uniform, sampler.penalties().data(),
       sampler.penalties().size(), &sampling_workspace_, arena_.stream);
 
-  QwenSampledVerificationResult result;
+  core::speculative::SampledVerificationResult result;
   std::uint32_t accepted = 0;
   HIP_CHECK(hipMemcpyAsync(&result.token, d_out_token, sizeof(result.token),
                            hipMemcpyDeviceToHost, arena_.stream));

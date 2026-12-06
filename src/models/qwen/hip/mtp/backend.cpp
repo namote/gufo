@@ -36,32 +36,8 @@ std::unique_ptr<QwenMtpGpuDraftBackend> QwenMtpGpuDraftBackend::Create(
       new QwenMtpGpuDraftBackend(std::move(executor), config));
 }
 
-std::unique_ptr<QwenMtpGpuDraftBackend> QwenMtpGpuDraftBackend::CreateFromGguf(
-    std::string_view model_path,
-    std::shared_ptr<const QwenGpuModel> target_model,
-    QwenMtpGpuDraftConfig config, std::string* error_msg) {
-  if (model_path.empty() || target_model == nullptr) {
-    if (error_msg != nullptr) {
-      *error_msg = "MTP GGUF path and target GPU model are required";
-    }
-    return nullptr;
-  }
-  auto reader_owner =
-      core::GgufReader::OpenFile(std::string(model_path), error_msg);
-  if (reader_owner == nullptr) {
-    return nullptr;
-  }
-  std::shared_ptr<const core::GgufReader> reader(std::move(reader_owner));
-  auto model = QwenMtpGpuModel::Create(std::move(reader),
-                                       std::move(target_model), error_msg);
-  if (model == nullptr) {
-    return nullptr;
-  }
-  return Create(std::move(model), config, error_msg);
-}
-
 bool QwenMtpGpuDraftBackend::PrimeTargetContext(
-    const speculative::DraftTargetContext& context) {
+    const core::speculative::DraftTargetContext& context) {
   Reset();
   if (context.prompt_tokens.empty() || context.hidden_size == 0 ||
       context.hidden_size != target_hidden_.size() ||
@@ -102,7 +78,8 @@ bool QwenMtpGpuDraftBackend::PrimeTargetContext(
 }
 
 bool QwenMtpGpuDraftBackend::AppendTargetContext(
-    const speculative::DraftTargetContext& context, std::uint32_t position) {
+    const core::speculative::DraftTargetContext& context,
+    std::uint32_t position) {
   if (!primed_ || proposal_active_ ||
       executor_->GetNextPosition() + 1 != position ||
       context.hidden_size != target_hidden_.size() ||
@@ -120,7 +97,7 @@ bool QwenMtpGpuDraftBackend::AppendTargetContext(
   return true;
 }
 
-speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
+core::speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens) {
   if (!primed_ || prompt_tokens.empty() || current_pos == 0) {
@@ -133,7 +110,7 @@ speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
     throw std::logic_error("MTP GPU draft position is inconsistent");
   }
 
-  speculative::DraftProposal proposal;
+  core::speculative::DraftProposal proposal;
   proposal.start_pos = current_pos;
   const std::uint32_t count = std::min(max_tokens, config_.max_draft_tokens);
   if (count == 0) {

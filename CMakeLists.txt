@@ -345,10 +345,10 @@ if (OpenMP_CXX_FOUND)
   target_link_libraries(gufo_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
+add_library(gufo_verification STATIC src/core/speculative/verification_loop.cpp)
+target_link_libraries(gufo_verification PUBLIC gufo_core)
+
 if (ENGINE_ENABLE_HIP)
-  add_library(gufo_verification STATIC
-    src/models/qwen/speculative/speculative_verifier.cpp)
-  target_link_libraries(gufo_verification PUBLIC gufo_core)
   target_sources(gufo_core PRIVATE
     src/core/hip/snapshot_copy.hip
     src/core/quant/exl3/gemv.hip
@@ -660,6 +660,11 @@ if (BUILD_TESTING)
   target_link_libraries(heap_placement_test PRIVATE gufo_core)
   add_test(NAME heap_placement_test COMMAND heap_placement_test)
   set_tests_properties(heap_placement_test PROPERTIES LABELS "cpu;hip;core")
+
+  add_executable(speculative_verification_test tests/core/test_speculative_verification.cpp)
+  target_link_libraries(speculative_verification_test PRIVATE gufo_verification)
+  add_test(NAME speculative_verification_test COMMAND speculative_verification_test)
+  set_tests_properties(speculative_verification_test PROPERTIES LABELS "cpu;speculative")
 
   add_executable(prompt_lookup_test tests/core/prompt_lookup_test.cpp)
   target_link_libraries(prompt_lookup_test PRIVATE gufo_core)
@@ -1501,10 +1506,6 @@ if (BUILD_TESTING)
     add_test(NAME gfx1151_acceptance_test COMMAND gfx1151_acceptance_test)
     set_tests_properties(gfx1151_acceptance_test PROPERTIES LABELS "hip;gpu;benchmarks")
 
-    add_executable(speculative_verification_test tests/core/test_speculative_verification.cpp)
-    target_link_libraries(speculative_verification_test PRIVATE gufo_verification)
-    add_test(NAME speculative_verification_test COMMAND speculative_verification_test)
-    set_tests_properties(speculative_verification_test PROPERTIES LABELS "hip;gpu;speculative")
   endif()
 
   if (ENGINE_ENABLE_HIP)

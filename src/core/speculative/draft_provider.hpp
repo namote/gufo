@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_SPECULATIVE_DRAFT_BACKEND_HPP_
-#define GUFO_MODELS_QWEN_SPECULATIVE_DRAFT_BACKEND_HPP_
+#ifndef GUFO_CORE_SPECULATIVE_DRAFT_PROVIDER_HPP_
+#define GUFO_CORE_SPECULATIVE_DRAFT_PROVIDER_HPP_
 
 #include <algorithm>
 #include <cstddef>
@@ -11,18 +11,14 @@
 #include <utility>
 #include <vector>
 
-#include "src/families/qwen/tokenizer.hpp"
+#include "src/core/sampling.hpp"
 
-namespace gufo::sampling {
-class SamplerState;
-}
-
-namespace gufo::speculative {
+namespace gufo::core::speculative {
 
 /// Represents a speculative draft proposal block
 struct DraftProposal {
-  std::vector<tokenization::TokenId> tokens;
-  std::vector<tokenization::TokenId> candidate_ids;
+  std::vector<sampling::TokenId> tokens;
+  std::vector<sampling::TokenId> candidate_ids;
   std::vector<float> candidate_probabilities;
   std::size_t candidates_per_token{0};
   std::uint32_t start_pos{0};
@@ -30,19 +26,19 @@ struct DraftProposal {
 };
 
 struct DraftTargetContext {
-  std::span<const tokenization::TokenId> prompt_tokens;
+  std::span<const sampling::TokenId> prompt_tokens;
   std::span<const float> prompt_hidden_states;
   std::size_t hidden_size{0};
-  tokenization::TokenId first_token{0};
+  sampling::TokenId first_token{0};
 };
 
-class IDraftBackend;
+class DraftProvider;
 
 /// Independent requests that may share a draft-model forward pass. Each RNG
 /// belongs to its request; batching must preserve its proposal distribution.
 struct DraftProposalRequest {
-  IDraftBackend* backend{nullptr};
-  std::span<const tokenization::TokenId> tokens;
+  DraftProvider* backend{nullptr};
+  std::span<const sampling::TokenId> tokens;
   std::uint32_t position{0};
   std::uint32_t max_tokens{0};
   float temperature{0.0F};
@@ -50,15 +46,15 @@ struct DraftProposalRequest {
   const sampling::SamplerState* sampler{nullptr};
 };
 
-class IDraftBackendSnapshot {
+class DraftSnapshot {
 public:
-  IDraftBackendSnapshot() = default;
-  virtual ~IDraftBackendSnapshot() = default;
+  DraftSnapshot() = default;
+  virtual ~DraftSnapshot() = default;
 
-  IDraftBackendSnapshot(const IDraftBackendSnapshot&) = delete;
-  IDraftBackendSnapshot& operator=(const IDraftBackendSnapshot&) = delete;
-  IDraftBackendSnapshot(IDraftBackendSnapshot&&) = delete;
-  IDraftBackendSnapshot& operator=(IDraftBackendSnapshot&&) = delete;
+  DraftSnapshot(const DraftSnapshot&) = delete;
+  DraftSnapshot& operator=(const DraftSnapshot&) = delete;
+  DraftSnapshot(DraftSnapshot&&) = delete;
+  DraftSnapshot& operator=(DraftSnapshot&&) = delete;
 
   [[nodiscard]] virtual std::size_t PayloadBytes() const noexcept = 0;
 
@@ -79,16 +75,16 @@ public:
 
 /// Provider-neutral interface for draft token generators (MTP heads, small
 /// model, heuristic)
-class IDraftBackend {
+class DraftProvider {
 public:
-  virtual ~IDraftBackend() = default;
+  virtual ~DraftProvider() = default;
 
   /// Returns the name / type of the draft backend
   [[nodiscard]] virtual std::string_view Name() const noexcept = 0;
 
   /// Proposes up to max_tokens draft tokens given the current sequence
   [[nodiscard]] virtual DraftProposal Propose(
-      std::span<const tokenization::TokenId> prompt_tokens,
+      std::span<const sampling::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) = 0;
 
   /// Samples proposals from the draft distribution and returns each sparse
@@ -97,7 +93,7 @@ public:
   /// proposals. Do not discard a sampled token based on its own probability:
   /// that conditions the proposal without updating its reported distribution.
   [[nodiscard]] virtual DraftProposal ProposeSampled(
-      std::span<const tokenization::TokenId> prompt_tokens,
+      std::span<const sampling::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state) {
     (void)prompt_tokens;
@@ -189,8 +185,8 @@ public:
 
   /// Notifies the draft backend of which tokens were accepted and the target
   /// correction token
-  virtual void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
-                              tokenization::TokenId correction_token) {
+  virtual void AcceptFeedback(std::span<const sampling::TokenId> accepted,
+                              sampling::TokenId correction_token) {
     (void)accepted;
     (void)correction_token;
   }
@@ -201,12 +197,11 @@ public:
     throw std::logic_error("draft backend does not support snapshot sizing");
   }
 
-  [[nodiscard]] virtual std::unique_ptr<IDraftBackendSnapshot> Snapshot()
-      const {
+  [[nodiscard]] virtual std::unique_ptr<DraftSnapshot> Snapshot() const {
     throw std::logic_error("draft backend does not support snapshots");
   }
 
-  virtual void RestoreSnapshot(const IDraftBackendSnapshot&) {
+  virtual void RestoreSnapshot(const DraftSnapshot&) {
     throw std::logic_error("draft backend does not support snapshot restore");
   }
 
@@ -226,38 +221,6 @@ public:
   virtual void BeginRequest() noexcept {}
 };
 
-/// Mock / test draft backend for deterministic verification testing
-class MockDraftBackend : public IDraftBackend {
-public:
-  explicit MockDraftBackend(std::vector<tokenization::TokenId> candidate_pool)
-      : candidate_pool_(std::move(candidate_pool)) {}
+}  // namespace gufo::core::speculative
 
-  [[nodiscard]] std::string_view Name() const noexcept override {
-    return "MockDraftBackend";
-  }
-
-  [[nodiscard]] DraftProposal Propose(
-      std::span<const tokenization::TokenId> prompt_tokens,
-      std::uint32_t current_pos, std::uint32_t max_tokens) override {
-    (void)prompt_tokens;
-    DraftProposal proposal;
-    proposal.start_pos = current_pos;
-    const std::size_t count =
-        std::min<std::size_t>(max_tokens, candidate_pool_.size());
-    for (std::size_t i = 0; i < count; ++i) {
-      proposal.tokens.push_back(candidate_pool_[i]);
-    }
-    return proposal;
-  }
-
-  void SetCandidates(std::vector<tokenization::TokenId> candidates) {
-    candidate_pool_ = std::move(candidates);
-  }
-
-private:
-  std::vector<tokenization::TokenId> candidate_pool_;
-};
-
-}  // namespace gufo::speculative
-
-#endif  // GUFO_MODELS_QWEN_SPECULATIVE_DRAFT_BACKEND_HPP_
+#endif  // GUFO_CORE_SPECULATIVE_DRAFT_PROVIDER_HPP_

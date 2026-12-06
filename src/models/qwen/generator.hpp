@@ -18,11 +18,7 @@
 
 namespace gufo::models {
 
-/// Generation parameters for controlling the auto-regressive decode loop.
-struct GenerationOptions {
-  std::size_t max_new_tokens = 128;
-  sampling::SamplingConfig sampling;
-};
+using sampling::GenerationOptions;
 
 /// End-to-end Qwen auto-regressive generation engine.
 class QwenGenerator {

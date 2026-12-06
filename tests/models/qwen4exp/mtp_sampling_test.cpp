@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/speculative/verification_loop.hpp"
 #include "src/models/qwen4exp/mtp_policy.hpp"
 #include "tests/support/sampling_cases.hpp"
 
@@ -1001,6 +1002,7 @@ int main() {
     CheckTypicalGuards();
     CheckTypicalChain();
     CheckScopedHanChain();
+    using Loop = gufo::core::speculative::VerificationLoop;
     const std::array<float, 5> logits{0.3F, -0.2F, 1.1F, 0.7F, -1.0F};
     const std::array<sampling::TokenId, 4> history{2, 3, 2, 0};
     for (const auto& test : gufo::test::QwenSamplingCases()) {
@@ -1009,21 +1011,29 @@ int main() {
       for (unsigned accepted = 0; accepted < 4; ++accepted) {
         sampling::SamplerState ar(test.config, history);
         auto speculative = ar;
+        const auto verify = [&](const sampling::TokenId draft, auto is_stop) {
+          return Loop::ResolvePrepared(
+              std::span(&draft, 1),
+              [&](std::size_t, auto proposed) {
+                return gufo::core::speculative::SelectDeferredTarget(
+                    logits, proposed, speculative, is_stop);
+              },
+              [&](std::size_t, auto kept) { speculative.Accept(kept); });
+        };
         for (unsigned i = 0; i < accepted; ++i) {
           const auto token = ar.Sample(logits);
           ar.Accept(token);
-          Require(qfn::VerifyDraft(logits, static_cast<std::int32_t>(token),
-                                   speculative, [](auto) { return false; }) ==
-                      qfn::DraftDecision::kAccept,
+          Require(verify(token, [](auto) { return false; }).accepted == 1,
                   "matching target sample was rejected");
         }
         const auto before = speculative.rng_state();
         const auto saved_history = std::vector(speculative.history().begin(),
                                                speculative.history().end());
         const auto token = ar.Sample(logits);
-        Require(qfn::VerifyDraft(logits, (token + 1) % logits.size(),
-                                 speculative, [](auto) { return false; }) ==
-                    qfn::DraftDecision::kReject,
+        const auto rejected =
+            verify((token + 1) % logits.size(), [](auto) { return false; });
+        Require(rejected.accepted == 0 && rejected.frontier &&
+                    rejected.frontier->token == token,
                 "mismatching target sample was accepted");
         Require(speculative.rng_state() == before &&
                     std::vector(speculative.history().begin(),
@@ -1040,11 +1050,12 @@ int main() {
                 "accepted prefix differs from AR state");
         auto stop_reference = speculative;
         const auto stop_token = stop_reference.Sample(logits);
-        Require(qfn::VerifyDraft(
-                    logits, (stop_token + 1) % logits.size(), speculative,
-                    [&](auto t) {
-                      return t == static_cast<std::int32_t>(stop_token);
-                    }) == qfn::DraftDecision::kStop,
+        const auto stopped = verify(
+            (stop_token + 1) % logits.size(),
+            [&](auto t) { return t == static_cast<std::int32_t>(stop_token); });
+        Require(stopped.accepted == 0 && stopped.frontier &&
+                    stopped.frontier->kind == Loop::RowKind::kStop &&
+                    stopped.frontier->token == stop_token,
                 "target stop must end verification even when draft differs");
         Require(speculative.rng_state() == stop_reference.rng_state(),
                 "stop draw was discarded");

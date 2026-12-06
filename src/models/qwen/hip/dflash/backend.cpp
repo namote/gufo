@@ -69,8 +69,7 @@ template<typename T>
   return static_cast<std::size_t>(value);
 }
 
-class QwenDFlashDraftSnapshot final
-    : public speculative::IDraftBackendSnapshot {
+class QwenDFlashDraftSnapshot final : public core::speculative::DraftSnapshot {
 public:
   QwenDFlashDraftSnapshot(
       std::unique_ptr<QwenDFlashGpuSnapshot> gpu_snapshot,
@@ -254,7 +253,7 @@ QwenDFlashGpuDraftBackend::CreateFromGguf(
 }
 
 bool QwenDFlashGpuDraftBackend::PrimeTargetContext(
-    const speculative::DraftTargetContext& context) {
+    const core::speculative::DraftTargetContext& context) {
   CheckContinuation();
   Reset();
   if (context.prompt_tokens.empty()) {
@@ -284,13 +283,13 @@ bool QwenDFlashGpuDraftBackend::PrimeTargetContext(
   }
 }
 
-speculative::DraftProposal QwenDFlashGpuDraftBackend::Propose(
+core::speculative::DraftProposal QwenDFlashGpuDraftBackend::Propose(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens) {
   return ProposeImpl(prompt_tokens, current_pos, max_tokens, 0.0F, nullptr);
 }
 
-speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeSampled(
+core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeSampled(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
     std::uint64_t* rng_state) {
@@ -305,8 +304,8 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeSampled(
                      rng_state);
 }
 
-speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
-    const speculative::DraftProposalRequest& request) {
+core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
+    const core::speculative::DraftProposalRequest& request) {
   if (!std::isfinite(request.temperature) || request.temperature < 0 ||
       (request.temperature > 0 && request.rng_state == nullptr))
     throw std::invalid_argument("invalid DFlash request sampling");
@@ -314,17 +313,18 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
                      request.temperature, request.rng_state, request.sampler);
 }
 
-std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
-    std::span<const speculative::DraftProposalRequest> requests) {
+std::vector<core::speculative::DraftProposal>
+QwenDFlashGpuDraftBackend::ProposeBatch(
+    std::span<const core::speculative::DraftProposalRequest> requests) {
   if (requests.size() < 2 || requests.size() > 8)
-    return IDraftBackend::ProposeBatch(requests);
+    return DraftProvider::ProposeBatch(requests);
   std::array<QwenDFlashGpuDraftBackend*, 8> backends{};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto* backend =
         dynamic_cast<QwenDFlashGpuDraftBackend*>(requests[index].backend);
     if (backend == nullptr ||
         &backend->executor_->GetModel() != &executor_->GetModel())
-      return IDraftBackend::ProposeBatch(requests);
+      return DraftProvider::ProposeBatch(requests);
     backends[index] = backend;
   }
   // Validate every request before changing caches or drawing random values.
@@ -359,7 +359,7 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
     for (auto* backend : std::span(backends).first(requests.size()))
       backend->pending_target_features_.clear();
   }
-  std::vector<speculative::DraftProposal> proposals(requests.size());
+  std::vector<core::speculative::DraftProposal> proposals(requests.size());
   std::array<
       std::array<float, speculative::DFlashLengthController::kMaxDraftTokens>,
       8>
@@ -440,7 +440,8 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
   return proposals;
 }
 
-std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
+std::optional<core::speculative::DraftProposal>
+QwenDFlashGpuDraftBackend::TryLookup(
     std::span<const tokenization::TokenId> tokens, std::uint32_t position,
     std::uint32_t limit, bool sampled) {
   lookup_proposal_ = false;
@@ -485,7 +486,7 @@ std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
   // continuation runs past the committed tokens into the anchor and the copy
   // itself. A short-period repetition then fills the block instead of
   // proposing one period per verification.
-  speculative::DraftProposal proposal;
+  core::speculative::DraftProposal proposal;
   proposal.start_pos = position;
   proposal.tokens.reserve(cap);
   for (std::size_t source = match.start; proposal.tokens.size() < cap;
@@ -557,7 +558,8 @@ void QwenDFlashGpuDraftBackend::InjectPendingFeatures(
 }
 
 bool QwenDFlashGpuDraftBackend::AppendTargetContext(
-    const speculative::DraftTargetContext& context, std::uint32_t position) {
+    const core::speculative::DraftTargetContext& context,
+    std::uint32_t position) {
   CheckContinuation();
   if (!primed_ || proposal_active_ ||
       context.hidden_size != executor_->GetTargetFeaturesSize() ||
@@ -571,7 +573,7 @@ bool QwenDFlashGpuDraftBackend::AppendTargetContext(
       static_cast<std::uint32_t>(context.prompt_tokens.size()));
 }
 
-speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
+core::speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
     std::uint64_t* rng_state, const sampling::SamplerState* sampler) {
@@ -585,7 +587,7 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
 
   InjectPendingFeatures(current_pos);
 
-  speculative::DraftProposal proposal;
+  core::speculative::DraftProposal proposal;
   proposal.start_pos = current_pos;
   const std::uint32_t context_budget =
       current_pos < config_.max_context ? config_.max_context - current_pos - 1U
@@ -673,7 +675,7 @@ std::size_t QwenDFlashGpuDraftBackend::SnapshotPayloadBytes() const {
   return gpu_bytes + pending_target_features_.size() * sizeof(float);
 }
 
-std::unique_ptr<speculative::IDraftBackendSnapshot>
+std::unique_ptr<core::speculative::DraftSnapshot>
 QwenDFlashGpuDraftBackend::Snapshot() const {
   if (proposal_active_) {
     throw std::logic_error(
@@ -686,7 +688,7 @@ QwenDFlashGpuDraftBackend::Snapshot() const {
 }
 
 void QwenDFlashGpuDraftBackend::RestoreSnapshot(
-    const speculative::IDraftBackendSnapshot& snapshot) {
+    const core::speculative::DraftSnapshot& snapshot) {
   CheckContinuation();
   const auto* dflash_snapshot =
       dynamic_cast<const QwenDFlashDraftSnapshot*>(&snapshot);

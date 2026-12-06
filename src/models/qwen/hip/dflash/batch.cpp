@@ -262,7 +262,7 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     requests[index].executor->injected_context_len_ += counts[index];
 }
 
-std::vector<speculative::DraftProposal>
+std::vector<core::speculative::DraftProposal>
 QwenDFlashGpuExecutor::ForwardBlockBatch(
     std::span<const QwenDFlashBlockRequest> requests) {
   for (const auto& request : requests) {
@@ -301,7 +301,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
           "DFlash2 block batch is missing sampling draws");
     offsets[index + 1] = offsets[index] + counts[index] + 1U;
   }
-  std::vector<speculative::DraftProposal> proposals(requests.size());
+  std::vector<core::speculative::DraftProposal> proposals(requests.size());
   // Keep the single-user path and uncommon topology handling unchanged.
   if (requests.size() == 1 || config.head_dim > 256 ||
       std::ranges::find(std::span(counts).first(requests.size()), 0U) !=

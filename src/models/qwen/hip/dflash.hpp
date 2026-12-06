@@ -15,12 +15,12 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/reference.hpp"
+#include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
 #include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/speculative/draft_backend.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -142,7 +142,7 @@ public:
     return weights_.dflash_config;
   }
   /// The Qwen target's tokenizer; only a drafter bound to a QwenGpuModel
-  /// (the IDraftBackend path) has one.
+  /// (the DraftProvider path) has one.
   [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer() const {
     if (target_model_ == nullptr)
       throw std::logic_error("DFlash drafter has no Qwen target tokenizer");
@@ -223,7 +223,7 @@ public:
 
   /// Shared projections with independent attention, convolution and selector
   /// boundaries. A single request retains the ordinary block execution.
-  [[nodiscard]] static std::vector<speculative::DraftProposal>
+  [[nodiscard]] static std::vector<core::speculative::DraftProposal>
   ForwardBlockBatch(std::span<const QwenDFlashBlockRequest> requests);
 
   [[nodiscard]] std::unique_ptr<QwenDFlashGpuSnapshot> SaveSnapshot() const;
@@ -360,9 +360,10 @@ struct QwenDFlashGpuDraftConfig {
       speculative::DFlashDraftPolicy::kAdaptive};
 };
 
-/// Adapts the GPU DFlash executor to the repository's IDraftBackend speculative
+/// Adapts the GPU DFlash executor to the repository's DraftProvider speculative
 /// interface.
-class QwenDFlashGpuDraftBackend final : public speculative::IDraftBackend {
+class QwenDFlashGpuDraftBackend final
+    : public core::speculative::DraftProvider {
 public:
   ~QwenDFlashGpuDraftBackend() override = default;
 
@@ -405,36 +406,37 @@ public:
   }
 
   [[nodiscard]] bool PrimeTargetContext(
-      const speculative::DraftTargetContext& context) override;
+      const core::speculative::DraftTargetContext& context) override;
   [[nodiscard]] bool AppendTargetContext(
-      const speculative::DraftTargetContext& context,
+      const core::speculative::DraftTargetContext& context,
       std::uint32_t position) override;
 
   void UpdateTargetHidden(std::span<const float> hidden) override;
 
-  [[nodiscard]] speculative::DraftProposal Propose(
+  [[nodiscard]] core::speculative::DraftProposal Propose(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override;
-  [[nodiscard]] speculative::DraftProposal ProposeSampled(
+  [[nodiscard]] core::speculative::DraftProposal ProposeSampled(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state) override;
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return true;
   }
-  [[nodiscard]] speculative::DraftProposal ProposeForRequest(
-      const speculative::DraftProposalRequest& request) override;
-  [[nodiscard]] std::vector<speculative::DraftProposal> ProposeBatch(
-      std::span<const speculative::DraftProposalRequest> requests) override;
+  [[nodiscard]] core::speculative::DraftProposal ProposeForRequest(
+      const core::speculative::DraftProposalRequest& request) override;
+  [[nodiscard]] std::vector<core::speculative::DraftProposal> ProposeBatch(
+      std::span<const core::speculative::DraftProposalRequest> requests)
+      override;
 
   void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
                       tokenization::TokenId correction_token) override;
 
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const override;
-  [[nodiscard]] std::unique_ptr<speculative::IDraftBackendSnapshot> Snapshot()
+  [[nodiscard]] std::unique_ptr<core::speculative::DraftSnapshot> Snapshot()
       const override;
   void RestoreSnapshot(
-      const speculative::IDraftBackendSnapshot& snapshot) override;
+      const core::speculative::DraftSnapshot& snapshot) override;
   void RestorePersistentSnapshot(
       std::span<const std::uint8_t> payload) override;
 
@@ -471,12 +473,12 @@ private:
   [[nodiscard]] std::uint32_t PendingFeatureCount(std::uint32_t position) const;
   QwenDFlashGpuDraftBackend(std::unique_ptr<QwenDFlashGpuExecutor> executor,
                             QwenDFlashGpuDraftConfig config);
-  [[nodiscard]] speculative::DraftProposal ProposeImpl(
+  [[nodiscard]] core::speculative::DraftProposal ProposeImpl(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state,
       const sampling::SamplerState* sampler = nullptr);
-  [[nodiscard]] std::optional<speculative::DraftProposal> TryLookup(
+  [[nodiscard]] std::optional<core::speculative::DraftProposal> TryLookup(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       std::uint32_t limit, bool sampled);
 

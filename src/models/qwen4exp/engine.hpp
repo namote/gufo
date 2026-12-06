@@ -709,23 +709,9 @@ private:
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
                                 std::string* error_msg);
   struct PendingDecode;
-  bool PrepareDecode(const DecodeRequest& request, PendingDecode* pending,
-                     std::string* error_msg, bool defer_head = false,
-                     std::optional<std::uint32_t> batch_drafts = {},
-                     std::uint32_t occupancy = 1, std::uint32_t residents = 1);
-  static void SelectScaledDraft(PendingDecode& pending);
-  static void AppendDraft(PendingDecode& pending);
-  /// Appends copies within the prepared budget, stopping at EOG when enabled.
-  bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
-                    std::size_t minimum = 1, bool require_resume = false);
+  struct DraftProvider;
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
-  /// PrepareDecode's DFlash-2 cycle after the anchor: one block proposes up
-  /// to cap - 1 drafts (`batch_drafts` when planned with peers).
-  bool PrepareDFlash(const DecodeRequest& request, PendingDecode* pending,
-                     std::int32_t anchor, std::size_t cap,
-                     std::optional<std::uint32_t> batch_drafts,
-                     std::string* error_msg);
   /// Hands the drafter the taps of `rows` committed rows at `position`,
   /// which the last pass computed at its row `pass_row` (Executor::
   /// DFlashTaps). Rows the pass did not capture leave a gap the drafter
