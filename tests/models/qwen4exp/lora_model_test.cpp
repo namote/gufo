@@ -651,8 +651,12 @@ int main(int argc, char** argv) {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("gufo-lora-model-" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
+    // Sessions hold the prompt, the forced rows and the speculative check's
+    // generated tokens (--prompt-tokens 1100 reaches WmmaAdaptedExperts).
+    const std::uint32_t context =
+        std::max<std::uint32_t>(1024, args.prompt_tokens + 64);
     qfn::ModelOptions options;
-    options.max_context = 4096;
+    options.max_context = std::max<std::uint32_t>(4096, context);
     for (const auto* set : {&targets, &early})
       for (const auto& t : *set) {
         if (set == &early && t.field == nullptr)
@@ -706,7 +710,7 @@ int main(int argc, char** argv) {
           model->Loras()->Select(choices));
     };
     const auto mode = gufo::core::SessionMode::kAutoregressive;
-    auto session = model->CreateSession(mode, 1024, &error);
+    auto session = model->CreateSession(mode, context, &error);
     Require(session != nullptr, error);
     const auto gpu_base = GpuRows(*session, prompt, forced);
     // --no-reference: the scalar F32 reference of a large EXL3 model runs
@@ -818,7 +822,7 @@ int main(int argc, char** argv) {
         model->Loras()->Select(stacked_choices));
     std::array<std::unique_ptr<qfn::Session>, 4> s;
     for (auto& one : s) {
-      one = model->CreateSession(mode, 1024, &error);
+      one = model->CreateSession(mode, context, &error);
       Require(one != nullptr, error);
     }
     s[0]->ConfigureLora(stacked);
@@ -840,7 +844,7 @@ int main(int argc, char** argv) {
     Expect(!SameBits(s[0]->Logits(), s[1]->Logits()),
            "decode batch: the adapted session's logits change");
     {
-      auto alone = model->CreateSession(mode, 1024, &error);
+      auto alone = model->CreateSession(mode, context, &error);
       Require(alone != nullptr, error);
       alone->ConfigureLora(stacked);
       Require(alone->Sync(prompt, &error) && alone->Evaluate(forced[0], &error),
@@ -854,7 +858,7 @@ int main(int argc, char** argv) {
       }
       // Control: the same comparison without adapters (s[1] decoded in a
       // batch against an unadapted session decoded alone).
-      auto plain = model->CreateSession(mode, 1024, &error);
+      auto plain = model->CreateSession(mode, context, &error);
       Require(plain != nullptr, error);
       Require(plain->Sync(prompt, &error) && plain->Evaluate(forced[0], &error),
               error);
@@ -882,9 +886,9 @@ int main(int argc, char** argv) {
         if (set == &targets && t.field == nullptr)
           continue;  // the head ran in the early set
         const auto one = select({t.name});
-        auto a = model->CreateSession(mode, 1024, &error);
-        auto b = model->CreateSession(mode, 1024, &error);
-        auto alone = model->CreateSession(mode, 1024, &error);
+        auto a = model->CreateSession(mode, context, &error);
+        auto b = model->CreateSession(mode, context, &error);
+        auto alone = model->CreateSession(mode, context, &error);
         Require(a && b && alone, error);
         a->ConfigureLora(one);
         alone->ConfigureLora(one);
@@ -956,9 +960,9 @@ int main(int argc, char** argv) {
             model->Loras()->Select(names));
       }
       constexpr std::size_t kTokens = 24;
-      auto ar = model->CreateSession(mode, 1024, &error);
+      auto ar = model->CreateSession(mode, context, &error);
       auto spec = model->CreateSession(gufo::core::SessionMode::kSpeculative,
-                                       1024, &error);
+                                       context, &error);
       Require(ar && spec, error);
       ar->ConfigureLora(loras);
       spec->ConfigureLora(loras);
@@ -993,7 +997,7 @@ int main(int argc, char** argv) {
     plain_options.lora.clear();
     auto plain = qfn::Model::Load(args.model, plain_options, &error);
     Require(plain != nullptr, error);
-    auto fresh = plain->CreateSession(mode, 1024, &error);
+    auto fresh = plain->CreateSession(mode, context, &error);
     Require(fresh != nullptr, error);
     Expect(SameBits(GpuRows(*fresh, prompt, forced), gpu_base),
            "a model without --lora gives the base session's bits");
