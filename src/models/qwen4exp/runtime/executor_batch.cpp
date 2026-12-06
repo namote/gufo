@@ -4,8 +4,10 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
+#include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
-#include "src/models/qwen4exp/runtime/attention_plan.hpp"
+#include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -49,6 +51,24 @@ WeightType EmbeddingType(core::GgmlType type) {
 }
 
 }  // namespace
+
+struct Executor::BatchPlans {
+  using Program = std::vector<core::plan::BoundLaunch>;
+  struct Layer {
+    Program inputs[2], finish[2];  // adapter terms; active batched recurrence
+    bool nest{};
+    std::uint32_t query_stride{}, qkv_stride{}, z_stride{}, z_offset{};
+    float* Scratch::* qkv{};
+    float* Scratch::* z{};
+  };
+  std::vector<Layer> layers;
+  Program mtp_kv[2][2], mtp_store[2][2];  // prefill/index; index/sparse
+  Program mtp_tail[2], mtp_single_tail, segment[2];
+  decltype(KvarnQuantizers::groups) quantize_groups{};
+  DeviceTensor kv_view;
+  std::size_t kv_basis{};
+  bool mtp_cache_supported{}, gdn_supported{};
+};
 
 Executor::Scratch Executor::RowScratch(const Scratch& b,
                                        std::uint32_t offset) const {
@@ -151,7 +171,7 @@ bool Executor::AllocateBatch(std::string* error) const {
       std::construct_at(batch_candidates_host_ + i);
   }
   // Mapped GDN descriptors of a multi-session batch (ForwardBatchImpl).
-  if (c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4) {
+  if (batch_plans_->gdn_supported) {
     const std::size_t bytes =
         std::size_t{c.num_layers} * kBatchSessions * sizeof(GdnBatchItem);
     if ((batch_gdn_host_ == nullptr &&
@@ -318,6 +338,369 @@ void Executor::CombineBatch(float* res, const float* gamma,
             rows, c.hidden_size, c.hc_count, c.rms_eps, stream_, true);
 }
 
+struct Executor::BatchCall {
+  const Executor& e;
+  const DeviceLayer& l;
+  std::uint32_t rows;
+  std::string* error;
+  Session* session{};
+  const Scratch* base{};
+  const Scratch* tail{};
+  std::span<const std::uint32_t> final_rows{};
+  std::uint32_t layer{}, start{}, pool{}, max_tokens{}, active{};
+  std::size_t sessions{};
+  const std::uint32_t* position{};
+  const std::uint32_t* first_block{};
+  bool sparse{};
+
+  template<auto W, auto Y>
+  bool Project() {
+    return e.DenseBatchImpl(l.*W, e.s_.mixed, e.s_.*Y, rows, error);
+  }
+  template<auto W, auto Y>
+  bool ProjectHooked() {
+    return e.DenseBatch(l.*W, e.s_.mixed, e.s_.*Y, rows, error);
+  }
+  bool GroupGdn() {
+    return e.Exl3Group({&l.ssm_qkv, &l.ssm_gate}, {e.s_.qkv, e.s_.z},
+                       e.s_.mixed, rows, error);
+  }
+  bool GroupAttention() {
+    return e.Exl3Group({&l.attn_q, &l.attn_k, &l.attn_v},
+                       {e.s_.qg, e.s_.k, e.s_.v}, e.s_.mixed, rows, error);
+  }
+  template<bool Packed>
+  bool GdnTerms() {
+    return e.LoraAfterGroup(
+        e.stream_, {&l.ssm_in, &l.ssm_qkv, &l.ssm_gate, &l.ssm_alpha_beta},
+        {Packed ? e.s_.qkvz : nullptr, Packed ? nullptr : e.s_.qkv,
+         Packed ? nullptr : e.s_.z, e.s_.alpha_beta},
+        e.s_.mixed, rows, error);
+  }
+  bool AttentionTerms() {
+    return e.LoraAfterGroup(e.stream_, {&l.attn_q, &l.attn_k, &l.attn_v},
+                            {e.s_.qg, e.s_.k, e.s_.v}, e.s_.mixed, rows, error);
+  }
+
+  bool ProjectKvView() {
+    const LoraNest nest(
+        e);  // The packed view's hook runs on the source weight below.
+    return e.DenseBatchImpl(e.batch_plans_->kv_view, e.s_.mixed, e.s_.qg, rows,
+                            error);
+  }
+  bool KvTerms() {
+    const LoraNest nest(e);
+    const auto width = e.batch_plans_->kv_view.rows;
+    return e.LoraAfter(e.stream_, nest, l.attn_qkv, e.s_.mixed, e.s_.qg, rows,
+                       error, width, 2 * e.config().AttentionQDim(), width);
+  }
+  bool GroupKv() {
+    return e.Exl3Group({&l.attn_k, &l.attn_v}, {e.s_.k, e.s_.v}, e.s_.mixed,
+                       rows, error, e.batch_plans_->kv_basis);
+  }
+  template<auto W, auto Y>
+  bool ProjectOne() {
+    return e.Dense({e.stream_, e.exl3_}, l.*W, e.s_.mixed, e.s_.*Y, rows,
+                   error);
+  }
+  bool PrepareSeparate() {
+    const Config& c = e.config();
+    PrepareAttentionKv(
+        e.s_.k, e.s_.v, l.attn_k_norm.f32(), session->mtp_.k_cache,
+        session->mtp_.v_cache, rows, c.num_kv_heads, c.head_dim, c.rotary_dim,
+        &session->control_->mtp_position, c.rope_theta, c.rms_eps, e.stream_,
+        session->vision_input_.rope(), e.yarn_, session->mtp_.kv_blocks);
+    return true;
+  }
+  bool PreparePacked() {
+    const Config& c = e.config();
+    return PrepareAttention(e.s_.qg, 2 * c.AttentionKvDim(), nullptr,
+                            l.attn_k_norm.f32(), nullptr, nullptr,
+                            session->mtp_.k_cache, session->mtp_.v_cache, rows,
+                            0, c.num_kv_heads, c.head_dim, c.rotary_dim,
+                            &session->control_->mtp_position, c.rope_theta,
+                            c.rms_eps, e.stream_, session->vision_input_.rope(),
+                            false, e.yarn_, session->mtp_.kv_blocks) ||
+           Fail(error, "MTP cache projection failed");
+  }
+  bool StoreIndex() {
+    StoreRows(e.s_.ik, session->mtp_.index_k, rows, e.config().indexer_head_dim,
+              &session->control_->mtp_position, session->index_capacity_,
+              e.stream_);
+    return true;
+  }
+  bool PoolIndex() {
+    const Config& c = e.config();
+    PoolIndexerBlocks(
+        session->mtp_.index_k, l.indexer_k_norm.f32(), session->mtp_.block_k,
+        &session->control_->mtp_blocks, &session->control_->mtp_position, rows,
+        pool, c.compress_ratio, c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+        c.rms_eps, session->index_capacity_, e.stream_,
+        session->vision_input_.rope(), e.yarn_, session->mtp_.kv_blocks);
+    return true;
+  }
+  bool Compact() {
+    const Config& c = e.config();
+    // Copy downwards. A later session's final row is above this destination.
+    for (std::size_t i = 0; i < final_rows.size(); ++i) {
+      const auto r = final_rows[i];
+      const auto copy = [&](float* dst, const float* src, std::size_t width) {
+        return dst + i * width == src + r * width ||
+               Check(hipMemcpyAsync(dst + i * width, src + r * width,
+                                    width * sizeof(float),
+                                    hipMemcpyDeviceToDevice, e.stream_),
+                     error);
+      };
+      if (!copy(tail->mtp_res, base->mtp_res, c.HcDim()) ||
+          !copy(tail->ctx, base->ctx, c.AttentionQDim()) ||
+          !copy(tail->inject, base->inject,
+                c.hc_count * e.handoff_.inject_parts))
+        return false;
+    }
+    return true;
+  }
+  bool ProjectTail() {
+    e.UseScratch(*tail);
+    return e.DenseBatch(l.attn_out, tail->ctx, tail->block_out, rows, error);
+  }
+  bool ProjectSingleTail() {
+    return e.Dense({e.stream_, e.exl3_}, l.attn_out, e.s_.ctx, e.s_.block_out,
+                   rows, error);
+  }
+  bool AttendSegment() {
+    return e.Attention(l, session->attention_[layer], e.s_.mixed,
+                       e.s_.block_out, rows, position, first_block, start, pool,
+                       session->max_context_, sparse, error, false, true,
+                       false);
+  }
+  bool FinishGroup() {
+    const auto& attention = session->attention_[layer];
+    e.batch_plans_->quantize_groups(
+        attention.kvarn_k, attention.kvarn_v, 0, attention.kvarn_records, 0,
+        attention.kv_blocks, e.config().num_kv_heads, 1,
+        ((start + rows) >> hip::kKvarnGroupShift) - 1, 1, e.stream_,
+        kKvarnRingRows);
+    return true;
+  }
+  bool Recurrence() {
+    const Config& c = e.config();
+    const auto& layout = e.batch_plans_->layers[layer];
+    return GatedDeltaNetBatch(
+               e.batch_gdn_ + layer * kBatchSessions, sessions, max_tokens,
+               active, layout.qkv_stride, layout.z_stride, l.ssm_conv1d.f32(),
+               l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
+               c.ssm_num_k_heads, c.ssm_num_v_heads, c.rms_eps, e.stream_,
+               e.format_.stable_conv, e.options_.recurrent_state) ||
+           Fail(error, "batched GatedDeltaNet launch failed");
+  }
+  template<auto W, auto X>
+  bool ProjectOutput() {
+    e.UseScratch(*base);
+    return e.DenseBatch(l.*W, base->*X, base->block_out, rows, error);
+  }
+};
+
+void Executor::PrepareBatchPlans() {
+  using namespace core::plan;
+  using B = BatchCall;
+  auto cache = std::make_shared<BatchPlans>();
+  cache->quantize_groups = ResolveKvarnQuantizers(options_.kvarn_bits).groups;
+  const auto& c = config();
+  cache->gdn_supported =
+      c.ssm_head_dim == 128 && c.ssm_conv_kernel == kSsmConvTaps;
+  const auto add_layer = [&](const DeviceLayer& l) {
+    const bool linear = l.linear;
+    const bool packed = !(linear ? l.ssm_in : l.attn_qkv).empty();
+    const bool grouped = (linear ? l.ssm_qkv : l.attn_q).exl3 != nullptr;
+    BatchPlans::Layer plans;
+    plans.nest = linear || (!packed && !grouped);
+    plans.query_stride =
+        2 * c.AttentionQDim() + (linear || packed ? 2 * c.AttentionKvDim() : 0);
+    if (linear) {
+      plans.qkv = packed ? &Scratch::qkvz : &Scratch::qkv;
+      plans.z = packed ? &Scratch::qkvz : &Scratch::z;
+      plans.z_offset = packed ? c.SsmConvChannels() : 0;
+      plans.qkv_stride = packed ? l.ssm_in.rows : c.SsmConvChannels();
+      plans.z_stride = packed ? l.ssm_in.rows : c.SsmValueDim();
+    }
+    const KernelTable table{
+        {"packed",
+         linear
+             ? FamilyKernel<
+                   B, &B::ProjectHooked<&DeviceLayer::ssm_in, &Scratch::qkvz>>
+             : FamilyKernel<
+                   B, &B::ProjectHooked<&DeviceLayer::attn_qkv, &Scratch::qg>>},
+        {"grouped", linear ? FamilyKernel<B, &B::GroupGdn>
+                           : FamilyKernel<B, &B::GroupAttention>},
+        {"first",
+         linear
+             ? FamilyKernel<B,
+                            &B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>
+             : FamilyKernel<B,
+                            &B::Project<&DeviceLayer::attn_q, &Scratch::qg>>},
+        {"second",
+         linear
+             ? FamilyKernel<B, &B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>
+             : FamilyKernel<B, &B::Project<&DeviceLayer::attn_k, &Scratch::k>>},
+        {"value",
+         FamilyKernel<B, &B::Project<&DeviceLayer::attn_v, &Scratch::v>>},
+        {"alpha_beta", FamilyKernel<B, &B::Project<&DeviceLayer::ssm_alpha_beta,
+                                                   &Scratch::alpha_beta>>},
+        {"terms", linear ? (packed ? FamilyKernel<B, &B::GdnTerms<true>>
+                                   : FamilyKernel<B, &B::GdnTerms<false>>)
+                         : FamilyKernel<B, &B::AttentionTerms>},
+        {"recurrence", FamilyKernel<B, &B::Recurrence>},
+        {"output",
+         linear ? FamilyKernel<B, &B::ProjectOutput<&DeviceLayer::ssm_out,
+                                                    &Scratch::gdn_out>>
+                : FamilyKernel<B, &B::ProjectOutput<&DeviceLayer::attn_out,
+                                                    &Scratch::ctx>>}};
+    const Buffer input{linear ? "gdn" : "ctx"}, output{"block_out"};
+    for (bool flag : {false, true}) {
+      plans.inputs[flag] = BuildPlan(
+          route::BatchInputs(packed, grouped, linear, flag && plans.nest),
+          table);
+      LaunchList finish{{input}, {output}, {}};
+      if (flag && linear) {
+        finish.inputs = {{"gdn_items", 0, Format::kBytes}};
+        finish.launches.push_back(
+            {"recurrence", Shape::PassRows(), finish.inputs, {input}});
+      }
+      finish.launches.push_back(
+          {"output", Shape::PassRows(), {input}, {output}});
+      plans.finish[flag] = BuildPlan(std::move(finish), table);
+    }
+    cache->layers.push_back(std::move(plans));
+  };
+  for (const auto& l : model_->layers())
+    add_layer(l);
+  const KernelTable seg_table{{"attention", FamilyKernel<B, &B::AttendSegment>},
+                              {"quantize", FamilyKernel<B, &B::FinishGroup>}};
+  const Buffer mixed{"mixed"}, ctx{"ctx"}, kv{"kv", 0, Format::kF16},
+      records{"records", 0, Format::kBytes};
+  for (bool finish : {false, true}) {
+    LaunchList list{{mixed, kv},
+                    {ctx},
+                    {{"attention", Shape::PassRows(), {mixed, kv}, {ctx, kv}}}};
+    if (finish) {
+      list.launches.push_back({"quantize", Shape::PassRows(), {kv}, {records}});
+      list.outputs.push_back(records);
+    }
+    cache->segment[finish] = BuildPlan(std::move(list), seg_table);
+  }
+  if (model_->has_mtp()) {
+    const auto& l = model_->mtp();
+    add_layer(l);
+    const bool packed = !l.attn_qkv.empty();
+    cache->mtp_cache_supported = packed || (l.attn_k.exl3 && l.attn_v.exl3);
+    if (packed) {
+      auto& kv_view = cache->kv_view;
+      kv_view = l.attn_qkv;
+      const TensorRef layout{.type = kv_view.type, .cols = kv_view.cols};
+      kv_view.data =
+          static_cast<std::uint8_t*>(kv_view.data) +
+          std::size_t{2} * config().AttentionQDim() * layout.RowBytes();
+      kv_view.rows = 2 * config().AttentionKvDim();
+    }
+    if (format_.exl3_weights)
+      cache->kv_basis =
+          std::size_t{l.attn_q.rows} + l.attn_k.rows + l.attn_v.rows;
+    const bool split = !packed && format_.exl3_weights &&
+                       !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v});
+    const KernelTable table{
+        {"kv_view", FamilyKernel<B, &B::ProjectKvView>},
+        {"kv_terms", FamilyKernel<B, &B::KvTerms>},
+        {"key",
+         FamilyKernel<B, &B::ProjectOne<&DeviceLayer::attn_k, &Scratch::k>>},
+        {"value",
+         FamilyKernel<B, &B::ProjectOne<&DeviceLayer::attn_v, &Scratch::v>>},
+        {"group_kv", FamilyKernel<B, &B::GroupKv>},
+        {"index",
+         FamilyKernel<
+             B, &B::ProjectHooked<&DeviceLayer::indexer_k, &Scratch::ik>>},
+        {"prepare_packed", FamilyKernel<B, &B::PreparePacked>},
+        {"prepare_separate", FamilyKernel<B, &B::PrepareSeparate>},
+        {"store", FamilyKernel<B, &B::StoreIndex>},
+        {"pool", FamilyKernel<B, &B::PoolIndex>},
+        {"compact", FamilyKernel<B, &B::Compact>},
+        {"tail", FamilyKernel<B, &B::ProjectTail>},
+        {"single_tail", FamilyKernel<B, &B::ProjectSingleTail>}};
+    const Buffer k{"k"}, v{"v"}, stack{"packed_kv"}, ik{"index_key"},
+        out{"block_out"};
+    for (bool phase : {false, true}) {
+      for (bool index : {false, true}) {
+        LaunchList list{
+            {mixed},
+            packed ? std::vector<Buffer>{stack} : std::vector<Buffer>{k, v},
+            {}};
+        if (packed) {
+          list.launches.push_back(
+              {"kv_view", Shape::PassRows(), {mixed}, {stack}});
+          list.launches.push_back(
+              {"kv_terms", Shape::PassRows(), {mixed, stack}, {stack}});
+        } else if (!phase && split) {
+          list.launches.push_back({"key", Shape::PassRows(), {mixed}, {k}});
+          list.launches.push_back({"value", Shape::PassRows(), {mixed}, {v}});
+        } else
+          list.launches.push_back(
+              {"group_kv", Shape::PassRows(), {mixed}, {k, v}});
+        if (index) {
+          list.launches.push_back({"index", Shape::PassRows(), {mixed}, {ik}});
+          list.outputs.push_back(ik);
+        }
+        cache->mtp_kv[phase][index] = BuildPlan(std::move(list), table);
+      }
+    }
+    for (bool index : {false, true})
+      for (bool sparse : {false, true})
+        cache->mtp_store[index][sparse] =
+            BuildPlan(route::MtpCacheStores(packed, index, sparse), table);
+    for (bool compact : {false, true}) {
+      const Buffer res{"mtp_res"}, inject{"inject"};
+      LaunchList list{{ctx, res, inject}, {out}, {}};
+      if (compact)
+        list.launches.push_back(
+            {"compact", Shape::PassRows(), list.inputs, list.inputs});
+      list.launches.push_back({"tail", Shape::PassRows(), {ctx}, {out}});
+      cache->mtp_tail[compact] = BuildPlan(std::move(list), table);
+    }
+    cache->mtp_single_tail = BuildPlan(
+        {{ctx}, {out}, {{"single_tail", Shape::PassRows(), {ctx}, {out}}}},
+        table);
+  }
+  batch_plans_ = std::move(cache);
+}
+
+bool Executor::MtpCacheSupported() const {
+  return batch_plans_->mtp_cache_supported;
+}
+
+bool Executor::MtpKvProjection(const DeviceLayer& l, std::uint32_t rows,
+                               bool project_index, std::string* error) const {
+  BatchCall call{*this, l, rows, error};
+  return RunLayerPlan(batch_plans_->mtp_kv[prefill_phase][project_index], &call,
+                      error);
+}
+
+bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
+                                 std::uint32_t rows, std::uint32_t pos,
+                                 std::uint32_t pool, bool project_index,
+                                 std::string* error) const {
+  BatchCall call{*this, l, rows, error};
+  call.session = &session;
+  call.pool = pool;
+  return RunLayerPlan(
+      batch_plans_
+          ->mtp_store[project_index][pos + rows > config().indexer_top_k],
+      &call, error);
+}
+
+bool Executor::ProjectMtpTail(const DeviceLayer& l, std::uint32_t rows,
+                              std::string* error) const {
+  BatchCall call{*this, l, rows, error};
+  return RunLayerPlan(batch_plans_->mtp_single_tail, &call, error);
+}
+
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) const {
   DiagnosticPhase diagnostic(
@@ -363,8 +746,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   if (rows > scratch_rows_)
     return Fail(error, "MTP body batch exceeds executor capacity");
   const auto& l = model_->mtp();
-  const bool kv_route = !l.attn_qkv.empty() ||
-                        (l.attn_k.exl3 != nullptr && l.attn_v.exl3 != nullptr);
+  const bool kv_route = MtpCacheSupported();
   const auto kv_only_items = static_cast<std::size_t>(std::ranges::count_if(
       items, [](const auto& item) { return item.kv_only; }));
   if (kv_only_items >= 2 && kv_only_items != items.size())
@@ -501,8 +883,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       auto view = RowScratch(base, offsets[i]);
-      if (l.attn_qkv.empty())
-        view.qg = base.qg + std::size_t{offsets[i]} * 2 * c.AttentionQDim();
+      view.qg = base.qg + std::size_t{offsets[i]} *
+                              batch_plans_->layers.back().query_stride;
       UseScratch(view);
       if (!session.CheckCancellation(nullptr)) {
         if (!Check(hipMemsetAsync(
@@ -550,32 +932,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         lora_spans[i].first = static_cast<std::uint32_t>(i + 1);
       lora_tail.emplace(*this, std::span(lora_spans.data(), items.size()));
     }
-    auto compact = [&] {
-      // Inject rows move down within their own buffer; the final source of
-      // a later session is always above the current destination.
-      for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto r = final_rows[i];
-        const auto copy = [&](float* dst, const float* src, std::size_t width) {
-          if (dst + i * width == src + r * width)
-            return true;
-          return Check(hipMemcpyAsync(dst + i * width, src + r * width,
-                                      width * sizeof(float),
-                                      hipMemcpyDeviceToDevice, stream_),
-                       error);
-        };
-        if (!copy(tail.mtp_res, base.mtp_res, c.HcDim()) ||
-            !copy(tail.ctx, base.ctx, c.AttentionQDim()) ||
-            !copy(tail.inject, base.inject, c.hc_count * handoff_.inject_parts))
-          return false;
-      }
-      return true;
-    };
-    auto project = [&] {
-      UseScratch(tail);
-      return DenseBatch(l.attn_out, tail.ctx, tail.block_out, tail_rows, error);
-    };
-    if (!(compact_tail ? RunMainPlan(tail_rows, error, compact, project)
-                       : RunMainPlan(tail_rows, error, project)))
+    BatchCall call{*this, l, tail_rows, error};
+    call.base = &base;
+    call.tail = &tail;
+    call.final_rows = std::span(final_rows).first(items.size());
+    if (!RunLayerPlan(batch_plans_->mtp_tail[compact_tail], &call, error))
       return false;
     CombineBatch(tail.mtp_res, l.hc_ffn.norm.f32(), tail_rows);
     if (!HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
@@ -952,56 +1313,15 @@ bool Executor::DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
 
 bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
                                   std::string* error, bool cache_only) const {
-  const auto* x = s_.mixed;
   if (cache_only)
-    return RunMainPlan(
-        rows, error, [&] { return MtpKvProjection(l, x, rows, error); },
-        [&] { return DenseBatch(l.indexer_k, x, s_.ik, rows, error); });
-  const auto& packed_weight = l.linear ? l.ssm_in : l.attn_qkv;
-  const auto& w1 = l.linear ? l.ssm_qkv : l.attn_q;
-  const auto& w2 = l.linear ? l.ssm_gate : l.attn_k;
-  float* y1 = l.linear ? s_.qkv : s_.qg;
-  float* y2 = l.linear ? s_.z : s_.k;
-  const bool packed = !packed_weight.empty();
-  const bool grouped = w1.exl3 != nullptr;
-  // Only the ungrouped attention projections and the GDN set (which adds
-  // alpha/beta) share a hook; stacked and EXL3 attention hook internally.
+    return MtpKvProjection(l, rows, true, error);
+  const auto& plans = batch_plans_->layers[LayerIndex(l)];
   std::optional<LoraNest> nest;
-  if (l.linear || (!packed && !grouped))
+  if (plans.nest)
     nest.emplace(*this);
-  auto stack = [&] {
-    return DenseBatch(packed_weight, x, l.linear ? s_.qkvz : s_.qg, rows,
-                      error);
-  };
-  auto group = [&] {
-    return l.linear ? Exl3Group({&w1, &w2}, {y1, y2}, x, rows, error)
-                    : Exl3Group({&w1, &w2, &l.attn_v}, {y1, y2, s_.v}, x, rows,
-                                error);
-  };
-  const auto dense = [&](const DeviceTensor& w, float* y) {
-    return [&, y] { return DenseBatchImpl(w, x, y, rows, error); };
-  };
-  auto first = dense(w1, y1), second = dense(w2, y2),
-       value = dense(l.attn_v, s_.v),
-       alpha_beta = dense(l.ssm_alpha_beta, s_.alpha_beta);
-  auto adapt = [&] {
-    if (!l.linear)
-      return LoraAfterGroup(stream_, {&w1, &w2, &l.attn_v}, {y1, y2, s_.v}, x,
-                            rows, error);
-    return LoraAfterGroup(stream_, {&l.ssm_in, &w1, &w2, &l.ssm_alpha_beta},
-                          {packed ? s_.qkvz : nullptr, packed ? nullptr : y1,
-                           packed ? nullptr : y2, s_.alpha_beta},
-                          x, rows, error);
-  };
-  using core::plan::Step;
-  const auto bind = [&](auto& op) { return Step::Bind(op, {rows}); };
-  std::array<Step, 4> steps;
-  std::size_t count = 0;
-  route::ScheduleBatchInputs(
-      packed, grouped, l.linear, nest && nest->outer && lora_pass_.active,
-      bind(stack), bind(group), bind(first), bind(second), bind(value),
-      bind(alpha_beta), bind(adapt), [&](Step op) { steps[count++] = op; });
-  return RunLayerPlan(std::span(steps).first(count), error);
+  BatchCall call{*this, l, rows, error};
+  return RunLayerPlan(plans.inputs[nest && nest->outer && lora_pass_.active],
+                      &call, error);
 }
 
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
@@ -1360,8 +1680,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   if (!AllocateBatch(error)) {
     return false;
   }
-  const bool batch_gdn =
-      items.size() > 1 && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4;
+  const bool batch_gdn = items.size() > 1 && batch_plans_->gdn_supported;
   if (ple_pending_ && !WaitPle(error)) {
     return false;
   }
@@ -1551,10 +1870,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         auto& session = *item.session;
         const auto n = static_cast<std::uint32_t>(item.tokens.size());
         auto view = RowScratch(base, offsets[i]);
-        if (!l.linear && l.attn_qkv.empty()) {
-          view.qg = base.qg + static_cast<std::size_t>(offsets[i]) * 2 *
-                                  c.AttentionQDim();
-        }
+        const auto& layout = batch_plans_->layers[il];
+        view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
         UseScratch(view);
         // Attention's own projections (the indexer) cover this session's
         // rows only.
@@ -1616,8 +1933,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
           if (batch_gdn) {
             const auto& state = session.linear_[il];
             batch_gdn_host_[il * kBatchSessions + i] = {
-                l.ssm_in.empty() ? view.qkv : view.qkvz,
-                l.ssm_in.empty() ? view.z : view.qkvz + c.SsmConvChannels(),
+                view.*layout.qkv, view.*layout.z + layout.z_offset,
                 view.alpha_beta, state.conv_state,
                 // Short convolution saves history in registers, so each
                 // request needs only its own token rows of staging.
@@ -1639,63 +1955,38 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
             const auto& seg = segs[s];
             if (wide) {
               auto seg_view = RowScratch(base, seg.offset);
-              if (l.attn_qkv.empty())
-                seg_view.qg = base.qg + static_cast<std::size_t>(seg.offset) *
-                                            2 * c.AttentionQDim();
+              seg_view.qg =
+                  base.qg + std::size_t{seg.offset} * layout.query_stride;
               UseScratch(seg_view);
             }
             const auto pool = seg.sparse && seg.complete > seg.blocks
                                   ? seg.complete - seg.blocks
                                   : 0;
-            auto attend = [&] {
-              return Attention(l, attention, s_.mixed, s_.block_out, seg.count,
-                               seg.position, seg.first_block, seg.start, pool,
-                               session.max_context_, seg.sparse, error, false,
-                               true, false);
-            };
+            BatchCall call{*this, l, seg.count, error};
+            call.session = &session;
+            call.layer = il;
+            call.start = seg.start;
+            call.pool = pool;
+            call.position = seg.position;
+            call.first_block = seg.first_block;
+            call.sparse = seg.sparse;
             // Finish this group before the next verification segment reads it.
-            const auto end = seg.start + seg.count;
-            auto quantize = [&] {
-              KvarnQuantizeGroups(attention.kvarn_k, attention.kvarn_v, 0,
-                                  attention.kvarn_records, 0,
-                                  attention.kv_blocks, c.num_kv_heads, 1,
-                                  (end >> hip::kKvarnGroupShift) - 1, 1,
-                                  stream_, kKvarnRingRows, options_.kvarn_bits);
-              return true;
-            };
-            if (attention.kvarn_k && s + 1 < count && KvarnEndsGroup(end)) {
-              if (!RunMainPlan(seg.count, error, attend, quantize))
-                return false;
-            } else if (!attend()) {
+            const bool finish = attention.kvarn_k && s + 1 < count &&
+                                KvarnEndsGroup(seg.start + seg.count);
+            if (!RunLayerPlan(batch_plans_->segment[finish], &call, error))
               return false;
-            }
           }
         }
       }
-      auto recurrent = [&] {
-        return GatedDeltaNetBatch(
-                   batch_gdn_ + il * kBatchSessions, items.size(), max_tokens,
-                   gdn_active,
-                   l.ssm_in.empty() ? c.SsmConvChannels() : l.ssm_in.rows,
-                   l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows,
-                   l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
-                   l.ssm_norm.f32(), c.ssm_num_k_heads, c.ssm_num_v_heads,
-                   c.rms_eps, stream_, format_.stable_conv,
-                   options_.recurrent_state) ||
-               Fail(error, "batched GatedDeltaNet launch failed");
-      };
-      auto project_output = [&] {
-        UseScratch(base);
-        return DenseBatch(l.linear ? l.ssm_out : l.attn_out,
-                          l.linear ? base.gdn_out : base.ctx, base.block_out,
-                          rows, error);
-      };
-      if (gdn_active) {
-        if (!RunMainPlan(rows, error, recurrent, project_output))
-          return false;
-      } else if (!RunMainPlan(rows, error, project_output)) {
+      BatchCall call{*this, l, rows, error};
+      call.base = &base;
+      call.layer = il;
+      call.sessions = items.size();
+      call.max_tokens = max_tokens;
+      call.active = gdn_active;
+      if (!RunLayerPlan(batch_plans_->layers[il].finish[gdn_active != 0], &call,
+                        error))
         return false;
-      }
       if (abliteration_directions_ != nullptr)
         AbliterateBatchOutput(items, offsets, base.block_out, il, false, rows);
       CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);

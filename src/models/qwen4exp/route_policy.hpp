@@ -417,10 +417,17 @@ inline constexpr std::array<QkvEpilogueInstance, 2> kQkvEpilogues = {{
 /// the query heads of one KV head over two KV heads of 256 dims at
 /// compression ratio 4 (the packed sparse window and the register-held mask
 /// words are compiled for these constants): kHeads24 attention.hip.cpp
-/// WmmaCausalAttention (GQA 12), kHeads16 qwen4/wmma_attention.hip.cpp
+/// WmmaCausalAttention (GQA 12), kHeads16 wmma_heads16.hip.cpp
 /// WmmaCausalAttention16 (GQA 8). Fallback for kNone: Attention (the
 /// per-query kernel).
 enum class WmmaPrefill : std::uint8_t { kNone, kHeads24, kHeads16 };
+
+// The two-row decode group, sparse index-list compaction and split merge
+// identify the compiled per-query launch sequence.
+constexpr unsigned PerQueryClass(bool pair, bool compact, bool merge) {
+  return unsigned(pair) | unsigned(compact) * 2 | unsigned(merge) * 4;
+}
+constexpr unsigned kPerQueryClasses = PerQueryClass(true, true, true) + 1;
 
 struct WmmaPrefillInstance {
   std::uint32_t heads;

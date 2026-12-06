@@ -259,15 +259,7 @@ bool Executor::BindLoraHooks(LoraDevice& device, std::string* error) const {
 
 route::AdaptedRoles Executor::LoraRoles(
     const DeviceLayer& layer) const noexcept {
-  const auto& layers = model_->layers();
-  std::size_t index = layers.size();
-  if (&layer != &model_->mtp()) {
-    const std::less<const DeviceLayer*> before;
-    if (before(&layer, layers.data()) ||
-        !before(&layer, layers.data() + layers.size()))
-      return 0;
-    index = static_cast<std::size_t>(&layer - layers.data());
-  }
+  const auto index = LayerIndex(layer);
   return index < lora_pass_roles_.size() ? lora_pass_roles_[index] : 0;
 }
 

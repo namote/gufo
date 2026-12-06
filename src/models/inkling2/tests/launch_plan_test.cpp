@@ -86,7 +86,16 @@ void Check(PassShape pass, bool half_controllers = true,
   }
   std::vector<size_t> trace;
   int forks = 0, joins = 0;
-  ExecutePlan(plan, &trace, [&] { ++forks; }, [&] { ++joins; });
+  ExecutePlan(
+      plan, &trace,
+      [&] {
+        ++forks;
+        return true;
+      },
+      [&] {
+        ++joins;
+        return true;
+      });
   if (forks != (pass.kind == PassKind::kPrefill ? 24 : 0) || forks != joins)
     throw std::runtime_error("incorrect side-stream schedule");
   size_t cursor = 0;

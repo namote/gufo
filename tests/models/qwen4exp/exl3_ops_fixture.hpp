@@ -116,6 +116,7 @@ struct ExecutorTestAccess {
   }
   static void SetProducerRotation(Executor& exec, bool on) {
     exec.exl3_producer_rotation_ = on;
+    exec.PrepareGdnPlans();
   }
   static std::vector<float> PrefillResiduals(const Executor& exec,
                                              unsigned rows) {
@@ -145,9 +146,18 @@ struct ExecutorTestAccess {
     struct Restore {
       Executor& exec;
       Exl3Scratch side;
-      ~Restore() { exec.exl3_side_ = side; }
-    } restore{exec, exec.exl3_side_};
+      decltype(exec.attention_plans_) attention;
+      decltype(exec.gdn_programs_) gdn;
+      ~Restore() {
+        exec.exl3_side_ = side;
+        exec.attention_plans_ = std::move(attention);
+        exec.gdn_programs_ = std::move(gdn);
+      }
+    } restore{exec, exec.exl3_side_, std::move(exec.attention_plans_),
+              std::move(exec.gdn_programs_)};
     exec.exl3_side_ = {};
+    exec.PrepareAttentionPlans();
+    exec.PrepareGdnPlans();
     return exec.Forward(session, tokens, n_logits, logits, mode, error);
   }
   static bool SideBranchAvailable(const Executor& exec) {

@@ -4,12 +4,13 @@
 // The masked causal prefill attention on the WMMA matrix cores, one body for
 // every head count route::WmmaPrefill names. Private to the units that
 // instantiate it: attention.hip.cpp (24 query heads) and
-// qwen4/wmma_attention.hip.cpp (16), so each profile's code object holds
+// wmma_heads16.hip.cpp (16), so each profile's code object holds
 // only its own instance. The 16-head instance is upstream gufo's
 // qwen4_35b_a3b change (kQueryHeads, kernels.hip.cpp@816c2f8a); the body is
 // this engine's (KVarN reads, K/V block table, packed gate stride).
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
+#include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -828,8 +829,59 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   }
 }
 
-/// The WmmaCausalAttention contract (kernels.hpp) for the instance of
-/// `kQueryHeads` heads, which route::WmmaPrefill names `kRoute`.
+// One score kernel and row packing per entry. The plan supplies compatible
+// head geometry. Context length and tile origin may change on every invocation.
+template<std::uint32_t Heads, bool Masked, int Bits>
+bool RunWmma(const float* q, const float* gate, const __half* k_cache,
+             const __half* v_cache, const std::uint32_t* mask,
+             std::uint32_t mask_words, float* out, std::uint32_t n_tokens,
+             std::uint32_t start_pos, std::uint32_t, std::uint32_t,
+             std::uint32_t, std::uint32_t, hipStream_t stream, bool last_only,
+             const std::uint32_t* kv_blocks, const KvarnReadView* kvarn,
+             std::uint32_t gate_stride) {
+  if (!n_tokens)
+    return false;
+  KvarnReadView view{};
+  if constexpr (Bits) {
+    // Each 16-key tile reads one plane. Staged chunks quantize whole groups.
+    if (kvarn->staging_first % kWmmaKeys || kvarn->quant_end % kWmmaKeys)
+      throw std::invalid_argument(
+          "KVarN staging_first and quant_end must be multiples of 16");
+    view = *kvarn;
+  }
+  if constexpr (Masked) {
+    const auto blocks =
+        (std::uint64_t{start_pos} + n_tokens + kWmmaRatio - 1) / kWmmaRatio;
+    const auto words = (blocks + 31) / 32;
+    if (words > kWmmaMaxMaskWords || words > mask_words)
+      return false;
+  }
+  constexpr unsigned rows = Masked ? 4 : kWmmaQueryRows;
+  constexpr unsigned heads_per_grid =
+      Masked ? kWmmaKvHeads : Heads / kWmmaHeads;
+  const auto first = last_only ? (n_tokens - 1) / rows : 0;
+  const dim3 grid((n_tokens + rows - 1) / rows - first, heads_per_grid);
+  hipLaunchKernelGGL(
+      (WmmaCausalAttentionKernel<Heads, rows, kWmmaKeys, Masked, Bits>), grid,
+      dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
+      out, start_pos, n_tokens, first, kv_blocks, view, gate_stride);
+  return true;
+}
+
+template<std::uint32_t Heads>
+WmmaLaunch Resolve(bool masked, int bits) {
+  const auto choose = [&]<int Bits>() -> WmmaLaunch {
+    return masked ? RunWmma<Heads, true, Bits> : RunWmma<Heads, false, Bits>;
+  };
+  if (!bits)
+    return choose.template operator()<0>();
+  WmmaLaunch result{};
+  DispatchKvarnBits(
+      bits, [&]<int Bits>() { result = choose.template operator()<Bits>(); });
+  return result;
+}
+
+// The standalone operator entry points also accept unplanned inputs.
 template<std::uint32_t kQueryHeads, route::WmmaPrefill kRoute>
 bool LaunchWmmaCausalAttention(
     const float* q, const float* gate, const __half* k_cache,
@@ -841,69 +893,14 @@ bool LaunchWmmaCausalAttention(
     std::uint32_t gate_stride) {
   static_assert(route::WmmaPrefillKernel(kQueryHeads, kWmmaKvHeads,
                                          kWmmaHeadDim, kWmmaRatio) == kRoute);
-  constexpr std::uint32_t kWmmaGqa = kQueryHeads / kWmmaKvHeads;
   if (kvarn && !SupportedKvarnBits(kvarn->bits))
     throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
-
-  if (route::WmmaPrefillKernel(heads, kv_heads, d, ratio) != kRoute ||
-      n_tokens == 0) {
+  if (route::WmmaPrefillKernel(heads, kv_heads, d, ratio) != kRoute)
     return false;
-  }
-  // A key tile resolves its rows from its first key (Tile::row), so its 16
-  // keys must read one plane: prompt chunks stage and quantize whole groups.
-  if (kvarn != nullptr && (kvarn->staging_first % kWmmaKeys != 0 ||
-                           kvarn->quant_end % kWmmaKeys != 0))
-    throw std::invalid_argument(
-        "KVarN staging_first and quant_end must be multiples of 16");
-  if (mask != nullptr) {
-    // The kernel's union mask covers the LIVE visible extent; mask_words is
-    // only the row stride and may be wider when the session capacity
-    // exceeds 262,144 tokens.
-    const std::uint64_t live_blocks =
-        (std::uint64_t{start_pos} + n_tokens + kWmmaRatio - 1) / kWmmaRatio;
-    const std::uint64_t live_words = (live_blocks + 31) / 32;
-    if (live_words > kWmmaMaxMaskWords || live_words > mask_words)
-      return false;
-  }
-  if (mask != nullptr) {
-    constexpr std::uint32_t kPackedQueries = 4;
-    const std::uint32_t first_group =
-        last_only ? (n_tokens - 1) / kPackedQueries : 0;
-    const dim3 grid(
-        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
-        kWmmaKvHeads);
-    const auto launch = [&]<int Bits>() {
-      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kQueryHeads, kPackedQueries,
-                                                    kWmmaKeys, true, Bits>),
-                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
-                         v_cache, mask, mask_words, out, start_pos, n_tokens,
-                         first_group, kv_blocks,
-                         kvarn ? *kvarn : KvarnReadView{}, gate_stride);
-    };
-    if (kvarn)
-      DispatchKvarnBits(kvarn->bits, launch);
-    else
-      launch.template operator()<0>();
-    return true;
-  }
-  const std::uint32_t first_group =
-      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
-  const dim3 grid(
-      (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
-      kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
-  const auto launch = [&]<int Bits>() {
-    hipLaunchKernelGGL((WmmaCausalAttentionKernel<kQueryHeads, kWmmaQueryRows,
-                                                  kWmmaKeys, false, Bits>),
-                       grid, dim3(kThreads), 0, stream, q, gate, k_cache,
-                       v_cache, mask, mask_words, out, start_pos, n_tokens,
-                       first_group, kv_blocks, kvarn ? *kvarn : KvarnReadView{},
-                       gate_stride);
-  };
-  if (kvarn)
-    DispatchKvarnBits(kvarn->bits, launch);
-  else
-    launch.template operator()<0>();
-  return true;
+  auto launch = Resolve<kQueryHeads>(mask != nullptr, kvarn ? kvarn->bits : 0);
+  return launch(q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens,
+                start_pos, heads, kv_heads, d, ratio, stream, last_only,
+                kv_blocks, kvarn, gate_stride);
 }
 
 }  // namespace

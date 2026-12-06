@@ -480,7 +480,7 @@ bool Executor::Exl3GroupImpl(std::initializer_list<const DeviceTensor*> weights,
 
 bool Executor::Exl3FastGroup(
     std::initializer_list<const DeviceTensor*> weights) const {
-  if (prefill_phase || weights.size() > 3)
+  if (weights.size() > 3)
     return false;
   std::array<gufo::hip::Exl3FastTarget, 3> targets{};
   std::size_t count = 0;

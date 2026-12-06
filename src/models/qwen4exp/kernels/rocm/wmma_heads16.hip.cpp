@@ -1,14 +1,18 @@
-// Masked causal prefill attention on the WMMA matrix cores for 16 query
-// heads over two KV heads (Qwen4-35B-A3B): the 16-head instance of the shared
-// body (../wmma_attention.hpp), in its own unit so only models whose route
-// policy takes route::WmmaPrefill::kHeads16 load its code object.
-
-#include "src/models/qwen4exp/kernels/rocm/wmma_attention.hpp"
+// The shared WMMA family's 16-head instance keeps its own loadable code
+// object. The original head-count specialization was introduced by upstream
+// gufo qwen4_35b_a3b at 816c2f8a.
 
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/qwen4/kernels.hpp"
+#include "src/models/qwen4exp/kernels/rocm/wmma_attention.hpp"
 
-namespace gufo::models::qwen4exp::rocm::qwen4 {
+namespace gufo::models::qwen4exp::rocm {
+
+WmmaLaunch ResolveWmma16(bool masked, int bits) {
+  return wmma_attention::Resolve<16>(masked, bits);
+}
+
+namespace qwen4 {
 
 bool WmmaCausalAttention16(const float* q, const float* gate,
                            const __half* k_cache, const __half* v_cache,
@@ -33,4 +37,5 @@ const CodeObjectAnchor kCodeObject{wmma_attention::WmmaCausalAttentionKernel<
                                        wmma_attention::kWmmaKeys, false, 0>,
                                    CodeObjectUse::kWmmaPrefillHeads16};
 
-}  // namespace gufo::models::qwen4exp::rocm::qwen4
+}  // namespace qwen4
+}  // namespace gufo::models::qwen4exp::rocm

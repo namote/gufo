@@ -1,4 +1,5 @@
 // KVarN group and pass-boundary writers.
+#include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
@@ -58,7 +59,39 @@ __launch_bounds__(512) __global__ void KvarnQuantizeBoundaryKernel(
       records + KvarnRecordOffset<Bits>(kv_blocks, kv_heads, group, kv), key);
 }
 
+template<int Bits>
+void QuantizeBoundary(const __half* k_fp16, const __half* v_fp16,
+                      std::uint8_t* records, const std::uint32_t* kv_blocks,
+                      std::uint32_t kv_heads, const std::uint32_t* start_pos,
+                      std::uint32_t n_tokens, hipStream_t stream) {
+  hipLaunchKernelGGL(KvarnQuantizeBoundaryKernel<Bits>, dim3(kv_heads, 1, 2),
+                     dim3(512), 0, stream, k_fp16, v_fp16, records, kv_blocks,
+                     kv_heads, start_pos, n_tokens);
+}
+
+template<int Bits>
+void QuantizeGroups(const __half* k_rows, const __half* v_rows,
+                    std::size_t fp16_layer_elements, std::uint8_t* records,
+                    std::size_t records_layer_pitch,
+                    const std::uint32_t* kv_blocks, std::uint32_t kv_heads,
+                    std::uint32_t layers, std::uint32_t first_group,
+                    std::uint32_t groups, hipStream_t stream,
+                    std::uint32_t staging_first) {
+  hipLaunchKernelGGL(
+      KvarnQuantizeGroupsKernel<Bits>, dim3(kv_heads, groups, 2 * layers),
+      dim3(512), 0, stream, k_rows, v_rows, fp16_layer_elements, records,
+      records_layer_pitch, kv_blocks, kv_heads, first_group, staging_first);
+}
+
 }  // namespace
+
+KvarnQuantizers ResolveKvarnQuantizers(int bits) {
+  KvarnQuantizers result{};
+  DispatchKvarnBits(bits, [&]<int Bits>() {
+    result = {QuantizeBoundary<Bits>, QuantizeGroups<Bits>};
+  });
+  return result;
+}
 
 void KvarnQuantizePassBoundary(const __half* k_fp16, const __half* v_fp16,
                                std::uint8_t* records,
@@ -69,12 +102,8 @@ void KvarnQuantizePassBoundary(const __half* k_fp16, const __half* v_fp16,
                                int bits) {
   if (n_tokens == 0)
     return;
-  const auto launch = [&]<int Bits>() {
-    hipLaunchKernelGGL(KvarnQuantizeBoundaryKernel<Bits>, dim3(kv_heads, 1, 2),
-                       dim3(512), 0, stream, k_fp16, v_fp16, records, kv_blocks,
-                       kv_heads, start_pos, n_tokens);
-  };
-  DispatchKvarnBits(bits, launch);
+  ResolveKvarnQuantizers(bits).boundary(k_fp16, v_fp16, records, kv_blocks,
+                                        kv_heads, start_pos, n_tokens, stream);
 }
 
 void KvarnQuantizeGroups(const __half* k_rows, const __half* v_rows,
@@ -88,13 +117,9 @@ void KvarnQuantizeGroups(const __half* k_rows, const __half* v_rows,
     return;
   if (first_group == 0)
     throw std::invalid_argument("KVarN group 0 is the FP16 sink");
-  const auto launch = [&]<int Bits>() {
-    hipLaunchKernelGGL(
-        KvarnQuantizeGroupsKernel<Bits>, dim3(kv_heads, groups, 2 * layers),
-        dim3(512), 0, stream, k_rows, v_rows, fp16_layer_elements, records,
-        records_layer_pitch, kv_blocks, kv_heads, first_group, staging_first);
-  };
-  DispatchKvarnBits(bits, launch);
+  ResolveKvarnQuantizers(bits).groups(
+      k_rows, v_rows, fp16_layer_elements, records, records_layer_pitch,
+      kv_blocks, kv_heads, layers, first_group, groups, stream, staging_first);
 }
 
 // Loaded at executor creation (code_objects.hpp).

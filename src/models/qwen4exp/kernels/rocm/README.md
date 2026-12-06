@@ -25,7 +25,7 @@ translation unit holds one stage:
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
 | `kernels_internal.hpp` | Private device helpers shared by the TUs above |
 | `mmq/` | Quantized GEMMs adapted from llama.cpp ([VENDOR.md](mmq/VENDOR.md)), and the native Q6_K output-head GEMV imported from upstream gufo |
-| `wmma_attention.hpp` | The WMMA causal prefill attention body, instantiated per head count by `attention.hip.cpp` (24) and `qwen4/wmma_attention.hip.cpp` (16) |
+| `wmma_attention.hpp` | The WMMA causal prefill attention body, instantiated per head count by `attention.hip.cpp` (24) and `wmma_heads16.hip.cpp` (16) |
 | `code_objects.hpp`, `code_object_routes.hpp` | Code-object anchors and the route-keyed choice of the units a model loads |
 | [`qwen4/`](qwen4/README.md) | Kernels of the Qwen4 profile imported from upstream gufo, each with its `path@commit` provenance |
 

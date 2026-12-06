@@ -560,39 +560,29 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
   }
 }
 
-}  // namespace
-
-void Attention(const float* q, const __half* k_cache, const __half* v_cache,
-               const std::uint32_t* mask, std::uint32_t mask_words, float* out,
-               float* partials, std::uint32_t splits, std::uint32_t n_tokens,
-               const std::uint32_t* start_pos, std::uint32_t heads,
-               std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
-               hipStream_t stream, std::uint32_t* lists, std::uint32_t* counts,
-               std::uint32_t list_capacity, const std::uint32_t* kv_blocks,
-               const KvarnReadView* kvarn, std::uint32_t dense_prefix) {
-  if (kvarn && !SupportedKvarnBits(kvarn->bits))
-    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
-
-  // The kernel is written for 256-wide heads, and its blocks take two or
-  // four query heads that share one KV head.
-  if (d != 256)
-    throw std::invalid_argument("Attention requires 256-wide heads");
-  if (kv_heads == 0 || heads % kv_heads != 0 || (heads / kv_heads) % 4 != 0)
-    throw std::invalid_argument(
-        "Attention requires a multiple of 4 query heads per KV head");
-  const std::uint32_t z = partials != nullptr ? std::max(splits, 1u) : 1u;
-  if (ratio != 4 || mask == nullptr || lists == nullptr || counts == nullptr ||
-      list_capacity == 0) {
-    lists = nullptr;
-    counts = nullptr;
-    list_capacity = 0;
-  }
-  if (lists != nullptr) {
-    // Compact each row's selection once; the attention blocks of every head
-    // and split then read the list. Both launches read *start_pos on device.
+template<unsigned Class, int Bits>
+void LaunchPerQuery(const float* q, const __half* k_cache,
+                    const __half* v_cache, const std::uint32_t* mask,
+                    std::uint32_t mask_words, float* out, float* partials,
+                    std::uint32_t splits, std::uint32_t n_tokens,
+                    const std::uint32_t* start_pos, std::uint32_t heads,
+                    std::uint32_t kv_heads, std::uint32_t d,
+                    std::uint32_t ratio, hipStream_t stream,
+                    std::uint32_t* lists, std::uint32_t* counts,
+                    std::uint32_t list_capacity, const std::uint32_t* kv_blocks,
+                    const KvarnReadView* kvarn, std::uint32_t dense_prefix) {
+  constexpr bool compact = (Class & 2) != 0;
+  constexpr bool merge = (Class & 4) != 0;
+  constexpr unsigned Group = (Class & 1) ? 2 : 4;
+  const auto z = merge ? splits : 1u;
+  if constexpr (compact) {
     hipLaunchKernelGGL(CompactSelectionKernel, dim3(n_tokens), dim3(kThreads),
                        0, stream, mask, mask_words, start_pos, ratio, lists,
                        counts, list_capacity);
+  } else {
+    lists = nullptr;
+    counts = nullptr;
+    list_capacity = 0;
   }
   // Query heads sharing a KV head share each block's K/V loads. Two per
   // block keep enough blocks in flight for one or two rows; four suit wider
@@ -604,26 +594,76 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
     k_cache = kvarn->k_fp16;
     v_cache = kvarn->v_fp16;
   }
-  const auto launch = [&](auto kernel, std::uint32_t group) {
-    hipLaunchKernelGGL(kernel, dim3(heads / group, n_tokens, z), dim3(kThreads),
-                       0, stream, q, k_cache, v_cache, mask, mask_words, out,
-                       partials, start_pos, heads, kv_heads, d, ratio, lists,
-                       counts, list_capacity, kv_blocks, view, dense_prefix);
-  };
-  const auto launch_attention = [&]<int Bits>() {
-    if (n_tokens <= 2)
-      launch(AttentionKernel<2, Bits>, 2);
-    else
-      launch(AttentionKernel<4, Bits>, 4);
-  };
-  if (kvarn)
-    DispatchKvarnBits(kvarn->bits, launch_attention);
-  else
-    launch_attention.template operator()<0>();
-  if (z > 1) {
+  hipLaunchKernelGGL((AttentionKernel<Group, Bits>),
+                     dim3(heads / Group, n_tokens, z), dim3(kThreads), 0,
+                     stream, q, k_cache, v_cache, mask, mask_words, out,
+                     partials, start_pos, heads, kv_heads, d, ratio, lists,
+                     counts, list_capacity, kv_blocks, view, dense_prefix);
+  if constexpr (merge)
     hipLaunchKernelGGL(AttentionMergeKernel, dim3(heads, n_tokens),
                        dim3(kThreads), 0, stream, partials, out, heads, d, z);
+}
+template<int Bits>
+PerQueryLaunch QueryForShape(unsigned shape) {
+  constexpr auto table = []<std::size_t... I>(std::index_sequence<I...>) {
+    return std::array<PerQueryLaunch, sizeof...(I)>{LaunchPerQuery<I, Bits>...};
+  }(std::make_index_sequence<route::kPerQueryClasses>{});
+  return table.at(shape);
+}
+}  // namespace
+
+PerQueryLaunch ResolvePerQuery(unsigned shape, int bits, std::uint32_t heads,
+                               std::uint32_t kv_heads, std::uint32_t d) {
+  // The kernel is written for 256-wide heads, and its blocks take two or
+  // four query heads that share one KV head.
+  if (d != 256)
+    throw std::invalid_argument("Attention requires 256-wide heads");
+  if (kv_heads == 0 || heads % kv_heads != 0 || (heads / kv_heads) % 4 != 0)
+    throw std::invalid_argument(
+        "Attention requires a multiple of 4 query heads per KV head");
+
+  if (!bits)
+    return QueryForShape<0>(shape);
+  PerQueryLaunch launch{};
+  DispatchKvarnBits(bits,
+                    [&]<int Bits>() { launch = QueryForShape<Bits>(shape); });
+  return launch;
+}
+
+void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+               const std::uint32_t* mask, std::uint32_t mask_words, float* out,
+               float* partials, std::uint32_t splits, std::uint32_t n_tokens,
+               const std::uint32_t* start_pos, std::uint32_t heads,
+               std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
+               hipStream_t stream, std::uint32_t* lists, std::uint32_t* counts,
+               std::uint32_t list_capacity, const std::uint32_t* kv_blocks,
+               const KvarnReadView* kvarn, std::uint32_t dense_prefix) {
+  if (kvarn && !SupportedKvarnBits(kvarn->bits))
+    throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
+  const std::uint32_t z = partials != nullptr ? std::max(splits, 1u) : 1u;
+  const auto shape = route::PerQueryClass(
+      n_tokens <= 2, ratio == 4 && mask && lists && counts && list_capacity,
+      z > 1);
+  ResolvePerQuery(shape, kvarn ? kvarn->bits : 0, heads, kv_heads, d)(
+      q, k_cache, v_cache, mask, mask_words, out, partials, z, n_tokens,
+      start_pos, heads, kv_heads, d, ratio, stream, lists, counts,
+      list_capacity, kv_blocks, kvarn, dense_prefix);
+}
+
+// The 16-head template lives in its own lazily loaded code object.
+WmmaLaunch ResolveWmma16(bool masked, int bits);
+
+WmmaLaunch ResolveWmmaAttention(route::WmmaPrefill profile, bool masked,
+                                int kvarn_bits) {
+  switch (profile) {
+    case route::WmmaPrefill::kHeads24:
+      return wmma_attention::Resolve<24>(masked, kvarn_bits);
+    case route::WmmaPrefill::kHeads16:
+      return ResolveWmma16(masked, kvarn_bits);
+    case route::WmmaPrefill::kNone:
+      return nullptr;
   }
+  return nullptr;
 }
 
 bool WmmaCausalAttention(const float* q, const float* gate,

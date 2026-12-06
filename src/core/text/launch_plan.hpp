@@ -8,7 +8,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -31,6 +30,14 @@ struct Buffer {
 };
 struct Shape {
   std::uint32_t rows{}, cols{}, inner{}, first_row{};
+  // A cached layer fragment takes its row extent from its invocation.
+  bool from_pass{};
+  std::uint32_t range{};  // Index into the invocation's row ranges.
+  static constexpr Shape PassRows(std::uint32_t cols = 0,
+                                  std::uint32_t inner = 0,
+                                  std::uint32_t range = 0) {
+    return {0, cols, inner, 0, true, range};
+  }
 };
 enum class Lane { kMain, kSide };
 
@@ -46,9 +53,19 @@ struct LaunchOp {
 
 using Launch = LaunchOp<std::string_view>;
 struct BoundLaunch;
-using Kernel = void (*)(void*, const BoundLaunch&);
+using Kernel = bool (*)(void*, const BoundLaunch&);
 struct BoundLaunch : LaunchOp<Kernel> {};
 using KernelTable = std::map<std::string_view, Kernel>;
+
+// Type erase a family method when registering its kernel at load time.
+template<class Frame, auto Method>
+constexpr Kernel FamilyKernel = [](void* context, const BoundLaunch& op) {
+  auto& frame = *static_cast<Frame*>(context);
+  if constexpr (requires { (frame.*Method)(op); })
+    return (frame.*Method)(op);
+  else
+    return (frame.*Method)();
+};
 
 // The model supplies its unfused launches in execution order.
 struct LaunchList {
@@ -170,14 +187,11 @@ inline void ValidatePassShape(const Capacities& capacity, PassShape pass) {
 }
 
 inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
-                                          const Capacities& capacity,
-                                          PassShape pass,
                                           const KernelTable& kernels,
                                           std::span<const Rewrite> rules = {}) {
-  ValidatePassShape(capacity, pass);
   Slots available = Bindings(graph.inputs);
   auto validate = [](const Launch& op) {
-    if (op.kernel.empty() || !op.shape.rows)
+    if (op.kernel.empty() || (op.shape.rows == 0) != op.shape.from_pass)
       throw std::invalid_argument("invalid launch");
   };
   for (const auto& op : graph.launches) {
@@ -239,34 +253,52 @@ inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
   }
   return result;
 }
-// A host-bound family launch. The callable binds its actual buffer views and
-// must outlive this synchronous traversal (device work may queue normally).
-struct Step {
-  const void* buffers{};
-  bool (*kernel)(const void*, const Shape&){};
-  Shape shape{};
-  Lane lane{Lane::kMain};
-  bool join_before{};
+inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
+                                          const Capacities& capacity,
+                                          PassShape pass,
+                                          const KernelTable& kernels,
+                                          std::span<const Rewrite> rules = {}) {
+  ValidatePassShape(capacity, pass);
+  return BuildPlan(std::move(graph), kernels, rules);
+}
 
-  template<class F>
-  static Step Bind(F& call, Shape shape, Lane lane = Lane::kMain,
-                   bool join_before = false) {
-    return {&call,
-            [](const void* ptr, const Shape& s) {
-              const auto& f = *static_cast<const F*>(ptr);
-              if constexpr (std::is_invocable_v<const F&, const Shape&>)
-                return f(s);
-              else
-                return f();
-            },
-            shape, lane, join_before};
+// Bind each distinct launch layout once. A pass supplies only its shape-class
+// bits at execution, including for decode. The layout map owns stable entries.
+template<class Layout>
+class PlanCache {
+public:
+  struct Program {
+    Layout layout;
+    std::vector<BoundLaunch> launches;
+  };
+  template<class Classify, class Build>
+  PlanCache(unsigned mask, Classify classify, Build build)
+      : mask_(mask), index_(std::size_t{mask} + 1) {
+    for (unsigned key = mask;; key = (key - 1) & mask) {
+      const auto layout = classify(key);
+      auto [it, added] = programs_.try_emplace(layout);
+      if (added)
+        it->second = {layout, build(layout)};
+      index_[key] = &it->second;
+      if (!key)
+        break;
+    }
   }
+  PlanCache(const PlanCache&) = delete;
+  PlanCache& operator=(const PlanCache&) = delete;
+  const Program& operator[](unsigned key) const { return *index_[key & mask_]; }
+
+private:
+  unsigned mask_;
+  std::map<Layout, Program> programs_;
+  std::vector<const Program*> index_;
 };
 
-// Fork orders side after main. Join orders main after side and owns backend
-// recovery if ordering fails. On a failed launch the tail never executes.
-template<class Op, class Run, class Fork, class Join>
-bool ExecuteSteps(std::span<const Op> plan, Run run, Fork fork, Join join) {
+// Fork orders side after main. Join owns backend recovery if ordering fails.
+// A failed launch drains any open side lane before releasing the call frame.
+template<class Fork, class Join>
+bool ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
+                 Join join) {
   bool side_open = false;
   try {
     for (const auto& op : plan) {
@@ -280,7 +312,7 @@ bool ExecuteSteps(std::span<const Op> plan, Run run, Fork fork, Join join) {
           return false;
         side_open = true;
       }
-      if (!run(op)) {
+      if (!op.kernel(context, op)) {
         if (side_open) {
           side_open = false;
           join();
@@ -296,29 +328,4 @@ bool ExecuteSteps(std::span<const Op> plan, Run run, Fork fork, Join join) {
   return !side_open || join();
 }
 
-template<class Fork, class Join>
-bool ExecutePlan(std::span<const Step> steps, Fork fork, Join join) {
-  return ExecuteSteps(
-      steps, [](const Step& op) { return op.kernel(op.buffers, op.shape); },
-      fork, join);
-}
-
-template<class Fork, class Join>
-void ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
-                 Join join) {
-  ExecuteSteps(
-      plan,
-      [&](const BoundLaunch& op) {
-        op.kernel(context, op);
-        return true;
-      },
-      [&] {
-        fork();
-        return true;
-      },
-      [&] {
-        join();
-        return true;
-      });
-}
 }  // namespace gufo::core::plan

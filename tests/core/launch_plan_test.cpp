@@ -81,6 +81,16 @@ int main() {
   rejects();
 
   pass = {PassKind::kPrefill, 2, 1, 10};
+  graph.launches[0].shape.rows = 0;
+  rejects();
+  graph.launches[0].shape = Shape::PassRows(128, 1, 2);
+  const auto fragment = BuildPlan(graph, kernels);
+  if (!fragment.front().shape.from_pass || fragment.front().shape.range != 2)
+    throw std::runtime_error("lost pass-relative row range");
+  graph.launches[0].shape.rows = 2;
+  rejects();
+  graph.launches[0].shape = shape;
+
   // Rewrites keep the lane and join. A main consumer needs an explicit
   // join even when linear launch order happens to put its producer first.
   const auto side = Lane::kSide;
@@ -112,8 +122,15 @@ int main() {
   for (int pass_index = 0; pass_index < 2; ++pass_index) {
     trace.clear();
     ExecutePlan(
-        bound, &trace, [&] { trace.push_back(5); },
-        [&] { trace.push_back(6); });
+        bound, &trace,
+        [&] {
+          trace.push_back(5);
+          return true;
+        },
+        [&] {
+          trace.push_back(6);
+          return true;
+        });
     if (trace != std::vector<std::size_t>{5, 2, 3, 6, 4})
       throw std::runtime_error("unexpected fork, launch or join");
   }
@@ -121,12 +138,17 @@ int main() {
   // Failure before the join still drains the side lane; a failing join
   // itself is issued exactly once.
   auto failing = bound;
-  failing[1].kernel = [](void*, const BoundLaunch&) {
+  failing[1].kernel = [](void*, const BoundLaunch&) -> bool {
     throw std::domain_error("kernel");
   };
   std::size_t joins = 0;
   try {
-    ExecutePlan(failing, &trace, [] {}, [&] { ++joins; });
+    ExecutePlan(
+        failing, &trace, [] { return true; },
+        [&] {
+          ++joins;
+          return true;
+        });
     throw std::runtime_error("kernel failure was suppressed");
   } catch (const std::domain_error&) {
   }
@@ -135,8 +157,8 @@ int main() {
   joins = 0;
   try {
     ExecutePlan(
-        bound, &trace, [] {},
-        [&] {
+        bound, &trace, [] { return true; },
+        [&]() -> bool {
           ++joins;
           throw std::domain_error("join");
         });
@@ -148,34 +170,46 @@ int main() {
 
   // A bound buffer and tile survive side overlap. Rejecting a launch or
   // fork prevents the consumer from reading the unwritten rows.
-  int value = 0;
-  const auto side_write = [&](const Shape& tile) {
-    value += tile.first_row;
-    return true;
-  };
-  bool accepted = false;
-  const auto main_work = [&] { return accepted; };
-  const auto consume = [&] {
-    value *= 2;
-    return true;
-  };
-  const std::array steps{Step::Bind(side_write, {1, 1, 1, 3}, Lane::kSide),
-                         Step::Bind(main_work, {1}),
-                         Step::Bind(consume, {1}, Lane::kMain, true)};
+  struct Frame {
+    int value{};
+    bool accepted{};
+  } frame;
+  const KernelTable families{{"side_write",
+                              [](void* ctx, const BoundLaunch& op) {
+                                static_cast<Frame*>(ctx)->value +=
+                                    op.shape.first_row;
+                                return true;
+                              }},
+                             {"main_work",
+                              [](void* ctx, const BoundLaunch&) {
+                                return static_cast<Frame*>(ctx)->accepted;
+                              }},
+                             {"consume", [](void* ctx, const BoundLaunch&) {
+                                static_cast<Frame*>(ctx)->value *= 2;
+                                return true;
+                              }}};
+  const LaunchList sequence{
+      {x},
+      {packed},
+      {{"side_write", {1, 1, 1, 3}, {x}, {packed}, 0, Lane::kSide},
+       {"main_work", {1}, {x}, {}},
+       {"consume", {1}, {packed}, {packed}, 0, Lane::kMain, true}}};
+  const auto steps = BuildPlan(sequence, cap, pass, families);
   for (bool fork_ok : {false, true}) {
     joins = 0;
     if (ExecutePlan(
-            steps, [&] { return fork_ok; },
+            steps, &frame, [&] { return fork_ok; },
             [&] {
               ++joins;
               return true;
             }) ||
-        joins != static_cast<unsigned>(fork_ok) || value != (fork_ok ? 3 : 0))
+        joins != static_cast<unsigned>(fork_ok) ||
+        frame.value != (fork_ok ? 3 : 0))
       throw std::runtime_error("failed bound step ran its consumer");
   }
-  accepted = true;
+  frame.accepted = true;
   if (!ExecutePlan(
-          steps, [] { return true; }, [] { return true; }) ||
-      value != 12)
+          steps, &frame, [] { return true; }, [] { return true; }) ||
+      frame.value != 12)
     throw std::runtime_error("bound step lost its tile or buffer");
 }

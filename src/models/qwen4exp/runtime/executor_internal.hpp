@@ -277,13 +277,6 @@ inline std::size_t KvarnFp16Elements(const Config& c) {
 
 }  // namespace
 
-template<class... F>
-bool Executor::RunMainPlan(std::uint32_t rows, std::string* error,
-                           F&&... launch) const {
-  const std::array steps{core::plan::Step::Bind(launch, {rows})...};
-  return RunLayerPlan(steps, error);
-}
-
 template<class Enqueue>
 bool Executor::ForkSide(Enqueue&& enqueue, std::string* error) const {
   if (!BeginSide(error))

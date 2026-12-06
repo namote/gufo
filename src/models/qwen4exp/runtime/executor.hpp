@@ -46,7 +46,7 @@
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 
 namespace gufo::core::plan {
-struct Step;
+struct BoundLaunch;
 }
 
 namespace gufo::models::qwen4exp::rocm {
@@ -1255,6 +1255,8 @@ private:
     LoraNest(const LoraNest&) = delete;
     LoraNest& operator=(const LoraNest&) = delete;
   };
+  /// Trunk ordinal, followed by the MTP block. A foreign layer has no slot.
+  [[nodiscard]] std::size_t LayerIndex(const DeviceLayer& layer) const noexcept;
   /// The pass's adapted roles in `layer` (a model layer or the MTP block).
   [[nodiscard]] route::AdaptedRoles LoraRoles(
       const DeviceLayer& layer) const noexcept;
@@ -1495,8 +1497,11 @@ private:
                              std::string* error_msg) const;
   /// Cache-only MTP uses the packed GGUF slice or the separate EXL3 K/V
   /// group. Separate outputs retain the full attention path's arithmetic.
-  bool MtpKvProjection(const DeviceLayer& layer, const float* x,
-                       std::uint32_t rows, std::string* error_msg) const;
+  bool MtpKvProjection(const DeviceLayer& layer, std::uint32_t rows,
+                       bool project_index, std::string* error_msg) const;
+  bool MtpCacheSupported() const;
+  bool ProjectMtpTail(const DeviceLayer& layer, std::uint32_t rows,
+                      std::string* error) const;
   /// Store this session's draft K/V and indexer keys. Batched passes have
   /// already projected all indexer keys into the active row view.
   bool StoreMtpCacheRows(const DeviceLayer& layer, Session& session,
@@ -1640,6 +1645,10 @@ private:
            bool speculative, std::string* error_msg,
            bool embeddings_ready = false,
            PrefillCheckpoint* checkpoint = nullptr) const;
+  struct GdnRun;
+  struct GdnPrograms;
+  std::shared_ptr<const GdnPrograms> gdn_programs_;
+  void PrepareGdnPlans();
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                        const float* x, float* out, std::uint32_t n_tokens,
                        bool speculative, std::string* error_msg,
@@ -1649,6 +1658,10 @@ private:
                        const std::uint16_t* mixed_rotated = nullptr) const;
   /// `pos`/`first_block` are device values; `start_pos` and `pool_grid`
   /// are their host-side counterparts for the eager-only decisions.
+  struct AttentionLayer;
+  struct AttentionCall;
+  void PrepareAttentionPlans();
+  std::vector<std::shared_ptr<const AttentionLayer>> attention_plans_;
   bool Attention(const DeviceLayer& l, Session::AttentionState& s,
                  const float* x, float* out, std::uint32_t n_tokens,
                  const std::uint32_t* pos, const std::uint32_t* first_block,
@@ -1686,10 +1699,8 @@ private:
   bool BeginSide(std::string* error) const;
   hipError_t RecordSide() const noexcept;
   bool WaitSide(std::string* error) const;
-  bool RunLayerPlan(std::span<const core::plan::Step> steps,
-                    std::string* error) const;
-  template<class... F>
-  bool RunMainPlan(std::uint32_t rows, std::string* error, F&&... launch) const;
+  bool RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
+                    void* context, std::string* error) const;
   /// Orders the main stream after the work queued on side_stream_.
   bool JoinSide(std::string* error_msg) const;
   /// Orders side work after main and publishes its completion even on failure.
@@ -2110,6 +2121,10 @@ private:
                   std::uint32_t rows, std::string* error_msg) const;
   bool DenseBatchImpl(const DeviceTensor& w, const float* x, float* out,
                       std::uint32_t rows, std::string* error_msg) const;
+  struct BatchCall;
+  struct BatchPlans;
+  std::shared_ptr<const BatchPlans> batch_plans_;
+  void PrepareBatchPlans();
   /// Batched GDN, attention or cache-only projections into the active row view.
   bool ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
                           std::string* error, bool cache_only = false) const;

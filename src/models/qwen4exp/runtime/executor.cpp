@@ -1321,6 +1321,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // (upstream #1107), the prefetch would too. EXL3 (nothing measured) stays
   // off until a GPU A/B on c03 qualifies it.
   e->decode_prefetch_ = e->decode_overlap_;
+  try {
+    const PrefillPhase decode(false);
+    e->PrepareAttentionPlans();
+    e->PrepareGdnPlans();
+    e->PrepareBatchPlans();
+  } catch (const std::exception& ex) {
+    AssignError(error_msg, std::string("layer plan preparation: ") + ex.what());
+    return nullptr;
+  }
   return e;
 }
 
@@ -2361,10 +2370,21 @@ bool Executor::JoinSide(std::string* error) const {
   return !std::exchange(side_pending_, false) || WaitSide(error);
 }
 
-bool Executor::RunLayerPlan(std::span<const core::plan::Step> steps,
-                            std::string* error) const {
+std::size_t Executor::LayerIndex(const DeviceLayer& layer) const noexcept {
+  const auto& layers = model_->layers();
+  if (&layer == &model_->mtp())
+    return layers.size();
+  const std::less<const DeviceLayer*> before;
+  if (before(&layer, layers.data()) ||
+      !before(&layer, layers.data() + layers.size()))
+    return layers.size() + 1;
+  return static_cast<std::size_t>(&layer - layers.data());
+}
+
+bool Executor::RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
+                            void* context, std::string* error) const {
   return core::plan::ExecutePlan(
-      steps,
+      plan, context,
       [&] {
         if (!BeginSide(error))
           return false;

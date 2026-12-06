@@ -131,9 +131,10 @@ lists pin the main passes; they are not kept per combination.
 Kept simple on purpose: the plan is a flat list, not a graph IR; there is no
 scheduler, cost model or autotuner in it. A rule either matches or does not.
 
-qwen4exp attention and GDN bind their family functions and buffer views for
-each layer invocation. The host walks that flat list through `ExecutePlan`.
-Each projection receives its producer’s rotated EXL3 buffer as an operand.
+qwen4exp prepares attention and GDN plans at executor creation. Each call
+looks up a bound launch list by layer, pass and shape class and supplies
+the current buffers and row extents to `ExecutePlan`. Checkpoint positions
+and cache offsets are operands of those launches.
 
 **Replaces:** remaining route negotiation in `qwen4exp/runtime/executor.hpp`,
 including HC and MoE `PassHandoff`, dense input `StagingCache`, `Executor::Combine`
@@ -381,7 +382,7 @@ deleted; nothing new is added to it.
 | --- | --- | --- |
 | `src/models/qwen4exp/kernels/rocm/mmq/` (about 13k lines: GGUF quant GEMM/GEMV, routed experts) | llama.cpp `ggml-cuda` at `5c0e946`, with changes carried from `antirez/ds4` and `DS4-GB10` | Stage 5, `gemm/` and `gemv/` GGUF-quant families |
 | Native Q6_K output-head GEMV in `mmq/mmvq.hip.cpp`, `mmq/qfn_mmq.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, `gemv/` |
-| `src/models/qwen4exp/kernels/rocm/qwen4/` (`wmma_attention`, `routed_down`, `dense_gemm` instances; `hc_mix_fused.hip.cpp` copy) | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
+| `src/models/qwen4exp/kernels/rocm/qwen4/` (`routed_down`, `dense_gemm` instances; `hc_mix_fused.hip.cpp` copy), and the existing 16-head host entry in `rocm/wmma_heads16.hip.cpp` | upstream gufo `qwen4_35b_a3b` at `816c2f8a` | Stage 5, shape-ruled instances of the shared kernels |
 | `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
 | ggml lookup tables and `scale_min_k4` in `inkling2/hip/kernels.hip` | llama.cpp `e412c6f` | Format constants; keep as data with their notice |
 

@@ -16,6 +16,7 @@ core::plan::KernelTable KernelTableFor(
     return core::plan::KernelTable{
         {names[I], +[](void* trace, const core::plan::BoundLaunch&) {
            static_cast<std::vector<std::size_t>*>(trace)->push_back(I);
+           return true;
          }}...};
   }(std::make_index_sequence<N>{});
 }
