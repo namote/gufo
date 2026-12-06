@@ -30,6 +30,7 @@ class StatePages;
 }  // namespace gufo::mem
 
 #include "src/core/adapt/lora_registry.hpp"
+#include "src/core/text/capacities.hpp"
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/dspark.hpp"
@@ -216,7 +217,8 @@ public:
   [[nodiscard]] static std::unique_ptr<Engine> Create(
       std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
       std::string* error, KvType kv = KvType::kFp16,
-      DensePrecision dense = DensePrecision::kAsStored);
+      DensePrecision dense = DensePrecision::kAsStored,
+      std::optional<std::size_t> sessions = std::nullopt);
   ~Engine();
 
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
@@ -319,20 +321,22 @@ public:
   /// several sessions calls it at load; otherwise the first such yield does.
   void ReserveYieldSpill();
 
-  static constexpr std::size_t kMaxDecodeBatch = 8;
+  [[nodiscard]] const core::Capacities& capacities() const {
+    return capacities_;
+  }
   /// Rows of one session's verification step: the anchor and its drafts
   /// (up to 63 copied ones).
   static constexpr std::size_t kMaxVerifyRows = 64;
   /// Rows of a verification step of several sessions, in all.
   static constexpr std::size_t kMaxBatchVerifyRows = 16;
-  /// One decode step (one token each) for up to 8 distinct sessions under a
-  /// single lock. The runner's `AdvanceBatch` calls it. M3: one graph launch
-  /// reads the weights once for all tokens (GEMV -> small GEMM over the tokens,
-  /// MoE per (token, expert) pair, attention per session); each session's
-  /// `logits()` holds its result. `BeforeWrite` fires for every session. Falls
-  /// back to running the sessions one after another when a layer has no fast
-  /// kernels or INKLING2_NOBATCH is set. True when DecodeBatch can run several
-  /// sessions as one step (otherwise it runs them one by one).
+  /// One decode step (one token each) for distinct sessions within the loaded
+  /// capacity under a single lock. The runner's `AdvanceBatch` calls it. M3:
+  /// one graph launch reads the weights once for all tokens (GEMV -> small GEMM
+  /// over the tokens, MoE per (token, expert) pair, attention per session);
+  /// each session's `logits()` holds its result. `BeforeWrite` fires for every
+  /// session. Falls back to running the sessions one after another when a layer
+  /// has no fast kernels or INKLING2_NOBATCH is set. True when DecodeBatch can
+  /// run several sessions as one step (otherwise it runs them one by one).
   [[nodiscard]] bool batch_capable() const;
   void DecodeBatch(std::span<Session* const> sessions,
                    std::span<const std::int32_t> tokens);
@@ -418,7 +422,7 @@ public:
   /// session copies them when read) and writes their argmax (the greedy
   /// sampler's choice): Forward of one token without the copy.
   /// Proposals of several distinct sessions in one drafter pass (up to
-  /// Drafter::kMaxSessions); each one's drafts are those Propose gives it.
+  /// dsp::kHeadSessions); each one's drafts are those Propose gives it.
   struct ProposeRequest {
     Session* session = nullptr;
     std::int32_t anchor = 0;
@@ -482,6 +486,8 @@ private:
   std::shared_ptr<const core::GgufReader> reader_;
   std::size_t weight_bytes_ = 0;
   std::size_t dense_q8_tensors_ = 0;
+  core::Capacities capacities_{};
+  bool configured_batch_{};
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = kUbatch;
   KvType kv_ = KvType::kFp16;

@@ -121,10 +121,10 @@ public:
   int Propose(hipStream_t s, State& st, std::int32_t anchor, std::size_t pos,
               int n, std::int32_t* out, float* confidence = nullptr,
               const More& more = {}, const Coupled* coupled = nullptr);
-  /// Proposals of several sessions at once (up to kMaxSessions): each
+  /// Proposals of several sessions at once (up to dsp::kHeadSessions): each
   /// request's drafts are those a lone Propose gives, and every weight row is
   /// read once for all of them.
-  static constexpr int kMaxSessions = 8;
+
   struct Request {
     State* st = nullptr;
     std::int32_t anchor = 0;

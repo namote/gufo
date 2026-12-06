@@ -321,7 +321,7 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     }
     d->weight_bytes_ = tot;
     constexpr int B = dsp::kBlock;
-    constexpr int S = kMaxSessions;  // ProposeBatch: a slice per session
+    constexpr int S = dsp::kHeadSessions;  // ProposeBatch: a slice per session
     I.x = I.Alloc<float>(S * B * kE);
     I.h = I.Alloc<float>(S * B * kE);
     I.h16 = I.Alloc<_Float16>(S * B * kE);
@@ -406,7 +406,7 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
         cb_sel[static_cast<std::size_t>(i)] = b2h[t];
       }
       I.cb = I.Alloc<float>(static_cast<std::size_t>(R));
-      I.base = I.Alloc<float>(static_cast<std::size_t>(kMaxSessions) *
+      I.base = I.Alloc<float>(static_cast<std::size_t>(dsp::kHeadSessions) *
                               dsp::kBlock * R);
       if (I.bf16) {
         // the BF16 rows as they are, transposed to [256][R] (the logits
@@ -451,15 +451,15 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
     I.mix16 =
         I.Alloc<_Float16>(static_cast<std::size_t>(Impl::kMaxInject) * 3 * kE);
     I.ikv = I.Alloc<float>(static_cast<std::size_t>(Impl::kMaxInject) * 2048);
-    I.d_anchor = I.Alloc<int>(kMaxSessions);
-    I.d_pos = I.Alloc<int>(kMaxSessions);
-    I.d_prev = I.Alloc<int>(kMaxSessions);
+    I.d_anchor = I.Alloc<int>(dsp::kHeadSessions);
+    I.d_pos = I.Alloc<int>(dsp::kHeadSessions);
+    I.d_prev = I.Alloc<int>(dsp::kHeadSessions);
     I.it_n = I.Alloc<int>(1);
     I.it_e = I.Alloc<int>(Impl::kMaxInject / 64);
     I.it_s = I.Alloc<int>(Impl::kMaxInject / 64);
     I.it_c = I.Alloc<int>(Impl::kMaxInject / 64);
     I.blk_items = I.Alloc<int>(4);
-    Check(I.host_pinned.Allocate(&I.h_in, 2 * kMaxSessions * sizeof(int)),
+    Check(I.host_pinned.Allocate(&I.h_in, 2 * dsp::kHeadSessions * sizeof(int)),
           "pinned");
     const auto slots = S * I.proposal_capacity;
     if (slots > 0) {
@@ -713,7 +713,7 @@ int Drafter::Propose(hipStream_t s, State& st, std::int32_t anchor,
 void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   Impl& I = *impl_;
   const int S = static_cast<int>(req.size());
-  if (S < 1 || S > kMaxSessions)
+  if (S < 1 || S > dsp::kHeadSessions)
     throw std::runtime_error("inkling2 dspark: bad proposal batch");
   constexpr int B = dsp::kBlock;
   constexpr std::size_t R = Impl::kHeadRows;
@@ -723,13 +723,13 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
     req[g].done = 0;
     nmax = std::max(nmax, req[g].n);
     I.h_in[g] = req[g].anchor;
-    I.h_in[kMaxSessions + g] = static_cast<int>(req[g].pos);
+    I.h_in[dsp::kHeadSessions + g] = static_cast<int>(req[g].pos);
   }
   if (nmax == 0)
     return;
   Check(hipMemcpyAsync(I.d_anchor, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
         "anchor");
-  Check(hipMemcpyAsync(I.d_pos, I.h_in + kMaxSessions, 4 * S,
+  Check(hipMemcpyAsync(I.d_pos, I.h_in + dsp::kHeadSessions, 4 * S,
                        hipMemcpyHostToDevice, s),
         "pos");
   Check(hipMemcpyAsync(I.d_prev, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
@@ -837,7 +837,7 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
                     static_cast<int>(R), I.head_ids);
   Check(hipMemsetAsync(I.state, 0, static_cast<std::size_t>(S) * 256 * 4, s),
         "rnn state");
-  std::array<bool, kMaxSessions> live{};
+  std::array<bool, dsp::kHeadSessions> live{};
   for (int g = 0; g < S; ++g)
     live[g] = req[g].n > 0;
   for (int i = 1; i <= nmax; ++i) {

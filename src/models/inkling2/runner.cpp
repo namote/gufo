@@ -387,8 +387,7 @@ public:
                  std::uint32_t max_context, cache::Identity identity,
                  bool durable, MakeResources make_resources,
                  std::unique_ptr<vision::VisionEncoder> vision = nullptr,
-                 std::string vision_identity = {}, int max_draft = 0,
-                 std::size_t sessions = 1)
+                 std::string vision_identity = {})
       : make_resources_(std::move(make_resources)),
         engine_(std::move(engine)),
         ppb_(engine_->pages_per_block()),
@@ -398,9 +397,9 @@ public:
         durable_(durable),
         vision_(std::move(vision)),
         vision_identity_(std::move(vision_identity)),
-        max_draft_(max_draft),
-        decode_batch_capacity_(
-            std::clamp<std::size_t>(sessions, 1, Engine::kMaxDecodeBatch)) {
+        capacities_(engine_->capacities()),
+        batch_backoff_(capacities_.batch + 1),
+        plain_batch_ms_(capacities_.batch + 1) {
     namespace d = ::inkling2::text::dialect;
     const auto id = [&](std::string_view spelling) {
       const auto t = tok_->FindSpecial(spelling);
@@ -429,7 +428,7 @@ public:
     // Sampling defaults (the official generation config) are the server's
     // kInkling2 preset (text_sampling_defaults.hpp); passes are unsplit.
     return Inkling2Descriptor(
-        max_context_, engine_->batch_capable(), decode_batch_capacity_,
+        max_context_, engine_->batch_capable(), capacities_.batch,
         durable_ ? identity_ : cache::Identity{}, engine_->kv_type());
   }
   [[nodiscard]] g::TextRunnerResourceClaim ResourceClaim() const override {
@@ -547,7 +546,7 @@ public:
     std::vector<g::TextExecutionPlan> plans{
         {.kind = g::TextExecutionPlanKind::kSerial, .physical_width = 1}};
     if (engine_->batch_capable())
-      for (std::size_t w = 2; w <= decode_batch_capacity_; ++w)
+      for (std::size_t w = 2; w <= capacities_.batch; ++w)
         plans.push_back(
             {.kind = g::TextExecutionPlanKind::kBatched, .physical_width = w});
     return plans;
@@ -713,7 +712,7 @@ public:
     const std::size_t prefix =
         framing != 0 && tokens->size() > framing ? tokens->size() - framing : 0;
     auto context = std::make_shared<Inkling2PromptContext>();
-    if (max_draft_ > 0)
+    if (capacities_.draft > 0)
       context->tokens.assign(tokens->begin(), tokens->end());
     context->call_required = ga::CallRequired(request);
     if (!request.tools.empty() &&
@@ -916,7 +915,7 @@ public:
     // text token).
     st.block = Block::kIdle;
     const auto done = offset + consumed;
-    if (done == prompt.size() && max_draft_ > 0) {
+    if (done == prompt.size() && capacities_.draft > 0) {
       st.history.assign(prompt.begin(), prompt.end());
       st.history_ok = true;
     }
@@ -1032,7 +1031,7 @@ public:
         yield.groups >= 2 || yield.cancelled ? &yield : nullptr, rows);
     st.block = Block::kIdle;
     const auto done = offset + consumed;
-    if (done == prompt.size() && max_draft_ > 0) {
+    if (done == prompt.size() && capacities_.draft > 0) {
       st.history.assign(prompt.begin(), prompt.end());
       st.history_ok = true;
     }
@@ -1170,7 +1169,7 @@ public:
   /// (Engine::DecodeBatch).
   void AdvanceBatch(
       std::span<const g::TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2 || advances.size() > decode_batch_capacity_) {
+    if (advances.size() < 2 || advances.size() > capacities_.batch) {
       g::TextModelRunner::AdvanceBatch(advances);
       return;
     }
@@ -1591,7 +1590,7 @@ public:
       // a copy to the drafter's proposals when the context they extend
       // continues an earlier stretch.
       bool lookup_ready = false;
-      if (budget > 0 && runner.max_draft_ > 0 && st.history_ok &&
+      if (budget > 0 && runner.capacities_.draft > 0 && st.history_ok &&
           st.history.size() == ss.position() + 1 &&
           st.lookup.Step(ss.position())) {
         st.lookup.Extend(st.history, sampled);
@@ -1612,8 +1611,9 @@ public:
       if (draft.copy_width == 0 && lookup_ready && sampled) {
         const int c = runner.ProposeCopy(
             st, sampled,
-            std::min<std::size_t>({static_cast<std::size_t>(runner.max_draft_),
-                                   budget, rows_room}),
+            std::min<std::size_t>(
+                {static_cast<std::size_t>(runner.capacities_.draft), budget,
+                 rows_room}),
             draft.drafts, draft.conf, &draft.copy_start);
         if (c > 0) {
           const std::lock_guard lock(runner.dsp_mutex_);
@@ -1635,7 +1635,8 @@ public:
       if (!draft.copied && budget > 0 && runner.engine_->DraftReady(ss) &&
           st.backoff.Draft()) {
         draft.n = static_cast<int>(std::min<std::size_t>(
-            {static_cast<std::size_t>(runner.max_draft_), budget, rows_room}));
+            {static_cast<std::size_t>(runner.capacities_.draft), budget,
+             rows_room}));
         if (draft.n > 0)  // stop once the width policy would not verify another
           draft.n = runner.engine_->Propose(
               ss, static_cast<std::int32_t>(draft.anchor), draft.n,
@@ -1708,7 +1709,7 @@ public:
               continue;
             const int room = static_cast<int>(Engine::kMaxBatchVerifyRows) - B;
             const int limit = static_cast<int>(std::min<std::size_t>(
-                {runner.max_draft_, l.budget,
+                {runner.capacities_.draft, l.budget,
                  runner.engine_->VerifyRows(*l.ss) - 1,
                  static_cast<std::size_t>(std::max(room, 0))}));
             if (limit <= 0)
@@ -1777,16 +1778,16 @@ public:
       const int nl = static_cast<int>(lanes.size());
       if (drafted && nl >= 1) {
         const std::lock_guard lock(runner.dsp_mutex_);
-        const float* p[Engine::kMaxDecodeBatch];
-        int n[Engine::kMaxDecodeBatch], w[Engine::kMaxDecodeBatch];
-        const DsparkCalibration* c[Engine::kMaxDecodeBatch];
+        std::vector<const float*> p(nl);
+        std::vector<int> n(nl), w(nl);
+        std::vector<const DsparkCalibration*> c(nl);
         for (int k = 0; k < nl; ++k) {
           p[k] = lanes[k].conf;
           n[k] = lanes[k].n;
           c[k] = &runner.Calibration(lanes[k]);
         }
-        ChooseDsparkBatchWidths(nl, p, n, c, runner.costs_batch_,
-                                batch.draft_ms, w);
+        ChooseDsparkBatchWidths(nl, p.data(), n.data(), c.data(),
+                                runner.costs_batch_, batch.draft_ms, w.data());
         for (int k = 0; k < nl; ++k)
           lanes[k].width = w[k];
       }
@@ -1951,12 +1952,12 @@ public:
       // greedy and GPU-linear rows avoid D2H logits; only host-sampled rows
       // come to the host
       std::vector<RowMode> modes(lanes.size());
-      bool host[Engine::kMaxDecodeBatch] = {};
-      bool gpu_lin[Engine::kMaxDecodeBatch] = {};
-      std::int32_t amax[Engine::kMaxDecodeBatch] = {};
-      std::int32_t gpu_samp[Engine::kMaxDecodeBatch] = {};
-      Engine::LinearSample ls[Engine::kMaxDecodeBatch] = {};
-      std::uint64_t next_rng[Engine::kMaxDecodeBatch] = {};
+      auto host = std::make_unique<bool[]>(lanes.size());
+      auto gpu_lin = std::make_unique<bool[]>(lanes.size());
+      std::vector<std::int32_t> amax(lanes.size());
+      std::vector<std::int32_t> gpu_samp(lanes.size());
+      std::vector<Engine::LinearSample> ls(lanes.size());
+      std::vector<std::uint64_t> next_rng(lanes.size());
       bool any_greedy = false, any_gpu_lin = false;
       std::span<const float> out;
       const std::size_t V = engine_->config().n_vocab_text;
@@ -1979,12 +1980,11 @@ public:
             }
           }
           engine_->DecodeBatchRows(
-              sessions, ids, std::span<const bool>(host, lanes.size()), &out,
-              any_greedy ? amax : nullptr,
-              any_gpu_lin
-                  ? std::span<const Engine::LinearSample>(ls, lanes.size())
-                  : std::span<const Engine::LinearSample>{},
-              any_gpu_lin ? gpu_samp : nullptr);
+              sessions, ids, std::span<const bool>(host.get(), lanes.size()),
+              &out, any_greedy ? amax.data() : nullptr,
+              any_gpu_lin ? std::span<const Engine::LinearSample>(ls)
+                          : std::span<const Engine::LinearSample>{},
+              any_gpu_lin ? gpu_samp.data() : nullptr);
         } catch (...) {
           for (const auto& l : lanes)
             steps[l.i].failure = std::current_exception();
@@ -2059,7 +2059,7 @@ public:
             std::chrono::duration<double, std::milli>(Clock::now() - t1)
                 .count();
         const std::lock_guard lock(dsp_mutex_);
-        if (nl >= 2)
+        if (nl >= 2 && nl <= DsparkCosts::kMaxRows)
           costs_batch_.ObserveVerify(nl, ms);
         // what a plain step of nl requests costs (verification steps of nl
         // rows from fewer requests are cheaper and share costs_batch_)
@@ -2267,7 +2267,7 @@ public:
   /// decode, so each request's tokens and draws are those of plain decoding.
   [[nodiscard]] std::vector<g::TextDecodeStep> DecodeBatch(
       std::span<const g::TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || decodes.size() > decode_batch_capacity_ ||
+    if (decodes.size() < 2 || decodes.size() > capacities_.batch ||
         !engine_->batch_capable())
       return g::TextModelRunner::DecodeBatch(decodes);
     const auto t0 = Clock::now();
@@ -2397,8 +2397,7 @@ private:
   bool durable_;
   std::unique_ptr<vision::VisionEncoder> vision_;
   std::string vision_identity_;
-  const std::size_t max_draft_;
-  const std::size_t decode_batch_capacity_;
+  const core::Capacities capacities_;
   // threads for the requests' selections (up to eight rows a step)
   mutable LanePool lane_pool_{
       std::min(7U, std::max(1U, std::thread::hardware_concurrency()) - 1)};
@@ -2423,10 +2422,9 @@ private:
   // batched cycles: costs by total rows (several sessions' rows; plain batched
   // steps too) and a back-off per batch width
   mutable DsparkCosts costs_batch_ = DsparkCosts::Batched();
-  mutable std::array<DsparkBackoff, Engine::kMaxDecodeBatch + 1>
-      batch_backoff_{};
+  mutable std::vector<DsparkBackoff> batch_backoff_;
   // measured plain batched steps by request count (0: none yet)
-  mutable std::array<double, Engine::kMaxDecodeBatch + 1> plain_batch_ms_{};
+  mutable std::vector<double> plain_batch_ms_;
 };
 
 /// Hash the actual tokenizer table and compiled renderer inputs, including
@@ -2531,7 +2529,7 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     }
     auto engine =
         Engine::Create(reader, max_context, &why, options.kv_cache_type,
-                       options.dense_precision);
+                       options.dense_precision, options.sessions);
     if (!engine) {
       if (error)
         *error = why;
@@ -2669,9 +2667,6 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
       vision_identity = "inkling2-vision-v1:" +
                         crypto::Sha256FileHex(options.vision_model_path);
     }
-    // --draft-tokens (the drafter's whole block by default)
-    const int max_draft =
-        dspark ? dsp::ProposalCapacity(options.max_draft_tokens) : 0;
     if (!engine->AttachLoras(options.lora, &why)) {
       if (error)
         *error = why;
@@ -2680,7 +2675,7 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     return std::make_shared<Inkling2Runner>(
         std::shared_ptr<Engine>(std::move(engine)), std::move(tok), max_context,
         identity, durable, options.make_cache_resources, std::move(vision),
-        std::move(vision_identity), max_draft, options.sessions);
+        std::move(vision_identity));
   } catch (const std::exception& e) {
     if (error)
       *error = std::string("inkling2: ") + e.what();

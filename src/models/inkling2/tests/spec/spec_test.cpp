@@ -19,7 +19,7 @@
 //    one-token decode byte for byte.
 // 4. First, on the fresh engine (so the batch graphs are captured there):
 //    sessions decoding in the yields of another session's layered prefill,
-//    in batches of 2 to Engine::kMaxDecodeBatch - 1 (DecodeBatch) and in
+//    in batches of 2 to 9 (DecodeBatch) and in
 //    batched verification. The prefill's logits must equal an unsplit
 //    prefill's, and every decoded row the session's lone decode, byte for
 //    byte.
@@ -132,7 +132,8 @@ int main(int argc, char** argv) {
 
   {
     // 4. decoding inside a layered prefill's yields
-    constexpr int kD = static_cast<int>(Engine::kMaxDecodeBatch) - 1;
+    const int kD =
+        static_cast<int>(std::min<std::size_t>(9, engine->capacities().batch));
     std::vector<std::vector<std::int32_t>> dp(kD);
     std::vector<std::unique_ptr<Session>> ds;
     for (int g = 0; g < kD; ++g) {

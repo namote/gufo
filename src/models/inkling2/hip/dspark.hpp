@@ -111,9 +111,9 @@ void LrLogits8(hipStream_t s, const int8_t* pt, const float* ps,
 /// Batched LrLogits8 for `count` (1..8) sessions sharing one read of `pt`,
 /// `ps` and `cb`.
 struct LrBatch {
-  const float* base[8];
-  const float* lat[8];
-  float* out[8];
+  const float* base[kHeadSessions];
+  const float* lat[kHeadSessions];
+  float* out[kHeadSessions];
   int count;
 };
 void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,

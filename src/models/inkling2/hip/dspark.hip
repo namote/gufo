@@ -1036,7 +1036,7 @@ void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
   else if (batch.count <= 4)
     k_lr_logits8_batch<4><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
   else
-    k_lr_logits8_batch<8><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
+    k_lr_logits8_batch<kHeadSessions><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
   Chk("lr logits");
 }
 void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
@@ -1051,7 +1051,7 @@ void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
   else if (batch.count <= 4)
     k_lr_logits_bf16_batch<4><<<grid, 256, 0, s>>>(pt, cb, batch, n);
   else
-    k_lr_logits_bf16_batch<8><<<grid, 256, 0, s>>>(pt, cb, batch, n);
+    k_lr_logits_bf16_batch<kHeadSessions><<<grid, 256, 0, s>>>(pt, cb, batch, n);
   Chk("lr logits bf16");
 }
 void LrLogits8(hipStream_t s, const int8_t* pt, const float* ps,

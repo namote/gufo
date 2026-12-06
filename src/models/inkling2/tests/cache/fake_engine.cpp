@@ -68,13 +68,16 @@ Engine::~Engine() = default;
 
 std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader>,
                                        std::uint32_t max_context, std::string*,
-                                       KvType kv, DensePrecision) {
+                                       KvType kv, DensePrecision,
+                                       std::optional<std::size_t> sessions) {
   if (g_create == nullptr)
     throw std::logic_error("fake inkling2 engine: use CreateFakeEngine");
   auto e = std::unique_ptr<Engine>(new Engine());
   e->impl_ = std::make_unique<Impl>();
   e->max_context_ = max_context;
   e->ubatch_ = g_create->ubatch;
+  e->capacities_ =
+      core::Capacities::FromRows(sessions.value_or(kMaxVerifyRows), e->ubatch_);
   e->kv_ = kv;
   e->kvarn_ = KvarnFormatOf(kv);
   auto state = g_create->state;

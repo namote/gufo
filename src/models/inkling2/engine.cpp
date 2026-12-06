@@ -409,7 +409,7 @@ struct Engine::Impl {
   std::size_t dpass_n = 0;
   [[nodiscard]] LoraPass DPass() const { return {dpass.data(), dpass_n}; }
   /// The sessions of the running proposal batch (Engine::ProposeBatch).
-  std::array<const Session*, Drafter::kMaxSessions> draft_sessions{};
+  std::array<const Session*, dsp::kHeadSessions> draft_sessions{};
 
   [[nodiscard]] int LoraM(adapt::MatrixRole role, int ip) const {
     if (!lora)
@@ -637,10 +637,15 @@ struct Engine::Impl {
     fs::F32ToBf16(s, DF(t), d, n);
     half_of[t.data] = d;
   }
-  std::map<int, hipGraphExec_t> graphs;
+  struct GraphKey {
+    int context, rows;
+    bool verify, multiple, prefetch;
+    auto operator<=>(const GraphKey&) const = default;
+  };
+  std::map<GraphKey, hipGraphExec_t> graphs;
   // Verification steps (one session, consecutive positions): keyed like
   // `graphs`; the conv kernels read in-step history and capture their inputs.
-  std::map<int, hipGraphExec_t> vgraphs;
+  std::map<GraphKey, hipGraphExec_t> vgraphs;
   bool verify_mode = false;
   // all rows of the verification are one session's (else several sessions'
   // rows, each run through the per-row attention kernel)
@@ -653,8 +658,9 @@ struct Engine::Impl {
   // HIP (kept out of compaction), else hipHostMalloc (hip::HostAllocations).
   // Read and written only through hipMemcpyAsync.
   ::gufo::hip::HostAllocations host_pinned;
-  int* h_amax = nullptr;    // pinned
-  float* h_rows = nullptr;  // pinned [kMaxB][vocab]: a verification's logits
+  int* h_amax = nullptr;  // pinned
+  float* h_rows =
+      nullptr;  // pinned [decode_rows][vocab]: a verification's logits
   float* d_ls_temp = nullptr;
   float* d_ls_minp = nullptr;
   double* d_ls_u = nullptr;
@@ -673,16 +679,15 @@ struct Engine::Impl {
   /// Each verification row's index within its session's rows (d_step's third
   /// plane; null outside verification).
   const int* VRows() const {
-    return verify_mode ? d_step + 2 * kMaxB : nullptr;
+    return verify_mode ? d_step + 2 * decode_rows : nullptr;
   }
-  std::set<int> failed_graphs;  // keys whose capture failed: those steps run
-                                // eagerly, no retry
+  std::set<GraphKey> failed_graphs;  // keys whose capture failed: those steps
+                                     // run eagerly, no retry
   float *d_cur, *d_prelude, *d_bankout, *d_msgs, *d_mixed, *d_ctl, *d_in,
       *d_g64, *d_proj, *d_sink, *d_dyn, *d_ob, *d_ao, *d_h, *d_mixf, *d_hn,
       *d_moe, *d_rlog, *d_wts8, *d_act8, *d_ws_o, *d_ws_m, *d_ws_l;
-  // rows per decode step: sessions of a batch (up to kMaxDecodeBatch) or one
-  // session's verification rows (up to kMaxVerifyRows)
-  static constexpr int kMaxB = 64;
+  int decode_rows{};
+  std::vector<std::int32_t> step_rows;
   // rows a weight GEMV or attention launch takes; wider steps run as
   // consecutive launches of at most this many rows (same per-row arithmetic)
   static constexpr int kChunk = 8;
@@ -730,8 +735,8 @@ struct Engine::Impl {
   float* d_qs = nullptr;
   int* d_step;  // {token, position, row within its session}
   unsigned* d_counter;
-  unsigned* d_ccnt;     // fused controller apply + norm: [kMaxB][4]
-  unsigned* d_moe_cnt;  // fused expert gate/up + down: [2][kMaxB * 8]
+  unsigned* d_ccnt;     // fused controller apply + norm: [decode_rows][4]
+  unsigned* d_moe_cnt;  // fused expert gate/up + down: [2][decode_rows * 8]
   fs::SlotEntry* d_tbl;
   const float* d_states[16];
   int d_ns = 0;
@@ -935,6 +940,9 @@ struct Engine::Impl {
     cfg = &e->weights_.config;
     w = &e->weights_;
     U = static_cast<int>(e->ubatch_);
+    decode_rows = static_cast<int>(
+        std::max(e->capacities_.batch, Engine::kMaxVerifyRows));
+    step_rows.resize(3 * decode_rows);
     const std::size_t u = static_cast<std::size_t>(U);
     cur = NewBuf(u * kEmbd);
     cp_conv = NewBuf(Engine::kMaxPassCheckpoints * kCpConvFloats);
@@ -977,7 +985,8 @@ struct Engine::Impl {
     off_d = NewInts(129);
     sorted_d = NewInts(u * 8);
     logits_d =
-        NewBuf(static_cast<std::size_t>(kLogitChunk) * cfg->n_vocab_text);
+        NewBuf(static_cast<std::size_t>(std::max(kLogitChunk, decode_rows)) *
+               cfg->n_vocab_text);
     // message queries of the core layers, [4][2304] each, one core layer after
     // the other (a decode pass mixes all of them in one launch)
     msgq_all = NewBuf(static_cast<std::size_t>(cfg->CoreLen()) * 4 * kEmbd);
@@ -1119,9 +1128,9 @@ struct Engine::Impl {
     for (hipEvent_t* e :
          {&ev_bank, &ev_msg[0], &ev_msg[1], &ev_visit[0], &ev_visit[1]})
       Check(hipEventCreateWithFlags(e, hipEventDisableTiming), "event");
-    // Decode buffers are kMaxB tokens wide ([token][...]); a step of nb tokens
-    // uses the first nb rows.
-    constexpr std::size_t B = kMaxB;
+    // Decode buffers are decode_rows tokens wide ([token][...]); a step of nb
+    // tokens uses the first nb rows.
+    const std::size_t B = decode_rows;
     d_cur = NewBuf(B * kEmbd);
     d_prelude = NewBuf(B * kEmbd);
     d_bankout = NewBuf(B * kEmbd);
@@ -1272,15 +1281,16 @@ struct Engine::Impl {
     batch_ok = plan.batch_capable;
     // The generic expert kernels stage F32 gate/up and activation rows: a whole
     // ubatch of pairs when a layer's prefill takes them, else only a decode
-    // step's (8 per row; the BF16 / MXFP8 decode experts take up to kMaxB
+    // step's (8 per row; the BF16 / MXFP8 decode experts take up to decode_rows
     // rows, their prefill runs through the WMMA planes).
     const bool generic_moe = std::ranges::any_of(
         lf, [](const LayerFast& f) { return f.moe < 0 && !f.bmoe; });
     const bool bf16_moe =
         std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; });
     const std::size_t pairs = generic_moe ? static_cast<std::size_t>(U) * 8
-                              : bf16_moe  ? static_cast<std::size_t>(kMaxB) * 8
-                                          : 8;
+                              : bf16_moe
+                                  ? static_cast<std::size_t>(decode_rows) * 8
+                                  : 8;
     gu = NewBuf(pairs * 2 * static_cast<std::size_t>(ff));
     act = NewBuf(pairs * static_cast<std::size_t>(ff));
     moe = NewBuf((generic_moe ? static_cast<std::size_t>(U) : 1) * kEmbd);
@@ -1953,7 +1963,7 @@ struct Engine::Impl {
     const bool swa = !L.is_global;
     float* cur = d_cur;
     const fs::SlotEntry* slot = d_tbl + slot_idx;
-    const int* pos = d_step + kMaxB;
+    const int* pos = d_step + decode_rows;
 
     // The visit before this one read q (and the controllers) beside its
     // expert input; the first one reads q now.
@@ -2646,7 +2656,8 @@ struct Engine::Impl {
   /// issues hipMemcpy on the legacy stream from other threads without the
   /// engine mutex, and the runtime can refuse such a copy while a capture is
   /// open even in thread-local mode.
-  std::map<int, hipGraphExec_t>::iterator CaptureGraph(int ctx, int key) {
+  std::map<GraphKey, hipGraphExec_t>::iterator CaptureGraph(int ctx,
+                                                            GraphKey key) {
     auto& map = verify_mode ? vgraphs : graphs;
     // Exclusive: no cache or vision thread may issue a device call while the
     // capture is open.
@@ -2654,12 +2665,12 @@ struct Engine::Impl {
     if (hipStreamBeginCapture(ds, hipStreamCaptureModeThreadLocal) !=
         hipSuccess) {
       (void)hipGetLastError();
-      if (failed_graphs.insert(verify_mode ? -key : key).second)
+      if (failed_graphs.insert(key).second)
         std::fprintf(
             stderr,
             "inkling2: decode graph capture could not start for context bucket "
             "%d, width %d; those steps run without a graph\n",
-            ctx, key % 128);
+            ctx, key.rows);
       return map.end();
     }
     bool ok = true;
@@ -2678,11 +2689,11 @@ struct Engine::Impl {
       (void)hipGraphDestroy(g);
     (void)hipGetLastError();
     if (!ok) {
-      if (failed_graphs.insert(verify_mode ? -key : key).second)
+      if (failed_graphs.insert(key).second)
         std::fprintf(stderr,
                      "inkling2: decode graph capture failed for context bucket "
                      "%d, width %d; those steps run without a graph\n",
-                     ctx, key % 128);
+                     ctx, key.rows);
       return map.end();
     }
     return map.emplace(key, ex).first;
@@ -2766,8 +2777,8 @@ struct Engine::Impl {
     LoraStep& operator=(const LoraStep&) = delete;
   };
 
-  /// One decode step of `n` (<= kMaxB) distinct sessions, one token each, as
-  /// one graph launch: the weights are read once for all tokens.
+  /// One decode step of `n` (<= decode_rows) distinct sessions, one token each,
+  /// as one graph launch: the weights are read once for all tokens.
   void DecodeN(Session* const* sess, const std::int32_t* tokens,
                std::vector<float>* const* outs, int n,
                std::int32_t* step_argmax = nullptr,
@@ -2776,18 +2787,19 @@ struct Engine::Impl {
                std::int32_t* step_sampled = nullptr) {
     nb = n;
     int maxpos = 0;
-    std::int32_t step[2 * kMaxB] = {};
+    auto* step = step_rows.data();
     for (int b = 0; b < n; ++b) {
       const int pos = static_cast<int>(sess[b]->pos_);
       maxpos = std::max(maxpos, pos);
       step[b] = tokens[b];
-      step[kMaxB + b] = pos;
+      step[decode_rows + b] = pos;
     }
     const int ctx = BucketCtx(maxpos);
     // M2: the cache adapter writes state on the default stream; `ds` is
     // non-blocking, so order it.
     Check(hipStreamSynchronize(s), "pre-decode sync");
-    Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds),
+    Check(hipMemcpyAsync(d_step, step, (decode_rows + n) * sizeof(*step),
+                         hipMemcpyHostToDevice, ds),
           "step");
     for (int b = 0; b < n; ++b)
       Check(hipMemcpyAsync(d_tbl + b * 48, sess[b]->tbl_,
@@ -2795,7 +2807,7 @@ struct Engine::Impl {
                            ds),
             "slot table");
     const LoraStep lora_step(*this, sess, nullptr, n);
-    const int key = ctx * 128 + n + (decode_prefetch ? (1 << 29) : 0);
+    const GraphKey key{ctx, n, false, false, decode_prefetch};
     auto it = graphs.end();
     if (dpass_n == 0) {
       it = graphs.find(key);
@@ -2836,14 +2848,14 @@ struct Engine::Impl {
     if (!linear.empty() && step_sampled != nullptr)
       LaunchLinearSample(linear, n);
     if (dsp) {
-      Drafter::Rows rows[kMaxB];
+      std::vector<Drafter::Rows> rows(n);
       for (int b = 0; b < n; ++b)
         rows[b] = {.st = &sess[b]->draft_,
                    .feats = d_feat + static_cast<std::size_t>(b) *
                                          Drafter::kFeatureFloats,
                    .pos0 = sess[b]->pos_,
                    .n = 1};
-      dsp->InjectRows(ds, std::span<const Drafter::Rows>(rows, n));
+      dsp->InjectRows(ds, rows);
     }
     Check(hipStreamSynchronize(ds), "decode sync");
     if (step_argmax != nullptr)
@@ -2857,8 +2869,8 @@ struct Engine::Impl {
 
   /// One verification step: for each of `ng` distinct sessions, counts[g]
   /// tokens at its next positions (rows of a session consecutive, sessions in
-  /// order; at most kMaxB rows in all), every row with the arithmetic of a
-  /// one-token decode at its position (the caller keeps each session's rows
+  /// order; at most decode_rows rows in all), every row with the arithmetic of
+  /// a one-token decode at its position (the caller keeps each session's rows
   /// inside one attention bucket). No session advances; CommitVerify keeps a
   /// prefix of a session's rows.
   void VerifyN(Session* const* sess, const int* counts, int ng,
@@ -2867,7 +2879,7 @@ struct Engine::Impl {
                std::span<const Engine::LinearSample> linear = {},
                std::int32_t* sampled = nullptr) {
     int n = 0;
-    std::int32_t step[3 * kMaxB] = {};
+    auto* step = step_rows.data();
     int maxpos = 0;
     for (int g = 0; g < ng; ++g) {
       const int pos = static_cast<int>(sess[g]->pos_);
@@ -2875,15 +2887,16 @@ struct Engine::Impl {
         throw std::runtime_error("inkling2: verification crosses a bucket");
       for (int j = 0; j < counts[g]; ++j, ++n) {
         step[n] = tokens[n];
-        step[kMaxB + n] = pos + j;
-        step[2 * kMaxB + n] = j;
+        step[decode_rows + n] = pos + j;
+        step[2 * decode_rows + n] = j;
       }
       maxpos = std::max(maxpos, pos + counts[g] - 1);
     }
     nb = n;
     const int ctx = BucketCtx(maxpos);
     Check(hipStreamSynchronize(s), "pre-verify sync");
-    Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds),
+    Check(hipMemcpyAsync(d_step, step, (2 * decode_rows + n) * sizeof(*step),
+                         hipMemcpyHostToDevice, ds),
           "step");
     for (int g = 0, b = 0; g < ng; ++g)
       for (int j = 0; j < counts[g]; ++j, ++b)
@@ -2902,17 +2915,13 @@ struct Engine::Impl {
       }
     } off{&verify_mode, &verify_one_session};
     // Several sessions take the per-row attention kernel: their own graphs.
-    const int key = ctx * 128 + n + (ng > 1 ? (1 << 28) : 0) +
-                    (decode_prefetch ? (1 << 29) : 0);
-    const int fkey = -key;  // failed verification captures
+    const GraphKey key{ctx, n, true, ng > 1, decode_prefetch};
     const LoraStep lora_step(*this, sess, counts, ng);
     auto it = vgraphs.end();
     if (dpass_n == 0) {
       it = vgraphs.find(key);
-      if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
+      if (it == vgraphs.end() && failed_graphs.count(key) == 0) {
         it = CaptureGraph(ctx, key);
-        if (it == vgraphs.end())
-          failed_graphs.insert(fkey);
       }
     }
     if (it != vgraphs.end())
@@ -2949,18 +2958,19 @@ struct Engine::Impl {
   /// start at step row row0[g].
   void CommitVerify(Session* const* ss, const int* keep, const int* row0,
                     int ng) {
-    Drafter::Rows rows[kMaxB];
+    std::vector<Drafter::Rows> rows(dsp ? ng : 0);
     for (int g = 0; g < ng; ++g) {
       fs::CommitVerifyConv(ds, static_cast<const fs::SlotEntry*>(ss[g]->tbl_),
                            d_vcap, keep[g], row0[g]);
-      rows[g] = {.st = &ss[g]->draft_,
-                 .feats = d_feat + static_cast<std::size_t>(row0[g]) *
-                                       Drafter::kFeatureFloats,
-                 .pos0 = ss[g]->pos_,
-                 .n = keep[g]};
+      if (dsp)
+        rows[g] = {.st = &ss[g]->draft_,
+                   .feats = d_feat + static_cast<std::size_t>(row0[g]) *
+                                         Drafter::kFeatureFloats,
+                   .pos0 = ss[g]->pos_,
+                   .n = keep[g]};
     }
     if (dsp)
-      dsp->InjectRows(ds, std::span<const Drafter::Rows>(rows, ng));
+      dsp->InjectRows(ds, rows);
     Check(hipStreamSynchronize(ds), "commit sync");
     for (int g = 0; g < ng; ++g)
       ss[g]->pos_ += static_cast<std::size_t>(keep[g]);
@@ -3217,9 +3227,13 @@ Engine::~Engine() = default;
 
 std::unique_ptr<Engine> Engine::Create(
     std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
-    std::string* error, KvType kv, DensePrecision dense) {
+    std::string* error, KvType kv, DensePrecision dense,
+    std::optional<std::size_t> sessions) {
   try {
     auto e = std::unique_ptr<Engine>(new Engine());
+    e->configured_batch_ = sessions.has_value();
+    e->capacities_ = core::Capacities::FromRows(
+        sessions.value_or(kMaxVerifyRows), e->ubatch_);
     e->kv_ = kv;
     e->kvarn_ = KvarnFormatOf(kv);
     std::string why;
@@ -3308,7 +3322,7 @@ void Engine::CalibrateDecodePrefetch() {
   // A tie keeps the plain layout. Drop only the losing layout's graph so the
   // winning short-context graph stays ready.
   I.decode_prefetch = best[1] < best[0];
-  const int lose_key = 2048 * 128 + 1 + (I.decode_prefetch ? 0 : (1 << 29));
+  const Impl::GraphKey lose_key{2048, 1, false, false, !I.decode_prefetch};
   if (auto it = I.graphs.find(lose_key); it != I.graphs.end()) {
     (void)hipGraphExecDestroy(it->second);
     I.graphs.erase(it);
@@ -3496,7 +3510,7 @@ bool Engine::batch_capable() const {
 
 void Engine::DecodeBatch(std::span<Session* const> sessions,
                          std::span<const std::int32_t> tokens) {
-  if (sessions.size() != tokens.size() || sessions.size() > kMaxDecodeBatch)
+  if (sessions.size() != tokens.size() || sessions.size() > capacities_.batch)
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
   for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -3517,10 +3531,10 @@ void Engine::DecodeBatch(std::span<Session* const> sessions,
     s.BackRows(s.pos_, s.pos_ + 1, false);
   }
   if (sessions.size() >= 2 && batch_capable()) {
-    std::vector<float>* outs[Impl::kMaxB];
+    std::vector<std::vector<float>*> outs(sessions.size());
     for (std::size_t i = 0; i < sessions.size(); ++i)
       outs[i] = &sessions[i]->logits_;
-    impl_->DecodeN(sessions.data(), tokens.data(), outs,
+    impl_->DecodeN(sessions.data(), tokens.data(), outs.data(),
                    static_cast<int>(sessions.size()));
     return;
   }
@@ -3536,7 +3550,7 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
                              std::int32_t* sampled) {
   if (!batch_capable() || sessions.empty() ||
       sessions.size() != tokens.size() || host.size() != sessions.size() ||
-      sessions.size() > kMaxDecodeBatch ||
+      sessions.size() > capacities_.batch ||
       (!linear.empty() && linear.size() != sessions.size()))
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
@@ -3557,12 +3571,9 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
       s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
     s.BackRows(s.pos_, s.pos_ + 1, false);
   }
-  std::vector<float>* outs[Impl::kMaxB] = {};
-  bool pinned[Impl::kMaxB] = {};
-  for (std::size_t i = 0; i < sessions.size(); ++i)
-    pinned[i] = host[i];
-  impl_->DecodeN(sessions.data(), tokens.data(), outs,
-                 static_cast<int>(sessions.size()), argmax, pinned, linear,
+  std::vector<std::vector<float>*> outs(sessions.size());
+  impl_->DecodeN(sessions.data(), tokens.data(), outs.data(),
+                 static_cast<int>(sessions.size()), argmax, host.data(), linear,
                  sampled);
   if (rows != nullptr)
     *rows = {impl_->h_rows, sessions.size() * weights_.config.n_vocab_text};
@@ -3641,7 +3652,8 @@ void Engine::ReadVerifyRows(std::size_t first, std::size_t count,
                             std::span<const float>* out) {
   const std::lock_guard lock(mutex_);
   const std::size_t V = weights_.config.n_vocab_text;
-  if (count == 0 || first + count > kMaxVerifyRows)
+  const auto rows = static_cast<std::size_t>(impl_->decode_rows);
+  if (count == 0 || first > rows || count > rows - first)
     throw std::runtime_error("inkling2: bad verify row read");
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   Check(hipMemcpyAsync(impl_->h_rows + first * V, impl_->logits_d + first * V,
@@ -3722,6 +3734,13 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
           "need Q8_0/NVFP4 or BF16 kernels";
     return false;
   }
+  if (requested >= dsp::kBlock ||
+      (configured_batch_ && capacities_.batch > dsp::kHeadSessions)) {
+    if (error)
+      *error =
+          "DSpark capacity exceeds the proposal block or head kernel shape";
+    return false;
+  }
   Drafter::Target t{};
   t.token_embd = I.D(w.token_embd);
   t.token_embd_type = static_cast<int>(w.token_embd.type);
@@ -3744,6 +3763,9 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   }
   // the decode graphs gain the feature copies: capture them again
   I.DropGraphs();
+  capacities_.draft = requested;
+  capacities_.batch =
+      std::min<std::size_t>(capacities_.batch, dsp::kHeadSessions);
   I.dsp = std::move(d);
   weight_bytes_ += I.dsp->weight_bytes();
   I.ShareDraftHeadLora();
@@ -3761,6 +3783,12 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
       *error = "inkling2: LoRA adapters are already loaded";
     return false;
   }
+  if (configured_batch_ &&
+      capacities_.batch > kernels::rocm::adapt::kMaxSpans) {
+    if (error)
+      *error = "Inkling LoRA batch exceeds the kernel span capacity";
+    return false;
+  }
   try {
     auto registry = std::make_shared<const adapt::LoraRegistry>(
         specs, AdaptationSchemaFor(weights_.config));
@@ -3775,6 +3803,8 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
         *error = "inkling2: " + why;
       return false;
     }
+    capacities_.batch = std::min<std::size_t>(capacities_.batch,
+                                              kernels::rocm::adapt::kMaxSpans);
     I.lora = std::move(device);
     I.InitLora();
     I.ShareDraftHeadLora();
@@ -3855,9 +3885,9 @@ int Engine::Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
 
 void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
   const std::lock_guard lock(mutex_);
-  if (requests.size() > static_cast<std::size_t>(Drafter::kMaxSessions))
+  if (requests.size() > static_cast<std::size_t>(dsp::kHeadSessions))
     throw std::runtime_error("inkling2: proposal batch too large");
-  std::array<Drafter::Request, Drafter::kMaxSessions> r{};
+  std::array<Drafter::Request, dsp::kHeadSessions> r{};
   for (std::size_t g = 0; g < requests.size(); ++g) {
     ProposeRequest& q = requests[g];
     if (!DraftReady(*q.session))
