@@ -12,6 +12,11 @@
 
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/attention/per_query.hpp"
+#include "src/kernels/rocm/convolution/spatial.hpp"
+#include "src/kernels/rocm/convolution/time.hpp"
+#include "src/kernels/rocm/norm/affine.hpp"
 #include "src/models/embedding_gemma2/hip/audio_runtime.hpp"
 #include "src/models/embedding_gemma2/loader.hpp"
 
@@ -21,157 +26,78 @@ constexpr std::size_t kMaxFrames = 2999;
 constexpr std::size_t kMaxTokens = (kMaxFrames + 3) / 4;
 using Buffer = core::hip::DeviceBuffer<float, core::hip::FreeError::kIgnore,
                                        gufo::hip::LogCleanupError>;
-__device__ float Sum(float v) {
-  for (int d = 16; d; d >>= 1)
-    v += __shfl_xor(v, d, 32);
-  return v;
+namespace device = ::gufo::hip;
+void NormalizeAudio(const float* x, const float* w, float* y, int rows,
+                    int width, bool centered, bool clipped,
+                    hipStream_t stream) {
+  device::norm::AffineRows(
+      rows, width, 1e-6F, centered, stream,
+      [=] __device__(size_t r, size_t c) {
+        float v = x[r * width + c];
+        return clipped ? fminf(fmaxf(v, -1e10F), 1e10F) : v;
+      },
+      [=] __device__(size_t r, size_t c, float unit) {
+        const float v = w ? unit * w[c] : unit;
+        y[r * width + c] = centered ? fmaxf(v, 0.F) : v;
+      });
 }
-// One wave per row. LayerNorm is used only by the two subsampling blocks;
-// all other norms use RMS and the checkpoint scale directly (no +1).
-__global__ void Norm(const float* x, const float* weight, float* y, int width,
-                     bool centered, bool clipped = false) {
-  const int row = blockIdx.x, lane = threadIdx.x;
-  float mean = 0, variance = 0;
-  if (centered) {
-    for (int c = lane; c < width; c += 32)
-      mean += x[row * width + c];
-    mean = Sum(mean) / width;
-  }
-  for (int c = lane; c < width; c += 32) {
-    const float raw = x[row * width + c];
-    const float v = (clipped ? fminf(fmaxf(raw, -1e10F), 1e10F) : raw) - mean;
-    variance += v * v;
-  }
-  const float scale = rsqrtf(Sum(variance) / width + 1e-6F);
-  for (int c = lane; c < width; c += 32) {
-    const float raw = x[row * width + c];
-    float v =
-        ((clipped ? fminf(fmaxf(raw, -1e10F), 1e10F) : raw) - mean) * scale;
-    if (weight)
-      v *= weight[c];
-    y[row * width + c] = centered ? fmaxf(v, 0.0F) : v;
-  }
-}
-__global__ void Activate(float* x, int count) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count)
-    x[i] = x[i] / (1 + expf(-x[i]));
-}
-__global__ void Residual(float* state, const float* update, int count,
-                         float scale) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count)
-    state[i] += update[i] * scale;
-}
-__global__ void Clip(const float* x, float* y, int count, float low,
-                     float high) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count)
+void Clip(const float* x, float* y, int count, float low, float high,
+          hipStream_t stream) {
+  device::elementwise::Transform(count, stream, [=] __device__(size_t i) {
     y[i] = fminf(fmaxf(x[i], low), high);
+  });
 }
-// Subsample convolution in channels-last layout. Mask gates each input time
-// row; layer1 uses the already subsampled [::2] input mask.
-__global__ void Conv2d(const float* x, const float* w, float* y, int frames,
-                       int bins, int in_channels, int out_channels,
-                       int valid_frames) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int out_bins = (bins + 1) / 2, out_frames = (frames + 1) / 2;
-  if (i >= out_frames * out_bins * out_channels)
-    return;
-  const int oc = i % out_channels;
-  const int f = (i / out_channels) % out_bins, t = i / out_channels / out_bins;
-  float sum = 0;
-  for (int ic = 0; ic < in_channels; ++ic) {
-    for (int dt = 0; dt < 3; ++dt) {
-      const int time = t * 2 + dt - 1;
-      if (time < 0 || time >= frames || time >= valid_frames)
-        continue;
-      for (int df = 0; df < 3; ++df) {
-        const int bin = f * 2 + df - 1;
-        if (bin >= 0 && bin < bins)
-          sum += x[(time * bins + bin) * in_channels + ic] *
-                 w[((oc * in_channels + ic) * 3 + dt) * 3 + df];
-      }
+void Activate(float* x, int count, hipStream_t stream) {
+  device::elementwise::Transform(count, stream, [=] __device__(size_t i) {
+    x[i] = device::activation::GatedValue(x[i], x[i]);
+  });
+}
+struct RelativeAttention {
+  const float *q, *k, *v, *relative, *scale;
+  float* out;
+  int rows, valid;
+  struct Row {
+    const RelativeAttention& m;
+    int t, head;
+    __device__ int Begin() const { return 0; }
+    __device__ int End() const { return 24; }
+    __device__ int KeyTime(int p) const { return t / 12 * 12 - 12 + p; }
+    __device__ float Query(unsigned d) const {
+      return m.q[t * 1024 + head * 128 + d] * (rsqrtf(128.F) / logf(2.F)) *
+             log1pf(expf(m.scale[d]));
     }
-  }
-  y[i] = sum;
-}
-__global__ void Glu(const float* x, float* y, int rows) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < rows * 1024) {
-    const int base = (i / 1024) * 2048 + i % 1024;
-    y[i] = x[base] / (1 + expf(-x[base + 1024]));
-  }
-}
-__global__ void Depthwise(const float* x, const float* w, float* y, int rows) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * 1024)
-    return;
-  const int t = i / 1024, c = i % 1024;
-  float sum = 0;
-  for (int tap = 0; tap < 5; ++tap)
-    if (t + tap >= 4)
-      sum += x[(t + tap - 4) * 1024 + c] * w[c * 5 + tap];
-  y[i] = sum;
-}
-__global__ void Attention(const float* q, const float* k, const float* v,
-                          const float* relative, const float* dim_scale,
-                          float* output, int rows, int valid) {
-  const int t = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
-  const int chunk_start = (t / 12) * 12;
-  float scores[24];
-  float maximum = -1e9F;
-  const float qscale = (1 / sqrtf(128.0F)) / logf(2.0F);
-  const float kscale = logf(1 + expf(1.0F)) / logf(2.0F);
-  float query[4];
-  for (int j = 0; j < 4; ++j) {
-    const int d = lane + j * 32;
-    query[j] =
-        q[t * 1024 + head * 128 + d] * qscale * log1pf(expf(dim_scale[d]));
-  }
-  for (int context = 0; context < 24; ++context) {
-    const int key_t = chunk_start - 12 + context;
-    float dot = 0;
-    // _rel_shift flattens [12,25] then reshapes [12,24]. For
-    // query position r the relative index is context-r. Only 0..12
-    // survives padding; the causal 12-left mask ensures exactly that range.
-    const int rel = context - t % 12;
-    if (key_t >= 0 && key_t < rows) {
-      for (int j = 0; j < 4; ++j) {
-        const int d = head * 128 + lane + j * 32;
-        dot += query[j] * k[key_t * 1024 + d] * kscale;
-      }
+    __device__ float Key(int p, unsigned d) const {
+      const int k = KeyTime(p), rel = p - t % 12, channel = head * 128 + d;
+      float content = k >= 0 && k < m.rows ? m.k[k * 1024 + channel] *
+                                                 (log1pf(expf(1.F)) / logf(2.F))
+                                           : 0.F;
+      return content +
+             (rel >= 0 && rel <= 12 ? m.relative[rel * 1024 + channel] : 0.F);
     }
-    if (rel >= 0 && rel <= 12) {
-      for (int j = 0; j < 4; ++j)
-        dot += query[j] * relative[rel * 1024 + head * 128 + lane + j * 32];
+    __device__ float Score(float dot, int p) const {
+      const int k = KeyTime(p);
+      return k >= 0 && k < m.valid && k <= t && k > t - 12
+                 ? 50.F * tanhf(dot / 50.F)
+                 : -1e9F;
     }
-    dot = Sum(dot);
-    const bool allowed =
-        key_t >= 0 && key_t < valid && key_t <= t && key_t > t - 12;
-    scores[context] = allowed ? 50 * tanhf(dot / 50) : -1e9F;
-    maximum = fmaxf(maximum, scores[context]);
-  }
-  float denom = 0;
-  for (int j = 0; j < 24; ++j) {
-    scores[j] = expf(scores[j] - maximum);
-    denom += scores[j];
-  }
-  for (int j = 0; j < 4; ++j) {
-    float sum = 0;
-    for (int context = 0; context < 24; ++context) {
-      const int key_t = chunk_start - 12 + context;
-      if (key_t >= 0 && key_t < rows)
-        sum += scores[context] / denom *
-               v[key_t * 1024 + head * 128 + lane + j * 32];
+    __device__ float Value(int p, unsigned d) const {
+      const int k = KeyTime(p);
+      return k >= 0 && k < m.rows ? m.v[k * 1024 + head * 128 + d] : 0.F;
     }
-    output[t * 1024 + head * 128 + lane + j * 32] = sum;
+    __device__ void Store(unsigned d, float numerator, float,
+                          float denominator) const {
+      m.out[t * 1024 + head * 128 + d] = numerator / denominator;
+    }
+  };
+  __device__ Row operator()(unsigned t, unsigned h, unsigned) const {
+    return {*this, int(t), int(h)};
   }
-}
-__global__ void Bias(float* x, const float* bias, int rows) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < rows * 1536)
-    x[i] += bias[i % 1536];
+};
+void Subsample(const float* x, const float* w, float* y, int frames, int bins,
+               int channels, int outputs, int valid, hipStream_t stream) {
+  device::convolution::ConvRows(
+      x, w, nullptr, y, {frames, bins, channels, 3, 2, 1, 1, (bins + 1) / 2},
+      (frames + 1) / 2, outputs, valid, stream);
 }
 void BlasCheck(hipblasStatus_t status) {
   if (status != HIPBLAS_STATUS_SUCCESS)
@@ -209,28 +135,27 @@ struct AudioRuntime::Impl {
   }
   void Linear(const std::string& name, const float* x, float* y, int n, int m,
               int width) {
-    Clip<<<(n * width + 255) / 256, 256, 0, stream>>>(
-        x, normed.get(), n * width, scalars.at(name + ".input_min"),
-        scalars.at(name + ".input_max"));
+    Clip(x, normed.get(), n * width, scalars.at(name + ".input_min"),
+         scalars.at(name + ".input_max"), stream);
     Gemm(name + ".linear.weight", normed.get(), y, n, m, width);
-    Clip<<<(n * m + 255) / 256, 256, 0, stream>>>(
-        y, y, n * m, scalars.at(name + ".output_min"),
-        scalars.at(name + ".output_max"));
+    Clip(y, y, n * m, scalars.at(name + ".output_min"),
+         scalars.at(name + ".output_max"), stream);
   }
   void Normalize(const float* x, const std::string& weight, float* y, int n,
                  int width = 1024, bool clipped = false) {
-    Norm<<<n, 32, 0, stream>>>(x, weight.empty() ? nullptr : W(weight), y,
-                               width, false, clipped);
+    NormalizeAudio(x, weight.empty() ? nullptr : W(weight), y, n, width, false,
+                   clipped, stream);
   }
   void Add(const float* x, int n, float scale = 1) {
-    Residual<<<(n * 1024 + 255) / 256, 256, 0, stream>>>(state.get(), x,
-                                                         n * 1024, scale);
+    auto* y = state.get();
+    device::elementwise::Transform(
+        n * 1024, stream, [=] __device__(size_t i) { y[i] += x[i] * scale; });
   }
   void FeedForward(const std::string& p, int n) {
     Normalize(state.get(), p + "pre_layer_norm.weight", update.get(), n, 1024,
               true);
     Linear(p + "ffw_layer_1", update.get(), temp.get(), n, 4096, 1024);
-    Activate<<<(n * 4096 + 255) / 256, 256, 0, stream>>>(temp.get(), n * 4096);
+    Activate(temp.get(), n * 4096, stream);
     Linear(p + "ffw_layer_2", temp.get(), update.get(), n, 1024, 4096);
     Normalize(update.get(), p + "post_layer_norm.weight", update.get(), n, 1024,
               true);
@@ -297,18 +222,14 @@ const float* AudioRuntime::Run(const AudioFeatures& features,
                            features.values.size() * sizeof(float),
                            hipMemcpyHostToDevice, a.stream));
   const auto* s = "audio_tower.subsample_conv_projection.";
-  Conv2d<<<(n0 * 64 * 128 + 255) / 256, 256, 0, a.stream>>>(
-      a.input.get(), a.W(std::string(s) + "layer0.conv.weight"), a.conv0.get(),
-      frames, 128, 1, 128, valid_frames);
-  Norm<<<n0 * 64, 32, 0, a.stream>>>(a.conv0.get(),
-                                     a.W(std::string(s) + "layer0.norm.weight"),
-                                     a.conv0.get(), 128, true);
-  Conv2d<<<(n * 32 * 32 + 255) / 256, 256, 0, a.stream>>>(
-      a.conv0.get(), a.W(std::string(s) + "layer1.conv.weight"), a.conv1.get(),
-      n0, 64, 128, 32, (valid_frames + 1) / 2);
-  Norm<<<n * 32, 32, 0, a.stream>>>(a.conv1.get(),
-                                    a.W(std::string(s) + "layer1.norm.weight"),
-                                    a.conv1.get(), 32, true);
+  Subsample(a.input.get(), a.W(std::string(s) + "layer0.conv.weight"),
+            a.conv0.get(), frames, 128, 1, 128, valid_frames, a.stream);
+  NormalizeAudio(a.conv0.get(), a.W(std::string(s) + "layer0.norm.weight"),
+                 a.conv0.get(), n0 * 64, 128, true, false, a.stream);
+  Subsample(a.conv0.get(), a.W(std::string(s) + "layer1.conv.weight"),
+            a.conv1.get(), n0, 64, 128, 32, (valid_frames + 1) / 2, a.stream);
+  NormalizeAudio(a.conv1.get(), a.W(std::string(s) + "layer1.norm.weight"),
+                 a.conv1.get(), n * 32, 32, true, false, a.stream);
   a.Gemm(std::string(s) + "input_proj_linear.weight", a.conv1.get(),
          a.state.get(), n, 1024, 1024);
   for (int layer = 0; layer < 12; ++layer) {
@@ -321,9 +242,11 @@ const float* AudioRuntime::Run(const AudioFeatures& features,
     a.Linear(p + "self_attn.v_proj", a.update.get(), a.v.get(), n, 1024, 1024);
     a.Gemm(p + "self_attn.relative_k_proj.weight", a.positions.get(),
            a.relative.get(), 13, 1024, 1024);
-    Attention<<<dim3(n, 8), 32, 0, a.stream>>>(
-        a.q.get(), a.k.get(), a.v.get(), a.relative.get(),
-        a.W(p + "self_attn.per_dim_scale"), a.context.get(), n, valid);
+    device::attention::LaunchPerQuery<128>(
+        RelativeAttention{a.q.get(), a.k.get(), a.v.get(), a.relative.get(),
+                          a.W(p + "self_attn.per_dim_scale"), a.context.get(),
+                          n, valid},
+        n, 8, 1, a.stream);
     a.Linear(p + "self_attn.post", a.context.get(), a.update.get(), n, 1024,
              1024);
     a.Normalize(a.update.get(), p + "norm_post_attn.weight", a.update.get(), n,
@@ -333,15 +256,20 @@ const float* AudioRuntime::Run(const AudioFeatures& features,
                 a.update.get(), n);
     a.Linear(p + "lconv1d.linear_start", a.update.get(), a.temp.get(), n, 2048,
              1024);
-    Glu<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(a.temp.get(),
-                                                      a.context.get(), n);
-    Depthwise<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(
-        a.context.get(), a.W(p + "lconv1d.depthwise_conv1d.weight"),
-        a.update.get(), n);
+    const auto* gate = a.temp.get();
+    auto* gated = a.context.get();
+    device::elementwise::Transform(
+        n * 1024, a.stream, [=] __device__(size_t i) {
+          const auto j = (i / 1024) * 2048 + i % 1024;
+          gated[i] = device::activation::GatedValue(gate[j], gate[j + 1024]);
+        });
+    device::conv::Convolve(
+        a.context.get(), a.W(p + "lconv1d.depthwise_conv1d.weight"), nullptr,
+        a.update.get(), {1, size_t(n), 1024, size_t(n), 1024, 5, 1, 1, 4},
+        a.stream, false, true);
     a.Normalize(a.update.get(), p + "lconv1d.conv_norm.weight", a.update.get(),
                 n, 1024, true);
-    Activate<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(a.update.get(),
-                                                           n * 1024);
+    Activate(a.update.get(), n * 1024, a.stream);
     a.Linear(p + "lconv1d.linear_end", a.update.get(), a.temp.get(), n, 1024,
              1024);
     a.Add(a.temp.get(), n);
@@ -356,8 +284,10 @@ const float* AudioRuntime::Run(const AudioFeatures& features,
   }
   a.Gemm("audio_tower.output_proj.weight", a.state.get(), a.projected.get(), n,
          1536, 1024);
-  Bias<<<(n * 1536 + 255) / 256, 256, 0, a.stream>>>(
-      a.projected.get(), a.W("audio_tower.output_proj.bias"), n);
+  auto* y = a.projected.get();
+  const auto* bias = a.W("audio_tower.output_proj.bias");
+  device::elementwise::Transform(
+      n * 1536, a.stream, [=] __device__(size_t i) { y[i] += bias[i % 1536]; });
   a.Normalize(a.projected.get(), "", a.normed.get(), valid, 1536);
   a.Gemm("embed_audio.embedding_projection.weight", a.normed.get(),
          a.features.get(), valid, 512, 1536);

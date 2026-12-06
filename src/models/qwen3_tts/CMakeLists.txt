@@ -5,6 +5,7 @@
 set(QWEN3_TTS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(gufo_qwen3_tts STATIC
+  audio.cpp
   synthesis_entry.cpp
   config.cpp
   loader.cpp

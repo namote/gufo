@@ -2,6 +2,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "src/kernels/rocm/elementwise/transform.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 
 namespace gufo::models::qwen::vision {
@@ -11,14 +12,13 @@ void Check(hipError_t error) {
     throw std::runtime_error(hipGetErrorString(error));
 }
 
-__global__ void InjectRows(float* hidden, const float* embedding,
-                           std::uint32_t rows, std::uint32_t width,
-                           std::uint32_t hc) {
-  const auto i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * width * hc)
-    return;
-  const auto row = i / (width * hc);
-  hidden[i] = embedding[row * width + i % width];
+void InjectRows(hipStream_t stream, float* hidden, const float* embedding,
+                std::uint32_t rows, std::uint32_t width, std::uint32_t hc) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * width * hc, stream, [=] __device__(size_t i) {
+        const auto row = i / (width * hc);
+        hidden[i] = embedding[row * width + i % width];
+      });
 }
 }  // namespace
 
@@ -116,8 +116,8 @@ void DeviceInput::Inject(float* hidden, std::uint32_t position,
       throw std::logic_error("vision embedding does not match language input");
     }
     const auto rows = end - begin;
-    InjectRows<<<(rows * width * hc + 255) / 256, 256, 0, stream>>>(
-        hidden + std::size_t{begin - position} * width * hc,
+    InjectRows(
+        stream, hidden + std::size_t{begin - position} * width * hc,
         embedding.data() + std::size_t{begin - image.grid.offset} * width, rows,
         width, hc);
     Check(hipGetLastError());

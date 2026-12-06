@@ -72,11 +72,11 @@ struct Identity {
   __device__ float operator()(float v) const { return v; }
 };
 
-template<class W, class X, class Output = Identity>
+template<class W, class X, class Output = Identity, class Y = float>
 struct LinearRows {
   const W* w;
   const X* x;
-  float* y;
+  Y* y;
   size_t ldx, ldy;
   Output output{};
   template<unsigned Tokens>
@@ -84,9 +84,14 @@ struct LinearRows {
                           unsigned k) const {
     float sums[Tokens];
     RowDots(w + size_t(r) * k, x + size_t(t) * ldx, k, ldx, n, sums);
-    if (threadIdx.x % 32 == 0)
-      for (unsigned j = 0; j < n; ++j)
-        y[(size_t(t) + j) * ldy + r] = output(sums[j]);
+    if (threadIdx.x % 32 == 0) {
+      for (unsigned j = 0; j < n; ++j) {
+        if constexpr (requires { output(r, sums[j]); })
+          y[(size_t(t) + j) * ldy + r] = Y(output(r, sums[j]));
+        else
+          y[(size_t(t) + j) * ldy + r] = Y(output(sums[j]));
+      }
+    }
   }
 };
 
@@ -102,11 +107,11 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
         map, tokens, rows, k);
 }
 
-template<class W, class X, class Output = Identity>
-void LaunchRows(const W* w, const X* x, float* y, unsigned tokens,
-                unsigned rows, unsigned k, size_t ldx, size_t ldy,
-                hipStream_t stream, Output output = {}) {
-  LaunchRowMap(LinearRows<W, X, Output>{w, x, y, ldx, ldy, output}, tokens,
+template<class W, class X, class Output = Identity, class Y = float>
+void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
+                unsigned k, size_t ldx, size_t ldy, hipStream_t stream,
+                Output output = {}) {
+  LaunchRowMap(LinearRows<W, X, Output, Y>{w, x, y, ldx, ldy, output}, tokens,
                rows, k, stream);
 }
 }  // namespace gufo::hip::gemm

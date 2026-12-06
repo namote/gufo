@@ -755,8 +755,7 @@ struct DenoiserSession::Impl {
           value.As<std::uint16_t>(), heads.As<std::uint16_t>(),
           static_cast<std::uint32_t>(rows), kDitAttentionHeads,
           kDitHeadDimension,
-          1.0F / std::sqrt(static_cast<float>(kDitHeadDimension)), stream,
-          row_parallel_attention);
+          1.0F / std::sqrt(static_cast<float>(kDitHeadDimension)), stream);
       if (!CheckLaunch("H3 text refiner attention", error)) {
         return false;
       }

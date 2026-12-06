@@ -1,5 +1,6 @@
 #include "src/models/qwen3_asr/audio.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -8,10 +9,13 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "tests/support/slaney_impulse.hpp"
 
 namespace qwen3_asr = gufo::models::qwen3_asr;
 
@@ -123,9 +127,41 @@ double Cosine(std::span<const float> left, std::span<const float> right) {
   return dot / std::sqrt(left_norm * right_norm);
 }
 
+void TestImpulse() {
+  using namespace qwen3_asr;
+  std::vector<float> waveform(320);
+  waveform.front() = 1.F;
+  const auto actual = ComputeLogMelFeatures(waveform);
+  Check(actual.frames == 2 && actual.values.size() == 2 * kAudioMelBins,
+        "synthetic log-mel shape");
+  std::vector<float> expected(actual.values.size());
+  for (unsigned m = 0; m < kAudioMelBins; ++m) {
+    const float gain = gufo::test::SlaneyImpulseGain(
+        m, kAudioMelBins, kAudioSampleRate, kAudioFftSize);
+    for (unsigned t = 0; t < 2; ++t) {
+      const auto sample = kAudioFftSize / 2 - t * kAudioHopLength;
+      const float window =
+          0.5F - 0.5F * std::cos(2 * std::numbers::pi_v<float> * sample /
+                                 kAudioFftSize);
+      expected[2 * m + t] =
+          std::log10(std::max(1.e-10F, window * window * gain));
+    }
+  }
+  const float floor = *std::max_element(expected.begin(), expected.end()) - 8.F;
+  for (size_t i = 0; i < expected.size(); ++i)
+    Check(std::abs(actual.values[i] -
+                   (std::max(expected[i], floor) + 4.F) / 4.F) < 2.e-5F,
+          "synthetic Slaney impulse band mismatch");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--impulse") {
+    TestImpulse();
+    std::cout << "PASS qwen3_asr_audio_impulse_test\n";
+    return 0;
+  }
   const char* configured = std::getenv("QWEN3_ASR_ARTIFACTS");
   const std::filesystem::path artifacts =
       configured != nullptr ? configured

@@ -48,6 +48,8 @@ function(gufo_qwen3_asr_register_tests)
   add_executable(qwen3_asr_audio_test
     ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/audio_test.cpp)
   target_link_libraries(qwen3_asr_audio_test PRIVATE gufo_qwen3_asr)
+  add_test(NAME qwen3_asr_audio_impulse_test COMMAND qwen3_asr_audio_test --impulse)
+  set_tests_properties(qwen3_asr_audio_impulse_test PROPERTIES LABELS "cpu;models;qwen3-asr;audio;quality")
   add_test(NAME qwen3_asr_audio_test COMMAND qwen3_asr_audio_test)
   set_tests_properties(qwen3_asr_audio_test PROPERTIES
     LABELS "cpu;models;qwen3-asr;audio;quality;external-model"

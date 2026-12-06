@@ -7,9 +7,6 @@
    "max_scratch": 8,
    "note": "27B Q4_K gate / IQ4_XS up prefill: 1 spill left after dropping the cached IQ4_XS header (-1.7 to -2.8 %); the no-spill rebuild variant is 5-8 % slower; FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
   },
-  "_ZN4gufo6models16embedding_gemma23hip12_GLOBAL__N_119WmmaAttentionKernelILi512EEEvPKtS6_S6_PtPKjS9_jjjjj": {
-   "max_scratch": 52
-  },
   "_ZN4gufo3hip4ggml10RequantizeINS1_8Q8BlocksENS_6models8qwen4exp3q4k5BlockENS5_4rocm12_GLOBAL__N_18EncodeQ4EEEvT_PT0_mT1_": {
    "max_scratch": 2320
   },
@@ -18,15 +15,6 @@
   },
   "_ZN4gufo6models8inkling24fast12_GLOBAL__N_115attn_prefill_dbILi8ELi32EEEvNS3_6PfArgsE": {
    "max_scratch": 20
-  },
-  "_ZN4gufo6models9qwen3_asr3hip12_GLOBAL__N_128SegmentedSelfAttentionKernelILb1EEEvPKfS6_S6_PfP12hip_bfloat16mmmm": {
-   "max_scratch": 272
-  },
-  "_ZN4gufo7kernels4rocm9text_bf1612_GLOBAL__N_116QkNormRoPEKernelILj128ENS_6models9qwen3_asr3hip12_GLOBAL__N_114TextDecoderOpsEEEvPfSA_SA_PKfSC_mjjjjffSA_SA_jj": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo7kernels4rocm9text_bf1612_GLOBAL__N_116QkNormRoPEKernelILj128ENS_6models9qwen3_tts3hip12_GLOBAL__N_19TalkerOpsEEEvPfSA_SA_PKfSC_mjjjjffSA_SA_jj": {
-   "max_scratch": 8
   }
  }
 }

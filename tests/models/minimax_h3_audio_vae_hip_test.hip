@@ -285,14 +285,17 @@ int PrimitiveTest() {
   audio_ops::LaunchConv1d(input_gpu.As<float>(), weight_gpu.As<float>(),
                           bias_gpu.As<float>(), conv_gpu.As<float>(), 1, 4, 2,
                           4, 2, 3, 1, 1, stream);
-  audio_ops::LaunchAliasFreeSnake(input_gpu.As<float>(), alpha_gpu.As<float>(),
-                                  beta_gpu.As<float>(), filter_gpu.As<float>(),
-                                  filter_gpu.As<float>(), snake_gpu.As<float>(),
-                                  1, 4, 2, stream);
-  audio_ops::LaunchAliasFreeSnake(
-      silence_gpu.As<float>(), alpha_gpu.As<float>(), beta_gpu.As<float>(),
-      filter_gpu.As<float>(), filter_gpu.As<float>(),
-      silence_output_gpu.As<float>(), 1, 4, 2, stream);
+  Buffer filtered(2 * input.size() * sizeof(float));
+  const auto snake = [&](Buffer& x, Buffer& y) {
+    audio_ops::LaunchAliasFreeSnakeUpsample(
+        x.As<float>(), alpha_gpu.As<float>(), beta_gpu.As<float>(),
+        filter_gpu.As<float>(), filtered.As<float>(), 1, 4, 2, stream);
+    audio_ops::LaunchAliasFreeSnakeDownsample(filtered.As<float>(),
+                                              filter_gpu.As<float>(),
+                                              y.As<float>(), 1, 4, 2, stream);
+  };
+  snake(input_gpu, snake_gpu);
+  snake(silence_gpu, silence_output_gpu);
   audio_ops::LaunchClipAndReorder(unclipped_gpu.As<float>(),
                                   clipped_gpu.As<float>(), 2, stream);
   Hip(hipStreamSynchronize(stream), "primitive synchronize");

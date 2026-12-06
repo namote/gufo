@@ -25,10 +25,14 @@
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/memory.hpp"
+#include "src/kernels/rocm/activation/functions.hpp"
+#include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/attention/strided_blas.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
+#include "src/kernels/rocm/norm/affine.hpp"
+#include "src/kernels/rocm/vision/patch.hpp"
 #include "src/models/qwen/vision/exl3_weights.hpp"
 
 namespace gufo::models::qwen::vision {
@@ -41,7 +45,6 @@ constexpr unsigned kHeadDim = 72;
 constexpr unsigned kFfn = 4304;
 constexpr unsigned kMergeHidden = kHidden * 4;
 constexpr unsigned kPatchDim = 3 * 2 * 16 * 16;
-constexpr unsigned kThreads = 256;
 
 void Check(hipError_t error) {
   if (error != hipSuccess)
@@ -119,221 +122,136 @@ __device__ __forceinline__ float PositionRound(float x, unsigned dtype) {
   return x;
 }
 
+namespace patch = ::gufo::hip::vision;
+template<class T>
+void LayerNorm(unsigned rows, hipStream_t stream, const float* x, T* y,
+               const float* w, const float* b, unsigned width) {
+  ::gufo::hip::norm::AffineRows(
+      rows, width, 1.e-6F, true, stream,
+      [=] __device__(size_t row, size_t c) { return x[row * width + c]; },
+      [=] __device__(size_t row, size_t c, float value) {
+        y[row * width + c] = T(value * w[c] + b[c]);
+      });
+}
+template<class T>
+void PatchPosition(hipStream_t stream, float* hidden, const float* bias,
+                   const float* table, unsigned gh, unsigned gw, unsigned rows,
+                   unsigned dtype) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * kHidden, stream, [=] __device__(size_t i) {
+        const unsigned c = i % kHidden;
+        const auto cell = patch::PatchCoordinate(i / kHidden, gw, 2);
+        auto rounding = [&](float x) {
+          if constexpr (std::is_same_v<T, Half>)
+            return PositionRound(x, dtype);
+          else
+            return x;
+        };
+        const float pos = patch::Position(table, c, kHidden, cell, gw, gh, 48,
+                                          true, rounding);
+        if constexpr (std::is_same_v<T, Half>)
+          hidden[i] = hidden[i] + bias[c] + pos;
+        else
+          hidden[i] =
+              Round<T>(Round<T>(Round<T>(hidden[i]) + bias[c]) + Round<T>(pos));
+      });
+}
 template<class T = Bf16>
-__global__ void Patchify(const std::uint8_t* pixels, T* patches, unsigned width,
-                         unsigned grid_width, unsigned begin, unsigned rows) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * kPatchDim)
-    return;
-  const unsigned patch = begin + i / kPatchDim;
-  const unsigned element = i % kPatchDim;
-  const unsigned merge = patch / 4;
-  const unsigned y = (merge / (grid_width / 2)) * 2 + (patch % 4) / 2;
-  const unsigned x = (merge % (grid_width / 2)) * 2 + patch % 2;
-  const unsigned channel = element / (2 * 16 * 16);
-  const unsigned spatial = element % (16 * 16);
-  const unsigned pixel =
-      ((y * 16 + spatial / 16) * width + x * 16 + spatial % 16) * 3;
-  // Match rescale_and_normalize: multiply by 1/255 then subtract/divide.
-  patches[i] =
-      T((static_cast<float>(pixels[pixel + channel]) * (1.0F / 255.0F) - 0.5F) /
-        0.5F);
+void BiasResidual(hipStream_t stream, float* hidden, const float* projection,
+                  const float* bias, unsigned size, unsigned width) {
+  ::gufo::hip::elementwise::Transform(size, stream, [=] __device__(size_t i) {
+    {
+      const float value = ProjectionBias<T>(projection[i], bias[i % width]);
+      if constexpr (std::is_same_v<T, Half>)
+        hidden[i] += value;
+      else
+        hidden[i] = Round<T>(hidden[i] + value);
+    }
+  });
 }
 
 template<class T = Bf16>
-__global__ void PatchPosition(float* hidden, const float* bias,
-                              const float* positions, unsigned grid_height,
-                              unsigned grid_width, unsigned count,
-                              unsigned position_dtype = 0) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count * kHidden)
-    return;
-  const unsigned patch = i / kHidden;
-  const unsigned dim = i % kHidden;
-  const unsigned merge = patch / 4;
-  const unsigned y = (merge / (grid_width / 2)) * 2 + (patch % 4) / 2;
-  const unsigned x = (merge % (grid_width / 2)) * 2 + patch % 2;
-  const float fy = static_cast<float>(y) * (47.0F / (grid_height - 1));
-  const float fx = static_cast<float>(x) * (47.0F / (grid_width - 1));
-  const unsigned y0 = min(static_cast<unsigned>(fy), 47U);
-  const unsigned x0 = min(static_cast<unsigned>(fx), 47U);
-  const unsigned y1 = min(y0 + 1, 47U);
-  const unsigned x1 = min(x0 + 1, 47U);
-  const float wy = fy - y0;
-  const float wx = fx - x0;
-  // The reference sums four interpolation products in this order.
-  float position =
-      positions[(y0 * 48 + x0) * kHidden + dim] * ((1 - wy) * (1 - wx));
-  position += positions[(y0 * 48 + x1) * kHidden + dim] * ((1 - wy) * wx);
-  position += positions[(y1 * 48 + x0) * kHidden + dim] * (wy * (1 - wx));
-  position += positions[(y1 * 48 + x1) * kHidden + dim] * (wy * wx);
-  if constexpr (std::is_same_v<T, Half>) {
-    // Upstream interpolation multiplies and adds in the embedding's stored
-    // dtype, then adds that position to the FP32 patch residual.
-    const float w00 = PositionRound((1 - wy) * (1 - wx), position_dtype);
-    const float w01 = PositionRound((1 - wy) * wx, position_dtype);
-    const float w10 = PositionRound(wy * (1 - wx), position_dtype);
-    const float w11 = PositionRound(wy * wx, position_dtype);
-    position = PositionRound(positions[(y0 * 48 + x0) * kHidden + dim] * w00,
-                             position_dtype);
-    position = PositionRound(
-        position +
-            PositionRound(positions[(y0 * 48 + x1) * kHidden + dim] * w01,
-                          position_dtype),
-        position_dtype);
-    position = PositionRound(
-        position +
-            PositionRound(positions[(y1 * 48 + x0) * kHidden + dim] * w10,
-                          position_dtype),
-        position_dtype);
-    position = PositionRound(
-        position +
-            PositionRound(positions[(y1 * 48 + x1) * kHidden + dim] * w11,
-                          position_dtype),
-        position_dtype);
-    hidden[i] = (hidden[i] + bias[dim]) + position;
-  } else {
-    hidden[i] = Round<T>(Round<T>(Round<T>(hidden[i]) + bias[dim]) +
-                         Round<T>(position));
-  }
+void Activate(hipStream_t stream, const float* input, const float* bias,
+              T* output, unsigned size, unsigned width, bool approximate) {
+  ::gufo::hip::elementwise::Transform(size, stream, [=] __device__(size_t i) {
+    const float x = ProjectionBias<T>(input[i], bias[i % width]);
+    output[i] = T(approximate ? ::gufo::hip::activation::GeluTanh(x)
+                              : ::gufo::hip::activation::GeluErf(x));
+  });
 }
 
 template<class T = Bf16>
-__global__ void LayerNorm(const float* input, T* output, const float* weight,
-                          const float* bias, unsigned width) {
-  const unsigned row = blockIdx.x;
-  __shared__ float sum[kThreads];
-  float value = 0;
-  for (unsigned j = threadIdx.x; j < width; j += kThreads)
-    value += input[row * width + j];
-  sum[threadIdx.x] = value;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride > 0; stride /= 2) {
-    if (threadIdx.x < stride)
-      sum[threadIdx.x] += sum[threadIdx.x + stride];
-    __syncthreads();
-  }
-  const float mean = sum[0] / width;
-  __syncthreads();
-  value = 0;
-  for (unsigned j = threadIdx.x; j < width; j += kThreads) {
-    const float centered = input[row * width + j] - mean;
-    value += centered * centered;
-  }
-  sum[threadIdx.x] = value;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride > 0; stride /= 2) {
-    if (threadIdx.x < stride)
-      sum[threadIdx.x] += sum[threadIdx.x + stride];
-    __syncthreads();
-  }
-  const float scale = rsqrtf(sum[0] / width + 1e-6F);
-  for (unsigned j = threadIdx.x; j < width; j += kThreads) {
-    output[row * width + j] =
-        T((input[row * width + j] - mean) * scale * weight[j] + bias[j]);
-  }
+void QkvRope(hipStream_t stream, const float* input, const float* bias, T* q,
+             T* k, T* v, unsigned count, unsigned grid_width, unsigned begin,
+             unsigned rows) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * kHidden, stream, [=] __device__(size_t i) {
+        // `input` holds this chunk's rows; Q/K/V hold all `count` tokens.
+        const unsigned local = i / kHidden;
+        const unsigned token = begin + local;
+        const unsigned head = (i % kHidden) / kHeadDim;
+        const unsigned d = i % kHeadDim;
+        const unsigned pair = d % (kHeadDim / 2);
+        const auto cell = patch::PatchCoordinate(token, grid_width, 2);
+        const unsigned axis = kHeadDim / 4;
+        const auto phase = ::gufo::hip::attention::HeadPhase(
+            10000.F, 2 * axis, pair % axis, pair < axis ? cell.y : cell.x,
+            nullptr);
+        const unsigned first = head * kHeadDim + pair;
+        const unsigned base = local * 3 * kHidden;
+        const float q0 = ProjectionBias<T>(input[base + first], bias[first]);
+        const float q1 = ProjectionBias<T>(input[base + first + kHeadDim / 2],
+                                           bias[first + kHeadDim / 2]);
+        const float k0 = ProjectionBias<T>(input[base + kHidden + first],
+                                           bias[kHidden + first]);
+        const float k1 =
+            ProjectionBias<T>(input[base + kHidden + first + kHeadDim / 2],
+                              bias[kHidden + first + kHeadDim / 2]);
+        const unsigned target = (head * count + token) * kHeadDim + d;
+        const auto qrot = phase.Rotate(q0, q1), krot = phase.Rotate(k0, k1);
+        q[target] = T(d < kHeadDim / 2 ? qrot.x : qrot.y);
+        k[target] = T(d < kHeadDim / 2 ? krot.x : krot.y);
+        v[target] =
+            T(ProjectionBias<T>(input[base + 2 * kHidden + head * kHeadDim + d],
+                                bias[2 * kHidden + head * kHeadDim + d]));
+      });
 }
 
 template<class T = Bf16>
-__global__ void BiasResidual(float* hidden, const float* projection,
-                             const float* bias, unsigned size, unsigned width) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < size) {
-    const float value = ProjectionBias<T>(projection[i], bias[i % width]);
-    if constexpr (std::is_same_v<T, Half>)
-      hidden[i] += value;
-    else
-      hidden[i] = Round<T>(hidden[i] + value);
-  }
-}
-
-template<class T = Bf16>
-__global__ void Activate(const float* input, const float* bias, T* output,
-                         unsigned size, unsigned width, bool approximate) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= size)
-    return;
-  const float x = ProjectionBias<T>(input[i], bias[i % width]);
-  const float gelu = approximate
-                         ? 0.5F * x *
-                               (1.0F + tanhf(0.7978845608028654F *
-                                             (x + 0.044715F * x * x * x)))
-                         : 0.5F * x * (1.0F + erff(x * 0.7071067811865475F));
-  output[i] = T(gelu);
-}
-
-template<class T = Bf16>
-__global__ void QkvRope(const float* input, const float* bias, T* q, T* k, T* v,
-                        unsigned count, unsigned grid_width, unsigned begin,
-                        unsigned rows) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * kHidden)
-    return;
-  // `input` holds this chunk's rows; Q/K/V hold all `count` tokens.
-  const unsigned local = i / kHidden;
-  const unsigned token = begin + local;
-  const unsigned head = (i % kHidden) / kHeadDim;
-  const unsigned d = i % kHeadDim;
-  const unsigned pair = d % (kHeadDim / 2);
-  const unsigned merge = token / 4;
-  const unsigned y = (merge / (grid_width / 2)) * 2 + (token % 4) / 2;
-  const unsigned x = (merge % (grid_width / 2)) * 2 + token % 2;
-  const unsigned position = pair < kHeadDim / 4 ? y : x;
-  const float angle =
-      position / powf(10000.0F, static_cast<float>(pair % (kHeadDim / 4)) /
-                                    (kHeadDim / 4));
-  const float cosine = cosf(angle);
-  const float sine = sinf(angle);
-  const unsigned first = head * kHeadDim + pair;
-  const unsigned base = local * 3 * kHidden;
-  const float q0 = ProjectionBias<T>(input[base + first], bias[first]);
-  const float q1 = ProjectionBias<T>(input[base + first + kHeadDim / 2],
-                                     bias[first + kHeadDim / 2]);
-  const float k0 =
-      ProjectionBias<T>(input[base + kHidden + first], bias[kHidden + first]);
-  const float k1 =
-      ProjectionBias<T>(input[base + kHidden + first + kHeadDim / 2],
-                        bias[kHidden + first + kHeadDim / 2]);
-  const unsigned target = (head * count + token) * kHeadDim + d;
-  q[target] =
-      T(d < kHeadDim / 2 ? q0 * cosine - q1 * sine : q1 * cosine + q0 * sine);
-  k[target] =
-      T(d < kHeadDim / 2 ? k0 * cosine - k1 * sine : k1 * cosine + k0 * sine);
-  v[target] =
-      T(ProjectionBias<T>(input[base + 2 * kHidden + head * kHeadDim + d],
-                          bias[2 * kHidden + head * kHeadDim + d]));
-}
-
-template<class T = Bf16>
-__global__ void Finish(float* output, const float* bias, unsigned size,
-                       unsigned width) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < size) {
-    if constexpr (std::is_same_v<T, Half>)
-      output[i] += bias[i % width];
-    else
-      output[i] = Round<T>(output[i] + bias[i % width]);
-  }
+void Finish(hipStream_t stream, float* output, const float* bias, unsigned size,
+            unsigned width) {
+  ::gufo::hip::elementwise::Transform(size, stream, [=] __device__(size_t i) {
+    {
+      if constexpr (std::is_same_v<T, Half>)
+        output[i] += bias[i % width];
+      else
+        output[i] = Round<T>(output[i] + bias[i % width]);
+    }
+  });
 }
 
 // Preserve EXL3 FFN padding; only raw-to-quantized boundaries add zeros.
-__global__ void NativeInput(const Half* input, float* output, unsigned rows,
-                            unsigned input_width, unsigned width) {
-  const auto i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (i < std::size_t{rows} * width) {
-    const auto col = i % width;
-    output[i] = col < input_width
-                    ? static_cast<float>(input[(i / width) * input_width + col])
-                    : 0.0F;
-  }
+void NativeInput(hipStream_t stream, const Half* input, float* output,
+                 unsigned rows, unsigned input_width, unsigned width) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * width, stream, [=] __device__(size_t i) {
+        {
+          const auto col = i % width;
+          output[i] =
+              col < input_width
+                  ? static_cast<float>(input[(i / width) * input_width + col])
+                  : 0.0F;
+        }
+      });
 }
-__global__ void NativeOutput(const float* input, float* output, unsigned rows,
-                             unsigned input_width, unsigned width,
-                             unsigned output_stride) {
-  const auto i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (i < std::size_t{rows} * width)
-    output[(i / width) * output_stride + i % width] =
-        input[(i / width) * input_width + i % width];
+void NativeOutput(hipStream_t stream, const float* input, float* output,
+                  unsigned rows, unsigned input_width, unsigned width,
+                  unsigned output_stride) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * width, stream, [=] __device__(size_t i) {
+        output[(i / width) * output_stride + i % width] =
+            input[(i / width) * input_width + i % width];
+      });
 }
 
 std::uint16_t NativeHalf(float value) {
@@ -662,9 +580,8 @@ struct Encoder::Impl {
     const auto it = linears.find(weight);
     if (it != linears.end()) {
       const auto& linear = it->second;
-      NativeInput<<<(rows * linear.k + kThreads - 1) / kThreads, kThreads, 0,
-                    stream>>>(static_cast<const __half*>(input),
-                              scratch->input.As<float>(), rows, in, linear.k);
+      NativeInput(stream, static_cast<const __half*>(input),
+                  scratch->input.As<float>(), rows, in, linear.k);
       gufo::hip::LaunchExl3RotateRows(
           scratch->input.As<float>(), linear.k, rows, linear.k, linear.suh,
           scratch->rotated.As<std::uint16_t>(), stream);
@@ -689,9 +606,7 @@ struct Encoder::Impl {
                                                nullptr, linear.svh, target,
                                                linear.n, stream);
       }
-      NativeOutput<<<(rows * out + kThreads - 1) / kThreads, kThreads, 0,
-                     stream>>>(target, output, rows, linear.n, out,
-                               output_stride);
+      NativeOutput(stream, target, output, rows, linear.n, out, output_stride);
       return;
     }
     const auto* w = weights.at(weight).data();
@@ -837,17 +752,18 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     }
     float* const residual = hidden.As<float>();
     for_chunks([&](unsigned begin, unsigned rows) {
-      Patchify<<<(rows * kPatchDim + kThreads - 1) / kThreads, kThreads, 0,
-                 stream>>>(pixels.As<std::uint8_t>(), normalized.As<T>(),
-                           image.width, image.width / 16, begin, rows);
+      patch::Patchify(pixels.As<std::uint8_t>(), normalized.As<T>(),
+                      image.width, image.height, image.width / 16, 16, 2, 2,
+                      begin, rows, 0, stream, [] __device__(float x, unsigned) {
+                        return (x * (1.F / 255.F) - .5F) / .5F;
+                      });
       gemm("patch", normalized.As<T>(), residual + begin * kHidden, rows,
            kHidden, kPatchDim);
     });
-    PatchPosition<T>
-        <<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-            residual, impl_->FloatWeight("v.patch_embd.bias"),
-            impl_->FloatWeight("v.position_embd.weight"), image.height / 16,
-            image.width / 16, count, impl_->position_dtype);
+    PatchPosition<T>(stream, residual, impl_->FloatWeight("v.patch_embd.bias"),
+                     impl_->FloatWeight("v.position_embd.weight"),
+                     image.height / 16, image.width / 16, count,
+                     impl_->position_dtype);
     const auto observe = [&](const std::string& stage, const float* data,
                              std::size_t size) {
       if (!observer)
@@ -867,16 +783,14 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       auto* k = q + count * kHidden;
       auto* v = k + count * kHidden;
       for_chunks([&](unsigned begin, unsigned rows) {
-        LayerNorm<<<rows, kThreads, 0, stream>>>(
-            residual + begin * kHidden, normalized.As<T>(),
-            impl_->FloatWeight(prefix + "ln1.weight"),
-            impl_->FloatWeight(prefix + "ln1.bias"), kHidden);
+        LayerNorm(rows, stream, residual + begin * kHidden, normalized.As<T>(),
+                  impl_->FloatWeight(prefix + "ln1.weight"),
+                  impl_->FloatWeight(prefix + "ln1.bias"), kHidden);
         gemm(prefix + "attn_qkv.weight", normalized.As<T>(), work.As<float>(),
              rows, 3 * kHidden, kHidden);
-        QkvRope<<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                  stream>>>(work.As<float>(),
-                            impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k,
-                            v, count, image.width / 16, begin, rows);
+        QkvRope(stream, work.As<float>(),
+                impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v, count,
+                image.width / 16, begin, rows);
       });
       for (unsigned begin = 0; begin < count; begin += tile) {
         check_cancelled();
@@ -892,25 +806,22 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
         float* const row = residual + begin * kHidden;
         gemm(prefix + "attn_out.weight", attention.As<T>() + begin * kHidden,
              work.As<float>(), rows, kHidden, kHidden);
-        BiasResidual<T><<<(rows * kHidden + kThreads - 1) / kThreads, kThreads,
-                          0, stream>>>(
-            row, work.As<float>(), impl_->FloatWeight(prefix + "attn_out.bias"),
-            rows * kHidden, kHidden);
-        LayerNorm<<<rows, kThreads, 0, stream>>>(
-            row, normalized.As<T>(), impl_->FloatWeight(prefix + "ln2.weight"),
-            impl_->FloatWeight(prefix + "ln2.bias"), kHidden);
+        BiasResidual<T>(stream, row, work.As<float>(),
+                        impl_->FloatWeight(prefix + "attn_out.bias"),
+                        rows * kHidden, kHidden);
+        LayerNorm(rows, stream, row, normalized.As<T>(),
+                  impl_->FloatWeight(prefix + "ln2.weight"),
+                  impl_->FloatWeight(prefix + "ln2.bias"), kHidden);
         gemm(prefix + "ffn_up.weight", normalized.As<T>(), work.As<float>(),
              rows, ffn, kHidden);
-        Activate<<<(rows * ffn + kThreads - 1) / kThreads, kThreads, 0,
-                   stream>>>(work.As<float>(),
-                             impl_->FloatWeight(prefix + "ffn_up.bias"),
-                             normalized.As<T>(), rows * ffn, ffn, true);
+        Activate(stream, work.As<float>(),
+                 impl_->FloatWeight(prefix + "ffn_up.bias"), normalized.As<T>(),
+                 rows * ffn, ffn, true);
         gemm(prefix + "ffn_down.weight", normalized.As<T>(), work.As<float>(),
              rows, kHidden, ffn);
-        BiasResidual<T><<<(rows * kHidden + kThreads - 1) / kThreads, kThreads,
-                          0, stream>>>(
-            row, work.As<float>(), impl_->FloatWeight(prefix + "ffn_down.bias"),
-            rows * kHidden, kHidden);
+        BiasResidual<T>(stream, row, work.As<float>(),
+                        impl_->FloatWeight(prefix + "ffn_down.bias"),
+                        rows * kHidden, kHidden);
       });
       observe("layer" + std::to_string(layer), residual,
               std::size_t{count} * kHidden);
@@ -924,24 +835,20 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     // merged rows of kMergeHidden.
     for_chunks([&](unsigned begin, unsigned rows) {
       const unsigned group = rows / 4;
-      LayerNorm<<<rows, kThreads, 0, stream>>>(
-          residual + begin * kHidden, normalized.As<T>(),
-          impl_->FloatWeight("v.post_ln.weight"),
-          impl_->FloatWeight("v.post_ln.bias"), kHidden);
+      LayerNorm(rows, stream, residual + begin * kHidden, normalized.As<T>(),
+                impl_->FloatWeight("v.post_ln.weight"),
+                impl_->FloatWeight("v.post_ln.bias"), kHidden);
       gemm("mm.0.weight", normalized.As<T>(), work.As<float>(), group,
            kMergeHidden, kMergeHidden);
-      Activate<<<(group * kMergeHidden + kThreads - 1) / kThreads, kThreads, 0,
-                 stream>>>(work.As<float>(), impl_->FloatWeight("mm.0.bias"),
-                           normalized.As<T>(), group * kMergeHidden,
-                           kMergeHidden, impl_->exl3 != nullptr);
+      Activate(stream, work.As<float>(), impl_->FloatWeight("mm.0.bias"),
+               normalized.As<T>(), group * kMergeHidden, kMergeHidden,
+               impl_->exl3 != nullptr);
       gemm("mm.2.weight", normalized.As<T>(),
            embedding->data_ + std::size_t{begin / 4} * embedding->width_, group,
            embedding->width_, kMergeHidden);
     });
-    Finish<T>
-        <<<(merged * embedding->width_ + kThreads - 1) / kThreads, kThreads, 0,
-           stream>>>(embedding->data_, impl_->FloatWeight("mm.2.bias"),
-                     merged * embedding->width_, embedding->width_);
+    Finish<T>(stream, embedding->data_, impl_->FloatWeight("mm.2.bias"),
+              merged * embedding->width_, embedding->width_);
     Check(hipGetLastError());
     Check(hipStreamSynchronize(stream));
     check_cancelled();

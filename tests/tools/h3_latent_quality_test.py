@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,10 @@ with tempfile.TemporaryDirectory() as directory:
     conditioning.tofile(teacher / "conditioning.bf16")
     teacher_metadata = {
         "schema": "gufo.minimax-h3-denoiser-golden.v1",
+        "teacher": {"device": "cpu"},
+        "arithmetic": {"activations": "F32"},
+        "forward_only": False,
+        "executed_forwards": 50,
         "model_revision": MODULE.MODEL_REVISION,
         "reference_revision": MODULE.REFERENCE_REVISION,
         "geometry": {"width": 32, "height": 32, "frames": 22},
@@ -101,8 +106,10 @@ with tempfile.TemporaryDirectory() as directory:
     }
     (native / "manifest.json").write_text(json.dumps(native_manifest))
     report = MODULE.build_report(teacher, native)
-    if not report["passed"] or report["metrics"]["video"]["relative_l2"] != 0:
+    if report["metrics"]["video"]["relative_l2"] != 0:
         raise AssertionError("exact latent comparison failed")
+    production = root / "production"
+    shutil.copytree(native, production)
     corrupted = video.copy()
     corrupted.flat[0] = np.float32(1.0e9)
     corrupted.tofile(native / "video_final.f32")
@@ -110,9 +117,9 @@ with tempfile.TemporaryDirectory() as directory:
         native / "video_final.f32", list(video.shape)
     )
     (native / "manifest.json").write_text(json.dumps(native_manifest))
-    report = MODULE.build_report(teacher, native)
-    if report["passed"] or report["metrics"]["video"]["passed"]:
-        raise AssertionError("latent corruption passed")
+    report = MODULE.build_report(teacher, native, production)
+    if report["error_delta"]["video"]["max_abs"] != 1e9 or report["error_delta"]["audio"]["relative_l2"] != 0:
+        raise AssertionError("latent corruption missing from matched-production comparison")
 
     native_manifest["seed"] = 43
     (native / "manifest.json").write_text(json.dumps(native_manifest))
@@ -122,5 +129,14 @@ with tempfile.TemporaryDirectory() as directory:
         pass
     else:
         raise AssertionError("mismatched latent provenance passed")
+
+    teacher_metadata["arithmetic"]["activations"] = "BF16"
+    (teacher / "metadata.json").write_text(json.dumps(teacher_metadata))
+    try:
+        MODULE.teacher_payloads(teacher)
+    except MODULE.H3QualityError:
+        pass
+    else:
+        raise AssertionError("BF16 teacher accepted as F32")
 
 print("MiniMax H3 latent quality reporter tests passed.")

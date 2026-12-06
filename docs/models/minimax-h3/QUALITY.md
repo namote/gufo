@@ -22,6 +22,13 @@ The block limit is 0.01 for both relative errors; denoiser/VAE limits are
 component-specific in the contract. All comparisons require finite outputs and
 identical input tensors. Equal Gufo/PyTorch seeds do not generate equal noise.
 
+For final-latent measurements, `tools/gufo/h3_denoiser_golden.py` evaluates
+the model equations and the complete Euler schedule on the CPU in F32.
+Supply the same conditioning, seed, steps and geometry as the native dump.
+`tools/gufo/h3_latent_quality.py` reports relative L2, relative maximum and
+absolute maximum errors for audio and video. Its optional `--production`
+argument reports the change in each error for a matched production dump.
+
 ## Full-resolution kernel qualification
 
 At **1344×768×124**, the optimized 50-block forward preserves every baseline

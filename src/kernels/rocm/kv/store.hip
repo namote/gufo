@@ -1,4 +1,4 @@
-#include "src/kernels/rocm/attention/rotary_phase.hpp"
+#include "src/kernels/rocm/attention/normalize_head.hpp"
 #include "src/kernels/rocm/kv/cell.hpp"
 #include "src/kernels/rocm/kv/kvarn_view.hpp"
 #include "src/kernels/rocm/kv/store.hpp"
@@ -81,35 +81,26 @@ __launch_bounds__(256, 4) __global__
   float* output = query ? rows.q_out : rows.k_out;
   if (output)
     output += offset;
-  float square = 0;
-  for (unsigned d = tid; d < width; d += blockDim.x)
-    square += input[d] * input[d];
   __shared__ float waves[8];
-  const float scale = norm::InverseRms(square, width, rows.eps, waves);
   const auto pos = (rows.device_pos ? *rows.device_pos : rows.start) + token;
   const auto plain = dst.HeadIndex(pos, head);
   const auto packed =
       query ? 0 : dst.RowIndex(rows.ring ? pos % dst.capacity : pos, head);
-  auto normalized = [&](unsigned d) {
-    return (input[d] * scale) * (gamma ? gamma[d] : 1.F);
-  };
   auto write = [&](unsigned d, float value) {
     if (output)
       output[d] = value;
     if (!query)
       dst.Store(true, plain + d, packed + d, value);
   };
-  const unsigned half = rows.rotary_dim / 2;
-  for (unsigned d = tid; d < half; d += blockDim.x) {
-    const float a = normalized(d), b = normalized(d + half);
-    const auto phase =
-        attention::HeadPhase(rows.theta, rows.rotary_dim, d, pos, rows.rope);
-    const auto pair = phase.Rotate(a, b);
-    write(d, pair.x);
-    write(d + half, pair.y);
-  }
-  for (unsigned d = rows.rotary_dim + tid; d < width; d += blockDim.x)
-    write(d, normalized(d));
+  attention::NormalizeHead(
+      width, rows.rotary_dim / 2, rows.eps, waves,
+      [&](unsigned d) { return input[d]; },
+      [&](unsigned d) { return gamma ? gamma[d] : 1.F; },
+      [&](unsigned d) {
+        return attention::HeadPhase(rows.theta, rows.rotary_dim, d, pos,
+                                    rows.rope);
+      },
+      write);
   if (!query && (dst.values || dst.half_values)) {
     const float* values =
         rows.v + std::size_t{token} * rows.v_stride + head * width;

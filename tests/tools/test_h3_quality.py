@@ -138,6 +138,8 @@ class TestH3Quality(unittest.TestCase):
 
     def test_committed_contract_and_source_hash(self):
         contract = h3_quality.load_contract(CONTRACT_PATH)
+        self.assertEqual(hashlib.sha256(CONTRACT_PATH.read_bytes()).hexdigest(),
+                         h3_quality.CONTRACT_SHA256)
         summary = h3_quality.validate_contract(contract)
         self.assertEqual(summary["case_count"], 3)
         self.assertEqual(summary["prompt_count"], 2)

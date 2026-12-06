@@ -103,11 +103,8 @@ void LaunchBatchedCodecEmbeddingSum(
 /// float32. Matches the row-major weight layout and column-major output of the
 /// batched BF16 GEMM.
 ///
-/// One workgroup reduces one output row, so every row issues eight
-/// independently scheduled coalesced streams and the projection reaches the
-/// gfx1151 DRAM roofline instead of the tile-shaped batched path. All `batch`
-/// columns share a single pass over the weights. The reduction order is fixed,
-/// which keeps the result reproducible.
+/// One wave computes a weight row for up to four input tokens. Each weight
+/// load contributes to every token's F32 accumulator.
 ///
 /// Returns false without launching when the batch or layout is not supported,
 /// so the caller can fall back to the batched GEMM.
@@ -131,12 +128,7 @@ constexpr std::size_t kBfloat16GemvMaxGroups = 3;
 
 /// Runs several projections that share one input in a single dispatch.
 ///
-/// Each workgroup still reduces exactly one output row with the same fixed
-/// order as `LaunchBfloat16Gemv`, so the results are bit-identical to invoking
-/// that function once per group; only the launch count changes. Decode issues
-/// well over a thousand kernels per codec frame, and at the measured ~2.4 us
-/// gfx1151 dispatch gap that count, not the arithmetic, is what the projections
-/// still have to spare.
+/// Each token shares a weight-row load with up to three neighboring tokens.
 ///
 /// Returns false without launching when the group count, batch, or layout is
 /// not supported, so the caller can fall back to per-group launches.

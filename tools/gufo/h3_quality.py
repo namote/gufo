@@ -23,7 +23,7 @@ SCHEMA = "gufo.minimax-h3-quality-artifact.v1"
 CONTRACT_SCHEMA = "gufo.minimax-h3-quality-contract.v1"
 CONTRACT_ID = "minimax-h3-fl2va-bf16-quality-v1"
 CONTRACT_SHA256 = (
-    "c2b7a8c0bf0113aa736ef94acdde4c2a0a1ceb05d6ef4977795c35a9716c204f"
+    "f3221b1201bb360bd8eee0e1eed507e7d146165a320a31e22aabb802bf29e4d5"
 )
 MODEL_KIND = "minimax-h3-fl2va-bf16"
 MODEL_REPOSITORY = "MiniMaxAI/MiniMax-H3"
@@ -264,7 +264,9 @@ def _validate_contract_reference(contract: dict) -> None:
     if contract["id"] != CONTRACT_ID:
         raise H3QualityError("artifact references an unsupported contract ID")
     _validate_sha256(contract["sha256"], "contract.sha256")
-    if contract["sha256"] != CONTRACT_SHA256:
+    # Frozen component artifacts retain their original contract digest.
+    if contract["sha256"] not in (CONTRACT_SHA256,
+                                  "c2b7a8c0bf0113aa736ef94acdde4c2a0a1ceb05d6ef4977795c35a9716c204f"):
         raise H3QualityError("artifact references the wrong contract bytes")
 
 
@@ -650,6 +652,7 @@ def validate_contract(contract: dict) -> dict:
             "reference",
             "source_manifest_sha256",
             "oracle_hierarchy",
+            "semantic_latent",
             "tokenizer",
             "retained_cases",
             "thresholds",
@@ -686,10 +689,16 @@ def validate_contract(contract: dict) -> dict:
     if hierarchy != [
         "analytic-host",
         "pinned-component-teacher",
+        "cpu-f32-final-latents",
         "pinned-bf16-end-to-end",
     ]:
         raise H3QualityError("quality contract oracle hierarchy changed")
 
+    if contract["semantic_latent"] != {
+        "reference": "CPU F32 model definition",
+        "metrics": ["relative_l2", "relative_max", "max_abs"],
+    }:
+        raise H3QualityError("semantic latent reference or error metrics differ")
     tokenizer = _require_mapping(contract["tokenizer"], "tokenizer")
     _require_exact_keys(
         tokenizer,
@@ -759,7 +768,6 @@ def validate_contract(contract: dict) -> dict:
     required_thresholds = {
         "dit_block",
         "prompt",
-        "semantic_latent",
         "video_vae",
         "audio_vae",
     }

@@ -24,7 +24,8 @@ struct Rows {
 // retains each input in LDS instead; very wide unrotated rows reread it.
 template<unsigned Cached = 0, class Read, class Store>
 __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
-                                float* waves, Read read, Store store) {
+                                float* waves, Read read, Store store,
+                                float l2_floor = -1.F) {
   float values[Cached ? Cached : 1];
   float energy = 0;
   if constexpr (Cached) {
@@ -44,7 +45,14 @@ __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
       energy = __fmaf_rn(v, v, energy);
     }
   }
-  const float inv = InverseRms(energy, width, eps, waves);
+  const float total = attention::BlockSum(energy, waves);
+  float inv;
+  if (l2_floor >= 0.F) {
+    const float magnitude = fmaxf(sqrtf(total), l2_floor);
+    inv = magnitude > 0.F ? 1.F / magnitude : 0.F;
+  } else {
+    inv = ScaleFromEnergy(total, width, eps);
+  }
   if constexpr (Cached) {
 #pragma unroll
     for (unsigned j = 0; j < Cached; ++j) {

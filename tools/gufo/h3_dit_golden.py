@@ -147,7 +147,7 @@ def rms_adaln(
     selected = modulation[row_map]
     scale = selected[:, scale_slot, :].float()
     shift = selected[:, shift_slot, :].float()
-    return (normalized * (1.0 + scale) + shift).to(torch.bfloat16)
+    return (normalized * (1.0 + scale) + shift).to(input_tensor.dtype)
 
 
 def gated_residual(
@@ -158,7 +158,7 @@ def gated_residual(
     slot: int,
 ) -> torch.Tensor:
     gate = modulation[row_map, slot, :].float()
-    return (residual.float() + branch.float() * gate).to(torch.bfloat16)
+    return (residual.float() + branch.float() * gate).to(residual.dtype)
 
 
 def qkv_norm_rope(
@@ -195,7 +195,7 @@ def qkv_norm_rope(
                 tail,
             ),
             dim=-1,
-        ).to(torch.bfloat16)
+        ).to(qkv.dtype)
 
     return rotate(query_norm), rotate(key_norm), value
 
@@ -214,7 +214,7 @@ def full_attention(
         .transpose(0, 1)
         .contiguous()
         .view(query.shape[0], INNER)
-        .to(torch.bfloat16)
+        .to(query.dtype)
     )
 
 

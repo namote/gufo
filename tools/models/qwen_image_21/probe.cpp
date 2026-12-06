@@ -43,6 +43,8 @@ int main(int argc, char** argv) {
     std::ofstream ids(output / "tokens.txt");
     for (auto id : model.Tokenize(request.prompt))
       ids << id << '\n';
+    std::ofstream shapes(output / "shapes.tsv");
+    shapes.exceptions(std::ios::badbit | std::ios::failbit);
     Observer observer;
     observer.include = [trajectory](std::string_view name) {
       return !trajectory || name == "noise" || name == "sigmas" ||
@@ -54,6 +56,7 @@ int main(int argc, char** argv) {
       std::ofstream stream(path, std::ios::binary);
       stream.write(reinterpret_cast<const char*>(values.data()),
                    values.size_bytes());
+      shapes << name << '\t' << rows << '\t' << cols << '\n';
       std::cout << name << ' ' << rows << 'x' << cols << '\n' << std::flush;
     };
     const auto result = model.Generate(request, {}, observer);

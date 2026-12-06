@@ -6435,3 +6435,22 @@ The 27B row and DFlash paths previously used `expf`. Tiled SwiGLU uses a
 direct F32 division with `expf`, which preserves the previous 27B packer's
 order and changes the Flash-Next packer's rounding. Quantizer ties and FP16
 outputs near a rounding boundary can change.
+
+### Shared media attention (stage 8k)
+
+Compile-only gfx1151 results from the pinned ROCm 10.1 test build. Columns are
+private scratch bytes per work-item, read from the code object. The Qwen Image
+path accumulates PV in F32. H3 and Gemma use BF16 matrix operands.
+
+| Implementation | Gemma D256 | Gemma D512 | H3 D128 | Qwen Image D128 |
+| --- | ---: | ---: | ---: | ---: |
+| One query tile per wave | 1304 | 3284 | 1284 | 5996 |
+| Four waves divide the head channels | 488 | 820 | 476 | 1556 |
+| Retain native BF16 loads and declare the 128-thread launch bound | 232 | 588 | 220 | 1312 |
+| Stage scores in LDS across the max and exponential passes | 0 | 104 | 0 | 0 |
+| Also stage Q for wide heads (D512 here) | 0 | 0 | 0 | 0 |
+
+The last build reports zero spilled VGPRs for all four kernels and 210, 247,
+156 and 113 allocated VGPRs respectively. Use the shared tiled path to bound
+register pressure across both contractions. GPU timing and numerical quality
+for this change await the combined model run.

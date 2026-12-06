@@ -32,6 +32,11 @@ void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
                             hipStream_t stream = nullptr,
                             std::size_t row_stride = 0);
 
+/// Return the invalid sentinel if any logit is non-finite or the row is empty.
+void LaunchCheckedArgmax(const float* logits, std::uint32_t* out,
+                         std::size_t vocab_size, std::span<float> scratch,
+                         hipStream_t stream);
+
 /// Index of std::max_element per row, including infinities and a leading NaN.
 void LaunchRowMaxElement(const float* logits, std::uint32_t* out_tokens,
                          std::size_t rows, std::size_t vocab_size,

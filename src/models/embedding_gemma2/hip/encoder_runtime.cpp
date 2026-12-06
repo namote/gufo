@@ -569,11 +569,9 @@ void EncoderRuntime::Impl::RunBatch(
          std::min(kChunkTokens, tokens - row), text.embedding_dim, hidden);
   }
   const std::size_t count = sequences.size();
-  if (!LaunchMeanPoolNormalize(
-          projected_f32.As<float>(), offsets.As<std::uint32_t>(),
-          pooled_f32.As<float>(), count, text.embedding_dim, stream)) {
-    throw std::runtime_error("EmbeddingGemma 2 pooling width");
-  }
+  LaunchMeanPoolNormalize(projected_f32.As<float>(),
+                          offsets.As<std::uint32_t>(), pooled_f32.As<float>(),
+                          count, text.embedding_dim, stream);
   HIP_CHECK(hipGetLastError());
 
   std::vector<float> host(count * text.embedding_dim);

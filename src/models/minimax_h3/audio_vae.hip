@@ -809,7 +809,13 @@ struct AudioVaeDecoder::Impl {
         return false;
       }
       float* target = block == 0 ? sum : work;
-      audio_vae_ops::LaunchCopy(upsampled, target, elements, stream);
+      const auto copied =
+          hipMemcpyAsync(target, upsampled, elements * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream);
+      if (copied != hipSuccess) {
+        SetError(error, HipError("copy H3 AudioVAE residual input", copied));
+        return false;
+      }
       ++base_telemetry.dispatches;
       const ResidualWeights& residual = weights.residuals[block];
       for (std::uint32_t pair = 0; pair < kResidualPairs; ++pair) {

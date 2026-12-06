@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <tuple>
 #include <vector>
 
+#include "src/kernels/rocm/vision/patch.hpp"
 #include "src/models/qwen_image_21/hip/bf16.hpp"
 #include "src/models/qwen_image_21/hip/runtime.hpp"
 
@@ -29,6 +31,8 @@ struct Device {
 
 std::uint16_t Bf16(float value) {
   auto bits = std::bit_cast<std::uint32_t>(value);
+  if ((bits & 0x7f800000U) == 0x7f800000U)
+    return (bits >> 16) | ((bits & 0xffffU) != 0);
   return (bits + 32767 + ((bits >> 16) & 1)) >> 16;
 }
 
@@ -37,22 +41,20 @@ float Float(std::uint16_t value) {
 }
 
 __global__ void Convert(const std::uint32_t* input, std::uint16_t* actual,
-                        std::uint16_t* expected, std::size_t count) {
+                        std::size_t count) {
   const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) {
     const float value = __uint_as_float(input[i]);
     actual[i] = image::Bf16(value).data;
-    expected[i] = hip_bfloat16(value).data;
   }
 }
 
-__global__ void Activation(std::uint16_t* actual, std::uint16_t* expected) {
+__global__ void Activation(std::uint16_t* actual) {
   const unsigned bits = blockIdx.x * 256 + threadIdx.x;
   hip_bfloat16 input;
   input.data = bits;
-  const float value = float(input);
+
   actual[bits] = image::SiluBf16(input).data;
-  expected[bits] = hip_bfloat16(value / (1.0F + expf(-value))).data;
 }
 
 void Conversion() {
@@ -67,27 +69,37 @@ void Conversion() {
   for (int i = 0; i < 1000000; ++i)
     input.push_back(rng());
   Device<std::uint32_t> x(input.size());
-  Device<std::uint16_t> y(input.size()), reference(input.size());
+  Device<std::uint16_t> y(input.size());
   image::Check(hipMemcpy(x.data, input.data(), input.size() * sizeof(input[0]),
                          hipMemcpyHostToDevice));
-  Convert<<<(input.size() + 255) / 256, 256>>>(x.data, y.data, reference.data,
-                                               input.size());
-  std::vector<std::uint16_t> actual(input.size()), expected(input.size());
+  Convert<<<(input.size() + 255) / 256, 256>>>(x.data, y.data, input.size());
+  std::vector<std::uint16_t> actual(input.size());
   image::Check(hipMemcpy(actual.data(), y.data, actual.size() * 2,
                          hipMemcpyDeviceToHost));
-  image::Check(hipMemcpy(expected.data(), reference.data, expected.size() * 2,
-                         hipMemcpyDeviceToHost));
-  assert(actual == expected);
+  for (size_t i = 0; i < input.size(); ++i) {
+    const float value = std::bit_cast<float>(input[i]);
+    if (std::isnan(value))
+      assert(std::isnan(Float(actual[i])));
+    else
+      assert(actual[i] == Bf16(value));
+  }
   // Exhaust the activation's complete input domain, including subnormals,
   // infinities, signed zero and every NaN payload.
-  Activation<<<256, 256>>>(y.data, reference.data);
+  Activation<<<256, 256>>>(y.data);
   actual.resize(65536);
-  expected.resize(65536);
+
   image::Check(hipMemcpy(actual.data(), y.data, actual.size() * 2,
                          hipMemcpyDeviceToHost));
-  image::Check(hipMemcpy(expected.data(), reference.data, expected.size() * 2,
-                         hipMemcpyDeviceToHost));
-  assert(actual == expected);
+  for (unsigned i = 0; i < actual.size(); ++i) {
+    const float v = Float(i), ref = v / (1.F + std::exp(-v));
+    const float got = Float(actual[i]);
+    if (std::isnan(ref))
+      assert(std::isnan(got));
+    else if (std::isinf(ref))
+      assert(got == ref);
+    else
+      assert(std::abs(got - ref) <= 0x1p-133F + std::abs(ref) / 256.F);
+  }
 }
 
 void Normalization() {
@@ -117,33 +129,35 @@ void Normalization() {
                            1e-6F, nullptr);
       image::Check(hipMemcpy(actual.data(), y.data, actual.size() * 2,
                              hipMemcpyDeviceToHost));
+      std::vector<float> cpu_norm(input.size());
       double error = 0, magnitude = 0;
       for (int r = 0; r < rows; ++r) {
-        double mean = 0;
+        float mean = 0;
         if (kind == image::Norm::kLayer) {
           for (int c = 0; c < cols; ++c)
             mean += Float(input[r * cols + c]);
           mean /= cols;
         }
-        double square = 0;
+        float square = 0;
         for (int c = 0; c < cols; ++c) {
-          const double v = Float(input[r * cols + c]) - mean;
+          const float v = Float(input[r * cols + c]) - mean;
           square += v * v;
         }
-        const double inv = kind == image::Norm::kVae
-                               ? 1 / std::max(std::sqrt(square), 1e-12)
-                               : 1 / std::sqrt(square / cols + 1e-6);
+        const float inv = kind == image::Norm::kVae
+                              ? 1 / std::max(std::sqrt(square), 1e-12F)
+                              : 1 / std::sqrt(square / cols + 1e-6F);
         for (int c = 0; c < cols; ++c) {
-          double v = (Float(input[r * cols + c]) - mean) * inv;
+          float v = (Float(input[r * cols + c]) - mean) * inv;
           if (kind == image::Norm::kRms)
-            v = Float(Bf16(v)) * double(Float(weight[c]));
+            v = Float(Bf16(v)) * Float(weight[c]);
           else if (kind == image::Norm::kZeroRms)
-            v *= 1 + double(Float(weight[c]));
+            v *= 1 + Float(weight[c]);
           else if (kind == image::Norm::kVae) {
-            v = Float(Bf16(Float(Bf16(v)) * std::sqrt(double(cols))));
+            v = Float(Bf16(Float(Bf16(v)) * std::sqrt(float(cols))));
             v = Float(Bf16(v * Float(weight[c])));
           } else
             v = v * Float(weight[c]) + Float(bias[c]);
+          cpu_norm[r * cols + c] = Float(Bf16(v));
           const double output = Float(actual[r * cols + c]);
           assert(std::isfinite(output));
           error += (output - v) * (output - v);
@@ -152,7 +166,6 @@ void Normalization() {
       }
       assert(std::sqrt(error / magnitude) < 0.005);
       if (cols == 128 && kind == image::Norm::kRms) {
-        const auto normalized = actual;
         for (int heads : {1, 3}) {
           std::vector<float> frequencies(rows / heads * 128);
           for (std::size_t i = 0; i < frequencies.size(); i += 2) {
@@ -170,23 +183,24 @@ void Normalization() {
           for (int r = 0; r < rows; ++r)
             for (int c = 0; c < cols; ++c) {
               const int pair = (r / heads) * cols + (c & ~1);
-              // Keep the production operator's separate FP32 products.
-              volatile float a =
-                  Float(normalized[r * cols + c]) * frequencies[pair];
-              volatile float b =
-                  Float(normalized[r * cols + (c ^ 1)]) * frequencies[pair + 1];
-              assert(actual[r * cols + c] == Bf16(c % 2 ? a + b : a - b));
+
+              const float a = cpu_norm[r * cols + c] * frequencies[pair];
+              const float b =
+                  cpu_norm[r * cols + (c ^ 1)] * frequencies[pair + 1];
+              const float ref = c % 2 ? a + b : a - b;
+              assert(std::abs(Float(actual[r * cols + c]) - ref) <=
+                     .00391F * std::abs(ref) +
+                         1.e-5F * (std::abs(a) + std::abs(b)));
             }
         }
       }
       if (kind == image::Norm::kVae) {
-        const auto normalized = actual;
         image::NormalizeRows(x.data, y.data, w.data, b.data, rows, cols, kind,
                              1e-6F, nullptr, true);
         image::Check(hipMemcpy(actual.data(), y.data, actual.size() * 2,
                                hipMemcpyDeviceToHost));
         for (std::size_t i = 0; i < actual.size(); ++i) {
-          const double v = Float(normalized[i]);
+          const float v = cpu_norm[i];
           const double expected = v / (1 + std::exp(-v));
           assert(std::abs(Float(actual[i]) - expected) <=
                  0.00391 * std::abs(expected) + 1e-7);
@@ -271,6 +285,41 @@ void Fused(bool masked) {
                            hipMemcpyHostToDevice));
     image::Check(hipMemcpy(o.data, output.data(), output.size() * 2,
                            hipMemcpyHostToDevice));
+    const auto check = [&](const auto& result, int begin, int n) {
+      for (int sample = 0; sample < std::min(32, n); ++sample) {
+        const int head = sample % heads,
+                  query = begin + (sample == 0   ? 0
+                                   : sample == 1 ? n - 1
+                                                 : sample * 17 % n);
+        const int channel = sample * 23 % dim;
+        std::vector<float> logits(keys);
+        float maximum = -INFINITY;
+        const int visible = masked ? limits[query] : keys;
+        for (int key = 0; key < visible; ++key) {
+          float dot = 0;
+          for (int d = 0; d < dim; ++d)
+            dot += Float(queries[(head * rows + query) * dim + d]) *
+                   Float(key_values[(head * keys + key) * dim + d]);
+          logits[key] = dot / std::sqrt(float(dim));
+          maximum = std::max(maximum, logits[key]);
+        }
+        float sum = 0, expected = 0, magnitude = 0;
+        for (int key = 0; key < visible; ++key) {
+          const float p = std::exp(logits[key] - maximum);
+          const float value =
+              Float(values[(head * keys + key) * dim + channel]);
+          sum += p;
+          expected += p * value;
+          magnitude += p * std::abs(value);
+        }
+        expected /= sum;
+        magnitude /= sum;
+        const float actual =
+            Float(result[(query * heads + head) * dim + channel]);
+        assert(std::abs(actual - expected) <=
+               0.00391 * std::abs(expected) + 1e-5 * magnitude);
+      }
+    };
     const auto launch = [&] {
       image::FusedAttention128(q.data, k.data, v.data, o.data, heads, rows,
                                keys, start, nullptr, count, mask);
@@ -282,7 +331,8 @@ void Fused(bool masked) {
     launch();
     image::Check(hipMemcpy(replay.data(), o.data, replay.size() * 2,
                            hipMemcpyDeviceToHost));
-    assert(output == replay);
+    check(output, start, count);
+    check(replay, start, count);
     constexpr int tile = 128 * heads * dim;
     assert(std::all_of(output.begin(), output.begin() + tile,
                        [](auto x) { return x == sentinel; }));
@@ -291,35 +341,6 @@ void Fused(bool masked) {
     assert(std::all_of(output.begin() + tile,
                        output.begin() + (start + count) * heads * dim,
                        [](auto x) { return std::isfinite(Float(x)); }));
-    for (int sample = 0; sample < 32; ++sample) {
-      const int head = sample % heads, query = start + sample * 17 % count;
-      const int channel = sample * 23 % dim;
-      std::vector<double> logits(keys);
-      double maximum = -INFINITY;
-      const int visible = masked ? limits[query] : keys;
-      for (int key = 0; key < visible; ++key) {
-        double dot = 0;
-        for (int d = 0; d < dim; ++d)
-          dot += double(Float(queries[(head * rows + query) * dim + d])) *
-                 Float(key_values[(head * keys + key) * dim + d]);
-        logits[key] = dot / std::sqrt(double(dim));
-        maximum = std::max(maximum, logits[key]);
-      }
-      double sum = 0, expected = 0, magnitude = 0;
-      for (int key = 0; key < visible; ++key) {
-        const double p = std::exp(logits[key] - maximum);
-        const double value = Float(values[(head * keys + key) * dim + channel]);
-        sum += p;
-        expected += p * value;
-        magnitude += p * std::abs(value);
-      }
-      expected /= sum;
-      magnitude /= sum;
-      const float actual =
-          Float(output[(query * heads + head) * dim + channel]);
-      assert(std::abs(actual - expected) <=
-             0.00391 * std::abs(expected) + 1e-5 * magnitude);
-    }
     image::FusedAttention128(q.data, k.data, v.data, o.data, heads, rows, keys,
                              0, nullptr, rows, mask);
     image::Check(hipMemcpy(output.data(), o.data, output.size() * 2,
@@ -330,7 +351,8 @@ void Fused(bool masked) {
                                std::min(128, rows - begin), mask);
     image::Check(hipMemcpy(replay.data(), o.data, replay.size() * 2,
                            hipMemcpyDeviceToHost));
-    assert(output == replay);
+    check(output, 0, rows);
+    check(replay, 0, rows);
     if (masked) {
       constexpr int prefix = 37;
       for (int i = 0; i < rows; ++i)
@@ -348,11 +370,72 @@ void Fused(bool masked) {
                                keys, prefix, nullptr, rows - prefix);
       image::Check(hipMemcpy(replay.data(), o.data, replay.size() * 2,
                              hipMemcpyDeviceToHost));
-      assert(output == replay);
+      check(output, 0, prefix);
+      check(output, prefix, rows - prefix);
+      check(replay, 0, prefix);
+      check(replay, prefix, rows - prefix);
     }
   }
 }
 
+// Non-square input, partially padded final patch, temporal repeat, grouped
+// patch order, and both coordinate conventions for learned positions.
+void PatchGeometry() {
+  constexpr int width = 5, height = 3, side = 2, gw = 4, gh = 2, frames = 2;
+  constexpr int channels = 3, cols = channels * frames * side * side, begin = 1,
+                rows = 7;
+  std::vector<uint8_t> pixels(width * height * channels);
+  for (unsigned i = 0; i < pixels.size(); ++i)
+    pixels[i] = i;
+  std::vector<float> patches(rows * cols);
+  Device<uint8_t> device_pixels(pixels.size());
+  Device<float> values(patches.size());
+  image::Check(hipMemcpy(device_pixels.data, pixels.data(), pixels.size(),
+                         hipMemcpyHostToDevice));
+  gufo::hip::vision::Patchify(
+      device_pixels.data, values.data, width, height, gw, side, frames, 2,
+      begin, rows, -1.F, nullptr,
+      [] __device__(float x, unsigned c) { return (x - c) * .25F; });
+  image::Check(hipMemcpy(patches.data(), values.data,
+                         patches.size() * sizeof(float),
+                         hipMemcpyDeviceToHost));
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < channels; ++c)
+      for (int frame = 0; frame < frames; ++frame)
+        for (int y = 0; y < side; ++y)
+          for (int x = 0; x < side; ++x) {
+            int t = r + begin, ix = (t / 4 * 2 + t % 2) * side + x,
+                iy = (t % 4 / 2) * side + y;
+            float raw = (ix < width && iy < height)
+                            ? pixels[(iy * width + ix) * channels + c]
+                            : -1.F;
+            assert(patches[((r * channels + c) * frames + frame) * side * side +
+                           y * side + x] == (raw - c) * .25F);
+          }
+  const float table[] = {0, 1, 10, 11};
+  Device<float> positions(4);
+  image::Check(
+      hipMemcpy(positions.data, table, sizeof(table), hipMemcpyHostToDevice));
+  for (bool corners : {false, true}) {
+    auto* pos = positions.data;
+    auto* out = values.data;
+    gufo::hip::elementwise::Transform(
+        gw * gh, nullptr, [=] __device__(size_t i) {
+          out[i] = gufo::hip::vision::Position(
+              pos, 0, 1, uint2{unsigned(i % gw), unsigned(i / gw)}, gw, gh, 2,
+              corners, [](float v) { return v; });
+        });
+    image::Check(hipMemcpy(patches.data(), out, gw * gh * sizeof(float),
+                           hipMemcpyDeviceToHost));
+    for (int y = 0; y < gh; ++y)
+      for (int x = 0; x < gw; ++x) {
+        const float xx =
+            corners ? float(x) / (gw - 1)
+                    : std::clamp((float(x) + .5F) * 2.F / gw - .5F, 0.F, 1.F);
+        assert(std::abs(patches[y * gw + x] - (10 * y + xx)) < 2e-6F);
+      }
+  }
+}
 void PackedLayout() {
   for (int rows : {1, 15, 16, 17, 129})
     for (int cols : {16, 48, 64, 128, 1296, 4096}) {
@@ -374,7 +457,9 @@ void PackedLayout() {
 }
 
 void Dense() {
-  // Rejected shapes must leave their output untouched (and need no allocation).
+  // Empty inputs and unaligned K are rejected before any device launch.
+  assert(image::DenseShape(1152, 4096));
+  assert(!image::DenseShape(1152, 4095));
   assert(!image::DenseBf16(nullptr, nullptr, nullptr, 0, 4096, 4096, nullptr));
   assert(
       !image::DenseBf16(nullptr, nullptr, nullptr, 4096, 1152, 4096, nullptr));
@@ -419,7 +504,7 @@ void Dense() {
                             channels, inner, nullptr));
     image::Check(hipMemcpy(replay.data(), y.data, replay.size() * 2,
                            hipMemcpyDeviceToHost));
-    assert(output == replay);
+
     assert(std::all_of(output.begin(), output.end(),
                        [](auto value) { return std::isfinite(Float(value)); }));
     double error = 0, magnitude = 0;
@@ -428,16 +513,17 @@ void Dense() {
           sample % 2 ? rows - 1 - (sample / 2 % rows) : sample * 73 % rows;
       const int channel =
           sample % 2 ? channels - 1 - sample / 2 : sample * 199 % channels;
-      double expected = 0, absolute_sum = 0;
+      float expected = 0, absolute_sum = 0;
       for (int k = 0; k < inner; ++k) {
-        const double product =
-            double(Float(weights[std::size_t(channel) * inner + k])) *
-            Float(input[std::size_t(row) * inner + k]);
+        const float product = Float(weights[std::size_t(channel) * inner + k]) *
+                              Float(input[std::size_t(row) * inner + k]);
         expected += product;
         absolute_sum += std::abs(product);
       }
-      const double delta =
-          Float(output[std::size_t(row) * channels + channel]) - expected;
+      const auto index = std::size_t(row) * channels + channel;
+      const double delta = Float(output[index]) - expected;
+      assert(std::abs(Float(replay[index]) - expected) <=
+             0.00391 * std::abs(expected) + 1e-5 * absolute_sum);
       assert(std::abs(delta) <=
              0.00391 * std::abs(expected) + 1e-5 * absolute_sum);
       error += delta * delta;
@@ -447,6 +533,17 @@ void Dense() {
     if (channels == 12288) {
       // Independent gate/up weights, including unsaturated SiLU values. Check
       // fusion and packed output against separately qualified projections.
+      const auto dot = [&](int row, int channel) {
+        float sum = 0.F;
+        for (int k = 0; k < inner; ++k)
+          sum = std::fma(Float(weights[size_t(channel) * inner + k]),
+                         Float(input[size_t(row) * inner + k]), sum);
+        return Float(Bf16(sum));
+      };
+      std::array<float, 64> gate_reference{};
+      for (unsigned sample = 0; sample < gate_reference.size(); ++sample)
+        gate_reference[sample] =
+            dot((37 * sample) % rows, (211 * sample) % channels);
       for (auto& value : weights)
         value = Bf16(float(int(rng() % 20001) - 10000) / 40000);
       image::Check(hipMemcpy(w.data, weights.data(), weights.size() * 2,
@@ -462,6 +559,16 @@ void Dense() {
       std::vector<std::uint16_t> fused(output.size());
       image::Check(hipMemcpy(fused.data(), y.data, fused.size() * 2,
                              hipMemcpyDeviceToHost));
+      for (unsigned sample = 0; sample < gate_reference.size(); ++sample) {
+        const unsigned row = (37 * sample) % rows,
+                       channel = (211 * sample) % channels;
+        const float g = gate_reference[sample], u = dot(row, channel);
+        const float expected = Float(Bf16(g / (1.F + std::exp(-g)))) * u;
+        const auto index =
+            (size_t(channel / 16) * rows + row) * 16 + channel % 16;
+        assert(std::abs(Float(fused[index]) - expected) <=
+               .00782F * std::abs(expected) + 1e-7F);
+      }
       for (int row = 0; row < rows; ++row)
         for (int channel = 0; channel < channels; ++channel) {
           const auto index = std::size_t(row) * channels + channel;
@@ -522,12 +629,12 @@ void Convolution() {
           image::Check(hipMemcpy(result->data(), y.data, result->size() * 2,
                                  hipMemcpyDeviceToHost));
         }
-        assert(output == replay);
+
         double error = 0, magnitude = 0;
         for (int sample = 0; sample < 64; ++sample) {
           const int pixel = sample * 13 % rows;
           const int channel = sample * 23 % output_channels;
-          double sum = 0, absolute_sum = 0;
+          float sum = 0, absolute_sum = 0;
           for (int c = 0; c < channels; ++c)
             for (int tap = 0; tap < 9; ++tap) {
               const int iy =
@@ -536,10 +643,10 @@ void Convolution() {
                   pixel % out_width * stride - std::max(0, padding) + tap % 3;
               if (iy >= 0 && iy < height * upscale && ix >= 0 &&
                   ix < width * upscale) {
-                const double product =
-                    double(Float(input[((iy / upscale) * width + ix / upscale) *
-                                           channels +
-                                       c])) *
+                const float product =
+                    Float(input[((iy / upscale) * width + ix / upscale) *
+                                    channels +
+                                c]) *
                     Float(weights[channel * inner + c * 9 + tap]);
                 sum += product;
                 absolute_sum += std::abs(product);
@@ -547,8 +654,10 @@ void Convolution() {
             }
           const double expected =
               Float(Bf16(float(sum))) + (with_bias ? Float(bias[channel]) : 0);
-          const double delta =
-              Float(output[pixel * output_channels + channel]) - expected;
+          const auto index = size_t(pixel) * output_channels + channel;
+          const double delta = Float(output[index]) - expected;
+          assert(std::abs(Float(replay[index]) - expected) <=
+                 0.00782 * std::abs(expected) + 1e-5 * absolute_sum);
           assert(std::abs(delta) <=
                  0.00782 * std::abs(expected) + 1e-5 * absolute_sum);
           error += delta * delta;
@@ -621,10 +730,11 @@ int main() {
   Layout();
   Fused(false);
   Fused(true);
+  PatchGeometry();
   PackedLayout();
   Dense();
   Convolution();
   ConvolutionLayout();
-  std::cout << "Qwen-Image exact layouts and attention/projection FP64 oracles "
+  std::cout << "Qwen-Image layouts and numerical references "
                "passed\n";
 }

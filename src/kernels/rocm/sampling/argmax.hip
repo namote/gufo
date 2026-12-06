@@ -7,6 +7,7 @@
 #include <span>
 #include <stdexcept>
 
+#include "src/core/hip/hip_utils.hpp"
 #include "src/kernels/rocm/sampling/argmax.hpp"
 
 namespace gufo::hip {
@@ -16,7 +17,8 @@ constexpr std::size_t kArgmaxTile = 4096;
 
 }  // namespace
 
-template<bool Partial = false, bool MapIndices = false, bool MaxElement = false>
+template<bool Partial = false, bool MapIndices = false, bool MaxElement = false,
+         bool RejectNonFinite = false>
 __global__ void BatchedArgmaxKernel(
     const float* __restrict__ logits, std::uint32_t* __restrict__ out_tokens,
     std::size_t vocab_size, std::size_t row_stride,
@@ -36,6 +38,13 @@ __global__ void BatchedArgmaxKernel(
     const float value = row_logits[index];
     const auto candidate = MapIndices ? partial_tokens[row * vocab_size + index]
                                       : static_cast<std::uint32_t>(index);
+    if constexpr (RejectNonFinite) {
+      if (!isfinite(value)) {
+        max_val = INFINITY;
+        max_idx = kInvalidSampleToken;
+        break;
+      }
+    }
     if ((MaxElement ? !isnan(value) : isfinite(value)) &&
         (value > max_val || (value == max_val && candidate < max_idx))) {
       max_val = value;
@@ -87,7 +96,7 @@ hipError_t PrepareBatchedGPUArgmax() {
   return hipSuccess;
 }
 
-template<bool MaxElement>
+template<bool MaxElement, bool RejectNonFinite = false>
 void ReduceRows(const float* logits, std::uint32_t* out_tokens,
                 std::size_t batch_size, std::size_t vocab_size,
                 std::span<float> scratch, hipStream_t stream,
@@ -105,17 +114,17 @@ void ReduceRows(const float* logits, std::uint32_t* out_tokens,
     // tiles keep large rows from serializing their reads in one workgroup.
     auto* const indices = reinterpret_cast<std::uint32_t*>(
         scratch.data() + batch_size * partials);
-    BatchedArgmaxKernel<true, false, MaxElement>
+    BatchedArgmaxKernel<true, false, MaxElement, RejectNonFinite>
         <<<dim3(static_cast<unsigned>(partials),
                 static_cast<unsigned>(batch_size)),
            256, 0, stream>>>(logits, out_tokens, vocab_size, row_stride,
                              scratch.data(), indices);
-    BatchedArgmaxKernel<false, true, MaxElement>
+    BatchedArgmaxKernel<false, true, MaxElement, RejectNonFinite>
         <<<static_cast<unsigned>(batch_size), 256, 0, stream>>>(
             scratch.data(), out_tokens, partials, partials, nullptr, indices,
             logits, row_stride);
   } else {
-    BatchedArgmaxKernel<false, false, MaxElement>
+    BatchedArgmaxKernel<false, false, MaxElement, RejectNonFinite>
         <<<static_cast<unsigned int>(batch_size), 256, 0, stream>>>(
             logits, out_tokens, vocab_size, row_stride, nullptr, nullptr,
             logits, row_stride);
@@ -134,6 +143,17 @@ void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,
                             std::size_t row_stride) {
   ReduceRows<false>(logits, out_tokens, batch_size, vocab_size, scratch, stream,
                     row_stride);
+}
+
+void LaunchCheckedArgmax(const float* logits, std::uint32_t* out,
+                         std::size_t vocab_size, std::span<float> scratch,
+                         hipStream_t stream) {
+  if (!vocab_size) {
+    HIP_CHECK(hipMemsetAsync(out, 0xff, sizeof(*out), stream));
+    return;
+  }
+  ReduceRows<false, true>(logits, out, 1, vocab_size, scratch, stream,
+                          vocab_size);
 }
 
 void LaunchRowMaxElement(const float* logits, std::uint32_t* out_tokens,

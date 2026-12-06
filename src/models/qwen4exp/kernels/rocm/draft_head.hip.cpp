@@ -78,7 +78,7 @@ void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
     quant::exl3::LaunchReferenceDequantF32(head, n0, count, scratch_a, stream);
     quant::exl3::LaunchReferenceRotateRows(scratch_a, k, count, k, nullptr,
                                            head.suh, scratch_a, k, stream);
-    hipLaunchKernelGGL(hip::elementwise::TransposeKernel,
+    hipLaunchKernelGGL(hip::elementwise::TransposeKernel<float>,
                        dim3((k + 31) / 32, (count + 31) / 32), dim3(32, 8), 0,
                        stream, scratch_a, scratch_b, count, k);
     Check(hipGetLastError(), "transpose launch");
@@ -96,6 +96,6 @@ void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
 }
 
 // Loaded at executor creation (code_objects.hpp).
-const CodeObjectAnchor kCodeObject{hip::elementwise::TransposeKernel};
+const CodeObjectAnchor kCodeObject{hip::elementwise::TransposeKernel<float>};
 
 }  // namespace gufo::models::qwen4exp::rocm

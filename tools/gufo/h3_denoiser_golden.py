@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture an independent MiniMax H3 BF16 denoiser oracle."""
+"""Evaluate the H3 denoiser definition in CPU F32 or capture one BF16 forward."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-root", type=Path, required=True)
     parser.add_argument("--conditioning", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device", help="default: CPU for final latents, CUDA for --forward-only")
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--width", type=int, default=256)
     parser.add_argument("--height", type=int, default=256)
@@ -65,10 +65,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--noise-mode",
         choices=("synthetic", "seeded"),
-        default="synthetic",
         help="synthetic preserves the component oracle; seeded matches serving",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.device is None:
+        args.device = "cuda:0" if args.forward_only else "cpu"
+    if args.noise_mode is None:
+        args.noise_mode = "synthetic" if args.forward_only else "seeded"
+    return args
 
 
 def sha256(path: Path) -> str:
@@ -118,7 +122,7 @@ def read_bf16(path: Path, shape: tuple[int, ...], device: torch.device):
 def rms(input_tensor: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     values = input_tensor.float()
     inverse = torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + EPSILON)
-    return (values * inverse * weight.float()).to(torch.bfloat16)
+    return (values * inverse * weight.float()).to(input_tensor.dtype)
 
 
 def qkv_norm_plain(
@@ -136,8 +140,8 @@ def qkv_norm_plain(
     )
     key *= torch.rsqrt(key.square().mean(dim=-1, keepdim=True) + EPSILON)
     return (
-        (query * query_weight.float()).to(torch.bfloat16),
-        (key * key_weight.float()).to(torch.bfloat16),
+        (query * query_weight.float()).to(qkv.dtype),
+        (key * key_weight.float()).to(qkv.dtype),
         value,
     )
 
@@ -165,19 +169,19 @@ def refine_text(
         branch = functional.linear(
             heads, checkpoint.tensor(prefix + "attn.out_proj.weight")
         )
-        hidden = (hidden.float() + branch.float()).to(torch.bfloat16)
+        hidden = (hidden.float() + branch.float()).to(hidden.dtype)
         normalized = rms(hidden, checkpoint.tensor(prefix + "norm2.weight"))
         fc1 = functional.linear(
             normalized, checkpoint.tensor(prefix + "mlp.fc1.weight")
         )
         gate, up = fc1.split(FEED_FORWARD, dim=-1)
         activated = (functional.silu(gate.float()) * up.float()).to(
-            torch.bfloat16
+            hidden.dtype
         )
         branch = functional.linear(
             activated, checkpoint.tensor(prefix + "mlp.fc2.weight")
         )
-        hidden = (hidden.float() + branch.float()).to(torch.bfloat16)
+        hidden = (hidden.float() + branch.float()).to(hidden.dtype)
     return rms(hidden, checkpoint.tensor("token_refiner.final_norm.weight"))
 
 
@@ -239,7 +243,7 @@ def time_embedding(
     # The timestep MLP is F32. AdaLN applies SiLU before casting its input to
     # the BF16 modulation projection; casting first coherently biases every
     # block at every denoising evaluation.
-    return functional.silu(projected).to(torch.bfloat16)
+    return functional.silu(projected).to(torch.float32 if device.type == "cpu" else torch.bfloat16)
 
 
 def modulation(
@@ -265,11 +269,14 @@ class CachedCheckpoint:
         self.cache: dict[str, torch.Tensor] = {}
 
     def tensor(self, name: str) -> torch.Tensor:
-        if not self.enabled:
-            return self.checkpoint.tensor(name)
-        if name not in self.cache:
-            self.cache[name] = self.checkpoint.tensor(name)
-        return self.cache[name]
+        if name in self.cache:
+            return self.cache[name]
+        value = self.checkpoint.tensor(name)
+        if torch.device(self.checkpoint.device).type == "cpu":
+            value = value.float()
+        if self.enabled:
+            self.cache[name] = value
+        return value
 
 
 def geometry(
@@ -412,7 +419,7 @@ def run_block(
     )
     gate, up = fc1.split(FEED_FORWARD, dim=-1)
     activated = (functional.silu(gate.float()) * up.float()).to(
-        torch.bfloat16
+        hidden.dtype
     )
     mlp = functional.linear(
         activated, checkpoint.tensor(prefix + "mlp.fc2.weight")
@@ -518,12 +525,22 @@ def unpack_audio(rows: torch.Tensor, spec: dict[str, int]) -> torch.Tensor:
     )
 
 
+def euler(sample, velocity, sigmas, index):
+    sigma = sigmas[index]
+    denoised = sample + (1.0 - (1.0 - sigma)) * velocity
+    ratio = sigmas[index + 1] / sigma
+    return ratio * sample + (1.0 - ratio) * denoised
+
+
 def main() -> int:
     args = parse_args()
-    if not args.forward_only:
+    device = torch.device(args.device)
+    cpu = device.type == "cpu"
+    dtype = torch.float32 if cpu else torch.bfloat16
+    if not cpu and not args.forward_only:
         raise ValueError(
-            "MiniMax H3 development teachers require --forward-only; "
-            "multi-step model execution is intentionally disabled"
+            "GPU component reference requires --forward-only; "
+            "use --device cpu for the F32 final-latent reference"
         )
     if args.steps < 2 or args.seed < 0 or args.seed > (1 << 64) - 1:
         raise ValueError("invalid MiniMax H3 teacher steps or seed")
@@ -536,11 +553,10 @@ def main() -> int:
     if text_rows != inferred_rows:
         raise ValueError("conditioning row count differs from --text-rows")
     spec = geometry(args.width, args.height, args.frames, text_rows)
-    if not torch.cuda.is_available():
+    if not cpu and not torch.cuda.is_available():
         raise RuntimeError("ROCm torch device is unavailable")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.use_deterministic_algorithms(True)
-    device = torch.device(args.device)
     checkpoint = CachedCheckpoint(
         block.Checkpoint(
             args.model_root / "FL2VA" / "transformer", args.device
@@ -551,15 +567,15 @@ def main() -> int:
         args.conditioning, (spec["text_rows"], TEXT_WIDTH), device
     )
     with torch.inference_mode():
-        refined = refine_text(checkpoint, conditioning)
+        refined = refine_text(checkpoint, conditioning.to(dtype))
         positions = production_positions(spec).to(device)
         inverse = checkpoint.tensor("rope.inv_freq").float()
         angles = positions[:, :, None] * inverse[None, None, :]
         rope_cos = (
-            torch.cos(angles).reshape(spec["rows"], 48).to(torch.bfloat16)
+            torch.cos(angles).reshape(spec["rows"], 48).to(dtype)
         )
         rope_sin = (
-            torch.sin(angles).reshape(spec["rows"], 48).to(torch.bfloat16)
+            torch.sin(angles).reshape(spec["rows"], 48).to(dtype)
         )
         video_sigma, audio_sigma, video_time_rows, audio_time_rows, times = (
             schedules(args.steps)
@@ -581,7 +597,7 @@ def main() -> int:
             "final_layer.adaln_proj",
             1,
         )
-        checkpoint.enabled = True
+        checkpoint.enabled = not cpu
 
         video_initial, audio_initial = initial_latents(
             device, spec, mode=args.noise_mode, seed=args.seed
@@ -592,7 +608,7 @@ def main() -> int:
         first_audio_velocity = None
         text_end = spec["text_rows"]
         audio_end = text_end + spec["audio_rows"]
-        executed_forwards = 1
+        executed_forwards = 1 if args.forward_only else args.steps
         for step in range(executed_forwards):
             step_started = time.monotonic()
             print(
@@ -607,12 +623,12 @@ def main() -> int:
                         audio_rows,
                         checkpoint.tensor("audio_patch_proj.weight"),
                         checkpoint.tensor("audio_patch_proj.bias"),
-                    ).to(torch.bfloat16),
+                    ).to(dtype),
                     functional.linear(
                         video_rows,
                         checkpoint.tensor("video_patch_proj.weight"),
                         checkpoint.tensor("video_patch_proj.bias"),
-                    ).to(torch.bfloat16),
+                    ).to(dtype),
                 ),
                 dim=0,
             )
@@ -668,6 +684,9 @@ def main() -> int:
                 checkpoint.tensor("final_layer.video_out.weight"),
                 checkpoint.tensor("final_layer.video_out.bias"),
             )
+            if not args.forward_only:
+                video_rows = euler(video_rows, video_velocity, video_sigma, step)
+                audio_rows = euler(audio_rows, audio_velocity, audio_sigma, step)
             if step == 0:
                 first_video_velocity = video_velocity.clone()
                 first_audio_velocity = audio_velocity.clone()
@@ -676,7 +695,8 @@ def main() -> int:
                 f"completed in {time.monotonic() - step_started:.3f}s",
                 flush=True,
             )
-        torch.cuda.synchronize(device)
+        if not cpu:
+            torch.cuda.synchronize(device)
 
     tensors = {
         "conditioning.bf16": (conditioning, "BF16"),
@@ -697,6 +717,13 @@ def main() -> int:
             "U32",
         ),
     }
+    if not args.forward_only:
+        video = unpatch_video(video_rows, spec).view(
+            24, spec["video_latent_frames"], spec["latent_height"], spec["latent_width"]
+        )
+        tensors["video_final.f32"] = (video, "F32")
+        audio = unpack_audio(audio_rows, spec).view(32, 2, spec["audio_latent_frames"])
+        tensors["audio_final.f32"] = (audio, "F32")
     files = {
         name: write_tensor(args.output / name, tensor, dtype)
         for name, (tensor, dtype) in tensors.items()
@@ -709,7 +736,7 @@ def main() -> int:
             "framework": "torch-direct",
             "torch_version": torch.__version__,
             "hip_version": torch.version.hip,
-            "device": torch.cuda.get_device_name(device),
+            "device": "cpu" if cpu else torch.cuda.get_device_name(device),
             "attention": "explicit-fp32-full-sdpa",
             "deterministic_algorithms": True,
             "tf32": False,
@@ -719,7 +746,7 @@ def main() -> int:
         },
         "steps": args.steps,
         "executed_forwards": executed_forwards,
-        "forward_only": True,
+        "forward_only": args.forward_only,
         "blocks": BLOCKS,
         "reuse_interval": 1,
         "spatial_rope_scale": 1.0,
@@ -728,7 +755,7 @@ def main() -> int:
         "time_rows": len(times),
         "arithmetic": {
             "weights": "released BF16/F32",
-            "activations": "BF16 at transformer operation boundaries",
+            "activations": "F32" if cpu else "BF16 at transformer operation boundaries",
             "attention_accumulation": "FP32",
             "final_head_accumulation": "FP32",
             "euler_velocity": "FP32",

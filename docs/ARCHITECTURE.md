@@ -168,7 +168,9 @@ is created when its first kernel moves in:
 | `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
 | `attention/` | Masked, windowed and bidirectional attention for text and vision. Per-query, tiled WMMA and paged split-K implementations share GQA and KV reads. Sparse indexing and gated output are plan operations. |
-| `norm/` | Row RMSNorm with optional residual, weights, type conversion, signed rotation and tiled Q8 output |
+| `norm/` | Row RMSNorm, centered affine normalization, group statistics and pooled L2, with residual, conversion, signed rotation and tiled Q8 epilogues |
+| `convolution/` | Time-domain direct/transposed and depthwise convolution, spatial windows, resampling and packed projections |
+| `audio/`, `vision/` | CPU filterbank and spectral features, and patch layout transforms |
 | `attention/` (rotary preparation) | Shared half-split pair transform, mRoPE axis selection and YaRN phase in standalone and fused Q/K preparation |
 | `embedding/` | Strided lookup from floating-point or GGML tables, with optional stream broadcast |
 | `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, row addition, conversion, gather and transpose |
@@ -196,7 +198,6 @@ is created when its first kernel moves in:
   model and at ragged ones, against the generic route or an independent
   formula, with a bound stated before measuring.
 
-**Replaces:** media-model kernels that implement the same shared operations.
 The DSpark Markov state update and low-rank score projection stay with their
 only consumer until another family needs those operations.
 ## 5. One add-term contract

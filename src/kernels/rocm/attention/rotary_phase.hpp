@@ -19,21 +19,27 @@ struct RotaryPhase {
   }
 };
 
-__device__ inline RotaryPhase HeadPhase(float theta, unsigned width,
-                                        unsigned pair, unsigned position,
-                                        const DeviceRope* rope,
-                                        const YarnRope* yarn = nullptr) {
+__device__ inline RotaryPhase CoordinatePhase(float theta, unsigned width,
+                                              unsigned pair, float coordinate,
+                                              const YarnRope* yarn = nullptr) {
   float freq = powf(theta, -2.F * float(pair) / float(width));
   if (yarn)
     freq = __fmul_rn(freq, YarnPairMultiplier(*yarn, pair));
   RotaryPhase phase;
-  sincosf(RopePosition(rope, position, pair) * freq, &phase.sine,
-          &phase.cosine);
+  sincosf(coordinate * freq, &phase.sine, &phase.cosine);
   if (yarn) {
     phase.sine = __fmul_rn(phase.sine, yarn->mscale);
     phase.cosine = __fmul_rn(phase.cosine, yarn->mscale);
   }
   return phase;
+}
+
+__device__ inline RotaryPhase HeadPhase(float theta, unsigned width,
+                                        unsigned pair, unsigned position,
+                                        const DeviceRope* rope,
+                                        const YarnRope* yarn = nullptr) {
+  return CoordinatePhase(theta, width, pair, RopePosition(rope, position, pair),
+                         yarn);
 }
 
 }  // namespace gufo::hip::attention

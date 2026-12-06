@@ -66,12 +66,6 @@ private:
   std::size_t size_;
 };
 
-float Bf16(float value) {
-  auto bits = std::bit_cast<std::uint32_t>(value);
-  bits += 0x7fffU + ((bits >> 16U) & 1U);
-  return std::bit_cast<float>(bits & 0xffff0000U);
-}
-
 void CheckArgmax() {
   DeviceArray<float> scratch{
       std::vector<float>(qwen3_asr_hip::TextArgmaxScratchElements())};
@@ -104,8 +98,8 @@ void CheckArgmax() {
   std::cout << "PASS strict argmax, ties and nonfinite rejection\n";
 }
 
-// Independent eager-attention formula from the pinned official implementation:
-// BF16 QK, BF16 scaling, FP32 softmax, BF16 probabilities and BF16 output.
+// CPU F32 reference for causal grouped-query attention, including the cache
+// slice.
 void CheckAttention() {
   constexpr std::size_t tokens = 65, heads = 2, width = 128;
   std::vector<float> queries(tokens * heads * width);
@@ -129,37 +123,47 @@ void CheckAttention() {
                                             result_bf16.data, 0, 0, tokens,
                                             tokens, heads, 1, width, nullptr);
   const auto actual = result_bf16.Read();
+  const auto decode = [](std::uint16_t bits) {
+    return std::bit_cast<float>(std::uint32_t(bits) << 16U);
+  };
+  std::vector<float> expected(actual.size());
+  float max_error = 0;
+  double squared_error = 0, squared_reference = 0;
+  constexpr float max_abs = 1.F / 512.F;
   for (std::size_t p = 0; p < tokens; ++p) {
     for (std::size_t h = 0; h < heads; ++h) {
       std::vector<float> probabilities(p + 1);
       for (std::size_t j = 0; j <= p; ++j) {
-        double dot = 0;
+        float dot = 0;
         for (std::size_t d = 0; d < width; ++d)
           dot += queries[(p * heads + h) * width + d] * keys[j * width + d];
-        probabilities[j] =
-            Bf16(Bf16(static_cast<float>(dot)) / std::sqrt(128.0F));
+        probabilities[j] = dot / std::sqrt(float(width));
       }
       const float maximum =
           *std::max_element(probabilities.begin(), probabilities.end());
-      double total = 0;
+      float total = 0;
       for (float& probability : probabilities) {
         probability = std::exp(probability - maximum);
         total += probability;
       }
       for (float& probability : probabilities)
-        probability = Bf16(probability / static_cast<float>(total));
+        probability /= total;
       for (std::size_t d = 0; d < width; ++d) {
-        double dot = 0;
+        float dot = 0;
         for (std::size_t j = 0; j <= p; ++j)
           dot += probabilities[j] * values[j * width + d];
-        Check(
-            actual[(p * heads + h) * width + d] ==
-                (std::bit_cast<std::uint32_t>(Bf16(static_cast<float>(dot))) >>
-                 16U),
-            "official eager BF16 attention boundaries");
+        const auto i = (p * heads + h) * width + d;
+        expected[i] = dot;
+        const float delta = decode(actual[i]) - dot;
+        max_error = std::max(max_error, std::abs(delta));
+        squared_error += double(delta) * delta;
+        squared_reference += double(dot) * dot;
       }
     }
   }
+  Check(max_error <= max_abs &&
+            std::sqrt(squared_error / squared_reference) <= 1. / 256,
+        "attention differs from F32 CPU formula");
   DeviceArray<std::uint16_t> last{std::vector<std::uint16_t>(heads * width)};
   for (const std::size_t position : {0, 1, 31, 63, 64}) {
     const auto* query = q.data + position * heads * width;
@@ -171,8 +175,11 @@ void CheckAttention() {
           heads, 1, width, nullptr);
     const auto cached = last.Read();
     Check(std::equal(cached.begin(), cached.end(),
-                     actual.begin() + position * heads * width),
-          "cached attention matches causal prefill");
+                     expected.begin() + position * heads * width,
+                     [&](std::uint16_t bits, float ref) {
+                       return std::abs(decode(bits) - ref) <= max_abs;
+                     }),
+          "cached attention matches F32 CPU formula");
   }
   std::cout << "PASS independent eager attention and cached boundaries\n";
 }

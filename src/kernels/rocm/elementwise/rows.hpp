@@ -1,23 +1,28 @@
 #pragma once
 
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
+
+#include "src/kernels/rocm/elementwise/transform.hpp"
 
 namespace gufo::hip::elementwise {
 
-template<class T>
-__global__ void ConvertKernel(const float* input, T* output, std::size_t n) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n)
-    output[i] = static_cast<T>(input[i]);
+__device__ inline float Bf16ToFloat(std::uint16_t bits) {
+  return float(__builtin_bit_cast(hip_bfloat16, bits));
+}
+__device__ inline std::uint16_t FloatToBf16(float value) {
+  return __builtin_bit_cast(std::uint16_t, hip_bfloat16(value));
 }
 
-template<class T>
-void Convert(const float* input, T* output, std::size_t n, hipStream_t stream) {
-  if (n)
-    ConvertKernel<<<(n + 255) / 256, 256, 0, stream>>>(input, output, n);
+template<class Out, class In>
+void Convert(const In* input, Out* output, std::size_t n, hipStream_t stream) {
+  Transform(n, stream, [=] __device__(size_t i) {
+    output[i] = static_cast<Out>(input[i]);
+  });
 }
 
 // b supplies either a matching row or one vector repeated across streams.

@@ -458,6 +458,18 @@ DiffusionContext PrepareDiffusion(Runtime& rt, const Weights& weights,
       rope[(row * 64 + pair) * 2] = std::cos(angle);
       rope[(row * 64 + pair) * 2 + 1] = std::sin(angle);
     }
+  if (observer.Wants("dit.positions")) {
+    std::vector<float> coordinates;
+    coordinates.reserve(positions.size() * 3);
+    for (const auto& position : positions)
+      coordinates.insert(coordinates.end(), position.begin(), position.end());
+    observer.write("dit.positions", coordinates, positions.size(), 3);
+  }
+  if (observer.Wants("dit.key_limits")) {
+    const std::vector<float> limits(context.limits.begin(),
+                                    context.limits.end());
+    observer.write("dit.key_limits", limits, limits.size(), 1);
+  }
   context.rope = rt.UploadFloat(rope, static_cast<int>(positions.size()), 128);
   return context;
 }

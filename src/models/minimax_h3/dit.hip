@@ -34,8 +34,6 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kWeightStagingBytes = 16ULL << 20U;
 constexpr std::size_t kMaximumAttentionRows = 131'072;
-constexpr std::size_t kMaximumScalarAttentionRows = 16'384;
-constexpr std::size_t kShortAttentionRows = 4'096;
 // Pinned by byte-repeat validation on gfx1151 with ROCm 7.2.3. If a newer
 // rocBLAS database removes an index, validate its default before using it.
 constexpr rocblas_int kGfx1151RocblasBf16Solution = -1162085109;
@@ -95,11 +93,6 @@ bool ValidateTarget(int* device, std::string* error) {
              "MiniMax H3 DiT supports only integrated gfx1151 Strix Halo; "
              "detected " +
                  std::string(properties.gcnArchName));
-    return false;
-  }
-  if (properties.sharedMemPerBlock <
-      kMaximumScalarAttentionRows * sizeof(float)) {
-    SetError(error, "gfx1151 reports insufficient shared memory for H3 SDPA");
     return false;
   }
   return true;
@@ -524,11 +517,6 @@ std::shared_ptr<DitBlockWorkspace> DitBlockWorkspace::Create(
   if (!ValidateTarget(&device, error)) {
     return nullptr;
   }
-  if (!options.row_parallel_attention &&
-      options.rows > kMaximumScalarAttentionRows) {
-    SetError(error, "MiniMax H3 scalar attention row limit exceeded");
-    return nullptr;
-  }
   impl->layout = MakeSharedWorkspaceLayout(options.rows, error);
   const std::size_t rope_bytes =
       options.rows * kDitRopeHalf * sizeof(std::uint16_t);
@@ -685,11 +673,6 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
   impl->modulation_rows = options.modulation_rows;
   impl->row_parallel_attention = options.row_parallel_attention;
   if (!ValidateTarget(&impl->device, error)) {
-    return nullptr;
-  }
-  if (!options.row_parallel_attention &&
-      options.rows > kMaximumScalarAttentionRows) {
-    SetError(error, "MiniMax H3 scalar attention row limit exceeded");
     return nullptr;
   }
   if (workspace != nullptr) {
@@ -1246,7 +1229,7 @@ bool DitBlockSession::RunInternal(
                        impl_->query.As<std::uint16_t>(),
                        impl_->key.As<std::uint16_t>(),
                        impl_->value.As<std::uint16_t>(), rows, run_stream);
-    if (!CheckLaunch("H3 fused QKV projection/norm/RoPE", error))
+    if (!CheckLaunch("H3 QKV projection/norm/RoPE", error))
       return false;
   } else {
     if (input_rms_prepared) {
@@ -1282,8 +1265,7 @@ bool DitBlockSession::RunInternal(
         impl_->rope_sin.As<std::uint16_t>(), impl_->query.As<std::uint16_t>(),
         impl_->key.As<std::uint16_t>(), impl_->value.As<std::uint16_t>(), rows,
         kDitAttentionHeads, kDitHeadDimension, kDitRopeHalf, kDitNormEpsilon,
-        run_stream,
-        impl_->row_parallel_attention || impl_->rows > kShortAttentionRows);
+        run_stream, impl_->row_parallel_attention);
     if (!CheckLaunch("H3 DiT grouped QKV norm/RoPE", error)) {
       return false;
     }
@@ -1295,24 +1277,18 @@ bool DitBlockSession::RunInternal(
         impl_->attention_heads.As<std::uint16_t>(), rows, kDitAttentionHeads,
         run_stream);
   } else if (impl_->row_parallel_attention) {
-    // QKV is dead after normalization. The attention result occupies its first
-    // plane; pack V after that plane, leaving source values and output
-    // disjoint.
-    auto* packed_values =
-        impl_->qkv.As<std::uint16_t>() + impl_->rows * kDitAttentionWidth;
-    dit_ops::LaunchWmmaAttention(
-        impl_->query.As<std::uint16_t>(), impl_->key.As<std::uint16_t>(),
-        impl_->value.As<std::uint16_t>(),
-        impl_->attention_heads.As<std::uint16_t>(), packed_values, rows,
-        kDitAttentionHeads, run_stream);
+    dit_ops::LaunchWmmaAttention(impl_->query.As<std::uint16_t>(),
+                                 impl_->key.As<std::uint16_t>(),
+                                 impl_->value.As<std::uint16_t>(),
+                                 impl_->attention_heads.As<std::uint16_t>(),
+                                 rows, kDitAttentionHeads, run_stream);
   } else {
     dit_ops::LaunchFullAttention(
         impl_->query.As<std::uint16_t>(), impl_->key.As<std::uint16_t>(),
         impl_->value.As<std::uint16_t>(),
         impl_->attention_heads.As<std::uint16_t>(), rows, kDitAttentionHeads,
         kDitHeadDimension,
-        1.0F / std::sqrt(static_cast<float>(kDitHeadDimension)), run_stream,
-        false);
+        1.0F / std::sqrt(static_cast<float>(kDitHeadDimension)), run_stream);
   }
   if (!CheckLaunch("H3 DiT full SDPA", error))
     return false;
@@ -1412,14 +1388,8 @@ bool DitBlockSession::RunInternal(
   if (!CheckLaunch("H3 DiT MLP gated residual", error)) {
     return false;
   }
-  const std::uint32_t attention_dispatches =
-      impl_->row_parallel_attention ? (rows > kShortAttentionRows ? 2U : 1U)
-                                    : 1U;
-  telemetry->dispatches = (input_rms_prepared ? 10U : 11U) +
-                          attention_dispatches -
-                          (impl_->native_projections ? 3U : 0U);
-  if (impl_->native_projections && rows % 128 != 0)
-    telemetry->dispatches += 3;  // Attention output, FFN up/down tail tiles.
+  telemetry->dispatches =
+      (input_rms_prepared ? 11U : 12U) - (impl_->native_projections ? 1U : 0U);
   telemetry->attention_backend =
       impl_->row_parallel_attention ? "hip_bf16_wmma_flash" : "scalar";
   if (device_run) {

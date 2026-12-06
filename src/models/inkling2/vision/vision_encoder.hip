@@ -14,9 +14,13 @@
 #include <vector>
 
 #include "mmproj_gguf.hpp"
+#include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/dense_rows.hpp"
+#include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
+#include "src/kernels/rocm/norm/affine.hpp"
+#include "src/kernels/rocm/vision/patch.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "vision_encoder.hpp"
 
@@ -34,7 +38,7 @@ typedef float v8f __attribute__((ext_vector_type(8)));
 enum Epi { kEpiStore = 0, kEpiGelu = 1, kEpiResScale = 2 };
 
 __device__ __forceinline__ float gelu_erf(float x) {
-  return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
+  return ::gufo::hip::activation::GeluErf(x);
 }
 
 // f32 -> f16 of a value first rounded to f32: the empty asm keeps the
@@ -106,7 +110,7 @@ __device__ __forceinline__ void qkv_epilogue(const v8f (&acc)[TN], int mrow,
       float r[4];
 #pragma unroll
       for (int j = 0; j < 4; j++)
-        r[j] = gufo::hip::XorLane(hi ? v[j] : v[4 + j],16);
+        r[j] = gufo::hip::XorLane(hi ? v[j] : v[4 + j], 16);
       typedef _Float16 v8h __attribute__((ext_vector_type(8)));
       v8h o;
 #pragma unroll
@@ -194,195 +198,65 @@ struct VisionRefRows {
   }
 };
 
-// ---- elementwise / small kernels
-// ------------------------------------------------------------
-
-// u8 image (w x h, RGB) -> patches [n_patch][1200] (c, y, x order = the
-// patch_embd weight layout), with -1 padding (in 0..255 units, as mtmd does)
-// and (v - mean*255) / (std*255) normalisation.
-__global__ void k_patchify(const uint8_t* __restrict__ img, int w, int h,
-                           int gw, int gh, const float* mean255,
-                           const float* std255, float* __restrict__ P) {
-  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= size_t(gw) * gh * kPatchElems)
-    return;
-  const int p = int(idx / kPatchElems), e = int(idx % kPatchElems);
-  const int c = e / (kPatch * kPatch), y = (e / kPatch) % kPatch,
-            x = e % kPatch;
-  const int X = (p % gw) * kPatch + x, Y = (p / gw) * kPatch + y;
-  const float raw =
-      (X < w && Y < h) ? float(img[(size_t(Y) * w + X) * 3 + c]) : -1.0f;
-  P[idx] = (raw - mean255[c]) / std255[c];
+namespace patch = ::gufo::hip::vision;
+void PatchInput(hipStream_t stream, const uint8_t* img, int w, int h, int gw,
+                int gh, const float* mean, const float* stddev, float* out) {
+  patch::Patchify(img, out, w, h, gw, kPatch, 1, 1, 0, gw * gh, -1, stream,
+                  [=] __device__(float x, unsigned c) {
+                    return (x - mean[c]) / stddev[c];
+                  });
 }
-
-// X[0] = class_embd + class_pos_embd; X[1 + p] = E[p] + bilinear(pos_table,
-// 32x32 -> gh x gw, align_corners = false)[p]   (ggml_interpolate semantics,
-// see ops.cpp upscale_f32).
-__global__ void k_embed(const float* __restrict__ E,
-                        const float* __restrict__ cls,
-                        const float* __restrict__ cls_pos,
-                        const float* __restrict__ pos, int gw, int gh,
-                        float* __restrict__ X) {
-  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int n_pos = gw * gh + 1;
-  if (idx >= size_t(n_pos) * kEmbd)
-    return;
-  const int r = int(idx / kEmbd), e = int(idx % kEmbd);
-  if (r == 0) {
-    X[idx] = cls[e] + cls_pos[e];
-    return;
-  }
-  const int p = r - 1, px = p % gw, py = p / gw;
-  const float sfx = float(gw) / kPosGrid, sfy = float(gh) / kPosGrid;
-  const float fx = (float(px) + 0.5f) / sfx - 0.5f,
-              fy = (float(py) + 0.5f) / sfy - 0.5f;
-  int x0 = int(floorf(fx)), x1 = x0 + 1, y0 = int(floorf(fy)), y1 = y0 + 1;
-  x0 = max(0, min(x0, kPosGrid - 1));
-  x1 = max(0, min(x1, kPosGrid - 1));
-  y0 = max(0, min(y0, kPosGrid - 1));
-  y1 = max(0, min(y1, kPosGrid - 1));
-  const float dx = fmaxf(0.f, fminf(fx - float(x0), 1.f)),
-              dy = fmaxf(0.f, fminf(fy - float(y0), 1.f));
-  const float a = pos[size_t(y0 * kPosGrid + x0) * kEmbd + e],
-              b = pos[size_t(y0 * kPosGrid + x1) * kEmbd + e];
-  const float c = pos[size_t(y1 * kPosGrid + x0) * kEmbd + e],
-              d = pos[size_t(y1 * kPosGrid + x1) * kEmbd + e];
-  X[idx] =
-      E[size_t(p) * kEmbd + e] + (a * (1 - dx) * (1 - dy) + b * dx * (1 - dy) +
-                                  c * (1 - dx) * dy + d * dx * dy);
+void AddPosition(hipStream_t stream, const float* emb, const float* cls,
+                 const float* cls_pos, const float* table, int gw, int gh,
+                 float* out) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(gw * gh + 1) * kEmbd, stream, [=] __device__(size_t i) {
+        const unsigned t = i / kEmbd, c = i % kEmbd;
+        if (!t)
+          out[i] = cls[c] + cls_pos[c];
+        else
+          out[i] = emb[i - kEmbd] +
+                   patch::Position(table, c, kEmbd,
+                                   patch::PatchCoordinate(t - 1, gw, 1), gw, gh,
+                                   kPosGrid, false, [](float v) { return v; });
+      });
 }
-
-// LayerNorm over rows of 1024 (in-place safe: every element is read before any
-// is written).
-template<typename T>
-__global__ void __launch_bounds__(256)
-    k_layernorm(const float* x, const float* __restrict__ w,
-                const float* __restrict__ b, T* y, int ldy, float eps) {
-  __shared__ float red[8];
-  const size_t row = size_t(blockIdx.x) * kEmbd;
-  float v[4], s = 0.f;
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    v[i] = x[row + threadIdx.x + 256 * i];
-    s += v[i];
-  }
-  auto bsum = [&](float t) {
-    for (int o = 16; o; o >>= 1)
-      t += __shfl_xor(t, o);
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0)
-      red[threadIdx.x >> 5] = t;
-    __syncthreads();
-    float r = 0.f;
-    for (int i = 0; i < 8; i++)
-      r += red[i];
-    return r;
-  };
-  const float mean = bsum(s) / kEmbd;
-  float q = 0.f;
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const float d = v[i] - mean;
-    q += d * d;
-  }
-  const float rstd = rsqrtf(bsum(q) / kEmbd + eps);
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const int e = threadIdx.x + 256 * i;
-    float r = (v[i] - mean) * rstd * w[e] + b[e];
-    asm("" : "+v"(r));  // round to f32 first (no v_fma_mix for f16 rows)
-    y[size_t(blockIdx.x) * ldy + e] = T(r);
-  }
+template<class T>
+void LayerNorm(unsigned rows, hipStream_t s, const float* x, const float* w,
+               const float* b, T* y, int ldy, float eps) {
+  ::gufo::hip::norm::AffineRows(
+      rows, kEmbd, eps, true, s,
+      [=] __device__(size_t r, size_t c) { return x[r * kEmbd + c]; },
+      [=] __device__(size_t r, size_t c, float normalized) {
+        y[r * ldy + c] = T(normalized * w[c] + b[c]);
+      });
 }
-
-// 2-D axial RoPE on Q and K [n_pos][1024]: per head, dims 0..31 rotate with
-// pos_w (adjacent pairs (2i, 2i+1), theta^(-2i/32)), dims 32..63 with pos_h.
-// CLS is (0, 0); patch p is (x + 1, y + 1).
-__global__ void k_rope(float* __restrict__ Q, float* __restrict__ K, int gw,
-                       int n_pos, float theta) {
-  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= size_t(n_pos) * kHeads * 32)
-    return;
-  const int pr = int(idx & 31), head = int((idx >> 5) % kHeads),
-            t = int(idx / (32 * kHeads));
-  const int half = pr >> 4, i = pr & 15;
-  const int pw = t == 0 ? 0 : (t - 1) % gw + 1,
-            ph = t == 0 ? 0 : (t - 1) / gw + 1;
-  const float pos = float(half == 0 ? pw : ph);
-  const float ang = pos * powf(theta, -float(2 * i) / 32.0f);
-  float sn, cs;
-  sincosf(ang, &sn, &cs);
-  const size_t o = size_t(t) * kEmbd + head * kHeadDim + half * 32 + 2 * i;
-  float x0 = Q[o], x1 = Q[o + 1];
-  Q[o] = x0 * cs - x1 * sn;
-  Q[o + 1] = x0 * sn + x1 * cs;
-  x0 = K[o];
-  x1 = K[o + 1];
-  K[o] = x0 * cs - x1 * sn;
-  K[o + 1] = x0 * sn + x1 * cs;
+void Rotate(hipStream_t s, float* q, float* k, int gw, int rows, float theta) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * kEmbd / 2, s, [=] __device__(size_t i) {
+        const unsigned t = i / (kEmbd / 2), p = i % (kHeadDim / 2),
+                       axis = kHeadDim / 4;
+        const unsigned pos =
+            t ? (p < axis ? (t - 1) % gw : (t - 1) / gw) + 1 : 0;
+        auto phase = ::gufo::hip::attention::HeadPhase(theta, axis * 2,
+                                                       p % axis, pos, nullptr);
+        auto a = phase.Rotate(q[2 * i], q[2 * i + 1]),
+             b = phase.Rotate(k[2 * i], k[2 * i + 1]);
+        q[2 * i] = a.x;
+        q[2 * i + 1] = a.y;
+        k[2 * i] = b.x;
+        k[2 * i + 1] = b.y;
+      });
 }
-
-// cos/sin of the 2-D RoPE angles: rope[pos][i] = (cos, sin)(pos *
-// theta^(-2i/32)), the same expressions as k_rope.
-__global__ void k_rope_table(float2* __restrict__ rope, int n_pos_max,
-                             float theta) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= n_pos_max * 16)
-    return;
-  const int i = idx & 15;
-  const float pos = float(idx >> 4);
-  const float ang = pos * powf(theta, -float(2 * i) / 32.0f);
-  float sn, cs;
-  sincosf(ang, &sn, &cs);
-  rope[idx] = make_float2(cs, sn);
+void RotateTable(hipStream_t s, float2* table, unsigned rows, float theta) {
+  constexpr unsigned pairs = kHeadDim / 4;
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * pairs, s, [=] __device__(size_t i) {
+        auto phase = ::gufo::hip::attention::HeadPhase(
+            theta, pairs * 2, i % pairs, i / pairs, nullptr);
+        table[i] = {phase.cosine, phase.sine};
+      });
 }
-
-// X rows 1.. (patches, raster) -> M[token (i, j)][(dh, dw, e)] = patch (2i +
-// dh, 2j + dw)
-// (== ggml build_patch_merge_permute; tokens in raster order of the merged
-// grid).
-__global__ void k_merge(const float* __restrict__ X, int gw, int tw,
-                        float* __restrict__ M, size_t total) {
-  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total)
-    return;
-  const int tok = int(idx / (4 * kEmbd)), f = int(idx % (4 * kEmbd));
-  const int dh = f / (2 * kEmbd), dw = (f / kEmbd) & 1, e = f % kEmbd;
-  const int ti = tok / tw, tj = tok % tw;
-  const int p = (2 * ti + dh) * gw + (2 * tj + dw);
-  M[idx] = X[size_t(1 + p) * kEmbd + e];
-}
-
-// k_merge writing f16 rows (stride ldm) for the projector GEMM.
-__global__ void k_merge_h(const float* __restrict__ X, int gw, int tw,
-                          _Float16* __restrict__ M, int ldm, size_t total) {
-  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total)
-    return;
-  const int tok = int(idx / (4 * kEmbd)), f = int(idx % (4 * kEmbd));
-  const int dh = f / (2 * kEmbd), dw = (f / kEmbd) & 1, e = f % kEmbd;
-  const int ti = tok / tw, tj = tok % tw;
-  const int p = (2 * ti + dh) * gw + (2 * tj + dw);
-  M[size_t(tok) * ldm + f] = (_Float16)X[size_t(1 + p) * kEmbd + e];
-}
-
-// Test aid: x -> Q8_0 -> x per 32-block (d = fp16(amax/127), q = round(x/d)),
-// as ggml's quantize_row_q8_0.
-__global__ void k_q8_roundtrip(const float* __restrict__ x,
-                               float* __restrict__ y, size_t n_blocks) {
-  const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= n_blocks)
-    return;
-  const float* p = x + b * 32;
-  float amax = 0.f;
-  for (int i = 0; i < 32; i++)
-    amax = fmaxf(amax, fabsf(p[i]));
-  const float d = amax / 127.f, id = d ? 1.f / d : 0.f;
-  const float dh = __half2float(__float2half(d));
-  for (int i = 0; i < 32; i++)
-    y[b * 32 + i] = roundf(p[i] * id) * dh;
-}
-
 // ---- host
 // ---------------------------------------------------------------------------------------
 
@@ -672,7 +546,17 @@ struct VisionEncoder::Impl {
             float* C, int ldc, const float* bias, const float* ls, int epi) {
     if (opt.emulate_q8_acts && L.type == kT_Q8 && lda == L.k) {
       const size_t nb = size_t(M) * L.k / 32;
-      k_q8_roundtrip<<<unsigned((nb + 255) / 256), 256, 0, s>>>(A, QA.p, nb);
+      auto* out = QA.p;
+      ::gufo::hip::elementwise::Transform(nb, s, [=] __device__(size_t b) {
+        const auto* x = A + 32 * b;
+        float maximum = 0;
+        for (int i = 0; i < 32; ++i)
+          maximum = fmaxf(maximum, fabsf(x[i]));
+        for (int i = 0; i < 32; ++i) {
+          auto q = ::gufo::hip::QuantizeQ8Value(x[i], maximum);
+          out[32 * b + i] = float(q.code) * float(__float2half(q.scale));
+        }
+      });
       A = QA.p;
     }
     const auto dense = [&](const auto* weights) {
@@ -924,7 +808,7 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
     px = r.rgb.data();
   }
   const int gw = plan.grid_w, gh = plan.grid_h, np = gw * gh, n_pos = np + 1,
-            tw = plan.tok_w, nt = plan.n_tokens;
+            nt = plan.n_tokens;
   const size_t img_bytes = size_t(iw) * ih * 3;
   if (m.img_cap < img_bytes) {
     if (m.d_img)
@@ -960,31 +844,25 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
     return true;
   }
 
-  auto blocks = [](size_t n, int t) { return unsigned((n + t - 1) / t); };
-  k_patchify<<<blocks(size_t(np) * kPatchElems, 256), 256, 0, s>>>(
-      m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.H.p);
+  PatchInput(s, m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.H.p);
   m.Gemm(s, m.patch, m.H.p, kPatchElems, np, m.Q.p, kEmbd, nullptr, nullptr,
          kEpiStore);  // E -> Q
-  k_embed<<<blocks(sz_pos, 256), 256, 0, s>>>(m.Q.p, m.d_cls, m.d_cls_pos,
-                                              m.d_pos, gw, gh, m.X.p);
+  AddPosition(s, m.Q.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);
   m.Tap(s, "embeddings", m.X.p, n_pos, kEmbd);
-  k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd,
-                                    m.eps);
+  LayerNorm(n_pos, s, m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd, m.eps);
   m.Tap(s, "pre_ln", m.X.p, n_pos, kEmbd);
 
   const float scale = 1.0f / std::sqrt(float(kHeadDim));
   for (int il = 0; il < kLayers; il++) {
     const DevLayer& L = m.layers[il];
-    k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, L.ln1_w, L.ln1_b, m.XN.p, kEmbd,
-                                      m.eps);
+    LayerNorm(n_pos, s, m.X.p, L.ln1_w, L.ln1_b, m.XN.p, kEmbd, m.eps);
     m.Gemm(s, L.q, m.XN.p, kEmbd, n_pos, m.Q.p, kEmbd, L.bq, nullptr,
            kEpiStore);
     m.Gemm(s, L.k, m.XN.p, kEmbd, n_pos, m.K.p, kEmbd, L.bk, nullptr,
            kEpiStore);
     m.Gemm(s, L.v, m.XN.p, kEmbd, n_pos, m.V.p, kEmbd, L.bv, nullptr,
            kEpiStore);
-    k_rope<<<blocks(size_t(n_pos) * kHeads * 32, 256), 256, 0, s>>>(
-        m.Q.p, m.K.p, gw, n_pos, m.theta);
+    Rotate(s, m.Q.p, m.K.p, gw, n_pos, m.theta);
     gufo::hip::attention::LaunchPerQuery<kHeadDim>(
         gufo::hip::attention::DenseRows<float>{
             m.Q.p, m.K.p, m.V.p, m.O.p, unsigned(n_pos), kHeadDim, 1, kEmbd,
@@ -994,8 +872,7 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
       m.Tap(s, "attnO-0", m.O.p, n_pos, kEmbd);
     m.Gemm(s, L.o, m.O.p, kEmbd, n_pos, m.X.p, kEmbd, L.bo, L.ls1,
            kEpiResScale);
-    k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, L.ln2_w, L.ln2_b, m.XN.p, kEmbd,
-                                      m.eps);
+    LayerNorm(n_pos, s, m.X.p, L.ln2_w, L.ln2_b, m.XN.p, kEmbd, m.eps);
     m.Gemm(s, L.up, m.XN.p, kEmbd, n_pos, m.H.p, kFfn, L.b_up, nullptr,
            kEpiGelu);
     m.Gemm(s, L.down, m.H.p, kFfn, n_pos, m.X.p, kEmbd, L.b_down, L.ls2,
@@ -1005,7 +882,7 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
             kEmbd);
   }
   const size_t total = size_t(nt) * 4 * kEmbd;
-  k_merge<<<blocks(total, 256), 256, 0, s>>>(m.X.p, gw, tw, m.Q.p, total);
+  patch::MergePatches(m.X.p, m.Q.p, gw, kEmbd, 2, 1, 4 * kEmbd, total, s);
   m.Gemm(s, m.proj1, m.Q.p, 4 * kEmbd, nt, m.K.p, 4 * kEmbd, m.b_proj1, nullptr,
          kEpiGelu);
   m.Gemm(s, m.proj2, m.K.p, 4 * kEmbd, nt, m.OUT.p, m.proj_dim, m.b_proj2,
@@ -1030,7 +907,7 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
                                      const ImagePlan& plan, std::string* err) {
   Impl& m = *this;
   const int gw = plan.grid_w, gh = plan.grid_h, np = gw * gh, n_pos = np + 1,
-            tw = plan.tok_w, nt = plan.n_tokens;
+            nt = plan.n_tokens;
   constexpr int ldx = kEmbd + 16, ldf = kFfn + 16, ldm = 4 * kEmbd + 16;
   const int ldvt = (n_pos + 127) / 128 * 128;
   const int pos_max = std::max(gw, gh) + 1;
@@ -1054,18 +931,13 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
   _Float16* K16 = reinterpret_cast<_Float16*>(m.K16.p);
   _Float16* VT = reinterpret_cast<_Float16*>(m.VT.p);
   float2* rope = reinterpret_cast<float2*>(m.RP.p);
-  auto blocks = [](size_t n, int t) { return unsigned((n + t - 1) / t); };
 
-  k_patchify<<<blocks(size_t(np) * kPatchElems, 256), 256, 0, s>>>(
-      m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.PF.p);
+  PatchInput(s, m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.PF.p);
   Gemm(s, m.patch, m.PF.p, kPatchElems, np, m.EF.p, kEmbd, nullptr, nullptr,
        kEpiStore);
-  k_embed<<<blocks(size_t(n_pos) * kEmbd, 256), 256, 0, s>>>(
-      m.EF.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);
-  k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd,
-                                    m.eps);
-  k_rope_table<<<blocks(size_t(pos_max) * 16, 256), 256, 0, s>>>(rope, pos_max,
-                                                                 m.theta);
+  AddPosition(s, m.EF.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);
+  LayerNorm(n_pos, s, m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd, m.eps);
+  RotateTable(s, rope, pos_max, m.theta);
 
   const float scale = 1.0f / std::sqrt(float(kHeadDim));
   FastEpiArgs qkv{};
@@ -1078,7 +950,7 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
   qkv.rope = rope;
   for (int il = 0; il < kLayers; il++) {
     const DevLayer& L = m.layers[il];
-    k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, L.ln1_w, L.ln1_b, XH, ldx, m.eps);
+    LayerNorm(n_pos, s, m.X.p, L.ln1_w, L.ln1_b, XH, ldx, m.eps);
     qkv.bias = L.bqkv;
     m.FastGemm<kFQkv>(s, L.qkv, XH, ldx, n_pos, qkv);
     gufo::hip::attention::LaunchWmmaRows<kHeadDim>(
@@ -1093,7 +965,7 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
     o.C = m.X.p;
     o.ldc = kEmbd;
     m.FastGemm<kFResScale>(s, L.o, XH, ldx, n_pos, o);
-    k_layernorm<<<n_pos, 256, 0, s>>>(m.X.p, L.ln2_w, L.ln2_b, XH, ldx, m.eps);
+    LayerNorm(n_pos, s, m.X.p, L.ln2_w, L.ln2_b, XH, ldx, m.eps);
     FastEpiArgs up{};
     up.bias = L.b_up;
     up.H = HH;
@@ -1107,7 +979,7 @@ bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
     m.FastGemm<kFResScale>(s, L.down, HH, ldf, n_pos, down);
   }
   const size_t total = size_t(nt) * 4 * kEmbd;
-  k_merge_h<<<blocks(total, 256), 256, 0, s>>>(m.X.p, gw, tw, XH, ldm, total);
+  patch::MergePatches(m.X.p, XH, gw, kEmbd, 2, 1, ldm, total, s);
   FastEpiArgs p1{};
   p1.bias = m.b_proj1;
   p1.H = HH;

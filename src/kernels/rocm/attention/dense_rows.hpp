@@ -28,22 +28,32 @@ struct DenseRows {
   struct NoScales {};
   [[no_unique_address]] std::conditional_t<Format == KvFormat::kQ8, RowScales,
                                            NoScales> scales{};
+  size_t q_head_stride{}, k_head_stride{};
+  bool causal{}, prescale_query{}, packed_output{};
 
   struct Row {
     const DenseRows& map;
     unsigned token, head;
     __device__ int Begin() const { return 0; }
-    __device__ int End() const { return map.keys; }
+    __device__ int End() const {
+      return map.causal ? min(token + 1, map.keys) : map.keys;
+    }
     __device__ float Sink() const { return -INFINITY; }
-    __device__ float Query(unsigned d) const {
-      return float(map.q[size_t(token) * map.q_stride + head * map.width + d]);
+    __device__ T Query(unsigned d) const {
+      const T x =
+          (map.q[size_t(token) * map.q_stride +
+                 head * (map.q_head_stride ? map.q_head_stride : map.width) +
+                 d]);
+      return map.prescale_query ? T(float(x) * map.scale) : x;
     }
     template<bool KeyPlane>
-    __device__ float Read(unsigned k, unsigned d) const {
+    __device__ auto Read(unsigned k, unsigned d) const {
       const unsigned h = KvHead(head, map.group);
       const auto sample =
           KeyPlane
-              ? map.k[size_t(k) * map.k_stride + h * map.width + d]
+              ? map.k[size_t(k) * map.k_stride +
+                      h * (map.k_head_stride ? map.k_head_stride : map.width) +
+                      d]
               : map.v[size_t(k) * map.v_stride + h * size_t(map.v_head_stride) +
                       d * size_t(map.v_channel_stride)];
       if constexpr (Format == KvFormat::kQ8) {
@@ -51,19 +61,25 @@ struct DenseRows {
         return ReadKv<Format>(sample,
                               scales[size_t(k) * map.scales.stride + h]);
       } else {
-        return ReadKv<Format>(sample);
+        return sample;
       }
     }
-    __device__ float Key(unsigned k, unsigned d) const {
+    __device__ auto Key(unsigned k, unsigned d) const {
       return Read<true>(k, d);
     }
-    __device__ float Value(unsigned k, unsigned d) const {
+    __device__ auto Value(unsigned k, unsigned d) const {
       return Read<false>(k, d);
     }
-    __device__ float Score(float dot, int) const { return dot * map.scale; }
+    __device__ float Score(float dot, int) const {
+      return map.prescale_query ? dot : dot * map.scale;
+    }
     __device__ void Store(unsigned d, float value, float, float sum) const {
-      map.output[size_t(token) * map.output_stride + head * map.width + d] =
-          T(sum ? value / sum : 0.F);
+      const size_t channel = size_t(head) * map.width + d;
+      const size_t offset =
+          map.packed_output
+              ? ((channel / 16) * map.keys + token) * 16 + channel % 16
+              : size_t(token) * map.output_stride + channel;
+      map.output[offset] = T(sum ? value / sum : 0.F);
     }
   };
   __device__ Row operator()(unsigned token, unsigned head, unsigned) const {

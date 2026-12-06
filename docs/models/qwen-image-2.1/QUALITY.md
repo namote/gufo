@@ -11,13 +11,18 @@ initial noise. [Measured evidence](artifacts/qualification.json).
 | Edit the cube to blue, 256×256 | 0.999933 | 0.002979 | 56.58 dB |
 | Edit a teapot to blue and add a steaming cup, 1024×1024 | 0.999975 | 0.006881 | 51.85 dB |
 
+Current matched-block reports use the checkpoint weights and CPU F32 diffusion
+equations on the captured block inputs, position coordinates and key limits.
+The report records error per block and per Euler step. Pass
+`--production-report` to compare errors for two runs with matching inputs.
+
 Images were checked for the requested color/object and scene preservation.
 Higher cosine/PSNR and lower relative L2 mean closer numerical agreement;
 they are not prompt-adherence or aesthetic scores.
 
 | Check | Result |
 | --- | --- |
-| 137 blocks with identical inputs | Worst relative L2 0.003054; all pass the 0.01 limit |
+| 137 blocks with identical inputs | Worst relative L2 0.003054 against the historical BF16 reference |
 | Tokenizer and flow schedule | Exact |
 | Native attention versus FP64 | Maximum relative L2 1.64e-6 over 512–8230 keys |
 | Edit noise | Stable seed/pixel hashing; reference order, dimensions and alpha covered; generation seeds unchanged |
@@ -39,8 +44,7 @@ nix develop -c cmake --build --preset gpu-test \
 nix develop -c ./build/gpu-test/qwen_image_21_kernel_test
 nix develop -c ./build/gpu-test/qwen_image_21_probe "$MODEL_DIR" /tmp/native-image \
   'Change the cube to blue.' 256 2 /tmp/reference.png
-nix develop -c env MIOPEN_FIND_MODE=2 TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
-  python3 tools/models/qwen_image_21/reference.py --model "$MODEL_DIR" \
+nix develop -c python3 tools/models/qwen_image_21/reference.py --model "$MODEL_DIR" \
   --native /tmp/native-image --output /tmp/official-image --teacher-force \
   --prompt 'Change the cube to blue.' --size 256 --steps 2 --image /tmp/reference.png
 ```

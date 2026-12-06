@@ -80,7 +80,7 @@ public:
   Matrix Upload(std::span<const float> values, int rows, int cols);
   /// FP32 rotary tables; logical storage uses two BF16-sized slots per float.
   Matrix UploadFloat(std::span<const float> values, int rows, int cols);
-  Matrix Weight(std::string_view name);
+  Matrix Weight(std::string_view name, bool projection = false);
   Matrix Linear(const Matrix& x, const std::string& name);
   Matrix Normalize(const Matrix& x, Norm kind, const std::string& weight = {},
                    float epsilon = 1e-6F, bool silu = false);

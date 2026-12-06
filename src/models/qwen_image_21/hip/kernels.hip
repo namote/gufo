@@ -10,6 +10,14 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/kernels/rocm/activation/rounded.hpp"
+#include "src/kernels/rocm/attention/rotary_phase.hpp"
+#include "src/kernels/rocm/attention/strided_blas.hpp"
+#include "src/kernels/rocm/convolution/spatial.hpp"
+#include "src/kernels/rocm/elementwise/rows.hpp"
+#include "src/kernels/rocm/embedding/gather.hpp"
+#include "src/kernels/rocm/norm/affine.hpp"
+#include "src/kernels/rocm/vision/patch.hpp"
 #include "src/models/qwen_image_21/hip/bf16.hpp"
 #include "src/models/qwen_image_21/hip/runtime.hpp"
 
@@ -22,481 +30,126 @@ __device__ float Round(float x) {
   return static_cast<float>(Bf16(x));
 }
 
-template<bool Maximum>
-__device__ float Reduce(float value, float* shared) {
-  const int tid = threadIdx.x;
-  shared[tid] = value;
-  __syncthreads();
-  if (tid < 128)
-    shared[tid] = Maximum ? fmaxf(shared[tid], shared[tid + 128])
-                          : shared[tid] + shared[tid + 128];
-  __syncthreads();
-  if (tid < 64)
-    shared[tid] = Maximum ? fmaxf(shared[tid], shared[tid + 64])
-                          : shared[tid] + shared[tid + 64];
-  __syncthreads();
-  value = tid < 32 ? (Maximum ? fmaxf(shared[tid], shared[tid + 32])
-                              : shared[tid] + shared[tid + 32])
-                   : 0;
-  // Finish exactly the same descending tree within the first 32 lanes.
-#pragma unroll
-  for (int stride = 16; stride; stride /= 2) {
-    const float peer = __shfl_down(value, stride, 32);
-    if (tid < stride)
-      value = Maximum ? fmaxf(value, peer) : value + peer;
-  }
-  if (tid == 0)
-    shared[0] = value;
-  __syncthreads();
-  return shared[0];
+void FloatToBf16(hipStream_t stream, const float* x, B* y, size_t n) {
+  ::gufo::hip::elementwise::Convert(x, y, n, stream);
 }
-
-__device__ float Sum(float value, float* shared) {
-  return Reduce<false>(value, shared);
+namespace act = ::gufo::hip::activation;
+void Bf16ToFloat(hipStream_t stream, const B* x, float* y, size_t n) {
+  act::Widen(x, y, n, stream);
 }
-
-__global__ void FloatToBf16(const float* x, B* y, std::size_t n) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n)
-    y[i] = Bf16(x[i]);
-}
-
-__global__ void Bf16ToFloat(const B* x, float* y, std::size_t n) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n)
-    y[i] = float(x[i]);
-}
-
 template<bool Convolution>
-__global__ void Bias(const float* x, const B* bias, B* y, int cols,
-                     std::size_t n) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) {
-    // PyTorch/MIOpen adds convolution bias after rounding the BF16 product.
-    // Linear/addmm instead includes bias before the output conversion.
-    const float product = Convolution ? Round(x[i]) : x[i];
-    y[i] = Bf16(product + float(bias[i % cols]));
-  }
+void Bias(hipStream_t stream, const float* x, const B* bias, B* y, int cols,
+          size_t n) {
+  act::RoundedBias<act::BiasFunction::None, Convolution>(x, bias, nullptr, y, n,
+                                                         cols, 1, stream);
 }
 
-template<bool Silu>
-__global__ void NormKernel(const B* x, B* y, const B* w, const B* bias,
-                           int cols, int kind, float eps) {
-  __shared__ float scratch[256];
-  const auto offset = static_cast<std::size_t>(blockIdx.x) * cols;
-  float mean = 0;
-  if (kind == static_cast<int>(Norm::kLayer)) {
-    float value = 0;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x)
-      value += float(x[offset + c]);
-    mean = Sum(value, scratch) / cols;
-    __syncthreads();
-  }
-  float square = 0;
-  for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-    const float v = float(x[offset + c]) - mean;
-    square += v * v;
-  }
-  float sum = Sum(square, scratch);
-  const float inv = kind == static_cast<int>(Norm::kVae)
-                        ? 1.0F / fmaxf(sqrtf(sum), 1e-12F)
-                        : rsqrtf(sum / cols + eps);
-  for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-    float v = (float(x[offset + c]) - mean) * inv;
-    if (kind == static_cast<int>(Norm::kRms)) {
-      v = Round(v);
-      if (w)
-        v *= float(w[c]);
-    } else if (kind == static_cast<int>(Norm::kZeroRms)) {
-      v *= 1.0F + float(w[c]);
-    } else if (kind == static_cast<int>(Norm::kVae)) {
-      v = Round(Round(v) * sqrtf(static_cast<float>(cols)));
-      if (w)
-        v = Round(v * float(w[c]));
-    } else {
-      if (w)
-        v *= float(w[c]);
-      if (bias)
-        v += float(bias[c]);
-    }
-    if constexpr (Silu) {
-      v = float(SiluBf16(Bf16(v)));
-    }
-    y[offset + c] = Bf16(v);
-  }
+void Elementwise(hipStream_t stream, const B* x, const B* other, B* y,
+                 std::size_t n, int op, float scalar) {
+  ::gufo::hip::elementwise::Transform(n, stream, [=] __device__(size_t i) {
+    const float a = float(x[i]);
+    float value = a;
+    if (op == 0)
+      value = float(SiluBf16(x[i]));
+    if (op == 1)
+      value = ::gufo::hip::activation::GeluTanh(a);
+    if (op == 2)
+      value = ::gufo::hip::activation::GeluErf(a);
+    if (op == 4)
+      value = act::RoundedSwiGluValue<true>(a, float(other[i]));
+    if (op == 5)
+      value = a + float(other[i]);
+    // FlowMatchEuler keeps dt * model_output in BF16 (a zero-dimensional
+    // FP32 dt does not promote the BF16 tensor), then adds to the FP32 sample.
+    if (op == 6)
+      value = a + Round(scalar * float(other[i]));
+    y[i] = Bf16(value);
+  });
 }
 
-// One wave owns each short row. Fold the eight original 32-lane
-// partials in the same 256-thread reduction order before the wave reduction.
-__device__ float WaveTree(float* p) {
-#pragma unroll
-  for (int j = 0; j < 4; j++)
-    p[j] += p[j + 4];
-#pragma unroll
-  for (int j = 0; j < 2; j++)
-    p[j] += p[j + 2];
-  float sum = p[0] + p[1];
-#pragma unroll
-  for (int d = 16; d; d /= 2) {
-    float v = __shfl_down(sum, d, 32);
-    if (int(threadIdx.x % 32) < d)
-      sum += v;
-  }
-  return __shfl(sum, 0, 32);
-}
-template<bool Silu>
-__global__ void WaveNorm(const B* x, B* y, const B* w, const B* bias, int rows,
-                         int cols, int kind, float eps) {
-  int lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
-  if (row >= rows)
-    return;
-  size_t offset = size_t(row) * cols;
-  float mean = 0;
-  if (kind == static_cast<int>(Norm::kLayer)) {
-    float partial[8]{};
-#pragma unroll
-    for (int j = 0; j < 8; j++)
-      for (int c = lane + j * 32; c < cols; c += 256)
-        partial[j] += float(x[offset + c]);
-    mean = WaveTree(partial) / cols;
-  }
-  float partial[8]{};
-#pragma unroll
-  for (int j = 0; j < 8; j++)
-    for (int c = lane + j * 32; c < cols; c += 256) {
-      float v = float(x[offset + c]) - mean;
-      partial[j] += v * v;
-    }
-  float sum = WaveTree(partial);
-  float inv = kind == static_cast<int>(Norm::kVae)
-                  ? 1.0F / fmaxf(sqrtf(sum), 1e-12F)
-                  : rsqrtf(sum / cols + eps);
-  for (int c = lane; c < cols; c += 32) {
-    float v = (float(x[offset + c]) - mean) * inv;
-    if (kind == static_cast<int>(Norm::kRms)) {
-      v = Round(v);
-      if (w)
-        v *= float(w[c]);
-    } else if (kind == static_cast<int>(Norm::kZeroRms))
-      v *= 1.0F + float(w[c]);
-    else if (kind == static_cast<int>(Norm::kVae)) {
-      v = Round(Round(v) * sqrtf(float(cols)));
-      if (w)
-        v = Round(v * float(w[c]));
-    } else {
-      if (w)
-        v *= float(w[c]);
-      if (bias)
-        v += float(bias[c]);
-    }
-    if constexpr (Silu) {
-      v = float(SiluBf16(Bf16(v)));
-    }
-    y[offset + c] = Bf16(v);
-  }
-}
-
-// Preserve the RMS reduction and both BF16 normalization boundaries, then
-// rotate adjacent channels while the normalized values remain in registers.
-__global__ void RmsRotary128(const B* x, B* y, const B* weight,
-                             const float* frequencies, int rows, int heads,
-                             float epsilon) {
-  const int lane = threadIdx.x % 32;
-  const int row = blockIdx.x * 8 + threadIdx.x / 32;
-  if (row >= rows * heads)
-    return;
-  const auto offset = std::size_t(row) * 128;
-  float values[4], partial[8]{};
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    values[j] = float(x[offset + lane + j * 32]);
-    partial[j] = values[j] * values[j];
-  }
-  const float inverse = rsqrtf(WaveTree(partial) / 128 + epsilon);
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int channel = lane + j * 32;
-    const float value =
-        Round(Round(values[j] * inverse) * float(weight[channel]));
-    const float other = __shfl_xor(value, 1, 32);
-    const int pair = (row / heads) * 128 + (channel & ~1);
-    const float cosine = frequencies[pair], sine = frequencies[pair + 1];
-    y[offset + channel] = Bf16(lane % 2 ? value * cosine + other * sine
-                                        : value * cosine - other * sine);
-  }
-}
-
-__global__ void Elementwise(const B* x, const B* other, B* y, std::size_t n,
-                            int op, float scalar) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n)
-    return;
-  const float a = float(x[i]);
-  float value = a;
-  if (op == 0)
-    value = float(SiluBf16(x[i]));
-  if (op == 1)
-    value = 0.5F * a *
-            (1.0F + tanhf(0.7978845608028654F * (a + 0.044715F * a * a * a)));
-  if (op == 2)
-    value = 0.5F * a * (1.0F + erff(a * 0.7071067811865475F));
-  if (op == 4)
-    value = float(SiluBf16(x[i])) * float(other[i]);
-  if (op == 5)
-    value = a + float(other[i]);
-  // FlowMatchEuler keeps dt * model_output in BF16 (a zero-dimensional
-  // FP32 dt does not promote the BF16 tensor), then adds to the FP32 sample.
-  if (op == 6)
-    value = a + Round(scalar * float(other[i]));
-  y[i] = Bf16(value);
-}
-
-__global__ void PrepareModulation(const B* x, B* y, int count, bool gates) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count) {
+void PrepareModulation(hipStream_t stream, const B* x, B* y, int count,
+                       bool gates, int width) {
+  ::gufo::hip::elementwise::Transform(count, stream, [=] __device__(size_t i) {
     const float value = float(x[i]);
-    y[i] = Bf16(gates && ((i / 4096) % 2) ? tanhf(value) : 1.0F + value);
-  }
+    y[i] = Bf16(gates && (i / width) % 2 ? tanhf(value) : 1.F + value);
+  });
 }
 
-// LayerNorm's original sum tree and BF16 boundary, followed by modulation.
-// Cache each lane's input so neither normalization nor the fused scale needs
-// another full activation read.
-__global__ void NormModulation(const B* x, const B* mod, B* y, int mod_cols,
-                               int part, int prefix) {
-  constexpr int cols = 4096;
-  const int lane = threadIdx.x;
-  const int row = blockIdx.x;
-  const auto offset = std::size_t(row) * cols;
-  __shared__ float scratch[256];
-  float values[16], sum = 0;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    values[i] = float(x[offset + lane + i * 256]);
-    sum += values[i];
-  }
-  const float mean = Sum(sum, scratch) / cols;
-  __syncthreads();
-  float square = 0;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    values[i] -= mean;
-    square += values[i] * values[i];
-  }
-  const float inv = rsqrtf(Sum(square, scratch) / cols + 1e-6F);
-  const int mod_offset = (row < prefix ? mod_cols : 0) + part * cols;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    const int c = lane + i * 256;
-    y[offset + c] = Bf16(Round(values[i] * inv) * float(mod[mod_offset + c]));
-  }
+void Modulation(hipStream_t stream, const B* x, const B* mod, const B* residual,
+                B* y, int rows, int cols, int mod_cols, int part, int prefix) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * cols, stream, [=] __device__(size_t i) {
+        const int row = i / cols, c = i % cols;
+        const float m =
+            float(mod[(row < prefix ? mod_cols : 0) + part * cols + c]);
+        float value = float(x[i]) * m;
+        if (residual)
+          value = float(residual[i]) + Round(value);
+        y[i] = Bf16(value);
+      });
 }
 
-__global__ void Modulation(const B* x, const B* mod, const B* residual, B* y,
-                           int rows, int cols, int mod_cols, int part,
-                           int prefix) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::size_t>(rows) * cols)
-    return;
-  const int row = i / cols, c = i % cols;
-  const float m = float(mod[(row < prefix ? mod_cols : 0) + part * cols + c]);
-  float value = float(x[i]) * m;
-  if (residual)
-    value = float(residual[i]) + Round(value);
-  y[i] = Bf16(value);
+void Rotary(hipStream_t stream, const B* x, B* y, const float* frequencies,
+            int rows, int heads, int dim, int mode) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * heads * dim / 2, stream, [=] __device__(size_t i) {
+        const int half = dim / 2;
+        const int pair = i % half;
+        const int row = i / (half * heads);
+        const auto base = (i / half) * dim;
+        const auto left = base + (mode == 0 ? pair * 2 : pair);
+        const auto right = mode == 0 ? left + 1 : left + half;
+        float c =
+            frequencies[(static_cast<std::size_t>(row) * half + pair) * 2];
+        float s =
+            frequencies[(static_cast<std::size_t>(row) * half + pair) * 2 + 1];
+        const float a = float(x[left]), b = float(x[right]);
+        if (mode == 2) {
+          c = Round(c);
+          s = Round(s);
+          y[left] = Bf16(Round(a * c) - Round(b * s));
+          y[right] = Bf16(Round(b * c) + Round(a * s));
+        } else {
+          const auto rot =
+              ::gufo::hip::attention::RotaryPhase{s, c}.Rotate(a, b);
+          y[left] = Bf16(rot.x);
+          y[right] = Bf16(rot.y);
+        }
+      });
 }
 
-__global__ void Rotary(const B* x, B* y, const float* frequencies, int rows,
-                       int heads, int dim, int mode) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::size_t>(rows) * heads * dim / 2)
-    return;
-  const int half = dim / 2;
-  const int pair = i % half;
-  const int row = i / (half * heads);
-  const auto base = (i / half) * dim;
-  const auto left = base + (mode == 0 ? pair * 2 : pair);
-  const auto right = mode == 0 ? left + 1 : left + half;
-  float c = frequencies[(static_cast<std::size_t>(row) * half + pair) * 2];
-  float s = frequencies[(static_cast<std::size_t>(row) * half + pair) * 2 + 1];
-  const float a = float(x[left]), b = float(x[right]);
-  if (mode == 2) {
-    c = Round(c);
-    s = Round(s);
-    y[left] = Bf16(Round(a * c) - Round(b * s));
-    y[right] = Bf16(Round(b * c) + Round(a * s));
-  } else {
-    y[left] = Bf16(a * c - b * s);
-    y[right] = Bf16(b * c + a * s);
-  }
+void HeadLayout(hipStream_t stream, const B* x, B* y, int rows, int heads,
+                int kv_heads, int dim, bool inverse) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * heads * dim, stream, [=] __device__(size_t i) {
+        const int d = i % dim, row = (i / dim) % rows, head = i / (dim * rows);
+        if (inverse)
+          y[(static_cast<std::size_t>(row) * heads + head) * dim + d] = x[i];
+        else
+          y[i] = x[(static_cast<std::size_t>(row) * kv_heads +
+                    head / (heads / kv_heads)) *
+                       dim +
+                   d];
+      });
 }
 
-__global__ void HeadLayout(const B* x, B* y, int rows, int heads, int kv_heads,
-                           int dim, bool inverse) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::size_t>(rows) * heads * dim)
-    return;
-  const int d = i % dim, row = (i / dim) % rows, head = i / (dim * rows);
-  if (inverse)
-    y[(static_cast<std::size_t>(row) * heads + head) * dim + d] = x[i];
-  else
-    y[i] = x[(static_cast<std::size_t>(row) * kv_heads +
-              head / (heads / kv_heads)) *
-                 dim +
-             d];
+void CopyColumns(hipStream_t stream, const B* x, B* y, int rows, int in_cols,
+                 int start, int out_cols) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * out_cols, stream, [=] __device__(size_t i) {
+        if (i < static_cast<std::size_t>(rows) * out_cols)
+          y[i] = x[(i / out_cols) * in_cols + start + i % out_cols];
+      });
 }
 
-template<bool Inverse>
-__global__ void HeadLayout128(const B* x, B* y, int rows, int heads,
-                              int kv_heads) {
-  __shared__ __align__(16) B tile[8 * 8 * 128];
-  const int row_start = blockIdx.y * 8, head_start = blockIdx.x * 8;
-#pragma unroll
-  for (int i = threadIdx.x * 8; i < 8 * 8 * 128; i += 256 * 8) {
-    const int major = i / (8 * 128), minor = i / 128 % 8, d = i % 128;
-    const int row = row_start + (Inverse ? minor : major);
-    const int head = head_start + (Inverse ? major : minor);
-    uint4 value{};
-    if (row < rows && head < heads) {
-      const auto index =
-          Inverse ? (static_cast<std::size_t>(head) * rows + row) * 128 + d
-                  : (static_cast<std::size_t>(row) * kv_heads +
-                     head / (heads / kv_heads)) *
-                            128 +
-                        d;
-      value = *reinterpret_cast<const uint4*>(x + index);
-    }
-    *reinterpret_cast<uint4*>(tile + i) = value;
-  }
-  __syncthreads();
-#pragma unroll
-  for (int i = threadIdx.x * 8; i < 8 * 8 * 128; i += 256 * 8) {
-    const int major = i / (8 * 128), minor = i / 128 % 8, d = i % 128;
-    const int row = row_start + (Inverse ? major : minor);
-    const int head = head_start + (Inverse ? minor : major);
-    if (row < rows && head < heads) {
-      const auto value =
-          *reinterpret_cast<const uint4*>(tile + (minor * 8 + major) * 128 + d);
-      const auto index =
-          Inverse ? (static_cast<std::size_t>(row) * heads + head) * 128 + d
-                  : (static_cast<std::size_t>(head) * rows + row) * 128 + d;
-      *reinterpret_cast<uint4*>(y + index) = value;
-    }
-  }
-}
-
-__global__ void Softmax(const float* scores, float* probabilities, int kv_rows,
-                        int query_count, int query_start, const int* limits,
-                        float scale) {
-  __shared__ float scratch[256];
-  const auto row = blockIdx.x;
-  const auto offset = static_cast<std::size_t>(row) * kv_rows;
-  const int limit = limits ? limits[query_start + row % query_count] : kv_rows;
-  float maximum = -INFINITY;
-  for (int i = threadIdx.x; i < limit; i += blockDim.x)
-    maximum = fmaxf(maximum, scores[offset + i] * scale);
-  maximum = Reduce<true>(maximum, scratch);
-  __syncthreads();
-  float sum = 0;
-  for (int i = threadIdx.x; i < limit; i += blockDim.x)
-    sum += expf(scores[offset + i] * scale - maximum);
-  sum = Sum(sum, scratch);
-  for (int i = threadIdx.x; i < kv_rows; i += blockDim.x)
-    probabilities[offset + i] =
-        i < limit ? expf(scores[offset + i] * scale - maximum) / sum : 0.0F;
-}
-
-// Reuse each scaled score and exponential for ordinary image contexts. Keep
-// the same per-thread additions and 256-thread reduction as the long-row path.
-template<int Capacity>
-__global__ void SoftmaxCached(const float* scores, float* probabilities,
-                              int kv_rows, int query_count, int query_start,
-                              const int* limits, float scale) {
-  __shared__ float scratch[256];
-  float values[Capacity];
-  const auto offset = static_cast<std::size_t>(blockIdx.x) * kv_rows;
-  const int limit =
-      limits ? limits[query_start + blockIdx.x % query_count] : kv_rows;
-  float maximum = -INFINITY;
-#pragma unroll
-  for (int j = 0; j < Capacity; ++j) {
-    const int index = threadIdx.x + j * 256;
-    values[j] = index < limit ? scores[offset + index] * scale : -INFINITY;
-    maximum = fmaxf(maximum, values[j]);
-  }
-  maximum = Reduce<true>(maximum, scratch);
-  __syncthreads();
-  float sum = 0;
-#pragma unroll
-  for (int j = 0; j < Capacity; ++j) {
-    const int index = threadIdx.x + j * 256;
-    values[j] = index < limit ? expf(values[j] - maximum) : 0.0F;
-    if (index < limit)
-      sum += values[j];
-  }
-  sum = Sum(sum, scratch);
-#pragma unroll
-  for (int j = 0; j < Capacity; ++j) {
-    const int index = threadIdx.x + j * 256;
-    if (index < kv_rows)
-      probabilities[offset + index] = index < limit ? values[j] / sum : 0.0F;
-  }
-}
-
-__global__ void CopyColumns(const B* x, B* y, int rows, int in_cols, int start,
-                            int out_cols) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < static_cast<std::size_t>(rows) * out_cols)
-    y[i] = x[(i / out_cols) * in_cols + start + i % out_cols];
-}
-
-__global__ void Embedding(const B* w, B* y, const std::uint32_t* ids, int rows,
-                          int cols) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < static_cast<std::size_t>(rows) * cols)
-    y[i] = w[static_cast<std::size_t>(ids[i / cols]) * cols + i % cols];
-}
-
-__global__ void Scatter(const B* values, B* y, const int* positions, int count,
-                        int cols, bool add) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::size_t>(count) * cols)
-    return;
-  const auto dst =
-      static_cast<std::size_t>(positions[i / cols]) * cols + i % cols;
-  y[dst] = add ? Bf16(float(y[dst]) + float(values[i])) : values[i];
-}
-
-__global__ void Im2col(const B* x, B* y, int height, int width, int channels,
-                       int kernel, int stride, int padding, int upscale,
-                       int out_width, int start, int count) {
-  const int k = channels * kernel * kernel;
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::size_t>(count) * k)
-    return;
-  const int pixel = start + i / k;
-  const int kc = i % k;
-  const int c = kc / (kernel * kernel);
-  const int sy =
-      (pixel / out_width) * stride - padding + (kc / kernel) % kernel;
-  const int sx = (pixel % out_width) * stride - padding + kc % kernel;
-  y[i] =
-      (sy >= 0 && sx >= 0 && sy < height * upscale && sx < width * upscale)
-          ? x[(static_cast<std::size_t>(sy / upscale) * width + sx / upscale) *
-                  channels +
-              c]
-          : Bf16(0.0F);
+void Scatter(hipStream_t stream, const B* values, B* y, const int* positions,
+             int count, int cols, bool add) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(count) * cols, stream, [=] __device__(size_t i) {
+        const auto dst =
+            static_cast<std::size_t>(positions[i / cols]) * cols + i % cols;
+        y[dst] = add ? Bf16(float(y[dst]) + float(values[i])) : values[i];
+      });
 }
 
 __global__ void Shortcut(const B* x, B* y, int height, int width,
@@ -539,41 +192,31 @@ __global__ void Shortcut(const B* x, B* y, int height, int width,
   }
 }
 
-__global__ void ScaleLatents(const B* x, B* y, const B* mean, const B* stddev,
-                             std::size_t n, bool encode) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n)
-    return;
-  const int c = i % 64;
-  const float v = float(x[i]), m = float(mean[c]), s = float(stddev[c]);
-  y[i] = Bf16(encode ? Round(v - m) / s : Round(v * s) + m);
+void ScaleLatents(hipStream_t stream, const B* x, B* y, const B* mean,
+                  const B* stddev, std::size_t n, bool encode, int channels) {
+  ::gufo::hip::elementwise::Transform(n, stream, [=] __device__(size_t i) {
+    const int c = i % channels;
+    const float v = float(x[i]), m = float(mean[c]), s = float(stddev[c]);
+    y[i] = Bf16(encode ? Round(v - m) / s : Round(v * s) + m);
+  });
 }
 
-__global__ void Position(const B* x, const B* table, B* y, int height,
-                         int width) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::size_t>(height) * width * 1152)
-    return;
-  const int token = i / 1152, c = i % 1152;
-  const int py = (token / 4 / (width / 2)) * 2 + (token / 2) % 2;
-  const int px = ((token / 4) % (width / 2)) * 2 + token % 2;
-  const float fy = static_cast<float>(py) * 47.0F / (height - 1);
-  const float fx = static_cast<float>(px) * 47.0F / (width - 1);
-  const int y0 = static_cast<int>(fy), x0 = static_cast<int>(fx);
-  const int y1 = min(y0 + 1, 47), x1 = min(x0 + 1, 47);
-  const float dy = fy - y0, dx = fx - x0;
-  // Transformers 5.17 interpolates the BF16 position table with FP32
-  // coefficients and accumulates in FP32 before one final BF16 conversion.
-  const float p0 =
-      float(table[(y0 * 48 + x0) * 1152 + c]) * ((1 - dy) * (1 - dx));
-  const float p1 = float(table[(y0 * 48 + x1) * 1152 + c]) * ((1 - dy) * dx);
-  const float p2 = float(table[(y1 * 48 + x0) * 1152 + c]) * (dy * (1 - dx));
-  const float p3 = float(table[(y1 * 48 + x1) * 1152 + c]) * (dy * dx);
-  y[i] = Bf16(float(x[i]) + Round(p0 + p1 + p2 + p3));
+void Position(hipStream_t stream, const B* x, const B* table, B* y, int height,
+              int width, int hidden, int side) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(height) * width * hidden, stream, [=] __device__(size_t i) {
+        auto cell = ::gufo::hip::vision::PatchCoordinate(i / hidden, width, 2);
+        auto pos = ::gufo::hip::vision::Position(
+            table, i % hidden, hidden, cell, width, height, side, true,
+            [](float f) { return f; });
+        y[i] = Bf16(float(x[i]) + Round(pos));
+      });
 }
-
+void Embedding(hipStream_t stream, const B* w, B* y, const unsigned* ids,
+               int rows, int cols) {
+  ::gufo::hip::embedding::GatherRows<B, unsigned>
+      <<<rows, 256, 0, stream>>>(w, ids, y, cols);
+}
 void BlasCheck(hipblasStatus_t status) {
   if (status != HIPBLAS_STATUS_SUCCESS)
     throw std::runtime_error("Qwen-Image hipBLAS failed: " +
@@ -597,30 +240,45 @@ void NormalizeRows(const std::uint16_t* input, std::uint16_t* output,
   auto* y = reinterpret_cast<B*>(output);
   const auto* w = reinterpret_cast<const B*>(weight);
   const auto* b = reinterpret_cast<const B*>(bias);
-  if (cols <= 1152) {
-    if (silu)
-      WaveNorm<true><<<(rows + 7) / 8, 256, 0, stream>>>(
-          x, y, w, b, rows, cols, static_cast<int>(kind), epsilon);
-    else
-      WaveNorm<false><<<(rows + 7) / 8, 256, 0, stream>>>(
-          x, y, w, b, rows, cols, static_cast<int>(kind), epsilon);
-  } else {
-    if (silu)
-      NormKernel<true><<<rows, 256, 0, stream>>>(
-          x, y, w, b, cols, static_cast<int>(kind), epsilon);
-    else
-      NormKernel<false><<<rows, 256, 0, stream>>>(
-          x, y, w, b, cols, static_cast<int>(kind), epsilon);
-  }
+  ::gufo::hip::norm::AffineRows(
+      rows, cols, epsilon, kind == Norm::kLayer, stream,
+      [=] __device__(size_t r, size_t c) { return float(x[r * cols + c]); },
+      [=] __device__(size_t r, size_t c, float unit) {
+        if (kind == Norm::kVae)
+          unit = Round(Round(unit) * sqrtf(float(cols)));
+        if (kind == Norm::kRms)
+          unit = Round(unit);
+        if (w)
+          unit *= kind == Norm::kZeroRms ? 1.F + float(w[c]) : float(w[c]);
+        if (kind == Norm::kLayer && b)
+          unit += float(b[c]);
+        const B result = Bf16(unit);
+        y[r * cols + c] = silu ? SiluBf16(result) : result;
+      },
+      kind == Norm::kVae ? 1e-12F : -1.F);
 }
 
 void NormalizeRotary128(const std::uint16_t* input, std::uint16_t* output,
                         const std::uint16_t* weight, const float* frequencies,
                         int rows, int heads, float epsilon,
                         hipStream_t stream) {
-  RmsRotary128<<<(rows * heads + 7) / 8, 256, 0, stream>>>(
-      reinterpret_cast<const B*>(input), reinterpret_cast<B*>(output),
-      reinterpret_cast<const B*>(weight), frequencies, rows, heads, epsilon);
+  auto* y = reinterpret_cast<B*>(output);
+  const auto *x = reinterpret_cast<const B*>(input),
+             *w = reinterpret_cast<const B*>(weight);
+  constexpr unsigned width = 128;
+  ::gufo::hip::norm::AffineRows(
+      size_t(rows) * heads, width, epsilon, false, stream,
+      [=] __device__(size_t r, size_t c) { return float(x[r * width + c]); },
+      [=] __device__(size_t r, size_t c, float unit) {
+        const float val = Round(Round(unit) * float(w[c]));
+        const float other = __shfl_xor(val, 1, 32);
+        const unsigned index = (r / heads) * width + (c & ~1u);
+        const ::gufo::hip::attention::RotaryPhase phase{frequencies[index + 1],
+                                                        frequencies[index]};
+        const auto rot =
+            (c & 1) ? phase.Rotate(other, val) : phase.Rotate(val, other);
+        y[r * width + c] = Bf16((c & 1) ? rot.y : rot.x);
+      });
 }
 
 void ReorderHeads(const std::uint16_t* input, std::uint16_t* output, int rows,
@@ -628,18 +286,7 @@ void ReorderHeads(const std::uint16_t* input, std::uint16_t* output, int rows,
                   hipStream_t stream) {
   const auto* x = reinterpret_cast<const B*>(input);
   auto* y = reinterpret_cast<B*>(output);
-  if (dim == 128 && rows >= 128) {
-    const dim3 grid((heads + 7) / 8, (rows + 7) / 8);
-    if (inverse)
-      HeadLayout128<true>
-          <<<grid, 256, 0, stream>>>(x, y, rows, heads, kv_heads);
-    else
-      HeadLayout128<false>
-          <<<grid, 256, 0, stream>>>(x, y, rows, heads, kv_heads);
-  } else {
-    HeadLayout<<<Blocks(static_cast<std::size_t>(rows) * heads * dim), 256, 0,
-                 stream>>>(x, y, rows, heads, kv_heads, dim, inverse);
-  }
+  HeadLayout(stream, x, y, rows, heads, kv_heads, dim, inverse);
 }
 
 void Check(hipError_t status) {
@@ -809,7 +456,7 @@ Matrix Runtime::UploadFloat(std::span<const float> values, int rows, int cols) {
   return out;
 }
 
-Matrix Runtime::Weight(std::string_view name) {
+Matrix Runtime::Weight(std::string_view name, bool projection) {
   if (auto it = device_weights_.find(name); it != device_weights_.end())
     return it->second;
   // Fault complete active components in parallel instead of serial faults
@@ -837,14 +484,14 @@ Matrix Runtime::Weight(std::string_view name) {
   else {
     auto raw = Raw(w.bytes);
     UploadMapped(raw.data, w.data, w.bytes);
-    FloatToBf16<<<Blocks(count), 256, 0, stream_>>>(
-        reinterpret_cast<const float*>(raw.data), Ptr(m), count);
+    FloatToBf16(stream_, reinterpret_cast<const float*>(raw.data), Ptr(m),
+                count);
   }
   const bool packed_convolution = w.shape.size() == 4 && w.shape[2] == 3 &&
                                   w.shape[3] == 3 &&
                                   Convolve3Shape(w.shape[1], rows);
   if (packed_convolution ||
-      (w.shape.size() == 2 && DenseShape(rows, cols) &&
+      (projection && w.shape.size() == 2 && DenseShape(rows, cols) &&
        name.ends_with(".weight") &&
        !weights_.Contains(std::string(name.substr(0, name.size() - 7)) +
                           ".bias"))) {
@@ -910,19 +557,17 @@ void Runtime::Matmul(const Matrix& x, const Matrix& w, Matrix& output,
                             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
   if (bias) {
     if (convolution)
-      Bias<true><<<Blocks(output.size()), 256, 0, stream_>>>(
-          reinterpret_cast<float*>(accumulation.data), Ptr(*bias), Ptr(output),
-          output.cols, output.size());
+      Bias<true>(stream_, reinterpret_cast<float*>(accumulation.data),
+                 Ptr(*bias), Ptr(output), output.cols, output.size());
     else
-      Bias<false><<<Blocks(output.size()), 256, 0, stream_>>>(
-          reinterpret_cast<float*>(accumulation.data), Ptr(*bias), Ptr(output),
-          output.cols, output.size());
+      Bias<false>(stream_, reinterpret_cast<float*>(accumulation.data),
+                  Ptr(*bias), Ptr(output), output.cols, output.size());
   }
   Check(hipGetLastError());
 }
 
 Matrix Runtime::Linear(const Matrix& x, const std::string& name) {
-  const auto w = Weight(name + ".weight");
+  const auto w = Weight(name + ".weight", true);
   auto out = New(x.rows, w.rows);
   Matrix bias;
   if (weights_.Contains(name + ".bias"))
@@ -953,8 +598,8 @@ Matrix Runtime::Normalize(const Matrix& x, Norm kind, const std::string& weight,
 
 Matrix Runtime::Activate(const Matrix& x, Activation activation) {
   auto out = New(x.rows, x.cols);
-  Elementwise<<<Blocks(x.size()), 256, 0, stream_>>>(
-      Ptr(x), nullptr, Ptr(out), x.size(), static_cast<int>(activation), 0);
+  Elementwise(stream_, Ptr(x), nullptr, Ptr(out), x.size(),
+              static_cast<int>(activation), 0);
   Check(hipGetLastError());
   return out;
 }
@@ -963,15 +608,15 @@ Matrix Runtime::SwiGlu(const Matrix& gate, const Matrix& up) {
   if (gate.rows != up.rows || gate.cols != up.cols)
     throw std::logic_error("SwiGLU shape");
   auto out = New(gate.rows, gate.cols);
-  Elementwise<<<Blocks(gate.size()), 256, 0, stream_>>>(
-      Ptr(gate), Ptr(up), Ptr(out), gate.size(), 4, 0);
+  Elementwise(stream_, Ptr(gate), Ptr(up), Ptr(out), gate.size(), 4, 0);
   Check(hipGetLastError());
   return out;
 }
 
 Matrix Runtime::GatedLinear(const Matrix& x, const std::string& gate,
                             const std::string& up) {
-  const auto g = Weight(gate + ".weight"), u = Weight(up + ".weight");
+  const auto g = Weight(gate + ".weight", true),
+             u = Weight(up + ".weight", true);
   if (!g.packed || !u.packed || g.rows != u.rows || g.cols != u.cols ||
       x.cols != g.cols)
     throw std::logic_error("Qwen-Image gated projection contract mismatch");
@@ -989,8 +634,7 @@ Matrix Runtime::Add(const Matrix& a, const Matrix& b) {
   if (a.rows != b.rows || a.cols != b.cols)
     throw std::logic_error("residual shape");
   auto out = New(a.rows, a.cols);
-  Elementwise<<<Blocks(a.size()), 256, 0, stream_>>>(Ptr(a), Ptr(b), Ptr(out),
-                                                     a.size(), 5, 0);
+  Elementwise(stream_, Ptr(a), Ptr(b), Ptr(out), a.size(), 5, 0);
   Check(hipGetLastError());
   return out;
 }
@@ -999,8 +643,8 @@ Matrix Runtime::ModulationFactors(const Matrix& mod, bool gates) {
   if (mod.rows != 2 || mod.cols != (gates ? 16384 : 4096))
     throw std::logic_error("Qwen-Image modulation factors shape mismatch");
   auto out = New(mod.rows, mod.cols);
-  PrepareModulation<<<Blocks(mod.size()), 256, 0, stream_>>>(Ptr(mod), Ptr(out),
-                                                             mod.size(), gates);
+  PrepareModulation(stream_, Ptr(mod), Ptr(out), mod.size(), gates,
+                    mod.cols / (gates ? 4 : 1));
   Check(hipGetLastError());
   return out;
 }
@@ -1012,8 +656,18 @@ Matrix Runtime::NormalizeModulate(const Matrix& x, const Matrix& mod, int part,
       part >= mod.cols / x.cols || prefix < 0 || prefix > x.rows)
     throw std::logic_error("Qwen-Image normalized modulation shape mismatch");
   auto out = New(x.rows, x.cols);
-  NormModulation<<<x.rows, 256, 0, stream_>>>(Ptr(x), Ptr(mod), Ptr(out),
-                                              mod.cols, part, prefix);
+  const auto *input = Ptr(x), *factors = Ptr(mod);
+  auto* values = Ptr(out);
+  const int cols = x.cols, mcols = mod.cols;
+  ::gufo::hip::norm::AffineRows(
+      x.rows, cols, 1.e-6F, true, stream_,
+      [=] __device__(size_t r, size_t c) { return float(input[r * cols + c]); },
+      [=] __device__(size_t r, size_t c, float unit) {
+        values[r * cols + c] = Bf16(
+            Round(unit) *
+            float(
+                factors[(r < unsigned(prefix) ? mcols : 0) + part * cols + c]));
+      });
   Check(hipGetLastError());
   return out;
 }
@@ -1025,9 +679,8 @@ Matrix Runtime::Modulate(const Matrix& x, const Matrix& mod, int part,
       (residual && (residual->rows != x.rows || residual->cols != x.cols)))
     throw std::logic_error("Qwen-Image modulation shape mismatch");
   auto out = New(x.rows, x.cols);
-  Modulation<<<Blocks(x.size()), 256, 0, stream_>>>(
-      Ptr(x), Ptr(mod), residual ? Ptr(*residual) : nullptr, Ptr(out), x.rows,
-      x.cols, mod.cols, part, prefix);
+  Modulation(stream_, Ptr(x), Ptr(mod), residual ? Ptr(*residual) : nullptr,
+             Ptr(out), x.rows, x.cols, mod.cols, part, prefix);
   Check(hipGetLastError());
   return out;
 }
@@ -1038,9 +691,9 @@ Matrix Runtime::Rope(const Matrix& x, int heads, int dim,
       frequencies.cols != dim * 2)
     throw std::logic_error("rotary shape mismatch");
   auto out = New(x.rows, x.cols);
-  Rotary<<<Blocks(x.size() / 2), 256, 0, stream_>>>(
-      Ptr(x), Ptr(out), reinterpret_cast<const float*>(frequencies.data),
-      x.rows, heads, dim, mode);
+  Rotary(stream_, Ptr(x), Ptr(out),
+         reinterpret_cast<const float*>(frequencies.data), x.rows, heads, dim,
+         mode);
   Check(hipGetLastError());
   return out;
 }
@@ -1107,8 +760,7 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
   }
   auto oh = New(q.rows, heads * dim);
   auto vf = Raw(vh.size() * 4), of = Raw(oh.size() * 4);
-  Bf16ToFloat<<<Blocks(vh.size()), 256, 0, stream_>>>(
-      Ptr(vh), reinterpret_cast<float*>(vf.data), vh.size());
+  Bf16ToFloat(stream_, Ptr(vh), reinterpret_cast<float*>(vf.data), vh.size());
   const int tile = std::min(128, q.rows);
   auto scores = Raw(static_cast<std::size_t>(heads) * tile * k.rows * 4);
   auto probabilities = Raw(static_cast<std::size_t>(heads) * tile * k.rows * 4);
@@ -1128,21 +780,11 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
           static_cast<hipblasStride>(q.rows) * dim, &beta, scores.data,
           HIP_R_32F, k.rows, static_cast<hipblasStride>(k.rows) * count, heads,
           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-    if (k.rows >= 4096 && k.rows <= 4352)
-      SoftmaxCached<17><<<heads * count, 256, 0, stream_>>>(
-          reinterpret_cast<float*>(scores.data),
-          reinterpret_cast<float*>(probabilities.data), k.rows, count, start,
-          reinterpret_cast<int*>(limits.data), 1.0F / std::sqrt(float(dim)));
-    else if (k.rows > 4352 && k.rows <= 8448)
-      SoftmaxCached<33><<<heads * count, 256, 0, stream_>>>(
-          reinterpret_cast<float*>(scores.data),
-          reinterpret_cast<float*>(probabilities.data), k.rows, count, start,
-          reinterpret_cast<int*>(limits.data), 1.0F / std::sqrt(float(dim)));
-    else
-      Softmax<<<heads * count, 256, 0, stream_>>>(
-          reinterpret_cast<float*>(scores.data),
-          reinterpret_cast<float*>(probabilities.data), k.rows, count, start,
-          reinterpret_cast<int*>(limits.data), 1.0F / std::sqrt(float(dim)));
+    ::gufo::hip::attention::SoftmaxRows(
+        reinterpret_cast<float*>(scores.data),
+        reinterpret_cast<float*>(probabilities.data), k.rows,
+        1.F / std::sqrt(float(dim)), count, heads, start,
+        reinterpret_cast<int*>(limits.data), stream_);
     BlasCheck(hipblasGemmStridedBatchedEx(
         blas_, HIPBLAS_OP_N, HIPBLAS_OP_N, dim, count, k.rows, &alpha, vf.data,
         HIP_R_32F, dim, static_cast<hipblasStride>(k.rows) * dim,
@@ -1153,8 +795,8 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
         HIP_R_32F, dim, static_cast<hipblasStride>(q.rows) * dim, heads,
         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
   }
-  FloatToBf16<<<Blocks(oh.size()), 256, 0, stream_>>>(
-      reinterpret_cast<const float*>(of.data), Ptr(oh), oh.size());
+  FloatToBf16(stream_, reinterpret_cast<const float*>(of.data), Ptr(oh),
+              oh.size());
   ReorderHeads(oh.data, out.data, q.rows, heads, heads, dim, true, stream_);
   Check(hipGetLastError());
   return out;
@@ -1183,8 +825,7 @@ Matrix Runtime::Columns(const Matrix& x, int start, int count) {
   if (start < 0 || count <= 0 || start > x.cols - count)
     throw std::logic_error("column slice");
   auto out = New(x.rows, count);
-  CopyColumns<<<Blocks(out.size()), 256, 0, stream_>>>(Ptr(x), Ptr(out), x.rows,
-                                                       x.cols, start, count);
+  CopyColumns(stream_, Ptr(x), Ptr(out), x.rows, x.cols, start, count);
   Check(hipGetLastError());
   return out;
 }
@@ -1199,9 +840,8 @@ Matrix Runtime::Embed(const Matrix& weights,
                        hipMemcpyHostToDevice, stream_));
   Synchronize();
   auto out = New(static_cast<int>(ids.size()), weights.cols);
-  Embedding<<<Blocks(out.size()), 256, 0, stream_>>>(
-      Ptr(weights), Ptr(out), reinterpret_cast<std::uint32_t*>(indices.data),
-      out.rows, out.cols);
+  Embedding(stream_, Ptr(weights), Ptr(out),
+            reinterpret_cast<std::uint32_t*>(indices.data), out.rows, out.cols);
   Check(hipGetLastError());
   return out;
 }
@@ -1221,9 +861,8 @@ Matrix Runtime::ReplaceRows(const Matrix& x, const Matrix& values,
   auto out = New(x.rows, x.cols);
   Check(hipMemcpyAsync(out.data, x.data, x.size() * 2, hipMemcpyDeviceToDevice,
                        stream_));
-  Scatter<<<Blocks(values.size()), 256, 0, stream_>>>(
-      Ptr(values), Ptr(out), reinterpret_cast<int*>(indices.data), values.rows,
-      values.cols, add);
+  Scatter(stream_, Ptr(values), Ptr(out), reinterpret_cast<int*>(indices.data),
+          values.rows, values.cols, add);
   Check(hipGetLastError());
   return out;
 }
@@ -1241,7 +880,7 @@ Matrix Runtime::Conv(const Matrix& x, int height, int width,
       (height * upscale + total_padding - kernel) / stride + 1;
   const int out_width = (width * upscale + total_padding - kernel) / stride + 1;
   auto out = New(out_height * out_width, spec.shape[0]);
-  const auto w = Weight(name + ".weight");
+  const auto w = Weight(name + ".weight", true);
   Matrix bias;
   if (weights_.Contains(name + ".bias"))
     bias = Weight(name + ".bias");
@@ -1263,9 +902,13 @@ Matrix Runtime::Conv(const Matrix& x, int height, int width,
         !ExpandConvolution3(x.data, input.data, height, width, x.cols, stride,
                             std::max(0, padding), upscale, out_width, start,
                             count, stream_))
-      Im2col<<<Blocks(input.size()), 256, 0, stream_>>>(
-          Ptr(x), Ptr(input), height, width, x.cols, kernel, stride,
-          std::max(0, padding), upscale, out_width, start, count);
+      ::gufo::hip::convolution::
+          Expand<<<Blocks(input.size()), 256, 0, stream_>>>(
+              Ptr(x), Ptr(input),
+              ::gufo::hip::convolution::Spatial{height, width, x.cols, kernel,
+                                                stride, std::max(0, padding),
+                                                upscale, out_width},
+              start, count);
     Matmul(input, w, output, bias.data ? &bias : nullptr, true);
   }
   Check(hipGetLastError());
@@ -1293,8 +936,7 @@ Matrix Runtime::UpShortcut(const Matrix& x, int height, int width,
 
 Matrix Runtime::Euler(const Matrix& x, const Matrix& velocity, float dt) {
   auto out = New(x.rows, x.cols);
-  Elementwise<<<Blocks(out.size()), 256, 0, stream_>>>(
-      Ptr(x), Ptr(velocity), Ptr(out), out.size(), 6, dt);
+  Elementwise(stream_, Ptr(x), Ptr(velocity), Ptr(out), out.size(), 6, dt);
   Check(hipGetLastError());
   return out;
 }
@@ -1303,8 +945,8 @@ Matrix Runtime::LatentScale(const Matrix& x, std::span<const float> mean,
                             std::span<const float> stddev, bool encode) {
   auto m = Upload(mean, 1, 64), s = Upload(stddev, 1, 64);
   auto out = New(x.rows, x.cols);
-  ScaleLatents<<<Blocks(out.size()), 256, 0, stream_>>>(
-      Ptr(x), Ptr(out), Ptr(m), Ptr(s), out.size(), encode);
+  ScaleLatents(stream_, Ptr(x), Ptr(out), Ptr(m), Ptr(s), out.size(), encode,
+               x.cols);
   Check(hipGetLastError());
   return out;
 }
@@ -1315,16 +957,16 @@ Matrix Runtime::VisionPosition(const Matrix& x, int height, int width) {
       w.cols != 1152)
     throw std::logic_error("Qwen-Image vision position shape mismatch");
   auto out = New(x.rows, x.cols);
-  Position<<<Blocks(out.size()), 256, 0, stream_>>>(Ptr(x), Ptr(w), Ptr(out),
-                                                    height, width);
+  Position(stream_, Ptr(x), Ptr(w), Ptr(out), height, width, x.cols,
+           unsigned(std::sqrt(w.rows)));
   Check(hipGetLastError());
   return out;
 }
 
 std::vector<float> Runtime::Download(const Matrix& matrix) {
   auto tmp = Raw(matrix.size() * 4);
-  Bf16ToFloat<<<Blocks(matrix.size()), 256, 0, stream_>>>(
-      Ptr(matrix), reinterpret_cast<float*>(tmp.data), matrix.size());
+  Bf16ToFloat(stream_, Ptr(matrix), reinterpret_cast<float*>(tmp.data),
+              matrix.size());
   std::vector<float> result(matrix.size());
   Check(hipMemcpyAsync(result.data(), tmp.data, result.size() * 4,
                        hipMemcpyDeviceToHost, stream_));

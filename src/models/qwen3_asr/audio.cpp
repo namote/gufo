@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/kernels/rocm/audio/spectrum.hpp"
+
 namespace gufo::models::qwen3_asr {
 namespace {
 
@@ -152,94 +154,6 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
   return output;
 }
 
-std::int64_t ReflectIndex(std::int64_t index, std::int64_t length) {
-  if (length <= 1) {
-    return 0;
-  }
-  while (index < 0 || index >= length) {
-    index = index < 0 ? -index : 2 * length - index - 2;
-  }
-  return index;
-}
-
-double HertzToSlaneyMel(double hertz) {
-  constexpr double kMinLogHertz = 1000.0;
-  constexpr double kMinLogMel = 15.0;
-  const double kLogStep = 27.0 / std::log(6.4);
-  if (hertz >= kMinLogHertz) {
-    return kMinLogMel + std::log(hertz / kMinLogHertz) * kLogStep;
-  }
-  return 3.0 * hertz / 200.0;
-}
-
-double SlaneyMelToHertz(double mel) {
-  constexpr double kMinLogHertz = 1000.0;
-  constexpr double kMinLogMel = 15.0;
-  const double kLogStep = std::log(6.4) / 27.0;
-  if (mel >= kMinLogMel) {
-    return kMinLogHertz * std::exp(kLogStep * (mel - kMinLogMel));
-  }
-  return 200.0 * mel / 3.0;
-}
-
-using MelFilterbank = std::array<float, kFrequencyBins * kAudioMelBins>;
-
-MelFilterbank MakeMelFilterbank() {
-  std::array<double, kAudioMelBins + 2U> filter_frequencies{};
-  const double minimum_mel = HertzToSlaneyMel(0.0);
-  const double maximum_mel =
-      HertzToSlaneyMel(static_cast<double>(kAudioSampleRate) / 2.0);
-  for (std::size_t index = 0; index < filter_frequencies.size(); ++index) {
-    const double mel =
-        minimum_mel + (maximum_mel - minimum_mel) * static_cast<double>(index) /
-                          static_cast<double>(kAudioMelBins + 1U);
-    filter_frequencies[index] = SlaneyMelToHertz(mel);
-  }
-
-  MelFilterbank result{};
-  for (std::size_t bin = 0; bin < kFrequencyBins; ++bin) {
-    const double frequency = (static_cast<double>(kAudioSampleRate) / 2.0) *
-                             static_cast<double>(bin) /
-                             static_cast<double>(kFrequencyBins - 1U);
-    for (std::size_t mel = 0; mel < kAudioMelBins; ++mel) {
-      const double left = filter_frequencies[mel];
-      const double center = filter_frequencies[mel + 1U];
-      const double right = filter_frequencies[mel + 2U];
-      const double lower = (frequency - left) / (center - left);
-      const double upper = (right - frequency) / (right - center);
-      const double triangle = std::max(0.0, std::min(lower, upper));
-      const double slaney_normalization = 2.0 / (right - left);
-      result[bin * kAudioMelBins + mel] =
-          static_cast<float>(triangle * slaney_normalization);
-    }
-  }
-  return result;
-}
-
-struct DftTable {
-  std::array<float, kFrequencyBins * kAudioFftSize> real{};
-  std::array<float, kFrequencyBins * kAudioFftSize> imaginary{};
-};
-
-DftTable MakeDftTable() {
-  DftTable result;
-  for (std::size_t bin = 0; bin < kFrequencyBins; ++bin) {
-    for (std::size_t sample = 0; sample < kAudioFftSize; ++sample) {
-      const double window =
-          0.5 -
-          0.5 * std::cos(2.0 * std::numbers::pi * static_cast<double>(sample) /
-                         static_cast<double>(kAudioFftSize));
-      const double phase = -2.0 * std::numbers::pi *
-                           static_cast<double>(bin * sample) /
-                           static_cast<double>(kAudioFftSize);
-      const std::size_t index = bin * kAudioFftSize + sample;
-      result.real[index] = static_cast<float>(window * std::cos(phase));
-      result.imaginary[index] = static_cast<float>(window * std::sin(phase));
-    }
-  }
-  return result;
-}
-
 /// Splits `count` items across the available cores and runs `body(begin, end)`
 /// on each contiguous range. Ranges never overlap and each range keeps its
 /// items in ascending order, so any per-item computation stays bit-identical to
@@ -303,15 +217,7 @@ LogMelFeatures ComputeLogMelFeatures(std::span<const float> waveform) {
     throw std::invalid_argument("Qwen3-ASR input contains non-finite samples");
   }
 
-  std::vector<float> padded(waveform.size() + 2U * kCenterPadding);
-  for (std::size_t index = 0; index < padded.size(); ++index) {
-    const std::int64_t source =
-        ReflectIndex(static_cast<std::int64_t>(index) -
-                         static_cast<std::int64_t>(kCenterPadding),
-                     static_cast<std::int64_t>(waveform.size()));
-    padded[index] = waveform[static_cast<std::size_t>(source)];
-  }
-
+  const auto padded = audio::ReflectPad(waveform, kCenterPadding);
   const std::size_t stft_frames =
       1U + (padded.size() - kAudioFftSize) / kAudioHopLength;
   // WhisperFeatureExtractor intentionally drops the final centered STFT bin.
@@ -321,27 +227,21 @@ LogMelFeatures ComputeLogMelFeatures(std::span<const float> waveform) {
   // Frames are independent and each frame keeps its own accumulation order, so
   // spreading them across cores is bit-identical to the serial loop.
   std::vector<float> power(kFrequencyBins * frames, 0.0F);
-  static const DftTable dft = MakeDftTable();
+  static const audio::WindowedSpectrum<double> spectrum(kAudioFftSize,
+                                                        kAudioFftSize);
   ForEachRange(frames, [&](std::size_t begin, std::size_t end) {
     for (std::size_t frame = begin; frame < end; ++frame) {
-      const float* samples = padded.data() + frame * kAudioHopLength;
-      for (std::size_t bin = 0; bin < kFrequencyBins; ++bin) {
-        double real = 0.0;
-        double imaginary = 0.0;
-        const std::size_t table_offset = bin * kAudioFftSize;
-        for (std::size_t sample = 0; sample < kAudioFftSize; ++sample) {
-          real += static_cast<double>(samples[sample]) *
-                  dft.real[table_offset + sample];
-          imaginary += static_cast<double>(samples[sample]) *
-                       dft.imaginary[table_offset + sample];
-        }
-        power[bin * frames + frame] =
-            static_cast<float>(real * real + imaginary * imaginary);
-      }
+      spectrum.Analyze(
+          {},
+          [&](std::size_t i) { return padded[frame * kAudioHopLength + i]; },
+          [&](std::size_t bin, std::complex<double> x) {
+            power[bin * frames + frame] = static_cast<float>(std::norm(x));
+          });
     }
   });
-
-  static const MelFilterbank filters = MakeMelFilterbank();
+  static const auto filters = audio::MelFilters<double, float>(
+      kFrequencyBins, kAudioMelBins, kAudioSampleRate / 2.0,
+      audio::MelScale::Slaney);
   LogMelFeatures result;
   result.frames = frames;
   result.values.resize(kAudioMelBins * frames);

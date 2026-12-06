@@ -43,17 +43,14 @@ void LaunchTextRoundBfloat16(float* values, std::size_t count,
 void LaunchTextBfloat16ToFloat(const void* input_bfloat16, float* output,
                                std::size_t count, hipStream_t stream);
 
-/// BF16 embedding-table row gather. Model-private replacement for the shared
-/// qwen lookup, which additionally decodes quantized tables this checkpoint
-/// never uses.
+/// Gather BF16 embedding rows into a float32 activation.
 void LaunchTextEmbeddingLookup(const void* table_bfloat16,
                                const std::uint32_t* token_ids, float* output,
                                std::size_t batch_size, std::size_t hidden_size,
                                hipStream_t stream);
 
 /// Batch-one BF16 decode GEMV, one wave per row. This is the geometry-agnostic
-/// fallback for shapes LaunchTextDecodeGemv() rejects; it reproduces the shared
-/// qwen wave32 single-row kernel's accumulation order exactly.
+/// fallback for F32 decoder inputs.
 void LaunchTextRowGemv(const void* weights_bfloat16, const float* input,
                        float* output, std::size_t rows, std::size_t columns,
                        hipStream_t stream);
@@ -72,17 +69,7 @@ void LaunchTextBatchedAttention(
 
 /// Batch-one decode attention over the float32 KV cache.
 ///
-/// Reproduces LaunchTextBatchedAttention arithmetic and raises the number of
-/// loads in flight: the generic kernel issues one 16-byte key load
-/// per wave per position and reduces it immediately, which leaves it bound by
-/// load latency at roughly an eighth of the DRAM read rate. Score reductions
-/// per position are independent and the context accumulator stays single and in
-/// ascending position order, so results are bit-identical.
-///
-/// Returns false for any geometry it does not cover -- notably a context
-/// shorter than the length at which the batched kernel switches accumulation
-/// order, where the caller must keep using the batched kernel to stay
-/// bit-identical.
+/// Uses the shared rounded-probability kernel and validates cache geometry.
 [[nodiscard]] bool LaunchTextDecodeAttention(
     const float* query, const float* key_cache, const float* value_cache,
     float* out_context, void* out_context_bfloat16, std::uint32_t layer_index,
@@ -104,21 +91,7 @@ constexpr std::uint32_t kTextDecodeGemvMaxTensors = 3;
 /// tensors that share a single activation vector, so q/k/v and gate/up each run
 /// as one dispatch over their concatenated rows.
 ///
-/// Two properties matter and both were measured on gfx1151 against the 240 GB/s
-/// DRAM read ceiling (tools/bench/asr_decode_gemv_bench.hip):
-///
-///   * the activation vector is staged in LDS once per block, which stops it
-///     from competing with the weight stream for the vector cache -- that
-///     contention alone was a quarter of the kernel's runtime;
-///   * concatenating rows keeps every SIMD occupied for the narrow projections,
-///     where one wave per row leaves the machine less than half busy.
-///
-/// Each row's products are still summed in ascending `k` with a single
-/// accumulator and reduced by the same butterfly, so results are bit-identical
-/// to the unfused route and greedy decode reproduces the official token IDs.
-///
-/// Returns false when the request is outside the supported geometry -- the
-/// caller must then fall back to the general route.
+/// All projections use the common wave32 row reduction and share one launch.
 [[nodiscard]] bool LaunchTextDecodeGemv(const TextDecodeGemvTensor* tensors,
                                         std::uint32_t count,
                                         const void* input_bfloat16,

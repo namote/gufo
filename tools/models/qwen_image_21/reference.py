@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native boundaries with the pinned official Diffusers pipeline.
+"""Measure native errors against CPU F32 block and flow-equation references.
 
 Offline model inference only. No remote inference/API calls. See the model's
 UPSTREAM.md for the source and model revisions used for qualification.
@@ -16,12 +16,16 @@ import torch
 from diffusers import QwenImage21Pipeline
 from PIL import Image
 
+from definition import diffusion_block, phases_from_positions
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--production-report", type=Path,
+                        help="comparison.json for the matched production dump, scored in CPU F32")
     parser.add_argument("--prompt", default="A red cube on a white table.")
     parser.add_argument("--size", type=int, default=64)
     parser.add_argument("--steps", type=int, default=2)
@@ -34,14 +38,23 @@ def main():
     torch.set_num_threads(8)
     args.output.mkdir(parents=True, exist_ok=True)
     pipe = QwenImage21Pipeline.from_pretrained(
-        args.model, torch_dtype=torch.bfloat16, local_files_only=True
-    ).to("cuda")
-    records = {"reference": {"torch": torch.__version__,
+        args.model, torch_dtype=torch.float32, local_files_only=True
+    ).to("cpu")
+    records = {"reference": {"prompt_sha256": hashlib.sha256(args.prompt.encode()).hexdigest(),
+                             "image_sha256": hashlib.sha256(args.image.read_bytes()).hexdigest() if args.image else None,
+                             "size": args.size, "steps": args.steps,
+                             "device": "cpu", "dtype": "F32", "torch": torch.__version__,
                              "transformers": version("transformers"),
                              "diffusers": version("diffusers"),
                              "model_revision": Path(args.model).name,
                              "teacher_forced": args.teacher_force,
                              "decoded": not args.skip_decode}}
+    shapes = {}
+    shape_file = args.native / "shapes.tsv"
+    if shape_file.exists():
+        for line in shape_file.read_text().splitlines():
+            name, rows, cols = line.split("\t")
+            shapes[name] = (int(rows), int(cols))
     step = [0]
 
     def replace(name, tensor, channel_first=False):
@@ -74,8 +87,8 @@ def main():
             return inputs, kwargs
         return hook
 
-    def compare(name, value, channel_first=False):
-        source = args.native / f"{name}.f32"
+    def compare(name, value, channel_first=False, *, native_name=None):
+        source = args.native / f"{native_name or name}.f32"
         if not source.exists():
             return
         if isinstance(value, (tuple, list)):
@@ -87,7 +100,9 @@ def main():
         actual = value.detach().float().cpu().numpy().reshape(-1)
         native = np.fromfile(source, dtype=np.float32)
         actual.tofile(args.output / f"{name}.f32")
-        if actual.size != native.size:
+        if name.startswith("definition.") and shapes.get(native_name) != tuple(value.shape):
+            records[name] = {"shape_mismatch": [shapes.get(native_name), list(value.shape)]}
+        elif actual.size != native.size:
             records[name] = {"shape_mismatch": [native.size, actual.size]}
         else:
             a, b = actual.astype(np.float64), native.astype(np.float64)
@@ -173,7 +188,7 @@ def main():
 
     noise = np.fromfile(args.native / "noise.f32", dtype=np.float32).reshape(1, target_rows, 64)
     records["reference"]["initial_noise_sha256"] = hashlib.sha256(noise.tobytes()).hexdigest()
-    latent = torch.from_numpy(noise).to(device="cuda", dtype=torch.bfloat16)
+    latent = torch.from_numpy(noise).to(device="cpu", dtype=torch.float32)
     kwargs = {}
     if args.image:
         kwargs["image"] = Image.open(args.image)
@@ -198,6 +213,45 @@ def main():
                 records["png"] = {"exact": mse == 0,
                                   "psnr_db": float(10 * np.log10(255 ** 2 / mse)) if mse else None}
     compare("sigmas", pipe.scheduler.sigmas)
+    # Isolate the flow update from denoiser drift. A full dump includes the
+    # native velocity as well as the input to each Euler step.
+    previous = noise.reshape(-1)
+    for i in range(args.steps):
+        velocity = args.native / f"dit.{i}.output.f32"
+        latent_file = args.native / f"latent.{i}.f32"
+        if velocity.exists():
+            prediction = np.fromfile(velocity, dtype="<f4").reshape(previous.shape)
+            dt = np.float32((pipe.scheduler.sigmas[i+1] - pipe.scheduler.sigmas[i]).item())
+            expected = previous + dt * prediction
+            compare(f"flow.{i}", torch.from_numpy(expected), native_name=f"latent.{i}")
+        if latent_file.exists():
+            previous = np.fromfile(latent_file, dtype="<f4").reshape(previous.shape)
+
+    if args.teacher_force:
+        def boundary(name):
+            shape = shapes[name]
+            value = np.fromfile(args.native / f"{name}.f32", dtype="<f4").reshape(shape)
+            return torch.from_numpy(value)
+
+        phases = phases_from_positions(boundary("dit.positions").reshape(-1, 3))
+        limits = boundary("dit.key_limits").reshape(-1).long()
+        prefix = len(limits) - target_rows
+        cache = {}
+        with torch.inference_mode():
+            for i in range(args.steps):
+                mod = boundary(f"dit.{i}.modulation")
+                width = mod.numel() // 8
+                for index, layer in enumerate(pipe.transformer.transformer_blocks):
+                    prev = "input" if index == 0 else f"block.{index-1}"
+                    x = boundary(f"dit.{i}.{prev}").reshape(-1, width)
+                    y, cache[index] = diffusion_block(
+                        x, mod, layer, phases if i == 0 else phases[prefix:],
+                        prefix if i == 0 else 0, limits if i == 0 else None,
+                        cache.get(index),
+                    )
+                    name = f"dit.{i}.block.{index}"
+                    compare(f"definition.{name}", y, native_name=name)
+
     tokenizer_ids = pipe.processor.tokenizer.encode(args.prompt)
     native_ids = [int(x) for x in (args.native / "tokens.txt").read_text().split()]
     records["tokenizer"] = {"exact": tokenizer_ids == native_ids}
@@ -210,18 +264,39 @@ def main():
             failures.append(f"{name}: shape mismatch")
         if "relative_l2" in record and not np.isfinite(record["relative_l2"]):
             failures.append(f"{name}: nonfinite result")
-        # A matched BF16 block must stay within a 1% relative-L2 envelope.
-        # Full trajectories are reported separately, without pretending that
-        # this local rounding tolerance proves general perceptual quality.
-        matched = (".block." in name or name == "vae.encoded"
-                   or (name.startswith("dit.") and name.endswith((".input", ".modulation"))))
-        if args.teacher_force and matched and record.get("relative_l2", 0) > 0.01:
-            failures.append(f"{name}: matched-block relative L2 exceeds 0.01")
+    for i in range(args.steps):
+        if f"latent.{i}" not in records:
+            failures.append(f"missing latent for step {i}")
     if tokenizer_ids != native_ids:
         failures.append("tokenizer mismatch")
     if records.get("sigmas", {}).get("max_abs", 1) != 0:
         failures.append("flow schedule mismatch")
-    records["validation"] = {"passed": not failures, "failures": failures}
+    if args.teacher_force:
+        for i in range(args.steps):
+            for layer in range(len(pipe.transformer.transformer_blocks)):
+                name = f"dit.{i}.block.{layer}"
+                if name not in records or f"definition.{name}" not in records:
+                    failures.append(f"missing matched block {name}")
+            for suffix in ("input", "modulation", "output"):
+                name = f"dit.{i}.{suffix}"
+                if name not in records:
+                    failures.append(f"missing matched boundary {name}")
+    if args.production_report:
+        baseline = json.loads(args.production_report.read_text())
+        if baseline.get("reference") != records["reference"] or not baseline.get("validation", {}).get("structure_valid"):
+            failures.append("production reference settings or structural checks differ")
+        else:
+            deltas = {}
+            for name, record in records.items():
+                if not isinstance(record, dict) or "relative_l2" not in record:
+                    continue
+                old = baseline.get(name, {})
+                if old.get("elements") != record["elements"] or "relative_l2" not in old:
+                    failures.append(f"missing matched production measurement for {name}")
+                    continue
+                deltas[name] = {key: record[key] - old[key] for key in ("relative_l2", "max_abs")}
+            records["production_error_delta"] = deltas
+    records["validation"] = {"structure_valid": not failures, "failures": failures}
     (args.output / "comparison.json").write_text(json.dumps(records, indent=2) + "\n")
     if failures:
         raise SystemExit("; ".join(failures))

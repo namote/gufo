@@ -10,11 +10,12 @@ namespace gufo::hip::embedding {
 
 // Packed weights decode one native 16-value strip per thread, so all the
 // channels sharing a scale use a single decode. Dense inputs copy one value.
-template<bool Packed, class Id>
+template<bool Packed, class Id, class Out>
 __global__ void LookupKernel(const void* table, core::GgmlType type,
-                             const Id* ids, unsigned scalar_id, float* output,
+                             const Id* ids, unsigned scalar_id, Out* output,
                              std::size_t dim, std::size_t stride,
-                             unsigned streams) {
+                             unsigned streams, float scale,
+                             hip_bfloat16* narrow) {
   constexpr unsigned channels = Packed ? 16 : 1;
   const auto items = dim / channels;
   const auto chunks = (items + blockDim.x - 1) / blockDim.x;
@@ -48,22 +49,30 @@ __global__ void LookupKernel(const void* table, core::GgmlType type,
   for (unsigned s = 0; s < streams; ++s) {
     auto* dst = output + token * stride + s * dim + item * channels;
 #pragma unroll
-    for (unsigned i = 0; i < channels; ++i)
-      dst[i] = values[i];
+    for (unsigned i = 0; i < channels; ++i) {
+      const float v = values[i] * scale;
+      if (narrow) {
+        const hip_bfloat16 b(v);
+        narrow[token * stride + s * dim + item * channels + i] = b;
+        dst[i] = static_cast<Out>(float(b));
+      } else
+        dst[i] = static_cast<Out>(v);
+    }
   }
 }
 
-template<class Id>
+template<class Id, class Out>
 void Lookup(const void* table, core::GgmlType type, const Id* ids,
-            unsigned scalar_id, float* output, std::size_t dim,
-            std::size_t rows, std::size_t stride, unsigned streams,
-            hipStream_t stream) {
+            unsigned scalar_id, Out* output, std::size_t dim, std::size_t rows,
+            std::size_t stride, unsigned streams, hipStream_t stream,
+            float scale = 1.F, hip_bfloat16* narrow = nullptr) {
   if (!rows || !dim)
     return;
   const auto launch = [&]<bool Packed>() {
     const auto items = dim / (Packed ? 16 : 1);
     LookupKernel<Packed><<<rows*((items + 255) / 256), 256, 0, stream>>>(
-        table, type, ids, scalar_id, output, dim, stride, streams);
+        table, type, ids, scalar_id, output, dim, stride, streams, scale,
+        narrow);
   };
   if (type == core::GgmlType::kF32 || type == core::GgmlType::kBF16 ||
       type == core::GgmlType::kF16)

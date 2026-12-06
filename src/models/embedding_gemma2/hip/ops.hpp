@@ -100,11 +100,10 @@ void LaunchPleResidual(const float* update, const void* weight_bf16,
                        hipStream_t stream);
 
 /// Mean-pools each sequence of `projected` rows and L2-normalizes the result.
-/// Returns false for a `width` above 1,024.
-[[nodiscard]] bool LaunchMeanPoolNormalize(
-    const float* projected, const std::uint32_t* sequence_offsets,
-    float* output, std::size_t sequences, std::size_t width,
-    hipStream_t stream);
+void LaunchMeanPoolNormalize(const float* projected,
+                             const std::uint32_t* sequence_offsets,
+                             float* output, std::size_t sequences,
+                             std::size_t width, hipStream_t stream);
 
 }  // namespace gufo::models::embedding_gemma2::hip
 #endif

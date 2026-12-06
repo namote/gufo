@@ -62,4 +62,12 @@ rows = MODULE.patch_video(source, large)
 check(tuple(rows.shape) == (1792, 96), "512 patch geometry")
 check(MODULE.torch.equal(MODULE.unpatch_video(rows, large), source), "patch roundtrip")
 
+# A constant velocity advances a unit sample by (sigma_0 - sigma_last) * v.
+sigmas = MODULE.torch.tensor([1., 0.25, 0.])
+sample = MODULE.torch.tensor([1., -2.])
+velocity = MODULE.torch.tensor([3., -4.])
+step = MODULE.euler(sample, velocity, sigmas, 0)
+MODULE.torch.testing.assert_close(step, sample + .75 * velocity)
+MODULE.torch.testing.assert_close(MODULE.euler(step, velocity, sigmas, 1), sample + velocity)
+
 print("MiniMax H3 generalized denoiser teacher tests passed.")

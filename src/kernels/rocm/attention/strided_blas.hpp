@@ -20,8 +20,11 @@ __device__ float ScaledScore(float score, float scale) {
 // the streaming path; caching them would spill and reread private memory.
 template<unsigned kValues, class T>
 __global__ void Softmax(const float* scores, T* probabilities, unsigned length,
-                        float scale) {
+                        float scale, unsigned query_count = 0,
+                        unsigned query_start = 0, const int* limits = nullptr) {
   const unsigned row = blockIdx.x;
+  const unsigned valid =
+      limits ? unsigned(limits[query_start + row % query_count]) : length;
   __shared__ float reduce[kThreads];
   float values[kValues != 0 ? kValues : 1];
   float maximum = -INFINITY;
@@ -29,12 +32,12 @@ __global__ void Softmax(const float* scores, T* probabilities, unsigned length,
 #pragma unroll
     for (unsigned j = 0; j < kValues; ++j) {
       const unsigned i = threadIdx.x + j * kThreads;
-      values[j] = i < length ? ScaledScore<T>(scores[row * length + i], scale)
-                             : -INFINITY;
+      values[j] = i < valid ? ScaledScore<T>(scores[row * length + i], scale)
+                            : -INFINITY;
       maximum = fmaxf(maximum, values[j]);
     }
   } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads) {
+    for (unsigned i = threadIdx.x; i < valid; i += kThreads) {
       maximum = fmaxf(maximum, ScaledScore<T>(scores[row * length + i], scale));
     }
   }
@@ -52,7 +55,7 @@ __global__ void Softmax(const float* scores, T* probabilities, unsigned length,
   if constexpr (kValues != 0) {
 #pragma unroll
     for (unsigned j = 0; j < kValues; ++j) {
-      if (threadIdx.x + j * kThreads < length) {
+      if (threadIdx.x + j * kThreads < valid) {
         values[j] = expf(values[j] - maximum);
         sum += values[j];
         // Limit overlapping exponential temporaries without changing their
@@ -62,7 +65,7 @@ __global__ void Softmax(const float* scores, T* probabilities, unsigned length,
       }
     }
   } else {
-    for (unsigned i = threadIdx.x; i < length; i += kThreads)
+    for (unsigned i = threadIdx.x; i < valid; i += kThreads)
       sum += expf(ScaledScore<T>(scores[row * length + i], scale) - maximum);
   }
   reduce[threadIdx.x] = sum;
@@ -78,13 +81,16 @@ __global__ void Softmax(const float* scores, T* probabilities, unsigned length,
     for (unsigned j = 0; j < kValues; ++j) {
       const unsigned i = threadIdx.x + j * kThreads;
       if (i < length)
-        probabilities[row * length + i] = T(values[j] * inverse);
+        probabilities[row * length + i] =
+            i < valid ? T(values[j] * inverse) : T(0.F);
     }
   } else {
     for (unsigned i = threadIdx.x; i < length; i += kThreads) {
       probabilities[row * length + i] =
-          T(expf(ScaledScore<T>(scores[row * length + i], scale) - maximum) *
-            inverse);
+          i >= valid ? T(0.F)
+                     : T(expf(ScaledScore<T>(scores[row * length + i], scale) -
+                              maximum) *
+                         inverse);
     }
   }
 }
@@ -105,6 +111,27 @@ __global__ void AttentionRows(const float* input, T* output, unsigned begin,
 
 }  // namespace blas_detail
 
+template<class T>
+void SoftmaxRows(const float* scores, T* prob, unsigned count, float scale,
+                 unsigned rows, unsigned heads, unsigned begin,
+                 const int* limits, hipStream_t stream) {
+  using namespace blas_detail;
+  const auto softmax = [&]<unsigned Values>() {
+    Softmax<Values, T><<<heads * rows, blas_detail::kThreads, 0, stream>>>(
+        scores, prob, count, scale, rows, begin, limits);
+  };
+  if (count <= 4 * blas_detail::kThreads)
+    softmax.template operator()<4>();
+  else if (count <= 8 * blas_detail::kThreads)
+    softmax.template operator()<8>();
+  else if (count <= 16 * blas_detail::kThreads)
+    softmax.template operator()<16>();
+  else if (count <= 32 * blas_detail::kThreads)
+    softmax.template operator()<32>();
+  else
+    softmax.template operator()<0>();
+}
+
 // Strided head-major Q/K/V, token-major output. The materialized probability
 // storage preserves the selected activation precision between the two GEMMs.
 template<class T>
@@ -124,28 +151,17 @@ hipblasStatus_t StridedBlas(hipblasHandle_t blas, hipStream_t stream,
       HIPBLAS_GEMM_DEFAULT);
   if (status != HIPBLAS_STATUS_SUCCESS)
     return status;
-  const auto softmax = [&]<unsigned Values>() {
-    Softmax<Values, T>
-        <<<heads * rows, kThreads, 0, stream>>>(scores, prob, count, scale);
-  };
-  if (count <= 4 * kThreads)
-    softmax.template operator()<4>();
-  else if (count <= 8 * kThreads)
-    softmax.template operator()<8>();
-  else if (count <= 16 * kThreads)
-    softmax.template operator()<16>();
-  else if (count <= 32 * kThreads)
-    softmax.template operator()<32>();
-  else
-    softmax.template operator()<0>();
+  SoftmaxRows(scores, prob, count, scale, rows, heads, begin, nullptr, stream);
   status = hipblasGemmStridedBatchedEx(
       blas, HIPBLAS_OP_N, HIPBLAS_OP_N, width, rows, count, &one, v, type,
       width, stride, prob, type, count, elements, &zero, tile, HIP_R_32F, width,
       size_t(rows) * width, heads, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
   if (status != HIPBLAS_STATUS_SUCCESS)
     return status;
-  AttentionRows<<<(size_t(rows) * heads * width + kThreads - 1) / kThreads,
-                  kThreads, 0, stream>>>(tile, out, begin, rows, heads, width);
+  AttentionRows<<<(size_t(rows) * heads * width + blas_detail::kThreads - 1) /
+                      blas_detail::kThreads,
+                  blas_detail::kThreads, 0, stream>>>(tile, out, begin, rows,
+                                                      heads, width);
   return HIPBLAS_STATUS_SUCCESS;
 }
 }  // namespace gufo::hip::attention

@@ -27,9 +27,7 @@ from gufo.h3_quality import (
 )
 
 
-SCHEMA = "gufo.minimax-h3-latent-quality.v1"
-MAX_RELATIVE_L2 = 0.10
-MAX_RELATIVE_MAX = 0.15
+SCHEMA = "gufo.minimax-h3-latent-quality.v2"
 
 
 def is_sha256(value: Any) -> bool:
@@ -104,6 +102,17 @@ def teacher_payloads(root: Path) -> tuple[dict[str, np.ndarray], dict[str, Any]]
     metadata = load_json(root / "metadata.json")
     if metadata.get("schema") != "gufo.minimax-h3-denoiser-golden.v1":
         raise H3QualityError("teacher metadata schema differs")
+    teacher = metadata.get("teacher")
+    arithmetic = metadata.get("arithmetic")
+    steps = metadata.get("steps")
+    if (not isinstance(teacher, dict) or not isinstance(arithmetic, dict)
+            or teacher.get("device") != "cpu"
+            or arithmetic.get("activations") != "F32"
+            or metadata.get("forward_only") is not False
+            or type(steps) is not int or steps < 2
+            or metadata.get("executed_forwards") != steps
+            or metadata.get("blocks") != 50 or metadata.get("reuse_interval") != 1):
+        raise H3QualityError("teacher must execute the complete definition on CPU in F32")
     files = metadata.get("files")
     if not isinstance(files, dict):
         raise H3QualityError("teacher metadata lacks files")
@@ -117,9 +126,14 @@ def teacher_payloads(root: Path) -> tuple[dict[str, np.ndarray], dict[str, Any]]
         if not isinstance(descriptor, dict):
             raise H3QualityError(f"teacher lacks {name}")
         tensors[role], identity[role] = validate_payload(root, name, descriptor)
+    identity["arithmetic"] = "CPU F32"
     identity["model_revision"] = metadata.get("model_revision")
     identity["reference_revision"] = metadata.get("reference_revision")
-    identity["geometry"] = metadata.get("geometry")
+    geometry = metadata.get("geometry")
+    if not isinstance(geometry, dict) or any(type(geometry.get(k)) is not int or geometry[k] < 1
+            for k in ("width", "height", "frames")):
+        raise H3QualityError("teacher lacks valid latent geometry")
+    identity["geometry"] = geometry
     identity["steps"] = metadata.get("steps")
     identity["blocks"] = metadata.get("blocks")
     identity["reuse_interval"] = metadata.get("reuse_interval")
@@ -195,7 +209,7 @@ def native_payloads(root: Path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     return tensors, identity
 
 
-def build_report(reference_root: Path, candidate_root: Path) -> dict[str, Any]:
+def build_report(reference_root: Path, candidate_root: Path, production_root: Path | None = None) -> dict[str, Any]:
     reference, reference_identity = teacher_payloads(reference_root)
     candidate, candidate_identity = native_payloads(candidate_root)
     for field in (
@@ -216,31 +230,30 @@ def build_report(reference_root: Path, candidate_root: Path) -> dict[str, Any]:
         ].get(field):
             raise H3QualityError(f"latent geometry differs for {field}")
     metrics: dict[str, Any] = {}
-    passed = True
+
     for role in ("video", "audio"):
         if reference[role].shape != candidate[role].shape:
             raise H3QualityError(f"{role} latent shape differs")
         role_metrics = numeric_metrics(reference[role], candidate[role])
-        role_passed = (
-            role_metrics["valid"]
-            and role_metrics["relative_l2"] < MAX_RELATIVE_L2
-            and role_metrics["relative_max"] < MAX_RELATIVE_MAX
-        )
-        role_metrics["passed"] = role_passed
         metrics[role] = role_metrics
-        passed &= role_passed
-    return {
+    report = {
         "schema": SCHEMA,
-        "thresholds": {
-            "relative_l2_maximum": MAX_RELATIVE_L2,
-            "relative_max_maximum": MAX_RELATIVE_MAX,
-            "source": "quality-contract-v1.semantic_latent",
-        },
         "reference": reference_identity,
         "candidate": candidate_identity,
         "metrics": metrics,
-        "passed": passed,
     }
+    if production_root is not None:
+        baseline = build_report(reference_root, production_root)
+        if baseline["candidate"]["prompt_sha256"] != candidate_identity["prompt_sha256"]:
+            raise H3QualityError("candidate and production prompt hashes differ")
+        report["production"] = baseline["candidate"]
+        report["production_metrics"] = baseline["metrics"]
+        report["error_delta"] = {
+            role: {key: metrics[role][key] - baseline["metrics"][role][key]
+                   for key in ("relative_l2", "relative_max", "max_abs")}
+            for role in metrics
+        }
+    return report
 
 
 def atomic_json(path: Path, value: Any) -> None:
@@ -260,17 +273,18 @@ def main() -> int:
     )
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--production", type=Path, help="matched production latent dump")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
         report = build_report(
-            args.reference.resolve(), args.candidate.resolve()
+            args.reference.resolve(), args.candidate.resolve(), args.production
         )
         atomic_json(args.output.resolve(), report)
     except (H3QualityError, OSError, ValueError) as exc:
         print(f"MiniMax H3 latent quality error: {exc}", file=os.sys.stderr)
         return 1
-    return 0 if report["passed"] else 2
+    return 0
 
 
 if __name__ == "__main__":

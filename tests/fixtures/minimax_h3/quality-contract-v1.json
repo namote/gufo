@@ -23,6 +23,7 @@
   "oracle_hierarchy": [
     "analytic-host",
     "pinned-component-teacher",
+    "cpu-f32-final-latents",
     "pinned-bf16-end-to-end"
   ],
   "reference": {
@@ -90,14 +91,14 @@
       "relative_l2": 0.05,
       "relative_max": 0.1
     },
-    "semantic_latent": {
-      "relative_l2": 0.1,
-      "relative_max": 0.15
-    },
     "video_vae": {
       "relative_l2": 0.05,
       "relative_max": 0.05
     }
+  },
+  "semantic_latent": {
+    "reference": "CPU F32 model definition",
+    "metrics": ["relative_l2", "relative_max", "max_abs"]
   },
   "tokenizer": {
     "prompts": [

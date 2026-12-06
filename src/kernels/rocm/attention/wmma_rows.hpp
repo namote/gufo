@@ -5,32 +5,59 @@
 
 namespace gufo::hip::attention {
 
-// The map supplies monotone key bounds and one KV head for 16 successive
-// queries. Scores and normalization stay in F32; WMMA consumes F16 P and V.
-template<unsigned Width, class Map>
-__global__ void WmmaRows(Map map, unsigned rows) {
+// One query tile spans 16 queries with individual key bounds and one KV head.
+// Wide BF16 tiles divide both contractions across four waves so a lane holds
+// only its quarter of Q and the value accumulators.
+// Scores stay in F32. The operand and PV precision follow the launch policy.
+template<unsigned Width, bool BF16 = false, bool FloatValues = false, class Map>
+__global__ __launch_bounds__(128) void WmmaRows(Map map, unsigned rows) {
   static_assert(Width % 16 == 0);
-  constexpr unsigned fragments = Width / 16;
+  constexpr bool cooperative = BF16 && Width % 64 == 0;
+  constexpr unsigned fragments = Width / (cooperative ? 64 : 16);
+  const auto operand = [](auto value) {
+    return __builtin_bit_cast(_Float16, gemm::MatrixBits<BF16>(value));
+  };
   const unsigned lane = threadIdx.x % 32, index = lane % 16, half = lane / 16;
   const unsigned wave = threadIdx.x / 32;
-  const unsigned base = (blockIdx.x * 4 + wave) * 16;
+  const unsigned base = (cooperative ? blockIdx.x : blockIdx.x * 4 + wave) * 16;
+  const unsigned channel = cooperative ? wave * (Width / 4) : 0;
   if (base >= rows)
     return;
   const unsigned head = blockIdx.y;
   auto row = map(min(base + index, rows - 1), head, 0);
-  const int start = map(base, head, 0).Begin();
-  const int end = map(min(base + 15, rows - 1), head, 0).End();
   const int first = row.Begin(), last = row.End();
-  gemm::HalfFragment q[fragments];
+  int start = first, end = last;
+#pragma unroll
+  for (int d = 8; d; d /= 2) {
+    start = min(start, __shfl_xor(start, d, 16));
+    end = max(end, __shfl_xor(end, d, 16));
+  }
+  constexpr bool staged_query = cooperative && Width >= 512;
+  __shared__ volatile gemm::HalfFragment
+      cached_q[staged_query ? 4 * fragments : 1][16];
+  gemm::HalfFragment q[staged_query ? 1 : fragments];
   gemm::Fragment output[fragments]{};
 #pragma unroll
-  for (unsigned f = 0; f < fragments; ++f)
+  for (unsigned f = 0; f < fragments; ++f) {
+    gemm::HalfFragment fragment;
 #pragma unroll
     for (unsigned j = 0; j < 16; ++j)
-      q[f][j] = _Float16(row.Query(f * 16 + j));
+      fragment[j] = operand(row.Query(channel + f * 16 + j));
+    if constexpr (staged_query) {
+      if (!half)
+        cached_q[wave * fragments + f][index] = fragment;
+    } else
+      q[f] = fragment;
+  }
+  if constexpr (staged_query)
+    __syncthreads();
   float maximum = row.Sink();
   float denominator = maximum == -INFINITY ? 0.F : 1.F;
   __shared__ volatile float tile[4][16][16];
+  __shared__ volatile float shared_scores[cooperative ? 4 : 1]
+                                         [cooperative ? 16 : 1]
+                                         [cooperative ? 16 : 1];
+  constexpr unsigned score_unroll = cooperative ? 1 : 16;
   for (int k = start; k < end; k += 16) {
     gemm::Fragment dots{};
 #pragma unroll
@@ -39,44 +66,104 @@ __global__ void WmmaRows(Map map, unsigned rows) {
 #pragma unroll
       for (unsigned j = 0; j < 16; ++j)
         keys[j] = k + int(index) < end
-                      ? _Float16(row.Key(k + index, f * 16 + j))
+                      ? operand(row.Key(k + index, channel + f * 16 + j))
                       : _Float16(0);
-      dots = gemm::Accumulate<false>(q[f], keys, dots);
+      if constexpr (staged_query)
+        dots = gemm::Accumulate<BF16>(cached_q[wave * fragments + f][index],
+                                      keys, dots);
+      else
+        dots = gemm::Accumulate<BF16>(q[f], keys, dots);
     }
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i)
       tile[wave][2 * i + half][index] = dots[i];
-    __builtin_amdgcn_wave_barrier();
-    float scores[16], next = maximum;
-#pragma unroll
+    if constexpr (cooperative)
+      __syncthreads();
+    else
+      __builtin_amdgcn_wave_barrier();
+    float local_scores[cooperative ? 1 : 16];
+    const auto read_score = [&](unsigned j) {
+      if constexpr (cooperative)
+        return float(shared_scores[wave][index][j]);
+      else
+        return local_scores[j];
+    };
+    const auto store_score = [&](unsigned j, float score) {
+      if constexpr (cooperative) {
+        if (!half)
+          shared_scores[wave][index][j] = score;
+      } else
+        local_scores[j] = score;
+    };
+    float next = maximum;
+    // Keep the score tile in LDS through the max and exponential passes.
+    // Evaluating one key at a time bounds live registers in precise expf.
+#pragma unroll score_unroll
     for (unsigned j = 0; j < 16; ++j) {
       const int pos = k + j;
-      scores[j] = pos >= first && pos < last
-                      ? row.Score(tile[wave][index][j], pos)
-                      : -INFINITY;
-      next = fmaxf(next, scores[j]);
+      float dot;
+      if constexpr (cooperative) {
+        dot = (tile[0][index][j] + tile[1][index][j]) +
+              (tile[2][index][j] + tile[3][index][j]);
+      } else {
+        dot = tile[wave][index][j];
+      }
+      const float value =
+          pos >= first && pos < last ? row.Score(dot, pos) : -INFINITY;
+      store_score(j, value);
+      next = fmaxf(next, value);
     }
+    if constexpr (cooperative)
+      __syncthreads();
+    else
+      __builtin_amdgcn_wave_barrier();
     const float correction = SoftmaxScale(maximum, next);
     denominator *= correction;
     maximum = next;
-    gemm::HalfFragment probabilities;
-#pragma unroll
+#pragma unroll score_unroll
     for (unsigned j = 0; j < 16; ++j) {
-      const float p = SoftmaxScale(scores[j], next);
-      probabilities[j] = _Float16(p);
-      denominator += p;
+      const float p = SoftmaxScale(read_score(j), next);
+      store_score(j, p);
+      if constexpr (requires { decltype(row)::kRoundProbSum; }) {
+        static_assert(BF16 && decltype(row)::kRoundProbSum);
+        denominator += float(hip_bfloat16(p));
+      } else
+        denominator += p;
+    }
+    __builtin_amdgcn_wave_barrier();
+    static_assert(!FloatValues || cooperative);
+    gemm::HalfFragment probabilities;
+    if constexpr (!FloatValues) {
+#pragma unroll
+      for (unsigned j = 0; j < 16; ++j)
+        probabilities[j] = operand(read_score(j));
     }
 #pragma unroll
     for (unsigned f = 0; f < fragments; ++f) {
-      gemm::HalfFragment v;
-#pragma unroll
-      for (unsigned j = 0; j < 16; ++j)
-        v[j] = k + int(j) < end ? _Float16(row.Value(k + j, f * 16 + index))
-                                : _Float16(0);
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i)
         output[f][i] *= __shfl(correction, 2 * i + half, 32);
-      output[f] = gemm::Accumulate<false>(probabilities, v, output[f]);
+      if constexpr (FloatValues) {
+#pragma clang loop unroll(disable)
+        for (unsigned j = 0; j < 16; ++j) {
+          const float value =
+              k + int(j) < end
+                  ? float(row.Value(k + j, channel + 16 * f + index))
+                  : 0.F;
+#pragma unroll
+          for (unsigned i = 0; i < 8; ++i)
+            output[f][i] =
+                fmaf(shared_scores[wave][2 * i + half][j], value, output[f][i]);
+        }
+      } else {
+        gemm::HalfFragment v;
+#pragma unroll
+        for (unsigned j = 0; j < 16; ++j)
+          v[j] = k + int(j) < end
+                     ? operand(row.Value(k + j, channel + f * 16 + index))
+                     : _Float16(0);
+        output[f] = gemm::Accumulate<BF16>(probabilities, v, output[f]);
+      }
     }
   }
 #pragma unroll
@@ -89,17 +176,19 @@ __global__ void WmmaRows(Map map, unsigned rows) {
       auto destination = map(token, head, 0);
 #pragma unroll
       for (unsigned f = 0; f < fragments; ++f)
-        destination.Store(f * 16 + index, output[f][i], m, z);
+        destination.Store(channel + f * 16 + index, output[f][i], m, z);
     }
   }
 }
 
-template<unsigned Width, class Map>
+template<unsigned Width, bool BF16 = false, bool FloatValues = false, class Map>
 void LaunchWmmaRows(Map map, unsigned rows, unsigned heads,
                     hipStream_t stream) {
+  constexpr unsigned rows_per_block = BF16 && Width % 64 == 0 ? 16 : 64;
   if (rows && heads)
-    WmmaRows<Width>
-        <<<dim3((rows + 63) / 64, heads), 128, 0, stream>>>(map, rows);
+    WmmaRows<Width, BF16, FloatValues>
+        <<<dim3((rows + rows_per_block - 1) / rows_per_block, heads), 128, 0,
+           stream>>>(map, rows);
 }
 
 }  // namespace gufo::hip::attention

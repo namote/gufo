@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "tests/support/slaney_impulse.hpp"
+
 namespace {
 
 namespace qwen3_tts = gufo::models::qwen3_tts;
@@ -84,9 +86,31 @@ void TestDownsampleAntiAlias() {
         "above-Nyquist energy is filtered instead of aliased");
 }
 
+void TestSpeakerImpulse() {
+  qwen3_tts::AudioBuffer audio{
+      .sample_rate = 24000, .channels = 1, .samples = std::vector<float>(512)};
+  audio.samples.front() = 1.F;
+  const auto features = qwen3_tts::ComputeSpeakerFeatures(audio);
+  constexpr unsigned bands = 128, fft = 1024;
+  Check(features.frames == 2 && features.values.size() == 2 * bands,
+        "speaker feature shape");
+  for (unsigned m = 0; m < bands; ++m) {
+    const float gain = gufo::test::SlaneyImpulseGain(m, bands, 24000, fft);
+    for (unsigned t = 0; t < 2; ++t) {
+      const float window =
+          0.5F - 0.5F * std::cos(2 * std::numbers::pi_v<float> *
+                                 (384 - 256 * t) / fft);
+      const float magnitude = std::sqrt(window * window + 1.e-9F);
+      const float expected = std::log(std::max(1.e-5F, gain * magnitude));
+      Check(std::abs(features.values[t * bands + m] - expected) < 4.e-5F,
+            "speaker Slaney impulse band mismatch");
+    }
+  }
+}
 }  // namespace
 
 int main() {
+  TestSpeakerImpulse();
   TestIdentityAndMonoMix();
   TestDownsampleAntiAlias();
   std::cout << "PASS qwen3_tts_audio_test\n";

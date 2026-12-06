@@ -15,7 +15,9 @@ using Bf16Fragment = short __attribute__((ext_vector_type(16)));
 
 template<bool BF16, class T>
 __device__ __forceinline__ std::uint16_t MatrixBits(T x) {
-  if constexpr (BF16)
+  if constexpr (BF16 && std::is_same_v<T, hip_bfloat16>)
+    return __builtin_bit_cast(std::uint16_t, x);
+  else if constexpr (BF16)
     return __builtin_bit_cast(std::uint16_t, hip_bfloat16(float(x)));
   else
     return __builtin_bit_cast(std::uint16_t, _Float16(float(x)));
@@ -92,6 +94,7 @@ __global__ __launch_bounds__(32 * RowWaves *
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
+  constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
   for (unsigned k0 = 0; k0 < k; k0 += 32) {
     for (unsigned strip = tid; strip < Rows * 4; strip += lanes) {
@@ -126,14 +129,14 @@ __global__ __launch_bounds__(32 * RowWaves *
                            sizeof(activation));
 #pragma unroll
           for (int r = 0; r < nr; ++r) {
-            auto& acc = BF16 ? parts[t][r] : sums[t][r];
+            auto& acc = split_bf16 ? parts[t][r] : sums[t][r];
             acc = Accumulate<BF16>(activation, weights[r].bits, acc);
           }
         }
       }
       __syncthreads();
     }
-    if constexpr (BF16)
+    if constexpr (split_bf16)
       if ((k0 & 32) || k0 + 32 >= k) {
 #pragma unroll
         for (int t = 0; t < nt; ++t)
