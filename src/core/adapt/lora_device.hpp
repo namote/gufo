@@ -41,7 +41,7 @@ public:
       std::shared_ptr<const LoraRegistry> registry, std::uint32_t layers,
       std::size_t scratch_bytes, std::string* error, const Fold& fold = {},
       MatrixRole split_input = MatrixRole::kCount,
-      Allocate allocate = hipMalloc);
+      Allocate allocate = hipMalloc, std::uint32_t experts_per_token = 1);
 
   [[nodiscard]] const auto& registry() const noexcept { return registry_; }
   [[nodiscard]] std::size_t MatrixCount() const noexcept {

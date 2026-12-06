@@ -370,8 +370,14 @@ void GgufCases(const std::filesystem::path& dir) {
          {"blk.0.out.weight.lora_b", {2, 4}, Ramp(8, 0)}, "the model's");
   refuse({"blk.0.router.weight.lora_a", {6, 1}, Ramp(6, 0)},
          {"blk.0.router.weight.lora_b", {1, 2}, Ramp(2, 0)}, "no runtime hook");
-  refuse({"blk.0.out.weight.lora_a", {6, 129}, Ramp(6 * 129, 0)},
-         {"blk.0.out.weight.lora_b", {129, 5}, Ramp(129 * 5, 0)}, "rank 129");
+  std::string error;
+  const auto wide =
+      load(BuildGguf(Metadata(),
+                     {{"blk.0.out.weight.lora_a", {6, 129}, Ramp(6 * 129, 0)},
+                      {"blk.0.out.weight.lora_b", {129, 5}, Ramp(129 * 5, 0)}}),
+           &error);
+  Expect(wide && gufo::adapt::ResolveLora(*wide, schema, &error),
+         "rank 129 resolves against the model shape: " + error);
 }
 
 void PeftCases(const std::filesystem::path& dir) {

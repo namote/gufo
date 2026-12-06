@@ -49,9 +49,6 @@ struct LoraAdapter {
   [[nodiscard]] const LoraTarget* Find(std::string_view tensor) const;
 };
 
-/// Largest rank the device kernels accept (src/kernels/rocm/adapt/lora.hpp).
-inline constexpr std::uint32_t kMaxLoraRank = 128;
-
 /// Loads a llama.cpp GGUF LoRA for `architecture` (its
 /// general.architecture must match): F32, F16 or BF16 halves, as F32.
 [[nodiscard]] std::optional<LoraAdapter> LoadGgufLora(
@@ -80,8 +77,8 @@ struct ResolvedTarget {
 };
 
 /// Maps every target of `adapter` onto `schema`: the tensor must exist with
-/// the same in/out/experts, be adaptable (have a runtime hook) and have rank
-/// at most kMaxLoraRank. Returns nullopt with *error_msg set otherwise. The
+/// the same in/out/experts, be adaptable (have a runtime hook) and have
+/// positive rank. Returns nullopt with *error_msg set otherwise. The
 /// result points into `adapter` and `schema`.
 [[nodiscard]] std::optional<std::vector<ResolvedTarget>> ResolveLora(
     const LoraAdapter& adapter, const AdaptationSchema& schema,

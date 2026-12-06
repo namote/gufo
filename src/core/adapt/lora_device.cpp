@@ -8,8 +8,6 @@
 namespace gufo::adapt {
 namespace {
 namespace lora = kernels::rocm::adapt;
-static_assert(lora::kMaxSessionLoras == kMaxSessionLoras);
-static_assert(lora::kMaxRank == kMaxLoraRank);
 
 std::size_t Index(MatrixRole role, std::uint32_t layer) {
   const std::size_t row = layer == kGlobalLayer ? 0 : std::size_t{layer} + 1;
@@ -26,7 +24,8 @@ bool Fail(std::string* error, const std::string& message) {
 std::unique_ptr<const LoraDevice> LoraDevice::Upload(
     std::shared_ptr<const LoraRegistry> registry, std::uint32_t layers,
     std::size_t scratch_bytes, std::string* error, const Fold& fold,
-    MatrixRole split_input, Allocate allocate) {
+    MatrixRole split_input, Allocate allocate,
+    std::uint32_t experts_per_token) {
   if (!registry || registry->empty())
     return nullptr;
   std::unique_ptr<LoraDevice> device(new LoraDevice);
@@ -134,9 +133,21 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
   if (!device->slots_)
     return nullptr;
   device->t_rank_ = lora::LoraTRank(rank);
-  device->t_rows_ = static_cast<std::uint32_t>(std::max<std::size_t>(
-      1, scratch_bytes /
-             (sizeof(float) * lora::kMaxSessionLoras * device->t_rank_)));
+  const auto row_bytes =
+      sizeof(float) * lora::kMaxSessionLoras * device->t_rank_;
+  const bool routed_input =
+      std::ranges::any_of(device->matrices_, [](const auto* m) {
+        return m->id.role == MatrixRole::kExpertGate ||
+               m->id.role == MatrixRole::kExpertUp ||
+               m->id.role == MatrixRole::kExpertGateUp;
+      });
+  if (!row_bytes ||
+      scratch_bytes / row_bytes < (routed_input ? experts_per_token : 1U)) {
+    Fail(error, "LoRA rank exceeds delta scratch capacity");
+    return nullptr;
+  }
+  device->t_rows_ = static_cast<std::uint32_t>(std::min<std::size_t>(
+      scratch_bytes / row_bytes, std::numeric_limits<std::uint32_t>::max()));
   if (lora::LoadLoraCodeObject() != hipSuccess) {
     Fail(error, "LoRA kernels failed to load");
     return nullptr;

@@ -360,7 +360,7 @@ inline void LaunchLoraShrink(const X* x, std::uint32_t ldx,
                              std::span<const LoraSpan> spans, float* t,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
-                             std::uint32_t t_rank = kMaxRank) {
+                             std::uint32_t t_rank = kDefaultRankStride) {
   const LoraSpans s = PackLoraSpans(spans);
   if (rows == 0 || !AnyLora(spans))
     return;
@@ -384,7 +384,7 @@ inline void LaunchLoraExpand(Y* y, std::uint32_t ldy, std::uint32_t cols,
                              std::span<const LoraSpan> spans, const float* t,
                              std::uint32_t rows, hipStream_t stream,
                              LoraRows row_map = {},
-                             std::uint32_t t_rank = kMaxRank) {
+                             std::uint32_t t_rank = kDefaultRankStride) {
   const LoraSpans s = PackLoraSpans(spans);
   if (rows == 0 || cols == 0 || !AnyLora(spans))
     return;
@@ -599,7 +599,7 @@ bool TryLoraDecode(const float* x, const __half* x_half, std::uint32_t ldx,
     return false;
   const auto tile = ((stripes + splits - 1) / splits) * grain;
   // gfx1151 has 64 KiB of LDS per workgroup.
-  if (tile * sizeof(float) > 64 * 1024)
+  if (std::max<std::size_t>(tile, t_rank) * sizeof(float) > 64 * 1024)
     return false;
   std::copy(projections.begin(), projections.end(), group.projection);
   group.g = {x,

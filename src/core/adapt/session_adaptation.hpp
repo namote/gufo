@@ -12,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include "src/kernels/rocm/adapt/lora_shape.hpp"
+
 namespace gufo::json {
 class Value;
 }
@@ -19,7 +21,7 @@ class Value;
 namespace gufo::adapt {
 
 /// LoRA adapters one session may stack.
-inline constexpr std::size_t kMaxSessionLoras = 4;
+using kernels::rocm::adapt::kMaxSessionLoras;
 /// Largest |scale| a request or `--lora` may give.
 inline constexpr float kMaxLoraScale = 16.0f;
 

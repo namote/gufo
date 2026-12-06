@@ -544,10 +544,8 @@ std::optional<std::vector<ResolvedTarget>> ResolveLora(
                           ") has no runtime hook in " + schema.architecture());
       return std::nullopt;
     }
-    if (t.rank == 0 || t.rank > kMaxLoraRank) {
-      Fail(error_msg, "LoRA target " + t.tensor + " has rank " +
-                          std::to_string(t.rank) + "; at most " +
-                          std::to_string(kMaxLoraRank) + " is supported");
+    if (t.rank == 0) {
+      Fail(error_msg, "LoRA target " + t.tensor + " has zero rank");
       return std::nullopt;
     }
     out.push_back({&t, m});

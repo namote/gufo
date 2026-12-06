@@ -3768,7 +3768,8 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
     std::string why;
     auto device = LoraDevice::Upload(
         registry, weights_.config.n_phys,
-        64 * kernels::rocm::adapt::kTRowFloats * sizeof(float), &why);
+        64 * kernels::rocm::adapt::kTRowFloats * sizeof(float), &why, {},
+        adapt::MatrixRole::kCount, hipMalloc, weights_.config.n_expert_used);
     if (!device) {
       if (error)
         *error = "inkling2: " + why;

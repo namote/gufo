@@ -20,11 +20,11 @@ LoraSpans PackLoraSpans(std::span<const LoraSpan> spans);
 void LoraShrink(const float* x, std::uint32_t ldx, const LoraSlot* slots,
                 std::span<const LoraSpan> spans, float* t, std::uint32_t rows,
                 hipStream_t stream, LoraRows row_map = {},
-                std::uint32_t t_rank = kMaxRank);
+                std::uint32_t t_rank = kDefaultRankStride);
 void LoraShrink(const __half* x, std::uint32_t ldx, const LoraSlot* slots,
                 std::span<const LoraSpan> spans, float* t, std::uint32_t rows,
                 hipStream_t stream, LoraRows row_map = {},
-                std::uint32_t t_rank = kMaxRank);
+                std::uint32_t t_rank = kDefaultRankStride);
 /// y[row][c] += sum_j B_j[brow(c)] . t[row][j] for c in [0, cols): brow(c)
 /// = map[c] (negative skips) or col_base + c; `row_map` as LoraShrink's.
 /// y F32 or F16 rows.
@@ -32,12 +32,14 @@ void LoraExpand(float* y, std::uint32_t ldy, std::uint32_t cols,
                 const std::int32_t* map, std::uint32_t col_base,
                 const LoraSlot* slots, std::span<const LoraSpan> spans,
                 const float* t, std::uint32_t rows, hipStream_t stream,
-                LoraRows row_map = {}, std::uint32_t t_rank = kMaxRank);
+                LoraRows row_map = {},
+                std::uint32_t t_rank = kDefaultRankStride);
 void LoraExpand(__half* y, std::uint32_t ldy, std::uint32_t cols,
                 const std::int32_t* map, std::uint32_t col_base,
                 const LoraSlot* slots, std::span<const LoraSpan> spans,
                 const float* t, std::uint32_t rows, hipStream_t stream,
-                LoraRows row_map = {}, std::uint32_t t_rank = kMaxRank);
+                LoraRows row_map = {},
+                std::uint32_t t_rank = kDefaultRankStride);
 /// Disjoint output view for one projection of the common input. The by-value
 /// spans carry device word pointers so a captured graph follows each session.
 struct LoraDecodeProjection {

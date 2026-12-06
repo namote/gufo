@@ -118,7 +118,7 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
   };
   device->bank = adapt::LoraDevice::Upload(
       std::move(registry), config().num_layers + 1, kLoraScratchBytes, error,
-      fold, R::kMtpProj, hip::AllocateDevice);
+      fold, R::kMtpProj, hip::AllocateDevice, config().num_experts_used);
   if (!device->bank || !BindLoraHooks(*device, error))
     return false;
   device->head = device->bank->Matrix(R::kOutputHead, adapt::kGlobalLayer);

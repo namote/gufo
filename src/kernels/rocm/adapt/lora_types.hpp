@@ -8,11 +8,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+
+#include "src/kernels/rocm/adapt/lora_shape.hpp"
 
 namespace gufo::kernels::rocm::adapt {
 
-inline constexpr unsigned kMaxSessionLoras = 4;  // adapt::kMaxSessionLoras
-inline constexpr unsigned kMaxRank = 128;        // adapt::kMaxLoraRank
+// Default delta-row stride for standalone callers. Loaded banks use LoraTRank.
+inline constexpr unsigned kDefaultRankStride = 128;
 inline constexpr unsigned kMaxSpans = 8;
 
 /// One adapter's pair for one matrix (dense: experts 0).
@@ -62,17 +65,15 @@ struct LoraRows {
   std::uint32_t list_first;
 };
 
-/// Per row: kMaxSessionLoras x kMaxRank FP32 values at most. A delta
-/// scratch may use a smaller row of kMaxSessionLoras x t_rank values
-/// (LoraTRank), t_rank at least every loaded adapter's rank.
+/// Default delta-row storage for the standalone operator API.
 inline constexpr std::size_t kTRowFloats =
-    std::size_t{kMaxSessionLoras} * kMaxRank;
+    std::size_t{kMaxSessionLoras} * kDefaultRankStride;
 
-/// The t_rank of a delta scratch for adapters of rank at most `max_rank`:
-/// whole shrink chunks of eight ranks, at most kMaxRank.
-constexpr std::uint32_t LoraTRank(std::uint32_t max_rank) noexcept {
-  const std::uint32_t r = (max_rank + 7U) / 8U * 8U;
-  return r == 0 ? 8U : (r > kMaxRank ? kMaxRank : r);
+/// Round a loaded rank up to whole shrink chunks. Zero signals overflow.
+constexpr std::uint32_t LoraTRank(std::uint32_t rank) noexcept {
+  if (rank > std::numeric_limits<std::uint32_t>::max() - 7U)
+    return 0;
+  return rank ? (rank + 7U) / 8U * 8U : 8U;
 }
 
 }  // namespace gufo::kernels::rocm::adapt
