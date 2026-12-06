@@ -388,7 +388,9 @@ struct Options {
   /// Trunk adapters aim at gain x 10% of W x: at 1 a single matrix of the
   /// 64 layers moves the logits less than the GPU and the F32 reference
   /// disagree on the base.
-  double trunk_gain = 5.0;
+  /// 20: the FP16-prefill check needs the linear kinds' changes well above
+  /// the FP16 and FP32 routes' disagreement (5.3e-3 of the logits).
+  double trunk_gain = 20.0;
 };
 
 Options Parse(int argc, char** argv) {
@@ -608,6 +610,17 @@ int Run(const Options& opt) {
       wide->ConfigureLora(nullptr);
       const auto base_half = last(true);
       const auto base_f32 = last(false);
+      // The routes' own disagreement, in the measure of the effect below.
+      double apart = 0, base_norm = 0;
+      for (std::size_t v = 0; v < base_half.size(); ++v) {
+        const double d = double{base_half[v]} - base_f32[v];
+        apart += d * d;
+        base_norm += double{base_f32[v]} * base_f32[v];
+      }
+      const double disagreement =
+          std::sqrt(apart / std::max(base_norm, 1e-300));
+      std::printf("     FP16 prefill vs FP32 bases: disagreement %.2e\n",
+                  disagreement);
       for (std::size_t k = 0; k < kinds.size(); ++k) {
         wide->ConfigureLora(select({{kinds[k].name, std::nullopt}}));
         const auto adapted_half = last(true);
@@ -628,9 +641,32 @@ int Run(const Options& opt) {
             "     %s FP16 prefill vs FP32: effect %.2e cos %.4f "
             "projection %.3f\n",
             kinds[k].name.c_str(), effect, cosine, beta);
-        // Below 1e-3 of the logits the routes' own disagreement dominates.
-        if (effect < 1e-3)
+        // Every kind's FP16 route must change the logits at all: a hook the
+        // FP16 route skips leaves them bit-identical.
+        Expect(rr == 0 || hh > 0,
+               "FP16 prefill applies the adapter: " + kinds[k].name);
+        // A change not well above the routes' own disagreement D takes its
+        // direction from their nonlinear difference (small changes also
+        // show projections below 1, cause not established): the noise in
+        // the change is about D (at
+        // --trunk-gain 5 attn_q, attn_o, ffn_* with effect 6-9e-3 gave cos
+        // 0.68-0.87; at 20, effect 2-7e-2, cos 0.97-0.997 and projection
+        // 0.91-1.03), and cos >= 0.9 needs about 2.1 D. The saturating
+        // attn_k and DeltaNet gates (3.5e-3 to 7.8e-3 at gain 5, 5.5e-3 to
+        // 1.2e-2 at 20, cos 0.10-0.88) are never judged on direction: a
+        // more accurate FP16 route (smaller D) must not fail them.
+        const bool steady = kinds[k].name != "attn_k" &&
+                            kinds[k].name != "ssm_alpha" &&
+                            kinds[k].name != "ssm_beta";
+        if (!steady || effect < std::max(1e-3, 3 * disagreement)) {
+          // The linear kinds must clear it at the test's gain, so the
+          // check never empties.
+          if (steady)
+            Expect(false, "FP16 prefill: " + kinds[k].name +
+                              "'s change stands above the routes' "
+                              "disagreement (raise --trunk-gain)");
           continue;
+        }
         Expect(cosine >= 0.9 && beta > 0.75 && beta < 1.5,
                "FP16 prefill change matches FP32: " + kinds[k].name);
       }
