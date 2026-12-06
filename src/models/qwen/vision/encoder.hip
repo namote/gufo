@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
@@ -51,42 +52,14 @@ void CheckBlas(hipblasStatus_t status) {
   }
 }
 
-struct Allocation {
-  void* data{nullptr};
-  Allocation() = default;
-  explicit Allocation(std::size_t bytes) {
-    if (bytes)
-      Check(hipMalloc(&data, bytes));
-  }
-  static Allocation Weight(std::size_t bytes) {
-    // Keep the copied weights in the device heap when its reserve permits.
-    // Movable managed pages can evict text inference queues even when no
-    // image request is using this sidecar.
-    Allocation allocation;
-    Check(gufo::hip::AllocateDevice(&allocation.data, bytes));
-    return allocation;
-  }
-  ~Allocation() {
-    if (data != nullptr)
-      (void)hipFree(data);
-  }
-  Allocation(const Allocation&) = delete;
-  Allocation& operator=(const Allocation&) = delete;
-  Allocation(Allocation&& other) noexcept
-      : data(std::exchange(other.data, nullptr)) {}
-  Allocation& operator=(Allocation&& other) noexcept {
-    if (this != &other) {
-      if (data != nullptr)
-        (void)hipFree(data);
-      data = std::exchange(other.data, nullptr);
-    }
-    return *this;
-  }
-  template<class T>
-  T* As() const {
-    return static_cast<T*>(data);
-  }
-};
+using Allocation = core::hip::DeviceBuffer<>;
+
+Allocation AllocateWeight(std::size_t bytes) {
+  // Prefer the device heap for resident weights, subject to its reserve.
+  void* data = nullptr;
+  Check(gufo::hip::AllocateDevice(&data, bytes));
+  return Allocation::Adopt(data, bytes);
+}
 
 // Pageable async copies leave the source ranges registered in ROCr's SVM
 // cache. Moving those file/heap pages can then evict unrelated text queues
@@ -635,9 +608,9 @@ struct Encoder::Impl {
         continue;
       const std::size_t bytes =
           tensor.ElementCount() * (tensor.type == core::GgmlType::kF32 ? 4 : 2);
-      Allocation buffer = Allocation::Weight(bytes);
+      Allocation buffer = AllocateWeight(bytes);
       bytes_uploaded += bytes;
-      upload.Copy(buffer.data, tensor.data, bytes);
+      upload.Copy(buffer.data(), tensor.data, bytes);
       weights.emplace(tensor.name, std::move(buffer));
     }
     const auto* first = static_cast<const float*>(
@@ -655,9 +628,8 @@ struct Encoder::Impl {
         }
       }
     }
-    Allocation buffer =
-        Allocation::Weight(patch.size() * sizeof(std::uint16_t));
-    upload.Copy(buffer.data, patch.data(),
+    Allocation buffer = AllocateWeight(patch.size() * sizeof(std::uint16_t));
+    upload.Copy(buffer.data(), patch.data(),
                 patch.size() * sizeof(std::uint16_t));
     weights.emplace("patch", std::move(buffer));
     Check(hipStreamSynchronize(stream));
@@ -671,9 +643,9 @@ struct Encoder::Impl {
     std::size_t bytes_uploaded = 0;
     const auto put = [&](const std::string& name, const void* data,
                          std::size_t bytes) -> void* {
-      auto buffer = Allocation::Weight(bytes);
-      upload.Copy(buffer.data, data, bytes);
-      auto* pointer = buffer.data;
+      auto buffer = AllocateWeight(bytes);
+      upload.Copy(buffer.data(), data, bytes);
+      auto* pointer = buffer.data();
       weights.emplace(name, std::move(buffer));
       bytes_uploaded += bytes;
       return pointer;
@@ -780,8 +752,8 @@ struct Encoder::Impl {
           scratch->rotated.As<std::uint16_t>(), stream);
       float* target = scratch->output.As<float>();
       if (gufo::hip::Exl3PrefillSupported(linear)) {
-        gufo::hip::LaunchExl3PrefillGemm(linear, scratch->rotated.data, target,
-                                         rows, false, stream);
+        gufo::hip::LaunchExl3PrefillGemm(linear, scratch->rotated.data(),
+                                         target, rows, false, stream);
       } else {
         // Generic EXL3 rates/codebooks use the same packed weights and FP16
         // rotated input. Decode into one bounded per-image slab, never a
@@ -789,13 +761,13 @@ struct Encoder::Impl {
         quant::exl3::LaunchReferenceDequantF32(
             linear, 0, linear.n, scratch->inner_float.As<float>(), stream);
         gufo::hip::LaunchFloatToFp16(scratch->inner_float.As<float>(),
-                                     scratch->inner_half.data,
+                                     scratch->inner_half.data(),
                                      std::size_t{linear.k} * linear.n, stream);
         constexpr float alpha = 1, beta = 0;
         CheckBlas(hipblasGemmEx(
             blas, HIPBLAS_OP_T, HIPBLAS_OP_N, linear.n, rows, linear.k, &alpha,
-            scratch->inner_half.data, HIP_R_16F, linear.k,
-            scratch->rotated.data, HIP_R_16F, linear.k, &beta, target,
+            scratch->inner_half.data(), HIP_R_16F, linear.k,
+            scratch->rotated.data(), HIP_R_16F, linear.k, &beta, target,
             HIP_R_32F, linear.n, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
         quant::exl3::LaunchReferenceRotateRows(target, linear.n, rows, linear.n,
                                                nullptr, linear.svh, target,
@@ -806,7 +778,7 @@ struct Encoder::Impl {
                                output_stride);
       return;
     }
-    const auto* w = weights.at(weight).data;
+    const auto* w = weights.at(weight).data();
     if (!exl3 && lt->RunBf16(w, input, output, rows, out, in, stream))
       return;
     constexpr float alpha = 1, beta = 0;
@@ -948,7 +920,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       // The input image can outlive encoding as part of a cached prompt.
       // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
       PinnedUpload upload(stream, image.pixels.size());
-      upload.Copy(pixels.data, image.pixels.data(), image.pixels.size());
+      upload.Copy(pixels.data(), image.pixels.data(), image.pixels.size());
     }
     float* const residual = hidden.As<float>();
     for_chunks([&](unsigned begin, unsigned rows) {
@@ -1001,7 +973,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
             impl_->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, count, rows, kHeadDim,
             &one, k, data_type, kHeadDim, count * kHeadDim,
             q + begin * kHeadDim, data_type, kHeadDim, count * kHeadDim, &zero,
-            scores.data, HIP_R_32F, count, rows * count, kHeads,
+            scores.data(), HIP_R_32F, count, rows * count, kHeads,
             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
         if (count <= 1024)
           Softmax<4, T><<<kHeads * rows, kThreads, 0, stream>>>(
@@ -1020,10 +992,10 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
               scores.As<float>(), probabilities.As<T>(), count);
         CheckBlas(hipblasGemmStridedBatchedEx(
             impl_->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, kHeadDim, rows, count,
-            &one, v, data_type, kHeadDim, count * kHeadDim, probabilities.data,
-            data_type, count, rows * count, &zero, output_tile.data, HIP_R_32F,
-            kHeadDim, rows * kHeadDim, kHeads, HIPBLAS_COMPUTE_32F,
-            HIPBLAS_GEMM_DEFAULT));
+            &one, v, data_type, kHeadDim, count * kHeadDim,
+            probabilities.data(), data_type, count, rows * count, &zero,
+            output_tile.data(), HIP_R_32F, kHeadDim, rows * kHeadDim, kHeads,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
         AttentionRows<<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
                         stream>>>(output_tile.As<float>(), attention.As<T>(),
                                   begin, rows);

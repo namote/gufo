@@ -1,6 +1,7 @@
 // Hugging Face (safetensors) loader of DFlash-2 drafters. The GGUF loader is
 // in dflash_weights.cpp; both fill the same QwenDFlashWeights.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 
 #include "src/core/json.hpp"
 #include "src/core/platform/mapped_file.hpp"
+#include "src/core/safetensors_reader.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 
 namespace gufo::speculative {
@@ -51,58 +53,37 @@ struct SafetensorsFile {
   }
   const std::uint8_t* base = out.file.data();
   const std::size_t size = out.file.size();
-  std::uint64_t header_size = 0;
-  std::memcpy(&header_size, base, sizeof(header_size));
-  if (header_size == 0 || header_size > (64U << 20U) ||
-      header_size > size - 8) {
-    SetError(error_msg, path.string() + ": invalid safetensors header size");
-    return false;
-  }
-  json::Value header;
+  core::SafetensorsReader reader;
   try {
-    header = json::parse(
-        std::string_view(reinterpret_cast<const char*>(base) + 8, header_size));
+    reader = core::SafetensorsReader::Read(base, size, 64U << 20U);
   } catch (const std::exception& e) {
     SetError(error_msg, path.string() + ": " + e.what());
     return false;
   }
-  if (!header.is_object()) {
-    SetError(error_msg,
-             path.string() + ": safetensors header is not an object");
-    return false;
-  }
-  const std::size_t payload = size - 8 - header_size;
-  const std::uint8_t* payload_base = base + 8 + header_size;
+  const auto* payload_base = base + reader.payload_offset;
   constexpr auto kInvalid = std::numeric_limits<std::size_t>::max();
-  for (const auto& [name, entry] : header.members()) {
+  for (const auto& [name, entry] : reader.header.members()) {
     if (name == "__metadata__")
       continue;
-    const std::string dtype = entry.member_str("dtype");
-    const json::Value* shape = entry.find("shape");
-    const json::Value* offsets = entry.find("data_offsets");
-    if (shape == nullptr || !shape->is_array() || offsets == nullptr ||
-        !offsets->is_array() || offsets->size() != 2) {
+    const auto layout = core::SafetensorsReader::Decode(
+        entry, [](const auto& v) { return v.as_size(kInvalid); });
+    if (!layout) {
       SetError(error_msg, path.string() + ": invalid entry " + name);
       return false;
     }
-    std::size_t elements = 1;
-    std::vector<std::size_t> dims;
-    for (const auto& dim : shape->items()) {
-      const std::size_t value = dim.as_size(0);
-      if (value == 0 || elements > kInvalid / value) {
-        SetError(error_msg, path.string() + ": invalid shape of " + name);
-        return false;
-      }
-      elements *= value;
-      dims.push_back(value);
+    const auto elements = layout->Elements();
+    if (!elements || !*elements ||
+        std::find(layout->shape.begin(), layout->shape.end(), kInvalid) !=
+            layout->shape.end()) {
+      SetError(error_msg, path.string() + ": invalid shape of " + name);
+      return false;
     }
-    const std::size_t begin = offsets->items()[0].as_size(kInvalid);
-    const std::size_t end = offsets->items()[1].as_size(kInvalid);
-    if (begin > end || end > payload) {
+    if (!layout->InBounds(reader.payload_size)) {
       SetError(error_msg, path.string() + ": tensor " + name +
                               " lies outside the payload");
       return false;
     }
+    const auto& dtype = layout->dtype;
     core::GgmlType type = core::GgmlType::kF32;
     std::size_t element_bytes = 0;
     if (dtype == "BF16") {
@@ -114,22 +95,23 @@ struct SafetensorsFile {
       // Other dtypes stay unbound: a required tensor then reports missing.
       continue;
     }
-    if (elements > kInvalid / element_bytes ||
-        end - begin != elements * element_bytes) {
+    if (!layout->MatchesBytes(element_bytes)) {
       SetError(error_msg,
                path.string() + ": tensor " + name + " has a wrong byte size");
       return false;
     }
-    out.tensors.emplace(name, SafetensorsTensor{
-                                  .ref =
-                                      {
-                                          .data = payload_base + begin,
-                                          .type = type,
-                                          .num_elements = elements,
-                                          .available_bytes = payload - begin,
-                                      },
-                                  .shape = std::move(dims),
-                              });
+    out.tensors.emplace(
+        name,
+        SafetensorsTensor{
+            .ref =
+                {
+                    .data = payload_base + layout->begin,
+                    .type = type,
+                    .num_elements = *elements,
+                    .available_bytes = reader.payload_size - layout->begin,
+                },
+            .shape = {layout->shape.begin(), layout->shape.end()},
+        });
   }
   return true;
 }

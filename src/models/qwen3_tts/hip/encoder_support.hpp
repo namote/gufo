@@ -16,63 +16,16 @@
 #include <hip/hip_runtime.h>
 #include <rocblas/rocblas.h>
 
+#include "src/core/hip/device_buffer.hpp"
+
 namespace gufo::models::qwen3_tts::hip {
 
 void RequireEncoderHip(hipError_t status, std::string_view operation);
 void RequireEncoderRocblas(rocblas_status status, std::string_view operation);
 
 template<typename Element>
-class EncoderDeviceBuffer {
-public:
-  EncoderDeviceBuffer() = default;
-  explicit EncoderDeviceBuffer(std::size_t count) { Reset(count); }
-
-  ~EncoderDeviceBuffer() {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-    }
-  }
-
-  EncoderDeviceBuffer(const EncoderDeviceBuffer&) = delete;
-  EncoderDeviceBuffer& operator=(const EncoderDeviceBuffer&) = delete;
-
-  EncoderDeviceBuffer(EncoderDeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        count_(std::exchange(other.count_, 0)) {}
-
-  EncoderDeviceBuffer& operator=(EncoderDeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      if (data_ != nullptr) {
-        (void)hipFree(data_);
-      }
-      data_ = std::exchange(other.data_, nullptr);
-      count_ = std::exchange(other.count_, 0);
-    }
-    return *this;
-  }
-
-  void Reset(std::size_t count) {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-      data_ = nullptr;
-      count_ = 0;
-    }
-    if (count == 0) {
-      return;
-    }
-    RequireEncoderHip(
-        hipMalloc(reinterpret_cast<void**>(&data_), count * sizeof(Element)),
-        "hipMalloc Qwen3-TTS encoder");
-    count_ = count;
-  }
-
-  [[nodiscard]] Element* get() const noexcept { return data_; }
-  [[nodiscard]] std::size_t size() const noexcept { return count_; }
-
-private:
-  Element* data_{nullptr};
-  std::size_t count_{0};
-};
+using EncoderDeviceBuffer =
+    core::hip::DeviceBuffer<Element, core::hip::FreeError::kIgnore>;
 
 class EncoderWeights {
 public:

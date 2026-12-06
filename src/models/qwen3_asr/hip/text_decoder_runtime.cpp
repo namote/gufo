@@ -24,7 +24,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/mapped_prefetch.hpp"
+#include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/device_region.hpp"
 #include "src/models/qwen3_asr/hip/blas.hpp"
 #include "src/models/qwen3_asr/hip/text_ops.hpp"
 #include "src/models/qwen3_asr/loader.hpp"
@@ -56,137 +57,9 @@ void RequireHipblas(hipblasStatus_t status, std::string_view operation) {
   }
 }
 
-template<typename Element>
-class DeviceBuffer {
-public:
-  DeviceBuffer() = default;
-  explicit DeviceBuffer(std::size_t count) { Reset(count); }
-  ~DeviceBuffer() {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-    }
-  }
+using core::hip::DeviceBuffer;
 
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        count_(std::exchange(other.count_, 0U)) {}
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      if (data_ != nullptr) {
-        (void)hipFree(data_);
-      }
-      data_ = std::exchange(other.data_, nullptr);
-      count_ = std::exchange(other.count_, 0U);
-    }
-    return *this;
-  }
-
-  void Reset(std::size_t count) {
-    if (data_ != nullptr) {
-      RequireHip(hipFree(data_), "hipFree Qwen3-ASR text buffer");
-      data_ = nullptr;
-      count_ = 0U;
-    }
-    if (count == 0U) {
-      return;
-    }
-    if (count > std::numeric_limits<std::size_t>::max() / sizeof(Element)) {
-      throw std::overflow_error("Qwen3-ASR text buffer size overflow");
-    }
-    RequireHip(
-        hipMalloc(reinterpret_cast<void**>(&data_), count * sizeof(Element)),
-        "hipMalloc Qwen3-ASR text buffer");
-    count_ = count;
-  }
-
-  [[nodiscard]] Element* get() const noexcept { return data_; }
-
-private:
-  Element* data_{nullptr};
-  std::size_t count_{0U};
-};
-
-class DeviceRegion {
-public:
-  DeviceRegion() = default;
-  ~DeviceRegion() {
-    if (owns_device_ && allocation_ != nullptr) {
-      (void)hipFree(allocation_);
-    }
-    if (registered_ && host_ != nullptr) {
-      (void)hipHostUnregister(const_cast<std::byte*>(host_));
-    }
-  }
-
-  DeviceRegion(const DeviceRegion&) = delete;
-  DeviceRegion& operator=(const DeviceRegion&) = delete;
-
-  [[nodiscard]] bool Initialize(MappedRegion region, hipStream_t stream) {
-    host_ = region.data;
-    size_ = region.size;
-    payload_offset_ = region.payload_offset;
-    core::PrefaultMappedRange(host_, size_);
-    return TryCopy(stream) || TryMap();
-  }
-
-  [[nodiscard]] const void* Resolve(const std::byte* pointer) const noexcept {
-    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    const auto base = reinterpret_cast<std::uintptr_t>(host_);
-    if (address < base || address - base >= size_) {
-      return nullptr;
-    }
-    return static_cast<const std::byte*>(device_) + (address - base);
-  }
-
-private:
-  [[nodiscard]] bool TryMap() {
-    if (hipHostRegister(const_cast<std::byte*>(host_), size_,
-                        hipHostRegisterMapped | hipHostRegisterReadOnly) !=
-        hipSuccess) {
-      return false;
-    }
-    registered_ = true;
-    if (hipHostGetDevicePointer(&device_, const_cast<std::byte*>(host_), 0) ==
-        hipSuccess) {
-      return true;
-    }
-    (void)hipHostUnregister(const_cast<std::byte*>(host_));
-    registered_ = false;
-    device_ = nullptr;
-    return false;
-  }
-
-  [[nodiscard]] bool TryCopy(hipStream_t stream) {
-    constexpr std::size_t kLoadAlignment = 16U;
-    const std::size_t shift =
-        (kLoadAlignment - (payload_offset_ % kLoadAlignment)) % kLoadAlignment;
-    if (hipMalloc(&allocation_, size_ + shift) != hipSuccess) {
-      allocation_ = nullptr;
-      return false;
-    }
-    owns_device_ = true;
-    device_ = static_cast<std::byte*>(allocation_) + shift;
-    if (hipMemcpyAsync(device_, host_, size_, hipMemcpyHostToDevice, stream) ==
-        hipSuccess) {
-      return true;
-    }
-    (void)hipFree(allocation_);
-    allocation_ = nullptr;
-    device_ = nullptr;
-    owns_device_ = false;
-    return false;
-  }
-
-  const std::byte* host_{nullptr};
-  void* device_{nullptr};
-  void* allocation_{nullptr};
-  std::size_t size_{0U};
-  std::size_t payload_offset_{0U};
-  bool owns_device_{false};
-  bool registered_{false};
-};
+using core::hip::DeviceRegion;
 
 const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
                             std::span<const std::uint64_t> shape) {
@@ -302,7 +175,8 @@ struct TextDecoderHipRuntime::Impl {
     for (const MappedRegion region :
          model.RegionsFor({"thinker.model.", "thinker.lm_head."})) {
       auto device_region = std::make_unique<DeviceRegion>();
-      if (!device_region->Initialize(region, stream)) {
+      if (!device_region->Initialize(region.data, region.size,
+                                     region.payload_offset, stream)) {
         throw std::runtime_error(
             "cannot make Qwen3-ASR safetensors GPU-visible");
       }

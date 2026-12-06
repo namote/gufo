@@ -275,6 +275,16 @@ bool RawMappedFile::Open(const std::filesystem::path& path, MapHint hint,
   return true;
 #endif
 }
+std::shared_ptr<RawMappedFile> RawMappedFile::OpenShared(
+    const std::filesystem::path& path, MapHint hint, std::string* error) {
+  std::shared_ptr<RawMappedFile> mapping(new RawMappedFile,
+                                         [](RawMappedFile* m) {
+                                           m->Close();
+                                           delete m;
+                                         });
+  return mapping->Open(path, hint, error) ? mapping : nullptr;
+}
+
 bool RawMappedFile::OpenRange(const std::filesystem::path& path,
                               std::uint64_t offset, std::size_t length,
                               MapHint hint, std::string* error) noexcept {

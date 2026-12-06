@@ -3,19 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "src/core/json.hpp"
 #include "src/core/platform/mapped_file.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::models::embedding_gemma2 {
 namespace {
-
-using MappedFile = platform::RawMappedFile;
 
 DType ParseDType(std::string_view name) noexcept {
   if (name == "F32") {
@@ -30,53 +27,25 @@ DType ParseDType(std::string_view name) noexcept {
   return DType::kUnknown;
 }
 
-std::uint64_t ReadLittleEndian64(const std::byte* bytes) noexcept {
-  std::uint64_t value = 0;
-  for (unsigned index = 0; index < 8; ++index) {
-    value |=
-        static_cast<std::uint64_t>(std::to_integer<unsigned char>(bytes[index]))
-        << (index * 8U);
-  }
-  return value;
-}
-
 /// Indexes the requested backbones. Unused towers are skipped.
 bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
                      std::vector<std::shared_ptr<void>>* mappings,
                      std::string* error, bool include_vision,
                      bool include_audio) {
-  // RawMappedFile has no destructor; the owner closes the mapping.
-  std::shared_ptr<MappedFile> mapping(new MappedFile(), [](MappedFile* m) {
-    m->Close();
-    delete m;
-  });
-  if (!mapping->Open(path) || mapping->size < 8U) {
+  auto mapping = platform::RawMappedFile::OpenShared(path);
+  if (!mapping || mapping->size < 8U) {
     *error = "cannot map " + path.string();
     return false;
   }
-  const std::uint64_t header_size =
-      ReadLittleEndian64(static_cast<const std::byte*>(mapping->data));
-  if (header_size == 0 || header_size > mapping->size - 8U) {
-    *error = "invalid safetensors header in " + path.string();
-    return false;
-  }
-  json::Value header;
+  core::SafetensorsReader reader;
   try {
-    header = json::parse(
-        std::string_view(reinterpret_cast<const char*>(
-                             static_cast<const std::byte*>(mapping->data) + 8),
-                         static_cast<std::size_t>(header_size)));
-  } catch (const std::exception&) {
-    *error = "unparsable safetensors header in " + path.string();
+    reader = core::SafetensorsReader::Read(mapping->data, mapping->size);
+  } catch (const std::exception& e) {
+    *error = std::string(e.what()) + " in " + path.string();
     return false;
   }
-  if (!header.is_object()) {
-    *error = "invalid safetensors header in " + path.string();
-    return false;
-  }
-
-  const std::uint64_t payload_offset = 8U + header_size;
-  for (const auto& [name, specification] : header.members()) {
+  const auto payload_offset = reader.payload_offset;
+  for (const auto& [name, specification] : reader.header.members()) {
     if (name == "__metadata__" ||
         !(name.starts_with(kTextTensorPrefix) ||
           (include_vision && (name.starts_with("vision_tower.") ||
@@ -89,38 +58,28 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
       *error = "invalid tensor entry " + name;
       return false;
     }
-    Tensor tensor;
-    tensor.name = name;
-    tensor.dtype = ParseDType(specification.member_str("dtype"));
-    if (const json::Value* shape = specification.find("shape");
-        shape != nullptr && shape->is_array()) {
-      for (const auto& dimension : shape->items()) {
-        tensor.shape.push_back(dimension.as_size());
-      }
-    }
-    const json::Value* offsets = specification.find("data_offsets");
-    if (offsets == nullptr || !offsets->is_array() || offsets->size() != 2) {
+    auto layout = core::SafetensorsReader::DecodeOrScalar(specification);
+    if (!layout) {
       *error = "missing data_offsets for " + name;
       return false;
     }
-    const std::uint64_t begin = offsets->items()[0].as_size();
-    const std::uint64_t end = offsets->items()[1].as_size();
-    const auto elements = tensor.NumElements();
-    const std::size_t element_size = DTypeSize(tensor.dtype);
-    if (element_size == 0) {
+    const auto dtype = ParseDType(layout->dtype);
+    if (!DTypeSize(dtype)) {
       *error = "unsupported dtype for " + name;
       return false;
     }
-    if (!elements.has_value() || begin >= end ||
-        end > mapping->size - payload_offset ||
-        *elements > std::numeric_limits<std::uint64_t>::max() / element_size ||
-        end - begin != static_cast<std::uint64_t>(*elements) * element_size) {
+    if (!layout->InBounds(reader.payload_size) ||
+        layout->begin == layout->end ||
+        !layout->MatchesBytes(DTypeSize(dtype))) {
       *error = "inconsistent tensor extent for " + name;
       return false;
     }
-    tensor.data =
-        static_cast<const std::byte*>(mapping->data) + payload_offset + begin;
-    tensor.byte_count = end - begin;
+    Tensor tensor{.name = name,
+                  .dtype = dtype,
+                  .shape = std::move(layout->shape),
+                  .data = static_cast<const std::byte*>(mapping->data) +
+                          payload_offset + layout->begin,
+                  .byte_count = layout->end - layout->begin};
     if (!store->Add(std::move(tensor))) {
       *error = "duplicate tensor " + name;
       return false;

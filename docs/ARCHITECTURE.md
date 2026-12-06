@@ -41,6 +41,9 @@ platform  src/core/platform           OS leaves
 - Kernels include no model header and no serving header. Device helpers
   they need (dequantization, EXL3 device code, HIP utilities) belong to the
   kernel layer.
+- Runtime owns safetensors header and tensor extent decoding, HIP buffer
+  ownership, and the hipBLASLt plan cache. Model loaders choose the tensors
+  and dtypes they accept. GEMM callers choose their algorithms and workspace.
 - A family directory exists only while two or more models use it.
 
 Directories are not renamed for their own sake. `src/core` stays the runtime

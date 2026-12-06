@@ -10,6 +10,7 @@
 
 #include "src/core/json.hpp"
 #include "src/core/quant/exl3/format.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -100,13 +101,9 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
       Fail(error);
     if (file.size() < 8)
       Fail("truncated header length");
-    std::uint64_t n;
-    std::memcpy(&n, file.data(), 8);
-    if (n == 0 || n > (64U << 20) || n > file.size() - 8)
-      Fail("invalid header length");
-    const auto header = json::parse(
-        std::string_view(reinterpret_cast<const char*>(file.data() + 8), n));
-    const auto* meta = header.find("__metadata__");
+    const auto reader =
+        core::SafetensorsReader::Read(file.data(), file.size(), 64U << 20);
+    const auto* meta = reader.header.find("__metadata__");
     if (!meta || meta->member_str("format") != "exl3_ngram_trellis" ||
         meta->member_str("version") != "1" ||
         meta->member_str("codebook") != "mul1")
@@ -129,34 +126,23 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
     } else if (this_codec != codec) {
       Fail("table parts disagree on K/row_dim/rows");
     }
-    const std::uint64_t data = 8 + n;
+    const auto data = reader.payload_offset;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    for (const auto& [name, v] : header.members()) {
+    for (const auto& [name, v] : reader.header.members()) {
       if (name == "__metadata__")
         continue;
-      const auto* shape = v.find("shape");
-      const auto* range = v.find("data_offsets");
-      if (!shape || !shape->is_array() || !range || !range->is_array() ||
-          range->size() != 2)
+      auto tensor = core::SafetensorsReader::Decode(v, Integer);
+      if (!tensor)
         Fail("invalid tensor header");
-      Entry e{v.member_str("dtype"),
-              {},
-              Integer(range->items()[0]),
-              Integer(range->items()[1]),
-              f};
-      std::uint64_t count = 1;
-      for (const auto& d : shape->items()) {
-        const auto dim = Integer(d);
-        if (dim == 0 || count > UINT64_MAX / dim)
-          Fail("invalid tensor size");
-        count *= dim;
-        e.shape.push_back(dim);
-      }
       const unsigned size =
-          e.dtype == "I64" ? 8 : (e.dtype == "I16" || e.dtype == "F16" ? 2 : 0);
-      if (!size || count > UINT64_MAX / size || e.begin > e.end ||
-          e.end > file.size() - data || e.end - e.begin != count * size)
+          tensor->dtype == "I64"
+              ? 8
+              : (tensor->dtype == "I16" || tensor->dtype == "F16" ? 2 : 0);
+      if (!tensor->InBounds(reader.payload_size) ||
+          tensor->begin == tensor->end || !tensor->MatchesBytes(size))
         Fail("invalid dtype/payload for " + name);
+      Entry e{std::move(tensor->dtype), std::move(tensor->shape), tensor->begin,
+              tensor->end, f};
       ranges.emplace_back(e.begin, e.end);
       e.begin += data;
       e.end += data;

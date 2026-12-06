@@ -2,17 +2,16 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 
-#include <hipblaslt/hipblaslt.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
+
+#include "src/core/hip/blaslt_cache.hpp"
 
 namespace gufo::models::embedding_gemma2::hip {
 namespace {
@@ -22,48 +21,12 @@ constexpr float kBeta = 0.0F;
 constexpr int kMaxAlgorithms = 32;
 constexpr int kTimedRuns = 3;
 
-struct Plan {
-  hipblasLtMatmulDesc_t operation{nullptr};
-  hipblasLtMatrixLayout_t a_layout{nullptr};
-  hipblasLtMatrixLayout_t x_layout{nullptr};
-  hipblasLtMatrixLayout_t y_layout{nullptr};
-  hipblasLtMatmulAlgo_t algorithm{};
-  bool usable{false};
-
-  Plan() = default;
-  Plan(const Plan&) = delete;
-  Plan& operator=(const Plan&) = delete;
-  ~Plan() {
-    if (y_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(y_layout);
-    }
-    if (x_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(x_layout);
-    }
-    if (a_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(a_layout);
-    }
-    if (operation != nullptr) {
-      (void)hipblasLtMatmulDescDestroy(operation);
-    }
-  }
-};
+using Plan = core::hip::BlasLtPlan;
 
 }  // namespace
 
-struct GemmLt::Impl {
-  hipblasLtHandle_t handle{nullptr};
-  std::map<std::tuple<std::size_t, std::size_t, std::size_t>,
-           std::unique_ptr<Plan>>
-      plans;
-
-  ~Impl() {
-    plans.clear();
-    if (handle != nullptr) {
-      (void)hipblasLtDestroy(handle);
-    }
-  }
-
+struct GemmLt::Impl : core::hip::BlasLtCache<
+                          std::tuple<std::size_t, std::size_t, std::size_t>> {
   [[nodiscard]] hipblasStatus_t Launch(const Plan& plan, const void* weights,
                                        const void* inputs, float* output,
                                        hipStream_t stream) const {
@@ -114,12 +77,10 @@ struct GemmLt::Impl {
                 const void* weights, const void* inputs, float* output,
                 hipStream_t stream) {
     const auto key = std::make_tuple(rows, m, k);
-    if (const auto found = plans.find(key); found != plans.end()) {
-      return found->second.get();
+    if (auto* found = Find(key)) {
+      return found;
     }
-    auto owned = std::make_unique<Plan>();
-    Plan* plan = owned.get();
-    plans.emplace(key, std::move(owned));
+    Plan* plan = Store(key, std::make_unique<Plan>());
     Tune(plan, rows, m, k, weights, inputs, output, stream);
     if (!plan->usable) {
       std::fprintf(stderr,
@@ -133,20 +94,12 @@ struct GemmLt::Impl {
   void Tune(Plan* plan, std::size_t rows, std::size_t m, std::size_t k,
             const void* weights, const void* inputs, float* output,
             hipStream_t stream) {
-    if (hipblasLtMatmulDescCreate(&plan->operation, HIPBLAS_COMPUTE_32F,
-                                  HIP_R_32F) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&plan->a_layout, HIP_R_16BF, k, m, k) !=
-            HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&plan->x_layout, HIP_R_16BF, k, rows, k) !=
-            HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&plan->y_layout, HIP_R_32F, m, rows, m) !=
+    if (plan->CreateOperation() != HIPBLAS_STATUS_SUCCESS ||
+        plan->CreateLayouts(HIP_R_16BF, HIP_R_32F, rows, m, k) !=
             HIPBLAS_STATUS_SUCCESS) {
       return;
     }
-    const hipblasOperation_t transpose_a = HIPBLAS_OP_T;
-    if (hipblasLtMatmulDescSetAttribute(
-            plan->operation, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose_a,
-            sizeof(transpose_a)) != HIPBLAS_STATUS_SUCCESS) {
+    if (plan->TransposeWeights() != HIPBLAS_STATUS_SUCCESS) {
       return;
     }
     hipblasLtMatmulPreference_t preference = nullptr;
@@ -156,9 +109,8 @@ struct GemmLt::Impl {
     }
     std::vector<hipblasLtMatmulHeuristicResult_t> results(kMaxAlgorithms);
     int count = 0;
-    const hipblasStatus_t status = hipblasLtMatmulAlgoGetHeuristic(
-        handle, plan->operation, plan->a_layout, plan->x_layout, plan->y_layout,
-        plan->y_layout, preference, kMaxAlgorithms, results.data(), &count);
+    const hipblasStatus_t status =
+        plan->Heuristics(handle, preference, results, &count);
     (void)hipblasLtMatmulPreferenceDestroy(preference);
     if (status != HIPBLAS_STATUS_SUCCESS || count <= 0) {
       return;
@@ -187,8 +139,7 @@ struct GemmLt::Impl {
 };
 
 GemmLt::GemmLt() : impl_(std::make_unique<Impl>()) {
-  if (hipblasLtCreate(&impl_->handle) != HIPBLAS_STATUS_SUCCESS) {
-    impl_->handle = nullptr;
+  if (impl_->Open() != HIPBLAS_STATUS_SUCCESS) {
     std::fprintf(stderr,
                  "EmbeddingGemma 2 hipBLASLt is unavailable; using hipBLAS\n");
   }

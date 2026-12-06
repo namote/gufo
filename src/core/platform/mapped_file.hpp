@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -89,6 +90,10 @@ struct RawMappedFile {
   /// expected access pattern.
   bool Open(const std::filesystem::path& path, MapHint hint = MapHint::kNone,
             std::string* error = nullptr) noexcept;
+  /// Share ownership of a mapping between tensor views of a shard.
+  static std::shared_ptr<RawMappedFile> OpenShared(
+      const std::filesystem::path& path, MapHint hint = MapHint::kNone,
+      std::string* error = nullptr);
   /// Maps the byte range [offset, offset + length) of `path`. `data` points
   /// at the requested offset, which need not be page-aligned. Zero `length`
   /// fails; on failure the object is left untouched.

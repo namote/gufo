@@ -1,13 +1,12 @@
 #include "src/models/qwen_image_21/hip/blas.hpp"
 
-#include <hipblaslt/hipblaslt.h>
-
 #include <algorithm>
 #include <array>
 #include <hipblaslt/hipblaslt-ext.hpp>
-#include <map>
 #include <stdexcept>
 #include <tuple>
+
+#include "src/core/hip/blaslt_cache.hpp"
 
 namespace gufo::models::qwen_image_21::hip {
 namespace {
@@ -18,64 +17,38 @@ void Check(hipblasStatus_t status) {
                              std::to_string(status));
 }
 
-struct Plan {
-  hipblasLtMatmulDesc_t op{};
-  hipblasLtMatrixLayout_t weight{}, input{}, output{};
+struct Plan : core::hip::BlasLtPlan {
   hipblasLtMatmulPreference_t preference{};
-  hipblasLtMatmulHeuristicResult_t selected{};
-  bool usable{false};
   ~Plan() {
     if (preference)
       (void)hipblasLtMatmulPreferenceDestroy(preference);
-    if (output)
-      (void)hipblasLtMatrixLayoutDestroy(output);
-    if (input)
-      (void)hipblasLtMatrixLayoutDestroy(input);
-    if (weight)
-      (void)hipblasLtMatrixLayoutDestroy(weight);
-    if (op)
-      (void)hipblasLtMatmulDescDestroy(op);
   }
 };
 
 }  // namespace
 
-struct Gemm::Impl {
-  hipblasLtHandle_t handle{};
-  std::map<std::tuple<int, int, int, bool, int, std::int64_t, std::int64_t,
-                      std::int64_t>,
-           std::unique_ptr<Plan>>
-      plans;
-  Impl() { Check(hipblasLtCreate(&handle)); }
-  ~Impl() {
-    plans.clear();
-    if (handle)
-      (void)hipblasLtDestroy(handle);
-  }
+struct Gemm::Impl
+    : core::hip::BlasLtCache<std::tuple<int, int, int, bool, int, std::int64_t,
+                                        std::int64_t, std::int64_t>,
+                             Plan> {
+  Impl() { Check(Open()); }
   Plan& Resolve(int rows, int channels, int inner, bool float_output,
                 int batches = 1, std::int64_t weight_stride = 0,
                 std::int64_t input_stride = 0, std::int64_t output_stride = 0) {
     const auto key =
         std::make_tuple(rows, channels, inner, float_output, batches,
                         weight_stride, input_stride, output_stride);
-    if (const auto found = plans.find(key); found != plans.end())
-      return *found->second;
+    if (auto* found = Find(key))
+      return *found;
     auto plan = std::make_unique<Plan>();
-    Check(hipblasLtMatmulDescCreate(&plan->op, HIPBLAS_COMPUTE_32F, HIP_R_32F));
-    const hipblasOperation_t transpose = HIPBLAS_OP_T;
-    Check(hipblasLtMatmulDescSetAttribute(
-        plan->op, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
-    Check(hipblasLtMatrixLayoutCreate(&plan->weight, HIP_R_16BF, inner,
-                                      channels, inner));
-    Check(hipblasLtMatrixLayoutCreate(&plan->input, HIP_R_16BF, inner, rows,
-                                      inner));
-    Check(hipblasLtMatrixLayoutCreate(&plan->output,
-                                      float_output ? HIP_R_32F : HIP_R_16BF,
-                                      channels, rows, channels));
+    Check(plan->CreateOperation());
+    Check(plan->TransposeWeights());
+    Check(plan->CreateLayouts(HIP_R_16BF, float_output ? HIP_R_32F : HIP_R_16BF,
+                              rows, channels, inner));
     if (batches > 1) {
-      for (auto [layout, stride] : {std::pair{plan->weight, weight_stride},
-                                    {plan->input, input_stride},
-                                    {plan->output, output_stride}}) {
+      for (auto [layout, stride] : {std::pair{plan->a_layout, weight_stride},
+                                    {plan->x_layout, input_stride},
+                                    {plan->y_layout, output_stride}}) {
         Check(hipblasLtMatrixLayoutSetAttribute(
             layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batches,
             sizeof(batches)));
@@ -91,9 +64,8 @@ struct Gemm::Impl {
         sizeof(workspace)));
     std::array<hipblasLtMatmulHeuristicResult_t, 16> candidates{};
     int count = 0;
-    const auto status = hipblasLtMatmulAlgoGetHeuristic(
-        handle, plan->op, plan->weight, plan->input, plan->output, plan->output,
-        plan->preference, candidates.size(), candidates.data(), &count);
+    const auto status =
+        plan->Heuristics(handle, plan->preference, candidates, &count);
     if (status != HIPBLAS_STATUS_NOT_SUPPORTED)
       Check(status);
     // Measured on this model's 256/1024/4096-row DiT and 1024-row VAE shapes.
@@ -104,16 +76,14 @@ struct Gemm::Impl {
                      : rows >= 4096 ? 0
                                     : 1;
     if (status == HIPBLAS_STATUS_SUCCESS && count > 0) {
-      plan->selected = candidates[std::min(rank, count - 1)];
-      plan->usable = plan->selected.state == HIPBLAS_STATUS_SUCCESS &&
-                     plan->selected.workspaceSize == 0;
+      const auto& selected = candidates[std::min(rank, count - 1)];
+      plan->algorithm = selected.algo;
+      plan->usable = selected.state == HIPBLAS_STATUS_SUCCESS &&
+                     selected.workspaceSize == 0;
       if (plan->usable)
-        (void)hipblaslt_ext::getSolutionNameFromAlgo(handle,
-                                                     plan->selected.algo);
+        (void)hipblaslt_ext::getSolutionNameFromAlgo(handle, plan->algorithm);
     }
-    auto& result = *plan;
-    plans.emplace(key, std::move(plan));
-    return result;
+    return *Store(key, std::move(plan));
   }
 };
 
@@ -129,9 +99,10 @@ bool Gemm::Run(const void* weight, const void* input, void* output, int rows,
   if (!plan.usable)
     return false;
   const float alpha = 1, beta = 0;
-  Check(hipblasLtMatmul(impl_->handle, plan.op, &alpha, weight, plan.weight,
-                        input, plan.input, &beta, output, plan.output, output,
-                        plan.output, &plan.selected.algo, nullptr, 0, stream));
+  Check(hipblasLtMatmul(impl_->handle, plan.operation, &alpha, weight,
+                        plan.a_layout, input, plan.x_layout, &beta, output,
+                        plan.y_layout, output, plan.y_layout, &plan.algorithm,
+                        nullptr, 0, stream));
   return true;
 }
 
@@ -146,9 +117,10 @@ bool Gemm::RunBatched(const void* weight, const void* input, void* output,
   if (!plan.usable)
     return false;
   const float alpha = 1, beta = 0;
-  Check(hipblasLtMatmul(impl_->handle, plan.op, &alpha, weight, plan.weight,
-                        input, plan.input, &beta, output, plan.output, output,
-                        plan.output, &plan.selected.algo, nullptr, 0, stream));
+  Check(hipblasLtMatmul(impl_->handle, plan.operation, &alpha, weight,
+                        plan.a_layout, input, plan.x_layout, &beta, output,
+                        plan.y_layout, output, plan.y_layout, &plan.algorithm,
+                        nullptr, 0, stream));
   return true;
 }
 

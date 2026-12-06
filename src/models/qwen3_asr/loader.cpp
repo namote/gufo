@@ -4,58 +4,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "src/core/json.hpp"
 #include "src/core/platform/mapped_file.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::models::qwen3_asr {
 namespace {
-
-class MappedFile {
-public:
-  MappedFile() = default;
-  ~MappedFile() { Reset(); }
-
-  MappedFile(const MappedFile&) = delete;
-  MappedFile& operator=(const MappedFile&) = delete;
-  MappedFile(MappedFile&&) = delete;
-  MappedFile& operator=(MappedFile&&) = delete;
-
-  [[nodiscard]] bool Open(const std::filesystem::path& path) {
-    if (!mapped_.Open(path, platform::MapHint::kSequential, &open_error_))
-      return false;
-    data_ = mapped_.data;
-    size_ = mapped_.size;
-    return true;
-  }
-
-  [[nodiscard]] const std::string& open_error() const noexcept {
-    return open_error_;
-  }
-
-  [[nodiscard]] const std::byte* data() const noexcept {
-    return static_cast<const std::byte*>(data_);
-  }
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
-
-private:
-  void Reset() noexcept {
-    mapped_.Close();
-    data_ = nullptr;
-    size_ = 0;
-  }
-
-  platform::RawMappedFile mapped_;
-  std::string open_error_;
-  void* data_{nullptr};
-  std::size_t size_{0};
-};
 
 DType ParseDType(std::string_view name) noexcept {
   if (name == "F32") {
@@ -79,72 +38,45 @@ DType ParseDType(std::string_view name) noexcept {
   return DType::kUnknown;
 }
 
-std::uint64_t ReadLittleEndian64(const std::byte* bytes) noexcept {
-  std::uint64_t value = 0;
-  for (unsigned index = 0; index < 8; ++index) {
-    value |=
-        static_cast<std::uint64_t>(std::to_integer<unsigned char>(bytes[index]))
-        << (index * 8U);
-  }
-  return value;
-}
-
 bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
                      std::vector<std::shared_ptr<void>>* mappings,
                      std::vector<MappedRegion>* regions, std::string* error) {
-  auto mapping = std::make_shared<MappedFile>();
-  if (!mapping->Open(path) || mapping->size() < 8U) {
-    if (error != nullptr && !mapping->open_error().empty())
-      *error = "cannot open " + path.string() + ": " + mapping->open_error();
+  std::string open_error;
+  auto mapping = platform::RawMappedFile::OpenShared(
+      path, platform::MapHint::kSequential, &open_error);
+  if (!mapping || mapping->size < 8U) {
+    if (error != nullptr && !open_error.empty())
+      *error = "cannot open " + path.string() + ": " + open_error;
     return false;
   }
-  const std::uint64_t header_size = ReadLittleEndian64(mapping->data());
-  if (header_size == 0 || header_size > mapping->size() - 8U) {
-    return false;
-  }
-  json::Value header;
+  const auto* bytes = static_cast<const std::byte*>(mapping->data);
+  core::SafetensorsReader reader;
   try {
-    header = json::parse(
-        std::string_view(reinterpret_cast<const char*>(mapping->data() + 8),
-                         static_cast<std::size_t>(header_size)));
+    reader = core::SafetensorsReader::Read(bytes, mapping->size);
   } catch (const std::exception&) {
     return false;
   }
-  if (!header.is_object()) {
-    return false;
-  }
-
-  const std::uint64_t payload_offset = 8U + header_size;
+  const auto payload_offset = reader.payload_offset;
   const std::size_t before = store->size();
-  for (const auto& [name, specification] : header.members()) {
+  for (const auto& [name, specification] : reader.header.members()) {
     if (name == "__metadata__" || !specification.is_object()) {
       continue;
     }
-    Tensor tensor;
-    tensor.name = name;
-    tensor.dtype = ParseDType(specification.member_str("dtype"));
-    if (const json::Value* shape = specification.find("shape");
-        shape != nullptr && shape->is_array()) {
-      for (const auto& dimension : shape->items()) {
-        tensor.shape.push_back(dimension.as_size());
-      }
-    }
-    const json::Value* offsets = specification.find("data_offsets");
-    if (offsets == nullptr || !offsets->is_array() || offsets->size() != 2) {
+    auto layout = core::SafetensorsReader::DecodeOrScalar(specification);
+    if (!layout) {
       continue;
     }
-    const std::uint64_t begin = offsets->items()[0].as_size();
-    const std::uint64_t end = offsets->items()[1].as_size();
-    const auto elements = tensor.NumElements();
-    const std::size_t element_size = DTypeSize(tensor.dtype);
-    if (!elements.has_value() || element_size == 0 || begin >= end ||
-        end > mapping->size() - payload_offset ||
-        *elements > std::numeric_limits<std::uint64_t>::max() / element_size ||
-        end - begin != static_cast<std::uint64_t>(*elements) * element_size) {
+    const auto dtype = ParseDType(layout->dtype);
+    if (!layout->InBounds(reader.payload_size) ||
+        layout->begin == layout->end ||
+        !layout->MatchesBytes(DTypeSize(dtype))) {
       continue;
     }
-    tensor.data = mapping->data() + payload_offset + begin;
-    tensor.byte_count = end - begin;
+    Tensor tensor{.name = name,
+                  .dtype = dtype,
+                  .shape = std::move(layout->shape),
+                  .data = bytes + payload_offset + layout->begin,
+                  .byte_count = layout->end - layout->begin};
     if (!store->Add(std::move(tensor))) {
       return false;
     }
@@ -153,8 +85,8 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
     return false;
   }
   regions->push_back({
-      .data = mapping->data(),
-      .size = mapping->size(),
+      .data = bytes,
+      .size = mapping->size,
       .payload_offset = static_cast<std::size_t>(payload_offset),
   });
   mappings->push_back(std::move(mapping));

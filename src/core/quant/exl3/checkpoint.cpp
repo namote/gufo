@@ -11,6 +11,7 @@
 
 #include "src/core/json.hpp"
 #include "src/core/platform/mapped_file.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::quant::exl3 {
 
@@ -203,50 +204,30 @@ Checkpoint Checkpoint::Open(
     }
     const std::uint8_t* base = shard->file.data();
     const std::size_t size = shard->file.size();
-    std::uint64_t header_size = 0;
-    std::memcpy(&header_size, base, 8);
-    if (header_size == 0 || header_size > (64u << 20) ||
-        header_size > size - 8) {
-      Fail(path.string() + ": invalid safetensors header size");
-    }
-    const auto header = [&] {
+    const auto reader = [&] {
       try {
-        return json::parse(std::string_view(
-            reinterpret_cast<const char*>(base) + 8, header_size));
+        return core::SafetensorsReader::Read(base, size, 64U << 20);
       } catch (const std::exception& e) {
         Fail(path.string() + ": " + e.what());
       }
     }();
-    if (!header.is_object()) {
-      Fail(path.string() + ": safetensors header is not an object");
-    }
-    const std::size_t payload = size - 8 - header_size;
-    const std::uint8_t* payload_base = base + 8 + header_size;
-    for (const auto& [name, entry] : header.members()) {
-      if (name == "__metadata__") {
+    for (const auto& [name, entry] : reader.header.members()) {
+      if (name == "__metadata__")
         continue;
-      }
-      Tensor tensor;
-      tensor.dtype_name = entry.member_str("dtype");
-      tensor.dtype = ParseDType(tensor.dtype_name);
-      const json::Value* shape = entry.find("shape");
-      const json::Value* offsets = entry.find("data_offsets");
-      if (shape == nullptr || !shape->is_array() || offsets == nullptr ||
-          !offsets->is_array() || offsets->size() != 2) {
+      const auto layout = core::SafetensorsReader::Decode(
+          entry, [&](const auto& number) { return Integer(number, name); });
+      if (!layout)
         Fail(path.string() + ": invalid entry " + name);
-      }
-      for (const auto& dim : shape->items()) {
-        tensor.shape.push_back(Integer(dim, name + " shape"));
-      }
-      const auto begin = Integer(offsets->items()[0], name + " offset");
-      const auto end = Integer(offsets->items()[1], name + " offset");
-      if (begin > end || static_cast<std::uint64_t>(end) > payload) {
+      if (!layout->InBounds(reader.payload_size))
         Fail(path.string() + ": tensor " + name + " lies outside the payload");
-      }
-      tensor.data = payload_base + begin;
-      tensor.bytes = static_cast<std::size_t>(end - begin);
+      Tensor tensor;
+      tensor.dtype_name = layout->dtype;
+      tensor.dtype = ParseDType(tensor.dtype_name);
+      tensor.shape.assign(layout->shape.begin(), layout->shape.end());
+      tensor.data = base + reader.payload_offset + layout->begin;
+      tensor.bytes = layout->end - layout->begin;
       tensor.shard = static_cast<std::uint32_t>(checkpoint.shards_.size());
-      tensor.file_offset = 8 + header_size + begin;
+      tensor.file_offset = reader.payload_offset + layout->begin;
       const auto expected = indexed.find(name);
       if (expected != indexed.end() && expected->second != path.filename())
         Fail("tensor " + name + " is in the wrong indexed shard");

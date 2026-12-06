@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/json_file.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
@@ -114,61 +115,12 @@ std::uint64_t ReadSwapBytes() {
   return 0;
 }
 
-class DeviceBuffer {
+class DeviceBuffer : public core::hip::DeviceBuffer<> {
 public:
-  DeviceBuffer() = default;
-  ~DeviceBuffer() { Reset(); }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        bytes_(std::exchange(other.bytes_, 0)) {}
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      Reset();
-      data_ = std::exchange(other.data_, nullptr);
-      bytes_ = std::exchange(other.bytes_, 0);
-    }
-    return *this;
-  }
-
   bool Allocate(std::size_t bytes, std::string* error) {
-    Reset();
-    if (bytes == 0) {
-      return true;
-    }
-    const hipError_t status = hipMalloc(&data_, bytes);
-    if (status != hipSuccess) {
-      SetError(error, HipError("hipMalloc MiniMax H3 VisualVAE", status));
-      return false;
-    }
-    bytes_ = bytes;
-    return true;
+    return core::hip::DeviceBuffer<>::Allocate(
+        bytes, error, "hipMalloc MiniMax H3 VisualVAE");
   }
-
-  void Reset() noexcept {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-      data_ = nullptr;
-    }
-    bytes_ = 0;
-  }
-
-  template<typename T>
-  [[nodiscard]] T* As() noexcept {
-    return static_cast<T*>(data_);
-  }
-  template<typename T>
-  [[nodiscard]] const T* As() const noexcept {
-    return static_cast<const T*>(data_);
-  }
-  [[nodiscard]] void* data() noexcept { return data_; }
-  [[nodiscard]] const void* data() const noexcept { return data_; }
-  [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
-
-private:
-  void* data_{nullptr};
-  std::size_t bytes_{0};
 };
 
 bool HasShape(const TensorDescriptor& descriptor, DType dtype,

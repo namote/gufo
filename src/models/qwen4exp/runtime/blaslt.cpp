@@ -31,38 +31,14 @@ bool OwnBf16(hipDataType type, int m, int k, std::uint32_t hidden) {
 
 }  // namespace
 
-struct BlasLt::Plan {
-  hipblasLtMatmulDesc_t operation{nullptr};
-  hipblasLtMatrixLayout_t weights{nullptr};
-  hipblasLtMatrixLayout_t input{nullptr};
-  hipblasLtMatrixLayout_t output{nullptr};
-  hipblasLtMatmulAlgo_t algorithm{};
-
-  ~Plan() {
-    if (output != nullptr)
-      (void)hipblasLtMatrixLayoutDestroy(output);
-    if (input != nullptr)
-      (void)hipblasLtMatrixLayoutDestroy(input);
-    if (weights != nullptr)
-      (void)hipblasLtMatrixLayoutDestroy(weights);
-    if (operation != nullptr)
-      (void)hipblasLtMatmulDescDestroy(operation);
-  }
-};
-
-BlasLt::~BlasLt() {
-  plans_.clear();
-  if (handle_ != nullptr) {
-    (void)hipblasLtDestroy(handle_);
-  }
-}
+BlasLt::~BlasLt() = default;
 
 std::unique_ptr<BlasLt> BlasLt::Create(hipStream_t stream, std::string* error,
                                        std::uint32_t hidden) {
   std::unique_ptr<BlasLt> blas(new BlasLt());
   blas->stream_ = stream;
   blas->hidden_ = hidden;
-  if (hipblasLtCreate(&blas->handle_) != HIPBLAS_STATUS_SUCCESS) {
+  if (blas->cache_.Open() != HIPBLAS_STATUS_SUCCESS) {
     AssignError(error, "hipblasLtCreate failed");
     return nullptr;
   }
@@ -73,22 +49,13 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
                                                int k,
                                                std::string* error) const {
   auto p = std::make_unique<Plan>();
-  const hipblasOperation_t transpose = HIPBLAS_OP_T;
   const hipblasOperation_t normal = HIPBLAS_OP_N;
-  if (hipblasLtMatmulDescCreate(&p->operation, HIPBLAS_COMPUTE_32F,
-                                HIP_R_32F) != HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatmulDescSetAttribute(
-          p->operation, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose,
-          sizeof(transpose)) != HIPBLAS_STATUS_SUCCESS ||
+  if (p->CreateOperation() != HIPBLAS_STATUS_SUCCESS ||
+      p->TransposeWeights() != HIPBLAS_STATUS_SUCCESS ||
       hipblasLtMatmulDescSetAttribute(
           p->operation, HIPBLASLT_MATMUL_DESC_TRANSB, &normal,
           sizeof(normal)) != HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatrixLayoutCreate(&p->weights, type, k, m, k) !=
-          HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatrixLayoutCreate(&p->input, type, k, n, k) !=
-          HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatrixLayoutCreate(&p->output, HIP_R_32F, m, n, m) !=
-          HIPBLAS_STATUS_SUCCESS) {
+      p->CreateLayouts(type, HIP_R_32F, n, m, k) != HIPBLAS_STATUS_SUCCESS) {
     AssignError(error, "hipBLASLt descriptor creation failed");
     return nullptr;
   }
@@ -98,8 +65,8 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
   const auto usable = [&](hipblasLtMatmulAlgo_t& algorithm) {
     std::size_t workspace = 0;
     return hipblaslt_ext::matmulIsAlgoSupported(
-               handle_, p->operation, &one, p->weights, p->input, &zero,
-               p->output, p->output, algorithm,
+               cache_.handle, p->operation, &one, p->a_layout, p->x_layout,
+               &zero, p->y_layout, p->y_layout, algorithm,
                workspace) == HIPBLAS_STATUS_SUCCESS &&
            workspace == 0;
   };
@@ -117,9 +84,8 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
       sizeof(workspace));
   std::array<hipblasLtMatmulHeuristicResult_t, 16> candidates{};
   int count = 0;
-  const auto status = hipblasLtMatmulAlgoGetHeuristic(
-      handle_, p->operation, p->weights, p->input, p->output, p->output,
-      preference, candidates.size(), candidates.data(), &count);
+  const auto status =
+      p->Heuristics(cache_.handle, preference, candidates, &count);
   (void)hipblasLtMatmulPreferenceDestroy(preference);
 
   if (status == HIPBLAS_STATUS_SUCCESS) {
@@ -174,10 +140,10 @@ BlasLt::Plan* BlasLt::FindPlan(hipDataType type, int m, int n, int k,
   // Exact dimensions prevent the first ragged request from determining
   // which kernel later requests in the same size bucket receive.
   const std::array<int, 4> key{static_cast<int>(type), m, n, k};
-  auto& p = plans_[key];
-  if (!p)
-    p = MakePlan(type, m, n, k, error);
-  return p.get();
+  if (auto* p = cache_.Find(key))
+    return p;
+  auto plan = MakePlan(type, m, n, k, error);
+  return plan ? cache_.Store(key, std::move(plan)) : nullptr;
 }
 
 bool BlasLt::UsesOwnKernel(hipDataType type, int m, int k,
@@ -196,9 +162,9 @@ bool BlasLt::Run(Plan& p, const void* weights, const void* input, float* out,
                  std::string* error) {
   const float one = 1.0F;
   const float zero = 0.0F;
-  if (hipblasLtMatmul(handle_, p.operation, &one, weights, p.weights, input,
-                      p.input, &zero, out, p.output, out, p.output,
-                      &p.algorithm, nullptr, 0,
+  if (hipblasLtMatmul(cache_.handle, p.operation, &one, weights, p.a_layout,
+                      input, p.x_layout, &zero, out, p.y_layout, out,
+                      p.y_layout, &p.algorithm, nullptr, 0,
                       stream_) != HIPBLAS_STATUS_SUCCESS) {
     AssignError(error, "hipBLASLt GEMM failed");
     return false;

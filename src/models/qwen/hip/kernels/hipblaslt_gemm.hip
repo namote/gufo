@@ -2,6 +2,7 @@
 #include <hipblaslt/hipblaslt.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/blaslt_cache.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/hipblaslt_plan_database.hpp"
 #include "src/core/hip/hip_utils.hpp"
@@ -37,41 +39,16 @@ constexpr std::size_t kHipblasLtTallRank = 5;
 constexpr std::size_t kMaxPersistedWorkspaceBytes = 256ULL * 1024 * 1024;
 constexpr double kTuningPromotionRatio = 0.98;
 
-struct HipblasLtPlan {
+struct HipblasLtPlan : core::hip::BlasLtPlan {
   std::size_t batch_size{0};
   std::size_t m{0};
   std::size_t k{0};
-  hipblasLtMatmulDesc_t operation{nullptr};
-  hipblasLtMatrixLayout_t a_layout{nullptr};
-  hipblasLtMatrixLayout_t x_layout{nullptr};
-  hipblasLtMatrixLayout_t y_layout{nullptr};
-  hipblasLtMatmulAlgo_t algorithm{};
-  std::size_t workspace_bytes{0};
   std::uint64_t median_nanoseconds{0};
   std::string solution_name;
   std::string kernel_name;
   std::string source{"heuristic"};
   std::string persistent_cache_status{"disabled"};
   double resolution_us{0.0};
-
-  HipblasLtPlan() = default;
-  HipblasLtPlan(const HipblasLtPlan&) = delete;
-  HipblasLtPlan& operator=(const HipblasLtPlan&) = delete;
-
-  ~HipblasLtPlan() {
-    if (a_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(a_layout);
-    }
-    if (x_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(x_layout);
-    }
-    if (y_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(y_layout);
-    }
-    if (operation != nullptr) {
-      (void)hipblasLtMatmulDescDestroy(operation);
-    }
-  }
 };
 
 [[nodiscard]] std::size_t SelectHipblasLtHeuristicRank(
@@ -104,24 +81,11 @@ struct HipblasLtPlan {
   plan->m = m;
   plan->k = k;
 
-  if (hipblasLtMatmulDescCreate(&plan->operation, HIPBLAS_COMPUTE_32F,
-                                HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) {
+  if (plan->CreateOperation() != HIPBLAS_STATUS_SUCCESS ||
+      plan->TransposeWeights() != HIPBLAS_STATUS_SUCCESS ||
+      plan->CreateLayouts(HIP_R_16BF, HIP_R_32F, batch_size, m, k) !=
+          HIPBLAS_STATUS_SUCCESS)
     return nullptr;
-  }
-  const hipblasOperation_t transpose = HIPBLAS_OP_T;
-  if (hipblasLtMatmulDescSetAttribute(
-          plan->operation, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose,
-          sizeof(transpose)) != HIPBLAS_STATUS_SUCCESS) {
-    return nullptr;
-  }
-  if (hipblasLtMatrixLayoutCreate(&plan->a_layout, HIP_R_16BF, k, m, k) !=
-          HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatrixLayoutCreate(&plan->x_layout, HIP_R_16BF, k, batch_size,
-                                  k) != HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatrixLayoutCreate(&plan->y_layout, HIP_R_32F, m, batch_size,
-                                  m) != HIPBLAS_STATUS_SUCCESS) {
-    return nullptr;
-  }
   return plan;
 }
 
@@ -249,10 +213,7 @@ struct HipblasLtPlan {
   int result_count = 0;
   const auto heuristic_status =
       preference_status == HIPBLAS_STATUS_SUCCESS
-          ? hipblasLtMatmulAlgoGetHeuristic(
-                handle, plan.operation, plan.a_layout, plan.x_layout,
-                plan.y_layout, plan.y_layout, preference,
-                static_cast<int>(results.size()), results.data(), &result_count)
+          ? plan.Heuristics(handle, preference, results, &result_count)
           : preference_status;
   (void)hipblasLtMatmulPreferenceDestroy(preference);
 
@@ -326,25 +287,21 @@ struct HipblasLtPlan {
 
 }  // namespace
 
-struct HipblasLtGemm::Impl {
+struct HipblasLtGemm::Impl
+    : core::hip::BlasLtCache<std::array<std::size_t, 3>, HipblasLtPlan> {
   struct PlanLookup {
     HipblasLtPlan* plan{nullptr};
     bool cache_hit{false};
   };
 
-  hipblasLtHandle_t handle{nullptr};
-  void* workspace{nullptr};
-  std::size_t workspace_capacity{0};
   detail::HipblasLtPlanDatabaseKey database_key;
   detail::HipblasLtPlanDatabase database;
   bool database_loaded{false};
   bool solution_library_ready{false};
   std::string database_status{"disabled"};
-  std::vector<std::unique_ptr<HipblasLtPlan>> plans;
 
   explicit Impl(const HipblasLtGemmOptions& options) {
-    if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
-      handle = nullptr;
+    if (Open() != HIPBLAS_STATUS_SUCCESS) {
       return;
     }
     database_key = CurrentPlanDatabaseKey(handle);
@@ -372,39 +329,21 @@ struct HipblasLtGemm::Impl {
     }
     requested_workspace =
         std::min(requested_workspace, kMaxPersistedWorkspaceBytes);
-    if (requested_workspace > 0 &&
-        hipMalloc(&workspace, requested_workspace) == hipSuccess) {
-      workspace_capacity = requested_workspace;
-    }
-  }
-
-  ~Impl() {
-    plans.clear();
-    if (workspace != nullptr) {
-      (void)hipFree(workspace);
-    }
-    if (handle != nullptr) {
-      (void)hipblasLtDestroy(handle);
-    }
+    ReserveWorkspace(requested_workspace);
   }
 
   [[nodiscard]] PlanLookup GetPlan(std::size_t batch_size, std::size_t m,
                                    std::size_t k) {
-    const auto existing = std::ranges::find_if(plans, [&](const auto& plan) {
-      return plan->batch_size == batch_size && plan->m == m && plan->k == k;
-    });
-    if (existing != plans.end()) {
-      return {.plan = existing->get(), .cache_hit = true};
-    }
+    const std::array key{batch_size, m, k};
+    if (auto* existing = Find(key))
+      return {.plan = existing, .cache_hit = true};
     auto plan = CreateHipblasLtPlan(
         handle, batch_size, m, k, database_loaded ? &database : nullptr,
         database_status, workspace_capacity, &solution_library_ready);
     if (plan == nullptr) {
       return {};
     }
-    auto* result = plan.get();
-    plans.push_back(std::move(plan));
-    return {.plan = result, .cache_hit = false};
+    return {.plan = Store(key, std::move(plan)), .cache_hit = false};
   }
 };
 
@@ -676,18 +615,7 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
   plan->source = "tuned";
   plan->persistent_cache_status = "tuned";
 
-  const auto existing =
-      std::ranges::find_if(impl_->plans, [&](const auto& candidate) {
-        return candidate->batch_size == batch_size && candidate->m == m &&
-               candidate->k == k;
-      });
-  HipblasLtPlan* installed = plan.get();
-  if (existing == impl_->plans.end()) {
-    impl_->plans.push_back(std::move(plan));
-  } else {
-    *existing = std::move(plan);
-    installed = existing->get();
-  }
+  HipblasLtPlan* installed = impl_->Store({batch_size, m, k}, std::move(plan));
 
   if (result != nullptr) {
     *result = {
@@ -722,8 +650,8 @@ bool HipblasLtGemm::SavePlans(const std::string& path,
       .key = impl_->database_key,
       .records = {},
   };
-  database.records.reserve(impl_->plans.size());
-  for (const auto& plan : impl_->plans) {
+  database.records.reserve(impl_->plans().size());
+  for (const auto& [key, plan] : impl_->plans()) {
     const int algorithm_id = hipblaslt_ext::getIndexFromAlgo(plan->algorithm);
     if (algorithm_id < 0) {
       continue;

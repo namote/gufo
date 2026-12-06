@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/models/minimax_h3/attention.hip.hpp"
@@ -104,74 +105,7 @@ bool ValidateTarget(int* device, std::string* error) {
   return true;
 }
 
-class DeviceBuffer {
-public:
-  DeviceBuffer() = default;
-  ~DeviceBuffer() { Reset(); }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        bytes_(std::exchange(other.bytes_, 0)),
-        owned_(std::exchange(other.owned_, false)) {}
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      Reset();
-      data_ = std::exchange(other.data_, nullptr);
-      bytes_ = std::exchange(other.bytes_, 0);
-      owned_ = std::exchange(other.owned_, false);
-    }
-    return *this;
-  }
-
-  bool Allocate(std::size_t bytes, std::string* error) {
-    Reset();
-    if (bytes == 0) {
-      return true;
-    }
-    const hipError_t status = hipMalloc(&data_, bytes);
-    if (status != hipSuccess) {
-      SetError(error, HipError("hipMalloc", status));
-      return false;
-    }
-    bytes_ = bytes;
-    owned_ = true;
-    return true;
-  }
-
-  void Alias(void* data, std::size_t bytes) noexcept {
-    Reset();
-    data_ = data;
-    bytes_ = bytes;
-    owned_ = false;
-  }
-
-  void Reset() noexcept {
-    if (data_ != nullptr && owned_) {
-      (void)hipFree(data_);
-    }
-    data_ = nullptr;
-    bytes_ = 0;
-    owned_ = false;
-  }
-
-  template<typename T>
-  [[nodiscard]] T* As() noexcept {
-    return static_cast<T*>(data_);
-  }
-  template<typename T>
-  [[nodiscard]] const T* As() const noexcept {
-    return static_cast<const T*>(data_);
-  }
-  [[nodiscard]] void* data() noexcept { return data_; }
-  [[nodiscard]] const void* data() const noexcept { return data_; }
-  [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
-
-private:
-  void* data_{nullptr};
-  std::size_t bytes_{0};
-  bool owned_{false};
-};
+using DeviceBuffer = core::hip::DeviceBuffer<>;
 
 struct WorkspaceRegion {
   std::size_t offset{0};

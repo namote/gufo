@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/embedding_gemma2/hip/audio_runtime.hpp"
 #include "src/models/embedding_gemma2/loader.hpp"
@@ -18,20 +19,8 @@ namespace gufo::models::embedding_gemma2::hip {
 namespace {
 constexpr std::size_t kMaxFrames = 2999;
 constexpr std::size_t kMaxTokens = (kMaxFrames + 3) / 4;
-struct Buffer {
-  float* data{nullptr};
-  Buffer() = default;
-  explicit Buffer(std::size_t count) {
-    HIP_CHECK(hipMalloc(&data, count * sizeof(float)));
-  }
-  ~Buffer() {
-    if (data)
-      gufo::hip::LogCleanupError(hipFree(data));
-  }
-  Buffer(const Buffer&) = delete;
-  Buffer& operator=(const Buffer&) = delete;
-  Buffer(Buffer&& other) noexcept : data(std::exchange(other.data, nullptr)) {}
-};
+using Buffer = core::hip::DeviceBuffer<float, core::hip::FreeError::kIgnore,
+                                       gufo::hip::LogCleanupError>;
 __device__ float Sum(float v) {
   for (int d = 16; d; d >>= 1)
     v += __shfl_xor(v, d, 32);
@@ -210,7 +199,7 @@ struct AudioRuntime::Impl {
   }
   explicit Impl(hipStream_t supplied) : stream(supplied) {}
   const float* W(const std::string& name) const {
-    return weights.at(name).data;
+    return weights.at(name).get();
   }
   void Gemm(const std::string& name, const float* x, float* y, int n, int m,
             int width) {
@@ -221,9 +210,9 @@ struct AudioRuntime::Impl {
   void Linear(const std::string& name, const float* x, float* y, int n, int m,
               int width) {
     Clip<<<(n * width + 255) / 256, 256, 0, stream>>>(
-        x, normed.data, n * width, scalars.at(name + ".input_min"),
+        x, normed.get(), n * width, scalars.at(name + ".input_min"),
         scalars.at(name + ".input_max"));
-    Gemm(name + ".linear.weight", normed.data, y, n, m, width);
+    Gemm(name + ".linear.weight", normed.get(), y, n, m, width);
     Clip<<<(n * m + 255) / 256, 256, 0, stream>>>(
         y, y, n * m, scalars.at(name + ".output_min"),
         scalars.at(name + ".output_max"));
@@ -234,18 +223,18 @@ struct AudioRuntime::Impl {
                                width, false, clipped);
   }
   void Add(const float* x, int n, float scale = 1) {
-    Residual<<<(n * 1024 + 255) / 256, 256, 0, stream>>>(state.data, x,
+    Residual<<<(n * 1024 + 255) / 256, 256, 0, stream>>>(state.get(), x,
                                                          n * 1024, scale);
   }
   void FeedForward(const std::string& p, int n) {
-    Normalize(state.data, p + "pre_layer_norm.weight", update.data, n, 1024,
+    Normalize(state.get(), p + "pre_layer_norm.weight", update.get(), n, 1024,
               true);
-    Linear(p + "ffw_layer_1", update.data, temp.data, n, 4096, 1024);
-    Activate<<<(n * 4096 + 255) / 256, 256, 0, stream>>>(temp.data, n * 4096);
-    Linear(p + "ffw_layer_2", temp.data, update.data, n, 1024, 4096);
-    Normalize(update.data, p + "post_layer_norm.weight", update.data, n, 1024,
+    Linear(p + "ffw_layer_1", update.get(), temp.get(), n, 4096, 1024);
+    Activate<<<(n * 4096 + 255) / 256, 256, 0, stream>>>(temp.get(), n * 4096);
+    Linear(p + "ffw_layer_2", temp.get(), update.get(), n, 1024, 4096);
+    Normalize(update.get(), p + "post_layer_norm.weight", update.get(), n, 1024,
               true);
-    Add(update.data, n, 0.5F);
+    Add(update.get(), n, 0.5F);
   }
 };
 
@@ -269,10 +258,11 @@ AudioRuntime::AudioRuntime(const std::string& model_dir, hipStream_t stream)
     if (expected.shape.empty()) {
       a.scalars.emplace(expected.name, values[0]);
     } else {
-      auto [it, inserted] = a.weights.try_emplace(expected.name, count);
+      auto [it, inserted] = a.weights.try_emplace(
+          expected.name, count, core::hip::EmptyAllocation::kAllocate);
       (void)inserted;
-      HIP_CHECK(hipMemcpy(it->second.data, values.data(), count * sizeof(float),
-                          hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemcpy(it->second.get(), values.data(),
+                          count * sizeof(float), hipMemcpyHostToDevice));
     }
   }
   std::vector<float> positions(13 * 1024);
@@ -286,7 +276,7 @@ AudioRuntime::AudioRuntime(const std::string& model_dir, hipStream_t stream)
       positions[t * 1024 + d + 512] = std::cos(angle);
     }
   }
-  HIP_CHECK(hipMemcpy(a.positions.data, positions.data(),
+  HIP_CHECK(hipMemcpy(a.positions.get(), positions.data(),
                       positions.size() * sizeof(float), hipMemcpyHostToDevice));
 }
 AudioRuntime::~AudioRuntime() = default;
@@ -303,60 +293,60 @@ const float* AudioRuntime::Run(const AudioFeatures& features,
       features.values.size() != static_cast<std::size_t>(frames) * 128)
     throw std::invalid_argument(
         "embedding_gemma2: invalid audio feature shape");
-  HIP_CHECK(hipMemcpyAsync(a.input.data, features.values.data(),
+  HIP_CHECK(hipMemcpyAsync(a.input.get(), features.values.data(),
                            features.values.size() * sizeof(float),
                            hipMemcpyHostToDevice, a.stream));
   const auto* s = "audio_tower.subsample_conv_projection.";
   Conv2d<<<(n0 * 64 * 128 + 255) / 256, 256, 0, a.stream>>>(
-      a.input.data, a.W(std::string(s) + "layer0.conv.weight"), a.conv0.data,
+      a.input.get(), a.W(std::string(s) + "layer0.conv.weight"), a.conv0.get(),
       frames, 128, 1, 128, valid_frames);
-  Norm<<<n0 * 64, 32, 0, a.stream>>>(a.conv0.data,
+  Norm<<<n0 * 64, 32, 0, a.stream>>>(a.conv0.get(),
                                      a.W(std::string(s) + "layer0.norm.weight"),
-                                     a.conv0.data, 128, true);
+                                     a.conv0.get(), 128, true);
   Conv2d<<<(n * 32 * 32 + 255) / 256, 256, 0, a.stream>>>(
-      a.conv0.data, a.W(std::string(s) + "layer1.conv.weight"), a.conv1.data,
+      a.conv0.get(), a.W(std::string(s) + "layer1.conv.weight"), a.conv1.get(),
       n0, 64, 128, 32, (valid_frames + 1) / 2);
-  Norm<<<n * 32, 32, 0, a.stream>>>(a.conv1.data,
+  Norm<<<n * 32, 32, 0, a.stream>>>(a.conv1.get(),
                                     a.W(std::string(s) + "layer1.norm.weight"),
-                                    a.conv1.data, 32, true);
-  a.Gemm(std::string(s) + "input_proj_linear.weight", a.conv1.data,
-         a.state.data, n, 1024, 1024);
+                                    a.conv1.get(), 32, true);
+  a.Gemm(std::string(s) + "input_proj_linear.weight", a.conv1.get(),
+         a.state.get(), n, 1024, 1024);
   for (int layer = 0; layer < 12; ++layer) {
     const std::string p = "audio_tower.layers." + std::to_string(layer) + ".";
     a.FeedForward(p + "feed_forward1.", n);
-    a.Normalize(a.state.data, p + "norm_pre_attn.weight", a.update.data, n,
+    a.Normalize(a.state.get(), p + "norm_pre_attn.weight", a.update.get(), n,
                 1024, true);
-    a.Linear(p + "self_attn.q_proj", a.update.data, a.q.data, n, 1024, 1024);
-    a.Linear(p + "self_attn.k_proj", a.update.data, a.k.data, n, 1024, 1024);
-    a.Linear(p + "self_attn.v_proj", a.update.data, a.v.data, n, 1024, 1024);
-    a.Gemm(p + "self_attn.relative_k_proj.weight", a.positions.data,
-           a.relative.data, 13, 1024, 1024);
+    a.Linear(p + "self_attn.q_proj", a.update.get(), a.q.get(), n, 1024, 1024);
+    a.Linear(p + "self_attn.k_proj", a.update.get(), a.k.get(), n, 1024, 1024);
+    a.Linear(p + "self_attn.v_proj", a.update.get(), a.v.get(), n, 1024, 1024);
+    a.Gemm(p + "self_attn.relative_k_proj.weight", a.positions.get(),
+           a.relative.get(), 13, 1024, 1024);
     Attention<<<dim3(n, 8), 32, 0, a.stream>>>(
-        a.q.data, a.k.data, a.v.data, a.relative.data,
-        a.W(p + "self_attn.per_dim_scale"), a.context.data, n, valid);
-    a.Linear(p + "self_attn.post", a.context.data, a.update.data, n, 1024,
+        a.q.get(), a.k.get(), a.v.get(), a.relative.get(),
+        a.W(p + "self_attn.per_dim_scale"), a.context.get(), n, valid);
+    a.Linear(p + "self_attn.post", a.context.get(), a.update.get(), n, 1024,
              1024);
-    a.Normalize(a.update.data, p + "norm_post_attn.weight", a.update.data, n,
+    a.Normalize(a.update.get(), p + "norm_post_attn.weight", a.update.get(), n,
                 1024, true);
-    a.Add(a.update.data, n);
-    a.Normalize(a.state.data, p + "lconv1d.pre_layer_norm.weight",
-                a.update.data, n);
-    a.Linear(p + "lconv1d.linear_start", a.update.data, a.temp.data, n, 2048,
+    a.Add(a.update.get(), n);
+    a.Normalize(a.state.get(), p + "lconv1d.pre_layer_norm.weight",
+                a.update.get(), n);
+    a.Linear(p + "lconv1d.linear_start", a.update.get(), a.temp.get(), n, 2048,
              1024);
-    Glu<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(a.temp.data,
-                                                      a.context.data, n);
+    Glu<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(a.temp.get(),
+                                                      a.context.get(), n);
     Depthwise<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(
-        a.context.data, a.W(p + "lconv1d.depthwise_conv1d.weight"),
-        a.update.data, n);
-    a.Normalize(a.update.data, p + "lconv1d.conv_norm.weight", a.update.data, n,
-                1024, true);
-    Activate<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(a.update.data,
+        a.context.get(), a.W(p + "lconv1d.depthwise_conv1d.weight"),
+        a.update.get(), n);
+    a.Normalize(a.update.get(), p + "lconv1d.conv_norm.weight", a.update.get(),
+                n, 1024, true);
+    Activate<<<(n * 1024 + 255) / 256, 256, 0, a.stream>>>(a.update.get(),
                                                            n * 1024);
-    a.Linear(p + "lconv1d.linear_end", a.update.data, a.temp.data, n, 1024,
+    a.Linear(p + "lconv1d.linear_end", a.update.get(), a.temp.get(), n, 1024,
              1024);
-    a.Add(a.temp.data, n);
+    a.Add(a.temp.get(), n);
     a.FeedForward(p + "feed_forward2.", n);
-    a.Normalize(a.state.data, p + "norm_out.weight", a.state.data, n, 1024,
+    a.Normalize(a.state.get(), p + "norm_out.weight", a.state.get(), n, 1024,
                 true);
     if (is_cancelled) {
       HIP_CHECK(hipStreamSynchronize(a.stream));
@@ -364,17 +354,17 @@ const float* AudioRuntime::Run(const AudioFeatures& features,
         throw std::runtime_error("audio encoding cancelled");
     }
   }
-  a.Gemm("audio_tower.output_proj.weight", a.state.data, a.projected.data, n,
+  a.Gemm("audio_tower.output_proj.weight", a.state.get(), a.projected.get(), n,
          1536, 1024);
   Bias<<<(n * 1536 + 255) / 256, 256, 0, a.stream>>>(
-      a.projected.data, a.W("audio_tower.output_proj.bias"), n);
-  a.Normalize(a.projected.data, "", a.normed.data, valid, 1536);
-  a.Gemm("embed_audio.embedding_projection.weight", a.normed.data,
-         a.features.data, valid, 512, 1536);
+      a.projected.get(), a.W("audio_tower.output_proj.bias"), n);
+  a.Normalize(a.projected.get(), "", a.normed.get(), valid, 1536);
+  a.Gemm("embed_audio.embedding_projection.weight", a.normed.get(),
+         a.features.get(), valid, 512, 1536);
   HIP_CHECK(hipGetLastError());
-  return a.features.data;
+  return a.features.get();
 }
 const float* AudioRuntime::encoded_states() const {
-  return impl_->projected.data;
+  return impl_->projected.get();
 }
 }  // namespace gufo::models::embedding_gemma2::hip

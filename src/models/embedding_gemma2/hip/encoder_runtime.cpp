@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/embedding_gemma2/batch_scheduler.hpp"
 #include "src/models/embedding_gemma2/hip/audio_runtime.hpp"
@@ -23,56 +24,26 @@
 namespace gufo::models::embedding_gemma2::hip {
 namespace {
 
-/// Owning device allocation.
-class DeviceBuffer {
+using Storage =
+    core::hip::DeviceBuffer<std::byte, core::hip::FreeError::kIgnore,
+                            gufo::hip::LogCleanupError>;
+
+class DeviceBuffer : public Storage {
 public:
   DeviceBuffer() = default;
-  explicit DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
-    HIP_CHECK(hipMalloc(&data_, bytes));
-  }
-  ~DeviceBuffer() {
-    if (data_ != nullptr) {
-      gufo::hip::LogCleanupError(hipFree(data_));
-    }
-  }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        bytes_(std::exchange(other.bytes_, 0)) {}
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      if (data_ != nullptr) {
-        gufo::hip::LogCleanupError(hipFree(data_));
-      }
-      data_ = std::exchange(other.data_, nullptr);
-      bytes_ = std::exchange(other.bytes_, 0);
-    }
-    return *this;
-  }
-
-  template<typename T = void>
-  [[nodiscard]] T* get() const {
-    return static_cast<T*>(data_);
-  }
-  [[nodiscard]] std::size_t bytes() const { return bytes_; }
-
+  explicit DeviceBuffer(std::size_t bytes)
+      : Storage(bytes, core::hip::EmptyAllocation::kAllocate) {}
   void Upload(std::size_t offset, const void* host, std::size_t bytes) const {
-    HIP_CHECK(hipMemcpy(static_cast<std::byte*>(data_) + offset, host, bytes,
-                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(get() + offset, host, bytes, hipMemcpyHostToDevice));
   }
 
   /// Queues the copy on `stream`, ordered with the kernels that read it. The
   /// host memory must stay valid until the stream is synchronized.
   void UploadAsync(std::size_t offset, const void* host, std::size_t bytes,
                    hipStream_t stream) const {
-    HIP_CHECK(hipMemcpyAsync(static_cast<std::byte*>(data_) + offset, host,
-                             bytes, hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(get() + offset, host, bytes, hipMemcpyHostToDevice,
+                             stream));
   }
-
-private:
-  void* data_{nullptr};
-  std::size_t bytes_{0};
 };
 
 /// Concatenates BF16 tensors row-wise into one device buffer. The tensors
@@ -339,49 +310,47 @@ void EncoderRuntime::Impl::RunVision(const ImagePatches& image,
   const std::size_t n = std::size_t{image.rows} * image.columns;
   v.pixels.UploadAsync(0, image.pixels.data(),
                        image.pixels.size() * sizeof(float), stream);
-  LaunchVisionPixels(v.pixels.get<float>(), v.pixels_bf16.get(), n * 768,
+  LaunchVisionPixels(v.pixels.As<float>(), v.pixels_bf16.get(), n * 768,
                      stream);
-  LaunchGemmBf16(blas, v.input.get(), v.pixels_bf16.get(), v.temp.get<float>(),
+  LaunchGemmBf16(blas, v.input.get(), v.pixels_bf16.get(), v.temp.As<float>(),
                  n, 768, 768, stream);
-  LaunchVisionPositions(v.temp.get<float>(), v.position_table.get(),
-                        v.state.get<float>(), n, image.columns, stream);
+  LaunchVisionPositions(v.temp.As<float>(), v.position_table.get(),
+                        v.state.As<float>(), n, image.columns, stream);
   for (const auto& layer : v.layers) {
-    LaunchRmsNormToBf16(v.state.get<float>(), layer.input_norm.get(),
+    LaunchRmsNormToBf16(v.state.As<float>(), layer.input_norm.get(),
                         v.normed.get(), n, 768, 1e-6F, stream);
-    LaunchGemmBf16(blas, layer.qkv.get(), v.normed.get(), v.qkv.get<float>(), n,
+    LaunchGemmBf16(blas, layer.qkv.get(), v.normed.get(), v.qkv.As<float>(), n,
                    2304, 768, stream);
-    LaunchVisionQkv(v.qkv.get<float>(), layer.query_norm.get(),
+    LaunchVisionQkv(v.qkv.As<float>(), layer.query_norm.get(),
                     layer.key_norm.get(), v.query.get(), v.key.get(),
                     v.value.get(), n, image.columns, stream);
     LaunchVisionAttention(v.query.get(), v.key.get(), v.value.get(),
                           v.context.get(), n, stream);
     LaunchGemmBf16(blas, layer.output.get(), v.context.get(),
-                   v.temp.get<float>(), n, 768, 768, stream);
-    LaunchRmsNormResidual(v.temp.get<float>(), layer.post_attention_norm.get(),
-                          v.state.get<float>(), n, 768, 1e-6F, stream);
-    LaunchRmsNormToBf16(v.state.get<float>(), layer.pre_feedforward_norm.get(),
+                   v.temp.As<float>(), n, 768, 768, stream);
+    LaunchRmsNormResidual(v.temp.As<float>(), layer.post_attention_norm.get(),
+                          v.state.As<float>(), n, 768, 1e-6F, stream);
+    LaunchRmsNormToBf16(v.state.As<float>(), layer.pre_feedforward_norm.get(),
                         v.normed.get(), n, 768, 1e-6F, stream);
     for (std::size_t row = 0; row < n; row += kChunkTokens) {
       const std::size_t count = std::min(kChunkTokens, n - row);
       LaunchGemmBf16(blas, layer.gate_up.get(),
-                     v.normed.get<std::uint16_t>() + row * 768,
-                     v.gate_up.get<float>(), count, 6144, 768, stream);
-      LaunchGeglu(v.gate_up.get<float>(),
-                  v.act.get<std::uint16_t>() + row * 3072, count, 3072, stream);
+                     v.normed.As<std::uint16_t>() + row * 768,
+                     v.gate_up.As<float>(), count, 6144, 768, stream);
+      LaunchGeglu(v.gate_up.As<float>(), v.act.As<std::uint16_t>() + row * 3072,
+                  count, 3072, stream);
     }
-    LaunchGemmBf16(blas, layer.down.get(), v.act.get(), v.temp.get<float>(), n,
+    LaunchGemmBf16(blas, layer.down.get(), v.act.get(), v.temp.As<float>(), n,
                    768, 3072, stream);
-    LaunchRmsNormResidual(v.temp.get<float>(),
-                          layer.post_feedforward_norm.get(),
-                          v.state.get<float>(), n, 768, 1e-6F, stream);
+    LaunchRmsNormResidual(v.temp.As<float>(), layer.post_feedforward_norm.get(),
+                          v.state.As<float>(), n, 768, 1e-6F, stream);
   }
-  LaunchVisionPool(v.state.get<float>(), v.pooled.get(), image.rows,
+  LaunchVisionPool(v.state.As<float>(), v.pooled.get(), image.rows,
                    image.columns, stream);
   LaunchGemmBf16(blas, v.projection.get(), v.pooled.get(),
-                 v.features.get<float>(), image.soft_tokens(), 512, 768,
-                 stream);
-  LaunchVisionInsert(v.features.get<float>(), state.get<float>() + offset * 512,
-                     embeddings_bf16.get<std::uint16_t>() + offset * 512,
+                 v.features.As<float>(), image.soft_tokens(), 512, 768, stream);
+  LaunchVisionInsert(v.features.As<float>(), state.As<float>() + offset * 512,
+                     embeddings_bf16.As<std::uint16_t>() + offset * 512,
                      image.soft_tokens(), stream);
   HIP_CHECK(hipGetLastError());
 }
@@ -477,8 +446,8 @@ void EncoderRuntime::Impl::RunBatch(
   offsets.UploadAsync(0, host_offsets.data(),
                       host_offsets.size() * sizeof(std::uint32_t), stream);
 
-  LaunchEmbeddingLookup(embed_table.get(), token_ids.get<std::uint32_t>(),
-                        state.get<float>(), embeddings_bf16.get(), tokens,
+  LaunchEmbeddingLookup(embed_table.get(), token_ids.As<std::uint32_t>(),
+                        state.As<float>(), embeddings_bf16.get(), tokens,
                         hidden, kEmbedScale, stream);
 
   for (std::size_t s = 0; s < sequences.size(); ++s) {
@@ -488,8 +457,8 @@ void EncoderRuntime::Impl::RunBatch(
       const auto* features =
           audio->Run(clip.features, sequences[s]->is_cancelled);
       const std::size_t offset = host_offsets[s] + clip.offset;
-      LaunchVisionInsert(features, state.get<float>() + offset * 512,
-                         embeddings_bf16.get<std::uint16_t>() + offset * 512,
+      LaunchVisionInsert(features, state.As<float>() + offset * 512,
+                         embeddings_bf16.As<std::uint16_t>() + offset * 512,
                          clip.features.soft_tokens(), stream);
     }
     for (const auto& image : sequences[s]->images) {
@@ -511,58 +480,57 @@ void EncoderRuntime::Impl::RunBatch(
     const RopeTable& rope_table =
         rope.at(std::make_pair(geometry.head_dim, geometry.rope_theta));
 
-    LaunchRmsNormToBf16(state.get<float>(), layer.input_norm.get(),
+    LaunchRmsNormToBf16(state.As<float>(), layer.input_norm.get(),
                         normed_bf16.get(), tokens, hidden, epsilon, stream);
     for (std::size_t row = 0; row < tokens; row += kChunkTokens) {
       const std::size_t rows = std::min(kChunkTokens, tokens - row);
-      Gemm(layer.qkv.get(), normed_bf16.get<std::uint16_t>() + row * hidden,
-           qkv_f32.get<float>(), rows, query_width + 2U * key_width, hidden);
-      LaunchQkvNormRope(qkv_f32.get<float>(), layer.query_norm.get(),
+      Gemm(layer.qkv.get(), normed_bf16.As<std::uint16_t>() + row * hidden,
+           qkv_f32.As<float>(), rows, query_width + 2U * key_width, hidden);
+      LaunchQkvNormRope(qkv_f32.As<float>(), layer.query_norm.get(),
                         layer.key_norm.get(),
-                        query_bf16.get<std::uint16_t>() + row * query_width,
-                        key_bf16.get<std::uint16_t>() + row * key_width,
-                        value_bf16.get<std::uint16_t>() + row * key_width,
-                        positions.get<std::uint32_t>() + row, rows, layout,
-                        rope_table.cos.get<float>(),
-                        rope_table.sin.get<float>(), epsilon, stream);
+                        query_bf16.As<std::uint16_t>() + row * query_width,
+                        key_bf16.As<std::uint16_t>() + row * key_width,
+                        value_bf16.As<std::uint16_t>() + row * key_width,
+                        positions.As<std::uint32_t>() + row, rows, layout,
+                        rope_table.cos.As<float>(), rope_table.sin.As<float>(),
+                        epsilon, stream);
     }
     LaunchTransposeValues(value_bf16.get(), value_t_bf16.get(), tokens,
                           static_cast<std::uint32_t>(key_width), stream);
     if (!LaunchAttention(query_bf16.get(), key_bf16.get(), value_t_bf16.get(),
-                         context_bf16.get(),
-                         sequence_begin.get<std::uint32_t>(),
-                         sequence_end.get<std::uint32_t>(), tokens, layout,
+                         context_bf16.get(), sequence_begin.As<std::uint32_t>(),
+                         sequence_end.As<std::uint32_t>(), tokens, layout,
                          full ? 0U : text.sliding_window, stream)) {
       throw std::runtime_error("EmbeddingGemma 2 attention geometry");
     }
     for (std::size_t row = 0; row < tokens; row += kChunkTokens) {
       const std::size_t rows = std::min(kChunkTokens, tokens - row);
       Gemm(layer.output.get(),
-           context_bf16.get<std::uint16_t>() + row * query_width,
-           temp_f32.get<float>(), rows, hidden, query_width);
+           context_bf16.As<std::uint16_t>() + row * query_width,
+           temp_f32.As<float>(), rows, hidden, query_width);
       LaunchRmsNormResidual(
-          temp_f32.get<float>(), layer.post_attention_norm.get(),
-          state.get<float>() + row * hidden, rows, hidden, epsilon, stream);
+          temp_f32.As<float>(), layer.post_attention_norm.get(),
+          state.As<float>() + row * hidden, rows, hidden, epsilon, stream);
     }
 
-    LaunchRmsNormToBf16(state.get<float>(), layer.pre_feedforward_norm.get(),
+    LaunchRmsNormToBf16(state.As<float>(), layer.pre_feedforward_norm.get(),
                         normed_bf16.get(), tokens, hidden, epsilon, stream);
     for (std::size_t row = 0; row < tokens; row += kChunkTokens) {
       const std::size_t rows = std::min(kChunkTokens, tokens - row);
-      Gemm(layer.gate_up.get(), normed_bf16.get<std::uint16_t>() + row * hidden,
-           gate_up_f32.get<float>(), rows, 2U * text.intermediate_size, hidden);
-      LaunchGeglu(gate_up_f32.get<float>(),
-                  act_bf16.get<std::uint16_t>() + row * text.intermediate_size,
+      Gemm(layer.gate_up.get(), normed_bf16.As<std::uint16_t>() + row * hidden,
+           gate_up_f32.As<float>(), rows, 2U * text.intermediate_size, hidden);
+      LaunchGeglu(gate_up_f32.As<float>(),
+                  act_bf16.As<std::uint16_t>() + row * text.intermediate_size,
                   rows, text.intermediate_size, stream);
     }
     for (std::size_t row = 0; row < tokens; row += kChunkTokens) {
       const std::size_t rows = std::min(kChunkTokens, tokens - row);
       Gemm(layer.down.get(),
-           act_bf16.get<std::uint16_t>() + row * text.intermediate_size,
-           temp_f32.get<float>(), rows, hidden, text.intermediate_size);
+           act_bf16.As<std::uint16_t>() + row * text.intermediate_size,
+           temp_f32.As<float>(), rows, hidden, text.intermediate_size);
       LaunchRmsNormResidual(
-          temp_f32.get<float>(), layer.post_feedforward_norm.get(),
-          state.get<float>() + row * hidden, rows, hidden, epsilon, stream);
+          temp_f32.As<float>(), layer.post_feedforward_norm.get(),
+          state.As<float>() + row * hidden, rows, hidden, epsilon, stream);
     }
 
     // The per-layer input block takes this layer's slice of the per-layer
@@ -570,40 +538,40 @@ void EncoderRuntime::Impl::RunBatch(
     // stream.
     for (std::size_t row = 0; row < tokens; row += kChunkTokens) {
       const std::size_t rows = std::min(kChunkTokens, tokens - row);
-      float* const state_rows = state.get<float>() + row * hidden;
+      float* const state_rows = state.As<float>() + row * hidden;
       std::uint16_t* const normed_rows =
-          normed_bf16.get<std::uint16_t>() + row * hidden;
-      Gemm(ple_projection.get<std::byte>() + index * per_layer * hidden * 2U,
-           embeddings_bf16.get<std::uint16_t>() + row * hidden,
-           ple_f32.get<float>(), rows, per_layer, hidden);
-      LaunchScaledRmsNorm(ple_f32.get<float>(), ple_norm.get(), rows, per_layer,
+          normed_bf16.As<std::uint16_t>() + row * hidden;
+      Gemm(ple_projection.As<std::byte>() + index * per_layer * hidden * 2U,
+           embeddings_bf16.As<std::uint16_t>() + row * hidden,
+           ple_f32.As<float>(), rows, per_layer, hidden);
+      LaunchScaledRmsNorm(ple_f32.As<float>(), ple_norm.get(), rows, per_layer,
                           ple_scale, epsilon, stream);
       LaunchFloatToBf16(state_rows, normed_rows, rows * hidden, stream);
-      Gemm(layer.ple_gate.get(), normed_rows, gate_f32.get<float>(), rows,
+      Gemm(layer.ple_gate.get(), normed_rows, gate_f32.As<float>(), rows,
            per_layer, hidden);
-      LaunchPleGate(gate_f32.get<float>(), ple_f32.get<float>(), act_bf16.get(),
+      LaunchPleGate(gate_f32.As<float>(), ple_f32.As<float>(), act_bf16.get(),
                     rows * per_layer, stream);
-      Gemm(layer.ple_projection.get(), act_bf16.get(), temp_f32.get<float>(),
+      Gemm(layer.ple_projection.get(), act_bf16.get(), temp_f32.As<float>(),
            rows, hidden, per_layer);
-      LaunchPleResidual(temp_f32.get<float>(), layer.ple_post_norm.get(),
+      LaunchPleResidual(temp_f32.As<float>(), layer.ple_post_norm.get(),
                         layer.layer_scalar.get(), state_rows, rows, hidden,
                         epsilon, stream);
     }
     HIP_CHECK(hipGetLastError());
   }
 
-  LaunchRmsNormToBf16(state.get<float>(), final_norm.get(), normed_bf16.get(),
+  LaunchRmsNormToBf16(state.As<float>(), final_norm.get(), normed_bf16.get(),
                       tokens, hidden, epsilon, stream);
   for (std::size_t row = 0; row < tokens; row += kChunkTokens) {
     Gemm(embedding_projection.get(),
-         normed_bf16.get<std::uint16_t>() + row * hidden,
-         projected_f32.get<float>() + row * text.embedding_dim,
+         normed_bf16.As<std::uint16_t>() + row * hidden,
+         projected_f32.As<float>() + row * text.embedding_dim,
          std::min(kChunkTokens, tokens - row), text.embedding_dim, hidden);
   }
   const std::size_t count = sequences.size();
   if (!LaunchMeanPoolNormalize(
-          projected_f32.get<float>(), offsets.get<std::uint32_t>(),
-          pooled_f32.get<float>(), count, text.embedding_dim, stream)) {
+          projected_f32.As<float>(), offsets.As<std::uint32_t>(),
+          pooled_f32.As<float>(), count, text.embedding_dim, stream)) {
     throw std::runtime_error("EmbeddingGemma 2 pooling width");
   }
   HIP_CHECK(hipGetLastError());

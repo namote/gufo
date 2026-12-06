@@ -8,9 +8,9 @@
 #include <map>
 #include <stdexcept>
 
-#include "src/core/json.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/safetensors_reader.hpp"
 #include "src/models/qwen/native_pack.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -309,66 +309,48 @@ void PrepareExl3MtpMixer(Exl3Storage& storage, const Config& c,
       {prefix + "hc_norm.weight", {width}},
       {prefix + "input_mix_weight_down.weight", {c.hc_low_rank, width}},
       {prefix + "input_mix_weight_up.weight", {width, c.hc_low_rank}}};
-  std::vector<std::uint8_t> header;
-  std::uint64_t file_size = 0;
   if (!patch.empty()) {
     std::ifstream in(patch, std::ios::binary | std::ios::ate);
     if (!in || in.tellg() < 8)
       Fail("cannot read MTP mixer patch " + patch.string());
-    file_size = static_cast<std::uint64_t>(in.tellg());
+    const auto file_size = static_cast<std::uint64_t>(in.tellg());
     in.seekg(0);
-    std::uint64_t length = 0;
-    in.read(reinterpret_cast<char*>(&length), 8);
-    if (length == 0 || length > (64U << 20) || length > file_size - 8)
-      Fail("invalid MTP mixer patch header");
-    header.resize(8 + length);
-    std::memcpy(header.data(), &length, 8);
-    in.read(reinterpret_cast<char*>(header.data() + 8), length);
-    const auto entries = json::parse(std::string_view(
-        reinterpret_cast<const char*>(header.data() + 8), length));
-    if (!entries.is_object())
-      Fail("MTP mixer patch header must be an object");
-    for (const auto& [name, entry] : entries.members()) {
+    const auto reader = core::SafetensorsReader::ReadHeader(
+        file_size, 64U << 20, [&](auto, char* out, auto length) {
+          return static_cast<bool>(in.read(out, length));
+        });
+    for (const auto& [name, entry] : reader.header.members()) {
       if (name == "__metadata__")
         continue;
       const auto expected = shapes.find(name);
       if (expected == shapes.end())
         Fail("unexpected tensor in MTP mixer patch " + name);
       ex::Tensor tensor;
-      tensor.dtype_name = entry.member_str("dtype");
+      const auto layout = core::SafetensorsReader::Decode(
+          entry, [](const auto& number) { return number.as_size(SIZE_MAX); });
+      if (!layout)
+        Fail("invalid MTP mixer patch tensor " + name);
+      tensor.dtype_name = layout->dtype;
       const unsigned element = tensor.dtype_name == "F32" ? 4 : 2;
       tensor.dtype = tensor.dtype_name == "F16"    ? ex::DType::kF16
                      : tensor.dtype_name == "BF16" ? ex::DType::kBF16
                      : tensor.dtype_name == "F32"  ? ex::DType::kF32
                                                    : ex::DType::kOther;
-      const auto* dims = entry.find("shape");
-      const auto* offsets = entry.find("data_offsets");
-      if (tensor.dtype == ex::DType::kOther || dims == nullptr ||
-          !dims->is_array() || dims->size() != expected->second.size() ||
-          offsets == nullptr || !offsets->is_array() || offsets->size() != 2)
+      if (tensor.dtype == ex::DType::kOther ||
+          layout->shape.size() != expected->second.size())
         Fail("invalid MTP mixer patch tensor " + name);
-      std::uint64_t elements = 1;
-      for (std::size_t i = 0; i < dims->size(); ++i) {
-        if (dims->items()[i].as_double() != expected->second[i])
-          Fail("MTP mixer patch geometry mismatch " + name);
-        tensor.shape.push_back(expected->second[i]);
-        elements *= expected->second[i];
-      }
-      const auto offset = [&](const json::Value& value) {
-        const auto position =
-            value.as_size(std::numeric_limits<std::size_t>::max());
-        if (position == std::numeric_limits<std::size_t>::max())
-          Fail("invalid MTP mixer patch offset " + name);
-        return position;
-      };
-      const auto begin = offset(offsets->items()[0]);
-      const auto end = offset(offsets->items()[1]);
-      if (begin > end || end > file_size - 8 - length ||
-          end - begin != elements * element)
+      if (!std::equal(layout->shape.begin(), layout->shape.end(),
+                      expected->second.begin()))
+        Fail("MTP mixer patch geometry mismatch " + name);
+      tensor.shape = expected->second;
+      if (layout->begin == SIZE_MAX || layout->end == SIZE_MAX)
+        Fail("invalid MTP mixer patch offset " + name);
+      if (!layout->InBounds(reader.payload_size) ||
+          !layout->MatchesBytes(element))
         Fail("MTP mixer patch payload mismatch " + name);
-      tensor.bytes = end - begin;
+      tensor.bytes = layout->end - layout->begin;
       std::vector<std::uint8_t> bytes(tensor.bytes);
-      in.seekg(8 + length + begin);
+      in.seekg(reader.payload_offset + layout->begin);
       in.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
       if (!in)
         Fail("truncated MTP mixer patch tensor " + name);

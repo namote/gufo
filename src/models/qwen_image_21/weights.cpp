@@ -10,6 +10,7 @@
 
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/platform/mapped_file.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::models::qwen_image_21 {
 namespace {
@@ -213,59 +214,41 @@ Weights::Weights(const std::filesystem::path& root) {
 
 void Weights::Load(const std::filesystem::path& path,
                    const std::string& prefix) {
-  auto* mapped = new platform::RawMappedFile();
   std::string open_error;
-  if (!mapped->Open(path, platform::MapHint::kNone, &open_error) ||
-      mapped->size < 8) {
-    delete mapped;
+  auto mapped = platform::RawMappedFile::OpenShared(
+      path, platform::MapHint::kNone, &open_error);
+  if (!mapped || mapped->size < 8)
     throw std::runtime_error(open_error.empty()
                                  ? "invalid safetensors file " + path.string()
                                  : "cannot open " + path.string() + ": " +
                                        open_error);
-  }
   const auto size = mapped->size;
-  void* data = mapped->data;
-  auto owner = std::shared_ptr<void>(data, [mapped](void*) {
-    mapped->Close();
-    delete mapped;
-  });
-  std::uint64_t header_size;
-  std::memcpy(&header_size, data, 8);
-  if (!header_size || header_size > (32U << 20U) || header_size > size - 8)
-    throw std::runtime_error("invalid safetensors header");
-  const auto header = json::parse(
-      std::string_view(static_cast<const char*>(data) + 8, header_size));
-  if (!header.is_object())
-    throw std::runtime_error("invalid safetensors header");
-  const auto payload_size = size - 8 - header_size;
+  const auto* data = static_cast<const std::byte*>(mapped->data);
+  const auto reader = core::SafetensorsReader::Read(data, size, 32U << 20U);
+  const auto payload_size = reader.payload_size;
   std::vector<std::pair<std::size_t, std::size_t>> ranges;
-  for (const auto& [name, entry] : header.members()) {
+  for (const auto& [name, entry] : reader.header.members()) {
     if (name == "__metadata__")
       continue;
-    const auto dtype = entry.member_str("dtype");
-    if (dtype != "BF16" && dtype != "F32")
-      throw std::runtime_error("unsupported Qwen-Image weight dtype " + dtype);
-    const auto* shape = entry.find("shape");
-    const auto* offsets = entry.find("data_offsets");
-    if (!shape || !shape->is_array() || shape->size() > 5 || !offsets ||
-        !offsets->is_array() || offsets->size() != 2)
+    const auto layout = core::SafetensorsReader::Decode(entry, Integer);
+    if (!layout || layout->shape.size() > 5)
       throw std::runtime_error("invalid tensor layout " + name);
+    if (layout->dtype != "BF16" && layout->dtype != "F32")
+      throw std::runtime_error("unsupported Qwen-Image weight dtype " +
+                               layout->dtype);
     Weight weight;
-    weight.bf16 = dtype == "BF16";
-    std::size_t bytes = weight.bf16 ? 2 : 4;
-    for (const auto& dim : shape->items()) {
-      const auto value = Integer(dim);
-      if (!value || value > std::numeric_limits<int>::max() ||
-          bytes > payload_size / value)
+    weight.bf16 = layout->dtype == "BF16";
+    for (const auto value : layout->shape) {
+      if (!value || value > std::numeric_limits<int>::max())
         throw std::runtime_error("invalid tensor shape " + name);
       weight.shape.push_back(static_cast<int>(value));
-      bytes *= value;
     }
-    const auto begin = Integer(offsets->items()[0]);
-    const auto end = Integer(offsets->items()[1]);
-    if (begin > end || end > payload_size || end - begin != bytes)
+    if (!layout->InBounds(payload_size) ||
+        !layout->MatchesBytes(weight.bf16 ? 2 : 4))
       throw std::runtime_error("invalid tensor extent " + name);
-    weight.data = static_cast<const char*>(data) + 8 + header_size + begin;
+    const auto begin = layout->begin, end = layout->end;
+    const auto bytes = end - begin;
+    weight.data = data + reader.payload_offset + begin;
     weight.bytes = bytes;
     ranges.emplace_back(begin, end);
     if (!weights_.emplace(prefix + name, std::move(weight)).second)
@@ -280,7 +263,7 @@ void Weights::Load(const std::filesystem::path& path,
   }
   if (cursor != payload_size)
     throw std::runtime_error("unexpected safetensors data");
-  mappings_.push_back(std::move(owner));
+  mappings_.push_back(std::move(mapped));
   regions_.emplace_back(static_cast<const std::byte*>(data), size);
 }
 

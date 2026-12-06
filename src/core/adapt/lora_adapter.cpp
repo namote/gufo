@@ -15,6 +15,7 @@
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::adapt {
 namespace {
@@ -90,25 +91,15 @@ bool ModuleMatches(std::string_view module, std::string_view key) {
           module[module.size() - key.size() - 1] == '.');
 }
 
-struct SafeTensor {
-  std::string dtype;
-  std::vector<std::uint64_t> shape;
-  std::uint64_t begin = 0;
-  std::uint64_t end = 0;
-};
+using SafeTensor = core::SafetensorsReader::Tensor;
 
 bool SafeToFloat(const SafeTensor& t, const std::string& data, std::size_t base,
                  std::vector<float>* out) {
   const std::uint64_t width = t.dtype == "F32" ? 4 : 2;
-  std::uint64_t n = 1;
-  for (const auto d : t.shape) {
-    if (d != 0 && n > std::numeric_limits<std::uint64_t>::max() / width / d)
-      return false;
-    n *= d;
-  }
-  if (t.begin > t.end || base > data.size() || t.end > data.size() - base ||
-      t.end - t.begin != n * width)
+  if (base > data.size() || !t.InBounds(data.size() - base) ||
+      !t.MatchesBytes(width))
     return false;
+  const auto n = (t.end - t.begin) / width;
   const auto* p =
       reinterpret_cast<const std::uint8_t*>(data.data()) + base + t.begin;
   out->resize(n);
@@ -326,30 +317,21 @@ std::optional<LoraAdapter> LoadPeftLora(const std::filesystem::path& path,
   const json::Value* alpha_pattern = config.find("alpha_pattern");
   const json::Value* targets = config.find("target_modules");
 
-  // safetensors: u64 header size, JSON header, data.
-  if (data->size() < 8)
-    return Fail(error_msg, where + ": truncated safetensors"), std::nullopt;
-  std::uint64_t header_size = 0;
-  std::memcpy(&header_size, data->data(), 8);
-  if (header_size > data->size() - 8)
-    return Fail(error_msg, where + ": bad safetensors header"), std::nullopt;
-  json::Value header;
+  core::SafetensorsReader reader;
   try {
-    header = json::parse(std::string_view(*data).substr(8, header_size));
+    reader = core::SafetensorsReader::Read(data->data(), data->size());
   } catch (const std::exception& e) {
     Fail(error_msg, where + ": " + e.what());
     return std::nullopt;
   }
-  if (!header.is_object())
-    return Fail(error_msg, where + ": bad safetensors header"), std::nullopt;
-  const std::size_t base = 8 + header_size;
+  const auto base = reader.payload_offset;
 
   struct Module {
     std::optional<SafeTensor> a, b;
   };
   std::map<std::string, Module> modules;
   std::vector<std::string> order;
-  for (const auto& [key, value] : header.members()) {
+  for (const auto& [key, value] : reader.header.members()) {
     if (key == "__metadata__")
       continue;
     std::string_view name = key;
@@ -368,25 +350,17 @@ std::optional<LoraAdapter> LoadPeftLora(const std::filesystem::path& path,
       return Fail(error_msg, where + ": unexpected tensor " + key),
              std::nullopt;
     const std::string module(name.substr(0, name.size() - 14));
-    SafeTensor t;
-    t.dtype = value.member_str("dtype");
-    if (const auto* shape = value.find("shape"); shape && shape->is_array())
-      for (const auto& d : shape->items())
-        t.shape.push_back(d.as_size());
-    const auto* offsets = value.find("data_offsets");
-    if (!offsets || !offsets->is_array() || offsets->size() != 2 ||
-        t.shape.size() != 2)
+    auto tensor = core::SafetensorsReader::DecodeOrScalar(value);
+    if (!tensor || tensor->shape.size() != 2)
       return Fail(error_msg, where + ": " + key + " is not a 2-D tensor"),
              std::nullopt;
-    t.begin = offsets->items()[0].as_size();
-    t.end = offsets->items()[1].as_size();
     auto [it, inserted] = modules.try_emplace(module);
     if (inserted)
       order.push_back(module);
     auto& slot = is_a ? it->second.a : it->second.b;
     if (slot)
       return Fail(error_msg, where + ": duplicate tensor " + key), std::nullopt;
-    slot = std::move(t);
+    slot = std::move(*tensor);
   }
 
   LoraAdapter adapter;

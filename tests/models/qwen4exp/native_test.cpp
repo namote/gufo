@@ -366,9 +366,9 @@ void MetadataRejections() {
   const auto reject = [&](std::string text, const std::string& reason) {
     std::ofstream(dir / "tokenizer.json") << text;
     std::string error;
-    Check(!q::OpenArtifactMetadata(dir, &error) &&
-              error.find(reason) != std::string::npos,
-          "native rejection: " + error);
+    const auto metadata = q::OpenArtifactMetadata(dir, &error);
+    Check(!metadata && error.find(reason) != std::string::npos,
+          "expected " + reason + ", got: " + error);
   };
   reject(
       tokenizer,

@@ -2,14 +2,14 @@
 #define GUFO_MODELS_QWEN4EXP_RUNTIME_BLASLT_HPP_
 
 #include <hip/hip_runtime.h>
-#include <hipblaslt/hipblaslt.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
+
+#include "src/core/hip/blaslt_cache.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -48,17 +48,16 @@ public:
 private:
   BlasLt() = default;
 
-  struct Plan;
+  using Plan = core::hip::BlasLtPlan;
   std::unique_ptr<Plan> MakePlan(hipDataType type, int m, int n, int k,
                                  std::string* error_msg) const;
   Plan* FindPlan(hipDataType type, int m, int n, int k, std::string* error_msg);
   bool Run(Plan& plan, const void* weights, const void* input, float* out,
            std::string* error_msg);
 
-  hipblasLtHandle_t handle_{nullptr};
+  core::hip::BlasLtCache<std::array<int, 4>> cache_;
   hipStream_t stream_{nullptr};
   std::uint32_t hidden_{0};
-  std::map<std::array<int, 4>, std::unique_ptr<Plan>> plans_;
 };
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -2,19 +2,18 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 
-#include <hipblaslt/hipblaslt.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <limits>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "src/core/hip/blaslt_cache.hpp"
 
 namespace gufo::models::qwen3_asr::hip {
 namespace {
@@ -61,34 +60,7 @@ constexpr std::size_t kMeasuredHeuristicRank = 6;
          result.workspaceSize <= workspace_capacity;
 }
 
-struct Plan {
-  hipblasLtMatmulDesc_t operation{nullptr};
-  hipblasLtMatrixLayout_t a_layout{nullptr};
-  hipblasLtMatrixLayout_t x_layout{nullptr};
-  hipblasLtMatrixLayout_t y_layout{nullptr};
-  hipblasLtMatmulAlgo_t algorithm{};
-  std::size_t workspace_bytes{0};
-  bool usable{false};
-
-  ~Plan() {
-    if (y_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(y_layout);
-    }
-    if (x_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(x_layout);
-    }
-    if (a_layout != nullptr) {
-      (void)hipblasLtMatrixLayoutDestroy(a_layout);
-    }
-    if (operation != nullptr) {
-      (void)hipblasLtMatmulDescDestroy(operation);
-    }
-  }
-
-  Plan() = default;
-  Plan(const Plan&) = delete;
-  Plan& operator=(const Plan&) = delete;
-};
+using Plan = core::hip::BlasLtPlan;
 
 }  // namespace
 
@@ -117,23 +89,8 @@ void LaunchGemmBf16(hipblasHandle_t handle, const void* a_bf16,
                              std::to_string(status));
 }
 
-struct GemmLt::Impl {
-  hipblasLtHandle_t handle{nullptr};
-  void* workspace{nullptr};
-  std::map<std::tuple<std::size_t, std::size_t, std::size_t>,
-           std::unique_ptr<Plan>>
-      plans;
-
-  ~Impl() {
-    plans.clear();
-    if (workspace != nullptr) {
-      (void)hipFree(workspace);
-    }
-    if (handle != nullptr) {
-      (void)hipblasLtDestroy(handle);
-    }
-  }
-
+struct GemmLt::Impl : core::hip::BlasLtCache<
+                          std::tuple<std::size_t, std::size_t, std::size_t>> {
   /// Builds the descriptor, layouts, and algorithm for one shape. A plan with
   /// `usable == false` is cached too, so a shape hipBLASLt cannot serve is only
   /// probed once and then falls back for the rest of the run.
@@ -151,33 +108,23 @@ struct GemmLt::Impl {
 
   Plan* Resolve(std::size_t batch_size, std::size_t m, std::size_t k) {
     const auto key = std::make_tuple(batch_size, m, k);
-    if (const auto found = plans.find(key); found != plans.end()) {
-      return found->second.get();
+    if (auto* found = Find(key)) {
+      return found;
     }
-    auto plan = std::make_unique<Plan>();
-    Plan* raw = plan.get();
-    plans.emplace(key, std::move(plan));
+    Plan* raw = Store(key, std::make_unique<Plan>());
     if (handle == nullptr) {
       return raw;
     }
 
-    if (hipblasLtMatmulDescCreate(&raw->operation, HIPBLAS_COMPUTE_32F,
-                                  HIP_R_32F) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&raw->a_layout, HIP_R_16BF, k, m, k) !=
-            HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&raw->x_layout, HIP_R_16BF, k, batch_size,
-                                    k) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&raw->y_layout, HIP_R_32F, m, batch_size,
-                                    m) != HIPBLAS_STATUS_SUCCESS) {
+    if (raw->CreateOperation() != HIPBLAS_STATUS_SUCCESS ||
+        raw->CreateLayouts(HIP_R_16BF, HIP_R_32F, batch_size, m, k) !=
+            HIPBLAS_STATUS_SUCCESS) {
       return raw;
     }
     // Only TRANSA is set. TRANSB defaults to HIPBLAS_OP_N, and setting it
     // explicitly changes the heuristic result list hipBLASLt returns, hence
     // which algorithm the rank policy lands on.
-    const hipblasOperation_t transpose_a = HIPBLAS_OP_T;
-    if (hipblasLtMatmulDescSetAttribute(
-            raw->operation, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose_a,
-            sizeof(transpose_a)) != HIPBLAS_STATUS_SUCCESS) {
+    if (raw->TransposeWeights() != HIPBLAS_STATUS_SUCCESS) {
       return raw;
     }
 
@@ -186,16 +133,14 @@ struct GemmLt::Impl {
         HIPBLAS_STATUS_SUCCESS) {
       return raw;
     }
-    const std::size_t capacity = workspace != nullptr ? kWorkspaceBytes : 0U;
+    const std::size_t capacity = workspace_capacity;
     (void)hipblasLtMatmulPreferenceSetAttribute(
         preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &capacity,
         sizeof(capacity));
 
     std::vector<hipblasLtMatmulHeuristicResult_t> results(kMaxAlgorithms);
     int found = 0;
-    const auto status = hipblasLtMatmulAlgoGetHeuristic(
-        handle, raw->operation, raw->a_layout, raw->x_layout, raw->y_layout,
-        raw->y_layout, preference, kMaxAlgorithms, results.data(), &found);
+    const auto status = raw->Heuristics(handle, preference, results, &found);
     (void)hipblasLtMatmulPreferenceDestroy(preference);
     if (status != HIPBLAS_STATUS_SUCCESS || found <= 0) {
       return raw;
@@ -218,14 +163,10 @@ struct GemmLt::Impl {
 };
 
 GemmLt::GemmLt() : impl_(std::make_unique<Impl>()) {
-  if (hipblasLtCreate(&impl_->handle) != HIPBLAS_STATUS_SUCCESS) {
-    impl_->handle = nullptr;
+  if (impl_->Open() != HIPBLAS_STATUS_SUCCESS) {
     return;
   }
-  if (kWorkspaceBytes > 0 &&
-      hipMalloc(&impl_->workspace, kWorkspaceBytes) != hipSuccess) {
-    impl_->workspace = nullptr;
-  }
+  impl_->ReserveWorkspace(kWorkspaceBytes);
 }
 
 GemmLt::~GemmLt() = default;

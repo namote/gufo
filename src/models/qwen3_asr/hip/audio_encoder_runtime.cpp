@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/models/qwen3_asr/hip/audio_ops.hpp"
 #include "src/models/qwen3_asr/hip/blas.hpp"
@@ -62,55 +63,7 @@ void RequireHipblas(hipblasStatus_t status, std::string_view operation) {
   }
 }
 
-template<typename Element>
-class DeviceBuffer {
-public:
-  DeviceBuffer() = default;
-  explicit DeviceBuffer(std::size_t count) { Reset(count); }
-  ~DeviceBuffer() {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-    }
-  }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        count_(std::exchange(other.count_, 0)) {}
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      if (data_ != nullptr) {
-        (void)hipFree(data_);
-      }
-      data_ = std::exchange(other.data_, nullptr);
-      count_ = std::exchange(other.count_, 0);
-    }
-    return *this;
-  }
-  void Reset(std::size_t count) {
-    if (data_ != nullptr) {
-      RequireHip(hipFree(data_), "hipFree Qwen3-ASR buffer");
-      data_ = nullptr;
-      count_ = 0;
-    }
-    if (count == 0U) {
-      return;
-    }
-    if (count > std::numeric_limits<std::size_t>::max() / sizeof(Element)) {
-      throw std::overflow_error("Qwen3-ASR HIP buffer size overflow");
-    }
-    RequireHip(
-        hipMalloc(reinterpret_cast<void**>(&data_), count * sizeof(Element)),
-        "hipMalloc Qwen3-ASR buffer");
-    count_ = count;
-  }
-  [[nodiscard]] Element* get() const noexcept { return data_; }
-  [[nodiscard]] std::size_t size() const noexcept { return count_; }
-
-private:
-  Element* data_{nullptr};
-  std::size_t count_{0};
-};
+using core::hip::DeviceBuffer;
 
 const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
                             std::span<const std::uint64_t> shape) {

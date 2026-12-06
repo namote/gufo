@@ -28,7 +28,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/mapped_prefetch.hpp"
+#include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/device_region.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen3_tts/hip/talker_ops.hpp"
 #include "src/models/qwen3_tts/loader.hpp"
@@ -60,152 +61,9 @@ float Bfloat16ToFloat(std::uint16_t value) {
   return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16U);
 }
 
-template<typename Element>
-class DeviceBuffer {
-public:
-  DeviceBuffer() = default;
+using core::hip::DeviceBuffer;
 
-  explicit DeviceBuffer(std::size_t count) { Reset(count); }
-
-  ~DeviceBuffer() {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-    }
-  }
-
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        count_(std::exchange(other.count_, 0)) {}
-
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      if (data_ != nullptr) {
-        (void)hipFree(data_);
-      }
-      data_ = std::exchange(other.data_, nullptr);
-      count_ = std::exchange(other.count_, 0);
-    }
-    return *this;
-  }
-
-  void Reset(std::size_t count) {
-    if (data_ != nullptr) {
-      RequireHip(hipFree(data_), "hipFree");
-      data_ = nullptr;
-      count_ = 0;
-    }
-    if (count == 0) {
-      return;
-    }
-    if (count > std::numeric_limits<std::size_t>::max() / sizeof(Element)) {
-      throw std::overflow_error("Qwen3-TTS HIP buffer size overflow");
-    }
-    RequireHip(
-        hipMalloc(reinterpret_cast<void**>(&data_), count * sizeof(Element)),
-        "hipMalloc");
-    count_ = count;
-  }
-
-  [[nodiscard]] Element* get() const noexcept { return data_; }
-
-private:
-  Element* data_{nullptr};
-  std::size_t count_{0};
-};
-
-class DeviceRegion {
-public:
-  DeviceRegion() = default;
-  ~DeviceRegion() {
-    if (owns_device_ && allocation_ != nullptr) {
-      (void)hipFree(allocation_);
-    }
-    if (registered_ && host_ != nullptr) {
-      (void)hipHostUnregister(const_cast<std::byte*>(host_));
-    }
-  }
-
-  DeviceRegion(const DeviceRegion&) = delete;
-  DeviceRegion& operator=(const DeviceRegion&) = delete;
-
-  bool Initialize(MappedRegion region, std::string* error) {
-    host_ = region.data;
-    size_ = region.size;
-    payload_offset_ = region.payload_offset;
-    core::PrefaultMappedRange(host_, size_);
-    // gfx1151 shares one physical memory pool with the host, but
-    // device-resident weights still use coarse-grained pages the GPU caches and
-    // streams far faster than host-registered pages, so decode prefers the
-    // copy.
-    if (TryCopy() || TryMap())
-      return true;
-    SetError(error, "cannot make Qwen3-TTS safetensors GPU-visible");
-    return false;
-  }
-
-  [[nodiscard]] const void* Resolve(const std::byte* pointer) const {
-    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    const auto base = reinterpret_cast<std::uintptr_t>(host_);
-    if (address < base || address - base >= size_) {
-      return nullptr;
-    }
-    return static_cast<const std::byte*>(device_) + (address - base);
-  }
-
-private:
-  bool TryMap() {
-    const hipError_t registered =
-        hipHostRegister(const_cast<std::byte*>(host_), size_,
-                        hipHostRegisterMapped | hipHostRegisterReadOnly);
-    if (registered != hipSuccess) {
-      return false;
-    }
-    registered_ = true;
-    if (hipHostGetDevicePointer(&device_, const_cast<std::byte*>(host_), 0) ==
-        hipSuccess) {
-      return true;
-    }
-    (void)hipHostUnregister(const_cast<std::byte*>(host_));
-    registered_ = false;
-    device_ = nullptr;
-    return false;
-  }
-
-  bool TryCopy() {
-    // Safetensors headers are an arbitrary length, so the payload rarely starts
-    // on a 16-byte boundary. Padding the copy by that much lets every tensor
-    // land where the widest packed loads are legal.
-    constexpr std::size_t kLoadAlignment = 16;
-    const std::size_t shift =
-        (kLoadAlignment - (payload_offset_ % kLoadAlignment)) % kLoadAlignment;
-    void* allocation = nullptr;
-    if (hipMalloc(&allocation, size_ + shift) != hipSuccess) {
-      return false;
-    }
-    allocation_ = allocation;
-    owns_device_ = true;
-    device_ = static_cast<std::byte*>(allocation) + shift;
-    if (hipMemcpy(device_, host_, size_, hipMemcpyHostToDevice) == hipSuccess) {
-      return true;
-    }
-    (void)hipFree(allocation_);
-    owns_device_ = false;
-    allocation_ = nullptr;
-    device_ = nullptr;
-    return false;
-  }
-
-  const std::byte* host_{nullptr};
-  void* device_{nullptr};
-  void* allocation_{nullptr};
-  std::size_t size_{0};
-  std::size_t payload_offset_{0};
-  bool owns_device_{false};
-  bool registered_{false};
-};
+using core::hip::DeviceRegion;
 
 const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
                             std::span<const std::uint64_t> shape) {
@@ -395,7 +253,9 @@ struct TalkerHipRuntime::Impl {
         predictor_token(1) {
     const auto talker_regions = model.RegionsFor("talker.");
     if (talker_regions.size() != 1 ||
-        !main_weights.Initialize(talker_regions.front(), nullptr)) {
+        !main_weights.Initialize(talker_regions.front().data,
+                                 talker_regions.front().size,
+                                 talker_regions.front().payload_offset)) {
       throw std::runtime_error(
           "cannot initialize Qwen3-TTS GPU weight mapping");
     }

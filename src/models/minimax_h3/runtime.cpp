@@ -14,6 +14,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json_file.hpp"
 #include "src/core/platform/fs.hpp"
+#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::minimax_h3 {
 
@@ -120,16 +121,6 @@ bool ReadExact(platform::PlatformFile descriptor, void* output,
   return true;
 }
 
-std::uint64_t DecodeLittleEndian64(const std::array<std::byte, 8>& bytes) {
-  std::uint64_t value = 0;
-  for (std::size_t index = 0; index < bytes.size(); ++index) {
-    value |=
-        static_cast<std::uint64_t>(std::to_integer<unsigned char>(bytes[index]))
-        << (index * 8U);
-  }
-  return value;
-}
-
 struct HeaderTensor {
   DType dtype{DType::kBFloat16};
   std::vector<std::uint64_t> shape;
@@ -157,61 +148,43 @@ ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
     platform::CloseFile(descriptor);
     throw std::runtime_error("invalid safetensors file " + path.string());
   }
-  std::array<std::byte, 8> encoded_length{};
-  if (!ReadExact(descriptor, encoded_length.data(), encoded_length.size(), 0)) {
+  core::SafetensorsReader reader;
+  try {
+    reader = core::SafetensorsReader::ReadHeader(
+        *file_size, kMaximumHeaderBytes,
+        [&](auto offset, char* out, auto bytes) {
+          if (!ReadExact(descriptor, out, bytes, offset))
+            return false;
+          if (offset == 8)
+            telemetry->safetensors_header_bytes_read += offset + bytes;
+          return true;
+        },
+        json::ParseMode::kByteStrings64Bit);
+  } catch (...) {
     platform::CloseFile(descriptor);
-    throw std::runtime_error("cannot read safetensors length " + path.string());
-  }
-  const std::uint64_t header_bytes = DecodeLittleEndian64(encoded_length);
-  if (header_bytes == 0 || header_bytes > kMaximumHeaderBytes ||
-      header_bytes > *file_size - 8U) {
-    platform::CloseFile(descriptor);
-    throw std::runtime_error("invalid safetensors header length " +
-                             path.string());
-  }
-  std::string header(static_cast<std::size_t>(header_bytes), '\0');
-  if (!ReadExact(descriptor, header.data(), header.size(), 8)) {
-    platform::CloseFile(descriptor);
-    throw std::runtime_error("cannot read safetensors header " + path.string());
+    throw;
   }
   platform::CloseFile(descriptor);
-  telemetry->safetensors_header_bytes_read += 8U + header_bytes;
-
-  const json::Value root =
-      json::parse(header, json::ParseMode::kByteStrings64Bit);
-  const auto& object = root.require_object();
   ParsedHeader parsed;
-  parsed.payload_offset = 8U + header_bytes;
+  parsed.payload_offset = reader.payload_offset;
   parsed.file_bytes = *file_size;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
-  for (const auto& [name, value] : object) {
+  for (const auto& [name, value] : reader.header.members()) {
     if (name == "__metadata__") {
       continue;
     }
-    const DType dtype =
-        ParseDType(RequireField(value, "dtype").require_string());
-    std::vector<std::uint64_t> shape;
-    std::uint64_t elements = 1;
-    for (const auto& dimension : RequireField(value, "shape").require_array()) {
-      const std::uint64_t parsed_dimension = dimension.require_uint64();
-      elements = CheckedMultiply(elements, parsed_dimension, "tensor elements");
-      shape.push_back(parsed_dimension);
-    }
-    const auto& offsets = RequireField(value, "data_offsets").require_array();
-    if (offsets.size() != 2) {
-      throw std::runtime_error("tensor " + name + " has invalid data_offsets");
-    }
-    const std::uint64_t begin = offsets[0].require_uint64();
-    const std::uint64_t end = offsets[1].require_uint64();
-    const std::uint64_t expected_bytes =
-        CheckedMultiply(elements, DTypeSize(dtype), "tensor bytes");
-    if (begin >= end || end - begin != expected_bytes ||
-        end > parsed.file_bytes - parsed.payload_offset) {
+    auto tensor = core::SafetensorsReader::Decode(
+        value, [](const auto& v) { return v.require_uint64(); });
+    if (!tensor)
+      throw std::runtime_error("tensor " + name + " has invalid layout");
+    const DType dtype = ParseDType(tensor->dtype);
+    const auto begin = tensor->begin, end = tensor->end;
+    if (begin == end || !tensor->InBounds(reader.payload_size) ||
+        !tensor->MatchesBytes(DTypeSize(dtype)))
       throw std::runtime_error("tensor " + name +
                                " has invalid payload bounds");
-    }
     const auto [unused, inserted] = parsed.tensors.emplace(
-        name, HeaderTensor{dtype, std::move(shape), begin, end});
+        name, HeaderTensor{dtype, std::move(tensor->shape), begin, end});
     (void)unused;
     if (!inserted) {
       throw std::runtime_error("duplicate tensor " + name);

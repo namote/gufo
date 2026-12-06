@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/blaslt_cache.hpp"
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
@@ -114,63 +116,7 @@ bool ValidateTarget(int* device, std::string* error) {
   return true;
 }
 
-class DeviceBuffer {
-public:
-  DeviceBuffer() = default;
-  ~DeviceBuffer() { Reset(); }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  DeviceBuffer(DeviceBuffer&& other) noexcept
-      : data_(std::exchange(other.data_, nullptr)),
-        bytes_(std::exchange(other.bytes_, 0)) {}
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      Reset();
-      data_ = std::exchange(other.data_, nullptr);
-      bytes_ = std::exchange(other.bytes_, 0);
-    }
-    return *this;
-  }
-
-  bool Allocate(std::size_t bytes, std::string* error) {
-    Reset();
-    if (bytes == 0) {
-      return true;
-    }
-    const hipError_t status = hipMalloc(&data_, bytes);
-    if (status != hipSuccess) {
-      SetError(error, HipError("hipMalloc", status));
-      return false;
-    }
-    bytes_ = bytes;
-    return true;
-  }
-
-  void Reset() noexcept {
-    if (data_ != nullptr) {
-      (void)hipFree(data_);
-      data_ = nullptr;
-    }
-    bytes_ = 0;
-  }
-
-  [[nodiscard]] void* data() noexcept { return data_; }
-  [[nodiscard]] const void* data() const noexcept { return data_; }
-  [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
-
-  template<typename T>
-  [[nodiscard]] T* As() noexcept {
-    return static_cast<T*>(data_);
-  }
-  template<typename T>
-  [[nodiscard]] const T* As() const noexcept {
-    return static_cast<const T*>(data_);
-  }
-
-private:
-  void* data_{nullptr};
-  std::size_t bytes_{0};
-};
+using DeviceBuffer = core::hip::DeviceBuffer<>;
 
 struct LoadedTensor {
   const TensorDescriptor* descriptor{nullptr};
@@ -471,28 +417,14 @@ std::vector<const TensorDescriptor*> LayerDescriptors(
 class Bf16Gemm {
 public:
   Bf16Gemm() {
-    if (hipblasLtCreate(&handle_) != HIPBLAS_STATUS_SUCCESS) {
-      handle_ = nullptr;
-      return;
-    }
-    if (hipMalloc(&workspace_, kGemmWorkspaceBytes) == hipSuccess) {
-      workspace_capacity_ = kGemmWorkspaceBytes;
-    }
-  }
-  ~Bf16Gemm() {
-    plans_.clear();
-    if (workspace_ != nullptr) {
-      (void)hipFree(workspace_);
-    }
-    if (handle_ != nullptr) {
-      (void)hipblasLtDestroy(handle_);
-    }
+    if (cache_.Open() == HIPBLAS_STATUS_SUCCESS)
+      cache_.ReserveWorkspace(kGemmWorkspaceBytes);
   }
   Bf16Gemm(const Bf16Gemm&) = delete;
   Bf16Gemm& operator=(const Bf16Gemm&) = delete;
 
   [[nodiscard]] std::size_t workspace_bytes() const noexcept {
-    return workspace_capacity_;
+    return cache_.workspace_capacity;
   }
 
   bool Run(const std::uint16_t* weight, const std::uint16_t* input,
@@ -505,10 +437,9 @@ public:
     constexpr float alpha = 1.0F;
     constexpr float beta = 0.0F;
     const hipblasStatus_t status = hipblasLtMatmul(
-        handle_, plan->operation, &alpha, weight, plan->weight_layout, input,
-        plan->input_layout, &beta, output, plan->output_layout, output,
-        plan->output_layout, &plan->algorithm, workspace_,
-        plan->workspace_bytes, stream);
+        cache_.handle, plan->operation, &alpha, weight, plan->a_layout, input,
+        plan->x_layout, &beta, output, plan->y_layout, output, plan->y_layout,
+        &plan->algorithm, cache_.workspace, plan->workspace_bytes, stream);
     if (status != HIPBLAS_STATUS_SUCCESS) {
       SetError(error, "hipBLASLt BF16 matmul dispatch failed");
       return false;
@@ -517,42 +448,14 @@ public:
   }
 
 private:
-  struct Plan {
-    std::size_t batch{0};
-    std::size_t rows{0};
-    std::size_t columns{0};
-    hipblasLtMatmulDesc_t operation{nullptr};
-    hipblasLtMatrixLayout_t weight_layout{nullptr};
-    hipblasLtMatrixLayout_t input_layout{nullptr};
-    hipblasLtMatrixLayout_t output_layout{nullptr};
-    hipblasLtMatmulAlgo_t algorithm{};
-    std::size_t workspace_bytes{0};
-
-    ~Plan() {
-      if (output_layout != nullptr) {
-        (void)hipblasLtMatrixLayoutDestroy(output_layout);
-      }
-      if (input_layout != nullptr) {
-        (void)hipblasLtMatrixLayoutDestroy(input_layout);
-      }
-      if (weight_layout != nullptr) {
-        (void)hipblasLtMatrixLayoutDestroy(weight_layout);
-      }
-      if (operation != nullptr) {
-        (void)hipblasLtMatmulDescDestroy(operation);
-      }
-    }
-  };
+  using Plan = core::hip::BlasLtPlan;
 
   Plan* FindPlan(std::size_t batch, std::size_t rows, std::size_t columns,
                  std::string* error) {
-    for (const auto& plan : plans_) {
-      if (plan->batch == batch && plan->rows == rows &&
-          plan->columns == columns) {
-        return plan.get();
-      }
-    }
-    if (handle_ == nullptr || batch == 0 || rows == 0 || columns == 0 ||
+    const std::array key{batch, rows, columns};
+    if (auto* found = cache_.Find(key))
+      return found;
+    if (cache_.handle == nullptr || batch == 0 || rows == 0 || columns == 0 ||
         batch > std::numeric_limits<std::uint32_t>::max() ||
         rows > std::numeric_limits<std::uint32_t>::max() ||
         columns > std::numeric_limits<std::uint32_t>::max()) {
@@ -560,24 +463,13 @@ private:
       return nullptr;
     }
     auto plan = std::make_unique<Plan>();
-    plan->batch = batch;
-    plan->rows = rows;
-    plan->columns = columns;
-    if (hipblasLtMatmulDescCreate(&plan->operation, HIPBLAS_COMPUTE_32F,
-                                  HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) {
+    if (plan->CreateOperation() != HIPBLAS_STATUS_SUCCESS) {
       SetError(error, "cannot create hipBLASLt operation");
       return nullptr;
     }
-    const hipblasOperation_t transpose = HIPBLAS_OP_T;
-    if (hipblasLtMatmulDescSetAttribute(
-            plan->operation, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose,
-            sizeof(transpose)) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&plan->weight_layout, HIP_R_16BF, columns,
-                                    rows, columns) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&plan->input_layout, HIP_R_16BF, columns,
-                                    batch, columns) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtMatrixLayoutCreate(&plan->output_layout, HIP_R_16BF, rows,
-                                    batch, rows) != HIPBLAS_STATUS_SUCCESS) {
+    if (plan->TransposeWeights() != HIPBLAS_STATUS_SUCCESS ||
+        plan->CreateLayouts(HIP_R_16BF, HIP_R_16BF, batch, rows, columns) !=
+            HIPBLAS_STATUS_SUCCESS) {
       SetError(error, "cannot create hipBLASLt BF16 layouts");
       return nullptr;
     }
@@ -590,17 +482,13 @@ private:
     const hipblasStatus_t preference_status =
         hipblasLtMatmulPreferenceSetAttribute(
             preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-            &workspace_capacity_, sizeof(workspace_capacity_));
+            &cache_.workspace_capacity, sizeof(cache_.workspace_capacity));
     std::array<hipblasLtMatmulHeuristicResult_t, kMaximumGemmAlgorithms>
         results{};
     int count = 0;
     const hipblasStatus_t heuristic_status =
         preference_status == HIPBLAS_STATUS_SUCCESS
-            ? hipblasLtMatmulAlgoGetHeuristic(
-                  handle_, plan->operation, plan->weight_layout,
-                  plan->input_layout, plan->output_layout, plan->output_layout,
-                  preference, static_cast<int>(results.size()), results.data(),
-                  &count)
+            ? plan->Heuristics(cache_.handle, preference, results, &count)
             : preference_status;
     (void)hipblasLtMatmulPreferenceDestroy(preference);
     if (heuristic_status != HIPBLAS_STATUS_SUCCESS || count <= 0) {
@@ -610,7 +498,7 @@ private:
     bool selected = false;
     for (int index = 0; index < count; ++index) {
       if (results[index].state == HIPBLAS_STATUS_SUCCESS &&
-          results[index].workspaceSize <= workspace_capacity_) {
+          results[index].workspaceSize <= cache_.workspace_capacity) {
         plan->algorithm = results[index].algo;
         plan->workspace_bytes = results[index].workspaceSize;
         selected = true;
@@ -621,15 +509,9 @@ private:
       SetError(error, "hipBLASLt BF16 algorithms exceed workspace");
       return nullptr;
     }
-    Plan* result = plan.get();
-    plans_.push_back(std::move(plan));
-    return result;
+    return cache_.Store(key, std::move(plan));
   }
-
-  hipblasLtHandle_t handle_{nullptr};
-  void* workspace_{nullptr};
-  std::size_t workspace_capacity_{0};
-  std::vector<std::unique_ptr<Plan>> plans_;
+  core::hip::BlasLtCache<std::array<std::size_t, 3>> cache_;
 };
 
 struct Activations {
