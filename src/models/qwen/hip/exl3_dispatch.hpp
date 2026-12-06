@@ -73,7 +73,7 @@ inline void LaunchExl3Projection(const models::QwenTensorRef& weight,
   const auto& linear = *weight.exl3;
   // Prefill chunks from Exl3WmmaMinRows rows take the X3 trellis WMMA GEMM
   // (the X3b narrow tile up to 64 rows): rotate the rows into the FP16 slab,
-  // then GEMM with the svh epilogue. Decode and verify rows (up to 64) take
+  // then GEMM with the svh epilogue. Decode and verify tiles of up to 64 take
   // the X2b trellis GEMV. Anything else stays on the reference path.
   const bool wmma =
       pass == Exl3Pass::kPrefill && scratch->fast_prefill_input != nullptr &&
@@ -87,20 +87,26 @@ inline void LaunchExl3Projection(const models::QwenTensorRef& weight,
                           stream);
     return;
   }
-  if (scratch->fast_input != nullptr && rows <= kExl3FastMaxRows &&
-      Exl3FastSupported(linear)) {
-    const Exl3FastWorkspace workspace{
-        scratch->fast_input,      scratch->fast_input_elements,
-        scratch->fast_counters,   scratch->fast_counter_count,
-        scratch->fast_down_input, scratch->fast_down_input_elements};
-    LaunchExl3FastProjection(linear, x, x_stride != 0 ? x_stride : linear.k,
-                             rows, y, y_stride != 0 ? y_stride : linear.n,
-                             workspace, stream);
-    return;
+  const auto tile = pass == Exl3Pass::kDecodeVerify ? kExl3FastMaxRows : rows;
+  const bool fast = scratch->fast_input && tile <= kExl3FastMaxRows &&
+                    Exl3FastSupported(linear);
+  const Exl3FastWorkspace workspace{
+      scratch->fast_input,      scratch->fast_input_elements,
+      scratch->fast_counters,   scratch->fast_counter_count,
+      scratch->fast_down_input, scratch->fast_down_input_elements};
+  x_stride = x_stride ? x_stride : linear.k;
+  y_stride = y_stride ? y_stride : linear.n;
+  for (std::size_t first = 0; first < rows; first += tile) {
+    const auto count = std::min(tile, rows - first);
+    if (fast)
+      LaunchExl3FastProjection(linear, x + first * x_stride, x_stride, count,
+                               y + first * y_stride, y_stride, workspace,
+                               stream);
+    else
+      quant::exl3::LaunchReferenceProjection(
+          linear, x + first * x_stride, x_stride, count, y + first * y_stride,
+          y_stride, *scratch, stream);
   }
-  quant::exl3::LaunchReferenceProjection(
-      linear, x, x_stride != 0 ? x_stride : linear.k, rows, y,
-      y_stride != 0 ? y_stride : linear.n, *scratch, stream);
 }
 
 /// One projection of a shared-input group (q/k/v, qkv/z, gate/up): its

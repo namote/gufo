@@ -829,7 +829,7 @@ void TestPrefill(std::size_t k, std::size_t n, int bits, std::size_t rows,
 // rows for a large (FFN-sized) matrix (bit-identical to the direct rotation +
 // WMMA launches).
 void TestDispatch(std::mt19937& rng) {
-  constexpr std::size_t kHidden = 1024, kInter = 2048, kRows = 17;
+  constexpr std::size_t kHidden = 1024, kInter = 2048, kRows = 65;
   const BitRate rate{5, false};
   std::vector<void*> owned;
   auto make = [&](std::size_t k, std::size_t n) {
@@ -951,6 +951,29 @@ void TestDispatch(std::mt19937& rng) {
     std::cout << tag << ": decode/verify on the GEMV, prefill on the "
               << (rows >= gufo::hip::Exl3WmmaMinRows(q) ? "WMMA" : "GEMV")
               << " path\n";
+  }
+  // Ten sessions with seven proposals can cross the 64-row decode tile.
+  // Isolate the tail against direct launches on both workspace routes.
+  for (const bool fast : {false, true}) {
+    auto head = scratch;
+    head.rotated_elements = 64 * kHidden;
+    if (!fast)
+      head.fast_input = nullptr;
+    gufo::hip::LaunchExl3Projection(rq, d_x, kRows, a[0], &head, nullptr);
+    for (std::size_t first : {0U, 64U}) {
+      const auto rows = std::min<std::size_t>(64, kRows - first);
+      if (fast)
+        gufo::hip::LaunchExl3FastProjection(q, d_x + first * kHidden, kHidden,
+                                            rows, b[0] + first * q.n, q.n, ws,
+                                            nullptr);
+      else
+        gufo::quant::exl3::LaunchReferenceProjection(
+            q, d_x + first * kHidden, kHidden, rows, b[0] + first * q.n, q.n,
+            head, nullptr);
+    }
+    Check(hipDeviceSynchronize());
+    Expect(Download(a[0], kRows * q.n) == Download(b[0], kRows * q.n),
+           "wide decode projection differs across the tile boundary");
   }
   // A large (FFN-sized) projection switches to the WMMA at 9 rows.
   {

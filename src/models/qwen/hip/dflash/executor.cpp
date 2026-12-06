@@ -76,7 +76,22 @@ void AllocateBuffer(T*& pointer, std::size_t elements) {
   pointer = static_cast<T*>(detail::AllocateDevice(elements * sizeof(T)));
 }
 
-/// Widest proposal block; BF16 context injection also uses sixteen rows.
+// Allocate and estimate one projection tile for both single and packed heads.
+void VisitHeadBuffers(const QwenDFlashGpuModel& model,
+                      quant::exl3::ReferenceScratch& scratch, auto buffer) {
+  const std::size_t hidden = model.GetConfig().hidden_size;
+  scratch.rotated_elements = kExl3FastMaxRows * hidden;
+  scratch.weight_elements = 64U << 20U;
+  scratch.fast_input_elements = kExl3FastRotatedRows * hidden;
+  scratch.fast_counter_count =
+      (std::size_t{model.GetConfig().vocab_size} + 127) / 128;
+  buffer(scratch.rotated, scratch.rotated_elements);
+  buffer(scratch.weight, scratch.weight_elements);
+  buffer(scratch.fast_input, scratch.fast_input_elements);
+  buffer(scratch.fast_counters, scratch.fast_counter_count);
+}
+
+/// Upper width of the packed small-batch GEMM route.
 constexpr std::size_t kDFlashMaxSharedBatch = 8;
 
 void NormalizeAndRotateQK(float* query, float* key, const float* query_weight,
@@ -323,24 +338,12 @@ void QwenDFlashGpuExecutor::Allocate() {
   if (block_size > kDFlashMaxSharedBatch)
     allocate_scratch(d_bf16_input_, block_size * intermediate_size);
   if (IsExl3(model_->GetWeights().output)) {
-    // The target's EXL3 head: rows of up to eight sessions' blocks.
-    exl3_scratch_.rotated_elements = 8 * block_size * hidden_size;
-    exl3_scratch_.weight_elements = 64U << 20U;
-    HIP_CHECK(hipMalloc(&exl3_scratch_.rotated,
-                        exl3_scratch_.rotated_elements * sizeof(float)));
-    HIP_CHECK(hipMalloc(&exl3_scratch_.weight,
-                        exl3_scratch_.weight_elements * sizeof(float)));
-    // X2b fast path for up to 64 rows (src/models/qwen/hip/exl3_dispatch.hpp):
-    // an 8-row FP16 rotated-input slab and one counter per 128 head columns,
-    // zero once here; every launch leaves them zero.
-    exl3_scratch_.fast_input_elements = 8 * hidden_size;
-    HIP_CHECK(
-        hipMalloc(&exl3_scratch_.fast_input,
-                  exl3_scratch_.fast_input_elements * sizeof(std::uint16_t)));
-    exl3_scratch_.fast_counter_count = (cfg.vocab_size + 127) / 128;
-    HIP_CHECK(
-        hipMalloc(&exl3_scratch_.fast_counters,
-                  exl3_scratch_.fast_counter_count * sizeof(std::uint32_t)));
+    VisitHeadBuffers(*model_, exl3_scratch_,
+                     [&](auto*& pointer, std::size_t elements) {
+                       const auto bytes = elements * sizeof(*pointer);
+                       HIP_CHECK(hipMalloc(&pointer, bytes));
+                       scratch_bytes_ += bytes;
+                     });
     HIP_CHECK(
         hipMemset(exl3_scratch_.fast_counters, 0,
                   exl3_scratch_.fast_counter_count * sizeof(std::uint32_t)));
@@ -651,6 +654,12 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
                              kv * sizeof(float),
       .temporary_scratch_bytes = scratch_elements * sizeof(float),
   };
+  if (IsExl3(model.GetWeights().output)) {
+    quant::exl3::ReferenceScratch head{};
+    VisitHeadBuffers(model, head, [&](auto* pointer, std::size_t elements) {
+      usage.temporary_scratch_bytes += elements * sizeof(*pointer);
+    });
+  }
   if (block > kDFlashMaxSharedBatch)
     usage.temporary_scratch_bytes +=
         block * config.intermediate_size * sizeof(hip_bfloat16);
